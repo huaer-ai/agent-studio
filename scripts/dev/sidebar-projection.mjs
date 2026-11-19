@@ -1,5 +1,5 @@
 import {AcpPanel} from '../../packages/dsh-agent-studio/acp-sidebar.mjs';
-import {EnvironmentPanel,EnvironmentEntry} from '../../packages/dsh-agent-studio/environment-sidebar.mjs';
+import {EnvironmentPanel,EnvironmentEntry,ENVIRONMENT_MESSAGES,friendlyEnvironmentError} from '../../packages/dsh-agent-studio/environment-sidebar.mjs';
 import {RecoveryPanel,terminalRecoveryIdentity,terminalRecoveryWritable} from '../../packages/dsh-agent-studio/recovery-sidebar.mjs';
 import {studioDirectoryWatch} from '../../packages/dsh-agent-studio/tree-watch-sidebar.mjs';
 import {studioGitErrorCode} from '../../packages/dsh-agent-studio/git-read-sidebar.mjs';
@@ -61,15 +61,23 @@ export function projectSidebar(file,bytes) {
     source=once(source,'snapshot !== null && !isRepo && /* @__PURE__ */','snapshot !== null && !statusUnconfirmed && !isRepo && /* @__PURE__ */');
     source=once(source,'snapshot?.truncated === true && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Notice, {','status.snapshot === null && snapshot !== null && !status.error && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Notice, {kind: "warn", role: "status", children: "Cached Git status; freshness unconfirmed"}),\n                            snapshot?.truncated === true && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Notice, {');
     source=once(source,'items: branchNames.length === 0 ? [{\n\t\t\t\t\t\t\t\t\tid: "none",\n\t\t\t\t\t\t\t\t\tlabel: t("gitBranchesUnavailable"),','items: branchError !== null || !branchLoaded || branchNames.length === 0 ? [{\n\t\t\t\t\t\t\t\tid: "none",\n                                    label: branchError !== null ? "Branch list unavailable (" + branchError + ")" : branchLoaded ? t("gitBranchesUnavailable") : "Branch list not yet confirmed",');
-    source=once(source,'function builtinTabs(ctx) {',`const StudioRecoveryPanel = ${RecoveryPanel.toString()};\nconst StudioAcpPanel = ${AcpPanel.toString()};\nconst StudioEnvironmentPanel = ${EnvironmentPanel.toString()};\nconst StudioEnvironmentEntry = ${EnvironmentEntry.toString()};\nfunction builtinTabs(ctx) {`);
-    source=section(source,'function useDirectoryWatch(options) {','\n\t\t//#endregion',`function useDirectoryWatch(options) {
+    source=once(source,'function builtinTabs(ctx) {',`const StudioEnvironmentMessages = ${JSON.stringify(ENVIRONMENT_MESSAGES)};\nconst StudioFriendlyEnvironmentError = (ENVIRONMENT_MESSAGES => ${friendlyEnvironmentError.toString()})(StudioEnvironmentMessages);\nconst StudioRecoveryPanel = ${RecoveryPanel.toString()};\nconst StudioAcpPanel = ${AcpPanel.toString()};\nconst StudioEnvironmentPanel = ${EnvironmentPanel.toString()};\nconst StudioEnvironmentEntry = ${EnvironmentEntry.toString()};\nfunction builtinTabs(ctx) {`);
+    source=once(source,'...onCreatePlugin === void 0 ? {} : { onCreatePlugin }\n\t\t\t\t\t\t\t\t\t\t};','...onCreatePlugin === void 0 ? {} : { onCreatePlugin },\n\t\t\t\t\t\t\t\t\t\t\tslotHookFactories: {useTabInfo: (_, hookContext) => hookContext}\n\t\t\t\t\t\t\t\t\t\t\t};');
+    source=section(source,'function useDirectoryWatch(options) {','\n\t\t}\n\t\t// src/client/use-polling.ts',`function useDirectoryWatch(options) {
       return (${studioDirectoryWatch.toString()})(options, react, hostWebSocketUrl, WebSocket, window);
-    }`);
+    `);
      source=once(source,'useDirectoryWatch({\n\t\t\t\tsessionId,', 'const studioTreeWatch = useDirectoryWatch({\n\t\t\t\tsessionId,');
      source=once(source,'visible: visible !== false,\n\t\t\t\tonStale: retryDirs','visible: visible !== false && hidden !== true,\n\t\t\t\tonStale: retryDirs');
-     source=once(source,'root === void 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {\n\t\t\t\t\t\tclassName: sidebar_module_css_default.explorerEmpty,',`(0, react_jsx_runtime.jsx)("span", {"data-studio-tree-watch": true, children: (0, react_jsx_runtime.jsx)(Notice, {kind: "warn", tone: "inline", role: "status", children: studioTreeWatch})}),
+     source=once(source,'root === void 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {\n\t\t\t\t\t\tclassName: sidebar_module_css_default.explorerEmpty,',`(0, react_jsx_runtime.jsx)("span", {"data-studio-tree-watch": true, children: (0, react_jsx_runtime.jsx)(Notice, {kind: /disconnected|unavailable/.test(studioTreeWatch) ? "warn" : "hint", tone: "inline", role: "status", children: studioTreeWatch})}),
                     root === void 0 ? /* @__PURE__ */ (0, react_jsx_runtime.jsx)("div", {
                         className: sidebar_module_css_default.explorerEmpty,`);
+    // T5: the paged-preview notice claimed "editable up to 5 MB" while the
+    // read cap is 192 KiB — state the real bound and drop the false promise.
+    source=once(source,'previewOnlyNotice: "File is too large ({size}) — paged preview only; editable up to {limit}",','previewOnlyNotice: "File is too large to edit ({size}) — read-only paged preview",');
+    // T9: the empty-files hint never mentioned the Environments tab, the only
+    // first-run path to a bound session.
+    source=once(source,'noSession: "选择一个会话以使用侧边栏"','noSession: "选择一个会话以使用侧边栏，或打开 Environments 标签页连接工作区"');
+    source=once(source,'noSession: "Select a conversation to use the sidebar"','noSession: "Select a conversation to use the sidebar — or open the Environments tab to connect a workspace"');
     source=once(source,'function Sidebar(props) {',`function Sidebar(props) {
       return (0,react.createElement)(react.Fragment,null,(0,react.createElement)(StudioOriginalSidebar,props),(0,react.createElement)(StudioEnvironmentEntry,{ctx:props.ctx,React:react,routeUrl:path=>hostRouteUrl(path).href,Panel:StudioEnvironmentPanel}));
     }
@@ -104,8 +112,8 @@ export function projectSidebar(file,bytes) {
                   onClick: () => onReferenceFile(rel,false), children: "@"})
               ]}, rel);
             }),`);
-    source=once(source,'children: t("editorSearchTruncated")','children: "Partial search: " + (results.reasons ?? []).join(", ")');
-    source=section(source,'function insertWorkspaceReference(ctx, sessionId, path, isDir) {','\n\t\t//#endregion',`function insertWorkspaceReference(ctx, sessionId, path, isDir) {
+    source=once(source,'children: t("editorSearchTruncated")','children: "Partial search: " + (results.reasons ?? []).map(function (reason) { return ({ "match-limit": "over 200 matches", "entry-limit": "over 5000 entries visited", "symlink-skipped": "symbolic links skipped", "read-deadline": "timed out", "result-limit": "result size cap reached" })[reason] ?? reason; }).join(", ")');
+    source=section(source,'function insertWorkspaceReference(ctx, sessionId, path, isDir) {','\n\t\t}\n\t\t// src/client/reference-in-chat.ts',`function insertWorkspaceReference(ctx, sessionId, path, isDir) {
       // Resolve through the original session before inserting. The reference is a
       // self-contained, versioned remote snapshot, never a central @path lookup.
       void call("reference.create", {sessionId,path,isDir}).then(reference => {
@@ -113,7 +121,7 @@ export function projectSidebar(file,bytes) {
         if(!insertDraftReference(ctx,sessionId,{label:reference.label,text:reference.text,clipboardText:reference.clipboardText}))
           throw new Error("Conversation refused the bound reference");
       }).catch(error => {console.error("Bound reference refused",error);window.alert("Bound reference refused: " + error.message);});
-    }`);
+    `);
   }
   if(file==='lib/client-editor.js') {
     source=once(source,'const savedTextRef = (0, react.useRef)(content ?? null);',`const savedTextRef = (0, react.useRef)(content ?? null);
@@ -173,15 +181,14 @@ export function projectSidebar(file,bytes) {
 export function projectNativeTerminal(file,bytes) {
   let source=verified(file,bytes,sourceLock.native_terminal);
   if(file==='lib/client.terminal.js') {
-    source=once(source,'function TerminalBody({ useTabInfo, useTerminal, useTheme, view, t }) {',`${terminalPrelude()}function TerminalBody({ useTabInfo, useTerminal, useTheme, view, t }) {\n const [studioRecovery,setStudioRecovery]=(0,react.useState)({writable:false});\n const studioCurrent=(0,react.useRef)();`);
-    source=once(source,'const state = useTerminal(tab.id);','const nativeState = useTerminal(tab.id);\n const studioIdentity=StudioTerminalIdentity(model.sessionId,model,nativeState);\n const studioOwner=StudioTerminalOwner(studioCurrent,studioIdentity,tab.visible,nativeState?.writable===true);\n const state=nativeState===undefined?undefined:{...nativeState,writable:tab.visible===true&&nativeState.writable===true&&studioRecovery.owner===studioOwner&&StudioTerminalWritable(studioRecovery,studioIdentity)};\n const studioPanel=(0,react.createElement)(StudioTerminalRecovery,{key:studioIdentity.sessionId+"\\0"+studioIdentity.terminalId,scope:{sessionId:studioIdentity.sessionId},visible:tab.visible,terminalId:studioIdentity.terminalId,generation:studioOwner,React:react,onState:value=>{if(studioCurrent.current===studioOwner)setStudioRecovery({...value,owner:studioOwner});}});');
-    source=once(source,'children: [\n\t\t\t\t\t(status !== void 0',`children: [\n studioPanel,\n\t\t\t\t\t(status !== void 0`);
-    source=once(source,'if (state.issue === "missingTerminal") return (0, react_jsx_runtime.jsx)("section", {','if (state.issue === "missingTerminal") return (0,react.createElement)(react.Fragment,null,studioPanel,(0,react_jsx_runtime.jsx)("section", {');
-    source=once(source,'\n\t\t\t});\n\t\t\tconst error =','\n\t\t\t}));\n\t\t\tconst error =');
-    source=once(source,'const xterm = new import_xterm.Terminal({','const xterm = new import_xterm.Terminal({\n disableStdin: true,');
-    source=once(source,'model.write(data);','if(current.current.visible===true&&current.current.state.writable===true)model.write(data);');
-    // Do not offer the native take-control button as a substitute for verification.
-    source=once(source,'const readOnly = state.phase === "connected" && state.info?.state === "running" && !state.writable;','const readOnly = nativeState.phase === "connected" && nativeState.info?.state === "running" && !nativeState.writable;');
+    // 0.2.2-rc.3 ships minified: anchors match the minified forms exactly.
+    source=once(source,'function TerminalBody({useTabInfo,useTerminal,useTheme,view,t}){',`${terminalPrelude()}function TerminalBody({useTabInfo,useTerminal,useTheme,view,t}){const[studioRecovery,setStudioRecovery]=(0,react.useState)({writable:false});const studioCurrent=(0,react.useRef)();`);
+    source=once(source,'const state=useTerminal(tab.id);','const nativeState=useTerminal(tab.id);const studioIdentity=StudioTerminalIdentity(model.sessionId,model,nativeState);const studioOwner=StudioTerminalOwner(studioCurrent,studioIdentity,tab.visible,nativeState?.writable===true);const state=nativeState===undefined?undefined:{...nativeState,writable:tab.visible===true&&nativeState.writable===true&&studioRecovery.owner===studioOwner&&StudioTerminalWritable(studioRecovery,studioIdentity)};const studioPanel=(0,react.createElement)(StudioTerminalRecovery,{key:studioIdentity.sessionId+"\\0"+studioIdentity.terminalId,scope:{sessionId:studioIdentity.sessionId},visible:tab.visible,terminalId:studioIdentity.terminalId,generation:studioOwner,React:react,onState:value=>{if(studioCurrent.current===studioOwner)setStudioRecovery({...value,owner:studioOwner});}});');
+    source=once(source,'TerminalScreen,{state,model,visible:tab.visible,','TerminalScreen,{state:{...state,writable:tab.visible===true&&state.writable===true&&studioRecovery.owner===studioOwner&&StudioTerminalWritable(studioRecovery,studioIdentity)},model,visible:tab.visible,');
+    source=once(source,'children:[(status!==void 0||retry||readOnly)&&','children:[studioPanel,(status!==void 0||retry||readOnly)&&');
+    source=once(source,'children:[(0,react_jsx_runtime.jsxs)(`svg`,{width:`36`,height:`36`,viewBox:`0 0 28 28`,fill:`none`,"aria-hidden":`true`,','children:[studioPanel,(0,react_jsx_runtime.jsxs)(`svg`,{width:`36`,height:`36`,viewBox:`0 0 28 28`,fill:`none`,"aria-hidden":`true`,');
+    source=once(source,'const xterm=new import_xterm.Terminal({','const xterm=new import_xterm.Terminal({disableStdin:true,');
+    source=once(source,'xterm.onData(data=>{model.write(data,','xterm.onData(data=>{if(current.current.visible===true&&current.current.state.writable===true)model.write(data,');
   }
   return Buffer.from(source);
 }

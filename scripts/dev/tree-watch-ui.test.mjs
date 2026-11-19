@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import vm from 'node:vm';
 import {studioDirectoryWatch} from '../../packages/dsh-agent-studio/tree-watch-sidebar.mjs';
 import {projectSidebar} from './sidebar-projection.mjs';
+import {DEFAULT_ROOTS} from './source-lock.mjs';
 
-const root='/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar/lib/';
+const root=join(DEFAULT_ROOTS.sidebar,'lib');
 const files=['client.js','client-registry.js'];
-const sources=Object.fromEntries(files.map(file=>[file,readFileSync(root+file)]));
+const sources=Object.fromEntries(files.map(file=>[file,readFileSync(join(root,file))]));
 const identity={session_id:'A',binding_id:'bound-A',version:1,kind:'remote'};
 const ack=(dir='/root',extra={})=>({dir,ok:true,complete:true,mode:'poll',intervalMs:2500,limit:1000,identity,...extra});
 const notice=(dir='/root',extra={})=>({dir,complete:true,mode:'poll',identity,...extra});
@@ -31,7 +33,7 @@ test('both installed hash-locked originals project, execute hook seam and render
     const bytes=sources[file],projected=projectSidebar('lib/'+file,bytes).toString();
     assert.equal(spawnSync(process.execPath,['--check','--input-type=module'],{input:projected,encoding:'utf8'}).status,0);
     assert.throws(()=>projectSidebar('lib/'+file,Buffer.concat([bytes,Buffer.from(' ')])),/hash mismatch/);
-    const start=projected.indexOf('function useDirectoryWatch(options) {'),end=projected.indexOf('\n\t\t//#endregion',start);
+    const start=projected.indexOf('function useDirectoryWatch(options) {'),end=projected.indexOf('// src/client/use-polling.ts',start);
     assert.ok(start>0&&end>start);
    const f=harness();
     const projectedHook=vm.runInNewContext(projected.slice(start,end)+';useDirectoryWatch',{react:f.React,hostWebSocketUrl:f.url,WebSocket:f.Socket,window:f.timersApi,URLSearchParams});
@@ -46,7 +48,7 @@ test('both installed hash-locked originals project, execute hook seam and render
      const Notice=vm.runInNewContext(original.slice(startNotice,endNotice)+';Notice',context);
      const node=vm.runInNewContext(snippet,{...context,Notice});
      assert.equal(node.type,'span');assert.equal(node.props['data-studio-tree-watch'],true);
-     const dom=node.props.children.type(node.props.children.props);assert.equal(dom.type,'div');assert.equal(dom.props.role,'status');assert.match(dom.props.children,/cached rows may be stale/);
+     const dom=node.props.children.type(node.props.children.props);assert.equal(dom.type,'div');assert.equal(dom.props.role,'status');assert.equal(dom.props.children,'Remote tree polling active (subscription confirmed; listing freshness unknown)');
      assert.ok(projected.includes('loadError !== null && /* @__PURE__ */ (0, react_jsx_runtime.jsx)(Notice, {'));
      assert.match(projected.slice(projected.indexOf('const studioTreeWatch = useDirectoryWatch({'),projected.indexOf('onStale: retryDirs')),/visible: visible !== false && hidden !== true/);
     assert.equal(bytes.toString().includes('data-studio-tree-watch'),false);assert.ok(bytes.toString().includes(seam));

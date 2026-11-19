@@ -2,15 +2,10 @@ import { randomUUID, createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fields, requireThat, StudioError } from '../store.mjs';
 import { openChannel, closeChannel, checkCurrent } from './helper-channel.mjs';
+import {relativePath,treeName,dimensions} from './paths.mjs';
 import {LocalProvider} from './local-provider.mjs';
 import {consumeAcpLaunch} from '../acp-backends.mjs';
 
-export function relativePath(value='', empty=true) {
-  requireThat(typeof value==='string' && value.length<=4096 && !value.includes('\0') && !value.includes('\\') && !value.startsWith('/') &&
-    (empty || value!=='') && (value==='' || value.split('/').every(part=>part && part!=='.' && part!=='..')),'path-outside-binding');
-  requireThat(!value.split('/').includes('.agent-studio-binding.json'),'reserved-path');
-  return value;
-}
 export function commandInput(input) {
   requireThat(Array.isArray(input.argv) && input.argv.length>0 && input.argv.length<=64 && input.argv.every(v=>typeof v==='string' && v.length<=16384 && !v.includes('\0')) && input.argv[0],'invalid-argv');
   const env=input.env??{};
@@ -20,7 +15,6 @@ export function commandInput(input) {
   if(input.tty!==undefined) dimensions(input.tty.rows,input.tty.cols);
   return env;
 }
-export function dimensions(rows,cols) { requireThat([rows,cols].every(n=>Number.isSafeInteger(n) && n>=1 && n<=500),'invalid-dimensions'); }
 function code(error) {
   if(typeof error?.code==='string' && /^[A-Za-z0-9_/-]{1,100}$/.test(error.code)) return error.code;
   if(error?.name==='RemoteHelperCallInterruptedError' && ['timeout','abort','disconnect'].includes(error.kind)) return 'helper-call-'+error.kind;
@@ -54,10 +48,23 @@ export class BoundProvider {
     else {this.studio.models?.bindingUnavailable(channel.binding,code(error));this.studio.acp?.channelLost(channel.binding,error);}
     this.store.db.prepare("UPDATE operation_records SET state='unknown',error_code=?,updated_at=? WHERE channel_id=? AND state IN ('pending','running')").run(code(error),new Date().toISOString(),channel.proof.channel_id);
   }
-  async verify(binding) {
-    const channel=this.channels.get(this.key(binding));
+  async verify(binding,resume=undefined) {
+    let channel=this.channels.get(this.key(binding));
+    // A cold provider (fresh server start: the channel map is empty) or a
+    // transiently suspended transport (observation-stale pause, helper loss)
+    // must not strand the session: the next identity check reconnects and
+    // re-proves the full current marker before any dispatch. A channel the
+    // user explicitly cleaned up (remote.disconnect) stays closed; revoked
+    // bindings never get here (resolve refuses non-ready bindings).
+    if(resume && !this.closed && !channel?.connected && !channel?.cleanupConfirmed) {
+      await this.connect(resume.principal,{session_id:resume.session_id,binding_id:binding.binding_id,version:binding.version});
+      channel=this.channels.get(this.key(binding));
+    }
     requireThat(!this.closed && channel?.connected && channel.client.closeReason===undefined,'channel-disconnected');
-    try {const current=await checkCurrent(binding);requireThat(current.agent_id===channel.proof.agent_id,'environment-agent-reauthentication-required');} catch(error) {this.lost(channel,error);throw error;}
+    // A failure here must only suspend the channel it probed: if a reconnect
+    // already replaced the map entry, suspending by binding key would kill the
+    // freshly proven channel and strand its running operations into recovery.
+    try {const current=await checkCurrent(binding);requireThat(current.agent_id===channel.proof.agent_id,'environment-agent-reauthentication-required');} catch(error) {if(this.channels.get(this.key(binding))===channel) this.lost(channel,error);throw error;}
     requireThat(channel.connected,'channel-disconnected');
     return channel;
   }
@@ -70,7 +77,10 @@ export class BoundProvider {
     catch(error) {
       outcome='failed';errorCode=code(error);
       if(mutation && error.mutationMayHaveStarted) channel.uncertain=true;
-      if(['helper-call-timeout','helper-call-disconnect','helper-stdout-ended','helper-transport-closed'].includes(errorCode))this.lost(channel,error);
+      // Same identity guard as verify(): only the CURRENT channel's loss may
+      // cascade (a transport failure on a retired channel must not suspend
+      // its replacement).
+      if(['helper-call-timeout','helper-call-disconnect','helper-stdout-ended','helper-transport-closed'].includes(errorCode) && this.channels.get(this.key(channel.binding))===channel) this.lost(channel,error);
       const safe=new StudioError(errorCode);safe.mutationMayHaveStarted=error.mutationMayHaveStarted===true;throw safe;
     } finally {
       this.studio.recovery?.diagnostic(channel.binding,{layer:'helper-rpc',method,request_id:requestId,operation_id:params.operationId??null,process_id:params.processId??null,channel_id:channel.proof.channel_id,helper_session_id:channel.client.sessionId,started_at_ms:started,finished_at_ms:Date.now(),duration_ms:Date.now()-started,outcome,...(errorCode?{error_code:errorCode}:{})});
@@ -97,7 +107,13 @@ export class BoundProvider {
         requireThat(previous.child.exitCode!==null || previous.child.signalCode!==null,'old-transport-still-live');
         this.store.audit(binding.principal_id,'channel.transport-ended',this.key(binding),'tasks-unknown',{code:code(error),exit_code:previous.child.exitCode,signal:previous.child.signalCode});
       }
-      this.retiredChannels.push(previous);
+      // A concurrent remote.disconnect may have completed during the close and
+      // confirmed cleanup: the user's explicit disconnect intent wins over a
+      // racing reopen.
+      requireThat(!previous.cleanupConfirmed,'cleanup-confirmed');
+      // A channel that died before ever booting (failed open) contributes no
+      // recoverable state — do not accumulate duplicates in retiredChannels.
+      if(previous.connected || previous.child?.exitCode===null && previous.child?.signalCode===null) {this.retiredChannels.push(previous);if(this.retiredChannels.length>32) this.retiredChannels.splice(0,this.retiredChannels.length-32);}
       this.store.audit(binding.principal_id,'channel.retired',this.key(binding),'tasks-unknown',{channel_id:previous.proof.channel_id,helper_session_id:previous.client.sessionId});
     }
     const channel=await openChannel(this.studio.root,binding,{onDiagnostic:data=>this.studio.recovery?.diagnostic(binding,data)});
@@ -117,14 +133,24 @@ export class BoundProvider {
         }
         const marker=await this.call(channel,'fs/read',{workspaceId:boot,path:basename+'/.agent-studio-binding.json',maxBytes:4096});
         requireThat(JSON.stringify(JSON.parse(Buffer.from(marker.data,'base64').toString()))===JSON.stringify(owner),'remote-root-not-owned');
-      } finally {await this.call(channel,'workspace/close',{workspaceId:boot,operationId:randomUUID()});}
+      } finally {
+        // Best-effort boot cleanup: a failure here (transport already dead)
+        // must not mask the original boot error; the whole channel closes in
+        // the catch below, which also ends any leaked boot workspace.
+        try {await this.call(channel,'workspace/close',{workspaceId:boot,operationId:randomUUID()});} catch(closeError) {this.store.audit(binding.principal_id,'channel.boot-cleanup',this.key(binding),'unknown',{code:code(closeError)});}
+      }
       channel.workspaceId=randomUUID();
       const opened=await this.call(channel,'workspace/open',{path:binding.target_root,access:'danger-full-access',workspaceId:channel.workspaceId,operationId:randomUUID()});
       requireThat(opened.path===binding.target_root && opened.workspaceId===channel.workspaceId,'remote-root-mismatch');
       this.store.audit(binding.principal_id,'channel.connected',this.key(binding),'ready',{channel_id:channel.proof.channel_id,helper_session_id:channel.client.sessionId,generation:binding.instance_generation});
     } catch(error) {
       try {await this.call(channel,'session/close',{});} catch(cleanup) {this.store.audit(binding.principal_id,'channel.cleanup',this.key(binding),'unknown',{code:code(cleanup)});}
-      await closeChannel(channel);throw error;
+      await closeChannel(channel);
+      // The channel never booted: drop it so remote.disconnect reports
+      // no-channel instead of being locked out by a dead entry, and so the
+      // next open() starts clean.
+      if(this.channels.get(this.key(binding))===channel) this.channels.delete(this.key(binding));
+      throw error;
     }
   }
   status(binding) {
@@ -138,7 +164,16 @@ export class BoundProvider {
     const context=await this.studio.resolve(principal,identity(input,operation));
     if(context.environment.kind==='local' && context.environment.provider==='local-managed') {await this.local.verify(context);return context;}
     requireThat(context.environment.provider==='coder-helper','provider-unavailable');
-    return {...context,channel:this.channels.get(this.key(context.binding))};
+    let channel=this.channels.get(this.key(context.binding));
+    // Safety net for a drop between check() and dispatch. verify() both
+    // reconnects AND re-proves the current agent identity (a plain connect
+    // would skip the re-proof); a channel the user explicitly cleaned up
+    // (remote.disconnect) stays closed.
+    if(!this.closed && !channel?.connected && !channel?.cleanupConfirmed) {
+      await this.verify(context.binding,{principal,session_id:context.session.session_id});
+      channel=this.channels.get(this.key(context.binding));
+    }
+    return {...context,channel};
   }
   async terminalEnvironment(context) {
     if(context.environment.kind==='local' && context.environment.provider==='local-managed') return this.local.terminalEnvironment(context);
@@ -171,22 +206,33 @@ export class BoundProvider {
       this.store.updateOperation(principal,row.operation_id,{state:processId?'running':'completed',result_json:JSON.stringify(result),...(processId?{remote_pid:result.pid}:{})});
       return {...result,operation_id:row.operation_id};
     } catch(error) {
+      const current=this.store.operation(principal,row.operation_id);
       const uncertain=error.mutationMayHaveStarted || channel.uncertain || !channel.connected;
-      if(this.store.operation(principal,row.operation_id).state!=='unknown') this.store.updateOperation(principal,row.operation_id,{state:uncertain?'unknown':'failed',error_code:code(error)});
-      if(processId && !uncertain && this.store.operation(principal,row.operation_id).state!=='unknown') channel.processes.delete(row.operation_id);
+      // A concurrent flow (deadline expiry, double cancel, late ACK) may have
+      // written a terminal state already — never overwrite one with failed.
+      const terminal=['completed','cancelled','released'].includes(current.state);
+      if(current.state!=='unknown' && !terminal) this.store.updateOperation(principal,row.operation_id,{state:uncertain?'unknown':'failed',error_code:code(error)});
+      if(processId && !uncertain && !terminal && current.state!=='unknown') channel.processes.delete(row.operation_id);
       throw error;
     }
   }
   async file(principal,method,input) {
     const common=['session_id','binding_id','version','path'];
-    fields(input,[...common,...(method==='write'?['operation_id','data','encoding','expected_version']:method==='mkdir'?['operation_id']:[])],['session_id','path',...(['write','mkdir'].includes(method)?['operation_id']:[])]);
-    const context=await this.authorized(principal,input,['write','mkdir'].includes(method)?'fs.write':'fs.read');
+    const mutating=['write','mkdir','fs.rename','fs.remove'];
+    fields(input,[...common,...(method==='write'?['operation_id','data','encoding','expected_version']:method==='mkdir'?['operation_id']:method==='fs.rename'?['operation_id','name']:method==='fs.remove'?['operation_id']:method==='readRange'?['offset','length']:[])],['session_id','path',...(mutating.includes(method)?['operation_id']:[])]);
+    const context=await this.authorized(principal,input,mutating.includes(method)?'fs.write':'fs.read');
     if(context.environment.kind==='local' && context.environment.provider==='local-managed') return this.local.file(context,method,input);
     const {session,channel}=context;
-    const path=relativePath(input.path,method==='list');
+    requireThat(channel && channel.connected,'channel-disconnected');
+    // The workspace root cannot be renamed or removed; only listings may
+    // address it with an empty relative path.
+    const path=relativePath(input.path,method==='list'||!mutating.includes(method));
     const base={workspaceId:channel.workspaceId,path};
     if(method==='list') {
-      const result=await this.call(channel,'fs/list',{...base,limit:1000,allowTruncated:false});
+      // allowTruncated:true: a vendor/node_modules directory with >1000 entries
+      // gets the first 1000 + a truncated flag (the sidebar renders a partial
+      // tree) instead of a hard error that kills the whole tree node.
+      const result=await this.call(channel,'fs/list',{...base,limit:1000,allowTruncated:true});
       return {...result,entries:result.entries.filter(entry=>entry.name!=='.agent-studio-binding.json')};
     }
     if(method==='read') {
@@ -194,11 +240,34 @@ export class BoundProvider {
       requireThat(Buffer.from(result.data,'base64').length===result.metadata.size,'incomplete-read');
       return {...result,sha256:createHash('sha256').update(Buffer.from(result.data,'base64')).digest('hex')};
     }
-    requireThat(['write','mkdir'].includes(method),'unknown-method');
+    if(method==='readRange') {
+      // Byte-offset range read for the large-file paged preview. The helper
+      // caps the length and verifies the file did not change during the read;
+      // the size comes from a stat so the preview can show "loaded X of Y".
+      requireThat(Number.isSafeInteger(input.offset) && input.offset>=0,'invalid-offset');
+      requireThat(Number.isSafeInteger(input.length) && input.length>0 && input.length<=196608,'invalid-length');
+      const result=await this.call(channel,'fs/readRange',{...base,offset:input.offset,length:input.length});
+      const stat=await this.call(channel,'fs/stat',{...base,follow:false});
+      requireThat(stat.exists===true,'E_NOT_FOUND');
+      // The range read is version-checked inside the helper; the trailing
+      // stat that supplies the display size must still describe the same file
+      // generation, or "loaded X of Y" mixes two generations.
+      requireThat(!result.statVersion || !stat.version || stat.version===result.statVersion,'file-changed-during-range');
+      return {offset:input.offset,data:result.data,encoding:'base64',eof:result.eof===true,size:stat.metadata.size,statVersion:result.statVersion};
+    }
+    requireThat(mutating.includes(method),'unknown-method');
     if(method==='mkdir') return this.mutation(principal,session,'fs.mkdir',input,channel,operationId=>this.call(channel,'fs/mkdir',{...base,recursive:false,mode:0o700,operationId}));
+    if(method==='fs.rename') return this.mutation(principal,session,'fs.rename',input,channel,operationId=>this.call(channel,'fs/rename',{...base,name:treeName(input.name),operationId}));
+    if(method==='fs.remove') return this.mutation(principal,session,'fs.remove',input,channel,operationId=>this.call(channel,'fs/remove',{...base,operationId}));
     requireThat(['base64','utf8'].includes(input.encoding) && typeof input.data==='string','invalid-data');
     const bytes=Buffer.from(input.data,input.encoding);
     requireThat(bytes.length<=196608 && (input.encoding!=='base64' || bytes.toString('base64')===input.data),'data-limit-or-encoding');
+    // Same text contract as the local provider: the editor refuses files it
+    // cannot read back, so a write must not create one (NUL or broken UTF-8).
+    if(input.encoding==='utf8') {
+      requireThat(!bytes.includes(0),'not-text');
+      try {new TextDecoder('utf-8',{fatal:true}).decode(bytes);} catch {throw new StudioError('not-text');}
+    }
     requireThat(input.expected_version===null || typeof input.expected_version==='string' && input.expected_version.length>0,'version-required');
     const intent=input.expected_version===null?{kind:'create-if-absent'}:{kind:'replace-if-version',version:input.expected_version};
     return this.mutation(principal,session,'fs.write',input,channel,operationId=>this.call(channel,'fs/write',{...base,encoding:'base64',data:bytes.toString('base64'),intent,operationId}));
@@ -225,6 +294,11 @@ export class BoundProvider {
     requireThat(input.eof===undefined || typeof input.eof==='boolean','invalid-eof');
     const row=this.store.operation(principal,input.operation_id);
     requireThat(row.session_id===input.session_id && (row.remote_process_id || row.local_process_id),'task-not-owned');
+    // An interactive terminal renews its recovery deadline on every drive
+    // method: an open tab never trips task-deadline-expired or the deadline
+    // cancel (which would kill the user's shell mid-session), while an idle
+    // FORGOTTEN terminal still expires at the last renewed bound.
+    if(row.kind==='pty.open' && ['read','status','input','resize','signal'].includes(method)) this.studio.recovery?.renew?.(row.operation_id);
     const recovery=this.studio.recovery?.state.row(row.operation_id);
     requireThat(!recovery || !['lost','revoked'].includes(recovery.state),'task-recovery-required');
     const context=recovery?.current_recovery_id?await this.studio.recovery.taskContext(principal,method,input):await this.authorized(principal,input,row.kind==='pty.open'?'pty.open':'command.exec');

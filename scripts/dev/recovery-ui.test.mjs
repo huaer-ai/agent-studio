@@ -10,10 +10,10 @@ import vm from 'node:vm';
 import {RecoveryPanel,terminalRecoveryIdentity,terminalRecoveryWritable} from '../../packages/dsh-agent-studio/recovery-sidebar.mjs';
 import {projectSidebar,projectNativeTerminal} from './sidebar-projection.mjs';
 import {verifySdkVersion,verifyNativeTerminalPatch,writeNativeTerminalProjection} from './preview.mjs';
+import {DEFAULT_ROOTS} from './source-lock.mjs';
 
 // Offline only: no prepare/start, Playwright, real RPC, service or plugin activation.
-const SDK='/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
-const SIDEBAR='/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
+const {sdk:SDK,sidebar:SIDEBAR}=DEFAULT_ROOTS;
 const lock=JSON.parse(await readFile(new URL('../../profiles/agent-studio-preview/sources.lock.json',import.meta.url)));
 const nativeRoot=join(SDK,'node_modules',lock.native_terminal.package);
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -37,9 +37,9 @@ function hooks() {
  const memo=(value,deps)=>{const at=cursor++;if(!slots[at]||!same(slots[at].deps,deps))slots[at]={value:value(),deps};return slots[at].value;};
  const effect=(body,deps)=>{const at=cursor++,old=slots[at];if(!old||!same(old.deps,deps)){slots[at]={deps,cleanup:old?.cleanup};effects.push(()=>{old?.cleanup?.();slots[at].cleanup=body();});}};
  const React={createElement:h,Fragment:'Fragment',useState(initial){const at=cursor++;if(!slots[at])slots[at]={value:typeof initial==='function'?initial():initial};return [slots[at].value,value=>{slots[at].value=typeof value==='function'?value(slots[at].value):value;}];},useRef(initial){const at=cursor++;if(!slots[at])slots[at]={current:initial};return slots[at];},useMemo:memo,useCallback:(value,deps)=>memo(()=>value,deps),useEffect:effect,useLayoutEffect:effect,useSyncExternalStore:(_subscribe,snapshot)=>snapshot()};
- return {React,render(Component,props,commit=true){cursor=0;effects=[];const tree=Component(props);for(const node of nodes(tree,value=>typeof value.type==='string'&&value.props?.ref))node.props.ref.current={clientWidth:320,clientHeight:160};if(commit)this.commit();return tree;},commit(){const batch=effects;effects=[];for(const run of batch)run();},unmount(){for(const slot of slots)slot?.cleanup?.();}};
+ return {React,render(Component,props,commit=true){cursor=0;effects=[];const tree=Component(props);for(const node of nodes(tree,value=>typeof value.type==='string'&&value.props?.ref))node.props.ref.current={clientWidth:320,clientHeight:160,addEventListener(){},removeEventListener(){}};if(commit)this.commit();return tree;},commit(){const batch=effects;effects=[];for(const run of batch)run();},unmount(){for(const slot of slots)slot?.cleanup?.();}};
 }
-function evaluate(source,context={}) {return vm.runInNewContext(source,{console,TextEncoder,Uint8Array,URL,Date,AbortController,AbortSignal:{timeout:()=>undefined},...context});}
+function evaluate(source,context={}) {return vm.runInNewContext(source,{console,TextEncoder,Uint8Array,URL,Date,performance,AbortController,AbortSignal:{timeout:()=>undefined},...context});}
 function row(session='session-A',terminal='host-terminal-A',state='live') {
  return {operation:{session_id:session,operation_id:operationId(session,terminal),kind:'pty.open',state:'running',remote_pid:42},state:{state,output_cursor:'7'},snapshot:{complete:1,identity_json:'{"pid":42}'},eligible:true};
 }
@@ -115,7 +115,7 @@ test('owned private writer and actual installed loader resolve host → local ma
 
 test('actual TerminalView allocation sends model.sessionId and model.id as remote request identity',async()=>{
  const controller=await readFile(join(SDK,'node_modules/@deepseek-ai/dsh-api-terminal-controller/lib/client.js'),'utf8');
- const start=controller.indexOf('async create(environment, shellPath) {'),end=controller.indexOf('\n\t\t\tadopt(info)',start);
+ const start=controller.indexOf('async create(environment,shellPath){'),end=controller.indexOf('adopt(info){this.createWhenMissing',start);
  assert.ok(start>0&&end>start);const method=evaluate('({'+controller.slice(start,end)+'}).create',{valueOf:value=>value});
  const requests=[],view={sessionId:'model-session',id:'host-terminal-id',lifetime:{signal:{aborted:false}},remote:{create:async(...args)=>{requests.push(args);return {id:'host-terminal-id'};}},patch(){},inventory:{update(){}},adopt(){},fail(error){throw error;}};
  await method.call(view,{maxCols:120,maxRows:40});assert.equal(requests.length,1);assert.equal(requests[0][0],view.sessionId);assert.equal(requests[0][1].id,view.id);
@@ -161,9 +161,9 @@ for(const kind of ['bottom','native'])test(`${kind} actual projected wrapper gat
 
 for(const kind of ['bottom','native'])test(`${kind} actual projected Screen refuses onData while gated but preserves rendering ACKs`,()=>{
  const host=hooks(),writes=[],acks=[],instances=[];let input;
- class Xterm {constructor(options){this.initial={...options};this.options=options;this.textarea={setAttribute(){}};instances.push(this);}loadAddon(){}open(){}onData(callback){input=callback;callback('during-registration');return {dispose(){}};}reset(){}resize(){}write(_data,callback){callback();}focus(){}dispose(){}}
- const source=projected[kind],start=source.indexOf('function TerminalScreen('),end=source.indexOf('//#endregion',start);
- const Component=evaluate(source.slice(start,end)+';TerminalScreen',{react:host.React,react_jsx_runtime:jsx,terminal_module_css_default:{},import_xterm:{Terminal:Xterm},import_addon_fit:{FitAddon:class {proposeDimensions(){return {cols:80,rows:24};}}},TerminalTheme:class{update(){}dispose(){}},observeTerminalCursor:()=>({dispose(){}}),ResizeObserver:class{observe(){}disconnect(){}},getComputedStyle:()=>({fontFamily:'monospace',backgroundColor:'#000',color:'#fff'})});
+ class Xterm {constructor(options){this.initial={...options};this.options=options;this.textarea={setAttribute(){}};instances.push(this);}loadAddon(){}open(){}onData(callback){input=callback;callback('during-registration');return {dispose(){}};}reset(){}resize(){}write(_data,callback){callback();}focus(){}dispose(){}attachCustomKeyEventHandler(){}}
+ const source=projected[kind],start=source.indexOf(kind==='native'?'const TYPED_INPUT_WINDOW_MS=':'function TerminalScreen('),end=source.indexOf(kind==='native'?'exports.TerminalBody=':'exports.TerminalBottomView',start);
+ const Component=evaluate(source.slice(start,end)+';TerminalScreen',{react:host.React,react_jsx_runtime:jsx,terminal_module_css_default:{},import_xterm:{Terminal:Xterm},import_addon_fit:{FitAddon:class {proposeDimensions(){return {cols:80,rows:24};}}},TerminalTheme:class{update(){}dispose(){}},observeTerminalCursor:()=>({dispose(){}}),ResizeObserver:class{observe(){}disconnect(){}},getComputedStyle:()=>({fontFamily:'monospace',backgroundColor:'#000',color:'#fff'}),exports:{}});
  const model={write:value=>writes.push(value),acknowledge:value=>acks.push(value),resize(){}};
  const props={model,state:{writable:false,phase:'connected',environment:{maxCols:100,maxRows:30},info:{cols:80,rows:24},render:{revision:1,frame:{type:'snapshot',info:{cols:80,rows:24},screen:'original-output'}}},visible:true,label:'Terminal',scheme:false,theme:{fontFamilies:{terminal:''},fontSizes:{terminal:13}}};
  host.render(Component,props);assert.equal(instances.length,1);assert.equal(instances[0].initial.disableStdin,true);assert.deepEqual(writes,[]);assert.deepEqual(acks,[1]);input('denied');assert.deepEqual(writes,[]);

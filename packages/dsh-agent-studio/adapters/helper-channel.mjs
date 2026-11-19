@@ -5,7 +5,16 @@ import { pathToFileURL } from 'node:url';
 import { requireThat, StudioError } from '../store.mjs';
 import {spawnBrokerChild,brokerChildBoundary,boundedBytes,requireBrokerClose} from './child-boundary.mjs';
 
-export const HELPER_SHA='c853353b330d790813fdd2a2d641c9a4738c6b96f50b53c2f4aa53acec31901f';
+// Two-stage helper build (mirrors coder_broker.py helper_release): the
+// installer-identical upstream bundle PLUS one hash-locked project-owned
+// extension module appended before the upstream __main__ guard (fs/rename,
+// fs/remove). The final bundle digest is computed from the assembled bytes —
+// it is the content-addressed release name on the remote, never a pin, so a
+// provenance-verified extension edit cannot strand every channel behind a
+// stale constant (provenance is enforced per-stage: UPSTREAM_HELPER_SHA for
+// the installer bundle, the sources-lock digests for the extension files).
+export const UPSTREAM_HELPER_SHA='c853353b330d790813fdd2a2d641c9a4738c6b96f50b53c2f4aa53acec31901f';
+export const UPSTREAM_HELPER_EXT_ASSET='remote-helper-ext/studio_fs_ext.py';
 const alias='t105.m1-a';
 const candidate=()=>join(process.env.AGENT_STUDIO_REPO,'artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote');
 export function transportCode(error) {
@@ -22,8 +31,23 @@ async function loadModules(root) {
     for(const [file,hash] of Object.entries(lock)) requireThat(createHash('sha256').update(await readFile(file)).digest('hex')===hash,'helper-source-changed');
     const installer=await import(pathToFileURL(join(candidate(),'lib/helper/installer.js')));
     const rpc=await import(pathToFileURL(join(candidate(),'lib/helper/rpc-client.js')));
-    requireThat(installer.loadHelperAsset().sha256===HELPER_SHA,'helper-digest-mismatch');
-    modules={...installer,...rpc};
+    requireThat(installer.loadHelperAsset().sha256===UPSTREAM_HELPER_SHA,'helper-digest-mismatch');
+    const extFiles=Object.keys(lock).filter(file=>file.endsWith('/'+UPSTREAM_HELPER_EXT_ASSET));
+    requireThat(extFiles.length===1,'helper-ext-ambiguous');
+    const extBytes=await readFile(extFiles[0]);
+    // Same two-stage build as the broker: upstream bundle + '\n' + ext + '\n'.
+    const upstream=installer.loadHelperAsset().content.toString('utf8');
+    const guard='\nif __name__ == "__main__":';
+    requireThat(upstream.includes(guard),'helper-guard-missing');
+    // The extension must run BEFORE the __main__ guard (script mode serves
+    // forever inside main; appended code would never execute).
+    const extended=Buffer.from(upstream.replace(guard,'\n\n'+extBytes.toString('utf8').replace(/\n+$/,'')+'\n'+guard),'utf8');
+    // The release name is the digest of exactly the bytes this process will
+    // stream; the broker's payload_command independently derives the same
+    // release from the same lock (D02_HELPER_DIGEST on the remote verifies
+    // the match at install time).
+    const extendedSha=createHash('sha256').update(extended).digest('hex');
+    modules={...installer,...rpc,extendedHelper:extended,extendedSha};
   }
   return modules;
 }
@@ -77,13 +101,13 @@ export async function openChannel(root,binding,{resume,install=true,retentionMs=
     let boundary;
     try {
       // The fixed broker owns the install command. Only the exact hash-checked
-      // asset bytes cross stdin; avoid a second uploader's timers/signals.
-      const asset=mod.loadHelperAsset();
-      requireThat(Buffer.isBuffer(asset.content)&&asset.content.length<=2097152&&asset.sha256===HELPER_SHA&&createHash('sha256').update(asset.content).digest('hex')===HELPER_SHA,'helper-digest-mismatch');
+      // extended asset bytes cross stdin; avoid a second uploader's timers/signals.
+      const extended=mod.extendedHelper,extendedSha=mod.extendedSha;
+      requireThat(Buffer.isBuffer(extended)&&extended.length<=2097152&&createHash('sha256').update(extended).digest('hex')===extendedSha,'helper-digest-mismatch');
       boundary=spawnBroker('install',binding,undefined,onDiagnostic,childBoundary);const {child}=boundary;
       boundary.deadline(120000,'helper-install-timeout');
       boundary.listen(child.stdout,'data',()=>{});
-      try {child.stdin.end(asset.content);} catch(error) {boundary.stop(new StudioError('broker-stdio-failed'));}
+      try {child.stdin.end(extended);} catch(error) {boundary.stop(new StudioError('broker-stdio-failed'));}
       requireThat(requireBrokerClose(await child.exited).code===0,'helper-install-broker-failed');
       await child.verified;
     } catch(error) {
@@ -93,7 +117,7 @@ export async function openChannel(root,binding,{resume,install=true,retentionMs=
       if(uncertain) failure.uncertain=true;throw failure;
     }
   }
-  const args=mod.buildSystemSshArgs(alias,mod.buildHelperConnectCommand(HELPER_SHA));requireThat(args.at(-2)===alias,'broker-alias-mismatch');
+  const args=mod.buildSystemSshArgs(alias,mod.buildHelperConnectCommand(mod.extendedSha));requireThat(args.at(-2)===alias,'broker-alias-mismatch');
   const boundary=spawnBroker('connect',binding,undefined,onDiagnostic,childBoundary),{child}=boundary,started=Date.now();
   const clearDeadline=boundary.deadline(timeoutMs,'helper-initialize-timeout');let client;
   try {

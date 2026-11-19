@@ -48,7 +48,7 @@ async function fixture(run,{local=false,complete=true}={}) {
 
 test('D08 immutable startup snapshot -> independent SQL -> full get/list; protected token never enters records',()=>fixture(async({root,store,p,recovery,task,studio})=>{
  const read=new DatabaseSync(store.path,{readOnly:true}),full=recovery.get(p,task),raw={...read.prepare('SELECT * FROM task_recovery_snapshots WHERE operation_id=?').get(task.operation_id)};
- assert.equal(read.prepare('PRAGMA user_version').get().user_version,8);assert.deepEqual(full.snapshot,raw);assert.deepEqual(recovery.list(p,{session_id:task.session_id}).find(row=>row.operation.operation_id===task.operation_id),full);
+ assert.equal(read.prepare('PRAGMA user_version').get().user_version,9);assert.deepEqual(full.snapshot,raw);assert.deepEqual(recovery.list(p,{session_id:task.session_id}).find(row=>row.operation.operation_id===task.operation_id),full);
  const token=(await new RecoveryVault(root).load()).references[raw.token_ref];assert.equal((await stat(join(root,'recovery-secrets.json'))).mode&0o777,0o600);assert(!JSON.stringify(full).includes(token));assert(!JSON.stringify(read.prepare('SELECT * FROM audit_events').all()).includes(token));
  assert.throws(()=>store.db.prepare('UPDATE task_recovery_snapshots SET identity_json=? WHERE operation_id=?').run('{}',task.operation_id),/immutable/);assert.throws(()=>store.updateOperation(p,task.operation_id,{remote_pid:1}),/immutable/);read.close();
 }));

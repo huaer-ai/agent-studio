@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {AcpPanel} from '../../packages/dsh-agent-studio/acp-sidebar.mjs';
 import {projectSidebar} from './sidebar-projection.mjs';
+import {DEFAULT_ROOTS} from './source-lock.mjs';
 
 const settle=async()=>{for(let i=0;i<40;i++) await Promise.resolve();};
 const deferred=()=>{let resolve;const promise=new Promise(yes=>{resolve=yes;});return {promise,resolve};};
@@ -240,9 +241,9 @@ test('Cancel of explicitly selected active task invalidates old poll and rearms 
   deferOld=true;await instance.tick();assert.equal(instance.timers.size,0);
   nodes(instance.render(),n=>n.type==='button'&&content(n)==='Cancel ACP task')[0].props.onClick();
   serverTasks=[interrupted];cancelled.resolve(interrupted);await settle();tree=instance.renderOnly();
-  assert.match(content(tree),/Selected task · interrupted/);
+  assert.match(content(tree),/Task details/);assert.match(content(tree),/interrupted/);
   old.resolve([event(3,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'STALE-RUNNING'}})]);await settle();tree=instance.renderOnly();
-  assert.match(content(tree),/Selected task · interrupted/);assert.doesNotMatch(content(tree),/STALE-RUNNING|INITIAL/);
+  assert.match(content(tree),/Task details/);assert.match(content(tree),/interrupted/);assert.doesNotMatch(content(tree),/STALE-RUNNING|INITIAL/);
   deferOld=false;const before=instance.calls.filter(call=>call.method==='acp.events').length;
   instance.commit();await settle();tree=instance.render();
   assert.ok(instance.calls.filter(call=>call.method==='acp.events').length>before,'new effect must fetch journal after same-task Cancel');
@@ -261,7 +262,7 @@ test('Cancel of explicitly selected active task invalidates old poll and rearms 
 
 test('serialized panel projects into both hash-locked public clients without running application',async()=>{
   const lock=JSON.parse(await readFile(new URL('../../profiles/agent-studio-preview/sources.lock.json',import.meta.url)));
-  const root='/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
+  const root=DEFAULT_ROOTS.sidebar;
   for(const file of ['lib/client.js','lib/client-registry.js']) {
     const bytes=await readFile(join(root,file));assert.equal(createHash('sha256').update(bytes).digest('hex'),lock.sidebar.files[file]);
     const projected=projectSidebar(file,bytes).toString();assert.ok(projected.includes('function AcpPanel('));

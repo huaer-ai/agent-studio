@@ -46,7 +46,15 @@ export const liveRequest=row=>['prepared','submitting','accepted','unknown','tim
 
 export function validateEnvironmentPolicy(policy) {
  fields(policy,['version','transport','read_only','owner_id','owner_name','organization_id','workspace_ids','actions','templates','observation_ttl_ms','action_timeout_ms'],['version','transport','read_only','owner_id','owner_name','organization_id','workspace_ids','actions','templates','observation_ttl_ms','action_timeout_ms']);
- requireThat(policy.version===1 && policy.transport==='coder-lab-v1' && typeof policy.read_only==='boolean' && uuid(policy.owner_id) && uuid(policy.organization_id) && policy.owner_name==='lab-owner','environment-policy-invalid');
+ // Transport contracts: the frozen m1-a lab policy pins the literal lab owner;
+ // the fresh transport-manifest policy carries the real Coder operator username,
+ // which the central broker re-proves against the live control plane on every
+ // call (D07_CONTROL_PLANE_OWNER_CHANGED) and the manifest pins at generation
+ // (D07_POLICY_INVALID). The manager's own authorization compares owner_id.
+ const labTransport=policy.transport==='coder-lab-v1' && policy.owner_name==='lab-owner';
+ const freshTransport=policy.transport==='coder-fresh-v1' && typeof policy.owner_name==='string'
+  && policy.owner_name.length>0 && policy.owner_name.length<=80;
+ requireThat(policy.version===1 && (labTransport||freshTransport) && typeof policy.read_only==='boolean' && uuid(policy.owner_id) && uuid(policy.organization_id),'environment-policy-invalid');
  requireThat(Array.isArray(policy.workspace_ids) && policy.workspace_ids.length<=16 && policy.workspace_ids.every(uuid),'environment-policy-targets');
  requireThat(Array.isArray(policy.actions) && policy.actions.every(action=>['create','start','stop'].includes(action)) && (!policy.read_only || policy.actions.length===0),'environment-policy-actions');
  requireThat(Number.isInteger(policy.observation_ttl_ms) && policy.observation_ttl_ms>=1000 && policy.observation_ttl_ms<=60000 && Number.isInteger(policy.action_timeout_ms) && policy.action_timeout_ms>=1000 && policy.action_timeout_ms<=300000,'environment-policy-deadline');
@@ -75,9 +83,22 @@ export class EnvironmentState {
   requireThat(Buffer.byteLength(row.status_json)<=65536,'environment-observation-limit');
   this.store.transaction(()=>{this.db.prepare('INSERT INTO environment_observations VALUES(?,?,?,?,?,?,?,?)').run(...Object.values(row));this.db.prepare('INSERT INTO environment_heads VALUES(?,?,?,1) ON CONFLICT(principal_id,workspace_id) DO UPDATE SET observation_id=excluded.observation_id,revision=revision+1').run(principal,status.workspace_id,row.observation_id);});return row;
  }
+ prune(principal) {
+  // Bound the observations table: keep the newest 100 rows per principal plus
+  // every current head and every row an environment_link still references
+  // (foreign keys are enforced — pruning a linked observation would abort the
+  // whole statement). History beyond that is dead weight (83% of the DB in
+  // one week of test traffic).
+  this.db.prepare("DELETE FROM environment_observations WHERE principal_id=? AND observation_id NOT IN (SELECT observation_id FROM environment_heads WHERE principal_id=?) AND observation_id NOT IN (SELECT observation_id FROM environment_links WHERE observation_id IS NOT NULL) AND rowid NOT IN (SELECT rowid FROM environment_observations WHERE principal_id=? ORDER BY rowid DESC LIMIT 100)").run(principal,principal,principal);
+ }
  observation(principal,id) {this.owner(principal);const row=plain(this.db.prepare('SELECT * FROM environment_observations WHERE observation_id=? AND principal_id=?').get(text(id,'observation_id'),principal));requireThat(row,'environment-observation-not-found');return row;}
  latest(principal,workspaceId) {this.owner(principal);return plain(this.db.prepare('SELECT o.* FROM environment_heads h JOIN environment_observations o USING(observation_id) WHERE h.principal_id=? AND h.workspace_id=?').get(principal,workspaceId));}
- observations(principal,workspaceId) {this.owner(principal);return this.db.prepare('SELECT * FROM environment_observations WHERE principal_id=? AND workspace_id=? ORDER BY rowid').all(principal,workspaceId).map(plain);}
+ observations(principal,workspaceId) {
+  // History is diagnostic only: cap the response (newest first, chronological
+  // order preserved) so the RPC cannot serialize the whole append-only table.
+  this.owner(principal);
+  return this.db.prepare('SELECT * FROM environment_observations WHERE principal_id=? AND workspace_id=? ORDER BY rowid DESC LIMIT 200').all(principal,workspaceId).map(plain).reverse();
+ }
  fresh(principal,workspaceId) {const row=this.latest(principal,workspaceId);requireThat(row && !row.error_code && row.expires_at_ms>this.clock(),'environment-observation-stale');return {row,status:JSON.parse(row.status_json)};}
  request(principal,requestId) {this.owner(principal);const row=plain(this.db.prepare('SELECT * FROM environment_requests WHERE request_id=? AND principal_id=?').get(text(requestId,'request_id',128),principal));requireThat(row,'environment-request-not-found');return row;}
  requests(principal) {this.owner(principal);this.expire();return this.db.prepare('SELECT * FROM environment_requests WHERE principal_id=? ORDER BY created_at,rowid').all(principal).map(plain);}

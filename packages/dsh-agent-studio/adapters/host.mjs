@@ -13,6 +13,60 @@ const SESSION_READS = new Set(['session/page','session/follow','session/projecti
 const WORKSPACE_METADATA = new Set(['workspace/rename','workspace/insertBefore','workspace/insertSessionBefore',
   'workspace/archiveSession','workspace/unarchiveSession','workspace/pinSession','workspace/unpinSession']);
 
+// Sidebar file-tree and read failures read as sentences in the GUI action
+// strip; the wire code stays stable for tooling and the smoke assertions.
+// Keys are the codes the read worker (remote-read.py ValueError) and the
+// bound/local providers actually produce; OSError type names surface as-is
+// and get sentences here too.
+const SIDEBAR_GIT_MESSAGES={
+ 'not-a-repository':'This folder is not inside a Git repository',
+ 'git-command-failed':'Git could not complete the operation',
+ 'read-deadline':'The read timed out — try again',
+ 'read-concurrency-limit':'Too many reads are running for this session — try again in a moment',
+ 'symlink-unsupported':'Symbolic links are not followed by file and Git reads',
+ 'not-directory':'The path is not a directory',
+ 'linked-git-dir-unsupported':'Linked worktrees are not supported here — open the repository root',
+ 'linked-git-metadata-unsupported':'Linked worktree metadata is not supported here',
+ 'git-alternates-unsupported':'Repositories with alternates are not supported here',
+ 'git-config-unsupported':'This Git configuration is not supported here',
+ 'unborn':'The repository has no commits yet',
+ 'unborn-head-diff-unavailable':'The repository has no commits yet — nothing to diff',
+ 'repository-changed':'The repository changed during the read — try again',
+ 'git-output-limit':'The result exceeds the display limit',
+ 'git-entry-limit':'The result exceeds the display limit',
+ 'FileNotFoundError':'The repository or path no longer exists',
+ 'PermissionError':'Permission denied inside this workspace',
+ 'UnicodeDecodeError':'The repository contains non-UTF-8 data',
+};
+const SIDEBAR_FILE_MESSAGES={
+ 'conflict':'The file changed on disk since it was opened — reload it and reapply your edit',
+ 'file-exists':'A file with that name already exists',
+ 'E_EXISTS':'A file or folder with that name already exists',
+ 'E_NOT_FOUND':'That file or folder no longer exists',
+ 'invalid-name':'That name contains characters that are not allowed',
+ 'invalid-path':'That path is not valid inside this workspace',
+ 'path-outside-binding':'That path is outside this workspace',
+ 'E_PERMISSION_DENIED':'This workspace is read-only',
+ 'not-text':'Only UTF-8 text files can be opened in this editor',
+ 'file-too-large':'The file exceeds the editor size limit',
+ 'version-baseline-unavailable':'This file changed twice under one timestamp, so its edit baseline is ambiguous — modify it outside the editor once (or reopen it after any external change), then edit again',
+ 'E_UNSUPPORTED':'The workspace helper does not support this operation',
+ 'E_METHOD_NOT_FOUND':'This operation is not supported by the workspace helper',
+ 'directory-limit':'The directory exceeds the 1000-entry display limit — showing the first 1000 entries',
+ 'reserved-path':'This file is a binding ownership marker and cannot be modified',
+ 'E_RESERVED':'This file is a binding ownership marker and cannot be modified',
+ 'invalid-offset':'The requested position is outside the file',
+ 'file-changed-during-range':'The file changed during the read — reopen it and try again',
+ 'not-a-repository':'This folder is not inside a Git repository',
+ 'read-deadline':'The read timed out — try again',
+ 'read-concurrency-limit':'Too many reads are running for this session — try again in a moment',
+ 'read-worker-failed':'The read could not be completed — try again',
+ 'read-cleanup-unconfirmed':'The read finished but its cleanup is unconfirmed',
+ 'FileNotFoundError':'That file or folder no longer exists',
+ 'PermissionError':'Permission denied inside this workspace',
+ 'UnicodeDecodeError':'The file contains data that is not valid UTF-8 text',
+};
+
 export async function guardGateway(ctx, request, descriptor, args, RemoteError) {
   const endpoint = `${descriptor.namespace}/${descriptor.method}`;
   const studio = ctx.get('agentStudio');
@@ -24,7 +78,18 @@ export async function guardGateway(ctx, request, descriptor, args, RemoteError) 
   if (request.peer.principal.kind !== 'owner') deny('unauthorized');
   const principal = studio.principal(request.peer);
   if (GLOBAL_READS.has(endpoint)) return;
-  const nativeError=error=>{throw new RemoteError(`agent-studio/${error.code??'model-operation-failed'}`,error instanceof StudioError?error.message:'Model operation failed',{});};
+  // The chat surface renders error.message verbatim — StudioError carries the
+  // raw code as its message. Map the frequent model/tool failures to sentences.
+  const MODEL_MESSAGES={
+   'model-credential-unconfigured':'Add an API key for this model in credentials settings.',
+   'model-turn-active':'A turn is already running in this session — stop it first.',
+   'model-revision-changed':'Model configuration changed mid-turn — send the request again.',
+   'model-settings-drift':'Model configuration changed mid-turn — send the request again.',
+   'model-route-unregistered':'This model is no longer registered — pick another model.',
+   'control-not-delivered':'Your approval could not reach the running turn; it was cancelled.',
+   'outcome-unknown':'The write may have started before the failure — check the file before retrying.',
+  };
+  const nativeError=error=>{const code=error.code??'model-operation-failed';const mapped=MODEL_MESSAGES[code];throw new RemoteError(`agent-studio/${code}`,mapped??(error instanceof StudioError?error.message:'Model operation failed'),{});};
   if(endpoint==='settings/mutate' && args.ns==='llm-pi-ai') return async()=>{
     try {return await studio.models.settingsMutation(principal,args);} catch(error) {nativeError(error);}
   };
@@ -38,8 +103,10 @@ export async function guardGateway(ctx, request, descriptor, args, RemoteError) 
   if(['session/selectModel','session/prompt','session/cancel'].includes(endpoint)) {
     const input=args.request??args;
     if(endpoint==='session/cancel') {
-      const session=studio.session(principal,input.sessionId),binding=studio.store.binding(principal,session.binding_id,session.version);
-      if(!binding.policy_version.startsWith('d05-model-')) return;
+      try {
+        const session=studio.session(principal,input.sessionId),binding=studio.store.binding(principal,session.binding_id,session.version);
+        if(!binding.policy_version.startsWith('d05-model-')) return;
+      } catch(error) {return;}
     }
     return async function(...nativeArgs) {
       try {
@@ -60,7 +127,25 @@ export async function guardGateway(ctx, request, descriptor, args, RemoteError) 
      (descriptor.namespace==='terminal' && ['environment','shells','list','create','attach','retain','rename','close'].includes(descriptor.method))) {
     const sessionId=args.workspaceFileScopeId??args.agentId??args.sessionId;
     let context;
-    try {context=await studio.resolve(principal,{session_id:sessionId});} catch(error) {deny('disabled');}
+    try {context=await studio.resolve(principal,{session_id:sessionId});} catch(error) {
+      // A session that exists but can no longer dispatch deserves a real
+      // sentence in the GUI; only sessions Studio never owned stay 'disabled'
+      // (the startup sentinel depends on that exact code).
+      if(error instanceof StudioError && ['stale-binding','binding-not-ready','session-not-ready'].includes(error.code)) {
+        studio?.store.audit(studio.store.principal,'stock.denied',endpoint,'binding-invalid',{ code:error.code, mode: descriptor.mode });
+        throw new RemoteError(`agent-studio/binding-invalid`,
+          `This session's binding is no longer dispatchable (${error.code}); reopen the environment to renew it`, {});
+      }
+      if(descriptor.namespace==='terminal') {
+        // First-run terminal dead end: a frozen Retry loop with jargon must
+        // point the user at the Environments tab instead. The workspaceFiles
+        // startup sentinel still relies on the bare 'disabled' code.
+        studio?.store.audit(studio.store.principal,'stock.denied',endpoint,'terminal-no-session',{ code:error.code??'session-not-found', mode: descriptor.mode });
+        throw new RemoteError('agent-studio/terminal-no-session',
+          'This terminal has no bound session yet — open the Environments tab to discover a workspace and connect, then open the terminal again', {});
+      }
+      deny('disabled');
+    }
     if(!(context.environment.provider==='coder-helper' || context.environment.kind==='local' && context.environment.provider==='local-managed')) deny('disabled');
     try {
       if(descriptor.namespace!=='terminal'||['environment','shells','create'].includes(descriptor.method))
@@ -148,21 +233,30 @@ export function mountSidebar(ctx, upstream, config) {
             const value=await studio.reads.sidebar(studio.principal(admission.peer),path.slice('/sidebar/api/'.length),await body(req),controller.signal);
             if(!controller.signal.aborted) return json(res,200,{ok:true,value});
           } catch(error) {
-            if(!controller.signal.aborted) return json(res,409,{ok:false,error:{code:error.code??'read-failed',message:error.code??'Read failed'}});
+            const raw=error.code??'read-failed';
+            const msg=SIDEBAR_GIT_MESSAGES[raw]??SIDEBAR_FILE_MESSAGES[raw]??raw;
+            if(!controller.signal.aborted) return json(res,409,{ok:false,error:{code:raw,message:msg}});
           } finally {res.off('close',cancel);}
           return;
         }
-        if(studio && req.method==='POST' && ['/sidebar/api/fs.tree','/sidebar/api/fs.trees','/sidebar/api/fs.read','/sidebar/write'].includes(path)) {
+        if(studio && req.method==='POST' && ['/sidebar/api/fs.tree','/sidebar/api/fs.trees','/sidebar/api/fs.read','/sidebar/api/fs.createFile','/sidebar/api/fs.mkdir','/sidebar/api/fs.readPage','/sidebar/api/fs.rename','/sidebar/api/fs.remove','/sidebar/write'].includes(path)) {
+          // Client-gone aborts propagate like the git/search group: a closed
+          // panel must not keep driving sequential fs.trees listings.
+          const controller=new AbortController();
+          const cancel=()=>{if(!res.writableEnded) controller.abort();};res.on('close',cancel);
           try {
             const principal=studio.principal(admission.peer),write=path==='/sidebar/write';
             const input=write?Object.fromEntries(new URL(req.url,'http://preview.invalid').searchParams):await body(req);
             if(write && input.expectedMtimeMs!==undefined) input.expectedMtimeMs=Number(input.expectedMtimeMs);
-            const value=await studio.files.sidebar(principal,write?'fs.write':path.slice('/sidebar/api/'.length),input,write?await body(req,true):undefined);
-            return json(res,200,{ok:true,value});
+            if(write && input.version!==undefined) input.version=Number(input.version);
+            if(input.offset!==undefined) input.offset=Number(input.offset);
+            const value=await studio.files.sidebar(principal,write?'fs.write':path.slice('/sidebar/api/'.length),input,write?await body(req,true):undefined,controller.signal);
+            if(!controller.signal.aborted) return json(res,200,{ok:true,value});
           } catch(error) {
             const code=error.code==='E_STALE_VERSION'?'conflict':error.code??'invalid-input';
-            return json(res,409,{ok:false,error:{code,message:code}});
-          }
+            if(!controller.signal.aborted) return json(res,409,{ok:false,error:{code,message:SIDEBAR_FILE_MESSAGES[code]??code}});
+          } finally {res.off('close',cancel);}
+          return;
         }
         if (studio && req.method === 'POST' && ['/sidebar/api/session.phase','/sidebar/api/session.cwd'].includes(path)) {
           try {

@@ -11,7 +11,7 @@ import {createHash} from 'node:crypto';
 import {StudioError} from '../../packages/dsh-agent-studio/store.mjs';
 import {spawnBrokerChild,brokerChildBoundary,boundedBytes,requireBrokerClose} from '../../packages/dsh-agent-studio/adapters/child-boundary.mjs';
 import {EnvironmentBroker} from '../../packages/dsh-agent-studio/adapters/environment-broker.mjs';
-import {checkCurrent,observeTask,openChannel,closeChannel,HELPER_SHA} from '../../packages/dsh-agent-studio/adapters/helper-channel.mjs';
+import {checkCurrent,observeTask,openChannel,closeChannel} from '../../packages/dsh-agent-studio/adapters/helper-channel.mjs';
 
 // OFFLINE ONLY: fake broker handles plus two short-lived, self-spawned Node
 // fixtures. No fence/preview, existing process adoption, DB, remote or model.
@@ -21,6 +21,9 @@ const root=await mkdtemp(join(tmpdir(),'agent-studio-test-child-boundary-'));
 const lock={};for(const name of ['helper/installer.js','helper/rpc-client.js','helper/framing.js','helper/protocol.js','ssh-command.js']) {
  const path=join(modulePath,name);lock[path]=createHash('sha256').update(await readFile(path)).digest('hex');
 }
+const extensionPath=join(repo,'profiles/agent-studio-preview/remote-helper-ext/studio_fs_ext.py');
+const extensionBytes=await readFile(extensionPath);
+lock[extensionPath]=createHash('sha256').update(extensionBytes).digest('hex');
 await writeFile(join(root,'helper-sources.json'),JSON.stringify(lock));
 const installed=await import(pathToFileURL(join(modulePath,'helper/installer.js')));
 const fast={termGraceMs:5,killWaitMs:7},binding={binding_id:'fixture-binding',version:1,instance_generation:'fixture-generation'};
@@ -277,7 +280,11 @@ test('fixed install uploads exact bundled hash-checked Buffer and then initializ
  });
  const channel=await openChannel(root,binding,{timeoutMs:40,childBoundary:fast});
  assert.deepEqual(modes,['install','connect']);const asset=installed.loadHelperAsset(),uploaded=Buffer.concat(children[0].input);
- assert(Buffer.isBuffer(uploaded));assert.deepEqual(uploaded,asset.content);assert.equal(createHash('sha256').update(uploaded).digest('hex'),HELPER_SHA);
+ const entry=Buffer.from('\nif __name__ == "__main__":'),entryAt=asset.content.lastIndexOf(entry);
+ assert.ok(entryAt>0,'upstream helper asset has its script entry point');
+ const expected=Buffer.concat([asset.content.subarray(0,entryAt),Buffer.from('\n\n'+extensionBytes.toString('utf8').replace(/\n+$/,'')+'\n'),asset.content.subarray(entryAt)]);
+ assert.equal(createHash('sha256').update(asset.content).digest('hex'),asset.sha256);
+ assert.deepEqual(uploaded,expected,'install streams the bundled extension before the entry point');
  assert.equal(channel.client.options.readable,children[1].stdout);assert.equal(channel.client.options.writable,children[1].stdin);assert.equal(channel.client.sessionId,'fixture-session');
  children[1].onEnd=()=>queueMicrotask(()=>children[1].close());await closeChannel(channel,{graceMs:0});
  assert.deepEqual(children[1].frames.map(frame=>frame.method),['initialize']);for(const child of children) await clean(child,clock);

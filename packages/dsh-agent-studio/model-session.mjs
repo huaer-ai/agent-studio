@@ -1,7 +1,8 @@
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {isAgentLoopRequest} from 'file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-llm/lib/index.js';
+import {SDK_FILE} from './sdk.mjs';
+const {isAgentLoopRequest}=await import(SDK_FILE+'dsh-llm/lib/index.js');
 import {fields,requireThat,StudioError,now} from './store.mjs';
 import {MODEL_POLICIES,ModelState,sha} from './model-state.mjs';
 import {validModelRef} from './credentials.mjs';
@@ -22,7 +23,16 @@ export class ModelSessions {
     this.ctx.on('llm/stream',(options,next)=>this.stream(options,next),true);
     this.ctx.on('session/event',(session,event)=>{
       if(event.type!=='turn/end') return;
-      const active=this.active.get(session.id);if(!active || active.turn!==event.data.turn) return;
+      const active=this.active.get(session.id);
+      if(!active || active.turn!==event.data.turn) {
+        // A cancel (or an attribution failure) landed while the pre-step
+        // waterfall was still running: native() already returned accepted and
+        // the row is 'admitting'/'queued' with no driver left to advance it.
+        // Without this sweep the session is wedged (model-turn-active on every
+        // future prompt) and configure/credentials stay globally blocked.
+        this.state.db.prepare("UPDATE model_requests SET state='failed',error_code=?,updated_at=? WHERE session_id=? AND state IN ('admitting','queued')").run('turn-'+event.data.reason.kind,now(),session.id);
+        return;
+      }
       const reason=event.data.reason.kind;
       this.state.transition(active.request_id,active.environmentInvalidated?'interrupted':reason==='completed'?'completed':reason==='aborted'?'cancelled':'failed',active.environmentInvalidated??(reason==='completed'?null:reason));
       this.cancelControls(session.id,'turn-ended');this.active.delete(session.id);
@@ -88,14 +98,27 @@ export class ModelSessions {
       requireThat((current?.revision??0)===input.expected_revision && descriptor.revision===input.expected_settings_revision,'model-revision-conflict');
       const config=this.validateConfig({providers:input.providers}),revision=(this.store.db.prepare('SELECT max(revision) n FROM model_configurations').get().n??0)+1;
       this.store.db.prepare('INSERT INTO model_configurations VALUES(?,?,?,?,?,?,?)').run(revision,principal,descriptor.revision,JSON.stringify(config),sha(config),'pending',now());
+      let previous=null;
       try {
+        previous=this.descriptor();
         await this.ctx.settings.replace(NS,config,descriptor.revision);
         const saved=this.descriptor();this.validateConfig(saved.value);
+        // Re-check immediately before activation: a prompt admitted during the
+        // settings write escaped the start-of-work check above, and the
+        // revision change would kill that turn mid-stream.
+        requireThat(!this.store.db.prepare("SELECT 1 FROM model_requests WHERE state IN ('admitting','queued','running')").get(),'model-turn-active');
         // Settings owns schema normalization and disk persistence. Pin its actual
         // resolved non-secret value, not a guessed projection of defaults.
         this.store.db.prepare("UPDATE model_configurations SET state='active',settings_revision=?,config_json=?,config_sha256=? WHERE revision=?").run(saved.revision,JSON.stringify(saved.value),sha(saved.value),revision);
         return this.describe();
-      } catch(error) {this.store.db.prepare("UPDATE model_configurations SET state='failed' WHERE revision=?").run(revision);throw new StudioError(error.code??'model-configuration-failed');}
+      } catch(error) {
+        this.store.db.prepare("UPDATE model_configurations SET state='failed' WHERE revision=?").run(revision);
+        // The settings namespace may already hold the new config while the
+        // activation never happened: restore the previous settings so route()
+        // does not fail model-settings-drift for every later prompt.
+        if(previous && previous.revision===descriptor.revision) {try {await this.ctx.settings.replace(NS,previous.value,previous.revision);} catch {/* best-effort: the drift recovery is a reconfigure */}}
+        throw new StudioError(error.code??'model-configuration-failed');
+      }
     });this.configuration=work.then(()=>undefined,()=>undefined);return work;
   }
   describe() {const current=this.state.current();return {revision:current?.revision??0,settings_revision:this.descriptor().revision,providers:current?JSON.parse(current.config_json).providers:{},protocols:['openai-completions'],credential_prefix:'STUDIO_MODEL_',offline_fixture:this.fixture?{kind:this.fixture.kind,baseURL:this.fixture.baseURL}:null};}
@@ -249,7 +272,12 @@ export class ModelSessions {
     // execution channel disappears. This admits no new provider operation.
     const session=this.studio.session(principal,input.sessionId),binding=this.store.binding(principal,session.binding_id,session.version);
     requireThat(MODEL_POLICIES.includes(binding.policy_version),'generation-disabled');
-    this.cancelControls(input.sessionId,'session-cancelled');return native();
+    this.cancelControls(input.sessionId,'session-cancelled');
+    // A Stop landing inside the pre-step attribution window leaves the row
+    // 'admitting'/'queued' with no driver (native cancel keeps the inbox, so
+    // no replay): sweep it here, and the turn/end sweep catches the residue.
+    this.store.db.prepare("UPDATE model_requests SET state='cancelled',error_code='session-cancelled',updated_at=? WHERE session_id=? AND state IN ('admitting','queued')").run(now(),input.sessionId);
+    return native();
   }
   openControl(source,eventId) {
     const sessionId=source.context.agentId,session=this.studio.session(this.store.principal,sessionId),binding=this.store.binding(session.principal_id,session.binding_id,session.version);

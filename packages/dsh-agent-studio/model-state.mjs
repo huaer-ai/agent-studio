@@ -3,7 +3,10 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 export const modelCallContext=new AsyncLocalStorage();
 import {fields,requireThat,now} from './store.mjs';
 
-export const MODEL_POLICIES=Object.freeze(['d05-model-local-v1','d05-model-helper-v1']);
+// The fresh transport-manifest binding (adapters/coder_broker.py register) is a
+// full model-execution environment: the same credential/route admission and
+// capability fences apply as for the d05 policies.
+export const MODEL_POLICIES=Object.freeze(['d05-model-local-v1','d05-model-helper-v1','d02-bound-helper-v1']);
 export const sha=value=>createHash('sha256').update(typeof value==='string'?value:JSON.stringify(value)).digest('hex');
 export const MODEL_SCHEMA=`
 CREATE TABLE model_configurations(revision INTEGER PRIMARY KEY, principal_id TEXT NOT NULL, settings_revision INTEGER NOT NULL,

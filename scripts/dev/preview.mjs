@@ -11,8 +11,8 @@ import {projectSidebar,projectNativeTerminal} from './sidebar-projection.mjs';
 export const repo = resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 export const DEFAULT_ROOT = join(repo,'.preview/agent-studio');
 const template = join(repo,'profiles/agent-studio-preview');
-const SDK = '/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
-const SIDEBAR = '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
+const SDK = process.env.AGENT_STUDIO_SDK ?? '/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
+const SIDEBAR = process.env.AGENT_STUDIO_SIDEBAR ?? '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
 const digest = data => createHash('sha256').update(data).digest('hex');
 const json = async file => JSON.parse(await readFile(file,'utf8'));
 async function absent(file) { try { await lstat(file); return false; } catch (error) { if (error.code === 'ENOENT') return true; throw error; } }
@@ -35,18 +35,48 @@ async function rootDirectory(root) {
 }
 async function startTicks(pid) {
   try { return (await readFile(`/proc/${pid}/stat`,'utf8')).split(') ')[1].split(' ')[19]; }
-  catch (error) { if (error.code === 'ENOENT') return undefined; throw error; }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    // macOS has no /proc: use a stable ps identity so ownership checks keep working.
+    const { execFile } = await import('node:child_process');
+    return await new Promise(resolve => execFile('ps', ['-p', String(pid), '-o', 'lstart='],
+      (failed, stdout) => resolve(failed ? undefined : stdout.trim())));
+  }
+}
+// Process state and argv, portable across Linux (/proc) and macOS (ps).
+// Same identity sources as fence.mjs and the local provider; on macOS the
+// argv is the space-joined command line, matched by substring below.
+async function procSnapshot(pid) {
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`,'utf8');
+    return { state: stat.split(') ')[1].split(' ')[0],
+             argv: (await readFile(`/proc/${pid}/cmdline`,'utf8')).split('\0') };
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const { execFile } = await import('node:child_process');
+  const text = await new Promise((resolve,reject) => execFile('ps', ['-p', String(pid), '-o', 'stat=,command='],
+    (failed, stdout) => failed ? reject(Object.assign(failed,{code:'ENOENT'})) : resolve(String(stdout))));
+  const line = (text.split('\n').find(row => row.trim()) ?? '').trim();
+  const state = line.split(/\s+/)[0] ?? '';
+  const argvText = line.slice(state.length).trim();
+  return { state, argv: null, argvText };
 }
 async function ownedProcess(root) {
   if (await absent(join(root,'process.json'))) return undefined;
   const processInfo = await json(join(root,'process.json'));
   try {
     if (await startTicks(processInfo.pid) !== processInfo.start_ticks) return undefined;
-    if ((await readFile(`/proc/${processInfo.pid}/stat`,'utf8')).split(') ')[1].split(' ')[0] === 'Z') return undefined;
-    const cmd = (await readFile(`/proc/${processInfo.pid}/cmdline`,'utf8')).split('\0');
-    if (!cmd.includes(join(root,'runtime/fence.mjs')) || !cmd.includes(join(SDK,'lib/bin.js')) || !cmd.includes('agent-studio-preview')) {
-      // Linux clears cmdline during exit, between the preceding two proc reads.
-      if (await startTicks(processInfo.pid) !== processInfo.start_ticks || (await readFile(`/proc/${processInfo.pid}/stat`,'utf8')).split(') ')[1].split(' ')[0] === 'Z') return undefined;
+    const snapshot = await procSnapshot(processInfo.pid);
+    if (snapshot.state === 'Z') return undefined;
+    const expected = [join(root,'runtime/fence.mjs'), join(SDK,'lib/bin.js'), 'agent-studio-preview'];
+    const matches = snapshot.argv
+      ? expected.every(token => snapshot.argv.includes(token))
+      : expected.every(token => snapshot.argvText.includes(token));
+    if (!matches) {
+      // Linux clears cmdline during exit, between the preceding two reads.
+      const recheck = await procSnapshot(processInfo.pid);
+      if (recheck.state === 'Z' || await startTicks(processInfo.pid) !== processInfo.start_ticks) return undefined;
       throw new Error('PID ownership check failed; refusing to signal');
     }
     return processInfo;
@@ -126,7 +156,7 @@ export async function prepare(root) {
   await privateWrite(patchFile,(await readFile(join(template,'cordis.patch.yml'),'utf8')) + acknowledgement);
   await privateWrite(join(root,'runtime/fence.mjs'),await readFile(join(repo,'scripts/dev/fence.mjs')));
   const studioSource = join(repo,'packages/dsh-agent-studio');
-  for (const file of ['index.mjs','store.mjs','bindings.mjs','adapters/host.mjs','adapters/helper-channel.mjs','adapters/child-boundary.mjs','adapters/bound-provider.mjs','adapters/host-files.mjs','adapters/agent-terminal.mjs','adapters/bound-reads.mjs','adapters/bound-watch.mjs','adapters/remote-read.py','adapters/local-provider.mjs','model-state.mjs','model-session.mjs','credentials.mjs','adapters/agent-tools.mjs','acp-state.mjs','acp-protocol.mjs','acp-backends.mjs','acp-session.mjs','acp-sidebar.mjs','environment-state.mjs','environment-manager.mjs','environment-sidebar.mjs','adapters/environment-broker.mjs','adapters/acp-stdio.mjs','adapters/acp-launch-v1.py','recovery-state.mjs','task-recovery.mjs','recovery-sidebar.mjs']) await privateWrite(join(profile,'studio',file),await readFile(join(studioSource,file)));
+  for (const file of ['index.mjs','sdk.mjs','store.mjs','bindings.mjs','adapters/host.mjs','adapters/helper-channel.mjs','adapters/child-boundary.mjs','adapters/bound-provider.mjs','adapters/host-files.mjs','adapters/agent-terminal.mjs','adapters/bound-reads.mjs','adapters/bound-watch.mjs','adapters/remote-read.py','adapters/local-provider.mjs','model-state.mjs','model-session.mjs','credentials.mjs','adapters/agent-tools.mjs','acp-state.mjs','acp-protocol.mjs','acp-backends.mjs','acp-session.mjs','acp-sidebar.mjs','environment-state.mjs','environment-manager.mjs','environment-sidebar.mjs','adapters/environment-broker.mjs','adapters/acp-stdio.mjs','adapters/acp-launch-v1.py','recovery-state.mjs','task-recovery.mjs','recovery-sidebar.mjs']) await privateWrite(join(profile,'studio',file),await readFile(join(studioSource,file)));
   for(const [file,hash] of Object.entries({...lock.local_sdk.files,...lock.model_sdk.files,...lock.acp_sdk.files})) {
     if(digest(await readFile(join(SDK,'node_modules',file)))!==hash) throw new Error(`Installed SDK source mismatch: ${file}`);
   }
@@ -135,6 +165,12 @@ export async function prepare(root) {
     const source=join(repo,lock.remote_helper.source,file);
     if(digest(await readFile(source))!==hash) throw new Error(`Remote helper source mismatch: ${file}`);
     helperSources[source]=hash;
+  }
+  const helperExtension=lock.remote_helper.extension;
+  if(helperExtension?.file) {
+    const source=join(repo,helperExtension.file);
+    if(digest(await readFile(source))!==helperExtension.sha256) throw new Error(`Remote helper extension mismatch: ${helperExtension.file}`);
+    helperSources[source]=helperExtension.sha256;
   }
   await privateWrite(join(root,'helper-sources.json'),JSON.stringify(helperSources,null,2));
   const gatewaySource = join(SDK,'node_modules/@deepseek-ai/dsh-api-gateway');
@@ -207,6 +243,10 @@ export async function start(root = DEFAULT_ROOT, host) {
   catch (error) { throw new Error('Launch lock exists; inspect the private root before retrying', { cause: error }); }
   try {
     await prepare(root);
+    // Approval policy for bound mutating tools: validated here so an invalid
+    // value fails the launch instead of silently degrading to allow.
+    const boundApproval = process.env.AGENT_STUDIO_BOUND_APPROVAL ?? 'allow';
+    if (boundApproval !== 'allow' && boundApproval !== 'ask') throw new Error('AGENT_STUDIO_BOUND_APPROVAL must be "allow" or "ask"');
     const runId = randomUUID();
     const log = await open(join(root,'preview.log'),'a',0o600);
     const child = spawn(process.execPath,['--import',join(root,'runtime/fence.mjs'),join(SDK,'lib/bin.js'),
@@ -215,13 +255,23 @@ export async function start(root = DEFAULT_ROOT, host) {
       env: { PATH: '/usr/bin:/bin', HOME: join(root,'home'), DSH_HOME: join(root,'dsh'),
         XDG_CONFIG_HOME: join(root,'xdg/config'), XDG_CACHE_HOME: join(root,'xdg/cache'), XDG_DATA_HOME: join(root,'xdg/data'),
         TMPDIR: join(root,'tmp'), TMP: join(root,'tmp'), TEMP: join(root,'tmp'), LANG: 'C.UTF-8',
-        DSH_TELEMETRY_DISABLED: '1', AGENT_STUDIO_ROOT: root, AGENT_STUDIO_RUN_ID: runId, AGENT_STUDIO_REPO: repo },
+        DSH_TELEMETRY_DISABLED: '1', AGENT_STUDIO_ROOT: root, AGENT_STUDIO_RUN_ID: runId, AGENT_STUDIO_REPO: repo,
+        AGENT_STUDIO_BOUND_APPROVAL: boundApproval,
+        // The studio imports the installed SDK through file:// URLs; a launcher on
+        // another machine must forward its overrides or the child falls back to the
+        // build-host path and fails to load plugins.
+        AGENT_STUDIO_SDK: SDK, AGENT_STUDIO_SIDEBAR: SIDEBAR },
     });
     await new Promise((resolve,reject) => { child.once('spawn',resolve); child.once('error',reject); });
     const processInfo = { pid: child.pid, run_id: runId, start_ticks: await startTicks(child.pid) };
     await privateWrite(join(root,'process.json'),JSON.stringify(processInfo,null,2));
     child.unref(); await log.close();
-    for (let i = 0; i < 240; i++) {
+    // Cold startup on a populated profile (reconciliation anchors + session
+    // persistence over a large SQLite WAL) takes minutes on slower hosts; the
+    // window must outlast that or `start` reports failure for a server that
+    // is about to become ready anyway.
+    const readinessMs = Number(process.env.AGENT_STUDIO_READINESS_MS ?? 300000);
+    for (let i = 0; i * 125 < readinessMs; i++) {
       if (!await absent(join(root,'ready.json'))) {
         const ready = await json(join(root,'ready.json'));
         if (ready.run_id === runId) {
@@ -241,11 +291,11 @@ export async function stop(root = DEFAULT_ROOT) {
   process.kill(owner.pid,'SIGTERM');
   for (let i = 0; i < 120; i++) {
     // Signal only after full ownership proof; once signalled, observe lifetime rather
-    // than cmdline (Linux clears argv before the process is fully reaped).
-    try {
-      const fields = (await readFile(`/proc/${owner.pid}/stat`,'utf8')).split(') ')[1].split(' ');
-      if (fields[19] !== owner.start_ticks || fields[0] === 'Z') return { running: false, stopped: true, pid: owner.pid };
-    } catch (error) { if (error.code === 'ENOENT') return { running: false, stopped: true, pid: owner.pid }; throw error; }
+    // than argv (Linux clears argv before the process is fully reaped).
+    let snapshot;
+    try { snapshot = await procSnapshot(owner.pid); }
+    catch (error) { if (error.code === 'ENOENT') return { running: false, stopped: true, pid: owner.pid }; throw error; }
+    if (snapshot.state === 'Z' || await startTicks(owner.pid) !== owner.start_ticks) return { running: false, stopped: true, pid: owner.pid };
     await delay(125);
   }
   throw new Error('Owned preview did not stop within 15 seconds; no other process was signalled');
@@ -384,7 +434,11 @@ export async function demo(root = DEFAULT_ROOT,remote=false,local=false) {
   const projects = await requestRpc(auth,'project.list');
   let project = projects.find(row => row.name === name);
   if (!project) project = await requestRpc(auth,'project.create',{ name });
-  const environment = await requestRpc(auth,'environment.register',{ catalog_key: local?'local-managed-d04-v1':remote?'coder-lab-m1-a':'local-preview' });
+  const remoteKey = remote ? await (async () => {
+    const catalog = await json(join(root,'catalog.json'));
+    return (catalog.find(item => item.kind === 'coder' && item.policy_version === 'd02-bound-helper-v1') || {}).key;
+  })() : undefined;
+  const environment = await requestRpc(auth,'environment.register',{ catalog_key: local?'local-managed-d04-v1':remote?(remoteKey ?? 'coder-lab-m1-a'):'local-preview' });
   let binding = (await requestRpc(auth,'binding.list')).find(row => row.project_id === project.project_id && row.environment_id === environment.environment_id && row.state === 'ready');
   if (!binding) binding = await requestRpc(auth,'binding.create',{ project_id: project.project_id, environment_id: environment.environment_id });
   let session = (await requestRpc(auth,'session.list')).find(row => row.binding_id === binding.binding_id && row.version === binding.version && row.state === 'ready');
@@ -414,7 +468,15 @@ async function main() {
     case 'start': output = await start(root,options.host); break;
     case 'stop': output = await stop(root); break;
     case 'restart': await stop(root); output = await start(root,options.host); break;
-    case 'status': output = { running: Boolean(await ownedProcess(root)), ...(!await absent(join(root,'ready.json')) ? await json(join(root,'ready.json')) : {}) }; break;
+    case 'status': {
+      const owner = await ownedProcess(root);
+      const ready = owner && !await absent(join(root,'ready.json')) ? await json(join(root,'ready.json')) : null;
+      // A stale ready.json from a dead run must not pose as the live origin:
+      // report it only when its run matches the owning process.
+      const stale = !ready && !await absent(join(root,'ready.json')) ? { stale_ready: true } : {};
+      output = { running: Boolean(owner), ...(ready && owner.run_id === ready.run_id ? ready : { ...(owner ? { pid: owner.pid } : {}), ...stale }) };
+      break;
+    }
     case 'demo': output = await demo(root); break;
     case 'register-remote': output=await registerRemote(root);break;
     case 'remote-demo': output=await demo(root,true);break;

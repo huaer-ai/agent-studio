@@ -1,7 +1,8 @@
 import {readFile,writeFile,rename,lstat,chmod} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {CredentialProvider} from 'file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-credentials/lib/index.js';
+import {SDK_FILE} from './sdk.mjs';
+const {CredentialProvider}=await import(SDK_FILE+'dsh-credentials/lib/index.js');
 import {requireThat,StudioError} from './store.mjs';
 
 export const validModelRef=ref=>typeof ref==='string' && /^STUDIO_MODEL_[A-Z0-9_]{1,100}$/.test(ref);

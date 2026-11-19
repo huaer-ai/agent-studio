@@ -17,6 +17,7 @@
 | [社区插件与 dsh 契约](02-plugin-and-runtime-survey.md) | 两款远程插件、同名 npm 来源问题、Cordis 服务解析、侧边栏及 ACP／SDK 接口边界 |
 | [远程 IDE 与方案演进](03-ide-and-decisions.md) | VS Code 远程扩展原理、code-server 限制、方案 A/B 的取舍、移动端目标 |
 | [本机容器实验](04-container-experiment.md) | 已运行原型的实际能力、隔离边界、已知问题及可读回证据 |
+| [T-101 插件独立复核](05-t101b-plugin-recheck.md) | 2026-11-04 对三款候选插件固定 tag、npm 同名冲突与 dsh 通道版本的再核对，交叉验证 M1 只读审计结论 |
 
 ## 原始材料与快照
 

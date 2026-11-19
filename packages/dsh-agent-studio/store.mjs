@@ -8,7 +8,7 @@ import {ENVIRONMENT_SCHEMA} from './environment-state.mjs';
 import {RECOVERY_SCHEMA} from './recovery-state.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 9;
 
 export class StudioError extends Error {
   constructor(code, message = code) { super(message); this.code = code; }
@@ -18,7 +18,7 @@ export function requireThat(condition, code, message) {
 }
 export function fields(input, allowed, required = []) {
   requireThat(input && typeof input === 'object' && !Array.isArray(input), 'invalid-input');
-  for (const key of Object.keys(input)) requireThat(allowed.includes(key), 'unknown-field', key);
+  for (const key of Object.keys(input)) requireThat(allowed.includes(key), 'unknown-field', String(key).slice(0, 100));
   for (const key of required) requireThat(Object.hasOwn(input, key), 'missing-field', key);
   return input;
 }
@@ -145,6 +145,17 @@ export class Store {
       this.db.prepare('INSERT INTO schema_migrations VALUES(8,?)').run(now());
       this.db.exec('PRAGMA user_version=8');
     });
+    if(version < 9) this.transaction(()=>{
+      // Hot-path indexes: the 1-second environment tick probes for any active
+      // operation/model turn, channel loss bulk-marks operations by channel,
+      // and recovery lookup joins by transport id — all previously full scans.
+      this.db.exec(`CREATE INDEX operation_active ON operation_records(state) WHERE state IN ('pending','running');
+        CREATE INDEX operation_channel ON operation_records(channel_id);
+        CREATE INDEX model_requests_active ON model_requests(state) WHERE state IN ('admitting','queued','running');
+        CREATE INDEX task_recovery_transport ON task_recovery_state(current_transport_id);
+        PRAGMA user_version=9;`);
+      this.db.prepare('INSERT INTO schema_migrations VALUES(9,?)').run(now());
+    });
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
   }
@@ -156,6 +167,11 @@ export class Store {
   }
   audit(principal, action, resource, outcome, details = {}) {
     this.db.prepare('INSERT INTO audit_events VALUES(?,?,?,?,?,?,?)').run(id('audit'), principal, action, resource, outcome, JSON.stringify(details), now());
+  }
+  pruneAudit(days = 30) {
+    // Denied-request storms and transport diagnostics accumulate forever
+    // otherwise; a restart-time sweep bounds the largest unindexed table.
+    this.db.prepare('DELETE FROM audit_events WHERE created_at < ?').run(new Date(Date.now() - days * 86400000).toISOString());
   }
   get(table, key, value, principal) {
     requireThat(['projects','environments','session_bindings'].includes(table), 'invalid-table');

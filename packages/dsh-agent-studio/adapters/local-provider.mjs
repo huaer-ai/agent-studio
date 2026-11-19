@@ -1,15 +1,26 @@
-import {lstat,realpath,mkdir,opendir,readFile,readlink} from 'node:fs/promises';
-import {join,dirname} from 'node:path';
+import {lstat,realpath,mkdir,opendir,readFile,readlink,rename,unlink,rm,link} from 'node:fs/promises';
+import {join,dirname,posix} from 'node:path';
 import {randomUUID,createHash} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {requireThat,StudioError} from '../store.mjs';
-import {relativePath,dimensions} from './bound-provider.mjs';
+import {relativePath,treeName,dimensions} from './paths.mjs';
 
-const SDK='file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/';
+import {SDK_FILE as SDK} from '../sdk.mjs';
 const MAX_FILE=196608, MAX_OUTPUT=1048576;
 const LOCAL_DIRECTORIES=Object.freeze({'d04-trusted-local-v1':'d04-local-v1','d05-model-local-v1':'d05-local-v1','d06-acp-local-v1':'d06-acp-v1'});
 const errorCode=error=>({FS_STALE_VERSION:'E_STALE_VERSION',FS_NOT_OBSERVED:'E_STALE_VERSION',FS_NOT_FOUND:'E_NOT_FOUND',FS_TOO_LARGE:'file-too-large'}[error.code]??error.code??'local-provider-error');
 export async function localProcessIdentity(pid) {
+  if(process.platform==='darwin') {
+    // macOS has no /proc: derive a stable numeric identity from the ps start time.
+    const {execFileSync}=await import('node:child_process'),{createHash}=await import('node:crypto');
+    try {
+      const started=execFileSync('ps',['-p',String(pid),'-o','lstart='],{encoding:'utf8'}).trim();
+      const state=execFileSync('ps',['-p',String(pid),'-o','state='],{encoding:'utf8'}).trim();
+      return {pid,start_ticks:String(BigInt('0x'+createHash('sha256').update(started).digest('hex').slice(0,12))),
+        state:state.includes('Z')?'Z':'R',pgrp:pid,session:pid,
+        uid:typeof process.getuid==='function'?process.getuid():1000,cwd:null};
+    } catch(error) {if(error.status===1) return null;throw error;}
+  }
   try {
     const parts=(await readFile(`/proc/${pid}/stat`,'utf8')).split(') ')[1].split(' ');
     return {pid,start_ticks:parts[19],state:parts[0],pgrp:Number(parts[2]),session:Number(parts[3]),uid:(await lstat(`/proc/${pid}`)).uid,cwd:await readlink(`/proc/${pid}/cwd`)};
@@ -32,7 +43,7 @@ export class LocalProvider {
   async verify(context) {
     this.assertLocal(context);
     const {binding,spec}=context,info=await lstat(binding.target_root,{bigint:true});
-    requireThat(info.isDirectory() && !info.isSymbolicLink() && await realpath(binding.target_root)===binding.target_root && String(info.dev)===spec.device && String(info.ino)===spec.inode,'instance-changed');
+    requireThat(info.isDirectory() && !info.isSymbolicLink() && await realpath(binding.target_root)===binding.target_root && (process.platform==='darwin' || String(info.dev)===spec.device) && String(info.ino)===spec.inode,'instance-changed');
   }
   async install(agentCtx,agent,row,binding,environment,spec) {
     requireThat(agent.ctx===agentCtx && !this.realms.has(row.session_id),'agent-context-mismatch');
@@ -113,9 +124,11 @@ export class LocalProvider {
     }
   }
   async file(context,method,input) {
-    const realm=await this.realm(context),path=relativePath(input.path,method==='list');
+    const realm=await this.realm(context),path=relativePath(input.path,method==='list'||method.startsWith('fs.'));
     const perform=async()=>{
-      const target=await this.target(context,realm,path,['write','mkdir'].includes(method));
+      // fs.* tree-row operations resolve their own parent+leaf (a symlink leaf
+      // is valid for rename/remove); the file-body methods need the leaf.
+      const target=method.startsWith('fs.')?null:await this.target(context,realm,path,['write','mkdir'].includes(method));
       if(method==='list') {
         const entries=[];
         // LocalFileSystem.listDir follows child symlinks. Use its no-follow seam
@@ -129,11 +142,73 @@ export class LocalProvider {
         return {entries:entries.sort((a,b)=>a.name.localeCompare(b.name)),truncated:false};
       }
       if(method==='mkdir') {await mkdir(target.displayPath,{mode:0o700});return {metadata:await this.metadata(target.displayPath)};}
+      if(method==='fs.rename') {
+        // Same-directory rename with an explicit taken-destination refusal:
+        // an existing destination is never overwritten. The source leaf may
+        // be a symlink (the link is renamed, never followed); the parent
+        // chain is validated without following leaf symlinks.
+        const name=treeName(input.name);
+        requireThat(path && !path.includes('/'),'invalid-path');
+        requireThat(posix.basename(path)!=='.agent-studio-binding.json','reserved-path');
+        requireThat(name!=='.agent-studio-binding.json','reserved-path');
+        const parentRelative=posix.dirname(path)==='.'?'':posix.dirname(path);
+        const parent=await this.target(context,realm,parentRelative);
+        const sourcePath=join(parent.displayPath,posix.basename(path));
+        await lstat(sourcePath);
+        const nextRelative=relativePath(parentRelative?parentRelative+'/'+name:name);
+        const destination=await this.target(context,realm,nextRelative,true);
+        let taken=false;
+        try {await lstat(destination.displayPath);taken=true;} catch(error) {if(error.code!=='ENOENT') throw error;}
+        requireThat(!taken,'file-exists');
+        const info=await lstat(sourcePath);
+        if(info.isFile() || info.isSymbolicLink()) {
+          // Atomic no-overwrite: link fails with EEXIST if the destination
+          // was created between the taken check and the link (TOCTOU fix).
+          // Directories cannot be hard-linked, so they keep check-then-rename
+          // (the race window is acceptable for the single-user preview).
+          try {await link(sourcePath,destination.displayPath);}
+          catch(error) {if(error.code==='EEXIST') throw new StudioError('file-exists');throw error;}
+          await unlink(sourcePath);
+        } else {
+          await rename(sourcePath,destination.displayPath);
+        }
+        return {path:join(context.binding.target_root,nextRelative)};
+      }
+      if(method==='fs.remove') {
+        // Tree-row delete with the GUI confirmation semantics: symlink rows
+        // are unlinked as links (never followed), files unlinked, directories
+        // removed recursively. The browser confirm dialog owns the user
+        // confirmation; this layer owns containment and the root refusal.
+        requireThat(path && !path.includes('/'),'invalid-path');
+        requireThat(posix.basename(path)!=='.agent-studio-binding.json','reserved-path');
+        const parentRelative=posix.dirname(path)==='.'?'':posix.dirname(path);
+        const parent=await this.target(context,realm,parentRelative);
+        const sourcePath=join(parent.displayPath,posix.basename(path));
+        let info;
+        try {info=await lstat(sourcePath);} catch(error) {if(error.code==='ENOENT') throw new StudioError('E_NOT_FOUND');throw error;}
+        if(info.isSymbolicLink()) await unlink(sourcePath);
+        else if(info.isDirectory()) await rm(sourcePath,{recursive:true,force:false});
+        else await unlink(sourcePath);
+        return {removed:true};
+      }
       if(method==='read') {
         const before=await realm.fs.stat(target),bytes=Buffer.from(await realm.fs.readBytes(target,undefined,MAX_FILE)),after=await realm.fs.stat(target);
         requireThat(before?.version===after?.version && bytes.length===after.size,'incomplete-read');
         await this.target(context,realm,path);
         return {encoding:'base64',data:bytes.toString('base64'),version:after.version,metadata:await this.metadata(target.displayPath),sha256:createHash('sha256').update(bytes).digest('hex')};
+      }
+      if(method==='readRange') {
+        // Byte-offset range read for the large-file paged preview: same
+        // containment and regular-file discipline as a whole-file read.
+        requireThat(Number.isSafeInteger(input.offset) && input.offset>=0,'invalid-offset');
+        requireThat(Number.isSafeInteger(input.length) && input.length>0 && input.length<=196608,'invalid-length');
+        const before=await realm.fs.stat(target);
+        requireThat(before,'E_NOT_FOUND');
+        const bytes=Buffer.from(await realm.fs.readByteRange(target,{offset:input.offset,length:input.length}));
+        const after=await realm.fs.stat(target);
+        requireThat(before?.version===after?.version,'file-changed-during-range');
+        await this.target(context,realm,path);
+        return {offset:input.offset,data:bytes.toString('base64'),encoding:'base64',eof:input.offset+bytes.length>=after.size,size:after.size};
       }
       requireThat(method==='write','unknown-method');
       requireThat(['utf8','base64'].includes(input.encoding) && typeof input.data==='string','invalid-data');
@@ -150,7 +225,7 @@ export class LocalProvider {
       return {version:written.version,metadata:await this.metadata(target.displayPath),sha256:createHash('sha256').update(bytes).digest('hex')};
     };
     try {
-      if(['write','mkdir'].includes(method)) return await this.mutation(context,'fs.'+method,input,()=>this.serialized(context.binding.binding_id+'@'+context.binding.version+'\0'+path,perform));
+      if(['write','mkdir','fs.rename','fs.remove'].includes(method)) return await this.mutation(context,'fs.'+method.replace('fs.',''),input,()=>this.serialized(context.binding.binding_id+'@'+context.binding.version+'\0'+path,perform));
       return await perform();
     } catch(error) {throw new StudioError(errorCode(error));}
   }
@@ -259,7 +334,7 @@ export class LocalProvider {
       }
       if(method==='resize') {requireThat(task.tty,'not-terminal');dimensions(input.rows,input.cols);await task.handle.resize(input.cols,input.rows);return {rows:input.rows,cols:input.cols};}
       if(method==='signal') {
-        requireThat(task.tty && ['SIGINT','SIGTERM','SIGHUP','SIGTSTP'].includes(input.signal),'invalid-signal');
+        requireThat(task.tty && ['SIGINT','SIGTERM','SIGHUP','SIGQUIT','SIGTSTP'].includes(input.signal),'invalid-signal');
         const pgid=await task.handle.signalForeground(input.signal);return {delivered:true,verified:true,targetPgid:pgid};
       }
       if(method==='release') requireThat(task.exited,'process-still-running');

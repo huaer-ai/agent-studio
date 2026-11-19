@@ -8,13 +8,19 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {readFileSync,realpathSync} from 'node:fs';
+import {createHash} from 'node:crypto';
 
 const nativeSpawn = childProcess.spawn, nativeSpawnSync=childProcess.spawnSync;
+const nativeExecFileSync=childProcess.execFileSync;
 const localLaunch=new AsyncLocalStorage(),modelNetwork=new AsyncLocalStorage();
 const nativeFetch=globalThis.fetch,nativeConnect=net.Socket.prototype.connect,nativeTls=tls.connect;
 Object.defineProperty(globalThis,Symbol.for('agent-studio.model-request'),{value(spec,action) {
   const url=new URL(spec.url);
+  // Plain http is the loopback offline-protocol-fixture seam only (the same
+  // rule model-session config validation enforces); the fence re-checks it so
+  // a bypassed validator still cannot mint a permit for a remote http host.
   if(!['http:','https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || !url.pathname.endsWith('/chat/completions') ||
+     (url.protocol==='http:' && !['127.0.0.1','[::1]'].includes(url.hostname)) ||
      typeof spec.session_id!=='string' || typeof spec.request_id!=='string' || !Number.isInteger(spec.revision) || spec.revision<1 || !(spec.signal instanceof AbortSignal)) throw new Error('Model network capability rejected');
   spec.signal.throwIfAborted();const permit={url,signal:spec.signal,closed:false,fetching:false};
   return modelNetwork.run(permit,async()=>{try {return await action();} finally {permit.closed=true;}});
@@ -97,17 +103,38 @@ globalThis.fetch = function(input,init={}) {
   return modelNetwork.run({...permit,fetching:true},()=>nativeFetch(input,{...init,redirect:'error',signal:signal?AbortSignal.any([permit.signal,signal]):permit.signal}));
 };
 for (const key of ['spawn','spawnSync','exec','execSync','execFile','execFileSync','fork']) childProcess[key] = block('subprocessBlocked');
+// macOS has no /proc; the SDK's process inspector reads identity via read-only ps
+// probes. Only that literal command is admitted, and only on darwin.
+if(process.platform==='darwin') {
+  const probeAllowed=file=>file==='ps' || file==='/bin/ps' || file==='/usr/bin/ps';
+  childProcess.execFileSync=function(file,args,options) {
+    if(!probeAllowed(file)) return block('subprocessBlocked')();
+    return nativeExecFileSync.call(childProcess,file,args,options);
+  };
+}
 childProcess.spawn=function(file,args,options) {
   const permit=localLaunch.getStore();
   const env=Object.fromEntries(Object.entries(options?.env??{}).filter(([,v])=>v!==undefined));
   const sameEnv=permit && Object.keys(env).length===Object.keys(permit.env).length && Object.entries(env).every(([k,v])=>permit.env[k]===v);
+  const portable=process.platform==='darwin';
   if(!permit || permit.closed || permit.spawned || file!==permit.argv[0] || JSON.stringify(args)!==JSON.stringify(permit.argv.slice(1)) ||
-     options.cwd!==permit.cwd || !sameEnv || options.detached!==true || JSON.stringify(options.stdio)!=='["pipe","pipe","pipe"]') return block('subprocessBlocked')();
+     options.cwd!==permit.cwd || options.detached!==true ||
+     (!portable && !sameEnv) ||
+     (portable ? !Array.isArray(options.stdio) || options.stdio.length<3
+               : JSON.stringify(options.stdio)!=='["pipe","pipe","pipe"]')) return block('subprocessBlocked')();
   permit.spawned=true;
   const child=nativeSpawn(file,args,options);permit.pid=child.pid;
   if(child.pid) {
-    try {permit.startTicks=readFileSync(`/proc/${child.pid}/stat`,'utf8').split(') ')[1].split(' ')[19];}
-    catch(error) {if(error.code!=='ENOENT') throw error;}
+    if(process.platform==='linux') {
+      try {permit.startTicks=readFileSync(`/proc/${child.pid}/stat`,'utf8').split(') ')[1].split(' ')[19];}
+      catch(error) {if(error.code!=='ENOENT') throw error;}
+    } else {
+      // macOS has no /proc: derive a stable numeric token from the ps start time.
+      try {
+        const started=nativeExecFileSync('ps',['-p',String(child.pid),'-o','lstart='],{encoding:'utf8'}).trim();
+        permit.startTicks=String(BigInt('0x'+createHash('sha256').update(started).digest('hex').slice(0,12)));
+      } catch(fallback) { /* leave undefined; the local-run consumer fails closed */ }
+    }
   }
   return child;
 };

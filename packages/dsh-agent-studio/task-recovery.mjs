@@ -27,6 +27,27 @@ export class TaskRecovery {
  constructor(studio,{clock=Date.now,windowMs=30000,open=openChannel,close=closeChannel,current=checkCurrent,observe=observeTask,vault=new RecoveryVault(studio.root)}={}) {
   this.studio=studio;this.store=studio.store;this.clock=clock;this.state=new RecoveryState(this.store,process.env.AGENT_STUDIO_RUN_ID??studio.provider.local.runtimeId,{clock,windowMs});
   this.open=open;this.close=close;this.current=current;this.observe=observe;this.vault=vault;this.transports=new Map();this.sessions=new Map();this.locks=new Map();this.deadlines=new Map();this.closed=false;
+  void this.sweepOrphanedLocalTasks();
+ }
+ async sweepOrphanedLocalTasks() {
+  // After a hard kill, pre-restart operations are 'unknown' (markInterrupted)
+  // and same-run recovery is impossible (a fresh run id). A LOCAL child that
+  // survived its killed parent would otherwise run unowned forever — remote
+  // children need no host-side sweep (the SSH channel died with the server
+  // and the remote daemon releases on retention expiry). Verify the recorded
+  // pid/start_ticks identity and kill confirmed survivors; PID reuse changes
+  // start_ticks, so an unrelated recycled process is left alone.
+  const rows=this.store.db.prepare("SELECT s.operation_id,s.identity_json FROM task_recovery_snapshots s JOIN operation_records o USING(operation_id) WHERE s.execution_kind='local' AND o.state='unknown'").all();
+  for(const row of rows) {
+   try {
+    const identity=JSON.parse(row.identity_json);
+    if(!Number.isInteger(identity.pid) || typeof identity.start_ticks!=='string') continue;
+    const current=await localProcessIdentity(identity.pid);
+    if(current?.start_ticks!==identity.start_ticks) continue;
+    process.kill(identity.pid,'SIGKILL');
+    this.state.event(row.operation_id,'orphan-swept',{pid:identity.pid});
+   } catch(error) { /* already gone or unreadable — nothing to sweep */ }
+  }
  }
  diagnostic(binding,details) {
   // Bounded metadata only: no params, output, raw stderr, RPC tokens or project bytes.
@@ -77,6 +98,25 @@ export class TaskRecovery {
  markLost(operationId,reason) {
   this.state.lose(operationId,reason);
   const row=this.state.snapshot(operationId);if(row)this.store.db.prepare("UPDATE operation_records SET state='unknown',error_code=?,updated_at=? WHERE operation_id=? AND state IN ('pending','running')").run(reason,now(),operationId);
+ }
+ renew(operationId) {
+  // Interactive-terminal deadline renewal: every drive method calls this;
+  // the UPDATE only fires inside the last five minutes so the hot path stays
+  // one comparison. The renewed bound honors the same policy cap as capture
+  // (at most now + 600s), so a busy terminal lives as long as its tab is
+  // open while a forgotten one still expires.
+  if(this.closed) return;
+  const row=this.state.row(operationId),snapshot=this.state.snapshot(operationId);
+  if(!row||!snapshot||['completed','cancelled','released'].includes(row.state)) return;
+  if(snapshot.task_deadline_ms-this.clock()>=300000) return;
+  // Clamp to the future: a legacy snapshot whose deadline already passed
+  // (captured before renewal existed) must not arm a 1ms expiry that kills
+  // the terminal the moment the tab is touched — one 60s grace applies.
+  const next=Math.max(this.clock()+60000,Math.min(this.clock()+600000,snapshot.task_deadline_ms+600000));
+  this.store.db.prepare('UPDATE task_recovery_snapshots SET task_deadline_ms=? WHERE operation_id=?').run(next,operationId);
+  const previous=this.deadlines.get(operationId);if(previous) clearTimeout(previous);
+  const timer=setTimeout(()=>{this.deadlines.delete(operationId);void this.expireTask(this.state.snapshot(operationId));},Math.max(1,next-this.clock()));timer.unref();
+  this.deadlines.set(operationId,timer);
  }
  channelLost(channel,reason) {
   for(const row of this.store.db.prepare('SELECT s.operation_id FROM task_recovery_snapshots s JOIN task_recovery_state t USING(operation_id) WHERE t.current_transport_id=?').all(channel.proof.channel_id)) this.markLost(row.operation_id,reason);
@@ -162,7 +202,12 @@ export class TaskRecovery {
   const channel=this.channelFor(value);requireThat(channel?.connected&&channel.client.closeReason===undefined,'task-channel-lost');
   let current;
   try {current=await this.current(context.binding,{onDiagnostic:data=>this.diagnostic(context.binding,data)});requireThat(current.agent_id===value.identity.platform_agent_id,'recovery-platform-agent-changed');}
-  catch(error){this.studio.provider.lost(channel,error);throw error;}
+  // The recovery transport is scoped to ONE operation: its failure must never
+  // cascade binding-wide (provider.lost would suspend the healthy main
+  // channel and flip every other operation to unknown). Mirror the onClose
+  // handler: transport-scoped loss only; binding-wide identity changes reach
+  // the provider through ingest instead.
+  catch(error){channel.connected=false;this.channelLost(channel,transportCode(error));throw error;}
   const latest=this.state.row(input.operation_id);requireThat(latest.state==='recovered'&&latest.current_recovery_id===value.state.current_recovery_id,'recovery-superseded');
   return {...context,channel,recovered:true};
  }

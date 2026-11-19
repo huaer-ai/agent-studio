@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {posix} from 'node:path';
 import {requireThat} from '../store.mjs';
-import {relativePath} from './bound-provider.mjs';
+import {relativePath,treeName} from './paths.mjs';
 
 export class HostFiles {
   constructor(studio) {this.studio=studio;}
@@ -23,6 +23,18 @@ export class HostFiles {
       if(value.startsWith(root+'/')) {value=value.slice(root.length+1);break;}
     }
     return relativePath(value);
+  }
+  // One tree-row name (shared with the providers via bound-provider.treeName):
+  // single segment, no separators, no control characters, no Windows reserved
+  // device names. The client validates its own input; the server refuses
+  // without trusting it.
+  name(value) {
+    return treeName(value);
+  }
+  join(dir,name) {
+    const path=dir?posix.join(dir,name):name;
+    requireThat(path===name || path===`${dir}/${name}`,'invalid-name');
+    return path;
   }
   async file(context,method,path,extra={}) {
     return this.studio.provider.file(context.principal,method,{session_id:context.session.session_id,path,...extra});
@@ -50,21 +62,81 @@ export class HostFiles {
       name:entry.name,path:posix.join(context.binding.target_root,path,entry.name),isDir:entry.metadata.type==='directory',
       hidden:entry.name.startsWith('.'),isSymlink:entry.metadata.type==='symlink',broken:false}))};
   }
-  async sidebar(principal,method,input,content) {
+  async sidebar(principal,method,input,content,signal) {
     const context=await this.scope(principal,input);
     if(method==='fs.tree') return this.listing(context,input.path??'');
     if(method==='fs.trees') {
       requireThat(Array.isArray(input.paths) && input.paths.length>0 && input.paths.length<=64,'invalid-paths');
       const levels=[];
-      for(const path of input.paths) levels.push(await this.listing(context,path));
+      for(const path of input.paths) {requireThat(!signal?.aborted,'cancelled');levels.push(await this.listing(context,path));}
       return {levels};
     }
     if(input.path && !input.path.startsWith('/')) relativePath(input.path,false);
+    // Tree-row creation addresses a DIRECTORY (the binding root is valid),
+    // so it resolves before the file-path gate below.
+    if(method==='fs.createFile') {
+      // Create-if-absent: expected_version=null is the provider's atomic
+      // taken-destination refusal, so an existing file is never truncated.
+      const dir=this.path(context,input.path??''), name=this.name(input.name), path=this.join(dir,name);
+      const saved=await this.file(context,'write',path,{operation_id:randomUUID(),encoding:'utf8',data:'',expected_version:null});
+      return {path:posix.join(context.binding.target_root,path),mtimeMs:this.baseline(context,path,saved)};
+    }
+    if(method==='fs.mkdir') {
+      const dir=this.path(context,input.path??''), name=this.name(input.name), path=this.join(dir,name);
+      await this.file(context,'mkdir',path,{operation_id:randomUUID()});
+      return {path:posix.join(context.binding.target_root,path)};
+    }
     const requested=input.repoRoot && input.path && !input.path.startsWith('/')?posix.join(input.repoRoot,input.path):input.path;
     const path=this.path(context,requested);requireThat(path,'invalid-path');
+    if(method==='fs.rename') {
+      // Same-directory rename of one tree row: {path,name}; the provider
+      // refuses taken destinations (RENAME_NOREPLACE) and returns the new
+      // relative path, which the client expects as the row's absolute path.
+      const name=treeName(input.name);
+      requireThat(path && !path.includes('/'),'invalid-path');
+      // The provider's atomic rename already succeeded or it raised; the
+      // response path shape differs per provider (remote helpers answer with
+      // the relative path), so the client gets the absolute row it expects.
+      await this.file(context,'fs.rename',path,{operation_id:randomUUID(),name});
+      const next=path.split('/').slice(0,-1).concat(name).join('/');
+      return {path:posix.join(context.binding.target_root,next)};
+    }
+    if(method==='fs.remove') {
+      requireThat(path && !path.includes('/'),'invalid-path');
+      await this.file(context,'fs.remove',path,{operation_id:randomUUID()});
+      return {removed:true};
+    }
     if(method==='fs.read') {
       const result=await this.file(context,'read',path), text=this.text(result);
       return {kind:'text',content:text,size:result.metadata.size,mtimeMs:this.baseline(context,path,result)};
+    }
+    if(method==='fs.readPage') {
+      // Byte-offset paging for the read-only preview: a true provider range
+      // read (files of any size), sliced back to a UTF-8 code-point boundary.
+      const path=this.path(context,requested);requireThat(path,'invalid-path');
+      requireThat(Number.isSafeInteger(input.offset) && input.offset>=0,'invalid-offset');
+      const result=await this.file(context,'readRange',path,{offset:input.offset,length:65536});
+      const data=Buffer.from(result.data,'base64'),size=result.size;
+      // offset >= size behaves as an EOF probe: empty page, eof (both
+      // providers read past-EOF as an empty slice), so no separate refusal.
+      if(data.length===0) return {text:'',nextOffset:input.offset,eof:true,size,encoding:'utf8'};
+      const decoder=new TextDecoder('utf-8',{fatal:true});
+      let taken=data.length, text;
+      if(result.eof) {
+        // Final page: the tail must decode as-is — a truncated final sequence
+        // means the file itself is not valid UTF-8.
+        try {text=decoder.decode(data);} catch {requireThat(false,'not-text');}
+      } else {
+        // Mid-file page: a page ending inside a multi-byte sequence re-reads
+        // the split code point from the next page; an entirely non-text page
+        // (taken shrinking to <=1) is refused as binary.
+        for(;;taken--) {
+          try {text=decoder.decode(data.subarray(0,taken));break;}
+          catch {requireThat(taken>1,'not-text');}
+        }
+      }
+      const nextOffset=input.offset+taken, eof=result.eof&&taken===data.length;
+      return {text,nextOffset,eof,size,encoding:'utf8'};
     }
     requireThat(method==='fs.write','unknown-method');
     requireThat(typeof content==='string' && Number.isFinite(input.expectedMtimeMs),'version-required');

@@ -1,7 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {client,ndJsonStream,PROTOCOL_VERSION,RequestError} from 'file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@agentclientprotocol/sdk/dist/acp.js';
-import {scopeTarget} from 'file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-scope/lib/index.js';
+import {SDK_FILE,SDK_NODE} from './sdk.mjs';
+const {client,ndJsonStream,PROTOCOL_VERSION,RequestError}=await import(SDK_NODE+'@agentclientprotocol/sdk/dist/acp.js');
+const {scopeTarget}=await import(SDK_FILE+'dsh-scope/lib/index.js');
 import {fields,requireThat,StudioError} from './store.mjs';
 import {AcpState,ACP_POLICIES,acpOperationContext} from './acp-state.mjs';
 import {AcpBackends} from './acp-backends.mjs';

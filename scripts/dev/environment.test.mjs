@@ -11,11 +11,21 @@ import {StudioError} from '../../packages/dsh-agent-studio/store.mjs';
 // Explicit in-process protocol/state fixtures. Never contacts Coder or a model.
 export const ids={workspace:'11111111-1111-4111-8111-111111111111',owner:'22222222-2222-4222-8222-222222222222',org:'33333333-3333-4333-8333-333333333333',template:'44444444-4444-4444-8444-444444444444',version:'55555555-5555-4555-8555-555555555555',agent:'66666666-6666-4666-8666-666666666666'};
 export const policy=()=>validateEnvironmentPolicy({version:1,transport:'coder-lab-v1',read_only:false,owner_id:ids.owner,owner_name:'lab-owner',organization_id:ids.org,workspace_ids:[ids.workspace],actions:['create','start','stop'],templates:[{template_id:ids.template,version_id:ids.version,name:'OFFLINE ENVIRONMENT FIXTURE',template_version:'fixture-v1',roots:['/workspace'],image_id:'sha256:'+'a'.repeat(64),parameters:[],create_names:['fixture-owned']}],observation_ttl_ms:30000,action_timeout_ms:180000});
+// The fresh transport-manifest deployment (adapters/coder_environment.py) writes
+// the real Coder operator username; the broker re-proves it against the live
+// control plane on every call. The validator must admit this contract too.
+test('D07 fresh transport policy accepted; lab contract stays pinned; bogus transport rejected',()=>{
+ const base={version:1,read_only:true,owner_id:ids.owner,owner_name:'fresh-8aa591f7',organization_id:ids.org,workspace_ids:[ids.workspace],actions:[],templates:[{template_id:ids.template,version_id:ids.version,name:'agent-studio-fresh',template_version:'fresh-v1',roots:['/workspace'],image_id:'sha256:'+'b'.repeat(64),parameters:[],create_names:[]}],observation_ttl_ms:30000,action_timeout_ms:180000};
+ assert.equal(validateEnvironmentPolicy({...base,transport:'coder-fresh-v1'}).transport,'coder-fresh-v1');
+ assert.throws(()=>validateEnvironmentPolicy({...base,transport:'coder-fresh-v1',owner_name:''}),{code:'environment-policy-invalid'});
+ assert.throws(()=>validateEnvironmentPolicy({...base,transport:'coder-lab-v1'}),{code:'environment-policy-invalid'});
+ assert.throws(()=>validateEnvironmentPolicy({...base,transport:'coder-historic-v9'}),{code:'environment-policy-invalid'});
+});
 export const observation=(changes={})=>({workspace_id:ids.workspace,name:'fixture-owned',owner_id:ids.owner,organization_id:ids.org,template_id:ids.template,template_version_id:ids.version,lifecycle:'running',build:{id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',transition:'start'},job:{status:'succeeded'},agent:{id:ids.agent,status:'connected'},identity:{verified:true,generation:'fixture-generation-a'},...changes});
 async function fixture(fn) {const root=await mkdtemp(join(tmpdir(),'agent-studio-test-d07-unit-')),store=new Store(root);let clock=10000;const state=new EnvironmentState(store,'fixture-run',()=>clock);try {await fn({root,store,state,principal:store.principal,advance:ms=>{clock+=ms;}});}finally{store.close();}}
 
 test('D07 schema7 immutable observations write -> independent SQL -> full read/history -> restart',()=>fixture(({root,store,state,principal})=>{
- assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,8);
+ assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,9);
  const first=state.observe(principal,observation(),'OFFLINE-in-process');
  assert.deepEqual({...store.db.prepare('SELECT * FROM environment_observations WHERE observation_id=?').get(first.observation_id)},first);
  assert.deepEqual(state.observation(principal,first.observation_id),first);assert.deepEqual(state.observations(principal,ids.workspace),[first]);

@@ -19,9 +19,12 @@ export class BoundReads {
     requireThat((this.active.get(key)??0)<4,'read-concurrency-limit');
     this.active.set(key,(this.active.get(key)??0)+1);
     const provider=this.studio.provider;
-    let started=false;
+    let started=false,primary=null;
     try {
-      await provider.start(principal,{session_id,operation_id,argv:['python3','-I','-c',await worker,context.binding.target_root,JSON.stringify(payload)]},{retain:false});
+      try {await provider.start(principal,{session_id,operation_id,argv:['python3','-I','-c',await worker,context.binding.target_root,JSON.stringify(payload)]},{retain:false});}
+      // A lost start ACK means the worker MAY be running: the cleanup below
+      // must still attempt status/cancel/release instead of skipping it.
+      catch(error) {if(error.mutationMayHaveStarted) started=true; throw error;}
       started=true;
       const chunks=[];let bytes=0,cursor='0',exitCode;const deadline=Date.now()+20000;
       while(exitCode===undefined) {
@@ -39,7 +42,8 @@ export class BoundReads {
       const decoded=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)));
       requireThat(decoded.ok,decoded.error??'read-worker-failed');requireThat(exitCode===0,'read-worker-exit');
       return {...decoded.value,identity:this.identity(context),operation_id};
-    } finally {
+    } catch(error) {primary=error;throw error;}
+    finally {
       try {
         if(started) {
           const state=await provider.task(principal,'status',{session_id,operation_id});
@@ -48,7 +52,9 @@ export class BoundReads {
         }
       } catch(error) {
         this.studio.store.audit(principal,'read.cleanup',operation_id,'unknown',{code:error.code??'cleanup-failed'});
-        throw new StudioError('read-cleanup-unconfirmed');
+        // Cleanup failures are diagnostics once a real error is propagating:
+        // never mask the original cancellation/deadline/worker failure.
+        if(!primary) throw new StudioError('read-cleanup-unconfirmed');
       } finally {this.active.set(key,this.active.get(key)-1);}
     }
   }

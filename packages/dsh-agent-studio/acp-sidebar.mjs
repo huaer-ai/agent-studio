@@ -1,5 +1,17 @@
 // Serialized into both betterSidebar clients by the hash-checked projection.
 // Keep every helper inside this function: the browser receives AcpPanel.toString().
+const ACP_MESSAGES={
+ 'acp-policy-disabled':'ACP is not enabled for this session\'s policy — no task can start here.',
+ 'acp-task-active':'One task is already running — cancel it before starting another.',
+ 'acp-request-exists':'A task start is already being processed — wait a few seconds.',
+ 'acp-backend-not-configured':'This backend is not permitted for the current binding/policy.',
+ 'acp-task-deadline':'The task exceeded its deadline and was stopped.',
+ 'cancellation-unconfirmed':'Cancel may not have reached the CLI — check the task state.',
+ 'binding-not-ready':'This session\'s binding is stale — reconnect via Environments.',
+ 'stale-binding':'This session\'s binding is stale — reconnect via Environments.',
+ 'session-not-ready':'The session is not ready yet — reopen it via Environments.',
+ 'acp-credential-not-configured':'The backend credential is missing — configure it in credentials settings.',
+};
 export function AcpPanel({scope,visible,React,routeUrl}) {
   const h=React.createElement,sessionId=scope.sessionId;
   const [data,setData]=React.useState(null),[backend,setBackend]=React.useState(''),[prompt,setPrompt]=React.useState(''),[selected,setSelected]=React.useState(''),[journal,setJournal]=React.useState(null),[error,setError]=React.useState(''),[busyState,setBusy]=React.useState(null);
@@ -59,7 +71,7 @@ export function AcpPanel({scope,visible,React,routeUrl}) {
         setData({sessionId,epoch,session,binding,description,tasks:owned,controls:Array.isArray(controlsRead.status==='fulfilled'?controlsRead.value:null)?controlsRead.value:[],readiness,historyError:tasksRead.status==='rejected'?'Task history unavailable: '+tasksRead.reason.message:'',controlsError:controlsRead.status==='rejected'?'Decision history unavailable: '+controlsRead.reason.message:''});
         setJournal({sessionId,taskId:chosen?.task_id??'',events:eventRead[0]?.status==='fulfilled'?eventRead[0].value:[],error:eventRead[0]?.status==='rejected'?'Journal unavailable: '+eventRead[0].reason.message:''});
         setBackend(value=>description?.backends.some(row=>row.id===value)?value:description?.backends[0]?.id??'');setError('');
-      } catch(problem) {if(live()) {setJournal({sessionId,taskId:selectedRef.current,events:[],error:'Journal unavailable: '+problem.message});setError(problem.message);}}
+      } catch(problem) {if(live()) {setJournal({sessionId,taskId:selectedRef.current,events:[],error:'Journal unavailable: '+problem.message});setError(ACP_MESSAGES[problem.message]??problem.message);}}
       finally {if(live()) timer=setTimeout(refresh,1500);}
     };
     void refresh();return()=>{closed=true;controller.abort();clearTimeout(timer);};
@@ -81,7 +93,7 @@ export function AcpPanel({scope,visible,React,routeUrl}) {
       if(!live()) return;
       owner.current.selection++;selectedRef.current=task.task_id;setSelected(task.task_id);setJournal(null);setData(value=>value?.sessionId===sessionId?{...value,tasks:[...value.tasks.filter(row=>row.task_id!==task.task_id),task]}:value);
       if(kind==='start') setPrompt('');
-    } catch(problem) {if(live()) setError(problem.message+' · Check history before retrying; requests are never replayed.');}
+    } catch(problem) {const message=problem.message??String(problem);setError((ACP_MESSAGES[message]??message)+' · Check history before retrying; requests are never replayed.');}
     finally {if(live()) {busyRef.current=null;setBusy(null);}}
   }
   const frame={border:'1px solid color-mix(in srgb, currentColor 18%, transparent)',borderRadius:6,padding:12,minWidth:0};
@@ -135,9 +147,15 @@ export function AcpPanel({scope,visible,React,routeUrl}) {
     active&&h('button',{type:'button',onClick:()=>void mutate('cancel'),disabled:busy,style:button},'Cancel ACP task'),
     active&&h('div',{role:'status',style:frame},h('strong',null,'Running · '+active.state),h('div',null,pending.length?'Waiting for your decision in this session’s original '+(pending[0].kind==='approval'?'approval':'question')+' prompt.':'Streaming structured protocol updates…'),h('small',null,'CLI instance '+active.cli_instance_id)),
      h('section',{'aria-label':'ACP task history',style:{display:'flex',flexDirection:'column',gap:8}},h('h3',{style:{fontSize:13,margin:'0 0 2px'}},'Task history'),!view?.tasks.length&&h('p',{style:{opacity:.65}},'No ACP tasks in this session.'),...(view?.tasks??[]).map(task=>h('button',{key:task.task_id,type:'button','aria-pressed':chosen?.task_id===task.task_id,onClick:()=>{if(selectedRef.current!==task.task_id) {owner.current.selection++;selectedRef.current=task.task_id;setSelected(task.task_id);setJournal(null);}},style:{...button,width:'100%',textAlign:'left',borderLeftWidth:chosen?.task_id===task.task_id?3:1}},h('strong',null,task.state),h('span',{style:{display:'block',fontSize:11,fontFamily:'monospace',opacity:.75}},task.task_id),task.error_code&&h('span',{style:{display:'block',fontSize:11}},task.error_code))).reverse()),
-    chosen&&h('section',{style:frame,'aria-label':'Selected ACP task details'},
-      h('h3',{style:{fontSize:14,margin:'0 0 8px'}},'Selected task · '+chosen.state),
-      field('Task ID',chosen.task_id),field('Request ID',chosen.request_id),field('Session ID',chosen.session_id),field('Binding',chosen.binding_id+' · version '+chosen.version),field('Backend',chosen.backend_id+' · version '+chosen.backend_version),field('Protocol',chosen.protocol),field('CLI instance',chosen.cli_instance_id),field('CLI session',chosen.cli_session_id),field('Operation',chosen.operation_id),field('Run',chosen.run_id),field('Deadline',stamp(chosen.deadline_ms)),field('Status',chosen.state),field('Exit code',chosen.exit_code),field('Error code',chosen.error_code),
+     chosen&&h('section',{style:frame,'aria-label':'Selected ACP task details'},
+      h('h3',{style:{fontSize:14,margin:'0 0 8px'}},'Task details'),
+      h('div',{style:{display:'flex',flexWrap:'wrap',gap:6,marginBottom:8}},
+        h('span',{style:{fontSize:11,padding:'2px 8px',borderRadius:3,border:'1px solid currentColor',fontWeight:600}},chosen.state),
+        chosen.error_code&&h('span',{style:{fontSize:11,padding:'2px 8px',borderRadius:3,background:'var(--dsw-alias-state-error-primary,transparent)',color:'#fff',fontWeight:600}},chosen.error_code),
+        chosen.exit_code!=null&&h('span',{style:{fontSize:11,padding:'2px 8px',borderRadius:3,border:'1px solid currentColor'}},'exit '+chosen.exit_code)),
+      h('details',null,h('summary',{style:{cursor:'pointer',fontSize:11,opacity:.7}},'Identifiers'),h('div',{style:{marginTop:6}},
+        field('Task',chosen.task_id),field('Request',chosen.request_id),field('Session',chosen.session_id),field('Binding',chosen.binding_id+' · v'+chosen.version),field('Backend',chosen.backend_id+' · v'+chosen.backend_version),field('Protocol',chosen.protocol),field('CLI instance',chosen.cli_instance_id),field('CLI session',chosen.cli_session_id),field('Operation',chosen.operation_id),field('Run',chosen.run_id))),
+      field('Deadline',stamp(chosen.deadline_ms)),
       h('h4',null,'Original prompt'),original.warning?h('p',{role:'alert'},original.warning):Array.isArray(original.value)?original.value.map((part,i)=>h('pre',{key:i,style:{whiteSpace:'pre-wrap',wordBreak:'break-word'}},'Content '+(i+1)+' · '+(part?.type??'unknown')+'\n'+bounded(part?.type==='text'?part.text:part))):h('p',{role:'alert'},'Stored prompt has an unexpected shape.'),
       h('h4',null,'Final protocol result'),result.warning?h('p',{role:'alert'},result.warning):result.value==null?h('p',null,'No final protocol result recorded; status is '+chosen.state+'.'):h('div',null,field('stopReason',result.value?.stopReason),h('pre',{style:{whiteSpace:'pre-wrap',wordBreak:'break-word'}},bounded(result.value))),
       h('details',null,h('summary',null,'CLI launch identity'),identity.warning?h('p',{role:'alert'},identity.warning):h('pre',{style:{whiteSpace:'pre-wrap',wordBreak:'break-word'}},identity.value==null?'Identity not yet confirmed.':bounded(identity.value)))),

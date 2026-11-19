@@ -11,7 +11,7 @@ import {runT204} from './t204.remote.acceptance.mjs';
 import {runT205} from './t205.remote.prereq.mjs';
 import {WORKSPACE_ID, assertBindingIds, bindingOptions, sha} from './acceptance-contracts.mjs';
 
-const ids = Object.freeze({session_id: 'offline-session', binding_id: 'offline-binding', environment_id: 'offline-environment', workspace_id: 'offline-workspace', version: 5, target_root: '/workspace/offline-binding-v5'});
+const ids = Object.freeze({session_id: 'offline-session', binding_id: 'offline-binding', environment_id: 'offline-environment', workspace_id: 'offline-workspace', coder_workspace_id: WORKSPACE_ID, version: 5, target_root: '/workspace/offline-binding-v5'});
 const channel = Object.freeze({connected: true, binding_id: ids.binding_id, version: ids.version, target_root: ids.target_root, channel_id: 'offline-channel', helper_session_id: 'offline-helper-session'});
 const identity = Object.freeze({...ids, kind: 'remote', provider: 'coder-helper', generation: 'offline-generation'});
 const copy = value => structuredClone(value);
@@ -206,7 +206,10 @@ function taskFixture(options = {}) {
       cursors.set(input.operation_id, next);
       const exited = input.operation_id === commandId && !options.commandRunning;
       if (exited) operations.get(commandId).state = 'completed';
-      return {chunks: previous === '0' ? [{seq: '1', stream: options.stderrMarker ? 'stderr' : 'stdout', data: Buffer.from(text).toString('base64')}] : [], nextSeq: next, truncated: options.truncated === true, exited, exitCode: options.commandExit ?? 0};
+      // The real product tags PTY chunks stream:'pty' (the helper's master-fd
+      // reader); only command operations use stdout/stderr.
+      const stream = input.operation_id === commandId ? (options.stderrMarker ? 'stderr' : 'stdout') : 'pty';
+      return {chunks: previous === '0' ? [{seq: '1', stream, data: Buffer.from(text).toString('base64')}] : [], nextSeq: next, truncated: options.truncated === true, exited, exitCode: options.commandExit ?? 0};
     }
     if (method === 'task.cancel') {
       if (input.operation_id === ptyId) ptyStopped = !options.cancelStillRunning;

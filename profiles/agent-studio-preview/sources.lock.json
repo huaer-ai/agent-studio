@@ -1,148 +1,166 @@
 {
-  "sdk": {"package": "@deepseek-ai/dsh", "version": "0.2.1-rc.5"},
-  "gateway": {
-    "package": "@deepseek-ai/dsh-api-gateway", "version": "0.2.1-rc.5",
-    "source": "lib/index.js", "sha256": "4fbe460fec585ebc2cf2887261f6c33f024081a539d9fb5d6557a9002324b23f",
-    "license": "MIT; Copyright (c) 2026 DeepSeek",
-    "files": {
-      "package.json": "3725d68f7996e6011101133b3b4e57bbf7d8e10ad6c4c212728a4c64e3eff3d7",
-      "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
-      "lib/client.browser.js": "3043de82334846a3a5654b7317830c5403f90e9aeca692d3c15e30e01d16505d",
-      "lib/client.node.js": "aca973689c3ee34524c8bd7de9c901f5a839e29bc15d4816a6dc5e2fb0e64e9f"
-    },
-    "change": "Add guardGateway import and await immediately after validateArguments, before owner bypass/receiver/lookup. Select its optional bound-session UI adapter instead of the stock method. D05 additionally guards the original reverse-event ID mint and authenticated reply seams for durable one-time approvals/questions; missing/late pending replies fail explicitly. All other bytes unchanged. Original manifest and precompiled clients retained."
+ "sdk": {
+  "package": "@deepseek-ai/dsh",
+  "version": "0.2.2-rc.3",
+  "change": "Upgraded @deepseek-ai/dsh 0.2.1-rc.5 -> 0.2.2-rc.3 (npm install into the fresh prefix; hoisted dependency tree mirrored into the SDK node_modules via symlinks \u2014 rebuild after every npm install)."
+ },
+ "gateway": {
+  "package": "@deepseek-ai/dsh-api-gateway",
+  "version": "0.2.2-rc.3",
+  "source": "lib/index.js",
+  "sha256": "91abae7edfaa2bf3154680829e77b1f341aa01ba9094795aa70b96ff3e15f52b",
+  "license": "MIT; Copyright (c) 2026 DeepSeek",
+  "files": {
+   "package.json": "08f9a65eeb239b61bc27ed9762347a8f96a6a2b3adb5d9d72c48a2588187ab59",
+   "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+   "lib/client.browser.js": "3b505de5bca1cd96de580895ce752384e572eb4ffefbe1684f0c65b1c6ade7c8",
+   "lib/client.node.js": "3cc1952120444b6853ace5f928983b9d64adf1ad1b6a692e33f3b89c3b0c8a43"
   },
-  "sidebar": {
-    "package": "dsh-better-sidebar", "version": "0.28.2",
-    "source": "https://github.com/omdsh-dev/DSH-better-sidebar",
-    "license": "MIT; Copyright (c) 2026 dsh-external",
-    "change": "Verify all original bytes before projection. Keep installed upstream unchanged. Rename original lib/index.js to upstream-host.js; use the scoped Host admission facade. Apply scripts/dev/sidebar-projection.mjs only to private client.js, client-registry.js, client-editor.js and client-terminal.js (identity-bound recovery panel and fail-closed input gate): bounded search labels/scope, snapshot references, read-only Git controls, exact empty diff side, editor binding-typed local/remote polling/conflict. Record projected hashes in private projection.json. No dependency installation or client rebuild.",
-    "files": {
-      "package.json": "5f78a2cb9cd70515fe575b46a01e4c2c9e4e4f21e58e43a0d9b0c6f972f9974c",
-      "cordis.patch.yml": "ec25fc02f0d283e913014bb2cbdef92a17ea360c92f2503d5104b4f8f5e7c064",
-      "LICENSE": "f4d265194e0824721af0592462a71fe750c04db3565c23c5d6c65fdee25fb4b0",
-      "icon.svg": "06dc6d2d1ae8bafcea1897662f61e0af14c37d77317ae2fb77fbc1b864a6a8a1",
-      "lib/client-editor.js": "033dff0c94a9a854794fd610188441be33460ecc736fedbdbb71ddb8c4a1cd49",
-      "lib/client-locale.js": "68d1819a6040c1eb5954d97fd234940ad0389e1bec7985a61a0cbb0eae79553c",
-      "lib/client-mermaid.js": "33b971e644ff82c83017260868369bf6881ba986b6c600695250d82782f70d16",
-      "lib/client-registry.js": "17a5e59e2b0ed1a6192fedce462944039acfc2498d4652ecb4855e0995560cd1",
-      "lib/client-terminal.js": "c539038d5897df17c5713e8a6d7c91130bbb3744f546059d018b34c710e4b4bc",
-      "lib/client.js": "dd93b4563f6fe3d384c0e8270fcf76656398ae358d18316a91aae4046bdf2432",
-      "lib/index.js": "871e8d02a7b37ea487308d8516d839d51fedfe46f1c3ed50d99435acc984c7e1",
-      "locale/en.json": "6b9d1ffb3c4cf70436fbe4ae15df7d6ccb1908375602db452573f975176f8b45",
-      "locale/zh.json": "2a12195111442a74fa98de0cdedd54b2c3a076a37d0c542560a716628f087f5c"
-    }
-  },
-  "native_terminal": {
-    "package": "@deepseek-ai/dsh-client-ui-sidebar-terminal", "version": "0.2.1-rc.5",
-    "stock_plugin_id": "ui-sidebar-terminal",
-    "stock_patch": {"file": "@deepseek-ai/dsh-web-app/cordis.patch.yml", "sha256": "cdceb423fc34c31ceb9c47ef2117a88eeda6fd9cc21f94d58cfd21e7c3e035de"},
-    "change": "SDK and native UI versions are independent, upgradeable compatibility baselines. Each upgrade refreshes reviewed source hashes and runs projection regressions rather than requiring the historical SDK release. Disable its stock plugin and insert the profile-local native-terminal/lib/index.js. Preserve manifest, host, client factory, locales, license, documentation and type declarations byte-for-byte. Project only the exact TerminalBody in lib/client.terminal.js with RecoveryPanel and identity-bound writable gating. Native model.sessionId/model.id retain the original operation, frame ACKs and lifetime; no command/input/approval replay. Never write inside the SDK namespace symlink.",
-    "files": {
-      "package.json": "15889ac4414150f121a06b77bdb8edc21cfb10417bdfa0ef6139ae3734d9f455",
-      "lib/index.js": "816de42ccab6e02df23cc8a40f6daba171bca0c861b860c7539e7a3adeeb1147",
-      "lib/client.js": "999adc8712854da63dd62944c51af1bf57fd9bdfcb65e7ad0d8c196f6e979b73",
-      "lib/client.terminal.js": "0821b155ce820424ff788474fedea3e6f606d95cea6ebe03b580660e7701eb6f",
-      "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
-      "README.i18n.yaml": "dfe4d19e2803b4a9a4a0fa5864297d382d1514d743d4a7af5176ac4d3b70091a",
-      "README.md": "d3283902c734550309ea52dace3bdc0af551e5a22c37c747de277dc5c36d7e33",
-      "README.zh.md": "58b375dd526f67ca239b5d5981a40d6e609d786194bc7934343f03575e1dbd3e",
-      "lib/types/index.d.ts": "4535a2128009f5b8852f65440a4e1be121a70fdb0080f02d927ab9cf6eb22996",
-      "lib/types/client/face.d.ts": "98d211c2fa3a9780fa35db8672a7ccae1d23296ee369ae1d3f5e7103d589d13c",
-      "lib/types/client/index.d.ts": "086c66a63e745c22de266a8aab8bbcf9e32a730f989aea1f875f3d04eeb4cd29",
-      "lib/types/client/LazyTerminalBody.d.ts": "c6ebd53332b36956fd4efcee327d2ea03d1c24be6731b25fc084fdcefb91ae5c",
-      "lib/types/client/locales.d.ts": "dc5871da2ae7ab4a6f154f437b48a317c8cd0d76a3709a327831a79c1be8e7a0",
-      "lib/types/client/terminal-cursor.d.ts": "e37fdcec33c86c759d615be29243a2801d2f0e6f03fa0f40be638e69eedfba4b",
-      "lib/types/client/terminal-theme.d.ts": "ed749dc2e6c54c9003b5e5743ccc58a51e4d1fb8ce37d2e47fc120502c5854de",
-      "lib/types/client/terminal.d.ts": "1e0f377a0cfcd903bd7bfc6e0c43ad919836222795b7d55dd936ebbe2cce54fb",
-      "lib/types/client/TerminalCleanup.d.ts": "e9b687783e72234cba2d1951eeccf441164b6fa6145d65994fc2607192ea08a7",
-      "lib/types/client/TerminalGuide.d.ts": "530c01d8629d66e59fcc21b2a089b3f1e9e46742c9f754cea163aafe4e482947",
-      "lib/types/client/TerminalIcon.d.ts": "339fd19eaf5b010fbeea30afc42da633ef4d983465e304fb48836fcebc34bfc2",
-      "lib/types/client/TerminalRecovery.d.ts": "fafe82f0a1f16f7cdeffddbf68114ffc0f402b7055aa219c60793f0f49438783",
-      "lib/types/client/TerminalTitle.d.ts": "0682c52c6d6efd5a9ef95fbcb600976c675867bcea687ae3433f69f662a2af08",
-      "locale/en.json": "9c64c05e7d558c87fecda1ef1a813560da21cfafc926bbdd13641dc8cf0bf2f4",
-      "locale/zh.json": "104a3df8003db2fb3c976294445c46fc17a640fa5f5c3c4c0da3c6a3f1317719"
-    }
-  },
-  "local_sdk": {
-    "change": "Installed local providers and Linux PTY bytes, verified before private deployment; no global changes or dependency installation.",
-    "files": {
-      "@deepseek-ai/dsh-fs-local/package.json": "5941249f520d7f2fe8dfd71db707303723d197431da88eb837a5e00ddb718574",
-      "@deepseek-ai/dsh-fs-local/lib/index.js": "63fbb41d2c33e07111884b798be507e68c2752acab8249c821c20ade436e894f",
-      "@deepseek-ai/dsh-subprocess-local/package.json": "9939c33f156b21f11bdd49e3aa959157e1538fd1acfa634b4c7f53565ff5c75d",
-      "@deepseek-ai/dsh-subprocess-local/lib/index.js": "2964d94d6aa735f79e5cd5f54035a9d73b371e8060dda7e3bf666593428c04f4",
-      "@deepseek-ai/dsh-subprocess-local/lib/runner-launch-B2zsQ1Dz.js": "6df08adc4a27f278878a5f4cde8b551b51e647b922ac7d6591fd62d272ced153",
-      "@deepseek-ai/dsh-subprocess-local/lib/output.js": "4f77ef6da608d36df168c99177e9b527e7145df1418845eba567635e64a4c2a3",
-      "@deepseek-ai/dsh-subprocess/lib/index.js": "0ea9e95a73639f9e69b48aa48f373f34881adffa2ee2ac2acd4702728da9592b",
-      "node-pty/package.json": "f4a19bbc7cf4c2e35c081e6a18a3d11d21c54c2f3cc25bfe48142742a781b71d",
-      "node-pty/lib/index.js": "17e79806518ab350cd7d729dcc94154c5d770ea03e38e53684c5a8618065f99c",
-      "node-pty/lib/unixTerminal.js": "63b605fb25c4e6d237493cd1799b01a8d880d89c78850108aae1853d04b4cdf0",
-      "node-pty/lib/terminal.js": "771f5388103c3eb7bc698b589f41c08f06044d96de609eec45c9a79e4ee4fc00",
-      "node-pty/lib/utils.js": "807bc62c8b702377d591136862309718ba48fb2b9eca54f4b25fbe43838c8fc6",
-      "node-pty/lib/eventEmitter2.js": "f1c14613aa90c10def4ca7238329270871997eb26f919f7074dc25533e3e75dd",
-      "node-pty/prebuilds/linux-x64/pty.node": "123792d8f22f36d519b21dfb6f4b716f9b18b9e579085ea2840d0773d88d35fd"
-    }
-  },
-  "model_sdk": {
-    "change": "D05 reuses these installed native model/settings/credential/Agent/tool/approval/question services and original UI without changing upstream bytes. Explicit route and bound-tool guards live in the private Studio composition.",
-    "files": {
-      "@deepseek-ai/dsh-settings/lib/index.js": "9432b872597b7a31473072eb38a55979ab23375c76bd1d86d751388a692a0136",
-      "@deepseek-ai/dsh-credentials/lib/index.js": "1b6afdb04e966285e0732eb766eb0a12f3f9c0821c8caacfd192ce1ac88bee7a",
-      "@deepseek-ai/dsh-api-settings-controller/lib/index.js": "9c92e35d80b2b59d08e38cafe8ff9896d96f6e82cc3be4b0e7ead21432e94e1a",
-      "@deepseek-ai/dsh-api-session-controller/lib/index.js": "a9801acb577b03053c5d5a3191ff555c5f1d791d0acddec113bea4511e33b386",
-      "@deepseek-ai/dsh-llm/lib/index.js": "d18d8ae4c8d961e628708c1e4698e09716a0ebb80e55a672e0bde1029bec1155",
-      "@deepseek-ai/dsh-llm-pi-ai/lib/index.js": "99b5c20830a52f69641df8a18a39206079b0c725201958cce2c4a934f1d4f7cd",
-      "@deepseek-ai/dsh-agent/lib/index.js": "7b59cf82c2784c25bdce4e3e24e5e5303b02b9f1003efacf50255492d17baf8b",
-      "@deepseek-ai/dsh-agent-loop/lib/index.js": "cf57e3ecd487ac5c2553455aaa5cef2c6fb41e6bd61be5aa455675d1d7193033",
-      "@deepseek-ai/dsh-tools/lib/index.js": "1e53932e7c4213ea24a7d87f06960b7a7702cb21f8a5741c97242b4a470a442a",
-      "@deepseek-ai/dsh-tool-fs/lib/index.js": "b11d3fa50b9042019a91cc38a6abe35d74ed651374278f95e60b42734e079df1",
-      "@deepseek-ai/dsh-tool-bash/lib/index.js": "a1215d7bcaf82c0755be48321ef6bb45075f1cb33296d6263009e9d10fd596f6",
-      "@deepseek-ai/dsh-tool-ask-user/lib/index.js": "1db15abff879ad09bfc64c0edaa764f5dc773d43c09fb05dea4eb44a1e274268",
-      "@deepseek-ai/dsh-user-approval/lib/index.js": "6a5ad1ba3c3dc3abbbae52e6c8c4463970ee0c1c8988cebb0d5cf2acd17ee90b",
-      "@deepseek-ai/dsh-user-questions/lib/index.js": "e1c51afac2e31be8593c6426976e5f31dbe2a709b85ae1ea43ed406146f54265",
-      "@deepseek-ai/dsh-api-remotes/lib/index.js": "2e7068e388541ca63648727a6659bdf24f3a0d1d90f5ef54959787285370a218",
-      "@deepseek-ai/dsh-shell-env/lib/index.js": "82b1e6663968307a387fd7f300ff9db5e3c1ff707b32953da82c3dfa12024364",
-      "@deepseek-ai/dsh-agent-default-model/lib/index.js": "3685a0d4665007cfd377f6555a2a0eeea061cd9e7eb87102430771858ac0bbcb",
-      "@deepseek-ai/dsh-client-ui-model-selection/lib/client.js": "18f6e74e203d50f66c8e30552d52e070d06941514cb0e72b149683c092a3ba2a",
-      "@deepseek-ai/dsh-client-ui-settings-models/lib/client.js": "190498e15358bcd3fe6810fe6368023a20b0403e3ea493bc979eca9bdb593b28",
-      "@deepseek-ai/dsh-client-ui-approval/lib/client.js": "d5ae6ff6ebdef5bfa1ef76e3c10024095ed5b6c51ce793abb9e8af3781a9eae4",
-      "@deepseek-ai/dsh-client-ui-user-questions/lib/client.js": "78e1ae223b1577acf121de4fc336bce664175b63d7ca3820c46a16d0c6b931c6",
-      "@deepseek-ai/dsh-client-ui-conversation/lib/client.js": "cfbd9fd95b0509f7c93a22a62a67ebc10481c8eda611704ea50c2e195b9a5a69"
-    }
-  },
-  "acp_sdk": {
-    "version": "1.4.0",
-    "change": "D06 installed ACP v1 client and NDJSON runtime; no upstream modification or dependency installation.",
-    "files": {
-      "@agentclientprotocol/sdk/package.json": "89bbcd7a71a3cd6e94b7096ef1f239dda62b5fb8aef840d3475af3fbfff3a955",
-      "@agentclientprotocol/sdk/dist/acp.js": "cc717d74b018c1fe3e1e53e31ff6355ccf52e729e753666051bda42499be7b9f",
-      "@agentclientprotocol/sdk/dist/jsonrpc.js": "1f322c9397c55282710f22f7bf0163f04b084efa6f1b108d3a2fb040426022a7",
-      "@agentclientprotocol/sdk/dist/stream.js": "042e7b09f1d1d7485c75777fbc8f864f68f76e5b3c30aeb51d60dd5d4db86ab3",
-      "@agentclientprotocol/sdk/dist/line-buffer.js": "78002508f23baee1b013ca5dc68acaa2bcde1e0b96e8f06ddf2828623eb0acb8",
-      "@agentclientprotocol/sdk/dist/schema/guards.gen.js": "7e706751f22e6a82165f813705aabc8e4a65351541397487e4b55cac62a88f46",
-      "@agentclientprotocol/sdk/dist/schema/index.js": "e855a3f9b5f8e7de952410f7b048393a16650e096ec7e51fbfef5902bd37bc06",
-      "@agentclientprotocol/sdk/dist/schema/zod.gen.js": "d94a98fab1fd126fa82e6e8e6c2eda6756b516bd5df42dbaaad1b9e9c22f5239",
-      "@agentclientprotocol/sdk/dist/schema-deserialize.js": "1fd2240595b8d813993f08f5816b7503f1acea8acec4186d86cb3b674e101c05"
-    }
-  },
-  "remote_helper": {
-    "package": "dsh-ssh-remote", "version": "0.13.3",
-    "source": "artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote",
-    "helper_sha256": "c853353b330d790813fdd2a2d641c9a4738c6b96f50b53c2f4aa53acec31901f",
-    "change": "Import only the fixed installer, SSH argument builder and raw RPC client; never apply the candidate bundle or runtime router. Central broker supplies same-process identity-gated transport and stable binding-version HOME.",
-    "files": {
-      "package.json": "00db8eee00e55f6191a35080cfa89c9e3bf088e432ec901d73ed98d295ecc892",
-      "LICENSE": "3257c2b0cbfea80481c2580ae1f516774c031a602a3791981d7f2871ea6b4a0e",
-      "lib/ssh-command.js": "c6d0ce876a2cfca5b2a7aff20ec2529535c21d9fc43239e2c56addf245fd6237",
-      "lib/helper/connection-error.js": "c2ede4c4bdf0cd0887f389a32191bb719274afa5c50df50292182ae8cf454cd0",
-      "lib/helper/framing.js": "ceb84a1eeeba7eb8802d1d517000aba979c9b3bfe7e7ca61e30b31d474586f67",
-      "lib/helper/installer.js": "84a4e0d8e5bbb7af9c81b996cbeb547b309de3f6e40fa50f2ba40625742cebfb",
-      "lib/helper/manager.js": "434ff4d022982773c4b573adee0a68ce5bef26bb86041e4c1037e813953bd052",
-      "lib/helper/protocol.js": "8bcd50961cca7e0f357518698433410c867e51a83d67fc713d1d9642afd9fc5c",
-      "lib/helper/rpc-client.js": "fbf651e00d69242eed8f5d200ccff4808a166494b1b2a68a1e2e661a3e118087",
-      "helper/dsh_remote_helper.py": "22fd97f5675b3d7af1cf3beeeb16f64b50bb85a3f3456364b45c02bc7c84aa28",
-      "helper/dsh_terminal_state.py": "7af0cd722a05f2712207c8094ecd881a351e37b6a477d0ef107c97a295afef6a",
-      "helper/dsh_transfer.py": "f585f76701f787915a3b619768717764a33c7c77b38c52065370778eca2c6caf"
-    }
+  "change": "Upgraded with the dsh 0.2.2-rc.3 release."
+ },
+ "sidebar": {
+  "package": "dsh-better-sidebar",
+  "version": "0.32.1",
+  "source": "https://github.com/omdsh-dev/DSH-better-sidebar",
+  "license": "MIT; Copyright (c) 2026 dsh-external",
+  "change": "Upgraded dsh-better-sidebar 0.28.2 -> 0.32.1 (--legacy-peer-deps; requires dsh >=0.2.2-rc.2; projection seams re-aligned to the new bundles).",
+  "files": {
+   "package.json": "75370decc519655d9a480997400516f2c30400f4e69f112211404e32b273332d",
+   "cordis.patch.yml": "ec25fc02f0d283e913014bb2cbdef92a17ea360c92f2503d5104b4f8f5e7c064",
+   "LICENSE": "f4d265194e0824721af0592462a71fe750c04db3565c23c5d6c65fdee25fb4b0",
+   "icon.svg": "06dc6d2d1ae8bafcea1897662f61e0af14c37d77317ae2fb77fbc1b864a6a8a1",
+   "lib/client-editor.js": "6b1eba20520aa067ad23db343bd442144fa0005c7910c591889b63fdc926d3d2",
+   "lib/client-locale.js": "ccb942792d3bd4dd46946fdcce133667289ba91c8d5fab3d231a6b4bc3810af3",
+   "lib/client-mermaid.js": "97c0540641359443ba6d27b5b76a53056e8b30ffbc19ee1d67da6648179d64e2",
+   "lib/client-registry.js": "c2e9fbfe5e8bdfa480242aeb6d8921e22cf6df52725e768b3f9d745c7ee36e7f",
+   "lib/client-terminal.js": "f173e271873ba4c0dd546063b88f0e96ba5a4bdc3cbae7f018f520a5033b6173",
+   "lib/client.js": "c5f6a461ce092fc6fc9cba0b04fa51e4504d8d44b1e1023858c64b1f696272fd",
+   "lib/index.js": "7363c97d272f8a1d07b8bd28d9f12d36c06c91c90a6e74a7973bde13576b8553",
+   "locale/en.json": "18a4bec37b417bb81348fd39cb69aaba0a7308032041da959d9c38b97a66716e",
+   "locale/zh.json": "34f611a83fe544171a2c846edd8178a0fde9393f95b7929b5ad2744bd6e7b065"
   }
+ },
+ "native_terminal": {
+  "package": "@deepseek-ai/dsh-client-ui-sidebar-terminal",
+  "version": "0.2.2-rc.3",
+  "stock_plugin_id": "ui-sidebar-terminal",
+  "stock_patch": {
+   "file": "@deepseek-ai/dsh-web-app/cordis.patch.yml",
+   "sha256": "58dffac57b73cd06b84fb81e6adcfcf3ba7175952e607c0753b5535712388afe"
+  },
+  "change": "Upgraded with the dsh 0.2.2-rc.3 release; stock patch re-anchored.",
+  "files": {
+   "package.json": "fda4bee2ec4694c81da7e419fc6189cee535a665e779e8760374f599681affc2",
+   "lib/index.js": "816de42ccab6e02df23cc8a40f6daba171bca0c861b860c7539e7a3adeeb1147",
+   "lib/client.js": "bd67f2bb0ccd39d28f8446f5c85f6d8278b46175e1b8fb87ac0c4dcfe3083b88",
+   "lib/client.terminal.js": "2be290626ce062b27929c15a7b1994e08fc4dabb5bf7e500fe8848045b1d865d",
+   "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+   "README.i18n.yaml": "da50cf450f981a81af0357371962acb7a689a7b7c9e76d53a6826180d8aadf83",
+   "README.md": "9ca3d66de129e0084785301749f17b54821e95357188058335989c10b99d403d",
+   "README.zh.md": "ed515f171a16ff856c1b5b924e0dbfb4a4653061642c80aecf0f499debc96fac",
+   "lib/types/index.d.ts": "4535a2128009f5b8852f65440a4e1be121a70fdb0080f02d927ab9cf6eb22996",
+   "lib/types/client/face.d.ts": "98d211c2fa3a9780fa35db8672a7ccae1d23296ee369ae1d3f5e7103d589d13c",
+   "lib/types/client/index.d.ts": "086c66a63e745c22de266a8aab8bbcf9e32a730f989aea1f875f3d04eeb4cd29",
+   "lib/types/client/LazyTerminalBody.d.ts": "c6ebd53332b36956fd4efcee327d2ea03d1c24be6731b25fc084fdcefb91ae5c",
+   "lib/types/client/locales.d.ts": "cd836db8a4424cc39fb7ca4943e63deee15238547eb091ed6156cc4051d77aa8",
+   "lib/types/client/terminal-cursor.d.ts": "e37fdcec33c86c759d615be29243a2801d2f0e6f03fa0f40be638e69eedfba4b",
+   "lib/types/client/terminal-theme.d.ts": "ed749dc2e6c54c9003b5e5743ccc58a51e4d1fb8ce37d2e47fc120502c5854de",
+   "lib/types/client/terminal.d.ts": "1e0f377a0cfcd903bd7bfc6e0c43ad919836222795b7d55dd936ebbe2cce54fb",
+   "lib/types/client/TerminalCleanup.d.ts": "e9b687783e72234cba2d1951eeccf441164b6fa6145d65994fc2607192ea08a7",
+   "lib/types/client/TerminalGuide.d.ts": "530c01d8629d66e59fcc21b2a089b3f1e9e46742c9f754cea163aafe4e482947",
+   "lib/types/client/TerminalIcon.d.ts": "339fd19eaf5b010fbeea30afc42da633ef4d983465e304fb48836fcebc34bfc2",
+   "lib/types/client/TerminalRecovery.d.ts": "fafe82f0a1f16f7cdeffddbf68114ffc0f402b7055aa219c60793f0f49438783",
+   "lib/types/client/TerminalTitle.d.ts": "0682c52c6d6efd5a9ef95fbcb600976c675867bcea687ae3433f69f662a2af08",
+   "locale/en.json": "9c64c05e7d558c87fecda1ef1a813560da21cfafc926bbdd13641dc8cf0bf2f4",
+   "locale/zh.json": "104a3df8003db2fb3c976294445c46fc17a640fa5f5c3c4c0da3c6a3f1317719"
+  }
+ },
+ "local_sdk": {
+  "change": "Hashed build artifact names migrated (runner-launch-CKTiL8M8.js).",
+  "files": {
+   "@deepseek-ai/dsh-fs-local/package.json": "dbee266e09c213519364dcae13e4073a024e701c09cf00ecff7876f702610087",
+   "@deepseek-ai/dsh-fs-local/lib/index.js": "610a3ba3658e55adaa3d8d21e017eb6787860adf317e889fb361e8802c8f5a13",
+   "@deepseek-ai/dsh-subprocess-local/package.json": "21ef87354d3070c226aa4167da2a8f0d6d4abdecfdb3f5c1d0088f25a2619910",
+   "@deepseek-ai/dsh-subprocess-local/lib/index.js": "152b009a77e0b5f846af5a86b25a35346c9aca5f380c82054a35bde722500752",
+   "@deepseek-ai/dsh-subprocess-local/lib/output.js": "4f77ef6da608d36df168c99177e9b527e7145df1418845eba567635e64a4c2a3",
+   "@deepseek-ai/dsh-subprocess/lib/index.js": "04ae23eb9704bb8b5a36793e14b3446ab2cb7341ff2f52cde6a54e732361e680",
+   "node-pty/package.json": "f4a19bbc7cf4c2e35c081e6a18a3d11d21c54c2f3cc25bfe48142742a781b71d",
+   "node-pty/lib/index.js": "17e79806518ab350cd7d729dcc94154c5d770ea03e38e53684c5a8618065f99c",
+   "node-pty/lib/unixTerminal.js": "63b605fb25c4e6d237493cd1799b01a8d880d89c78850108aae1853d04b4cdf0",
+   "node-pty/lib/terminal.js": "771f5388103c3eb7bc698b589f41c08f06044d96de609eec45c9a79e4ee4fc00",
+   "node-pty/lib/utils.js": "807bc62c8b702377d591136862309718ba48fb2b9eca54f4b25fbe43838c8fc6",
+   "node-pty/lib/eventEmitter2.js": "f1c14613aa90c10def4ca7238329270871997eb26f919f7074dc25533e3e75dd",
+   "node-pty/prebuilds/linux-x64/pty.node": "123792d8f22f36d519b21dfb6f4b716f9b18b9e579085ea2840d0773d88d35fd",
+   "@deepseek-ai/dsh-subprocess-local/lib/runner-launch-CKTiL8M8.js": "a6f39eb3036497c1b3add94cf5eba0eb0c4f94689059fb98788de9bbc0fee0da"
+  }
+ },
+ "model_sdk": {
+  "change": "D05 reuses these installed native model/settings/credential/Agent/tool/approval/question services and original UI without changing upstream bytes. Explicit route and bound-tool guards live in the private Studio composition.",
+  "files": {
+   "@deepseek-ai/dsh-settings/lib/index.js": "041a2682ed77a7025ceb9bf659b80db8b788c338cd1aa644f0bcc6bc122a4091",
+   "@deepseek-ai/dsh-credentials/lib/index.js": "25d58f8f7fb976e3e486837345f7641f9e9aec33934ee1586f49fd2c13bfd93a",
+   "@deepseek-ai/dsh-api-settings-controller/lib/index.js": "36204d6b456997563cf6e5026589b67fa71707c5db35caf708fbb35ccee3dea1",
+   "@deepseek-ai/dsh-api-session-controller/lib/index.js": "c6ce8f8014d943c8f2dceaf7a9b184a56b2de757de6097938646549d2d2a9087",
+   "@deepseek-ai/dsh-llm/lib/index.js": "6384b5f1e21404e997a41a31a22a079c9533f2ddc1ffd9148e684884ff62eb74",
+   "@deepseek-ai/dsh-llm-pi-ai/lib/index.js": "e956da3d7300e1426e13e14f47e6f981dd1ca345633a406568ee5058ad93e9d8",
+   "@deepseek-ai/dsh-agent/lib/index.js": "bc2a39dea1174c2b2dc0641f08094f840d3a1e414bef42ac93c945f7235d7ead",
+   "@deepseek-ai/dsh-agent-loop/lib/index.js": "f09f60814d4e96a880f41b9fc3832f33c56a28f954f48810d8439ce83ad6ffa8",
+   "@deepseek-ai/dsh-tools/lib/index.js": "bf71a6ce1e95c5dfba06be7f69827bab19c5d2d9cf272875d92013ba2a8dadb0",
+   "@deepseek-ai/dsh-tool-fs/lib/index.js": "f27783bf0d89391ed775b65df47acb6b52adf526f4b9d849a0eeb3937a80d6c1",
+   "@deepseek-ai/dsh-tool-bash/lib/index.js": "8fb836a65eb633f85aa8b1b079fb306866e597fe8f4987c2205b5c4482df57de",
+   "@deepseek-ai/dsh-tool-ask-user/lib/index.js": "bd67c94dcecde5c8c0211a5f347fd28ae9c650d631a5d7f4d6f285dd13250438",
+   "@deepseek-ai/dsh-user-approval/lib/index.js": "45b7c170b6897f15a338037b1951997a1b99018c30b5fc95f7e08ad798075be2",
+   "@deepseek-ai/dsh-user-questions/lib/index.js": "6defa855fe9194ae518991001c4f4c9a8dab0364d999586e73177435abe33137",
+   "@deepseek-ai/dsh-api-remotes/lib/index.js": "44315170905d12db840659d5e31586d0749d62bff0d5258c6c8a6590bad46816",
+   "@deepseek-ai/dsh-shell-env/lib/index.js": "47028c8ca515b5d31989ac269d2051c9f63250d64573b1b6a70e00c3304ec047",
+   "@deepseek-ai/dsh-agent-default-model/lib/index.js": "3685a0d4665007cfd377f6555a2a0eeea061cd9e7eb87102430771858ac0bbcb",
+   "@deepseek-ai/dsh-client-ui-model-selection/lib/client.js": "92284b7f585e8252e29b8079279ef8d8584a710592498cc9e1f85133e0d2da05",
+   "@deepseek-ai/dsh-client-ui-settings-models/lib/client.js": "74b45c32a08a6aa367be684bf89212e0a3b7a2c3de1cc95ccbfe82045533ae31",
+   "@deepseek-ai/dsh-client-ui-approval/lib/client.js": "9cd766f228ddaf7ed5831886c6bb96069644325db24058adf9c4d6a6cc6a3fec",
+   "@deepseek-ai/dsh-client-ui-user-questions/lib/client.js": "596df090df5f06f4c572ea0a1a8b60a63c4bbd67b20fe3e633f61f8617cec758",
+   "@deepseek-ai/dsh-client-ui-conversation/lib/client.js": "3d166eab312749bf8c528dd7d26d95340df75a27fec668b3510e4558fe9b343b"
+  }
+ },
+ "acp_sdk": {
+  "version": "1.4.0",
+  "change": "ACP SDK 1.4.0 unchanged (path resolution migrated to the hoisted layout via mirror symlinks).",
+  "files": {
+   "@agentclientprotocol/sdk/package.json": "89bbcd7a71a3cd6e94b7096ef1f239dda62b5fb8aef840d3475af3fbfff3a955",
+   "@agentclientprotocol/sdk/dist/acp.js": "cc717d74b018c1fe3e1e53e31ff6355ccf52e729e753666051bda42499be7b9f",
+   "@agentclientprotocol/sdk/dist/jsonrpc.js": "1f322c9397c55282710f22f7bf0163f04b084efa6f1b108d3a2fb040426022a7",
+   "@agentclientprotocol/sdk/dist/stream.js": "042e7b09f1d1d7485c75777fbc8f864f68f76e5b3c30aeb51d60dd5d4db86ab3",
+   "@agentclientprotocol/sdk/dist/line-buffer.js": "78002508f23baee1b013ca5dc68acaa2bcde1e0b96e8f06ddf2828623eb0acb8",
+   "@agentclientprotocol/sdk/dist/schema/guards.gen.js": "7e706751f22e6a82165f813705aabc8e4a65351541397487e4b55cac62a88f46",
+   "@agentclientprotocol/sdk/dist/schema/index.js": "e855a3f9b5f8e7de952410f7b048393a16650e096ec7e51fbfef5902bd37bc06",
+   "@agentclientprotocol/sdk/dist/schema/zod.gen.js": "d94a98fab1fd126fa82e6e8e6c2eda6756b516bd5df42dbaaad1b9e9c22f5239",
+   "@agentclientprotocol/sdk/dist/schema-deserialize.js": "1fd2240595b8d813993f08f5816b7503f1acea8acec4186d86cb3b674e101c05"
+  }
+ },
+ "remote_helper": {
+  "package": "dsh-ssh-remote",
+  "version": "0.13.3",
+  "source": "artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote",
+  "helper_sha256": "c853353b330d790813fdd2a2d641c9a4738c6b96f50b53c2f4aa53acec31901f",
+  "change": "Repo-owned helper unchanged (0.13.3 + extension).",
+  "files": {
+   "package.json": "00db8eee00e55f6191a35080cfa89c9e3bf088e432ec901d73ed98d295ecc892",
+   "LICENSE": "3257c2b0cbfea80481c2580ae1f516774c031a602a3791981d7f2871ea6b4a0e",
+   "lib/ssh-command.js": "c6d0ce876a2cfca5b2a7aff20ec2529535c21d9fc43239e2c56addf245fd6237",
+   "lib/helper/connection-error.js": "c2ede4c4bdf0cd0887f389a32191bb719274afa5c50df50292182ae8cf454cd0",
+   "lib/helper/framing.js": "ceb84a1eeeba7eb8802d1d517000aba979c9b3bfe7e7ca61e30b31d474586f67",
+   "lib/helper/installer.js": "84a4e0d8e5bbb7af9c81b996cbeb547b309de3f6e40fa50f2ba40625742cebfb",
+   "lib/helper/manager.js": "434ff4d022982773c4b573adee0a68ce5bef26bb86041e4c1037e813953bd052",
+   "lib/helper/protocol.js": "8bcd50961cca7e0f357518698433410c867e51a83d67fc713d1d9642afd9fc5c",
+   "lib/helper/rpc-client.js": "fbf651e00d69242eed8f5d200ccff4808a166494b1b2a68a1e2e661a3e118087",
+   "helper/dsh_remote_helper.py": "22fd97f5675b3d7af1cf3beeeb16f64b50bb85a3f3456364b45c02bc7c84aa28",
+   "helper/dsh_terminal_state.py": "7af0cd722a05f2712207c8094ecd881a351e37b6a477d0ef107c97a295afef6a",
+   "helper/dsh_transfer.py": "f585f76701f787915a3b619768717764a33c7c77b38c52065370778eca2c6caf"
+  },
+  "extension": {
+   "file": "profiles/agent-studio-preview/remote-helper-ext/studio_fs_ext.py",
+   "sha256": "1c781c3e479e63980bc27de4730db481e1428e8f23994880ab37d81a37eac69f",
+   "version": 1,
+   "change": "Project-owned fs-ops extension appended after the upstream helper body at bundle time; patches Server.dispatch with workspace-contained fs/rename and fs/remove (RENAME_NOREPLACE, symlink rows never followed). Upstream bytes and VERSION stay pinned."
+  }
+ }
 }

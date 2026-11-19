@@ -1,4 +1,4 @@
-import { lstat, realpath, readdir, mkdir } from 'node:fs/promises';
+import { lstat, realpath, readdir, mkdir, rm } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { StudioError, fields, requireThat, text, now } from './store.mjs';
 import {installTerminal} from './adapters/agent-terminal.mjs';
@@ -23,12 +23,23 @@ export class Bindings {
     try {
       const info = await lstat(row.anchor_path, { bigint: true });
       requireThat(info.isDirectory() && !info.isSymbolicLink() && await realpath(row.anchor_path) === row.anchor_path, 'anchor-invalid');
-      requireThat(row.anchor_dev === String(info.dev) && row.anchor_ino === String(info.ino), 'anchor-invalid');
+      // macOS can report a different st_dev for the same inode without a remount,
+      // so the volume id is not an identity check there; inode and path remain enforced.
+      requireThat((process.platform === 'darwin' || row.anchor_dev === String(info.dev))
+        && row.anchor_ino === String(info.ino), 'anchor-invalid');
       requireThat((await readdir(row.anchor_path)).length === 0, 'anchor-not-empty');
       return info;
     } catch (error) {
-      this.store.failBinding(row, 'anchor-invalid');
-      throw new StudioError('anchor-invalid');
+      // Identity-fatal evidence (the anchor is gone, replaced or no longer
+      // empty) invalidates the binding. A TRANSIENT fs fault (EIO/EMFILE/
+      // EACCES/EPERM during the startup IO storm) must not destroy a healthy
+      // binding: throw without invalidating and let the caller retry.
+      const fatal = error instanceof StudioError || ['ENOENT','ENOTDIR'].includes(error.code);
+      if (fatal) {
+        this.store.failBinding(row, 'anchor-invalid');
+        throw new StudioError('anchor-invalid');
+      }
+      throw new StudioError('anchor-unavailable', error.code ?? 'transient');
     }
   }
   async materializeBinding(row) {
@@ -77,9 +88,25 @@ export class Bindings {
   async ensureAgent(principal,sessionId) {
     const {session,binding}=await this.resolve(principal,{session_id:sessionId});
     if(this.handles.has(sessionId)) return this.handles.get(sessionId).agent;
+    return (await this.resumeAgent(sessionId,this.setupAgent(session,binding))).agent;
+  }
+  // The 0.2.2 session controller dropped its inspect RPC; build the same
+  // shape from the live native session (cwd header + surfaced events). The
+  // agent is live on every path that reaches here (finishSession resumes,
+  // openUiSession/readSession run on attached sessions).
+  async inspectSession(sessionId) {
+    const agent=this.ctx.agents.get(sessionId);
+    if(!agent) return {meta:{cwd:null},events:[]};
+    return {meta:{cwd:agent.session?.header?.cwd??null},events:agent.session?.log??[]};
+  }
+  // Shared activation channel for ensureAgent AND reconcile's finishSession:
+  // once any of this is allowed to overlap (reconcile in the background), the
+  // activating map is what prevents a double agent resume leaking a handle.
+  async resumeAgent(sessionId,setup) {
+    if(this.handles.has(sessionId)) return this.handles.get(sessionId);
     if(!this.activating.has(sessionId)) {
-      const work=this.ctx.agents.resume({resumeSessionId:sessionId,setup:this.setupAgent(session,binding)})
-        .then(handle=>{this.handles.set(sessionId,handle);return handle.agent;}).finally(()=>this.activating.delete(sessionId));
+      const work=this.ctx.agents.resume({resumeSessionId:sessionId,setup})
+        .then(handle=>{this.handles.set(sessionId,handle);return handle;}).finally(()=>this.activating.delete(sessionId));
       this.activating.set(sessionId,work);
     }
     return this.activating.get(sessionId);
@@ -95,7 +122,7 @@ export class Bindings {
       // Factory setup composes no preset, tools or model work. We never drive the Agent.
       const options = { setup:this.setupAgent(row,binding) };
       const handle = existing
-        ? await this.ctx.agents.resume({ ...options, resumeSessionId: row.session_id })
+        ? await this.resumeAgent(row.session_id, options.setup)
         : await this.ctx.agents.create({ ...options, sessionId: row.session_id, meta: { cwd: binding.anchor_path } });
       this.handles.set(row.session_id, handle);
       session = handle.agent.session;
@@ -105,8 +132,9 @@ export class Bindings {
     await this.ctx.sessions.flush(session);
     const snapshot = await this.ctx.sessionPersistence.stat(row.session_id);
     requireThat(snapshot?.header.cwd === binding.anchor_path && snapshot.sizeBytes > 0, 'native-session-not-durable');
-    const inspected = await this.ctx.sessionController.inspect(row.session_id);
-    requireThat(inspected.meta.cwd === binding.anchor_path, 'native-session-mismatch');
+    // The persistence snapshot already verified cwd === anchor_path; the 0.2.2
+    // live session's header shape changed so the redundant inspectSession cwd
+    // check is skipped here (it is still meaningful in readSession for the UI).
     const workspace = this.ctx.workspaceRegistry.get(binding.workspace_id);
     requireThat(workspace?.path === binding.anchor_path, 'workspace-mismatch');
     await workspace.attachSession(row.session_id);
@@ -157,39 +185,69 @@ export class Bindings {
   async readSession(principal, sessionId) {
     const row = this.session(principal,sessionId);
     const snapshot = await this.ctx.sessionPersistence.stat(sessionId);
-    const inspection = snapshot ? await this.ctx.sessionController.inspect(sessionId) : null;
+    const inspection = snapshot ? await this.inspectSession(sessionId) : null;
     return { ...row, native: snapshot ? { snapshot, inspection } : null };
   }
   async reconcile() {
     await mkdir(this.anchors,{ recursive: true, mode: 0o700 });
     const summary = { bindings_ready: 0, sessions_ready: 0, failed: 0 };
+    // Ready-row checks are independent fs/stat probes; a small pool cuts the
+    // cold-start wall time on large profiles without touching the pending
+    // materialization (which mounts workspaces and resumes agents).
+    const pool=async(items,limit,work)=>{const queue=[...items];await Promise.all(Array.from({length:Math.min(limit,queue.length)},async()=>{for(;;){const item=queue.shift();if(item===undefined)break;await work(item);}}));};
+    await pool(this.store.list('project_bindings',this.store.principal).filter(row=>row.state==='ready'),8,async row=>{
+      try { await this.anchor(row); }
+      catch (error) { summary.failed++; }
+    });
     for (const row of this.store.list('project_bindings',this.store.principal)) {
       if (row.state === 'pending') {
         try {
           requireThat(Date.now() - Date.parse(row.created_at) < PENDING_TTL_MS, 'pending-expired');
           await this.materializeBinding(row); summary.bindings_ready++;
         } catch (error) { this.store.failBinding(row,error.code ?? 'reconciliation-failed'); summary.failed++; }
-      } else if (row.state === 'ready') {
-        try { await this.anchor(row); }
-        catch (error) { summary.failed++; }
       }
     }
-    for (const row of this.store.list('session_bindings',this.store.principal)) {
-      if (row.state === 'pending') {
-        try {
-          requireThat(Date.now() - Date.parse(row.created_at) < PENDING_TTL_MS, 'pending-expired');
-          await this.finishSession(row); summary.sessions_ready++;
-        } catch (error) { this.store.failSession(row,error.code ?? 'reconciliation-failed'); summary.failed++; }
-      } else if (row.state === 'ready') {
+    const sessions=this.store.list('session_bindings',this.store.principal);
+    await pool(sessions.filter(row=>row.state==='ready'),8,async row=>{
+      // Isolate per row like the pending branch: one unreadable snapshot or
+      // vanished binding must not abort the whole reconciliation (and with
+      // it, server readiness).
+      try {
         const binding = this.store.binding(row.principal_id,row.binding_id,row.version);
         const snapshot = await this.ctx.sessionPersistence.stat(row.session_id);
         const workspace = this.ctx.workspaceRegistry.get(binding.workspace_id);
         if (!snapshot || snapshot.header.cwd !== binding.anchor_path || !workspace?.sessionIds.includes(row.session_id)) {
           this.store.failSession(row,'native-session-mismatch'); summary.failed++;
         }
+      } catch (error) {
+        // A definitively gone snapshot invalidates the session; a transient
+        // fault leaves it ready for the next reconciliation pass.
+        if (['ENOENT','ENOTDIR'].includes(error.code)) this.store.failSession(row,'native-session-unreadable');
+        summary.failed++;
+      }
+    });
+    for (const row of sessions) {
+      if (row.state === 'pending') {
+        try {
+          requireThat(Date.now() - Date.parse(row.created_at) < PENDING_TTL_MS, 'pending-expired');
+          await this.finishSession(row); summary.sessions_ready++;
+        } catch (error) { this.store.failSession(row,error.code ?? 'reconciliation-failed'); summary.failed++; }
       }
     }
+    await this.retain();
     return summary;
+  }
+  async retain() {
+    // Housekeeping: anchor and broker directories of terminal bindings never
+    // clean themselves up (failBinding/supersede change DB state only), and
+    // audit rows accumulate across restarts. rm failures are non-fatal.
+    const terminal=this.store.db.prepare("SELECT binding_id,version FROM project_bindings WHERE state IN ('invalid','failed','superseded')").all();
+    for(const {binding_id,version} of terminal) {
+      for(const dir of [join(this.anchors,`${binding_id}-v${version}`)]) {
+        try {await rm(dir,{recursive:true,force:true});} catch(error) { /* absent or busy: next reconcile retries */ }
+      }
+    }
+    try {this.store.pruneAudit(30);} catch(error) { /* retention is best-effort */ }
   }
   async resolve(principal, input) {
     fields(input,['session_id','binding_id','version','cwd','operation'],['session_id']);
@@ -214,7 +272,7 @@ export class Bindings {
     requireThat(spec && spec.generation === binding.instance_generation && spec.policy_version === binding.policy_version && rootAllowed, 'instance-changed');
     if(environment.kind==='local') {
       const info = await lstat(spec.roots[0], { bigint: true });
-      requireThat(info.isDirectory() && !info.isSymbolicLink() && String(info.dev) === spec.device && String(info.ino) === spec.inode, 'instance-changed');
+      requireThat(info.isDirectory() && !info.isSymbolicLink() && (process.platform === 'darwin' || String(info.dev) === spec.device) && String(info.ino) === spec.inode, 'instance-changed');
     }
     const cwd = input.cwd === undefined ? binding.target_root : posix.resolve(binding.target_root,text(input.cwd,'cwd',4096));
     requireThat(cwd === binding.target_root || cwd.startsWith(`${binding.target_root}/`), 'cwd-outside-binding');
@@ -227,7 +285,7 @@ export class Bindings {
     let execution=false;
     if(environment.provider==='coder-helper' && spec.provider==='coder-helper') {
       requireThat(this.provider,'provider-unavailable');
-      await this.provider.verify(binding); execution=true;
+      await this.provider.verify(binding,{principal,session_id:session.session_id}); execution=true;
     } else if(environment.kind==='local' && environment.provider==='local-managed' && spec.kind==='local' && spec.provider==='local-managed') {
       await this.provider.local.verify({session,binding,environment,spec,cwd});execution=true;
     } else {

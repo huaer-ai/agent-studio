@@ -9,6 +9,7 @@ spec=importlib.util.spec_from_file_location('d02_broker',REPO/'packages/dsh-agen
 broker=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(broker)
 root=broker.owned_root(sys.argv[1])
+broker.bind(root)
 request=json.loads(sys.stdin.read())
 binding,target=broker.context(root,request['binding_id'],str(request['version']))
 broker.require(broker.current()==target['expected'],'D02_OBSERVER_INSTANCE_CHANGED')
@@ -32,6 +33,6 @@ for pid in inputs['pids']:
  except FileNotFoundError: processes.append({'pid':pid,'exists':False})
 print(json.dumps({'root':str(root),'files':files,'processes':processes}))
 '''
-container=broker.transport.container_for('m1-a')
+container=broker.transport.container_for(broker.transport.expected['name'])
 result=broker.transport.lab.execute(['docker','exec',container,'python3','-I','-c',script,binding['target_root'],json.dumps({'paths':paths,'pids':pids})],timeout=20)
 print(json.dumps(json.loads(result)))

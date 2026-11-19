@@ -9,7 +9,7 @@ export async function runT203({ids, expectedVersion, rpc, uuid = randomUUID, onP
   const run = uuid(), dir = 't203-remote-' + run, path = dir + '/中文 file.txt', marker = 'T203_REMOTE_' + run;
   return acceptanceReport('T-203 remote acceptance on an explicitly pinned single channel; product RPC only, no lifecycle', ids, run, async pass => {
     assertBindingIds(ids, expectedVersion);
-    await assertRemoteSelection(rpc, ids);
+    await assertRemoteSelection(rpc, ids, ids.coder_workspace_id ?? ids.workspace_id);
     const scope = fileScope(ids), original = marker + '\nline2\n', updated = marker + ' v2\n';
     await rpc('fs.mkdir', {...scope, path: dir, operation_id: uuid()});
     const first = await rpc('fs.write', {...scope, path, operation_id: uuid(), encoding: 'utf8', data: original, expected_version: null});
@@ -36,7 +36,7 @@ export async function runT203({ids, expectedVersion, rpc, uuid = randomUUID, onP
     const reference = await rpc('reference.create', {...scope, path});
     const citation = assertReference(reference, ids, absolute, updated, read2.version);
     pass('remote list/search/reference retain exact binding identity and bound snapshot citation', {identity: search.identity, citation_path: citation.path, sha256: citation.sha256});
-    await assertRemoteSelection(rpc, ids);
+    await assertRemoteSelection(rpc, ids, ids.coder_workspace_id ?? ids.workspace_id);
   }, onPass);
 }
 

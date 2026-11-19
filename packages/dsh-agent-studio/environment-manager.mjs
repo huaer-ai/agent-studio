@@ -11,7 +11,7 @@ const plain=row=>row?{...row}:undefined;
 export class EnvironmentManager {
  constructor(studio,{transport=new EnvironmentBroker(),policy,clock=Date.now}={}) {
   this.studio=studio;this.store=studio.store;this.db=this.store.db;this.transport=transport;this.fixedPolicy=policy;this.clock=clock;
-  this.state=new EnvironmentState(this.store,process.env.AGENT_STUDIO_RUN_ID??'offline-fixture',clock);this.pending=new Map();this.polling=new Map();this.lastRefresh=0;this.closed=false;this.expiredHeads=new Set();
+  this.state=new EnvironmentState(this.store,process.env.AGENT_STUDIO_RUN_ID??'offline-fixture',clock);this.pending=new Map();this.polling=new Map();this.lastRefresh=0;this.lastPrune=0;this.closed=false;this.expiredHeads=new Set();
  }
  async policy() {
   if(this.fixedPolicy) return validateEnvironmentPolicy(structuredClone(this.fixedPolicy));
@@ -77,6 +77,9 @@ export class EnvironmentManager {
   requireThat(uuid(status.workspace_id) && (p.workspace_ids.includes(status.workspace_id) || this.db.prepare("SELECT 1 FROM environment_requests WHERE principal_id=? AND submitted_workspace_id=?").get(principal,status.workspace_id)),'environment-observation-target-denied');
   requireThat(status.owner_id===p.owner_id,'environment-observation-owner-denied');
   const previous=this.state.latest(principal,status.workspace_id),row=this.state.observe(principal,status,source,status.error_code??null,p.observation_ttl_ms);
+  // A replaced head retires its expiry marker: the Set would otherwise grow
+  // one entry per observation for the process lifetime.
+  if(previous && row.observation_id!==previous.observation_id) this.expiredHeads.delete(previous.observation_id);
   for(const binding of this.bindings(status.workspace_id).filter(item=>item.state==='ready')) {
    let reason,revoke=false;
    if(['environment-template-denied','D07_INSTANCE_POLICY_CHANGED','D07_FROZEN_TEMPLATE_CHANGED'].includes(status.error_code)) {reason=status.error_code;revoke=true;}
@@ -103,6 +106,9 @@ export class EnvironmentManager {
     requireThat(response.complete===true && response.policy_sha256===digest(policy) && digest(this.currentPolicy)===digest(policy) && response.workspaces.length<=100,'environment-directory-invalid');
     for(const status of response.workspaces) this.ingest(status,response.source,{expectedRevision:revisions.get(status.workspace_id)??0});
     this.server=response.server;this.templates=response.templates;this.lastError=null;this.lastRefresh=this.clock();
+    // Hourly sweep: bound the append-only observations table (the largest
+    // table in the deployment DB) to heads + the newest 100 rows.
+    if(this.clock()-this.lastPrune>=3600000) {this.state.prune(principal);this.lastPrune=this.clock();}
    } catch(error) {
     if(this.closed) return;
     this.lastError=safe(error);this.lastRefresh=this.clock();
@@ -120,7 +126,11 @@ export class EnvironmentManager {
    const status=JSON.parse(row.status_json),bindings=this.bindings(row.workspace_id),environments=this.store.list('environments',principal).filter(env=>this.studio.catalog.some(spec=>spec.key===env.catalog_key && spec.workspace_id===row.workspace_id));
    return {...plain(row),status,stale:row.expires_at_ms<=this.clock(),registrations:environments.map(env=>({...env,registration_not_live_status:true})),bindings:bindings.map(binding=>({...binding,channel:this.studio.provider?.status(binding)??{connected:false},sessions:this.store.list('session_bindings',principal).filter(session=>session.binding_id===binding.binding_id && session.version===binding.version)}))};
   });
-  return {configured:Boolean(p),read_only:p?.read_only??true,actions:p?.actions??[],templates:this.templates??p?.templates??[],server:this.server??null,workspaces:rows,error:this.lastError??null,requests:this.state.requests(principal),recovery:'Original task recovery not implemented; connect starts a newly authenticated channel, never replays a task.'};
+  // Recent connection requests: a user who closed the panel mid-connect (or
+  // whose connect finished after an error) must be able to find the outcome —
+  // the link row carries the session id that navigation needs.
+  const links=this.db.prepare('SELECT request_id,input_json,state,session_id,binding_id,version,error_code,updated_at FROM environment_links WHERE principal_id=? ORDER BY updated_at DESC LIMIT 5').all(principal).map(plain);
+  return {configured:Boolean(p),read_only:p?.read_only??true,actions:p?.actions??[],templates:this.templates??p?.templates??[],server:this.server??null,workspaces:rows,links,error:this.lastError??null,requests:this.state.requests(principal),recovery:'Connect starts a newly authenticated channel and never replays tasks; recover an interrupted task from the Original tasks tab (same host, same workspace generation).'};
  }
  observations(principal,input) {fields(input,['workspace_id'],['workspace_id']);requireThat(uuid(input.workspace_id),'environment-target-denied');return this.state.observations(principal,input.workspace_id);}
  async prepare(principal,input) {this.currentPolicy=await this.policy();return this.state.prepare(principal,input,this.currentPolicy);}
@@ -290,12 +300,20 @@ export class EnvironmentManager {
    if(input.session_id) {session=this.studio.session(principal,input.session_id);requireThat(session.binding_id===binding.binding_id && session.version===binding.version && session.state==='ready','environment-session-mismatch');}
    else session=await this.studio.createSession(principal,{binding_id:binding.binding_id,version:binding.version,title:current.status.name+' · environment'});
    update({session_id:session.session_id});await this.studio.provider.connect(principal,{session_id:session.session_id});update({state:'ready'});
+   // The head observation may have expired while the connect proved its
+   // identity (a cold helper install outlasts the observation TTL): refresh
+   // immediately so the expiry pass never suspends the channel it just
+   // granted. A transport failure here leaves the stale head to the tick's
+   // normal handling — the connect itself already succeeded.
+   await this.refresh(principal,{}).catch(()=>{});
   } catch(error) {update({state:'failed',error_code:safe(error)});}
   return this.link(principal,{request_id:input.request_id});
  }
  link(principal,input) {this.state.owner(principal);fields(input,['request_id'],['request_id']);const row=plain(this.db.prepare('SELECT * FROM environment_links WHERE request_id=? AND principal_id=?').get(input.request_id,principal));requireThat(row,'environment-link-not-found');return row;}
  async tick() {
   if(this.closed || !this.currentPolicy) return;
+  // Expiry runs against the CURRENT head on every tick and never stalls
+  // behind an in-flight (possibly hung) refresh.
   for(const row of this.db.prepare('SELECT o.* FROM environment_heads h JOIN environment_observations o USING(observation_id) WHERE h.principal_id=? AND o.expires_at_ms<=?').all(this.store.principal,this.clock())) {
    if(this.expiredHeads.has(row.observation_id)) continue;this.expiredHeads.add(row.observation_id);
    for(const binding of this.bindings(row.workspace_id).filter(item=>item.state==='ready')) this.unavailable(binding,'environment-observation-stale');
@@ -304,7 +322,8 @@ export class EnvironmentManager {
   try {
    const active=this.db.prepare("SELECT 1 FROM operation_records WHERE state IN ('pending','running') AND channel_id IS NOT NULL UNION ALL SELECT 1 FROM model_requests WHERE state IN ('admitting','queued','running') LIMIT 1").get();
    const connected=[...(this.studio.provider?.channels.values()??[])].some(channel=>channel.connected);
-   if((active || connected) && this.clock()-this.lastRefresh>=this.currentPolicy.observation_ttl_ms/2) await this.refresh(this.store.principal,{});
+   const connecting=(this.studio.provider?.connecting?.size??0)>0;
+   if((active || connected || connecting) && this.clock()-this.lastRefresh>=this.currentPolicy.observation_ttl_ms/2) await this.refresh(this.store.principal,{});
    if(this.closed) return;
    for(const row of this.state.requests(this.store.principal)) if(row.state==='accepted') await this.poll(this.store.principal,{request_id:row.request_id});
   } catch(error) {this.lastError=safe(error);} finally {this.ticking=false;}

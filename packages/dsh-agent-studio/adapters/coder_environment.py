@@ -1,8 +1,10 @@
 """D07 fixed Coder control-plane contract, called only inside coder_broker.
 
-No credentials leave the central broker. The installed lab policy is read-only;
-mutations require a separately operator-edited policy AND a consumed, durable
-owner confirmation. No DELETE/rebuild, SSH fallback or automatic POST retries.
+No credentials leave the central broker. All targets come from the bound fresh
+transport manifest (never from client input); the installed transport policy is
+read-only; mutations require a separately operator-edited policy AND a
+consumed, durable owner confirmation. No DELETE/rebuild, SSH fallback or
+automatic POST retries.
 """
 from datetime import datetime, timezone
 import hashlib
@@ -14,7 +16,9 @@ import uuid
 
 COMMIT = '7ac93cffea828ca2d9514cfc6c0ad6337834aebe'
 VERSION = 'v2.37.8+7ac93cf'
-WORKSPACE = 'ff136352-6a92-41d4-9c2c-6cc783cb989b'
+TRANSPORT = 'coder-fresh-v1'
+METADATA_KEY = 'agent-studio-fresh-instance'
+TEMPLATE_NAME = 'agent-studio-fresh'
 
 
 def require(value, code):
@@ -35,13 +39,13 @@ def uid(value):
     return value
 
 
-def load_policy(root):
+def load_policy(root, owner):
     file = root / 'environment-policy.json'
     info = file.lstat()
     require(file.is_file() and not file.is_symlink() and info.st_mode & 0o077 == 0 and info.st_size <= 65536, 'D07_POLICY_FILE')
     p = json.loads(file.read_text())
     require(set(p) == {'version', 'transport', 'read_only', 'owner_id', 'owner_name', 'organization_id', 'workspace_ids', 'actions', 'templates', 'observation_ttl_ms', 'action_timeout_ms'}, 'D07_POLICY_FIELDS')
-    require(p['version'] == 1 and p['transport'] == 'coder-lab-v1' and type(p['read_only']) is bool and p['owner_name'] == 'lab-owner', 'D07_POLICY_INVALID')
+    require(p['version'] == 1 and p['transport'] == TRANSPORT and type(p['read_only']) is bool and p['owner_name'] == owner, 'D07_POLICY_INVALID')
     uid(p['owner_id']); uid(p['organization_id'])
     require(isinstance(p['workspace_ids'], list) and len(p['workspace_ids']) <= 16, 'D07_POLICY_TARGETS')
     for value in p['workspace_ids']:
@@ -106,7 +110,7 @@ def observe_workspace(broker, policy, workspace):
     if template is None:
         return {**base, 'error_code': 'environment-template-denied'}
     resources = lab.request('/api/v2/workspacebuilds/' + uid(build['id']) + '/resources', token=lab.token())
-    pairs = [(resource, item) for resource in resources for item in resource.get('metadata', []) if item['key'] == 'agent-studio-instance']
+    pairs = [(resource, item) for resource in resources for item in resource.get('metadata', []) if item['key'] == METADATA_KEY]
     if len(pairs) != 1:
         return {**base, 'error_code': 'environment-identity-unavailable'}
     resource, metadata = pairs[0]
@@ -114,7 +118,7 @@ def observe_workspace(broker, policy, workspace):
     broker.transport.template.validate_record(marker, marker)
     require(marker['workspaceId'] == workspace['id'] and marker['imageId'] == template['image_id'] and marker['templateVersion'] == template['template_version'] and marker['root'] in template['roots'], 'D07_INSTANCE_POLICY_CHANGED')
     agents = resource.get('agents') or []
-    if len(agents) != 1 or agents[0]['name'] != 'main':
+    if len(agents) != 1 or agents[0]['name'] != broker.transport.expected['agentName']:
         return {**base, 'error_code': 'environment-agent-unavailable'}
     agent = agents[0]
     query = ("SELECT a.id::text,r.id::text,r.job_id::text,b.id::text,b.workspace_id::text,b.template_version_id::text FROM workspace_agents a "
@@ -122,13 +126,13 @@ def observe_workspace(broker, policy, workspace):
     actual = lab.execute(['docker', 'exec', lab.container_id('database'), 'psql', '-U', 'coder', '-d', 'coder', '-At', '-c', query], timeout=20).strip().split('|')
     expected = [agent['id'], resource['id'], build['job']['id'], build['id'], workspace['id'], build['template_version_id']]
     require(actual == expected, 'D07_CURRENT_BUILD_DATABASE_MISMATCH')
-    record = {'name': workspace['name'], 'owner': policy['owner_name'], 'ownerId': policy['owner_id'], 'workspaceId': workspace['id'], 'platformAgentId': agent['id'], 'agentName': agent['name'], 'resourceId': resource['id'], 'jobId': build['job']['id'], 'buildId': build['id'], 'templateId': workspace['template_id'], 'templateVersionId': build['template_version_id'], 'templateSha256': lab.state()['templateSha256'], 'marker': marker, 'expectedUser': 'coder', 'expectedUid': 1000, 'root': marker['root']}
+    record = {'name': workspace['name'], 'owner': policy['owner_name'], 'ownerId': policy['owner_id'], 'workspaceId': workspace['id'], 'platformAgentId': agent['id'], 'agentName': agent['name'], 'resourceId': resource['id'], 'jobId': build['job']['id'], 'buildId': build['id'], 'templateId': workspace['template_id'], 'templateVersionId': build['template_version_id'], 'templateSha256': lab.state()['templateSha256'], 'marker': marker, 'expectedUser': broker.transport.expected['expectedUser'], 'expectedUid': broker.transport.expected['expectedUid'], 'root': marker['root']}
     return {**base, 'agent': {key: agent.get(key) for key in ('id', 'name', 'status', 'lifecycle_state', 'first_connected_at', 'last_connected_at', 'disconnected_at')},
             'identity': {'verified': True, 'generation': marker['generation'], 'source': 'authenticated-current-build/resources+direct-SQL; not a helper-channel proof', 'record': record}, 'database_consistent': True}
 
 
 def discover(broker, root):
-    policy = load_policy(root); lab = broker.transport.lab
+    policy = load_policy(root, broker.transport.expected['owner']); lab = broker.transport.lab
     server = authenticated(lab, policy); allowed = templates(lab, policy)
     document = lab.request('/api/v2/workspaces?q=owner%3Ame&limit=100', token=lab.token())
     require(document.get('count', len(document['workspaces'])) <= 100, 'D07_DIRECTORY_LIMIT')
@@ -157,7 +161,7 @@ def request_row(root, request_id):
 
 
 def submit(broker, root, request_id):
-    policy = load_policy(root); row = request_row(root, request_id)
+    policy = load_policy(root, broker.transport.expected['owner']); row = request_row(root, request_id)
     require(not policy['read_only'] and row['action'] in policy['actions'] and row['policy_sha256'] == digest(policy), 'D07_READ_ONLY_OR_POLICY_CHANGED')
     require(row['state'] == 'submitting' and row['attempted_at'] is None and row['deadline_ms'] > time.time() * 1000, 'D07_REQUEST_EXPIRED_OR_ATTEMPTED')
     require(hashlib.sha256(row['parameters_json'].encode()).hexdigest() == row['parameters_sha256'], 'D07_PARAMETERS_CHANGED')
@@ -200,7 +204,7 @@ def submit(broker, root, request_id):
 
 
 def poll(broker, root, request_id):
-    policy = load_policy(root); row = request_row(root, request_id); lab = broker.transport.lab
+    policy = load_policy(root, broker.transport.expected['owner']); row = request_row(root, request_id); lab = broker.transport.lab
     require(row['build_id'] is not None and row['submitted_workspace_id'] is not None, 'D07_NO_TRACKABLE_JOB')
     authenticated(lab, policy)
     build = lab.request('/api/v2/workspacebuilds/' + uid(row['build_id']), token=lab.token())
@@ -211,16 +215,18 @@ def poll(broker, root, request_id):
 
 def enable_readonly(broker, root):
     file = root / 'environment-policy.json'
+    owner = broker.transport.expected['owner']
     if file.exists():
-        policy = load_policy(root)
+        policy = load_policy(root, owner)
         require(policy['read_only'] and policy['actions'] == [], 'D07_EXISTING_POLICY_NOT_READ_ONLY')
         return {'read_only': True, 'reused': True, 'policy_sha256': digest(policy)}
-    lab = broker.transport.lab; config = lab.state()
+    lab = broker.transport.lab; record = broker.transport.expected
     me = lab.request('/api/v2/users/me', token=lab.token())
-    workspace = lab.request('/api/v2/workspaces/' + WORKSPACE, token=lab.token())
-    require(workspace['owner_id'] == me['id'] and me['username'] == 'lab-owner' and workspace['template_id'] == config['templateId'], 'D07_LAB_TARGET_CHANGED')
-    policy = {'version': 1, 'transport': 'coder-lab-v1', 'read_only': True, 'owner_id': me['id'], 'owner_name': me['username'], 'organization_id': workspace['organization_id'], 'workspace_ids': [WORKSPACE], 'actions': [],
-              'templates': [{'template_id': config['templateId'], 'version_id': config['templateVersionId'], 'name': broker.transport.template.TEMPLATE, 'template_version': 'lab-v3', 'roots': ['/workspace'], 'image_id': config['workspaceImage'], 'parameters': [], 'create_names': []}], 'observation_ttl_ms': 30000, 'action_timeout_ms': 180000}
+    workspace = lab.request('/api/v2/workspaces/' + uid(record['workspaceId']), token=lab.token())
+    require(workspace['owner_id'] == me['id'] == record['ownerId'] and me['username'] == record['owner']
+            and workspace['template_id'] == record['templateId'], 'D07_TARGET_CHANGED')
+    policy = {'version': 1, 'transport': TRANSPORT, 'read_only': True, 'owner_id': me['id'], 'owner_name': me['username'], 'organization_id': workspace['organization_id'], 'workspace_ids': [record['workspaceId']], 'actions': [],
+              'templates': [{'template_id': record['templateId'], 'version_id': record['templateVersionId'], 'name': TEMPLATE_NAME, 'template_version': broker.transport.manifest['template_version'], 'roots': [record['root']], 'image_id': lab.state()['workspaceImage'], 'parameters': [], 'create_names': []}], 'observation_ttl_ms': 30000, 'action_timeout_ms': 180000}
     authenticated(lab, policy); templates(lab, policy)
-    broker.private_json(file, policy); load_policy(root)
+    broker.private_json(file, policy); load_policy(root, owner)
     return {'read_only': True, 'reused': False, 'policy_sha256': digest(policy)}

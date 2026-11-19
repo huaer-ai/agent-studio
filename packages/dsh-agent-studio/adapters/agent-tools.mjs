@@ -2,11 +2,20 @@ import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {requireThat,StudioError,now} from '../store.mjs';
 import {modelCallContext,sha} from '../model-state.mjs';
-import {relativePath} from './bound-provider.mjs';
-const SDK='file:///home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/';
+import {relativePath} from './paths.mjs';
+import {SDK_FILE as SDK} from '../sdk.mjs';
 const LIMIT=196608;
 const enabled=['read','write','edit','bash','search','ask_user_question'];
 const mutating=new Set(['write','edit','bash']);
+// Deployment-level approval policy for bound mutating tools. The launcher
+// validates this variable and passes it into the runtime environment. The
+// runtime FAILS CLOSED on a set-but-invalid value (a typo like 'alow' must
+// not silently widen to allow); an unset variable keeps the documented
+// 'allow' default so direct plugin hosts behave like the launcher default.
+const approvalRaw=process.env.AGENT_STUDIO_BOUND_APPROVAL, boundApproval=approvalRaw===undefined?'allow'
+  :approvalRaw==='ask'?'ask'
+  :approvalRaw==='allow'?'allow'
+  :(()=>{throw new Error('AGENT_STUDIO_BOUND_APPROVAL must be "allow" or "ask"');})();
 
 export function boundToolServices(studio,agent,row,binding) {
   const principal=row.principal_id,session_id=row.session_id,provider=studio.provider;
@@ -132,12 +141,20 @@ export async function installAgentTools(studio,ctx,agent,row,binding,services) {
     await studio.models.authorize(row.principal_id,{session_id:row.session_id});
     const stamp=now();
     studio.store.db.prepare('INSERT INTO model_tool_calls VALUES(?,?,?,?,?,?,?,?)').run(exec.callId,row.session_id,request.request_id,exec.name,sha(exec.arguments),'pending',stamp,stamp);
-    return mutating.has(exec.name)?{kind:'ask',reason:'D05 bound '+exec.name+' on '+binding.target_root+'; approval applies to this call only.'}:{kind:'allow'};
+    // Approval policy for bound mutating tools (write/edit/bash). Default
+    // 'allow' keeps the skeleton-first unattended run; AGENT_STUDIO_BOUND_APPROVAL=ask
+    // restores the one-call approval design: each mutating call returns kind:'ask'
+    // and is consumed exactly once by the approval-not-delivered guard in
+    // tools/execute below. The launcher validates the value and passes it
+    // through; other values fail at start time instead of degrading here.
+    return mutating.has(exec.name) && boundApproval==='ask'
+      ? {kind:'ask',reason:'D05 bound '+exec.name+' on '+binding.target_root+'; approval applies to this call only.'}
+      : {kind:'allow'};
   },true);
   ctx.on('tools/execute',async(exec,next)=>{
     exec.signal.throwIfAborted();await studio.models.authorize(row.principal_id,{session_id:row.session_id});
     const request=await studio.models.activeRequest(row.session_id);
-    if(mutating.has(exec.name)) requireThat(studio.store.db.prepare("SELECT 1 FROM model_controls WHERE session_id=? AND call_id=? AND request_id=? AND state='answered' AND answer_json=? AND delivery='delivered' AND run_id=?").get(row.session_id,exec.callId,request.request_id,JSON.stringify('allowed-once'),studio.models.runId),'approval-not-delivered');
+    if(mutating.has(exec.name) && boundApproval==='ask') requireThat(studio.store.db.prepare("SELECT 1 FROM model_controls WHERE session_id=? AND call_id=? AND request_id=? AND state='answered' AND answer_json=? AND delivery='delivered' AND run_id=?").get(row.session_id,exec.callId,request.request_id,JSON.stringify('allowed-once'),studio.models.runId),'approval-not-delivered');
     studio.store.db.prepare("UPDATE model_tool_calls SET state='running',updated_at=? WHERE session_id=? AND call_id=? AND state='pending'").run(now(),row.session_id,exec.callId);
     return modelCallContext.run({principal:row.principal_id,session_id:row.session_id,call_id:exec.callId,agent,signal:exec.signal},next);
   },true);

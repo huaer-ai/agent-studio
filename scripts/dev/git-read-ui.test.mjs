@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import vm from 'node:vm';
 import {projectSidebar} from './sidebar-projection.mjs';
+import {DEFAULT_ROOTS} from './source-lock.mjs';
 
-const root='/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar/lib/';
+const root=join(DEFAULT_ROOTS.sidebar,'lib');
 const files=['client.js','client-registry.js'];
 const settle=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};};
@@ -14,7 +16,7 @@ const jsx={jsx:(type,props)=>typeof type==='function'?type(props):({type,props})
 const nodes=(tree,predicate)=>!tree?[]:Array.isArray(tree)?tree.flatMap(n=>nodes(n,predicate)):typeof tree==='object'?[...(predicate(tree)?[tree]:[]),...nodes(tree.props?.children,predicate)]:[];
 const content=tree=>typeof tree==='string'?tree:Array.isArray(tree)?tree.map(content).join(''):tree&&typeof tree==='object'?content(tree.props?.children):'';
 function projected(file) {
-  const bytes=readFileSync(root+file);
+  const bytes=readFileSync(join(root,file));
   assert.throws(()=>projectSidebar('lib/'+file,Buffer.concat([bytes,Buffer.from(' ')])),/hash mismatch/);
   const source=projectSidebar('lib/'+file,bytes).toString();
   const check=spawnSync(process.execPath,['--check','--input-type=module'],{input:source,encoding:'utf8'});
@@ -29,7 +31,7 @@ function store(source) {
   const api={gitStatus:(scope,target)=>{calls.push({scope,target});return response(scope,target);}};
   const react={useCallback:fn=>fn,useSyncExternalStore:()=>{},useEffect:()=>{}};
   const ctx={api,react,window:{setInterval:()=>1,clearInterval:()=>{}},Date,Map,Set,normPath:x=>x};
-  const js=chunk(source,'function sameStatus(a, b) {','//#endregion');
+  const js=chunk(source,'function sameStatus(a, b) {','function sanitizeRelativePath(rel) {');
   const data=vm.runInNewContext(js+';({slotOf$1,fetchSlot$1,useGitStatus,slots$1})',ctx);
   return {...data,calls,setResponse:fn=>{response=fn;}};
 }
@@ -71,11 +73,11 @@ function composed(source) {
     react:{useCallback:fn=>fn,useSyncExternalStore:()=>{},useEffect:()=>{}},react_jsx_runtime:jsx,
     scopeRef,repoRootRef,chosenPathRef,scopeGen,branchRequest,autoSelectDone,gate,actionLock,
     setSelectedWorktree:set('selectedWorktree'),setRepoRoot:set('repoRoot'),setWorktrees:set('worktrees'),setBranchNames:set('names'),setBranchError:set('error'),setBranchLoaded:set('loaded'),
-    setBusy:()=>{},setSuggesting:()=>{},setCommitting:()=>{},setGraphRefresh:()=>{},setActionError:()=>{},setFileMenu:()=>{},setHistoryMenu:()=>{},setConfirm:()=>{},setMoreOpen:()=>{},setBranchOpen:()=>{},setViewError:()=>{},
+    setBusy:()=>{},setSuggesting:()=>{},setCommitting:()=>{},setGraphRefresh:()=>{},setActionError:()=>{},setFileMenu:()=>{},setHistoryMenu:()=>{},setConfirm:()=>{},setMoreOpen:()=>{},setBranchOpen:()=>{},setViewError:()=>{},setMoreMenu:()=>{},
     sameWorktrees:(a,b)=>a===b,errorMessage:()=>{throw Error('unexpected inventory failure');},repoRoot:undefined};
   const code=[
     chunk(source,'const POLL_BASE_MS = ','const studioGitErrorCode = '),
-    chunk(source,'const studioGitErrorCode = ','//#endregion'),
+    chunk(source,'const studioGitErrorCode = ','function sanitizeRelativePath(rel) {'),
     chunk(source,'const gitScopeNow = (0, react.useCallback)(','/** Label the generate button'),
     chunk(source,'const selectWorktree = (target) => {','/** Load the branch choices'),
     chunk(source,'const loadTarget = (0, react.useCallback)(','/** One listing pass:'),

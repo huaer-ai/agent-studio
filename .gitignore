@@ -11,3 +11,4 @@ artifacts/
 .runtime/
 node_modules/
 .pytest_cache/
+.task-output/

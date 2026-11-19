@@ -10,7 +10,7 @@ export async function runT204({ids, expectedVersion, rpc, uuid = randomUUID, sle
   let commandStarted = false, releaseAttempted = false, terminalId, terminalClosed = false;
   return acceptanceReport('T-204 remote command/PTY on an explicitly pinned single channel; bounded, no lifecycle', ids, run, async pass => {
     assertBindingIds(ids, expectedVersion);
-    const channel = await assertRemoteSelection(rpc, ids);
+    const channel = await assertRemoteSelection(rpc, ids, ids.coder_workspace_id ?? ids.workspace_id);
     const row = async (operationId, kind, state) => assertOwnedOperation(await rpc('operation.get', {operation_id: operationId}), ids, operationId, channel, kind, state);
     const action = (method, operationId, extra = {}) => rpc('task.' + method, {session_id: ids.session_id, operation_id: operationId, action_id: uuid(), ...extra});
     try {
@@ -46,7 +46,7 @@ export async function runT204({ids, expectedVersion, rpc, uuid = randomUUID, sle
       const input = "printf '%s%s\\n' '" + ptyMarker.slice(0, split) + "' '" + ptyMarker.slice(split) + "'\n";
       assert.equal(input.includes(ptyMarker), false, 'PTY challenge appears verbatim in input');
       await action('input', operationId, {data: input});
-      const ptyOutput = await readTaskUntil({rpc, ids, operationId, marker: ptyMarker, attempts, sleep: pause});
+      const ptyOutput = await readTaskUntil({rpc, ids, operationId, marker: ptyMarker, attempts, sleep: pause, streams: ['pty']});
       const cancelled = await action('cancel', operationId);
       assert.equal(cancelled.running, false, 'PTY cancellation not confirmed');
       const stopped = await rpc('task.status', {session_id: ids.session_id, operation_id: operationId});
@@ -61,7 +61,7 @@ export async function runT204({ids, expectedVersion, rpc, uuid = randomUUID, sle
         if (i + 1 < attempts) await pause(200);
       }
       assert.equal(final.state, 'released', 'PTY release not confirmed');
-      const after = await assertRemoteSelection(rpc, ids);
+      const after = await assertRemoteSelection(rpc, ids, ids.coder_workspace_id ?? ids.workspace_id);
       assert.equal(after.channel_id, channel.channel_id, 'remote channel changed during acceptance');
       assert.equal(after.helper_session_id, channel.helper_session_id, 'remote helper session changed during acceptance');
       pass('remote PTY executes non-echo output challenge, stops and confirms exact operation release on the same channel', {terminal_id: terminalId, operation_id: operationId, final_state: final.state, output_sha256: sha(Buffer.from(ptyOutput.stdout))});

@@ -34,7 +34,7 @@ export function installTerminal(studio,agentCtx,agent,row,binding,extraServices=
       requireThat(allocation?.sessionId===session_id && typeof allocation.terminalId==='string','terminal-allocation-context');
       // A restored native tab keeps its durable identity. Restart must not turn
       // that same tab into a fresh operation and silently rerun its shell.
-      const operation_id='terminal-'+createHash('sha256').update(session_id+'\0'+allocation.terminalId).digest('hex');
+      let operation_id='terminal-'+createHash('sha256').update(session_id+'\0'+allocation.terminalId).digest('hex');
       const context=await authorize(),env={...options.env,TERM:options.terminalType};
       if(context.environment.kind==='local' && context.environment.provider==='local-managed' && env.DSH_SESSION_ID!==undefined) {
         requireThat(env.DSH_SESSION_ID===session_id,'terminal-session-env-mismatch');
@@ -42,8 +42,21 @@ export function installTerminal(studio,agentCtx,agent,row,binding,extraServices=
         // shell as an ambient harness capability or accepted from public input.
         delete env.DSH_SESSION_ID;
       }
-      const started=await provider.start(principal,{session_id,operation_id,argv:options.argv,cwd:'',
-        env,tty:{rows:options.rows,cols:options.cols}});
+      let started;
+      for(;;) {
+        try {started=await provider.start(principal,{session_id,operation_id,argv:options.argv,cwd:'',
+          env,tty:{rows:options.rows,cols:options.cols}});break;}
+        catch(error) {
+          // Reopening a tab the user explicitly closed in-session (released/
+          // cancelled/failed row) mints a fresh operation id instead of being
+          // blocked forever by the deterministic identity. A restart-orphan
+          // row (running/unknown) still refuses: a restored tab must not
+          // silently rerun its shell.
+          const row=error.code==='operation-exists'?studio.store.db.prepare('SELECT state FROM operation_records WHERE operation_id=?').get(operation_id):null;
+          if(!row || !['released','cancelled','failed'].includes(row.state)) throw error;
+          operation_id='terminal-'+createHash('sha256').update(session_id+'\0'+allocation.terminalId+'\0'+randomUUID()).digest('hex');
+        }
+      }
       studio.store.audit(principal,'terminal.identity',operation_id,'running',{session_id,terminal_id:allocation.terminalId,...(started.execution_kind==='local'?{execution_kind:'local',local_pid:started.pid,local_start_ticks:started.start_ticks}:{execution_kind:'remote',remote_pid:started.pid})});
       const completion=Promise.withResolvers();let ended=false,closing,revision=0;
       const done=completion.promise;done.catch(error=>studio.store.audit(principal,'terminal.output',operation_id,'unknown',{code:error.code??'terminal-error'}));

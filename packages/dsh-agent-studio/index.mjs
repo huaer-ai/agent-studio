@@ -82,6 +82,10 @@ export async function apply(ctx) {
         }
         case 'fs.list': case 'fs.read': case 'fs.write': case 'fs.mkdir':
           value=await studio.provider.file(principal,method.slice(3),input);break;
+        // rename/remove keep the prefixed name: bound-provider.file() and the
+        // sidebar host both dispatch on the full 'fs.rename'/'fs.remove'.
+        case 'fs.rename': case 'fs.remove':
+          value=await studio.provider.file(principal,method,input);break;
         case 'git.status': case 'git.diff': case 'fs.search': case 'reference.create':
           value=await studio.reads.sidebar(principal,method,{...input,sessionId:input.session_id},signal);break;
         case 'watch.status': fields(input,[]);value=studio.watch.status();break;

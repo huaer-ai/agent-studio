@@ -17,7 +17,7 @@ export function studioDirectoryWatch(options, React, websocketUrl, Socket, timer
     const requested = new Set(), confirmed = new Set(), reloaded = new Set();
     const current = () => !stopped && live.current.scope === scope;
     const publish = (phase, detail = lastCause) => {
-      if (current()) setStatus({scope, pathsKey: JSON.stringify(live.current.paths), phase, cause: detail, text: `${kind} tree polling ${phase}${detail ? ': ' + detail : ''} · non-recursive 2.5s · max 1000 entries/directory · reloads managed separately; cached rows may be stale`});
+      if (current()) setStatus({scope, pathsKey: JSON.stringify(live.current.paths), phase, cause: detail, text: `${kind} tree polling ${phase}${detail ? ': ' + detail : ''}`, config: 'non-recursive 2.5s · max 1000 entries/directory'});
     };
     const send = (op, path) => {
       if (socket?.readyState !== Socket.OPEN) return false;

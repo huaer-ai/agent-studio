@@ -9,8 +9,8 @@ import {fileURLToPath} from 'node:url';
 const sourceFile=fileURLToPath(import.meta.url);
 export const DEFAULT_ROOTS=Object.freeze({
  repo:resolve(dirname(sourceFile),'../..'),
- sdk:'/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh',
- sidebar:'/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar',
+ sdk:process.env.AGENT_STUDIO_SDK ?? '/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh',
+ sidebar:process.env.AGENT_STUDIO_SIDEBAR ?? '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar',
 });
 const GROUPS=['gateway','sidebar','native_terminal','local_sdk','model_sdk','acp_sdk','remote_helper'];
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');

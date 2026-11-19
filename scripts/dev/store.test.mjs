@@ -42,7 +42,7 @@ test('migration, transaction, full readonly SQL readback, ownership, list and re
     assert.throws(() => store.get(table,key,row[key],'another-owner'),{ code:'not-found' });
   }
   assert.equal(read.prepare('SELECT count(*) n FROM instance_records').get().n,1);
-  assert.equal(read.prepare('PRAGMA user_version').get().user_version,8);
+  assert.equal(read.prepare('PRAGMA user_version').get().user_version,9);
   const before = read.prepare('SELECT count(*) n FROM audit_events').get().n;
   assert.throws(() => store.transaction(() => { store.audit(p,'rollback','id','test'); throw new Error('rollback'); }));
   assert.equal(read.prepare('SELECT count(*) n FROM audit_events').get().n,before);
@@ -240,7 +240,9 @@ test('fixed worker literal UTF8 search reports lines, exclusions and incomplete 
 
 test('hash-locked original sidebar projects all three chunks and refuses an unknown seam',()=>{
   const lock=JSON.parse(readFileSync(new URL('../../profiles/agent-studio-preview/sources.lock.json',import.meta.url)));
-  const upstream='/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
+  // Same resolution as source-lock.mjs: the machine-local install overrides
+  // the dev-machine default; the locked bytes must match either way.
+  const upstream=process.env.AGENT_STUDIO_SIDEBAR ?? '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
   for(const file of ['lib/client.js','lib/client-registry.js','lib/client-editor.js']) {
     const original=readFileSync(join(upstream,file));
     assert.equal(createHash('sha256').update(original).digest('hex'),lock.sidebar.files[file]);
