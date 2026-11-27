@@ -47,13 +47,14 @@ export class RecoveryState {
   const serialized=JSON.stringify(identity);
   this.store.transaction(()=>{
    this.db.prepare('INSERT INTO task_recovery_snapshots VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(operation.operation_id,operation.principal_id,operation.session_id,operation.binding_id,operation.version,this.runId,identity.execution_kind,serialized,hash(serialized),tokenRef,complete?1:0,reason,deadline,retention,Math.min(this.windowMs,retention),now());
-   this.db.prepare('INSERT INTO task_recovery_state(operation_id,state,current_transport_id,last_error,updated_at) VALUES(?,?,?,?,?)').run(operation.operation_id,complete?'live':'unavailable',identity.channel_id??identity.runtime_id,reason,now());
+   this.db.prepare('INSERT INTO task_recovery_state(operation_id,state,current_transport_id,last_error,updated_at,task_deadline_ms) VALUES(?,?,?,?,?,?)').run(operation.operation_id,complete?'live':'unavailable',identity.channel_id??identity.runtime_id,reason,now(),deadline);
    this.event(operation.operation_id,'startup-snapshot',{complete:!!complete,reason,identity_sha256:hash(serialized)});
   });return this.snapshot(operation.operation_id);
  }
+ deadline(value) {return value.state.task_deadline_ms??value.snapshot.task_deadline_ms;}
  lose(operationId,reason) {
   const snapshot=this.snapshot(operationId),state=this.row(operationId);if(!snapshot || !state || ['revoked','released','unavailable'].includes(state.state)) return;
-  const first=state.first_lost_at_ms??this.clock(),deadline=state.recovery_deadline_ms??Math.min(first+snapshot.recovery_window_ms,snapshot.task_deadline_ms);
+  const first=state.first_lost_at_ms??this.clock(),deadline=state.recovery_deadline_ms??Math.min(first+snapshot.recovery_window_ms,this.deadline({snapshot,state}));
   if(state.state==='lost') return;
   this.db.prepare("UPDATE task_recovery_state SET state='lost',first_lost_at_ms=?,recovery_deadline_ms=?,loss_revision=loss_revision+1,last_error=?,updated_at=? WHERE operation_id=?").run(first,deadline,reason,now(),operationId);
   this.event(operationId,'transport-lost',{reason,first_lost_at_ms:first,recovery_deadline_ms:deadline,original_channel:JSON.parse(snapshot.identity_json).channel_id??null,current_transport:state.current_transport_id});
@@ -77,7 +78,7 @@ export class RecoveryState {
   requireThat(value.snapshot.complete===1,'recovery-identity-incomplete');
   requireThat(value.snapshot.host_run_id===this.runId,'recovery-host-handle-unavailable');
   requireThat(value.state.state==='lost','recovery-not-lost');
-  requireThat(this.clock()<value.state.recovery_deadline_ms && this.clock()<value.snapshot.task_deadline_ms,'recovery-window-expired');
+  requireThat(this.clock()<value.state.recovery_deadline_ms && this.clock()<this.deadline(value),'recovery-window-expired');
   requireThat(value.operation.state==='unknown','recovery-original-state-changed');
  }
  begin(principal,input) {

@@ -8,7 +8,7 @@ import {ENVIRONMENT_SCHEMA} from './environment-state.mjs';
 import {RECOVERY_SCHEMA} from './recovery-state.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 9;
+export const CURRENT_SCHEMA_VERSION = 10;
 
 export class StudioError extends Error {
   constructor(code, message = code) { super(message); this.code = code; }
@@ -155,6 +155,14 @@ export class Store {
         CREATE INDEX task_recovery_transport ON task_recovery_state(current_transport_id);
         PRAGMA user_version=9;`);
       this.db.prepare('INSERT INTO schema_migrations VALUES(9,?)').run(now());
+    });
+    if(version < 10) this.transaction(()=>{
+      // Startup snapshots stay wholly immutable. Only the live PTY lease is
+      // renewable; migrating it never rewrites an operation or recovery window.
+      this.db.exec(`ALTER TABLE task_recovery_state ADD COLUMN task_deadline_ms INTEGER;
+        UPDATE task_recovery_state SET task_deadline_ms=(SELECT s.task_deadline_ms FROM task_recovery_snapshots s WHERE s.operation_id=task_recovery_state.operation_id);
+        PRAGMA user_version=10;`);
+      this.db.prepare('INSERT INTO schema_migrations VALUES(10,?)').run(now());
     });
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;

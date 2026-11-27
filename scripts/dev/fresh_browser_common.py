@@ -24,6 +24,9 @@ Grounding (docs/implementation/fresh-deployment-handoff.md):
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
+import ipaddress
 import re
 import shlex
 from pathlib import Path
@@ -226,7 +229,7 @@ class Ledger:
             and (entry.get('path') or '').startswith('/sidebar/')
             and not (entry.get('method') or '').startswith('changes.')) or (
             code == 'network_error' and entry['request_type'] == 'http'
-            and (entry.get('path') or '').split('?', 1)[0] in STREAM_TEARDOWN_PATHS)
+            and (entry.get('path') or '').split('?', 1)[0] in self.STREAM_TEARDOWN_PATHS)
         if code is None:
             # A real rejection carries an error code and is never excused by a
             # path+status expectation; a bare non-2xx (e.g. anonymous '/' 401)
@@ -342,10 +345,13 @@ def endpoint_class(authorization):
 
 
 def endpoint_class_note(endpoint_class):
+    if endpoint_class == 'not-exercised':
+        return 'Browser-only scope: no model endpoint was exercised.'
     if endpoint_class == MODEL_ENDPOINT_LOOPBACK:
         return ('本次真实模型经回环 offline-protocol-fixture 授权缝（model-session.mjs:59-60 的唯一 '
                 'loopback http 缝），不代表公网 https 端点已验收。')
-    return '本次真实模型走公信 https 端点（无回环 fixture 缝）。'
+    return ('配置要求公网 https 端点（无回环 fixture 缝）；仅分类不证明可达性或 TLS，'
+            '必须另有成功的真实模型调用和独立远程测试证据。')
 
 
 def require_endpoint_consistency(authorization, described):
@@ -359,6 +365,151 @@ def require_endpoint_consistency(authorization, described):
     require(live.get('kind') == authorization['kind']
             and live.get('baseURL') == authorization['baseURL'],
             'ENDPOINT_AUTHORIZATION_PRODUCT_MISMATCH')
+
+
+def validate_model_endpoint(base_url, authorization=None):
+    """Stricter acceptance policy; no DNS lookup or endpoint request is made.
+
+    HTTPS syntax alone is not proof of public reachability or trusted TLS. Literal
+    private addresses and local hostnames cannot be classified as public evidence.
+    A later live model request still has to exercise the configured endpoint.
+    """
+    require(isinstance(base_url, str) and 0 < len(base_url) <= 2048,
+            'SCHEMA_MODEL_ENDPOINT_TYPE')
+    require(not re.search(r'[\s\\\x00-\x1f\x7f]', base_url)
+            and '?' not in base_url and '#' not in base_url,
+            'SCHEMA_MODEL_ENDPOINT_PARTS')
+    try:
+        parsed = urlsplit(base_url)
+        host, port = parsed.hostname, parsed.port
+    except ValueError:
+        require(False, 'SCHEMA_MODEL_ENDPOINT_PARTS')
+    require(host and parsed.netloc and not parsed.netloc.endswith(':')
+            and parsed.username is None and parsed.password is None
+            and (port is None or 1 <= port <= 65535)
+            and not re.search(r'[\x00-\x1f\x7f]', unquote(parsed.path))
+            and '..' not in unquote(parsed.path).replace('\\', '/').split('/'),
+            'SCHEMA_MODEL_ENDPOINT_PARTS')
+    if parsed.scheme == 'https':
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            labels = host.lower().split('.')
+            require(len(labels) >= 2 and len(host) <= 253
+                    and not host.lower().endswith(('.localhost', '.local', '.internal', '.localdomain'))
+                    and not labels[-1].isdigit()
+                    and all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                            for label in labels), 'SCHEMA_MODEL_ENDPOINT_NOT_PUBLIC')
+        else:
+            require(address.is_global, 'SCHEMA_MODEL_ENDPOINT_NOT_PUBLIC')
+        require(authorization is None, 'SCHEMA_MODEL_ENDPOINT_AUTHORIZATION_MISMATCH')
+        return MODEL_ENDPOINT_PUBLIC_HTTPS
+    require(authorization is not None, 'SCHEMA_MODEL_ENDPOINT_NOT_AUTHORIZED')
+    require(parsed.scheme == 'http' and host.lower() in LOOPBACK_HOSTS,
+            'SCHEMA_MODEL_ENDPOINT_NOT_LOOPBACK')
+    require(base_url == authorization['baseURL'], 'SCHEMA_MODEL_ENDPOINT_AUTHORIZATION_MISMATCH')
+    return MODEL_ENDPOINT_LOOPBACK
+
+
+def configuration_digest(value):
+    """Cross-language canonical JSON: sorted keys, compact UTF-8, array order kept."""
+    try:
+        encoded = json.dumps(value, sort_keys=True, separators=(',', ':'),
+                             ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError, UnicodeError):
+        require(False, 'REAL_MODEL_CONFIGURATION_DIGEST_INVALID')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_model_snapshot(state, described, authorization):
+    """Pin both model revision and settings namespace, including all providers."""
+    require(isinstance(described, dict), 'REAL_MODEL_DESCRIBE_INVALID')
+    require_endpoint_consistency(authorization, described)
+    for live_key, state_key in [('revision', 'configured_revision'),
+                                ('settings_revision', 'configured_settings_revision')]:
+        value = described.get(live_key)
+        require(type(value) is int and value > 0 and value == state.get(state_key),
+                'REAL_MODEL_' + live_key.upper() + '_MISMATCH')
+    providers = described.get('providers')
+    require(isinstance(providers, dict), 'REAL_MODEL_PROVIDERS_REQUIRED')
+    route = providers.get(state['provider'])
+    entry = validate_live_model_route(state['provider'], route, state['model'], authorization)
+    require(route['baseURL'] == state['base_url'] and route['apiKeyEnv'] == state['credential_ref'],
+            'REAL_MODEL_STATE_ROUTE_MISMATCH')
+    require(configuration_digest(route) == state.get('configured_route_sha256')
+            and configuration_digest({'providers': providers}) == state.get('configured_config_sha256'),
+            'REAL_MODEL_CONFIGURATION_DIGEST_MISMATCH')
+    return entry
+
+
+def validate_model_request(row, state):
+    """Every initial, corrective and cancellation request must use the pinned route."""
+    require(isinstance(row, dict), 'REAL_MODEL_REQUEST_REQUIRED')
+    require(type(row.get('revision')) is int and row['revision'] > 0
+            and row['revision'] == state.get('configured_revision'),
+            'REAL_MODEL_REQUEST_REVISION_MISMATCH')
+    require(row.get('provider') == state['provider'] and row.get('model') == state['model'],
+            'REAL_MODEL_REQUEST_ROUTE_MISMATCH')
+    return row
+
+
+def validate_model_preflight(state, vault_references, authorization, allow_loopback=False):
+    """Fail before browser launch if the requested model evidence cannot run."""
+    require(isinstance(state, dict), 'REAL_MODEL_CONFIGURATION_REQUIRED')
+    require(isinstance(state.get('provider'), str)
+            and PROVIDER_NAME_RE.fullmatch(state['provider']), 'REAL_MODEL_PROVIDER_REQUIRED')
+    require(isinstance(state.get('model'), str) and MODEL_ID_RE.fullmatch(state['model']),
+            'REAL_MODEL_ID_REQUIRED')
+    revision = state.get('configured_revision')
+    require(isinstance(revision, int) and not isinstance(revision, bool) and revision > 0,
+            'REAL_MODEL_CONFIGURED_REVISION_REQUIRED')
+    settings_revision = state.get('configured_settings_revision')
+    require(type(settings_revision) is int and settings_revision > 0,
+            'REAL_MODEL_CONFIGURED_SETTINGS_REVISION_REQUIRED')
+    for key in ('configured_route_sha256', 'configured_config_sha256'):
+        require(isinstance(state.get(key), str) and re.fullmatch(r'[a-f0-9]{64}', state[key]),
+                'REAL_MODEL_CONFIGURED_DIGEST_REQUIRED')
+    reference = state.get('credential_ref')
+    require(isinstance(reference, str) and CREDENTIAL_REF_RE.fullmatch(reference)
+            and reference in vault_references, 'REAL_MODEL_CREDENTIAL_REFERENCE_REQUIRED')
+    classification = validate_model_endpoint(state.get('base_url'), authorization)
+    require(classification != MODEL_ENDPOINT_LOOPBACK or allow_loopback,
+            'PUBLIC_HTTPS_REQUIRED_USE_EXPLICIT_LOOPBACK_FIXTURE_OPT_IN')
+    return classification
+
+
+def acceptance_result(report, evidence_scope):
+    """No missing model, RPC-only readback or CLI fixture can become full PASS."""
+    require(evidence_scope in {'model-independent', 'browser-only'}, 'UNKNOWN_EVIDENCE_SCOPE')
+    if evidence_scope == 'browser-only':
+        return 'passed-browser-only'
+    model = report.get('real_model') or {}
+    classification = model.get('endpoint_class')
+    expected_status = ('passed-loopback-fixture' if classification == MODEL_ENDPOINT_LOOPBACK else 'passed')
+    require(model.get('status') == expected_status, 'REQUIRED_REAL_MODEL_NOT_PASSED')
+    independent = model.get('independent') or {}
+    require(independent.get('ran') is True and type(independent.get('exit_code')) is int
+            and independent['exit_code'] == 0
+            and independent.get('test_count') == 4 and independent.get('tests_unchanged') is True,
+            'REQUIRED_INDEPENDENT_MODEL_TESTS_NOT_PASSED')
+    require((report.get('direct_remote_identity') or {}).get('labels_verified') is True,
+            'REQUIRED_INDEPENDENT_IDENTITY_NOT_VERIFIED')
+    configuration = report.get('model_configuration') or {}
+    require(configuration.get('verified_at_start') is True
+            and configuration.get('verified_at_end') is True,
+            'REQUIRED_MODEL_CONFIGURATION_NOT_VERIFIED')
+    revision = configuration.get('revision')
+    requests = report.get('model_request_revisions')
+    require(type(revision) is int and revision > 0 and isinstance(requests, dict) and bool(requests)
+            and all(isinstance(value, dict) and type(value.get('revision')) is int and value['revision'] == revision
+                    and value.get('provider') == model.get('provider')
+                    and value.get('model') == model.get('model') for value in requests.values()),
+            'REQUIRED_MODEL_REQUEST_REVISIONS_NOT_VERIFIED')
+    classification = model.get('endpoint_class')
+    require(classification in {MODEL_ENDPOINT_PUBLIC_HTTPS, MODEL_ENDPOINT_LOOPBACK},
+            'REQUIRED_MODEL_ENDPOINT_CLASS_MISSING')
+    return ('passed-model-independent' if classification == MODEL_ENDPOINT_PUBLIC_HTTPS
+            else 'passed-loopback-fixture')
 
 
 # ---- live model route schema (mirror of model-session.mjs validateConfig) ----
@@ -376,20 +527,7 @@ def validate_live_model_route(provider, route, model_id, authorization):
             'SCHEMA_MODEL_CREDENTIAL_REF')
     require(route['api'] == 'openai-completions', 'SCHEMA_MODEL_PROTOCOL')
     base_url = route['baseURL']
-    require(isinstance(base_url, str) and len(base_url) <= 2048, 'SCHEMA_MODEL_ENDPOINT_TYPE')
-    parsed = urlsplit(base_url)
-    require(parsed.username is None and parsed.password is None and not parsed.query
-            and not parsed.fragment and '..' not in parsed.path.split('/'),
-            'SCHEMA_MODEL_ENDPOINT_PARTS')
-    loopback_http = parsed.scheme == 'http' and (parsed.hostname or '').lower() in LOOPBACK_HOSTS
-    if parsed.scheme == 'https':
-        pass
-    else:
-        # Plain http is admitted ONLY through the loopback fixture seam with the
-        # exactly-equal baseURL (model-session.mjs:59-60).
-        require(authorization is not None, 'SCHEMA_MODEL_ENDPOINT_NOT_AUTHORIZED')
-        require(loopback_http, 'SCHEMA_MODEL_ENDPOINT_NOT_LOOPBACK')
-        require(base_url == authorization['baseURL'], 'SCHEMA_MODEL_ENDPOINT_AUTHORIZATION_MISMATCH')
+    validate_model_endpoint(base_url, authorization)
     require(route.get('retryPolicy') is None, 'SCHEMA_MODEL_RETRIES_NOT_ENABLED')
     for key in ('timeoutMs', 'streamIdleTimeoutMs'):
         value = route.get(key)

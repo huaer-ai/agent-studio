@@ -6,6 +6,7 @@ import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {DEFAULT_ROOTS,inspectSourceLock,sourceCandidate,parseSourceArgs,formatSourceReport} from './source-lock.mjs';
+import {projectSidebar} from './sidebar-projection.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 function fixture() {
@@ -155,7 +156,31 @@ test('every locked package manifest is identity-checked, not only the six versio
 test('actual installed baseline passes without hardcoding a release or importing operational entrypoints',async()=>{
  const lock=JSON.parse(await readFile(join(DEFAULT_ROOTS.repo,'profiles/agent-studio-preview/sources.lock.json'),'utf8'));
  const inspection=await inspectSourceLock(lock);assert.equal(inspection.report.ok,true,formatSourceReport(inspection.report));
+ for(const file of ['@deepseek-ai/dsh-llm/package.json','@deepseek-ai/dsh-llm/lib/types/error.js']) {
+  assert.ok(Object.hasOwn(lock.model_sdk.files,file),'Reviewed LLM manifest/error module must remain in the source inventory');
+  assert.equal(inspection.report.assets.find(row=>row.group==='model_sdk' && row.file===file)?.match,true);
+ }
  assert.deepEqual(sourceCandidate(inspection,lock.sdk.version),lock);
+});
+
+test('reviewed Sidebar 0.33.0 projects every published asset without changing upstream; drift stays refused',async()=>{
+ const lock=JSON.parse(await readFile(join(DEFAULT_ROOTS.repo,'profiles/agent-studio-preview/sources.lock.json'),'utf8'));
+ const manifest=JSON.parse(await readFile(join(DEFAULT_ROOTS.sidebar,'package.json'),'utf8'));
+ assert.equal(manifest.version,lock.sidebar.version);
+ assert.equal(manifest.engines.dsh,'>=0.2.2-rc.3 <0.3.0');
+ assert.deepEqual(Object.keys(manifest.dependencies).sort(),['ws','yaml']);
+ const changed=new Set(['lib/client.js','lib/client-registry.js','lib/client-editor.js','lib/client-terminal.js']);
+ for(const file of Object.keys(lock.sidebar.files)) {
+  const path=join(DEFAULT_ROOTS.sidebar,file),original=await readFile(path),projected=projectSidebar(file,original);
+  if(changed.has(file))assert.notDeepEqual(projected,original,file);
+  else assert.deepEqual(projected,original,'Unowned asset must stay byte-identical: '+file);
+  if(file.endsWith('.js')) {
+   const check=spawnSync(process.execPath,['--check','--input-type=module'],{input:projected,encoding:'utf8',timeout:10000});
+   assert.equal(check.status,0,file+': '+(check.stderr??check.error??''));
+  }
+  assert.throws(()=>projectSidebar(file,Buffer.concat([original,Buffer.from(' ')])),/hash mismatch/,file);
+  assert.deepEqual(await readFile(path),original,'Installed asset must stay untouched: '+file);
+ }
 });
 
 test('CLI audit and candidate never write the active lock; candidate is explicitly unverified',async()=>{

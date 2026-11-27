@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {Store} from '../../packages/dsh-agent-studio/store.mjs';
+import {Store,CURRENT_SCHEMA_VERSION} from '../../packages/dsh-agent-studio/store.mjs';
 import {EnvironmentState,validateEnvironmentPolicy,canonical,digest} from '../../packages/dsh-agent-studio/environment-state.mjs';
 import {EnvironmentManager} from '../../packages/dsh-agent-studio/environment-manager.mjs';
 import {StudioError} from '../../packages/dsh-agent-studio/store.mjs';
@@ -25,7 +25,7 @@ export const observation=(changes={})=>({workspace_id:ids.workspace,name:'fixtur
 async function fixture(fn) {const root=await mkdtemp(join(tmpdir(),'agent-studio-test-d07-unit-')),store=new Store(root);let clock=10000;const state=new EnvironmentState(store,'fixture-run',()=>clock);try {await fn({root,store,state,principal:store.principal,advance:ms=>{clock+=ms;}});}finally{store.close();}}
 
 test('D07 schema7 immutable observations write -> independent SQL -> full read/history -> restart',()=>fixture(({root,store,state,principal})=>{
- assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,9);
+ assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);
  const first=state.observe(principal,observation(),'OFFLINE-in-process');
  assert.deepEqual({...store.db.prepare('SELECT * FROM environment_observations WHERE observation_id=?').get(first.observation_id)},first);
  assert.deepEqual(state.observation(principal,first.observation_id),first);assert.deepEqual(state.observations(principal,ids.workspace),[first]);

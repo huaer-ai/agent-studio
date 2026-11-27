@@ -1,56 +1,56 @@
 {
  "sdk": {
   "package": "@deepseek-ai/dsh",
-  "version": "0.2.2-rc.3",
-  "change": "Upgraded @deepseek-ai/dsh 0.2.1-rc.5 -> 0.2.2-rc.3 (npm install into the fresh prefix; hoisted dependency tree mirrored into the SDK node_modules via symlinks \u2014 rebuild after every npm install)."
+  "version": "0.2.2-rc.5",
+  "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: release/internal dependency versions only in root manifest; controlled implementation delta limited to additive LLM CONTENT_REFUSED taxonomy. Source/offline compatibility only, not deployment acceptance."
  },
  "gateway": {
   "package": "@deepseek-ai/dsh-api-gateway",
-  "version": "0.2.2-rc.3",
+  "version": "0.2.2-rc.5",
   "source": "lib/index.js",
   "sha256": "91abae7edfaa2bf3154680829e77b1f341aa01ba9094795aa70b96ff3e15f52b",
   "license": "MIT; Copyright (c) 2026 DeepSeek",
   "files": {
-   "package.json": "08f9a65eeb239b61bc27ed9762347a8f96a6a2b3adb5d9d72c48a2588187ab59",
+   "package.json": "49833cc6670f2278f04cba014627885b463e984fb223bfd76b7fda412d75a443",
    "LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
    "lib/client.browser.js": "3b505de5bca1cd96de580895ce752384e572eb4ffefbe1684f0c65b1c6ade7c8",
    "lib/client.node.js": "3cc1952120444b6853ace5f928983b9d64adf1ad1b6a692e33f3b89c3b0c8a43"
   },
-  "change": "Upgraded with the dsh 0.2.2-rc.3 release."
+  "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: package manifest release/internal dependency versions only; Gateway implementation bytes unchanged."
  },
  "sidebar": {
   "package": "dsh-better-sidebar",
-  "version": "0.32.1",
+  "version": "0.33.0",
   "source": "https://github.com/omdsh-dev/DSH-better-sidebar",
   "license": "MIT; Copyright (c) 2026 dsh-external",
-  "change": "Upgraded dsh-better-sidebar 0.28.2 -> 0.32.1 (--legacy-peer-deps; requires dsh >=0.2.2-rc.2; projection seams re-aligned to the new bundles).",
+  "change": "Reviewed installed 0.33.0 manifest and release notes against the 0.32.1 lock: engines.dsh now >=0.2.2-rc.3 <0.3.0; side-chat tool trees, UI fixes and dependency pruning. All controlled published assets and projection seams revalidated offline, not a complete upstream source audit or runtime acceptance; installed packages and running preview are unchanged.",
   "files": {
-   "package.json": "75370decc519655d9a480997400516f2c30400f4e69f112211404e32b273332d",
+   "package.json": "ddb011de43af191d35024405c689a191fa5eaed8456b3c33ca3902b09471613d",
    "cordis.patch.yml": "ec25fc02f0d283e913014bb2cbdef92a17ea360c92f2503d5104b4f8f5e7c064",
    "LICENSE": "f4d265194e0824721af0592462a71fe750c04db3565c23c5d6c65fdee25fb4b0",
    "icon.svg": "06dc6d2d1ae8bafcea1897662f61e0af14c37d77317ae2fb77fbc1b864a6a8a1",
-   "lib/client-editor.js": "6b1eba20520aa067ad23db343bd442144fa0005c7910c591889b63fdc926d3d2",
-   "lib/client-locale.js": "ccb942792d3bd4dd46946fdcce133667289ba91c8d5fab3d231a6b4bc3810af3",
-   "lib/client-mermaid.js": "97c0540641359443ba6d27b5b76a53056e8b30ffbc19ee1d67da6648179d64e2",
-   "lib/client-registry.js": "c2e9fbfe5e8bdfa480242aeb6d8921e22cf6df52725e768b3f9d745c7ee36e7f",
-   "lib/client-terminal.js": "f173e271873ba4c0dd546063b88f0e96ba5a4bdc3cbae7f018f520a5033b6173",
-   "lib/client.js": "c5f6a461ce092fc6fc9cba0b04fa51e4504d8d44b1e1023858c64b1f696272fd",
-   "lib/index.js": "7363c97d272f8a1d07b8bd28d9f12d36c06c91c90a6e74a7973bde13576b8553",
+   "lib/client-editor.js": "82af61620c0d5469197e45019dcf2161b23f95c93f8af61a31df1ec80435642a",
+   "lib/client-locale.js": "52da2339b97354194578d2556afd1e8748c54436130462a06f43d9efc313278a",
+   "lib/client-mermaid.js": "6241af9a2462a0c279bdd03f58036d80f58879721cafd9803a60cd3bbc2b6f04",
+   "lib/client-registry.js": "7bb9bf8b50a615d9c0692f2d3b7c3f25108c68e0f45cf6929a9d6a79e15323d6",
+   "lib/client-terminal.js": "a3f145c30f82b236d27cc16388465bd776424c3ecb597abb1815a3fccc417074",
+   "lib/client.js": "ec71e4668fecdf8aead458c855aee092737e9f2e4387c1cc495cf6a41233f923",
+   "lib/index.js": "85c0a7dc950f0b671aed06559f29cda357317c730addffea83017769f78cb6a6",
    "locale/en.json": "18a4bec37b417bb81348fd39cb69aaba0a7308032041da959d9c38b97a66716e",
    "locale/zh.json": "34f611a83fe544171a2c846edd8178a0fde9393f95b7929b5ad2744bd6e7b065"
   }
  },
  "native_terminal": {
   "package": "@deepseek-ai/dsh-client-ui-sidebar-terminal",
-  "version": "0.2.2-rc.3",
+  "version": "0.2.2-rc.5",
   "stock_plugin_id": "ui-sidebar-terminal",
   "stock_patch": {
    "file": "@deepseek-ai/dsh-web-app/cordis.patch.yml",
    "sha256": "58dffac57b73cd06b84fb81e6adcfcf3ba7175952e607c0753b5535712388afe"
   },
-  "change": "Upgraded with the dsh 0.2.2-rc.3 release; stock patch re-anchored.",
+  "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: package manifest release/internal dependency versions only; client, host, and stock patch bytes unchanged. Owned terminal projection checked offline.",
   "files": {
-   "package.json": "fda4bee2ec4694c81da7e419fc6189cee535a665e779e8760374f599681affc2",
+   "package.json": "88b665de07f4350a3c71d9616847739c6d6bf4434dca30fa920aff7f16f9f7aa",
    "lib/index.js": "816de42ccab6e02df23cc8a40f6daba171bca0c861b860c7539e7a3adeeb1147",
    "lib/client.js": "bd67f2bb0ccd39d28f8446f5c85f6d8278b46175e1b8fb87ac0c4dcfe3083b88",
    "lib/client.terminal.js": "2be290626ce062b27929c15a7b1994e08fc4dabb5bf7e500fe8848045b1d865d",
@@ -76,11 +76,11 @@
   }
  },
  "local_sdk": {
-  "change": "Hashed build artifact names migrated (runner-launch-CKTiL8M8.js).",
+  "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: fs-local/subprocess-local manifest release/internal dependency versions only; runtime and runner artifacts unchanged.",
   "files": {
-   "@deepseek-ai/dsh-fs-local/package.json": "dbee266e09c213519364dcae13e4073a024e701c09cf00ecff7876f702610087",
+   "@deepseek-ai/dsh-fs-local/package.json": "50b8b1e04e39613da8b9bbb86739b26894c942bebf9865700a149e14b9a82a32",
    "@deepseek-ai/dsh-fs-local/lib/index.js": "610a3ba3658e55adaa3d8d21e017eb6787860adf317e889fb361e8802c8f5a13",
-   "@deepseek-ai/dsh-subprocess-local/package.json": "21ef87354d3070c226aa4167da2a8f0d6d4abdecfdb3f5c1d0088f25a2619910",
+   "@deepseek-ai/dsh-subprocess-local/package.json": "bfd911899d0d42fe1af4cf68b37683f26c1b86e8b33f186884851257ab830463",
    "@deepseek-ai/dsh-subprocess-local/lib/index.js": "152b009a77e0b5f846af5a86b25a35346c9aca5f380c82054a35bde722500752",
    "@deepseek-ai/dsh-subprocess-local/lib/output.js": "4f77ef6da608d36df168c99177e9b527e7145df1418845eba567635e64a4c2a3",
    "@deepseek-ai/dsh-subprocess/lib/index.js": "04ae23eb9704bb8b5a36793e14b3446ab2cb7341ff2f52cde6a54e732361e680",
@@ -95,13 +95,13 @@
   }
  },
  "model_sdk": {
-  "change": "D05 reuses these installed native model/settings/credential/Agent/tool/approval/question services and original UI without changing upstream bytes. Explicit route and bound-tool guards live in the private Studio composition.",
+  "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5 official LLM package: additive CONTENT_REFUSED taxonomy only, unchanged adapter/Agent/tool/approval interfaces and external dependencies. Explicitly add reviewed LLM manifest and compiled error module to inventory. Synthetic refusal regressions do not establish provider refusal detection; Studio still rejects configured retries. No upstream bytes modified.",
   "files": {
    "@deepseek-ai/dsh-settings/lib/index.js": "041a2682ed77a7025ceb9bf659b80db8b788c338cd1aa644f0bcc6bc122a4091",
    "@deepseek-ai/dsh-credentials/lib/index.js": "25d58f8f7fb976e3e486837345f7641f9e9aec33934ee1586f49fd2c13bfd93a",
    "@deepseek-ai/dsh-api-settings-controller/lib/index.js": "36204d6b456997563cf6e5026589b67fa71707c5db35caf708fbb35ccee3dea1",
    "@deepseek-ai/dsh-api-session-controller/lib/index.js": "c6ce8f8014d943c8f2dceaf7a9b184a56b2de757de6097938646549d2d2a9087",
-   "@deepseek-ai/dsh-llm/lib/index.js": "6384b5f1e21404e997a41a31a22a079c9533f2ddc1ffd9148e684884ff62eb74",
+   "@deepseek-ai/dsh-llm/lib/index.js": "1ed664800193b1ee9906fdb6fb79971a5a2817c20b939d151bc0ec596c5827d2",
    "@deepseek-ai/dsh-llm-pi-ai/lib/index.js": "e956da3d7300e1426e13e14f47e6f981dd1ca345633a406568ee5058ad93e9d8",
    "@deepseek-ai/dsh-agent/lib/index.js": "bc2a39dea1174c2b2dc0641f08094f840d3a1e414bef42ac93c945f7235d7ead",
    "@deepseek-ai/dsh-agent-loop/lib/index.js": "f09f60814d4e96a880f41b9fc3832f33c56a28f954f48810d8439ce83ad6ffa8",
@@ -118,7 +118,9 @@
    "@deepseek-ai/dsh-client-ui-settings-models/lib/client.js": "74b45c32a08a6aa367be684bf89212e0a3b7a2c3de1cc95ccbfe82045533ae31",
    "@deepseek-ai/dsh-client-ui-approval/lib/client.js": "9cd766f228ddaf7ed5831886c6bb96069644325db24058adf9c4d6a6cc6a3fec",
    "@deepseek-ai/dsh-client-ui-user-questions/lib/client.js": "596df090df5f06f4c572ea0a1a8b60a63c4bbd67b20fe3e633f61f8617cec758",
-   "@deepseek-ai/dsh-client-ui-conversation/lib/client.js": "3d166eab312749bf8c528dd7d26d95340df75a27fec668b3510e4558fe9b343b"
+   "@deepseek-ai/dsh-client-ui-conversation/lib/client.js": "3d166eab312749bf8c528dd7d26d95340df75a27fec668b3510e4558fe9b343b",
+   "@deepseek-ai/dsh-llm/package.json": "e046b0c1caf2ab232e9d7a4526fa4ec4c8f8dcd98662ed1ee434f408155a1243",
+   "@deepseek-ai/dsh-llm/lib/types/error.js": "83a391a259561cce1390f0f5dcac93609ec76a49a622b8d8ffbecf2aee923966"
   }
  },
  "acp_sdk": {

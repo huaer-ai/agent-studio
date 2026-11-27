@@ -11,7 +11,7 @@ function verified(file,bytes,lock) {
   return bytes.toString();
 }
 const terminalPrelude=()=>`const StudioTerminalRecovery = ${RecoveryPanel.toString()};\nconst StudioTerminalIdentity = ${terminalRecoveryIdentity.toString()};\nconst StudioTerminalWritable = ${terminalRecoveryWritable.toString()};\nconst StudioTerminalOwner=(ref,identity,visible,ready)=>{if(!ref.current||ref.current.sessionId!==identity.sessionId||ref.current.terminalId!==identity.terminalId||ref.current.visible!==visible||ref.current.ready!==ready)ref.current={...identity,visible,ready};return ref.current;};\n`;
-// Small, uniqueness-checked edits to the hash-locked 0.28.2 client projection.
+// Small, uniqueness-checked edits to the hash-locked 0.33.0 client projection.
 // The installed upstream package remains untouched. No new UI/server or build tool.
 function once(source,oldText,newText) {
   if(source.split(oldText).length!==2) throw new Error('Sidebar projection seam mismatch: '+oldText.slice(0,90));

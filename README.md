@@ -2,7 +2,9 @@
 
 以会话为中心、统一管理本地与远程隔离开发环境的工作台。
 
-**当前状态：已按授权完成 SDK／Gateway `0.2.1-rc.5` 来源基线迁移与可重复升级入口，并把开发预览重启到 rc.5；D01／D04／D05／D06 原 UI 通过，D02／D03 远端原 UI 在通道恢复后通过；D08 单任务同 Host 真实恢复执行一次并通过（合成程序、单次 detach/recover、无重放）。仍为 WIP，非验收／发布。D07 最终两次综合实跑失败、历史根因未全定位（2026-11-02 中断已定位为远端 Coder agent 连接断开，不回溯改写历史）；跨 Host／崩溃／restart 窗口恢复未验证。13 条历史 unknown（及其后 12 条远端不稳新增记录：9 条 2026-11-02 中断 + 3 条 T-205 重复 workspace 尝试时 helper-stdout-ended）不改写；M1-10 归一化旁路已由独立复验在声明技术范围关闭，但 M1 已于 2026-11-02 在声明技术范围由协调者放行，T-201、T-203／T-204（本地＋远端单通道切片）与 T-205（本地＋远端服务端＋浏览器 Files/搜索/编辑器切片）已验收；T-202 start/stop 最小真实验收通过（create 仅离线；poll 重试与验证 resolve 已实现；T205-F1 显示名歧义已修（新 materialize 唯一名；既有重复 workspace 保留旧名））；远端 Git/watch／原生桌面、T-206/T-207 与完整 M2 未验；review2 归档仍不完整。**
+**本轮状态（源码和离线回归，未部署）**：SDK／Gateway／原生 Terminal 基线仍为 `0.2.2-rc.5`，Sidebar 已适配已安装的 `0.33.0`。已修复长时间 PTY 续期写入不可变快照而报错的问题，以及 Coder 提交前复查漏传绑定 owner 的错误；schema `9→10` 仅迁移任务租期，不改写启动身份、历史 unknown 或首次断线恢复期限。模型准备入口已取消隐式 Ollama 选择，必须显式提供非秘密 HTTPS 配置；真实模型、真实编程 CLI 和跨 Host／崩溃恢复仍需独立验收，不能用 fixture 或离线通过替代。当前验收输入、密钥引用和范围见[验收输入说明](docs/implementation/fresh-acceptance-inputs.md)。详见[本轮账本](docs/implementation/development-ledger.md#19-差距补齐sidebar-0330任务续期与真实后端验收门禁未部署)。仓库更新不会自动改变正在运行的 GUI。
+
+**历史运行态与阶段摘要（不是本轮实跑）**：源码兼容基线此前已从来源锁中的 SDK／Gateway `0.2.2-rc.3` 适配到 `0.2.2-rc.5`。下列运行态／UI 结果属于此前授权轮次：D01／D04／D05／D06 原 UI 通过，D02／D03 远端原 UI 在通道恢复后通过；D08 单任务同 Host 真实恢复执行一次并通过（合成程序、单次 detach/recover、无重放）。仍为 WIP，非验收／发布。D07 最终两次综合实跑失败、历史根因未全定位（2026-11-02 中断已定位为远端 Coder agent 连接断开，不回溯改写历史）；跨 Host／崩溃／restart 窗口恢复未验证。13 条历史 unknown（及其后 12 条远端不稳新增记录：9 条 2026-11-02 中断 + 3 条 T-205 重复 workspace 尝试时 helper-stdout-ended）不改写；M1-10 归一化旁路已由独立复验在声明技术范围关闭，但 M1 已于 2026-11-02 在声明技术范围由协调者放行，T-201、T-203／T-204（本地＋远端单通道切片）与 T-205（本地＋远端服务端＋浏览器 Files/搜索/编辑器切片）已验收；T-202 start/stop 最小真实验收通过（create 仅离线；poll 重试与验证 resolve 已实现；T205-F1 显示名歧义已修（新 materialize 唯一名；既有重复 workspace 保留旧名））；远端 Git/watch／原生桌面、T-206/T-207 与完整 M2 未验；review2 归档仍不完整。**
 
 **2026-10-30 开发例外（历史）**：当时只完成可运行优先的限定实现验证，不是完整 M2 或发布验收；“T-205 远端浏览器未验”等早期表述不覆盖上方较新的 2026-11-02 切片进展。当前声明范围与延期项见[开发账本](docs/implementation/development-ledger.md)和[交付清单](docs/implementation/evidence/m2-delivery-manifest-2026-11-02.json)，下文既有 M1 进度和测试数字保留为历史记录；review2 归档不完整，不等于完整独立 review3。
 
@@ -10,7 +12,7 @@
 
 **rc.5 运行态与 UI 回归（此前历史轮次，非本次文档收口）**：当时先把 WIP 快照本地提交（未推送），在随机临时根验证 launcher `prepare` 的 rc.5 全链路投影（幂等、临时根已删），随后重启现有开发预览到 rc.5。运行预览必须在不限制 `/dev/ptmx` 的环境中启动；在受限文件沙箱内启动会使原生终端 `forkpty` 失败，这是启动环境限制，不是产品缺陷。原 UI 回归：**D01 通过；D04 local 11 项通过；D05 7 项通过（显式离线协议 fixture，非真实 LLM）；D06 7 项通过**；最初 D02／D03 远端因 `helper-call-disconnect` 未通过、D08 未执行，失败记录保留；随后远端恢复，D02／D03 远端原 UI 与 D08 单任务同 Host 恢复均执行并通过，详见[账本同节](docs/implementation/development-ledger.md#rc5-运行时原-ui-回归2026-11-02未验收)。
 
-**SDK 持续升级基线**：按后续授权，已将 SDK／Gateway 的[来源锁](profiles/agent-studio-preview/sources.lock.json)迁移到当前安装的 `0.2.1-rc.5`，并复核更新 3 份 package manifest 摘要；**98/98 个受控资产、6 个包版本及原生 Terminal stock patch 均匹配，上一轮 rc.4／rc.5 的来源一致性阻断已解除**。锁记录的是可持续更新的兼容快照，不要求 DSH 永久停留在历史版本；其他包独立记录版本，不强行与根 SDK 同号。来源一致不等于完整兼容、部署或恢复验收；本轮没有安装依赖、执行 prepare／start 或重启预览。
+**SDK rc.5 升级的历史复核（数字不代表本轮回归）**：已将 SDK／Gateway／原生 Terminal 的[来源锁](profiles/agent-studio-preview/sources.lock.json)从 `0.2.2-rc.3` 迁移到当前安装的 `0.2.2-rc.5`。审查了 4 份受控 manifest 的版本／内部依赖变更，以及 LLM 实现唯一新增的 `CONTENT_REFUSED` 错误码；另将已审查的 LLM manifest 和编译错误枚举模块显式纳入库存，**100/100 个受控资产、6 个包版本及未改动的原生 Terminal stock patch 均匹配**。[新增 4 项离线回归](scripts/dev/store.test.mjs)覆盖错误码／默认重试选择、Studio 禁止配置重试、精确请求归属、合成拒绝终止及审批取消；14 文件公开离线 Node 范围 **396/396**、Python **94/94** 通过。合成拒绝不证明真实供应商拒绝识别，来源一致及离线协议兼容也不等于部署／恢复验收。本轮没有安装依赖、执行 prepare／start 或重启预览；当前运行实例不因仓库更新自动改变。复核差异与执行边界见[开发账本第 18 节](docs/implementation/development-ledger.md#18-dsh-022-rc3-至-022-rc5-来源与离线兼容适配未部署)。锁是可持续更新的兼容快照，不要求永久停留旧版；其他包仍独立记录版本。
 
 ## 交付审计与既有复核边界
 
@@ -18,8 +20,9 @@
 
 ```bash
 node scripts/dev/verify_delivery.mjs
-# 公开离线范围：13 个 dev 文件 + 1 个 M1 文件（共 14 个），串行；精确排除真实 HTTP 用例
-node --test --test-concurrency=1 --test-reporter=tap '--test-skip-pattern=^D05 network capability: real exact POST only, no redirect, unrelated connection or async escape$' scripts/dev/{environment,store,schema-version,child-boundary,tree-watch-ui,acp-ui,git-read-ui,recovery-ui,recovery,acceptance-contracts,verify_delivery,t202-acceptance,source-lock}.test.mjs scripts/m1/t107_repair.test.mjs
+# 公开离线声明范围：14 个 dev 文件 + 1 个 M1 文件（共 15 个），串行、不按名称排除
+# D05 HTTP 用例只访问临时回环合成服务，不调用真实模型；这不是整个仓库的全量验收
+node --test --test-concurrency=1 --test-reporter=spec scripts/dev/{environment,store,schema-version,child-boundary,tree-watch-ui,acp-ui,git-read-ui,recovery-ui,recovery,acceptance-contracts,verify_delivery,t202-acceptance,source-lock,fresh-model}.test.mjs scripts/m1/t107_repair.test.mjs
 ```
 
 **私有状态可选复核，须另行批准；非本次公开离线命令**：`node scripts/dev/verify_delivery.mjs --local-state` 才增加 SQLite 只读事务和策略复核：目标环境准确的 5 个 v5 binding／session／anchor 身份，以及 25 条 unknown 的逐行完整内容哈希、pending=0、`read_only:true, actions:[]`。**缓存状态不能证明 agent 当前连接、内存通道存活或 unknown 的远端进程已停止**；结果明确标记 `liveRpcChecked:false`。本次不读取私有 DB／凭据，不调用真实验收入口／RPC，不改运行策略，不重启／部署预览；源码修复尚未投影到正在运行的预览。认证在线模式必须显式同时提供 `--runtime --allow-credential-read`，本次没有运行。
@@ -113,7 +116,7 @@ DSH 可以按正常发布节奏升级；[来源锁](profiles/agent-studio-previe
 
 ```bash
 node scripts/dev/source-lock.mjs --check
-node scripts/dev/source-lock.mjs --candidate --sdk-version 0.2.1-rc.5
+node scripts/dev/source-lock.mjs --candidate --sdk-version 0.2.2-rc.5
 ```
 
 默认核对完全只读，差异退出码为 1；`--json` 可供自动化读取。候选模式也只向 stdout 输出 JSON，stderr 明确标为 **UNVERIFIED**，不覆盖当前锁、不安装依赖、不部署／启动服务。缺失文件、包身份不符或目标版本与实际安装不符时拒绝生成候选。复核 manifest、实际代码与投影接缝差异后再采用；遇到代码变化先适配，不能只刷新摘要就宣称兼容。保留已知文件清单，文件更名／新增依赖须人工补审，不自动扩大信任范围。不同包可以有各自版本，不强行跟随根 SDK 同号；helper bundle 身份也不能靠通用摘要刷新自动升级。
@@ -122,7 +125,7 @@ node scripts/dev/source-lock.mjs --candidate --sdk-version 0.2.1-rc.5
 
 ### 启动与停止
 
-当前源码兼容基线为 Node **24.22.1**（原生 ESM、`node:sqlite`）、dsh／Gateway **0.2.1-rc.5** 和 dsh-better-sidebar **0.28.2**；历史 rc.4 观察保留在原审计和账本中。当前 launcher 固定读取 `/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh` 和 `/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar` 的受控包文件，并逐项核对[来源锁](profiles/agent-studio-preview/sources.lock.json)；不读取原 profile 配置／凭据。**来源一致性检查已通过，但以下手动参考不是部署／真实恢复通过保证或自动执行指令。** 本轮没有运行 `npm install` 或前端构建；开发预览已重启到 rc.5，但运行预览必须在不限制 `/dev/ptmx` 的环境中启动，否则原生终端 `forkpty` 会失败。换机器仍须显式调整来源并重新核验，不能跳过摘要与接缝检查。
+当前源码兼容基线为 Node **24.22.1**（原生 ESM、`node:sqlite`）、dsh／Gateway／原生 Terminal **0.2.2-rc.5** 和 dsh-better-sidebar **0.32.1**；历史版本的运行观察保留在原审计和账本中。当前 launcher 固定读取 `/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh` 和 `/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar` 的受控包文件，并逐项核对[来源锁](profiles/agent-studio-preview/sources.lock.json)；不读取原 profile 配置／凭据。**来源一致性和限定离线回归已通过，但以下手动参考不是部署／真实恢复通过保证或自动执行指令。** 本轮没有运行 `npm install`、前端构建、prepare／start 或重启预览；此前历史轮次的重启记录不证明当前 rc.5 已部署。运行原生终端仍须在不限制 `/dev/ptmx` 的环境中启动，否则 `forkpty` 会失败。换机器仍须显式调整来源并重新核验，不能跳过摘要与接缝检查。
 
 ```bash
 cd /home/ubuntu/workspace/agent-studio

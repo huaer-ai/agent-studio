@@ -5,14 +5,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {Store,StudioError,requireThat} from '../../packages/dsh-agent-studio/store.mjs';
+import {CURRENT_SCHEMA_VERSION,Store,StudioError,requireThat} from '../../packages/dsh-agent-studio/store.mjs';
 import {TaskRecovery,RecoveryVault} from '../../packages/dsh-agent-studio/task-recovery.mjs';
 import {BoundProvider} from '../../packages/dsh-agent-studio/adapters/bound-provider.mjs';
 import {localProcessIdentity} from '../../packages/dsh-agent-studio/adapters/local-provider.mjs';
 
 // Transport-only controlled fixture. Any business start/open during recovery is
 // an error, not a successful mock. The product state/manager/task methods run.
-async function fixture(run,{local=false,complete=true}={}) {
+async function fixture(run,{local=false,complete=true,pty=false,deadlineMs=60000}={}) {
  const root=await mkdtemp(join(tmpdir(),'agent-studio-test-d08-unit-')),store=new Store(root),p=store.principal;
  const spec={key:'d08-offline',kind:local?'local':'coder',provider:local?'local-managed':'coder-helper',name:'OFFLINE recovery fixture',roots:[root],generation:'generation-original',policy_version:'fixture-v1',workspace_id:'platform-workspace',agent_id:'platform-agent',template_version:'fixture'};
  const env=store.environment(p,spec),project=store.project(p,{name:'OFFLINE D08 中文'}),binding=store.newBinding(p,{project_id:project.project_id,environment_id:env.environment_id},join(root,'anchors'));
@@ -34,12 +34,12 @@ async function fixture(run,{local=false,complete=true}={}) {
  const original=makeChannel('original-channel',false);studio.provider.channels.set(studio.provider.key(binding),original);
  const recovery=studio.recovery=new TaskRecovery(studio,{clock:()=>clock,open:async(_root,b,options)=>{openCount++;assert.equal(options.install,false);assert.equal(options.resume.clientId,clientId);assert.equal(options.resume.token,token);return makeChannel('resumed-channel-'+openCount,true);},close:async channel=>{closeCount++;channel.connected=false;channel.child.exitCode=0;},current:async()=>({agent_id:spec.agent_id,generation:spec.generation}),observe:async(_b,id)=>({operation_id:id,request_sha256:store.operation(p,id).request_sha256,process:{...processIdentity,pid:store.operation(p,id).remote_pid,pgid:store.operation(p,id).remote_pid,...observedChanges}})});
  studio.check=async(principal,input)=>{const ctx=await studio.resolve(principal,input);requireThat(original.connected,'channel-disconnected');return ctx;};
- const operation_id=randomUUID(),input={session_id:session.session_id,operation_id,argv:['synthetic-no-exec']},base=store.beginOperation(p,session,'command.exec',input);
+ const operation_id=randomUUID(),input={session_id:session.session_id,operation_id,argv:['synthetic-no-exec']},base=store.beginOperation(p,session,pty?'pty.open':'command.exec',input);
  let localIdentity;
  if(local){localIdentity=await localProcessIdentity(process.pid);store.updateOperation(p,operation_id,{execution_kind:'local',local_runtime_id:studio.provider.local.runtimeId,local_process_id:randomUUID(),local_pid:process.pid,local_start_ticks:localIdentity.start_ticks,state:'running'});studio.provider.local.tasks.set(operation_id,{handle:{fixture:'memory-only-no-signal'},session_id:session.session_id,binding_id:binding.binding_id,version:binding.version,pid:process.pid,startTicks:localIdentity.start_ticks,exited:false});}
  else store.updateOperation(p,operation_id,{channel_id:original.proof.channel_id,helper_session_id:helperSession,remote_process_id:processId,remote_pid:processIdentity.pid,state:'running'});
  original.processes.add(operation_id);
- await recovery.capture({...await studio.resolve(p,input),channel:original},{operation_id},{deadline:clock+60000,recoverable:complete});
+ await recovery.capture({...await studio.resolve(p,input),channel:original},{operation_id},{deadline:clock+deadlineMs,recoverable:complete});
  const task={session_id:session.session_id,operation_id},request=()=>({...task,recovery_id:randomUUID()});
  const addTask=async()=>{const next={session_id:session.session_id,operation_id:randomUUID()};store.beginOperation(p,session,'command.exec',{...next,argv:['synthetic-second-identity-no-exec']});store.updateOperation(p,next.operation_id,{channel_id:original.proof.channel_id,helper_session_id:helperSession,remote_process_id:randomUUID(),remote_pid:processIdentity.pid+1,state:'running'});original.processes.add(next.operation_id);await recovery.capture({...await studio.resolve(p,next),channel:original},next,{deadline:clock+60000});return next;};
  const helpers={root,store,p,studio,recovery,binding,session,task,original,request,calls,processIdentity,addTask,advance:ms=>clock+=ms,setObserved:value=>observedChanges=value,setResume:value=>resumeChanges=value,setStatus:value=>statusChanges=value,finish:()=>running=false,counts:()=>({openCount,closeCount,release}),lose:()=>{original.connected=false;recovery.markLost(operation_id,'fixture-transport-lost');}};
@@ -48,7 +48,7 @@ async function fixture(run,{local=false,complete=true}={}) {
 
 test('D08 immutable startup snapshot -> independent SQL -> full get/list; protected token never enters records',()=>fixture(async({root,store,p,recovery,task,studio})=>{
  const read=new DatabaseSync(store.path,{readOnly:true}),full=recovery.get(p,task),raw={...read.prepare('SELECT * FROM task_recovery_snapshots WHERE operation_id=?').get(task.operation_id)};
- assert.equal(read.prepare('PRAGMA user_version').get().user_version,9);assert.deepEqual(full.snapshot,raw);assert.deepEqual(recovery.list(p,{session_id:task.session_id}).find(row=>row.operation.operation_id===task.operation_id),full);
+ assert.equal(read.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);assert.deepEqual(full.snapshot,raw);assert.deepEqual(recovery.list(p,{session_id:task.session_id}).find(row=>row.operation.operation_id===task.operation_id),full);
  const token=(await new RecoveryVault(root).load()).references[raw.token_ref];assert.equal((await stat(join(root,'recovery-secrets.json'))).mode&0o777,0o600);assert(!JSON.stringify(full).includes(token));assert(!JSON.stringify(read.prepare('SELECT * FROM audit_events').all()).includes(token));
  assert.throws(()=>store.db.prepare('UPDATE task_recovery_snapshots SET identity_json=? WHERE operation_id=?').run('{}',task.operation_id),/immutable/);assert.throws(()=>store.updateOperation(p,task.operation_id,{remote_pid:1}),/immutable/);read.close();
 }));
@@ -99,5 +99,95 @@ test('D08 response after fixed deadline cannot commit recovery',()=>fixture(asyn
 test('D08 local same Host only reclaims its retained runtime handle',()=>fixture(async({p,recovery,task,request,studio})=>{await recovery.detach(p,task);const result=await recovery.recover(p,request());assert.equal(result.state.state,'recovered');assert.equal(result.operation.local_pid,process.pid);assert.equal(result.operation.channel_id,null);assert.equal(studio.provider.local.tasks.get(task.operation_id).handle.fixture,'memory-only-no-signal');},{local:true}));
 
 test('D08 local missing stdio handle and Host restart refuse PID-only adoption',()=>fixture(async({p,recovery,task,request,studio})=>{await recovery.detach(p,task);studio.provider.local.tasks.delete(task.operation_id);await assert.rejects(recovery.recover(p,request()),{code:'recovery-host-handle-unavailable'});recovery.state.runId='different-host-run';await assert.rejects(recovery.recover(p,request()),{code:'recovery-host-handle-unavailable'});},{local:true}));
+
+test('D08 live PTY read after five minutes renews without mutating its startup snapshot',()=>fixture(async({p,store,recovery,task,studio,original,advance})=>{
+ const startup=recovery.state.snapshot(task.operation_id),firstTimer=recovery.deadlines.get(task.operation_id);
+ // OFFLINE: use the controlled channel after authorization; no broker/SSH call.
+ studio.provider.authorized=async()=>({...await studio.resolve(p,task),channel:original});
+ advance(300001);
+ const page=await studio.provider.task(p,'read',task);
+ assert.equal(Buffer.from(page.chunks[0].data,'base64').toString(),'original-output-中文');
+ assert.deepEqual(recovery.state.snapshot(task.operation_id),startup);
+ assert.equal(recovery.state.row(task.operation_id).task_deadline_ms,910001);
+ assert.notEqual(recovery.deadlines.get(task.operation_id),firstTimer);
+ assert.equal(store.operation(p,task.operation_id).state,'running');
+},{pty:true,deadlineMs:600000}));
+
+test('D08 renewed PTY lease outlives its startup bound without extending the fixed first-loss window',()=>fixture(async({p,recovery,studio,task,request,lose,original,advance})=>{
+ studio.provider.authorized=async()=>({...await studio.resolve(p,task),channel:original});
+ const startup=recovery.state.snapshot(task.operation_id);
+ advance(300001);await studio.provider.task(p,'read',task);
+ advance(310000);lose();const firstLoss=recovery.state.row(task.operation_id);
+ assert(firstLoss.first_lost_at_ms>startup.task_deadline_ms);
+ assert.equal(firstLoss.recovery_deadline_ms,650001);
+ await recovery.recover(p,request());
+ // Mutation permission also uses the renewed lease, not the startup bound.
+ assert.equal((await recovery.taskContext(p,'resize',task)).recovered,true);
+ advance(5000);await studio.provider.task(p,'status',task);
+ const extended=recovery.state.row(task.operation_id);assert(extended.task_deadline_ms>firstLoss.task_deadline_ms);
+ assert.equal(extended.recovery_deadline_ms,firstLoss.recovery_deadline_ms);
+ recovery.channelLost(recovery.channelFor({state:extended}),'fixture-second-loss');
+ advance(25001);await assert.rejects(recovery.recover(p,request()),{code:'recovery-window-expired'});
+ assert.equal(recovery.state.row(task.operation_id).recovery_deadline_ms,firstLoss.recovery_deadline_ms);
+ assert.deepEqual(recovery.state.snapshot(task.operation_id),startup);
+},{pty:true,deadlineMs:600000}));
+
+for(const state of ['unknown','lost','revoked','released','unavailable','other-host','expired','completed','cancelled'])test('D08 PTY renewal cannot revive '+state,()=>fixture(async({p,store,recovery,task,advance})=>{
+ advance(state==='expired'?600001:300001);
+ if(['unknown','completed','cancelled'].includes(state))store.updateOperation(p,task.operation_id,{state});
+ else if(state==='other-host')recovery.state.runId='different-host-run';
+ else if(state!=='expired')store.db.prepare('UPDATE task_recovery_state SET state=? WHERE operation_id=?').run(state,task.operation_id);
+ const snapshot=recovery.state.snapshot(task.operation_id),before=recovery.state.row(task.operation_id),operation=store.operation(p,task.operation_id),timer=recovery.deadlines.get(task.operation_id);
+ recovery.renew(task.operation_id);
+ assert.deepEqual(recovery.state.row(task.operation_id),before);assert.deepEqual(recovery.state.snapshot(task.operation_id),snapshot);
+ assert.deepEqual(store.operation(p,task.operation_id),operation);assert.equal(recovery.deadlines.get(task.operation_id),timer);
+},{pty:true,deadlineMs:600000}));
+
+test('D08 rejected PTY authorization does not renew its lease',()=>fixture(async({p,recovery,task,studio,advance})=>{
+ advance(300001);const before=recovery.state.row(task.operation_id),timer=recovery.deadlines.get(task.operation_id);
+ studio.provider.authorized=async()=>{throw new StudioError('fixture-denied');};
+ await assert.rejects(studio.provider.task(p,'read',task),{code:'fixture-denied'});
+ assert.deepEqual(recovery.state.row(task.operation_id),before);assert.equal(recovery.deadlines.get(task.operation_id),timer);
+},{pty:true,deadlineMs:600000}));
+
+for(const code of ['invalid-cursor','channel-disconnected','fixture-read-refused'])test('D08 rejected PTY drive '+code+' does not renew its lease',()=>fixture(async({p,recovery,task,studio,original,advance})=>{
+ advance(300001);const before=recovery.state.row(task.operation_id),timer=recovery.deadlines.get(task.operation_id);
+ studio.provider.authorized=async()=>({...await studio.resolve(p,task),channel:original});
+ if(code==='channel-disconnected')original.connected=false;
+ if(code==='fixture-read-refused')original.client.call=async()=>{throw new StudioError(code);};
+ await assert.rejects(studio.provider.task(p,'read',{...task,...(code==='invalid-cursor'?{after_seq:'invalid'}:{})}),{code});
+ assert.deepEqual(recovery.state.row(task.operation_id),before);assert.equal(recovery.deadlines.get(task.operation_id),timer);
+},{pty:true,deadlineMs:600000}));
+
+test('D08 command lifetime stays bounded and is never PTY-renewed',()=>fixture(async({recovery,task,advance})=>{
+ const before=recovery.state.row(task.operation_id),timer=recovery.deadlines.get(task.operation_id);advance(300001);recovery.renew(task.operation_id);
+ assert.deepEqual(recovery.state.row(task.operation_id),before);assert.equal(recovery.deadlines.get(task.operation_id),timer);
+},{deadlineMs:600000}));
+
+test('D08 schema9 migration copies only the live lease and leaves unknown identity/history untouched',()=>fixture(async({root,p,store,recovery,task,lose})=>{
+ lose();
+ const failed={...task,recovery_id:'migration-failed-request'},verifying={...task,recovery_id:'migration-verifying-request'};
+ recovery.state.begin(p,failed);recovery.state.fail(failed,'synthetic-auth-refused');
+ recovery.state.begin(p,verifying);
+ const operation=store.operation(p,task.operation_id),snapshot=recovery.state.snapshot(task.operation_id);
+ const rows=table=>store.db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all().map(row=>({...row}));
+ const events=rows('task_recovery_events'),requests=rows('task_recovery_requests');
+ assert.deepEqual(requests.map(row=>row.state),['failed','verifying'],'Migration must preserve nonempty request history too');
+ // Reconstruct the exact old state-table shape in this synthetic temp DB only.
+ store.db.exec('ALTER TABLE task_recovery_state DROP COLUMN task_deadline_ms; DELETE FROM schema_migrations WHERE version=10; PRAGMA user_version=9;');
+ const oldState=rows('task_recovery_state');
+ const upgraded=new Store(root);
+ try {
+  assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);
+  assert.deepEqual(upgraded.operation(p,task.operation_id),operation);assert.equal(operation.state,'unknown');
+  assert.deepEqual({...upgraded.db.prepare('SELECT * FROM task_recovery_snapshots WHERE operation_id=?').get(task.operation_id)},snapshot);
+  const migrated={...upgraded.db.prepare('SELECT * FROM task_recovery_state WHERE operation_id=?').get(task.operation_id)};
+  assert.equal(migrated.task_deadline_ms,snapshot.task_deadline_ms);delete migrated.task_deadline_ms;assert.deepEqual(migrated,oldState[0]);
+  assert.deepEqual(rows('task_recovery_events'),events);assert.deepEqual(rows('task_recovery_requests'),requests);
+  assert.throws(()=>upgraded.db.prepare('UPDATE task_recovery_snapshots SET task_deadline_ms=task_deadline_ms+1 WHERE operation_id=?').run(task.operation_id),/immutable/);
+  assert.throws(()=>upgraded.db.prepare('UPDATE task_recovery_state SET recovery_deadline_ms=recovery_deadline_ms+1 WHERE operation_id=?').run(task.operation_id),/first loss deadline is fixed/);
+ }finally{upgraded.close();}
+ const reopened=new Store(root);try{assert.equal(reopened.db.prepare('SELECT count(*) n FROM schema_migrations WHERE version=10').get().n,1);assert.deepEqual(reopened.operation(p,task.operation_id),operation);}finally{reopened.close();}
+}));
 
 test('D08 corrupt secret vault errors never quote stored secret bytes',async()=>{const root=await mkdtemp(join(tmpdir(),'agent-studio-test-d08-vault-'));const marker='PRIVATE_SYNTHETIC_VAULT_BYTES';await writeFile(join(root,'recovery-secrets.json'),'{"'+marker+'"',{mode:0o600});await assert.rejects(new RecoveryVault(root).load(),error=>error.code==='recovery-vault-unavailable'&&!error.message.includes(marker));});

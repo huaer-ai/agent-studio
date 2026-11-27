@@ -100,22 +100,20 @@ export class TaskRecovery {
   const row=this.state.snapshot(operationId);if(row)this.store.db.prepare("UPDATE operation_records SET state='unknown',error_code=?,updated_at=? WHERE operation_id=? AND state IN ('pending','running')").run(reason,now(),operationId);
  }
  renew(operationId) {
-  // Interactive-terminal deadline renewal: every drive method calls this;
-  // the UPDATE only fires inside the last five minutes so the hot path stays
-  // one comparison. The renewed bound honors the same policy cap as capture
-  // (at most now + 600s), so a busy terminal lives as long as its tab is
-  // open while a forgotten one still expires.
+  // Authorized PTY drive renews only the mutable live lease. The startup
+  // snapshot and the first-loss recovery window are never rewritten.
   if(this.closed) return;
-  const row=this.state.row(operationId),snapshot=this.state.snapshot(operationId);
-  if(!row||!snapshot||['completed','cancelled','released'].includes(row.state)) return;
-  if(snapshot.task_deadline_ms-this.clock()>=300000) return;
-  // Clamp to the future: a legacy snapshot whose deadline already passed
-  // (captured before renewal existed) must not arm a 1ms expiry that kills
-  // the terminal the moment the tab is touched — one 60s grace applies.
-  const next=Math.max(this.clock()+60000,Math.min(this.clock()+600000,snapshot.task_deadline_ms+600000));
-  this.store.db.prepare('UPDATE task_recovery_snapshots SET task_deadline_ms=? WHERE operation_id=?').run(next,operationId);
+  const state=this.state.row(operationId),snapshot=this.state.snapshot(operationId);
+  if(!state||!snapshot||snapshot.complete!==1||snapshot.host_run_id!==this.state.runId||!['live','recovered'].includes(state.state)) return;
+  const operation=this.store.operation(snapshot.principal_id,operationId);
+  if(operation.kind!=='pty.open'||operation.state!=='running') return;
+  const current=this.clock(),deadline=this.state.deadline({snapshot,state});
+  // Activity after expiry cannot resurrect a cancelled/unknown legacy task.
+  if(current>=deadline||deadline-current>=300000) return;
+  const next=current+600000;
+  this.store.db.prepare('UPDATE task_recovery_state SET task_deadline_ms=?,updated_at=? WHERE operation_id=?').run(next,now(),operationId);
   const previous=this.deadlines.get(operationId);if(previous) clearTimeout(previous);
-  const timer=setTimeout(()=>{this.deadlines.delete(operationId);void this.expireTask(this.state.snapshot(operationId));},Math.max(1,next-this.clock()));timer.unref();
+  const timer=setTimeout(()=>{this.deadlines.delete(operationId);void this.expireTask(operation);},Math.max(1,next-this.clock()));timer.unref();
   this.deadlines.set(operationId,timer);
  }
  channelLost(channel,reason) {
@@ -195,7 +193,7 @@ export class TaskRecovery {
   requireThat(value.state.state==='recovered'&&value.state.current_recovery_id,'task-recovery-required');
   requireThat(value.snapshot.host_run_id===this.state.runId,'recovery-host-handle-unavailable');
   const cleanup=['status','read','cancel','release'].includes(method);
-  requireThat(cleanup||this.clock()<value.snapshot.task_deadline_ms,'task-deadline-expired');
+  requireThat(cleanup||this.clock()<this.state.deadline(value),'task-deadline-expired');
   const acp=this.store.db.prepare('SELECT 1 FROM acp_task_operations WHERE operation_id=?').get(input.operation_id);
   requireThat(!acp||cleanup,'acp-protocol-resume-unsupported');
   if(value.identity.execution_kind==='local')return {...context,recovered:true};

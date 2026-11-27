@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Store } from '../../packages/dsh-agent-studio/store.mjs';
+import { Store,CURRENT_SCHEMA_VERSION } from '../../packages/dsh-agent-studio/store.mjs';
 import { Bindings } from '../../packages/dsh-agent-studio/bindings.mjs';
 import { BoundProvider } from '../../packages/dsh-agent-studio/adapters/bound-provider.mjs';
 import {HostFiles} from '../../packages/dsh-agent-studio/adapters/host-files.mjs';
@@ -15,6 +15,9 @@ import {projectSidebar} from './sidebar-projection.mjs';
 import {LocalProvider} from '../../packages/dsh-agent-studio/adapters/local-provider.mjs';
 import {ModelState,modelCallContext,sha} from '../../packages/dsh-agent-studio/model-state.mjs';
 import {ModelSessions} from '../../packages/dsh-agent-studio/model-session.mjs';
+import {SDK_FILE} from '../../packages/dsh-agent-studio/sdk.mjs';
+const {LLM_FAILURE_CODES,RETRY_CODE_CHOICES,resolveRetryPolicy,markAgentLoopRequest,isAgentLoopRequest,LlmError,LlmRuntime}=await import(SDK_FILE+'dsh-llm/lib/index.js');
+const llmErrors=await import(SDK_FILE+'dsh-llm/lib/types/error.js');
 import {StudioCredentials} from '../../packages/dsh-agent-studio/credentials.mjs';
 import {AcpState,acpOperationContext} from '../../packages/dsh-agent-studio/acp-state.mjs';
 import {permissionProjection,formProjection,formContent,controlResponse} from '../../packages/dsh-agent-studio/acp-protocol.mjs';
@@ -42,7 +45,7 @@ test('migration, transaction, full readonly SQL readback, ownership, list and re
     assert.throws(() => store.get(table,key,row[key],'another-owner'),{ code:'not-found' });
   }
   assert.equal(read.prepare('SELECT count(*) n FROM instance_records').get().n,1);
-  assert.equal(read.prepare('PRAGMA user_version').get().user_version,9);
+  assert.equal(read.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);
   const before = read.prepare('SELECT count(*) n FROM audit_events').get().n;
   assert.throws(() => store.transaction(() => { store.audit(p,'rollback','id','test'); throw new Error('rollback'); }));
   assert.equal(read.prepare('SELECT count(*) n FROM audit_events').get().n,before);
@@ -395,6 +398,83 @@ test('D05 original custom-model defaults become explicit text-only config; dange
   for(const patch of [{apiKeyEnv:'OPENAI_API_KEY'},{baseURL:'https://user:secret@synthetic.example.invalid/v1'},{baseURL:'https://synthetic.example.invalid/v1?secret=value'},{headers:{Authorization:'synthetic'}}]) assert.throws(()=>models.validateConfig({providers:{'studio-model-unit':{...config.providers['studio-model-unit'],...patch}}}));
   assert.throws(()=>models.validateConfig({providers:{'studio-model-unit':{...config.providers['studio-model-unit'],models:[{id:'unit',input:['image']}]}}}),{code:'model-modality-not-enabled'});
   for(const part of [{type:'file',receiptId:'synthetic'},{type:'image',data:'x'},{type:'unknown',text:'x'}]) assert.throws(()=>models.content([part],{}));
+});
+
+// Upgrade regressions use the installed SDK with synthetic adapters/credentials
+// and temporary SQL state. They never activate a service or make an HTTP call.
+function modelStreamSetup(t) {
+  const data=modelSetup(),{store,p,session,binding,request,root}=data,models=Object.create(ModelSessions.prototype),controller=new AbortController(),hooks=new Map(),capabilities=[];
+  let credential=true;
+  Object.assign(models,{store,state:data.state,runId:'unit-run',studio:{root},active:new Map([[session.session_id,{request_id:request.request_id,turn:1,signal:controller.signal}]]),controlTimers:new Map(),
+    ctx:{on:(name,handler)=>hooks.set(name,handler),credentials:{resolve:async ref=>{assert.equal(ref,'STUDIO_MODEL_UNIT_API_KEY');return credential?{value:'synthetic-unit-only'}:undefined;}}},
+    authorize:async(principal,input)=>{assert.equal(principal,p);assert.deepEqual(input,{session_id:session.session_id});return {session,binding};},
+    route:(provider,model,revision)=>{assert.equal(provider,'studio-model-unit');assert.equal(model,'unit');assert.equal(revision,1);return {apiKeyEnv:'STUDIO_MODEL_UNIT_API_KEY',baseURL:'https://synthetic.example.invalid/v1'};}});
+  const key=Symbol.for('agent-studio.model-request'),previous=Object.getOwnPropertyDescriptor(globalThis,key);
+  Object.defineProperty(globalThis,key,{configurable:true,value:async(spec,work)=>{capabilities.push(spec);return work();}});
+  t.after(()=>{try {models.cancelControls(session.session_id,'test-cleanup');} finally {if(previous)Object.defineProperty(globalThis,key,previous);else delete globalThis[key];store.close();}});
+  const options=markAgentLoopRequest({provider:'studio-model-unit',model:'unit',sessionId:session.session_id,signal:controller.signal,messages:[{role:'user',content:[{type:'text',text:'synthetic prompt'}]}]});
+  return {...data,models,controller,hooks,capabilities,options,setCredential:value=>{credential=value;}};
+}
+
+test('SDK upgrade: CONTENT_REFUSED is recognized without enabling retries or widening Studio configuration',()=>{
+  assert.deepEqual(LLM_FAILURE_CODES.CONTENT_REFUSED,{});
+  assert.deepEqual(llmErrors.LLM_FAILURE_CODES,LLM_FAILURE_CODES);
+  assert.deepEqual(llmErrors.RETRY_CODE_CHOICES,RETRY_CODE_CHOICES);
+  assert.equal(RETRY_CODE_CHOICES.includes('CONTENT_REFUSED'),false);
+  assert.equal(resolveRetryPolicy(undefined,'synthetic.retryPolicy').retryableCodes.includes('CONTENT_REFUSED'),false);
+  const models=Object.create(ModelSessions.prototype),route={api:'openai-completions',apiKeyEnv:'STUDIO_MODEL_UNIT_API_KEY',baseURL:'https://synthetic.example.invalid/v1',models:[{id:'unit'}]};
+  assert.doesNotThrow(()=>models.validateConfig({providers:{'studio-model-unit':route}}));
+  for(const retryPolicy of [{mode:'normal',maxRetries:0},{mode:'normal',retryableCodes:['CONTENT_REFUSED']},{mode:'always'}])
+    assert.throws(()=>models.validateConfig({providers:{'studio-model-unit':{...route,retryPolicy}}}),{code:'model-retries-not-enabled'});
+});
+
+test('SDK upgrade: exact loop request identity, route, signal and credential fences reject before adapter dispatch',async t=>{
+  const {models,options,controller,capabilities,setCredential,request}=modelStreamSetup(t);let dispatches=0;
+  const next=()=>{dispatches++;return (async function*(){})();};
+  assert.equal(isAgentLoopRequest(options),true);assert.equal(isAgentLoopRequest({...options}),false);
+  await assert.rejects(Array.fromAsync(models.stream({...options},next)),{code:'unattributed-model-send'});
+  for(const [patch,code] of [[{sessionId:undefined},'unattributed-model-send'],[{sessionId:'foreign'},'model-turn-inactive'],[{provider:'foreign'},'model-request-mismatch'],[{model:'foreign'},'model-request-mismatch'],[{signal:new AbortController().signal},'model-request-mismatch']]) {
+    const candidate=markAgentLoopRequest({...options,...patch});
+    await assert.rejects(Array.fromAsync(models.stream(candidate,next)),{code});
+  }
+  const unsupported=markAgentLoopRequest({...options,messages:[{role:'user',content:[{type:'file',text:'synthetic'}]}]});
+  await assert.rejects(Array.fromAsync(models.stream(unsupported,next)),{code:'attachment-not-adapted'});
+  const unknown=markAgentLoopRequest({...options,messages:[{role:'assistant',content:[{type:'file'}]}]});
+  await assert.rejects(Array.fromAsync(models.stream(unknown,next)),{code:'unknown-model-content'});
+  setCredential(false);await assert.rejects(Array.fromAsync(models.stream(options,next)),{code:'model-credential-unconfigured'});setCredential(true);
+  assert.equal(dispatches,0);assert.equal(capabilities.length,0);
+  assert.deepEqual(await Array.fromAsync(models.stream(options,next)),[]);assert.equal(dispatches,1);
+  assert.equal(capabilities.length,1);assert.deepEqual(capabilities[0],{url:'https://synthetic.example.invalid/v1/chat/completions',session_id:request.session_id,request_id:request.request_id,revision:request.revision,signal:controller.signal});
+  controller.abort();await assert.rejects(Array.fromAsync(models.stream(options,next)),{code:'model-turn-inactive'});assert.equal(dispatches,1);
+});
+
+test('SDK upgrade: synthetic CONTENT_REFUSED dispatch and iteration failures remain terminal SDK finishes',async()=>{
+  // This injects a typed refusal, not provider refusal detection or retry-loop execution.
+  for(const phase of ['dispatch','iteration']) {
+    const options={provider:'studio-model-unit',model:'unit',messages:[],signal:new AbortController().signal},error=new LlmError('Synthetic refusal','CONTENT_REFUSED',{status:403,requestId:'synthetic-provider-request'});let dispatches=0;
+    const prepared={registration:{adapter:{}},modelInfo:{},config:options,dispatch:()=>{dispatches++;if(phase==='dispatch')throw error;return (async function*(){throw error;})();}};
+    const chunks=await Array.fromAsync(LlmRuntime.prototype.adapterStream.call({forAdapter:value=>value},options,prepared));
+    assert.deepEqual(chunks,[{type:'finish',reason:{kind:'error',failure:{message:'Synthetic refusal',code:'CONTENT_REFUSED',status:403,requestId:'synthetic-provider-request'}}}]);
+    assert.equal(dispatches,1);assert.ok(Object.isFrozen(chunks[0].reason.failure));
+  }
+});
+
+test('SDK upgrade: synthetic refusal crosses Studio stream fence and turn end fails request and cancels controls',async t=>{
+  const {models,options,session,state,p,open,scope,hooks,capabilities}=modelStreamSetup(t);await models.initialize();
+  const control=open(),controller=new AbortController();models.controlTimers.set(control.control_id,{controller,session_id:session.session_id});
+  const error=new LlmError('Synthetic refusal','CONTENT_REFUSED'),prepared={registration:{adapter:{}},modelInfo:{},config:options,dispatch:()=> (async function*(){throw error;})()};let dispatches=0;
+  const next=()=>{dispatches++;return LlmRuntime.prototype.adapterStream.call({forAdapter:value=>value},options,prepared);};
+  const chunks=await Array.fromAsync(hooks.get('llm/stream')(options,next));
+  assert.deepEqual(chunks,[{type:'finish',reason:{kind:'error',failure:{message:'Synthetic refusal',code:'CONTENT_REFUSED'}}}]);
+  assert.equal(dispatches,1);assert.equal(capabilities.length,2); // terminal chunk, then done; never another adapter request
+  assert.equal(state.request(p,'unit-request').state,'running');
+  // The native loop emits turn/end; drive its registered listener synthetically.
+  hooks.get('session/event')({id:session.session_id},{type:'turn/end',data:{turn:1,reason:{kind:'error',error:chunks[0].reason.failure}}});
+  const ended=state.request(p,'unit-request');assert.equal(ended.state,'failed');assert.equal(ended.error_code,'error');
+  assert.equal(models.active.has(session.session_id),false);assert.equal(models.controlTimers.size,0);
+  assert.equal(controller.signal.aborted,true);assert.equal(state.control(p,control.control_id).state,'cancelled');assert.equal(state.control(p,control.control_id).delivery,'turn-ended');
+  assert.throws(()=>state.decide(p,scope(control),'allowed-once'),{code:'control-not-pending'});
+  await assert.rejects(Array.fromAsync(models.stream(options,next)),{code:'model-turn-inactive'});assert.equal(dispatches,1);
 });
 
 test('D07 cold native Send reinstalls only the persisted authorized model selection before admission; mismatch and replay reject',async()=>{

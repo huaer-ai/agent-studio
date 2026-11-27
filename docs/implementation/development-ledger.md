@@ -674,3 +674,35 @@ T205-F1 已在产品侧修复：`bindings.mjs` materializeBinding 的 workspace 
 本次最终文档报告：/tmp/agent-studio-git3-doc-precision-aMiBgww3/docs.report.json
 本次最终只读复核：/tmp/agent-studio-git3-doc-precision-aMiBgww3/final-review.json
 ```
+
+## 18. DSH 0.2.2-rc.3 至 0.2.2-rc.5 来源与离线兼容适配（未部署）
+
+**授权范围与实际基线**：响应“升级 版本适配”，将[来源锁](../../profiles/agent-studio-preview/sources.lock.json)中的 SDK／Gateway／原生 Terminal `0.2.2-rc.3` 适配到已安装的 `0.2.2-rc.5`；sidebar 保持 `0.32.1`、ACP SDK `1.4.0`、remote helper `0.13.3`。此前 README 当前说明仍写 `0.2.1-rc.5`，本轮只纠正当前基线和持续升级示例，不改写第 1–17 节的运行观察、历史失败、unknown 或旧测试数字。本轮是来源和限定离线协议兼容适配，不是新安装、部署／浏览器／真实恢复验收。
+
+**字节与接口审查**：原有 98 项受控资产中 93 项不变；5 项变化是 Gateway、原生 Terminal、fs-local、subprocess-local 的 4 份 package manifest，以及 LLM `lib/index.js`。官方旧／新 manifest 比较表明仅发行版本与内部 DSH 依赖版本变化，导出、engines 和外部运行依赖不变；根 SDK manifest 也作同类比较，根 manifest 本身不在资产摘要库存内，SDK 身份／版本由来源工具单独核对。LLM 两个官方发布包先校验 registry SHA512 SRI／SHA1，再在隔离临时目录静态比较：均 84 文件，仅 7 文件不同；已安装的 84 个发布文件全部匹配 rc.5。唯一实现变化为新增 `CONTENT_REFUSED: {}`，其源文件、类型声明、编译错误枚举及两份 sourcemap 同步变化，另有 manifest 内部版本变化。模型适配器、Agent／工具／审批／提问等既有受控实现摘要不变，未发现必须引入运行时 shim 的接口变更。Gateway 实现与原生 Terminal stock patch 均不变；实际安装入口／自有投影仍由既有离线测试核验，不运行 launcher prepare。
+
+**来源锁采用**：使用[只读来源工具](../../scripts/dev/source-lock.mjs)生成目标版本候选，先断言漂移清单恰好为上述 5 项且 stock patch 未变，复核后才采用；候选自身仍保持 UNVERIFIED／不写活动锁的语义。本轮人工显式补审并纳入 LLM manifest 和编译错误枚举模块 2 项，而不是让工具自动扩大信任库存。采用后为 **100/100 资产、6 个既有包版本及 stock patch 匹配**；[来源工具测试](../../scripts/dev/source-lock.test.mjs)新增对这两个库存项的保留断言。其余未列入库存的依赖不据此宣称全面审查或固定。
+
+**4 项新增限定回归**：在既有[Store／模型测试](../../scripts/dev/store.test.mjs)内验证：（1）两个编译入口的错误枚举一致、`CONTENT_REFUSED` 不在重试候选／默认重试码中，Studio 仍拒绝调用方配置 retryPolicy；（2）SDK 进程内精确对象标记，以及 session／provider／model／signal／文本内容／凭据边界均在适配器分发前生效；（3）合成适配器在 dispatch／iteration 抛出带类型的拒绝时只产生 terminal error finish；（4）该 finish 穿过 Studio 流围栏后，以原生 `{kind:'error', error:…}` 形状合成 turn/end，请求变 failed、活动请求清除、待答控制变 cancelled、迟到批准和再次分发被拒。测试只使用临时 SQLite、合成凭据、能力桩与合成适配器，无 HTTP 请求、服务激活或模型调用；单次 adapterStream 断言不等于执行整个 SDK retry loop。新枚举不证明现有 pi-ai 路由能够检测真实供应商拒绝；SDK 可接受显式配置的任意重试码，不能泛称所有 SDK 配置都不会重试拒绝。Studio 自身的禁止重试配置策略未改变。
+
+**审查与纠正**：独立审查者只读源码，不运行测试或读取私有状态；指出两项低风险夹具问题，均已修正：失败清理应先取消控制再恢复全局 Symbol／关闭 SQLite，合成 turn/end 应使用 native error 字段而不是流的 failure 字段。初次新增回归为 3/4，失败源于测试对既有能力载荷误写了 camelCase requestId；核对真实实现后改为 session_id／request_id／revision，随后 4/4。一次采用脚本误用不存在的 lock.sdk.root，因 ENOENT 在写活动锁之前退出；改用工具公开的 DEFAULT_ROOTS.sdk 后采用成功。原始未适配基线的 392 项回归为 388 pass／4 fail，均指向来源／版本漂移；不把后来的通过追写成首次就通过。
+
+**离线验证范围与结果**：沿用 [README](../../README.md) 明列的 13 个 dev 文件＋1 个 M1 文件，共 14 文件，串行执行，精确按名称排除真实 HTTP 的 D05 network capability 用例；该用例未出现在输出中，也不计入 skip。remote-diagnostics 文件及两个 M1 t106 文件不在此范围，不能称为不加过滤的全部测试。首轮和审查修正后的最终 Node 回归均为 **396/396、0 fail／cancelled／skip／todo、退出 0**；Python fresh-browser／fs-ext／docs 最终 **94/94、退出 0**，仍有 fd 3／4 的 unclosed socket ResourceWarning。文档检查通过（25 文档、379 个本地链接）；来源核验通过（100/100 资产、6 个包版本、stock patch）；公开交付校验通过（含 67 条校验索引，`liveRpcChecked:false`）。两份修改过的测试文件通过语法检查，`git diff --check` 通过。上述数字不与旧 391／392 或定向 4 项相加。
+
+**执行边界与程序性偏差**：未运行 npm install／前端构建／launcher prepare／start／stop／restart，未写共享 SDK 或运行预览，未读取私有 DB／策略／配置／凭据，未访问 live RPC、真实模型或远端任务，未提交／暂存／推送；仓库修改不会自动更新当前 GUI。主代理多次、发布包审计子代理 5 次误带用户禁用的 sandbox_permissions／justification 字段，属于实际程序性偏差，不能声称全过程省略了权限字段；未观察到新批准或权限授予，操作仍限定为公开来源审查、隔离临时审计和仓库内修改。一次 refocusing light trace 退出 0，但 topology／work 均返回 TRACE GAP，未据此宣称已恢复完整路径上下文，也未虚构或重复追踪节点。
+
+## 19. 差距补齐：Sidebar 0.33.0、任务续期与真实后端验收门禁（未部署）
+
+**本轮范围**：响应“先把差距补齐”，先修已安装 Sidebar 的受控投影兼容、可离线复现的终端可靠性问题与验收脚本假通过边界；真实模型／真实 CLI／多机及运行态验收只整理条件，未经另行确认不执行。沿用第 18 节既有 rc.5 改动，不覆盖此前工作；历史失败、unknown 和验收边界保留。
+
+**Sidebar 0.33.0**：来源初查为 92/100；复核已安装 manifest／发行说明及受控投影边界后，将[来源锁](../../profiles/agent-studio-preview/sources.lock.json)的 Sidebar `0.32.1→0.33.0` 与恰好 8 项受控资产摘要一起更新。未安装／替换已安装包，也没有旧版完整源码副本，不能据此声称完成全部上游源码差异审计。引擎要求为 `>=0.2.2-rc.3 <0.3.0`，当前生产依赖为 `ws`、`yaml`。所有锁定 Sidebar 发布资产逐个投影／语法检查；仅四个既定客户端资产允许投影改动，其余保持字节一致，输入漂移仍拒绝。Git Retry 两项初次失败是夹具截取范围误包含新增仓库标签逻辑；[测试](../../scripts/dev/git-read-ui.test.mjs)改为在实际状态边界截止，没有给生产代码补假接口或放松投影 seam。来源＋Git 定向 28/28；该数字包含新增全资产回归，不与综合数字相加。
+
+**可确定复现的 PTY 租期错误**：单例在约五分钟后的合法终端 read 触发 `ERR_SQLITE_ERROR: immutable task startup identity`，原因是续期更新了不可变启动快照，而不是已证实的真实远端断线根因。[schema 10 迁移](../../packages/dsh-agent-studio/store.mjs)事务式增加 `task_recovery_state.task_deadline_ms` 并从快照回填；快照全字段不可变 trigger、首次断线固定期限 trigger 保持原样。[续期](../../packages/dsh-agent-studio/task-recovery.mjs)仅在当前 Host run、running PTY、live／recovered 且授权和驱动成功后执行，unknown／lost／revoked／released／expired／非 PTY 均不复活。有效活跃租期可更新，但 first-loss 的恢复预算不顺延。[回归](../../scripts/dev/recovery.test.mjs)还覆盖真实临时 schema9 SQLite 的 lost／unknown 迁移、历史与快照不变、重开幂等、失败授权／驱动不续期。只支持向前迁移；旧 schema9 runtime 会拒绝 schema10，没有伪装成支持降级。recovery／schema-version／child-boundary 三文件定向 100/100；不与综合数字相加。
+
+**Coder 提交路径的额外确定性缺陷**：扩大 Python 离线范围后，[旧夹具](../../scripts/dev/test_environment_broker.py)五项先因缺少绑定 `expected.owner` 报错；将 transport／metadata key／期望身份对齐当前 fresh 契约后，进一步复现五个 `load_policy() missing ... owner` 错误。[生产提交前复查](../../packages/dsh-agent-studio/adapters/coder_environment.py)只补传已绑定的 `broker.transport.expected['owner']`，保留权限、policy 内容一致性和持久 single-attempt 门禁，不削弱身份检查。修后原成功／unknown 不重放用例和新增 owner 错配／提交前 owner 或权限变化拒绝用例共 7/7。没有向真实 Coder 发起 create／start／stop。
+
+**恢复路径独立审查**：只读检查确认未发现阻断性实现缺陷，且 operation-id 重用仍在分发前拒绝、恢复身份与首次断线窗口仍是提交门禁。审查指出迁移测试的 requests 原为空；整合者通过产品 `begin`／`fail` 建立非空 `failed`＋`verifying` 两行后再迁移，显式比较历史保持，增强后的 recovery 文件 **41/41、退出 0**。受控时钟／传输／授权 seam 不证明真实 timer 清理、本地 PTY、Coder／SSH 或跨 Host／崩溃恢复已通过；这些仍需独立实跑。
+
+**来源与公开证据复核**：来源锁最终再次 `MATCH 100/100`，6 个版本和 stock patch 匹配；公开交付校验 `public-evidence-only` 两项通过，递归闭包 roots 14／documents 40／artifacts 296／files 336，校验索引 67 条，`liveRpcChecked:false`。它证明所引用公开历史证据的字节完整性，不证明当前服务在线或本轮部署成功。
+
+**执行边界与程序性偏差**：未执行安装、prepare／start／stop／restart、前端构建或替换正在运行的 GUI；未读取私有运行 DB／策略／配置／凭据，未调用 live RPC、真实模型、外部编程 CLI 或远端业务任务，未暂存／提交／推送。离线测试仅使用临时测试根、合成凭据／传输／进程夹具，以及明确声明的临时回环合成 HTTP 能力测试。主代理在本轮仍多次误带已禁用的 `sandbox_permissions`／justification 字段，静态审查者也报告只读 Git 调用曾误带不必要的 full-access 参数，属于实际程序性偏差，不声称全过程遵守省略权限字段；未观察到新增批准或权限授予。本轮 refocusing light trace 的 topology／work 仍为 `TRACE GAP`，没有编造完整路径、追踪节点或把缺失闭环说成完成。

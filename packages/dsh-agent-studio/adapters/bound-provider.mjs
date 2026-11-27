@@ -294,11 +294,9 @@ export class BoundProvider {
     requireThat(input.eof===undefined || typeof input.eof==='boolean','invalid-eof');
     const row=this.store.operation(principal,input.operation_id);
     requireThat(row.session_id===input.session_id && (row.remote_process_id || row.local_process_id),'task-not-owned');
-    // An interactive terminal renews its recovery deadline on every drive
-    // method: an open tab never trips task-deadline-expired or the deadline
-    // cancel (which would kill the user's shell mid-session), while an idle
-    // FORGOTTEN terminal still expires at the last renewed bound.
-    if(row.kind==='pty.open' && ['read','status','input','resize','signal'].includes(method)) this.studio.recovery?.renew?.(row.operation_id);
+    // Renew only after an authorized, successful task drive; rejected or
+    // disconnected reads must not extend the cleanup lease.
+    const renew=()=>{if(row.kind==='pty.open'&&['read','status','input','resize','signal'].includes(method))this.studio.recovery?.renew?.(row.operation_id);};
     const recovery=this.studio.recovery?.state.row(row.operation_id);
     requireThat(!recovery || !['lost','revoked'].includes(recovery.state),'task-recovery-required');
     const context=recovery?.current_recovery_id?await this.studio.recovery.taskContext(principal,method,input):await this.authorized(principal,input,row.kind==='pty.open'?'pty.open':'command.exec');
@@ -306,7 +304,7 @@ export class BoundProvider {
       const result=await this.local.task(context,method,input,row);
       if(method==='read')this.studio.recovery?.state.cursor(row.operation_id,result);
       if(method==='release')this.studio.recovery?.released(row.operation_id);
-      return result;
+      renew();return result;
     }
     const {session,channel}=context;
     requireThat(row.remote_process_id && row.execution_kind!=='local','task-not-owned');
@@ -315,18 +313,18 @@ export class BoundProvider {
     if(method==='status' || method==='foreground') {
       const result=await this.call(channel,method==='status'?'process/status':'process/inspectForeground',params);
       if(method==='status' && this.store.operation(principal,row.operation_id).state==='running') this.store.updateOperation(principal,row.operation_id,{state:result.running?'running':'completed',result_json:JSON.stringify(result)});
-      return result;
+      renew();return result;
     }
     if(method==='read') {
       requireThat(input.after_seq===undefined || /^\d{1,20}$/.test(input.after_seq),'invalid-cursor');
       const result=await this.call(channel,'process/read',{...params,afterSeq:input.after_seq??'0',maxBytes:65536,waitMs:100});
       this.studio.recovery?.state.cursor(row.operation_id,result);
       if(result.exited && this.store.operation(principal,row.operation_id).state==='running') this.store.updateOperation(principal,row.operation_id,{state:'completed',result_json:JSON.stringify(result)});
-      return result;
+      renew();return result;
     }
     requireThat(['input','resize','signal','cancel','release'].includes(method),'unknown-method');
     const action={...input,operation_id:input.action_id,task_id:row.operation_id};
-    return this.mutation(principal,session,`task.${method}`,action,channel,async operationId=>{
+    const result=await this.mutation(principal,session,`task.${method}`,action,channel,async operationId=>{
       if(method==='input') {
         requireThat(typeof input.data==='string' && Buffer.byteLength(input.data)<=65536,'input-limit');
         requireThat(!input.eof || row.kind!=='pty.open','terminal-eof-unsupported');
@@ -358,6 +356,7 @@ export class BoundProvider {
       this.store.updateOperation(principal,row.operation_id,{state:'released',result_json:JSON.stringify(released)});
       channel.processes.delete(row.operation_id);this.studio.recovery?.released(row.operation_id);return released;
     });
+    renew();return result;
   }
   async disconnect(binding) {
     const original=this.channels.get(this.key(binding));let channel=original;

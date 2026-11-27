@@ -187,7 +187,7 @@ def submit(broker, root, request_id):
             body['rich_parameter_values'] = template['parameters']
     # One durable attempt BEFORE the HTTP request. Loss after this line is unknown,
     # never grounds to send another POST, even if this broker itself is restarted.
-    require(load_policy(root) == policy, 'D07_POLICY_CHANGED_BEFORE_ATTEMPT')
+    require(load_policy(root, broker.transport.expected['owner']) == policy, 'D07_POLICY_CHANGED_BEFORE_ATTEMPT')
     with sqlite3.connect(root / 'bindings.sqlite', timeout=5) as db:
         db.execute('BEGIN IMMEDIATE')
         changed = db.execute("UPDATE environment_requests SET attempted_at=? WHERE request_id=? AND state='submitting' AND attempted_at IS NULL AND deadline_ms>?", (datetime.now(timezone.utc).isoformat(), request_id, time.time() * 1000)).rowcount

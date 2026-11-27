@@ -73,7 +73,7 @@ class Transport:
         if path == '/api/v2/workspacebuilds/' + BUILD:
             return self.workspace['latest_build']
         if path == '/api/v2/workspacebuilds/' + BUILD + '/resources':
-            return [{'id': RESOURCE, 'metadata': [{'key': 'agent-studio-instance', 'value': json.dumps(self.marker)}], 'agents': [{'id': AGENT, 'name': 'main', 'status': 'connected'}]}]
+            return [{'id': RESOURCE, 'metadata': [{'key': environment.METADATA_KEY, 'value': json.dumps(self.marker)}], 'agents': [{'id': AGENT, 'name': 'main', 'status': 'connected'}]}]
         raise AssertionError('Unexpected fixture GET path: ' + path)
 
 
@@ -81,7 +81,7 @@ class BrokerTests(unittest.TestCase):
     def setUp(self):
         # Retain independent randomized test data, never reset product storage.
         self.root = Path(tempfile.mkdtemp(prefix='agent-studio-test-d07-python-'))
-        self.policy = {'version': 1, 'transport': 'coder-lab-v1', 'read_only': False, 'owner_id': OWNER, 'owner_name': 'lab-owner', 'organization_id': ORG, 'workspace_ids': [WORKSPACE], 'actions': ['create', 'start', 'stop'],
+        self.policy = {'version': 1, 'transport': environment.TRANSPORT, 'read_only': False, 'owner_id': OWNER, 'owner_name': 'lab-owner', 'organization_id': ORG, 'workspace_ids': [WORKSPACE], 'actions': ['create', 'start', 'stop'],
                        'templates': [{'template_id': TEMPLATE, 'version_id': VERSION, 'name': 'OFFLINE FIXTURE', 'template_version': 'fixture-v1', 'roots': ['/workspace'], 'image_id': 'sha256:' + 'a' * 64, 'parameters': [{'name': 'size', 'value': 'fixture-small'}], 'create_names': ['fixture-owned']}], 'observation_ttl_ms': 30000, 'action_timeout_ms': 180000}
         self.save_policy()
         schema = (REPO / 'packages/dsh-agent-studio/environment-state.mjs').read_text().split('ENVIRONMENT_SCHEMA=`', 1)[1].split('`;', 1)[0]
@@ -92,7 +92,7 @@ class BrokerTests(unittest.TestCase):
             if record != expected or record['workspaceId'] != WORKSPACE or record['root'] != '/workspace':
                 raise ValueError('fixture-identity-mismatch')
             return dict(record)
-        self.broker = types.SimpleNamespace(transport=types.SimpleNamespace(lab=self.lab, template=types.SimpleNamespace(validate_record=validate), digest=lambda file: hashlib.sha256(file.read_bytes()).hexdigest()))
+        self.broker = types.SimpleNamespace(transport=types.SimpleNamespace(lab=self.lab, expected={'owner': 'lab-owner', 'agentName': 'main', 'expectedUser': 'fixture-user', 'expectedUid': 1000}, template=types.SimpleNamespace(validate_record=validate), digest=lambda file: hashlib.sha256(file.read_bytes()).hexdigest()))
 
     def save_policy(self):
         file = self.root / 'environment-policy.json'
@@ -122,6 +122,36 @@ class BrokerTests(unittest.TestCase):
             environment.submit(self.broker, self.root, request_id)
         self.assertEqual(len([call for call in self.lab.calls if call[0] == 'POST']), 1)
         self.assertIsNotNone(environment.request_row(self.root, request_id)['attempted_at'])
+
+    def test_transport_bound_owner_is_required_before_any_control_plane_read(self):
+        request_id = self.row()
+        self.broker.transport.expected['owner'] = 'different-fixture-owner'
+        with self.assertRaisesRegex(ValueError, '^D07_POLICY_INVALID$'):
+            environment.submit(self.broker, self.root, request_id)
+        self.assertEqual(self.lab.calls, [])
+        self.assertIsNone(environment.request_row(self.root, request_id)['attempted_at'])
+
+    def test_policy_recheck_rejects_changed_permissions_or_owner_before_durable_attempt(self):
+        for change in ('permissions', 'owner'):
+            with self.subTest(change=change):
+                self.setUp()
+                request_id = self.row()
+                original = self.lab.request
+                def request(path, **kwargs):
+                    result = original(path, **kwargs)
+                    if path == '/api/v2/workspaces?q=owner%3Ame&limit=100':
+                        if change == 'owner':
+                            self.policy['owner_name'] = 'different-fixture-owner'
+                        else:
+                            self.policy.update(read_only=True, actions=[])
+                        self.save_policy()
+                    return result
+                self.lab.request = request
+                code = 'D07_POLICY_INVALID' if change == 'owner' else 'D07_POLICY_CHANGED_BEFORE_ATTEMPT'
+                with self.assertRaisesRegex(ValueError, '^' + code + '$'):
+                    environment.submit(self.broker, self.root, request_id)
+                self.assertEqual([call for call in self.lab.calls if call[0] == 'POST'], [])
+                self.assertIsNone(environment.request_row(self.root, request_id)['attempted_at'])
 
     def test_start_stop_exact_transition_endpoint_no_delete_or_hidden_fields(self):
         for action in ['start', 'stop']:

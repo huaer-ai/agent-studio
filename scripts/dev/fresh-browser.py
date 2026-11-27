@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Actual fresh-instance browser acceptance: pure stdlib + installed google-chrome.
 
-Importing this module performs no I/O. Run ONLY after Lead live-ready:
+Import only resolves its own code paths: no runtime-input/preview-state I/O,
+network, services, browser or coding CLI. Run ONLY after Lead live-ready:
 
     python3 -B scripts/dev/fresh-browser.py --live-ready
 
@@ -13,11 +14,11 @@ Design constraints (docs/implementation/fresh-deployment-handoff.md §2/§8):
     (chrome --proxy-server + `<-loopback>`); the protected GUI origin
     (10.147.18.50:3080) and every non-allowlisted origin are refused at the
     connection level, and refused attempts stay visible in the report.
-  - No offline fixture is consumed as evidence, no agent CLI is invoked, the
+  - Offline fixture evidence is never public HTTPS acceptance; no agent CLI is invoked. The
     old preview / existing GUI / existing Coder lab are never touched.
   - The loopback offline-protocol-fixture authorization seam (the only
     source-grounded path for a plain-http real model endpoint,
-    model-session.mjs:59-60) does NOT taint the run: the file is validated and
+    model-session.mjs:59-60) is development-only: --allow-loopback-fixture must opt in and
     the run is explicitly labelled model_endpoint_class=loopback-offline-fixture
     with a scope note; refusals are kept for a non-fixture kind, a missing
     kind, a disabled file or a non-loopback baseURL.
@@ -49,12 +50,14 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fresh_browser_common import (Ledger, Sanitizer, checked_origin, connect_decision,  # noqa: E402
+from fresh_browser_common import (Ledger, Sanitizer, acceptance_result, checked_origin, connect_decision,  # noqa: E402
                                   endpoint_class, endpoint_class_note, origin_of, proxy_decision,
                                   require, require_endpoint_consistency, safe_relative,
                                   single_line_python, terminal_nonce, terminal_program,
                                   validate_credential_vault, validate_endpoint_authorization,
-                                  validate_live_model_route, validate_ready, validate_transport)
+                                  validate_live_model_route, validate_model_preflight,
+                                  configuration_digest, validate_model_request, validate_model_snapshot,
+                                  validate_ready, validate_transport)
 
 REPO = Path(__file__).resolve().parents[2]
 FRESH = REPO / '.preview/agent-studio-fresh'
@@ -1001,7 +1004,10 @@ print(json.dumps(result))
 class DirectObserver:
     """Read-only subprocess inside the fresh manifest's exact container."""
 
-    def __init__(self, workspace):
+    def __init__(self, workspace, marker):
+        require(isinstance(marker, dict) and all(isinstance(marker.get(key), str) and marker[key]
+                for key in ('workspaceId', 'generation', 'templateVersion')),
+                'FRESH_CONTAINER_MARKER_REQUIRED')
         self.container = workspace['container_id']
         require(re.fullmatch(r'[a-f0-9]{64}', self.container) is not None, 'FRESH_CONTAINER_ID_REQUIRED')
         self.name = str(workspace['container_name']).lstrip('/')
@@ -1010,9 +1016,16 @@ class DirectObserver:
         inspected = json.loads(result.stdout)
         require(len(inspected) == 1 and inspected[0]['Id'] == self.container
                 and inspected[0]['Name'].lstrip('/') == self.name
-                and inspected[0]['State']['Running'], 'FRESH_CONTAINER_IDENTITY_MISMATCH')
+                and inspected[0]['State']['Running'] is True, 'FRESH_CONTAINER_IDENTITY_MISMATCH')
+        labels = (inspected[0].get('Config') or {}).get('Labels') or {}
+        expected = {'agent-studio.workspace': marker['workspaceId'],
+                    'agent-studio.generation': marker['generation'],
+                    'agent-studio.fresh': marker['templateVersion']}
+        require(all(labels.get(key) == value for key, value in expected.items())
+                and workspace.get('id') == marker['workspaceId'], 'FRESH_CONTAINER_LABEL_MISMATCH')
         self.identity = {'container_id': self.container, 'container_name': self.name,
-                         'workspace_id': workspace.get('id'), 'running': True}
+                         'workspace_id': workspace.get('id'), 'running': True,
+                         'labels_verified': True}
 
     def observe(self, binding, paths, pids=(), safe_text_paths=()):
         target = '/workspace/agent-studio-' + binding['binding_id'] + '-v' + str(binding['version'])
@@ -1046,7 +1059,10 @@ class Probe:
         self.login_file = inputs['login_file']
         self.authorization = inputs['authorization']
         self.model_state = inputs['model_state']
-        self.endpoint_class = endpoint_class(self.authorization)
+        self.evidence_scope = args.evidence_scope
+        self.endpoint_class = ('not-exercised' if self.evidence_scope == 'browser-only' else
+                               validate_model_preflight(self.model_state, inputs['vault_references'],
+                                                        self.authorization, args.allow_loopback_fixture))
         args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
         self.scrub = Sanitizer()
         self.ledger = Ledger()
@@ -1064,7 +1080,10 @@ class Probe:
         self.page = None
         self.devtools = None
         self.report = {
-            'scope': 'actual fresh DSH + fresh Coder; native browser via CDP, not offline fixture',
+            'scope': 'actual fresh DSH + fresh Coder; native browser via CDP',
+            'evidence_scope': self.evidence_scope,
+            'full_product_acceptance': False,  # This driver never invokes a real coding CLI.
+            'unverified': ['real-coding-cli'],
             'trace_gap': 'Unresolved earlier topology/work TRACE GAP; fresh success is not restored historical work.',
             'result': 'running', 'checks': [], 'console': [], 'page_errors': [], 'decode_errors': [],
             'network_guard_errors': [], 'external_websockets': [], 'websockets': [], 'proxy_refusals': [],
@@ -1079,14 +1098,16 @@ class Probe:
         if not (workspace and workspace.get('container_id')):
             workspace = self.resolve_workspace_container(workspace)
         if workspace and workspace.get('container_id'):
-            self.observer = DirectObserver(workspace)
+            self.observer = DirectObserver(workspace, (self.coder.get('expected_record') or {}).get('marker'))
             self.report['direct_remote_identity'] = self.observer.identity
         else:
             self.report['direct_remote_identity'] = {
                 'status': 'skipped',
                 'reason': 'fresh coder manifest records no workspace container identity and the '
                           'labeled fresh container was not uniquely resolvable; remote-direct '
-                          'checks degrade to product RPC reads and say so per check'}
+                          'checks use product RPC reads only (browser-only scope)'}
+        require(self.evidence_scope == 'browser-only' or self.observer is not None,
+                'INDEPENDENT_REMOTE_OBSERVER_REQUIRED')
 
     def resolve_workspace_container(self, fallback):
         """Independently locate the fresh workspace container by its template
@@ -1587,23 +1608,44 @@ class Probe:
         self.question_answered = True
         self.report['model_question'] = {'answered': True, 'screenshot': '07-model-question.png'}
 
+    def verify_model_configuration(self, final=False):
+        info = self.rpc('model.describe', {}) or {}
+        entry = validate_model_snapshot(self.model_state, info, self.authorization)
+        snapshot = {'revision': info['revision'], 'settings_revision': info['settings_revision'],
+                    'route_sha256': self.model_state['configured_route_sha256'],
+                    'config_sha256': self.model_state['configured_config_sha256']}
+        if final:
+            captured = self.report.get('model_configuration') or {}
+            require(captured.get('verified_at_start') is True
+                    and all(captured.get(key) == value for key, value in snapshot.items()),
+                    'REAL_MODEL_CONFIGURATION_CHANGED_DURING_RUN')
+            captured['verified_at_end'] = True
+        else:
+            self.report['model_configuration'] = {**snapshot, 'verified_at_start': True,
+                                                   'verified_at_end': False}
+        return entry
+
+    def model_request_row(self, request_id):
+        rows = self.sql('SELECT * FROM model_requests WHERE request_id=?', (request_id,))
+        if not rows:
+            return None
+        row = validate_model_request(rows[0], self.model_state)
+        require(row.get('request_id') == request_id and row.get('session_id') == self.session,
+                'REAL_MODEL_REQUEST_IDENTITY_MISMATCH')
+        self.report.setdefault('model_request_revisions', {})[request_id] = {
+            'revision': row['revision'], 'provider': row['provider'], 'model': row['model'],
+            'state': row['state']}
+        return row
+
     def model(self):
         page = self.page
         self.report['model_approvals'] = {'mode': self.bound_approval, 'answered': self.approvals_answered}
         state = self.model_state if isinstance(self.model_state, dict) else {}
         provider, model_id = state.get('provider'), state.get('model')
-        if not (isinstance(provider, str) and provider and isinstance(model_id, str) and model_id
-                and state.get('configured_revision') is not None):
-            self.report['real_model'] = {
-                'status': 'not-exercised',
-                'reason': 'fresh-model-state.json records no configured real model route; '
-                          'offline fallback prohibited.'}
-            return
-        info = self.rpc('model.describe', {}) or {}
-        require_endpoint_consistency(self.authorization, info)
-        route = (info.get('providers') or {}).get(provider)
-        require(isinstance(route, dict), 'REAL_MODEL_ROUTE_NOT_CONFIGURED')
-        entry = validate_live_model_route(provider, route, model_id, self.authorization)
+        require(isinstance(provider, str) and provider and isinstance(model_id, str) and model_id
+                and state.get('configured_revision') is not None, 'REAL_MODEL_CONFIGURATION_REQUIRED')
+        require(self.observer is not None, 'INDEPENDENT_REMOTE_OBSERVER_REQUIRED')
+        entry = self.verify_model_configuration()
         display = entry.get('name') or model_id
         # The model-picker trigger can lose the race against composer
         # re-renders, so each open attempt is verified by its effect (a visible
@@ -1730,8 +1772,8 @@ class Probe:
                 self.answer_question()
             if page.has_button('Stop generating'):
                 stop_seen[0] = True
-            rows = self.sql('SELECT * FROM model_requests WHERE request_id=?', (request['requestId'],))
-            return rows[0] if rows and rows[0]['state'] not in {'admitting', 'queued', 'running'} else None
+            row = self.model_request_row(request['requestId'])
+            return row if row and row['state'] not in {'admitting', 'queued', 'running'} else None
         row = self.wait_for(finished, 'REAL_MODEL_TURN_TIMEOUT', timeout=self.args.model_timeout)
         require(row['state'] == 'completed',
                 'REAL_MODEL_TURN_%s_%s' % (row['state'], row.get('error_code')))
@@ -1788,8 +1830,8 @@ class Probe:
                         self.approve_mutation()
                     else:
                         raise AssertionError('MODEL_TOOL_APPROVAL_REQUIRED_NOT_ESCALATED')
-                rows = self.sql('SELECT * FROM model_requests WHERE request_id=?', (target['requestId'],))
-                return rows[0] if rows and rows[0]['state'] not in {'admitting', 'queued', 'running'} else None
+                row = self.model_request_row(target['requestId'])
+                return row if row and row['state'] not in {'admitting', 'queued', 'running'} else None
 
             row2 = self.wait_for(finished2, 'REAL_MODEL_TURN_TIMEOUT', timeout=self.args.model_timeout)
             if row2['state'] != 'completed':
@@ -1852,6 +1894,9 @@ class Probe:
                 require(direct['files'][1]['sha256'] == hashlib.sha256(TESTS_SOURCE.encode()).hexdigest(),
                         'MODEL_MODIFIED_TESTS')
                 result = independent_tests()
+                after = self.observer.observe(self.binding, [test_file])
+                require(after['files'][0]['sha256'] == hashlib.sha256(TESTS_SOURCE.encode()).hexdigest(),
+                        'MODEL_MODIFIED_TESTS')
                 if tests_green(result):
                     break
                 if round_index == 2:
@@ -1903,8 +1948,8 @@ class Probe:
                         self.answer_question()
                     if page.has_button('Stop generating'):
                         stop_seen[0] = True
-                    rows = self.sql('SELECT * FROM model_requests WHERE request_id=?', (target['requestId'],))
-                    return rows[0] if rows and rows[0]['state'] not in {'admitting', 'queued', 'running'} else None
+                    row = self.model_request_row(target['requestId'])
+                    return row if row and row['state'] not in {'admitting', 'queued', 'running'} else None
 
                 row2 = self.wait_for(finished2, 'REAL_MODEL_TURN_TIMEOUT', timeout=self.args.model_timeout)
                 if row2['state'] != 'completed':
@@ -1925,16 +1970,14 @@ class Probe:
                         'REAL_MODEL_TOOLS_NOT_COMPLETED')
                 self.active_sessions.discard(self.session)
             independent = {'ran': True, 'stderr_tail': result.stderr[-400:],
+                           'exit_code': result.returncode, 'test_count': 4, 'tests_unchanged': True,
                            'correction_rounds': len(corrections)}
         else:
-            implemented = self.rpc('fs.read', {'session_id': self.session, 'path': module})
-            source = base64.b64decode(implemented['data']).decode('utf-8')
-            require('NotImplementedError' not in source and 'def merge_intervals' in source,
-                    'MODEL_DID_NOT_WRITE_IMPLEMENTATION')
-            independent = {'ran': False,
-                           'reason': 'no container identity; implementation read back via product RPC only'}
+            raise AssertionError('INDEPENDENT_REMOTE_OBSERVER_REQUIRED')
         self.screenshot('06-real-model-complete.png')
-        self.report['real_model'] = {'status': 'passed', 'request_id': request['requestId'],
+        self.report['real_model'] = {'status': ('passed' if self.endpoint_class == 'public-https-endpoint'
+                                               else 'passed-loopback-fixture'),
+                                     'request_id': request['requestId'],
                                      'provider': provider, 'model': model_id,
                                      'endpoint_class': self.endpoint_class, 'tools': calls,
                                      'stream': stream, 'independent': independent, 'direct': direct,
@@ -1970,8 +2013,8 @@ class Probe:
         require(request_id != 'rejected', 'CANCEL_PROMPT_REJECTED')
         self.active_sessions.add(self.session)
         def row_terminal():
-            rows = self.sql('SELECT * FROM model_requests WHERE request_id=?', (request_id,))
-            return rows[0] if rows and rows[0]['state'] not in {'admitting', 'queued', 'running'} else None
+            row = self.model_request_row(request_id)
+            return row if row and row['state'] not in {'admitting', 'queued', 'running'} else None
         def stoppable():
             return page.button_center('Stop generating') or ('done' if row_terminal() else None)
         outcome = self.wait_for(stoppable, 'CANCEL_STOP_OR_COMPLETION_MISSING', timeout=120)
@@ -2022,9 +2065,15 @@ class Probe:
                 self.open_environment()
                 self.files()
                 self.terminal()
-                self.model()
-                self.cancel()
+                if self.evidence_scope == 'model-independent':
+                    self.model()
+                    self.cancel()
+                else:
+                    self.report['unverified'] += ['real-model', 'independent-model-tests', 'model-cancel']
                 self.drain()
+                if self.evidence_scope == 'model-independent':
+                    # Last runtime snapshot before local-only guard/result classification.
+                    self.verify_model_configuration(final=True)
                 guard = []
                 if self.report['network_guard_errors'] or self.report['external_websockets']:
                     guard.append('NETWORK_GUARD_FAILURE')
@@ -2050,8 +2099,9 @@ class Probe:
                                                   'method': first['method'], 'code': first.get('code'),
                                                   'status': first.get('status')} if first else None}
                 elif self.report['result'] != 'failed':
-                    self.report['result'] = ('passed' if self.report['real_model']['status'] == 'passed'
-                                             else 'passed-browser-model-not-exercised')
+                    self.report['result'] = acceptance_result(self.report, self.evidence_scope)
+                    if self.endpoint_class == 'loopback-offline-fixture':
+                        self.report['unverified'] += ['public-https-model', 'model-cancel']
             except Exception as error:
                 self.report['result'] = 'failed'
                 self.report['failure'] = {'kind': type(error).__name__, 'error': self.scrub.text(error)}
@@ -2111,7 +2161,8 @@ class Probe:
                           'real_model': self.report['real_model']['status'],
                           'model_endpoint_class': self.endpoint_class,
                           'report': str(self.args.out / 'browser.json')}), flush=True)
-        return 1 if self.report['result'] == 'failed' else 0
+        return 0 if self.report['result'] in {'passed-model-independent', 'passed-browser-only',
+                                              'passed-loopback-fixture'} else 1
 
     def write_report(self):
         clean = self.scrub.clean(self.report)
@@ -2122,6 +2173,8 @@ class Probe:
         target.chmod(0o600)
         lines = ['# Fresh actual browser acceptance', '',
                  '- Result: **' + str(clean.get('result')) + '**',
+                 '- Evidence scope: **' + str(clean.get('evidence_scope')) + '**',
+                 '- Full product acceptance: **false** (real coding CLI not exercised).',
                  '- Real model: **' + str((clean.get('real_model') or {}).get('status')) + '**',
                  '- Model endpoint class: **' + str(clean.get('model_endpoint_class')) + '**',
                  '- ' + str(clean.get('model_endpoint_note')),
@@ -2156,6 +2209,13 @@ def main():
                              'proxy pool can wedge after a proxied websocket drop); the allowlist is '
                              'then enforced at CDP level and any off-allowlist request fails the run.')
     parser.add_argument('--model-timeout', type=int, default=600)
+    parser.add_argument('--evidence-scope', choices=('model-independent', 'browser-only'),
+                        default='model-independent',
+                        help='Default requires a configured public HTTPS model and independent remote tests; '
+                             'browser-only is a separately labeled smoke, never model acceptance.')
+    parser.add_argument('--allow-loopback-fixture', action='store_true',
+                        help='Explicit development-only opt-in; success is passed-loopback-fixture, '
+                             'never a public HTTPS model PASS.')
     parser.add_argument('--live-ready', action='store_true',
                         help='Explicit Lead live-ready acknowledgement, never use before authorization.')
     args = parser.parse_args()

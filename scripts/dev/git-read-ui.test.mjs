@@ -85,7 +85,9 @@ function composed(source) {
     chunk(source,'const chooseWorktree = (target) => {','const checkout = async (branch) => {')
   ].join('\n');
   const native=vm.runInNewContext(code+';({useGitStatus,slotOf$1,gitScopeNow,chooseRepo,chooseWorktree,refresh})',ctx);
-  const derived=chunk(source,'const snapshot = status.snapshot ?? lastStatus.current.value;','(0, react.useEffect)(() => {\n\t\t\t\tconst repositories');
+  // 0.33.0 adds repository-label derivation before the following effect. Keep
+  // this retry test at its real status boundary instead of stubbing label APIs.
+  const derived=chunk(source,'const snapshot = status.snapshot ?? lastStatus.current.value;','const hostHome = hostHomeOf(ctx);');
   const classification=chunk(source,'const isRepo = snapshot?.isRepo === true;','const canCommit =');
   const lastStatus={current:{value:null}};
   const view=()=>{
