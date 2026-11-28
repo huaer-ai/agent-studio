@@ -7,10 +7,14 @@
 // budgets in docs/09-workspace-data-plane.md section 2.
 //
 //   node scripts/bench/workspace-latency.mjs [--rtt 0,30,100,200] [--iterations 20]
-//        [--json out.json] [--check [op,op,...]] [--no-accelerate]
+//        [--json out.json] [--check-round-trips] [--check-p95 [op,op,...]] [--no-accelerate]
 //
-// --check fails when a p95 exceeds its budget (all budgeted ops, or only the
-// listed ones); --no-accelerate measures the unoptimized native call pattern.
+// --check-round-trips fails when an operation needs more round trips than its
+// ceiling (a structural property, immune to runner noise; this is the CI gate).
+// --check-p95 fails when a p95 exceeds its budget (all budgeted ops, or only
+// the listed ones); use it on dedicated hardware, because shared CI disks add
+// fsync outliers of hundreds of milliseconds even at 0ms RTT.
+// --no-accelerate measures the unoptimized native call pattern.
 //
 // Needs scripts/ci/ssh-host-fixture.sh (host-1) and scripts/ci/setup-deps.sh.
 // Latency comes from a user-space delay proxy, so no netem, root or sudo.
@@ -29,9 +33,10 @@ const option=(name,fallback)=>{const at=args.indexOf(name);return at<0?fallback:
 const rtts=option('--rtt','0,30,100,200').split(',').map(Number);
 const iterations=Number(option('--iterations','20'));
 const jsonOut=option('--json',undefined);
-const checkAt=args.indexOf('--check');
+const checkAt=args.indexOf('--check-p95');
 const checkValue=checkAt>=0 && args[checkAt+1] && !args[checkAt+1].startsWith('--')?args[checkAt+1]:undefined;
 const check=checkAt<0?undefined:new Set(checkValue?checkValue.split(','):[]);
+const checkRoundTrips=args.includes('--check-round-trips');
 const accelerate=!args.includes('--no-accelerate');
 if(rtts.some(value=>!Number.isInteger(value) || value<0 || value%2) || !(iterations>=3)) {
   console.error('--rtt takes even non-negative integers (ms); --iterations >= 3');process.exit(2);
@@ -40,6 +45,9 @@ if(rtts.some(value=>!Number.isInteger(value) || value<0 || value%2) || !(iterati
 // p95 budgets: r + fixed overhead (docs/09 section 2). Small files only, so
 // transfer time is negligible against the fixed overhead.
 const BUDGETS={list:30,stat:30,read:30,save:30,search:100};
+// Round-trip ceilings (p50-derived, at RTT > 0). Current measured values plus
+// slack for ssh framing; V-103 lowers read, search and spawn.
+const MAX_ROUND_TRIPS={list:1.3,stat:1.3,save:1.3,read:2.3,search:7.5,spawn:6.5};
 
 const fixturePath=process.env.AGENT_STUDIO_SSH_FIXTURE ?? join(REPO,'.fixtures/ssh/fixture.json');
 const modules=process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO,'.deps/ssh/node_modules');
@@ -127,10 +135,11 @@ const base=Object.fromEntries(Object.keys(results[0].ops).map(name=>[name,result
 const failures=[];
 for(const row of results) for(const [name,value] of Object.entries(row.ops)) {
   value.roundTrips=row.rtt?round((value.p50-base[name])/row.rtt):null;
+  if(checkRoundTrips && value.roundTrips!==null && value.roundTrips>MAX_ROUND_TRIPS[name]) failures.push(`${name} at RTT ${row.rtt}ms: ${value.roundTrips} round trips > ceiling ${MAX_ROUND_TRIPS[name]}`);
   if(BUDGETS[name]!==undefined) {
     value.budget=row.rtt+BUDGETS[name];
     value.withinBudget=value.p95<=value.budget;
-    if(!value.withinBudget && (!check?.size || check.has(name))) failures.push(`${name} at RTT ${row.rtt}ms: p95 ${value.p95}ms > budget ${value.budget}ms`);
+    if(!value.withinBudget && check!==undefined && (!check.size || check.has(name))) failures.push(`${name} at RTT ${row.rtt}ms: p95 ${value.p95}ms > budget ${value.budget}ms`);
   }
 }
 const report={date:new Date().toISOString(),iterations,accelerate,node:process.version,helper:{version:helper.version,sha256:helper.sha256},
@@ -140,5 +149,5 @@ const names=Object.keys(results[0].ops);
 console.log(`| RTT | connect | ${names.map(name=>`${name} p50/p95 (≈RTT)`).join(' | ')} |`);
 console.log(`|---|---|${names.map(()=>'---').join('|')}|`);
 for(const row of results) console.log(`| ${row.rtt}ms | ${row.connectMs}ms | ${names.map(name=>{const v=row.ops[name];return `${v.p50}/${v.p95}${v.roundTrips===null?'':` (${v.roundTrips})`}${v.withinBudget===false?' ✗':''}`;}).join(' | ')} |`);
-if(failures.length) console.log('\nOver budget:\n- '+failures.join('\n- '));
-process.exit(check!==undefined && failures.length?1:0);
+if(failures.length) console.log('\nOver limit:\n- '+failures.join('\n- '));
+process.exit((check!==undefined || checkRoundTrips) && failures.length?1:0);

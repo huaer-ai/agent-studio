@@ -64,7 +64,7 @@ node scripts/bench/workspace-latency.mjs --rtt 0,30,100,200 --iterations 20
 - 搜索（约 7 次）和启动进程（约 6 次）的开销来自官方 subprocess-ssh：每条进程流单独建立转发和 TLS。计划在 V-103 用每个环境一个常驻工作进程承载搜索与 Git，使单次请求降为 1 次往返加执行时间。
 - 建连（打开环境）在 200ms 往返下约 2 秒，打开会话时预热（NF-03）。
 - 原始数据：[加速前](benchmarks/workspace-latency-2026-11-28-native.json)、[加速后](benchmarks/workspace-latency-2026-11-28-accelerated.json)。
-- CI 每次运行 0 与 100ms 两档，对已达标的列目录、stat、保存强制检查预算，其余只报告。
+- CI 每次运行 0 与 100ms 两档，强制检查每类操作的往返次数上限（列目录、stat、保存 1.3，读文件 2.3，搜索 7.5，启动进程 6.5；V-103 收紧后两项）。p95 预算只在专用硬件上用 `--check-p95` 强制：共享 CI 磁盘在 0ms 往返下也会出现数百毫秒的 fsync 离群值（第 4 次运行的保存 p95 为 640ms，而 p50 只有 2.8ms），把预算绑在 p95 上会产生误报；往返次数则与磁盘无关，能稳定捕获回归。
 
 ## 3. v0.4 现状诊断
 
