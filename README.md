@@ -2,6 +2,8 @@
 
 以会话为中心、统一管理本地与远程隔离开发环境的工作台。
 
+> **2026-11-28 设计修订待确认**：按用户澄清后的目标（中央 dsh 管理 4–5 台主机及其上的沙箱；会话内驱动环境里的 Claude Code／Codex，交互与原生 dsh 一致；集中装配环境；手机经 Tailscale 查看和干预；不做 code-server），v0.4 的偏差与修订方案见 [v0.5 设计修订提案](docs/09-v0.5-design-revision.md)。确认前下文与 01–08 文档仍是 v0.4 记录。
+
 **本轮状态（源码和离线回归，未部署）**：SDK／Gateway／原生 Terminal 基线仍为 `0.2.2-rc.5`，Sidebar 已适配已安装的 `0.33.0`。已修复长时间 PTY 续期写入不可变快照而报错的问题，以及 Coder 提交前复查漏传绑定 owner 的错误；schema `9→10` 仅迁移任务租期，不改写启动身份、历史 unknown 或首次断线恢复期限。模型准备入口已取消隐式 Ollama 选择，必须显式提供非秘密 HTTPS 配置；真实模型、真实编程 CLI 和跨 Host／崩溃恢复仍需独立验收，不能用 fixture 或离线通过替代。当前验收输入、密钥引用和范围见[验收输入说明](docs/implementation/fresh-acceptance-inputs.md)。详见[本轮账本](docs/implementation/development-ledger.md#19-差距补齐sidebar-0330任务续期与真实后端验收门禁未部署)。仓库更新不会自动改变正在运行的 GUI。
 
 **历史运行态与阶段摘要（不是本轮实跑）**：源码兼容基线此前已从来源锁中的 SDK／Gateway `0.2.2-rc.3` 适配到 `0.2.2-rc.5`。下列运行态／UI 结果属于此前授权轮次：D01／D04／D05／D06 原 UI 通过，D02／D03 远端原 UI 在通道恢复后通过；D08 单任务同 Host 真实恢复执行一次并通过（合成程序、单次 detach/recover、无重放）。仍为 WIP，非验收／发布。D07 最终两次综合实跑失败、历史根因未全定位（2026-11-02 中断已定位为远端 Coder agent 连接断开，不回溯改写历史）；跨 Host／崩溃／restart 窗口恢复未验证。13 条历史 unknown（及其后 12 条远端不稳新增记录：9 条 2026-11-02 中断 + 3 条 T-205 重复 workspace 尝试时 helper-stdout-ended）不改写；M1-10 归一化旁路已由独立复验在声明技术范围关闭，但 M1 已于 2026-11-02 在声明技术范围由协调者放行，T-201、T-203／T-204（本地＋远端单通道切片）与 T-205（本地＋远端服务端＋浏览器 Files/搜索/编辑器切片）已验收；T-202 start/stop 最小真实验收通过（create 仅离线；poll 重试与验证 resolve 已实现；T205-F1 显示名歧义已修（新 materialize 唯一名；既有重复 workspace 保留旧名））；远端 Git/watch／原生桌面、T-206/T-207 与完整 M2 未验；review2 归档仍不完整。**
@@ -96,6 +98,7 @@ node scripts/dev/t205.remote.prereq.mjs --ids /approved/binding-ids.json --expec
 | [T-103 隔离安装与加载](docs/implementation/t103-isolated-load.md) | 固定摘要、原生卸载失败、显式入口及写权限／DNS 防护修正后的两次真实 profile 验证 |
 | [T-104 Coder 部署与实例](docs/implementation/t104-coder-lab.md) | 自建 TLS 控制面、版本化模板、两个实例的 API／数据库／容器对照、浏览器登录与限制 |
 | [M1 可执行收尾清单](docs/implementation/m1-closeout-tasks.md) | 已验证状态、现在可运行的复核命令，以及 T-105 → T-106 → T-107 的输入／产物／验收 |
+| [v0.5 设计修订提案](docs/09-v0.5-design-revision.md) | 2026-11-28 按用户澄清核对 v0.4：主机／标签／沙箱环境模型、Claude Code／Codex 原生会话后端、环境档案、移动端与新路线图；待确认 |
 | [前期调研档案](docs/research/README.md) | 平台对比、社区插件与 dsh 契约、IDE 可行性、历史研究摘录和容器实验报告快照 |
 
 ## 阅读时必须区分的三类信息
