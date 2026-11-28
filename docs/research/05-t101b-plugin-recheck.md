@@ -1,6 +1,6 @@
 # T-101 候选插件独立复核（2026-11-04）
 
-复核日期：2026-11-04；执行方式：只读核查（npm registry、GitHub API 与 release 资产下载校验），未安装任何插件、未修改运行环境。本复核独立于 2026-10-30／31 的 [M1 只读核查](../implementation/m1-readonly-audit.md)，用于交叉验证该审计的候选固定 tag 结论是否仍然成立；两者均为来源核对，不构成运行兼容证明。执行计划中的 [T-101](../08-execution-plan.md) 只读范围保持不变。
+复核日期：2026-11-04；执行方式：只读核查（npm registry、GitHub API 与 release 资产下载校验），未安装任何插件、未修改运行环境。本复核独立于 2026-10-30／31 的 [M1 只读核查](../../archive/v0.4/docs/implementation/m1-readonly-audit.md)，用于交叉验证该审计的候选固定 tag 结论是否仍然成立；两者均为来源核对，不构成运行兼容证明。执行计划中的 [T-101](../08-execution-plan.md) 只读范围保持不变。
 
 ## 结论摘要
 
@@ -16,7 +16,7 @@ npm 同名 `dsh-ssh-remote` 仍为 0.1.5（2026-10-09 发布），repository 指
 
 ## dsh npm 元数据复核（2026-11-04）
 
-`@deepseek-ai/dsh` dist-tags：latest／next 为 0.2.1-rc.5（2026-10-29 发布），alpha 已推进到 **0.2.2-alpha.3**（复核时 alpha.2 已非通道头）。仓库 `deepseek-ai/deepseek-harness` 公开（MIT，默认分支 master，2026-11-03 仍有提交）。当前部署基线维持 0.2.1-rc.5（见[开发账本](../implementation/development-ledger.md)的 rc.5 迁移记录）；alpha 通道推进不触发任何升级动作。
+`@deepseek-ai/dsh` dist-tags：latest／next 为 0.2.1-rc.5（2026-10-29 发布），alpha 已推进到 **0.2.2-alpha.3**（复核时 alpha.2 已非通道头）。仓库 `deepseek-ai/deepseek-harness` 公开（MIT，默认分支 master，2026-11-03 仍有提交）。当前部署基线维持 0.2.1-rc.5（见[开发账本](../../archive/v0.4/docs/implementation/development-ledger.md)的 rc.5 迁移记录）；alpha 通道推进不触发任何升级动作。
 
 ## 方法与限制
 

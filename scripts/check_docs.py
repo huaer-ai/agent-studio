@@ -19,14 +19,24 @@ REQUIRED = (
     'docs/06-decisions-and-risks.md',
     'docs/07-design-review.md',
     'docs/08-execution-plan.md',
+    'docs/09-workspace-data-plane.md',
 )
+# Archived documents (archive/) are frozen snapshots and are not checked.
 LINK = re.compile(r'(?<!!)\[[^\]]+\]\(([^\s)]+)(?:\s+"[^"]*")?\)')
 PLACEHOLDER = re.compile(r'\b(?:TODO|FIXME|TBD)\b|\[待补充\]|\[To be written\]')
-PHASE_TWO = 'FR-12'
+WORKSTREAMS = {'W-ENV', 'W-SES', 'W-WS', 'W-INF', 'W-MOB', 'W-QA'}
+PHASES = range(0, 4)  # V-0xx validation, V-1xx M1, V-2xx M2, V-3xx M3
+PRIORITY_DECLARATIONS = (('首期必需', 'P0'), ('增强', 'P1'))
 
 
 def expected_ids(prefix, last):
     return {f'{prefix}-{number:02}' for number in range(1, last + 1)}
+
+
+def contiguous(prefix, actual):
+    """Expected identifiers are derived from the definitions: 01 through the highest defined."""
+    numbers = [int(item.split('-')[1]) for item in actual]
+    return expected_ids(prefix, max(numbers) if numbers else 0)
 
 
 def check(root):
@@ -74,9 +84,9 @@ def check(root):
     requirements = re.findall(r'^\|\s*(FR-\d{2})\s*\|', prd, re.MULTILINE)
     nonfunctional = re.findall(r'^\|\s*(NF-\d{2})\s*\|', prd, re.MULTILINE)
     scenarios = re.findall(r'^##\s+(SC-\d{2})(?:[:：\s])', scenario_text, re.MULTILINE)
-    expected_requirements = expected_ids('FR', 14)
-    expected_nonfunctional = expected_ids('NF', 8)
-    expected_scenarios = expected_ids('SC', 17)
+    expected_requirements = contiguous('FR', requirements)
+    expected_nonfunctional = contiguous('NF', nonfunctional)
+    expected_scenarios = contiguous('SC', scenarios)
     for kind, actual, expected in (
         ('requirement', requirements, expected_requirements),
         ('non-functional requirement', nonfunctional, expected_nonfunctional),
@@ -85,17 +95,21 @@ def check(root):
         duplicates = [name for name, count in collections.Counter(actual).items() if count > 1]
         if duplicates:
             errors.append(f'duplicate {kind} definitions: {duplicates}')
-        if set(actual) != expected:
-            errors.append(f'{kind} definitions differ: missing={sorted(expected - set(actual))}, extra={sorted(set(actual) - expected)}')
+        if not actual:
+            errors.append(f'no {kind} definitions')
+        elif set(actual) != expected:
+            errors.append(f'{kind} definitions are not contiguous: missing={sorted(expected - set(actual))}')
 
     # 优先级与显式阶段清单比较；不猜测正文中的自然语言范围。
     priorities = {}
     for identifier, priority in re.findall(r'^\|\s*(FR-\d{2})\s*\|\s*([^|]+)\|', prd, re.MULTILINE):
         priorities[identifier] = priority.strip()
-        if priority.strip() not in ('P0', 'P1', 'P2'):
+        if priority.strip() not in ('P0', 'P1'):
             errors.append(f'{identifier}: invalid priority {priority.strip()!r}')
-    for label, priority in (('第一阶段必需', 'P0'), ('第二阶段独立', 'P2')):
+    for label, priority in PRIORITY_DECLARATIONS:
         declarations = re.findall(r'^\*\*' + label + r'：\*\*[ \t]*(.*)$', acceptance, re.MULTILINE)
+        if not declarations and priority != 'P0' and priority not in priorities.values():
+            continue
         if len(declarations) != 1:
             errors.append(f'{label}: expected one phase declaration')
             continue
@@ -105,8 +119,6 @@ def check(root):
         expected = {identifier for identifier, value in priorities.items() if value == priority}
         if set(refs) != expected:
             errors.append(f'{label}: phase declaration differs from {priority} requirements')
-    if priorities.get(PHASE_TWO) != 'P2':
-        errors.append('FR-12 must remain P2')
 
     for name, text in documents.items():
         for reference in set(re.findall(r'\bFR-\d{2}\b', text)):
@@ -154,13 +166,6 @@ def check(root):
         errors.append(f'acceptance matrix missing declared mapping {requirement} -> {scenario}')
     for requirement, scenario in sorted(matrix_pairs - declared_pairs):
         errors.append(f'acceptance matrix has undeclared mapping {requirement} -> {scenario}')
-    phase_two = [cells for requirement, cells in matrix_rows if requirement == PHASE_TWO]
-    if len(phase_two) != 1 or set(re.findall(r'SC-\d{2}', phase_two[0])) != {'SC-11'}:
-        errors.append('phase-two requirement FR-12 must map to SC-11')
-
-    for requirement, scenario in matrix_pairs:
-        if priorities.get(requirement) == 'P0' and scenario == 'SC-11':
-            errors.append(f'{requirement}: P0 requirement maps to phase-two SC-11')
 
     # NF 为单向分配：唯一行，且至少引用一个已定义的场景或检查项。
     nf_sections = re.findall(
@@ -174,8 +179,10 @@ def check(root):
         duplicates = [name for name, count in collections.Counter(checkpoints).items() if count > 1]
         if duplicates:
             errors.append(f'duplicate checkpoint definitions: {duplicates}')
-        if set(checkpoints) != expected_ids('CK', 3):
-            errors.append('checkpoint definitions differ from CK-01 through CK-03')
+        if not checkpoints:
+            errors.append('no checkpoint definitions')
+        elif set(checkpoints) != contiguous('CK', checkpoints):
+            errors.append('checkpoint definitions are not contiguous')
         nf_rows = re.findall(r'^\|\s*(NF-\d{2})\s*\|\s*([^|\n]*)\|', section, re.MULTILINE)
         duplicates = [name for name, count in collections.Counter(row[0] for row in nf_rows).items() if count > 1]
         if duplicates:
@@ -195,7 +202,7 @@ def check(root):
 
     # 任务表验证依赖结构，不把已定义或无环等同于运行任务已完成。
     plan = documents.get('docs/08-execution-plan.md', '')
-    task_rows = re.findall(r'^\|\s*(T-\d{3})\s*\|([^\n]*)$', plan, re.MULTILINE)
+    task_rows = re.findall(r'^\|\s*(V-\d{3})\s*\|([^\n]*)$', plan, re.MULTILINE)
     duplicates = [name for name, count in collections.Counter(row[0] for row in task_rows).items() if count > 1]
     if duplicates:
         errors.append(f'duplicate execution tasks: {duplicates}')
@@ -207,15 +214,13 @@ def check(root):
         if len(cells) != 5 or cells[-1]:
             errors.append(f'{identifier}: execution task needs five table columns')
             continue
-        path, prerequisites, output, acceptance_targets = cells[:-1]
-        if path not in {f'P-{letter}' for letter in 'ABCDEF'}:
-            errors.append(f'{identifier}: invalid execution path {path!r}')
+        workstream, prerequisites, output, acceptance_targets = cells[:-1]
+        if workstream not in WORKSTREAMS:
+            errors.append(f'{identifier}: invalid workstream {workstream!r}')
         phase = int(identifier[2])
-        if phase not in range(1, 6):
-            errors.append(f'{identifier}: task phase must be M1 through M5')
-        if (path == 'P-F') != (phase == 5):
-            errors.append(f'{identifier}: P-F is reserved for phase-two M5 tasks')
-        dependencies = re.findall(r'\bT-\d{3}\b', prerequisites)
+        if phase not in PHASES:
+            errors.append(f'{identifier}: task phase must be V-0xx through V-3xx')
+        dependencies = re.findall(r'\bV-\d{3}\b', prerequisites)
         if not dependencies and prerequisites != '无':
             errors.append(f'{identifier}: prerequisites must name tasks or be 无')
         if len(dependencies) != len(set(dependencies)):
@@ -230,7 +235,7 @@ def check(root):
             if target not in set(scenarios) | set(checkpoints):
                 errors.append(f'{identifier}: task references undefined acceptance target {target}')
     for name, text in documents.items():
-        for reference in sorted(set(re.findall(r'\bT-\d{3}\b', text)) - set(tasks)):
+        for reference in sorted(set(re.findall(r'\bV-\d{3}\b', text)) - set(tasks)):
             errors.append(f'{name}: undefined execution task {reference}')
     for identifier, dependencies in tasks.items():
         for dependency in sorted(dependencies):
