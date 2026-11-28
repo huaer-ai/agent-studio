@@ -115,7 +115,15 @@
 - 主机身份变化后保持挂起，不自动重连，需显式 `reconnect` 接受；
 - 删除遵循 dsh 自己的规则（有会话的工作区也可删除），其中仍被 dsh 列出的会话失败关闭（`workspace-removed`）。
 
-**仍未做**：宿主级 subprocess 包装接入 Claude Code 与 Codex 插件（路由器已实现，尚未在真实 dsh 中验证 `ctx.subprocess` 的替换方式）；原生工具、终端控制器所用的 Agent 级 `fs`、`subprocess`、`workingDirectory`；管理面板；推送式监听。
+宿主级 `subprocess` 同样原地包装（`routeHostSubprocess`）：经宿主服务、cwd 落在已绑定锚点内的 spawn（Claude Code 与 Codex 后端插件的启动方式）在真实 dsh 中已验证运行在主机目录里，中央凭据被过滤；锚点失效时直接抛错，不在中央运行。
+
+**Agent 级服务的实测结论**（为下一步做准备）：
+
+- `agent/created` 事件在 dsh 自己创建的会话上也会触发，载荷含 `agent`，其 `agent.ctx` 可用 v0.4 的隔离映射做法（为该上下文单独遮蔽 `fs`、`subprocess` 等服务名后 `provide`）换成会话专属服务，宿主上下文不受影响（已实测）；
+- 原生 bash 工具注入的是 `shell`、`shellEnv`、`workingDirectory` 这几个宿主级服务，不是 `subprocess`；`shell` 还要配对远端沙箱（`dsh-sandbox-ssh`，本仓库尚未安装），否则中央的沙箱包装会作用到远端命令上；
+- 模型看到的工作目录来自 `workingDirectory` 的上下文文本（会话头的 cwd，即锚点路径）。要让模型只看到主机上的真实路径，需要在该文本处把锚点换成远端根目录，并让 Agent 级 `fs`、`workingDirectory` 以远端路径为准。
+
+**仍未做**：Agent 级 `fs`、`shell`、`workingDirectory` 与沙箱（原生工具、终端）；模型可见路径的替换；管理面板；推送式监听。
 
 ### V-002 时延基准（2026-11-28）
 

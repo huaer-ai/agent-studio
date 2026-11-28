@@ -13,10 +13,10 @@ import {randomUUID} from 'node:crypto';
 import {Store,StudioError,fields,requireThat,text} from './store.mjs';
 import {HostProvider} from './providers/host-provider.mjs';
 import {WorkspaceProvider} from './providers/workspace-provider.mjs';
-import {SessionRouter,routeWorkspaceFiles} from './router/session-router.mjs';
+import {SessionRouter,routeWorkspaceFiles,routeHostSubprocess} from './router/session-router.mjs';
 
 export const name='agent-studio';
-export const inject=['connection','webServer','typertGateway','workspaceFiles','workspaceRegistry','sessions','agents'];
+export const inject=['connection','webServer','typertGateway','workspaceFiles','subprocess','workspaceRegistry','sessions','agents'];
 
 const HOST_REGISTER=['name','alias','tags','node','install_root','source'];
 
@@ -37,10 +37,10 @@ export async function apply(ctx,config={}) {
   const router=new SessionRouter();
   const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,
     retry:config.retry ?? {minMs:1000,maxMs:30000}});
-  const routing=routeWorkspaceFiles(ctx.workspaceFiles,router);
+  const routing=routeWorkspaceFiles(ctx.workspaceFiles,router),spawning=routeHostSubprocess(ctx.subprocess,router);
   // Unload order: routing first (native methods restored), then connections, then the database.
   ctx.effect(()=>async()=>{
-    routing.dispose();
+    spawning.dispose();routing.dispose();
     await workspaces.dispose();await hosts.dispose();store.close();
   },'agent-studio: routing, connections and database');
   // Every workspace starts closed; environments open in the background.
@@ -75,7 +75,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -90,6 +90,14 @@ export async function apply(ctx,config={}) {
           fields(input,['session_id'],['session_id']);
           await diagnosticSessions.get(input.session_id)?.dispose();diagnosticSessions.delete(input.session_id);
           return {closed:true};
+        }
+        if(method==='diag.spawn') {
+          // What a CLI backend plugin does: spawn through the host service with the session's cwd.
+          fields(input,['cwd','argv','env'],['cwd','argv']);
+          const handle=ctx.subprocess.spawn({argv:input.argv,cwd:input.cwd,graceMs:1000,env:input.env ?? {},stdio:{stdin:'ignore',stdout:'pipe',stderr:'pipe'}});
+          let stdout='';for await (const chunk of handle.stdout) stdout+=chunk;
+          handle.stderr.resume();
+          return {stdout,exit_code:(await handle.done).exitCode};
         }
         fields(input,['namespace','method','args'],['namespace','method','args']);
         return ctx.typertGateway.invoke({namespace:input.namespace,method:input.method,args:input.args,peer:ctx.connection.browserPeer,signal});

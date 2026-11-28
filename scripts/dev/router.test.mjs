@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {SessionRouter,routeWorkspaceFiles,routeSubprocess,routedEnvironment,environmentArgv} from '../../packages/dsh-agent-studio/router/session-router.mjs';
+import {SessionRouter,routeWorkspaceFiles,routeSubprocess,routeHostSubprocess,routedEnvironment,environmentArgv} from '../../packages/dsh-agent-studio/router/session-router.mjs';
 
 const SDK=process.env.AGENT_STUDIO_SDK??'/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
 const modules=join(SDK,'node_modules/@deepseek-ai');
@@ -233,4 +233,23 @@ test('workspace anchors never nest or overlap with each other or with session an
   router.unbindWorkspace('/a/ws-1');
   router.bind('s',{...entry,anchor:'/a/ws-1/deeper'});
   assert.throws(()=>router.bindWorkspace('/a/ws-1',entry),error=>error.code==='anchor-already-routed');
+});
+
+test('the live host subprocess service is patched in place and restored on dispose',()=>{
+  const calls=[],original=function spawn(spec){calls.push({host:true,spec});return {id:'host'};};
+  const service={spawn:original,spawnTerminal(spec){calls.push({host:true,terminal:true,spec});return {id:'host-terminal'};}};
+  const router=new SessionRouter(),env={spawn(spec){calls.push({env:true,spec});return {id:'env'};},spawnTerminal(spec){calls.push({env:true,terminal:true,spec});return {id:'env-terminal'};}};
+  router.bindWorkspace('/central/anchors/ws-1',{key:'ws-1#1',root:'/srv/project',fs:{},subprocess:env,env:{PROFILE:'p'}});
+  const routing=routeHostSubprocess(service,router);
+  service.spawn({argv:['claude'],cwd:'/central/anchors/ws-1/pkg',env:{LANG:'C.UTF-8',SECRET:'x'}});
+  service.spawnTerminal({argv:['bash'],cwd:'/central/anchors/ws-1',env:{TERM:'xterm'}});
+  assert.deepEqual(calls.map(call=>[call.env?'env':'host',call.spec.cwd]),[['env','/srv/project/pkg'],['env','/srv/project']]);
+  assert.deepEqual(calls[0].spec.env,{LANG:'C.UTF-8',PROFILE:'p'});
+  service.spawn({argv:['ls'],cwd:'/elsewhere'});
+  assert.equal(calls[2].host,true,'other directories keep running on the host');
+  router.suspendWorkspace('/central/anchors/ws-1','channel-disconnected');
+  assert.throws(()=>service.spawn({argv:['claude'],cwd:'/central/anchors/ws-1'}),error=>error.code==='channel-disconnected');
+  assert.equal(calls.length,3,'nothing ran on the host after the workspace stopped serving');
+  routing.dispose();
+  assert.equal(service.spawn,original,'dispose restores the native method');
 });

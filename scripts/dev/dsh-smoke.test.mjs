@@ -65,6 +65,15 @@ test('a real dsh serves a host workspace to a new session through its native fil
   const found=await native(dsh,session_id,'search',{request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
   assert.ok(JSON.stringify(found).includes('b.txt'),'search ran on the host');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor never holds project files');
+
+  // What a CLI backend plugin (Claude Code, Codex) does: spawn on the HOST service with the session's cwd.
+  const spawned=await dsh.rpc('diag.spawn',{cwd:workspace.anchor_path,argv:['/bin/sh','-c','pwd; printf "secret=[%s] lang=[%s]\\n" "$ANTHROPIC_API_KEY" "$LANG"'],
+    env:{LANG:'C.UTF-8',ANTHROPIC_API_KEY:'central-secret'}});
+  const [cwd,line]=spawned.stdout.trim().split('\n');
+  assert.equal(spawned.exit_code,0);
+  assert.equal(cwd,join(host.workspace,'e2e'),'the process ran in the host directory, not the anchor');
+  assert.equal(line,'secret=[] lang=[C.UTF-8]','central credentials never reach the host');
+  assert.doesNotMatch(spawned.stdout,/central-secret/);
 });
 
 test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:600000},async()=>{

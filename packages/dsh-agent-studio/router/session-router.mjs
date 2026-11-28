@@ -262,3 +262,32 @@ export function routeSubprocess(base,router) {
     },
   });
 }
+
+/**
+ * Route the LIVE host subprocess service in place: every consumer that spawns
+ * with a cwd inside a bound workspace (CLI backend plugins, terminals, tools
+ * that use the host service) runs in that workspace's environment with a
+ * scrubbed environment. Like routeWorkspaceFiles this patches the instance
+ * behind Cordis's tracing proxy, so every consumer's own proxy sees it.
+ * A spawn whose cwd lies in a workspace that is not serving throws; it never
+ * runs on the central host.
+ */
+export function routeHostSubprocess(service,router) {
+  const raw=service[CORDIS_ORIGINAL] ?? service,saved=new Map();
+  for(const name of SUBPROCESS_CWD_METHODS) {
+    const original=raw[name];
+    if(typeof original!=='function') continue;
+    saved.set(name,Object.getOwnPropertyDescriptor(raw,name));
+    Object.defineProperty(raw,name,{configurable:true,writable:true,value:function routed(spec,...rest) {
+      const hit=router.byCwd(spec?.cwd);
+      if(hit===undefined) return original.call(this,spec,...rest);
+      return hit.entry.subprocess[name]({...spec,cwd:hit.cwd,env:routedEnvironment(spec.env,hit.entry.env)},...rest);
+    }});
+  }
+  return {dispose() {
+    for(const [name,descriptor] of saved) {
+      if(descriptor) Object.defineProperty(raw,name,descriptor);
+      else delete raw[name];
+    }
+  }};
+}
