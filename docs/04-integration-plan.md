@@ -51,7 +51,13 @@
 ## 5. 主机接入
 
 - **SSH 模式**：使用部署方的 OpenSSH 别名或 Tailscale 主机名；主机密钥严格校验；`BatchMode`；禁止认证代理转发。
-- **helper 部署**：首次连接时上传 helper，以内容摘要命名并校验；依赖（git、rg、Node 或 Python 运行时）缺失时由 helper 安装包自带或提示。v0.4 已有内容寻址的安装流程（[helper-channel.mjs](../packages/dsh-agent-studio/adapters/helper-channel.mjs)）可复用。
+- **传输底座（已定）**：直接采用官方 `dsh-ssh`、`dsh-fs-ssh`、`dsh-subprocess-ssh`。每个环境根目录一个独立 Cordis 上下文，得到现成的 `ctx.fs`／`ctx.subprocess`，交给路由器（[ssh-host.mjs](../packages/dsh-agent-studio/hosts/ssh-host.mjs)）。
+- **helper 部署**：helper 是官方 `@deepseek-ai/dsh-ssh` 包自带的 Node 入口，与中央同版本。
+  - 默认从中央上传同版本的安装树：主机不需要访问 npm，先解压到临时目录再改名就位；
+  - 也可选择让主机自己从 npm 安装；
+  - 两种方式都要求主机上 helper 入口的 sha256 等于中央同版本副本，否则拒绝；
+  - 注册时同时记录主机身份（machine-id 与主机名的摘要）、Node 版本与可用的 rg、git；
+  - 主机要求：POSIX、Node 22 以上、`sha256sum`、`tar`。
 - **host agent 模式**：同一 helper 以用户级服务常驻，负责心跳、资源上报、Docker 沙箱管理，并保证中央断线时进程继续运行。
 
 ## 6. 沙箱 provider

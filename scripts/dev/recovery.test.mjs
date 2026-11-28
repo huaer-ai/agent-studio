@@ -174,7 +174,8 @@ test('D08 schema9 migration copies only the live lease and leaves unknown identi
  const events=rows('task_recovery_events'),requests=rows('task_recovery_requests');
  assert.deepEqual(requests.map(row=>row.state),['failed','verifying'],'Migration must preserve nonempty request history too');
  // Reconstruct the exact old state-table shape in this synthetic temp DB only.
- store.db.exec('ALTER TABLE task_recovery_state DROP COLUMN task_deadline_ms; DELETE FROM schema_migrations WHERE version=10; PRAGMA user_version=9;');
+ // Simulate a genuine schema-9 store: undo every later migration, not only v10.
+ store.db.exec('DROP TABLE hosts; ALTER TABLE task_recovery_state DROP COLUMN task_deadline_ms; DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;');
  const oldState=rows('task_recovery_state');
  const upgraded=new Store(root);
  try {

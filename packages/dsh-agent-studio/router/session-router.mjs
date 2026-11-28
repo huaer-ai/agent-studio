@@ -28,6 +28,29 @@ import {StudioError} from '../store.mjs';
 export const WORKSPACE_FILE_METHODS=Object.freeze(['read','readBytes','stat','list','search','changes']);
 export const ROUTED_ENV_ALLOWLIST=Object.freeze(['LANG','LC_ALL','LC_CTYPE','TERM','COLORTERM']);
 const SUBPROCESS_CWD_METHODS=new Set(['spawn','spawnTerminal']);
+// Central executables that native consumers pass by absolute path but that do
+// not exist in another execution world. dsh's search resolves the packaged
+// ripgrep (@vscode/ripgrep) on the central host and sends it as argv[0].
+const PACKAGED_RIPGREP=/\/@vscode\/ripgrep[^/]*\/bin\/rg$/;
+
+/** Map central-only absolute executables to the environment's own (resolved on its PATH). */
+export function environmentArgv(argv,executables={rg:'rg'}) {
+  if(!Array.isArray(argv) || typeof argv[0]!=='string') return argv;
+  if(PACKAGED_RIPGREP.test(argv[0]) && executables.rg) return [executables.rg,...argv.slice(1)];
+  return argv;
+}
+
+/** Wrap an environment's subprocess provider so central-only executables are remapped. */
+export function environmentSubprocess(subprocess,executables) {
+  return new Proxy(subprocess,{
+    get(target,prop) {
+      const value=Reflect.get(target,prop,target);
+      if(typeof value!=='function') return value;
+      if(!SUBPROCESS_CWD_METHODS.has(prop)) return value.bind(target);
+      return spec=>value.call(target,{...spec,argv:environmentArgv(spec?.argv,executables)});
+    },
+  });
+}
 
 function normalizedAbsolute(path,code) {
   if(typeof path!=='string' || !path.startsWith('/') || path.includes('\0')) throw new StudioError(code);
@@ -52,7 +75,9 @@ export class SessionRouter {
     const anchor=entry.anchor===undefined?undefined:normalizedAbsolute(entry.anchor,'invalid-route-anchor');
     if(anchor!==undefined && this.anchors.has(anchor) && this.anchors.get(anchor)!==sessionId) throw new StudioError('anchor-already-routed');
     this.unbind(sessionId);
-    const value=Object.freeze({...entry,root,anchor,env:Object.freeze({...(entry.env??{})}),sessionId});
+    // Non-local environments get central-only executables remapped (entry.local opts out).
+    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
+    const value=Object.freeze({...entry,subprocess,root,anchor,env:Object.freeze({...(entry.env??{})}),sessionId});
     this.sessions.set(sessionId,value);
     if(anchor!==undefined) this.anchors.set(anchor,sessionId);
     return value;

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync,writeFileSync,existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {SessionRouter,routeWorkspaceFiles,routeSubprocess,routedEnvironment} from '../../packages/dsh-agent-studio/router/session-router.mjs';
+import {SessionRouter,routeWorkspaceFiles,routeSubprocess,routedEnvironment,environmentArgv} from '../../packages/dsh-agent-studio/router/session-router.mjs';
 
 const SDK=process.env.AGENT_STUDIO_SDK??'/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
 const modules=join(SDK,'node_modules/@deepseek-ai');
@@ -100,9 +100,10 @@ test('native search spawns on the session subprocess with the environment-side c
     assert.equal(f.spawned.host.length,0);
     assert.equal(f.spawned.env.length,1);
     assert.equal(f.spawned.env[0].cwd,join(f.remote,'app'));
-    // Finding for the design review: native search passes the CENTRAL packaged
-    // ripgrep path as argv[0]; a remote environment backend must map it.
-    assert.match(f.spawned.env[0].argv[0],/ripgrep.*\/bin\/rg$/);
+    // Native search resolves the CENTRAL packaged ripgrep as argv[0]; the
+    // router remaps it to the environment's own `rg` (looked up on its PATH).
+    assert.equal(f.spawned.env[0].argv[0],'rg');
+    assert.ok(f.spawned.env[0].argv.includes('--files'));
   } finally {routing.dispose();}
 });
 
@@ -157,4 +158,11 @@ test('anchors are exclusive and released with their session; prefixes do not ali
 test('routed environments keep only terminal variables plus the profile',()=>{
   assert.deepEqual(routedEnvironment({PATH:'/x',LANG:'C',SECRET:'s',COLORTERM:'truecolor'},{OPENAI_BASE_URL:'u'}),{LANG:'C',COLORTERM:'truecolor',OPENAI_BASE_URL:'u'});
   assert.deepEqual(routedEnvironment(undefined),{});
+});
+
+test('only the packaged central ripgrep is remapped; other executables pass unchanged',()=>{
+  assert.deepEqual(environmentArgv(['/opt/dsh/node_modules/@vscode/ripgrep-linux-x64/bin/rg','--files']),['rg','--files']);
+  assert.deepEqual(environmentArgv(['/usr/bin/rg','--files']),['/usr/bin/rg','--files']);
+  assert.deepEqual(environmentArgv(['/x/@vscode/ripgrep/bin/rg'],{rg:'/opt/tools/rg'}),['/opt/tools/rg']);
+  assert.deepEqual(environmentArgv(['git','status']),['git','status']);
 });

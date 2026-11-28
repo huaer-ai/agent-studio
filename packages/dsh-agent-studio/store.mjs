@@ -8,7 +8,7 @@ import {ENVIRONMENT_SCHEMA} from './environment-state.mjs';
 import {RECOVERY_SCHEMA} from './recovery-state.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 11;
 
 export class StudioError extends Error {
   constructor(code, message = code) { super(message); this.code = code; }
@@ -163,6 +163,23 @@ export class Store {
         UPDATE task_recovery_state SET task_deadline_ms=(SELECT s.task_deadline_ms FROM task_recovery_snapshots s WHERE s.operation_id=task_recovery_state.operation_id);
         PRAGMA user_version=10;`);
       this.db.prepare('INSERT INTO schema_migrations VALUES(10,?)').run(now());
+    });
+    if(version < 11) this.transaction(()=>{
+      // v0.5 host inventory (FR-02): registered machines, their verified helper
+      // and stable identity. A different machine behind the same alias bumps
+      // the generation instead of silently reusing the record.
+      this.db.exec(`CREATE TABLE hosts(
+          host_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
+          transport TEXT NOT NULL CHECK(transport IN ('ssh')), alias TEXT NOT NULL,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          state TEXT NOT NULL CHECK(state IN ('registering','ready','failed','removed')),
+          generation INTEGER NOT NULL DEFAULT 1, identity TEXT, hostname TEXT, platform TEXT,
+          helper_version TEXT, helper_path TEXT, helper_sha256 TEXT, node_path TEXT, node_version TEXT,
+          tools_json TEXT NOT NULL DEFAULT '{}', error_code TEXT,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX hosts_live_name ON hosts(principal_id,name) WHERE state!='removed';
+        PRAGMA user_version=11;`);
+      this.db.prepare('INSERT INTO schema_migrations VALUES(11,?)').run(now());
     });
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;

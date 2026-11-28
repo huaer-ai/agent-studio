@@ -19,5 +19,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .deps
-          key: deps-${{ runner.os }}-${{ hashFiles('profiles/agent-studio-preview/sources.lock.json') }}
+          key: deps-${{ runner.os }}-${{ hashFiles('profiles/agent-studio-preview/sources.lock.json', 'scripts/ci/setup-deps.sh') }}
+      - name: SSH host fixture
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
+          scripts/ci/ssh-host-fixture.sh start 2
       - run: scripts/ci/run-offline.sh

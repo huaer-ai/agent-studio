@@ -1,0 +1,155 @@
+// `host` environment provider (ADR-02, FR-02, FR-03): registered machines
+// reached over SSH; an environment is a directory on such a host, without
+// isolation. Persistence is the schema-11 `hosts` table.
+//
+// Provider contract (docs/03-system-architecture.md section 5), as covered here:
+//  - discovery:  list / get / select hosts with tags, state and identity
+//  - lifecycle:  register / refresh / remove a host (directories need none)
+//  - connect:    openEnvironment returns fs/subprocess for one root
+//  - events:     onEvent('lost' | 'generation') for loss and identity change
+import {posix} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {StudioError,requireThat,now} from '../store.mjs';
+import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment} from '../hosts/ssh-host.mjs';
+
+export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
+export const HOST_TAG=/^[a-z0-9][a-z0-9_.:-]{0,31}$/;
+const MAX_TAGS=32;
+
+function normalizeTags(tags) {
+  requireThat(Array.isArray(tags) && tags.length<=MAX_TAGS,'invalid-host-tags');
+  for(const tag of tags) requireThat(typeof tag==='string' && HOST_TAG.test(tag),'invalid-host-tag',`invalid tag: ${String(tag)}`);
+  return [...new Set(tags)].sort();
+}
+function view(row) {
+  if(!row) return row;
+  return {host_id:row.host_id,name:row.name,transport:row.transport,alias:row.alias,tags:JSON.parse(row.tags_json),
+    state:row.state,generation:row.generation,identity:row.identity,hostname:row.hostname,platform:row.platform,
+    helper:{version:row.helper_version,path:row.helper_path,sha256:row.helper_sha256},
+    node:{path:row.node_path,version:row.node_version},tools:JSON.parse(row.tools_json),
+    error_code:row.error_code,created_at:row.created_at,updated_at:row.updated_at};
+}
+
+export class HostProvider {
+  /**
+   * @param options.store Agent Studio Store (schema >= 11)
+   * @param options.modules node_modules directory holding the official dsh SSH packages
+   */
+  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment}) {
+    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;
+    this.environments=new Map();this.listeners=new Set();this.digest=undefined;
+  }
+  onEvent(listener) {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
+  emit(event) {for(const listener of this.listeners) {try {listener(event);} catch { /* listeners cannot break the provider */ }}}
+  localDigest() {return this.digest ??= localHelperDigest(this.modules);}
+  row(principal,host_id) {
+    const row=this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND principal_id=?').get(host_id,principal);
+    requireThat(row && row.state!=='removed','host-not-found');
+    return row;
+  }
+  get(principal,host_id) {return view(this.row(principal,host_id));}
+  list(principal,{tags=[]}={}) {
+    const wanted=normalizeTags(tags);
+    return this.store.db.prepare("SELECT * FROM hosts WHERE principal_id=? AND state!='removed' ORDER BY name").all(principal)
+      .map(view).filter(host=>wanted.every(tag=>host.tags.includes(tag)))
+      .map(host=>({...host,open_environments:[...this.environments.values()].filter(env=>env.host_id===host.host_id).length}));
+  }
+  /** Ready hosts carrying every tag (FR-15 selection input; the choice itself is the caller's). */
+  select(principal,{tags=[]}={}) {return this.list(principal,{tags}).filter(host=>host.state==='ready');}
+
+  async register(principal,{name,alias,tags=[],node,installRoot,npm,source}) {
+    requireThat(typeof name==='string' && HOST_NAME.test(name),'invalid-host-name');
+    requireThat(typeof alias==='string' && SSH_ALIAS.test(alias),'invalid-ssh-alias');
+    const normalized=normalizeTags(tags),host_id=`host-${randomUUID()}`,at=now();
+    this.store.transaction(()=>{
+      const taken=this.store.db.prepare("SELECT 1 FROM hosts WHERE principal_id=? AND name=? AND state!='removed'").get(principal,name);
+      requireThat(!taken,'host-name-taken');
+      this.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,'registering',?,?)`).run(host_id,principal,name,'ssh',alias,JSON.stringify(normalized),at,at);
+      this.store.audit(principal,'host.register',host_id,'registering',{name,alias});
+    });
+    try {
+      const facts=await this.verify(alias,{node,installRoot,npm,source});
+      this.store.transaction(()=>{
+        this.store.db.prepare(`UPDATE hosts SET state='ready',identity=?,hostname=?,platform=?,helper_version=?,helper_path=?,helper_sha256=?,
+          node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
+          .run(facts.identity,facts.hostname,facts.platform,facts.version,facts.helper,facts.sha256,facts.node,facts.nodeVersion,JSON.stringify(facts.tools),now(),host_id);
+        this.store.audit(principal,'host.register',host_id,'ready',{helper_version:facts.version,identity:facts.identity});
+      });
+    } catch(error) {
+      this.store.db.prepare("UPDATE hosts SET state='failed',error_code=?,updated_at=? WHERE host_id=?").run(error.code ?? 'host-register-failed',now(),host_id);
+      this.store.audit(principal,'host.register',host_id,'failed',{code:error.code ?? 'host-register-failed'});
+      throw error;
+    }
+    return this.get(principal,host_id);
+  }
+  /** Provision and verify the helper; by default the local release tree is uploaded (no registry access needed on the host). */
+  async verify(alias,{node,installRoot,npm,source='upload'}={}) {
+    requireThat(['upload','registry'].includes(source),'invalid-helper-source');
+    const local=await this.localDigest();
+    return this.provision(alias,{version:local.version,expectedSha256:local.sha256,node,installRoot,npm,
+      ...(source==='upload'?{upload:this.modules}:{})});
+  }
+  /** Re-provision and re-check identity; a different machine bumps the generation and closes its environments. */
+  async refresh(principal,host_id,{node,installRoot,npm,source}={}) {
+    const row=this.row(principal,host_id);
+    const facts=await this.verify(row.alias,{node:node ?? row.node_path ?? undefined,installRoot,npm,source});
+    const changed=row.identity!==null && row.identity!==facts.identity;
+    this.store.transaction(()=>{
+      this.store.db.prepare(`UPDATE hosts SET state='ready',generation=generation+?,identity=?,hostname=?,platform=?,helper_version=?,helper_path=?,
+        helper_sha256=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
+        .run(changed?1:0,facts.identity,facts.hostname,facts.platform,facts.version,facts.helper,facts.sha256,facts.node,facts.nodeVersion,JSON.stringify(facts.tools),now(),host_id);
+      this.store.audit(principal,'host.refresh',host_id,changed?'identity-changed':'ready',{identity:facts.identity});
+    });
+    if(changed) {
+      await this.closeHost(host_id);
+      this.emit({type:'generation',host_id,generation:row.generation+1});
+    }
+    return this.get(principal,host_id);
+  }
+  setTags(principal,host_id,tags) {
+    this.row(principal,host_id);
+    const normalized=normalizeTags(tags);
+    this.store.db.prepare('UPDATE hosts SET tags_json=?,updated_at=? WHERE host_id=?').run(JSON.stringify(normalized),now(),host_id);
+    this.store.audit(principal,'host.tags',host_id,'updated',{tags:normalized});
+    return this.get(principal,host_id);
+  }
+  async remove(principal,host_id) {
+    this.row(principal,host_id);
+    await this.closeHost(host_id);
+    this.store.db.prepare("UPDATE hosts SET state='removed',updated_at=? WHERE host_id=?").run(now(),host_id);
+    this.store.audit(principal,'host.remove',host_id,'removed',{});
+  }
+
+  /** Open one directory on a ready host as an environment (no isolation). */
+  async openEnvironment(principal,{host_id,root,key=`${host_id}:${root}`}) {
+    const row=this.row(principal,host_id);
+    requireThat(row.state==='ready','host-not-ready');
+    requireThat(typeof root==='string' && root.startsWith('/') && posix.normalize(root)===root,'invalid-environment-root');
+    requireThat(!this.environments.has(key),'environment-already-open');
+    const opened=await this.openImpl({alias:row.alias,workspace:root,modules:this.modules,
+      helper:{helper:row.helper_path,sha256:row.helper_sha256,node:row.node_path}});
+    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,
+      connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);await opened.close();}};
+    this.environments.set(key,environment);
+    opened.lost.then(error=>{
+      if(this.environments.get(key)!==environment) return;
+      this.environments.delete(key);
+      this.store.audit(principal,'environment.lost',key,'disconnected',{host_id,code:error.code});
+      this.emit({type:'lost',key,host_id,code:error.code});
+    });
+    return environment;
+  }
+  /** Bind a session to an open environment; connection loss suspends it (fail closed, no fallback). */
+  attach(router,sessionId,environment,{anchor,env}={}) {
+    router.bind(sessionId,{key:`${environment.key}#${environment.generation}`,root:environment.root,anchor,env,
+      fs:environment.fs,subprocess:environment.subprocess});
+    environment.lost.then(error=>router.suspend(sessionId,error.code));
+  }
+  async closeHost(host_id) {
+    for(const environment of [...this.environments.values()]) if(environment.host_id===host_id) await environment.close();
+  }
+  async dispose() {for(const environment of [...this.environments.values()]) await environment.close();}
+}
+
+export {StudioError};

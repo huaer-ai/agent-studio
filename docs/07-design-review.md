@@ -81,6 +81,23 @@
 3. 插件的 `inheritCredentials` 默认会传中央完整环境；路由层已强制过滤，插件配置仍应关闭（V-105）。
 4. 尚未完成：把路由器接入运行中的 dsh（插件装配、`changes` 流的会话隔离实测），以及远端主机后端。这些在 V-101 至 V-103 中完成。
 
+### V-101 主机后端（2026-11-28，第一部分）
+
+- **主机后端**：[ssh-host.mjs](../packages/dsh-agent-studio/hosts/ssh-host.mjs) 在官方 `dsh-ssh` 系列包上，提供 helper 部署与摘要校验、主机身份记录、连接丢失通知（与主动关闭区分）。
+- **host provider 与主机清单**：[host-provider.mjs](../packages/dsh-agent-studio/providers/host-provider.mjs) 对应状态库 schema 11 的 `hosts` 表，提供注册、标签、筛选、刷新（身份变化时递增世代并关闭其环境）、删除、打开环境、把会话绑定到环境。
+- **测试夹具**：[ssh-host-fixture.sh](../scripts/ci/ssh-host-fixture.sh) 在 127.0.0.1 上起多个 sshd 充当主机，固定主机密钥，不改用户的 `~/.ssh`，CI 中同样启动。
+- **实测**（[ssh-host.test.mjs](../scripts/dev/ssh-host.test.mjs)，真实 OpenSSH 加真实原生 workspaceFiles，7 项通过）：
+  - 注册加上传加校验约 5 秒；摘要不符的 helper 被拒绝；
+  - 两个会话分别读、stat、list 各自主机的同名文件；
+  - 原生搜索在主机上用其自带 rg 执行；
+  - 版本守卫拒绝陈旧写入；
+  - 路由的进程只带档案变量、不带中央凭据；
+  - 断开 SSH 后会话失败关闭，重新打开环境后恢复。
+- **发现**：
+  - 在 SSH 会话里执行 `npm install` 拿不到中央的出站代理配置，所以默认改为从中央上传；
+  - 官方 SSH 后端按环境根目录各建一条连接（沙箱策略的工作区根随连接固定）。同一主机多个环境会有多条主连接，是否复用留到 V-002 基准后再定。
+- **尚未完成**：主机清单的 Remote 接口与管理面板（V-104），推送式监听、结构化 Git（V-103），自动重连（V-107）。
+
 ## 7. 对 v0.4 资产的处置
 
 - v0.4 文档、实施账本、证据、验收与实验脚本、Coder 实验环境，原样移入[归档](../archive/README.md)，不再参与门禁。

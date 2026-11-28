@@ -20,3 +20,16 @@ if [ ${#want[@]} -gt 0 ]; then
   echo "Installing ${want[*]} into .deps/"
   npm install -g --prefix "$prefix" --no-audit --no-fund --loglevel=error "${want[@]}"
 fi
+
+# Official SSH backend packages share one dependency tree (one Cordis
+# instance), so they live in a plain project rather than the global layout.
+ssh=$prefix/ssh
+if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-ssh")" != "$sdk_version" ]; then
+  echo "Installing dsh SSH backend $sdk_version into .deps/ssh/"
+  mkdir -p "$ssh"
+  [ -f "$ssh/package.json" ] || echo '{"name":"agent-studio-ssh-deps","private":true,"type":"module"}' > "$ssh/package.json"
+  (cd "$ssh" && npm install --no-audit --no-fund --loglevel=error \
+    "@deepseek-ai/dsh-ssh@$sdk_version" "@deepseek-ai/dsh-fs-ssh@$sdk_version" \
+    "@deepseek-ai/dsh-subprocess-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-policy@$sdk_version" \
+    "@deepseek-ai/dsh-session-projection@$sdk_version")
+fi

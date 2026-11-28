@@ -1,0 +1,212 @@
+// SSH host backend built on the official dsh SSH packages (dsh-ssh,
+// dsh-fs-ssh, dsh-subprocess-ssh). One isolated Cordis context per
+// environment root gives a ready ctx.fs / ctx.subprocess pair that the
+// session router hands to native consumers unchanged.
+//
+// What this module adds on top of the official packages (docs/09 section 5.3):
+//  - helper provisioning: install the version-matched helper on the host,
+//    then prove its digest equals the locally installed copy of the same
+//    release before any connection uses it;
+//  - machine identity: record a stable host identity at registration so a
+//    different machine behind the same alias is detected;
+//  - loss notification: distinguish a deliberate close from connection loss.
+//
+// The host key itself is pinned by OpenSSH (StrictHostKeyChecking=yes is
+// forced by dsh-ssh); this module never adds or relaxes known_hosts entries.
+import {createHash} from 'node:crypto';
+import {execFile,spawn} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import {basename,dirname,join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {StudioError,requireThat} from '../store.mjs';
+
+export const SSH_ALIAS=/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/;
+const VERSION=/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
+const SAFE_PATH=/^\/[A-Za-z0-9_.\/@+-]*$/;
+const HELPER_PACKAGE='@deepseek-ai/dsh-ssh';
+const SSH_PACKAGES=Object.freeze({
+  projection:['dsh-session-projection','SessionProjectionRegistry'],
+  policy:['dsh-sandbox-policy','SandboxPolicyService'],
+  ssh:['dsh-ssh','SshConnection'],
+  fs:['dsh-fs-ssh','SshFileSystem'],
+  subprocess:['dsh-subprocess-ssh','SshSubprocessRuntime'],
+});
+
+const quote=value=>`'${value}'`;
+function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.test(value) && !value.includes('/../'),code);return value;}
+
+/** Run a POSIX sh script on the host over the deployment's OpenSSH alias (script on stdin, no quoting round trip). */
+export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
+  requireThat(SSH_ALIAS.test(alias ?? ''),'invalid-ssh-alias');
+  return new Promise((resolve,reject)=>{
+    const child=execFile(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,'sh -s'],
+      {timeout:timeoutMs,maxBuffer:1024*1024,killSignal:'SIGKILL'},(error,stdout,stderr)=>{
+        if(error) {
+          const failure=new StudioError(error.killed?'ssh-timeout':error.code===255?'ssh-connect-failed':'ssh-script-failed',
+            `ssh ${alias}: ${String(stderr).trim().split('\n').slice(-1)[0] || error.message}`);
+          failure.exitCode=error.code;reject(failure);return;
+        }
+        resolve({stdout:String(stdout),stderr:String(stderr)});
+      });
+    child.stdin.end(script);
+  });
+}
+
+function parseFacts(stdout) {
+  const facts={};
+  for(const line of stdout.split('\n')) {
+    const at=line.indexOf('=');
+    if(at>0) facts[line.slice(0,at)]=line.slice(at+1);
+  }
+  return facts;
+}
+
+/**
+ * Copy the local install tree (the same release, same bytes) to the host.
+ * Hosts often have no registry access; the digest check afterwards still
+ * proves the entry on the host equals the local release. Extraction lands in
+ * a temporary directory renamed into place, so an interrupted upload never
+ * leaves a half-written release.
+ */
+export function uploadHelperTree(alias,{modules,version,installRoot,timeoutMs=300000,ssh='ssh'}) {
+  requireThat(SSH_ALIAS.test(alias ?? ''),'invalid-ssh-alias');
+  requireThat(VERSION.test(version ?? ''),'invalid-helper-version');
+  requireThat(basename(modules)==='node_modules','invalid-helper-modules');
+  if(installRoot!==undefined) safePath(installRoot,'invalid-install-root');
+  const remote=`set -eu
+base=${installRoot===undefined?'"$HOME/.agent-studio/helper"':quote(installRoot)}
+root="$base/${version}"
+if [ -f "$root/node_modules/${HELPER_PACKAGE}/lib/helper.js" ]; then cat >/dev/null; exit 0; fi
+mkdir -p "$base"
+tmp="$root.partial.$$"
+rm -rf "$tmp"
+mkdir -p "$tmp"
+tar -xzf - -C "$tmp"
+mv "$tmp" "$root"`;
+  return new Promise((resolve,reject)=>{
+    const pack=spawn('tar',['-czf','-','-C',dirname(modules),'node_modules'],{stdio:['ignore','pipe','pipe']});
+    const child=spawn(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,remote],{stdio:['pipe','ignore','pipe']});
+    let stderr='',settled=false;
+    const timer=setTimeout(()=>{child.kill('SIGKILL');pack.kill('SIGKILL');finish(new StudioError('ssh-timeout','helper upload timed out'));},timeoutMs);
+    const finish=error=>{if(settled) return;settled=true;clearTimeout(timer);error?reject(error):resolve();};
+    child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-4096);});
+    pack.stdout.pipe(child.stdin);
+    pack.on('error',error=>finish(new StudioError('helper-pack-failed',error.message)));
+    child.on('error',error=>finish(new StudioError('ssh-connect-failed',error.message)));
+    pack.on('close',code=>{if(code!==0) finish(new StudioError('helper-pack-failed',`tar exited ${code}`));});
+    child.on('close',code=>code===0?finish():finish(new StudioError(code===255?'ssh-connect-failed':'helper-upload-failed',
+      `ssh ${alias}: ${stderr.trim().split('\n').slice(-1)[0] || `exit ${code}`}`)));
+  });
+}
+
+/** sha256 of the helper entry inside a local install tree of the same release. */
+export async function localHelperDigest(modules) {
+  const entry=join(modules,HELPER_PACKAGE,'lib/helper.js');
+  const manifest=JSON.parse(await readFile(join(modules,HELPER_PACKAGE,'package.json'),'utf8'));
+  return {version:manifest.version,sha256:createHash('sha256').update(await readFile(entry)).digest('hex')};
+}
+
+/**
+ * Install (idempotently) the version-matched helper on the host and verify it.
+ * @param alias OpenSSH alias of the host
+ * @param options.version helper release; must equal the local install
+ * @param options.expectedSha256 digest of the same release's helper entry, computed locally
+ * @param options.node absolute Node path on the host (default: `node` on the login PATH)
+ * @param options.installRoot absolute directory for helper releases (default ~/.agent-studio/helper)
+ * @param options.upload local node_modules tree of the same release to copy instead of installing from npm
+ * @returns verified helper coordinates and host identity facts
+ */
+export async function provisionHelper(alias,{version,expectedSha256,node,installRoot,npm,upload,timeoutMs=300000,ssh}={}) {
+  requireThat(VERSION.test(version ?? ''),'invalid-helper-version');
+  // `upload` (a local node_modules tree of the same release) avoids needing
+  // registry access on the host; without it the host installs from npm.
+  if(upload!==undefined) await uploadHelperTree(alias,{modules:upload,version,installRoot,timeoutMs,ssh});
+  requireThat(/^[0-9a-f]{64}$/.test(expectedSha256 ?? ''),'invalid-helper-digest');
+  if(node!==undefined) safePath(node,'invalid-node-path');
+  if(installRoot!==undefined) safePath(installRoot,'invalid-install-root');
+  if(npm!==undefined) safePath(npm,'invalid-npm-path');
+  const script=`set -eu
+node=${node===undefined?'"$(command -v node || true)"':quote(node)}
+npm=${npm===undefined?'"$(command -v npm || true)"':quote(npm)}
+base=${installRoot===undefined?'"$HOME/.agent-studio/helper"':quote(installRoot)}
+root="$base/${version}"
+entry="$root/node_modules/${HELPER_PACKAGE}/lib/helper.js"
+[ -n "$node" ] && [ -x "$node" ] || { echo "node-missing" >&2; exit 3; }
+if [ ! -f "$entry" ]; then
+  [ -n "$npm" ] || { echo "npm-missing" >&2; exit 4; }
+  mkdir -p "$root"
+  cd "$root"
+  [ -f package.json ] || printf '{"private":true}' > package.json
+  "$npm" install --no-audit --no-fund --loglevel=error "${HELPER_PACKAGE}@${version}" >&2
+fi
+printf 'node=%s\\n' "$node"
+printf 'nodeVersion=%s\\n' "$("$node" --version)"
+printf 'entry=%s\\n' "$entry"
+printf 'sha256=%s\\n' "$(sha256sum "$entry" | cut -d' ' -f1)"
+printf 'machine=%s\\n' "$(cat /etc/machine-id 2>/dev/null || true)"
+printf 'hostname=%s\\n' "$(hostname)"
+printf 'uname=%s\\n' "$(uname -sm)"
+printf 'rg=%s\\n' "$(command -v rg || true)"
+printf 'git=%s\\n' "$(command -v git || true)"
+`;
+  const facts=parseFacts((await sshScript(alias,script,{timeoutMs,ssh})).stdout);
+  requireThat(facts.sha256===expectedSha256,'helper-digest-mismatch');
+  safePath(facts.node,'invalid-node-path');safePath(facts.entry,'invalid-helper-path');
+  const major=Number(/^v(\d+)\./.exec(facts.nodeVersion ?? '')?.[1]);
+  requireThat(major>=22,'host-node-too-old');
+  const identity=createHash('sha256').update(`${facts.machine}\0${facts.hostname}`).digest('hex');
+  return {version,helper:facts.entry,sha256:facts.sha256,node:facts.node,nodeVersion:facts.nodeVersion,
+    identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null}};
+}
+
+async function loadPackages(modules) {
+  const loaded={};
+  const cordis=await import(pathToFileURL(join(modules,'@deepseek-ai/cordis/lib/index.js')).href);
+  for(const [key,[name,exported]] of Object.entries(SSH_PACKAGES)) {
+    const module=await import(pathToFileURL(join(modules,'@deepseek-ai',name,'lib/index.js')).href);
+    loaded[key]=module[exported] ?? module.default;
+    requireThat(typeof loaded[key]==='function','ssh-package-missing',name);
+  }
+  return {Context:cordis.Context,...loaded};
+}
+
+/**
+ * Open one environment root on a provisioned host.
+ * @returns {fs, subprocess, connection, lost, close} — `lost` resolves with the
+ *   failure when the connection drops without a deliberate close.
+ */
+export async function openSshEnvironment({alias,helper,node,workspace,modules,mode='workspace-write',readyTimeoutMs=30000,requestTimeoutMs,leaseMs}) {
+  requireThat(SSH_ALIAS.test(alias ?? ''),'invalid-ssh-alias');
+  safePath(workspace,'invalid-workspace-root');safePath(helper.helper,'invalid-helper-path');safePath(node ?? helper.node,'invalid-node-path');
+  const packages=await loadPackages(modules);
+  const ctx=new packages.Context(),fibers=[];
+  const plug=(plugin,config)=>{fibers.push(ctx.plugin(plugin,config));};
+  plug(packages.projection);
+  plug(packages.policy,{mode,workspaceRoot:workspace});
+  plug(packages.ssh,{host:alias,helper:helper.helper,helperHash:helper.sha256,workspace,launch:{kind:'node-script',node:node ?? helper.node},
+    ...(requestTimeoutMs===undefined?{}:{requestTimeoutMs}),...(leaseMs===undefined?{}:{leaseMs})});
+  plug(packages.fs);
+  plug(packages.subprocess);
+  let closing=false,timer;
+  const close=async()=>{
+    if(closing) return;closing=true;clearTimeout(timer);
+    for(const fiber of fibers.reverse()) {try {await fiber.dispose();} catch { /* best-effort teardown */ }}
+  };
+  try {
+    const services=await new Promise((resolve,reject)=>{
+      timer=setTimeout(()=>reject(new StudioError('ssh-environment-timeout')),readyTimeoutMs);
+      ctx.inject(['ssh','fs','subprocess'],scope=>{resolve({fs:scope.fs,subprocess:scope.subprocess,connection:scope.ssh});});
+    });
+    clearTimeout(timer);
+    await services.connection.ready;
+    const lost=new Promise(resolve=>{
+      services.connection.lifetime.signal.addEventListener('abort',()=>{
+        if(!closing) resolve(new StudioError('channel-disconnected',services.connection.failure?.message ?? 'ssh connection lost'));
+      },{once:true});
+    });
+    return {...services,lost,close};
+  } catch(error) {
+    await close();
+    throw error instanceof StudioError?error:new StudioError('ssh-environment-failed',error?.message ?? String(error));
+  }
+}

@@ -13,3 +13,4 @@ node_modules/
 .pytest_cache/
 .task-output/
 .deps/
+.fixtures/
