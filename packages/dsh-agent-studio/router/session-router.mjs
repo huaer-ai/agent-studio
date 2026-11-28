@@ -24,6 +24,7 @@
 //    of terminal variables plus the environment's profile variables pass.
 import {posix} from 'node:path';
 import {StudioError} from '../store.mjs';
+import {accelerateFs} from './fs-accelerator.mjs';
 
 export const WORKSPACE_FILE_METHODS=Object.freeze(['read','readBytes','stat','list','search','changes']);
 export const ROUTED_ENV_ALLOWLIST=Object.freeze(['LANG','LC_ALL','LC_CTYPE','TERM','COLORTERM']);
@@ -77,7 +78,9 @@ export class SessionRouter {
     this.unbind(sessionId);
     // Non-local environments get central-only executables remapped (entry.local opts out).
     const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
-    const value=Object.freeze({...entry,subprocess,root,anchor,env:Object.freeze({...(entry.env??{})}),sessionId});
+    // Remote environments get round-trip reduction unless explicitly disabled.
+    const fs=entry.local || entry.accelerate===false?entry.fs:accelerateFs(entry.fs,entry.acceleration);
+    const value=Object.freeze({...entry,fs,subprocess,root,anchor,env:Object.freeze({...(entry.env??{})}),sessionId});
     this.sessions.set(sessionId,value);
     if(anchor!==undefined) this.anchors.set(anchor,sessionId);
     return value;

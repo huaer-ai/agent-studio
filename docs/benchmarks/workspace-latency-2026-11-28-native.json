@@ -1,0 +1,197 @@
+{
+  "date": "2026-11-28T17:53:37.157Z",
+  "iterations": 20,
+  "accelerate": false,
+  "node": "v24.22.3",
+  "helper": {
+    "version": "0.2.2-rc.5",
+    "sha256": "8cf436d3657343765ea0031bcc6e78edb20580fb9c2595fd7bb08b193021f40e"
+  },
+  "stack": "native workspaceFiles -> session router -> dsh-ssh/fs-ssh/subprocess-ssh -> OpenSSH -> sshd (user-space delay proxy)",
+  "results": [
+    {
+      "rtt": 0,
+      "connectMs": 539.8,
+      "ops": {
+        "list": {
+          "p50": 11.3,
+          "p95": 14.1,
+          "roundTrips": null,
+          "budget": 30,
+          "withinBudget": true
+        },
+        "stat": {
+          "p50": 4.2,
+          "p95": 5.1,
+          "roundTrips": null,
+          "budget": 30,
+          "withinBudget": true
+        },
+        "read": {
+          "p50": 11.4,
+          "p95": 13.3,
+          "roundTrips": null,
+          "budget": 30,
+          "withinBudget": true
+        },
+        "save": {
+          "p50": 4.4,
+          "p95": 8.3,
+          "roundTrips": null,
+          "budget": 30,
+          "withinBudget": true
+        },
+        "search": {
+          "p50": 32.1,
+          "p95": 37.9,
+          "roundTrips": null,
+          "budget": 100,
+          "withinBudget": true
+        },
+        "spawn": {
+          "p50": 23.5,
+          "p95": 26.6,
+          "roundTrips": null
+        }
+      }
+    },
+    {
+      "rtt": 30,
+      "connectMs": 608.1,
+      "ops": {
+        "list": {
+          "p50": 135.8,
+          "p95": 144.1,
+          "roundTrips": 4.2,
+          "budget": 60,
+          "withinBudget": false
+        },
+        "stat": {
+          "p50": 132.1,
+          "p95": 133.7,
+          "roundTrips": 4.3,
+          "budget": 60,
+          "withinBudget": false
+        },
+        "read": {
+          "p50": 263.2,
+          "p95": 266.1,
+          "roundTrips": 8.4,
+          "budget": 60,
+          "withinBudget": false
+        },
+        "save": {
+          "p50": 36.5,
+          "p95": 42.5,
+          "roundTrips": 1.1,
+          "budget": 60,
+          "withinBudget": true
+        },
+        "search": {
+          "p50": 304.7,
+          "p95": 307.1,
+          "roundTrips": 9.1,
+          "budget": 130,
+          "withinBudget": false
+        },
+        "spawn": {
+          "p50": 209.7,
+          "p95": 213.7,
+          "roundTrips": 6.2
+        }
+      }
+    },
+    {
+      "rtt": 100,
+      "connectMs": 1143.9,
+      "ops": {
+        "list": {
+          "p50": 419.2,
+          "p95": 420.6,
+          "roundTrips": 4.1,
+          "budget": 130,
+          "withinBudget": false
+        },
+        "stat": {
+          "p50": 410.9,
+          "p95": 414.1,
+          "roundTrips": 4.1,
+          "budget": 130,
+          "withinBudget": false
+        },
+        "read": {
+          "p50": 823.3,
+          "p95": 825.2,
+          "roundTrips": 8.1,
+          "budget": 130,
+          "withinBudget": false
+        },
+        "save": {
+          "p50": 107.1,
+          "p95": 108.2,
+          "roundTrips": 1,
+          "budget": 130,
+          "withinBudget": true
+        },
+        "search": {
+          "p50": 938.9,
+          "p95": 942.9,
+          "roundTrips": 9.1,
+          "budget": 200,
+          "withinBudget": false
+        },
+        "spawn": {
+          "p50": 629.3,
+          "p95": 637.2,
+          "roundTrips": 6.1
+        }
+      }
+    },
+    {
+      "rtt": 200,
+      "connectMs": 1964.9,
+      "ops": {
+        "list": {
+          "p50": 817.4,
+          "p95": 821.8,
+          "roundTrips": 4,
+          "budget": 230,
+          "withinBudget": false
+        },
+        "stat": {
+          "p50": 812.8,
+          "p95": 815.4,
+          "roundTrips": 4,
+          "budget": 230,
+          "withinBudget": false
+        },
+        "read": {
+          "p50": 1625.5,
+          "p95": 1631.5,
+          "roundTrips": 8.1,
+          "budget": 230,
+          "withinBudget": false
+        },
+        "save": {
+          "p50": 206.8,
+          "p95": 209.8,
+          "roundTrips": 1,
+          "budget": 230,
+          "withinBudget": true
+        },
+        "search": {
+          "p50": 1841.2,
+          "p95": 1854,
+          "roundTrips": 9,
+          "budget": 300,
+          "withinBudget": false
+        },
+        "spawn": {
+          "p50": 1235.8,
+          "p95": 1240.6,
+          "roundTrips": 6.1
+        }
+      }
+    }
+  ]
+}

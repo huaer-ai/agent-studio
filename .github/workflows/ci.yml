@@ -26,3 +26,5 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
           scripts/ci/ssh-host-fixture.sh start 2
       - run: scripts/ci/run-offline.sh
+      - name: Workspace latency benchmark (budgets enforced for list, stat, save)
+        run: node scripts/bench/workspace-latency.mjs --rtt 0,100 --iterations 10 --check list,stat,save --json bench.json
