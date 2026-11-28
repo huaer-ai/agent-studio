@@ -61,7 +61,58 @@ function normalizedAbsolute(path,code) {
 
 /** Live session → environment services. Synchronous by design: lookups sit on hot paths. */
 export class SessionRouter {
-  constructor() {this.sessions=new Map();this.anchors=new Map();}
+  constructor() {this.sessions=new Map();this.anchors=new Map();this.workspaces=new Map();}
+  /** Wrap an environment's services the way every non-local binding needs them. */
+  prepared(entry,extra) {
+    const root=normalizedAbsolute(entry.root,'invalid-route-root');
+    // Non-local environments get central-only executables remapped (entry.local opts out).
+    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
+    // Remote environments get round-trip reduction unless explicitly disabled.
+    const fs=entry.local || entry.accelerate===false?entry.fs:accelerateFs(entry.fs,entry.acceleration);
+    return Object.freeze({...entry,fs,subprocess,root,env:Object.freeze({...(entry.env??{})}),...extra});
+  }
+  /** Reject an anchor that equals, contains or lies inside another registered anchor. */
+  assertAnchorFree(anchor,{workspace=false,sessionAnchor}={}) {
+    const related=other=>other===anchor || other.startsWith(anchor+'/') || anchor.startsWith(other+'/');
+    for(const other of this.anchors.keys()) if(!(other===anchor && other===sessionAnchor) && related(other)) throw new StudioError('anchor-already-routed');
+    for(const other of this.workspaces.keys()) if(!(other===anchor && workspace) && related(other)) throw new StudioError('anchor-already-routed');
+  }
+  /**
+   * Bind a whole workspace: every session whose cwd lies inside `anchor` is
+   * served by this environment, with no per-session registration. A workspace
+   * the router knows but cannot serve stays registered as unavailable so a
+   * session in it fails closed instead of reading the central anchor directory.
+   */
+  bindWorkspace(anchor,entry) {
+    const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
+    if(!entry || typeof entry.key!=='string' || !entry.fs || !entry.subprocess) throw new StudioError('invalid-route');
+    this.assertAnchorFree(normalized,{workspace:true});
+    const value=this.prepared(entry,{anchor:normalized});
+    this.workspaces.set(normalized,value);
+    return value;
+  }
+  suspendWorkspace(anchor,code='environment-unavailable') {
+    const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
+    this.assertAnchorFree(normalized,{workspace:true});
+    this.workspaces.set(normalized,Object.freeze({unavailable:code,anchor:normalized}));
+  }
+  unbindWorkspace(anchor) {this.workspaces.delete(normalizedAbsolute(anchor,'invalid-route-anchor'));}
+  /** Environment serving a session cwd through a workspace binding: undefined outside any workspace; throws when unavailable. */
+  forCwd(cwd) {
+    if(typeof cwd!=='string' || !cwd.startsWith('/')) return undefined;
+    const target=normalizedAbsolute(cwd,'invalid-cwd');
+    let path=target;
+    for(;;) {
+      const entry=this.workspaces.get(path);
+      if(entry!==undefined) {
+        if(entry.unavailable) throw new StudioError(entry.unavailable);
+        const relative=posix.relative(path,target);
+        return {entry,cwd:relative?posix.join(entry.root,relative):entry.root};
+      }
+      if(path==='/') return undefined;
+      path=posix.dirname(path);
+    }
+  }
   /**
    * @param sessionId native dsh session id
    * @param entry {key, root, fs, subprocess, anchor?, env?} — root is the
@@ -75,12 +126,9 @@ export class SessionRouter {
     const root=normalizedAbsolute(entry.root,'invalid-route-root');
     const anchor=entry.anchor===undefined?undefined:normalizedAbsolute(entry.anchor,'invalid-route-anchor');
     if(anchor!==undefined && this.anchors.has(anchor) && this.anchors.get(anchor)!==sessionId) throw new StudioError('anchor-already-routed');
+    if(anchor!==undefined) this.assertAnchorFree(anchor,{sessionAnchor:this.sessions.get(sessionId)?.anchor});
     this.unbind(sessionId);
-    // Non-local environments get central-only executables remapped (entry.local opts out).
-    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
-    // Remote environments get round-trip reduction unless explicitly disabled.
-    const fs=entry.local || entry.accelerate===false?entry.fs:accelerateFs(entry.fs,entry.acceleration);
-    const value=Object.freeze({...entry,fs,subprocess,root,anchor,env:Object.freeze({...(entry.env??{})}),sessionId});
+    const value=this.prepared(entry,{root,anchor,sessionId});
     this.sessions.set(sessionId,value);
     if(anchor!==undefined) this.anchors.set(anchor,sessionId);
     return value;
@@ -112,7 +160,7 @@ export class SessionRouter {
         const relative=posix.relative(path,normalizedAbsolute(cwd,'invalid-cwd'));
         return {entry,cwd:relative?posix.join(entry.root,relative):entry.root};
       }
-      if(path==='/') return undefined;
+      if(path==='/') return this.forCwd(cwd);
       path=posix.dirname(path);
     }
   }
@@ -166,8 +214,16 @@ export function routeWorkspaceFiles(service,router) {
       // Native methods are async except the `changes` stream: keep each failure shape.
       try {entry=router.services(scope?.sessionId);}
       catch(error) {if(name==='changes') throw error;return Promise.reject(error);}
-      if(entry===undefined) return original.call(service,scope,...rest);
-      return original.call(viewFor(entry),{...scope,workspaceRoot:entry.root},...rest);
+      let root=entry?.root;
+      if(entry===undefined) {
+        // No per-session binding: a session whose cwd lies in a bound workspace is served by it.
+        let hit;
+        try {hit=router.forCwd(scope?.workspaceRoot);}
+        catch(error) {if(name==='changes') throw error;return Promise.reject(error);}
+        if(hit===undefined) return original.call(service,scope,...rest);
+        entry=hit.entry;root=hit.cwd;
+      }
+      return original.call(viewFor(entry),{...scope,workspaceRoot:root},...rest);
     }});
   }
   return {dispose() {

@@ -8,7 +8,7 @@ import {ENVIRONMENT_SCHEMA} from './environment-state.mjs';
 import {RECOVERY_SCHEMA} from './recovery-state.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 11;
+export const CURRENT_SCHEMA_VERSION = 12;
 
 export class StudioError extends Error {
   constructor(code, message = code) { super(message); this.code = code; }
@@ -180,6 +180,19 @@ export class Store {
         CREATE UNIQUE INDEX hosts_live_name ON hosts(principal_id,name) WHERE state!='removed';
         PRAGMA user_version=11;`);
       this.db.prepare('INSERT INTO schema_migrations VALUES(11,?)').run(now());
+    });
+    if(version < 12) this.transaction(()=>{
+      // v0.5 workspaces (FR-06): a directory on a registered host, exposed to
+      // dsh as an ordinary workspace whose central path is a private anchor.
+      this.db.exec(`CREATE TABLE workspaces(
+          workspace_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
+          host_id TEXT NOT NULL REFERENCES hosts, remote_root TEXT NOT NULL,
+          anchor_path TEXT NOT NULL UNIQUE, dsh_workspace_id TEXT,
+          state TEXT NOT NULL CHECK(state IN ('creating','ready','failed','removed')),
+          error_code TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX workspaces_live ON workspaces(principal_id,host_id,remote_root) WHERE state!='removed';
+        PRAGMA user_version=12;`);
+      this.db.prepare('INSERT INTO schema_migrations VALUES(12,?)').run(now());
     });
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;

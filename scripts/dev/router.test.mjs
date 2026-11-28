@@ -166,3 +166,71 @@ test('only the packaged central ripgrep is remapped; other executables pass unch
   assert.deepEqual(environmentArgv(['/x/@vscode/ripgrep/bin/rg'],{rg:'/opt/tools/rg'}),['/opt/tools/rg']);
   assert.deepEqual(environmentArgv(['git','status']),['git','status']);
 });
+
+// ── workspace-anchored bindings (V-003 wiring): no per-session registration ──
+
+test('every session whose cwd lies in a bound workspace is served by its environment',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const space=join(f.anchor,'ws');mkdirSync(join(space,'sub'),{recursive:true});
+    f.router.bindWorkspace(space,{key:'ws-1#1',root:join(f.remote,'app'),fs:f.router.sessions.get('bound').fs,subprocess:f.envSubprocess});
+    // Two sessions the router was never told about, one in a subdirectory.
+    const first=await f.service.read({sessionId:'s-new-1',workspaceRoot:space},'a.txt',{});
+    assert.equal(first.text,'environment bytes');
+    const listing=await f.service.list({sessionId:'s-new-2',workspaceRoot:join(space)},'.');
+    assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','only-env.txt']);
+    // A subdirectory cwd maps onto the same relative directory of the environment root.
+    mkdirSync(join(f.remote,'app/sub'),{recursive:true});writeFileSync(join(f.remote,'app/sub/b.txt'),'nested\n');
+    const nested=await f.service.read({sessionId:'s-new-3',workspaceRoot:join(space,'sub')},'b.txt',{});
+    assert.equal(nested.text,'nested');
+    // A cwd outside every workspace keeps the native host behaviour.
+    assert.equal((await f.service.read({sessionId:'native',workspaceRoot:join(f.host,'app')},'a.txt',{})).text,'host bytes');
+  } finally {routing.dispose();}
+});
+
+test('a workspace that is not serving fails closed for every session in it, including new ones',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const space=join(f.anchor,'ws');mkdirSync(space,{recursive:true});
+    f.router.suspendWorkspace(space,'environment-connecting');
+    // The anchor holds a decoy that must never be served.
+    writeFileSync(join(space,'a.txt'),'anchor decoy\n');
+    await assert.rejects(f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{}),error=>error.code==='environment-connecting');
+    await assert.rejects(f.service.list({sessionId:'brand-new',workspaceRoot:space},'.'),error=>error.code==='environment-connecting');
+    assert.throws(()=>f.service.changes({sessionId:'brand-new',workspaceRoot:space},'.',new AbortController().signal),error=>error.code==='environment-connecting');
+    f.router.bindWorkspace(space,{key:'ws-1#1',root:join(f.remote,'app'),fs:f.router.sessions.get('bound').fs,subprocess:f.envSubprocess});
+    assert.equal((await f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{})).text,'environment bytes');
+    f.router.suspendWorkspace(space,'channel-disconnected');
+    await assert.rejects(f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{}),error=>error.code==='channel-disconnected');
+    f.router.unbindWorkspace(space);
+    assert.equal((await f.service.read({sessionId:'brand-new',workspaceRoot:space},'a.txt',{})).text,'anchor decoy','an unbound workspace is an ordinary directory again');
+  } finally {routing.dispose();}
+});
+
+test('spawns whose cwd lies in a bound workspace run in the environment with a scrubbed env',()=>{
+  const router=new SessionRouter(),spawned=[],env={spawn(spec){spawned.push(spec);return {id:'env'};},spawnTerminal(spec){spawned.push({terminal:true,...spec});return {id:'terminal'};}};
+  const host={spawn(spec){spawned.push({host:true,...spec});return {id:'host'};}};
+  router.bindWorkspace('/central/anchors/ws-1',{key:'ws-1#1',root:'/srv/project',fs:{},subprocess:env,env:{PROFILE:'p'}});
+  const routed=routeSubprocess(host,router);
+  routed.spawn({argv:['claude'],cwd:'/central/anchors/ws-1/packages/app',env:{LANG:'C.UTF-8',SECRET_TOKEN:'central-secret',HOME:'/root'}});
+  assert.equal(spawned[0].cwd,'/srv/project/packages/app');
+  assert.deepEqual(spawned[0].env,{LANG:'C.UTF-8',PROFILE:'p'},'central credentials never reach the environment');
+  routed.spawn({argv:['ls'],cwd:'/elsewhere'});
+  assert.equal(spawned[1].host,true);
+  router.suspendWorkspace('/central/anchors/ws-1','channel-disconnected');
+  assert.throws(()=>routed.spawn({argv:['claude'],cwd:'/central/anchors/ws-1'}),error=>error.code==='channel-disconnected');
+});
+
+test('workspace anchors never nest or overlap with each other or with session anchors',()=>{
+  const router=new SessionRouter(),entry={key:'k',root:'/srv/p',fs:{},subprocess:{}};
+  router.bindWorkspace('/a/ws-1',entry);
+  assert.throws(()=>router.bindWorkspace('/a/ws-1/inner',entry),error=>error.code==='anchor-already-routed');
+  assert.throws(()=>router.bindWorkspace('/a',entry),error=>error.code==='anchor-already-routed');
+  assert.throws(()=>router.suspendWorkspace('/a/ws-1/inner'),error=>error.code==='anchor-already-routed');
+  assert.throws(()=>router.bind('s',{...entry,anchor:'/a/ws-1/deeper'}),error=>error.code==='anchor-already-routed');
+  router.bindWorkspace('/a/ws-10',entry); // a sibling with a shared prefix is fine
+  router.bindWorkspace('/a/ws-1',entry);  // rebinding the same workspace replaces it
+  router.unbindWorkspace('/a/ws-1');
+  router.bind('s',{...entry,anchor:'/a/ws-1/deeper'});
+  assert.throws(()=>router.bindWorkspace('/a/ws-1',entry),error=>error.code==='anchor-already-routed');
+});
