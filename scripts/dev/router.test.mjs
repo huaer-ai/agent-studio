@@ -1,0 +1,160 @@
+// V-003 environment router: exercised against the REAL dsh workspaceFiles
+// service and REAL fs-local providers from the pinned SDK, with two private
+// temporary worlds standing in for "central host" and "session environment".
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,mkdirSync,writeFileSync,existsSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {SessionRouter,routeWorkspaceFiles,routeSubprocess,routedEnvironment} from '../../packages/dsh-agent-studio/router/session-router.mjs';
+
+const SDK=process.env.AGENT_STUDIO_SDK??'/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh';
+const modules=join(SDK,'node_modules/@deepseek-ai');
+const sdkSkip=existsSync(join(modules,'dsh-api-workspace-files/lib/index.js'))?false
+  :`dsh SDK not found at ${SDK}; run scripts/ci/setup-deps.sh or set AGENT_STUDIO_SDK`;
+
+function world(label,files) {
+  const root=mkdtempSync(join(tmpdir(),`agent-studio-router-${label}-`));
+  for(const [path,content] of Object.entries(files)) {
+    mkdirSync(join(root,path,'..'),{recursive:true});writeFileSync(join(root,path),content);
+  }
+  return root;
+}
+
+async function fixture() {
+  const {Context}=await import(join(modules,'cordis/lib/index.js'));
+  const {LocalFileSystem}=await import(join(modules,'dsh-fs-local/lib/index.js'));
+  const {WorkspaceFiles}=await import(join(modules,'dsh-api-workspace-files/lib/index.js'));
+  const host=world('host',{'app/a.txt':'host bytes\n','app/only-host.txt':'h\n'});
+  const anchor=world('anchor',{'app/a.txt':'anchor bytes must never be served\n'});
+  const remote=world('env',{'app/a.txt':'environment bytes\n','app/only-env.txt':'e\n'});
+  // One Cordis context per world, as each provider registers the `fs` service.
+  const hostFs=new LocalFileSystem(new Context(),{cwd:host,diffBasisMaxBytes:1<<20});
+  const envFs=new LocalFileSystem(new Context(),{cwd:remote,diffBasisMaxBytes:1<<20});
+  const spawned={host:[],env:[]};
+  const recorder=kind=>({spawn(spec){spawned[kind].push(spec);throw Object.assign(new Error('recorded'),{code:'RECORDED'});},
+    spawnTerminal(spec){spawned[kind].push({terminal:true,...spec});return {terminal:kind};},
+    resolveExecutable(){return kind;}});
+  const hostSubprocess=recorder('host'),envSubprocess=recorder('env');
+  // The real service constructor needs the Typert gateway; the method bodies
+  // under test only need ctx (fs, get, logger) and the deployment caps.
+  const hostCtx={fs:hostFs,logger:{error(){},debug(){},warn(){}},get:name=>name==='subprocess'?hostSubprocess:undefined};
+  const service=Object.create(WorkspaceFiles.prototype);
+  Object.assign(service,{ctx:hostCtx,config:{maxBytes:2*1024*1024,maxFileBytes:32*1024*1024,maxLines:5000,maxEntries:2000,
+    search:{maxResults:512,maxEntries:100000,graceMs:3000,timeoutMs:30000,stderrMaxBytes:65536}}});
+  const router=new SessionRouter();
+  router.bind('bound',{key:'binding-1@1',root:join(remote,'app'),anchor:join(anchor,'app'),fs:envFs,subprocess:envSubprocess,env:{PROFILE_ONLY:'1'}});
+  return {service,router,host,anchor,remote,spawned,hostSubprocess,envSubprocess};
+}
+
+test('a bound session reads, stats and lists its environment, never the anchor or host',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const bound={sessionId:'bound',workspaceRoot:join(f.anchor,'app')};
+    const read=await f.service.read(bound,'a.txt',{});
+    assert.equal(read.text,'environment bytes');
+    const stat=await f.service.stat(bound,'only-env.txt');
+    assert.equal(stat.absolutePath,join(f.remote,'app/only-env.txt'),'paths are reported in the environment namespace');
+    assert.equal(stat.bytes,2);
+    const listing=await f.service.list(bound,'.');
+    assert.deepEqual(listing.entries.map(entry=>entry.name).sort(),['a.txt','only-env.txt']);
+    await assert.rejects(f.service.stat(bound,'only-host.txt'),/not-found|no entry/);
+  } finally {routing.dispose();}
+});
+
+test('an unmanaged session keeps the native host behaviour unchanged',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const native={sessionId:'native',workspaceRoot:join(f.host,'app')};
+    assert.equal((await f.service.read(native,'a.txt',{})).text,'host bytes');
+  } finally {routing.dispose();}
+});
+
+test('same relative path, different environments, different bytes (SC-06)',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const [bound,native]=await Promise.all([
+      f.service.read({sessionId:'bound',workspaceRoot:join(f.anchor,'app')},'a.txt',{}),
+      f.service.read({sessionId:'native',workspaceRoot:join(f.host,'app')},'a.txt',{}),
+    ]);
+    assert.notEqual(bound.text,native.text);
+    assert.notEqual(bound.version,native.version);
+  } finally {routing.dispose();}
+});
+
+test('a suspended session fails closed instead of falling back to the host',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    f.router.suspend('bound','channel-disconnected');
+    await assert.rejects(f.service.read({sessionId:'bound',workspaceRoot:join(f.host,'app')},'a.txt',{}),error=>error.code==='channel-disconnected');
+    assert.throws(()=>f.service.changes({sessionId:'bound',workspaceRoot:join(f.host,'app')},'.',AbortSignal.timeout(1000)),error=>error.code==='channel-disconnected');
+  } finally {routing.dispose();}
+});
+
+test('native search spawns on the session subprocess with the environment-side cwd',{skip:sdkSkip},async()=>{
+  const f=await fixture(),routing=routeWorkspaceFiles(f.service,f.router);
+  try {
+    const request={query:'a',excludedPaths:[],includeHidden:false,respectGitignore:true};
+    const error=await f.service.search({sessionId:'bound',workspaceRoot:join(f.anchor,'app')},request,AbortSignal.timeout(5000)).then(()=>null,e=>e);
+    assert.equal(error?.cause?.code,'RECORDED','the recorder, not the host, received the spawn');
+    assert.equal(f.spawned.host.length,0);
+    assert.equal(f.spawned.env.length,1);
+    assert.equal(f.spawned.env[0].cwd,join(f.remote,'app'));
+    // Finding for the design review: native search passes the CENTRAL packaged
+    // ripgrep path as argv[0]; a remote environment backend must map it.
+    assert.match(f.spawned.env[0].argv[0],/ripgrep.*\/bin\/rg$/);
+  } finally {routing.dispose();}
+});
+
+test('dispose restores the native methods exactly',{skip:sdkSkip},async()=>{
+  const f=await fixture(),before=f.service.read;
+  const routing=routeWorkspaceFiles(f.service,f.router);
+  assert.notEqual(f.service.read,before);
+  routing.dispose();
+  assert.equal(f.service.read,before);
+  assert.equal(Object.hasOwn(f.service,'read'),false);
+});
+
+test('host-level spawns in a registered anchor run in the environment with a scrubbed env',()=>{
+  const spawned={host:[],env:[]};
+  const base={spawn:spec=>(spawned.host.push(spec),'host'),resolveExecutable:()=>'host-exec'};
+  const env={spawn:spec=>(spawned.env.push(spec),'env'),spawnTerminal:spec=>(spawned.env.push(spec),'env-terminal')};
+  const router=new SessionRouter();
+  router.bind('s1',{key:'b@1',root:'/workspace/project',anchor:'/central/anchors/b1',fs:{},subprocess:env,env:{ANTHROPIC_BASE_URL:'https://models.example.invalid'}});
+  const subprocess=routeSubprocess(base,router);
+  const central={LANG:'C.UTF-8',TERM:'xterm-256color',PATH:'/central/bin',HOME:'/home/central',ANTHROPIC_API_KEY:'central-secret'};
+  assert.equal(subprocess.spawn({argv:['claude'],cwd:'/central/anchors/b1/pkg',env:central}),'env');
+  assert.deepEqual(spawned.env[0].cwd,'/workspace/project/pkg');
+  assert.deepEqual(spawned.env[0].env,{LANG:'C.UTF-8',TERM:'xterm-256color',ANTHROPIC_BASE_URL:'https://models.example.invalid'});
+  assert.equal(subprocess.spawn({argv:['git'],cwd:'/central/elsewhere',env:central}),'host');
+  assert.equal(spawned.host[0].env.ANTHROPIC_API_KEY,'central-secret','unrouted spawns are untouched');
+  assert.equal(subprocess.spawnTerminal({argv:['bash'],cwd:'/central/anchors/b1',env:{}}),'env-terminal');
+  assert.equal(spawned.env[1].cwd,'/workspace/project');
+  assert.equal(subprocess.resolveExecutable(),'host-exec');
+});
+
+test('a suspended anchor refuses spawns rather than running them on the host',()=>{
+  const host=[];const base={spawn:spec=>host.push(spec)};
+  const router=new SessionRouter();
+  router.bind('s1',{key:'b@1',root:'/workspace/p',anchor:'/central/anchors/b1',fs:{},subprocess:{spawn(){}}});
+  router.suspend('s1','environment-unavailable');
+  assert.throws(()=>routeSubprocess(base,router).spawn({argv:['x'],cwd:'/central/anchors/b1',env:{}}),error=>error.code==='environment-unavailable');
+  assert.equal(host.length,0);
+});
+
+test('anchors are exclusive and released with their session; prefixes do not alias',()=>{
+  const router=new SessionRouter(),services={fs:{},subprocess:{}};
+  router.bind('s1',{key:'a',root:'/w/a',anchor:'/anchors/a',...services});
+  assert.throws(()=>router.bind('s2',{key:'b',root:'/w/b',anchor:'/anchors/a/',...services}),error=>error.code==='anchor-already-routed');
+  assert.equal(router.byCwd('/anchors/ab'),undefined,'sibling with a shared prefix is not inside the anchor');
+  assert.equal(router.byCwd('/anchors/a/x/../y').cwd,'/w/a/y');
+  router.unbind('s1');
+  assert.equal(router.byCwd('/anchors/a'),undefined);
+  router.bind('s2',{key:'b',root:'/w/b',anchor:'/anchors/a',...services});
+  assert.equal(router.byCwd('/anchors/a').entry.sessionId,'s2');
+});
+
+test('routed environments keep only terminal variables plus the profile',()=>{
+  assert.deepEqual(routedEnvironment({PATH:'/x',LANG:'C',SECRET:'s',COLORTERM:'truecolor'},{OPENAI_BASE_URL:'u'}),{LANG:'C',COLORTERM:'truecolor',OPENAI_BASE_URL:'u'});
+  assert.deepEqual(routedEnvironment(undefined),{});
+});

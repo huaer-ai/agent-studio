@@ -53,7 +53,35 @@
 | D6 | 会话管理沿用原生 dsh；接入、环境、档案管理做成插件，由 dsh 宿主统一管理 | ADR-09 |
 | D7 | code-server 移出路线图 | [产品需求](01-product-requirements.md)非目标 |
 
-## 6. 对 v0.4 资产的处置
+## 6. V5-S 验证记录
+
+### V-003 环境路由器（2026-11-28，原型与离线验证）
+
+在 dsh `0.2.2-rc.5`（从 npm 安装）上核对了各消费方取 fs 与 subprocess 服务的位置：
+
+| 消费方 | 取服务的位置 | 路由方式 |
+|---|---|---|
+| 原生工具、原生终端控制器 | Agent 上下文的 `fs`、`subprocess`、`workingDirectory` | v0.4 已在 Agent 创建时注入绑定服务（`setupAgent`），沿用 |
+| 原生 workspaceFiles（文件树、预览、搜索、文件资源） | 宿主上下文的 `this.ctx.fs`、`this.ctx.get('subprocess')`；但每个方法都收到带 `sessionId` 的 `workspaceFileScope` | 按 `sessionId` 包装实例方法，原生方法体在会话服务上运行，不重写原生逻辑 |
+| Claude Code、Codex 后端插件 | 插件自身服务上下文的 `ctx.subprocess.spawn`，cwd 为会话工作目录 | 宿主级 subprocess 包装：cwd 位于已登记锚点内的 spawn 转到该会话的环境，并强制过滤中央环境变量 |
+
+原型见 [session-router.mjs](../packages/dsh-agent-studio/router/session-router.mjs)，测试见 [router.test.mjs](../scripts/dev/router.test.mjs)。测试使用真实的原生 workspaceFiles 类与真实的 fs-local 实例，模拟“中央宿主”和“会话环境”两个世界，10 项全部通过：
+
+- 绑定会话读、stat、list 都落在环境内，从不读锚点目录或宿主；未托管会话保持原生行为。
+- 同一相对路径在不同环境返回不同字节（SC-06）。
+- 会话暂停时失败关闭，不回退宿主。
+- 原生搜索的 rg 进程在会话的 subprocess 上启动，cwd 为环境侧路径。
+- 锚点独占，按会话释放，前缀相同的兄弟目录不会被误判。
+- 路由后的进程只保留终端变量和档案变量，中央凭据被过滤。
+
+发现与后续：
+
+1. 原生搜索把中央机器上打包的 rg 绝对路径作为 `argv[0]` 传给 subprocess。远程环境后端必须把它映射为环境内的 rg（V-103）。
+2. Codex 插件启动时会在中央用 `process.cwd()` 启动一次 `codex app-server` 查询模型列表。中央没有 Codex 时需要改为配置的模型列表，或在环境内查询（V-004）。
+3. 插件的 `inheritCredentials` 默认会传中央完整环境；路由层已强制过滤，插件配置仍应关闭（V-105）。
+4. 尚未完成：把路由器接入运行中的 dsh（插件装配、`changes` 流的会话隔离实测），以及远端主机后端。这些在 V-101 至 V-103 中完成。
+
+## 7. 对 v0.4 资产的处置
 
 - v0.4 文档、实施账本、证据、验收与实验脚本、Coder 实验环境，原样移入[归档](../archive/README.md)，不再参与门禁。
 - 产品源码保留，按[系统架构](03-system-architecture.md)第 14 节演进。
