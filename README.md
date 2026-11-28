@@ -98,7 +98,8 @@ node scripts/dev/t205.remote.prereq.mjs --ids /approved/binding-ids.json --expec
 | [T-103 隔离安装与加载](docs/implementation/t103-isolated-load.md) | 固定摘要、原生卸载失败、显式入口及写权限／DNS 防护修正后的两次真实 profile 验证 |
 | [T-104 Coder 部署与实例](docs/implementation/t104-coder-lab.md) | 自建 TLS 控制面、版本化模板、两个实例的 API／数据库／容器对照、浏览器登录与限制 |
 | [M1 可执行收尾清单](docs/implementation/m1-closeout-tasks.md) | 已验证状态、现在可运行的复核命令，以及 T-105 → T-106 → T-107 的输入／产物／验收 |
-| [v0.5 设计修订提案](docs/09-v0.5-design-revision.md) | 2026-11-28 按用户澄清核对 v0.4：主机／标签／沙箱环境模型、Claude Code／Codex 原生会话后端、环境档案、移动端与新路线图；待确认 |
+| [v0.5 设计修订提案](docs/09-v0.5-design-revision.md) | 2026-11-28 按用户澄清核对 v0.4：主机／标签／沙箱环境模型、Claude Code／Codex 原生会话后端、环境档案、移动端与新路线图；第二轮决策已记录 |
+| [侧栏与工作区数据面设计分析](docs/10-workspace-sidebar-design.md) | v0.4 侧栏性能根因、官方 fs／subprocess seam 与生态对比、按会话路由的数据面、网络优化与时延预算 |
 | [前期调研档案](docs/research/README.md) | 平台对比、社区插件与 dsh 契约、IDE 可行性、历史研究摘录和容器实验报告快照 |
 
 ## 阅读时必须区分的三类信息
