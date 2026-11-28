@@ -173,7 +173,8 @@ export class WorkspaceProvider {
     // dsh refuses to delete a workspace with live sessions: let that stop the removal before anything changes.
     if(row.dsh_workspace_id) await this.registry.delete(row.dsh_workspace_id);
     this.store.db.prepare("UPDATE workspaces SET state='removed',updated_at=? WHERE workspace_id=?").run(now(),workspace_id);
-    this.router.unbindWorkspace(row.anchor_path);
+    // A tombstone, not an unbind: sessions dsh still lists in this workspace must fail, not read a bare directory.
+    this.router.suspendWorkspace(row.anchor_path,'workspace-removed');
     await this.close(workspace_id);
     this.state.delete(workspace_id);this.attempts.delete(workspace_id);
     await rm(row.anchor_path,{recursive:true,force:true});

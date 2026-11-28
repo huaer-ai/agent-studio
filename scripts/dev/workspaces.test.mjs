@@ -150,6 +150,7 @@ test('removing a workspace unbinds it, closes its connection and deletes the anc
   assert.deepEqual(s.registry.deleted,[s.workspace.dsh_workspace_id]);
   assert.equal(s.hosts.environments.has(`ws:${s.workspace.workspace_id}`),false);
   assert.equal(existsSync(anchor),false);
+  await assert.rejects(read(s,'a-session-dsh-still-lists',anchor),error=>error.code==='workspace-removed','lingering sessions fail closed');
   assert.throws(()=>s.workspaces.get(s.principal,s.workspace.workspace_id),error=>error.code==='workspace-not-found');
   assert.deepEqual(s.workspaces.list(s.principal),[]);
   assert.ok(s.store.db.prepare("SELECT 1 FROM audit_events WHERE action='workspace.remove'").get());

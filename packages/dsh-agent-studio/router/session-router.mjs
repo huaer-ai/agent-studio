@@ -192,21 +192,27 @@ function sessionContext(hostCtx,entry) {
  * are reused unchanged: only `ctx.fs`, `ctx.get('subprocess')` and the scope's
  * workspaceRoot are swapped for the session's environment.
  */
+// Cordis hands out traceable proxies: through one, `this.ctx` inside a method
+// always resolves to the CALLER's context, which would defeat a per-session ctx.
+// The instance behind the proxy is a plain object, so views derive from that.
+const CORDIS_ORIGINAL=Symbol.for('cordis.original');
+
 export function routeWorkspaceFiles(service,router) {
   const views=new WeakMap(),saved=new Map();
+  const raw=service[CORDIS_ORIGINAL] ?? service;
   const viewFor=entry=>{
     let view=views.get(entry);
     if(!view) {
-      const ctx=sessionContext(service.ctx,entry);
-      view=Object.create(service,{ctx:{value:ctx}});
+      const ctx=sessionContext(raw.ctx,entry);
+      view=Object.create(raw,{ctx:{value:ctx}});
       // The change feed caches watchers per path: each environment needs its own.
-      if(service.feed) Object.defineProperty(view,'feed',{value:new service.feed.constructor(ctx)});
+      if(raw.feed) Object.defineProperty(view,'feed',{value:new raw.feed.constructor(ctx)});
       views.set(entry,view);
     }
     return view;
   };
   for(const name of WORKSPACE_FILE_METHODS) {
-    const original=service[name];
+    const original=service[name],direct=raw[name];
     if(typeof original!=='function') throw new StudioError('workspace-files-method-missing',name);
     saved.set(name,Object.getOwnPropertyDescriptor(service,name));
     Object.defineProperty(service,name,{configurable:true,writable:true,value:function routed(scope,...rest) {
@@ -223,7 +229,7 @@ export function routeWorkspaceFiles(service,router) {
         if(hit===undefined) return original.call(service,scope,...rest);
         entry=hit.entry;root=hit.cwd;
       }
-      return original.call(viewFor(entry),{...scope,workspaceRoot:root},...rest);
+      return direct.call(viewFor(entry),{...scope,workspaceRoot:root},...rest);
     }});
   }
   return {dispose() {
