@@ -47,6 +47,10 @@ v0.4 的源码（绑定与状态库、本地与远程 provider、helper 通道�
 scripts/ci/run-offline.sh
 ```
 
-它运行文档结构检查、Python 单测，以及可在干净环境运行的 Node 测试。依赖本机已安装 dsh SDK 或 Sidebar 的测试，在缺少这些依赖时会显式跳过并说明原因；设置 `AGENT_STUDIO_SDK` 与 `AGENT_STUDIO_SIDEBAR` 可指向已安装的包。
+它依次运行文档结构检查、Python 单测和 Node 测试；CI（`.github/workflows/ci.yml`）在每次推送时执行同一脚本。
+
+- 首次运行会从 npm 把来源锁中固定版本的 dsh SDK 与 Sidebar 安装到 `.deps/`（已在 `.gitignore` 中）。
+- 设置 `AGENT_STUDIO_SDK`、`AGENT_STUDIO_SIDEBAR` 可改用已安装的包。
+- dsh-ssh-remote helper 候选包是 GitHub 发布资产，不在 npm 上。缺少时相关用例显式跳过并说明原因；设置 `AGENT_STUDIO_HELPER_CANDIDATE` 指向解包目录即可启用。
 
 v0.4 的隔离预览启动器仍在 [scripts/dev/preview.mjs](scripts/dev/preview.mjs)，只用于开发机上的对照，不是 v0.5 的部署方式。

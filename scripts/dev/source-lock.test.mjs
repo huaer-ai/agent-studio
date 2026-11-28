@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {DEFAULT_ROOTS,inspectSourceLock,sourceCandidate,parseSourceArgs,formatSourceReport} from './source-lock.mjs';
 import {projectSidebar} from './sidebar-projection.mjs';
+import {helperSkip} from './test-env.mjs';
 
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 function fixture() {
@@ -153,7 +154,7 @@ test('every locked package manifest is identity-checked, not only the six versio
  assert.throws(()=>sourceCandidate(wrong,'1.0.0'),/missing, unreadable/);
 });
 
-test('actual installed baseline passes without hardcoding a release or importing operational entrypoints',async()=>{
+test('actual installed baseline passes without hardcoding a release or importing operational entrypoints',{skip:helperSkip},async()=>{
  const lock=JSON.parse(await readFile(join(DEFAULT_ROOTS.repo,'profiles/agent-studio-preview/sources.lock.json'),'utf8'));
  const inspection=await inspectSourceLock(lock);assert.equal(inspection.report.ok,true,formatSourceReport(inspection.report));
  for(const file of ['@deepseek-ai/dsh-llm/package.json','@deepseek-ai/dsh-llm/lib/types/error.js']) {
@@ -183,7 +184,7 @@ test('reviewed Sidebar 0.33.0 projects every published asset without changing up
  }
 });
 
-test('CLI audit and candidate never write the active lock; candidate is explicitly unverified',async()=>{
+test('CLI audit and candidate never write the active lock; candidate is explicitly unverified',{skip:helperSkip},async()=>{
  const path=join(DEFAULT_ROOTS.repo,'profiles/agent-studio-preview/sources.lock.json'),before=await readFile(path),lock=JSON.parse(before);
  const script=fileURLToPath(new URL('./source-lock.mjs',import.meta.url));
  const run=args=>spawnSync(process.execPath,[script,...args],{encoding:'utf8',timeout:10000});

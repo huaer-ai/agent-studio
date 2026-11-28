@@ -11,6 +11,9 @@ export const DEFAULT_ROOTS=Object.freeze({
  repo:resolve(dirname(sourceFile),'../..'),
  sdk:process.env.AGENT_STUDIO_SDK ?? '/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh',
  sidebar:process.env.AGENT_STUDIO_SIDEBAR ?? '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar',
+ // dsh-ssh-remote is a GitHub release asset, not an npm package; it lives
+ // wherever the developer unpacked it. Undefined falls back to the lock path.
+ helper:process.env.AGENT_STUDIO_HELPER_CANDIDATE,
 });
 const GROUPS=['gateway','sidebar','native_terminal','local_sdk','model_sdk','acp_sdk','remote_helper'];
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -35,7 +38,7 @@ function packageFromFile(lock,group,file) {
 }
 
 export async function inspectSourceLock(lock,options={}) {
- const {repo,sdk,sidebar}={...DEFAULT_ROOTS,...options};
+ const {repo,sdk,sidebar,helper}={...DEFAULT_ROOTS,...options};
  const readBytes=options.readBytes??readFile;
  // One immutable byte snapshot per absolute path, shared by manifest identity,
  // version and hash checks. This is not an atomic snapshot across all files.
@@ -47,7 +50,7 @@ export async function inspectSourceLock(lock,options={}) {
  };
  if(!lock.sdk?.package||!lock.sdk.version||Object.keys(lock).some(key=>key!=='sdk'&&!GROUPS.includes(key))||GROUPS.some(key=>!lock[key]?.files))throw new Error('Unrecognized source-lock inventory');
  const modules=join(sdk,'node_modules');
- const roots={sdk,gateway:within(modules,lock.gateway.package),sidebar,native_terminal:within(modules,lock.native_terminal.package),local_sdk:modules,model_sdk:modules,acp_sdk:modules,remote_helper:within(repo,lock.remote_helper.source)};
+ const roots={sdk,gateway:within(modules,lock.gateway.package),sidebar,native_terminal:within(modules,lock.native_terminal.package),local_sdk:modules,model_sdk:modules,acp_sdk:modules,remote_helper:helper?resolve(helper):within(repo,lock.remote_helper.source)};
  const candidate=structuredClone(lock),versions=[],assets=[];
  const manifests=[['sdk',lock.sdk.package,sdk],['gateway',lock.gateway.package,roots.gateway],['sidebar',lock.sidebar.package,sidebar],['native_terminal',lock.native_terminal.package,roots.native_terminal],['acp_sdk','@agentclientprotocol/sdk',within(modules,'@agentclientprotocol/sdk')],['remote_helper',lock.remote_helper.package,roots.remote_helper]];
  for(const [group,expectedPackage,root] of manifests) {

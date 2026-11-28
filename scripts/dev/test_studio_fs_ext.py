@@ -18,7 +18,13 @@ import types
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-UPSTREAM = REPO / 'artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote/helper/dsh_remote_helper.py'
+CANDIDATE = pathlib.Path(os.environ.get(
+    'AGENT_STUDIO_HELPER_CANDIDATE',
+    REPO / 'artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote'))
+UPSTREAM = CANDIDATE / 'helper/dsh_remote_helper.py'
+HELPER_SKIP = None if UPSTREAM.is_file() else (
+    f'dsh-ssh-remote helper candidate not found at {CANDIDATE}; '
+    'set AGENT_STUDIO_HELPER_CANDIDATE to an unpacked 0.13.3 release')
 EXT = REPO / 'profiles/agent-studio-preview/remote-helper-ext/studio_fs_ext.py'
 
 
@@ -57,6 +63,7 @@ class StubServer:
         return self._workspace
 
 
+@unittest.skipIf(HELPER_SKIP is not None, HELPER_SKIP or '')
 class StudioFsExtTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

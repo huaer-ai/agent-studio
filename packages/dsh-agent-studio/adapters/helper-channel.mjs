@@ -16,7 +16,9 @@ import {spawnBrokerChild,brokerChildBoundary,boundedBytes,requireBrokerClose} fr
 export const UPSTREAM_HELPER_SHA='c853353b330d790813fdd2a2d641c9a4738c6b96f50b53c2f4aa53acec31901f';
 export const UPSTREAM_HELPER_EXT_ASSET='remote-helper-ext/studio_fs_ext.py';
 const alias='t105.m1-a';
-const candidate=()=>join(process.env.AGENT_STUDIO_REPO,'artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote');
+// dsh-ssh-remote is a pinned GitHub release asset, unpacked by the developer;
+// AGENT_STUDIO_HELPER_CANDIDATE overrides the historical M1 fixture location.
+const candidate=()=>process.env.AGENT_STUDIO_HELPER_CANDIDATE??join(process.env.AGENT_STUDIO_REPO,'artifacts/m1/t103/fixture-9teakpr5/runtime/node_modules/dsh-ssh-remote');
 export function transportCode(error) {
   if(typeof error?.code==='string' && /^[A-Za-z0-9_/-]{1,100}$/.test(error.code)) return error.code;
   if(error?.name==='RemoteHelperCallInterruptedError' && ['timeout','abort','disconnect'].includes(error.kind)) return 'helper-call-'+error.kind;
