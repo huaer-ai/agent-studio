@@ -20,7 +20,8 @@ function extractGlobals(argv) {
     if(item==='--state') {root=argv[++at];if(root===undefined) throw new UsageError('--state needs a value');}
     else if(item.startsWith('--state=')) root=item.slice(8);
     else if(item==='--help' || item==='-h') help=true;
-    else if(item==='--version') version=true;
+    // `--version` prints the version only when it stands alone; `profile get ID --version 2` is the command's own.
+    else if(item==='--version' && argv.length===1) version=true;
     else rest.push(item);
   }
   return {rest,root,help,version};
@@ -98,7 +99,7 @@ async function main() {
     // Connected on the first call, so a wrong command line is reported as such even when dsh is not running.
     let connection;
     const call=async(method,payload,options)=>{connection??=await connect({root:globals.root,via:'cli'});return connection.call(method,payload,options);};
-    const io={call,note:text=>stderr.write(`${text}\n`),
+    const io={call,state:globals.root,note:text=>stderr.write(`${text}\n`),
       readText:async path=>path==='-'?readFileSync(0,'utf8'):readFileSync(path,'utf8'),
       readSecret,
       fileSize:path=>fstatSize(path),

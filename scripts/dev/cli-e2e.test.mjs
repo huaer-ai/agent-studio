@@ -122,6 +122,9 @@ test('the command line works a real dsh: hosts, workspaces, files, profiles, cre
     const first=run(['profile','apply','team','--file',content]).json();
     assert.equal(first.current_version,1);
     assert.equal(run(['profile','apply','team','--file',content]).json().current_version,1,'applying the same content again changes nothing');
+    // `--version` belongs to the command here, and still prints the program's version when it stands alone.
+    assert.equal(run(['profile','get',first.profile_id,'--version','1']).json().version,1);
+    assert.equal(run(['--version'],{root:null}).stdout.trim(),'0.5.0');
     const SECRET='sk-cli-SECRET-0123456789';
     const set=run(['credential','set','AGENT_STUDIO_CLAUDE_TOKEN'],{input:`${SECRET}\n`});
     assert.equal(set.status,0,set.stderr);
