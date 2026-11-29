@@ -223,9 +223,16 @@ function Panel() {
   // One action at a time, with its failure shown where the user is looking.
   const run=useCallback(async(name,action)=>{
     setError(null);setBusy(name);
-    try {await action();} catch(failure) {if(alive.current) setError(failure);}
+    try {await action();}
+    catch(failure) {
+      if(alive.current) setError(failure);
+      // A failed action may still have changed the server (a host that registered and then failed is
+      // listed): show what is there now instead of waiting for the next refresh.
+      await load();
+      if(alive.current) setError(failure);
+    }
     finally {if(alive.current) setBusy(null);}
-  },[]);
+  },[load]);
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
   return h(`div`,{style:C.page,'data-testid':`agent-studio-panel`},
     h(`h2`,{style:{margin:0,fontSize:`18px`}},t.title),

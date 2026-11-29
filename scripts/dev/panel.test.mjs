@@ -161,13 +161,22 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await page.mouse.click(26,25);
   await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
   await page.getByTestId('agent-studio-panel').waitFor({timeout:15000});
-  await page.getByTestId('host-name').fill('no-such-host');
-  await page.getByTestId('host-alias').fill('no-such-alias');
+  // A host that is reachable but cannot run the helper (no Node at the given path) fails the same way
+  // for the same reason on any machine, with no dependency on name resolution or the network.
+  const fixtureHost=fixture.hosts[0];
+  await page.getByTestId('host-name').fill('broken-host');
+  await page.getByTestId('host-alias').fill(fixtureHost.alias);
+  await page.locator('summary').click();
+  await page.getByPlaceholder('/usr/bin/node').fill('/nonexistent/node');
+  await page.getByPlaceholder('$HOME/.agent-studio/helper').fill(join(fixtureHost.workspace,'..','helper'));
   await page.getByTestId('host-register').click();
   await page.getByTestId('error').waitFor({timeout:60000});
-  assert.match(await page.getByTestId('error').textContent(),/ssh-connect-failed|invalid|failed/i,'the failure code reaches the page');
-  const row=page.locator('[data-testid=host][data-host=no-such-host]');
-  await row.locator('[data-state=failed]').waitFor({timeout:10000});
+  assert.match(await page.getByTestId('error').textContent(),/node-missing/,'the host\'s own reason reaches the page');
+  const row=page.locator('[data-testid=host][data-host=broken-host]');
+  await row.locator('[data-state=failed]').waitFor({timeout:30000}).catch(async error=>{
+    // Say what the page and the server each hold, so a slow or odd environment can be told apart from a bug.
+    throw new Error(`${error.message.split('\n')[0]}\npage: ${JSON.stringify(await page.getByTestId('agent-studio-panel').innerText())}\nserver: ${JSON.stringify(await dsh.rpc('host.list',{}))}`);
+  });
   const layout=await page.getByTestId('agent-studio-panel').evaluate(element=>({scroll:element.scrollWidth,client:element.clientWidth}));
   assert.ok(layout.scroll<=layout.client,`no horizontal scrolling on a phone (${JSON.stringify(layout)})`);
   // A failed registration can simply be removed.

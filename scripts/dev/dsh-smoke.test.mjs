@@ -164,7 +164,17 @@ test('native tools and the terminal of a session created by dsh itself run on th
   }
   assert.ok(started.length>0,'a terminal process runs in the host project directory');
   assert.deepEqual(processesIn(workspace.anchor_path),[],'nothing runs in the central anchor');
-  await dsh.rpc('diag.terminal',{session_id,action:'close',terminal_id:'e2e-terminal'});
+  // dsh gives a closing shell a grace period and reports "surviving pids" when a busy machine overruns it,
+  // which says nothing about where the shell ran. What matters here is that it ends, on the host.
+  await dsh.rpc('diag.terminal',{session_id,action:'close',terminal_id:'e2e-terminal'}).catch(error=>{
+    if(!/surviving pids/.test(error.message)) throw error;
+  });
+  let remaining=started;
+  for(let attempt=0;attempt<100 && remaining.length>0;attempt++) {
+    remaining=processesIn(root).filter(pid=>started.includes(pid));
+    if(remaining.length>0) await sleep(100);
+  }
+  assert.deepEqual(remaining,[],'the terminal\'s shell on the host ends after the terminal is closed');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty after the terminal');
 });
 
