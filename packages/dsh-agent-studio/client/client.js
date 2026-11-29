@@ -26,6 +26,9 @@ const TEXT={
     addWorkspace:`Open a directory as a workspace`,host:`Host`,root:`Directory on the host (absolute path)`,workspaceName:`Workspace name`,open:`Open`,opening:`Opening…`,
     reconnect:`Reconnect`,confirmRemoveHost:`Remove this host?`,confirmRemoveWorkspace:`Remove this workspace? Its sessions stop working; files on the host are untouched.`,
     browse:`Browse…`,up:`Up`,home:`Home`,showHidden:`Show hidden folders`,useDirectory:`Use this directory`,close:`Close`,noSubdirectories:`No sub-directories`,truncated:`Showing the first 500 folders`,
+    git:`Git`,gitInit:`Initialize a repository here`,notRepo:`This directory is not a Git repository.`,stage:`Stage`,unstage:`Unstage`,discard:`Discard`,diff:`Diff`,hideDiff:`Hide diff`,stageAll:`Stage all`,unstageAll:`Unstage all`,
+    stagedChanges:`Staged changes`,changes:`Changes`,commitMessage:`Commit message`,commit:`Commit`,amend:`Amend the last commit`,author:`Author (only if the host has none)`,authorName:`Name`,authorEmail:`Email`,
+    newBranch:`New branch name`,createBranch:`Create branch`,branch:`Branch`,recent:`Recent commits`,nothingChanged:`No changes.`,confirmDiscard:`Discard changes to this path? This cannot be undone.`,diffTruncated:`The diff was cut off.`,
     pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
@@ -35,6 +38,9 @@ const TEXT={
     addWorkspace:`把目录打开为工作区`,host:`主机`,root:`主机上的目录（绝对路径）`,workspaceName:`工作区名称`,open:`打开`,opening:`正在打开…`,
     reconnect:`重新连接`,confirmRemoveHost:`移除这台主机？`,confirmRemoveWorkspace:`移除这个工作区？其中的会话将不可用；主机上的文件不受影响。`,
     browse:`浏览…`,up:`上一级`,home:`主目录`,showHidden:`显示隐藏目录`,useDirectory:`使用这个目录`,close:`关闭`,noSubdirectories:`没有子目录`,truncated:`只显示前 500 个目录`,
+    git:`Git`,gitInit:`在这里初始化仓库`,notRepo:`这个目录不是 Git 仓库。`,stage:`暂存`,unstage:`取消暂存`,discard:`丢弃`,diff:`差异`,hideDiff:`收起差异`,stageAll:`全部暂存`,unstageAll:`全部取消暂存`,
+    stagedChanges:`已暂存的改动`,changes:`改动`,commitMessage:`提交说明`,commit:`提交`,amend:`修订上一次提交`,author:`作者（仅当主机上没有配置时）`,authorName:`姓名`,authorEmail:`邮箱`,
+    newBranch:`新分支名称`,createBranch:`创建分支`,branch:`分支`,recent:`最近的提交`,nothingChanged:`没有改动。`,confirmDiscard:`丢弃对这个路径的改动？无法撤销。`,diffTruncated:`差异被截断。`,
     pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
@@ -133,7 +139,112 @@ function HostRow({t,host,workspaces,run,busy,onDone}) {
       h(`span`,{style:C.muted},`${t.workspaces}: ${mine}`)));
 }
 
+const KIND_LETTER={modified:`M`,added:`A`,deleted:`D`,renamed:`R`,copied:`C`,typechange:`T`,untracked:`?`,conflicted:`U`};
+const KIND_COLOR={modified:`#d19a1e`,added:`#2e9d57`,deleted:`#d6453d`,renamed:`#3b82c4`,copied:`#3b82c4`,typechange:`#d19a1e`,untracked:`#8a8a8a`,conflicted:`#d6453d`};
+
+function DiffText({text,truncated,t}) {
+  const color=line=>line.startsWith(`+`)&&!line.startsWith(`+++`)?`#2e9d57`:line.startsWith(`-`)&&!line.startsWith(`---`)?`#d6453d`:line.startsWith(`@@`)?`#3b82c4`:`inherit`;
+  return h(`div`,{'data-testid':`git-diff`},
+    h(`pre`,{style:{margin:0,padding:`8px`,overflowX:`auto`,fontSize:`12px`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))`,borderRadius:`6px`,maxHeight:`320px`,overflowY:`auto`}},
+      text.length===0?h(`span`,{style:C.muted},`—`):text.split(`\n`).map((line,index)=>h(`div`,{key:index,style:{color:color(line),whiteSpace:`pre`}},line||` `))),
+    truncated?h(`div`,{style:C.muted},t.diffTruncated):null);
+}
+
+// One workspace's repository on its host: what changed, staging, committing, branches and recent history.
+function GitPanel({t,workspace}) {
+  const id=workspace.workspace_id;
+  const [data,setData]=useState({loaded:false,status:null,log:[],branches:[]});
+  const [error,setError]=useState(null);
+  const [busy,setBusy]=useState(false);
+  const [diff,setDiff]=useState(null);
+  const [message,setMessage]=useState(``);
+  const [amend,setAmend]=useState(false);
+  const [author,setAuthor]=useState({name:``,email:``});
+  const [newBranch,setNewBranch]=useState(``);
+  const alive=useRef(true);
+  const gitCall=useCallback((method,payload={})=>call(`git.${method}`,{workspace_id:id,...payload}),[id]);
+  const load=useCallback(async()=>{
+    try {
+      const status=await gitCall(`status`);
+      const [log,branches]=status.repository?await Promise.all([gitCall(`log`,{limit:20}),gitCall(`branches`)]):[{commits:[]},{branches:[]}];
+      if(alive.current) setData({loaded:true,status,log:log.commits,branches:branches.branches});
+    } catch(failure) {if(alive.current) {setError(failure);setData(current=>({...current,loaded:true}));}}
+  },[gitCall]);
+  useEffect(()=>{
+    alive.current=true;load();
+    const timer=setInterval(load,5000);
+    return ()=>{alive.current=false;clearInterval(timer);};
+  },[load]);
+  const act=async(method,payload,after)=>{
+    setBusy(true);setError(null);
+    try {const result=await gitCall(method,payload);await load();after?.(result);}
+    catch(failure) {if(alive.current) setError(failure);}
+    finally {if(alive.current) setBusy(false);}
+  };
+  const showDiff=async(entry,staged)=>{
+    if(diff?.path===entry.path && diff.staged===staged) {setDiff(null);return;}
+    setDiff({path:entry.path,staged,loading:true,text:``});
+    try {
+      const result=await gitCall(`diff`,{path:entry.path,staged,untracked:entry.kind===`untracked`});
+      if(alive.current) setDiff({path:entry.path,staged,loading:false,text:result.text,truncated:result.truncated});
+    } catch(failure) {if(alive.current) {setDiff(null);setError(failure);}}
+  };
+  const status=data.status;
+  const staged=status?.entries?.filter(entry=>entry.staged)??[],unstaged=status?.entries?.filter(entry=>entry.unstaged)??[];
+  const identity=author.name.trim()&&author.email.trim()?{name:author.name.trim(),email:author.email.trim()}:undefined;
+  const row=(entry,isStaged)=>h(`div`,{key:`${isStaged?`s`:`u`}:${entry.path}`,'data-testid':`git-change`,'data-path':entry.path,'data-staged':String(isStaged)},
+    h(`div`,{style:{...C.row,gap:`6px`}},
+      h(`span`,{style:{color:KIND_COLOR[entry.kind]??`inherit`,fontFamily:`monospace`,width:`14px`},title:entry.kind},KIND_LETTER[entry.kind]??`?`),
+      h(`code`,{style:{flex:`1 1 160px`,overflowWrap:`anywhere`}},entry.orig?`${entry.orig} → ${entry.path}`:entry.path),
+      entry.path.endsWith(`/`)?null:h(Button,{label:diff?.path===entry.path&&diff.staged===isStaged?t.hideDiff:t.diff,onClick:()=>showDiff(entry,isStaged),testId:`git-diff-button`}),
+      isStaged
+        ?h(Button,{label:t.unstage,disabled:busy,onClick:()=>act(`unstage`,{paths:[entry.path]}),testId:`git-unstage`})
+        :h(Button,{label:t.stage,disabled:busy,onClick:()=>act(`stage`,{paths:[entry.path]}),testId:`git-stage`}),
+      isStaged?null:h(Button,{label:t.discard,disabled:busy,onClick:()=>{if(globalThis.confirm(t.confirmDiscard)) act(`discard`,{paths:[entry.path],confirm:true},()=>setDiff(null));},testId:`git-discard`})),
+    diff?.path===entry.path && diff.staged===isStaged?(diff.loading?h(`div`,{style:C.muted},t.loading):h(DiffText,{text:diff.text,truncated:diff.truncated,t})):null);
+  const body=!data.loaded?h(`div`,{style:C.muted},t.loading)
+    :!status?.repository?h(`div`,{style:C.row},h(`span`,{style:C.muted},t.notRepo),h(Button,{label:t.gitInit,disabled:busy,onClick:()=>act(`init`),testId:`git-init`}))
+    :h(React.Fragment,null,
+      h(`div`,{style:C.row,'data-testid':`git-branch-bar`},
+        h(`span`,{style:C.muted},t.branch),
+        h(`select`,{style:C.input,value:status.branch.detached?``:status.branch.head??``,disabled:busy,'data-testid':`git-switch`,
+          onChange:event=>event.target.value&&act(`switch`,{branch:event.target.value})},
+          status.branch.detached?h(`option`,{value:``},`(detached)`):null,
+          ...data.branches.filter(branch=>!branch.remote).map(branch=>h(`option`,{key:branch.name,value:branch.name},branch.name))),
+        status.branch.upstream?h(`span`,{style:C.muted},`${status.branch.upstream} ↑${status.branch.ahead} ↓${status.branch.behind}`):null,
+        h(`span`,{style:{flex:1}}),
+        h(TextInput,{value:newBranch,onChange:setNewBranch,testId:`git-new-branch`,placeholder:t.newBranch}),
+        h(Button,{label:t.createBranch,disabled:busy||!newBranch.trim(),onClick:()=>act(`switch`,{branch:newBranch.trim(),create:true},()=>setNewBranch(``)),testId:`git-create-branch`})),
+      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+        h(`div`,{style:C.row},h(`strong`,null,t.stagedChanges),
+          staged.length?h(Button,{label:t.unstageAll,disabled:busy,onClick:()=>act(`unstage`,{paths:staged.map(entry=>entry.path)}),testId:`git-unstage-all`}):null),
+        staged.length===0?h(`div`,{style:C.muted},t.nothingChanged):staged.map(entry=>row(entry,true)),
+        h(`div`,{style:C.row},h(`strong`,null,t.changes),
+          unstaged.length?h(Button,{label:t.stageAll,disabled:busy,onClick:()=>act(`stage`,{paths:unstaged.map(entry=>entry.path)}),testId:`git-stage-all`}):null),
+        unstaged.length===0?h(`div`,{style:C.muted},t.nothingChanged):unstaged.map(entry=>row(entry,false))),
+      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+        h(`textarea`,{style:{...C.input,minHeight:`56px`,resize:`vertical`},value:message,placeholder:t.commitMessage,'data-testid':`git-message`,onChange:event=>setMessage(event.target.value)}),
+        h(`details`,null,h(`summary`,{style:C.muted},t.author),
+          h(`div`,{style:{...C.row,marginTop:`6px`}},
+            h(TextInput,{value:author.name,onChange:value=>setAuthor(current=>({...current,name:value})),testId:`git-author-name`,placeholder:t.authorName}),
+            h(TextInput,{value:author.email,onChange:value=>setAuthor(current=>({...current,email:value})),testId:`git-author-email`,placeholder:t.authorEmail}))),
+        h(`div`,{style:C.row},
+          h(`label`,{style:{...C.muted,display:`flex`,gap:`6px`,alignItems:`center`}},h(`input`,{type:`checkbox`,checked:amend,onChange:event=>setAmend(event.target.checked),'data-testid':`git-amend`}),t.amend),
+          h(`span`,{style:{flex:1}}),
+          h(Button,{label:t.commit,disabled:busy||!message.trim()||(!amend&&staged.length===0),testId:`git-commit`,
+            onClick:()=>act(`commit`,{message,amend,...(identity?{identity}:{})},()=>{setMessage(``);setAmend(false);setDiff(null);})}))),
+      data.log.length?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`4px`}},h(`strong`,null,t.recent),
+        data.log.map(commit=>h(`div`,{key:commit.hash,style:{...C.row,gap:`8px`,fontSize:`13px`},'data-testid':`git-log-entry`},
+          h(`code`,{style:C.muted},commit.short),h(`span`,{style:{flex:`1 1 200px`,overflowWrap:`anywhere`}},commit.subject),
+          h(`span`,{style:C.muted},`${commit.author} · ${commit.date.slice(0,10)}`)))):null);
+  return h(`div`,{style:{...C.section,gap:`10px`},'data-testid':`git-panel`},
+    error?h(`div`,{style:C.error,role:`alert`,'data-testid':`git-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
+    body);
+}
+
+
 function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
+  const [showGit,setShowGit]=useState(false);
   const state=workspace.connection?.state??`disconnected`,code=workspace.connection?.code;
   const key=name=>`${name}:${workspace.workspace_id}`;
   const hint=t.hint[code]??(state===`suspended`?t.hint.suspended:null);
@@ -142,9 +253,11 @@ function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
       h(`strong`,null,workspace.name),h(Badge,{state,label:`${t.state[state]??state}${code?` (${code})`:``}`}),
       h(`span`,{style:C.muted},`${hostName??workspace.host_id}:${workspace.remote_root}`),
       h(`span`,{style:{flex:1}}),
+      h(Button,{label:t.git,disabled:state!==`connected`,onClick:()=>setShowGit(current=>!current),testId:`git-toggle`}),
       h(Button,{label:t.reconnect,disabled:busy===key(`reconnect`)||state===`connecting`,onClick:()=>run(key(`reconnect`),async()=>{await call(`workspace.reconnect`,{workspace_id:workspace.workspace_id});await onDone();}),testId:`workspace-reconnect`}),
       h(Button,{label:t.remove,disabled:busy===key(`remove`),onClick:()=>{if(globalThis.confirm(t.confirmRemoveWorkspace)) run(key(`remove`),async()=>{await call(`workspace.remove`,{workspace_id:workspace.workspace_id});await onDone();});},testId:`workspace-remove`})),
-    hint?h(`div`,{style:C.muted},hint):null);
+    hint?h(`div`,{style:C.muted},hint):null,
+    showGit&&state===`connected`?h(GitPanel,{t,workspace}):null);
 }
 
 const joinPath=(base,name)=>base===`/`?`/${name}`:`${base}/${name}`;

@@ -18,7 +18,7 @@ import {REPO} from './test-env.mjs';
 
 test('any central claude or codex executable is the host\'s own on a host',()=>{
   const host=executablesFromTools({rg:'/usr/bin/rg',claude:'/home/me/.local/bin/claude',codex:null});
-  assert.deepEqual(host,{rg:'/usr/bin/rg',claude:'/home/me/.local/bin/claude',codex:'codex'},'what the host reported, its PATH otherwise');
+  assert.deepEqual(host,{rg:'/usr/bin/rg',git:'git',claude:'/home/me/.local/bin/claude',codex:'codex'},'what the host reported, its PATH otherwise');
   const sdkBundled='/central/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude';
   for(const central of ['/central/state/shims/claude',sdkBundled,'/opt/claude/bin/claude','claude']) {
     assert.deepEqual(environmentArgv([central,'--output-format','stream-json'],host),['/home/me/.local/bin/claude','--output-format','stream-json'],central);
@@ -26,7 +26,7 @@ test('any central claude or codex executable is the host\'s own on a host',()=>{
   assert.deepEqual(environmentArgv(['/central/state/shims/codex','app-server'],host),['codex','app-server']);
   assert.deepEqual(environmentArgv(['/central/bin/codexish','x'],host),['/central/bin/codexish','x'],'only those two names');
   assert.deepEqual(environmentArgv(['/bin/bash','-c','claude --help'],host),['/bin/bash','-c','claude --help'],'a command line mentioning them is not touched');
-  assert.deepEqual(executablesFromTools(),{rg:'rg',claude:'claude',codex:'codex'});
+  assert.deepEqual(executablesFromTools(),{rg:'rg',git:'git',claude:'claude',codex:'codex'});
 });
 
 test('the central placeholders forward to a real CLI when there is one and otherwise say there is none',()=>{

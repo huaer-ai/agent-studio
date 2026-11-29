@@ -186,3 +186,78 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await row.waitFor({state:'detached',timeout:20000});
   assert.deepEqual(await dsh.rpc('host.list',{}),[]);
 });
+
+test('the Git panel of a workspace: initialize, stage, diff, commit, discard and branch, all on the host',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state,host=fixture.hosts[0];
+  // A directory outside any repository (the fixture's own directories sit inside this checkout).
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-panel-git-'));
+  const registered=await dsh.rpc('host.register',{name:'git-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+  await dsh.rpc('workspace.create',{host_id:registered.host_id,root,name:'git-ui'});
+  const context=await browser.newContext({viewport:{width:1280,height:1000}});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  page.on('dialog',dialog=>dialog.accept());
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    const row=page.locator('[data-testid=workspace][data-workspace=git-ui]');
+    await row.locator('[data-state=connected]').waitFor({timeout:60000});
+    await row.getByTestId('git-toggle').click();
+    const panel=page.getByTestId('git-panel');
+    await panel.getByTestId('git-init').click({timeout:30000});
+    await panel.getByTestId('git-branch-bar').waitFor({timeout:30000});
+    assert.equal(existsSync(join(root,'.git')),true,'the repository was created on the host');
+
+    // Something changes on the host; the panel notices on its own.
+    writeFileSync(join(root,'hello.txt'),'hello from the host\n');
+    const change=(staged,path='hello.txt')=>panel.locator(`[data-testid=git-change][data-path="${path}"][data-staged=${staged}]`);
+    await change(false).waitFor({timeout:20000});
+    await change(false).getByTestId('git-diff-button').click();
+    await panel.getByTestId('git-diff').getByText('+hello from the host').waitFor({timeout:20000});
+    await change(false).getByTestId('git-stage').click();
+    await change(true).waitFor({timeout:20000});
+    await change(true).getByTestId('git-diff-button').click();
+    await panel.getByTestId('git-diff').getByText('+hello from the host').waitFor({timeout:20000});
+
+    // Commit with an author for this commit; the host has no identity of its own here.
+    await panel.getByTestId('git-message').fill('add hello.txt');
+    await panel.locator('summary').click();
+    await panel.getByTestId('git-author-name').fill('Panel Tester');
+    await panel.getByTestId('git-author-email').fill('panel@example.test');
+    await panel.getByTestId('git-commit').click();
+    await panel.locator('[data-testid=git-log-entry]',{hasText:'add hello.txt'}).waitFor({timeout:30000});
+    const log=await dsh.rpc('git.log',{workspace_id:(await dsh.rpc('workspace.list',{}))[0].workspace_id});
+    assert.deepEqual(log.commits.map(commit=>[commit.subject,commit.author]),[['add hello.txt','Panel Tester']]);
+
+    // Discarding asks first (accepted here) and restores the file on the host.
+    writeFileSync(join(root,'hello.txt'),'hello from the host\nan unwanted line\n');
+    await change(false).waitFor({timeout:20000});
+    await change(false).getByTestId('git-discard').click();
+    await change(false).waitFor({state:'detached',timeout:20000});
+    assert.equal(readFileSync(join(root,'hello.txt'),'utf8'),'hello from the host\n');
+
+    // Branches.
+    await panel.getByTestId('git-new-branch').fill('feature/panel');
+    await panel.getByTestId('git-create-branch').click();
+    await page.waitForFunction(()=>document.querySelector('[data-testid=git-switch]')?.value==='feature/panel',null,{timeout:20000});
+    await panel.getByTestId('git-switch').selectOption('main');
+    await page.waitForFunction(()=>document.querySelector('[data-testid=git-switch]')?.value==='main',null,{timeout:20000});
+    assert.equal(readFileSync(join(root,'.git/HEAD'),'utf8').trim(),'ref: refs/heads/main');
+
+    // A refused action is explained where the person is looking.
+    await panel.getByTestId('git-new-branch').fill('--detach');
+    await panel.getByTestId('git-create-branch').click();
+    await panel.getByTestId('git-error').waitFor({timeout:20000});
+    assert.match(await panel.getByTestId('git-error').textContent(),/invalid-git-ref/);
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
+    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
+    rmSync(root,{recursive:true,force:true});
+  }
+});

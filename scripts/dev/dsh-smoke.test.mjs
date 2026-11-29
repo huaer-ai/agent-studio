@@ -270,6 +270,47 @@ test('dsh\'s native change feed follows a host directory, also for changes nothi
   }
 });
 
+test('the Git operations run on the host: init, status, stage, commit, diff, log and branches',{skip,timeout:600000},async()=>{
+  // The fixture host is this machine, and its project directories sit inside this very checkout: use a directory
+  // outside any repository, opened as a workspace of its own.
+  const {dsh}=state,root=mkdtempSync(join(tmpdir(),'agent-studio-git-e2e-'));
+  const workspace=await dsh.rpc('workspace.create',{host_id:state.host_id,root,name:'git-e2e'});
+  const id=workspace.workspace_id;
+  const git=(method,args={})=>dsh.rpc(`git.${method}`,{workspace_id:id,...args});
+  try {
+    assert.deepEqual(await git('status'),{repository:false},'a directory that is not a repository says so');
+    const initial=await git('init');
+    assert.equal(initial.repository,true);
+    assert.ok(existsSync(join(root,'.git')),'the repository was created on the host');
+    writeFileSync(join(root,'g1.txt'),'first\n');
+    assert.deepEqual((await git('status')).entries.filter(entry=>entry.path==='g1.txt').map(entry=>entry.kind),['untracked']);
+    assert.ok((await git('diff',{path:'g1.txt',untracked:true})).text.includes('+first'));
+    const staged=await git('stage',{paths:['g1.txt']});
+    assert.deepEqual(staged.entries.filter(entry=>entry.path==='g1.txt').map(entry=>[entry.kind,entry.staged]),[['added',true]]);
+    // A host without a git identity says so; the person can give one for the commit.
+    const committed=await git('commit',{message:'first commit',identity:{name:'E2E',email:'e2e@example.test'}});
+    assert.equal(committed.commit.subject,'first commit');
+    assert.equal(committed.commit.author,'E2E');
+    writeFileSync(join(root,'g1.txt'),'first\nsecond\n');
+    assert.ok((await git('diff',{path:'g1.txt'})).text.includes('+second'));
+    await assert.rejects(git('discard',{paths:['g1.txt']}),error=>error.code==='agent-studio/confirmation-required');
+    assert.equal(readFileSync(join(root,'g1.txt'),'utf8'),'first\nsecond\n','nothing is discarded without confirmation');
+    await git('discard',{paths:['g1.txt'],confirm:true});
+    assert.equal(readFileSync(join(root,'g1.txt'),'utf8'),'first\n');
+    const created=await git('switch',{branch:'e2e-branch',create:true});
+    assert.equal(created.branch.head,'e2e-branch');
+    assert.deepEqual((await git('branches')).branches.map(branch=>branch.name).sort(),['e2e-branch','main']);
+    assert.equal((await git('log')).commits.length,1);
+    // A path outside the workspace and an option-looking branch are refused before anything runs.
+    await assert.rejects(git('stage',{paths:['../x']}),error=>error.code==='agent-studio/invalid-git-path');
+    await assert.rejects(git('switch',{branch:'--detach'}),error=>error.code==='agent-studio/invalid-git-ref');
+    assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty');
+  } finally {
+    await dsh.rpc('workspace.remove',{workspace_id:id}).catch(()=>{});
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0];
   const first=await state.dsh.stop();

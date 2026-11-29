@@ -18,6 +18,7 @@ import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeSess
 import {routePresentation} from './router/presentation.mjs';
 import {createActs} from './router/agent-act.mjs';
 import {installShims} from './shims.mjs';
+import {WorkspaceGit} from './git/host-git.mjs';
 import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
 export const name='agent-studio';
@@ -86,6 +87,9 @@ export async function apply(ctx,config={}) {
   ctx.logger.info('agent-studio: %d workspace(s) reconnecting',started.workspaces);
 
   const diagnosticSessions=new Map(),diagnosticWatches=new Map();
+  const git=new WorkspaceGit(router);
+  // The Git panel's operations: one service per serving workspace, all on the host, all fail closed.
+  const gitOf=(principal,input)=>git.for(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
   const principalOf=peer=>{requireThat(peer?.principal?.kind==='owner','unauthorized');return store.principal;};
 
   async function dispatch(method,input,signal,principal) {
@@ -114,7 +118,26 @@ export async function apply(ctx,config={}) {
       case 'workspace.get': fields(input,['workspace_id'],['workspace_id']);return workspaces.get(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
+        git.forget(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
+      case 'git.status': fields(input,['workspace_id'],['workspace_id']);return gitOf(principal,input).status(signal);
+      case 'git.diff': fields(input,['workspace_id','path','staged','untracked'],['workspace_id','path']);
+        return gitOf(principal,input).diff({path:input.path,staged:input.staged===true,untracked:input.untracked===true},signal);
+      case 'git.log': fields(input,['workspace_id','limit','ref'],['workspace_id']);return gitOf(principal,input).log({limit:input.limit,ref:input.ref},signal);
+      case 'git.branches': fields(input,['workspace_id'],['workspace_id']);return gitOf(principal,input).branches(signal);
+      case 'git.stage': case 'git.unstage': case 'git.discard': case 'git.commit': case 'git.switch': case 'git.init': {
+        fields(input,['workspace_id','paths','confirm','message','amend','identity','branch','create'],['workspace_id']);
+        const service=gitOf(principal,input),operation=method.slice(4);
+        const result=operation==='stage'?await service.stage(input.paths,signal)
+          :operation==='unstage'?await service.unstage(input.paths,signal)
+          :operation==='discard'?await service.discard({paths:input.paths,confirm:input.confirm},signal)
+          :operation==='commit'?await service.commit({message:input.message,amend:input.amend===true,identity:input.identity},signal)
+          :operation==='switch'?await service.switchBranch({branch:input.branch,create:input.create===true},signal)
+          :await service.init(signal);
+        // What changed is audited, never the content: counts and names of branches, the length of a message.
+        store.audit(principal,method,input.workspace_id,'done',{paths:Array.isArray(input.paths)?input.paths.length:undefined,branch:input.branch,message_length:typeof input.message==='string'?input.message.length:undefined});
+        return result;
+      }
       case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': case 'diag.search': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');

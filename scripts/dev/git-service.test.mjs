@@ -1,0 +1,292 @@
+// The Git service against REAL git in temporary repositories: what it reports and does, and that a
+// repository's own configuration, hooks and file names cannot make it run anything or mean anything else.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile,spawnSync} from 'node:child_process';
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
+import {GitService,LIMITS,literalPath,parseLog,parseStatus} from '../../packages/dsh-agent-studio/git/git-service.mjs';
+
+const hasGit=spawnSync('git',['--version']).status===0;
+const skip=hasGit?false:'git is not installed';
+const exec=promisify(execFile);
+
+// A throwaway home so no developer or CI configuration decides anything.
+const home=mkdtempSync(join(tmpdir(),'agent-studio-git-home-'));
+test.after(()=>rmSync(home,{recursive:true,force:true}));
+const identity={GIT_AUTHOR_NAME:'Tester',GIT_AUTHOR_EMAIL:'tester@example.test',GIT_COMMITTER_NAME:'Tester',GIT_COMMITTER_EMAIL:'tester@example.test'};
+const environment=(extra={})=>({PATH:process.env.PATH,HOME:home,XDG_CONFIG_HOME:join(home,'xdg'),...extra});
+
+/** What production supplies from the host: run one command, bounded. */
+const run=(withIdentity=true)=>async(argv,{cwd,env={},maxBytes})=>{
+  try {
+    const {stdout,stderr}=await exec(argv[0],argv.slice(1),{cwd,env:environment({...(withIdentity?identity:{}),...env}),maxBuffer:maxBytes+1,encoding:'utf8'});
+    return {exitCode:0,stdout,stderr,truncated:false};
+  } catch(error) {
+    if(error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return {exitCode:0,stdout:String(error.stdout).slice(0,maxBytes),stderr:'',truncated:true};
+    return {exitCode:typeof error.code==='number'?error.code:-1,stdout:String(error.stdout ?? ''),stderr:String(error.stderr ?? error.message),truncated:false};
+  }
+};
+const git=(cwd,...args)=>spawnSync('git',args,{cwd,env:environment(identity),encoding:'utf8'});
+function repo(files={}) {
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-git-'));
+  git(root,'init','-q','-b','main');
+  for(const [name,content] of Object.entries(files)) {mkdirSync(join(root,name,'..'),{recursive:true});writeFileSync(join(root,name),content);}
+  return root;
+}
+const committed=(files)=>{const root=repo(files);git(root,'add','-A');git(root,'commit','-q','-m','first');return root;};
+const service=(root,withIdentity=true)=>new GitService({run:run(withIdentity),root});
+const paths=status=>status.entries.map(entry=>`${entry.index}${entry.worktree} ${entry.path}`);
+
+test('parsing: porcelain v2 entries and log records',()=>{
+  const status=parseStatus(['# branch.oid abc','# branch.head main','# branch.upstream origin/main','# branch.ab +2 -1',
+    '1 .M N... 100644 100644 100644 a b sub/a.txt','1 A. N... 000000 100644 100644 0 b new file.txt',
+    '2 R. N... 100644 100644 100644 a b R100 renamed.txt','old.txt','u UU N... 1 2 3 4 a b c conflict.txt','? untracked.txt',''].join('\0'));
+  assert.deepEqual(status.branch,{head:'main',oid:'abc',upstream:'origin/main',ahead:2,behind:1,detached:false});
+  assert.deepEqual(status.entries.map(entry=>[entry.path,entry.kind,entry.staged,entry.unstaged,entry.orig]),[
+    ['conflict.txt','conflicted',false,true,undefined],['new file.txt','added',true,false,undefined],
+    ['renamed.txt','renamed',true,false,'old.txt'],['sub/a.txt','modified',false,true,undefined],['untracked.txt','untracked',false,true,undefined]]);
+  const inside=parseStatus('1 .M N... 100644 100644 100644 a b sub/a.txt\0?  outside.txt\0','sub/');
+  assert.deepEqual(inside.entries.map(entry=>entry.path),['a.txt'],'paths are relative to a workspace that is a subdirectory, and others are left out');
+  assert.deepEqual(parseStatus('# branch.oid (initial)\0# branch.head (detached)\0').branch,{head:'(detached)',oid:null,upstream:null,ahead:0,behind:0,detached:true});
+  const commits=parseLog('a1\x1fa\x1fAnn\x1fa@x\x1f2026-01-01T00:00:00+00:00\x1fp1 p2\x1fHEAD -> main, tag: v1\x1fsubject here\x1e\nb2\x1fb\x1fBob\x1fb@x\x1f2026-01-02T00:00:00+00:00\x1f\x1f\x1fsecond\x1e');
+  assert.deepEqual(commits.map(commit=>[commit.short,commit.parents,commit.refs,commit.subject]),[['a',['p1','p2'],['HEAD -> main','tag: v1'],'subject here'],['b',[],[],'second']]);
+});
+
+test('paths are plain relative paths inside the workspace',()=>{
+  for(const ok of ['a.txt','dir/b.txt','--help','-x','*','a b/c','dir/','.hidden','ünï.txt',':(top)x']) assert.equal(literalPath(ok),ok.replace(/^\.\//,''));
+  assert.equal(literalPath('./a/../b.txt'),'b.txt');
+  for(const bad of ['','/etc/passwd','..','../x','a/../../x','.','./','a\nb','a\0b',5,undefined,'x'.repeat(5000)]) assert.throws(()=>literalPath(bad),{code:'invalid-git-path'},String(bad).slice(0,20));
+});
+
+test('outside a repository there is nothing to show, and init makes one',{skip},async()=>{
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-git-none-'));
+  try {
+    const git_=service(root);
+    assert.deepEqual(await git_.status(),{repository:false});
+    await assert.rejects(git_.stage(['a.txt']),{code:'git-failed'});
+    const created=await git_.init();
+    assert.equal(created.repository,true);
+    assert.equal(created.branch.head,'main');
+    await assert.rejects(git_.init(),{code:'already-a-repository'});
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('status reports staged, unstaged, untracked, deleted and conflicted paths with the branch',{skip},async()=>{
+  const root=committed({'a.txt':'one\n','b.txt':'two\n','dir/c.txt':'three\n','gone.txt':'bye\n'});
+  try {
+    writeFileSync(join(root,'a.txt'),'one changed\n');
+    writeFileSync(join(root,'b.txt'),'two changed\n');git(root,'add','b.txt');writeFileSync(join(root,'b.txt'),'two changed again\n');
+    rmSync(join(root,'gone.txt'));
+    writeFileSync(join(root,'new file.txt'),'x\n');mkdirSync(join(root,'newdir'));writeFileSync(join(root,'newdir/y.txt'),'y\n');
+    const status=await service(root).status();
+    assert.equal(status.repository,true);
+    assert.equal(status.branch.head,'main');
+    assert.deepEqual(paths(status),['.M a.txt','MM b.txt','.D gone.txt','.? new file.txt','.? newdir/']);
+    assert.equal(status.entries.find(entry=>entry.path==='b.txt').staged,true);
+    assert.equal(status.entries.find(entry=>entry.path==='b.txt').unstaged,true);
+    // Conflicts.
+    git(root,'checkout','-q','-b','side');writeFileSync(join(root,'dir/c.txt'),'side\n');git(root,'commit','-qam','side');
+    git(root,'checkout','-q','main');git(root,'checkout','-q','--','.');writeFileSync(join(root,'dir/c.txt'),'main\n');git(root,'commit','-qam','main');
+    git(root,'merge','side');
+    const conflicted=await service(root).status();
+    assert.equal(conflicted.entries.find(entry=>entry.path==='dir/c.txt').kind,'conflicted');
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('a fresh repository, a detached head and an upstream are described correctly',{skip},async()=>{
+  const fresh=repo();
+  const remote=mkdtempSync(join(tmpdir(),'agent-studio-git-remote-'));
+  try {
+    const empty=await service(fresh).status();
+    assert.equal(empty.branch.oid,null,'no commit yet');
+    assert.deepEqual((await service(fresh).log()).commits,[],'and an empty history, not an error');
+    writeFileSync(join(fresh,'a.txt'),'a\n');git(fresh,'add','a.txt');git(fresh,'commit','-qm','one');
+    git(remote,'init','-q','--bare','-b','main');
+    git(fresh,'remote','add','origin',remote);git(fresh,'push','-q','-u','origin','main');
+    writeFileSync(join(fresh,'b.txt'),'b\n');git(fresh,'add','b.txt');git(fresh,'commit','-qm','two');
+    const ahead=await service(fresh).status();
+    assert.deepEqual([ahead.branch.upstream,ahead.branch.ahead,ahead.branch.behind],['origin/main',1,0]);
+    git(fresh,'checkout','-q','--detach','HEAD~1');
+    const detached=await service(fresh).status();
+    assert.equal(detached.branch.detached,true);
+    const branches=(await service(fresh).branches()).branches;
+    assert.ok(branches.some(branch=>branch.name==='main' && !branch.remote && branch.upstream==='origin/main'));
+    assert.ok(branches.some(branch=>branch.name==='origin/main' && branch.remote));
+    assert.ok(!branches.some(branch=>branch.name.endsWith('/HEAD')));
+  } finally {rmSync(fresh,{recursive:true,force:true});rmSync(remote,{recursive:true,force:true});}
+});
+
+test('diffs: unstaged, staged, untracked, binary and oversized, for odd names too',{skip},async()=>{
+  const root=committed({'a.txt':'one\ntwo\nthree\n','dir with space/ü.txt':'x\n'});
+  try {
+    writeFileSync(join(root,'a.txt'),'one\nTWO\nthree\n');
+    const unstaged=await service(root).diff({path:'a.txt'});
+    assert.match(unstaged.text,/^diff --git a\/a.txt b\/a.txt/m);
+    assert.match(unstaged.text,/^-two$/m);assert.match(unstaged.text,/^\+TWO$/m);
+    assert.equal((await service(root).diff({path:'a.txt',staged:true})).text,'','nothing is staged yet');
+    git(root,'add','a.txt');
+    assert.match((await service(root).diff({path:'a.txt',staged:true})).text,/^\+TWO$/m);
+    writeFileSync(join(root,'dir with space/ü.txt'),'changed\n');
+    assert.match((await service(root).diff({path:'dir with space/ü.txt'})).text,/^\+changed$/m);
+    writeFileSync(join(root,'fresh.txt'),'brand new\n');
+    const untracked=await service(root).diff({path:'fresh.txt',untracked:true});
+    assert.match(untracked.text,/^\+brand new$/m,'an untracked file is shown as entirely added');
+    writeFileSync(join(root,'bin.dat'),Buffer.from([0,1,2,3,0,255]));git(root,'add','bin.dat');
+    assert.match((await service(root).diff({path:'bin.dat',staged:true})).text,/Binary files/);
+    writeFileSync(join(root,'huge.txt'),'line of text\n'.repeat(200000));
+    const huge=await service(root).diff({path:'huge.txt',untracked:true});
+    assert.equal(huge.truncated,true);
+    assert.ok(huge.text.length<=LIMITS.diff+1);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('log lists commits newest first with their refs, and refuses a made-up ref',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'});
+  try {
+    for(const word of ['two','three']) {writeFileSync(join(root,'a.txt'),`${word}\n`);git(root,'commit','-qam',`commit ${word}`);}
+    git(root,'tag','v1');
+    const {commits}=await service(root).log({limit:2});
+    assert.deepEqual(commits.map(commit=>commit.subject),['commit three','commit two']);
+    assert.ok(commits[0].refs.some(ref=>/main/.test(ref)) && commits[0].refs.some(ref=>/v1/.test(ref)));
+    assert.equal(commits[0].author,'Tester');assert.equal(commits[0].parents.length,1);
+    assert.match(commits[0].date,/^\d{4}-\d\d-\d\dT/);
+    assert.equal((await service(root).log({limit:1,ref:'v1'})).commits.length,1);
+    await assert.rejects(service(root).log({ref:'no-such-branch'}),{code:'git-failed'});
+    await assert.rejects(service(root).log({ref:'--all'}),{code:'invalid-git-ref'});
+    await assert.rejects(service(root).log({limit:0}),{code:'invalid-git-limit'});
+    await assert.rejects(service(root).log({limit:LIMITS.log+1}),{code:'invalid-git-limit'});
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('stage, unstage, discard, commit and switch do exactly what they say',{skip},async()=>{
+  const root=committed({'a.txt':'one\n','b.txt':'two\n'});
+  try {
+    const git_=service(root);
+    writeFileSync(join(root,'a.txt'),'one!\n');writeFileSync(join(root,'b.txt'),'two!\n');writeFileSync(join(root,'c.txt'),'new\n');
+    let status=await git_.stage(['a.txt','c.txt']);
+    assert.deepEqual(paths(status),['M. a.txt','.M b.txt','A. c.txt']);
+    status=await git_.unstage(['c.txt']);
+    assert.deepEqual(paths(status),['M. a.txt','.M b.txt','.? c.txt']);
+    await assert.rejects(git_.discard({paths:['b.txt']}),{code:'confirmation-required'});
+    assert.equal(readFileSync(join(root,'b.txt'),'utf8'),'two!\n','nothing was discarded without confirmation');
+    status=await git_.discard({paths:['b.txt','c.txt'],confirm:true});
+    assert.deepEqual(paths(status),['M. a.txt']);
+    assert.equal(readFileSync(join(root,'b.txt'),'utf8'),'two\n');assert.equal(existsSync(join(root,'c.txt')),false,'an untracked file is deleted, a tracked one restored');
+    const committed_=await git_.commit({message:'update a'});
+    assert.equal(committed_.commit.subject,'update a');
+    assert.deepEqual((await git_.status()).entries,[]);
+    await assert.rejects(git_.commit({message:'nothing to commit'}),error=>error.code==='git-failed');
+    await assert.rejects(git_.commit({message:'   '}),{code:'invalid-commit-message'});
+    await assert.rejects(git_.commit({message:'x'.repeat(LIMITS.message+1)}),{code:'invalid-commit-message'});
+    writeFileSync(join(root,'a.txt'),'amended\n');await git_.stage(['a.txt']);
+    assert.equal((await git_.commit({message:'update a, amended',amend:true})).commit.subject,'update a, amended');
+    assert.equal((await git_.log()).commits.length,2,'an amend replaces the last commit');
+    // Branches.
+    const created=await git_.switchBranch({branch:'feature/x',create:true});
+    assert.equal(created.branch.head,'feature/x');
+    assert.equal((await git_.switchBranch({branch:'main'})).branch.head,'main');
+    await assert.rejects(git_.switchBranch({branch:'nope'}),{code:'git-failed'});
+    for(const bad of ['--detach','-c','a b','../x','','x'.repeat(300)]) await assert.rejects(git_.switchBranch({branch:bad,create:true}),{code:'invalid-git-ref'},bad);
+    await assert.rejects(git_.switchBranch({branch:'bad..name',create:true}),{code:'git-failed'});
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('committing needs an identity, which can be given for that one commit',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'});
+  try {
+    writeFileSync(join(root,'a.txt'),'2\n');
+    const anonymous=service(root,false);
+    await anonymous.stage(['a.txt']);
+    await assert.rejects(anonymous.commit({message:'no identity'}),error=>error.code==='git-failed' && /identity|user\.(name|email)|unable to auto-detect/i.test(error.message));
+    const result=await anonymous.commit({message:'with identity',identity:{name:'Someone Else',email:'else@example.test'}});
+    assert.equal(result.commit.author,'Someone Else');
+    for(const bad of [{name:'',email:'x@y'},{name:'N',email:'has space@y'},{name:'N\nM',email:'a@b'},{name:'N'},null]) {
+      writeFileSync(join(root,'a.txt'),`${Math.random()}\n`);await anonymous.stage(['a.txt']);
+      await assert.rejects(anonymous.commit({message:'x',identity:bad}),{code:'invalid-git-identity'});
+    }
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('file names that look like options, pathspecs or traversal are only ever file names',{skip},async()=>{
+  const root=committed({'seed.txt':'s\n'});
+  try {
+    const git_=service(root),odd=['--help','-x','*','?.txt',':(top)y','a b.txt','--exec=touch evil'];
+    for(const name of odd) writeFileSync(join(root,name),`${name}\n`);
+    writeFileSync(join(root,'other.txt'),'must not be swept up by the glob\n');
+    const staged=await git_.stage(['*']);
+    assert.deepEqual(paths(staged).filter(line=>line.startsWith('A.')).map(line=>line.slice(3)),['*'],'`*` stages the file called *, not everything');
+    await git_.stage(odd);
+    assert.deepEqual(paths(await git_.status()).filter(line=>line.startsWith('A.')).length,odd.length);
+    assert.ok(!existsSync(join(root,'evil')));
+    await git_.unstage(['--help','-x']);
+    const after=paths(await git_.status());
+    assert.ok(after.includes('.? --help') && after.includes('.? -x'));
+    assert.match((await git_.diff({path:'--help',untracked:true})).text,/^\+--help$/m);
+    await assert.rejects(git_.stage(['../outside']),{code:'invalid-git-path'});
+    await assert.rejects(git_.stage(['/etc/passwd']),{code:'invalid-git-path'});
+    await assert.rejects(git_.stage([]),{code:'invalid-git-path'});
+    await assert.rejects(git_.stage(Array.from({length:LIMITS.paths+1},(_,index)=>`f${index}`)),{code:'invalid-git-path'});
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('a repository\'s hooks, external diff and textconv programs never run',{skip},async()=>{
+  const root=committed({'a.txt':'one\n','b.txt':'two\n'});
+  const marker=join(root,'..',`marker-${Date.now()}`);
+  try {
+    for(const hook of ['pre-commit','commit-msg','post-commit','pre-push','post-checkout','post-merge','prepare-commit-msg']) {
+      writeFileSync(join(root,'.git/hooks',hook),`#!/bin/sh\ntouch ${marker}\n`);chmodSync(join(root,'.git/hooks',hook),0o755);
+    }
+    writeFileSync(join(root,'.gitattributes'),'*.txt diff=evil\n');
+    git(root,'config','diff.evil.textconv',`sh -c 'touch ${marker}; cat "$0"'`);
+    git(root,'config','diff.external',`sh -c 'touch ${marker}'`);
+    git(root,'config','core.fsmonitor',`touch ${marker}; echo`);
+    git(root,'config','core.pager',`touch ${marker}; cat`);
+    const git_=service(root);
+    writeFileSync(join(root,'a.txt'),'one changed\n');
+    await git_.status();
+    await git_.diff({path:'a.txt'});
+    await git_.stage(['a.txt']);
+    await git_.diff({path:'a.txt',staged:true});
+    await git_.commit({message:'hooks must not run'});
+    await git_.switchBranch({branch:'other',create:true});
+    await git_.switchBranch({branch:'main'});
+    await git_.log();await git_.branches();
+    assert.equal(existsSync(marker),false,'nothing the repository configured was executed');
+    // The same repository does run them when git is used directly: the protection is ours.
+    git(root,'commit','--allow-empty','-qm','direct');
+    assert.equal(existsSync(marker),true,'the hooks are real, so the check above means something');
+  } finally {rmSync(root,{recursive:true,force:true});rmSync(marker,{force:true});}
+});
+
+test('a workspace that is a subdirectory of a repository sees and changes only its own part',{skip},async()=>{
+  const top=committed({'outer.txt':'o\n','pkg/inner.txt':'i\n','pkg/deep/x.txt':'x\n'});
+  try {
+    const root=join(top,'pkg');
+    writeFileSync(join(top,'outer.txt'),'o changed\n');writeFileSync(join(root,'inner.txt'),'i changed\n');writeFileSync(join(root,'deep/new.txt'),'n\n');
+    const git_=service(root);
+    const status=await git_.status();
+    assert.equal(status.toplevel,top.replace(/\/$/,''));
+    assert.deepEqual(paths(status),['.M inner.txt','.? deep/new.txt'].sort(),'paths are relative to the workspace and outer.txt is not listed');
+    const staged=await git_.stage(['inner.txt']);
+    assert.deepEqual(paths(staged),['.? deep/new.txt','M. inner.txt'].sort());
+    assert.equal(paths(await service(top).status()).includes('.M outer.txt'),true,'the file outside was untouched');
+    assert.match((await git_.diff({path:'inner.txt',staged:true})).text,/\+i changed/);
+  } finally {rmSync(top,{recursive:true,force:true});}
+});
+
+test('writes queue behind each other so the index lock is never contended',{skip},async()=>{
+  const root=committed({'seed.txt':'s\n'});
+  try {
+    const git_=service(root),names=Array.from({length:12},(_,index)=>`file-${index}.txt`);
+    for(const name of names) writeFileSync(join(root,name),`${name}\n`);
+    const results=await Promise.allSettled(names.map(name=>git_.stage([name])));
+    assert.deepEqual(results.map(result=>result.status),names.map(()=>'fulfilled'),results.filter(result=>result.status==='rejected').map(result=>result.reason.message).join('; '));
+    assert.equal(paths(await git_.status()).filter(line=>line.startsWith('A.')).length,12);
+    // One failed write does not poison the queue.
+    await assert.rejects(git_.commit({message:'x',identity:{name:'',email:''}}));
+    assert.equal((await git_.commit({message:'all of them'})).commit.subject,'all of them');
+  } finally {rmSync(root,{recursive:true,force:true});}
+});

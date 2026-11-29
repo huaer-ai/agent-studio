@@ -45,7 +45,7 @@ const HOST_CLIS=new Set(['claude','codex']);
  * with its PATH as the fallback.
  */
 export function executablesFromTools(tools={}) {
-  return {rg:tools.rg || 'rg',claude:tools.claude || 'claude',codex:tools.codex || 'codex'};
+  return {rg:tools.rg || 'rg',git:tools.git || 'git',claude:tools.claude || 'claude',codex:tools.codex || 'codex'};
 }
 
 /** Map central-only absolute executables to the environment's own (resolved on its PATH). */
