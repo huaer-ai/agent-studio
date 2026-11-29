@@ -7,7 +7,7 @@
 // budgets in docs/09-workspace-data-plane.md section 2.
 //
 //   node scripts/bench/workspace-latency.mjs [--rtt 0,30,100,200] [--iterations 20]
-//        [--json out.json] [--check-round-trips] [--check-p95 [op,op,...]] [--no-accelerate]
+//        [--json out.json] [--check-round-trips] [--check-p95 [op,op,...]] [--no-accelerate] [--no-resident-search]
 //
 // --check-round-trips fails when an operation needs more round trips than its
 // ceiling (a structural property, immune to runner noise; this is the CI gate).
@@ -15,6 +15,7 @@
 // the listed ones); use it on dedicated hardware, because shared CI disks add
 // fsync outliers of hundreds of milliseconds even at 0ms RTT.
 // --no-accelerate measures the unoptimized native call pattern.
+// --no-resident-search measures file search through the official subprocess spawn alone (no resident host worker).
 //
 // Needs scripts/ci/ssh-host-fixture.sh (host-1) and scripts/ci/setup-deps.sh.
 // Latency comes from a user-space delay proxy, so no netem, root or sudo.
@@ -26,6 +27,7 @@ import {fileURLToPath} from 'node:url';
 import {startDelayProxy} from './delay-proxy.mjs';
 import {localHelperDigest,provisionHelper,openSshEnvironment} from '../../packages/dsh-agent-studio/hosts/ssh-host.mjs';
 import {SessionRouter,routeWorkspaceFiles} from '../../packages/dsh-agent-studio/router/session-router.mjs';
+import {ResidentSearch} from '../../packages/dsh-agent-studio/router/search-worker.mjs';
 
 const REPO=fileURLToPath(new URL('../../',import.meta.url));
 const args=process.argv.slice(2);
@@ -38,6 +40,7 @@ const checkValue=checkAt>=0 && args[checkAt+1] && !args[checkAt+1].startsWith('-
 const check=checkAt<0?undefined:new Set(checkValue?checkValue.split(','):[]);
 const checkRoundTrips=args.includes('--check-round-trips');
 const accelerate=!args.includes('--no-accelerate');
+const resident=!args.includes('--no-resident-search');
 if(rtts.some(value=>!Number.isInteger(value) || value<0 || value%2) || !(iterations>=3)) {
   console.error('--rtt takes even non-negative integers (ms); --iterations >= 3');process.exit(2);
 }
@@ -47,7 +50,8 @@ if(rtts.some(value=>!Number.isInteger(value) || value<0 || value%2) || !(iterati
 const BUDGETS={list:30,stat:30,read:30,save:30,search:100};
 // Round-trip ceilings (p50-derived, at RTT > 0). Current measured values plus
 // slack for ssh framing; V-103 lowers read, search and spawn.
-const MAX_ROUND_TRIPS={list:1.3,stat:1.3,save:1.3,read:2.3,search:7.5,spawn:6.5};
+// File search is one round trip plus the search itself through the resident worker, about seven through the official spawn.
+const MAX_ROUND_TRIPS={list:1.3,stat:1.3,save:1.3,read:2.3,search:resident?3:7.5,spawn:6.5};
 
 const fixturePath=process.env.AGENT_STUDIO_SSH_FIXTURE ?? join(REPO,'.fixtures/ssh/fixture.json');
 const modules=process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO,'.deps/ssh/node_modules');
@@ -98,7 +102,9 @@ for(const rtt of rtts) {
   const alias=`bench-rtt-${rtt}`;writeConfig([[alias,proxy.port]]);
   let environment;
   const connect=await time(async()=>{environment=await openSshEnvironment({alias,workspace:root,modules,helper});});
-  router.bind('bench',{key:`bench-${rtt}`,root,anchor,fs:environment.fs,subprocess:environment.subprocess,accelerate});
+  const search=resident?new ResidentSearch({subprocess:environment.subprocess,node:helper.node ?? process.execPath,cwd:root}):undefined;
+  if(search && !await search.warm()) throw new Error('the resident search worker did not start');
+  router.bind('bench',{key:`bench-${rtt}`,root,anchor,fs:environment.fs,subprocess:environment.subprocess,search,accelerate});
   const scope={sessionId:'bench',workspaceRoot:anchor};
   const fsTarget=await environment.fs.resolve('a.txt',{cwd:root});
   const ops={
@@ -126,7 +132,7 @@ for(const rtt of rtts) {
     }
     row.ops[name]={p50:round(percentile(samples,50)),p95:round(percentile(samples,95))};
   }
-  await environment.close();await proxy.close();
+  search?.close();await environment.close();await proxy.close();
   results.push(row);
 }
 routing.dispose();

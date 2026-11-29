@@ -67,6 +67,15 @@ test('a real dsh serves a host workspace to a new session through its native fil
   const found=await native(dsh,session_id,'search',{request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
   assert.ok(JSON.stringify(found).includes('b.txt'),'search ran on the host');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor never holds project files');
+  // The search ran through the environment's resident worker once it was up: one small program on the host, ripgrep only.
+  for(let attempt=0;attempt<100;attempt++) {
+    if((await dsh.rpc('diag.search',{})).every(environment=>environment.search==='ready')) break;
+    await sleep(100);
+  }
+  assert.deepEqual(await dsh.rpc('diag.search',{}),[{key:`ws:${workspace.workspace_id}`,search:'ready'}],'the worker is up for the open workspace');
+  assert.equal(searchWorkers().length,1,'and it runs on the host');
+  const again=await native(dsh,session_id,'search',{request:{query:'b.txt',excludedPaths:[],includeHidden:false,respectGitignore:true}});
+  assert.ok(JSON.stringify(again).includes('b.txt'),'a search through the running worker finds the file');
 
   // What a CLI backend plugin (Claude Code, Codex) does: spawn on the HOST service with the session's cwd.
   const spawned=await dsh.rpc('diag.spawn',{cwd:workspace.anchor_path,argv:['/bin/sh','-c','pwd; printf "secret=[%s] lang=[%s]\\n" "$ANTHROPIC_API_KEY" "$LANG"'],
@@ -77,6 +86,15 @@ test('a real dsh serves a host workspace to a new session through its native fil
   assert.equal(line,'secret=[] lang=[C.UTF-8]','central credentials never reach the host');
   assert.doesNotMatch(spawned.stdout,/central-secret/);
 });
+
+// Processes running the resident search worker (its program text is its command line).
+function searchWorkers() {
+  const found=[];
+  for(const pid of readdirSync('/proc').filter(name=>/^\d+$/.test(name))) {
+    try {if(readFileSync(`/proc/${pid}/cmdline`,'utf8').includes('Resident search worker: the half of the program that runs ON the host')) found.push(Number(pid));} catch { /* process gone or not ours */ }
+  }
+  return found;
+}
 
 // Process ids whose working directory is exactly `directory` (what a terminal shell started there looks like).
 function processesIn(directory) {
@@ -136,6 +154,13 @@ test('native tools and the terminal of a session created by dsh itself run on th
   // File tools: relative and host-absolute paths both reach the host, never the central machine.
   assert.match(text(await tool('read',{file_path:'a.txt'})),/bytes on the host/);
   assert.match(text(await tool('read',{file_path:join(root,'a.txt')})),/bytes on the host/);
+  // The grep and glob tools run ripgrep too, through the same resident worker, and see the host's files.
+  const grep=await tool('grep',{pattern:'bytes on the host'});
+  assert.equal(grep.is_error,false,text(grep));
+  assert.ok(text(grep).includes('a.txt'),text(grep));
+  const glob=await tool('glob',{pattern:'**/*.txt'});
+  assert.equal(glob.is_error,false,text(glob));
+  assert.ok(text(glob).includes('a.txt') && text(glob).includes('b.txt'),text(glob));
   const wrote=await tool('write',{file_path:'from-write.txt',content:'via write\n'});
   assert.equal(wrote.is_error,false,text(wrote));
   assert.equal(readFileSync(join(root,'from-write.txt'),'utf8'),'via write\n');
@@ -249,6 +274,8 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
   const host=fixture.hosts[0];
   const first=await state.dsh.stop();
   assert.equal(first.code,0,'SIGTERM unloads the plugin and exits cleanly');
+  for(let attempt=0;attempt<100 && searchWorkers().length>0;attempt++) await sleep(100);
+  assert.deepEqual(searchWorkers(),[],'no search worker outlives the dsh that started it');
   state.dsh=await startDsh({root:state.root,sdk:SDK,modules,env:{AGENT_STUDIO_DIAGNOSTICS:'1'}});
   const {dsh}=state;
   // The inventory survived; the connection reopens in the background.
@@ -260,6 +287,8 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
     await sleep(250);
   }
   assert.equal(current.connection.state,'connected');
+  for(let attempt=0;attempt<100 && searchWorkers().length===0;attempt++) await sleep(100);
+  assert.equal(searchWorkers().length,1,'the reopened workspace gets a new worker');
   const {session_id}=await dsh.rpc('diag.session.create',{workspace_id:state.workspace.workspace_id});
   assert.equal((await native(dsh,session_id,'read',{path:'a.txt',range:{}})).text,'bytes on the host');
   // Removal follows dsh's own rule (a workspace may be deleted while it lists sessions), but
@@ -267,6 +296,8 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
   await assert.rejects(dsh.rpc('host.remove',{host_id:state.host_id}),error=>error.code==='agent-studio/host-has-workspaces');
   await dsh.rpc('workspace.remove',{workspace_id:state.workspace.workspace_id});
   assert.equal(existsSync(state.workspace.anchor_path),false);
+  for(let attempt=0;attempt<100 && searchWorkers().length>0;attempt++) await sleep(100);
+  assert.deepEqual(searchWorkers(),[],'removing the workspace ends its search worker on the host');
   await assert.rejects(native(dsh,session_id,'read',{path:'a.txt',range:{}}),error=>/workspace-removed/.test(error.message));
   // The same holds for native tools: nothing falls back to the central machine.
   const toolSession=await dsh.rpc('diag.tool',{session_id:state.toolSession,name:'bash',args:{description:'must not run',command:'echo ran > should-not-exist.txt'}}).catch(error=>({is_error:true,content:[{text:error.message}]}));

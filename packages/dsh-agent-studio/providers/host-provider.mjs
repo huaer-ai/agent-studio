@@ -10,6 +10,7 @@
 import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat,now} from '../store.mjs';
+import {ResidentSearch} from '../router/search-worker.mjs';
 import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory} from '../hosts/ssh-host.mjs';
 
 export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -35,8 +36,8 @@ export class HostProvider {
    * @param options.store Agent Studio Store (schema >= 11)
    * @param options.modules node_modules directory holding the official dsh SSH packages
    */
-  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory}) {
-    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;
+  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory,residentSearch=true}) {
+    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;this.residentSearch=residentSearch;
     this.environments=new Map();this.listeners=new Set();this.digest=undefined;
   }
   onEvent(listener) {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
@@ -137,8 +138,12 @@ export class HostProvider {
     requireThat(!this.environments.has(key),'environment-already-open');
     const opened=await this.openImpl({alias:row.alias,workspace:root,modules:this.modules,
       helper:{helper:row.helper_path,sha256:row.helper_sha256,node:row.node_path}});
-    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,
-      connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);await opened.close();}};
+    // One resident search worker per open environment (router/search-worker.mjs); it only ever makes ripgrep
+    // runs faster, and a host that cannot run it keeps using the official spawn.
+    const search=this.residentSearch && row.node_path?new ResidentSearch({subprocess:opened.subprocess,node:row.node_path,cwd:root,
+      onEvent:event=>this.emit({type:`search-${event.type}`,key,host_id,message:event.message})}):undefined;
+    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,search,
+      connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);search?.close();await opened.close();}};
     this.environments.set(key,environment);
     opened.lost.then(error=>{
       if(this.environments.get(key)!==environment) return;
@@ -151,7 +156,8 @@ export class HostProvider {
   /** Bind a session to an open environment; connection loss suspends it (fail closed, no fallback). */
   attach(router,sessionId,environment,{anchor,env}={}) {
     router.bind(sessionId,{key:`${environment.key}#${environment.generation}`,root:environment.root,anchor,env,
-      fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox});
+      fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search});
+    environment.search?.warm();
     environment.lost.then(error=>router.suspend(sessionId,error.code));
   }
   async closeHost(host_id) {

@@ -68,7 +68,9 @@ export class SessionRouter {
   prepared(entry,extra) {
     const root=normalizedAbsolute(entry.root,'invalid-route-root');
     // Non-local environments get central-only executables remapped (entry.local opts out).
-    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
+    // Ripgrep runs go through the environment's resident worker when it is up (entry.search); the executables remap
+    // sits outside it, so the worker sees the host's own `rg`.
+    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.search?entry.search.wrap(entry.subprocess):entry.subprocess,entry.executables);
     // Remote environments get round-trip reduction unless explicitly disabled.
     // They also get change observation, which the official SSH file system lacks (./fs-watch.mjs);
     // checks read the raw environment fs so the metadata cache can never make one stale.

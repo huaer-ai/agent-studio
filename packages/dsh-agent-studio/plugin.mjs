@@ -39,7 +39,7 @@ export async function apply(ctx,config={}) {
   for(const stale of ['ready.json','login.url']) rmSync(join(root,stale),{force:true});
 
   const store=new Store(root);
-  const hosts=new HostProvider({store,modules});
+  const hosts=new HostProvider({store,modules,residentSearch:config.residentSearch!==false});
   const router=new SessionRouter();
   const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,
     retry:config.retry ?? {minMs:1000,maxMs:30000},watch:config.watch});
@@ -106,7 +106,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': case 'diag.search': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -138,6 +138,10 @@ export async function apply(ctx,config={}) {
           const batch=await agent.ctx.tools.execute({agent,signal:signal,calls:[{type:'tool-call',id:`diag-${randomUUID()}`,name:input.name,arguments:JSON.stringify(input.args)}]});
           const {result}=batch.results[0];
           return {is_error:result.isError===true,content:result.content,meta:result.meta ?? null,value:result.value ?? null};
+        }
+        if(method==='diag.search') {
+          // The resident search worker of every open environment.
+          return [...hosts.environments.values()].map(environment=>({key:environment.key,search:environment.search?.state ?? 'none'}));
         }
         if(method==='diag.watch.open') {
           // The native change feed of a workspace directory, the way dsh's file tree opens it.
