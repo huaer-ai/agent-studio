@@ -40,6 +40,7 @@ v0.4 的源码（绑定与状态库、本地与远程 provider、helper 通道�
 | [执行计划](docs/08-execution-plan.md) | V5-S 与 M1–M3 的任务、依赖与验收依据 |
 | [工作区数据面设计](docs/09-workspace-data-plane.md) | 侧栏性能根因、按会话路由的数据面、网络优化、时延预算 |
 | [沙箱设计](docs/10-sandbox-design.md) | sandbox-docker 的设计与待决定问题（只有设计，没有实现） |
+| [真机验收清单](docs/11-real-host-acceptance.md) | 一条命令的真机检查（`scripts/real-host-check.mjs`）与需要真实模型、手机的手工步骤 |
 | [前期调研档案](docs/research/README.md) | 平台、插件、IDE 调研与容器实验快照 |
 
 ## 开发
