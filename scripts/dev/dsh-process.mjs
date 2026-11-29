@@ -49,7 +49,7 @@ export async function startDsh({root,sdk,modules,env={}}) {
   rmSync(join(profile,'studio'),{recursive:true,force:true});
   cpSync(join(REPO,'packages/dsh-agent-studio'),join(profile,'studio'),{recursive:true});
   const stateRoot=join(root,'state');
-  writeFileSync(join(profile,'cordis.patch.yml'),PATCH({root:stateRoot,modules,retry:{minMs:100,maxMs:400}}));
+  writeFileSync(join(profile,'cordis.patch.yml'),PATCH({root:stateRoot,modules,retry:{minMs:100,maxMs:400},watch:{intervalMs:200}}));
   // A previous run's readiness files describe a process that no longer exists.
   for(const stale of ['ready.json','login.url']) rmSync(join(root,'state',stale),{force:true});
   const log=join(root,'dsh.log'),logFd=(await import('node:fs')).openSync(log,'a');

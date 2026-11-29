@@ -42,7 +42,7 @@ export async function apply(ctx,config={}) {
   const hosts=new HostProvider({store,modules});
   const router=new SessionRouter();
   const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,
-    retry:config.retry ?? {minMs:1000,maxMs:30000}});
+    retry:config.retry ?? {minMs:1000,maxMs:30000},watch:config.watch});
   const routing=routeWorkspaceFiles(ctx.workspaceFiles,router),spawning=routeHostSubprocess(ctx.subprocess,router);
   // Native tools and the terminal: agent-level routing sits outermost over the cwd-keyed layers.
   // dsh's own initiator names the agent whose loop is running, so the loop's reads (project
@@ -76,7 +76,7 @@ export async function apply(ctx,config={}) {
   const started=await workspaces.reconcile();
   ctx.logger.info('agent-studio: %d workspace(s) reconnecting',started.workspaces);
 
-  const diagnosticSessions=new Map();
+  const diagnosticSessions=new Map(),diagnosticWatches=new Map();
   const principalOf=peer=>{requireThat(peer?.principal?.kind==='owner','unauthorized');return store.principal;};
 
   async function dispatch(method,input,signal,principal) {
@@ -106,7 +106,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -138,6 +138,22 @@ export async function apply(ctx,config={}) {
           const batch=await agent.ctx.tools.execute({agent,signal:signal,calls:[{type:'tool-call',id:`diag-${randomUUID()}`,name:input.name,arguments:JSON.stringify(input.args)}]});
           const {result}=batch.results[0];
           return {is_error:result.isError===true,content:result.content,meta:result.meta ?? null,value:result.value ?? null};
+        }
+        if(method==='diag.watch.open') {
+          // The native change feed of a workspace directory, the way dsh's file tree opens it.
+          fields(input,['workspace_id','path'],['workspace_id']);
+          const workspace=workspaces.get(principal,text(input.workspace_id,'workspace_id'));
+          const controller=new AbortController(),frames=[],watch_id=randomUUID();
+          const feed=ctx.workspaceFiles.changes({sessionId:`diag-${watch_id}`,workspaceRoot:workspace.anchor_path},input.path ?? '.',controller.signal);
+          void (async()=>{try {for await (const frame of feed) frames.push(frame);} catch(error) {frames.push({kind:'error',message:String(error?.message ?? error)});}})();
+          diagnosticWatches.set(watch_id,{controller,frames});
+          return {watch_id};
+        }
+        if(method==='diag.watch.frames') {fields(input,['watch_id'],['watch_id']);return {frames:diagnosticWatches.get(input.watch_id)?.frames ?? []};}
+        if(method==='diag.watch.close') {
+          fields(input,['watch_id'],['watch_id']);
+          diagnosticWatches.get(input.watch_id)?.controller.abort();diagnosticWatches.delete(input.watch_id);
+          return {closed:true};
         }
         if(method==='diag.preStep') {
           // One agent-loop step's context admission (project instructions, references), without a model:

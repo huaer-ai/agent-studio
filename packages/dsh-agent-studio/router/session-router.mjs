@@ -25,6 +25,7 @@
 import {posix} from 'node:path';
 import {StudioError} from '../store.mjs';
 import {accelerateFs} from './fs-accelerator.mjs';
+import {withPollingWatch} from './fs-watch.mjs';
 
 export const WORKSPACE_FILE_METHODS=Object.freeze(['read','readBytes','stat','list','search','changes']);
 // Terminal facts and the bash tool's model-friendly output settings; never a credential or a central path.
@@ -69,7 +70,9 @@ export class SessionRouter {
     // Non-local environments get central-only executables remapped (entry.local opts out).
     const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.subprocess,entry.executables);
     // Remote environments get round-trip reduction unless explicitly disabled.
-    const fs=entry.local || entry.accelerate===false?entry.fs:accelerateFs(entry.fs,entry.acceleration);
+    // They also get change observation, which the official SSH file system lacks (./fs-watch.mjs);
+    // checks read the raw environment fs so the metadata cache can never make one stale.
+    const fs=entry.local || entry.accelerate===false?entry.fs:withPollingWatch(accelerateFs(entry.fs,entry.acceleration),{statFs:entry.fs,...entry.watch});
     return Object.freeze({...entry,fs,subprocess,root,env:Object.freeze({...(entry.env??{})}),...extra});
   }
   /** Reject an anchor that equals, contains or lies inside another registered anchor. */

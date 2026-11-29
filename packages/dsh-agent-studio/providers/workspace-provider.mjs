@@ -29,10 +29,11 @@ export class WorkspaceProvider {
    * @param options.registry dsh `ctx.workspaceRegistry` (create/delete)
    * @param options.anchorsRoot private directory holding one anchor per workspace
    * @param options.retry {minMs,maxMs} reconnect backoff after a lost connection
+   * @param options.watch {intervalMs} how often watched files and directories are checked (router/fs-watch.mjs)
    */
-  constructor({store,hosts,router,registry,anchorsRoot,retry={minMs:1000,maxMs:30000},timers={set:setTimeout,clear:clearTimeout}}) {
+  constructor({store,hosts,router,registry,anchorsRoot,retry={minMs:1000,maxMs:30000},watch,timers={set:setTimeout,clear:clearTimeout}}) {
     this.store=store;this.hosts=hosts;this.router=router;this.registry=registry;this.anchorsRoot=anchorsRoot;
-    this.retry=retry;this.timers=timers;this.state=new Map();this.connecting=new Map();this.attempts=new Map();this.pending=new Set();this.disposed=false;
+    this.retry=retry;this.watch=watch;this.timers=timers;this.state=new Map();this.connecting=new Map();this.attempts=new Map();this.pending=new Set();this.disposed=false;
     this.unsubscribe=hosts.onEvent(event=>this.onHostEvent(event));
   }
   row(principal,workspace_id) {
@@ -101,7 +102,7 @@ export class WorkspaceProvider {
       requireThat(info?.type==='directory','environment-root-not-directory');
       if(this.disposed || this.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(workspace_id)?.state==='removed') throw new StudioError('workspace-not-found');
       this.router.bindWorkspace(row.anchor_path,{key:`${environment.key}#${environment.generation}`,root:row.remote_root,
-        fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox});
+        fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,watch:this.watch});
       this.setConnection(workspace_id,'connected');
       this.attempts.delete(workspace_id);
       environment.lost.then(error=>this.onLost(workspace_id,environment,error));

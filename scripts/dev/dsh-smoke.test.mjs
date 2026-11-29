@@ -205,6 +205,36 @@ test('project instructions and skills of a workspace session come from the host,
   rmSync(join(root,'AGENTS.md'),{force:true});rmSync(join(root,'.agents'),{recursive:true,force:true});
 });
 
+test('dsh\'s native change feed follows a host directory, also for changes nothing in dsh made',{skip,timeout:600000},async()=>{
+  const host=fixture.hosts[0],{dsh,workspace}=state,root=join(host.workspace,'e2e');
+  const {watch_id}=await dsh.rpc('diag.watch.open',{workspace_id:workspace.workspace_id,path:'.'});
+  const frames=async()=>(await dsh.rpc('diag.watch.frames',{watch_id})).frames;
+  const until=async(predicate,message)=>{
+    let seen=[];
+    for(let attempt=0;attempt<100;attempt++) {seen=await frames();if(predicate(seen)) return seen;await sleep(100);}
+    assert.fail(`${message}; frames: ${JSON.stringify(seen)}`);
+  };
+  try {
+    await until(list=>list.some(frame=>frame.kind==='ready'),'the feed is ready (the host fs accepts a watch)');
+    assert.ok(!(await frames()).some(frame=>frame.kind==='error'),'the watch is supported on a host workspace');
+    const before=(await frames()).length;
+    // Something other than dsh adds an entry on the host: the directory token moves and the feed says so.
+    writeFileSync(join(root,'created-by-someone-else.txt'),'new\n');
+    await until(list=>list.slice(before).some(frame=>frame.kind==='change'),'a file added on the host is reported');
+    // What an agent writes through dsh shows up as well.
+    const mark=(await frames()).length;
+    const session=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
+    const wrote=await dsh.rpc('diag.tool',{session_id:session.sessionId,name:'write',args:{file_path:'written-by-agent.txt',content:'hello\n'}});
+    assert.equal(wrote.is_error,false);
+    await until(list=>list.slice(mark).some(frame=>frame.kind==='change'),'an agent\'s write is reported');
+    const last=(await frames()).filter(frame=>frame.kind==='change').at(-1);
+    assert.equal(last.change.absolutePath,root,'the change names the watched host directory');
+  } finally {
+    await dsh.rpc('diag.watch.close',{watch_id});
+    rmSync(join(root,'created-by-someone-else.txt'),{force:true});rmSync(join(root,'written-by-agent.txt'),{force:true});
+  }
+});
+
 test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0];
   const first=await state.dsh.stop();
