@@ -60,6 +60,20 @@ test('what a profile may contain: known backends, safe variable names, own-names
   bad({backends:{claude:{env:{A:'x'.repeat(4097)}}}},'invalid-profile');
   bad({backends:{claude:{env:{A:7}}}},'invalid-profile');
   bad({backends:{claude:{env:{A:'1'},credentials:{A:'AGENT_STUDIO_A'}}}},'invalid-profile');
+  // A secret typed as a plain value would sit in the database in the clear.
+  for(const [variable,value] of [['ANTHROPIC_AUTH_TOKEN','anything'],['OPENAI_API_KEY','x'],['MY_PASSWORD','x'],['client_secret','x'],['AWS_ACCESS_KEY','x'],['SOME_VAR','sk-ant-api03-abcdefghijklmnop'],['SOME_VAR','ghp_abcdefghijklmnopqrstuvwxyz0123'],
+    ['SOME_VAR','github_pat_11AAAA'],['SOME_VAR','AKIAABCDEFGHIJKLMNOP'],['SOME_VAR','eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0'],['HTTPS_PROXY','http://user:hunter2@proxy.example.test:3128']]) {
+    bad({backends:{claude:{env:{[variable]:value}}}},'secret-in-plain-value');
+  }
+  for(const [variable,value] of [['ANTHROPIC_BASE_URL','https://models.example.test/v1'],['ANTHROPIC_MODEL','team-model'],['HTTPS_PROXY','http://proxy.example.test:3128'],['OAUTH_REDIRECT','x'],['AUTHORS','x'],['KEYBOARD','x'],['OPENAI_ORG_ID','org-1']]) {
+    assert.doesNotThrow(()=>normalizeContent({backends:{claude:{env:{[variable]:value}}}}),`${variable} is fine as a plain value`);
+  }
+  for(const name of ['GCONV_PATH','LOCPATH','HOSTALIASES','MALLOC_TRACE','SSLKEYLOGFILE']) bad({backends:{claude:{env:{[name]:'x'}}}},'invalid-profile-variable');
+  // The package's own configuration is not a credential to hand out, even though it lives in its namespace.
+  for(const ref of ['AGENT_STUDIO_ROOT','AGENT_STUDIO_SSH_MODULES','AGENT_STUDIO_DIAGNOSTICS','AGENT_STUDIO_SDK','AGENT_STUDIO_HELPER_CANDIDATE']) {
+    bad({backends:{claude:{credentials:{TOKEN:ref}}}},'invalid-credential-ref');
+    assert.throws(()=>credentialRef(ref),code('invalid-credential-ref'),ref);
+  }
   for(const ref of ['DEEPSEEK_API_KEY','ANTHROPIC_API_KEY','agent_studio_lower','AGENT_STUDIO_','AGENT_STUDIO_a-b','',7]) bad({backends:{claude:{credentials:{TOKEN:ref}}}},'invalid-credential-ref');
   const many=Object.fromEntries(Array.from({length:33},(_,index)=>[`VAR_${index}`,'x']));
   bad({backends:{claude:{env:many}}},'invalid-profile');

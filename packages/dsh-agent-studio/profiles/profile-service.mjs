@@ -26,8 +26,15 @@ export const LIMITS=Object.freeze({variables:32,value:4096,secret:16384,name:100
 const ENV_NAME=/^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
 // Variables that decide how the host finds or loads programs and libraries, how its shells and git behave, or how
 // this package talks to the host: none of them is a profile's to set.
-const FORBIDDEN_ENV=/^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|PS[1-4]|PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GIT_[A-Z0-9_]*|SSH_[A-Z0-9_]*|DSH_[A-Z0-9_]*|AGENT_STUDIO_[A-Z0-9_]*)$/;
+const FORBIDDEN_ENV=/^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|PS[1-4]|PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|GCONV_PATH|LOCPATH|NLSPATH|TZDIR|HOSTALIASES|MALLOC_[A-Z0-9_]*|SSLKEYLOGFILE|NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GIT_[A-Z0-9_]*|SSH_[A-Z0-9_]*|DSH_[A-Z0-9_]*|AGENT_STUDIO_[A-Z0-9_]*)$/;
 const PLAIN_VALUE=/^[^\u0000-\u0008\u000a-\u001f\u007f]*$/;
+// A plain value is stored in the database in the clear, so what looks like a secret is refused there: the name says it is
+// one (TOKEN, API_KEY, ...), the value has the shape of a well-known token, or a URL carries a password. Secrets belong in
+// credentials. (A heuristic against accidents, not a promise that nothing secret can be typed.)
+const SECRET_NAME=/(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|AUTH|CREDENTIALS?|PRIVATE_?KEY|ACCESS_?KEY)(?:_|$)/i;
+const SECRET_VALUE=/^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
+// This package's own configuration lives in variables of its namespace; they are not credentials to hand out.
+const OWN_CONFIGURATION=/^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
 
 const canonical=value=>Array.isArray(value)?value.map(canonical)
   :value!==null && typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
@@ -49,18 +56,19 @@ export function normalizeContent(input) {
     for(const [variable,value] of Object.entries(env)) {
       requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable),'invalid-profile-variable',`${name}: ${variable.slice(0,60)} cannot be set by a profile`);
       requireThat(typeof value==='string' && value.length<=LIMITS.value && PLAIN_VALUE.test(value),'invalid-profile',`${name}.${variable}: the value must be a short single-line string`);
+      requireThat(!SECRET_NAME.test(variable) && !SECRET_VALUE.test(value),'secret-in-plain-value',`${name}.${variable} looks like a secret: put it in credentials (a reference like AGENT_STUDIO_CLAUDE_TOKEN), not in a plain value`);
     }
     for(const [variable,ref] of Object.entries(credentials)) {
       requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable),'invalid-profile-variable',`${name}: ${variable.slice(0,60)} cannot be set by a profile`);
       requireThat(!Object.hasOwn(env,variable),'invalid-profile',`${name}.${variable} is both a plain value and a credential`);
-      requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref),'invalid-credential-ref',`${name}.${variable}: a reference looks like AGENT_STUDIO_CLAUDE_TOKEN`);
+      requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref) && !OWN_CONFIGURATION.test(ref),'invalid-credential-ref',`${name}.${variable}: a reference looks like AGENT_STUDIO_CLAUDE_TOKEN`);
     }
     if(Object.keys(env).length>0 || Object.keys(credentials).length>0) result[name]={env,credentials};
   }
   return canonical({backends:result});
 }
 
-export const credentialRef=ref=>{requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref),'invalid-credential-ref','a reference looks like AGENT_STUDIO_CLAUDE_TOKEN');return ref;};
+export const credentialRef=ref=>{requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref) && !OWN_CONFIGURATION.test(ref),'invalid-credential-ref','a reference looks like AGENT_STUDIO_CLAUDE_TOKEN');return ref;};
 export const credentialValue=value=>{
   requireThat(typeof value==='string' && value.length>=1 && value.length<=LIMITS.secret && !/[\u0000-\u001f\u007f]/.test(value),'invalid-credential-value','a non-empty single-line value');
   return value;

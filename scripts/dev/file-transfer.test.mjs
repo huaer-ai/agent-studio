@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
-import {chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,symlinkSync,writeFileSync} from 'node:fs';
+import {chmodSync,existsSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,statSync,symlinkSync,writeFileSync} from 'node:fs';
 import {open,readdir,realpath,stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -205,6 +205,26 @@ test('an upload that is cut short, too big, out of order or cancelled leaves not
     for(let tries=0;tries<100 && leftovers(w.root).length>0;tries++) await sleep(20);
     assert.deepEqual(leftovers(w.root),[],'cancelling removes the temporary file');
     for(const name of ['short.bin','long.bin','gap.bin','big.bin','cancelled.bin']) assert.equal(existsSync(join(w.root,name)),false,name);
+  } finally {w.clean();}
+});
+
+test('a destination directory swapped for a link while the data is in flight cannot redirect the file',async()=>{
+  const w=workspace();
+  try {
+    // First a new file, then the replacement of an existing one (src/b.js exists; so does a decoy of the same name outside).
+    for(const [name,overwrite] of [['new.txt',false],['b.js',true]]) {
+      writeFileSync(join(w.outside,'b.js'),'outside original\n');
+      const session=await w.transfer.openUpload({path:'src',name,size:5,overwrite});
+      await session.write(0,Buffer.from('hello'));
+      // What a process in the workspace could do meanwhile: replace the directory by a link leading out.
+      renameSync(join(w.root,'src'),join(w.root,'src-moved'));
+      symlinkSync(w.outside,join(w.root,'src'));
+      await rejects(session.finish(),'outside-workspace');
+      assert.deepEqual(readdirSync(w.outside).sort(),['b.js','secret.txt'],'nothing new outside the workspace');
+      assert.equal(readFileSync(join(w.outside,'b.js'),'utf8'),'outside original\n','and nothing outside was replaced');
+      rmSync(join(w.root,'src'));renameSync(join(w.root,'src-moved'),join(w.root,'src'));
+      assert.equal(readFileSync(join(w.root,'src/b.js'),'utf8'),'let b\n','the file inside was not replaced either');
+    }
   } finally {w.clean();}
 });
 

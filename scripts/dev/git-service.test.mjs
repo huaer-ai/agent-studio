@@ -7,7 +7,7 @@ import {chmodSync,existsSync,mkdirSync,mkdtempSync,rmSync,writeFileSync,readFile
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {GitService,LIMITS,literalPath,parseLog,parseStatus} from '../../packages/dsh-agent-studio/git/git-service.mjs';
+import {GitService,LIMITS,literalPath,parseConfigList,parseLog,parseStatus,unsafeConfigKeys} from '../../packages/dsh-agent-studio/git/git-service.mjs';
 
 const hasGit=spawnSync('git',['--version']).status===0;
 const skip=hasGit?false:'git is not installed';
@@ -290,3 +290,63 @@ test('writes queue behind each other so the index lock is never contended',{skip
     assert.equal((await git_.commit({message:'all of them'})).commit.subject,'all of them');
   } finally {rmSync(root,{recursive:true,force:true});}
 });
+
+test('configuration parsing: only a repository\'s own filters, includes and work tree are judged, and git-lfs as installed is known',()=>{
+  const listing=[['system','filter.evil.clean','sh -c x'],['global','core.worktree','/elsewhere'],['local','core.bare','false'],['local','filter.lfs.clean','git-lfs clean -- %f'],
+    ['local','filter.lfs.smudge','git-lfs smudge --skip -- %f'],['local','filter.lfs.process','git-lfs filter-process --skip'],['local','filter.evil.smudge','sh -c "touch x; cat"'],
+    ['worktree','include.path','/tmp/other'],['local','includeIf.gitdir:/x/.path','/tmp/y'],['local','core.worktree','/home'],['local','merge.tool.driver','x'],['local','filter.lfs.required','true'],
+    ['command','filter.cmd.clean','x']].map(([scope,key,value])=>`${scope}\0${key}\n${value}\0`).join('');
+  const entries=parseConfigList(listing);
+  assert.equal(entries.length,13);assert.deepEqual(entries[3],{scope:'local',key:'filter.lfs.clean',value:'git-lfs clean -- %f'});
+  assert.deepEqual(unsafeConfigKeys(entries),['filter.evil.smudge','include.path','includeif.gitdir:/x/.path','core.worktree','merge.tool.driver'],'system, global and command layers are not the repository\'s');
+  assert.deepEqual(unsafeConfigKeys(parseConfigList('')),[]);
+  assert.deepEqual(unsafeConfigKeys(parseConfigList('local\0filter.lfs.clean\ngit-lfs clean -- %f\0')),[],'git-lfs\'s own definition is accepted');
+});
+
+test('a repository whose own configuration names programs git would run is refused, and nothing runs',{skip},async()=>{
+  const root=committed({'a.txt':'one\n'});
+  const marker=join(root,'..',`filter-marker-${Date.now()}`);
+  try {
+    writeFileSync(join(root,'.gitattributes'),'*.txt filter=evil\n');
+    git(root,'config','filter.evil.clean',`sh -c 'touch ${marker}; cat'`);
+    writeFileSync(join(root,'a.txt'),'one changed\n');
+    const g=service(root);
+    const unsafe=error=>error.code==='git-unsafe-config' && /filter\.evil\.clean/.test(error.message) && !/touch/.test(error.message);
+    await assert.rejects(g.status(),unsafe);
+    await assert.rejects(g.diff({path:'a.txt'}),unsafe);
+    await assert.rejects(g.stage(['a.txt']),unsafe);
+    await assert.rejects(g.discard({paths:['a.txt'],confirm:true}),unsafe);
+    await assert.rejects(g.commit({message:'m'}),unsafe);
+    await assert.rejects(g.switchBranch({branch:'other',create:true}),unsafe);
+    assert.equal(existsSync(marker),false,'the filter never ran');
+    // Git itself would have run it: the guard is what stands between a click and the program.
+    git(root,'add','a.txt');
+    assert.equal(existsSync(marker),true,'the filter is real, so the refusal above means something');
+  } finally {rmSync(root,{recursive:true,force:true});rmSync(marker,{force:true});}
+});
+
+test('an include directive or a work tree pointing elsewhere is refused too; removing it makes the repository usable again',{skip},async()=>{
+  const root=committed({'a.txt':'one\n'});
+  try {
+    const g=service(root);
+    assert.equal((await g.status()).repository,true);
+    git(root,'config','include.path','/tmp/does-not-matter');
+    await sleepMs(1100); // a clean verdict is trusted for one second
+    await assert.rejects(g.status(),error=>error.code==='git-unsafe-config' && /include\.path/.test(error.message));
+    git(root,'config','--unset','include.path');
+    await sleepMs(1100);
+    assert.equal((await g.status()).repository,true);
+    git(root,'config','core.worktree','/tmp');
+    await assert.rejects(g.stage(['a.txt']),error=>error.code==='git-unsafe-config' && /core\.worktree/.test(error.message),'writes check afresh, ignoring the grace period');
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('git-lfs\'s own filter definition does not make a repository unusable',{skip},async()=>{
+  const root=committed({'a.txt':'one\n'});
+  try {
+    git(root,'config','filter.lfs.clean','git-lfs clean -- %f');git(root,'config','filter.lfs.smudge','git-lfs smudge -- %f');
+    git(root,'config','filter.lfs.process','git-lfs filter-process');git(root,'config','filter.lfs.required','true');
+    assert.equal((await service(root).status()).repository,true);
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+const sleepMs=ms=>new Promise(resolve=>setTimeout(resolve,ms));

@@ -6,8 +6,13 @@
 //
 // A person drives this from a browser, so it is built to be safe to point at any repository:
 //  - hooks never run (`core.hooksPath=/dev/null`), no external diff or textconv program runs,
-//    no pager, no editor, no prompt, no credential helper: a repository's own configuration and
-//    attributes cannot make a status or a commit execute anything;
+//    no pager, no editor, no prompt, no credential helper, no signature program;
+//  - what those switches cannot turn off, a repository's own configuration that names programs
+//    git would run while comparing or writing files (clean and smudge filters, `include`
+//    directives that could bring them in, a `core.worktree` pointing elsewhere), is refused
+//    before every operation (`git-unsafe-config`) and the person is told to review it in a
+//    terminal. Only the repository's own configuration is judged: the host user's global and
+//    system configuration is theirs, and the standard git-lfs filters are known;
 //  - every path is a literal pathspec (`GIT_LITERAL_PATHSPECS`) after `--`, relative and inside the
 //    workspace, so a file called `--help`, `-x`, `*` or `:(top)x` means just that;
 //  - output is bounded; a command that fails says why in the error, not "failed".
@@ -15,7 +20,11 @@ import {posix} from 'node:path';
 import {StudioError,requireThat} from '../store.mjs';
 
 export const LIMITS=Object.freeze({output:1<<20,diff:512*1024,log:200,paths:500,message:10000});
-const BASE_CONFIG=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.pager=cat','-c','core.editor=:','-c','credential.helper=','-c','advice.detachedHead=false','-c','color.ui=false'];
+const BASE_CONFIG=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.pager=cat','-c','core.editor=:','-c','credential.helper=','-c','advice.detachedHead=false','-c','color.ui=false',
+  '-c','gpg.program=false','-c','gpg.openpgp.program=false','-c','gpg.x509.program=false','-c','gpg.ssh.program=false','-c','log.showSignature=false'];
+// The only filter commands accepted from a repository's own configuration: git-lfs as it installs itself.
+const LFS_FILTERS=new Set(['git-lfs clean -- %f','git-lfs smudge -- %f','git-lfs smudge --skip -- %f','git-lfs filter-process','git-lfs filter-process --skip']);
+const GUARD_TTL_MS=1000;
 const BASE_ENV={LC_ALL:'C',GIT_TERMINAL_PROMPT:'0',GIT_LITERAL_PATHSPECS:'1',GIT_PAGER:'cat',GIT_EDITOR:':',GIT_ASKPASS:'true'};
 const BRANCH=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 
@@ -84,6 +93,25 @@ export function parseLog(output) {
     return {hash,short,author,email,date,parents:parents?parents.split(' '):[],refs:refs?refs.split(', ').filter(Boolean):[],subject};
   });
 }
+/** Entries of `git config --show-scope --list -z`: scope and key, then key and value, each ended by NUL. */
+export function parseConfigList(text) {
+  const parts=String(text).split('\0'),entries=[];
+  for(let at=0;at+1<parts.length;at+=2) {
+    const newline=parts[at+1].indexOf('\n');
+    entries.push({scope:parts[at],key:(newline===-1?parts[at+1]:parts[at+1].slice(0,newline)).toLowerCase(),value:newline===-1?'':parts[at+1].slice(newline+1)});
+  }
+  return entries;
+}
+/** The keys of a repository's own configuration (local and worktree layers) that name programs git would run, or move the work tree. */
+export function unsafeConfigKeys(entries) {
+  const bad=[];
+  for(const {scope,key,value} of entries) {
+    if(scope!=='local' && scope!=='worktree') continue;
+    if(/^filter\..+\.(?:clean|smudge|process)$/.test(key)) {if(!LFS_FILTERS.has(value.trim())) bad.push(key);}
+    else if(/^include\.path$|^includeif\..+\.path$|^core\.worktree$|^merge\..+\.driver$/.test(key)) bad.push(key);
+  }
+  return [...new Set(bad)];
+}
 const LOG_FORMAT='%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e';
 
 export class GitService {
@@ -94,7 +122,7 @@ export class GitService {
    */
   constructor({run,root,git='git'}) {
     requireThat(typeof run==='function' && typeof root==='string' && root.startsWith('/'),'invalid-git-service');
-    this.run=run;this.root=root;this.git=git;this.queue=Promise.resolve();
+    this.run=run;this.root=root;this.git=git;this.queue=Promise.resolve();this.checkedAt=0;
   }
 
   async #git(args,{ok=[0],env={},maxBytes=LIMITS.output,signal,readOnly=false}={}) {
@@ -107,13 +135,30 @@ export class GitService {
   }
   /** Writes take the repository's index lock one at a time; reads never wait for them. */
   #write(action) {
-    const work=this.queue.then(action,action);
+    const guarded=async()=>{await this.guard(undefined,{fresh:true});return action();};
+    const work=this.queue.then(guarded,guarded);
     this.queue=work.then(()=>undefined,()=>undefined);
     return work;
   }
 
+  /**
+   * Refuse a repository whose own configuration would make git run programs (see the header). A clean verdict
+   * is trusted for a moment so a burst of reads costs one check; writes always check afresh.
+   */
+  async guard(signal,{fresh=false}={}) {
+    if(!fresh && this.checkedAt>0 && Date.now()-this.checkedAt<GUARD_TTL_MS) return;
+    const result=await this.run([this.git,...BASE_CONFIG,'config','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
+    // Anything but a listing (not a repository, an old git without --show-scope) is for the real command to report.
+    if(result.exitCode!==0) return;
+    const bad=unsafeConfigKeys(parseConfigList(result.stdout));
+    this.checkedAt=0;
+    requireThat(bad.length===0,'git-unsafe-config',`the repository's own configuration (${bad.slice(0,5).join(', ')}) makes git run programs; review .git/config in a terminal before using it here`);
+    this.checkedAt=Date.now();
+  }
+
   /** `{repository:false}` outside a repository, otherwise where the workspace sits in it. */
-  async repository(signal) {
+  async repository(signal,{trusted=false}={}) {
+    if(!trusted) await this.guard(signal);
     const result=await this.run([this.git,...BASE_CONFIG,'rev-parse','--show-toplevel','--show-prefix'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:4096,signal});
     if(result.exitCode!==0) {
       if(/not a git repository/i.test(result.stderr)) return {repository:false};
@@ -123,8 +168,9 @@ export class GitService {
     return {repository:true,toplevel,prefix};
   }
 
-  async status(signal) {
-    const where=await this.repository(signal);
+  /** `trusted` is for the steps of a write, which has just checked the repository afresh itself. */
+  async status(signal,{trusted=false}={}) {
+    const where=await this.repository(signal,{trusted});
     if(!where.repository) return {repository:false};
     const {stdout,truncated}=await this.#git(['status','--porcelain=v2','--branch','-z','--untracked-files=normal','--no-renames','--','.'],{readOnly:true,signal});
     return {repository:true,toplevel:where.toplevel,truncated,...parseStatus(String(stdout),where.prefix)};
@@ -133,6 +179,7 @@ export class GitService {
   /** The diff of one path: staged or not; an untracked file is shown as entirely added. */
   async diff({path,staged=false,untracked=false},signal) {
     const target=literalPath(path);
+    await this.guard(signal);
     const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3'];
     const result=untracked
       ?await this.#git(['diff','--no-index',...flags,'--','/dev/null',target],{ok:[0,1],maxBytes:LIMITS.diff,readOnly:true,signal})
@@ -159,21 +206,21 @@ export class GitService {
     return {branches};
   }
 
-  async stage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['add','--',...list],{signal});return this.status(signal);});}
-  async unstage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['reset','-q','--',...list],{ok:[0,1],signal});return this.status(signal);});}
+  async stage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['add','--',...list],{signal});return this.status(signal,{trusted:true});});}
+  async unstage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['reset','-q','--',...list],{ok:[0,1],signal});return this.status(signal,{trusted:true});});}
 
   /** Throw away changes to paths: tracked files go back to the index, untracked ones are deleted. Needs `confirm: true`. */
   async discard({paths,confirm},signal) {
     requireThat(confirm===true,'confirmation-required','discarding cannot be undone: pass confirm: true');
     const list=literalPaths(paths);
     return this.#write(async()=>{
-      const current=await this.status(signal);
+      const current=await this.status(signal,{trusted:true});
       requireThat(current.repository,'not-a-repository');
       const byPath=new Map(current.entries.map(entry=>[entry.path,entry]));
       const untracked=list.filter(path=>byPath.get(path)?.kind==='untracked'),tracked=list.filter(path=>!untracked.includes(path));
       if(tracked.length) await this.#git(['restore','--worktree','--',...tracked],{signal});
       if(untracked.length) await this.#git(['clean','-f','-q','-d','--',...untracked],{signal});
-      return this.status(signal);
+      return this.status(signal,{trusted:true});
     });
   }
 
@@ -199,15 +246,15 @@ export class GitService {
     return this.#write(async()=>{
       await this.#git(['check-ref-format','--branch',branch],{signal});
       await this.#git(['switch','-q',...(create?['-c']:[]),branch],{signal});
-      return this.status(signal);
+      return this.status(signal,{trusted:true});
     });
   }
 
   async init(signal) {
     return this.#write(async()=>{
-      requireThat(!(await this.repository(signal)).repository,'already-a-repository');
+      requireThat(!(await this.repository(signal,{trusted:true})).repository,'already-a-repository');
       await this.#git(['init','-q','-b','main'],{signal});
-      return this.status(signal);
+      return this.status(signal,{trusted:true});
     });
   }
 }
