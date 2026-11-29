@@ -5,9 +5,10 @@
 // Skips unless the SDK, the SSH packages and the SSH fixture are available.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {randomBytes} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {startDsh} from './dsh-process.mjs';
@@ -308,6 +309,82 @@ test('the Git operations run on the host: init, status, stage, commit, diff, log
   } finally {
     await dsh.rpc('workspace.remove',{workspace_id:id}).catch(()=>{});
     rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('files move between a browser and the host: list, download and upload in chunks, confined to the workspace',{skip,timeout:600000},async()=>{
+  const {dsh}=state;
+  // Outside any repository, with a link that leads out of the workspace and a file out there that must stay unreachable.
+  const base=mkdtempSync(join(tmpdir(),'agent-studio-files-e2e-')),root=join(base,'project'),outside=join(base,'outside');
+  mkdirSync(join(root,'docs'),{recursive:true});mkdirSync(outside);
+  writeFileSync(join(root,'docs/readme.txt'),'read me\n');writeFileSync(join(outside,'secret.txt'),'do not leak\n');
+  symlinkSync(outside,join(root,'link-out'));
+  const workspace=await dsh.rpc('workspace.create',{host_id:state.host_id,root,name:'files-e2e'});
+  const id=workspace.workspace_id;
+  const file=(method,args={})=>dsh.rpc(`file.${method}`,{workspace_id:id,...args});
+  const code=expected=>error=>error.code===`agent-studio/${expected}`;
+  const uploadPrograms=()=>{
+    const found=[];
+    for(const pid of readdirSync('/proc').filter(name=>/^\d+$/.test(name))) {
+      try {if(readFileSync(`/proc/${pid}/cmdline`,'utf8').includes('One file upload, the half of the program that runs ON the host')) found.push(Number(pid));} catch { /* gone */ }
+    }
+    return found;
+  };
+  const send=async(name,payload,extra={})=>{
+    const begun=await file('upload.begin',{path:'docs',name,size:payload.length,...extra});
+    for(let offset=0;offset<payload.length;offset+=begun.chunk_bytes) {
+      await dsh.rpc('file.upload.chunk',{upload_id:begun.upload_id,offset,data:payload.subarray(offset,offset+begun.chunk_bytes).toString('base64')});
+    }
+    return dsh.rpc('file.upload.commit',{upload_id:begun.upload_id});
+  };
+  try {
+    const listing=await file('list');
+    assert.deepEqual(listing.entries.map(entry=>[entry.name,entry.type]),[['docs','directory'],['link-out','other']],'a link out of the workspace is shown but not followed');
+    assert.deepEqual((await file('list',{path:'docs'})).entries,[{name:'readme.txt',type:'file',size:8}]);
+    const first=await file('download',{path:'docs/readme.txt'});
+    assert.equal(Buffer.from(first.data,'base64').toString(),'read me\n');assert.equal(first.eof,true);
+
+    // A file larger than one chunk goes up and comes back byte for byte (about three chunks each way).
+    const payload=randomBytes(1300*1000+11);
+    const sent=await send('big.bin',payload);
+    assert.equal(sent.size,payload.length);
+    assert.ok(readFileSync(join(root,'docs/big.bin')).equals(payload),'the host holds exactly what was sent');
+    const parts=[];let offset=0,version;
+    for(;;) {
+      const window=await file('download',{path:'docs/big.bin',offset,version});
+      version=window.version;parts.push(Buffer.from(window.data,'base64'));offset+=window.length;
+      if(window.eof) break;
+    }
+    assert.ok(Buffer.concat(parts).equals(payload),'and the download is the same bytes');
+    assert.ok(parts.length>=3,`it took ${parts.length} windows`);
+
+    // Replacing needs a say-so; a refused upload changes nothing.
+    await assert.rejects(send('big.bin',Buffer.from('other')),code('file-exists'));
+    assert.ok(readFileSync(join(root,'docs/big.bin')).equals(payload));
+    await send('big.bin',Buffer.from('other'),{overwrite:true});
+    assert.equal(readFileSync(join(root,'docs/big.bin'),'utf8'),'other');
+
+    // Whatever the workspace contains, nothing outside it is read or written, and bad requests are named.
+    await assert.rejects(file('download',{path:'link-out/secret.txt'}),code('outside-workspace'));
+    await assert.rejects(file('list',{path:'link-out'}),code('outside-workspace'));
+    await assert.rejects(send('x.txt',Buffer.from('x'),{path:'link-out'}),code('outside-workspace'));
+    await assert.rejects(file('download',{path:'../outside/secret.txt'}),code('invalid-path'));
+    await assert.rejects(file('upload.begin',{path:'docs',name:'../x',size:1}),code('invalid-name'));
+    await assert.rejects(file('upload.begin',{path:'docs',name:'huge',size:101*1024*1024}),code('file-too-large'));
+    await assert.rejects(dsh.rpc('file.upload.chunk',{upload_id:'nope',offset:0,data:'AA=='}),code('upload-not-found'));
+    assert.deepEqual(readdirSync(outside),['secret.txt'],'nothing was written outside the workspace');
+
+    // A cancelled upload leaves nothing, not even a temporary file, and no program keeps running on the host.
+    const begun=await file('upload.begin',{path:'docs',name:'cancelled.bin',size:100});
+    await dsh.rpc('file.upload.chunk',{upload_id:begun.upload_id,offset:0,data:Buffer.alloc(40).toString('base64')});
+    assert.deepEqual(await dsh.rpc('file.upload.abort',{upload_id:begun.upload_id}),{aborted:true});
+    for(let attempt=0;attempt<100 && uploadPrograms().length>0;attempt++) await sleep(100);
+    assert.deepEqual(uploadPrograms(),[],'no upload program is left on the host');
+    assert.deepEqual(readdirSync(join(root,'docs')).sort(),['big.bin','readme.txt'],'no temporary file and no half file');
+    assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty');
+  } finally {
+    await dsh.rpc('workspace.remove',{workspace_id:id}).catch(()=>{});
+    rmSync(base,{recursive:true,force:true});
   }
 });
 

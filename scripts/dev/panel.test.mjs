@@ -6,10 +6,11 @@
 // Playwright with a Chromium are available (CI installs them; see ci.yml).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createRequire} from 'node:module';
+import {randomBytes} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {startDsh} from './dsh-process.mjs';
 import {REPO} from './test-env.mjs';
@@ -261,3 +262,87 @@ test('the Git panel of a workspace: initialize, stage, diff, commit, discard and
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+test('the Files panel of a workspace: browse, upload (with a replace prompt) and download, all on the host',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state,host=fixture.hosts[0];
+  const base=mkdtempSync(join(tmpdir(),'agent-studio-panel-files-')),root=join(base,'project'),outside=join(base,'outside');
+  mkdirSync(join(root,'docs'),{recursive:true});mkdirSync(outside);
+  writeFileSync(join(root,'docs/notes.txt'),'notes on the host\n');writeFileSync(join(root,'top.txt'),'top\n');
+  writeFileSync(join(outside,'secret.txt'),'do not leak\n');symlinkSync(outside,join(root,'link-out'));
+  const registered=await dsh.rpc('host.register',{name:'files-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+  await dsh.rpc('workspace.create',{host_id:registered.host_id,root,name:'files-ui'});
+  const context=await browser.newContext({viewport:{width:1280,height:1100},acceptDownloads:true});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[],dialogs=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  let replace=false;
+  page.on('dialog',dialog=>{dialogs.push(dialog.message());return replace?dialog.accept():dialog.dismiss();});
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    const row=page.locator('[data-testid=workspace][data-workspace=files-ui]');
+    await row.locator('[data-state=connected]').waitFor({timeout:60000});
+    await row.getByTestId('files-toggle').click();
+    const panel=page.getByTestId('files-panel');
+    const entry=name=>panel.locator(`[data-testid=file-entry][data-name="${name}"]`);
+    const job=name=>panel.locator(`[data-testid=file-job][data-name="${name}"]`);
+
+    // Browse: directories first, a link that leaves the workspace is shown but cannot be opened.
+    await entry('docs').waitFor({timeout:30000});
+    assert.deepEqual(await panel.locator('[data-testid=file-entry]').evaluateAll(nodes=>nodes.map(node=>[node.dataset.name,node.dataset.type])),[['docs','directory'],['link-out','other'],['top.txt','file']]);
+    assert.equal(await entry('link-out').getByTestId('file-open').count(),0);
+    await entry('docs').getByTestId('file-open').click();
+    await entry('notes.txt').waitFor({timeout:30000});
+    assert.equal(await panel.getByTestId('file-path').textContent(),'/docs');
+
+    // Download: a real browser download of a file on the host.
+    const [download]=await Promise.all([page.waitForEvent('download',{timeout:30000}),entry('notes.txt').getByTestId('file-download').click()]);
+    assert.equal(download.suggestedFilename(),'notes.txt');
+    assert.equal(readFileSync(await download.path(),'utf8'),'notes on the host\n');
+    await job('notes.txt').locator('xpath=self::*[@data-state="done"]').waitFor({timeout:30000});
+
+    // Upload: several files at once, one of them larger than a chunk and binary.
+    const payload=randomBytes(1200*1000+5);
+    await panel.getByTestId('file-upload').setInputFiles([
+      {name:'big.bin',mimeType:'application/octet-stream',buffer:payload},
+      {name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('small file\n')},
+      {name:'empty.txt',mimeType:'text/plain',buffer:Buffer.alloc(0)},
+    ]);
+    for(const name of ['big.bin','small.txt','empty.txt']) await job(name).locator('xpath=self::*[@data-state="done"]').waitFor({timeout:60000});
+    await entry('big.bin').waitFor({timeout:30000});
+    assert.ok(readFileSync(join(root,'docs/big.bin')).equals(payload),'the host holds exactly the uploaded bytes');
+    assert.equal(readFileSync(join(root,'docs/small.txt'),'utf8'),'small file\n');
+    assert.equal(readFileSync(join(root,'docs/empty.txt')).length,0);
+
+    // A file that exists asks before it is replaced; saying no leaves it alone, saying yes replaces it.
+    await panel.getByTestId('file-upload').setInputFiles({name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('declined\n')});
+    await job('small.txt').locator('xpath=self::*[@data-state="failed"]').last().waitFor({timeout:30000});
+    assert.equal(dialogs.length,1);assert.match(dialogs[0],/small\.txt/);
+    assert.equal(readFileSync(join(root,'docs/small.txt'),'utf8'),'small file\n','declining changes nothing');
+    replace=true;
+    await panel.getByTestId('file-upload').setInputFiles({name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('replaced\n')});
+    await expectEventually(()=>readFileSync(join(root,'docs/small.txt'),'utf8')==='replaced\n','the accepted replacement lands on the host');
+    assert.deepEqual(readdirSync(join(root,'docs')).filter(name=>name.endsWith('.upload')),[],'no temporary files remain');
+
+    // Up again, and the root listing shows the same host directory.
+    await panel.getByTestId('file-up').click();
+    await entry('top.txt').waitFor({timeout:30000});
+    assert.equal(await panel.getByTestId('file-path').textContent(),'/');
+    assert.deepEqual(readdirSync(outside),['secret.txt'],'nothing was written outside the workspace');
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
+    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
+    rmSync(base,{recursive:true,force:true});
+  }
+});
+
+async function expectEventually(check,message,timeoutMs=30000) {
+  const deadline=Date.now()+timeoutMs;
+  while(Date.now()<deadline) {if(check()) return;await new Promise(resolve=>setTimeout(resolve,100));}
+  assert.fail(message);
+}

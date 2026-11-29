@@ -29,6 +29,8 @@ const TEXT={
     git:`Git`,gitInit:`Initialize a repository here`,notRepo:`This directory is not a Git repository.`,stage:`Stage`,unstage:`Unstage`,discard:`Discard`,diff:`Diff`,hideDiff:`Hide diff`,stageAll:`Stage all`,unstageAll:`Unstage all`,
     stagedChanges:`Staged changes`,changes:`Changes`,commitMessage:`Commit message`,commit:`Commit`,amend:`Amend the last commit`,author:`Author (only if the host has none)`,authorName:`Name`,authorEmail:`Email`,
     newBranch:`New branch name`,createBranch:`Create branch`,branch:`Branch`,recent:`Recent commits`,nothingChanged:`No changes.`,confirmDiscard:`Discard changes to this path? This cannot be undone.`,diffTruncated:`The diff was cut off.`,
+    files:`Files`,upload:`Upload`,download:`Download`,uploading:`Uploading`,downloading:`Downloading`,emptyFolder:`This folder is empty.`,root:`workspace root`,done:`done`,failed:`failed`,cancelled:`cancelled`,
+    confirmReplace:name=>`"${name}" already exists here. Replace it?`,notAvailable:`not available`,linkOut:`A link that leads outside the workspace`,listTruncated:`Showing the first 2000 entries`,
     pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
@@ -41,6 +43,8 @@ const TEXT={
     git:`Git`,gitInit:`在这里初始化仓库`,notRepo:`这个目录不是 Git 仓库。`,stage:`暂存`,unstage:`取消暂存`,discard:`丢弃`,diff:`差异`,hideDiff:`收起差异`,stageAll:`全部暂存`,unstageAll:`全部取消暂存`,
     stagedChanges:`已暂存的改动`,changes:`改动`,commitMessage:`提交说明`,commit:`提交`,amend:`修订上一次提交`,author:`作者（仅当主机上没有配置时）`,authorName:`姓名`,authorEmail:`邮箱`,
     newBranch:`新分支名称`,createBranch:`创建分支`,branch:`分支`,recent:`最近的提交`,nothingChanged:`没有改动。`,confirmDiscard:`丢弃对这个路径的改动？无法撤销。`,diffTruncated:`差异被截断。`,
+    files:`文件`,upload:`上传`,download:`下载`,uploading:`正在上传`,downloading:`正在下载`,emptyFolder:`这个文件夹是空的。`,root:`工作区根目录`,done:`完成`,failed:`失败`,cancelled:`已取消`,
+    confirmReplace:name=>`这里已经有“${name}”。要替换它吗？`,notAvailable:`不可用`,linkOut:`指向工作区之外的链接`,listTruncated:`只显示前 2000 项`,
     pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
@@ -243,8 +247,122 @@ function GitPanel({t,workspace}) {
 }
 
 
+// Files of a workspace: browse the host's directory, download a file, upload files into it. Bytes travel in
+// bounded chunks over the plugin's RPC (the server confines every path to the workspace and the host program
+// that writes an upload publishes the file only when it is complete), so a transfer can be cancelled at any time.
+const CHUNK=512*1024;
+const humanSize=bytes=>bytes<1024?`${bytes} B`:bytes<1048576?`${(bytes/1024).toFixed(1)} KB`:`${(bytes/1048576).toFixed(1)} MB`;
+const relative=(base,name)=>base?`${base}/${name}`:name;
+const cancellation=()=>Object.assign(new Error(`cancelled`),{code:`cancelled`});
+const toBase64=blob=>new Promise((resolve,reject)=>{
+  const reader=new FileReader();
+  reader.onload=()=>resolve(String(reader.result).split(`,`)[1]??``);
+  reader.onerror=()=>reject(reader.error);
+  reader.readAsDataURL(blob);
+});
+const fromBase64=text=>{const binary=atob(text),bytes=new Uint8Array(binary.length);for(let at=0;at<binary.length;at++) bytes[at]=binary.charCodeAt(at);return bytes;};
+
+async function downloadFile(workspaceId,path,name,progress,cancelled) {
+  const parts=[];let offset=0,version;
+  for(;;) {
+    if(cancelled()) throw cancellation();
+    const window=await call(`file.download`,{workspace_id:workspaceId,path,offset,length:CHUNK,version});
+    version=window.version;parts.push(fromBase64(window.data));offset+=window.length;progress(offset,window.size);
+    if(window.eof) break;
+  }
+  const url=URL.createObjectURL(new Blob(parts,{type:`application/octet-stream`}));
+  const link=document.createElement(`a`);
+  link.href=url;link.download=name;document.body.appendChild(link);link.click();link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),10000);
+}
+
+async function uploadFile(workspaceId,directory,file,progress,cancelled,confirmReplace) {
+  const request=overwrite=>call(`file.upload.begin`,{workspace_id:workspaceId,path:directory,name:file.name,size:file.size,overwrite});
+  let begun;
+  try {begun=await request(false);}
+  catch(failure) {if(failure.code===`file-exists` && confirmReplace(file.name)) begun=await request(true);else throw failure;}
+  try {
+    for(let offset=0;offset<file.size;offset+=begun.chunk_bytes) {
+      if(cancelled()) throw cancellation();
+      const blob=file.slice(offset,offset+begun.chunk_bytes);
+      await call(`file.upload.chunk`,{upload_id:begun.upload_id,offset,data:await toBase64(blob)});
+      progress(offset+blob.size,file.size);
+    }
+    if(cancelled()) throw cancellation();
+    await call(`file.upload.commit`,{upload_id:begun.upload_id});
+  } catch(failure) {
+    call(`file.upload.abort`,{upload_id:begun.upload_id}).catch(()=>{});
+    throw failure;
+  }
+}
+
+function FilesPanel({t,workspace}) {
+  const id=workspace.workspace_id;
+  const [path,setPath]=useState(``);
+  const [listing,setListing]=useState(null);
+  const [error,setError]=useState(null);
+  const [jobs,setJobs]=useState([]);
+  const alive=useRef(true),cancels=useRef(new Map()),counter=useRef(0),picker=useRef(null),current=useRef(path);
+  current.current=path;
+  const load=useCallback(async()=>{
+    const at=current.current;
+    try {
+      const result=await call(`file.list`,{workspace_id:id,path:at});
+      if(alive.current && current.current===at) {setListing(result);setError(null);}
+    } catch(failure) {if(alive.current && current.current===at) {setError(failure);setListing(null);}}
+  },[id]);
+  useEffect(()=>{
+    alive.current=true;setListing(null);load();
+    const timer=setInterval(load,5000);
+    return ()=>{alive.current=false;clearInterval(timer);};
+  },[load,path]);
+  const patch=(key,change)=>setJobs(list=>list.map(job=>job.key===key?{...job,...change}:job));
+  const start=async(kind,name,work)=>{
+    const key=++counter.current;
+    cancels.current.set(key,false);
+    setJobs(list=>[...list,{key,kind,name,done:0,total:0,state:`running`}]);
+    try {
+      await work(key,(done,total)=>alive.current&&patch(key,{done,total}),()=>cancels.current.get(key)===true);
+      if(alive.current) patch(key,{state:`done`});
+    } catch(failure) {
+      if(alive.current) patch(key,failure.code===`cancelled`?{state:`cancelled`}:{state:`failed`,error:`${failure.code?`${failure.code}: `:``}${failure.message}`});
+    } finally {cancels.current.delete(key);}
+  };
+  const onFiles=async event=>{
+    const files=Array.from(event.target.files??[]);
+    event.target.value=``;
+    const directory=path;
+    for(const file of files) await start(`upload`,file.name,(key,progress,cancelled)=>uploadFile(id,directory,file,progress,cancelled,name=>globalThis.confirm(t.confirmReplace(name))));
+    if(alive.current) load();
+  };
+  const entries=listing?.entries??[];
+  const segments=path?path.split(`/`):[];
+  const job=entry=>h(`div`,{key:entry.key,style:{...C.row,gap:`8px`,fontSize:`13px`},'data-testid':`file-job`,'data-name':entry.name,'data-state':entry.state},
+    h(`span`,null,`${entry.kind===`upload`?t.uploading:t.downloading}: ${entry.name}`),
+    entry.state===`running`?h(`span`,{style:C.muted},entry.total?`${Math.floor(entry.done*100/entry.total)}% (${humanSize(entry.done)} / ${humanSize(entry.total)})`:`…`)
+      :h(`span`,{style:entry.state===`failed`?C.error:C.muted},entry.state===`done`?t.done:entry.state===`cancelled`?t.cancelled:`${t.failed}: ${entry.error}`),
+    entry.state===`running`?h(Button,{label:t.cancel,onClick:()=>cancels.current.set(entry.key,true),testId:`file-job-cancel`}):null);
+  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`files-panel`},
+    error?h(`div`,{style:C.error,role:`alert`,'data-testid':`files-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
+    h(`div`,{style:C.row},
+      h(Button,{label:t.up,disabled:!path,onClick:()=>setPath(segments.slice(0,-1).join(`/`)),testId:`file-up`}),
+      h(`code`,{'data-testid':`file-path`,style:{flex:`1 1 120px`,overflowWrap:`anywhere`}},`/${path}`),
+      h(`input`,{type:`file`,multiple:true,ref:picker,onChange:onFiles,'data-testid':`file-upload`,style:{display:`none`}}),
+      h(Button,{label:t.upload,onClick:()=>picker.current?.click(),testId:`file-upload-button`})),
+    listing===null&&!error?h(`div`,{style:C.muted},t.loading):null,
+    listing&&entries.length===0?h(`div`,{style:C.muted},t.emptyFolder):null,
+    ...entries.map(entry=>h(`div`,{key:entry.name,style:{...C.row,gap:`8px`},'data-testid':`file-entry`,'data-name':entry.name,'data-type':entry.type},
+      entry.type===`directory`?h(`button`,{style:{...C.button,border:`none`,padding:`2px 0`,textDecoration:`underline`},onClick:()=>setPath(relative(path,entry.name)),'data-testid':`file-open`},`${entry.name}/`)
+        :h(`span`,{style:{flex:`1 1 160px`,overflowWrap:`anywhere`,...(entry.type===`other`?{color:`var(--dsw-alias-label-tertiary, rgba(128,128,128,.9))`}:{})},title:entry.type===`other`?t.linkOut:undefined},entry.name),
+      entry.type===`file`?h(`span`,{style:C.muted},humanSize(entry.size??0)):null,
+      entry.type===`file`?h(Button,{label:t.download,onClick:()=>start(`download`,entry.name,(key,progress,cancelled)=>downloadFile(id,relative(path,entry.name),entry.name,progress,cancelled)),testId:`file-download`}):null)),
+    listing?.truncated?h(`div`,{style:C.muted},t.listTruncated):null,
+    ...jobs.map(job));
+}
+
 function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
   const [showGit,setShowGit]=useState(false);
+  const [showFiles,setShowFiles]=useState(false);
   const state=workspace.connection?.state??`disconnected`,code=workspace.connection?.code;
   const key=name=>`${name}:${workspace.workspace_id}`;
   const hint=t.hint[code]??(state===`suspended`?t.hint.suspended:null);
@@ -253,10 +371,12 @@ function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
       h(`strong`,null,workspace.name),h(Badge,{state,label:`${t.state[state]??state}${code?` (${code})`:``}`}),
       h(`span`,{style:C.muted},`${hostName??workspace.host_id}:${workspace.remote_root}`),
       h(`span`,{style:{flex:1}}),
+      h(Button,{label:t.files,disabled:state!==`connected`,onClick:()=>setShowFiles(current=>!current),testId:`files-toggle`}),
       h(Button,{label:t.git,disabled:state!==`connected`,onClick:()=>setShowGit(current=>!current),testId:`git-toggle`}),
       h(Button,{label:t.reconnect,disabled:busy===key(`reconnect`)||state===`connecting`,onClick:()=>run(key(`reconnect`),async()=>{await call(`workspace.reconnect`,{workspace_id:workspace.workspace_id});await onDone();}),testId:`workspace-reconnect`}),
       h(Button,{label:t.remove,disabled:busy===key(`remove`),onClick:()=>{if(globalThis.confirm(t.confirmRemoveWorkspace)) run(key(`remove`),async()=>{await call(`workspace.remove`,{workspace_id:workspace.workspace_id});await onDone();});},testId:`workspace-remove`})),
     hint?h(`div`,{style:C.muted},hint):null,
+    showFiles&&state===`connected`?h(FilesPanel,{t,workspace}):null,
     showGit&&state===`connected`?h(GitPanel,{t,workspace}):null);
 }
 

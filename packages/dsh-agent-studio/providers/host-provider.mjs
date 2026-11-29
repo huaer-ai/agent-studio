@@ -154,7 +154,7 @@ export class HostProvider {
     // runs faster, and a host that cannot run it keeps using the official spawn.
     const search=this.residentSearch && row.node_path?new ResidentSearch({subprocess:opened.subprocess,node:row.node_path,cwd:root,
       onEvent:event=>this.emit({type:`search-${event.type}`,key,host_id,message:event.message})}):undefined;
-    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,search,executables:executablesFromTools(JSON.parse(row.tools_json)),
+    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,search,node:row.node_path ?? undefined,executables:executablesFromTools(JSON.parse(row.tools_json)),
       connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);search?.close();await opened.close();}};
     this.environments.set(key,environment);
     opened.lost.then(error=>{

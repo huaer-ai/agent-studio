@@ -8,31 +8,11 @@ import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {localSubprocess} from './local-subprocess.mjs';
 import {FRAME,FrameReader,ResidentSearch,WORKER_SOURCE,eligible,encodeFrame} from '../../packages/dsh-agent-studio/router/search-worker.mjs';
 
 const hasRg=spawnSync('rg',['--version']).status===0;
 const skip=hasRg?false:'ripgrep (rg) is not installed';
-
-/** A stand-in for the official SSH subprocess provider: real child processes, counted. */
-function localSubprocess() {
-  const spawned=[];
-  return {spawned,spawn(spec) {
-    spawned.push(spec);
-    const child=spawn(spec.argv[0],spec.argv.slice(1),{cwd:spec.cwd,stdio:['pipe','pipe','pipe'],env:{...process.env,...spec.env}});
-    const collect=mode=>{
-      if(mode==='pipe' || mode==='inherit') return undefined;
-      const chunks=[];
-      return {chunks,reader:{readFrom(from) {const all=Buffer.concat(chunks).subarray(0,mode.maxBytes);return {text:all.subarray(from).toString('utf8'),nextOffset:all.length,lossy:false};}}};
-    };
-    const out=collect(spec.stdio.stdout),err=collect(spec.stdio.stderr);
-    if(out) child.stdout.on('data',chunk=>out.chunks.push(chunk));
-    if(err) child.stderr.on('data',chunk=>err.chunks.push(chunk));
-    const done=new Promise((resolve,reject)=>{child.on('close',(exitCode,signal)=>resolve({exitCode,signal}));child.on('error',reject);});
-    done.catch(()=>{});
-    return {pid:child.pid,stdin:child.stdin,stdout:out?undefined:child.stdout,stderr:err?undefined:child.stderr,control:undefined,
-      collected:{stdout:out?.reader,stderr:err?.reader},done,terminate:()=>child.kill('SIGTERM'),waitForExit:()=>done.then(()=>true)};
-  }};
-}
 
 function project() {
   const root=mkdtempSync(join(tmpdir(),'agent-studio-search-'));

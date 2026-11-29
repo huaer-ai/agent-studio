@@ -19,6 +19,7 @@ import {routePresentation} from './router/presentation.mjs';
 import {createActs} from './router/agent-act.mjs';
 import {installShims} from './shims.mjs';
 import {WorkspaceGit} from './git/host-git.mjs';
+import {WorkspaceTransfers} from './transfer/file-transfer.mjs';
 import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
 export const name='agent-studio';
@@ -88,6 +89,9 @@ export async function apply(ctx,config={}) {
 
   const diagnosticSessions=new Map(),diagnosticWatches=new Map();
   const git=new WorkspaceGit(router);
+  const transfers=new WorkspaceTransfers(router);
+  ctx.effect(()=>()=>transfers.dispose(),'agent-studio: running uploads');
+  const workspaceOf=(principal,input)=>workspaces.get(principal,text(input.workspace_id,'workspace_id'));
   // The Git panel's operations: one service per serving workspace, all on the host, all fail closed.
   const gitOf=(principal,input)=>git.for(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
   const principalOf=peer=>{requireThat(peer?.principal?.kind==='owner','unauthorized');return store.principal;};
@@ -119,6 +123,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         git.forget(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
+        transfers.forget(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path,input.workspace_id);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
       case 'git.status': fields(input,['workspace_id'],['workspace_id']);return gitOf(principal,input).status(signal);
       case 'git.diff': fields(input,['workspace_id','path','staged','untracked'],['workspace_id','path']);
@@ -138,6 +143,31 @@ export async function apply(ctx,config={}) {
         store.audit(principal,method,input.workspace_id,'done',{paths:Array.isArray(input.paths)?input.paths.length:undefined,branch:input.branch,message_length:typeof input.message==='string'?input.message.length:undefined});
         return result;
       }
+      // Files of a workspace, between the browser and the host (transfer/file-transfer.mjs). Paths are relative to the workspace root.
+      case 'file.list': fields(input,['workspace_id','path'],['workspace_id']);
+        return transfers.for(workspaceOf(principal,input).anchor_path).list(input.path ?? '',signal);
+      case 'file.download': {
+        fields(input,['workspace_id','path','offset','length','version'],['workspace_id','path']);
+        const result=await transfers.for(workspaceOf(principal,input).anchor_path).download({path:input.path,offset:input.offset,length:input.length,version:input.version},signal);
+        if(!(input.offset>0)) store.audit(principal,'file.download',input.workspace_id,'started',{path:String(input.path).slice(0,200),size:result.size});
+        return result;
+      }
+      case 'file.upload.begin': {
+        fields(input,['workspace_id','path','name','size','overwrite'],['workspace_id','name','size']);
+        const workspace=workspaceOf(principal,input);
+        const started=await transfers.begin(principal,workspace.workspace_id,workspace.anchor_path,{path:input.path ?? '',name:input.name,size:input.size,overwrite:input.overwrite===true},signal);
+        store.audit(principal,'file.upload',workspace.workspace_id,'started',{path:`${input.path ?? ''}/${String(input.name).slice(0,200)}`,size:input.size,overwrite:input.overwrite===true});
+        return started;
+      }
+      case 'file.upload.chunk': fields(input,['upload_id','offset','data'],['upload_id','offset','data']);
+        return transfers.chunk(principal,text(input.upload_id,'upload_id'),{offset:input.offset,data:input.data});
+      case 'file.upload.commit': {
+        fields(input,['upload_id'],['upload_id']);
+        const result=await transfers.commit(principal,text(input.upload_id,'upload_id'));
+        store.audit(principal,'file.upload',text(input.upload_id,'upload_id'),'done',{size:result.size});
+        return result;
+      }
+      case 'file.upload.abort': fields(input,['upload_id'],['upload_id']);return transfers.abort(principal,text(input.upload_id,'upload_id'));
       case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames': case 'diag.watch.close': case 'diag.search': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');

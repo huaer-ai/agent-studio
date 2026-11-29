@@ -1,0 +1,243 @@
+// Moving files between the browser and a workspace on a host (V-104).
+//
+//  - listing and downloading go through the environment's own file system, one
+//    bounded window at a time (`readByteRange`), so nothing is ever buffered whole
+//    on either side and a download can be cancelled by simply stopping;
+//  - uploading cannot: the official SSH file system writes text, not bytes. An
+//    upload therefore starts one short-lived program on the host
+//    (./upload.host.mjs) and streams the chunks into its stdin; the program
+//    publishes the file only once every byte has arrived and the size matches.
+//
+// Every path is relative to the workspace root and confined there: reads by
+// resolving symbolic links and refusing anything that resolves outside the root,
+// uploads by the same check made on the host itself.
+import {readFileSync} from 'node:fs';
+import {posix} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {StudioError,requireThat} from '../store.mjs';
+
+export const UPLOAD_SOURCE=readFileSync(new URL('./upload.host.mjs',import.meta.url),'utf8');
+export const LIMITS=Object.freeze({file:100*1024*1024,chunk:512*1024,entries:2000,uploads:8,idleMs:60000,finishMs:60000,path:4096,name:200});
+const BASE64=/^[A-Za-z0-9+/]*={0,2}$/;
+
+/** A path inside the workspace, relative to its root: '' for the root itself. */
+export function relativePath(input,{allowRoot=true}={}) {
+  requireThat(typeof input==='string' && input.length<=LIMITS.path && !input.includes('\0') && !/[\n\r]/.test(input),'invalid-path');
+  const trimmed=input.replace(/\/+$/,'');
+  requireThat(!trimmed.startsWith('/'),'invalid-path','the path must be relative to the workspace');
+  const normal=posix.normalize(trimmed===''?'.':trimmed);
+  requireThat(normal!=='..' && !normal.startsWith('../'),'invalid-path','the path leaves the workspace');
+  const result=normal==='.'?'':normal;
+  requireThat(allowRoot || result!=='','invalid-path','a file path is required');
+  return result;
+}
+export function fileName(input) {
+  requireThat(typeof input==='string' && input.length>=1 && input.length<=LIMITS.name && !/[/\0\n\r]/.test(input) && input!=='.' && input!=='..','invalid-name');
+  return input;
+}
+
+/** The part of the environment this needs: file system, subprocess, root and the host's node. */
+export class FileTransfer {
+  constructor({fs,subprocess,root,node,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.node=node;this.limits=limits;}
+
+  async #target(path,signal) {
+    const rootTarget=await this.fs.resolve('.',{cwd:this.root,signal});
+    const target=path===''?rootTarget:await this.fs.resolve(path,{cwd:this.root,signal});
+    requireThat(this.fs.contains(rootTarget,target),'outside-workspace','the path resolves outside the workspace');
+    return {rootTarget,target};
+  }
+
+  /** The direct entries of a directory, directories first; anything resolving outside the workspace shows as `other`. */
+  async list(path,signal) {
+    const where=relativePath(path);
+    const {rootTarget,target}=await this.#target(where,signal);
+    const info=await this.fs.stat(target,signal);
+    requireThat(info!==undefined,'not-found');
+    requireThat(info.type==='directory','not-a-directory');
+    const found=await this.fs.listDir(target,signal);
+    const entries=found.map(entry=>({name:entry.name,type:entry.type==='other' || !this.fs.contains(rootTarget,entry.target)?'other':entry.type,
+      ...(entry.type==='file' && Number.isFinite(entry.size)?{size:entry.size}:{})}));
+    entries.sort((a,b)=>(a.type==='directory'?0:1)-(b.type==='directory'?0:1) || (a.name<b.name?-1:a.name>b.name?1:0));
+    return {path:where,entries:entries.slice(0,this.limits.entries),truncated:entries.length>this.limits.entries};
+  }
+
+  /** One window of a file. `version` (from the first window) makes a file that changed meanwhile an error, not a torn download. */
+  async download({path,offset=0,length=this.limits.chunk,version},signal) {
+    const where=relativePath(path,{allowRoot:false});
+    requireThat(Number.isSafeInteger(offset) && offset>=0,'invalid-range');
+    requireThat(Number.isSafeInteger(length) && length>=1 && length<=this.limits.chunk,'invalid-range',`between 1 and ${this.limits.chunk} bytes`);
+    const {target}=await this.#target(where,signal);
+    const info=await this.fs.stat(target,signal);
+    requireThat(info!==undefined,'not-found');
+    requireThat(info.type==='file','not-a-file');
+    requireThat(Number.isSafeInteger(info.size),'size-unknown');
+    requireThat(info.size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
+    requireThat(version===undefined || JSON.stringify(version)===JSON.stringify(info.version),'file-changed','the file changed while it was being downloaded');
+    requireThat(offset<=info.size,'invalid-range','the offset is past the end of the file');
+    const bytes=offset===info.size?new Uint8Array(0):await this.fs.readByteRange(target,{offset,length:Math.min(length,info.size-offset)},signal);
+    return {data:Buffer.from(bytes).toString('base64'),offset,length:bytes.length,size:info.size,version:info.version,eof:offset+bytes.length>=info.size};
+  }
+
+  /** Start an upload: the host program checks the destination and answers before any data is sent. */
+  async openUpload({path,name,size,overwrite=false},signal) {
+    const dir=relativePath(path);
+    fileName(name);
+    requireThat(Number.isSafeInteger(size) && size>=0,'invalid-size');
+    requireThat(size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
+    requireThat(typeof this.node==='string' && this.node.startsWith('/'),'upload-unavailable','this host has no registered node');
+    const spec={root:this.root,dir,name,size,max:this.limits.file,overwrite:overwrite===true};
+    // The request's own signal only covers waiting for the host's answer: the program outlives this call.
+    const upload=new Upload({handle:this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',UPLOAD_SOURCE,JSON.stringify(spec)],cwd:this.root,
+      stdio:{stdin:'pipe',stdout:'pipe',stderr:{maxBytes:4096}},graceMs:2000,env:{}}),size,limits:this.limits});
+    const cancel=()=>upload.abort();
+    signal?.addEventListener('abort',cancel,{once:true});
+    try {await upload.ready;}
+    catch(error) {upload.abort();throw error;}
+    finally {signal?.removeEventListener('abort',cancel);}
+    signal?.throwIfAborted();
+    return upload;
+  }
+}
+
+/** One running host program, written to in order and finished once. */
+export class Upload {
+  #handle;#written=0;#closed=false;#failure;#size;#buffer='';#limits;
+  constructor({handle,size,limits}) {
+    this.#handle=handle;this.#size=size;this.#limits=limits;
+    const ready=Promise.withResolvers(),finished=Promise.withResolvers();
+    this.ready=ready.promise;this.finished=finished.promise;
+    for(const promise of [this.ready,this.finished]) promise.catch(()=>{});
+    const failWith=error=>{
+      this.#failure??=error;this.#closed=true;
+      ready.reject(this.#failure);finished.reject(this.#failure);
+    };
+    handle.stdout.on('data',chunk=>{
+      this.#buffer+=chunk.toString('utf8');
+      for(let newline=this.#buffer.indexOf('\n');newline>=0;newline=this.#buffer.indexOf('\n')) {
+        const line=this.#buffer.slice(0,newline);this.#buffer=this.#buffer.slice(newline+1);
+        let event;
+        try {event=JSON.parse(line);} catch {continue;}
+        if(event.event==='ready') ready.resolve();
+        else if(event.event==='done') finished.resolve({size:event.size});
+        else if(event.event==='error') failWith(new StudioError(String(event.code ?? 'upload-failed'),String(event.message ?? 'the upload failed')));
+      }
+    });
+    handle.stdout.on('error',()=>{});handle.stdin.on('error',()=>{});
+    handle.done.then(()=>failWith(new StudioError('upload-failed',this.#stderr() || 'the host program ended without finishing the upload')),
+      error=>failWith(new StudioError(error?.code ?? 'upload-failed',`the host program could not run: ${error?.message ?? error}`)));
+  }
+  #stderr() {return this.#handle.collected?.stderr?.readFrom(0).text.trim().slice(0,400) ?? '';}
+  get written() {return this.#written;}
+  get closed() {return this.#closed;}
+
+  /** The next chunk, which must start where the previous one ended; resolves once the host has taken it. */
+  async write(offset,bytes) {
+    if(this.#failure) throw this.#failure;
+    requireThat(!this.#closed,'upload-closed');
+    requireThat(offset===this.#written,'upload-out-of-order',`expected offset ${this.#written}`);
+    requireThat(bytes.length>=1 && bytes.length<=this.#limits.chunk,'invalid-chunk');
+    requireThat(this.#written+bytes.length<=this.#size,'size-mismatch','more data than was announced');
+    try {
+      await new Promise((resolve,reject)=>this.#handle.stdin.write(bytes,error=>error?reject(error):resolve()));
+    } catch(error) {
+      // The host program ended first and said why; that reason is the useful one.
+      await new Promise(resolve=>setTimeout(resolve,20));
+      throw this.#failure ?? new StudioError('upload-failed',`the connection to the host failed: ${error?.message ?? error}`);
+    }
+    this.#written+=bytes.length;
+  }
+
+  /** All data sent: let the host program publish the file and report. Whatever goes wrong, the program is stopped. */
+  async finish() {
+    let timer;
+    try {
+      if(this.#failure) throw this.#failure;
+      requireThat(this.#written===this.#size,'size-mismatch',`${this.#written} of ${this.#size} bytes were sent`);
+      this.#handle.stdin.end();
+      timer=setTimeout(()=>{this.#failure??=new StudioError('upload-timeout','the host did not finish the upload in time');this.#handle.terminate();},this.#limits.finishMs);
+      timer.unref?.();
+      const result=await this.finished;
+      this.#closed=true;
+      return result;
+    } catch(error) {
+      this.abort();
+      throw error;
+    } finally {clearTimeout(timer);}
+  }
+
+  /** Stop and clean up: the host program removes its temporary file. */
+  abort() {
+    this.#closed=true;
+    try {this.#handle.stdin.end();} catch { /* already gone */ }
+    this.#handle.terminate();
+  }
+}
+
+/** Upload sessions across workspaces: each belongs to one principal and one workspace, and expires when idle. */
+export class WorkspaceTransfers {
+  constructor(router,{limits=LIMITS,timers={set:setTimeout,clear:clearTimeout}}={}) {
+    this.router=router;this.limits=limits;this.timers=timers;this.uploads=new Map();this.transfers=new Map();
+  }
+  /** The transfer for a workspace anchor; throws (fail closed) while the workspace is not serving. */
+  for(anchor) {
+    const entry=this.router.serving(anchor);
+    const known=this.transfers.get(anchor);
+    if(known?.key===entry.key) return known.transfer;
+    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,node:entry.node,limits:this.limits});
+    this.transfers.set(anchor,{key:entry.key,transfer});
+    return transfer;
+  }
+  async begin(principal,workspace,anchor,request,signal) {
+    requireThat(this.uploads.size<this.limits.uploads,'too-many-uploads');
+    const upload=await this.for(anchor).openUpload(request,signal);
+    const id=randomUUID();
+    const entry={principal,workspace,upload,timer:undefined};
+    this.uploads.set(id,entry);
+    this.#arm(id,entry);
+    return {upload_id:id,chunk_bytes:this.limits.chunk};
+  }
+  #arm(id,entry) {
+    this.timers.clear(entry.timer);
+    entry.timer=this.timers.set(()=>this.#drop(id,true),this.limits.idleMs);
+    entry.timer.unref?.();
+  }
+  #drop(id,abort) {
+    const entry=this.uploads.get(id);
+    if(!entry) return;
+    this.timers.clear(entry.timer);
+    this.uploads.delete(id);
+    if(abort) entry.upload.abort();
+  }
+  #owned(principal,id) {
+    const entry=this.uploads.get(id);
+    requireThat(entry!==undefined && entry.principal===principal,'upload-not-found');
+    return entry;
+  }
+  async chunk(principal,id,{offset,data}) {
+    const entry=this.#owned(principal,id);
+    requireThat(typeof data==='string' && data.length<=Math.ceil(this.limits.chunk/3)*4+4 && BASE64.test(data),'invalid-chunk');
+    this.#arm(id,entry);
+    try {await entry.upload.write(offset,Buffer.from(data,'base64'));}
+    catch(error) {this.#drop(id,true);throw error;}
+    return {written:entry.upload.written};
+  }
+  async commit(principal,id) {
+    const entry=this.#owned(principal,id);
+    this.timers.clear(entry.timer);
+    try {return await entry.upload.finish();}
+    finally {this.#drop(id,true);}
+  }
+  abort(principal,id) {
+    const entry=this.uploads.get(id);
+    if(entry===undefined) return {aborted:false};
+    requireThat(entry.principal===principal,'upload-not-found');
+    this.#drop(id,true);
+    return {aborted:true};
+  }
+  /** A workspace went away or was replaced: its uploads cannot continue. */
+  forget(anchor,workspace) {
+    this.transfers.delete(anchor);
+    for(const [id,entry] of this.uploads) if(workspace===undefined || entry.workspace===workspace) this.#drop(id,true);
+  }
+  dispose() {for(const id of [...this.uploads.keys()]) this.#drop(id,true);this.transfers.clear();}
+}
