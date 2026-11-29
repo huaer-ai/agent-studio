@@ -11,6 +11,7 @@ import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat,now} from '../store.mjs';
 import {ResidentSearch} from '../router/search-worker.mjs';
+import {executablesFromTools} from '../router/session-router.mjs';
 import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory} from '../hosts/ssh-host.mjs';
 
 export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -58,7 +59,7 @@ export class HostProvider {
   /** Ready hosts carrying every tag (FR-15 selection input; the choice itself is the caller's). */
   select(principal,{tags=[]}={}) {return this.list(principal,{tags}).filter(host=>host.state==='ready');}
 
-  async register(principal,{name,alias,tags=[],node,installRoot,npm,source}) {
+  async register(principal,{name,alias,tags=[],node,installRoot,npm,source,executables}) {
     requireThat(typeof name==='string' && HOST_NAME.test(name),'invalid-host-name');
     requireThat(typeof alias==='string' && SSH_ALIAS.test(alias),'invalid-ssh-alias');
     const normalized=normalizeTags(tags),host_id=`host-${randomUUID()}`,at=now();
@@ -70,7 +71,7 @@ export class HostProvider {
       this.store.audit(principal,'host.register',host_id,'registering',{name,alias});
     });
     try {
-      const facts=await this.verify(alias,{node,installRoot,npm,source});
+      const facts=await this.verify(alias,{node,installRoot,npm,source,executables});
       this.store.transaction(()=>{
         this.store.db.prepare(`UPDATE hosts SET state='ready',identity=?,hostname=?,platform=?,helper_version=?,helper_path=?,helper_sha256=?,
           node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
@@ -85,16 +86,18 @@ export class HostProvider {
     return this.get(principal,host_id);
   }
   /** Provision and verify the helper; by default the local release tree is uploaded (no registry access needed on the host). */
-  async verify(alias,{node,installRoot,npm,source='upload'}={}) {
+  async verify(alias,{node,installRoot,npm,source='upload',executables}={}) {
     requireThat(['upload','registry'].includes(source),'invalid-helper-source');
     const local=await this.localDigest();
-    return this.provision(alias,{version:local.version,expectedSha256:local.sha256,node,installRoot,npm,
+    return this.provision(alias,{version:local.version,expectedSha256:local.sha256,node,installRoot,npm,executables,
       ...(source==='upload'?{upload:this.modules}:{})});
   }
   /** Re-provision and re-check identity; a different machine bumps the generation and closes its environments. */
-  async refresh(principal,host_id,{node,installRoot,npm,source}={}) {
+  async refresh(principal,host_id,{node,installRoot,npm,source,executables}={}) {
     const row=this.row(principal,host_id);
-    const facts=await this.verify(row.alias,{node:node ?? row.node_path ?? undefined,installRoot,npm,source});
+    // Paths a person pinned at registration stay pinned unless they give new ones.
+    const pinned=executables ?? JSON.parse(row.tools_json).pinned ?? {};
+    const facts=await this.verify(row.alias,{node:node ?? row.node_path ?? undefined,installRoot,npm,source,executables:pinned});
     const changed=row.identity!==null && row.identity!==facts.identity;
     this.store.transaction(()=>{
       this.store.db.prepare(`UPDATE hosts SET state='ready',generation=generation+?,identity=?,hostname=?,platform=?,helper_version=?,helper_path=?,
@@ -142,7 +145,7 @@ export class HostProvider {
     // runs faster, and a host that cannot run it keeps using the official spawn.
     const search=this.residentSearch && row.node_path?new ResidentSearch({subprocess:opened.subprocess,node:row.node_path,cwd:root,
       onEvent:event=>this.emit({type:`search-${event.type}`,key,host_id,message:event.message})}):undefined;
-    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,search,
+    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,search,executables:executablesFromTools(JSON.parse(row.tools_json)),
       connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);search?.close();await opened.close();}};
     this.environments.set(key,environment);
     opened.lost.then(error=>{
@@ -156,7 +159,7 @@ export class HostProvider {
   /** Bind a session to an open environment; connection loss suspends it (fail closed, no fallback). */
   attach(router,sessionId,environment,{anchor,env}={}) {
     router.bind(sessionId,{key:`${environment.key}#${environment.generation}`,root:environment.root,anchor,env,
-      fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search});
+      fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search,executables:environment.executables});
     environment.search?.warm();
     environment.lost.then(error=>router.suspend(sessionId,error.code));
   }

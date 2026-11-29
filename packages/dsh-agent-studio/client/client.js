@@ -21,7 +21,7 @@ const POLL_MS=3000;
 
 const TEXT={
   en:{panel:`Hosts`,title:`Hosts and workspaces`,hosts:`Hosts`,workspaces:`Workspaces`,noHosts:`No hosts yet. Register a machine you can reach over SSH.`,noWorkspaces:`No workspaces yet. Open a directory on a ready host.`,
-    registerHost:`Register a host`,name:`Name`,alias:`SSH alias`,tags:`Tags (comma separated)`,advanced:`Advanced`,nodePath:`Node path on the host`,installRoot:`Helper install directory`,register:`Register`,registering:`Registering (uploading and verifying the helper)…`,
+    registerHost:`Register a host`,name:`Name`,alias:`SSH alias`,tags:`Tags (comma separated)`,advanced:`Advanced`,nodePath:`Node path on the host`,claudePath:`Claude Code path on the host (optional)`,codexPath:`Codex path on the host (optional)`,installRoot:`Helper install directory`,register:`Register`,registering:`Registering (uploading and verifying the helper)…`,
     refresh:`Refresh`,remove:`Remove`,saveTags:`Save tags`,editTags:`Edit tags`,cancel:`Cancel`,
     addWorkspace:`Open a directory as a workspace`,host:`Host`,root:`Directory on the host (absolute path)`,workspaceName:`Workspace name`,open:`Open`,opening:`Opening…`,
     reconnect:`Reconnect`,confirmRemoveHost:`Remove this host?`,confirmRemoveWorkspace:`Remove this workspace? Its sessions stop working; files on the host are untouched.`,
@@ -30,7 +30,7 @@ const TEXT={
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
   zh:{panel:`主机`,title:`主机与工作区`,hosts:`主机`,workspaces:`工作区`,noHosts:`还没有主机。注册一台可以 SSH 访问的机器。`,noWorkspaces:`还没有工作区。把就绪主机上的一个目录打开为工作区。`,
-    registerHost:`注册主机`,name:`名称`,alias:`SSH 别名`,tags:`标签（逗号分隔）`,advanced:`高级`,nodePath:`主机上的 Node 路径`,installRoot:`helper 安装目录`,register:`注册`,registering:`正在注册（上传并校验 helper）…`,
+    registerHost:`注册主机`,name:`名称`,alias:`SSH 别名`,tags:`标签（逗号分隔）`,advanced:`高级`,nodePath:`主机上的 Node 路径`,claudePath:`主机上的 Claude Code 路径（可选）`,codexPath:`主机上的 Codex 路径（可选）`,installRoot:`helper 安装目录`,register:`注册`,registering:`正在注册（上传并校验 helper）…`,
     refresh:`刷新`,remove:`移除`,saveTags:`保存标签`,editTags:`编辑标签`,cancel:`取消`,
     addWorkspace:`把目录打开为工作区`,host:`主机`,root:`主机上的目录（绝对路径）`,workspaceName:`工作区名称`,open:`打开`,opening:`正在打开…`,
     reconnect:`重新连接`,confirmRemoveHost:`移除这台主机？`,confirmRemoveWorkspace:`移除这个工作区？其中的会话将不可用；主机上的文件不受影响。`,
@@ -79,12 +79,15 @@ function TextInput({value,onChange,testId,placeholder}) {
 }
 
 function RegisterHost({t,onDone,run,busy}) {
-  const [form,setForm]=useState({name:``,alias:``,tags:``,node:``,installRoot:``});
+  const empty={name:``,alias:``,tags:``,node:``,installRoot:``,claude:``,codex:``};
+  const [form,setForm]=useState(empty);
   const set=key=>value=>setForm(current=>({...current,[key]:value}));
   const submit=()=>run(`register`,async()=>{
+    const executables={...(form.claude.trim()?{claude:form.claude.trim()}:{}),...(form.codex.trim()?{codex:form.codex.trim()}:{})};
     await call(`host.register`,{name:form.name.trim(),alias:form.alias.trim(),tags:parseTags(form.tags),
-      ...(form.node.trim()?{node:form.node.trim()}:{}),...(form.installRoot.trim()?{install_root:form.installRoot.trim()}:{})});
-    setForm({name:``,alias:``,tags:``,node:``,installRoot:``});
+      ...(form.node.trim()?{node:form.node.trim()}:{}),...(form.installRoot.trim()?{install_root:form.installRoot.trim()}:{}),
+      ...(Object.keys(executables).length>0?{executables}:{})});
+    setForm(empty);
     await onDone();
   });
   const pending=busy===`register`;
@@ -97,7 +100,9 @@ function RegisterHost({t,onDone,run,busy}) {
     h(`details`,null,h(`summary`,{style:C.muted},t.advanced),
       h(`div`,{style:{...C.row,marginTop:`8px`}},
         h(Field,{label:t.nodePath,wide:true},h(TextInput,{value:form.node,onChange:set(`node`),placeholder:`/usr/bin/node`})),
-        h(Field,{label:t.installRoot,wide:true},h(TextInput,{value:form.installRoot,onChange:set(`installRoot`),placeholder:`$HOME/.agent-studio/helper`})))),
+        h(Field,{label:t.installRoot,wide:true},h(TextInput,{value:form.installRoot,onChange:set(`installRoot`),placeholder:`$HOME/.agent-studio/helper`})),
+        h(Field,{label:t.claudePath,wide:true},h(TextInput,{value:form.claude,onChange:set(`claude`),testId:`host-claude`,placeholder:`/home/me/.local/bin/claude`})),
+        h(Field,{label:t.codexPath,wide:true},h(TextInput,{value:form.codex,onChange:set(`codex`),testId:`host-codex`,placeholder:`/home/me/.nvm/versions/node/v22/bin/codex`})))),
     h(`div`,{style:C.row},
       h(Button,{label:pending?t.registering:t.register,onClick:submit,disabled:pending||!form.name.trim()||!form.alias.trim(),testId:`host-register`})));
 }

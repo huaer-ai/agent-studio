@@ -102,7 +102,7 @@ export class WorkspaceProvider {
       requireThat(info?.type==='directory','environment-root-not-directory');
       if(this.disposed || this.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(workspace_id)?.state==='removed') throw new StudioError('workspace-not-found');
       this.router.bindWorkspace(row.anchor_path,{key:`${environment.key}#${environment.generation}`,root:row.remote_root,
-        fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search,watch:this.watch});
+        fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search,executables:environment.executables,watch:this.watch});
       // The worker starts in the background: a search before it is up simply uses the official spawn.
       environment.search?.warm();
       this.setConnection(workspace_id,'connected');

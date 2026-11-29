@@ -148,7 +148,7 @@
 - **模型可见路径**已在同日补上（[presentation.mjs](../packages/dsh-agent-studio/router/presentation.mjs)）：系统提示的上下文与工具结果的文本块里，锚点换成主机项目根，所以模型看到的工作目录、`read` 的 `<path>`、`cd` 的回复都是主机路径；结果的 `meta` 与 `value` 保持锚点形式，dsh 自己的界面靠它经路由后的 `workspaceFiles` 打开文件。这只是呈现，不是安全边界：行动内任何路径（包括主机绝对路径）本来就进主机环境。唯一反方向要处理的是 `subagent.cwd`：它会成为子会话不可变的 cwd，即工作区唯一的身份，传入主机绝对路径会得到一个没有锚点能识别、会在中央运行的会话，所以被拒绝并提示改用相对工作区的路径；省略或相对路径由 dsh 按锚点解析。真实 dsh 与 4 个单元测试覆盖。
 - 项目指令（AGENTS.md）、技能发现、技能选择器已在同日补上，见下一小节；`@文件` 引用只在提示里加一段说明，文件内容由模型用 `read` 工具读取（已在主机上）；附件是浏览器上传到中央的，不属于项目文件。
 - 后台任务（`run_in_background`）与超时转后台的命令都在主机上启动（已在真实 dsh 验证）；它们的输出读取（`job_output`）在中央会话里也只返回“无新输出”，是 dsh 诊断调用路径的既有行为，本轮没有对输出读取做断言。
-- Claude Code 与 Codex 后端插件的模型调用没有在真实模型端点上验证；它们的启动通路（宿主 `subprocess` 按锚点路由）已在真实 dsh 里验证。
+- Claude Code 与 Codex 后端插件的环境已在同日接好并用真实插件验证，见下一小节；模型调用本身仍需要主机上登录过的 CLI，没有在真实模型端点上验证。
 
 ### V-003 项目指令与技能读主机（2026-11-29）
 
@@ -168,6 +168,41 @@
 - 项目根就是工作区根：指令与技能的向上查找在锚点命名空间里进行，不会继续查主机上工作区根之上的 `.git` 或父目录，所以把仓库子目录打开为工作区时，仓库根的 AGENTS.md 不会生效；
 - 夹具主机与中央是同一台机器，端到端测试不能区分“中央目录从中央读”与“从主机读”，这一点只由单元测试保证；
 - 技能选择器对既不在线、也没有持久化会话头的会话仍用中央视图。
+
+### V-105（部分）Claude Code 与 Codex 在主机上的环境（2026-11-29）
+
+**读了两个第三方插件**（`dsh-plugin-claude` 0.1.0、`dsh-plugin-codex-app-server` 0.2.2，原样安装，安装时关闭脚本）后确认：
+
+- 它们经**宿主的 `ctx.subprocess.spawn`** 启动 CLI，cwd 是会话目录，所以前面按锚点路由的通路直接适用：CLI 在主机项目目录里运行；
+- 插件在**中央机器上**找可执行文件（配置的路径、PATH、常见目录；Claude 找不到时用 SDK 自带的二进制）。Codex 在中央找不到就**整个不启动会话**；找到的中央路径传到主机上不存在；
+- 默认把中央整个 `process.env`（含 API 密钥）交给子进程。路由器只放行终端变量，所以这些不会到主机，但也意味着主机上的 CLI 必须靠自己的登录态；
+- Codex 启动时在中央用 `process.cwd()` 跑一次 `codex app-server` 查模型列表。
+
+**做法**：
+
+- **可执行文件映射**（[session-router.mjs](../packages/dsh-agent-studio/router/session-router.mjs)）：在主机环境里，任何名为 `claude` 或 `codex` 的可执行文件，不管中央给的是配置路径、SDK 自带二进制还是占位文件，都换成主机自己的；
+- **主机探测与固定路径**：注册和刷新时记录主机上的 `claude`、`codex`（`command -v`）；也可以在注册时固定绝对路径（`executables`，面板“高级”里有两个输入框），固定的路径必须可执行否则注册失败并说明（`claude-not-executable`），刷新时保持固定；
+- **中央占位程序**（[shims.mjs](../packages/dsh-agent-studio/shims.mjs)）：插件启动时写 `<状态根>/shims/claude` 与 `codex`（`ready.json` 里有 `shims` 路径）。把插件的 `executable` 配成它们，就满足“中央有这个文件”的检查；在主机会话里它不会运行，运行的是主机自己的 CLI；在中央被调用（Codex 的模型列表查询）时，有真 CLI 就转发，没有就明说并以 127 退出，插件把它当作模型列表不可用而不是会话失败。
+
+配置示例：
+
+```yaml
+- id: tavlo-claude
+  name: dsh-plugin-claude
+  config: {executable: <状态根>/shims/claude}
+- id: tavlo-codex
+  name: dsh-plugin-codex-app-server
+  config: {executable: <状态根>/shims/codex}
+```
+
+**验证**（[backends.test.mjs](../scripts/dev/backends.test.mjs)，真实 dsh 加两个未修改的真实插件加真实 OpenSSH）：两个插件都能加载并提供各自的模型（`claude-code`、`codex`），没有失败项；主机上放我们自己的小程序冒充 CLI，记录它被怎样启动。起一个 Claude 会话并发一条提示，再起一个 Codex 会话：CLI 在**主机项目目录**启动（不是锚点），参数是各自插件构造的（`stream-json`、`app-server`），环境里是主机自己的 `HOME`、`PATH`，**中央的 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 和其他变量一个都没有到主机**，中央锚点保持为空；固定的路径刷新后仍在，不可执行的路径被拒绝。另有单元测试覆盖映射规则（配置路径、SDK 自带路径、裸名、仅这两个名字）和占位程序（转发、不会自己调用自己、无 CLI 时的 127）。
+
+**没有验证、需要你这边**：
+
+- **真实模型回合**：CLI 需要在主机上自己登录（主机上 `claude login`、`codex login`），凭据留在主机，不经过中央。我没有对这两个 CLI 做真实模型调用，也没有执行 npm 下载的原生二进制；
+- Codex 的模型列表只有“Default”：中央没有 Codex，列表查询只能失败，所以不能在选择器里列出主机上 Codex 可用的具体模型，选 Default 用的是主机上 Codex 自己的配置；
+- 没有核对 Codex 自己的沙箱与审批设置同 dsh 的权限预设怎样叠加，也没有核对 Claude Code 自带工具（它们在主机上由 CLI 自己执行，不走 dsh 原生工具）与 dsh 审批的配合；
+- 如果希望由中央统一下发 API 密钥而不是在每台主机上登录，需要环境档案里的“凭据引用”（V-201、V-203），没有做。
 
 ### V-104（部分）管理面板（2026-11-29）
 

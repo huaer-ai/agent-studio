@@ -17,6 +17,7 @@ import {SessionRouter,routeWorkspaceFiles,routeHostSubprocess} from './router/se
 import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeSessionRequests,routeToolCalls} from './router/agent-routing.mjs';
 import {routePresentation} from './router/presentation.mjs';
 import {createActs} from './router/agent-act.mjs';
+import {installShims} from './shims.mjs';
 import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
 export const name='agent-studio';
@@ -24,7 +25,13 @@ export const name='agent-studio';
 export const inject=['connection','webServer','typertGateway','workspaceFiles','subprocess','workspaceRegistry','sessions','agents',
   'fs','sandbox','sandboxPolicy','workingDirectory'];
 
-const HOST_REGISTER=['name','alias','tags','node','install_root','source'];
+/** Absolute host paths of the agent CLIs a person pins for a host; anything else is refused. */
+function cliPaths(value) {
+  if(value===undefined) return undefined;
+  requireThat(value!==null && typeof value==='object' && !Array.isArray(value) && Object.keys(value).every(key=>['claude','codex'].includes(key)),'invalid-executables','executables may only name claude and codex');
+  return value;
+}
+const HOST_REGISTER=['name','alias','tags','node','install_root','source','executables'];
 
 function privateDirectory(path) {mkdirSync(path,{recursive:true,mode:0o700});chmodSync(path,0o700);}
 
@@ -35,6 +42,8 @@ export async function apply(ctx,config={}) {
   requireThat(typeof modules==='string' && modules.startsWith('/'),'ssh-modules-required','set config.modules or AGENT_STUDIO_SSH_MODULES to the node_modules holding the dsh SSH packages');
   privateDirectory(root);
   const anchorsRoot=join(root,'anchors');privateDirectory(anchorsRoot);
+  // Placeholders the Claude Code and Codex plugins can be pointed at (docs/07): the host's own CLI is what runs.
+  const shims=installShims(root);
   // Readiness files belong to one run: a stale pair would point launchers at a dead process.
   for(const stale of ['ready.json','login.url']) rmSync(join(root,stale),{force:true});
 
@@ -84,12 +93,12 @@ export async function apply(ctx,config={}) {
       case 'status': fields(input,[]);return {version:'0.5',principal_id:principal,hosts:hosts.list(principal).length,workspaces:workspaces.list(principal).length};
       case 'host.register': {
         fields(input,HOST_REGISTER,['name','alias']);
-        return hosts.register(principal,{name:input.name,alias:input.alias,tags:input.tags,node:input.node,installRoot:input.install_root,source:input.source});
+        return hosts.register(principal,{name:input.name,alias:input.alias,tags:input.tags,node:input.node,installRoot:input.install_root,source:input.source,executables:cliPaths(input.executables)});
       }
       case 'host.list': fields(input,['tags']);return hosts.list(principal,{tags:input.tags});
       case 'host.get': fields(input,['host_id'],['host_id']);return hosts.get(principal,text(input.host_id,'host_id'));
-      case 'host.refresh': fields(input,['host_id','node','install_root','source'],['host_id']);
-        return hosts.refresh(principal,text(input.host_id,'host_id'),{node:input.node,installRoot:input.install_root,source:input.source});
+      case 'host.refresh': fields(input,['host_id','node','install_root','source','executables'],['host_id']);
+        return hosts.refresh(principal,text(input.host_id,'host_id'),{node:input.node,installRoot:input.install_root,source:input.source,executables:cliPaths(input.executables)});
       case 'host.browse': fields(input,['host_id','path','hidden'],['host_id']);
         return hosts.browse(principal,text(input.host_id,'host_id'),{path:input.path===undefined?undefined:text(input.path,'path',4096),hidden:input.hidden===true});
       case 'host.tags': fields(input,['host_id','tags'],['host_id','tags']);return hosts.setTags(principal,text(input.host_id,'host_id'),input.tags);
@@ -217,7 +226,7 @@ export async function apply(ctx,config={}) {
     const loginFile=join(root,'login.url');
     writeFileSync(loginFile,`${ctx.connection.authenticatedUrl(`${origin}/`)}\n`,{mode:0o600});chmodSync(loginFile,0o600);
     const readyTemp=join(root,'ready.json.tmp');
-    writeFileSync(readyTemp,JSON.stringify({pid:process.pid,origin,login_file:loginFile,root},null,2),{mode:0o600});
+    writeFileSync(readyTemp,JSON.stringify({pid:process.pid,origin,login_file:loginFile,root,shims},null,2),{mode:0o600});
     renameSync(readyTemp,join(root,'ready.json'));
   }).catch(error=>{ctx.logger.error('agent-studio readiness failed: %s',error);process.exitCode=1;});
 }

@@ -115,9 +115,10 @@ export async function localHelperDigest(modules) {
  * @param options.node absolute Node path on the host (default: `node` on the login PATH)
  * @param options.installRoot absolute directory for helper releases (default ~/.agent-studio/helper)
  * @param options.upload local node_modules tree of the same release to copy instead of installing from npm
+ * @param options.executables absolute host paths of `claude` / `codex` to use instead of looking them up on PATH
  * @returns verified helper coordinates and host identity facts
  */
-export async function provisionHelper(alias,{version,expectedSha256,node,installRoot,npm,upload,timeoutMs=300000,ssh}={}) {
+export async function provisionHelper(alias,{version,expectedSha256,node,installRoot,npm,upload,executables={},timeoutMs=300000,ssh}={}) {
   requireThat(VERSION.test(version ?? ''),'invalid-helper-version');
   // `upload` (a local node_modules tree of the same release) avoids needing
   // registry access on the host; without it the host installs from npm.
@@ -126,6 +127,8 @@ export async function provisionHelper(alias,{version,expectedSha256,node,install
   if(node!==undefined) safePath(node,'invalid-node-path');
   if(installRoot!==undefined) safePath(installRoot,'invalid-install-root');
   if(npm!==undefined) safePath(npm,'invalid-npm-path');
+  const pinned={};
+  for(const name of ['claude','codex']) if(executables[name]!==undefined) pinned[name]=safePath(executables[name],`invalid-${name}-path`);
   const script=`set -eu
 node=${node===undefined?'"$(command -v node || true)"':quote(node)}
 npm=${npm===undefined?'"$(command -v npm || true)"':quote(npm)}
@@ -149,6 +152,13 @@ printf 'hostname=%s\\n' "$(hostname)"
 printf 'uname=%s\\n' "$(uname -sm)"
 printf 'rg=%s\\n' "$(command -v rg || true)"
 printf 'git=%s\\n' "$(command -v git || true)"
+# A path a person pinned must run; checked outside any command substitution, whose exit would not stop the script.
+pinned_check() { [ -z "$2" ] || [ -x "$2" ] || { echo "$1-not-executable" >&2; exit 5; }; }
+pinned_check claude ${quote(pinned.claude ?? '')}
+pinned_check codex ${quote(pinned.codex ?? '')}
+cli() { if [ -n "$2" ]; then printf '%s' "$2"; else command -v "$1" || true; fi; }
+printf 'claude=%s\\n' "$(cli claude ${quote(pinned.claude ?? '')})"
+printf 'codex=%s\\n' "$(cli codex ${quote(pinned.codex ?? '')})"
 `;
   const facts=parseFacts((await sshScript(alias,script,{timeoutMs,ssh})).stdout);
   requireThat(facts.sha256===expectedSha256,'helper-digest-mismatch');
@@ -157,7 +167,7 @@ printf 'git=%s\\n' "$(command -v git || true)"
   requireThat(major>=22,'host-node-too-old');
   const identity=createHash('sha256').update(`${facts.machine}\0${facts.hostname}`).digest('hex');
   return {version,helper:facts.entry,sha256:facts.sha256,node:facts.node,nodeVersion:facts.nodeVersion,
-    identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null}};
+    identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null,claude:facts.claude||null,codex:facts.codex||null,pinned}};
 }
 
 export const BROWSE_LIMIT=500;

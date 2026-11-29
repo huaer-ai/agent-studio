@@ -36,10 +36,24 @@ const SUBPROCESS_CWD_METHODS=new Set(['spawn','spawnTerminal']);
 // ripgrep (@vscode/ripgrep) on the central host and sends it as argv[0].
 const PACKAGED_RIPGREP=/\/@vscode\/ripgrep[^/]*\/bin\/rg$/;
 
+// Agent CLIs that session backends launch by a path found on the CENTRAL machine (the plugin's configured
+// executable, or the one its SDK bundles). What runs on a host is the host's own, logged in there.
+const HOST_CLIS=new Set(['claude','codex']);
+
+/**
+ * The executables an environment answers for: what the host reported at registration (absolute paths),
+ * with its PATH as the fallback.
+ */
+export function executablesFromTools(tools={}) {
+  return {rg:tools.rg || 'rg',claude:tools.claude || 'claude',codex:tools.codex || 'codex'};
+}
+
 /** Map central-only absolute executables to the environment's own (resolved on its PATH). */
 export function environmentArgv(argv,executables={rg:'rg'}) {
   if(!Array.isArray(argv) || typeof argv[0]!=='string') return argv;
   if(PACKAGED_RIPGREP.test(argv[0]) && executables.rg) return [executables.rg,...argv.slice(1)];
+  const name=posix.basename(argv[0]);
+  if(HOST_CLIS.has(name)) return [executables[name] || name,...argv.slice(1)];
   return argv;
 }
 

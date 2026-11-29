@@ -77,10 +77,12 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.locator('summary').click();
   await page.getByPlaceholder('/usr/bin/node').fill(process.execPath);
   await page.getByPlaceholder('$HOME/.agent-studio/helper').fill(join(host.workspace,'..','helper'));
+  await page.getByTestId('host-claude').fill('/bin/sh');
   await page.getByTestId('host-register').click();
   const hostRow=page.locator('[data-testid=host][data-host=panel-host]');
   await hostRow.locator('[data-state=ready]').waitFor({timeout:120000});
   assert.deepEqual((await dsh.rpc('host.list',{})).map(item=>[item.name,item.state,item.tags]),[['panel-host','ready',['linux','panel']]],'the server holds what the page shows');
+  assert.equal((await dsh.rpc('host.list',{}))[0].tools.claude,'/bin/sh','the Claude Code path typed in the form is the one the host uses');
 
   // Tags are editable in place.
   await hostRow.getByTestId('tags-edit').click();

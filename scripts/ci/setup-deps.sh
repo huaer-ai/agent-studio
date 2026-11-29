@@ -33,3 +33,20 @@ if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_ve
     "@deepseek-ai/dsh-subprocess-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-policy@$sdk_version" \
     "@deepseek-ai/dsh-session-projection@$sdk_version")
 fi
+
+# Session backends that run an agent CLI as a dsh model provider. Their peer dependencies must be the SDK's
+# own modules (one Cordis instance), so the scope is linked to the SDK rather than installed again.
+claude_plugin_version=0.1.0
+codex_plugin_version=0.2.2
+plugins=$prefix/plugins
+if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin_version" ] || [ "$(installed "$plugins/node_modules/dsh-plugin-codex-app-server")" != "$codex_plugin_version" ]; then
+  echo "Installing the Claude Code and Codex session plugins into .deps/plugins/"
+  mkdir -p "$plugins"
+  [ -f "$plugins/package.json" ] || echo '{"name":"agent-studio-backend-plugins","private":true}' > "$plugins/package.json"
+  # Scripts stay off: nothing from these packages runs at install time.
+  (cd "$plugins" && npm install --no-audit --no-fund --loglevel=error --ignore-scripts --legacy-peer-deps \
+    "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version")
+fi
+sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
+[ -L "$plugins/node_modules/@deepseek-ai" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
+
