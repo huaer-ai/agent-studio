@@ -14,8 +14,10 @@ import {Store,StudioError,fields,requireThat,text} from './store.mjs';
 import {HostProvider} from './providers/host-provider.mjs';
 import {WorkspaceProvider} from './providers/workspace-provider.mjs';
 import {SessionRouter,routeWorkspaceFiles,routeHostSubprocess} from './router/session-router.mjs';
-import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeToolCalls} from './router/agent-routing.mjs';
+import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeSessionRequests,routeToolCalls} from './router/agent-routing.mjs';
 import {routePresentation} from './router/presentation.mjs';
+import {createActs} from './router/agent-act.mjs';
+import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
 export const name='agent-studio';
 // The native services below are the host-level providers every workspace agent's tools reach.
@@ -43,15 +45,26 @@ export async function apply(ctx,config={}) {
     retry:config.retry ?? {minMs:1000,maxMs:30000}});
   const routing=routeWorkspaceFiles(ctx.workspaceFiles,router),spawning=routeHostSubprocess(ctx.subprocess,router);
   // Native tools and the terminal: agent-level routing sits outermost over the cwd-keyed layers.
-  const agentServices=routeAgentServices({fs:ctx.fs,sandbox:ctx.sandbox,sandboxPolicy:ctx.sandboxPolicy,subprocess:ctx.subprocess},router);
-  const workingDirectory=routeWorkingDirectory(ctx.workingDirectory,router);
-  routeToolCalls(ctx,router);
+  // dsh's own initiator names the agent whose loop is running, so the loop's reads (project
+  // instructions, skills, references) are covered without a hook per feature.
+  const acts=createActs({router,initiator:()=>ctx.agents.currentInitiator()});
+  // The central user's own roots stay central for the loop's reads: global instructions and user skills.
+  const centralRoots=[resolveDshHome(config.dshHome),resolveAgentsHome(config.agentsHome),process.env.DSH_BUNDLED_SKILL_DIR,...(config.centralRoots ?? [])].filter(Boolean);
+  const agentServices=routeAgentServices({fs:ctx.fs,sandbox:ctx.sandbox,sandboxPolicy:ctx.sandboxPolicy,subprocess:ctx.subprocess},router,acts,{centralRoots});
+  const workingDirectory=routeWorkingDirectory(ctx.workingDirectory,router,acts);
+  routeToolCalls(ctx,acts);
   routePresentation(ctx,router);
   // The browser terminal is optional (a profile without it has no controller) and may load after this plugin.
   let terminal={dispose() {}};
   ctx.inject(['terminalController'],scope=>{
-    terminal=routeAgentEntryPoints(scope.terminalController,router);
+    terminal=routeAgentEntryPoints(scope.terminalController,acts);
     scope.effect(()=>()=>{terminal.dispose();terminal={dispose() {}};});
+  });
+  // The skill picker lists a session's skills outside any agent loop (and may name a cold session).
+  let skillPicker={dispose() {}};
+  ctx.inject(['sessionSkillCatalog','sessionPersistence'],scope=>{
+    skillPicker=routeSessionRequests(scope.sessionSkillCatalog,{agents:ctx.agents,persistence:scope.sessionPersistence},acts,['list']);
+    scope.effect(()=>()=>{skillPicker.dispose();skillPicker={dispose() {}};});
   });
   // Unload order: routing first (native methods restored), then connections, then the database.
   ctx.effect(()=>async()=>{
@@ -91,7 +104,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -123,6 +136,18 @@ export async function apply(ctx,config={}) {
           const batch=await agent.ctx.tools.execute({agent,signal:signal,calls:[{type:'tool-call',id:`diag-${randomUUID()}`,name:input.name,arguments:JSON.stringify(input.args)}]});
           const {result}=batch.results[0];
           return {is_error:result.isError===true,content:result.content,meta:result.meta ?? null,value:result.value ?? null};
+        }
+        if(method==='diag.preStep') {
+          // One agent-loop step's context admission (project instructions, references), without a model:
+          // dsh runs the loop inside the agent's initiator boundary, and so does this.
+          fields(input,['session_id'],['session_id']);
+          const agent=ctx.agents.get(input.session_id);
+          requireThat(agent!==undefined,'session-not-live');
+          const [{createUserMessage},{scopeTarget}]=await Promise.all([import('@deepseek-ai/dsh-llm'),import('@deepseek-ai/dsh-scope')]);
+          const message=createUserMessage({content:[{type:'text',text:'hello'}],source:{kind:'user'}});
+          const decision=await ctx.agents.withInitiator(agent,()=>ctx.waterfall(scopeTarget(agent,agent),'agent/pre-step',
+            {agent,messages:[message],turn:1,step:1,signal,modelSelection:{}},async()=>({kind:'enter',messages:[message]})));
+          return {kind:decision.kind,texts:(decision.messages ?? []).flatMap(entry=>entry.content.filter(block=>block.type==='text').map(block=>block.text))};
         }
         if(method==='diag.prompt') {
           // The system prompt the model would receive for this session, as plain text.

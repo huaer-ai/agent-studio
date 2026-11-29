@@ -168,6 +168,43 @@ test('native tools and the terminal of a session created by dsh itself run on th
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty after the terminal');
 });
 
+test('project instructions and skills of a workspace session come from the host, the central user\'s own from the central machine',{skip,timeout:600000},async()=>{
+  const host=fixture.hosts[0],{dsh,workspace}=state,root=join(host.workspace,'e2e');
+  // The project (on the host): an instruction file and a skill.
+  mkdirSync(join(root,'.agents/skills/host-skill'),{recursive:true});
+  writeFileSync(join(root,'AGENTS.md'),'HOST_PROJECT_RULE_7731: say hello from the host.\n');
+  writeFileSync(join(root,'.agents/skills/host-skill/SKILL.md'),'---\nname: host-skill\ndescription: A skill that lives in the host project.\n---\nHOST_SKILL_BODY_5521\n');
+  // The central user's own (dsh home and agents home of the central dsh process): they follow the person, not the project.
+  writeFileSync(join(state.root,'dsh/AGENTS.md'),'CENTRAL_GLOBAL_RULE_4410: the user\'s own preference.\n');
+  mkdirSync(join(state.root,'home/.agents/skills/central-skill'),{recursive:true});
+  writeFileSync(join(state.root,'home/.agents/skills/central-skill/SKILL.md'),'---\nname: central-skill\ndescription: A skill from the central user.\n---\nCENTRAL_SKILL_BODY_9001\n');
+
+  const created=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
+  const session_id=created.sessionId;
+  // One step of the agent loop, run inside the agent's initiator boundary the way dsh runs it.
+  const step=await dsh.rpc('diag.preStep',{session_id});
+  const context=step.texts.join('\n');
+  assert.match(context,/HOST_PROJECT_RULE_7731/,'the project\'s AGENTS.md comes from the host');
+  assert.match(context,/CENTRAL_GLOBAL_RULE_4410/,'the user\'s global instructions are not lost');
+  assert.match(context,/`host-skill`: A skill that lives in the host project\./,'project skills are discovered on the host');
+  assert.match(context,/`central-skill`: A skill from the central user\./,'the user\'s own skills are still listed');
+  assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty');
+  const text=result=>result.content.map(block=>block.text ?? '').join('');
+  const hostSkill=await dsh.rpc('diag.tool',{session_id,name:'skill',args:{name:'host-skill'}});
+  assert.equal(hostSkill.is_error,false,text(hostSkill));
+  assert.match(text(hostSkill),/HOST_SKILL_BODY_5521/);
+  assert.ok(text(hostSkill).includes(join(root,'.agents/skills/host-skill')),'the skill\'s base directory is the host path');
+  const centralSkill=await dsh.rpc('diag.tool',{session_id,name:'skill',args:{name:'central-skill'}});
+  assert.equal(centralSkill.is_error,false,text(centralSkill));
+  assert.match(text(centralSkill),/CENTRAL_SKILL_BODY_9001/);
+  // The skill picker lists a session's skills outside any agent loop; it sees the project's too.
+  const picker=JSON.stringify(await dsh.rpc('diag.native',{namespace:'skills',method:'list',args:{request:{sessionId:session_id}}}));
+  assert.match(picker,/host-skill/,'the picker lists the host project\'s skills');
+  assert.match(picker,/central-skill/);
+  // Later tests expect a bare project.
+  rmSync(join(root,'AGENTS.md'),{force:true});rmSync(join(root,'.agents'),{recursive:true,force:true});
+});
+
 test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0];
   const first=await state.dsh.stop();
