@@ -341,8 +341,89 @@ test('the Files panel of a workspace: browse, upload (with a replace prompt) and
   }
 });
 
+test('the Profiles section: create a profile, give a host the profile, set and clear a credential, edit and remove, all in the page',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state,host=fixture.hosts[0];
+  const SECRET='sk-panel-SECRET-0123456789';
+  const registered=await dsh.rpc('host.register',{name:'profile-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+  const context=await browser.newContext({viewport:{width:1280,height:1300}});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  page.on('dialog',dialog=>dialog.accept());
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.locator('[data-testid=host][data-host=profile-host]').waitFor({timeout:30000});
+
+    // Create from the template (it references AGENT_STUDIO_CLAUDE_TOKEN).
+    await page.getByTestId('profile-name').fill('team-endpoint');
+    await page.getByTestId('profile-create').click();
+    const profile=page.locator('[data-testid=profile][data-profile=team-endpoint]');
+    await profile.waitFor({timeout:30000});
+    const credential=profile.locator('[data-testid=credential-row][data-ref=AGENT_STUDIO_CLAUDE_TOKEN]');
+    await credential.waitFor({timeout:30000});
+    assert.equal(await credential.getByTestId('credential-state').getAttribute('data-configured'),'false');
+    const [created]=await dsh.rpc('profile.list',{});
+    assert.equal(created.name,'team-endpoint');assert.equal(created.current_version,1);
+
+    // Give the host the profile.
+    await page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile').selectOption({label:'team-endpoint'});
+    await expectEventually(async()=>(await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id===created.profile_id,'the host holds the profile');
+    await profile.getByText('profile-host',{exact:false}).first().waitFor({timeout:30000});
+
+    // A credential value goes in once and is never shown again.
+    await credential.getByTestId('credential-input').fill(SECRET);
+    await credential.getByTestId('credential-save').click();
+    await credential.locator('[data-testid=credential-state][data-configured=true]').waitFor({timeout:30000});
+    assert.equal(await credential.getByTestId('credential-input').inputValue(),'','the field is emptied');
+    assert.equal((await page.content()).includes(SECRET),false,'the value is nowhere in the page');
+    assert.deepEqual(await dsh.rpc('credential.describe',{refs:['AGENT_STUDIO_CLAUDE_TOKEN']}),{AGENT_STUDIO_CLAUDE_TOKEN:{configured:true,writable:true}});
+    assert.equal((await dsh.rpc('profile.check',{profile_id:created.profile_id})).ready,true);
+
+    // Editing adds a version; a refused edit is explained and changes nothing.
+    await profile.getByTestId('profile-edit').click();
+    const content=JSON.parse(await profile.getByTestId('profile-content').inputValue());
+    content.backends.claude.env.ANTHROPIC_MODEL='panel-model';
+    await profile.getByTestId('profile-content').fill(JSON.stringify(content));
+    await profile.getByTestId('profile-save').click();
+    await profile.getByText('version 2',{exact:false}).waitFor({timeout:30000});
+    assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).content.backends.claude.env.ANTHROPIC_MODEL,'panel-model');
+    await profile.getByTestId('profile-edit').click();
+    content.backends.claude.env.PATH='/tmp/evil';
+    await profile.getByTestId('profile-content').fill(JSON.stringify(content));
+    await profile.getByTestId('profile-save').click();
+    await page.getByTestId('error').waitFor({timeout:30000});
+    assert.match(await page.getByTestId('error').textContent(),/invalid-profile-variable/);
+    assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).current_version,2,'nothing changed');
+    await profile.getByTestId('profile-content').fill('{ not json');
+    await profile.getByTestId('profile-save').click();
+    await page.getByTestId('error').filter({hasText:/JSON/i}).waitFor({timeout:30000});
+    await profile.getByTestId('profile-edit').click(); // cancel editing
+
+    // Clearing the credential, a profile in use cannot be removed, then it can.
+    await credential.getByTestId('credential-remove').click();
+    await credential.locator('[data-testid=credential-state][data-configured=false]').waitFor({timeout:30000});
+    await profile.getByTestId('profile-remove').click();
+    await page.getByTestId('error').filter({hasText:/profile-in-use/}).waitFor({timeout:30000});
+    await page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile').selectOption({label:'(none)'});
+    await expectEventually(async()=>(await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id===null,'the host holds no profile');
+    await profile.getByTestId('profile-remove').click();
+    await profile.waitFor({state:'detached',timeout:30000});
+    assert.deepEqual(await dsh.rpc('profile.list',{}),[]);
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
+    for(const entry of await dsh.rpc('profile.list',{})) await dsh.rpc('profile.remove',{profile_id:entry.profile_id}).catch(()=>{});
+    await dsh.rpc('credential.unset',{ref:'AGENT_STUDIO_CLAUDE_TOKEN'}).catch(()=>{});
+  }
+});
+
 async function expectEventually(check,message,timeoutMs=30000) {
   const deadline=Date.now()+timeoutMs;
-  while(Date.now()<deadline) {if(check()) return;await new Promise(resolve=>setTimeout(resolve,100));}
+  while(Date.now()<deadline) {if(await check()) return;await new Promise(resolve=>setTimeout(resolve,100));}
   assert.fail(message);
 }

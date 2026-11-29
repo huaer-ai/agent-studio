@@ -30,9 +30,10 @@ export class WorkspaceProvider {
    * @param options.anchorsRoot private directory holding one anchor per workspace
    * @param options.retry {minMs,maxMs} reconnect backoff after a lost connection
    * @param options.watch {intervalMs} how often watched files and directories are checked (router/fs-watch.mjs)
+   * @param options.profiles ProfileService: environment variables for the backend CLIs started on the host (optional)
    */
-  constructor({store,hosts,router,registry,anchorsRoot,retry={minMs:1000,maxMs:30000},watch,timers={set:setTimeout,clear:clearTimeout}}) {
-    this.store=store;this.hosts=hosts;this.router=router;this.registry=registry;this.anchorsRoot=anchorsRoot;
+  constructor({store,hosts,router,registry,anchorsRoot,retry={minMs:1000,maxMs:30000},watch,profiles,timers={set:setTimeout,clear:clearTimeout}}) {
+    this.profiles=profiles;this.store=store;this.hosts=hosts;this.router=router;this.registry=registry;this.anchorsRoot=anchorsRoot;
     this.retry=retry;this.watch=watch;this.timers=timers;this.state=new Map();this.connecting=new Map();this.attempts=new Map();this.pending=new Set();this.disposed=false;
     this.unsubscribe=hosts.onEvent(event=>this.onHostEvent(event));
   }
@@ -97,13 +98,15 @@ export class WorkspaceProvider {
     let environment;
     try {
       environment=await this.hosts.openEnvironment(row.principal_id,{host_id:row.host_id,root:row.remote_root,key:`ws:${workspace_id}`});
+      // Loaded before the workspace serves, so no backend process can start ahead of its profile.
+      await this.profiles?.refresh(row.host_id);
       const target=await environment.fs.resolve('.',{cwd:row.remote_root});
       const info=await environment.fs.stat(target);
       requireThat(info?.type==='directory','environment-root-not-directory');
       if(this.disposed || this.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(workspace_id)?.state==='removed') throw new StudioError('workspace-not-found');
       this.router.bindWorkspace(row.anchor_path,{key:`${environment.key}#${environment.generation}`,root:row.remote_root,
         fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox,search:environment.search,executables:environment.executables,watch:this.watch,
-        raw:environment.fs,node:environment.node});
+        raw:environment.fs,node:environment.node,backendEnv:this.profiles?name=>this.profiles.backendEnv(row.host_id,name):undefined});
       // The worker starts in the background: a search before it is up simply uses the official spawn.
       environment.search?.warm();
       this.setConnection(workspace_id,'connected');

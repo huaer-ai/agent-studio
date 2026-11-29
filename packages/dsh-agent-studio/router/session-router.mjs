@@ -57,14 +57,25 @@ export function environmentArgv(argv,executables={rg:'rg'}) {
   return argv;
 }
 
-/** Wrap an environment's subprocess provider so central-only executables are remapped. */
-export function environmentSubprocess(subprocess,executables) {
+/**
+ * Wrap an environment's subprocess provider so central-only executables are remapped, and so the processes of the
+ * agent CLIs (claude, codex) started with `spawn` get the environment profile's variables for that CLI.
+ * `backendEnv(name)` supplies them (and throws to stop the spawn when a credential the profile needs is not
+ * set). The model's own tools, the terminal and every other process never receive them: only a program whose
+ * executable IS one of those CLIs does, and a variable the caller set itself is never overridden.
+ */
+export function environmentSubprocess(subprocess,executables,backendEnv) {
   return new Proxy(subprocess,{
     get(target,prop) {
       const value=Reflect.get(target,prop,target);
       if(typeof value!=='function') return value;
       if(!SUBPROCESS_CWD_METHODS.has(prop)) return value.bind(target);
-      return spec=>value.call(target,{...spec,argv:environmentArgv(spec?.argv,executables)});
+      return spec=>{
+        const argv=environmentArgv(spec?.argv,executables);
+        const cli=prop==='spawn' && backendEnv!==undefined && Array.isArray(spec?.argv) && typeof spec.argv[0]==='string'?posix.basename(spec.argv[0]):undefined;
+        const env=cli!==undefined && HOST_CLIS.has(cli)?{...backendEnv(cli),...spec.env}:spec?.env;
+        return value.call(target,{...spec,argv,...(env===spec?.env?{}:{env})});
+      };
     },
   });
 }
@@ -84,7 +95,7 @@ export class SessionRouter {
     // Non-local environments get central-only executables remapped (entry.local opts out).
     // Ripgrep runs go through the environment's resident worker when it is up (entry.search); the executables remap
     // sits outside it, so the worker sees the host's own `rg`.
-    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.search?entry.search.wrap(entry.subprocess):entry.subprocess,entry.executables);
+    const subprocess=entry.local?entry.subprocess:environmentSubprocess(entry.search?entry.search.wrap(entry.subprocess):entry.subprocess,entry.executables,entry.backendEnv);
     // Remote environments get round-trip reduction unless explicitly disabled.
     // They also get change observation, which the official SSH file system lacks (./fs-watch.mjs);
     // checks read the raw environment fs so the metadata cache can never make one stale.

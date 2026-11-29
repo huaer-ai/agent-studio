@@ -208,7 +208,34 @@
 - **真实模型回合**：CLI 需要在主机上自己登录（主机上 `claude login`、`codex login`），凭据留在主机，不经过中央。我没有对这两个 CLI 做真实模型调用，也没有执行 npm 下载的原生二进制；
 - Codex 的模型列表只有“Default”：中央没有 Codex，列表查询只能失败，所以不能在选择器里列出主机上 Codex 可用的具体模型，选 Default 用的是主机上 Codex 自己的配置；
 - 没有核对 Codex 自己的沙箱与审批设置同 dsh 的权限预设怎样叠加，也没有核对 Claude Code 自带工具（它们在主机上由 CLI 自己执行，不走 dsh 原生工具）与 dsh 审批的配合；
-- 如果希望由中央统一下发 API 密钥而不是在每台主机上登录，需要环境档案里的“凭据引用”（V-201、V-203），没有做。
+- 由中央统一下发端点与 API 密钥、而不是在每台主机上登录，由下一小节的环境档案完成（只覆盖主机，不含沙箱）。
+
+### V-105（部分）环境档案与凭据引用（2026-11-29）
+
+环境档案决定一台主机上的 Claude Code 与 Codex 进程得到什么环境：普通环境变量（端点地址、模型名），以及对凭据的引用。一台主机最多一个档案；管理面板里多了“档案”区，每台主机上有档案选择器。
+
+**档案内容**（声明式 JSON，[profile-service.mjs](../packages/dsh-agent-studio/profiles/profile-service.mjs)）：
+
+```json
+{"backends":{"claude":{"env":{"ANTHROPIC_BASE_URL":"https://…"},"credentials":{"ANTHROPIC_AUTH_TOKEN":"AGENT_STUDIO_CLAUDE_TOKEN"}},
+             "codex":{"env":{…},"credentials":{"OPENAI_API_KEY":"AGENT_STUDIO_CODEX_KEY"}}}}
+```
+
+- **版本不可变**：更新时内容有变化才新增一个版本，内容相同不算变化；旧版本仍可读取；改动只影响之后启动的后端进程。`profile.apply` 按名称声明式地创建或更新，重复执行没有副作用。
+- **能放什么由服务端定**：只认 `claude`、`codex`；每个后端最多 32 个变量；普通值是不超过 4096 字符的单行字符串；凡是改变主机上程序、库、shell 与 git 行为的变量名一律拒绝（`PATH`、`HOME`、`LD_*`、`DYLD_*`、`NODE_OPTIONS`、`NODE_TLS_REJECT_UNAUTHORIZED`、`BASH_ENV`、`PYTHON*`、`GIT_*`、`SSH_*`、`DSH_*` 等），私有 CA 与代理（`NODE_EXTRA_CA_CERTS`、`HTTPS_PROXY`）可以放；同一变量不能既是普通值又是凭据。
+- **凭据只存引用**：引用必须在本包自己的命名空间 `AGENT_STUDIO_[A-Z0-9_]+` 内，所以本包既读不到也发不出 dsh 自己用的任何凭据（例如模型密钥）。值存放在 dsh 的凭据库（`ctx.credentials`，默认是 dsh 主目录下的私有文件），数据库、审计、RPC 返回里都没有值；`credential.set` 只进不出，`credential.describe` 只回答“是否已设置”，没有掩码预览。值既可经本包的 RPC 与面板设置，也可经 dsh 自己的凭据设置修改。
+
+**怎样送到进程**（[session-router.mjs](../packages/dsh-agent-studio/router/session-router.mjs)）：只有可执行文件本身是 `claude` 或 `codex` 的 `spawn` 才加上该后端的变量，调用方自己设置的变量不被覆盖。模型的原生工具（bash 等）、终端、`spawnTerminal`、其他任何进程都拿不到；中央环境本来就被白名单过滤，不会混进来。凭据值在中央只以内存快照形式存在：连接工作区时、分配档案时、档案改动时、凭据改动时（本包 RPC 立即刷新，dsh 自己的设置经 `credentials/reference-updated` 事件刷新）重新读取，进程启动时同步取用。档案要的凭据没有设置时，后端不启动，错误是 `credential-not-configured` 并点名缺的引用：悄悄不带凭据运行会退回主机用户自己的登录，不是想要的行为。没有档案的主机什么都不加。
+
+**验证**：6 个单元测试（[profiles.test.mjs](../scripts/dev/profiles.test.mjs)）：内容的各类拒绝、版本与声明式语义、快照与缺凭据与刷新与未挂载凭据库、使用中的档案不能删除、值不出现在数据库文件、审计与任何返回里、路由器只对 claude 与 codex 的 `spawn` 加变量。真实 dsh 里用**未修改的 Claude Code 与 Codex 插件**加我们自己的记录脚本（[backends.test.mjs](../scripts/dev/backends.test.mjs)）：缺凭据时后端不启动，设置后各自的 CLI 收到各自的变量且收不到对方的与中央的，同一主机上 bash 工具的环境里什么都没有，轮换凭据后下一个进程用新值，经 dsh 自己的凭据控制器修改同样生效，档案新版本只影响之后的进程，清除分配后不再有变量，所有值都不在数据库文件或任何 RPC 返回里；真实 Chromium 里完成创建、分配、设置与清除凭据（页面里从不出现值）、编辑出新版本、被拒的编辑与非法 JSON 的提示、使用中的档案不能删除。目视检查排版正常。
+
+**限制**（重要的先说）：
+
+- **模型能读到它**：变量进入的是主机上那个 CLI 进程的环境，CLI 自己的工具（例如 Claude Code 的 Bash）继承这个环境，所以运行在该 CLI 里的模型可以读到令牌。给它的应当是为此签发、可随时吊销、额度受限的令牌，不是个人主令牌。
+- 只覆盖主机，不含沙箱（V-201 之后）；档案按主机分配，不按工作区；dsh 原生 Agent 的模型端点不在其内；
+- 没有“模型端点”抽象：档案里写的是原始变量，各 CLI 当前认哪些变量名没有在真实 CLI 上核对（这里没有做真机运行）；Codex 自定义 provider 通常还需要它自己的配置项，只靠环境变量不一定够；
+- 没有导入导出文件与回滚到旧版本的操作（旧版本可读，可用其内容再次 `apply`）；没有跨主机批量分配；
+- 凭据库的保护等同 dsh 自己：默认是中央机器上的私有文件，能读它的人能读到全部值。
 
 ### V-104（部分）管理面板（2026-11-29）
 

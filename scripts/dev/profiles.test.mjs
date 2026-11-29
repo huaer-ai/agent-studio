@@ -1,0 +1,210 @@
+// Environment profiles (profiles/profile-service.mjs) and how they reach a backend process
+// (environmentSubprocess in router/session-router.mjs): a real SQLite store, a credential store that
+// behaves like dsh's, and a recording subprocess. No dsh, no SSH.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,readdirSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {Store,StudioError} from '../../packages/dsh-agent-studio/store.mjs';
+import {ProfileService,credentialRef,credentialValue,normalizeContent} from '../../packages/dsh-agent-studio/profiles/profile-service.mjs';
+import {environmentSubprocess,executablesFromTools} from '../../packages/dsh-agent-studio/router/session-router.mjs';
+
+const SECRET='sk-test-SECRET-value-0123456789';
+const code=expected=>error=>error instanceof StudioError && error.code===expected;
+
+/** A credential store with dsh's shape: references in, values only through resolve. */
+function credentialStore() {
+  const values=new Map();
+  return {values,
+    async resolve(ref) {return values.has(ref)?{value:values.get(ref),source:'test'}:undefined;},
+    async describe(ref) {return {configured:values.has(ref),writable:true,source:values.has(ref)?'test':undefined};},
+    async set(ref,value) {values.set(ref,value);},
+    async unset(ref) {values.delete(ref);}};
+}
+
+function fixture() {
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-profiles-'));
+  const store=new Store(root),principal=store.principal;
+  const credentials=credentialStore();
+  let mounted=credentials;
+  const service=new ProfileService({store,credentials:()=>mounted});
+  const host=name=>{
+    const host_id=`host-${name}`;
+    store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,tools_json,created_at,updated_at)
+      VALUES(?,?,?,'ssh',?,'[]','ready',1,'{}','t','t')`).run(host_id,principal,name,name);
+    return host_id;
+  };
+  return {root,store,principal,service,credentials,host,unmount:()=>{mounted=undefined;},close:()=>{store.close();rmSync(root,{recursive:true,force:true});}};
+}
+const content=(extra={})=>({backends:{claude:{env:{ANTHROPIC_BASE_URL:'https://models.example.test/v1',ANTHROPIC_MODEL:'team-model'},credentials:{ANTHROPIC_AUTH_TOKEN:'AGENT_STUDIO_CLAUDE_TOKEN'}},
+  codex:{env:{OPENAI_BASE_URL:'https://models.example.test/openai'},credentials:{OPENAI_API_KEY:'AGENT_STUDIO_CODEX_KEY'}},...extra}});
+
+test('what a profile may contain: known backends, safe variable names, own-namespace references',()=>{
+  assert.deepEqual(normalizeContent({}),{backends:{}});
+  assert.deepEqual(normalizeContent({backends:{claude:{}}}),{backends:{}},'an empty backend is dropped');
+  const normal=normalizeContent(content());
+  assert.deepEqual(Object.keys(normal.backends.claude.env),['ANTHROPIC_BASE_URL','ANTHROPIC_MODEL'],'canonical order');
+  const bad=(value,expected)=>assert.throws(()=>normalizeContent(value),code(expected),JSON.stringify(value).slice(0,80));
+  bad({backends:{gemini:{env:{A:'1'}}}},'invalid-profile');
+  bad({backends:[]},'invalid-profile');
+  bad({surprise:1},'unknown-field');
+  bad({backends:{claude:{surprise:1}}},'unknown-field');
+  for(const name of ['PATH','HOME','LD_PRELOAD','LD_LIBRARY_PATH','DYLD_INSERT_LIBRARIES','NODE_OPTIONS','NODE_TLS_REJECT_UNAUTHORIZED','BASH_ENV','PYTHONPATH','GIT_SSH_COMMAND','SSH_ASKPASS','DSH_SESSION_ID','AGENT_STUDIO_X','IFS']) {
+    bad({backends:{claude:{env:{[name]:'x'}}}},'invalid-profile-variable');
+    bad({backends:{claude:{credentials:{[name]:'AGENT_STUDIO_OK'}}}},'invalid-profile-variable');
+  }
+  assert.doesNotThrow(()=>normalizeContent({backends:{claude:{env:{NODE_EXTRA_CA_CERTS:'/etc/ssl/corp.pem',HTTPS_PROXY:'http://proxy.example.test:3128'}}}}),'a private CA and a proxy are legitimate');
+  bad({backends:{claude:{env:{'1BAD':'x'}}}},'invalid-profile-variable');
+  bad({backends:{claude:{env:{A:'line one\nline two'}}}},'invalid-profile');
+  bad({backends:{claude:{env:{A:'x'.repeat(4097)}}}},'invalid-profile');
+  bad({backends:{claude:{env:{A:7}}}},'invalid-profile');
+  bad({backends:{claude:{env:{A:'1'},credentials:{A:'AGENT_STUDIO_A'}}}},'invalid-profile');
+  for(const ref of ['DEEPSEEK_API_KEY','ANTHROPIC_API_KEY','agent_studio_lower','AGENT_STUDIO_','AGENT_STUDIO_a-b','',7]) bad({backends:{claude:{credentials:{TOKEN:ref}}}},'invalid-credential-ref');
+  const many=Object.fromEntries(Array.from({length:33},(_,index)=>[`VAR_${index}`,'x']));
+  bad({backends:{claude:{env:many}}},'invalid-profile');
+  assert.equal(credentialRef('AGENT_STUDIO_CLAUDE_TOKEN'),'AGENT_STUDIO_CLAUDE_TOKEN');
+  assert.throws(()=>credentialRef('DEEPSEEK_API_KEY'),code('invalid-credential-ref'));
+  assert.equal(credentialValue('abc'),'abc');
+  for(const value of ['',7,'a\nb','x'.repeat(16385)]) assert.throws(()=>credentialValue(value),code('invalid-credential-value'));
+});
+
+test('profiles are versioned: an update adds a version, the same content again does not, old versions stay readable',()=>{
+  const f=fixture();
+  try {
+    const created=f.service.create(f.principal,{name:'team',content:content()});
+    assert.equal(created.version,1);assert.equal(created.current_version,1);
+    assert.throws(()=>f.service.create(f.principal,{name:'team',content:content()}),code('profile-exists'));
+    const same=f.service.update(f.principal,created.profile_id,{content:content()});
+    assert.equal(same.current_version,1,'identical content is not a change');
+    assert.equal(same.digest,created.digest);
+    const changed=f.service.update(f.principal,created.profile_id,{content:content({codex:{env:{OPENAI_BASE_URL:'https://other.example.test'}}})});
+    assert.equal(changed.current_version,2);assert.notEqual(changed.digest,created.digest);
+    assert.deepEqual(f.service.versions(f.principal,created.profile_id).map(row=>row.version),[2,1]);
+    assert.deepEqual(f.service.get(f.principal,created.profile_id,{version:1}).content,created.content,'version 1 is exactly what it was');
+    assert.throws(()=>f.service.get(f.principal,created.profile_id,{version:9}),code('profile-version-not-found'));
+    // Declarative: apply by name creates, then adds a version only for a change.
+    const applied=f.service.apply(f.principal,{name:'declared',content:content()});
+    assert.equal(applied.current_version,1);
+    assert.equal(f.service.apply(f.principal,{name:'declared',content:content()}).current_version,1);
+    assert.equal(f.service.apply(f.principal,{name:'declared',content:{backends:{}}}).current_version,2);
+    assert.deepEqual(f.service.list(f.principal).map(profile=>profile.name),['declared','team']);
+    // Renaming into a taken name is refused.
+    assert.throws(()=>f.service.update(f.principal,applied.profile_id,{name:'team',content:content()}),code('profile-exists'));
+    assert.throws(()=>f.service.create(f.principal,{name:'x'.repeat(101),content:content()}),code('invalid-input'));
+    const audited=f.store.db.prepare("SELECT action FROM audit_events WHERE action LIKE 'profile.%' ORDER BY rowid").all().map(row=>row.action);
+    assert.deepEqual(audited,['profile.create','profile.update','profile.create','profile.update']);
+  } finally {f.close();}
+});
+
+test('a host\'s backend variables: plain values and resolved credentials, per backend, only after they are configured',async()=>{
+  const f=fixture();
+  try {
+    const host=f.host('a');
+    const profile=f.service.create(f.principal,{name:'team',content:content()});
+    assert.deepEqual(f.service.backendEnv(host,'claude'),{},'a host without a profile gets nothing extra');
+    await f.service.assign(f.principal,host,profile.profile_id);
+    assert.equal(f.service.assigned(host),profile.profile_id);
+    // The credential is not configured yet: the spawn stops, naming the reference and nothing else.
+    assert.throws(()=>f.service.backendEnv(host,'claude'),error=>error.code==='credential-not-configured' && /AGENT_STUDIO_CLAUDE_TOKEN/.test(error.message) && !/AGENT_STUDIO_CODEX_KEY/.test(error.message));
+    const check=await f.service.check(f.principal,profile.profile_id);
+    assert.equal(check.ready,false);
+    assert.deepEqual(check.credentials.map(entry=>[entry.backend,entry.variable,entry.ref,entry.configured]),
+      [['claude','ANTHROPIC_AUTH_TOKEN','AGENT_STUDIO_CLAUDE_TOKEN',false],['codex','OPENAI_API_KEY','AGENT_STUDIO_CODEX_KEY',false]]);
+    await f.credentials.set('AGENT_STUDIO_CLAUDE_TOKEN',SECRET);
+    await f.service.refreshAll();
+    assert.deepEqual(f.service.backendEnv(host,'claude'),{ANTHROPIC_BASE_URL:'https://models.example.test/v1',ANTHROPIC_MODEL:'team-model',ANTHROPIC_AUTH_TOKEN:SECRET});
+    assert.throws(()=>f.service.backendEnv(host,'codex'),code('credential-not-configured'),'each backend needs only its own credentials');
+    await f.credentials.set('AGENT_STUDIO_CODEX_KEY','sk-codex');
+    await f.service.refreshAll();
+    assert.deepEqual(f.service.backendEnv(host,'codex'),{OPENAI_BASE_URL:'https://models.example.test/openai',OPENAI_API_KEY:'sk-codex'});
+    assert.equal((await f.service.check(f.principal,profile.profile_id)).ready,true);
+    // A credential removed again stops the next spawn; a profile update is picked up.
+    await f.credentials.unset('AGENT_STUDIO_CLAUDE_TOKEN');await f.service.refreshAll();
+    assert.throws(()=>f.service.backendEnv(host,'claude'),code('credential-not-configured'));
+    f.service.update(f.principal,profile.profile_id,{content:{backends:{claude:{env:{ANTHROPIC_MODEL:'plain-only'}}}}});await f.service.refreshAll();
+    assert.deepEqual(f.service.backendEnv(host,'claude'),{ANTHROPIC_MODEL:'plain-only'});
+    assert.deepEqual(f.service.backendEnv(host,'codex'),{},'a backend the profile does not mention gets nothing');
+    // No credential store mounted: the profile cannot be satisfied, and says which references.
+    f.unmount();await f.service.refreshAll();
+    f.service.update(f.principal,profile.profile_id,{content:content()});await f.service.refreshAll();
+    assert.throws(()=>f.service.backendEnv(host,'claude'),code('credential-not-configured'));
+    assert.equal((await f.service.check(f.principal,profile.profile_id)).provider_available,false);
+    // Clearing the assignment, or removing the host, gives the host nothing again.
+    await f.service.assign(f.principal,host,null);
+    assert.deepEqual(f.service.backendEnv(host,'claude'),{});
+    await assert.rejects(f.service.assign(f.principal,'host-missing',profile.profile_id),code('host-not-found'));
+  } finally {f.close();}
+});
+
+test('a profile in use cannot be removed; an assignment survives only while the host does',async()=>{
+  const f=fixture();
+  try {
+    const host=f.host('a'),profile=f.service.create(f.principal,{name:'team',content:content()});
+    await f.service.assign(f.principal,host,profile.profile_id);
+    assert.deepEqual(f.service.get(f.principal,profile.profile_id).hosts,[host]);
+    assert.throws(()=>f.service.remove(f.principal,profile.profile_id),code('profile-in-use'));
+    f.service.dropHost(host);
+    assert.equal(f.service.assigned(host),null);
+    assert.deepEqual(f.service.remove(f.principal,profile.profile_id),{profile_id:profile.profile_id,removed:true});
+    assert.throws(()=>f.service.get(f.principal,profile.profile_id),code('profile-not-found'));
+    // The name is free again.
+    assert.equal(f.service.create(f.principal,{name:'team',content:content()}).current_version,1);
+    // Another principal sees nothing of it.
+    assert.throws(()=>f.service.get('someone-else',f.service.list(f.principal)[0].profile_id),code('profile-not-found'));
+  } finally {f.close();}
+});
+
+test('a credential value is never written to the database, the audit log or any error',async()=>{
+  const f=fixture();
+  try {
+    const host=f.host('a'),profile=f.service.create(f.principal,{name:'team',content:content()});
+    await f.credentials.set('AGENT_STUDIO_CLAUDE_TOKEN',SECRET);
+    await f.service.assign(f.principal,host,profile.profile_id);
+    f.service.backendEnv(host,'claude');
+    await f.service.check(f.principal,profile.profile_id);
+    f.service.update(f.principal,profile.profile_id,{content:content({codex:{}})});
+    const dump=JSON.stringify({profiles:f.service.list(f.principal),versions:f.service.versions(f.principal,profile.profile_id),
+      audit:f.store.db.prepare('SELECT * FROM audit_events').all(),check:await f.service.check(f.principal,profile.profile_id)});
+    assert.equal(dump.includes(SECRET),false,'not in anything the service returns or audits');
+    f.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const files=readdirSync(f.root).filter(entry=>entry.includes('.sqlite'));
+    assert.ok(files.includes('bindings.sqlite'),'the database file was scanned');
+    for(const name of files) assert.equal(readFileSync(join(f.root,name)).includes(SECRET),false,`not in ${name}`);
+  } finally {f.close();}
+});
+
+test('only the agent CLIs get the variables, only through spawn, and never over what the caller set',()=>{
+  const calls=[];
+  const base={spawn:spec=>{calls.push(['spawn',spec]);return {};},spawnTerminal:spec=>{calls.push(['terminal',spec]);return {};},other:()=>'untouched'};
+  const asked=[];
+  const wrapped=environmentSubprocess(base,executablesFromTools({claude:'/home/me/bin/claude',codex:'/home/me/bin/codex'}),name=>{asked.push(name);return {PROFILE_VAR:`for-${name}`,SHARED:'from-profile'};});
+  // The CLIs, by whatever path they are launched, get their own backend's variables.
+  wrapped.spawn({argv:['/central/shims/claude','--output-format','stream-json'],cwd:'/work',env:{LANG:'C'}});
+  wrapped.spawn({argv:['codex','app-server'],cwd:'/work',env:{SHARED:'from-caller'}});
+  assert.deepEqual(calls[0][1].argv,['/home/me/bin/claude','--output-format','stream-json']);
+  assert.deepEqual(calls[0][1].env,{PROFILE_VAR:'for-claude',SHARED:'from-profile',LANG:'C'});
+  assert.deepEqual(calls[1][1].env,{PROFILE_VAR:'for-codex',SHARED:'from-caller'},'what the caller set wins');
+  assert.deepEqual(asked,['claude','codex']);
+  // Nothing else: a shell, a shell line mentioning a CLI, ripgrep, a terminal of any program.
+  calls.length=0;asked.length=0;
+  wrapped.spawn({argv:['/bin/bash','-c','claude --help'],cwd:'/work',env:{LANG:'C'}});
+  wrapped.spawn({argv:['/bin/sh','-c','env'],cwd:'/work'});
+  wrapped.spawn({argv:['rg','--files'],cwd:'/work',env:{}});
+  wrapped.spawn({argv:['/central/bin/codexish','x'],cwd:'/work',env:{}});
+  wrapped.spawnTerminal({argv:['claude'],cwd:'/work',env:{LANG:'C'}});
+  assert.deepEqual(asked,[],'the profile was not even consulted');
+  assert.ok(calls.every(([,spec])=>!('PROFILE_VAR' in (spec.env??{}))));
+  assert.equal(wrapped.other(),'untouched');
+  // A credential that is not set stops the spawn before anything starts.
+  const refusing=environmentSubprocess(base,undefined,()=>{throw new StudioError('credential-not-configured','needs AGENT_STUDIO_X');});
+  calls.length=0;
+  assert.throws(()=>refusing.spawn({argv:['claude'],cwd:'/work',env:{}}),code('credential-not-configured'));
+  assert.equal(calls.length,0);
+  refusing.spawn({argv:['/bin/ls'],cwd:'/work'});
+  assert.equal(calls.length,1,'other programs are unaffected by it');
+  // Without a profile mechanism nothing changes.
+  const plain=environmentSubprocess(base,undefined,undefined);
+  plain.spawn({argv:['claude'],cwd:'/work',env:{A:'1'}});
+  assert.deepEqual(calls.at(-1)[1].env,{A:'1'});
+});

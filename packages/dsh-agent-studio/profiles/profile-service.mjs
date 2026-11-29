@@ -1,0 +1,231 @@
+// Environment profiles for session backends on hosts (FR-05, V-105).
+//
+// A profile says what environment the Claude Code and Codex processes started on
+// a host get: plain variables (an endpoint address, a model name) and references to
+// credentials. A host has at most one profile. The value of a credential is never
+// kept here: a profile names a reference, the value lives in dsh's own credential
+// store (`ctx.credentials`), and it is read into memory only to be handed to the
+// backend process that needs it.
+//
+//  - versions never change once written; updating a profile adds a version and
+//    only backend processes started afterwards use it;
+//  - the variables go to the backend CLIs and to nothing else: the model's own tools,
+//    the terminal and every other process on the host never receive them
+//    (router/session-router.mjs applies them to claude and codex spawns only);
+//  - a credential reference must live in this package's own namespace
+//    (AGENT_STUDIO_...), so this package can neither read nor hand out any
+//    credential dsh keeps for itself;
+//  - what a profile may set is limited: nothing that changes how programs are
+//    found or loaded on the host (PATH, LD_*, NODE_OPTIONS, ...).
+import {createHash} from 'node:crypto';
+import {StudioError,fields,id,now,requireThat,text} from '../store.mjs';
+
+export const BACKENDS=Object.freeze(['claude','codex']);
+export const CREDENTIAL_REF=/^AGENT_STUDIO_[A-Z0-9_]{1,100}$/;
+export const LIMITS=Object.freeze({variables:32,value:4096,secret:16384,name:100,profiles:100});
+const ENV_NAME=/^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+// Variables that decide how the host finds or loads programs and libraries, how its shells and git behave, or how
+// this package talks to the host: none of them is a profile's to set.
+const FORBIDDEN_ENV=/^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|PS[1-4]|PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GIT_[A-Z0-9_]*|SSH_[A-Z0-9_]*|DSH_[A-Z0-9_]*|AGENT_STUDIO_[A-Z0-9_]*)$/;
+const PLAIN_VALUE=/^[^\u0000-\u0008\u000a-\u001f\u007f]*$/;
+
+const canonical=value=>Array.isArray(value)?value.map(canonical)
+  :value!==null && typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
+const digestOf=content=>createHash('sha256').update(JSON.stringify(content)).digest('hex');
+
+/** Validate and normalize a profile's content: `{backends:{claude?:{env?,credentials?},codex?:{...}}}`. */
+export function normalizeContent(input) {
+  fields(input,['backends'],[]);
+  const backends=input.backends ?? {};
+  requireThat(backends!==null && typeof backends==='object' && !Array.isArray(backends),'invalid-profile','backends must be an object');
+  const result={};
+  for(const name of Object.keys(backends)) {
+    requireThat(BACKENDS.includes(name),'invalid-profile',`unknown backend: ${name.slice(0,40)}`);
+    const entry=backends[name];
+    fields(entry,['env','credentials'],[]);
+    const env=entry.env ?? {},credentials=entry.credentials ?? {};
+    for(const [label,map] of [['env',env],['credentials',credentials]]) requireThat(map!==null && typeof map==='object' && !Array.isArray(map),'invalid-profile',`${name}.${label} must be an object`);
+    requireThat(Object.keys(env).length+Object.keys(credentials).length<=LIMITS.variables,'invalid-profile',`at most ${LIMITS.variables} variables per backend`);
+    for(const [variable,value] of Object.entries(env)) {
+      requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable),'invalid-profile-variable',`${name}: ${variable.slice(0,60)} cannot be set by a profile`);
+      requireThat(typeof value==='string' && value.length<=LIMITS.value && PLAIN_VALUE.test(value),'invalid-profile',`${name}.${variable}: the value must be a short single-line string`);
+    }
+    for(const [variable,ref] of Object.entries(credentials)) {
+      requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable),'invalid-profile-variable',`${name}: ${variable.slice(0,60)} cannot be set by a profile`);
+      requireThat(!Object.hasOwn(env,variable),'invalid-profile',`${name}.${variable} is both a plain value and a credential`);
+      requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref),'invalid-credential-ref',`${name}.${variable}: a reference looks like AGENT_STUDIO_CLAUDE_TOKEN`);
+    }
+    if(Object.keys(env).length>0 || Object.keys(credentials).length>0) result[name]={env,credentials};
+  }
+  return canonical({backends:result});
+}
+
+export const credentialRef=ref=>{requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref),'invalid-credential-ref','a reference looks like AGENT_STUDIO_CLAUDE_TOKEN');return ref;};
+export const credentialValue=value=>{
+  requireThat(typeof value==='string' && value.length>=1 && value.length<=LIMITS.secret && !/[\u0000-\u001f\u007f]/.test(value),'invalid-credential-value','a non-empty single-line value');
+  return value;
+};
+
+function view(row,version,hosts=[]) {
+  return {profile_id:row.profile_id,name:row.name,version:version.version,current_version:row.version,digest:version.digest,content:JSON.parse(version.content_json),
+    hosts,created_at:row.created_at,updated_at:row.updated_at,version_created_at:version.created_at};
+}
+
+export class ProfileService {
+  /**
+   * @param options.store Agent Studio Store (schema >= 13)
+   * @param options.credentials () => dsh's credential provider, or undefined while none is mounted
+   * @param options.onChange (host_ids) called after an assignment or a profile changes
+   */
+  constructor({store,credentials,onChange=()=>{}}) {
+    this.store=store;this.credentials=credentials;this.onChange=onChange;
+    // Resolved backend variables per host, in memory only: {claude:{ENV:value}, codex:{...}} or {missing:[refs]}.
+    this.snapshots=new Map();
+  }
+  #row(principal,profile_id) {
+    const row=this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND principal_id=?').get(profile_id,principal);
+    requireThat(row && row.state==='ready','profile-not-found');
+    return row;
+  }
+  #version(row,version=row.version) {
+    const found=this.store.db.prepare('SELECT * FROM environment_profile_versions WHERE profile_id=? AND version=?').get(row.profile_id,version);
+    requireThat(found,'profile-version-not-found');
+    return found;
+  }
+  #hostsOf(profile_id) {return this.store.db.prepare('SELECT host_id FROM host_profiles WHERE profile_id=? ORDER BY host_id').all(profile_id).map(row=>row.host_id);}
+
+  list(principal) {
+    return this.store.db.prepare("SELECT * FROM environment_profiles WHERE principal_id=? AND state='ready' ORDER BY name").all(principal)
+      .map(row=>view(row,this.#version(row),this.#hostsOf(row.profile_id)));
+  }
+  get(principal,profile_id,{version}={}) {
+    const row=this.#row(principal,profile_id);
+    requireThat(version===undefined || (Number.isInteger(version) && version>=1),'invalid-input','version');
+    return view(row,this.#version(row,version),this.#hostsOf(profile_id));
+  }
+  versions(principal,profile_id) {
+    this.#row(principal,profile_id);
+    return this.store.db.prepare('SELECT version,digest,created_at FROM environment_profile_versions WHERE profile_id=? ORDER BY version DESC').all(profile_id).map(row=>({...row}));
+  }
+  assigned(host_id) {return this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id)?.profile_id ?? null;}
+
+  create(principal,{name,content}) {
+    const clean=text(name,'name',LIMITS.name),normal=normalizeContent(content);
+    const profile_id=id('profile'),at=now();
+    this.store.transaction(()=>{
+      requireThat(this.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profiles WHERE principal_id=? AND state='ready'").get(principal).n<LIMITS.profiles,'too-many-profiles');
+      requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready'").get(principal,clean),'profile-exists');
+      this.store.db.prepare("INSERT INTO environment_profiles VALUES(?,?,?,1,'ready',?,?)").run(profile_id,principal,clean,at,at);
+      this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,1,?,?,?)').run(profile_id,JSON.stringify(normal),digestOf(normal),at);
+      this.store.audit(principal,'profile.create',profile_id,'ready',{name:clean,digest:digestOf(normal).slice(0,12)});
+    });
+    return this.get(principal,profile_id);
+  }
+  /** A new version when the content changed; the same content again is not a change. */
+  update(principal,profile_id,{content,name}) {
+    const row=this.#row(principal,profile_id),normal=normalizeContent(content),digest=digestOf(normal);
+    const clean=name===undefined?row.name:text(name,'name',LIMITS.name);
+    let changed=false;
+    this.store.transaction(()=>{
+      if(clean!==row.name) requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready' AND profile_id!=?").get(principal,clean,profile_id),'profile-exists');
+      const current=this.#version(row);
+      const next=current.digest===digest?row.version:row.version+1;
+      if(next!==row.version) {
+        this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,?,?,?,?)').run(profile_id,next,JSON.stringify(normal),digest,now());
+        changed=true;
+      }
+      if(changed || clean!==row.name) this.store.db.prepare('UPDATE environment_profiles SET name=?,version=?,updated_at=? WHERE profile_id=?').run(clean,next,now(),profile_id);
+      if(changed || clean!==row.name) this.store.audit(principal,'profile.update',profile_id,'ready',{name:clean,version:next,digest:digest.slice(0,12)});
+    });
+    if(changed) this.onChange(this.#hostsOf(profile_id));
+    return this.get(principal,profile_id);
+  }
+  /** Declarative: make the profile of this name hold this content, creating it or adding a version, doing nothing when it already does. */
+  apply(principal,{name,content}) {
+    const clean=text(name,'name',LIMITS.name);
+    const existing=this.store.db.prepare("SELECT profile_id FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready'").get(principal,clean);
+    return existing?this.update(principal,existing.profile_id,{content}):this.create(principal,{name:clean,content});
+  }
+  remove(principal,profile_id) {
+    const row=this.#row(principal,profile_id);
+    requireThat(this.#hostsOf(profile_id).length===0,'profile-in-use','assign the hosts using it another profile first');
+    this.store.transaction(()=>{
+      this.store.db.prepare("UPDATE environment_profiles SET state='removed',updated_at=? WHERE profile_id=?").run(now(),profile_id);
+      this.store.audit(principal,'profile.remove',profile_id,'removed',{name:row.name});
+    });
+    return {profile_id,removed:true};
+  }
+  /** Give a host a profile, or none (null). Only backend processes started afterwards are affected. */
+  async assign(principal,host_id,profile_id) {
+    requireThat(this.store.db.prepare("SELECT 1 FROM hosts WHERE host_id=? AND principal_id=? AND state!='removed'").get(host_id,principal),'host-not-found');
+    if(profile_id===null) {
+      this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+    } else {
+      this.#row(principal,profile_id);
+      this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id,profile_id,now());
+    }
+    this.store.audit(principal,'host.profile',host_id,profile_id===null?'cleared':'assigned',{profile_id});
+    await this.refresh(host_id);
+    return {host_id,profile_id};
+  }
+
+  /** Which credentials a profile needs and whether each is configured: names and facts, never values. */
+  async check(principal,profile_id) {
+    const row=this.#row(principal,profile_id),content=JSON.parse(this.#version(row).content_json);
+    const provider=this.credentials();
+    const credentials=[];
+    for(const [backend,entry] of Object.entries(content.backends)) {
+      for(const [variable,ref] of Object.entries(entry.credentials)) {
+        let configured=false;
+        if(provider) {try {configured=(await provider.describe(ref)).configured===true;} catch { configured=false; }}
+        credentials.push({backend,variable,ref,configured});
+      }
+    }
+    return {profile_id,provider_available:provider!==undefined,credentials,ready:credentials.every(entry=>entry.configured)};
+  }
+
+  /** Resolve a host's profile into the variables its backend processes get (memory only). Call after anything that could change them. */
+  async refresh(host_id) {
+    const assignment=this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if(!assignment) {this.snapshots.delete(host_id);return;}
+    const row=this.store.db.prepare("SELECT * FROM environment_profiles WHERE profile_id=? AND state='ready'").get(assignment.profile_id);
+    if(!row) {this.snapshots.delete(host_id);return;}
+    const content=JSON.parse(this.#version(row).content_json);
+    const provider=this.credentials(),snapshot={version:row.version,backends:{},missing:[]};
+    for(const [backend,entry] of Object.entries(content.backends)) {
+      const env={...entry.env};
+      for(const [variable,ref] of Object.entries(entry.credentials)) {
+        let resolved;
+        if(provider) {try {resolved=await provider.resolve(ref);} catch { resolved=undefined; }}
+        if(resolved?.value) env[variable]=resolved.value;else snapshot.missing.push({backend,ref});
+      }
+      snapshot.backends[backend]=Object.freeze(env);
+    }
+    this.snapshots.set(host_id,snapshot);
+  }
+  async refreshAll() {
+    const hosts=this.store.db.prepare('SELECT host_id FROM host_profiles').all();
+    await Promise.all(hosts.map(row=>this.refresh(row.host_id)));
+  }
+  /** The host is gone: it no longer uses any profile. */
+  dropHost(host_id) {
+    this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+    this.snapshots.delete(host_id);
+  }
+
+  /**
+   * What a backend process on this host gets, synchronously (a spawn cannot wait). A host without a profile gets
+   * nothing extra. A profile whose credential is not configured stops the spawn with that reference's name: a backend
+   * that silently ran without its credential would fall back to whatever login the host's own user has.
+   */
+  backendEnv(host_id,backend) {
+    const snapshot=this.snapshots.get(host_id);
+    if(snapshot===undefined) {
+      requireThat(this.assigned(host_id)===null,'profile-not-ready','the host\'s profile has not been loaded yet; try again');
+      return {};
+    }
+    const missing=snapshot.missing.filter(entry=>entry.backend===backend);
+    if(missing.length>0) throw new StudioError('credential-not-configured',`the host's profile needs ${[...new Set(missing.map(entry=>entry.ref))].join(', ')}, which is not set`);
+    return snapshot.backends[backend] ?? {};
+  }
+}

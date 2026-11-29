@@ -6,7 +6,7 @@
 // what environment, which executable) and not any model: a real turn needs the host's own login.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync,spawnSync} from 'node:child_process';
@@ -119,6 +119,102 @@ test('Claude Code and Codex run on the host, in the project, with nothing from t
     assert.doesNotMatch(record,new RegExp(state.root.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')),'no central path appears in its environment');
     assert.deepEqual(readdirSyncSafe(workspace.anchor_path),[],'the central anchor stays empty');
   }
+});
+
+test('an environment profile gives each backend CLI its endpoint and credentials, and nothing else on the host',{skip,timeout:600000},async()=>{
+  const host=fixture.hosts[0],{dsh}=state;
+  const [registered]=await dsh.rpc('host.list',{}),[workspace]=await dsh.rpc('workspace.list',{});
+  const records={claude:join(host.workspace,'..','claude-record.txt'),codex:join(host.workspace,'..','codex-record.txt')};
+  for(const record of Object.values(records)) rmSync(record,{force:true});
+  const SECRET='sk-profile-SECRET-0123456789',SECOND='sk-profile-ROTATED-9876543210',CODEX_SECRET='sk-codex-SECRET-5555';
+  const run=async(provider,name)=>{
+    rmSync(records[name],{force:true});
+    const {sessionId}=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
+    await dsh.rpc('diag.native',{namespace:'session',method:'selectModel',args:{request:{sessionId,provider,model:'default'}}});
+    await dsh.rpc('diag.native',{namespace:'session',method:'prompt',args:{request:{requestId:`profile-${name}-${Date.now()}`,sessionId,mode:'queue',content:[{type:'text',text:'say hello'}]}}});
+    return (await waitFor(records[name])).split('\n');
+  };
+  const variable=(lines,name)=>lines.find(line=>line.startsWith(`${name}=`))?.slice(name.length+1);
+  const content={backends:{
+    claude:{env:{ANTHROPIC_BASE_URL:'https://models.example.test/anthropic',ANTHROPIC_MODEL:'team-model'},credentials:{ANTHROPIC_AUTH_TOKEN:'AGENT_STUDIO_CLAUDE_TOKEN'}},
+    codex:{env:{OPENAI_BASE_URL:'https://models.example.test/openai'},credentials:{OPENAI_API_KEY:'AGENT_STUDIO_CODEX_KEY'}}}};
+
+  // What may and may not be put in a profile or in the credential store is decided by the server.
+  await assert.rejects(dsh.rpc('profile.create',{name:'bad',content:{backends:{claude:{env:{PATH:'/tmp/evil'}}}}}),error=>error.code==='agent-studio/invalid-profile-variable');
+  await assert.rejects(dsh.rpc('profile.create',{name:'bad',content:{backends:{claude:{credentials:{TOKEN:'DEEPSEEK_API_KEY'}}}}}),error=>error.code==='agent-studio/invalid-credential-ref');
+  await assert.rejects(dsh.rpc('credential.set',{ref:'DEEPSEEK_API_KEY',value:'x'}),error=>error.code==='agent-studio/invalid-credential-ref','dsh\'s own credentials are not reachable from here');
+  await assert.rejects(dsh.rpc('credential.describe',{refs:['ANTHROPIC_API_KEY']}),error=>error.code==='agent-studio/invalid-credential-ref');
+
+  const profile=await dsh.rpc('profile.create',{name:'team-endpoint',content});
+  assert.equal(profile.current_version,1);
+  const assigned=await dsh.rpc('host.profile',{host_id:registered.host_id,profile_id:profile.profile_id});
+  assert.equal(assigned.profile_id,profile.profile_id);
+  assert.equal((await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id,profile.profile_id);
+  assert.equal((await dsh.rpc('profile.check',{profile_id:profile.profile_id})).ready,false,'neither credential is set yet');
+
+  // A backend whose credential is not set does not start at all, and the error names the reference.
+  await assert.rejects(dsh.rpc('diag.spawn',{cwd:workspace.anchor_path,argv:['claude','--probe']}),error=>error.code==='agent-studio/credential-not-configured' && /AGENT_STUDIO_CLAUDE_TOKEN/.test(error.message));
+  assert.equal(existsSync(records.claude),false,'nothing was started on the host');
+
+  // The value goes in through the server's RPC and is never read back.
+  const stored=await dsh.rpc('credential.set',{ref:'AGENT_STUDIO_CLAUDE_TOKEN',value:SECRET});
+  assert.deepEqual(stored,{ref:'AGENT_STUDIO_CLAUDE_TOKEN',configured:true});
+  assert.deepEqual(await dsh.rpc('credential.describe',{refs:['AGENT_STUDIO_CLAUDE_TOKEN','AGENT_STUDIO_CODEX_KEY']}),{AGENT_STUDIO_CLAUDE_TOKEN:{configured:true,writable:true},AGENT_STUDIO_CODEX_KEY:{configured:false,writable:true}});
+  await dsh.rpc('credential.set',{ref:'AGENT_STUDIO_CODEX_KEY',value:CODEX_SECRET});
+  assert.equal((await dsh.rpc('profile.check',{profile_id:profile.profile_id})).ready,true);
+
+  // The real Claude Code plugin starts the host's CLI with its own variables; the Codex ones are not there.
+  const claude=await run('claude-code','claude');
+  assert.equal(variable(claude,'ANTHROPIC_BASE_URL'),'https://models.example.test/anthropic');
+  assert.equal(variable(claude,'ANTHROPIC_MODEL'),'team-model');
+  assert.equal(variable(claude,'ANTHROPIC_AUTH_TOKEN'),SECRET,'the credential reached the CLI process');
+  assert.equal(variable(claude,'OPENAI_API_KEY'),undefined);assert.equal(variable(claude,'OPENAI_BASE_URL'),undefined);
+  assert.doesNotMatch(claude.join('\n'),new RegExp(`${CODEX_SECRET}|central-secret`),'nothing of the other backend or of the central environment');
+  const codex=await run('codex','codex');
+  assert.equal(variable(codex,'OPENAI_BASE_URL'),'https://models.example.test/openai');
+  assert.equal(variable(codex,'OPENAI_API_KEY'),CODEX_SECRET);
+  assert.equal(variable(codex,'ANTHROPIC_AUTH_TOKEN'),undefined);assert.equal(variable(codex,'ANTHROPIC_BASE_URL'),undefined);
+  assert.doesNotMatch(codex.join('\n'),new RegExp(`${SECRET}|central-secret`));
+
+  // The model's own tools on the same host never see them.
+  const {sessionId:session_id}=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
+  const shell=await dsh.rpc('diag.tool',{session_id,name:'bash',args:{description:'environment',command:'env | sort'}});
+  const shellText=shell.content.map(block=>block.text ?? '').join('');
+  assert.equal(shell.is_error,false,shellText);
+  assert.doesNotMatch(shellText,new RegExp(`ANTHROPIC_|OPENAI_|${SECRET}|${CODEX_SECRET}|models\\.example\\.test`),'the bash tool\'s environment has nothing from the profile');
+
+  // A rotated credential reaches the next process without a restart.
+  await dsh.rpc('credential.set',{ref:'AGENT_STUDIO_CLAUDE_TOKEN',value:SECOND});
+  assert.equal(variable(await run('claude-code','claude'),'ANTHROPIC_AUTH_TOKEN'),SECOND);
+
+  // A value changed through dsh's own settings (its credentials controller, not our RPC) is noticed too.
+  const THIRD='sk-profile-THIRD-1122334455';
+  await dsh.rpc('diag.native',{namespace:'credentials',method:'set',args:{ref:'AGENT_STUDIO_CLAUDE_TOKEN',value:THIRD}});
+  let seen;
+  for(let attempt=0;attempt<10 && seen!==THIRD;attempt++) {seen=variable(await run('claude-code','claude'),'ANTHROPIC_AUTH_TOKEN');if(seen!==THIRD) await sleep(300);}
+  assert.equal(seen,THIRD,'the next backend process got the value set in dsh\'s own settings');
+
+  // A new version only affects processes started afterwards, and the old one stays readable.
+  const next=await dsh.rpc('profile.update',{profile_id:profile.profile_id,content:{backends:{...content.backends,claude:{...content.backends.claude,env:{...content.backends.claude.env,ANTHROPIC_MODEL:'next-model'}}}}});
+  assert.equal(next.current_version,2);
+  assert.equal(variable(await run('claude-code','claude'),'ANTHROPIC_MODEL'),'next-model');
+  assert.equal((await dsh.rpc('profile.get',{profile_id:profile.profile_id,version:1})).content.backends.claude.env.ANTHROPIC_MODEL,'team-model');
+  assert.equal((await dsh.rpc('profile.update',{profile_id:profile.profile_id,content:next.content})).current_version,2,'the same content is not a new version');
+
+  // No value anywhere Agent Studio keeps or returns.
+  const answers=JSON.stringify([await dsh.rpc('profile.list',{}),await dsh.rpc('host.list',{}),await dsh.rpc('workspace.list',{}),await dsh.rpc('profile.check',{profile_id:profile.profile_id}),await dsh.rpc('profile.versions',{profile_id:profile.profile_id})]);
+  for(const value of [SECRET,SECOND,THIRD,CODEX_SECRET]) assert.equal(answers.includes(value),false,'not in an RPC answer');
+  for(const name of readdirSync(join(state.root,'state')).filter(entry=>entry.includes('.sqlite'))) {
+    for(const value of [SECRET,SECOND,THIRD,CODEX_SECRET]) assert.equal(readFileSync(join(state.root,'state',name)).includes(value),false,`not in ${name}`);
+  }
+
+  // Without a profile the host's CLIs get no extra variables; a profile in use cannot be deleted.
+  await assert.rejects(dsh.rpc('profile.remove',{profile_id:profile.profile_id}),error=>error.code==='agent-studio/profile-in-use');
+  await dsh.rpc('host.profile',{host_id:registered.host_id,profile_id:null});
+  const bare=await run('claude-code','claude');
+  assert.equal(variable(bare,'ANTHROPIC_AUTH_TOKEN'),undefined);assert.equal(variable(bare,'ANTHROPIC_BASE_URL'),undefined);
+  assert.deepEqual(await dsh.rpc('profile.remove',{profile_id:profile.profile_id}),{profile_id:profile.profile_id,removed:true});
+  await dsh.rpc('credential.unset',{ref:'AGENT_STUDIO_CLAUDE_TOKEN'});await dsh.rpc('credential.unset',{ref:'AGENT_STUDIO_CODEX_KEY'});
 });
 
 function readdirSyncSafe(path) {

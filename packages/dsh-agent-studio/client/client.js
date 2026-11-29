@@ -31,6 +31,9 @@ const TEXT={
     newBranch:`New branch name`,createBranch:`Create branch`,branch:`Branch`,recent:`Recent commits`,nothingChanged:`No changes.`,confirmDiscard:`Discard changes to this path? This cannot be undone.`,diffTruncated:`The diff was cut off.`,
     files:`Files`,upload:`Upload`,download:`Download`,uploading:`Uploading`,downloading:`Downloading`,emptyFolder:`This folder is empty.`,root:`workspace root`,done:`done`,failed:`failed`,cancelled:`cancelled`,
     confirmReplace:name=>`"${name}" already exists here. Replace it?`,notAvailable:`not available`,linkOut:`A link that leads outside the workspace`,listTruncated:`Showing the first 2000 entries`,
+    profiles:`Profiles`,profilesHint:`Environment variables and credentials that the Claude Code and Codex processes on a host receive. Values of credentials are stored in dsh's credential store and never shown again.`,noProfiles:`No profiles yet.`,
+    newProfile:`New profile`,profileName:`Profile name`,profileContent:`Content (JSON)`,save:`Save`,edit:`Edit`,usedBy:`Used by`,noHostUses:`no host`,profileOf:`Profile`,noProfile:`(none)`,version:`version`,
+    credentials:`Credentials`,credentialValue:`Value`,setValue:`Set value`,clearValue:`Clear`,isSet:`set`,notSet:`not set`,noCredentials:`This profile references no credentials.`,confirmRemoveProfile:`Remove this profile?`,
     pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
@@ -45,6 +48,9 @@ const TEXT={
     newBranch:`新分支名称`,createBranch:`创建分支`,branch:`分支`,recent:`最近的提交`,nothingChanged:`没有改动。`,confirmDiscard:`丢弃对这个路径的改动？无法撤销。`,diffTruncated:`差异被截断。`,
     files:`文件`,upload:`上传`,download:`下载`,uploading:`正在上传`,downloading:`正在下载`,emptyFolder:`这个文件夹是空的。`,root:`工作区根目录`,done:`完成`,failed:`失败`,cancelled:`已取消`,
     confirmReplace:name=>`这里已经有“${name}”。要替换它吗？`,notAvailable:`不可用`,linkOut:`指向工作区之外的链接`,listTruncated:`只显示前 2000 项`,
+    profiles:`档案`,profilesHint:`主机上 Claude Code 与 Codex 进程获得的环境变量与凭据。凭据的值存放在 dsh 的凭据库里，之后不会再显示。`,noProfiles:`还没有档案。`,
+    newProfile:`新建档案`,profileName:`档案名称`,profileContent:`内容（JSON）`,save:`保存`,edit:`编辑`,usedBy:`使用它的主机`,noHostUses:`没有主机`,profileOf:`档案`,noProfile:`（无）`,version:`版本`,
+    credentials:`凭据`,credentialValue:`值`,setValue:`设置`,clearValue:`清除`,isSet:`已设置`,notSet:`未设置`,noCredentials:`这个档案没有引用凭据。`,confirmRemoveProfile:`移除这个档案？`,
     pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
@@ -117,7 +123,67 @@ function RegisterHost({t,onDone,run,busy}) {
       h(Button,{label:pending?t.registering:t.register,onClick:submit,disabled:pending||!form.name.trim()||!form.alias.trim(),testId:`host-register`})));
 }
 
-function HostRow({t,host,workspaces,run,busy,onDone}) {
+// Environment profiles: what the Claude Code and Codex processes on a host receive. The content is declarative JSON
+// (plain variables, and references to credentials); the value of a credential is typed here once, sent to the
+// server, stored in dsh's credential store and never shown again.
+const PROFILE_TEMPLATE=JSON.stringify({backends:{claude:{env:{ANTHROPIC_BASE_URL:`https://models.example.com/anthropic`},credentials:{ANTHROPIC_AUTH_TOKEN:`AGENT_STUDIO_CLAUDE_TOKEN`}}}},null,2);
+
+function CredentialRows({t,profile,run,busy}) {
+  const [check,setCheck]=useState(null);
+  const [values,setValues]=useState({});
+  const alive=useRef(true);
+  const load=useCallback(async()=>{
+    try {const result=await call(`profile.check`,{profile_id:profile.profile_id});if(alive.current) setCheck(result);} catch { /* shown by the next action */ }
+  },[profile.profile_id,profile.current_version]);
+  useEffect(()=>{alive.current=true;load();return ()=>{alive.current=false;};},[load]);
+  const refs=[...new Map((check?.credentials??[]).map(entry=>[entry.ref,entry])).values()];
+  if(check && refs.length===0) return h(`div`,{style:C.muted},t.noCredentials);
+  return h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+    ...refs.map(entry=>h(`div`,{key:entry.ref,style:{...C.row,gap:`8px`},'data-testid':`credential-row`,'data-ref':entry.ref},
+      h(`code`,null,entry.ref),
+      h(`span`,{'data-testid':`credential-state`,'data-configured':String(entry.configured),style:{...C.muted,color:entry.configured?`#2e9d57`:`#d19a1e`}},entry.configured?t.isSet:t.notSet),
+      h(`input`,{type:`password`,style:{...C.input,flex:`1 1 160px`},placeholder:t.credentialValue,autoComplete:`new-password`,value:values[entry.ref]??``,'data-testid':`credential-input`,
+        onChange:event=>setValues(current=>({...current,[entry.ref]:event.target.value}))}),
+      h(Button,{label:t.setValue,disabled:busy!==null||!(values[entry.ref]??``).length,testId:`credential-save`,
+        onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.set`,{ref:entry.ref,value:values[entry.ref]});setValues(current=>({...current,[entry.ref]:``}));await load();})}),
+      entry.configured?h(Button,{label:t.clearValue,disabled:busy!==null,testId:`credential-remove`,
+        onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.unset`,{ref:entry.ref});await load();})}):null)));
+}
+
+function ProfileRow({t,profile,hostNames,run,busy,onDone}) {
+  const [editing,setEditing]=useState(false);
+  const [text,setText]=useState(JSON.stringify(profile.content,null,2));
+  const key=name=>`${name}:${profile.profile_id}`;
+  const users=profile.hosts.map(id=>hostNames(id)).filter(Boolean);
+  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`profile`,'data-profile':profile.name},
+    h(`div`,{style:C.row},
+      h(`strong`,null,profile.name),h(`span`,{style:C.muted},`${t.version} ${profile.current_version}`),
+      h(`span`,{style:C.muted},`${t.usedBy}: ${users.length?users.join(`, `):t.noHostUses}`),
+      h(`span`,{style:{flex:1}}),
+      h(Button,{label:editing?t.cancel:t.edit,onClick:()=>{setText(JSON.stringify(profile.content,null,2));setEditing(current=>!current);},testId:`profile-edit`}),
+      h(Button,{label:t.remove,disabled:busy===key(`remove`),testId:`profile-remove`,
+        onClick:()=>{if(globalThis.confirm(t.confirmRemoveProfile)) run(key(`remove`),async()=>{await call(`profile.remove`,{profile_id:profile.profile_id});await onDone();});}})),
+    editing?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+      h(`textarea`,{style:{...C.input,minHeight:`140px`,fontFamily:`monospace`,fontSize:`12px`,resize:`vertical`},value:text,spellCheck:false,'data-testid':`profile-content`,onChange:event=>setText(event.target.value)}),
+      h(`div`,{style:C.row},h(Button,{label:t.save,disabled:busy===key(`save`),testId:`profile-save`,
+        onClick:()=>run(key(`save`),async()=>{await call(`profile.update`,{profile_id:profile.profile_id,content:JSON.parse(text)});setEditing(false);await onDone();})}))):null,
+    h(CredentialRows,{t,profile,run,busy}));
+}
+
+function NewProfile({t,run,busy,onDone}) {
+  const [name,setName]=useState(``);
+  const [text,setText]=useState(PROFILE_TEMPLATE);
+  return h(`div`,{style:C.section,'data-testid':`new-profile`},
+    h(`strong`,null,t.newProfile),
+    h(`div`,{style:C.row},h(Field,{label:t.profileName,wide:true},h(TextInput,{value:name,onChange:setName,testId:`profile-name`}))),
+    h(`label`,{style:{display:`flex`,flexDirection:`column`,gap:`3px`}},h(`span`,{style:C.muted},t.profileContent),
+      h(`textarea`,{style:{...C.input,minHeight:`120px`,fontFamily:`monospace`,fontSize:`12px`,resize:`vertical`},value:text,spellCheck:false,'data-testid':`new-profile-content`,onChange:event=>setText(event.target.value)})),
+    h(`div`,{style:C.row},h(Button,{label:t.save,disabled:busy===`profile-create`||!name.trim(),testId:`profile-create`,
+      onClick:()=>run(`profile-create`,async()=>{await call(`profile.create`,{name:name.trim(),content:JSON.parse(text)});setName(``);setText(PROFILE_TEMPLATE);await onDone();})})));
+}
+
+
+function HostRow({t,host,workspaces,profiles,run,busy,onDone}) {
   const [editing,setEditing]=useState(false);
   const [tags,setTags]=useState(host.tags.join(`, `));
   const mine=workspaces.filter(workspace=>workspace.host_id===host.host_id).length;
@@ -140,7 +206,12 @@ function HostRow({t,host,workspaces,run,busy,onDone}) {
         ...(host.tools?.rg?[h(`span`,{key:`rg`,style:C.muted},`rg`)]:[]),...(host.tools?.git?[h(`span`,{key:`git`,style:C.muted},`git`)]:[]),
         h(Button,{label:t.editTags,onClick:()=>{setTags(host.tags.join(`, `));setEditing(true);},testId:`tags-edit`}),
       ]),
-      h(`span`,{style:C.muted},`${t.workspaces}: ${mine}`)));
+      h(`span`,{style:C.muted},`${t.workspaces}: ${mine}`),
+      h(`span`,{style:{flex:1}}),
+      h(`label`,{style:{...C.row,gap:`6px`}},h(`span`,{style:C.muted},t.profileOf),
+        h(`select`,{style:C.input,value:host.profile_id??``,disabled:busy===key(`profile`),'data-testid':`host-profile`,
+          onChange:event=>run(key(`profile`),async()=>{await call(`host.profile`,{host_id:host.host_id,profile_id:event.target.value||null});await onDone();})},
+          h(`option`,{value:``},t.noProfile),...profiles.map(profile=>h(`option`,{key:profile.profile_id,value:profile.profile_id},profile.name))))));
 }
 
 const KIND_LETTER={modified:`M`,added:`A`,deleted:`D`,renamed:`R`,copied:`C`,typechange:`T`,untracked:`?`,conflicted:`U`};
@@ -441,14 +512,14 @@ function AddWorkspace({t,hosts,run,busy,onDone}) {
 
 function Panel() {
   const t=dictionary();
-  const [data,setData]=useState({hosts:[],workspaces:[],loaded:false});
+  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],loaded:false});
   const [error,setError]=useState(null);
   const [busy,setBusy]=useState(null);
   const alive=useRef(true);
   const load=useCallback(async()=>{
     try {
-      const [hosts,workspaces]=await Promise.all([call(`host.list`),call(`workspace.list`)]);
-      if(alive.current) setData({hosts,workspaces,loaded:true});
+      const [hosts,workspaces,profiles]=await Promise.all([call(`host.list`),call(`workspace.list`),call(`profile.list`)]);
+      if(alive.current) setData({hosts,workspaces,profiles,loaded:true});
     } catch(failure) {
       if(alive.current) setError(failure);
     }
@@ -478,8 +549,12 @@ function Panel() {
     h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
       h(`strong`,null,t.hosts),
       !data.loaded?h(`div`,{style:C.muted},t.loading):data.hosts.length===0?h(`div`,{style:C.muted},t.noHosts):
-        data.hosts.map(host=>h(HostRow,{key:host.host_id,t,host,workspaces:data.workspaces,run,busy,onDone:load})),
+        data.hosts.map(host=>h(HostRow,{key:host.host_id,t,host,workspaces:data.workspaces,profiles:data.profiles,run,busy,onDone:load})),
       h(RegisterHost,{t,run,busy,onDone:load})),
+    h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
+      h(`strong`,null,t.profiles),h(`span`,{style:C.muted},t.profilesHint),
+      data.loaded&&data.profiles.length===0?h(`div`,{style:C.muted},t.noProfiles):data.profiles.map(profile=>h(ProfileRow,{key:profile.profile_id,t,profile,hostNames:hostName,run,busy,onDone:load})),
+      h(NewProfile,{t,run,busy,onDone:load})),
     h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
       h(`strong`,null,t.workspaces),
       data.loaded&&data.workspaces.length===0?h(`div`,{style:C.muted},t.noWorkspaces):

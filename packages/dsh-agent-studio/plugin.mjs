@@ -20,6 +20,7 @@ import {createActs} from './router/agent-act.mjs';
 import {installShims} from './shims.mjs';
 import {WorkspaceGit} from './git/host-git.mjs';
 import {WorkspaceTransfers} from './transfer/file-transfer.mjs';
+import {ProfileService,credentialRef,credentialValue} from './profiles/profile-service.mjs';
 import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
 export const name='agent-studio';
@@ -52,7 +53,16 @@ export async function apply(ctx,config={}) {
   const store=new Store(root);
   const hosts=new HostProvider({store,modules,residentSearch:config.residentSearch!==false});
   const router=new SessionRouter();
-  const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,
+  // Environment profiles read credential values from dsh's own credential store, which may load after this plugin.
+  let credentialProvider;
+  const profiles=new ProfileService({store,credentials:()=>credentialProvider});
+  ctx.inject(['credentials'],scope=>{
+    credentialProvider=scope.credentials;
+    // A value changed in dsh's own settings reaches the next backend process without a restart.
+    scope.on('credentials/reference-updated',()=>{void profiles.refreshAll().catch(()=>{});});
+    scope.effect(()=>()=>{credentialProvider=undefined;});
+  });
+  const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,profiles,
     retry:config.retry ?? {minMs:1000,maxMs:30000},watch:config.watch});
   const routing=routeWorkspaceFiles(ctx.workspaceFiles,router),spawning=routeHostSubprocess(ctx.subprocess,router);
   // Native tools and the terminal: agent-level routing sits outermost over the cwd-keyed layers.
@@ -94,6 +104,7 @@ export async function apply(ctx,config={}) {
   const workspaceOf=(principal,input)=>workspaces.get(principal,text(input.workspace_id,'workspace_id'));
   // The Git panel's operations: one service per serving workspace, all on the host, all fail closed.
   const gitOf=(principal,input)=>git.for(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
+  const withProfile=host=>({...host,profile_id:profiles.assigned(host.host_id)});
   const principalOf=peer=>{requireThat(peer?.principal?.kind==='owner','unauthorized');return store.principal;};
 
   async function dispatch(method,input,signal,principal) {
@@ -103,8 +114,42 @@ export async function apply(ctx,config={}) {
         fields(input,HOST_REGISTER,['name','alias']);
         return hosts.register(principal,{name:input.name,alias:input.alias,tags:input.tags,node:input.node,installRoot:input.install_root,source:input.source,executables:cliPaths(input.executables)});
       }
-      case 'host.list': fields(input,['tags']);return hosts.list(principal,{tags:input.tags});
-      case 'host.get': fields(input,['host_id'],['host_id']);return hosts.get(principal,text(input.host_id,'host_id'));
+      case 'host.list': fields(input,['tags']);return hosts.list(principal,{tags:input.tags}).map(withProfile);
+      case 'host.get': fields(input,['host_id'],['host_id']);return withProfile(hosts.get(principal,text(input.host_id,'host_id')));
+      case 'host.profile': fields(input,['host_id','profile_id'],['host_id','profile_id']);
+        return profiles.assign(principal,text(input.host_id,'host_id'),input.profile_id===null?null:text(input.profile_id,'profile_id'));
+      // Environment profiles: what the Claude Code and Codex processes on a host get (profiles/profile-service.mjs).
+      case 'profile.list': fields(input,[]);return profiles.list(principal);
+      case 'profile.get': fields(input,['profile_id','version'],['profile_id']);return profiles.get(principal,text(input.profile_id,'profile_id'),{version:input.version});
+      case 'profile.versions': fields(input,['profile_id'],['profile_id']);return profiles.versions(principal,text(input.profile_id,'profile_id'));
+      case 'profile.check': fields(input,['profile_id'],['profile_id']);return profiles.check(principal,text(input.profile_id,'profile_id'));
+      case 'profile.create': fields(input,['name','content'],['name','content']);return profiles.create(principal,{name:input.name,content:input.content});
+      case 'profile.update': case 'profile.apply': {
+        fields(input,['profile_id','name','content'],method==='profile.apply'?['name','content']:['profile_id','content']);
+        const result=method==='profile.apply'?profiles.apply(principal,{name:input.name,content:input.content})
+          :profiles.update(principal,text(input.profile_id,'profile_id'),{name:input.name,content:input.content});
+        await profiles.refreshAll();
+        return result;
+      }
+      case 'profile.remove': fields(input,['profile_id'],['profile_id']);return profiles.remove(principal,text(input.profile_id,'profile_id'));
+      // Credential values go in, never out: only whether a reference is configured can be read back.
+      case 'credential.describe': {
+        fields(input,['refs'],['refs']);
+        requireThat(Array.isArray(input.refs) && input.refs.length<=50,'invalid-input','refs');
+        const provider=credentialProvider;requireThat(provider!==undefined,'credentials-unavailable','no credential store is mounted');
+        const result={};
+        for(const ref of input.refs) {const info=await provider.describe(credentialRef(ref));result[ref]={configured:info.configured===true,writable:info.writable===true};}
+        return result;
+      }
+      case 'credential.set': case 'credential.unset': {
+        fields(input,['ref','value'],method==='credential.set'?['ref','value']:['ref']);
+        const provider=credentialProvider;requireThat(provider!==undefined,'credentials-unavailable','no credential store is mounted');
+        const ref=credentialRef(input.ref);
+        if(method==='credential.set') await provider.set(ref,credentialValue(input.value));else await provider.unset(ref);
+        store.audit(principal,method,ref,'done',{});
+        await profiles.refreshAll();
+        return {ref,configured:method==='credential.set'};
+      }
       case 'host.refresh': fields(input,['host_id','node','install_root','source','executables'],['host_id']);
         return hosts.refresh(principal,text(input.host_id,'host_id'),{node:input.node,installRoot:input.install_root,source:input.source,executables:cliPaths(input.executables)});
       case 'host.browse': fields(input,['host_id','path','hidden'],['host_id']);
@@ -114,7 +159,9 @@ export async function apply(ctx,config={}) {
         fields(input,['host_id'],['host_id']);
         const host_id=text(input.host_id,'host_id');
         requireThat(workspaces.list(principal,{host_id}).length===0,'host-has-workspaces','remove or move its workspaces first');
-        await hosts.remove(principal,host_id);return {host_id,removed:true};
+        await hosts.remove(principal,host_id);
+        profiles.dropHost(host_id); // a removed host no longer holds a profile in use
+        return {host_id,removed:true};
       }
       case 'workspace.create': fields(input,['host_id','root','name'],['host_id','root','name']);
         return workspaces.create(principal,{host_id:text(input.host_id,'host_id'),root:text(input.root,'root',4096),name:text(input.name,'name',100)});

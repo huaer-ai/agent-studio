@@ -8,7 +8,7 @@ import {ENVIRONMENT_SCHEMA} from './environment-state.mjs';
 import {RECOVERY_SCHEMA} from './recovery-state.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 12;
+export const CURRENT_SCHEMA_VERSION = 13;
 
 export class StudioError extends Error {
   constructor(code, message = code) { super(message); this.code = code; }
@@ -193,6 +193,22 @@ export class Store {
         CREATE UNIQUE INDEX workspaces_live ON workspaces(principal_id,host_id,remote_root) WHERE state!='removed';
         PRAGMA user_version=12;`);
       this.db.prepare('INSERT INTO schema_migrations VALUES(12,?)').run(now());
+    });
+    if(version < 13) this.transaction(()=>{
+      // Environment profiles (FR-05): named, versioned settings for the session backends that run on a host.
+      // A version never changes once written. Credential VALUES are never stored here, only references to
+      // dsh's credential store (profiles/profile-service.mjs).
+      this.db.exec(`CREATE TABLE environment_profiles(
+          profile_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+          state TEXT NOT NULL CHECK(state IN ('ready','removed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX environment_profiles_name ON environment_profiles(principal_id,name) WHERE state='ready';
+        CREATE TABLE environment_profile_versions(
+          profile_id TEXT NOT NULL REFERENCES environment_profiles, version INTEGER NOT NULL CHECK(version>0),
+          content_json TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(profile_id,version));
+        CREATE TABLE host_profiles(
+          host_id TEXT PRIMARY KEY REFERENCES hosts, profile_id TEXT NOT NULL REFERENCES environment_profiles, assigned_at TEXT NOT NULL);
+        PRAGMA user_version=13;`);
+      this.db.prepare('INSERT INTO schema_migrations VALUES(13,?)').run(now());
     });
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
