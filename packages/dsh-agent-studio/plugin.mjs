@@ -305,12 +305,24 @@ export async function apply(ctx,config={}) {
     }
   }
 
+  // Calls from the command line and the MCP server say so (`_via`), and anything that is not a read is audited with that
+  // origin, so what an automation or an agent did can be told apart from what a person did in the page.
+  // Reads, and the data windows of a transfer (the start and the end of each are audited on their own), are not.
+  const READ_ONLY=/^status$|\.(?:list|get|check|versions|describe|browse|status|log|branches|diff|download|chunk)$/;
+  const ORIGINS=new Set(['cli','mcp']);
   async function rpc(method,input,signal,peer) {
     let principal;
     try {
       principal=principalOf(peer);
       requireThat(!signal.aborted,'cancelled');
-      return {ok:true,value:await dispatch(method,input,signal,principal)};
+      let via;
+      if(input!==null && typeof input==='object' && !Array.isArray(input) && Object.hasOwn(input,'_via')) {
+        via=input._via;requireThat(ORIGINS.has(via),'invalid-input','_via');
+        input=Object.fromEntries(Object.entries(input).filter(([key])=>key!=='_via'));
+      }
+      const value=await dispatch(method,input,signal,principal);
+      if(via!==undefined && !READ_ONLY.test(String(method))) store.audit(principal,'rpc.external',String(method).slice(0,100),via,{});
+      return {ok:true,value};
     } catch(error) {
       const code=error instanceof StudioError?error.code:'internal';
       store.audit(principal ?? 'unauthenticated','rpc.denied',String(method).slice(0,100),'denied',{code});

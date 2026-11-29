@@ -1,0 +1,163 @@
+// The commands of the `agent-studio` program. Every one is one call (or a short loop of calls)
+// of the plugin's RPC, the same methods the management panel uses: nothing here has a power the
+// panel lacks. `io` supplies the outside world so the commands can be tested without a process:
+//   call(method, payload)    the RPC
+//   readText(path)           text of a file, or of stdin for '-'
+//   readSecret()             a secret value (stdin, or a prompt that does not echo)
+//   fileSize(path), readFileChunk(path, offset, length)    for uploads
+//   writeFile(path, bytes), writeOut(bytes)               for downloads
+import {basename} from 'node:path';
+import {UsageError,parseArgs} from './args.mjs';
+
+export const CHUNK=512*1024;
+const need=(args,count,usage)=>{if(args.positional.length<count) throw new UsageError(`usage: agent-studio ${usage}`);};
+const exact=(args,count,usage)=>{if(args.positional.length!==count) throw new UsageError(`usage: agent-studio ${usage}`);};
+const destructive=(args,what)=>{if(args.options.yes!==true) throw new UsageError(`${what} cannot be undone: repeat the command with --yes`);};
+const present=object=>Object.fromEntries(Object.entries(object).filter(([,value])=>value!==undefined));
+
+async function readJson(io,file,what) {
+  let text;
+  try {text=await io.readText(file);} catch(error) {throw new UsageError(`cannot read ${file}: ${error.message}`);}
+  try {return JSON.parse(text);} catch(error) {throw new UsageError(`${what} is not valid JSON: ${error.message}`);}
+}
+
+async function download(io,workspace_id,path,out) {
+  const parts=[];let offset=0,version,size=0;
+  for(;;) {
+    const window=await io.call('file.download',{workspace_id,path,offset,length:CHUNK,...(version===undefined?{}:{version})});
+    version=window.version;size=window.size;
+    parts.push(Buffer.from(window.data,'base64'));offset+=window.length;
+    if(window.eof) break;
+  }
+  const bytes=Buffer.concat(parts);
+  if(out===undefined) {await io.writeOut(bytes);return undefined;}
+  await io.writeFile(out,bytes);
+  return {path,saved_to:out,size};
+}
+
+async function upload(io,workspace_id,file,{to,name,overwrite}) {
+  const size=await io.fileSize(file);
+  const begun=await io.call('file.upload.begin',{workspace_id,path:to ?? '',name:name ?? basename(file),size,overwrite:overwrite===true});
+  try {
+    for(let offset=0;offset<size;offset+=begun.chunk_bytes) {
+      const bytes=await io.readFileChunk(file,offset,Math.min(begun.chunk_bytes,size-offset));
+      await io.call('file.upload.chunk',{upload_id:begun.upload_id,offset,data:Buffer.from(bytes).toString('base64')});
+    }
+    const done=await io.call('file.upload.commit',{upload_id:begun.upload_id});
+    return {name:name ?? basename(file),path:to ?? '',size:done.size};
+  } catch(error) {
+    await io.call('file.upload.abort',{upload_id:begun.upload_id}).catch(()=>{});
+    throw error;
+  }
+}
+
+/** command name → {usage, spec for the parser, run(args, io)} */
+export const COMMANDS={
+  'status':{usage:'status',run:(args,io)=>io.call('status',{})},
+
+  'host list':{usage:'host list [--tag TAG]...',spec:{lists:['tag']},run:(args,io)=>io.call('host.list',args.options.tag?{tags:args.options.tag}:{})},
+  'host get':{usage:'host get HOST_ID',run:(args,io)=>{exact(args,1,'host get HOST_ID');return io.call('host.get',{host_id:args.positional[0]});}},
+  'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH]',
+    spec:{values:['name','alias','node','install-root','claude','codex','source'],lists:['tag']},
+    run:(args,io)=>{
+      const o=args.options;
+      if(!o.name || !o.alias) throw new UsageError('usage: agent-studio host register --name NAME --alias SSH_ALIAS [options]');
+      const executables=present({claude:o.claude,codex:o.codex});
+      return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
+    }},
+  'host refresh':{usage:'host refresh HOST_ID [--node PATH] [--install-root PATH]',spec:{values:['node','install-root']},
+    run:(args,io)=>{exact(args,1,'host refresh HOST_ID');return io.call('host.refresh',present({host_id:args.positional[0],node:args.options.node,install_root:args.options['install-root']}));}},
+  'host tags':{usage:'host tags HOST_ID [TAG]...   (sets exactly these tags; none clears them)',
+    run:(args,io)=>{need(args,1,'host tags HOST_ID [TAG]...');return io.call('host.tags',{host_id:args.positional[0],tags:args.positional.slice(1)});}},
+  'host remove':{usage:'host remove HOST_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'host remove HOST_ID --yes');destructive(args,'Removing a host');return io.call('host.remove',{host_id:args.positional[0]});}},
+  'host browse':{usage:'host browse HOST_ID [PATH] [--hidden]',spec:{flags:['hidden']},
+    run:(args,io)=>{need(args,1,'host browse HOST_ID [PATH] [--hidden]');return io.call('host.browse',present({host_id:args.positional[0],path:args.positional[1],hidden:args.options.hidden===true?true:undefined}));}},
+  'host profile':{usage:'host profile HOST_ID PROFILE_ID|none',
+    run:(args,io)=>{exact(args,2,'host profile HOST_ID PROFILE_ID|none');return io.call('host.profile',{host_id:args.positional[0],profile_id:args.positional[1]==='none'?null:args.positional[1]});}},
+
+  'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
+  'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
+  'workspace create':{usage:'workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME',spec:{values:['host','root','name']},
+    run:(args,io)=>{
+      const o=args.options;
+      if(!o.host || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME');
+      return io.call('workspace.create',{host_id:o.host,root:o.root,name:o.name});
+    }},
+  'workspace reconnect':{usage:'workspace reconnect WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace reconnect WORKSPACE_ID');return io.call('workspace.reconnect',{workspace_id:args.positional[0]});}},
+  'workspace remove':{usage:'workspace remove WORKSPACE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'workspace remove WORKSPACE_ID --yes');destructive(args,'Removing a workspace');return io.call('workspace.remove',{workspace_id:args.positional[0]});}},
+
+  'profile list':{usage:'profile list',run:(args,io)=>io.call('profile.list',{})},
+  'profile get':{usage:'profile get PROFILE_ID [--version N]',spec:{values:['version']},
+    run:(args,io)=>{
+      exact(args,1,'profile get PROFILE_ID [--version N]');
+      const version=args.options.version===undefined?undefined:Number(args.options.version);
+      if(version!==undefined && !(Number.isInteger(version) && version>=1)) throw new UsageError('--version must be a whole number from 1');
+      return io.call('profile.get',present({profile_id:args.positional[0],version}));
+    }},
+  'profile versions':{usage:'profile versions PROFILE_ID',run:(args,io)=>{exact(args,1,'profile versions PROFILE_ID');return io.call('profile.versions',{profile_id:args.positional[0]});}},
+  'profile check':{usage:'profile check PROFILE_ID',run:(args,io)=>{exact(args,1,'profile check PROFILE_ID');return io.call('profile.check',{profile_id:args.positional[0]});}},
+  'profile apply':{usage:'profile apply NAME --file FILE|-   (creates the profile or adds a version when the content changed)',spec:{values:['file']},
+    run:async(args,io)=>{exact(args,1,'profile apply NAME --file FILE|-');if(!args.options.file) throw new UsageError('--file is required');
+      return io.call('profile.apply',{name:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
+  'profile create':{usage:'profile create NAME --file FILE|-',spec:{values:['file']},
+    run:async(args,io)=>{exact(args,1,'profile create NAME --file FILE|-');if(!args.options.file) throw new UsageError('--file is required');
+      return io.call('profile.create',{name:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
+  'profile update':{usage:'profile update PROFILE_ID --file FILE|-',spec:{values:['file']},
+    run:async(args,io)=>{exact(args,1,'profile update PROFILE_ID --file FILE|-');if(!args.options.file) throw new UsageError('--file is required');
+      return io.call('profile.update',{profile_id:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
+  'profile remove':{usage:'profile remove PROFILE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'profile remove PROFILE_ID --yes');destructive(args,'Removing a profile');return io.call('profile.remove',{profile_id:args.positional[0]});}},
+
+  'credential describe':{usage:'credential describe REF...',run:(args,io)=>{need(args,1,'credential describe REF...');return io.call('credential.describe',{refs:args.positional});}},
+  // The value comes from stdin (or a prompt that does not echo), never from the command line, where `ps` and shell history would keep it.
+  'credential set':{usage:'credential set REF   (the value is read from standard input, or asked for without echo)',
+    run:async(args,io)=>{exact(args,1,'credential set REF');return io.call('credential.set',{ref:args.positional[0],value:await io.readSecret()});}},
+  'credential unset':{usage:'credential unset REF --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'credential unset REF --yes');destructive(args,'Clearing a credential');return io.call('credential.unset',{ref:args.positional[0]});}},
+
+  'git status':{usage:'git status WORKSPACE_ID',run:(args,io)=>{exact(args,1,'git status WORKSPACE_ID');return io.call('git.status',{workspace_id:args.positional[0]});}},
+  'git log':{usage:'git log WORKSPACE_ID [--limit N]',spec:{values:['limit']},
+    run:(args,io)=>{exact(args,1,'git log WORKSPACE_ID [--limit N]');return io.call('git.log',present({workspace_id:args.positional[0],limit:args.options.limit===undefined?undefined:Number(args.options.limit)}));}},
+  'git branches':{usage:'git branches WORKSPACE_ID',run:(args,io)=>{exact(args,1,'git branches WORKSPACE_ID');return io.call('git.branches',{workspace_id:args.positional[0]});}},
+  'git diff':{usage:'git diff WORKSPACE_ID PATH [--staged] [--untracked]',spec:{flags:['staged','untracked']},
+    run:(args,io)=>{exact(args,2,'git diff WORKSPACE_ID PATH [--staged] [--untracked]');return io.call('git.diff',{workspace_id:args.positional[0],path:args.positional[1],staged:args.options.staged===true,untracked:args.options.untracked===true});}},
+
+  'files list':{usage:'files list WORKSPACE_ID [PATH]',run:(args,io)=>{need(args,1,'files list WORKSPACE_ID [PATH]');return io.call('file.list',present({workspace_id:args.positional[0],path:args.positional[1]}));}},
+  'files download':{usage:'files download WORKSPACE_ID PATH [--out FILE]   (without --out the bytes go to standard output)',spec:{values:['out']},
+    run:(args,io)=>{exact(args,2,'files download WORKSPACE_ID PATH [--out FILE]');return download(io,args.positional[0],args.positional[1],args.options.out);}},
+  'files upload':{usage:'files upload WORKSPACE_ID FILE [--to DIRECTORY] [--name NAME] [--overwrite]',spec:{values:['to','name'],flags:['overwrite']},
+    run:(args,io)=>{exact(args,2,'files upload WORKSPACE_ID FILE [--to DIRECTORY] [--name NAME] [--overwrite]');return upload(io,args.positional[0],args.positional[1],args.options);}},
+
+  // Any method of the RPC, for what has no command of its own.
+  'rpc':{usage:'rpc METHOD [JSON|-]',
+    run:async(args,io)=>{
+      need(args,1,'rpc METHOD [JSON|-]');
+      const raw=args.positional[1];
+      let payload={};
+      if(raw!==undefined) {
+        const text=raw==='-'?await io.readText('-'):raw;
+        try {payload=JSON.parse(text);} catch(error) {throw new UsageError(`the payload is not valid JSON: ${error.message}`);}
+      }
+      return io.call(args.positional[0],payload);
+    }},
+};
+
+export const USAGE=`agent-studio — manage hosts, workspaces and environment profiles of a running dsh with the Agent Studio plugin.
+
+usage: agent-studio [--state DIR] <command> [arguments]
+
+  --state DIR   the Agent Studio state directory of the running dsh (default: $AGENT_STUDIO_ROOT)
+
+commands (output is JSON; destructive commands need --yes):
+${Object.values(COMMANDS).map(command=>`  ${command.usage}`).join('\n')}
+  mcp [--allow-write] [--allow-destructive]   run an MCP server on standard input and output
+
+exit status: 0 done, 1 refused or failed (the reason goes to standard error), 2 wrong usage, 3 dsh could not be reached.`;
+
+/** Run one command line (without the program name and global options). */
+export async function execute(argv,io) {
+  const first=argv[0],second=argv[1];
+  const key=COMMANDS[`${first} ${second}`]?`${first} ${second}`:COMMANDS[first]?first:undefined;
+  if(key===undefined) throw new UsageError(first===undefined?'a command is required':`unknown command: ${[first,second].filter(item=>item!==undefined && !item.startsWith('--')).join(' ')}`);
+  const command=COMMANDS[key];
+  const args=parseArgs(argv.slice(key.includes(' ')?2:1),command.spec);
+  return command.run(args,io);
+}

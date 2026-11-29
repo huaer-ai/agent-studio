@@ -49,7 +49,7 @@ export const backendPlugins=shims=>{
   ];
 };
 
-export async function startDsh({root,sdk,modules,env={},backends=false}) {
+export async function startDsh({root,sdk,modules,env={},backends=false,extraPlugins=[]}) {
   const home=join(root,'dsh'),profile=join(home,'profiles',PROFILE);
   for(const dir of ['home','cwd','xdg/config','xdg/cache','xdg/data','tmp','state',join('dsh/profiles',PROFILE,'node_modules')]) mkdirSync(join(root,dir),{recursive:true,mode:0o700});
   writeFileSync(join(profile,'package.json'),JSON.stringify({name:'agent-studio-smoke-profile',private:true,type:'module',
@@ -64,7 +64,7 @@ export async function startDsh({root,sdk,modules,env={},backends=false}) {
   const stateRoot=join(root,'state');
   // The plugins check their executable when they load, so the placeholders exist before dsh starts.
   const shims=installShims(stateRoot);
-  writeFileSync(join(profile,'cordis.patch.yml'),PATCH({root:stateRoot,modules,retry:{minMs:100,maxMs:400},watch:{intervalMs:200}},backends?backendPlugins(shims):[]));
+  writeFileSync(join(profile,'cordis.patch.yml'),PATCH({root:stateRoot,modules,retry:{minMs:100,maxMs:400},watch:{intervalMs:200}},[...(backends?backendPlugins(shims):[]),...extraPlugins]));
   // A previous run's readiness files describe a process that no longer exists.
   for(const stale of ['ready.json','login.url']) rmSync(join(root,'state',stale),{force:true});
   const log=join(root,'dsh.log'),logFd=(await import('node:fs')).openSync(log,'a');
