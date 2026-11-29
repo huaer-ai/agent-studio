@@ -3,7 +3,7 @@
 // isolation. Persistence is the schema-11 `hosts` table.
 //
 // Provider contract (docs/03-system-architecture.md section 5), as covered here:
-//  - discovery:  list / get / select hosts with tags, state and identity
+//  - discovery:  list / get / select hosts with tags, state and identity; rank them by room to spare (FR-15)
 //  - lifecycle:  register / refresh / remove a host (directories need none)
 //  - connect:    openEnvironment returns fs/subprocess for one root
 //  - events:     onEvent('lost' | 'generation') for loss and identity change
@@ -12,7 +12,7 @@ import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat,now} from '../store.mjs';
 import {ResidentSearch} from '../router/search-worker.mjs';
 import {executablesFromTools} from '../router/session-router.mjs';
-import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory,readHostIdentity} from '../hosts/ssh-host.mjs';
+import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory,readHostIdentity,readHostResources,headroom} from '../hosts/ssh-host.mjs';
 
 export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
 export const HOST_TAG=/^[a-z0-9][a-z0-9_.:-]{0,31}$/;
@@ -37,8 +37,8 @@ export class HostProvider {
    * @param options.store Agent Studio Store (schema >= 11)
    * @param options.modules node_modules directory holding the official dsh SSH packages
    */
-  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory,identity=readHostIdentity,residentSearch=true}) {
-    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;this.identityImpl=identity;this.residentSearch=residentSearch;
+  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory,identity=readHostIdentity,resources=readHostResources,residentSearch=true,clock=()=>new Date()}) {
+    this.resourcesImpl=resources;this.clock=clock;this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;this.identityImpl=identity;this.residentSearch=residentSearch;
     this.environments=new Map();this.listeners=new Set();this.digest=undefined;
   }
   onEvent(listener) {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
@@ -58,6 +58,41 @@ export class HostProvider {
   }
   /** Ready hosts carrying every tag (FR-15 selection input; the choice itself is the caller's). */
   select(principal,{tags=[]}={}) {return this.list(principal,{tags}).filter(host=>host.state==='ready');}
+
+  /**
+   * FR-15, SC-17: among the ready hosts carrying every tag, the one with the most room to spare, shown before anything is
+   * done with it. Each candidate is asked for its cores, load and memory over SSH right now, so "online" means it answered.
+   * The order is: known headroom (idle cores and available memory, averaged) first, then fewer ready workspaces, then name.
+   * Nothing is chosen for the caller's sake alone: `chosen` is the first candidate, and every number it came from is returned.
+   */
+  async rank(principal,{tags=[],timeoutMs=15000,concurrency=8}={}) {
+    const wanted=normalizeTags(tags);
+    const hosts=this.list(principal,{tags:wanted});
+    const taken_at=this.clock().toISOString();
+    const result={tags:wanted,taken_at,candidates:[],excluded:[],chosen:null};
+    if(hosts.length===0) return {...result,reason:'no-host-with-tags'};
+    const load=new Map(this.store.db.prepare("SELECT host_id,COUNT(*) AS n FROM workspaces WHERE principal_id=? AND state='ready' GROUP BY host_id").all(principal).map(row=>[row.host_id,row.n]));
+    const ready=[];
+    for(const host of hosts) {if(host.state==='ready') ready.push(host);else result.excluded.push({host_id:host.host_id,name:host.name,reason:'not-ready',detail:host.state});}
+    const probed=new Array(ready.length);
+    let next=0;
+    await Promise.all(Array.from({length:Math.min(concurrency,ready.length)},async()=>{
+      for(let at=next++;at<ready.length;at=next++) {
+        const host=ready[at];
+        try {probed[at]={host,resources:await this.resourcesImpl(this.row(principal,host.host_id).alias,{timeoutMs})};}
+        catch(error) {probed[at]={host,failure:error};}
+      }
+    }));
+    for(const entry of probed) {
+      if(entry.failure) {result.excluded.push({host_id:entry.host.host_id,name:entry.host.name,reason:'unreachable',detail:String(entry.failure.code ?? entry.failure.message ?? 'ssh failed').slice(0,120)});continue;}
+      const {score,unknown}=headroom(entry.resources);
+      result.candidates.push({host_id:entry.host.host_id,name:entry.host.name,tags:entry.host.tags,score,unknown,workspaces:load.get(entry.host.host_id) ?? 0,resources:entry.resources});
+    }
+    result.candidates.sort((a,b)=>(a.unknown-b.unknown) || (b.score-a.score) || (a.workspaces-b.workspaces) || (a.name<b.name?-1:a.name>b.name?1:0));
+    result.chosen=result.candidates[0]?.host_id ?? null;
+    if(result.chosen===null) result.reason=ready.length===0?'no-ready-host':'all-unreachable';
+    return result;
+  }
 
   async register(principal,{name,alias,tags=[],node,installRoot,npm,source,executables}) {
     requireThat(typeof name==='string' && HOST_NAME.test(name),'invalid-host-name');

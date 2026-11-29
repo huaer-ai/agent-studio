@@ -39,6 +39,8 @@ test('every command is one RPC call of the panel\'s own methods, with exactly th
     ['host list',['host.list',{}]],
     ['host list --tag gpu --tag trusted',['host.list',{tags:['gpu','trusted']}]],
     ['host get h1',['host.get',{host_id:'h1'}]],
+    ['host select',['host.select',{}]],
+    ['host select --tag gpu --tag linux',['host.select',{tags:['gpu','linux']}]],
     ['host register --name box --alias box-ssh --tag gpu --node /usr/bin/node --claude /opt/claude',['host.register',{name:'box',alias:'box-ssh',tags:['gpu'],node:'/usr/bin/node',executables:{claude:'/opt/claude'}}]],
     ['host refresh h1',['host.refresh',{host_id:'h1'}]],
     ['host tags h1 a b',['host.tags',{host_id:'h1',tags:['a','b']}]],
@@ -128,6 +130,23 @@ test('files: a download is assembled window by window, an upload goes up in chun
   assert.deepEqual(io.calls.at(-1),['file.upload.abort',{upload_id:'u1'}]);
 });
 
+test('workspace create --tag selects the host with the most room, says which, and fails with the reason when none qualifies',async()=>{
+  const chosen={host_id:'h-roomy',name:'roomy',score:0.9,workspaces:1};
+  const selection={chosen:'h-roomy',candidates:[chosen,{host_id:'h-busy',name:'busy',score:0.2,workspaces:0}],excluded:[]};
+  const io=fakeIo({'host.select':selection,'workspace.create':{workspace_id:'w1'}});
+  const notes=[];io.note=text=>notes.push(text);
+  const value=await execute(['workspace','create','--tag','gpu','--root','/srv/app','--name','app'],io);
+  assert.deepEqual(io.calls,[['host.select',{tags:['gpu']}],['workspace.create',{host_id:'h-roomy',root:'/srv/app',name:'app'}]]);
+  assert.deepEqual(value,{workspace_id:'w1'});
+  assert.equal(notes.length,1);assert.match(notes[0],/roomy/);assert.match(notes[0],/2 candidate/);
+  // Nothing qualifies: no workspace is created, and the reason is the error.
+  const none=fakeIo({'host.select':{chosen:null,candidates:[],excluded:[{name:'away',reason:'unreachable'}],reason:'all-unreachable'}});
+  await assert.rejects(execute(['workspace','create','--tag','gpu','--root','/srv/app','--name','app'],none),error=>error.code==='no-matching-host' && /all-unreachable/.test(error.message) && /away: unreachable/.test(error.message));
+  assert.deepEqual(none.calls.map(call=>call[0]),['host.select']);
+  // A host or tags, not both and not neither.
+  for(const line of ['workspace create --host h1 --tag gpu --root /r --name n','workspace create --root /r --name n']) await usage(execute(line.split(' '),fakeIo()));
+});
+
 test('the usage text lists every command',()=>{
   for(const command of Object.values(COMMANDS)) assert.ok(USAGE.includes(command.usage),command.usage);
   assert.ok(USAGE.includes('mcp [--allow-write] [--allow-destructive]'));
@@ -164,7 +183,7 @@ test('MCP: the tools offered grow only with the flags, and the dangerous ones ar
   const write=await (await session({allowWrite:true})).names();
   const all=await (await session({allowDestructive:true})).names();
   assert.deepEqual(read,TOOLS.filter(tool=>tool.mode==='read').map(tool=>tool.name));
-  assert.ok(read.length>=10 && read.includes('host_list') && read.includes('git_status'));
+  assert.ok(read.length>=10 && read.includes('host_list') && read.includes('git_status') && read.includes('host_select'));
   assert.deepEqual(write.filter(name=>!read.includes(name)).sort(),['host_refresh','host_set_tags','workspace_create','workspace_reconnect']);
   assert.deepEqual(all.filter(name=>!write.includes(name)).sort(),['host_remove','workspace_remove'],'removing needs its own flag, which also allows the writes');
   // Whatever the flags: no registering of hosts, nothing about credentials or profile contents, no transfers, no Git writes.

@@ -28,6 +28,8 @@ export const TOOLS=Object.freeze([
   {name:'status',mode:'read',method:'status',description:'Agent Studio version and how many hosts and workspaces exist.',schema:object({})},
   {name:'host_list',mode:'read',method:'host.list',description:'The registered hosts, optionally only those carrying every given tag: state, platform, tools found, profile, open environments.',
     schema:object({tags:{type:'array',items:{type:'string'},maxItems:20}}),map:a=>a.tags?{tags:a.tags}:{}},
+  {name:'host_select',mode:'read',method:'host.select',description:'Which ready hosts carrying every given tag have the most room to spare right now (idle cores and available memory, asked of each host over SSH), ranked, with the numbers and the one chosen; says why when none qualifies.',
+    schema:object({tags:{type:'array',items:{type:'string'},maxItems:20}}),map:a=>a.tags?{tags:a.tags}:{}},
   {name:'host_get',mode:'read',method:'host.get',description:'One host.',schema:object({host_id:id},['host_id'])},
   {name:'workspace_list',mode:'read',method:'workspace.list',description:'The workspaces (directories on hosts) and whether each is connected, connecting or suspended and why.',
     schema:object({host_id:id}),map:a=>a.host_id?{host_id:a.host_id}:{}},

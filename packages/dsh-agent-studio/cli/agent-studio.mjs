@@ -98,7 +98,7 @@ async function main() {
     // Connected on the first call, so a wrong command line is reported as such even when dsh is not running.
     let connection;
     const call=async(method,payload,options)=>{connection??=await connect({root:globals.root,via:'cli'});return connection.call(method,payload,options);};
-    const io={call,
+    const io={call,note:text=>stderr.write(`${text}\n`),
       readText:async path=>path==='-'?readFileSync(0,'utf8'):readFileSync(path,'utf8'),
       readSecret,
       fileSize:path=>fstatSize(path),

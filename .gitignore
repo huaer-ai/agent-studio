@@ -14,3 +14,5 @@ node_modules/
 .task-output/
 .deps/
 .fixtures/
+# Written by scripts/real-host-check.mjs in the current directory unless --json says otherwise.
+real-host-report.json

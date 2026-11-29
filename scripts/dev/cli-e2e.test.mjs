@@ -85,6 +85,13 @@ test('the command line works a real dsh: hosts, workspaces, files, profiles, cre
     assert.deepEqual(run(['host','list','--tag','gpu']).json().map(row=>row.host_id),[hostRow.host_id]);
     assert.deepEqual(run(['host','list','--tag','nope']).json(),[]);
     assert.deepEqual(run(['host','tags',hostRow.host_id,'gpu','trusted']).json().tags,['gpu','trusted']);
+    // Choosing by tag: the real host answers the probe over SSH, and the choice is recorded.
+    const picked=run(['host','select','--tag','gpu']);
+    assert.equal(picked.status,0,picked.stderr);
+    const selection=picked.json();
+    assert.equal(selection.chosen,hostRow.host_id);
+    assert.ok(selection.candidates[0].resources.cores>=1 && selection.candidates[0].score>=0 && selection.taken_at);
+    assert.equal(run(['host','select','--tag','nope']).json().reason,'no-host-with-tags','no qualifying host is an answer with a reason, not a crash');
     const refused=run(['host','get','host-does-not-exist']);
     assert.equal(refused.status,1);assert.match(refused.stderr,/host-not-found/);
     const created=run(['workspace','create','--host',hostRow.host_id,'--root',project,'--name','cli-project']);
@@ -135,6 +142,7 @@ test('the command line works a real dsh: hosts, workspaces, files, profiles, cre
     assert.ok(names.includes('host_list') && !names.includes('workspace_create') && !names.includes('workspace_remove'));
     const hosts=await reader.tool('host_list',{tags:['gpu']});
     assert.equal(hosts.isError,false);assert.deepEqual(JSON.parse(hosts.text).map(row=>row.host_id),[hostRow.host_id]);
+    assert.equal(JSON.parse((await reader.tool('host_select',{tags:['gpu']})).text).chosen,hostRow.host_id,'an agent can ask which host has room');
     assert.equal((await reader.tool('workspace_get',{workspace_id:workspace.workspace_id})).isError,false);
     assert.deepEqual((await reader.tool('files_list',{workspace_id:workspace.workspace_id})).isError,false);
     const blocked=await reader.tool('workspace_remove',{workspace_id:workspace.workspace_id,confirm:true});
@@ -159,13 +167,16 @@ test('the command line works a real dsh: hosts, workspaces, files, profiles, cre
     assert.equal(run(['host','remove',hostRow.host_id]).status,2);
     assert.equal(run(['host','remove',hostRow.host_id,'--yes']).status,0);
     assert.equal(run(['credential','unset','AGENT_STUDIO_CLAUDE_TOKEN','--yes']).status,0);
-    const db=new DatabaseSync(join(state.stateRoot,'bindings.sqlite'),{readOnly:true});
+    const db=new DatabaseSync(join(state.stateRoot,'bindings.sqlite'),{readOnly:true}),db2=new DatabaseSync(join(state.stateRoot,'bindings.sqlite'),{readOnly:true});
     const external=db.prepare("SELECT resource_id AS resource,outcome FROM audit_events WHERE action='rpc.external' ORDER BY rowid").all().map(row=>`${row.resource}:${row.outcome}`);
     db.close();
+    const selections=db2.prepare("SELECT outcome FROM audit_events WHERE action='host.select' ORDER BY rowid").all().map(row=>row.outcome);
+    assert.ok(selections.includes('chosen') && selections.includes('no-host-with-tags'),`selections recorded: ${selections.join(',')}`);
+    db2.close();
     for(const expected of ['host.register:cli','workspace.create:cli','host.tags:cli','file.upload.begin:cli','profile.apply:cli','credential.set:cli','host.profile:cli','workspace.reconnect:mcp','workspace.remove:mcp','host.remove:cli','credential.unset:cli']) {
       assert.ok(external.includes(expected),`audited: ${expected} (saw ${external.join(', ')})`);
     }
-    assert.equal(external.some(entry=>/^status$|\.(list|get|describe|check|download|chunk|versions|browse|status|log|branches|diff)$/.test(entry.split(':')[0])),false,'reads and data windows are not audited as external writes');
+    assert.equal(external.some(entry=>/^status$|\.(list|get|describe|check|download|chunk|versions|browse|status|log|branches|diff|select)$/.test(entry.split(':')[0])),false,'reads and data windows are not audited as external writes');
     assert.equal(readFileSync(join(state.stateRoot,'bindings.sqlite')).includes(SECRET),false,'the value is not in the database');
   } finally {
     for(const row of (run(['workspace','list']).stdout?JSON.parse(run(['workspace','list']).stdout):[])) run(['workspace','remove',row.workspace_id,'--yes']);

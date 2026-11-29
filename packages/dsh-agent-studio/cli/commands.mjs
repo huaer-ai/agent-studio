@@ -6,8 +6,10 @@
 //   readSecret()             a secret value (stdin, or a prompt that does not echo)
 //   fileSize(path), readFileChunk(path, offset, length)    for uploads
 //   writeFile(path, bytes), writeOut(bytes)               for downloads
+//   note(text)               a line for the person at the terminal (standard error); optional
 import {basename} from 'node:path';
 import {UsageError,parseArgs} from './args.mjs';
+import {ClientError} from './client.mjs';
 
 export const CHUNK=512*1024;
 const need=(args,count,usage)=>{if(args.positional.length<count) throw new UsageError(`usage: agent-studio ${usage}`);};
@@ -56,6 +58,8 @@ export const COMMANDS={
   'status':{usage:'status',run:(args,io)=>io.call('status',{})},
 
   'host list':{usage:'host list [--tag TAG]...',spec:{lists:['tag']},run:(args,io)=>io.call('host.list',args.options.tag?{tags:args.options.tag}:{})},
+  'host select':{usage:'host select [--tag TAG]...   (ready hosts carrying every tag, ranked by room to spare, with the numbers and the one chosen)',spec:{lists:['tag']},
+    run:(args,io)=>io.call('host.select',args.options.tag?{tags:args.options.tag}:{})},
   'host get':{usage:'host get HOST_ID',run:(args,io)=>{exact(args,1,'host get HOST_ID');return io.call('host.get',{host_id:args.positional[0]});}},
   'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH]',
     spec:{values:['name','alias','node','install-root','claude','codex','source'],lists:['tag']},
@@ -77,11 +81,20 @@ export const COMMANDS={
 
   'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
   'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
-  'workspace create':{usage:'workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME',spec:{values:['host','root','name']},
-    run:(args,io)=>{
+  'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
+    spec:{values:['host','root','name'],lists:['tag']},
+    run:async(args,io)=>{
       const o=args.options;
-      if(!o.host || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME');
-      return io.call('workspace.create',{host_id:o.host,root:o.root,name:o.name});
+      if((!o.host && !o.tag) || (o.host && o.tag) || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME');
+      let host_id=o.host;
+      if(o.tag) {
+        const selection=await io.call('host.select',{tags:o.tag});
+        if(selection.chosen===null) throw new ClientError('no-matching-host',`no host can take it: ${selection.reason}${selection.excluded.length?` (${selection.excluded.map(entry=>`${entry.name}: ${entry.reason}`).join(', ')})`:''}`);
+        const chosen=selection.candidates[0];
+        io.note?.(`selected host ${chosen.name} (room to spare ${chosen.score}, ${chosen.workspaces} workspace(s)) out of ${selection.candidates.length} candidate(s)`);
+        host_id=chosen.host_id;
+      }
+      return io.call('workspace.create',{host_id,root:o.root,name:o.name});
     }},
   'workspace reconnect':{usage:'workspace reconnect WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace reconnect WORKSPACE_ID');return io.call('workspace.reconnect',{workspace_id:args.positional[0]});}},
   'workspace remove':{usage:'workspace remove WORKSPACE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'workspace remove WORKSPACE_ID --yes');destructive(args,'Removing a workspace');return io.call('workspace.remove',{workspace_id:args.positional[0]});}},

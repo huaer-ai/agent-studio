@@ -116,6 +116,14 @@ export async function apply(ctx,config={}) {
       }
       case 'host.list': fields(input,['tags']);return hosts.list(principal,{tags:input.tags}).map(withProfile);
       case 'host.get': fields(input,['host_id'],['host_id']);return withProfile(hosts.get(principal,text(input.host_id,'host_id')));
+      case 'host.select': {
+        fields(input,['tags']);
+        const selection=await hosts.rank(principal,{tags:input.tags});
+        // The record SC-17 asks for: what was chosen, from whom, and the numbers it was chosen by.
+        store.audit(principal,'host.select',selection.chosen ?? 'none',selection.chosen?'chosen':selection.reason,
+          {tags:selection.tags,candidates:selection.candidates.map(entry=>({host_id:entry.host_id,score:entry.score,workspaces:entry.workspaces})),excluded:selection.excluded.map(entry=>({host_id:entry.host_id,reason:entry.reason}))});
+        return selection;
+      }
       case 'host.profile': fields(input,['host_id','profile_id'],['host_id','profile_id']);
         return profiles.assign(principal,text(input.host_id,'host_id'),input.profile_id===null?null:text(input.profile_id,'profile_id'));
       // Environment profiles: what the Claude Code and Codex processes on a host get (profiles/profile-service.mjs).
@@ -308,7 +316,7 @@ export async function apply(ctx,config={}) {
   // Calls from the command line and the MCP server say so (`_via`), and anything that is not a read is audited with that
   // origin, so what an automation or an agent did can be told apart from what a person did in the page.
   // Reads, and the data windows of a transfer (the start and the end of each are audited on their own), are not.
-  const READ_ONLY=/^status$|\.(?:list|get|check|versions|describe|browse|status|log|branches|diff|download|chunk)$/;
+  const READ_ONLY=/^status$|\.(?:list|get|check|versions|describe|browse|status|log|branches|diff|download|chunk|select)$/;
   const ORIGINS=new Set(['cli','mcp']);
   async function rpc(method,input,signal,peer) {
     let principal;
