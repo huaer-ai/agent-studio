@@ -1,0 +1,22 @@
+{
+  "name": "agent-studio-dsh",
+  "version": "0.5.0",
+  "description": "Agent Studio v0.5 for dsh: hosts, workspaces, routing and the management panel.",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./plugin.mjs",
+    "./client": "./client/client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

@@ -88,5 +88,6 @@ export async function startDsh({root,sdk,modules,env={}}) {
     if(!exited) {child.kill('SIGKILL');await sleep(250);}
     return exited;
   };
-  return {origin:ready.origin,rpc,stop,log:()=>readFileSync(log,'utf8'),pid:child.pid,root};
+  // `cookie` is the authenticated browser session (for tests that drive a real browser).
+  return {origin:ready.origin,rpc,stop,cookie,log:()=>readFileSync(log,'utf8'),pid:child.pid,root};
 }

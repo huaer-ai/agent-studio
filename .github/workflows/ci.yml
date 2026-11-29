@@ -25,6 +25,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends openssh-server ripgrep
           scripts/ci/ssh-host-fixture.sh start 2
+      - name: Browser for the management panel test
+        run: |
+          mkdir -p .deps/browser
+          npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
+          .deps/browser/node_modules/.bin/playwright install --with-deps chromium
       - run: scripts/ci/run-offline.sh
       - name: Workspace latency benchmark (round-trip ceilings enforced)
         run: node scripts/bench/workspace-latency.mjs --rtt 0,100 --iterations 10 --check-round-trips --json bench.json
