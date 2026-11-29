@@ -178,19 +178,20 @@ test('a worker that cannot start only means the official spawn is used',async()=
 test('a worker that dies fails what it was serving and is replaced for the next search',{skip},async()=>{
   const root=mkdtempSync(join(tmpdir(),'agent-studio-search-die-'));
   const big=join(root,'big.txt');
-  writeFileSync(big,'needle line\n'.repeat(400000));
+  // Far more output than any buffer holds, and nobody reading it: the search is certain to still be in flight
+  // when the worker is killed, however fast the machine is.
+  writeFileSync(big,'needle line\n'.repeat(3000000));
   const official=localSubprocess(),events=[];
   const search=new ResidentSearch({subprocess:official,node:process.execPath,cwd:tmpdir(),onEvent:event=>events.push(event.type)});
   await search.warm();
   const subprocess=search.wrap(official);
   try {
-    const handle=subprocess.spawn(rgSpec(root,['needle']));
-    const reading=read(handle.stdout).catch(error=>error);
-    await sleep(50);
+    const handle=subprocess.spawn(rgSpec(root,['-n','needle','.']));
+    await sleep(200);
     process.kill(search.processId(),'SIGKILL');
     const failure=await handle.done.then(()=>undefined,error=>error);
     assert.ok(failure instanceof Error,'the in-flight search fails as a provider failure');
-    assert.ok(await reading);
+    assert.ok(await read(handle.stdout).catch(error=>error),'and its output stream ends instead of hanging');
     assert.equal(await handle.waitForExit(),true);
     assert.ok(events.includes('lost'));
     // The next search is not left waiting: it runs through the official spawn while a new worker starts.
