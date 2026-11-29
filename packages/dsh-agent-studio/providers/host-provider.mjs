@@ -10,7 +10,7 @@
 import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat,now} from '../store.mjs';
-import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment} from '../hosts/ssh-host.mjs';
+import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory} from '../hosts/ssh-host.mjs';
 
 export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
 export const HOST_TAG=/^[a-z0-9][a-z0-9_.:-]{0,31}$/;
@@ -35,8 +35,8 @@ export class HostProvider {
    * @param options.store Agent Studio Store (schema >= 11)
    * @param options.modules node_modules directory holding the official dsh SSH packages
    */
-  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment}) {
-    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;
+  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory}) {
+    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;
     this.environments=new Map();this.listeners=new Set();this.digest=undefined;
   }
   onEvent(listener) {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
@@ -119,6 +119,14 @@ export class HostProvider {
     await this.closeHost(host_id);
     this.store.db.prepare("UPDATE hosts SET state='removed',updated_at=? WHERE host_id=?").run(now(),host_id);
     this.store.audit(principal,'host.remove',host_id,'removed',{});
+  }
+
+  /** List sub-directories on a ready host so a person can choose a workspace root; `path` defaults to the host user's home. */
+  async browse(principal,host_id,{path,hidden=false}={}) {
+    const row=this.row(principal,host_id);
+    requireThat(row.state==='ready','host-not-ready');
+    this.store.audit(principal,'host.browse',host_id,'listed',{path:path ?? '~'});
+    return {host_id,...await this.browseImpl(row.alias,{path,hidden:hidden===true})};
   }
 
   /** Open one directory on a ready host as an environment (no isolation). */

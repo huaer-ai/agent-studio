@@ -48,7 +48,7 @@ test.after(async()=>{await state.browser?.close();await state.dsh?.stop();});
 
 test('the management panel registers a host and opens a workspace on it, in a real browser',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0],project=join(host.workspace,'panel-project');
-  rmSync(project,{recursive:true,force:true});
+  rmSync(project,{recursive:true,force:true});rmSync(join(host.workspace,'.panel-hidden'),{recursive:true,force:true});
   mkdirSync(project,{recursive:true});writeFileSync(join(project,'a.txt'),'from the panel test\n');
   state.root=mkdtempSync(join(tmpdir(),'agent-studio-panel-'));
   const dsh=state.dsh=await startDsh({root:state.root,sdk:SDK,modules,env:{AGENT_STUDIO_DIAGNOSTICS:'1'}});
@@ -89,9 +89,36 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await hostRow.locator('[data-testid=tag]',{hasText:'edited'}).waitFor({timeout:10000});
   assert.deepEqual((await dsh.rpc('host.list',{}))[0].tags,['edited','linux']);
 
-  // Open a directory on the host as a workspace; it connects on its own.
+  // Choose the directory by browsing the host instead of typing its path.
+  mkdirSync(join(host.workspace,'.panel-hidden'),{recursive:true});
+  await page.getByTestId('workspace-root').fill(host.workspace);
+  await page.getByTestId('workspace-browse').click();
+  const picker=page.getByTestId('directory-picker');
+  await picker.waitFor({timeout:30000});
+  await picker.locator('[data-testid=dir-entry][data-name=panel-project]').waitFor({timeout:30000});
+  assert.equal(await picker.getByTestId('picker-path').textContent(),host.workspace,'the listing is of the directory that was typed');
+  assert.equal(await picker.locator('[data-name=".panel-hidden"]').count(),0,'hidden folders are not listed by default');
+  await picker.getByTestId('picker-hidden').check();
+  await picker.locator('[data-name=".panel-hidden"]').waitFor({timeout:30000});
+  await picker.getByTestId('picker-hidden').uncheck();
+  await picker.locator('[data-name=".panel-hidden"]').waitFor({state:'detached',timeout:30000});
+  await picker.getByTestId('picker-up').click();
+  await page.waitForFunction(expected=>document.querySelector('[data-testid=picker-path]')?.textContent===expected,join(host.workspace,'..'),{timeout:30000});
+  await picker.locator('[data-testid=dir-entry][data-name=workspace]').click();
+  await picker.locator('[data-testid=dir-entry][data-name=panel-project]').click();
+  await page.waitForFunction(expected=>document.querySelector('[data-testid=picker-path]')?.textContent===expected,project,{timeout:30000});
+  await picker.getByTestId('picker-use').click();
+  await picker.waitFor({state:'detached',timeout:10000});
+  assert.equal(await page.getByTestId('workspace-root').inputValue(),project,'the chosen directory fills the form');
+  assert.equal(await page.getByTestId('workspace-name').inputValue(),'panel-project','and proposes its name');
+  // A path that is not a directory is explained in the picker, not silently ignored.
+  await page.getByTestId('workspace-root').fill(join(project,'a.txt'));
+  await page.getByTestId('workspace-browse').click();
+  await page.getByTestId('picker-error').waitFor({timeout:30000});
+  assert.match(await page.getByTestId('picker-error').textContent(),/not-a-directory/);
+  await page.getByTestId('picker-close').click();
   await page.getByTestId('workspace-root').fill(project);
-  await page.getByTestId('workspace-name').fill('panel-project');
+  // Open it as a workspace; it connects on its own.
   await page.getByTestId('workspace-open').click();
   const workspaceRow=page.locator('[data-testid=workspace][data-workspace=panel-project]');
   await workspaceRow.locator('[data-state=connected]').waitFor({timeout:60000});

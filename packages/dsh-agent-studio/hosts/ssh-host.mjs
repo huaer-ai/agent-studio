@@ -16,7 +16,7 @@
 import {createHash} from 'node:crypto';
 import {execFile,spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
-import {basename,dirname,join} from 'node:path';
+import {basename,dirname,join,posix} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {StudioError,requireThat} from '../store.mjs';
 
@@ -158,6 +158,65 @@ printf 'git=%s\\n' "$(command -v git || true)"
   const identity=createHash('sha256').update(`${facts.machine}\0${facts.hostname}`).digest('hex');
   return {version,helper:facts.entry,sha256:facts.sha256,node:facts.node,nodeVersion:facts.nodeVersion,
     identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null}};
+}
+
+export const BROWSE_LIMIT=500;
+const shellQuote=value=>`'${value.replaceAll("'","'\\''")}'`;
+
+/** The shell program that lists the sub-directories of one host directory (POSIX sh; the path is quoted, never interpolated bare). */
+export function browseScript(path,{hidden=false}={}) {
+  const target=path===undefined?'"$HOME"':shellQuote(path);
+  return `set -eu
+dir=${target}
+[ -d "$dir" ] || { echo "not-a-directory" >&2; exit 3; }
+cd "$dir" 2>/dev/null || { echo "permission-denied" >&2; exit 4; }
+printf 'path=%s\n' "$(pwd -P)"
+printf 'home=%s\n' "$HOME"
+nl='
+'
+count=0
+for entry in ${hidden?'.[!.]* ..?* ':''}*; do
+  [ -d "$entry" ] || continue
+  case "$entry" in *"$nl"*) continue;; esac
+  count=$((count+1))
+  [ "$count" -le ${BROWSE_LIMIT+1} ] || break
+  printf 'dir=%s\n' "$entry"
+done
+`;
+}
+
+/** Parse browseScript output into a bounded, sorted listing. */
+export function parseBrowse(stdout) {
+  const facts={entries:[]};
+  for(const line of stdout.split('\n')) {
+    const at=line.indexOf('=');
+    if(at<=0) continue;
+    const key=line.slice(0,at),value=line.slice(at+1);
+    if(key==='dir') facts.entries.push(value);
+    else facts[key]=value;
+  }
+  const truncated=facts.entries.length>BROWSE_LIMIT;
+  const names=[...new Set(facts.entries)].sort((left,right)=>left.localeCompare(right)).slice(0,BROWSE_LIMIT);
+  return {path:facts.path,home:facts.home,entries:names,truncated};
+}
+
+/**
+ * List the sub-directories of a directory on a host (every directory, readable or not, is a candidate
+ * workspace root; this only helps a person choose one). `path` defaults to the host user's home.
+ */
+export async function browseDirectory(alias,{path,hidden=false}={},{script=sshScript,timeoutMs=20000}={}) {
+  if(path!==undefined) requireThat(typeof path==='string' && path.startsWith('/') && path.length<=4096 && !/[\u0000-\u001f]/.test(path),'invalid-browse-path');
+  let output;
+  try {output=await script(alias,browseScript(path,{hidden}),{timeoutMs});}
+  catch(error) {
+    const detail=String(error.message ?? '');
+    if(/not-a-directory/.test(detail)) throw new StudioError('not-a-directory',`not a directory on the host: ${path}`);
+    if(/permission-denied/.test(detail)) throw new StudioError('permission-denied',`cannot open ${path}`);
+    throw error;
+  }
+  const listing=parseBrowse(output.stdout);
+  requireThat(typeof listing.path==='string' && listing.path.startsWith('/'),'browse-failed');
+  return {...listing,parent:listing.path==='/'?null:posix.dirname(listing.path)};
 }
 
 async function loadPackages(modules) {

@@ -90,6 +90,8 @@ export async function apply(ctx,config={}) {
       case 'host.get': fields(input,['host_id'],['host_id']);return hosts.get(principal,text(input.host_id,'host_id'));
       case 'host.refresh': fields(input,['host_id','node','install_root','source'],['host_id']);
         return hosts.refresh(principal,text(input.host_id,'host_id'),{node:input.node,installRoot:input.install_root,source:input.source});
+      case 'host.browse': fields(input,['host_id','path','hidden'],['host_id']);
+        return hosts.browse(principal,text(input.host_id,'host_id'),{path:input.path===undefined?undefined:text(input.path,'path',4096),hidden:input.hidden===true});
       case 'host.tags': fields(input,['host_id','tags'],['host_id','tags']);return hosts.setTags(principal,text(input.host_id,'host_id'),input.tags);
       case 'host.remove': {
         fields(input,['host_id'],['host_id']);

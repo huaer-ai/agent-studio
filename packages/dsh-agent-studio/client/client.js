@@ -25,6 +25,7 @@ const TEXT={
     refresh:`Refresh`,remove:`Remove`,saveTags:`Save tags`,editTags:`Edit tags`,cancel:`Cancel`,
     addWorkspace:`Open a directory as a workspace`,host:`Host`,root:`Directory on the host (absolute path)`,workspaceName:`Workspace name`,open:`Open`,opening:`Opening…`,
     reconnect:`Reconnect`,confirmRemoveHost:`Remove this host?`,confirmRemoveWorkspace:`Remove this workspace? Its sessions stop working; files on the host are untouched.`,
+    browse:`Browse…`,up:`Up`,home:`Home`,showHidden:`Show hidden folders`,useDirectory:`Use this directory`,close:`Close`,noSubdirectories:`No sub-directories`,truncated:`Showing the first 500 folders`,
     pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
@@ -33,6 +34,7 @@ const TEXT={
     refresh:`刷新`,remove:`移除`,saveTags:`保存标签`,editTags:`编辑标签`,cancel:`取消`,
     addWorkspace:`把目录打开为工作区`,host:`主机`,root:`主机上的目录（绝对路径）`,workspaceName:`工作区名称`,open:`打开`,opening:`正在打开…`,
     reconnect:`重新连接`,confirmRemoveHost:`移除这台主机？`,confirmRemoveWorkspace:`移除这个工作区？其中的会话将不可用；主机上的文件不受影响。`,
+    browse:`浏览…`,up:`上一级`,home:`主目录`,showHidden:`显示隐藏目录`,useDirectory:`使用这个目录`,close:`关闭`,noSubdirectories:`没有子目录`,truncated:`只显示前 500 个目录`,
     pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
@@ -140,21 +142,63 @@ function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
     hint?h(`div`,{style:C.muted},hint):null);
 }
 
+const joinPath=(base,name)=>base===`/`?`/${name}`:`${base}/${name}`;
+
+// Choosing a directory on the host: a listing of sub-directories read from the machine itself.
+function DirectoryPicker({t,picker,browse,use,close}) {
+  const entries=picker.entries??[];
+  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`directory-picker`},
+    h(`div`,{style:C.row},
+      h(`code`,{style:{overflowWrap:`anywhere`,flex:`1 1 200px`},'data-testid':`picker-path`},picker.path??`…`),
+      h(Button,{label:t.up,disabled:picker.loading||!picker.parent,onClick:()=>browse(picker.parent),testId:`picker-up`}),
+      h(Button,{label:t.home,disabled:picker.loading,onClick:()=>browse(picker.home),testId:`picker-home`})),
+    h(`label`,{style:{...C.muted,display:`flex`,gap:`6px`,alignItems:`center`}},
+      h(`input`,{type:`checkbox`,checked:picker.hidden,onChange:event=>browse(picker.path,event.target.checked),'data-testid':`picker-hidden`}),t.showHidden),
+    picker.error?h(`div`,{style:C.error,role:`alert`,'data-testid':`picker-error`},`${picker.error.code?`${picker.error.code}: `:``}${picker.error.message}`):null,
+    h(`div`,{style:{display:`flex`,flexDirection:`column`,maxHeight:`240px`,overflowY:`auto`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))`,borderRadius:`6px`}},
+      picker.loading&&entries.length===0?h(`div`,{style:{...C.muted,padding:`8px`}},t.loading)
+        :entries.length===0&&!picker.error?h(`div`,{style:{...C.muted,padding:`8px`}},t.noSubdirectories)
+        :entries.map(name=>h(`button`,{key:name,type:`button`,style:{...C.button,border:`0`,borderRadius:`0`,textAlign:`left`,padding:`6px 10px`},'data-testid':`dir-entry`,'data-name':name,
+          disabled:picker.loading,onClick:()=>browse(joinPath(picker.path,name))},`${name}/`))),
+    picker.truncated?h(`div`,{style:C.muted},t.truncated):null,
+    h(`div`,{style:C.row},
+      h(Button,{label:t.useDirectory,disabled:!picker.path||picker.loading,onClick:()=>use(picker.path),testId:`picker-use`}),
+      h(Button,{label:t.close,onClick:close,testId:`picker-close`})));
+}
+
 function AddWorkspace({t,hosts,run,busy,onDone}) {
   const ready=hosts.filter(host=>host.state===`ready`);
   const [form,setForm]=useState({host_id:``,root:``,name:``});
+  const [picker,setPicker]=useState(null);
   const set=key=>value=>setForm(current=>({...current,[key]:value}));
   const hostId=form.host_id||ready[0]?.host_id||``;
   const pending=busy===`open`;
+  const browse=useCallback(async(path,hidden)=>{
+    const showHidden=hidden??picker?.hidden??false;
+    setPicker(current=>({...(current??{entries:[]}),loading:true,error:null,hidden:showHidden}));
+    try {
+      const listing=await call(`host.browse`,{host_id:hostId,...(path?{path}:{}),hidden:showHidden});
+      setPicker({...listing,loading:false,error:null,hidden:showHidden});
+    } catch(failure) {
+      setPicker(current=>({...(current??{entries:[]}),loading:false,error:failure,hidden:showHidden}));
+    }
+  },[hostId,picker?.hidden]);
+  const choose=path=>{
+    setForm(current=>({...current,root:path,name:current.name||path.split(`/`).filter(Boolean).pop()||`root`}));
+    setPicker(null);
+  };
   return h(`div`,{style:C.section,'data-testid':`add-workspace`},
     h(`strong`,null,t.addWorkspace),
     ready.length===0?h(`div`,{style:C.muted},t.noReadyHost):h(`div`,{style:C.row},
-      h(Field,{label:t.host},h(`select`,{style:C.input,value:hostId,onChange:event=>set(`host_id`)(event.target.value),'data-testid':`workspace-host`},
+      h(Field,{label:t.host},h(`select`,{style:C.input,value:hostId,onChange:event=>{set(`host_id`)(event.target.value);setPicker(null);},'data-testid':`workspace-host`},
         ...ready.map(host=>h(`option`,{key:host.host_id,value:host.host_id},host.name)))),
-      h(Field,{label:t.root,wide:true},h(TextInput,{value:form.root,onChange:set(`root`),testId:`workspace-root`,placeholder:`/home/me/project`})),
+      h(Field,{label:t.root,wide:true},h(`div`,{style:{display:`flex`,gap:`6px`}},
+        h(`div`,{style:{flex:1,display:`flex`}},h(TextInput,{value:form.root,onChange:set(`root`),testId:`workspace-root`,placeholder:`/home/me/project`})),
+        h(Button,{label:t.browse,disabled:!hostId,onClick:()=>browse(form.root.trim().startsWith(`/`)?form.root.trim():undefined),testId:`workspace-browse`}))),
       h(Field,{label:t.workspaceName},h(TextInput,{value:form.name,onChange:set(`name`),testId:`workspace-name`})),
       h(Button,{label:pending?t.opening:t.open,disabled:pending||!hostId||!form.root.trim()||!form.name.trim(),testId:`workspace-open`,
-        onClick:()=>run(`open`,async()=>{await call(`workspace.create`,{host_id:hostId,root:form.root.trim(),name:form.name.trim()});setForm({host_id:hostId,root:``,name:``});await onDone();})})));
+        onClick:()=>run(`open`,async()=>{await call(`workspace.create`,{host_id:hostId,root:form.root.trim(),name:form.name.trim()});setForm({host_id:hostId,root:``,name:``});setPicker(null);await onDone();})})),
+    picker?h(DirectoryPicker,{t,picker,browse,use:choose,close:()=>setPicker(null)}):null);
 }
 
 function Panel() {
