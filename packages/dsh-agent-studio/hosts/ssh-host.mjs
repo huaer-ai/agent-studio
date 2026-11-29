@@ -53,6 +53,15 @@ export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
   });
 }
 
+/** The identity of a machine: a digest of its machine id and hostname, the same at registration and at every connect. */
+export const identityOf=({machine,hostname})=>createHash('sha256').update(`${machine ?? ''}\0${hostname ?? ''}`).digest('hex');
+
+/** Read a host's identity now (one SSH command), for comparison with the one recorded at registration. */
+export async function readHostIdentity(alias,{timeoutMs=30000,ssh}={}) {
+  const {stdout}=await sshScript(alias,`printf 'machine=%s\\n' "$(cat /etc/machine-id 2>/dev/null || true)"\nprintf 'hostname=%s\\n' "$(hostname)"\n`,{timeoutMs,ssh});
+  return identityOf(parseFacts(stdout));
+}
+
 function parseFacts(stdout) {
   const facts={};
   for(const line of stdout.split('\n')) {
@@ -165,7 +174,7 @@ printf 'codex=%s\\n' "$(cli codex ${quote(pinned.codex ?? '')})"
   safePath(facts.node,'invalid-node-path');safePath(facts.entry,'invalid-helper-path');
   const major=Number(/^v(\d+)\./.exec(facts.nodeVersion ?? '')?.[1]);
   requireThat(major>=22,'host-node-too-old');
-  const identity=createHash('sha256').update(`${facts.machine}\0${facts.hostname}`).digest('hex');
+  const identity=identityOf(facts);
   return {version,helper:facts.entry,sha256:facts.sha256,node:facts.node,nodeVersion:facts.nodeVersion,
     identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null,claude:facts.claude||null,codex:facts.codex||null,pinned}};
 }

@@ -12,7 +12,7 @@ import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat,now} from '../store.mjs';
 import {ResidentSearch} from '../router/search-worker.mjs';
 import {executablesFromTools} from '../router/session-router.mjs';
-import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory} from '../hosts/ssh-host.mjs';
+import {SSH_ALIAS,localHelperDigest,provisionHelper,openSshEnvironment,browseDirectory,readHostIdentity} from '../hosts/ssh-host.mjs';
 
 export const HOST_NAME=/^[a-z0-9][a-z0-9-]{0,62}$/;
 export const HOST_TAG=/^[a-z0-9][a-z0-9_.:-]{0,31}$/;
@@ -37,8 +37,8 @@ export class HostProvider {
    * @param options.store Agent Studio Store (schema >= 11)
    * @param options.modules node_modules directory holding the official dsh SSH packages
    */
-  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory,residentSearch=true}) {
-    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;this.residentSearch=residentSearch;
+  constructor({store,modules,provision=provisionHelper,open=openSshEnvironment,browse=browseDirectory,identity=readHostIdentity,residentSearch=true}) {
+    this.store=store;this.modules=modules;this.provision=provision;this.openImpl=open;this.browseImpl=browse;this.identityImpl=identity;this.residentSearch=residentSearch;
     this.environments=new Map();this.listeners=new Set();this.digest=undefined;
   }
   onEvent(listener) {this.listeners.add(listener);return ()=>this.listeners.delete(listener);}
@@ -139,6 +139,15 @@ export class HostProvider {
     requireThat(row.state==='ready','host-not-ready');
     requireThat(typeof root==='string' && root.startsWith('/') && posix.normalize(root)===root,'invalid-environment-root');
     requireThat(!this.environments.has(key),'environment-already-open');
+    // Every connection first proves the machine behind the alias is the one that was registered, so a reconnect
+    // after a lost link never silently lands on a different machine with the same name.
+    if(row.identity!==null) {
+      const live=await this.identityImpl(row.alias);
+      if(live!==row.identity) {
+        this.store.audit(principal,'host.identity',host_id,'mismatch',{expected:row.identity.slice(0,12),found:String(live).slice(0,12)});
+        throw new StudioError('host-identity-changed',`the machine behind ${row.alias} is not the one that was registered; refresh the host to accept it`);
+      }
+    }
     const opened=await this.openImpl({alias:row.alias,workspace:root,modules:this.modules,
       helper:{helper:row.helper_path,sha256:row.helper_sha256,node:row.node_path}});
     // One resident search worker per open environment (router/search-worker.mjs); it only ever makes ripgrep

@@ -12,7 +12,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {Store} from '../../packages/dsh-agent-studio/store.mjs';
 import {HostProvider} from '../../packages/dsh-agent-studio/providers/host-provider.mjs';
 import {WorkspaceProvider} from '../../packages/dsh-agent-studio/providers/workspace-provider.mjs';
-import {provisionHelper} from '../../packages/dsh-agent-studio/hosts/ssh-host.mjs';
+import {provisionHelper,readHostIdentity} from '../../packages/dsh-agent-studio/hosts/ssh-host.mjs';
 import {SessionRouter,routeWorkspaceFiles} from '../../packages/dsh-agent-studio/router/session-router.mjs';
 import {REPO} from './test-env.mjs';
 
@@ -34,7 +34,9 @@ const fixture=skip?undefined:JSON.parse(readFileSync(fixturePath,'utf8'));
 if(fixture) process.env.PATH=`${fixture.bin}:${process.env.PATH}`;
 
 let state;
-const identity={changed:false};
+const identityFlags={changed:false,foreign:false};
+// What the host reports about itself right now: the real machine, unless a test swaps it.
+const identity=alias=>readHostIdentity(alias).then(real=>identityFlags.foreign?'e'.repeat(64):identityFlags.changed?'f'.repeat(64):real);
 async function setup() {
   if(state) return state;
   const root=mkdtempSync(join(tmpdir(),'agent-studio-workspaces-'));
@@ -43,8 +45,8 @@ async function setup() {
   writeFileSync(join(host.workspace,'proj/a.txt'),'bytes on the host\n');
   writeFileSync(join(host.workspace,'proj/src/b.txt'),'nested on the host\n');
   writeFileSync(join(host.workspace,'proj/not-a-dir.txt'),'file\n');
-  const provision=(alias,options)=>provisionHelper(alias,options).then(facts=>identity.changed?{...facts,identity:'f'.repeat(64)}:facts);
-  const hosts=new HostProvider({store,modules,provision});
+  const provision=(alias,options)=>provisionHelper(alias,options).then(facts=>identityFlags.changed?{...facts,identity:'f'.repeat(64)}:facts);
+  const hosts=new HostProvider({store,modules,provision,identity});
   const {WorkspaceFiles}=await import(join(sdkModules,'dsh-api-workspace-files/lib/index.js'));
   const service=Object.create(WorkspaceFiles.prototype);
   Object.assign(service,{ctx:{logger:{error(){},warn(){},debug(){}},get(){return undefined;}},config:{maxBytes:2*1024*1024,
@@ -116,7 +118,7 @@ test('after a central restart every workspace starts closed and opens in the bac
   // A new process: new provider objects over the same store, no live environments.
   await s.workspaces.dispose();await s.hosts.dispose();
   s.routing.dispose();
-  const hosts=new HostProvider({store:s.store,modules,provision:s.provision});
+  const hosts=new HostProvider({store:s.store,modules,provision:s.provision,identity});
   const router=new SessionRouter();s.routing=routeWorkspaceFiles(s.service,router);
   const workspaces=new WorkspaceProvider({store:s.store,hosts,router,registry:s.registry,anchorsRoot:s.anchorsRoot,retry:{minMs:100,maxMs:400}});
   Object.assign(s,{hosts,router,workspaces});
@@ -131,17 +133,40 @@ test('after a central restart every workspace starts closed and opens in the bac
 
 test('a host whose identity changed suspends its workspaces until someone accepts it',{skip,timeout:300000},async()=>{
   const s=await setup(),anchor=s.workspace.anchor_path;
-  identity.changed=true;
+  identityFlags.changed=true;
   try {
     const refreshed=await s.hosts.refresh(s.principal,s.hostId,{node:process.execPath,installRoot:join(s.host.workspace,'..','helper')});
     assert.equal(refreshed.generation,2);
-  } finally {identity.changed=false;}
-  await assert.rejects(read(s,'after-swap',anchor),error=>error.code==='host-identity-changed');
-  await sleep(600); // no automatic retry may reopen it
-  await assert.rejects(read(s,'after-swap',anchor),error=>error.code==='host-identity-changed');
-  const accepted=await s.workspaces.reconnect(s.principal,s.workspace.workspace_id);
-  assert.equal(accepted.connection.state,'connected');
-  assert.equal((await read(s,'after-swap',anchor)).text,'bytes on the host');
+    await assert.rejects(read(s,'after-swap',anchor),error=>error.code==='host-identity-changed');
+    await sleep(600); // no automatic retry may reopen it
+    await assert.rejects(read(s,'after-swap',anchor),error=>error.code==='host-identity-changed');
+    // Accepting is an explicit reconnect; the host now answers as the machine that was recorded.
+    const accepted=await s.workspaces.reconnect(s.principal,s.workspace.workspace_id);
+    assert.equal(accepted.connection.state,'connected');
+    assert.equal((await read(s,'after-swap',anchor)).text,'bytes on the host');
+  } finally {identityFlags.changed=false;}
+});
+
+test('a different machine behind the alias is caught when the connection is reopened, with no refresh involved',{skip,timeout:300000},async()=>{
+  const s=await setup(),anchor=s.workspace.anchor_path;
+  // Back to the real machine as the recorded identity, then accept it.
+  await s.hosts.refresh(s.principal,s.hostId,{node:process.execPath,installRoot:join(s.host.workspace,'..','helper')});
+  await s.workspaces.reconnect(s.principal,s.workspace.workspace_id);
+  assert.equal(s.workspaces.get(s.principal,s.workspace.workspace_id).connection.state,'connected');
+  identityFlags.foreign=true;
+  try {
+    // A lost link, then the alias answers as another machine: the reconnect must not land on it.
+    await assert.rejects(s.workspaces.reconnect(s.principal,s.workspace.workspace_id),error=>error.code==='host-identity-changed');
+    assert.deepEqual(s.workspaces.get(s.principal,s.workspace.workspace_id).connection,{state:'suspended',code:'host-identity-changed'});
+    assert.equal(s.hosts.environments.has(`ws:${s.workspace.workspace_id}`),false,'no connection to the other machine was kept');
+    await assert.rejects(read(s,'on-another-machine',anchor),error=>error.code==='host-identity-changed');
+    await sleep(600);
+    assert.equal(s.hosts.environments.has(`ws:${s.workspace.workspace_id}`),false,'and nothing retried by itself');
+    assert.ok(s.store.db.prepare("SELECT 1 FROM audit_events WHERE action='host.identity' AND outcome='mismatch'").get(),'the mismatch is audited');
+  } finally {identityFlags.foreign=false;}
+  // The real machine answers again: reconnecting works.
+  assert.equal((await s.workspaces.reconnect(s.principal,s.workspace.workspace_id)).connection.state,'connected');
+  assert.equal((await read(s,'back-on-the-real-machine',anchor)).text,'bytes on the host');
 });
 
 test('removing a workspace unbinds it, closes its connection and deletes the anchor',{skip,timeout:300000},async()=>{
