@@ -5,7 +5,7 @@
 // Skips unless the SDK, the SSH packages and the SSH fixture are available.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,readlinkSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
@@ -35,6 +35,8 @@ test.after(async()=>{await state.dsh?.stop();});
 
 test('a real dsh serves a host workspace to a new session through its native file API',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0];
+  // A previous run (or a failed one) may have left files in the fixture project.
+  rmSync(join(host.workspace,'e2e'),{recursive:true,force:true});
   mkdirSync(join(host.workspace,'e2e/src'),{recursive:true});
   writeFileSync(join(host.workspace,'e2e/a.txt'),'bytes on the host\n');
   writeFileSync(join(host.workspace,'e2e/src/b.txt'),'nested on the host\n');
@@ -76,6 +78,81 @@ test('a real dsh serves a host workspace to a new session through its native fil
   assert.doesNotMatch(spawned.stdout,/central-secret/);
 });
 
+// Process ids whose working directory is exactly `directory` (what a terminal shell started there looks like).
+function processesIn(directory) {
+  const found=[];
+  for(const pid of readdirSync('/proc').filter(name=>/^\d+$/.test(name))) {
+    try {if(readlinkSync(`/proc/${pid}/cwd`)===directory) found.push(Number(pid));} catch { /* process gone or not ours */ }
+  }
+  return found;
+}
+
+test('native tools and the terminal of a session created by dsh itself run on the host',{skip,timeout:600000},async()=>{
+  const host=fixture.hosts[0],{dsh,workspace}=state,root=join(host.workspace,'e2e');
+  // The browser path: dsh's own session controller creates the session, never our code.
+  const created=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
+  const session_id=state.toolSession=created.sessionId;
+  const tool=(name,args)=>dsh.rpc('diag.tool',{session_id,name,args});
+  const text=result=>result.content.map(block=>block.text ?? '').join('');
+
+  // bash: the command runs in the host project, in the host's sandbox, without central environment.
+  const shell=await tool('bash',{description:'host facts',command:'pwd; echo from-bash > from-bash.txt; env | sort'});
+  assert.equal(shell.is_error,false,text(shell));
+  const lines=text(shell).split('\n');
+  assert.equal(lines[0],root,'bash ran in the host project directory');
+  assert.equal(readFileSync(join(root,'from-bash.txt'),'utf8'),'from-bash\n');
+  assert.match(text(shell),/^NO_COLOR=1$/m,'the bash tool\'s output settings reach the host');
+  assert.doesNotMatch(text(shell),/DSH_HOME=|DSH_PROFILE_DIR=|DSH_NODE_EXECUTABLE=/,'central harness paths never reach the host');
+  assert.doesNotMatch(text(shell),new RegExp(state.root.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')),'no central path appears in the host environment');
+  // workspace-write means the PROJECT on the host: writing next to it is denied by the host's own sandbox.
+  const outside=join(host.workspace,'outside-from-bash.txt');
+  const denied=await tool('bash',{description:'write outside the project',command:`echo no > ${outside}; echo rc=$?`});
+  assert.equal(existsSync(outside),false,'the host sandbox confines the command to the workspace root');
+  assert.doesNotMatch(text(denied),/rc=0/);
+
+  // Background jobs outlive the tool call that started them and still run on the host.
+  const background=await tool('bash',{description:'background marker',command:'pwd > background-marker.txt',run_in_background:true});
+  assert.equal(background.is_error,false,text(background));
+  for(let attempt=0;attempt<80 && !existsSync(join(root,'background-marker.txt'));attempt++) await sleep(100);
+  assert.equal(readFileSync(join(root,'background-marker.txt'),'utf8').trim(),root,'a background job ran in the host project directory');
+  const promoted=await tool('bash',{description:'promoted on timeout',command:'pwd; sleep 2',timeoutMs:500});
+  assert.equal(text(promoted).split('\n')[0],root,'a command moved to the background on timeout started on the host');
+
+  // File tools: relative and host-absolute paths both reach the host, never the central machine.
+  assert.match(text(await tool('read',{file_path:'a.txt'})),/bytes on the host/);
+  assert.match(text(await tool('read',{file_path:join(root,'a.txt')})),/bytes on the host/);
+  const wrote=await tool('write',{file_path:'from-write.txt',content:'via write\n'});
+  assert.equal(wrote.is_error,false,text(wrote));
+  assert.equal(readFileSync(join(root,'from-write.txt'),'utf8'),'via write\n');
+  const edited=await tool('edit',{file_path:'from-write.txt',old_string:'via',new_string:'by'});
+  assert.equal(edited.is_error,false,text(edited));
+  assert.equal(readFileSync(join(root,'from-write.txt'),'utf8'),'by write\n');
+  assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor never holds project files');
+
+  // The working directory follows cd inside the workspace and refuses to leave it.
+  assert.equal((await tool('working_directory',{cd:'src'})).is_error,false);
+  assert.equal(text(await tool('bash',{description:'where am I',command:'pwd'})).split('\n')[0],join(root,'src'));
+  assert.equal((await tool('working_directory',{cd:'..'})).is_error,false);
+  const escaped=await tool('working_directory',{cd:'..'});
+  assert.equal(escaped.is_error,true);
+  assert.match(text(escaped),/outside-workspace/);
+
+  // The browser terminal: its shell starts in the host project, never in the central anchor.
+  assert.ok((await dsh.rpc('diag.terminal',{session_id,action:'shells'})).length>0);
+  const before=new Set(processesIn(root));
+  const terminal=await dsh.rpc('diag.terminal',{session_id,action:'create',terminal_id:'e2e-terminal'});
+  assert.equal(terminal.state,'running');
+  let started=[];
+  for(let attempt=0;attempt<80 && started.length===0;attempt++) {
+    started=processesIn(root).filter(pid=>!before.has(pid));
+    if(started.length===0) await sleep(100);
+  }
+  assert.ok(started.length>0,'a terminal process runs in the host project directory');
+  assert.deepEqual(processesIn(workspace.anchor_path),[],'nothing runs in the central anchor');
+  await dsh.rpc('diag.terminal',{session_id,action:'close',terminal_id:'e2e-terminal'});
+  assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor stays empty after the terminal');
+});
+
 test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:600000},async()=>{
   const host=fixture.hosts[0];
   const first=await state.dsh.stop();
@@ -99,6 +176,10 @@ test('dsh restarts cleanly and reopens its workspaces on its own',{skip,timeout:
   await dsh.rpc('workspace.remove',{workspace_id:state.workspace.workspace_id});
   assert.equal(existsSync(state.workspace.anchor_path),false);
   await assert.rejects(native(dsh,session_id,'read',{path:'a.txt',range:{}}),error=>/workspace-removed/.test(error.message));
+  // The same holds for native tools: nothing falls back to the central machine.
+  const toolSession=await dsh.rpc('diag.tool',{session_id:state.toolSession,name:'bash',args:{description:'must not run',command:'echo ran > should-not-exist.txt'}}).catch(error=>({is_error:true,content:[{text:error.message}]}));
+  assert.equal(toolSession.is_error,true,'a removed workspace fails closed for native tools too');
+  assert.equal(existsSync(join(host.workspace,'e2e/should-not-exist.txt')),false);
   assert.deepEqual(await dsh.rpc('workspace.list',{}),[]);
   await dsh.rpc('diag.session.close',{session_id});
   await dsh.rpc('host.remove',{host_id:state.host_id});

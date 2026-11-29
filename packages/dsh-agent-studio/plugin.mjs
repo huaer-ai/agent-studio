@@ -14,9 +14,12 @@ import {Store,StudioError,fields,requireThat,text} from './store.mjs';
 import {HostProvider} from './providers/host-provider.mjs';
 import {WorkspaceProvider} from './providers/workspace-provider.mjs';
 import {SessionRouter,routeWorkspaceFiles,routeHostSubprocess} from './router/session-router.mjs';
+import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeToolCalls} from './router/agent-routing.mjs';
 
 export const name='agent-studio';
-export const inject=['connection','webServer','typertGateway','workspaceFiles','subprocess','workspaceRegistry','sessions','agents'];
+// The native services below are the host-level providers every workspace agent's tools reach.
+export const inject=['connection','webServer','typertGateway','workspaceFiles','subprocess','workspaceRegistry','sessions','agents',
+  'fs','sandbox','sandboxPolicy','workingDirectory'];
 
 const HOST_REGISTER=['name','alias','tags','node','install_root','source'];
 
@@ -38,8 +41,19 @@ export async function apply(ctx,config={}) {
   const workspaces=new WorkspaceProvider({store,hosts,router,registry:ctx.workspaceRegistry,anchorsRoot,
     retry:config.retry ?? {minMs:1000,maxMs:30000}});
   const routing=routeWorkspaceFiles(ctx.workspaceFiles,router),spawning=routeHostSubprocess(ctx.subprocess,router);
+  // Native tools and the terminal: agent-level routing sits outermost over the cwd-keyed layers.
+  const agentServices=routeAgentServices({fs:ctx.fs,sandbox:ctx.sandbox,sandboxPolicy:ctx.sandboxPolicy,subprocess:ctx.subprocess},router);
+  const workingDirectory=routeWorkingDirectory(ctx.workingDirectory,router);
+  routeToolCalls(ctx,router);
+  // The browser terminal is optional (a profile without it has no controller) and may load after this plugin.
+  let terminal={dispose() {}};
+  ctx.inject(['terminalController'],scope=>{
+    terminal=routeAgentEntryPoints(scope.terminalController,router);
+    scope.effect(()=>()=>{terminal.dispose();terminal={dispose() {}};});
+  });
   // Unload order: routing first (native methods restored), then connections, then the database.
   ctx.effect(()=>async()=>{
+    terminal.dispose();workingDirectory.dispose();agentServices.dispose();
     spawning.dispose();routing.dispose();
     await workspaces.dispose();await hosts.dispose();store.close();
   },'agent-studio: routing, connections and database');
@@ -75,7 +89,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -98,6 +112,25 @@ export async function apply(ctx,config={}) {
           let stdout='';for await (const chunk of handle.stdout) stdout+=chunk;
           handle.stderr.resume();
           return {stdout,exit_code:(await handle.done).exitCode};
+        }
+        if(method==='diag.tool') {
+          // What dsh's agent loop does for one model tool call, without a model.
+          fields(input,['session_id','name','args'],['session_id','name','args']);
+          const agent=ctx.agents.get(input.session_id);
+          requireThat(agent!==undefined,'session-not-live');
+          const batch=await agent.ctx.tools.execute({agent,signal:signal,calls:[{type:'tool-call',id:`diag-${randomUUID()}`,name:input.name,arguments:JSON.stringify(input.args)}]});
+          const {result}=batch.results[0];
+          return {is_error:result.isError===true,content:result.content,meta:result.meta ?? null,value:result.value ?? null};
+        }
+        if(method==='diag.terminal') {
+          // The browser terminal's own controller, called the way dsh's Gateway calls it.
+          fields(input,['session_id','action','terminal_id'],['session_id','action']);
+          const agent=ctx.agents.get(input.session_id),controller=agent?.ctx.get('terminalController');
+          requireThat(controller!==undefined,'terminal-unavailable');
+          if(input.action==='shells') return (await controller.shells(agent,signal)).map(shell=>({name:shell.name,path:shell.path}));
+          if(input.action==='create') return controller.create(agent,{id:input.terminal_id,cols:80,rows:24},signal);
+          if(input.action==='close') {await controller.close(agent,input.terminal_id);return {closed:true};}
+          throw new StudioError('unknown-method');
         }
         fields(input,['namespace','method','args'],['namespace','method','args']);
         return ctx.typertGateway.invoke({namespace:input.namespace,method:input.method,args:input.args,peer:ctx.connection.browserPeer,signal});

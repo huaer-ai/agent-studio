@@ -129,7 +129,7 @@ export class HostProvider {
     requireThat(!this.environments.has(key),'environment-already-open');
     const opened=await this.openImpl({alias:row.alias,workspace:root,modules:this.modules,
       helper:{helper:row.helper_path,sha256:row.helper_sha256,node:row.node_path}});
-    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,
+    const environment={key,host_id,generation:row.generation,root,isolation:'none',fs:opened.fs,subprocess:opened.subprocess,sandbox:opened.sandbox,
       connection:opened.connection,lost:opened.lost,close:async()=>{this.environments.delete(key);await opened.close();}};
     this.environments.set(key,environment);
     opened.lost.then(error=>{
@@ -143,7 +143,7 @@ export class HostProvider {
   /** Bind a session to an open environment; connection loss suspends it (fail closed, no fallback). */
   attach(router,sessionId,environment,{anchor,env}={}) {
     router.bind(sessionId,{key:`${environment.key}#${environment.generation}`,root:environment.root,anchor,env,
-      fs:environment.fs,subprocess:environment.subprocess});
+      fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox});
     environment.lost.then(error=>router.suspend(sessionId,error.code));
   }
   async closeHost(host_id) {

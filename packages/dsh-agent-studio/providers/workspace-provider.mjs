@@ -101,7 +101,7 @@ export class WorkspaceProvider {
       requireThat(info?.type==='directory','environment-root-not-directory');
       if(this.disposed || this.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(workspace_id)?.state==='removed') throw new StudioError('workspace-not-found');
       this.router.bindWorkspace(row.anchor_path,{key:`${environment.key}#${environment.generation}`,root:row.remote_root,
-        fs:environment.fs,subprocess:environment.subprocess});
+        fs:environment.fs,subprocess:environment.subprocess,sandbox:environment.sandbox});
       this.setConnection(workspace_id,'connected');
       this.attempts.delete(workspace_id);
       environment.lost.then(error=>this.onLost(workspace_id,environment,error));

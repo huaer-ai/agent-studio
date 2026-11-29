@@ -30,6 +30,7 @@ const SSH_PACKAGES=Object.freeze({
   ssh:['dsh-ssh','SshConnection'],
   fs:['dsh-fs-ssh','SshFileSystem'],
   subprocess:['dsh-subprocess-ssh','SshSubprocessRuntime'],
+  sandbox:['dsh-sandbox-ssh','SshSandboxProvider'],
 });
 
 const quote=value=>`'${value}'`;
@@ -172,7 +173,8 @@ async function loadPackages(modules) {
 
 /**
  * Open one environment root on a provisioned host.
- * @returns {fs, subprocess, connection, lost, close} — `lost` resolves with the
+ * @returns {fs, subprocess, sandbox, connection, lost, close} — `sandbox` confines
+ *   argv on the host itself (the helper picks its own backend); `lost` resolves with the
  *   failure when the connection drops without a deliberate close.
  */
 export async function openSshEnvironment({alias,helper,node,workspace,modules,mode='workspace-write',readyTimeoutMs=30000,requestTimeoutMs,leaseMs}) {
@@ -187,6 +189,7 @@ export async function openSshEnvironment({alias,helper,node,workspace,modules,mo
     ...(requestTimeoutMs===undefined?{}:{requestTimeoutMs}),...(leaseMs===undefined?{}:{leaseMs})});
   plug(packages.fs);
   plug(packages.subprocess);
+  plug(packages.sandbox);
   let closing=false,timer;
   const close=async()=>{
     if(closing) return;closing=true;clearTimeout(timer);
@@ -195,7 +198,7 @@ export async function openSshEnvironment({alias,helper,node,workspace,modules,mo
   try {
     const services=await new Promise((resolve,reject)=>{
       timer=setTimeout(()=>reject(new StudioError('ssh-environment-timeout')),readyTimeoutMs);
-      ctx.inject(['ssh','fs','subprocess'],scope=>{resolve({fs:scope.fs,subprocess:scope.subprocess,connection:scope.ssh});});
+      ctx.inject(['ssh','fs','subprocess','sandbox'],scope=>{resolve({fs:scope.fs,subprocess:scope.subprocess,sandbox:scope.sandbox,connection:scope.ssh});});
     });
     clearTimeout(timer);
     await services.connection.ready;

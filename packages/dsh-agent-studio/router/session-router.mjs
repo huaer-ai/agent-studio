@@ -27,7 +27,8 @@ import {StudioError} from '../store.mjs';
 import {accelerateFs} from './fs-accelerator.mjs';
 
 export const WORKSPACE_FILE_METHODS=Object.freeze(['read','readBytes','stat','list','search','changes']);
-export const ROUTED_ENV_ALLOWLIST=Object.freeze(['LANG','LC_ALL','LC_CTYPE','TERM','COLORTERM']);
+// Terminal facts and the bash tool's model-friendly output settings; never a credential or a central path.
+export const ROUTED_ENV_ALLOWLIST=Object.freeze(['LANG','LC_ALL','LC_CTYPE','TERM','COLORTERM','NO_COLOR','PAGER','GIT_PAGER','DSH_SHELL','DSH_SESSION_ID']);
 const SUBPROCESS_CWD_METHODS=new Set(['spawn','spawnTerminal']);
 // Central executables that native consumers pass by absolute path but that do
 // not exist in another execution world. dsh's search resolves the packaged
@@ -61,7 +62,7 @@ function normalizedAbsolute(path,code) {
 
 /** Live session → environment services. Synchronous by design: lookups sit on hot paths. */
 export class SessionRouter {
-  constructor() {this.sessions=new Map();this.anchors=new Map();this.workspaces=new Map();}
+  constructor() {this.sessions=new Map();this.anchors=new Map();this.workspaces=new Map();this.roots=new Map();}
   /** Wrap an environment's services the way every non-local binding needs them. */
   prepared(entry,extra) {
     const root=normalizedAbsolute(entry.root,'invalid-route-root');
@@ -89,6 +90,8 @@ export class SessionRouter {
     this.assertAnchorFree(normalized,{workspace:true});
     const value=this.prepared(entry,{anchor:normalized});
     this.workspaces.set(normalized,value);
+    // The environment-side root outlives a lost connection: prompt text and policy still name it.
+    this.roots.set(normalized,value.root);
     return value;
   }
   suspendWorkspace(anchor,code='environment-unavailable') {
@@ -96,7 +99,32 @@ export class SessionRouter {
     this.assertAnchorFree(normalized,{workspace:true});
     this.workspaces.set(normalized,Object.freeze({unavailable:code,anchor:normalized}));
   }
-  unbindWorkspace(anchor) {this.workspaces.delete(normalizedAbsolute(anchor,'invalid-route-anchor'));}
+  unbindWorkspace(anchor) {
+    const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
+    this.workspaces.delete(normalized);this.roots.delete(normalized);
+  }
+  /**
+   * The registered workspace a session cwd lies in, whether or not it is serving:
+   * `{anchor, root}` (root is undefined until the first connection), or undefined
+   * for a cwd outside every workspace. Never throws: callers decide what an
+   * unavailable workspace means.
+   */
+  locate(cwd) {
+    if(typeof cwd!=='string' || !cwd.startsWith('/') || cwd.includes('\0')) return undefined;
+    let path=normalizedAbsolute(cwd,'invalid-cwd');
+    for(;;) {
+      if(this.workspaces.has(path)) return {anchor:path,root:this.roots.get(path)};
+      if(path==='/') return undefined;
+      path=posix.dirname(path);
+    }
+  }
+  /** The live environment of a workspace; throws (fail closed) while it is not serving. */
+  serving(anchor) {
+    const entry=this.workspaces.get(anchor);
+    if(entry===undefined) throw new StudioError('workspace-not-found');
+    if(entry.unavailable) throw new StudioError(entry.unavailable);
+    return entry;
+  }
   /** Environment serving a session cwd through a workspace binding: undefined outside any workspace; throws when unavailable. */
   forCwd(cwd) {
     if(typeof cwd!=='string' || !cwd.startsWith('/')) return undefined;
