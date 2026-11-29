@@ -62,6 +62,44 @@ export async function readHostIdentity(alias,{timeoutMs=30000,ssh}={}) {
   return identityOf(parseFacts(stdout));
 }
 
+/** One short POSIX script: cores, one-minute load, memory (kB) and free space (kB) of the home directory. Linux gives all four; others may give fewer. */
+export const RESOURCES_SCRIPT=`printf 'cores=%s\\n' "$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+printf 'load1=%s\\n' "$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || true)"
+printf 'memory=%s\\n' "$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0) print t, a+0}' /proc/meminfo 2>/dev/null || true)"
+printf 'disk_free_kb=%s\\n' "$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')"
+`;
+
+const number=(text,{integer=false}={})=>{
+  const value=Number(String(text ?? '').trim());
+  return String(text ?? '').trim()!=='' && Number.isFinite(value) && value>=0 && (!integer || Number.isInteger(value))?value:null;
+};
+
+/** What the probe printed, as numbers or null where the host does not say. */
+export function parseResources(stdout) {
+  const facts=parseFacts(String(stdout));
+  const [total,available]=String(facts.memory ?? '').trim().split(/\s+/);
+  const result={cores:number(facts.cores,{integer:true}),load1:number(facts.load1),memory_total_kb:number(total,{integer:true}),memory_available_kb:number(available,{integer:true}),disk_free_kb:number(facts.disk_free_kb,{integer:true})};
+  if(result.cores===0) result.cores=null;
+  if(result.memory_total_kb===0) {result.memory_total_kb=null;result.memory_available_kb=null;}
+  return result;
+}
+
+/**
+ * How much room a host has, from 0 to 1: the share of its cores not busy and the share of its memory available,
+ * averaged over what is known. `unknown` when the host reported neither (ranked last).
+ */
+export function headroom(resources) {
+  const parts=[];
+  if(resources.cores!==null && resources.load1!==null) parts.push(Math.min(1,Math.max(0,1-resources.load1/resources.cores)));
+  if(resources.memory_total_kb!==null && resources.memory_available_kb!==null) parts.push(Math.min(1,resources.memory_available_kb/resources.memory_total_kb));
+  return parts.length===0?{score:0,unknown:true}:{score:Math.round(parts.reduce((a,b)=>a+b,0)/parts.length*1000)/1000,unknown:false};
+}
+
+export async function readHostResources(alias,{timeoutMs=15000,ssh}={}) {
+  const {stdout}=await sshScript(alias,RESOURCES_SCRIPT,{timeoutMs,ssh});
+  return parseResources(stdout);
+}
+
 function parseFacts(stdout) {
   const facts={};
   for(const line of stdout.split('\n')) {

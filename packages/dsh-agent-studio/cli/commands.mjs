@@ -6,8 +6,12 @@
 //   readSecret()             a secret value (stdin, or a prompt that does not echo)
 //   fileSize(path), readFileChunk(path, offset, length)    for uploads
 //   writeFile(path, bytes), writeOut(bytes)               for downloads
+//   note(text)               a line for the person at the terminal (standard error); optional
+//   state                    the Agent Studio state directory (for the `state` commands, which work on files and need no dsh)
 import {basename} from 'node:path';
 import {UsageError,parseArgs} from './args.mjs';
+import {ClientError} from './client.mjs';
+import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
 
 export const CHUNK=512*1024;
 const need=(args,count,usage)=>{if(args.positional.length<count) throw new UsageError(`usage: agent-studio ${usage}`);};
@@ -19,6 +23,13 @@ async function readJson(io,file,what) {
   let text;
   try {text=await io.readText(file);} catch(error) {throw new UsageError(`cannot read ${file}: ${error.message}`);}
   try {return JSON.parse(text);} catch(error) {throw new UsageError(`${what} is not valid JSON: ${error.message}`);}
+}
+
+const requireState=io=>{if(!io.state) throw new UsageError('the state directory is needed: --state DIR or AGENT_STUDIO_ROOT');return io.state;};
+/** Errors from the state files are reported the way the server's are: a code and a message. */
+async function stateOf(io,work) {
+  try {return await work();}
+  catch(error) {throw error instanceof StateError?new ClientError(error.code,error.message):error;}
 }
 
 async function download(io,workspace_id,path,out) {
@@ -56,6 +67,8 @@ export const COMMANDS={
   'status':{usage:'status',run:(args,io)=>io.call('status',{})},
 
   'host list':{usage:'host list [--tag TAG]...',spec:{lists:['tag']},run:(args,io)=>io.call('host.list',args.options.tag?{tags:args.options.tag}:{})},
+  'host select':{usage:'host select [--tag TAG]...   (ready hosts carrying every tag, ranked by room to spare, with the numbers and the one chosen)',spec:{lists:['tag']},
+    run:(args,io)=>io.call('host.select',args.options.tag?{tags:args.options.tag}:{})},
   'host get':{usage:'host get HOST_ID',run:(args,io)=>{exact(args,1,'host get HOST_ID');return io.call('host.get',{host_id:args.positional[0]});}},
   'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH]',
     spec:{values:['name','alias','node','install-root','claude','codex','source'],lists:['tag']},
@@ -77,11 +90,20 @@ export const COMMANDS={
 
   'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
   'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
-  'workspace create':{usage:'workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME',spec:{values:['host','root','name']},
-    run:(args,io)=>{
+  'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
+    spec:{values:['host','root','name'],lists:['tag']},
+    run:async(args,io)=>{
       const o=args.options;
-      if(!o.host || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create --host HOST_ID --root ABSOLUTE_PATH --name NAME');
-      return io.call('workspace.create',{host_id:o.host,root:o.root,name:o.name});
+      if((!o.host && !o.tag) || (o.host && o.tag) || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME');
+      let host_id=o.host;
+      if(o.tag) {
+        const selection=await io.call('host.select',{tags:o.tag});
+        if(selection.chosen===null) throw new ClientError('no-matching-host',`no host can take it: ${selection.reason}${selection.excluded.length?` (${selection.excluded.map(entry=>`${entry.name}: ${entry.reason}`).join(', ')})`:''}`);
+        const chosen=selection.candidates[0];
+        io.note?.(`selected host ${chosen.name} (room to spare ${chosen.score}, ${chosen.workspaces} workspace(s)) out of ${selection.candidates.length} candidate(s)`);
+        host_id=chosen.host_id;
+      }
+      return io.call('workspace.create',{host_id,root:o.root,name:o.name});
     }},
   'workspace reconnect':{usage:'workspace reconnect WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace reconnect WORKSPACE_ID');return io.call('workspace.reconnect',{workspace_id:args.positional[0]});}},
   'workspace remove':{usage:'workspace remove WORKSPACE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'workspace remove WORKSPACE_ID --yes');destructive(args,'Removing a workspace');return io.call('workspace.remove',{workspace_id:args.positional[0]});}},
@@ -107,11 +129,29 @@ export const COMMANDS={
       return io.call('profile.update',{profile_id:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
   'profile remove':{usage:'profile remove PROFILE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'profile remove PROFILE_ID --yes');destructive(args,'Removing a profile');return io.call('profile.remove',{profile_id:args.positional[0]});}},
 
+  // Rolling a profile back adds a new version with the old content: versions are never changed or removed.
+  'profile rollback':{usage:'profile rollback PROFILE_ID --version N   (a new version holding the content of version N)',spec:{values:['version']},
+    run:async(args,io)=>{
+      exact(args,1,'profile rollback PROFILE_ID --version N');
+      const version=Number(args.options.version);
+      if(!(Number.isInteger(version) && version>=1)) throw new UsageError('--version N (a whole number from 1) is required');
+      const old=await io.call('profile.get',{profile_id:args.positional[0],version});
+      return io.call('profile.update',{profile_id:args.positional[0],content:old.content});
+    }},
+
   'credential describe':{usage:'credential describe REF...',run:(args,io)=>{need(args,1,'credential describe REF...');return io.call('credential.describe',{refs:args.positional});}},
   // The value comes from stdin (or a prompt that does not echo), never from the command line, where `ps` and shell history would keep it.
   'credential set':{usage:'credential set REF   (the value is read from standard input, or asked for without echo)',
     run:async(args,io)=>{exact(args,1,'credential set REF');return io.call('credential.set',{ref:args.positional[0],value:await io.readSecret()});}},
   'credential unset':{usage:'credential unset REF --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'credential unset REF --yes');destructive(args,'Clearing a credential');return io.call('credential.unset',{ref:args.positional[0]});}},
+
+  // Agent Studio's own state, as files: no dsh needs to run (and a restore refuses while one does).
+  'state backup':{usage:'state backup --out DIRECTORY   (a consistent snapshot of the database with a manifest; safe while dsh runs)',spec:{values:['out']},
+    run:(args,io)=>{exact(args,0,'state backup --out DIRECTORY');if(!args.options.out) throw new UsageError('--out DIRECTORY is required');return stateOf(io,()=>backupState({state:requireState(io),out:args.options.out}));}},
+  'state verify':{usage:'state verify DIRECTORY   (checks a backup: manifest, checksum, integrity, schema version; changes nothing)',
+    run:(args,io)=>{exact(args,1,'state verify DIRECTORY');return stateOf(io,()=>{const {manifest,rows}=verifyBackup(args.positional[0]);return {ok:true,schema_version:manifest.schema_version,created_at:manifest.created_at,plugin_version:manifest.plugin_version,rows};});}},
+  'state restore':{usage:'state restore --from DIRECTORY --yes   (replaces the state; the old one is moved aside, never deleted; dsh must be stopped)',spec:{values:['from'],flags:['yes']},
+    run:(args,io)=>{exact(args,0,'state restore --from DIRECTORY --yes');if(!args.options.from) throw new UsageError('--from DIRECTORY is required');if(args.options.yes!==true) throw new UsageError('restoring replaces the current state (it is moved aside, not deleted): repeat the command with --yes');return stateOf(io,()=>restoreState({from:args.options.from,state:requireState(io)}));}},
 
   'git status':{usage:'git status WORKSPACE_ID',run:(args,io)=>{exact(args,1,'git status WORKSPACE_ID');return io.call('git.status',{workspace_id:args.positional[0]});}},
   'git log':{usage:'git log WORKSPACE_ID [--limit N]',spec:{values:['limit']},

@@ -1,0 +1,142 @@
+// Backing up and restoring Agent Studio's own state (V-304, CK-03).
+//
+// What is Agent Studio's: one SQLite database, `bindings.sqlite` in the state directory (hosts, workspaces,
+// profiles and their versions, the audit log). What is NOT, and so is not here: dsh's own home (its workspaces,
+// sessions and the credential store that holds the VALUES behind profile references), the helper installed on
+// each host (it is re-verified by digest and re-uploaded by `host refresh`), and the readiness and login files
+// (they belong to one running process and are secrets). Back dsh's home up with it; docs/12 says how.
+//
+// A backup is a directory: `bindings.sqlite`, a consistent snapshot taken with `VACUUM INTO` (safe while dsh is
+// running, WAL notwithstanding), and `manifest.json` with the schema version, a checksum, row counts and the
+// plugin version. A restore checks all of that first, refuses while dsh is running, refuses a backup made by a
+// newer version than this one understands, and never deletes anything: the state it replaces is moved aside.
+import {chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {join,resolve} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {CURRENT_SCHEMA_VERSION} from '../store.mjs';
+
+export class StateError extends Error {
+  constructor(code,message) {super(message);this.code=code;}
+}
+const fail=(code,message)=>{throw new StateError(code,message);};
+
+export const MANIFEST_FORMAT=1;
+const DATABASE='bindings.sqlite';
+// Tables worth counting in the manifest, so a person can see what a backup holds without opening it.
+const COUNTED=['hosts','workspaces','environment_profiles','environment_profile_versions','host_profiles','audit_events'];
+
+const sha256=path=>createHash('sha256').update(readFileSync(path)).digest('hex');
+const pluginVersion=()=>JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
+
+function open(path,{readOnly=false}={}) {
+  try {return new DatabaseSync(path,{readOnly});}
+  catch(error) {fail('database-unreadable',`cannot open ${path}: ${error.message}`);}
+}
+function counts(db) {
+  const present=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+  return Object.fromEntries(COUNTED.filter(name=>present.has(name)).map(name=>[name,db.prepare(`SELECT COUNT(*) AS n FROM ${name}`).get().n]));
+}
+/** Whether a process that wrote readiness files in this state directory is still alive. */
+function running(state) {
+  try {
+    const ready=JSON.parse(readFileSync(join(state,'ready.json'),'utf8'));
+    process.kill(ready.pid,0);
+    return ready.pid;
+  } catch(error) {
+    if(error.code==='EPERM') return true; // alive, owned by someone else
+    return false;
+  }
+}
+
+/**
+ * Snapshot the state into a new directory. Safe while dsh runs. The directory must not exist or be empty.
+ * @returns the manifest
+ */
+export function backupState({state,out,clock=()=>new Date()}) {
+  state=resolve(state);out=resolve(out);
+  const database=join(state,DATABASE);
+  if(!existsSync(database)) fail('no-state',`no ${DATABASE} in ${state}`);
+  if(existsSync(out) && readdirSync(out).length>0) fail('backup-target-not-empty',`${out} already holds files: choose a new directory`);
+  mkdirSync(out,{recursive:true,mode:0o700});chmodSync(out,0o700);
+  const target=join(out,DATABASE);
+  const source=open(database);
+  let manifest;
+  try {
+    source.prepare('VACUUM INTO ?').run(target);
+  } catch(error) {
+    rmSync(out,{recursive:true,force:true});
+    fail('backup-failed',`could not snapshot the database: ${error.message}`);
+  } finally {source.close();}
+  chmodSync(target,0o600);
+  const snapshot=open(target,{readOnly:true});
+  try {
+    let integrity;
+    try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;}
+    catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
+    if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
+    manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:snapshot.prepare('PRAGMA user_version').get().user_version,
+      database:DATABASE,sha256:sha256(target),rows:counts(snapshot),
+      not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
+  } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
+  finally {snapshot.close();}
+  writeFileSync(join(out,'manifest.json'),`${JSON.stringify(manifest,null,2)}\n`,{mode:0o600});
+  return manifest;
+}
+
+/** Everything a restore would check, without changing anything. */
+export function verifyBackup(from) {
+  from=resolve(from);
+  let manifest;
+  try {manifest=JSON.parse(readFileSync(join(from,'manifest.json'),'utf8'));}
+  catch(error) {fail('no-manifest',error.code==='ENOENT'?`${from} is not a backup: no manifest.json`:`the manifest cannot be read: ${error.message}`);}
+  if(manifest?.format!==MANIFEST_FORMAT) fail('unsupported-backup',`the backup format is ${manifest?.format}, this version reads ${MANIFEST_FORMAT}`);
+  if(manifest.database!==DATABASE) fail('unsupported-backup','the manifest names an unexpected database file');
+  const snapshot=join(from,DATABASE);
+  if(!existsSync(snapshot)) fail('no-snapshot',`${DATABASE} is missing from the backup`);
+  if(sha256(snapshot)!==manifest.sha256) fail('backup-tampered',`${DATABASE} does not match the checksum in the manifest`);
+  const db=open(snapshot,{readOnly:true});
+  try {
+    let integrity,version;
+    // The file opens lazily: a file that is not a database only says so at the first statement.
+    try {integrity=db.prepare('PRAGMA integrity_check').get().integrity_check;version=db.prepare('PRAGMA user_version').get().user_version;}
+    catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
+    if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
+    if(version!==manifest.schema_version) fail('backup-tampered','the schema version in the manifest does not match the snapshot');
+    if(version>CURRENT_SCHEMA_VERSION) fail('newer-database',`this backup has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}: restore it with the version that made it, or a newer one`);
+    return {manifest,rows:counts(db),workspaces:db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path)};
+  } finally {db.close();}
+}
+
+/**
+ * Put a backup in place as the state. Refuses while dsh runs there. The state it replaces is moved to
+ * `previous-<time>/` inside the state directory, never deleted. The anchor directories of the restored ready
+ * workspaces are recreated (empty, private), because dsh needs each to exist.
+ */
+export function restoreState({from,state,clock=()=>new Date()}) {
+  state=resolve(state);
+  const pid=running(state);
+  if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
+  const {manifest,workspaces}=verifyBackup(from);
+  // Workspaces are recorded with absolute anchor paths that dsh's own registry repeats: the state must come back where it was.
+  const anchors_root=`${join(state,'anchors')}/`;
+  const moved=workspaces.filter(anchor=>!anchor.startsWith(anchors_root));
+  if(moved.length>0) fail('state-moved',`the backup was made in another place (its workspaces' anchors are not under ${anchors_root}): restore into the same state directory, or move dsh's whole home together with it`);
+  mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
+  const stamp=clock().toISOString().replace(/[:.]/g,'-');
+  let previous;
+  const existing=['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)).filter(path=>existsSync(path));
+  if(existing.length>0) {
+    previous=join(state,`previous-${stamp}`);
+    mkdirSync(previous,{mode:0o700});
+    for(const path of existing) renameSync(path,join(previous,path.slice(state.length+1)));
+  }
+  const target=join(state,DATABASE);
+  copyFileSync(join(resolve(from),DATABASE),target);
+  chmodSync(target,0o600);
+  const anchors=[];
+  for(const anchor of workspaces) {
+    if(!existsSync(anchor)) {mkdirSync(anchor,{recursive:true,mode:0o700});chmodSync(anchor,0o700);anchors.push(anchor);}
+  }
+  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length};
+}
