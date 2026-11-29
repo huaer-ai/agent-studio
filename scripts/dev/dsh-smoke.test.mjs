@@ -110,6 +110,21 @@ test('native tools and the terminal of a session created by dsh itself run on th
   assert.equal(existsSync(outside),false,'the host sandbox confines the command to the workspace root');
   assert.doesNotMatch(text(denied),/rc=0/);
 
+  // What the model SEES is the host project, not the central anchor.
+  const prompt=(await dsh.rpc('diag.prompt',{session_id})).text;
+  assert.ok(prompt.includes(`Current working directory: ${JSON.stringify(root)}`),'the prompt names the host project directory');
+  assert.ok(!prompt.includes(workspace.anchor_path),'the central anchor never appears in the prompt');
+  const seen=await tool('read',{file_path:'a.txt'});
+  assert.ok(text(seen).includes(`<path>${join(root,'a.txt')}</path>`),text(seen));
+  assert.ok(!text(seen).includes(workspace.anchor_path),'tool results show host paths');
+  assert.equal(text(await tool('working_directory',{})),root,'the working directory reads as the host path');
+  // The tool result keeps the anchor in its metadata: dsh's own UI links files through it.
+  assert.equal(seen.meta?.path?.startsWith(workspace.anchor_path),true,JSON.stringify(seen.meta));
+  // A host path handed to a tool that mints a session cwd is refused; the model is told what to pass.
+  const refused=await tool('subagent',{description:'x',prompt:'x',cwd:root}).catch(error=>({is_error:true,content:[{text:error.message}]}));
+  assert.equal(refused.is_error,true);
+  assert.match(text(refused),/relative to the workspace/);
+
   // Background jobs outlive the tool call that started them and still run on the host.
   const background=await tool('bash',{description:'background marker',command:'pwd > background-marker.txt',run_in_background:true});
   assert.equal(background.is_error,false,text(background));

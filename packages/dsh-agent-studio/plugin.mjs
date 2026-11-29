@@ -15,6 +15,7 @@ import {HostProvider} from './providers/host-provider.mjs';
 import {WorkspaceProvider} from './providers/workspace-provider.mjs';
 import {SessionRouter,routeWorkspaceFiles,routeHostSubprocess} from './router/session-router.mjs';
 import {routeAgentServices,routeWorkingDirectory,routeAgentEntryPoints,routeToolCalls} from './router/agent-routing.mjs';
+import {routePresentation} from './router/presentation.mjs';
 
 export const name='agent-studio';
 // The native services below are the host-level providers every workspace agent's tools reach.
@@ -45,6 +46,7 @@ export async function apply(ctx,config={}) {
   const agentServices=routeAgentServices({fs:ctx.fs,sandbox:ctx.sandbox,sandboxPolicy:ctx.sandboxPolicy,subprocess:ctx.subprocess},router);
   const workingDirectory=routeWorkingDirectory(ctx.workingDirectory,router);
   routeToolCalls(ctx,router);
+  routePresentation(ctx,router);
   // The browser terminal is optional (a profile without it has no controller) and may load after this plugin.
   let terminal={dispose() {}};
   ctx.inject(['terminalController'],scope=>{
@@ -89,7 +91,7 @@ export async function apply(ctx,config={}) {
       case 'workspace.reconnect': fields(input,['workspace_id'],['workspace_id']);return workspaces.reconnect(principal,text(input.workspace_id,'workspace_id'));
       case 'workspace.remove': fields(input,['workspace_id'],['workspace_id']);
         await workspaces.remove(principal,text(input.workspace_id,'workspace_id'));return {workspace_id:input.workspace_id,removed:true};
-      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': {
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool': case 'diag.terminal': case 'diag.prompt': {
         // Test-only: drives the real native services without a browser. Never enabled in a deployment.
         requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS==='1','unknown-method');
         if(method==='diag.session.create') {
@@ -121,6 +123,14 @@ export async function apply(ctx,config={}) {
           const batch=await agent.ctx.tools.execute({agent,signal:signal,calls:[{type:'tool-call',id:`diag-${randomUUID()}`,name:input.name,arguments:JSON.stringify(input.args)}]});
           const {result}=batch.results[0];
           return {is_error:result.isError===true,content:result.content,meta:result.meta ?? null,value:result.value ?? null};
+        }
+        if(method==='diag.prompt') {
+          // The system prompt the model would receive for this session, as plain text.
+          fields(input,['session_id'],['session_id']);
+          const agent=ctx.agents.get(input.session_id);
+          requireThat(agent!==undefined,'session-not-live');
+          const assembly=await agent.ctx.systemPrompt.assemble({agent,signal});
+          return {text:[...assembly.sections,...assembly.contexts].map(entry=>`${entry.name}: ${entry.text}`).join('\n')};
         }
         if(method==='diag.terminal') {
           // The browser terminal's own controller, called the way dsh's Gateway calls it.
