@@ -6,8 +6,39 @@
 // cookie. Whoever can read the file already has the access it gives, so this adds no
 // authority: it is how a process of the same user on the central machine proves it.
 import {readFileSync} from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
+
+/**
+ * `fetch` with one connection per request. A pooled keep-alive connection that the server closed while it sat idle
+ * is reused and fails ("other side closed") on a request that cannot be retried safely; a long-lived caller (the MCP
+ * server, a test that waits on other work) meets this sooner or later. Requests to a local dsh cost nothing extra
+ * for a fresh connection. Redirects are not followed, which is what the login needs.
+ */
+export function plainFetch(url,{method='GET',headers={},body,signal}={}) {
+  return new Promise((resolve,reject)=>{
+    const target=new URL(url);
+    const request=(target.protocol==='https:'?https:http).request(target,{method,headers:{...headers,connection:'close'},agent:false,signal},response=>{
+      const chunks=[];
+      response.on('data',chunk=>chunks.push(chunk));
+      response.on('error',reject);
+      response.on('end',()=>{
+        const answered=new Headers();
+        for(const [name,value] of Object.entries(response.headers)) {
+          if(Array.isArray(value)) for(const item of value) answered.append(name,item);
+          else if(value!==undefined) answered.append(name,value);
+        }
+        const status=response.statusCode;
+        resolve(new Response([101,204,205,304].includes(status)?null:Buffer.concat(chunks),{status,statusText:response.statusMessage,headers:answered}));
+      });
+    });
+    request.on('error',reject);
+    if(body!==undefined) request.write(body);
+    request.end();
+  });
+}
 
 export class ClientError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -29,7 +60,7 @@ export function readReady(root) {
  * Log in and return `{call, origin}`. `call(method, payload, {via, signal})` answers the value or throws
  * a ClientError carrying the server's error code (without the `agent-studio/` prefix) and message.
  */
-export async function connect({root,via='cli',fetchImpl=fetch,timeoutMs=30000}) {
+export async function connect({root,via='cli',fetchImpl=plainFetch,timeoutMs=30000}) {
   const ready=readReady(root);
   let loginUrl;
   try {loginUrl=readFileSync(ready.login_file,'utf8').trim();}

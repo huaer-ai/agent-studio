@@ -4,7 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {PassThrough} from 'node:stream';
 import {UsageError,parseArgs} from '../../packages/dsh-agent-studio/cli/args.mjs';
-import {ClientError,connect,readReady} from '../../packages/dsh-agent-studio/cli/client.mjs';
+import http from 'node:http';
+import {ClientError,connect,plainFetch,readReady} from '../../packages/dsh-agent-studio/cli/client.mjs';
 import {CHUNK,COMMANDS,USAGE,execute} from '../../packages/dsh-agent-studio/cli/commands.mjs';
 import {MAX_TEXT,PROTOCOL_VERSIONS,TOOLS,createServer,offered,serveStdio} from '../../packages/dsh-agent-studio/cli/mcp-server.mjs';
 
@@ -271,6 +272,44 @@ test('MCP over streams: one message per line, answers in any order, bad input an
 });
 
 // ------------------------------------------------------------------------------------------ the client
+
+test('plainFetch uses one connection per request, follows no redirect, and fails when the other side hangs up',async()=>{
+  const connections=new Set(),seen=[];
+  const server=http.createServer((request,response)=>{
+    const chunks=[];
+    request.on('data',chunk=>chunks.push(chunk));
+    request.on('end',()=>{
+      seen.push({url:request.url,method:request.method,connection:request.headers.connection,type:request.headers['content-type'],body:Buffer.concat(chunks).toString()});
+      if(request.url==='/login') {response.writeHead(303,{location:'/elsewhere','set-cookie':['a=1; Path=/; HttpOnly','b=2; Path=/']});response.end();}
+      else if(request.url==='/none') {response.writeHead(204);response.end();}
+      else if(request.url==='/hangup') request.socket.destroy();
+      else if(request.url==='/slow') { /* never answers */ }
+      else {response.writeHead(200,{'content-type':'application/json'});response.end(JSON.stringify({echo:Buffer.concat(chunks).toString()}));}
+    });
+  });
+  server.on('connection',socket=>connections.add(socket));
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const base=`http://127.0.0.1:${server.address().port}`;
+  try {
+    // A request each, and each on a connection of its own (a pooled one could have been closed while idle).
+    const first=await plainFetch(`${base}/one`,{method:'POST',headers:{'content-type':'application/json'},body:'{"x":1}'});
+    assert.equal(first.status,200);assert.deepEqual(await first.json(),{echo:'{"x":1}'});
+    await (await plainFetch(`${base}/two`)).text();
+    assert.equal(connections.size,2,'two requests, two connections');
+    assert.deepEqual(seen.map(entry=>entry.connection),['close','close']);
+    assert.deepEqual([seen[0].method,seen[0].type],['POST','application/json']);
+    // The login: the redirect is returned, not followed, and both cookies arrive.
+    const login=await plainFetch(`${base}/login`);
+    assert.equal(login.status,303);assert.equal(login.headers.get('location'),'/elsewhere');
+    assert.deepEqual(login.headers.getSetCookie().map(cookie=>cookie.split(';')[0]),['a=1','b=2']);
+    assert.equal(seen.some(entry=>entry.url==='/elsewhere'),false);
+    assert.equal((await plainFetch(`${base}/none`)).status,204);
+    // Hang-ups and cancellation are errors, not hangs.
+    await assert.rejects(plainFetch(`${base}/hangup`));
+    await assert.rejects(plainFetch(`${base}/slow`,{signal:AbortSignal.timeout(150)}));
+    await assert.rejects(plainFetch('http://127.0.0.1:1/'),error=>error.code==='ECONNREFUSED');
+  } finally {server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+});
 
 test('the client says why it cannot connect: no root, nothing running, a stale readiness file',async()=>{
   const {mkdtempSync,rmSync,writeFileSync}=await import('node:fs');

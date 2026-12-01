@@ -7,6 +7,7 @@ import {spawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {REPO} from './test-env.mjs';
+import {plainFetch} from '../../packages/dsh-agent-studio/cli/client.mjs';
 import {installShims} from '../../packages/dsh-agent-studio/shims.mjs';
 
 const PROFILE='studio-smoke';
@@ -84,12 +85,12 @@ export async function startDsh({root,sdk,modules,env={},backends=false,extraPlug
   }
   if(!ready) await abort(new Error(`dsh was not ready in 300s; see ${log}\n${readFileSync(log,'utf8').slice(-3000)}`));
   let response;
-  try {response=await fetch(readFileSync(ready.login_file,'utf8').trim(),{redirect:'manual',signal:AbortSignal.timeout(30000)});}
+  try {response=await plainFetch(readFileSync(ready.login_file,'utf8').trim(),{signal:AbortSignal.timeout(30000)});}
   catch(error) {await abort(error);}
   if(response.status!==303) await abort(new Error(`authentication failed (${response.status})`));
   const cookie=response.headers.getSetCookie().map(value=>value.split(';')[0]).join('; ');
   const rpc=async(method,payload={})=>{
-    const reply=await fetch(`${ready.origin}/agent-studio-rpc/${method}`,{method:'POST',headers:{'content-type':'application/json',cookie,origin:ready.origin},
+    const reply=await plainFetch(`${ready.origin}/agent-studio-rpc/${method}`,{method:'POST',headers:{'content-type':'application/json',cookie,origin:ready.origin},
       body:JSON.stringify({type:'client-request',rpcId:randomUUID(),method,payload})});
     if(!reply.ok) throw new Error(`RPC HTTP status ${reply.status}`);
     const envelope=await reply.json();
