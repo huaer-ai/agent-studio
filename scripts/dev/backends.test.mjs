@@ -72,7 +72,9 @@ test.after(async()=>{await state.dsh?.stop();});
 function stubCli(directory,name,record) {
   mkdirSync(directory,{recursive:true});
   const path=join(directory,name);
-  writeFileSync(path,`#!/bin/sh\n{ echo "cwd=$(pwd)"; echo "argv=$*"; env | sort; } > ${record}\nexit 3\n`);
+  // Written to a side file and renamed into place, so a reader that sees the record sees all of it (a plain redirect
+  // creates the file first and fills it afterwards, and a test that polls for its existence can read half of it).
+  writeFileSync(path,`#!/bin/sh\n{ echo "cwd=$(pwd)"; echo "argv=$*"; env | sort; } > ${record}.partial && mv ${record}.partial ${record}\nexit 3\n`);
   chmodSync(path,0o755);
   return path;
 }
