@@ -29,13 +29,20 @@ const TEXT={
     git:`Git`,gitInit:`Initialize a repository here`,notRepo:`This directory is not a Git repository.`,stage:`Stage`,unstage:`Unstage`,discard:`Discard`,diff:`Diff`,hideDiff:`Hide diff`,stageAll:`Stage all`,unstageAll:`Unstage all`,
     stagedChanges:`Staged changes`,changes:`Changes`,commitMessage:`Commit message`,commit:`Commit`,amend:`Amend the last commit`,author:`Author (only if the host has none)`,authorName:`Name`,authorEmail:`Email`,
     newBranch:`New branch name`,createBranch:`Create branch`,branch:`Branch`,recent:`Recent commits`,nothingChanged:`No changes.`,confirmDiscard:`Discard changes to this path? This cannot be undone.`,diffTruncated:`The diff was cut off.`,
-    files:`Files`,upload:`Upload`,download:`Download`,uploading:`Uploading`,downloading:`Downloading`,emptyFolder:`This folder is empty.`,root:`workspace root`,done:`done`,failed:`failed`,cancelled:`cancelled`,
+    files:`Files`,upload:`Upload`,download:`Download`,uploading:`Uploading`,downloading:`Downloading`,emptyFolder:`This folder is empty.`,done:`done`,failed:`failed`,cancelled:`cancelled`,
     confirmReplace:name=>`"${name}" already exists here. Replace it?`,notAvailable:`not available`,linkOut:`A link that leads outside the workspace`,listTruncated:`Showing the first 2000 entries`,
     profiles:`Profiles`,profilesHint:`Environment variables and credentials that the Claude Code and Codex processes on a host receive. Values of credentials are stored in dsh's credential store and never shown again.`,noProfiles:`No profiles yet.`,
     newProfile:`New profile`,profileName:`Profile name`,profileContent:`Content (JSON)`,save:`Save`,edit:`Edit`,usedBy:`Used by`,noHostUses:`no host`,profileOf:`Profile`,noProfile:`(none)`,version:`version`,
     credentials:`Credentials`,credentialValue:`Value`,setValue:`Set value`,clearValue:`Clear`,isSet:`set`,notSet:`not set`,noCredentials:`This profile references no credentials.`,confirmRemoveProfile:`Remove this profile?`,
     exportProfiles:`Export`,importProfiles:`Import…`,importPlan:`This import would:`,importApply:`Apply`,importCreate:`create`,importUpdate:`add a version to`,importUnchanged:`leave unchanged`,importNothing:`Nothing to apply.`,
-    pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
+    pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,openDirectory:`Open directory`,moreActions:`More actions`,dismiss:`Dismiss`,hiddenFiles:`Hidden files`,filterByName:`Filter by name`,noMatches:`No matches.`,clearFinished:`Clear finished`,goHosts:`Go to Hosts`,
+    sumHosts:(ready,total)=>`${ready} of ${total} hosts ready`,sumWorkspaces:(connected,total)=>`${connected} of ${total} workspaces connected`,sumAttention:count=>`${count} need${count===1?`s`:``} attention`,
+    registerHint:`Register a machine your dsh server can reach with ssh <alias>. Agent Studio uploads a small helper to it and verifies the result.`,aliasHelp:`A Host entry in ~/.ssh/config on the dsh server`,noTags:`no tags`,
+    hostErrorNext:`Fix the cause on that machine, then press Refresh. Remove it if you no longer need it.`,
+    explain:{default:`This host could not be prepared.`,'node-missing':`Node.js was not found on the host. Install Node.js 22 or newer there, or give its path under Advanced when registering.`,'host-node-too-old':`The Node.js on the host is older than 22.`,'npm-missing':`npm was not found on the host, so the helper could not be installed there.`,
+      'ssh-connect-failed':`The dsh server could not open an SSH connection to this alias.`,'ssh-timeout':`The SSH connection timed out.`,'permission-denied':`The host refused the SSH login for this alias.`,
+      'host-identity-changed':`The machine behind this alias is not the one that was registered.`,'helper-digest-mismatch':`The helper on the host is not the expected version.`,'helper-upload-failed':`The helper could not be uploaded to the host.`},
+    
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
   zh:{panel:`主机`,title:`主机与工作区`,hosts:`主机`,workspaces:`工作区`,noHosts:`还没有主机。注册一台可以 SSH 访问的机器。`,noWorkspaces:`还没有工作区。把就绪主机上的一个目录打开为工作区。`,
@@ -47,13 +54,20 @@ const TEXT={
     git:`Git`,gitInit:`在这里初始化仓库`,notRepo:`这个目录不是 Git 仓库。`,stage:`暂存`,unstage:`取消暂存`,discard:`丢弃`,diff:`差异`,hideDiff:`收起差异`,stageAll:`全部暂存`,unstageAll:`全部取消暂存`,
     stagedChanges:`已暂存的改动`,changes:`改动`,commitMessage:`提交说明`,commit:`提交`,amend:`修订上一次提交`,author:`作者（仅当主机上没有配置时）`,authorName:`姓名`,authorEmail:`邮箱`,
     newBranch:`新分支名称`,createBranch:`创建分支`,branch:`分支`,recent:`最近的提交`,nothingChanged:`没有改动。`,confirmDiscard:`丢弃对这个路径的改动？无法撤销。`,diffTruncated:`差异被截断。`,
-    files:`文件`,upload:`上传`,download:`下载`,uploading:`正在上传`,downloading:`正在下载`,emptyFolder:`这个文件夹是空的。`,root:`工作区根目录`,done:`完成`,failed:`失败`,cancelled:`已取消`,
+    files:`文件`,upload:`上传`,download:`下载`,uploading:`正在上传`,downloading:`正在下载`,emptyFolder:`这个文件夹是空的。`,done:`完成`,failed:`失败`,cancelled:`已取消`,
     confirmReplace:name=>`这里已经有“${name}”。要替换它吗？`,notAvailable:`不可用`,linkOut:`指向工作区之外的链接`,listTruncated:`只显示前 2000 项`,
     profiles:`档案`,profilesHint:`主机上 Claude Code 与 Codex 进程获得的环境变量与凭据。凭据的值存放在 dsh 的凭据库里，之后不会再显示。`,noProfiles:`还没有档案。`,
     newProfile:`新建档案`,profileName:`档案名称`,profileContent:`内容（JSON）`,save:`保存`,edit:`编辑`,usedBy:`使用它的主机`,noHostUses:`没有主机`,profileOf:`档案`,noProfile:`（无）`,version:`版本`,
     credentials:`凭据`,credentialValue:`值`,setValue:`设置`,clearValue:`清除`,isSet:`已设置`,notSet:`未设置`,noCredentials:`这个档案没有引用凭据。`,confirmRemoveProfile:`移除这个档案？`,
     exportProfiles:`导出`,importProfiles:`导入…`,importPlan:`这次导入将会：`,importApply:`应用`,importCreate:`新建`,importUpdate:`新增一个版本：`,importUnchanged:`保持不变`,importNothing:`没有需要应用的内容。`,
-    pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
+    pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,openDirectory:`打开目录`,moreActions:`更多操作`,dismiss:`关闭`,hiddenFiles:`隐藏文件`,filterByName:`按名称筛选`,noMatches:`没有匹配项。`,clearFinished:`清除已结束的`,goHosts:`前往主机`,
+    sumHosts:(ready,total)=>`${total} 台主机，${ready} 台就绪`,sumWorkspaces:(connected,total)=>`${total} 个工作区，${connected} 个已连接`,sumAttention:count=>`${count} 项需要处理`,
+    registerHint:`注册一台 dsh 服务器能用 ssh <别名> 连上的机器。Agent Studio 会向它上传一个小型 helper 并校验结果。`,aliasHelp:`dsh 服务器上 ~/.ssh/config 里的 Host 条目`,noTags:`无标签`,
+    hostErrorNext:`先在那台机器上排除原因，再点“刷新”。不再需要的话可以移除它。`,
+    explain:{default:`这台主机没能准备好。`,'node-missing':`主机上找不到 Node.js。请在那里安装 Node.js 22 或更新版本，或注册时在“高级”里填写它的路径。`,'host-node-too-old':`主机上的 Node.js 低于 22。`,'npm-missing':`主机上找不到 npm，所以没能在那里安装 helper。`,
+      'ssh-connect-failed':`dsh 服务器无法用这个别名建立 SSH 连接。`,'ssh-timeout':`SSH 连接超时。`,'permission-denied':`主机拒绝了这个别名的 SSH 登录。`,
+      'host-identity-changed':`这个别名背后的机器不是当初注册的那一台。`,'helper-digest-mismatch':`主机上的 helper 不是预期的版本。`,'helper-upload-failed':`helper 没能上传到主机。`},
+    
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
 };
@@ -70,33 +84,126 @@ async function call(method,payload={}) {
 }
 const parseTags=text=>text.split(`,`).map(tag=>tag.trim()).filter(Boolean);
 
-const C={
-  page:{padding:`var(--dsh-frame-top-clearance, 48px) 24px 32px`,maxWidth:`960px`,margin:`0 auto`,display:`flex`,flexDirection:`column`,gap:`20px`,boxSizing:`border-box`,width:`100%`,overflowY:`auto`,height:`100%`},
-  section:{border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))`,borderRadius:`10px`,padding:`14px 16px`,display:`flex`,flexDirection:`column`,gap:`10px`},
-  row:{display:`flex`,flexWrap:`wrap`,alignItems:`center`,gap:`8px`},
-  muted:{color:`var(--dsw-alias-label-tertiary, rgba(128,128,128,.9))`,fontSize:`12px`},
-  input:{padding:`6px 8px`,borderRadius:`6px`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.4))`,background:`transparent`,color:`inherit`,font:`inherit`,minWidth:`0`},
-  button:{padding:`5px 12px`,fontSize:`13px`,borderRadius:`6px`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.4))`,background:`transparent`,color:`inherit`,font:`inherit`,cursor:`pointer`},
-  chip:{padding:`1px 8px`,borderRadius:`10px`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.4))`,fontSize:`12px`},
-  error:{color:`#d6453d`,fontSize:`13px`,whiteSpace:`pre-wrap`,overflowWrap:`anywhere`},
-};
-const STATE_COLOR={ready:`#2e9d57`,connected:`#2e9d57`,registering:`#d19a1e`,connecting:`#d19a1e`,suspended:`#d6453d`,failed:`#d6453d`,disconnected:`#8a8a8a`};
+// ---------------------------------------------------------------------------------------------------- look
+// Styles are a stylesheet rather than inline objects so hovers, focus rings and the narrow layout can exist. Every colour comes
+// from dsh's own theme variables (with neutral fallbacks), so the panel follows light and dark. The narrow layout is a
+// container query: it reacts to the width of the panel, not of the window (dsh's sidebar takes part of it).
+const CSS=`
+.as-page{--as-border:var(--dsw-alias-border-l2,rgba(128,128,128,.3));--as-soft:var(--dsw-alias-border-l1,rgba(128,128,128,.16));--as-muted:var(--dsw-alias-label-tertiary,rgba(128,128,128,.9));--as-text2:var(--dsw-alias-label-secondary,rgba(128,128,128,1));
+  --as-hover:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));--as-accent:var(--dsw-alias-state-business-primary,#3b82c4);--as-danger:var(--dsw-alias-state-error-primary,#d6453d);--as-ok:var(--dsw-alias-state-success-primary,#2e9d57);
+  --as-warn:var(--dsw-alias-state-warn-primary,#d19a1e);--as-on-accent:var(--dsw-alias-label-primary-foreground,#fff);--as-layer:var(--dsw-alias-bg-layer-1,transparent);--as-radius:var(--dsw-radius-md,8px);--as-mono:var(--dsw-font-mono,ui-monospace,monospace);
+  container-type:inline-size;box-sizing:border-box;width:100%;height:100%;overflow-y:auto;padding:var(--dsh-frame-top-clearance,48px) 0 48px;font-size:14px}
+.as-wrap{max-width:1008px;padding:0 24px;margin:0 auto;display:flex;flex-direction:column;gap:16px;min-width:0}
+.as-wrap *{box-sizing:border-box}
+.as-h1{margin:0;font-size:20px;font-weight:600}
+.as-top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+.as-summary{display:flex;gap:8px;flex-wrap:wrap}
+.as-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;background:transparent;color:inherit;font-family:inherit}
+button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
+.as-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--as-muted)}
+.as-dot[data-tone=ok]{background:var(--as-ok)}.as-dot[data-tone=warn]{background:var(--as-warn)}.as-dot[data-tone=bad]{background:var(--as-danger)}
+.as-tabs{display:flex;gap:2px;border-bottom:1px solid var(--as-border);overflow-x:auto}
+.as-tab{display:inline-flex;gap:6px;align-items:center;background:none;border:0;border-bottom:2px solid transparent;margin-bottom:-1px;padding:9px 14px;font:inherit;cursor:pointer;color:var(--as-text2);white-space:nowrap}
+.as-tab:hover{color:inherit}.as-tab[aria-selected=true]{color:inherit;border-bottom-color:var(--as-accent);font-weight:600}
+.as-tab:focus-visible{outline:2px solid var(--as-accent);outline-offset:-2px;border-radius:6px}
+.as-count{font-size:12px;color:var(--as-muted);font-weight:400}
+.as-section{display:flex;flex-direction:column;gap:12px;min-width:0}
+.as-section-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.as-section-head h3{margin:0;font-size:16px;font-weight:600}
+.as-grow{flex:1 1 auto;min-width:0}
+.as-card{border:1px solid var(--as-border);border-radius:var(--as-radius);background:var(--as-layer);padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.as-card[data-tone=bad]{border-left:3px solid var(--as-danger)}
+.as-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.as-title{font-weight:600;overflow-wrap:anywhere}
+.as-muted{color:var(--as-muted);font-size:12px}
+.as-sub{color:var(--as-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.as-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.as-mono{font-family:var(--as-mono);font-size:12px;overflow-wrap:anywhere}
+.as-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;cursor:pointer;line-height:1.35;white-space:nowrap}
+.as-btn:hover:not(:disabled){background:var(--as-hover)}
+.as-btn:focus-visible,.as-menu-item:focus-visible,.as-input:focus-visible{outline:2px solid var(--as-accent);outline-offset:1px}
+.as-btn:disabled{opacity:.5;cursor:default}
+.as-btn-primary{background:var(--as-accent);border-color:var(--as-accent);color:var(--as-on-accent)}
+.as-btn-primary:hover:not(:disabled){background:var(--as-accent);filter:brightness(1.1)}
+.as-btn-danger{color:var(--as-danger);border-color:color-mix(in srgb,var(--as-danger) 45%,transparent)}
+.as-btn-ghost{border-color:transparent}
+.as-btn-small{padding:2px 9px;font-size:12px}
+.as-btn[aria-pressed=true]{background:var(--as-hover);border-color:var(--as-accent)}
+.as-seg{display:inline-flex}.as-seg .as-btn{border-radius:0}.as-seg .as-btn:first-child{border-radius:6px 0 0 6px}.as-seg .as-btn:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
+.as-input{font:inherit;font-size:13px;padding:6px 8px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;min-width:0;width:100%}
+select.as-input{width:auto;max-width:100%}
+textarea.as-input{resize:vertical}
+.as-field{display:flex;flex-direction:column;gap:4px;min-width:0}.as-field>span{font-size:12px;color:var(--as-muted)}
+.as-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 12px;align-items:end}
+.as-wide{grid-column:1/-1}
+.as-chip{padding:1px 9px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;white-space:nowrap}
+.as-chip[data-tone=ok]{color:var(--as-ok);border-color:color-mix(in srgb,var(--as-ok) 45%,transparent)}
+.as-chip[data-tone=warn]{color:var(--as-warn);border-color:color-mix(in srgb,var(--as-warn) 45%,transparent)}
+.as-chips{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.as-menu{position:relative}
+.as-menu-list{position:absolute;right:0;top:100%;margin-top:4px;min-width:170px;background:var(--dsw-alias-bg-layer-2,Canvas);color:inherit;border:1px solid var(--as-border);border-radius:8px;padding:4px;box-shadow:var(--dsw-elevation-prominent,0 8px 24px rgba(0,0,0,.25));z-index:30;display:flex;flex-direction:column}
+.as-menu-item{font:inherit;font-size:13px;text-align:left;border:0;background:none;color:inherit;padding:7px 10px;border-radius:6px;cursor:pointer}
+.as-menu-item:hover:not(:disabled){background:var(--as-hover)}.as-menu-item.as-danger{color:var(--as-danger)}
+.as-scroll{max-height:340px;overflow:auto;border:1px solid var(--as-soft);border-radius:6px}
+.as-list-row{display:flex;align-items:center;gap:8px;padding:3px 8px;min-height:34px;min-width:0}
+.as-list-row+.as-list-row{border-top:1px solid var(--as-soft)}.as-list-row:hover{background:var(--as-hover)}
+.as-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.as-kind{width:16px;text-align:center;font-family:var(--as-mono);font-size:12px;flex:none}
+.as-linkbtn{font:inherit;color:var(--as-accent);background:none;border:0;padding:0;cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.as-linkbtn:hover{text-decoration:underline}
+.as-sticky{position:sticky;bottom:0;background:var(--dsw-alias-bg-layer-1,Canvas);padding-top:8px}
+.as-banner{display:flex;gap:10px;align-items:flex-start;border:1px solid color-mix(in srgb,var(--as-danger) 50%,transparent);border-left:3px solid var(--as-danger);border-radius:var(--as-radius);padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.as-note{border-radius:6px;padding:8px 10px;background:var(--as-hover);font-size:13px;overflow-wrap:anywhere}
+.as-note[data-tone=bad]{border-left:3px solid var(--as-danger)}.as-note[data-tone=warn]{border-left:3px solid var(--as-warn)}
+.as-cred{display:grid;grid-template-columns:minmax(0,1.5fr) 64px minmax(130px,1fr) 84px 64px;gap:8px;align-items:center}.as-cred .as-chip{justify-self:start}
+.as-branch-new{flex:0 1 320px;flex-wrap:nowrap}
+.as-empty{display:flex;flex-direction:column;gap:10px;align-items:flex-start;padding:22px 18px;border:1px dashed var(--as-border);border-radius:var(--as-radius);color:var(--as-text2)}
+.as-bar{height:4px;border-radius:2px;background:var(--as-soft);overflow:hidden;min-width:60px;flex:1 1 80px}.as-bar>i{display:block;height:100%;background:var(--as-accent)}
+@container (max-width:560px){
+  .as-wrap{padding:0 14px}
+  .as-cred{grid-template-columns:minmax(0,1fr) auto}.as-cred .as-cred-input{grid-column:1/-1}
+  .as-branch-new{flex:1 1 100%}
+  .as-row-wrap{flex-wrap:wrap;padding-top:6px;padding-bottom:6px}.as-row-wrap .as-name{flex:1 1 calc(100% - 30px)}.as-row-wrap .as-name+.as-btn{margin-left:24px}
+  .as-actions-end{width:100%}
+  .as-card{padding:12px}
+  .as-seg .as-btn{flex:1}.as-seg{flex:1 1 auto}
+}
+`;
 
+const TONE={ready:`ok`,connected:`ok`,registering:`warn`,connecting:`warn`,suspended:`bad`,failed:`bad`};
 function Badge({state,label}) {
-  return h(`span`,{style:{display:`inline-flex`,alignItems:`center`,gap:`6px`,fontSize:`12px`},'data-state':state},
-    h(`span`,{style:{width:`8px`,height:`8px`,borderRadius:`50%`,background:STATE_COLOR[state]??`#8a8a8a`}}),label);
+  return h(`span`,{className:`as-pill`,style:{border:`0`,padding:`0`},'data-state':state},h(`span`,{className:`as-dot`,'data-tone':TONE[state]}),label);
 }
-function Button({label,onClick,disabled,testId}) {
-  return h(`button`,{type:`button`,style:{...C.button,opacity:disabled?.5:1,cursor:disabled?`default`:`pointer`},disabled,onClick,'data-testid':testId},label);
+function Button({label,onClick,disabled,testId,variant,small,pressed,title}) {
+  const className=[`as-btn`,variant&&`as-btn-${variant}`,small&&`as-btn-small`].filter(Boolean).join(` `);
+  return h(`button`,{type:`button`,className,disabled,onClick,title,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
 }
-function Field({label,children,wide}) {
-  return h(`label`,{style:{display:`flex`,flexDirection:`column`,gap:`3px`,flex:wide?`1 1 280px`:`0 1 180px`,minWidth:`0`}},h(`span`,{style:C.muted},label),children);
+function Field({label,children,wide,help}) {
+  return h(`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,null,label),children,help?h(`span`,{style:{fontSize:`11px`}},help):null);
 }
-function TextInput({value,onChange,testId,placeholder}) {
-  return h(`input`,{style:C.input,value,placeholder,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
+function TextInput({value,onChange,testId,placeholder,type}) {
+  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
 }
+/** A "⋯" button with a small list of actions; closes on a choice, on Escape and on a click elsewhere. */
+function Menu({label,testId,items}) {
+  const [open,setOpen]=useState(false);
+  const ref=useRef(null);
+  useEffect(()=>{
+    if(!open) return undefined;
+    const away=event=>{if(!ref.current?.contains(event.target)) setOpen(false);};
+    const escape=event=>{if(event.key===`Escape`) setOpen(false);};
+    document.addEventListener(`mousedown`,away);document.addEventListener(`keydown`,escape);
+    return ()=>{document.removeEventListener(`mousedown`,away);document.removeEventListener(`keydown`,escape);};
+  },[open]);
+  return h(`div`,{className:`as-menu`,ref},
+    h(`button`,{type:`button`,className:`as-btn as-btn-ghost`,onClick:()=>setOpen(current=>!current),'aria-haspopup':`menu`,'aria-expanded':String(open),'aria-label':label,title:label,'data-testid':testId},`⋯`),
+    open?h(`div`,{className:`as-menu-list`,role:`menu`},...items.map(item=>h(`button`,{key:item.testId,type:`button`,role:`menuitem`,className:`as-menu-item${item.danger?` as-danger`:``}`,disabled:item.disabled,
+      'data-testid':item.testId,onClick:()=>{setOpen(false);item.onClick();}},item.label))):null);
+}
+const Icon=({d,size=14})=>h(`svg`,{width:size,height:size,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,strokeLinejoin:`round`,'aria-hidden':true,style:{flex:`none`}},h(`path`,{d}));
+const FOLDER=`M1.5 4.5v7.5h13V6h-6L7 4.5z`,FILE=`M4 1.5h5l3 3v10H4z M9 1.5v3h3`;
 
-function RegisterHost({t,onDone,run,busy}) {
+function RegisterHost({t,onDone,onClose,run,busy}) {
   const empty={name:``,alias:``,tags:``,node:``,installRoot:``,claude:``,codex:``};
   const [form,setForm]=useState(empty);
   const set=key=>value=>setForm(current=>({...current,[key]:value}));
@@ -107,22 +214,24 @@ function RegisterHost({t,onDone,run,busy}) {
       ...(Object.keys(executables).length>0?{executables}:{})});
     setForm(empty);
     await onDone();
+    onClose();
   });
   const pending=busy===`register`;
-  return h(`div`,{style:C.section,'data-testid':`register-host`},
-    h(`strong`,null,t.registerHost),
-    h(`div`,{style:C.row},
-      h(Field,{label:t.name},h(TextInput,{value:form.name,onChange:set(`name`),testId:`host-name`})),
-      h(Field,{label:t.alias},h(TextInput,{value:form.alias,onChange:set(`alias`),testId:`host-alias`})),
-      h(Field,{label:t.tags,wide:true},h(TextInput,{value:form.tags,onChange:set(`tags`),testId:`host-tags`}))),
-    h(`details`,null,h(`summary`,{style:C.muted},t.advanced),
-      h(`div`,{style:{...C.row,marginTop:`8px`}},
-        h(Field,{label:t.nodePath,wide:true},h(TextInput,{value:form.node,onChange:set(`node`),placeholder:`/usr/bin/node`})),
-        h(Field,{label:t.installRoot,wide:true},h(TextInput,{value:form.installRoot,onChange:set(`installRoot`),placeholder:`$HOME/.agent-studio/helper`})),
-        h(Field,{label:t.claudePath,wide:true},h(TextInput,{value:form.claude,onChange:set(`claude`),testId:`host-claude`,placeholder:`/home/me/.local/bin/claude`})),
-        h(Field,{label:t.codexPath,wide:true},h(TextInput,{value:form.codex,onChange:set(`codex`),testId:`host-codex`,placeholder:`/home/me/.nvm/versions/node/v22/bin/codex`})))),
-    h(`div`,{style:C.row},
-      h(Button,{label:pending?t.registering:t.register,onClick:submit,disabled:pending||!form.name.trim()||!form.alias.trim(),testId:`host-register`})));
+  return h(`div`,{className:`as-card`,'data-testid':`register-host`},
+    h(`div`,{className:`as-head`},h(`strong`,{className:`as-title as-grow`},t.registerHost),h(Button,{label:t.cancel,variant:`ghost`,small:true,onClick:onClose,testId:`register-host-close`})),
+    h(`div`,{className:`as-muted`},t.registerHint),
+    h(`div`,{className:`as-form`},
+      h(Field,{label:t.name},h(TextInput,{value:form.name,onChange:set(`name`),testId:`host-name`,placeholder:`build-server`})),
+      h(Field,{label:t.alias,help:t.aliasHelp},h(TextInput,{value:form.alias,onChange:set(`alias`),testId:`host-alias`,placeholder:`my-server`})),
+      h(Field,{label:t.tags},h(TextInput,{value:form.tags,onChange:set(`tags`),testId:`host-tags`,placeholder:`linux, gpu`}))),
+    h(`details`,null,h(`summary`,{className:`as-muted`,style:{cursor:`pointer`}},t.advanced),
+      h(`div`,{className:`as-form`,style:{marginTop:`10px`}},
+        h(Field,{label:t.nodePath},h(TextInput,{value:form.node,onChange:set(`node`),placeholder:`/usr/bin/node`})),
+        h(Field,{label:t.installRoot},h(TextInput,{value:form.installRoot,onChange:set(`installRoot`),placeholder:`$HOME/.agent-studio/helper`})),
+        h(Field,{label:t.claudePath},h(TextInput,{value:form.claude,onChange:set(`claude`),testId:`host-claude`,placeholder:`/home/me/.local/bin/claude`})),
+        h(Field,{label:t.codexPath},h(TextInput,{value:form.codex,onChange:set(`codex`),testId:`host-codex`,placeholder:`/home/me/.nvm/versions/node/v22/bin/codex`})))),
+    h(`div`,{className:`as-actions`},
+      h(Button,{label:pending?t.registering:t.register,variant:`primary`,onClick:submit,disabled:pending||!form.name.trim()||!form.alias.trim(),testId:`host-register`})));
 }
 
 // Environment profiles: what the Claude Code and Codex processes on a host receive. The content is declarative JSON
@@ -139,17 +248,17 @@ function CredentialRows({t,profile,run,busy}) {
   },[profile.profile_id,profile.current_version]);
   useEffect(()=>{alive.current=true;load();return ()=>{alive.current=false;};},[load]);
   const refs=[...new Map((check?.credentials??[]).map(entry=>[entry.ref,entry])).values()];
-  if(check && refs.length===0) return h(`div`,{style:C.muted},t.noCredentials);
-  return h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-    ...refs.map(entry=>h(`div`,{key:entry.ref,style:{...C.row,gap:`8px`},'data-testid':`credential-row`,'data-ref':entry.ref},
-      h(`code`,null,entry.ref),
-      h(`span`,{'data-testid':`credential-state`,'data-configured':String(entry.configured),style:{...C.muted,color:entry.configured?`#2e9d57`:`#d19a1e`}},entry.configured?t.isSet:t.notSet),
-      h(`input`,{type:`password`,style:{...C.input,flex:`1 1 160px`},placeholder:t.credentialValue,autoComplete:`new-password`,value:values[entry.ref]??``,'data-testid':`credential-input`,
+  if(check && refs.length===0) return h(`div`,{className:`as-muted`},t.noCredentials);
+  return h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`}},
+    ...refs.map(entry=>h(`div`,{key:entry.ref,className:`as-cred`,'data-testid':`credential-row`,'data-ref':entry.ref},
+      h(`code`,{className:`as-mono`},entry.ref),
+      h(`span`,{className:`as-chip`,'data-tone':entry.configured?`ok`:`warn`,'data-testid':`credential-state`,'data-configured':String(entry.configured)},entry.configured?t.isSet:t.notSet),
+      h(`input`,{type:`password`,className:`as-input as-cred-input`,placeholder:t.credentialValue,autoComplete:`new-password`,value:values[entry.ref]??``,'data-testid':`credential-input`,
         onChange:event=>setValues(current=>({...current,[entry.ref]:event.target.value}))}),
-      h(Button,{label:t.setValue,disabled:busy!==null||!(values[entry.ref]??``).length,testId:`credential-save`,
+      h(Button,{label:t.setValue,small:true,disabled:busy!==null||!(values[entry.ref]??``).length,testId:`credential-save`,
         onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.set`,{ref:entry.ref,value:values[entry.ref]});setValues(current=>({...current,[entry.ref]:``}));await load();})}),
-      entry.configured?h(Button,{label:t.clearValue,disabled:busy!==null,testId:`credential-remove`,
-        onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.unset`,{ref:entry.ref});await load();})}):null)));
+      entry.configured?h(Button,{label:t.clearValue,small:true,variant:`danger`,disabled:busy!==null,testId:`credential-remove`,
+        onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.unset`,{ref:entry.ref});await load();})}):h(`span`,null))));
 }
 
 // Profiles as a declarative document: Export downloads every profile's name and content (references to credentials,
@@ -176,17 +285,16 @@ function ProfileDocuments({t,run,busy,onDone}) {
   };
   const verbs={create:t.importCreate,update:t.importUpdate,unchanged:t.importUnchanged};
   const changes=plan?.results.filter(item=>item.action!==`unchanged`).length??0;
-  return h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`},'data-testid':`profile-documents`},
-    h(`div`,{style:C.row},
-      h(Button,{label:t.exportProfiles,disabled:busy===`profile-export`,onClick:exportAll,testId:`profile-export`}),
-      h(`input`,{type:`file`,accept:`.json,application/json`,ref:picker,onChange:choose,'data-testid':`profile-import-file`,style:{display:`none`}}),
-      h(Button,{label:t.importProfiles,disabled:busy===`profile-import-plan`,onClick:()=>picker.current?.click(),testId:`profile-import`})),
-    plan?h(`div`,{style:C.section,'data-testid':`profile-import-plan`},
+  return h(React.Fragment,null,
+    h(`input`,{type:`file`,accept:`.json,application/json`,ref:picker,onChange:choose,'data-testid':`profile-import-file`,style:{display:`none`}}),
+    h(Button,{label:t.exportProfiles,disabled:busy===`profile-export`,onClick:exportAll,testId:`profile-export`}),
+    h(Button,{label:t.importProfiles,disabled:busy===`profile-import-plan`,onClick:()=>picker.current?.click(),testId:`profile-import`}),
+    plan?h(`div`,{className:`as-card`,style:{flexBasis:`100%`},'data-testid':`profile-import-plan`},
       h(`strong`,null,t.importPlan),
       ...plan.results.map(item=>h(`div`,{key:item.name,'data-testid':`profile-import-row`,'data-name':item.name,'data-action':item.action},`${verbs[item.action]??item.action} ${item.name}`)),
-      changes===0?h(`div`,{style:C.muted},t.importNothing):null,
-      h(`div`,{style:C.row},
-        h(Button,{label:t.importApply,disabled:changes===0||busy===`profile-import`,testId:`profile-import-apply`,
+      changes===0?h(`div`,{className:`as-muted`},t.importNothing):null,
+      h(`div`,{className:`as-actions`},
+        h(Button,{label:t.importApply,variant:`primary`,disabled:changes===0||busy===`profile-import`,testId:`profile-import-apply`,
           onClick:()=>run(`profile-import`,async()=>{await call(`profile.import`,{document:plan.document});setPlan(null);await onDone();})}),
         h(Button,{label:t.cancel,onClick:()=>setPlan(null),testId:`profile-import-cancel`}))):null);
 }
@@ -196,74 +304,83 @@ function ProfileRow({t,profile,hostNames,run,busy,onDone}) {
   const [text,setText]=useState(JSON.stringify(profile.content,null,2));
   const key=name=>`${name}:${profile.profile_id}`;
   const users=profile.hosts.map(id=>hostNames(id)).filter(Boolean);
-  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`profile`,'data-profile':profile.name},
-    h(`div`,{style:C.row},
-      h(`strong`,null,profile.name),h(`span`,{style:C.muted},`${t.version} ${profile.current_version}`),
-      h(`span`,{style:C.muted},`${t.usedBy}: ${users.length?users.join(`, `):t.noHostUses}`),
-      h(`span`,{style:{flex:1}}),
-      h(Button,{label:editing?t.cancel:t.edit,onClick:()=>{setText(JSON.stringify(profile.content,null,2));setEditing(current=>!current);},testId:`profile-edit`}),
-      h(Button,{label:t.remove,disabled:busy===key(`remove`),testId:`profile-remove`,
-        onClick:()=>{if(globalThis.confirm(t.confirmRemoveProfile)) run(key(`remove`),async()=>{await call(`profile.remove`,{profile_id:profile.profile_id});await onDone();});}})),
-    editing?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-      h(`textarea`,{style:{...C.input,minHeight:`140px`,fontFamily:`monospace`,fontSize:`12px`,resize:`vertical`},value:text,spellCheck:false,'data-testid':`profile-content`,onChange:event=>setText(event.target.value)}),
-      h(`div`,{style:C.row},h(Button,{label:t.save,disabled:busy===key(`save`),testId:`profile-save`,
+  return h(`div`,{className:`as-card`,'data-testid':`profile`,'data-profile':profile.name},
+    h(`div`,{className:`as-head`},
+      h(`span`,{className:`as-title`},profile.name),h(`span`,{className:`as-chip`},`${t.version} ${profile.current_version}`),
+      h(`span`,{className:`as-muted as-grow`},`${t.usedBy}: ${users.length?users.join(`, `):t.noHostUses}`),
+      h(`div`,{className:`as-actions`},
+        h(Button,{label:editing?t.cancel:t.edit,small:true,onClick:()=>{setText(JSON.stringify(profile.content,null,2));setEditing(current=>!current);},testId:`profile-edit`}),
+        h(Menu,{label:t.moreActions,testId:`profile-menu`,items:[{label:t.remove,danger:true,testId:`profile-remove`,disabled:busy===key(`remove`),
+          onClick:()=>{if(globalThis.confirm(t.confirmRemoveProfile)) run(key(`remove`),async()=>{await call(`profile.remove`,{profile_id:profile.profile_id});await onDone();});}}]}))),
+    editing?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`}},
+      h(`textarea`,{className:`as-input`,style:{minHeight:`160px`,fontFamily:`var(--as-mono)`,fontSize:`12px`},value:text,spellCheck:false,'data-testid':`profile-content`,onChange:event=>setText(event.target.value)}),
+      h(`div`,{className:`as-actions`},h(Button,{label:t.save,variant:`primary`,disabled:busy===key(`save`),testId:`profile-save`,
         onClick:()=>run(key(`save`),async()=>{await call(`profile.update`,{profile_id:profile.profile_id,content:JSON.parse(text)});setEditing(false);await onDone();})}))):null,
     h(CredentialRows,{t,profile,run,busy}));
 }
 
-function NewProfile({t,run,busy,onDone}) {
+function NewProfile({t,run,busy,onDone,onClose}) {
   const [name,setName]=useState(``);
   const [text,setText]=useState(PROFILE_TEMPLATE);
-  return h(`div`,{style:C.section,'data-testid':`new-profile`},
-    h(`strong`,null,t.newProfile),
-    h(`div`,{style:C.row},h(Field,{label:t.profileName,wide:true},h(TextInput,{value:name,onChange:setName,testId:`profile-name`}))),
-    h(`label`,{style:{display:`flex`,flexDirection:`column`,gap:`3px`}},h(`span`,{style:C.muted},t.profileContent),
-      h(`textarea`,{style:{...C.input,minHeight:`120px`,fontFamily:`monospace`,fontSize:`12px`,resize:`vertical`},value:text,spellCheck:false,'data-testid':`new-profile-content`,onChange:event=>setText(event.target.value)})),
-    h(`div`,{style:C.row},h(Button,{label:t.save,disabled:busy===`profile-create`||!name.trim(),testId:`profile-create`,
-      onClick:()=>run(`profile-create`,async()=>{await call(`profile.create`,{name:name.trim(),content:JSON.parse(text)});setName(``);setText(PROFILE_TEMPLATE);await onDone();})})));
+  return h(`div`,{className:`as-card`,'data-testid':`new-profile`},
+    h(`div`,{className:`as-head`},h(`strong`,{className:`as-title as-grow`},t.newProfile),h(Button,{label:t.cancel,variant:`ghost`,small:true,onClick:onClose,testId:`new-profile-close`})),
+    h(Field,{label:t.profileName},h(TextInput,{value:name,onChange:setName,testId:`profile-name`,placeholder:`team-endpoint`})),
+    h(Field,{label:t.profileContent,help:t.profileContentHelp},
+      h(`textarea`,{className:`as-input`,style:{minHeight:`150px`,fontFamily:`var(--as-mono)`,fontSize:`12px`},value:text,spellCheck:false,'data-testid':`new-profile-content`,onChange:event=>setText(event.target.value)})),
+    h(`div`,{className:`as-actions`},h(Button,{label:t.save,variant:`primary`,disabled:busy===`profile-create`||!name.trim(),testId:`profile-create`,
+      onClick:()=>run(`profile-create`,async()=>{await call(`profile.create`,{name:name.trim(),content:JSON.parse(text)});setName(``);setText(PROFILE_TEMPLATE);await onDone();onClose();})})));
 }
-
 
 function HostRow({t,host,workspaces,profiles,run,busy,onDone}) {
   const [editing,setEditing]=useState(false);
   const [tags,setTags]=useState(host.tags.join(`, `));
   const mine=workspaces.filter(workspace=>workspace.host_id===host.host_id).length;
   const key=name=>`${name}:${host.host_id}`;
-  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`host`,'data-host':host.name},
-    h(`div`,{style:C.row},
-      h(`strong`,null,host.name),h(Badge,{state:host.state,label:t.state[host.state]??host.state}),
-      h(`span`,{style:C.muted},`${host.alias}${host.hostname?` · ${host.hostname}`:``}${host.platform?` · ${host.platform}`:``}${host.node?.version?` · node ${host.node.version}`:``}`),
-      h(`span`,{style:{flex:1}}),
-      h(Button,{label:t.refresh,disabled:busy===key(`refresh`),onClick:()=>run(key(`refresh`),async()=>{await call(`host.refresh`,{host_id:host.host_id});await onDone();}),testId:`host-refresh`}),
-      h(Button,{label:t.remove,disabled:busy===key(`remove`),onClick:()=>{if(globalThis.confirm(t.confirmRemoveHost)) run(key(`remove`),async()=>{await call(`host.remove`,{host_id:host.host_id});await onDone();});},testId:`host-remove`})),
-    host.error_code?h(`div`,{style:C.error},host.error_code):null,
-    h(`div`,{style:C.row},
-      ...(editing?[
-        h(TextInput,{value:tags,onChange:setTags,testId:`tags-input`}),
-        h(Button,{label:t.saveTags,testId:`tags-save`,onClick:()=>run(key(`tags`),async()=>{await call(`host.tags`,{host_id:host.host_id,tags:parseTags(tags)});setEditing(false);await onDone();})}),
-        h(Button,{label:t.cancel,onClick:()=>{setTags(host.tags.join(`, `));setEditing(false);}}),
-      ]:[
-        ...host.tags.map(tag=>h(`span`,{key:tag,style:C.chip,'data-testid':`tag`},tag)),
-        ...(host.tools?.rg?[h(`span`,{key:`rg`,style:C.muted},`rg`)]:[]),...(host.tools?.git?[h(`span`,{key:`git`,style:C.muted},`git`)]:[]),
-        h(Button,{label:t.editTags,onClick:()=>{setTags(host.tags.join(`, `));setEditing(true);},testId:`tags-edit`}),
-      ]),
-      h(`span`,{style:C.muted},`${t.workspaces}: ${mine}`),
-      h(`span`,{style:{flex:1}}),
-      h(`label`,{style:{...C.row,gap:`6px`}},h(`span`,{style:C.muted},t.profileOf),
-        h(`select`,{style:C.input,value:host.profile_id??``,disabled:busy===key(`profile`),'data-testid':`host-profile`,
-          onChange:event=>run(key(`profile`),async()=>{await call(`host.profile`,{host_id:host.host_id,profile_id:event.target.value||null});await onDone();})},
-          h(`option`,{value:``},t.noProfile),...profiles.map(profile=>h(`option`,{key:profile.profile_id,value:profile.profile_id},profile.name))))));
+  const failed=host.state===`failed`;
+  const facts=[host.alias,host.hostname,host.platform,host.node?.version?`node ${host.node.version}`:null].filter(Boolean).join(` · `);
+  return h(`div`,{className:`as-card`,'data-tone':failed?`bad`:undefined,'data-testid':`host`,'data-host':host.name},
+    h(`div`,{className:`as-head`},
+      h(`span`,{className:`as-title`},host.name),h(Badge,{state:host.state,label:t.state[host.state]??host.state}),
+      h(`span`,{className:`as-sub as-grow`,title:facts},facts),
+      h(`div`,{className:`as-actions`},
+        h(Button,{label:t.refresh,small:true,disabled:busy===key(`refresh`),onClick:()=>run(key(`refresh`),async()=>{await call(`host.refresh`,{host_id:host.host_id});await onDone();}),testId:`host-refresh`}),
+        h(Menu,{label:t.moreActions,testId:`host-menu`,items:[{label:t.remove,danger:true,testId:`host-remove`,disabled:busy===key(`remove`),
+          onClick:()=>{if(globalThis.confirm(t.confirmRemoveHost)) run(key(`remove`),async()=>{await call(`host.remove`,{host_id:host.host_id});await onDone();});}}]}))),
+    failed?h(`div`,{className:`as-note`,'data-tone':`bad`,role:`alert`,'data-testid':`host-failure`},
+      h(`div`,null,t.explain[host.error_code]??t.explain.default),
+      host.error_code?h(`div`,{className:`as-mono`,style:{marginTop:`4px`},'data-testid':`host-error-code`},host.error_code):null,
+      h(`div`,{className:`as-muted`,style:{marginTop:`4px`}},t.hostErrorNext))
+    :h(React.Fragment,null,
+      h(`div`,{className:`as-chips`},
+        ...(editing?[
+          h(`div`,{key:`edit`,className:`as-actions`,style:{flex:`1 1 260px`}},
+            h(TextInput,{value:tags,onChange:setTags,testId:`tags-input`,placeholder:`linux, gpu`}),
+            h(Button,{label:t.saveTags,variant:`primary`,small:true,testId:`tags-save`,onClick:()=>run(key(`tags`),async()=>{await call(`host.tags`,{host_id:host.host_id,tags:parseTags(tags)});setEditing(false);await onDone();})}),
+            h(Button,{label:t.cancel,small:true,onClick:()=>{setTags(host.tags.join(`, `));setEditing(false);}}))
+        ]:[
+          ...host.tags.map(tag=>h(`span`,{key:tag,className:`as-chip`,'data-testid':`tag`},tag)),
+          host.tags.length===0?h(`span`,{key:`none`,className:`as-muted`},t.noTags):null,
+          h(Button,{key:`edit`,label:t.editTags,small:true,variant:`ghost`,onClick:()=>{setTags(host.tags.join(`, `));setEditing(true);},testId:`tags-edit`}),
+        ])),
+      h(`div`,{className:`as-head`},
+        h(`span`,{className:`as-muted`},`${t.workspaces}: ${mine}`),
+        host.tools?.rg?h(`span`,{className:`as-muted`},`rg`):null,host.tools?.git?h(`span`,{className:`as-muted`},`git`):null,
+        h(`span`,{className:`as-grow`}),
+        h(`label`,{className:`as-actions`},h(`span`,{className:`as-muted`},t.profileOf),
+          h(`select`,{className:`as-input`,value:host.profile_id??``,disabled:busy===key(`profile`),'data-testid':`host-profile`,
+            onChange:event=>run(key(`profile`),async()=>{await call(`host.profile`,{host_id:host.host_id,profile_id:event.target.value||null});await onDone();})},
+            h(`option`,{value:``},t.noProfile),...profiles.map(profile=>h(`option`,{key:profile.profile_id,value:profile.profile_id},profile.name)))))));
 }
 
 const KIND_LETTER={modified:`M`,added:`A`,deleted:`D`,renamed:`R`,copied:`C`,typechange:`T`,untracked:`?`,conflicted:`U`};
-const KIND_COLOR={modified:`#d19a1e`,added:`#2e9d57`,deleted:`#d6453d`,renamed:`#3b82c4`,copied:`#3b82c4`,typechange:`#d19a1e`,untracked:`#8a8a8a`,conflicted:`#d6453d`};
+const KIND_TONE={modified:`var(--as-warn)`,added:`var(--as-ok)`,deleted:`var(--as-danger)`,renamed:`var(--as-accent)`,copied:`var(--as-accent)`,typechange:`var(--as-warn)`,untracked:`var(--as-muted)`,conflicted:`var(--as-danger)`};
 
 function DiffText({text,truncated,t}) {
-  const color=line=>line.startsWith(`+`)&&!line.startsWith(`+++`)?`#2e9d57`:line.startsWith(`-`)&&!line.startsWith(`---`)?`#d6453d`:line.startsWith(`@@`)?`#3b82c4`:`inherit`;
-  return h(`div`,{'data-testid':`git-diff`},
-    h(`pre`,{style:{margin:0,padding:`8px`,overflowX:`auto`,fontSize:`12px`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))`,borderRadius:`6px`,maxHeight:`320px`,overflowY:`auto`}},
-      text.length===0?h(`span`,{style:C.muted},`—`):text.split(`\n`).map((line,index)=>h(`div`,{key:index,style:{color:color(line),whiteSpace:`pre`}},line||` `))),
-    truncated?h(`div`,{style:C.muted},t.diffTruncated):null);
+  const color=line=>line.startsWith(`+`)&&!line.startsWith(`+++`)?`var(--as-ok)`:line.startsWith(`-`)&&!line.startsWith(`---`)?`var(--as-danger)`:line.startsWith(`@@`)?`var(--as-accent)`:`inherit`;
+  return h(`div`,{'data-testid':`git-diff`,style:{padding:`6px 8px 8px`}},
+    h(`pre`,{className:`as-mono`,style:{margin:0,padding:`8px`,overflow:`auto`,border:`1px solid var(--as-soft)`,borderRadius:`6px`,maxHeight:`300px`}},
+      text.length===0?h(`span`,{className:`as-muted`},`—`):text.split(`\n`).map((line,index)=>h(`div`,{key:index,style:{color:color(line),whiteSpace:`pre`}},line||` `))),
+    truncated?h(`div`,{className:`as-muted`},t.diffTruncated):null);
 }
 
 // One workspace's repository on its host: what changed, staging, committing, branches and recent history.
@@ -308,53 +425,58 @@ function GitPanel({t,workspace}) {
   const status=data.status;
   const staged=status?.entries?.filter(entry=>entry.staged)??[],unstaged=status?.entries?.filter(entry=>entry.unstaged)??[];
   const identity=author.name.trim()&&author.email.trim()?{name:author.name.trim(),email:author.email.trim()}:undefined;
-  const row=(entry,isStaged)=>h(`div`,{key:`${isStaged?`s`:`u`}:${entry.path}`,'data-testid':`git-change`,'data-path':entry.path,'data-staged':String(isStaged)},
-    h(`div`,{style:{...C.row,gap:`6px`}},
-      h(`span`,{style:{color:KIND_COLOR[entry.kind]??`inherit`,fontFamily:`monospace`,width:`14px`},title:entry.kind},KIND_LETTER[entry.kind]??`?`),
-      h(`code`,{style:{flex:`1 1 160px`,overflowWrap:`anywhere`}},entry.orig?`${entry.orig} → ${entry.path}`:entry.path),
-      entry.path.endsWith(`/`)?null:h(Button,{label:diff?.path===entry.path&&diff.staged===isStaged?t.hideDiff:t.diff,onClick:()=>showDiff(entry,isStaged),testId:`git-diff-button`}),
-      isStaged
-        ?h(Button,{label:t.unstage,disabled:busy,onClick:()=>act(`unstage`,{paths:[entry.path]}),testId:`git-unstage`})
-        :h(Button,{label:t.stage,disabled:busy,onClick:()=>act(`stage`,{paths:[entry.path]}),testId:`git-stage`}),
-      isStaged?null:h(Button,{label:t.discard,disabled:busy,onClick:()=>{if(globalThis.confirm(t.confirmDiscard)) act(`discard`,{paths:[entry.path],confirm:true},()=>setDiff(null));},testId:`git-discard`})),
-    diff?.path===entry.path && diff.staged===isStaged?(diff.loading?h(`div`,{style:C.muted},t.loading):h(DiffText,{text:diff.text,truncated:diff.truncated,t})):null);
-  const body=!data.loaded?h(`div`,{style:C.muted},t.loading)
-    :!status?.repository?h(`div`,{style:C.row},h(`span`,{style:C.muted},t.notRepo),h(Button,{label:t.gitInit,disabled:busy,onClick:()=>act(`init`),testId:`git-init`}))
+  const row=(entry,isStaged)=>{
+    const open=diff?.path===entry.path && diff.staged===isStaged;
+    const shown=entry.orig?`${entry.orig} → ${entry.path}`:entry.path;
+    return h(`div`,{key:`${isStaged?`s`:`u`}:${entry.path}`,'data-testid':`git-change`,'data-path':entry.path,'data-staged':String(isStaged)},
+      h(`div`,{className:`as-list-row as-row-wrap`},
+        h(`span`,{className:`as-kind`,style:{color:KIND_TONE[entry.kind]},title:entry.kind},KIND_LETTER[entry.kind]??`?`),
+        h(`code`,{className:`as-name as-mono`,title:shown},shown),
+        entry.path.endsWith(`/`)?null:h(Button,{label:open?t.hideDiff:t.diff,small:true,variant:`ghost`,pressed:open,onClick:()=>showDiff(entry,isStaged),testId:`git-diff-button`}),
+        isStaged
+          ?h(Button,{label:t.unstage,small:true,disabled:busy,onClick:()=>act(`unstage`,{paths:[entry.path]}),testId:`git-unstage`})
+          :h(Button,{label:t.stage,small:true,disabled:busy,onClick:()=>act(`stage`,{paths:[entry.path]}),testId:`git-stage`}),
+        isStaged?null:h(Button,{label:t.discard,small:true,variant:`danger`,disabled:busy,onClick:()=>{if(globalThis.confirm(t.confirmDiscard)) act(`discard`,{paths:[entry.path],confirm:true},()=>setDiff(null));},testId:`git-discard`})),
+      open?(diff.loading?h(`div`,{className:`as-muted`,style:{padding:`6px 10px`}},t.loading):h(DiffText,{text:diff.text,truncated:diff.truncated,t})):null);
+  };
+  const group=(title,list,isStaged,allLabel,allAction,allTestId)=>h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+    h(`div`,{className:`as-head`},h(`strong`,null,title),h(`span`,{className:`as-count`},String(list.length)),h(`span`,{className:`as-grow`}),
+      list.length?h(Button,{label:allLabel,small:true,variant:`ghost`,disabled:busy,onClick:allAction,testId:allTestId}):null),
+    list.length===0?h(`div`,{className:`as-muted`},t.nothingChanged):h(`div`,{className:`as-scroll`},list.map(entry=>row(entry,isStaged))));
+  const body=!data.loaded?h(`div`,{className:`as-muted`},t.loading)
+    :!status?.repository?h(`div`,{className:`as-head`},h(`span`,{className:`as-muted`},t.notRepo),h(Button,{label:t.gitInit,disabled:busy,onClick:()=>act(`init`),testId:`git-init`}))
     :h(React.Fragment,null,
-      h(`div`,{style:C.row,'data-testid':`git-branch-bar`},
-        h(`span`,{style:C.muted},t.branch),
-        h(`select`,{style:C.input,value:status.branch.detached?``:status.branch.head??``,disabled:busy,'data-testid':`git-switch`,
+      h(`div`,{className:`as-head`,'data-testid':`git-branch-bar`},
+        h(`span`,{className:`as-muted`},t.branch),
+        h(`select`,{className:`as-input`,value:status.branch.detached?``:status.branch.head??``,disabled:busy,'data-testid':`git-switch`,
           onChange:event=>event.target.value&&act(`switch`,{branch:event.target.value})},
           status.branch.detached?h(`option`,{value:``},`(detached)`):null,
           ...data.branches.filter(branch=>!branch.remote).map(branch=>h(`option`,{key:branch.name,value:branch.name},branch.name))),
-        status.branch.upstream?h(`span`,{style:C.muted},`${status.branch.upstream} ↑${status.branch.ahead} ↓${status.branch.behind}`):null,
-        h(`span`,{style:{flex:1}}),
-        h(TextInput,{value:newBranch,onChange:setNewBranch,testId:`git-new-branch`,placeholder:t.newBranch}),
-        h(Button,{label:t.createBranch,disabled:busy||!newBranch.trim(),onClick:()=>act(`switch`,{branch:newBranch.trim(),create:true},()=>setNewBranch(``)),testId:`git-create-branch`})),
-      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-        h(`div`,{style:C.row},h(`strong`,null,t.stagedChanges),
-          staged.length?h(Button,{label:t.unstageAll,disabled:busy,onClick:()=>act(`unstage`,{paths:staged.map(entry=>entry.path)}),testId:`git-unstage-all`}):null),
-        staged.length===0?h(`div`,{style:C.muted},t.nothingChanged):staged.map(entry=>row(entry,true)),
-        h(`div`,{style:C.row},h(`strong`,null,t.changes),
-          unstaged.length?h(Button,{label:t.stageAll,disabled:busy,onClick:()=>act(`stage`,{paths:unstaged.map(entry=>entry.path)}),testId:`git-stage-all`}):null),
-        unstaged.length===0?h(`div`,{style:C.muted},t.nothingChanged):unstaged.map(entry=>row(entry,false))),
-      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-        h(`textarea`,{style:{...C.input,minHeight:`56px`,resize:`vertical`},value:message,placeholder:t.commitMessage,'data-testid':`git-message`,onChange:event=>setMessage(event.target.value)}),
-        h(`details`,null,h(`summary`,{style:C.muted},t.author),
-          h(`div`,{style:{...C.row,marginTop:`6px`}},
+        status.branch.upstream?h(`span`,{className:`as-muted`},`${status.branch.upstream} ↑${status.branch.ahead} ↓${status.branch.behind}`):null,
+        h(`span`,{className:`as-grow`}),
+        h(`div`,{className:`as-actions as-branch-new`},
+          h(TextInput,{value:newBranch,onChange:setNewBranch,testId:`git-new-branch`,placeholder:t.newBranch}),
+          h(Button,{label:t.createBranch,small:true,disabled:busy||!newBranch.trim(),onClick:()=>act(`switch`,{branch:newBranch.trim(),create:true},()=>setNewBranch(``)),testId:`git-create-branch`}))),
+      group(t.stagedChanges,staged,true,t.unstageAll,()=>act(`unstage`,{paths:staged.map(entry=>entry.path)}),`git-unstage-all`),
+      group(t.changes,unstaged,false,t.stageAll,()=>act(`stage`,{paths:unstaged.map(entry=>entry.path)}),`git-stage-all`),
+      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`}},
+        h(`textarea`,{className:`as-input`,style:{minHeight:`56px`},value:message,placeholder:t.commitMessage,'data-testid':`git-message`,onChange:event=>setMessage(event.target.value)}),
+        h(`details`,null,h(`summary`,{className:`as-muted`,style:{cursor:`pointer`}},t.author),
+          h(`div`,{className:`as-form`,style:{marginTop:`8px`}},
             h(TextInput,{value:author.name,onChange:value=>setAuthor(current=>({...current,name:value})),testId:`git-author-name`,placeholder:t.authorName}),
             h(TextInput,{value:author.email,onChange:value=>setAuthor(current=>({...current,email:value})),testId:`git-author-email`,placeholder:t.authorEmail}))),
-        h(`div`,{style:C.row},
-          h(`label`,{style:{...C.muted,display:`flex`,gap:`6px`,alignItems:`center`}},h(`input`,{type:`checkbox`,checked:amend,onChange:event=>setAmend(event.target.checked),'data-testid':`git-amend`}),t.amend),
-          h(`span`,{style:{flex:1}}),
-          h(Button,{label:t.commit,disabled:busy||!message.trim()||(!amend&&staged.length===0),testId:`git-commit`,
+        h(`div`,{className:`as-head`},
+          h(`label`,{className:`as-muted`,style:{display:`flex`,gap:`6px`,alignItems:`center`}},h(`input`,{type:`checkbox`,checked:amend,onChange:event=>setAmend(event.target.checked),'data-testid':`git-amend`}),t.amend),
+          h(`span`,{className:`as-grow`}),
+          h(Button,{label:t.commit,variant:`primary`,disabled:busy||!message.trim()||(!amend&&staged.length===0),testId:`git-commit`,
             onClick:()=>act(`commit`,{message,amend,...(identity?{identity}:{})},()=>{setMessage(``);setAmend(false);setDiff(null);})}))),
-      data.log.length?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`4px`}},h(`strong`,null,t.recent),
-        data.log.map(commit=>h(`div`,{key:commit.hash,style:{...C.row,gap:`8px`,fontSize:`13px`},'data-testid':`git-log-entry`},
-          h(`code`,{style:C.muted},commit.short),h(`span`,{style:{flex:`1 1 200px`,overflowWrap:`anywhere`}},commit.subject),
-          h(`span`,{style:C.muted},`${commit.author} · ${commit.date.slice(0,10)}`)))):null);
-  return h(`div`,{style:{...C.section,gap:`10px`},'data-testid':`git-panel`},
-    error?h(`div`,{style:C.error,role:`alert`,'data-testid':`git-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
+      data.log.length?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
+        h(`div`,{className:`as-head`},h(`strong`,null,t.recent),h(`span`,{className:`as-count`},String(data.log.length))),
+        h(`div`,{className:`as-scroll`,style:{maxHeight:`220px`}},data.log.map(commit=>h(`div`,{key:commit.hash,className:`as-list-row`,style:{minHeight:`30px`},'data-testid':`git-log-entry`},
+          h(`code`,{className:`as-mono`,style:{color:`var(--as-muted)`}},commit.short),h(`span`,{className:`as-name`,title:commit.subject},commit.subject),
+          h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},`${commit.author} · ${commit.date.slice(0,10)}`))))):null);
+  return h(`div`,{className:`as-card`,style:{background:`transparent`},'data-testid':`git-panel`},
+    error?h(`div`,{className:`as-note`,'data-tone':`bad`,role:`alert`,'data-testid':`git-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
     body);
 }
 
@@ -408,12 +530,15 @@ async function uploadFile(workspaceId,directory,file,progress,cancelled,confirmR
   }
 }
 
+
 function FilesPanel({t,workspace}) {
   const id=workspace.workspace_id;
   const [path,setPath]=useState(``);
   const [listing,setListing]=useState(null);
   const [error,setError]=useState(null);
   const [jobs,setJobs]=useState([]);
+  const [hidden,setHidden]=useState(false);
+  const [filter,setFilter]=useState(``);
   const alive=useRef(true),cancels=useRef(new Map()),counter=useRef(0),picker=useRef(null),current=useRef(path);
   current.current=path;
   const load=useCallback(async()=>{
@@ -424,7 +549,7 @@ function FilesPanel({t,workspace}) {
     } catch(failure) {if(alive.current && current.current===at) {setError(failure);setListing(null);}}
   },[id]);
   useEffect(()=>{
-    alive.current=true;setListing(null);load();
+    alive.current=true;setListing(null);setFilter(``);load();
     const timer=setInterval(load,5000);
     return ()=>{alive.current=false;clearInterval(timer);};
   },[load,path]);
@@ -447,49 +572,72 @@ function FilesPanel({t,workspace}) {
     for(const file of files) await start(`upload`,file.name,(key,progress,cancelled)=>uploadFile(id,directory,file,progress,cancelled,name=>globalThis.confirm(t.confirmReplace(name))));
     if(alive.current) load();
   };
-  const entries=listing?.entries??[];
+  const all=listing?.entries??[];
+  const dotted=all.filter(entry=>entry.name.startsWith(`.`)).length;
+  const needle=filter.trim().toLowerCase();
+  const entries=all.filter(entry=>(hidden||!entry.name.startsWith(`.`))&&(!needle||entry.name.toLowerCase().includes(needle)));
   const segments=path?path.split(`/`):[];
-  const job=entry=>h(`div`,{key:entry.key,style:{...C.row,gap:`8px`,fontSize:`13px`},'data-testid':`file-job`,'data-name':entry.name,'data-state':entry.state},
-    h(`span`,null,`${entry.kind===`upload`?t.uploading:t.downloading}: ${entry.name}`),
-    entry.state===`running`?h(`span`,{style:C.muted},entry.total?`${Math.floor(entry.done*100/entry.total)}% (${humanSize(entry.done)} / ${humanSize(entry.total)})`:`…`)
-      :h(`span`,{style:entry.state===`failed`?C.error:C.muted},entry.state===`done`?t.done:entry.state===`cancelled`?t.cancelled:`${t.failed}: ${entry.error}`),
-    entry.state===`running`?h(Button,{label:t.cancel,onClick:()=>cancels.current.set(entry.key,true),testId:`file-job-cancel`}):null);
-  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`files-panel`},
-    error?h(`div`,{style:C.error,role:`alert`,'data-testid':`files-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
-    h(`div`,{style:C.row},
-      h(Button,{label:t.up,disabled:!path,onClick:()=>setPath(segments.slice(0,-1).join(`/`)),testId:`file-up`}),
-      h(`code`,{'data-testid':`file-path`,style:{flex:`1 1 120px`,overflowWrap:`anywhere`}},`/${path}`),
+  const finished=jobs.filter(entry=>entry.state!==`running`).length;
+  const job=entry=>{
+    const percent=entry.total?Math.floor(entry.done*100/entry.total):0;
+    return h(`div`,{key:entry.key,className:`as-head`,style:{fontSize:`13px`},'data-testid':`file-job`,'data-name':entry.name,'data-state':entry.state},
+      h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},`${entry.kind===`upload`?t.uploading:t.downloading}`),
+      h(`span`,{className:`as-title`,style:{fontWeight:500}},entry.name),
+      entry.state===`running`?h(React.Fragment,null,
+          h(`span`,{className:`as-bar`},h(`i`,{style:{width:`${percent}%`}})),
+          h(`span`,{className:`as-muted`},entry.total?`${percent}% · ${humanSize(entry.done)} / ${humanSize(entry.total)}`:`…`),
+          h(Button,{label:t.cancel,small:true,onClick:()=>cancels.current.set(entry.key,true),testId:`file-job-cancel`}))
+        :h(`span`,{className:`as-chip`,'data-tone':entry.state===`done`?`ok`:entry.state===`failed`?`warn`:undefined,style:entry.state===`failed`?{whiteSpace:`normal`}:undefined},
+          entry.state===`done`?t.done:entry.state===`cancelled`?t.cancelled:`${t.failed}: ${entry.error}`));
+  };
+  return h(`div`,{className:`as-card`,style:{background:`transparent`},'data-testid':`files-panel`},
+    error?h(`div`,{className:`as-note`,'data-tone':`bad`,role:`alert`,'data-testid':`files-error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
+    h(`div`,{className:`as-head`},
+      h(Button,{label:`↑ ${t.up}`,small:true,disabled:!path,onClick:()=>setPath(segments.slice(0,-1).join(`/`)),testId:`file-up`}),
+      h(`code`,{className:`as-mono as-grow`,'data-testid':`file-path`},`/${path}`),
+      dotted>0?h(Button,{label:`${t.hiddenFiles} (${dotted})`,small:true,variant:`ghost`,pressed:hidden,onClick:()=>setHidden(current=>!current),testId:`file-hidden`}):null,
       h(`input`,{type:`file`,multiple:true,ref:picker,onChange:onFiles,'data-testid':`file-upload`,style:{display:`none`}}),
-      h(Button,{label:t.upload,onClick:()=>picker.current?.click(),testId:`file-upload-button`})),
-    listing===null&&!error?h(`div`,{style:C.muted},t.loading):null,
-    listing&&entries.length===0?h(`div`,{style:C.muted},t.emptyFolder):null,
-    ...entries.map(entry=>h(`div`,{key:entry.name,style:{...C.row,gap:`8px`},'data-testid':`file-entry`,'data-name':entry.name,'data-type':entry.type},
-      entry.type===`directory`?h(`button`,{style:{...C.button,border:`none`,padding:`2px 0`,textDecoration:`underline`},onClick:()=>setPath(relative(path,entry.name)),'data-testid':`file-open`},`${entry.name}/`)
-        :h(`span`,{style:{flex:`1 1 160px`,overflowWrap:`anywhere`,...(entry.type===`other`?{color:`var(--dsw-alias-label-tertiary, rgba(128,128,128,.9))`}:{})},title:entry.type===`other`?t.linkOut:undefined},entry.name),
-      entry.type===`file`?h(`span`,{style:C.muted},humanSize(entry.size??0)):null,
-      entry.type===`file`?h(Button,{label:t.download,onClick:()=>start(`download`,entry.name,(key,progress,cancelled)=>downloadFile(id,relative(path,entry.name),entry.name,progress,cancelled)),testId:`file-download`}):null)),
-    listing?.truncated?h(`div`,{style:C.muted},t.listTruncated):null,
-    ...jobs.map(job));
+      h(Button,{label:t.upload,small:true,variant:`primary`,onClick:()=>picker.current?.click(),testId:`file-upload-button`})),
+    all.length>12?h(TextInput,{value:filter,onChange:setFilter,testId:`file-filter`,placeholder:t.filterByName}):null,
+    listing===null&&!error?h(`div`,{className:`as-muted`},t.loading):null,
+    listing&&all.length===0?h(`div`,{className:`as-muted`},t.emptyFolder):null,
+    listing&&all.length>0&&entries.length===0?h(`div`,{className:`as-muted`},t.noMatches):null,
+    entries.length>0?h(`div`,{className:`as-scroll`},...entries.map(entry=>h(`div`,{key:entry.name,className:`as-list-row`,'data-testid':`file-entry`,'data-name':entry.name,'data-type':entry.type},
+      h(`span`,{style:{color:entry.type===`directory`?`var(--as-accent)`:`var(--as-muted)`,display:`inline-flex`}},h(Icon,{d:entry.type===`directory`?FOLDER:FILE})),
+      entry.type===`directory`?h(`button`,{type:`button`,className:`as-linkbtn as-name`,title:entry.name,onClick:()=>setPath(relative(path,entry.name)),'data-testid':`file-open`},`${entry.name}/`)
+        :h(`span`,{className:`as-name`,style:entry.type===`other`?{color:`var(--as-muted)`}:undefined,title:entry.type===`other`?t.linkOut:entry.name},entry.name),
+      entry.type===`file`?h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},humanSize(entry.size??0)):null,
+      entry.type===`file`?h(Button,{label:t.download,small:true,variant:`ghost`,onClick:()=>start(`download`,entry.name,(key,progress,cancelled)=>downloadFile(id,relative(path,entry.name),entry.name,progress,cancelled)),testId:`file-download`}):null))):null,
+    listing?.truncated?h(`div`,{className:`as-muted`},t.listTruncated):null,
+    jobs.length>0?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},...jobs.map(job),
+      finished>0?h(`div`,null,h(Button,{label:t.clearFinished,small:true,variant:`ghost`,onClick:()=>setJobs(list=>list.filter(entry=>entry.state===`running`)),testId:`file-jobs-clear`})):null):null);
 }
 
 function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
-  const [showGit,setShowGit]=useState(false);
-  const [showFiles,setShowFiles]=useState(false);
+  const [view,setView]=useState(null);
   const state=workspace.connection?.state??`disconnected`,code=workspace.connection?.code;
+  const connected=state===`connected`;
   const key=name=>`${name}:${workspace.workspace_id}`;
   const hint=t.hint[code]??(state===`suspended`?t.hint.suspended:null);
-  return h(`div`,{style:{...C.section,gap:`6px`},'data-testid':`workspace`,'data-workspace':workspace.name},
-    h(`div`,{style:C.row},
-      h(`strong`,null,workspace.name),h(Badge,{state,label:`${t.state[state]??state}${code?` (${code})`:``}`}),
-      h(`span`,{style:C.muted},`${hostName??workspace.host_id}:${workspace.remote_root}`),
-      h(`span`,{style:{flex:1}}),
-      h(Button,{label:t.files,disabled:state!==`connected`,onClick:()=>setShowFiles(current=>!current),testId:`files-toggle`}),
-      h(Button,{label:t.git,disabled:state!==`connected`,onClick:()=>setShowGit(current=>!current),testId:`git-toggle`}),
-      h(Button,{label:t.reconnect,disabled:busy===key(`reconnect`)||state===`connecting`,onClick:()=>run(key(`reconnect`),async()=>{await call(`workspace.reconnect`,{workspace_id:workspace.workspace_id});await onDone();}),testId:`workspace-reconnect`}),
-      h(Button,{label:t.remove,disabled:busy===key(`remove`),onClick:()=>{if(globalThis.confirm(t.confirmRemoveWorkspace)) run(key(`remove`),async()=>{await call(`workspace.remove`,{workspace_id:workspace.workspace_id});await onDone();});},testId:`workspace-remove`})),
-    hint?h(`div`,{style:C.muted},hint):null,
-    showFiles&&state===`connected`?h(FilesPanel,{t,workspace}):null,
-    showGit&&state===`connected`?h(GitPanel,{t,workspace}):null);
+  const toggle=name=>setView(current=>current===name?null:name);
+  const reconnect={label:t.reconnect,testId:`workspace-reconnect`,disabled:busy===key(`reconnect`)||state===`connecting`,
+    onClick:()=>run(key(`reconnect`),async()=>{await call(`workspace.reconnect`,{workspace_id:workspace.workspace_id});await onDone();})};
+  const remove={label:t.remove,danger:true,testId:`workspace-remove`,disabled:busy===key(`remove`),
+    onClick:()=>{if(globalThis.confirm(t.confirmRemoveWorkspace)) run(key(`remove`),async()=>{await call(`workspace.remove`,{workspace_id:workspace.workspace_id});await onDone();});}};
+  const where=`${hostName??workspace.host_id}:${workspace.remote_root}`;
+  return h(`div`,{className:`as-card`,'data-tone':state===`suspended`?`bad`:undefined,'data-testid':`workspace`,'data-workspace':workspace.name},
+    h(`div`,{className:`as-head`},
+      h(`span`,{className:`as-title`},workspace.name),h(Badge,{state,label:`${t.state[state]??state}${code?` (${code})`:``}`}),
+      h(`span`,{className:`as-sub as-grow`,title:where},where),
+      h(`div`,{className:`as-actions`},
+        connected?h(`div`,{className:`as-seg`,role:`group`},
+          h(Button,{label:t.files,pressed:view===`files`,onClick:()=>toggle(`files`),testId:`files-toggle`}),
+          h(Button,{label:t.git,pressed:view===`git`,onClick:()=>toggle(`git`),testId:`git-toggle`}))
+        :h(Button,{label:reconnect.label,variant:`primary`,disabled:reconnect.disabled,onClick:reconnect.onClick,testId:reconnect.testId}),
+        h(Menu,{label:t.moreActions,testId:`workspace-menu`,items:connected?[reconnect,remove]:[remove]}))),
+    hint?h(`div`,{className:`as-note`,'data-tone':`warn`},hint):null,
+    view===`files`&&connected?h(FilesPanel,{t,workspace}):null,
+    view===`git`&&connected?h(GitPanel,{t,workspace}):null);
 }
 
 const joinPath=(base,name)=>base===`/`?`/${name}`:`${base}/${name}`;
@@ -497,26 +645,26 @@ const joinPath=(base,name)=>base===`/`?`/${name}`:`${base}/${name}`;
 // Choosing a directory on the host: a listing of sub-directories read from the machine itself.
 function DirectoryPicker({t,picker,browse,use,close}) {
   const entries=picker.entries??[];
-  return h(`div`,{style:{...C.section,gap:`8px`},'data-testid':`directory-picker`},
-    h(`div`,{style:C.row},
-      h(`code`,{style:{overflowWrap:`anywhere`,flex:`1 1 200px`},'data-testid':`picker-path`},picker.path??`…`),
-      h(Button,{label:t.up,disabled:picker.loading||!picker.parent,onClick:()=>browse(picker.parent),testId:`picker-up`}),
-      h(Button,{label:t.home,disabled:picker.loading,onClick:()=>browse(picker.home),testId:`picker-home`})),
-    h(`label`,{style:{...C.muted,display:`flex`,gap:`6px`,alignItems:`center`}},
+  return h(`div`,{className:`as-card`,style:{background:`transparent`},'data-testid':`directory-picker`},
+    h(`div`,{className:`as-head`},
+      h(`code`,{className:`as-mono as-grow`,'data-testid':`picker-path`},picker.path??`…`),
+      h(Button,{label:`↑ ${t.up}`,small:true,disabled:picker.loading||!picker.parent,onClick:()=>browse(picker.parent),testId:`picker-up`}),
+      h(Button,{label:t.home,small:true,disabled:picker.loading,onClick:()=>browse(picker.home),testId:`picker-home`})),
+    h(`label`,{className:`as-muted`,style:{display:`flex`,gap:`6px`,alignItems:`center`}},
       h(`input`,{type:`checkbox`,checked:picker.hidden,onChange:event=>browse(picker.path,event.target.checked),'data-testid':`picker-hidden`}),t.showHidden),
-    picker.error?h(`div`,{style:C.error,role:`alert`,'data-testid':`picker-error`},`${picker.error.code?`${picker.error.code}: `:``}${picker.error.message}`):null,
-    h(`div`,{style:{display:`flex`,flexDirection:`column`,maxHeight:`240px`,overflowY:`auto`,border:`1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))`,borderRadius:`6px`}},
-      picker.loading&&entries.length===0?h(`div`,{style:{...C.muted,padding:`8px`}},t.loading)
-        :entries.length===0&&!picker.error?h(`div`,{style:{...C.muted,padding:`8px`}},t.noSubdirectories)
-        :entries.map(name=>h(`button`,{key:name,type:`button`,style:{...C.button,border:`0`,borderRadius:`0`,textAlign:`left`,padding:`6px 10px`},'data-testid':`dir-entry`,'data-name':name,
-          disabled:picker.loading,onClick:()=>browse(joinPath(picker.path,name))},`${name}/`))),
-    picker.truncated?h(`div`,{style:C.muted},t.truncated):null,
-    h(`div`,{style:C.row},
-      h(Button,{label:t.useDirectory,disabled:!picker.path||picker.loading,onClick:()=>use(picker.path),testId:`picker-use`}),
+    picker.error?h(`div`,{className:`as-note`,'data-tone':`bad`,role:`alert`,'data-testid':`picker-error`},`${picker.error.code?`${picker.error.code}: `:``}${picker.error.message}`):null,
+    h(`div`,{className:`as-scroll`,style:{maxHeight:`240px`}},
+      picker.loading&&entries.length===0?h(`div`,{className:`as-muted`,style:{padding:`8px`}},t.loading)
+        :entries.length===0&&!picker.error?h(`div`,{className:`as-muted`,style:{padding:`8px`}},t.noSubdirectories)
+        :entries.map(name=>h(`button`,{key:name,type:`button`,className:`as-list-row as-menu-item`,style:{width:`100%`,borderRadius:0},'data-testid':`dir-entry`,'data-name':name,
+          disabled:picker.loading,onClick:()=>browse(joinPath(picker.path,name))},h(`span`,{style:{color:`var(--as-accent)`,display:`inline-flex`}},h(Icon,{d:FOLDER})),h(`span`,{className:`as-name`},`${name}/`)))),
+    picker.truncated?h(`div`,{className:`as-muted`},t.truncated):null,
+    h(`div`,{className:`as-actions`},
+      h(Button,{label:t.useDirectory,variant:`primary`,disabled:!picker.path||picker.loading,onClick:()=>use(picker.path),testId:`picker-use`}),
       h(Button,{label:t.close,onClick:close,testId:`picker-close`})));
 }
 
-function AddWorkspace({t,hosts,run,busy,onDone}) {
+function AddWorkspace({t,hosts,run,busy,onDone,onClose}) {
   const ready=hosts.filter(host=>host.state===`ready`);
   const [form,setForm]=useState({host_id:``,root:``,name:``});
   const [picker,setPicker]=useState(null);
@@ -537,18 +685,72 @@ function AddWorkspace({t,hosts,run,busy,onDone}) {
     setForm(current=>({...current,root:path,name:current.name||path.split(`/`).filter(Boolean).pop()||`root`}));
     setPicker(null);
   };
-  return h(`div`,{style:C.section,'data-testid':`add-workspace`},
-    h(`strong`,null,t.addWorkspace),
-    ready.length===0?h(`div`,{style:C.muted},t.noReadyHost):h(`div`,{style:C.row},
-      h(Field,{label:t.host},h(`select`,{style:C.input,value:hostId,onChange:event=>{set(`host_id`)(event.target.value);setPicker(null);},'data-testid':`workspace-host`},
+  return h(`div`,{className:`as-card`,'data-testid':`add-workspace`},
+    h(`div`,{className:`as-head`},h(`strong`,{className:`as-title as-grow`},t.addWorkspace),h(Button,{label:t.cancel,variant:`ghost`,small:true,onClick:onClose,testId:`add-workspace-close`})),
+    ready.length===0?h(`div`,{className:`as-muted`},t.noReadyHost):h(`div`,{className:`as-form`},
+      h(Field,{label:t.host},h(`select`,{className:`as-input`,value:hostId,onChange:event=>{set(`host_id`)(event.target.value);setPicker(null);},'data-testid':`workspace-host`},
         ...ready.map(host=>h(`option`,{key:host.host_id,value:host.host_id},host.name)))),
-      h(Field,{label:t.root,wide:true},h(`div`,{style:{display:`flex`,gap:`6px`}},
-        h(`div`,{style:{flex:1,display:`flex`}},h(TextInput,{value:form.root,onChange:set(`root`),testId:`workspace-root`,placeholder:`/home/me/project`})),
+      h(Field,{label:t.root,wide:true},h(`div`,{className:`as-actions`,style:{flexWrap:`nowrap`}},
+        h(TextInput,{value:form.root,onChange:set(`root`),testId:`workspace-root`,placeholder:`/home/me/project`}),
         h(Button,{label:t.browse,disabled:!hostId,onClick:()=>browse(form.root.trim().startsWith(`/`)?form.root.trim():undefined),testId:`workspace-browse`}))),
-      h(Field,{label:t.workspaceName},h(TextInput,{value:form.name,onChange:set(`name`),testId:`workspace-name`})),
-      h(Button,{label:pending?t.opening:t.open,disabled:pending||!hostId||!form.root.trim()||!form.name.trim(),testId:`workspace-open`,
-        onClick:()=>run(`open`,async()=>{await call(`workspace.create`,{host_id:hostId,root:form.root.trim(),name:form.name.trim()});setForm({host_id:hostId,root:``,name:``});setPicker(null);await onDone();})})),
-    picker?h(DirectoryPicker,{t,picker,browse,use:choose,close:()=>setPicker(null)}):null);
+      picker?h(`div`,{className:`as-wide`},h(DirectoryPicker,{t,picker,browse,use:choose,close:()=>setPicker(null)})):null,
+      h(Field,{label:t.workspaceName},h(TextInput,{value:form.name,onChange:set(`name`),testId:`workspace-name`}))),
+    ready.length===0?null:h(`div`,{className:`as-actions`},
+      h(Button,{label:pending?t.opening:t.open,variant:`primary`,disabled:pending||!hostId||!form.root.trim()||!form.name.trim(),testId:`workspace-open`,
+        onClick:()=>run(`open`,async()=>{await call(`workspace.create`,{host_id:hostId,root:form.root.trim(),name:form.name.trim()});setForm({host_id:hostId,root:``,name:``});setPicker(null);await onDone();onClose();})})));
+}
+
+// ---------------------------------------------------------------------------------------------------- the page
+const TABS=[`workspaces`,`hosts`,`profiles`];
+const remembered={
+  get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch {return null;}},
+  set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch { /* storage blocked: the tab is simply not remembered */ }},
+};
+
+function Empty({text,children}) {
+  return h(`div`,{className:`as-empty`},h(`div`,null,text),children);
+}
+function SectionHead({title,count,children}) {
+  return h(`div`,{className:`as-section-head`},h(`h3`,null,title),count===undefined?null:h(`span`,{className:`as-count`},String(count)),h(`span`,{className:`as-grow`}),children);
+}
+
+function WorkspacesTab({t,data,hostName,run,busy,load,go}) {
+  const [adding,setAdding]=useState(false);
+  const ready=data.hosts.some(host=>host.state===`ready`);
+  const open=h(Button,{label:t.openDirectory,variant:`primary`,onClick:()=>setAdding(true),testId:`add-workspace-open`});
+  const empty=data.loaded&&data.workspaces.length===0;
+  return h(`div`,{className:`as-section`},
+    h(SectionHead,{title:t.workspaces,count:data.workspaces.length},adding||empty?null:open),
+    adding?h(AddWorkspace,{t,hosts:data.hosts,run,busy,onDone:load,onClose:()=>setAdding(false)}):null,
+    !data.loaded?h(`div`,{className:`as-muted`},t.loading)
+      :empty?(adding?null:h(Empty,{text:ready?t.noWorkspaces:t.noReadyHost},ready?open:h(Button,{label:t.goHosts,variant:`primary`,onClick:()=>go(`hosts`),testId:`go-hosts`})))
+      :data.workspaces.map(workspace=>h(WorkspaceRow,{key:workspace.workspace_id,t,workspace,hostName:hostName(workspace.host_id),run,busy,onDone:load})));
+}
+
+function HostsTab({t,data,run,busy,load}) {
+  const [adding,setAdding]=useState(false);
+  const open=h(Button,{label:t.registerHost,variant:`primary`,onClick:()=>setAdding(true),testId:`register-host-open`});
+  const empty=data.loaded&&data.hosts.length===0;
+  return h(`div`,{className:`as-section`},
+    h(SectionHead,{title:t.hosts,count:data.hosts.length},adding||empty?null:open),
+    adding?h(RegisterHost,{t,run,busy,onDone:load,onClose:()=>setAdding(false)}):null,
+    !data.loaded?h(`div`,{className:`as-muted`},t.loading)
+      :empty?(adding?null:h(Empty,{text:t.noHosts},open))
+      :data.hosts.map(host=>h(HostRow,{key:host.host_id,t,host,workspaces:data.workspaces,profiles:data.profiles,run,busy,onDone:load})));
+}
+
+function ProfilesTab({t,data,hostName,run,busy,load}) {
+  const [adding,setAdding]=useState(false);
+  const open=h(Button,{label:t.newProfile,variant:`primary`,onClick:()=>setAdding(true),testId:`new-profile-open`});
+  const empty=data.loaded&&data.profiles.length===0;
+  return h(`div`,{className:`as-section`},
+    h(SectionHead,{title:t.profiles,count:data.profiles.length},
+      h(`div`,{className:`as-actions`},h(ProfileDocuments,{t,run,busy,onDone:load}),adding?null:open)),
+    h(`div`,{className:`as-muted`},t.profilesHint),
+    adding?h(NewProfile,{t,run,busy,onDone:load,onClose:()=>setAdding(false)}):null,
+    !data.loaded?h(`div`,{className:`as-muted`},t.loading)
+      :empty?(adding?null:h(Empty,{text:t.noProfiles}))
+      :data.profiles.map(profile=>h(ProfileRow,{key:profile.profile_id,t,profile,hostNames:hostName,run,busy,onDone:load})));
 }
 
 function Panel() {
@@ -556,6 +758,7 @@ function Panel() {
   const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],loaded:false});
   const [error,setError]=useState(null);
   const [busy,setBusy]=useState(null);
+  const [tab,setTab]=useState(()=>{const saved=remembered.get();return TABS.includes(saved)?saved:null;});
   const alive=useRef(true);
   const load=useCallback(async()=>{
     try {
@@ -570,6 +773,9 @@ function Panel() {
     const timer=setInterval(load,POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);};
   },[load]);
+  // Until the person has chosen a tab, open the one that has something in it; then stay put.
+  useEffect(()=>{if(data.loaded&&tab===null) setTab(data.workspaces.length>0?`workspaces`:`hosts`);},[data.loaded,tab]);
+  const go=name=>{setTab(name);remembered.set(name);};
   // One action at a time, with its failure shown where the user is looking.
   const run=useCallback(async(name,action)=>{
     setError(null);setBusy(name);
@@ -584,24 +790,31 @@ function Panel() {
     finally {if(alive.current) setBusy(null);}
   },[load]);
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
-  return h(`div`,{style:C.page,'data-testid':`agent-studio-panel`},
-    h(`h2`,{style:{margin:0,fontSize:`18px`}},t.title),
-    error?h(`div`,{style:C.error,role:`alert`,'data-testid':`error`},`${error.code?`${error.code}: `:``}${error.message}`):null,
-    h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
-      h(`strong`,null,t.hosts),
-      !data.loaded?h(`div`,{style:C.muted},t.loading):data.hosts.length===0?h(`div`,{style:C.muted},t.noHosts):
-        data.hosts.map(host=>h(HostRow,{key:host.host_id,t,host,workspaces:data.workspaces,profiles:data.profiles,run,busy,onDone:load})),
-      h(RegisterHost,{t,run,busy,onDone:load})),
-    h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
-      h(`strong`,null,t.profiles),h(`span`,{style:C.muted},t.profilesHint),
-      h(ProfileDocuments,{t,run,busy,onDone:load}),
-      data.loaded&&data.profiles.length===0?h(`div`,{style:C.muted},t.noProfiles):data.profiles.map(profile=>h(ProfileRow,{key:profile.profile_id,t,profile,hostNames:hostName,run,busy,onDone:load})),
-      h(NewProfile,{t,run,busy,onDone:load})),
-    h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
-      h(`strong`,null,t.workspaces),
-      data.loaded&&data.workspaces.length===0?h(`div`,{style:C.muted},t.noWorkspaces):
-        data.workspaces.map(workspace=>h(WorkspaceRow,{key:workspace.workspace_id,t,workspace,hostName:hostName(workspace.host_id),run,busy,onDone:load})),
-      h(AddWorkspace,{t,hosts:data.hosts,run,busy,onDone:load})));
+  const hostsReady=data.hosts.filter(host=>host.state===`ready`).length;
+  const connected=data.workspaces.filter(workspace=>workspace.connection?.state===`connected`).length;
+  const badHosts=data.hosts.filter(host=>host.state===`failed`||host.state===`suspended`).length;
+  const badWorkspaces=data.workspaces.filter(workspace=>[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
+  const attention=badHosts+badWorkspaces;
+  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length};
+  const shown=tab??`hosts`;
+  return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
+    h(`style`,null,CSS),
+    h(`div`,{className:`as-wrap`},
+      h(`div`,{className:`as-top`},
+        h(`h2`,{className:`as-h1`},t.title),
+        data.loaded?h(`div`,{className:`as-summary`,'data-testid':`summary`},
+          h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
+          h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
+          attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
+      error?h(`div`,{className:`as-banner`,role:`alert`},
+        h(`span`,{className:`as-grow`,'data-testid':`error`},`${error.code?`${error.code}: `:``}${error.message}`),
+        h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>setError(null),testId:`error-dismiss`})):null,
+      h(`div`,{className:`as-tabs`,role:`tablist`},
+        ...TABS.map(name=>h(`button`,{key:name,type:`button`,role:`tab`,className:`as-tab`,'aria-selected':String(shown===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
+          t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
+      shown===`workspaces`?h(WorkspacesTab,{t,data,hostName,run,busy,load,go})
+        :shown===`hosts`?h(HostsTab,{t,data,run,busy,load})
+        :h(ProfilesTab,{t,data,hostName,run,busy,load})));
 }
 
 function PanelIcon({size}) {

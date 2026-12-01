@@ -70,6 +70,7 @@ test('the management panel registers a host and opens a workspace on it, in a re
   const panel=page.getByTestId('agent-studio-panel');
   await panel.waitFor({timeout:15000});
   await page.getByText('No hosts yet').waitFor({timeout:10000});
+  await page.getByTestId('register-host-open').click();
 
   // Register: the helper is uploaded and verified, then the host reads ready.
   await page.getByTestId('host-name').fill('panel-host');
@@ -93,6 +94,8 @@ test('the management panel registers a host and opens a workspace on it, in a re
   assert.deepEqual((await dsh.rpc('host.list',{}))[0].tags,['edited','linux']);
 
   // Choose the directory by browsing the host instead of typing its path.
+  await page.getByTestId('tab-workspaces').click();
+  await page.getByTestId('add-workspace-open').click();
   mkdirSync(join(host.workspace,'.panel-hidden'),{recursive:true});
   await page.getByTestId('workspace-root').fill(host.workspace);
   await page.getByTestId('workspace-browse').click();
@@ -132,19 +135,26 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.getByText('panel-project',{exact:true}).first().waitFor({timeout:15000});
 
   // Reconnect is safe on a connected workspace and ends connected again.
+  await workspaceRow.getByTestId('workspace-menu').click();
   await workspaceRow.getByTestId('workspace-reconnect').click();
   await workspaceRow.locator('[data-state=connected]').waitFor({timeout:60000});
 
   // A host that still holds a workspace cannot be removed, and the page says why.
+  await page.getByTestId('tab-hosts').click();
+  await hostRow.getByTestId('host-menu').click();
   await hostRow.getByTestId('host-remove').click();
   await page.getByTestId('error').waitFor({timeout:10000});
   assert.match(await page.getByTestId('error').textContent(),/host-has-workspaces/);
   assert.equal((await dsh.rpc('host.list',{})).length,1);
 
   // Removal in order: the workspace, then the host.
+  await page.getByTestId('tab-workspaces').click();
+  await workspaceRow.getByTestId('workspace-menu').click();
   await workspaceRow.getByTestId('workspace-remove').click();
   await workspaceRow.waitFor({state:'detached',timeout:20000});
   assert.deepEqual(await dsh.rpc('workspace.list',{}),[]);
+  await page.getByTestId('tab-hosts').click();
+  await hostRow.getByTestId('host-menu').click();
   await hostRow.getByTestId('host-remove').click();
   await hostRow.waitFor({state:'detached',timeout:20000});
   assert.deepEqual(await dsh.rpc('host.list',{}),[]);
@@ -164,6 +174,7 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await page.mouse.click(26,25);
   await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
   await page.getByTestId('agent-studio-panel').waitFor({timeout:15000});
+  await page.getByTestId('register-host-open').click();
   // A host that is reachable but cannot run the helper (no Node at the given path) fails the same way
   // for the same reason on any machine, with no dependency on name resolution or the network.
   const fixtureHost=fixture.hosts[0];
@@ -180,9 +191,14 @@ test('the panel shows why a host could not be registered and offers a way forwar
     // Say what the page and the server each hold, so a slow or odd environment can be told apart from a bug.
     throw new Error(`${error.message.split('\n')[0]}\npage: ${JSON.stringify(await page.getByTestId('agent-studio-panel').innerText())}\nserver: ${JSON.stringify(await dsh.rpc('host.list',{}))}`);
   });
+  // The row says in words what went wrong and what to do; the code stays visible for support.
+  assert.match(await row.getByTestId('host-failure').textContent(),/Node\.js was not found/);
+  assert.equal(await row.getByTestId('host-error-code').textContent(),'node-missing');
+  assert.equal(await row.getByTestId('host-menu').count(),1,'a failed host offers Refresh and a menu, nothing that cannot work');
   const layout=await page.getByTestId('agent-studio-panel').evaluate(element=>({scroll:element.scrollWidth,client:element.clientWidth}));
   assert.ok(layout.scroll<=layout.client,`no horizontal scrolling on a phone (${JSON.stringify(layout)})`);
   // A failed registration can simply be removed.
+  await row.getByTestId('host-menu').click();
   await row.getByTestId('host-remove').click();
   await row.waitFor({state:'detached',timeout:20000});
   assert.deepEqual(await dsh.rpc('host.list',{}),[]);
@@ -357,8 +373,11 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
     await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
     await page.locator('[data-testid=host][data-host=profile-host]').waitFor({timeout:30000});
+    const tab=name=>page.getByTestId(`tab-${name}`).click();
 
     // Create from the template (it references AGENT_STUDIO_CLAUDE_TOKEN).
+    await tab('profiles');
+    await page.getByTestId('new-profile-open').click();
     await page.getByTestId('profile-name').fill('team-endpoint');
     await page.getByTestId('profile-create').click();
     const profile=page.locator('[data-testid=profile][data-profile=team-endpoint]');
@@ -370,8 +389,10 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     assert.equal(created.name,'team-endpoint');assert.equal(created.current_version,1);
 
     // Give the host the profile.
+    await tab('hosts');
     await page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile').selectOption({label:'team-endpoint'});
     await expectEventually(async()=>(await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id===created.profile_id,'the host holds the profile');
+    await tab('profiles');
     await profile.getByText('profile-host',{exact:false}).first().waitFor({timeout:30000});
 
     // A credential value goes in once and is never shown again.
@@ -406,10 +427,14 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     // Clearing the credential, a profile in use cannot be removed, then it can.
     await credential.getByTestId('credential-remove').click();
     await credential.locator('[data-testid=credential-state][data-configured=false]').waitFor({timeout:30000});
+    await profile.getByTestId('profile-menu').click();
     await profile.getByTestId('profile-remove').click();
     await page.getByTestId('error').filter({hasText:/profile-in-use/}).waitFor({timeout:30000});
+    await tab('hosts');
     await page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile').selectOption({label:'(none)'});
     await expectEventually(async()=>(await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id===null,'the host holds no profile');
+    await tab('profiles');
+    await profile.getByTestId('profile-menu').click();
     await profile.getByTestId('profile-remove').click();
     await profile.waitFor({state:'detached',timeout:30000});
     assert.deepEqual(await dsh.rpc('profile.list',{}),[]);
@@ -437,6 +462,7 @@ test('profiles as a document in the page: export downloads a file, import previe
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
     await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.getByTestId('tab-profiles').click();
     await page.locator('[data-testid=profile][data-profile=doc-one]').waitFor({timeout:30000});
 
     // Export: a real download holding the profiles' names and contents.

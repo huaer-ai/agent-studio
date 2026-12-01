@@ -33,6 +33,7 @@ const SSH_PACKAGES=Object.freeze({
   sandbox:['dsh-sandbox-ssh','SshSandboxProvider'],
 });
 
+const REASON_TOKEN=/^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
 const quote=value=>`'${value}'`;
 function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.test(value) && !value.includes('/../'),code);return value;}
 
@@ -43,8 +44,12 @@ export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
     const child=execFile(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,'sh -s'],
       {timeout:timeoutMs,maxBuffer:1024*1024,killSignal:'SIGKILL'},(error,stdout,stderr)=>{
         if(error) {
-          const failure=new StudioError(error.killed?'ssh-timeout':error.code===255?'ssh-connect-failed':'ssh-script-failed',
-            `ssh ${alias}: ${String(stderr).trim().split('\n').slice(-1)[0] || error.message}`);
+          const last=String(stderr).trim().split('\n').slice(-1)[0];
+          // Our own scripts end a refusal with one lower-case reason (`node-missing`, `not-a-directory`): that
+          // reason is the code, so what a host row keeps (and shows after a reload) says why, not just "script failed".
+          const reason=error.killed || error.code===255 ? undefined : REASON_TOKEN.test(last ?? '') ? last : undefined;
+          const failure=new StudioError(error.killed?'ssh-timeout':error.code===255?'ssh-connect-failed':reason ?? 'ssh-script-failed',
+            `ssh ${alias}: ${last || error.message}`);
           failure.exitCode=error.code;reject(failure);return;
         }
         resolve({stdout:String(stdout),stderr:String(stderr)});
