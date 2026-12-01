@@ -4,5 +4,10 @@
     "package": "@deepseek-ai/dsh",
     "version": "0.2.2-rc.5",
     "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: release/internal dependency versions only in root manifest; controlled implementation delta limited to additive LLM CONTENT_REFUSED taxonomy. Source/offline compatibility only, not deployment acceptance."
+  },
+  "sidebar": {
+    "package": "dsh-better-sidebar",
+    "version": "0.33.0",
+    "change": "Optional. The community Sidebar (file tree, Git, editor) that Agent Studio makes work on host workspaces through the routes in packages/dsh-agent-studio/sidebar/bridge.mjs; the code never imports it. Installed with scripts off; tests that need it skip with a reason when it is absent."
   }
 }

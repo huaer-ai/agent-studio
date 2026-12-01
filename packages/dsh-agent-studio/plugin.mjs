@@ -20,6 +20,7 @@ import {createActs} from './router/agent-act.mjs';
 import {installShims} from './shims.mjs';
 import {WorkspaceGit} from './git/host-git.mjs';
 import {WorkspaceTransfers} from './transfer/file-transfer.mjs';
+import {installSidebarBridge,SIDEBAR_API} from './sidebar/bridge.mjs';
 import {ProfileService,credentialRef,credentialValue} from './profiles/profile-service.mjs';
 import {resolveDshHome,resolveAgentsHome} from '@deepseek-ai/dsh-home-paths';
 
@@ -106,6 +107,30 @@ export async function apply(ctx,config={}) {
   const gitOf=(principal,input)=>git.for(workspaces.get(principal,text(input.workspace_id,'workspace_id')).anchor_path);
   const withProfile=host=>({...host,profile_id:profiles.assigned(host.host_id)});
   const principalOf=peer=>{requireThat(peer?.principal?.kind==='owner','unauthorized');return store.principal;};
+
+  // The Sidebar (dsh-better-sidebar), when it is installed, shows host workspaces through the routes below instead of the
+  // empty anchor directory it would read itself (sidebar/bridge.mjs). Sessions outside host workspaces are untouched.
+  ctx.effect(()=>installSidebarBridge({
+    webServer:ctx.webServer,
+    // The Sidebar's own admission rule, so these routes are exactly as closed as its own.
+    admit:req=>{
+      const connection=ctx.connection;
+      if(typeof connection.requestRejection==='function') return connection.requestRejection(req)===undefined;
+      const verdict=connection.admit(req);
+      return !(verdict!==null && typeof verdict==='object' && 'rejection' in verdict);
+    },
+    session:sessionId=>{
+      const live=ctx.sessions.get(sessionId);
+      const cwd=live===undefined?undefined:(ctx.workingDirectory?.get(live) ?? live.header?.cwd);
+      const hit=cwd?router.locate(cwd):undefined;
+      const workspace=hit?workspaces.list(store.principal).find(entry=>entry.anchor_path===hit.anchor):undefined;
+      return workspace===undefined?undefined:{sessionId,cwd,anchor:hit.anchor,workspace};
+    },
+    files:anchor=>transfers.for(anchor),
+    git:anchor=>git.for(anchor),
+    // Looked up per request: the Sidebar may load before or after this plugin, or not at all.
+    original:()=>ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/,''))?.handler,
+  }),'agent-studio: Sidebar bridge for host workspaces');
 
   async function dispatch(method,input,signal,principal) {
     switch(method) {

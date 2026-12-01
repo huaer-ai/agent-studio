@@ -90,7 +90,7 @@ test('a real dsh under concurrent clients: same-name uploads, workspaces, hosts,
     assert.equal(workspaces.length,1);
     const workspace=workspaces[0],id=workspace.workspace_id;
     const anchors=readdirSync(join(state.root,'state/anchors'));
-    assert.deepEqual(anchors,[workspace.anchor_path.split('/').at(-1)],'the losers left no anchor directory behind');
+    assert.deepEqual(anchors,[workspace.anchor_path.split('/').at(-2)],'the losers left no anchor directory behind (the id folder above the anchor is the one that identifies it)');
     for(let attempt=0;attempt<60 && (await dsh.rpc('workspace.get',{workspace_id:id})).connection.state!=='connected';attempt++) await new Promise(resolve=>setTimeout(resolve,250));
 
     // ---- Uploads: the same name, no overwrite, six at once.

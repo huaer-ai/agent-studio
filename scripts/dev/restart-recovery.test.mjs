@@ -134,7 +134,8 @@ test('a central that is killed mid-work comes back with everything it owned, res
     assert.equal((await dsh.rpc('host.list',{})).find(entry=>entry.host_id===hostRow.host_id).name,'restart-host');
     assert.ok(rows(database,'SELECT COUNT(*) AS n FROM audit_events')[0].n>=before.audit,'the audit log kept what it had');
     assert.equal((await dsh.rpc('profile.check',{profile_id:profile.profile_id})).ready,true,'the credential is still set');
-    assert.equal(readdirSync(join(stateDir,'anchors',id)).length,0,'the anchor directory is intact and empty');
+    assert.equal(readdirSync(before.workspace.anchor_path).length,0,'the anchor directory is intact and empty');
+    assert.deepEqual(readdirSync(join(stateDir,'anchors',id)),[before.workspace.anchor_path.split('/').at(-1)],'and it is the only thing in its id folder');
 
     // ---- Nothing in flight was resumed or replayed.
     await assert.rejects(dsh.rpc('file.upload.chunk',{upload_id:pending.upload_id,offset:400,data:randomBytes(600).toString('base64')}),error=>error.code==='agent-studio/upload-not-found');

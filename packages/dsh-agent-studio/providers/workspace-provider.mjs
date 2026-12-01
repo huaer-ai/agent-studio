@@ -14,6 +14,16 @@ import {StudioError,requireThat,now} from '../store.mjs';
 
 export const WORKSPACE_NAME=/^[^\u0000-\u001f]{1,100}$/;
 
+/**
+ * The anchor of a new workspace is `<anchors>/<id>/<name>`: dsh and the Sidebar label a workspace by the last part of its
+ * directory, so the name a person chose is what they see, and the id above it keeps two workspaces of one name apart.
+ * (Workspaces made before this have the anchor `<anchors>/<id>` and keep it.)
+ */
+export const folderName=name=>{
+  const safe=String(name).replace(/[\/\\\u0000-\u001f]/g,'_').trim();
+  return safe===''||/^\.+$/.test(safe)?'workspace':safe;
+};
+
 function view(row,state) {
   if(!row) return row;
   return {workspace_id:row.workspace_id,name:row.name,host_id:row.host_id,remote_root:row.remote_root,anchor_path:row.anchor_path,
@@ -49,12 +59,14 @@ export class WorkspaceProvider {
   }
   setConnection(workspace_id,state,code) {this.state.set(workspace_id,code===undefined?{state}:{state,code});}
 
+  /** What to delete with an anchor: the `<id>` folder around a nested anchor, the anchor itself for an older flat one. */
+  anchorHome(anchor) {return posix.dirname(anchor)===this.anchorsRoot?anchor:posix.dirname(anchor);}
   async create(principal,{host_id,root,name}) {
     requireThat(typeof name==='string' && WORKSPACE_NAME.test(name),'invalid-workspace-name');
     requireThat(typeof root==='string' && root.startsWith('/') && posix.normalize(root)===root,'invalid-environment-root');
     const host=this.hosts.get(principal,host_id);
     requireThat(host.state==='ready','host-not-ready');
-    const workspace_id=`ws-${randomUUID()}`,anchor=join(this.anchorsRoot,workspace_id),at=now();
+    const workspace_id=`ws-${randomUUID()}`,anchor=join(this.anchorsRoot,workspace_id,folderName(name)),at=now();
     this.store.transaction(()=>{
       const taken=this.store.db.prepare("SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND remote_root=? AND state!='removed'").get(principal,host_id,root);
       requireThat(!taken,'workspace-already-exists');
@@ -74,7 +86,7 @@ export class WorkspaceProvider {
       const code=error.code ?? 'workspace-create-failed';
       await this.close(workspace_id);
       this.router.unbindWorkspace(anchor);
-      await rm(anchor,{recursive:true,force:true});
+      await rm(this.anchorHome(anchor),{recursive:true,force:true});
       this.store.db.prepare("UPDATE workspaces SET state='failed',error_code=?,updated_at=? WHERE workspace_id=?").run(code,now(),workspace_id);
       this.store.audit(principal,'workspace.create',workspace_id,'failed',{code});
       throw error;
@@ -184,7 +196,7 @@ export class WorkspaceProvider {
     this.router.suspendWorkspace(row.anchor_path,'workspace-removed');
     await this.close(workspace_id);
     this.state.delete(workspace_id);this.attempts.delete(workspace_id);
-    await rm(row.anchor_path,{recursive:true,force:true});
+    await rm(this.anchorHome(row.anchor_path),{recursive:true,force:true});
     this.store.audit(principal,'workspace.remove',workspace_id,'removed',{});
   }
   async dispose() {

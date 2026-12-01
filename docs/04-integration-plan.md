@@ -85,7 +85,7 @@
 | 项目 | 参考点 |
 |---|---|
 | [dsh-remote](https://www.npmjs.com/package/dsh-remote) | 每身份一条常驻 ssh2 连接、SFTP 会话复用、keepalive、搜索有界流水线、断链自愈；其“本地镜像 + 自定义远程工具”架构不采用 |
-| [dsh-better-sidebar](https://www.npmjs.com/package/dsh-better-sidebar) | Git 面板交互；其宿主侧直接用本机 fs 与 git，不作为数据面 |
+| [dsh-better-sidebar](https://www.npmjs.com/package/dsh-better-sidebar) | 会话右侧栏的文件树、Git、编辑器。其宿主侧直接用本机 fs 与 git，所以对主机工作区只看到空的锚点目录；本项目不改它，而是用插件为读工作区的接口注册精确路由，对主机工作区从主机回答，其余原样交还给它（见[设计评审记录](07-design-review.md)“Sidebar 在主机工作区上的桥接”） |
 | [dsh-remote-local-plugin](https://www.npmjs.com/package/dsh-remote-local-plugin) | 用官方 UI slots 扩展会话与侧栏的方式；其“每台远端跑一套 dsh”的路线不采用 |
 
 ## 9. 退出 v0.4 投影补丁（已完成，2026-12-01）

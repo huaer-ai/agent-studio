@@ -46,3 +46,15 @@ fi
 sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
 [ -L "$plugins/node_modules/@deepseek-ai" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
 
+
+# The community Sidebar (dsh-better-sidebar): optional, only the tests that run it against host workspaces use it.
+# Pinned in the lock file, installed with scripts off, and a failed install is a warning, not a failure.
+sidebar_version=$(node -p "require('./$lock').sidebar.version")
+sidebar=$prefix/sidebar
+if [ "$(installed "$sidebar/node_modules/dsh-better-sidebar")" != "$sidebar_version" ]; then
+  echo "Installing dsh-better-sidebar $sidebar_version into .deps/sidebar/"
+  mkdir -p "$sidebar"
+  [ -f "$sidebar/package.json" ] || echo '{"name":"agent-studio-sidebar","private":true}' > "$sidebar/package.json"
+  (cd "$sidebar" && npm install --no-audit --no-fund --loglevel=error --ignore-scripts --save-exact "dsh-better-sidebar@$sidebar_version") \
+    || echo "warning: dsh-better-sidebar could not be installed; the Sidebar tests will be skipped" >&2
+fi
