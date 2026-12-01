@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,chmodSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {sshScript} from '../../packages/dsh-agent-studio/hosts/ssh-host.mjs';
+import {sshScript,sshFailureCode} from '../../packages/dsh-agent-studio/hosts/ssh-host.mjs';
 
 const directory=mkdtempSync(join(tmpdir(),'agent-studio-ssh-script-'));
 test.after(()=>rmSync(directory,{recursive:true,force:true}));
@@ -29,4 +29,25 @@ test('anything else keeps the generic code, and ssh\'s own failures keep theirs'
   await assert.rejects(failure('some words, then more',1),{code:'ssh-script-failed'});
   await assert.rejects(failure('x',1),{code:'ssh-script-failed'},'a single word without a hyphen is not taken for a reason');
   await assert.rejects(failure('node-missing',255),{code:'ssh-connect-failed'},'exit 255 is ssh itself, whatever it printed');
+});
+
+test('an ssh failure says whether the login was refused, the host key did not match, or the machine was unreachable',async()=>{
+  const cases={
+    'Permission denied (publickey,password).':'ssh-auth-failed',
+    'Too many authentication failures':'ssh-auth-failed',
+    'Host key verification failed.':'ssh-host-key-failed',
+    'Offending ECDSA key in /root/.ssh/known_hosts:3\nHost key for as-host has changed and you have requested strict checking.':'ssh-host-key-failed',
+    'ssh: connect to host 127.0.0.1 port 2222: Connection refused':'ssh-unreachable',
+    'ssh: connect to host build.example port 22: Connection timed out':'ssh-unreachable',
+    'ssh: Could not resolve hostname nope: Name or service not known':'ssh-unreachable',
+    'kex_exchange_identification: read: Connection reset by peer':'ssh-unreachable',
+    'something ssh has never said':'ssh-connect-failed',
+    '':'ssh-connect-failed',
+  };
+  for(const [line,code] of Object.entries(cases)) assert.equal(sshFailureCode(line.split('\n').slice(-1)[0]),code,line);
+  assert.equal(sshFailureCode(undefined),'ssh-connect-failed');
+  // The same through a real child process: exit status 255 plus the line, and the message keeps ssh's own words.
+  await assert.rejects(failure('Permission denied (publickey).',255),{code:'ssh-auth-failed',message:'ssh alias: Permission denied (publickey).'});
+  await assert.rejects(failure('Host key verification failed.',255),{code:'ssh-host-key-failed'});
+  await assert.rejects(failure('ssh: connect to host h port 22: Connection refused',255),{code:'ssh-unreachable'});
 });

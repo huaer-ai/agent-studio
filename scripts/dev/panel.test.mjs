@@ -69,10 +69,21 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
   const panel=page.getByTestId('agent-studio-panel');
   await panel.waitFor({timeout:15000});
-  await page.getByText('No hosts yet').waitFor({timeout:10000});
-  await page.getByTestId('register-host-open').click();
+  // With nothing yet, the first page says what to do in order and offers the first step.
+  const steps=page.getByTestId('getting-started');
+  await steps.waitFor({timeout:10000});
+  assert.equal(await steps.locator('[data-step="1"]').getAttribute('data-state'),'current');
+  assert.equal(await steps.locator('[data-step="2"]').getAttribute('data-state'),'todo');
+  await steps.getByTestId('steps-register').click();
+  await page.getByTestId('host-name').waitFor({timeout:10000});
+  assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.testid),'host-name','the first field has the focus');
 
   // Register: the helper is uploaded and verified, then the host reads ready.
+  // Names are checked as they are typed, and a refused name does not submit.
+  await page.getByTestId('host-name').fill('Panel Host');
+  await page.getByTestId('host-alias').fill(host.alias);
+  assert.equal(await page.getByTestId('host-register').isDisabled(),true,'a name the server would refuse cannot be submitted');
+  await page.getByText('lower-case letters, digits and hyphens, up to 63 characters',{exact:false}).waitFor({timeout:5000});
   await page.getByTestId('host-name').fill('panel-host');
   await page.getByTestId('host-alias').fill(host.alias);
   await page.getByTestId('host-tags').fill('linux, panel');
@@ -80,7 +91,10 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.getByPlaceholder('/usr/bin/node').fill(process.execPath);
   await page.getByPlaceholder('$HOME/.agent-studio/helper').fill(join(host.workspace,'..','helper'));
   await page.getByTestId('host-claude').fill('/bin/sh');
-  await page.getByTestId('host-register').click();
+  await page.getByTestId('host-name').fill('panel-host');
+  assert.equal(await page.getByTestId('host-register').isDisabled(),false);
+  await page.getByTestId('host-tags').press('Enter'); // Enter submits the form
+  await page.getByTestId('registering').waitFor({timeout:10000}).catch(()=>{}); // the wait is explained while the helper is uploaded
   const hostRow=page.locator('[data-testid=host][data-host=panel-host]');
   await hostRow.locator('[data-state=ready]').waitFor({timeout:120000});
   assert.deepEqual((await dsh.rpc('host.list',{})).map(item=>[item.name,item.state,item.tags]),[['panel-host','ready',['linux','panel']]],'the server holds what the page shows');
@@ -93,9 +107,18 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await hostRow.locator('[data-testid=tag]',{hasText:'edited'}).waitFor({timeout:10000});
   assert.deepEqual((await dsh.rpc('host.list',{}))[0].tags,['edited','linux']);
 
-  // Choose the directory by browsing the host instead of typing its path.
+  // The next step is offered once a host is ready; its card also opens the form for that very host.
   await page.getByTestId('tab-workspaces').click();
-  await page.getByTestId('add-workspace-open').click();
+  await page.getByTestId('getting-started').locator('[data-step="1"]').locator('xpath=self::*[@data-state="done"]').waitFor({timeout:10000});
+  await page.getByTestId('steps-open').click();
+  // Pick the host by tag: the numbers it was chosen by are shown, and the choice fills the form.
+  await page.getByTestId('pick-tag').filter({hasText:'linux'}).click();
+  const candidate=page.locator('[data-testid=pick-candidate][data-host=panel-host]');
+  await candidate.waitFor({timeout:60000});
+  assert.match(await candidate.textContent(),/\d+ cores/,'the host\'s resources are shown');
+  assert.equal(await candidate.getByTestId('pick-use').isDisabled(),true,'the best candidate is already the chosen host');
+  assert.equal(await page.getByTestId('workspace-host').inputValue(),(await dsh.rpc('host.list',{}))[0].host_id);
+  // Choose the directory by browsing the host instead of typing its path.
   mkdirSync(join(host.workspace,'.panel-hidden'),{recursive:true});
   await page.getByTestId('workspace-root').fill(host.workspace);
   await page.getByTestId('workspace-browse').click();
@@ -128,6 +151,9 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await page.getByTestId('workspace-open').click();
   const workspaceRow=page.locator('[data-testid=workspace][data-workspace=panel-project]');
   await workspaceRow.locator('[data-state=connected]').waitFor({timeout:60000});
+  // The page says how to start a session in it: that happens in dsh's own sidebar.
+  assert.match(await page.getByTestId('opened-note').textContent(),/New Session/);
+  assert.equal(await workspaceRow.getByTestId('workspace-mode').textContent(),'not isolated','a host workspace is marked as not isolated');
   const [workspace]=await dsh.rpc('workspace.list',{});
   assert.equal(workspace.remote_root,project);
   assert.deepEqual(workspace.connection,{state:'connected'});
@@ -145,6 +171,7 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await hostRow.getByTestId('host-remove').click();
   await page.getByTestId('error').waitFor({timeout:10000});
   assert.match(await page.getByTestId('error').textContent(),/host-has-workspaces/);
+  assert.match(await page.getByTestId('error').textContent(),/still has workspaces/,'the refusal is explained in words, with its code below');
   assert.equal((await dsh.rpc('host.list',{})).length,1);
 
   // Removal in order: the workspace, then the host.
@@ -174,6 +201,7 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await page.mouse.click(26,25);
   await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
   await page.getByTestId('agent-studio-panel').waitFor({timeout:15000});
+  await page.getByTestId('tab-hosts').click();
   await page.getByTestId('register-host-open').click();
   // A host that is reachable but cannot run the helper (no Node at the given path) fails the same way
   // for the same reason on any machine, with no dependency on name resolution or the network.
@@ -372,8 +400,9 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
     await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
-    await page.locator('[data-testid=host][data-host=profile-host]').waitFor({timeout:30000});
     const tab=name=>page.getByTestId(`tab-${name}`).click();
+    await tab('hosts');
+    await page.locator('[data-testid=host][data-host=profile-host]').waitFor({timeout:30000});
 
     // Create from the template (it references AGENT_STUDIO_CLAUDE_TOKEN).
     await tab('profiles');
@@ -392,7 +421,11 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     await tab('hosts');
     await page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile').selectOption({label:'team-endpoint'});
     await expectEventually(async()=>(await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id===created.profile_id,'the host holds the profile');
-    await tab('profiles');
+    // A host whose profile lacks a credential says so on its own card, and the card leads to where it is set.
+    const warning=page.locator('[data-testid=host][data-host=profile-host]').getByTestId('host-profile-warning');
+    await warning.waitFor({timeout:30000});
+    assert.match(await warning.textContent(),/team-endpoint.*1 credential/);
+    await warning.getByTestId('host-set-credentials').click();
     await profile.getByText('profile-host',{exact:false}).first().waitFor({timeout:30000});
 
     // A credential value goes in once and is never shown again.
@@ -403,6 +436,9 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     assert.equal((await page.content()).includes(SECRET),false,'the value is nowhere in the page');
     assert.deepEqual(await dsh.rpc('credential.describe',{refs:['AGENT_STUDIO_CLAUDE_TOKEN']}),{AGENT_STUDIO_CLAUDE_TOKEN:{configured:true,writable:true}});
     assert.equal((await dsh.rpc('profile.check',{profile_id:created.profile_id})).ready,true);
+    await tab('hosts');
+    await warning.waitFor({state:'detached',timeout:30000});
+    await tab('profiles');
 
     // Editing adds a version; a refused edit is explained and changes nothing.
     await profile.getByTestId('profile-edit').click();
@@ -420,8 +456,8 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     assert.match(await page.getByTestId('error').textContent(),/invalid-profile-variable/);
     assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).current_version,2,'nothing changed');
     await profile.getByTestId('profile-content').fill('{ not json');
-    await profile.getByTestId('profile-save').click();
-    await page.getByTestId('error').filter({hasText:/JSON/i}).waitFor({timeout:30000});
+    await profile.getByTestId('profile-json-error').waitFor({timeout:10000});
+    assert.equal(await profile.getByTestId('profile-save').isDisabled(),true,'content that is not JSON cannot be saved');
     await profile.getByTestId('profile-edit').click(); // cancel editing
 
     // Clearing the credential, a profile in use cannot be removed, then it can.
@@ -504,6 +540,118 @@ test('profiles as a document in the page: export downloads a file, import previe
   } finally {
     await context.close();
     for(const entry of await dsh.rpc('profile.list',{})) await dsh.rpc('profile.remove',{profile_id:entry.profile_id}).catch(()=>{});
+  }
+});
+
+test('scenario shortcuts: a host card opens the form for that host, workspaces filter by host, a lost server connection is shown and clears, an unreachable host is explained',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state,[first,second]=fixture.hosts;
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-panel-scenarios-'));
+  mkdirSync(join(root,'one'));mkdirSync(join(root,'two'));
+  const a=await dsh.rpc('host.register',{name:'filter-a',alias:first.alias,tags:['alpha'],node:process.execPath,install_root:join(first.workspace,'..','helper')});
+  const b=await dsh.rpc('host.register',{name:'filter-b',alias:second.alias,tags:['beta'],node:process.execPath,install_root:join(second.workspace,'..','helper')});
+  await dsh.rpc('workspace.create',{host_id:a.host_id,root:join(root,'one'),name:'ws-one'});
+  await dsh.rpc('workspace.create',{host_id:b.host_id,root:join(root,'two'),name:'ws-two'});
+  // A name that cannot be resolved fails fast and says what kind of failure it was.
+  await assert.rejects(dsh.rpc('host.register',{name:'unreachable',alias:'no-such-host.invalid'}),{code:'agent-studio/ssh-unreachable'});
+  const context=await browser.newContext({viewport:{width:1280,height:1000}});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    const one=page.locator('[data-testid=workspace][data-workspace=ws-one]'),two=page.locator('[data-testid=workspace][data-workspace=ws-two]');
+    await one.waitFor({timeout:60000});await two.waitFor({timeout:60000});
+
+    // With workspaces on more than one host, they can be filtered by host.
+    const filter=page.getByTestId('workspace-host-filter');
+    await filter.selectOption({label:'filter-b'});
+    await one.waitFor({state:'detached',timeout:10000});
+    assert.equal(await two.count(),1);
+    await filter.selectOption({label:'All hosts'});
+    await one.waitFor({timeout:10000});
+
+    // From a host's card, open a directory on that very host.
+    await page.getByTestId('tab-hosts').click();
+    await page.locator('[data-testid=host][data-host=filter-b]').getByTestId('host-open-directory').click();
+    await page.getByTestId('add-workspace').waitFor({timeout:10000});
+    assert.equal(await page.getByTestId('workspace-host').inputValue(),b.host_id,'the form is for the host whose card was used');
+    assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.testid),'workspace-root','and the path field has the focus');
+    // An empty form cannot be submitted; a path that is not a workspace name's business is not guessed.
+    assert.equal(await page.getByTestId('workspace-open').isDisabled(),true);
+
+    // An unreachable machine is explained in words, with the reason's code.
+    await page.getByTestId('tab-hosts').click();
+    const bad=page.locator('[data-testid=host][data-host=unreachable]');
+    await bad.getByTestId('host-failure').waitFor({timeout:30000});
+    assert.match(await bad.getByTestId('host-failure').textContent(),/could not reach this machine/);
+    assert.equal(await bad.getByTestId('host-error-code').textContent(),'ssh-unreachable');
+
+    // Losing the dsh server is said once, in words, and clears by itself when the server answers again.
+    await page.route('**/agent-studio-rpc/host.list',route=>route.abort());
+    await page.getByTestId('error').waitFor({timeout:15000});
+    assert.match(await page.getByTestId('error').textContent(),/Cannot reach the dsh server/);
+    await page.unroute('**/agent-studio-rpc/host.list');
+    await page.getByTestId('error').waitFor({state:'detached',timeout:15000});
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
+    for(const entry of await dsh.rpc('host.list',{})) await dsh.rpc('host.remove',{host_id:entry.host_id}).catch(()=>{});
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('a host that goes away: the workspace says why and offers Reconnect, and it works again once the host is back',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state,host=fixture.hosts[0];
+  const root=mkdtempSync(join(tmpdir(),'agent-studio-panel-outage-'));
+  const registered=await dsh.rpc('host.register',{name:'outage-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+  await dsh.rpc('workspace.create',{host_id:registered.host_id,root,name:'outage-ui'});
+  const context=await browser.newContext({viewport:{width:1280,height:900}});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  const restore=()=>execFileSync('bash',[join(REPO,'scripts/ci/ssh-host-fixture.sh'),'start',String(fixture.hosts.length)],{stdio:'ignore'});
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    const row=page.locator('[data-testid=workspace][data-workspace=outage-ui]');
+    await row.locator('[data-state=connected]').waitFor({timeout:60000});
+    assert.equal(await row.getByTestId('workspace-note').count(),0,'a healthy workspace has no warning');
+
+    // The host's sshd goes away, established connections included.
+    for(const entry of fixture.hosts) {
+      const pidFile=join(entry.workspace,'..','sshd.pid');
+      try {execFileSync('pkill',['-P',readFileSync(pidFile,'utf8').trim()],{stdio:'ignore'});} catch { /* no connection to drop */ }
+    }
+    execFileSync('bash',[join(REPO,'scripts/ci/ssh-host-fixture.sh'),'stop'],{stdio:'ignore'});
+    await row.locator('[data-state=suspended]').waitFor({timeout:90000});
+    // What happened and what it means are both said; Reconnect is the main button, and the summary counts it.
+    const note=await row.getByTestId('workspace-note').textContent();
+    assert.match(note,/could not reach this machine/);
+    assert.match(note,/Press Reconnect/);
+    assert.equal(await row.getByTestId('files-toggle').count(),0,'nothing is offered that cannot work while it is down');
+    assert.equal(await row.getByTestId('workspace-reconnect').count(),1,'Reconnect is a button of its own, not hidden in the menu');
+    await page.getByTestId('summary-attention').waitFor({timeout:10000});
+
+    restore();
+    await row.getByTestId('workspace-reconnect').click();
+    await row.locator('[data-state=connected]').waitFor({timeout:90000});
+    await row.getByTestId('workspace-note').waitFor({state:'detached',timeout:10000});
+    await row.getByTestId('files-toggle').waitFor({timeout:10000});
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    restore();
+    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
+    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
+    rmSync(root,{recursive:true,force:true});
   }
 });
 

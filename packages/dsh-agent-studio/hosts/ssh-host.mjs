@@ -34,6 +34,17 @@ const SSH_PACKAGES=Object.freeze({
 });
 
 const REASON_TOKEN=/^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
+/**
+ * What an ssh failure (exit status 255) was, read from ssh's own last line, so a host row can say whether the login was
+ * refused, the host key did not match, or the machine could not be reached. Any other shape keeps the generic code.
+ */
+export function sshFailureCode(line) {
+  const text=String(line ?? '');
+  if(/host key verification failed|remote host identification has changed|host key for .* has changed/i.test(text)) return 'ssh-host-key-failed';
+  if(/permission denied|too many authentication failures|no supported authentication methods/i.test(text)) return 'ssh-auth-failed';
+  if(/connection refused|timed out|no route to host|network is unreachable|could not resolve hostname|name or service not known|connection closed by|connection reset|kex_exchange_identification/i.test(text)) return 'ssh-unreachable';
+  return 'ssh-connect-failed';
+}
 const quote=value=>`'${value}'`;
 function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.test(value) && !value.includes('/../'),code);return value;}
 
@@ -48,7 +59,7 @@ export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
           // Our own scripts end a refusal with one lower-case reason (`node-missing`, `not-a-directory`): that
           // reason is the code, so what a host row keeps (and shows after a reload) says why, not just "script failed".
           const reason=error.killed || error.code===255 ? undefined : REASON_TOKEN.test(last ?? '') ? last : undefined;
-          const failure=new StudioError(error.killed?'ssh-timeout':error.code===255?'ssh-connect-failed':reason ?? 'ssh-script-failed',
+          const failure=new StudioError(error.killed?'ssh-timeout':error.code===255?sshFailureCode(last):reason ?? 'ssh-script-failed',
             `ssh ${alias}: ${last || error.message}`);
           failure.exitCode=error.code;reject(failure);return;
         }
@@ -147,8 +158,10 @@ mv "$tmp" "$root"`;
     pack.on('error',error=>finish(new StudioError('helper-pack-failed',error.message)));
     child.on('error',error=>finish(new StudioError('ssh-connect-failed',error.message)));
     pack.on('close',code=>{if(code!==0) finish(new StudioError('helper-pack-failed',`tar exited ${code}`));});
-    child.on('close',code=>code===0?finish():finish(new StudioError(code===255?'ssh-connect-failed':'helper-upload-failed',
-      `ssh ${alias}: ${stderr.trim().split('\n').slice(-1)[0] || `exit ${code}`}`)));
+    child.on('close',code=>{
+      const last=stderr.trim().split('\n').slice(-1)[0];
+      code===0?finish():finish(new StudioError(code===255?sshFailureCode(last):'helper-upload-failed',`ssh ${alias}: ${last || `exit ${code}`}`));
+    });
   });
 }
 
