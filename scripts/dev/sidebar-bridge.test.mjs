@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {createRequire} from 'node:module';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {startDsh} from './dsh-process.mjs';
@@ -464,21 +464,30 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
   }
 });
 
-test('a file open in the Sidebar reloads when the model\'s file tools change it, however the model spelled the path',{skip,timeout:600000},async()=>{
+/**
+ * A real dsh with the Sidebar and the test plugin that appends session events, a workspace on the SSH host holding `files`, and a
+ * page with a session open in it and the Sidebar's file tree showing. `work` gets what it needs to look at and change things.
+ *
+ * Note for what a test can prove: the fixture's "host" is this machine, so a host path also exists for dsh itself, and the
+ * Sidebar's own routes would answer for it from the local disk. Only the session's own directory (the anchor, empty on this side)
+ * tells the bridge from the Sidebar: the bridge understands it, the Sidebar's own routes do not.
+ */
+async function withHostSession({name,files},work) {
   const fixture=JSON.parse(readFileSync(fixturePath,'utf8')),host=fixture.hosts[0];
   process.env.PATH=`${fixture.bin}:${process.env.PATH}`;
-  const base=mkdtempSync(join(tmpdir(),'agent-studio-sidebar-ops-')),project=join(base,'notes');
-  mkdirSync(project,{recursive:true});writeFileSync(join(project,'note.txt'),'version one\n');
-  const dsh=await startDsh({root:mkdtempSync(join(tmpdir(),'agent-studio-sidebar-ops-dsh-')),sdk:SDK,modules,env:{},
+  const base=mkdtempSync(join(tmpdir(),`agent-studio-sidebar-${name}-`)),project=join(base,name);
+  mkdirSync(project,{recursive:true});
+  for(const [path,content] of Object.entries(files)) {mkdirSync(dirname(join(project,path)),{recursive:true});writeFileSync(join(project,path),content);}
+  const dsh=await startDsh({root:mkdtempSync(join(tmpdir(),`agent-studio-sidebar-${name}-dsh-`)),sdk:SDK,modules,env:{},
     extraPlugins:[{id:'better-sidebar',name:join(SIDEBAR,'lib/index.js'),config:{}},
       {id:'test-session-events',name:join(REPO,'scripts/dev/session-events.plugin.mjs'),config:{}}]});
   const browser=await playwright.chromium.launch();
   try {
-    const registered=await dsh.rpc('host.register',{name:'ops-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
-    const workspace=await dsh.rpc('workspace.create',{host_id:registered.host_id,root:project,name:'notes'});
+    const registered=await dsh.rpc('host.register',{name:`${name}-host`,alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+    const workspace=await dsh.rpc('workspace.create',{host_id:registered.host_id,root:project,name});
     const context=await browser.newContext({viewport:{width:1500,height:900}});
     const origin=new URL(dsh.origin);
-    await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+    await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [key,...rest]=pair.split('=');return {name:key,value:rest.join('='),domain:origin.hostname,path:'/'};}));
     const page=await context.newPage();
     let sessionId;
     page.on('request',request=>{
@@ -487,13 +496,25 @@ test('a file open in the Sidebar reloads when the model\'s file tools change it,
     });
     await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
     await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('notes',{exact:true}).first().click({timeout:15000});
+    await page.getByText(name,{exact:true}).first().click({timeout:15000});
     await page.getByText('New Session',{exact:true}).last().click({timeout:15000});
     await page.getByRole('button',{name:'Open right sidebar'}).click({timeout:15000});
     await page.getByText('Browse the workspace tree',{exact:false}).first().click({timeout:15000});
+    await expectEventually(()=>sessionId!==undefined,'the page told us which session it is');
+    await work({dsh,page,project,workspace,sessionId:()=>sessionId});
+  } finally {
+    await browser.close();
+    for(const entry of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:entry.workspace_id}).catch(()=>{});
+    for(const entry of await dsh.rpc('host.list',{})) await dsh.rpc('host.remove',{host_id:entry.host_id}).catch(()=>{});
+    await dsh.stop();
+    rmSync(base,{recursive:true,force:true});
+  }
+}
+
+test('a file open in the Sidebar reloads when the model\'s file tools change it, however the model spelled the path',{skip,timeout:600000},async()=>{
+  await withHostSession({name:'notes',files:{'note.txt':'version one\n'}},async({dsh,page,project,workspace,sessionId})=>{
     await page.getByText('note.txt',{exact:true}).first().click({timeout:30000});
     await page.getByText('version one',{exact:false}).first().waitFor({timeout:30000});
-    await expectEventually(()=>sessionId!==undefined,'the page told us which session it is');
     // The open file starts watching the session's tool events; what was there before is not a change. Let that first look finish.
     await new Promise(resolve=>setTimeout(resolve,6000));
 
@@ -503,7 +524,7 @@ test('a file open in the Sidebar reloads when the model\'s file tools change it,
       writeFileSync(join(project,'note.txt'),content);
       const callId=`ops-call-${++calls}`;
       const reply=await (await fetch(`${dsh.origin}/agent-studio-test/session-events`,{method:'POST',headers:{'content-type':'application/json',cookie:dsh.cookie,origin:dsh.origin},
-        body:JSON.stringify({sessionId,events:[
+        body:JSON.stringify({sessionId:sessionId(),events:[
           {type:'tool/call',data:{callId,name:'write',arguments:JSON.stringify({file_path:spelledAs,content})}},
           {type:'tool/result',surfaceOp:'append',data:{message:{source:{callId},content:[{type:'text',text:'wrote the file'}],isError:false}}}]})})).json();
       assert.equal(reply.ok,true,JSON.stringify(reply));
@@ -516,13 +537,54 @@ test('a file open in the Sidebar reloads when the model\'s file tools change it,
     // A model running inside dsh sees the session's own directory, so that is how it writes the path.
     await modelWrites(join(workspace.anchor_path,'note.txt'),'version four (the session directory)\n');
     await seen('version four','the open file reloaded after a write spelled with the session directory');
-  } finally {
-    await browser.close();
-    for(const entry of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:entry.workspace_id}).catch(()=>{});
-    for(const entry of await dsh.rpc('host.list',{})) await dsh.rpc('host.remove',{host_id:entry.host_id}).catch(()=>{});
-    await dsh.stop();
-    rmSync(base,{recursive:true,force:true});
-  }
+  });
+});
+
+const PNG=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==','base64');
+
+test('the raw routes (file bytes, a page, save, upload) reach the host when the path is the session\'s own directory, which only the bridge understands',{skip,timeout:600000},async()=>{
+  await withHostSession({name:'site',files:{
+    'page.html':'<!doctype html><link rel="stylesheet" href="style.css"><h1>hello from the host</h1>\n','style.css':'h1{color:rgb(200,0,0)}\n','pic.png':PNG,'note.txt':'before\n'}},
+  async({page,project,workspace,sessionId})=>{
+    const sid=sessionId(),anchor=workspace.anchor_path;
+    const encoded=path=>path.split('/').map(encodeURIComponent).join('/');
+    const ask=(url,init)=>page.evaluate(async([target,options])=>{
+      const response=await fetch(target,options===undefined?undefined:{method:options.method,headers:options.headers,body:options.body===undefined?undefined:new Uint8Array(options.body)});
+      const bytes=new Uint8Array(await response.arrayBuffer());
+      return {status:response.status,type:response.headers.get('content-type'),csp:response.headers.get('content-security-policy'),range:response.headers.get('content-range'),bytes:Array.from(bytes)};
+    },[url,init]);
+    const text=reply=>Buffer.from(reply.bytes).toString('utf8');
+
+    const picture=await ask(`/sidebar/file?sessionId=${sid}&path=${encodeURIComponent(`${anchor}/pic.png`)}`);
+    assert.deepEqual([picture.status,picture.type],[200,'image/png'],text(picture));
+    assert.ok(Buffer.from(picture.bytes).equals(PNG),'the host\'s bytes');
+    const head=await ask(`/sidebar/file?sessionId=${sid}&path=${encodeURIComponent(`${anchor}/pic.png`)}`,{method:'GET',headers:{range:'bytes=0-3'}});
+    assert.deepEqual([head.status,head.range,Buffer.from(head.bytes).toString('hex')],[206,`bytes 0-3/${PNG.length}`,'89504e47'],'a range');
+
+    const page_=await ask(`/sidebar/html/${encodeURIComponent(sid)}${encoded(anchor)}/page.html`);
+    assert.deepEqual([page_.status,page_.type],[200,'text/html; charset=utf-8'],text(page_));
+    assert.match(page_.csp,/^sandbox /,'a page from a host never gets the application\'s origin');
+    assert.match(text(page_),/hello from the host/);
+    const sheet=await ask(`/sidebar/html/${encodeURIComponent(sid)}${encoded(anchor)}/style.css`);
+    assert.deepEqual([sheet.status,sheet.type],[200,'text/css; charset=utf-8'],'what the page loads next to it');
+
+    const saved=await ask(`/sidebar/write?sessionId=${sid}&path=${encodeURIComponent(`${anchor}/note.txt`)}`,{method:'POST',headers:{'content-type':'text/plain'},body:Array.from(Buffer.from('saved through the session directory\n'))});
+    assert.equal(saved.status,200,text(saved));
+    assert.equal(readFileSync(join(project,'note.txt'),'utf8'),'saved through the session directory\n','the document is on the host');
+    assert.equal(existsSync(join(anchor,'note.txt')),false,'and nothing was written into the directory on this side');
+
+    const payload=Buffer.from('uploaded through the session directory');
+    const uploaded=await ask(`/sidebar/upload?sessionId=${sid}&dir=${encodeURIComponent(anchor)}&relativePath=${encodeURIComponent('up/new.bin')}`,{method:'POST',headers:{'content-type':'application/octet-stream'},body:Array.from(payload)});
+    assert.equal(uploaded.status,200,text(uploaded));
+    assert.ok(readFileSync(join(project,'up/new.bin')).equals(payload),'the uploaded file is on the host');
+    assert.equal(existsSync(join(anchor,'up')),false,'and nothing was made on this side');
+
+    // The viewer itself: the page renders. (What a page loads next to itself — a style sheet, an image — is not asked for with the
+    // cookie from inside the viewer's sandbox, and the Sidebar's own routes refuse such a request the same way: checked, they answer
+    // 403. Above, the same style sheet is served correctly to a request that carries the cookie.)
+    await page.getByText('page.html',{exact:true}).first().click({timeout:30000});
+    await page.frameLocator('iframe[src*="/sidebar/html/"]').getByText('hello from the host').waitFor({timeout:30000});
+  });
 });
 
 async function expectEventually(check,message,timeoutMs=30000) {
@@ -533,7 +595,7 @@ async function expectEventually(check,message,timeoutMs=30000) {
 
 // ---- the raw routes (save, upload, file bytes) and the wrapping that puts them in front of the Sidebar's own
 
-import {byteRange,installRawRoutes,interceptRoutes,mediaTypeOf} from '../../packages/dsh-agent-studio/sidebar/raw-routes.mjs';
+import {byteRange,decodeHtmlPath,installRawRoutes,interceptRoutes,mediaTypeOf} from '../../packages/dsh-agent-studio/sidebar/raw-routes.mjs';
 
 function rawRequest(url,{method='POST',body=[],headers={}}={}) {
   const chunks=body.map(piece=>Buffer.isBuffer(piece)?piece:Buffer.from(piece));
@@ -551,38 +613,98 @@ function rawResponse() {
   };
   return out;
 }
-/** A web server with the Sidebar's three raw routes registered, and the bridge's raw routes installed over it. */
+/**
+ * A web server with the Sidebar's raw routes registered the way the Sidebar registers them (`/sidebar/write`, `/sidebar/upload`
+ * and `/sidebar/archive` exact, `/sidebar/file` and `/sidebar/html` prefix), and the bridge's raw routes installed over it.
+ */
 function rawHarness({files={},admit=()=>true,session=id=>id==='session-1'?live:undefined,before=true}={}) {
-  const exact=new Map();
-  const webServer={exact,register(route){if(exact.has(route.path)) throw new Error(`duplicate ${route.path}`);exact.set(route.path,route);return ()=>exact.delete(route.path);}};
+  const exact=new Map(),prefixes=new Map();
+  const webServer={exact,prefixes,register(route) {
+    const table=route.kind==='prefix'?prefixes:exact;
+    if(table.has(route.path)) throw new Error(`duplicate ${route.path}`);
+    table.set(route.path,route);return ()=>table.delete(route.path);
+  }};
   const calls=[];
   const original=name=>async(req,res)=>{calls.push(name);res.writeHead(200,{});res.end(`the Sidebar's own ${name}`);};
-  const register=()=>{for(const path of ['/sidebar/write','/sidebar/upload','/sidebar/file','/sidebar/html']) webServer.register({kind:'exact',path,handler:original(path)});};
+  const register=()=>{for(const [path,kind] of [['/sidebar/write','exact'],['/sidebar/upload','exact'],['/sidebar/archive','exact'],['/sidebar/file','prefix'],['/sidebar/html','prefix']]) webServer.register({kind,path,handler:original(path)});};
   if(before) register();
   const dispose=installRawRoutes({webServer,admit,session,files:()=>files});
   if(!before) register();
-  const handle=(path,req)=>{const res=rawResponse();return Promise.resolve(exact.get(path).handler(req,res)).then(()=>res);};
-  return {webServer,exact,calls,dispose,handle};
+  const handle=(path,req)=>{const res=rawResponse();return Promise.resolve((exact.get(path) ?? prefixes.get(path)).handler(req,res)).then(()=>res);};
+  return {webServer,exact,prefixes,calls,dispose,handle};
 }
 const sid='sessionId=session-1';
 
 test('wrapping: routes registered before and after are wrapped once, untouched ones are left alone, and everything is put back',async()=>{
   for(const before of [true,false]) {
     const h=rawHarness({before});
-    const own=await h.handle('/sidebar/html',rawRequest(`/sidebar/html?${sid}`,{method:'GET'}));
-    assert.equal(own.text,"the Sidebar's own /sidebar/html",'a route that is not ours is not touched');
+    const own=await h.handle('/sidebar/archive',rawRequest(`/sidebar/archive?${sid}`,{method:'GET'}));
+    assert.equal(own.text,"the Sidebar's own /sidebar/archive",'a route that is not ours is not touched');
     const local=await h.handle('/sidebar/file',rawRequest('/sidebar/file?sessionId=other&path=x',{method:'GET'}));
-    assert.equal(local.text,"the Sidebar's own /sidebar/file");assert.deepEqual(h.calls,['/sidebar/html','/sidebar/file']);
+    assert.equal(local.text,"the Sidebar's own /sidebar/file");
+    const localPage=await h.handle('/sidebar/html',rawRequest('/sidebar/html/other/home/me/index.html',{method:'GET'}));
+    assert.equal(localPage.text,"the Sidebar's own /sidebar/html");assert.deepEqual(h.calls,['/sidebar/archive','/sidebar/file','/sidebar/html']);
     h.dispose();
     assert.equal(Object.hasOwn(h.webServer,'register'),false,'the web server\'s own register is back');
-    const restored=await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a`,{body:['x']}));
-    assert.equal(restored.text,"the Sidebar's own /sidebar/write",'the original handler is back');
+    for(const path of ['/sidebar/write','/sidebar/file','/sidebar/html']) {
+      const restored=await h.handle(path,rawRequest(path==='/sidebar/html'?`/sidebar/html/session-1${HOST}/a.html`:`${path}?${sid}&path=a`,{method:path==='/sidebar/write'?'POST':'GET',body:['x']}));
+      assert.equal(restored.text,`the Sidebar's own ${path}`,`the original handler of ${path} is back`);
+    }
   }
   // A route record that cannot be changed is left alone, and said so.
   const exact=new Map([['/sidebar/write',Object.freeze({kind:'exact',path:'/sidebar/write',handler:()=>{}})]]);
   const logged=[];
   const dispose=interceptRoutes({exact,register(){}},new Map([['/sidebar/write',original=>original]]),(...args)=>logged.push(args));
   assert.equal(logged[0][0],'wrap-failed');dispose();
+  // The prefix routes are wrapped too (the Sidebar registers its file and HTML routes that way), whatever else is in the table.
+  const prefixes=new Map([['/sidebar/file',{kind:'prefix',path:'/sidebar/file',handler:()=>'original'}],['/sidebar/other',{kind:'prefix',path:'/sidebar/other',handler:()=>'untouched'}],
+    ['/sidebar/odd',{kind:'regex',path:'/sidebar/odd',handler:()=>'untouched'}]]);
+  const undo=interceptRoutes({prefixes,register(){}},new Map([['/sidebar/file',original=>()=>`wrapped ${original()}`],['/sidebar/odd',()=>()=>'wrapped']]));
+  assert.deepEqual([...prefixes.values()].map(route=>route.handler()),['wrapped original','untouched','untouched']);
+  undo();assert.equal(prefixes.get('/sidebar/file').handler(),'original');
+});
+
+test('the HTML viewer\'s pages: the host\'s bytes under the Sidebar\'s own headers; what is not ours goes to the Sidebar',async()=>{
+  assert.deepEqual(decodeHtmlPath('/sidebar/html/session-1/home/me/my%20site/index.html'),{sessionId:'session-1',path:'/home/me/my site/index.html'});
+  for(const odd of ['/sidebar/file/x','/sidebar/html/','/sidebar/html/session-1','/sidebar/html/session-1/','/sidebar/html/session-1/a//b','/sidebar/html/%E0%A4%A/x']) assert.equal(decodeHtmlPath(odd),undefined,odd);
+  const content=Buffer.from('<h1>hello</h1>\n');
+  const gone=Object.assign(new Error('not found'),{code:'not-found'});
+  const files={
+    operate:async operation=>{
+      if(operation.op!=='stat') throw new Error('unexpected');
+      if(operation.path==='gone.html') throw gone;
+      return operation.path==='dir'?{isFile:false,size:0}:{isFile:true,size:content.length};
+    },
+    download:async({offset,length})=>({data:content.subarray(offset,offset+length).toString('base64'),version:{v:1},length:content.length}),
+  };
+  const h=rawHarness({files});
+  const url=(root,path)=>`/sidebar/html/session-1${root}/${path}`.split('/').map(part=>/^[A-Za-z0-9._~-]*$/.test(part)?part:encodeURIComponent(part)).join('/');
+  const page=await h.handle('/sidebar/html',rawRequest(url(HOST,'src/index.html'),{method:'GET'}));
+  assert.equal(page.status,200);
+  assert.deepEqual(page.headers,{'content-type':'text/html; charset=utf-8','cache-control':'no-cache','x-content-type-options':'nosniff','referrer-policy':'no-referrer',
+    'content-security-policy':"sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'",'content-length':String(content.length)});
+  assert.equal(page.text,'<h1>hello</h1>\n');
+  // The session's own directory names the same file, and a page's neighbours (style sheets, images) are served the same way.
+  assert.equal((await h.handle('/sidebar/html',rawRequest(url(ANCHOR,'src/index.html'),{method:'GET'}))).text,'<h1>hello</h1>\n');
+  const sheet=await h.handle('/sidebar/html',rawRequest(url(HOST,'src/style.css'),{method:'GET'}));
+  assert.deepEqual([sheet.status,sheet.headers['content-type'],sheet.headers['content-security-policy']?.startsWith('sandbox')],[200,'text/css; charset=utf-8',true]);
+  // Refusals.
+  for(const [request,status,code] of [
+    [rawRequest(url(HOST,'../../etc/passwd'),{method:'GET'}),400,'bad-request'],
+    [rawRequest(`/sidebar/html/session-1${HOST}/%2e%2e/%2e%2e/etc/passwd`,{method:'GET'}),400,'bad-request'],
+    [rawRequest(url('/etc','passwd'),{method:'GET'}),400,'bad-request'],
+    [rawRequest(url(HOST,'dir'),{method:'GET'}),400,'fs-error'],
+    [rawRequest(url(HOST,'gone.html'),{method:'GET'}),404,'not-found'],
+    [rawRequest(url(HOST,'src/index.html'),{method:'POST'}),405,'method-error'],
+  ]) {
+    const refused=await h.handle('/sidebar/html',request);
+    assert.deepEqual([refused.status,refused.json.error.code],[status,code],request.url);
+  }
+  assert.equal((await rawHarness({files,admit:()=>false}).handle('/sidebar/html',rawRequest(url(HOST,'src/index.html'),{method:'GET'}))).status,403);
+  // A session that is not in a host workspace, or a path the Sidebar itself would refuse, is the Sidebar's.
+  for(const other of ['/sidebar/html/session-local/home/me/index.html','/sidebar/html/session-1','/sidebar/html/%E0%A4%A/x']) {
+    assert.equal((await h.handle('/sidebar/html',rawRequest(other,{method:'GET'}))).text,"the Sidebar's own /sidebar/html",other);
+  }
 });
 
 test('save: a host session\'s document goes to the host with its baseline; a local session reaches the Sidebar untouched',async()=>{

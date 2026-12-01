@@ -1,7 +1,8 @@
 // The Sidebar's raw routes (not its JSON API) for host workspaces: saving a document, uploading files and serving a file's bytes.
 //
-// The JSON API is one prefix route, which an exact route can shadow (bridge.mjs). These routes are exact routes the Sidebar
-// registers itself, and dsh refuses a second registration of the same path. So they are wrapped instead: the web server's
+// The JSON API is one prefix route, which an exact route can shadow (bridge.mjs). These routes the Sidebar registers itself
+// (`/sidebar/write` and `/sidebar/upload` as exact routes, `/sidebar/file` and `/sidebar/html` as prefix routes), and dsh refuses
+// a second registration of the same path. So they are wrapped instead: the web server's
 // own route record keeps its path, and its handler becomes one that answers for a session in a host workspace and passes
 // everything else, untouched and unread, to the Sidebar's original handler. Wrapping happens when the Sidebar registers
 // (this module takes over `webServer.register` while it is installed) and for routes registered before it, so load order does
@@ -40,13 +41,14 @@ export function byteRange(header,size) {
 }
 
 /**
- * Wrap the exact routes in `wrappers` (path → `original => handler`), now and whenever the Sidebar registers them.
+ * Wrap the exact and prefix routes in `wrappers` (path → `original => handler`), now and whenever the Sidebar registers them.
+ * (A route whose kind is neither is left alone. Paths are not shared between the two kinds in the Sidebar.)
  * @returns a function that puts everything back
  */
 export function interceptRoutes(webServer,wrappers,log=()=>{}) {
   const patched=new Map();
   const apply=route=>{
-    const make=route?.kind==='exact'?wrappers.get(route.path):undefined;
+    const make=route?.kind==='exact' || route?.kind==='prefix'?wrappers.get(route.path):undefined;
     if(make===undefined || patched.has(route)) return route;
     const original=route.handler;
     try {
@@ -57,7 +59,7 @@ export function interceptRoutes(webServer,wrappers,log=()=>{}) {
   };
   const register=webServer.register;
   webServer.register=function(route,...rest) {return register.call(this,apply(route),...rest);};
-  for(const route of webServer.exact?.values?.() ?? []) apply(route);
+  for(const table of [webServer.exact,webServer.prefixes]) for(const route of table?.values?.() ?? []) apply(route);
   return ()=>{
     delete webServer.register;
     for(const [route,original] of patched) route.handler=original;
@@ -128,6 +130,19 @@ export function createPollingWatcher({list,push,intervalMs=2000,max=64,setTimer=
 
 const POLL_MS=2000;
 const queryOf=req=>new URL(req.url ?? '/','http://dsh.internal').searchParams;
+
+/**
+ * `/sidebar/html/<session id>/<segment>/<segment>…` as the Sidebar's own route reads it: percent-decoded segments, the first one
+ * the session, the rest an absolute path. Undefined for anything it would refuse, so that its own handler gives the refusal.
+ */
+export function decodeHtmlPath(pathname) {
+  if(!pathname.startsWith('/sidebar/html/')) return undefined;
+  let segments;
+  try {segments=pathname.slice('/sidebar/html/'.length).split('/').map(segment=>decodeURIComponent(segment));} catch {return undefined;}
+  const [sessionId,...tail]=segments;
+  if(sessionId===undefined || sessionId==='' || tail.length===0 || tail.some(segment=>segment==='')) return undefined;
+  return {sessionId,path:`/${tail.join('/')}`};
+}
 
 export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
   /** For a request whose query names a session in a host workspace: the session; otherwise undefined and the original answers. */
@@ -207,18 +222,8 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
     }
   });
 
-  // A file's bytes, with ranges, for images, media and downloads: read from the host a window at a time.
-  const file=wrap('GET',async(req,res,signal,current)=>{
-    const params=queryOf(req),transfer=files(current.anchor);
-    const rel=clientRelative(current,required(params,'path'));
-    const info=await transfer.operate({op:'stat',path:rel},{signal});
-    if(!info.isFile) throw new WireError('fs-error','not a file');
-    const type=mediaTypeOf(rel);
-    const headers={'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
-    if(type==='text/html; charset=utf-8' || type==='image/svg+xml') headers['content-security-policy']=type==='image/svg+xml'?"sandbox; object-src 'none'":"sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'";
-    if(params.get('download')==='1') headers['content-disposition']=`attachment; filename*=UTF-8''${encodeURIComponent(posix.basename(rel))}`;
-    const range=byteRange(req.headers.range,info.size);
-    if(range==='unsatisfiable') {res.writeHead(416,{...headers,'content-range':`bytes */${info.size}`});res.end();return;}
+  /** The host file `rel` (which is `info`), or the bytes `range` asks for, read from the host a window at a time. */
+  async function streamFile(res,signal,transfer,rel,info,headers,range) {
     const start=range?.start ?? 0,end=range?.end ?? info.size-1,length=info.size===0?0:end-start+1;
     res.writeHead(range?206:200,{...headers,'content-length':String(length),...(range?{'content-range':`bytes ${start}-${end}/${info.size}`}:{})});
     let offset=start,version;
@@ -232,7 +237,42 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
       offset+=bytes.length;
     }
     res.end();
+  }
+  const SANDBOX="sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'";
+
+  // A file's bytes, with ranges, for images, media and downloads.
+  const file=wrap('GET',async(req,res,signal,current)=>{
+    const params=queryOf(req),transfer=files(current.anchor);
+    const rel=clientRelative(current,required(params,'path'));
+    const info=await transfer.operate({op:'stat',path:rel},{signal});
+    if(!info.isFile) throw new WireError('fs-error','not a file');
+    const type=mediaTypeOf(rel);
+    const headers={'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
+    if(type==='text/html; charset=utf-8' || type==='image/svg+xml') headers['content-security-policy']=type==='image/svg+xml'?"sandbox; object-src 'none'":SANDBOX;
+    if(params.get('download')==='1') headers['content-disposition']=`attachment; filename*=UTF-8''${encodeURIComponent(posix.basename(rel))}`;
+    const range=byteRange(req.headers.range,info.size);
+    if(range==='unsatisfiable') {res.writeHead(416,{...headers,'content-range':`bytes */${info.size}`});res.end();return;}
+    await streamFile(res,signal,transfer,rel,info,headers,range);
   });
+
+  // The page the HTML viewer shows, and what that page loads next to it (`/sidebar/html/<session>/<absolute path>`): the same bytes
+  // under the Sidebar's own headers, which keep a page from a host away from the application's origin.
+  const html=async(req,res,signal,{session:current,path})=>{
+    const transfer=files(current.anchor),rel=clientRelative(current,path);
+    const info=await transfer.operate({op:'stat',path:rel},{signal});
+    if(!info.isFile) throw new WireError('fs-error','not a file');
+    await streamFile(res,signal,transfer,rel,info,{'content-type':mediaTypeOf(rel),'cache-control':'no-cache','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
+  };
+  const htmlTarget=req=>{
+    const target=decodeHtmlPath(new URL(req.url ?? '/','http://dsh.internal').pathname);
+    const current=target===undefined?undefined:session(target.sessionId);
+    return current===undefined?undefined:{session:current,path:target.path};
+  };
+  const wrapHtml=original=>(req,res)=>{
+    const target=htmlTarget(req);
+    if(target===undefined) return original(req,res);
+    return guarded('GET',(request,response,signal)=>html(request,response,signal,target))(req,res);
+  };
 
   // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.
   const watch=original=>(req,socket,head)=>{
@@ -263,6 +303,7 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
     ['/sidebar/write',write],
     ['/sidebar/upload',upload],
     ['/sidebar/file',file],
+    ['/sidebar/html',wrapHtml],
   ]),log);
   const releaseUpgrades=interceptUpgrades(webServer,new Map([['/sidebar/ws/fs-watch',watch]]),log);
   return ()=>{releaseUpgrades();releaseRoutes();};
