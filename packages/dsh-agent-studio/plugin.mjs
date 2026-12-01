@@ -139,6 +139,15 @@ export async function apply(ctx,config={}) {
         await profiles.refreshAll();
         return result;
       }
+      case 'profile.export': fields(input,['profile_ids']);
+        requireThat(input.profile_ids===undefined || (Array.isArray(input.profile_ids) && input.profile_ids.length<=100),'invalid-input','profile_ids');
+        return profiles.exportDocument(principal,{profile_ids:input.profile_ids?.map(id=>text(id,'profile_id'))});
+      case 'profile.import': {
+        fields(input,['document','dry_run'],['document']);
+        const result=profiles.import(principal,input.document,{dryRun:input.dry_run===true});
+        if(!result.dry_run) await profiles.refreshAll();
+        return result;
+      }
       case 'profile.remove': fields(input,['profile_id'],['profile_id']);return profiles.remove(principal,text(input.profile_id,'profile_id'));
       // Credential values go in, never out: only whether a reference is configured can be read back.
       case 'credential.describe': {
@@ -316,7 +325,7 @@ export async function apply(ctx,config={}) {
   // Calls from the command line and the MCP server say so (`_via`), and anything that is not a read is audited with that
   // origin, so what an automation or an agent did can be told apart from what a person did in the page.
   // Reads, and the data windows of a transfer (the start and the end of each are audited on their own), are not.
-  const READ_ONLY=/^status$|\.(?:list|get|check|versions|describe|browse|status|log|branches|diff|download|chunk|select)$/;
+  const READ_ONLY=/^status$|\.(?:list|get|check|versions|describe|browse|status|log|branches|diff|download|chunk|select|export)$/;
   const ORIGINS=new Set(['cli','mcp']);
   async function rpc(method,input,signal,peer) {
     let principal;

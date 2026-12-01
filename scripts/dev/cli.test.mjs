@@ -148,6 +148,29 @@ test('workspace create --tag selects the host with the most room, says which, an
   for(const line of ['workspace create --host h1 --tag gpu --root /r --name n','workspace create --root /r --name n']) await usage(execute(line.split(' '),fakeIo()));
 });
 
+test('profile export and import: one document in and out, to a file or standard streams, all or nothing on the server',async()=>{
+  const document={format:'agent-studio-profiles/1',profiles:[{name:'team',content:{backends:{}}}]};
+  const answers={'profile.export':document,'profile.import':{dry_run:false,results:[]},files:{'in.json':JSON.stringify(document),'-':JSON.stringify(document),'bad.json':'{ nope'}};
+  // Export: to standard output (the value is the document), for chosen profiles, or to a file.
+  let result=await run('profile export',answers);
+  assert.deepEqual(result.calls,[['profile.export',{}]]);assert.deepEqual(result.value,document);
+  result=await run('profile export p1 p2',answers);
+  assert.deepEqual(result.calls,[['profile.export',{profile_ids:['p1','p2']}]]);
+  result=await run('profile export --out team.json',answers);
+  assert.deepEqual(result.value,{saved_to:'team.json',profiles:1});
+  assert.equal(result.io.written[0][0],'team.json');assert.deepEqual(JSON.parse(result.io.written[0][1].toString()),document);
+  assert.ok(result.io.written[0][1].toString().endsWith('\n'));
+  // Import: from a file or standard input, with or without --dry-run.
+  result=await run('profile import --file in.json',answers);
+  assert.deepEqual(result.calls,[['profile.import',{document,dry_run:false}]]);
+  result=await run('profile import --file - --dry-run',answers);
+  assert.deepEqual(result.calls,[['profile.import',{document,dry_run:true}]]);
+  await usage(run('profile import',answers));
+  await usage(run('profile import --file bad.json',answers));
+  await usage(run('profile import --file missing.json',answers));
+  await usage(run('profile import extra --file in.json',answers));
+});
+
 test('the usage text lists every command',()=>{
   for(const command of Object.values(COMMANDS)) assert.ok(USAGE.includes(command.usage),command.usage);
   assert.ok(USAGE.includes('mcp [--allow-write] [--allow-destructive]'));

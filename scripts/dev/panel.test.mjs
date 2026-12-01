@@ -422,6 +422,65 @@ test('the Profiles section: create a profile, give a host the profile, set and c
   }
 });
 
+test('profiles as a document in the page: export downloads a file, import previews first and applies only on request',{skip,timeout:600000},async()=>{
+  const {dsh,browser}=state;
+  const content=model=>({backends:{claude:{env:{ANTHROPIC_MODEL:model},credentials:{ANTHROPIC_AUTH_TOKEN:'AGENT_STUDIO_CLAUDE_TOKEN'}}}});
+  const first=await dsh.rpc('profile.create',{name:'doc-one',content:content('one')});
+  await dsh.rpc('profile.create',{name:'doc-two',content:content('two')});
+  const context=await browser.newContext({viewport:{width:1280,height:1300},acceptDownloads:true});
+  const origin=new URL(dsh.origin);
+  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+  const page=await context.newPage();
+  const problems=[];
+  page.on('pageerror',error=>problems.push(error.message));
+  try {
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
+    await page.locator('[data-testid=profile][data-profile=doc-one]').waitFor({timeout:30000});
+
+    // Export: a real download holding the profiles' names and contents.
+    const [download]=await Promise.all([page.waitForEvent('download',{timeout:30000}),page.getByTestId('profile-export').click()]);
+    assert.equal(download.suggestedFilename(),'agent-studio-profiles.json');
+    const document=JSON.parse(readFileSync(await download.path(),'utf8'));
+    assert.equal(document.format,'agent-studio-profiles/1');
+    assert.deepEqual(document.profiles.map(entry=>entry.name),['doc-one','doc-two']);
+
+    // Import: change one, leave one, add one. The page says what would happen and has changed nothing yet.
+    document.profiles[0].content.backends.claude.env.ANTHROPIC_MODEL='one-changed';
+    document.profiles.push({name:'doc-three',content:content('three')});
+    await page.getByTestId('profile-import-file').setInputFiles({name:'profiles.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});
+    const plan=page.getByTestId('profile-import-plan');
+    await plan.waitFor({timeout:30000});
+    const rows=await plan.locator('[data-testid=profile-import-row]').evaluateAll(nodes=>nodes.map(node=>[node.dataset.name,node.dataset.action]));
+    assert.deepEqual(rows,[['doc-one','update'],['doc-two','unchanged'],['doc-three','create']]);
+    assert.equal((await dsh.rpc('profile.list',{})).length,2,'the preview created nothing');
+    // Cancel leaves everything as it was; applying does the plan.
+    await plan.getByTestId('profile-import-cancel').click();
+    await plan.waitFor({state:'detached'});
+    await page.getByTestId('profile-import-file').setInputFiles({name:'profiles.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});
+    await plan.waitFor({timeout:30000});
+    await plan.getByTestId('profile-import-apply').click();
+    await page.locator('[data-testid=profile][data-profile=doc-three]').waitFor({timeout:30000});
+    assert.deepEqual((await dsh.rpc('profile.list',{})).map(profile=>[profile.name,profile.current_version]),[['doc-one',2],['doc-three',1],['doc-two',1]]);
+    assert.equal((await dsh.rpc('profile.get',{profile_id:first.profile_id})).content.backends.claude.env.ANTHROPIC_MODEL,'one-changed');
+
+    // A file with nothing to do says so and cannot be applied; a file that is not a document is explained.
+    await page.getByTestId('profile-import-file').setInputFiles({name:'profiles.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});
+    await plan.waitFor({timeout:30000});
+    assert.equal(await plan.getByTestId('profile-import-apply').isDisabled(),true);
+    await plan.getByTestId('profile-import-cancel').click();
+    document.profiles[0].content.backends.claude.env.PATH='/evil';
+    await page.getByTestId('profile-import-file').setInputFiles({name:'profiles.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(document))});
+    await page.getByTestId('error').filter({hasText:/invalid-profile-variable/}).waitFor({timeout:30000});
+    assert.equal(await plan.count(),0,'a refused document shows no plan');
+    assert.deepEqual(problems,[],'the page raised no errors');
+  } finally {
+    await context.close();
+    for(const entry of await dsh.rpc('profile.list',{})) await dsh.rpc('profile.remove',{profile_id:entry.profile_id}).catch(()=>{});
+  }
+});
+
 async function expectEventually(check,message,timeoutMs=30000) {
   const deadline=Date.now()+timeoutMs;
   while(Date.now()<deadline) {if(await check()) return;await new Promise(resolve=>setTimeout(resolve,100));}

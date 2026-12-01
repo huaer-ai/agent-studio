@@ -34,6 +34,7 @@ const TEXT={
     profiles:`Profiles`,profilesHint:`Environment variables and credentials that the Claude Code and Codex processes on a host receive. Values of credentials are stored in dsh's credential store and never shown again.`,noProfiles:`No profiles yet.`,
     newProfile:`New profile`,profileName:`Profile name`,profileContent:`Content (JSON)`,save:`Save`,edit:`Edit`,usedBy:`Used by`,noHostUses:`no host`,profileOf:`Profile`,noProfile:`(none)`,version:`version`,
     credentials:`Credentials`,credentialValue:`Value`,setValue:`Set value`,clearValue:`Clear`,isSet:`set`,notSet:`not set`,noCredentials:`This profile references no credentials.`,confirmRemoveProfile:`Remove this profile?`,
+    exportProfiles:`Export`,importProfiles:`Import…`,importPlan:`This import would:`,importApply:`Apply`,importCreate:`create`,importUpdate:`add a version to`,importUnchanged:`leave unchanged`,importNothing:`Nothing to apply.`,
     pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,
     state:{ready:`ready`,registering:`registering`,failed:`failed`,connected:`connected`,connecting:`connecting`,suspended:`suspended`,disconnected:`disconnected`},
     hint:{suspended:`Closed until it reconnects. Sessions in it fail instead of touching any other machine.`,'host-identity-changed':`The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.`}},
@@ -51,6 +52,7 @@ const TEXT={
     profiles:`档案`,profilesHint:`主机上 Claude Code 与 Codex 进程获得的环境变量与凭据。凭据的值存放在 dsh 的凭据库里，之后不会再显示。`,noProfiles:`还没有档案。`,
     newProfile:`新建档案`,profileName:`档案名称`,profileContent:`内容（JSON）`,save:`保存`,edit:`编辑`,usedBy:`使用它的主机`,noHostUses:`没有主机`,profileOf:`档案`,noProfile:`（无）`,version:`版本`,
     credentials:`凭据`,credentialValue:`值`,setValue:`设置`,clearValue:`清除`,isSet:`已设置`,notSet:`未设置`,noCredentials:`这个档案没有引用凭据。`,confirmRemoveProfile:`移除这个档案？`,
+    exportProfiles:`导出`,importProfiles:`导入…`,importPlan:`这次导入将会：`,importApply:`应用`,importCreate:`新建`,importUpdate:`新增一个版本：`,importUnchanged:`保持不变`,importNothing:`没有需要应用的内容。`,
     pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,
     state:{ready:`就绪`,registering:`注册中`,failed:`失败`,connected:`已连接`,connecting:`连接中`,suspended:`已挂起`,disconnected:`未连接`},
     hint:{suspended:`已关闭，重连前其中的会话会直接失败，不会碰到任何其他机器。`,'host-identity-changed':`这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。`}},
@@ -148,6 +150,45 @@ function CredentialRows({t,profile,run,busy}) {
         onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.set`,{ref:entry.ref,value:values[entry.ref]});setValues(current=>({...current,[entry.ref]:``}));await load();})}),
       entry.configured?h(Button,{label:t.clearValue,disabled:busy!==null,testId:`credential-remove`,
         onClick:()=>run(`credential:${entry.ref}`,async()=>{await call(`credential.unset`,{ref:entry.ref});await load();})}):null)));
+}
+
+// Profiles as a declarative document: Export downloads every profile's name and content (references to credentials,
+// never values); Import reads such a file, shows what applying it would do, and only then applies it, all or nothing.
+function ProfileDocuments({t,run,busy,onDone}) {
+  const [plan,setPlan]=useState(null);
+  const picker=useRef(null);
+  const exportAll=()=>run(`profile-export`,async()=>{
+    const document_=await call(`profile.export`);
+    const url=URL.createObjectURL(new Blob([JSON.stringify(document_,null,2)+`\n`],{type:`application/json`}));
+    const link=document.createElement(`a`);
+    link.href=url;link.download=`agent-studio-profiles.json`;document.body.appendChild(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),10000);
+  });
+  const choose=event=>{
+    const file=event.target.files?.[0];
+    event.target.value=``;
+    if(!file) return;
+    run(`profile-import-plan`,async()=>{
+      const document_=JSON.parse(await file.text());
+      const preview=await call(`profile.import`,{document:document_,dry_run:true});
+      setPlan({document:document_,results:preview.results});
+    });
+  };
+  const verbs={create:t.importCreate,update:t.importUpdate,unchanged:t.importUnchanged};
+  const changes=plan?.results.filter(item=>item.action!==`unchanged`).length??0;
+  return h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`},'data-testid':`profile-documents`},
+    h(`div`,{style:C.row},
+      h(Button,{label:t.exportProfiles,disabled:busy===`profile-export`,onClick:exportAll,testId:`profile-export`}),
+      h(`input`,{type:`file`,accept:`.json,application/json`,ref:picker,onChange:choose,'data-testid':`profile-import-file`,style:{display:`none`}}),
+      h(Button,{label:t.importProfiles,disabled:busy===`profile-import-plan`,onClick:()=>picker.current?.click(),testId:`profile-import`})),
+    plan?h(`div`,{style:C.section,'data-testid':`profile-import-plan`},
+      h(`strong`,null,t.importPlan),
+      ...plan.results.map(item=>h(`div`,{key:item.name,'data-testid':`profile-import-row`,'data-name':item.name,'data-action':item.action},`${verbs[item.action]??item.action} ${item.name}`)),
+      changes===0?h(`div`,{style:C.muted},t.importNothing):null,
+      h(`div`,{style:C.row},
+        h(Button,{label:t.importApply,disabled:changes===0||busy===`profile-import`,testId:`profile-import-apply`,
+          onClick:()=>run(`profile-import`,async()=>{await call(`profile.import`,{document:plan.document});setPlan(null);await onDone();})}),
+        h(Button,{label:t.cancel,onClick:()=>setPlan(null),testId:`profile-import-cancel`}))):null);
 }
 
 function ProfileRow({t,profile,hostNames,run,busy,onDone}) {
@@ -553,6 +594,7 @@ function Panel() {
       h(RegisterHost,{t,run,busy,onDone:load})),
     h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},
       h(`strong`,null,t.profiles),h(`span`,{style:C.muted},t.profilesHint),
+      h(ProfileDocuments,{t,run,busy,onDone:load}),
       data.loaded&&data.profiles.length===0?h(`div`,{style:C.muted},t.noProfiles):data.profiles.map(profile=>h(ProfileRow,{key:profile.profile_id,t,profile,hostNames:hostName,run,busy,onDone:load})),
       h(NewProfile,{t,run,busy,onDone:load})),
     h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`10px`}},

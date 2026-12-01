@@ -127,6 +127,20 @@ export const COMMANDS={
   'profile update':{usage:'profile update PROFILE_ID --file FILE|-',spec:{values:['file']},
     run:async(args,io)=>{exact(args,1,'profile update PROFILE_ID --file FILE|-');if(!args.options.file) throw new UsageError('--file is required');
       return io.call('profile.update',{profile_id:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
+  // A declarative document of profiles: names and contents (references to credentials, never values), applicable anywhere.
+  'profile export':{usage:'profile export [PROFILE_ID]... [--out FILE]   (all profiles, or those named; to standard output without --out)',spec:{values:['out']},
+    run:async(args,io)=>{
+      const document=await io.call('profile.export',args.positional.length?{profile_ids:args.positional}:{});
+      if(args.options.out===undefined) return document;
+      await io.writeFile(args.options.out,`${JSON.stringify(document,null,2)}\n`);
+      return {saved_to:args.options.out,profiles:document.profiles.length};
+    }},
+  'profile import':{usage:'profile import --file FILE|- [--dry-run]   (creates, versions or leaves each profile by name; all or nothing; --dry-run only says what it would do)',spec:{values:['file'],flags:['dry-run']},
+    run:async(args,io)=>{
+      exact(args,0,'profile import --file FILE|- [--dry-run]');
+      if(!args.options.file) throw new UsageError('--file is required');
+      return io.call('profile.import',{document:await readJson(io,args.options.file,'the profile document'),dry_run:args.options['dry-run']===true});
+    }},
   'profile remove':{usage:'profile remove PROFILE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'profile remove PROFILE_ID --yes');destructive(args,'Removing a profile');return io.call('profile.remove',{profile_id:args.positional[0]});}},
 
   // Rolling a profile back adds a new version with the old content: versions are never changed or removed.

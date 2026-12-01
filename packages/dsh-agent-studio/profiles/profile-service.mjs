@@ -21,6 +21,7 @@ import {createHash} from 'node:crypto';
 import {StudioError,fields,id,now,requireThat,text} from '../store.mjs';
 
 export const BACKENDS=Object.freeze(['claude','codex']);
+export const DOCUMENT_FORMAT='agent-studio-profiles/1';
 export const CREDENTIAL_REF=/^AGENT_STUDIO_[A-Z0-9_]{1,100}$/;
 export const LIMITS=Object.freeze({variables:32,value:4096,secret:16384,name:100,profiles:100});
 const ENV_NAME=/^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
@@ -117,37 +118,103 @@ export class ProfileService {
   }
   assigned(host_id) {return this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id)?.profile_id ?? null;}
 
+  // The two steps every change is made of. They do not open a transaction: create, update and import each wrap them in one.
+  #insertProfile(principal,clean,normal) {
+    const profile_id=id('profile'),at=now();
+    requireThat(this.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profiles WHERE principal_id=? AND state='ready'").get(principal).n<LIMITS.profiles,'too-many-profiles');
+    requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready'").get(principal,clean),'profile-exists');
+    this.store.db.prepare("INSERT INTO environment_profiles VALUES(?,?,?,1,'ready',?,?)").run(profile_id,principal,clean,at,at);
+    this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,1,?,?,?)').run(profile_id,JSON.stringify(normal),digestOf(normal),at);
+    this.store.audit(principal,'profile.create',profile_id,'ready',{name:clean,digest:digestOf(normal).slice(0,12)});
+    return profile_id;
+  }
+  /** Adds a version when the content differs from the current one (and renames when asked); returns whether the content changed. */
+  #addVersion(principal,row,normal,{name}={}) {
+    const digest=digestOf(normal),clean=name ?? row.name;
+    if(clean!==row.name) requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready' AND profile_id!=?").get(principal,clean,row.profile_id),'profile-exists');
+    const next=this.#version(row).digest===digest?row.version:row.version+1;
+    const changed=next!==row.version;
+    if(changed) this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,?,?,?,?)').run(row.profile_id,next,JSON.stringify(normal),digest,now());
+    if(changed || clean!==row.name) {
+      this.store.db.prepare('UPDATE environment_profiles SET name=?,version=?,updated_at=? WHERE profile_id=?').run(clean,next,now(),row.profile_id);
+      this.store.audit(principal,'profile.update',row.profile_id,'ready',{name:clean,version:next,digest:digest.slice(0,12)});
+    }
+    return changed;
+  }
+
   create(principal,{name,content}) {
     const clean=text(name,'name',LIMITS.name),normal=normalizeContent(content);
-    const profile_id=id('profile'),at=now();
-    this.store.transaction(()=>{
-      requireThat(this.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profiles WHERE principal_id=? AND state='ready'").get(principal).n<LIMITS.profiles,'too-many-profiles');
-      requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready'").get(principal,clean),'profile-exists');
-      this.store.db.prepare("INSERT INTO environment_profiles VALUES(?,?,?,1,'ready',?,?)").run(profile_id,principal,clean,at,at);
-      this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,1,?,?,?)').run(profile_id,JSON.stringify(normal),digestOf(normal),at);
-      this.store.audit(principal,'profile.create',profile_id,'ready',{name:clean,digest:digestOf(normal).slice(0,12)});
-    });
+    let profile_id;
+    this.store.transaction(()=>{profile_id=this.#insertProfile(principal,clean,normal);});
     return this.get(principal,profile_id);
   }
   /** A new version when the content changed; the same content again is not a change. */
   update(principal,profile_id,{content,name}) {
-    const row=this.#row(principal,profile_id),normal=normalizeContent(content),digest=digestOf(normal);
+    const row=this.#row(principal,profile_id),normal=normalizeContent(content);
     const clean=name===undefined?row.name:text(name,'name',LIMITS.name);
     let changed=false;
-    this.store.transaction(()=>{
-      if(clean!==row.name) requireThat(!this.store.db.prepare("SELECT 1 FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready' AND profile_id!=?").get(principal,clean,profile_id),'profile-exists');
-      const current=this.#version(row);
-      const next=current.digest===digest?row.version:row.version+1;
-      if(next!==row.version) {
-        this.store.db.prepare('INSERT INTO environment_profile_versions VALUES(?,?,?,?,?)').run(profile_id,next,JSON.stringify(normal),digest,now());
-        changed=true;
-      }
-      if(changed || clean!==row.name) this.store.db.prepare('UPDATE environment_profiles SET name=?,version=?,updated_at=? WHERE profile_id=?').run(clean,next,now(),profile_id);
-      if(changed || clean!==row.name) this.store.audit(principal,'profile.update',profile_id,'ready',{name:clean,version:next,digest:digest.slice(0,12)});
-    });
+    this.store.transaction(()=>{changed=this.#addVersion(principal,row,normal,{name:clean});});
     if(changed) this.onChange(this.#hostsOf(profile_id));
     return this.get(principal,profile_id);
   }
+
+  /**
+   * The profiles as a declarative document: names and contents only, no versions, ids, hosts or times, so the same
+   * document can be applied to another deployment and applying it twice changes nothing. References to credentials
+   * are in it, values never are. `profile_ids` limits it to some profiles; without it, all of them.
+   */
+  exportDocument(principal,{profile_ids}={}) {
+    const wanted=profile_ids===undefined?undefined:new Set(profile_ids);
+    const rows=this.store.db.prepare("SELECT * FROM environment_profiles WHERE principal_id=? AND state='ready' ORDER BY name").all(principal);
+    if(wanted) for(const id of wanted) requireThat(rows.some(row=>row.profile_id===id),'profile-not-found');
+    return {format:DOCUMENT_FORMAT,profiles:rows.filter(row=>!wanted || wanted.has(row.profile_id)).map(row=>({name:row.name,content:JSON.parse(this.#version(row).content_json)}))};
+  }
+
+  /** What importing a document would do, checked in full before anything changes: one bad profile refuses the whole document. */
+  #planImport(principal,document) {
+    fields(document,['format','profiles'],['format','profiles']);
+    requireThat(document.format===DOCUMENT_FORMAT,'unsupported-document',`the format is ${String(document.format).slice(0,60)}, this version reads ${DOCUMENT_FORMAT}`);
+    requireThat(Array.isArray(document.profiles) && document.profiles.length>=1 && document.profiles.length<=LIMITS.profiles,'invalid-document',`between 1 and ${LIMITS.profiles} profiles`);
+    const seen=new Set(),plan=[];
+    for(const [at,entry] of document.profiles.entries()) {
+      fields(entry,['name','content'],['name','content']);
+      const name=text(entry.name,`profiles[${at}].name`,LIMITS.name);
+      requireThat(!seen.has(name),'duplicate-profile-name',name);seen.add(name);
+      let normal;
+      try {normal=normalizeContent(entry.content);}
+      catch(error) {throw error instanceof StudioError?new StudioError(error.code,`${name}: ${error.message}`):error;}
+      const row=this.store.db.prepare("SELECT * FROM environment_profiles WHERE principal_id=? AND name=? AND state='ready'").get(principal,name);
+      const action=!row?'create':this.#version(row).digest===digestOf(normal)?'unchanged':'update';
+      plan.push({name,normal,row,action});
+    }
+    const existing=this.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profiles WHERE principal_id=? AND state='ready'").get(principal).n;
+    requireThat(existing+plan.filter(item=>item.action==='create').length<=LIMITS.profiles,'too-many-profiles');
+    return plan;
+  }
+  /**
+   * Make this deployment hold these profiles, by name: created when new, a new version when the content differs,
+   * untouched when it is the same. All or nothing. `dryRun` only reports what would happen.
+   */
+  import(principal,document,{dryRun=false}={}) {
+    if(dryRun) return {dry_run:true,results:this.#planImport(principal,document).map(item=>({name:item.name,action:item.action,...(item.row?{profile_id:item.row.profile_id,version:item.row.version}:{})}))};
+    const results=[],touched=[];
+    this.store.transaction(()=>{
+      for(const item of this.#planImport(principal,document)) {
+        if(item.action==='create') {
+          const profile_id=this.#insertProfile(principal,item.name,item.normal);
+          results.push({name:item.name,action:'created',profile_id,version:1});
+        } else if(item.action==='update') {
+          this.#addVersion(principal,item.row,item.normal);
+          touched.push(item.row.profile_id);
+          results.push({name:item.name,action:'updated',profile_id:item.row.profile_id,version:item.row.version+1});
+        } else results.push({name:item.name,action:'unchanged',profile_id:item.row.profile_id,version:item.row.version});
+      }
+      this.store.audit(principal,'profile.import','document','done',{created:results.filter(r=>r.action==='created').length,updated:touched.length,unchanged:results.filter(r=>r.action==='unchanged').length});
+    });
+    for(const profile_id of touched) this.onChange(this.#hostsOf(profile_id));
+    return {dry_run:false,results};
+  }
+
   /** Declarative: make the profile of this name hold this content, creating it or adding a version, doing nothing when it already does. */
   apply(principal,{name,content}) {
     const clean=text(name,'name',LIMITS.name);

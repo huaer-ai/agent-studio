@@ -122,6 +122,28 @@ test('the command line works a real dsh: hosts, workspaces, files, profiles, cre
     const first=run(['profile','apply','team','--file',content]).json();
     assert.equal(first.current_version,1);
     assert.equal(run(['profile','apply','team','--file',content]).json().current_version,1,'applying the same content again changes nothing');
+    // The declarative document: export to a file, change it, preview, apply, and applying again changes nothing.
+    const exported=join(base,'profiles.json');
+    const exportRun=run(['profile','export','--out',exported]);
+    assert.equal(exportRun.status,0,exportRun.stderr);assert.equal(exportRun.json().profiles,1);
+    const document=JSON.parse(readFileSync(exported,'utf8'));
+    assert.equal(document.format,'agent-studio-profiles/1');assert.deepEqual(document.profiles.map(entry=>entry.name),['team']);
+    document.profiles[0].content.backends.claude.env.ANTHROPIC_MODEL='from-the-file';
+    document.profiles.push({name:'second',content:{backends:{codex:{env:{OPENAI_BASE_URL:'https://second.example.test'}}}}});
+    writeFileSync(exported,JSON.stringify(document));
+    const preview=run(['profile','import','--file',exported,'--dry-run']).json();
+    assert.deepEqual(preview.results.map(entry=>[entry.name,entry.action]),[['team','update'],['second','create']]);
+    assert.equal(run(['profile','get',first.profile_id]).json().current_version,1,'the preview changed nothing');
+    const imported=run(['profile','import','--file',exported]);
+    assert.equal(imported.status,0,imported.stderr);
+    assert.deepEqual(imported.json().results.map(entry=>[entry.name,entry.action]),[['team','updated'],['second','created']]);
+    assert.equal(run(['profile','get',first.profile_id]).json().current_version,2);
+    assert.ok(run(['profile','import','--file',exported]).json().results.every(entry=>entry.action==='unchanged'));
+    writeFileSync(exported,JSON.stringify({format:'agent-studio-profiles/1',profiles:[{name:'bad',content:{backends:{claude:{env:{PATH:'/evil'}}}}}]}));
+    const badImport=run(['profile','import','--file',exported]);
+    assert.equal(badImport.status,1);assert.match(badImport.stderr,/invalid-profile-variable/);
+    assert.equal(run(['profile','list']).json().length,2,'a refused document changes nothing');
+    assert.equal(run(['profile','remove',run(['profile','list']).json().find(profile=>profile.name==='second').profile_id,'--yes']).status,0);
     // `--version` belongs to the command here, and still prints the program's version when it stands alone.
     assert.equal(run(['profile','get',first.profile_id,'--version','1']).json().version,1);
     assert.equal(run(['--version'],{root:null}).stdout.trim(),'0.5.0');

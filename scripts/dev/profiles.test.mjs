@@ -222,3 +222,98 @@ test('only the agent CLIs get the variables, only through spawn, and never over 
   plain.spawn({argv:['claude'],cwd:'/work',env:{A:'1'}});
   assert.deepEqual(calls.at(-1)[1].env,{A:'1'});
 });
+
+// ------------------------------------------------------------------------------------ export and import (V-203)
+
+import {DOCUMENT_FORMAT} from '../../packages/dsh-agent-studio/profiles/profile-service.mjs';
+
+test('export is a declarative document: names and contents in order, nothing environment-specific, references but no values',async()=>{
+  const f=fixture();
+  try {
+    f.service.create(f.principal,{name:'zeta',content:{backends:{codex:{env:{OPENAI_BASE_URL:'https://z.example.test'}}}}});
+    const team=f.service.create(f.principal,{name:'alpha',content:content()});
+    f.service.update(f.principal,team.profile_id,{content:content({codex:{}})}); // a second version: the document carries only the current content
+    await f.credentials.set('AGENT_STUDIO_CLAUDE_TOKEN',SECRET);
+    const document=f.service.exportDocument(f.principal);
+    assert.equal(document.format,DOCUMENT_FORMAT);
+    assert.deepEqual(document.profiles.map(entry=>entry.name),['alpha','zeta']);
+    assert.deepEqual(Object.keys(document.profiles[0]),['name','content'],'no ids, versions, hosts or times');
+    assert.equal(document.profiles[0].content.backends.claude.credentials.ANTHROPIC_AUTH_TOKEN,'AGENT_STUDIO_CLAUDE_TOKEN');
+    assert.equal(JSON.stringify(document).includes(SECRET),false,'a reference, never the value');
+    assert.deepEqual(f.service.exportDocument(f.principal,{profile_ids:[team.profile_id]}).profiles.map(entry=>entry.name),['alpha']);
+    assert.throws(()=>f.service.exportDocument(f.principal,{profile_ids:['profile-nope']}),code('profile-not-found'));
+    assert.deepEqual(f.service.exportDocument('someone-else').profiles,[],'another owner has none');
+  } finally {f.close();}
+});
+
+test('import creates, versions or leaves each profile by name, is idempotent, and a dry run changes nothing',()=>{
+  const f=fixture();
+  try {
+    const existing=f.service.create(f.principal,{name:'keep',content:content()});
+    f.service.create(f.principal,{name:'change',content:content()});
+    const document={format:DOCUMENT_FORMAT,profiles:[
+      {name:'keep',content:content()},
+      {name:'change',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'next'}}}}},
+      {name:'brand-new',content:content()}]};
+    const dry=f.service.import(f.principal,document,{dryRun:true});
+    assert.deepEqual(dry.results.map(entry=>[entry.name,entry.action]),[['keep','unchanged'],['change','update'],['brand-new','create']]);
+    assert.equal(dry.dry_run,true);
+    assert.deepEqual(f.service.list(f.principal).map(profile=>[profile.name,profile.current_version]),[['change',1],['keep',1]],'a dry run changed nothing');
+    const applied=f.service.import(f.principal,document);
+    assert.equal(applied.dry_run,false);
+    assert.deepEqual(applied.results.map(entry=>[entry.name,entry.action,entry.version]),[['keep','unchanged',1],['change','updated',2],['brand-new','created',1]]);
+    assert.equal(applied.results[0].profile_id,existing.profile_id,'matched by name, so the profile keeps its identity');
+    assert.deepEqual(f.service.list(f.principal).map(profile=>[profile.name,profile.current_version]),[['brand-new',1],['change',2],['keep',1]]);
+    assert.equal(f.service.get(f.principal,applied.results[1].profile_id,{version:1}).content.backends.claude.env.ANTHROPIC_BASE_URL,'https://models.example.test/v1','the old version is still there');
+    // Again: nothing to do, and nothing written.
+    const before=f.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profile_versions").get().n;
+    assert.ok(f.service.import(f.principal,document).results.every(entry=>entry.action==='unchanged'));
+    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profile_versions").get().n,before);
+    const audit=f.store.db.prepare("SELECT outcome,details_json FROM audit_events WHERE action='profile.import' ORDER BY rowid").all().map(row=>JSON.parse(row.details_json));
+    assert.deepEqual(audit,[{created:1,updated:1,unchanged:1},{created:0,updated:0,unchanged:3}]);
+  } finally {f.close();}
+});
+
+test('a document with one bad profile is refused whole, naming it, and nothing before it is applied',()=>{
+  const f=fixture();
+  try {
+    const good={name:'good',content:content()};
+    const attempt=(profiles,expected,match)=>assert.throws(()=>f.service.import(f.principal,{format:DOCUMENT_FORMAT,profiles}),error=>error.code===expected && (!match || match.test(error.message)));
+    attempt([good,{name:'bad',content:{backends:{claude:{env:{PATH:'/evil'}}}}}],'invalid-profile-variable',/^bad: /);
+    attempt([good,{name:'secret',content:{backends:{claude:{env:{MY_TOKEN:'x'}}}}}],'secret-in-plain-value',/^secret: /);
+    attempt([good,{name:'good',content:content()}],'duplicate-profile-name');
+    attempt([good,{name:'extra',content:content(),surprise:1}],'unknown-field');
+    attempt([good,{content:content()}],'missing-field');
+    attempt([],'invalid-document');
+    attempt(Array.from({length:101},(_,index)=>({name:`p${index}`,content:{backends:{}}})),'invalid-document');
+    assert.throws(()=>f.service.import(f.principal,{format:'agent-studio-profiles/9',profiles:[good]}),code('unsupported-document'));
+    assert.throws(()=>f.service.import(f.principal,{profiles:[good]}),code('missing-field'));
+    assert.throws(()=>f.service.import(f.principal,'not an object'),code('invalid-input'));
+    assert.deepEqual(f.service.list(f.principal),[],'nothing was created by any of the refused documents');
+    // Room is checked for the whole document: 99 existing plus two new is one too many.
+    for(let i=0;i<99;i++) f.service.create(f.principal,{name:`p${i}`,content:{backends:{}}});
+    attempt([{name:'x1',content:{backends:{}}},{name:'x2',content:{backends:{}}}],'too-many-profiles');
+    assert.equal(f.service.list(f.principal).length,99);
+  } finally {f.close();}
+});
+
+test('a document exported from one deployment applies to another, and an updated profile tells the hosts using it',async()=>{
+  const a=fixture(),b=fixture();
+  try {
+    a.service.create(a.principal,{name:'team',content:content()});
+    a.service.create(a.principal,{name:'other',content:{backends:{codex:{env:{OPENAI_BASE_URL:'https://x.example.test'}}}}});
+    const document=a.service.exportDocument(a.principal);
+    const changed=[];
+    const second=new ProfileService({store:b.store,credentials:()=>b.credentials,onChange:hosts=>changed.push(...hosts)});
+    assert.deepEqual(second.import(b.principal,document).results.map(entry=>entry.action),['created','created']);
+    assert.deepEqual(second.exportDocument(b.principal),document,'the round trip is exact');
+    // A host uses it; importing a changed content must reach that host's snapshot.
+    const host=b.host('h');
+    await second.assign(b.principal,host,second.list(b.principal).find(profile=>profile.name==='team').profile_id);
+    second.import(b.principal,{format:DOCUMENT_FORMAT,profiles:[{name:'team',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'changed'}}}}}]});
+    assert.deepEqual(changed,[host]);
+    changed.length=0;
+    second.import(b.principal,{format:DOCUMENT_FORMAT,profiles:[{name:'team',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'changed'}}}}}]});
+    assert.deepEqual(changed,[],'an unchanged profile tells nobody');
+  } finally {a.close();b.close();}
+});
