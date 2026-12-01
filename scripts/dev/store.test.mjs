@@ -11,7 +11,6 @@ import { Bindings } from '../../packages/dsh-agent-studio/bindings.mjs';
 import { BoundProvider } from '../../packages/dsh-agent-studio/adapters/bound-provider.mjs';
 import {HostFiles} from '../../packages/dsh-agent-studio/adapters/host-files.mjs';
 import {BoundReads} from '../../packages/dsh-agent-studio/adapters/bound-reads.mjs';
-import {projectSidebar} from './sidebar-projection.mjs';
 import {LocalProvider} from '../../packages/dsh-agent-studio/adapters/local-provider.mjs';
 import {ModelState,modelCallContext,sha} from '../../packages/dsh-agent-studio/model-state.mjs';
 import {ModelSessions} from '../../packages/dsh-agent-studio/model-session.mjs';
@@ -239,21 +238,6 @@ test('fixed worker literal UTF8 search reports lines, exclusions and incomplete 
   assert.equal(run({method:'fs.search',mode:'name',query:'中文',exclude:['*.txt']}).value.matches.length,0);
   assert.equal(run({method:'fs.search',mode:'content',query:''}).error,'invalid-query');
   assert.equal(run({method:'git.status',repo:'../'}).error,'path-outside-binding');
-});
-
-test('hash-locked original sidebar projects all three chunks and refuses an unknown seam',()=>{
-  const lock=JSON.parse(readFileSync(new URL('../../profiles/agent-studio-preview/sources.lock.json',import.meta.url)));
-  // Same resolution as source-lock.mjs: the machine-local install overrides
-  // the dev-machine default; the locked bytes must match either way.
-  const upstream=process.env.AGENT_STUDIO_SIDEBAR ?? '/home/ubuntu/.dsh/profiles/web/node_modules/dsh-better-sidebar';
-  for(const file of ['lib/client.js','lib/client-registry.js','lib/client-editor.js']) {
-    const original=readFileSync(join(upstream,file));
-    assert.equal(createHash('sha256').update(original).digest('hex'),lock.sidebar.files[file]);
-    const projected=projectSidebar(file,original);assert.notDeepEqual(projected,original);
-    const checked=spawnSync(process.execPath,['--check','--input-type=module'],{input:projected,encoding:'utf8',timeout:15000});
-    assert.equal(checked.status,0,checked.stderr);
-    assert.throws(()=>projectSidebar(file,Buffer.from('unknown upstream bytes')),/seam|mismatch/i);
-  }
 });
 
 test('local operation identity is durable, immutable and never remote-shaped',()=>{

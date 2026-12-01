@@ -19,7 +19,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .deps
-          key: deps-${{ runner.os }}-${{ hashFiles('profiles/agent-studio-preview/sources.lock.json', 'scripts/ci/setup-deps.sh') }}
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh') }}
       - name: SSH host fixture
         run: |
           sudo apt-get update -qq

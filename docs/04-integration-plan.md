@@ -23,7 +23,7 @@
 | UI 扩展 | `dsh-client-ui-slots` | Agent Studio 的 Git、环境、管理面板注册于此 |
 | 其他 | `dsh-mcp-client`、`dsh-skill`、`dsh-user-approval`、`dsh-credentials` | 档案下发、审批、凭据 |
 
-**升级流程**：dsh 发新版时，跑契约测试与 CI，然后更新兼容记录；不要求永久停留在某个版本。v0.4 的[来源核对工具](../scripts/dev/source-lock.mjs)与[来源锁](../profiles/agent-studio-preview/sources.lock.json)在投影补丁退出前继续使用。
+**升级流程**：dsh 发新版时，跑契约测试与 CI，然后更新兼容记录；不要求永久停留在某个版本。构建与测试所对的 dsh SDK 版本固定在 [deps.lock.json](../scripts/ci/deps.lock.json)，由 `scripts/ci/setup-deps.sh` 安装，CI 的依赖缓存以它为键；升级它之前要读那个版本的变更。v0.4 的来源核对工具与带哈希的来源锁（用来保证投影补丁只改它认得的字节）已随投影补丁一起退出。
 
 ## 3. 会话后端
 
@@ -88,10 +88,10 @@
 | [dsh-better-sidebar](https://www.npmjs.com/package/dsh-better-sidebar) | Git 面板交互；其宿主侧直接用本机 fs 与 git，不作为数据面 |
 | [dsh-remote-local-plugin](https://www.npmjs.com/package/dsh-remote-local-plugin) | 用官方 UI slots 扩展会话与侧栏的方式；其“每台远端跑一套 dsh”的路线不采用 |
 
-## 9. 退出 v0.4 投影补丁
+## 9. 退出 v0.4 投影补丁（已完成，2026-12-01）
 
-v0.4 通过[唯一匹配投影](../scripts/dev/sidebar-projection.mjs)改写已安装 Sidebar 与 dsh 客户端的压缩包，并由[预览启动器](../scripts/dev/preview.mjs)装配私有 profile。退出步骤：
+v0.4 通过“唯一匹配投影”改写已安装 Sidebar 与 dsh 客户端的压缩包，并由一个预览启动器装配私有 profile。退出已经完成：
 
-1. 路由器生效后，原生文件树、预览、搜索、终端直接作用于远程环境，不再需要接管 better-sidebar 的 `/sidebar/api`。
-2. Git 面板、环境面板、恢复入口改为 UI slots 注册。
-3. 预览启动器改为标准 `dsh plugin add` 安装流程加 Agent Studio 插件集；来源锁收缩为兼容记录。
+1. 路由器生效后，原生文件树、预览、搜索、终端直接作用于远程环境，不再接管 better-sidebar 的 `/sidebar/api`。
+2. 主机、工作区、Git、文件、档案的面板经官方 UI slots 注册（见[设计评审记录](07-design-review.md)的管理面板一节）。
+3. 投影器、预览启动器、各个被投影的侧栏模块及其界面测试、来源核对工具与来源锁都已删除，依赖里不再安装 Sidebar；SDK 版本改由 [deps.lock.json](../scripts/ci/deps.lock.json) 固定。它们仍在 git 历史里，需要时可从 `52cb449` 取回。

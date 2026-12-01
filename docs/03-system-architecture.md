@@ -177,4 +177,4 @@
 | [acp-session.mjs](../packages/dsh-agent-studio/acp-session.mjs) | ACP 兜底路径；放开时长、轮次、输出与 MCP 限制，改为主对话框后端 |
 | [environment-manager.mjs](../packages/dsh-agent-studio/environment-manager.mjs)、Coder broker | 抽象为 provider 契约；Coder 成为可选 provider |
 | [task-recovery.mjs](../packages/dsh-agent-studio/task-recovery.mjs) | 断线重连的进程与 PTY 接回 |
-| 压缩包投影（[sidebar-projection.mjs](../scripts/dev/sidebar-projection.mjs)） | 逐步退出，改用官方 UI slots |
+| 压缩包投影（sidebar-projection.mjs、预览启动器、被投影的 `*-sidebar.mjs`） | 已退出并删除（2026-12-01），改用官方 UI slots；见[集成方案](04-integration-plan.md)第 9 节 |

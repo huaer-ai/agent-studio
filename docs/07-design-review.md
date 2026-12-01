@@ -317,6 +317,28 @@ SC-17 要求“按标签选出资源余量最大的在线主机，在确认前�
 - **演练发现的缺陷**：命令行的全局 `--version` 把 `profile get ID --version N` 的参数吞掉了（打印版本号后以 0 退出）。现在 `--version` 只在单独出现时才是全局选项。这与更早 `--root` 的冲突是同一类问题：全局选项和命令自己的选项重名。
 - **没有做到的**：没有真的装一个更旧的插件版本去跑（只有一个 schema 13，旧状态是模拟的）；没有核对运行中的 Claude Code 会话在升级重启中的命运（本包没有进程续接）；备份不含凭据值与 dsh 主目录。
 
+### V-104（收尾）退出 v0.4 的压缩包投影栈（2026-12-01）
+
+V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的投影栈已经没有任何 v0.5 代码在用，现在删除。
+
+**删除的**（都还在 git 历史里，可从 `52cb449` 取回）：
+
+- 投影器 `sidebar-projection.mjs` 与 v0.4 预览启动器 `preview.mjs`、`start-local.sh`；
+- 被投影进 Sidebar 的五个界面模块：`acp-sidebar`、`environment-sidebar`、`git-read-sidebar`、`recovery-sidebar`、`tree-watch-sidebar`；
+- 只为它们存在的测试：`acp-ui`、`recovery-ui`、`tree-watch-ui`、`git-read-ui`、`source-lock`，以及 `store.test.mjs` 里“对 Sidebar 做哈希锁定投影”的那一项；
+- 带哈希的来源锁与核对工具（`sources.lock.json`、`source-lock.mjs`）、预览 profile 的 `cordis.patch.yml` 与 `package.json`、预览启动器用的 `acp.peer.py`；
+- 依赖安装里的 Sidebar：`setup-deps.sh` 不再安装它，`run-offline.sh` 不再导出 `AGENT_STUDIO_SIDEBAR`。
+
+**改的**：SDK 版本原先只写在来源锁里（安装脚本和 CI 缓存键都读它），现在单独固定在 [deps.lock.json](../scripts/ci/deps.lock.json)，安装脚本、CI 缓存键与文档都改读它；文档检查器的两个测试改成指向仍然存在的链接目标。
+
+**保留的**：v0.4 的逻辑模块与它们的测试（`store`、`bindings`、`acp-session`、`model-session`、`environment-manager`、`task-recovery`、`helper-channel`、`remote-helper-ext` 等），[系统架构第 14 节](03-system-architecture.md)说它们要演进而不是删除。
+
+**验证**：全量离线测试 285 项，283 通过、0 失败、2 项带原因跳过；没有任何保留的文件引用被删除的文件（逐文件核对了相对引用）；`setup-deps.sh` 在已安装的环境里不重装。
+
+**失去的覆盖**（如实记录）：约 75 个测试没有了。它们验证的是被投影进 Sidebar 的旧界面（ACP 历史、恢复入口、文件树刷新、Git 只读读取）和来源锁本身；这些界面已经不存在，v0.5 对应的行为由 UI slots 面板的真实浏览器测试覆盖。v0.4 恢复入口那种“任务恢复”界面如果以后需要，要按 UI slots 重做，不是从旧测试恢复。
+
+**留下的零碎**：`index.mjs`（v0.4 的插件入口，名字是 `agent-studio-preview`）现在没有启动器了，但没有被投影栈引用，按第 14 节的安排留着；`model.fixture.mjs`、`observe_remote.py` 在这次之前就没有人用，我没有动；本机 `.deps/` 里以前装过的 Sidebar 无害，也不再被用到。
+
 ### V-104（部分）管理面板（2026-11-29）
 
 浏览器里的管理面板已经可用：dsh 侧栏多了“主机”条目（[client.js](../packages/dsh-agent-studio/client/client.js)），打开后在主栏里完成主机和工作区的全部管理：

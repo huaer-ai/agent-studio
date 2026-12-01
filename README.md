@@ -54,9 +54,7 @@ scripts/ci/run-offline.sh
 
 它依次运行文档结构检查、Python 单测和 Node 测试；CI（`.github/workflows/ci.yml`）在每次推送时执行同一脚本。
 
-- 首次运行会从 npm 把来源锁中固定版本的 dsh SDK 与 Sidebar 安装到 `.deps/`（已在 `.gitignore` 中）。
-- 设置 `AGENT_STUDIO_SDK`、`AGENT_STUDIO_SIDEBAR` 可改用已安装的包。
+- 首次运行会从 npm 把 [deps.lock.json](scripts/ci/deps.lock.json) 里固定版本的 dsh SDK 安装到 `.deps/`（已在 `.gitignore` 中）。
+- 设置 `AGENT_STUDIO_SDK` 可改用已安装的 SDK。
 - 主机后端测试需要本机 SSH 夹具：先运行 `scripts/ci/ssh-host-fixture.sh start 2`（需要 openssh-server 与 ripgrep），它在 127.0.0.1 上起两个 sshd 充当主机；没有夹具时这些用例显式跳过。
 - dsh-ssh-remote helper 候选包是 GitHub 发布资产，不在 npm 上。缺少时相关用例显式跳过并说明原因；设置 `AGENT_STUDIO_HELPER_CANDIDATE` 指向解包目录即可启用。
-
-v0.4 的隔离预览启动器仍在 [scripts/dev/preview.mjs](scripts/dev/preview.mjs)，只用于开发机上的对照，不是 v0.5 的部署方式。

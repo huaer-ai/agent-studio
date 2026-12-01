@@ -64,11 +64,11 @@ class DocumentationChecks(unittest.TestCase):
         self.assertTrue(any('broken local link' in error for error in result['errors']))
 
     def test_missing_linked_script_fails(self):
-        (self.root / 'scripts/dev/sidebar-projection.mjs').unlink()
+        (self.root / 'scripts/dev/upgrade-drill.test.mjs').unlink()
         code, result = self.run_checker()
         self.assertNotEqual(code, 0)
         self.assertTrue(any(
-            'broken local link: ../scripts/dev/sidebar-projection.mjs' in error
+            'broken local link: ../scripts/dev/upgrade-drill.test.mjs' in error
             for error in result['errors']
         ))
 
@@ -90,12 +90,12 @@ class DocumentationChecks(unittest.TestCase):
             for error in result['errors']
         ))
 
-    def test_missing_preview_profile_fails(self):
-        (self.root / 'profiles/agent-studio-preview/sources.lock.json').unlink()
+    def test_missing_dependency_lock_fails(self):
+        (self.root / 'scripts/ci/deps.lock.json').unlink()
         code, result = self.run_checker()
         self.assertNotEqual(code, 0)
         self.assertTrue(any(
-            'broken local link: ../profiles/agent-studio-preview/sources.lock.json' in error
+            'broken local link: ../scripts/ci/deps.lock.json' in error
             for error in result['errors']
         ))
 

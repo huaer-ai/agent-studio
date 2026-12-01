@@ -1,0 +1,8 @@
+{
+  "_comment": "The dsh SDK release this repository is built and tested against. scripts/ci/setup-deps.sh installs exactly this; the CI cache key includes this file. Raise it deliberately after reading the release's changes.",
+  "sdk": {
+    "package": "@deepseek-ai/dsh",
+    "version": "0.2.2-rc.5",
+    "change": "Reviewed 0.2.2-rc.3 -> 0.2.2-rc.5: release/internal dependency versions only in root manifest; controlled implementation delta limited to additive LLM CONTENT_REFUSED taxonomy. Source/offline compatibility only, not deployment acceptance."
+  }
+}
