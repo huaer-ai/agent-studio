@@ -164,9 +164,9 @@ v0.4 这样做有其原因（每步都要防串环境、防陈旧身份），但
 
 ## 8. Git、搜索、终端
 
-- **Git 面板**：原生没有，改由 Agent Studio 经 UI slots 提供（可参考 better-sidebar 的交互）。数据由 helper 的结构化 Git RPC 提供，在目标环境执行：
+- **Git 面板**：原生没有。社区的 Sidebar（dsh-better-sidebar）有完整的 Git 界面，但它的服务端只读运行 dsh 的那台机器，所以 Agent Studio 不再另写界面，而是用插件把它的接口接到主机上（做法与结果见[设计评审记录](07-design-review.md)“Sidebar 在主机工作区上的桥接”）。数据由主机侧的 Git 服务提供，在目标环境执行：
   - 读：status、diff、日志、分支；
-  - 写：stage、unstage、commit、切换分支、push。push 凭据由环境档案按引用注入。
+  - 写：stage、unstage、commit、切换分支、push、pull。push 与 pull 对 ssh 远程用主机自己的密钥，对 https 远程用环境档案 `git` 段按引用注入的令牌（只放进那一个 git 进程的环境变量，只对列出的主机）。
   - 禁用 hooks 与凭据交互等安全设置沿用 v0.4，可在档案里放开。
 - **搜索**：helper 和沙箱镜像自带 rg，原生 workspaceFiles 的 search 经路由器在目标环境执行，结果流式返回；遵守 `.gitignore` 和排除规则。
 - **终端**：沿用原生终端 tab 与 PTY 契约；输出改为推送，取消 100ms 轮询；断线后按原 PTY 身份接回。
@@ -188,7 +188,7 @@ v0.4 这样做有其原因（每步都要防串环境、防陈旧身份），但
 | 2 | 环境路由器原型：实现 `ctx.fs`／`ctx.subprocess`，host 后端先复用官方 dsh-ssh 或其传输设计；验证原生文件树、预览、搜索、终端在远程会话下可用 | V-003 |
 | 3 | 身份检查下沉到连接层，删除每次操作的 broker 调用 | V-102 |
 | 4 | helper 补齐 inotify 推送、结构化 Git、rg、重连 | V-103、V-107 |
-| 5 | 经 UI slots 提供 Git 面板和环境面板，退出压缩包投影补丁（已完成） | V-104 |
+| 5 | 经 UI slots 提供环境面板，Git 与文件改为桥接 Sidebar，退出压缩包投影补丁（已完成） | V-104 |
 | 6 | sandbox 后端：在主机连接内进入容器，复用同一套 fs／进程实现 | V-201 |
 
 ## 11. 风险与待验证

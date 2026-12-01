@@ -154,6 +154,7 @@ test('the management panel registers a host and opens a workspace on it, in a re
   // The page says how to start a session in it: that happens in dsh's own sidebar.
   assert.match(await page.getByTestId('opened-note').textContent(),/New Session/);
   assert.equal(await workspaceRow.getByTestId('workspace-mode').textContent(),'not isolated','a host workspace is marked as not isolated');
+  assert.match(await page.getByTestId('workspaces-hint').textContent(),/right sidebar.*version check/,'the list says where files and Git are, and what bypasses the version check');
   const [workspace]=await dsh.rpc('workspace.list',{});
   assert.equal(workspace.remote_root,project);
   assert.deepEqual(workspace.connection,{state:'connected'});
@@ -230,159 +231,6 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await row.getByTestId('host-remove').click();
   await row.waitFor({state:'detached',timeout:20000});
   assert.deepEqual(await dsh.rpc('host.list',{}),[]);
-});
-
-test('the Git panel of a workspace: initialize, stage, diff, commit, discard and branch, all on the host',{skip,timeout:600000},async()=>{
-  const {dsh,browser}=state,host=fixture.hosts[0];
-  // A directory outside any repository (the fixture's own directories sit inside this checkout).
-  const root=mkdtempSync(join(tmpdir(),'agent-studio-panel-git-'));
-  const registered=await dsh.rpc('host.register',{name:'git-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
-  await dsh.rpc('workspace.create',{host_id:registered.host_id,root,name:'git-ui'});
-  const context=await browser.newContext({viewport:{width:1280,height:1000}});
-  const origin=new URL(dsh.origin);
-  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
-  const page=await context.newPage();
-  const problems=[];
-  page.on('pageerror',error=>problems.push(error.message));
-  page.on('dialog',dialog=>dialog.accept());
-  try {
-    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
-    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
-    const row=page.locator('[data-testid=workspace][data-workspace=git-ui]');
-    await row.locator('[data-state=connected]').waitFor({timeout:60000});
-    await row.getByTestId('git-toggle').click();
-    const panel=page.getByTestId('git-panel');
-    await panel.getByTestId('git-init').click({timeout:30000});
-    await panel.getByTestId('git-branch-bar').waitFor({timeout:30000});
-    assert.equal(existsSync(join(root,'.git')),true,'the repository was created on the host');
-
-    // Something changes on the host; the panel notices on its own.
-    writeFileSync(join(root,'hello.txt'),'hello from the host\n');
-    const change=(staged,path='hello.txt')=>panel.locator(`[data-testid=git-change][data-path="${path}"][data-staged=${staged}]`);
-    await change(false).waitFor({timeout:20000});
-    await change(false).getByTestId('git-diff-button').click();
-    await panel.getByTestId('git-diff').getByText('+hello from the host').waitFor({timeout:20000});
-    await change(false).getByTestId('git-stage').click();
-    await change(true).waitFor({timeout:20000});
-    await change(true).getByTestId('git-diff-button').click();
-    await panel.getByTestId('git-diff').getByText('+hello from the host').waitFor({timeout:20000});
-
-    // Commit with an author for this commit; the host has no identity of its own here.
-    await panel.getByTestId('git-message').fill('add hello.txt');
-    await panel.locator('summary').click();
-    await panel.getByTestId('git-author-name').fill('Panel Tester');
-    await panel.getByTestId('git-author-email').fill('panel@example.test');
-    await panel.getByTestId('git-commit').click();
-    await panel.locator('[data-testid=git-log-entry]',{hasText:'add hello.txt'}).waitFor({timeout:30000});
-    const log=await dsh.rpc('git.log',{workspace_id:(await dsh.rpc('workspace.list',{}))[0].workspace_id});
-    assert.deepEqual(log.commits.map(commit=>[commit.subject,commit.author]),[['add hello.txt','Panel Tester']]);
-
-    // Discarding asks first (accepted here) and restores the file on the host.
-    writeFileSync(join(root,'hello.txt'),'hello from the host\nan unwanted line\n');
-    await change(false).waitFor({timeout:20000});
-    await change(false).getByTestId('git-discard').click();
-    await change(false).waitFor({state:'detached',timeout:20000});
-    assert.equal(readFileSync(join(root,'hello.txt'),'utf8'),'hello from the host\n');
-
-    // Branches.
-    await panel.getByTestId('git-new-branch').fill('feature/panel');
-    await panel.getByTestId('git-create-branch').click();
-    await page.waitForFunction(()=>document.querySelector('[data-testid=git-switch]')?.value==='feature/panel',null,{timeout:20000});
-    await panel.getByTestId('git-switch').selectOption('main');
-    await page.waitForFunction(()=>document.querySelector('[data-testid=git-switch]')?.value==='main',null,{timeout:20000});
-    assert.equal(readFileSync(join(root,'.git/HEAD'),'utf8').trim(),'ref: refs/heads/main');
-
-    // A refused action is explained where the person is looking.
-    await panel.getByTestId('git-new-branch').fill('--detach');
-    await panel.getByTestId('git-create-branch').click();
-    await panel.getByTestId('git-error').waitFor({timeout:20000});
-    assert.match(await panel.getByTestId('git-error').textContent(),/invalid-git-ref/);
-    assert.deepEqual(problems,[],'the page raised no errors');
-  } finally {
-    await context.close();
-    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
-    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
-    rmSync(root,{recursive:true,force:true});
-  }
-});
-
-test('the Files panel of a workspace: browse, upload (with a replace prompt) and download, all on the host',{skip,timeout:600000},async()=>{
-  const {dsh,browser}=state,host=fixture.hosts[0];
-  const base=mkdtempSync(join(tmpdir(),'agent-studio-panel-files-')),root=join(base,'project'),outside=join(base,'outside');
-  mkdirSync(join(root,'docs'),{recursive:true});mkdirSync(outside);
-  writeFileSync(join(root,'docs/notes.txt'),'notes on the host\n');writeFileSync(join(root,'top.txt'),'top\n');
-  writeFileSync(join(outside,'secret.txt'),'do not leak\n');symlinkSync(outside,join(root,'link-out'));
-  const registered=await dsh.rpc('host.register',{name:'files-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
-  await dsh.rpc('workspace.create',{host_id:registered.host_id,root,name:'files-ui'});
-  const context=await browser.newContext({viewport:{width:1280,height:1100},acceptDownloads:true});
-  const origin=new URL(dsh.origin);
-  await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
-  const page=await context.newPage();
-  const problems=[],dialogs=[];
-  page.on('pageerror',error=>problems.push(error.message));
-  let replace=false;
-  page.on('dialog',dialog=>{dialogs.push(dialog.message());return replace?dialog.accept():dialog.dismiss();});
-  try {
-    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
-    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
-    await page.getByText('Hosts',{exact:true}).first().click({timeout:15000});
-    const row=page.locator('[data-testid=workspace][data-workspace=files-ui]');
-    await row.locator('[data-state=connected]').waitFor({timeout:60000});
-    await row.getByTestId('files-toggle').click();
-    const panel=page.getByTestId('files-panel');
-    const entry=name=>panel.locator(`[data-testid=file-entry][data-name="${name}"]`);
-    const job=name=>panel.locator(`[data-testid=file-job][data-name="${name}"]`);
-
-    // Browse: directories first, a link that leaves the workspace is shown but cannot be opened.
-    await entry('docs').waitFor({timeout:30000});
-    assert.deepEqual(await panel.locator('[data-testid=file-entry]').evaluateAll(nodes=>nodes.map(node=>[node.dataset.name,node.dataset.type])),[['docs','directory'],['link-out','other'],['top.txt','file']]);
-    assert.equal(await entry('link-out').getByTestId('file-open').count(),0);
-    await entry('docs').getByTestId('file-open').click();
-    await entry('notes.txt').waitFor({timeout:30000});
-    assert.equal(await panel.getByTestId('file-path').textContent(),'/docs');
-
-    // Download: a real browser download of a file on the host.
-    const [download]=await Promise.all([page.waitForEvent('download',{timeout:30000}),entry('notes.txt').getByTestId('file-download').click()]);
-    assert.equal(download.suggestedFilename(),'notes.txt');
-    assert.equal(readFileSync(await download.path(),'utf8'),'notes on the host\n');
-    await job('notes.txt').locator('xpath=self::*[@data-state="done"]').waitFor({timeout:30000});
-
-    // Upload: several files at once, one of them larger than a chunk and binary.
-    const payload=randomBytes(1200*1000+5);
-    await panel.getByTestId('file-upload').setInputFiles([
-      {name:'big.bin',mimeType:'application/octet-stream',buffer:payload},
-      {name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('small file\n')},
-      {name:'empty.txt',mimeType:'text/plain',buffer:Buffer.alloc(0)},
-    ]);
-    for(const name of ['big.bin','small.txt','empty.txt']) await job(name).locator('xpath=self::*[@data-state="done"]').waitFor({timeout:60000});
-    await entry('big.bin').waitFor({timeout:30000});
-    assert.ok(readFileSync(join(root,'docs/big.bin')).equals(payload),'the host holds exactly the uploaded bytes');
-    assert.equal(readFileSync(join(root,'docs/small.txt'),'utf8'),'small file\n');
-    assert.equal(readFileSync(join(root,'docs/empty.txt')).length,0);
-
-    // A file that exists asks before it is replaced; saying no leaves it alone, saying yes replaces it.
-    await panel.getByTestId('file-upload').setInputFiles({name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('declined\n')});
-    await job('small.txt').locator('xpath=self::*[@data-state="failed"]').last().waitFor({timeout:30000});
-    assert.equal(dialogs.length,1);assert.match(dialogs[0],/small\.txt/);
-    assert.equal(readFileSync(join(root,'docs/small.txt'),'utf8'),'small file\n','declining changes nothing');
-    replace=true;
-    await panel.getByTestId('file-upload').setInputFiles({name:'small.txt',mimeType:'text/plain',buffer:Buffer.from('replaced\n')});
-    await expectEventually(()=>readFileSync(join(root,'docs/small.txt'),'utf8')==='replaced\n','the accepted replacement lands on the host');
-    assert.deepEqual(readdirSync(join(root,'docs')).filter(name=>name.endsWith('.upload')),[],'no temporary files remain');
-
-    // Up again, and the root listing shows the same host directory.
-    await panel.getByTestId('file-up').click();
-    await entry('top.txt').waitFor({timeout:30000});
-    assert.equal(await panel.getByTestId('file-path').textContent(),'/');
-    assert.deepEqual(readdirSync(outside),['secret.txt'],'nothing was written outside the workspace');
-    assert.deepEqual(problems,[],'the page raised no errors');
-  } finally {
-    await context.close();
-    for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
-    await dsh.rpc('host.remove',{host_id:registered.host_id}).catch(()=>{});
-    rmSync(base,{recursive:true,force:true});
-  }
 });
 
 test('the Profiles section: create a profile, give a host the profile, set and clear a credential, edit and remove, all in the page',{skip,timeout:600000},async()=>{
@@ -636,7 +484,6 @@ test('a host that goes away: the workspace says why and offers Reconnect, and it
     const note=await row.getByTestId('workspace-note').textContent();
     assert.match(note,/could not reach this machine/);
     assert.match(note,/Press Reconnect/);
-    assert.equal(await row.getByTestId('files-toggle').count(),0,'nothing is offered that cannot work while it is down');
     assert.equal(await row.getByTestId('workspace-reconnect').count(),1,'Reconnect is a button of its own, not hidden in the menu');
     await page.getByTestId('summary-attention').waitFor({timeout:10000});
 
@@ -644,7 +491,6 @@ test('a host that goes away: the workspace says why and offers Reconnect, and it
     await row.getByTestId('workspace-reconnect').click();
     await row.locator('[data-state=connected]').waitFor({timeout:90000});
     await row.getByTestId('workspace-note').waitFor({state:'detached',timeout:10000});
-    await row.getByTestId('files-toggle').waitFor({timeout:10000});
     assert.deepEqual(problems,[],'the page raised no errors');
   } finally {
     await context.close();

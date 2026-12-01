@@ -26,16 +26,17 @@ const TEXT={
     addWorkspace:`Open a directory as a workspace`,host:`Host`,root:`Directory on the host (absolute path)`,workspaceName:`Workspace name`,open:`Open`,opening:`Opening…`,
     reconnect:`Reconnect`,confirmRemoveHost:`Remove this host?`,confirmRemoveWorkspace:`Remove this workspace? Its sessions stop working; files on the host are untouched.`,
     browse:`Browse…`,up:`Up`,home:`Home`,showHidden:`Show hidden folders`,useDirectory:`Use this directory`,close:`Close`,noSubdirectories:`No sub-directories`,truncated:`Showing the first 500 folders`,
-    git:`Git`,gitInit:`Initialize a repository here`,notRepo:`This directory is not a Git repository.`,stage:`Stage`,unstage:`Unstage`,discard:`Discard`,diff:`Diff`,hideDiff:`Hide diff`,stageAll:`Stage all`,unstageAll:`Unstage all`,
-    stagedChanges:`Staged changes`,changes:`Changes`,commitMessage:`Commit message`,commit:`Commit`,amend:`Amend the last commit`,author:`Author (only if the host has none)`,authorName:`Name`,authorEmail:`Email`,
-    newBranch:`New branch name`,createBranch:`Create branch`,branch:`Branch`,recent:`Recent commits`,nothingChanged:`No changes.`,confirmDiscard:`Discard changes to this path? This cannot be undone.`,diffTruncated:`The diff was cut off.`,
-    files:`Files`,upload:`Upload`,download:`Download`,uploading:`Uploading`,downloading:`Downloading`,emptyFolder:`This folder is empty.`,done:`done`,failed:`failed`,cancelled:`cancelled`,
-    confirmReplace:name=>`"${name}" already exists here. Replace it?`,notAvailable:`not available`,linkOut:`A link that leads outside the workspace`,listTruncated:`Showing the first 2000 entries`,
+    
+    
+    
+    
+    
     profiles:`Profiles`,profilesHint:`Environment variables and credentials that the Claude Code and Codex processes on a host receive. Values of credentials are stored in dsh's credential store and never shown again.`,noProfiles:`No profiles yet.`,
     newProfile:`New profile`,profileName:`Profile name`,profileContent:`Content (JSON)`,save:`Save`,edit:`Edit`,usedBy:`Used by`,noHostUses:`no host`,profileOf:`Profile`,noProfile:`(none)`,version:`version`,
     credentials:`Credentials`,credentialValue:`Value`,setValue:`Set value`,clearValue:`Clear`,isSet:`set`,notSet:`not set`,noCredentials:`This profile references no credentials.`,confirmRemoveProfile:`Remove this profile?`,
     exportProfiles:`Export`,importProfiles:`Import…`,importPlan:`This import would:`,importApply:`Apply`,importCreate:`create`,importUpdate:`add a version to`,importUnchanged:`leave unchanged`,importNothing:`Nothing to apply.`,
-    pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,openDirectory:`Open directory`,moreActions:`More actions`,dismiss:`Dismiss`,hiddenFiles:`Hidden files`,filterByName:`Filter by name`,noMatches:`No matches.`,clearFinished:`Clear finished`,goHosts:`Go to Hosts`,
+    pickHost:`Choose a host`,noReadyHost:`Register a host first; only ready hosts can hold workspaces.`,loading:`Loading…`,openDirectory:`Open directory`,moreActions:`More actions`,dismiss:`Dismiss`,noMatches:`No matches.`,goHosts:`Go to Hosts`,
+    sidebarHint:`Files and Git: open a session in this workspace and use the right sidebar. Changes other programs make on the host (a terminal, git, another editor) skip the version check of saved files and appear there within a few seconds.`,
     gettingStarted:`Getting started`,step1:`Register a machine`,step1Hint:`Add a machine you can reach with ssh. Agent Studio uploads a small helper to it and checks it.`,step2:`Open a directory on it`,step2Hint:`Choose a project directory; it becomes a workspace.`,
     step3:`Start a session`,step3Hint:`In the sidebar, hover the workspace and press New Session. Files, terminal and agents then work on that machine.`,
     opened:name=>`"${name}" is open. Start a session in it from the sidebar: hover the workspace, then New Session.`,
@@ -45,7 +46,7 @@ const TEXT={
     pickByTag:`Pick a host by tag`,pickHelp:`Among ready hosts with the tag, the one with the most free cores and memory.`,pickRanked:`Ranked by free resources`,pickChosen:`best`,pickNone:`No ready host has this tag.`,pickUse:`Use`,pickSkipped:`Not considered`,
     cores:count=>`${count} cores`,loadOne:value=>`load ${value}`,memoryFree:text=>`${text} memory free`,diskFree:text=>`${text} disk free`,
     hostMode:`not isolated`,hostModeHelp:`Runs directly on the host, with that machine's user and permissions.`,
-    externalWrites:`Changes made by other programs on the host (a terminal, git, another editor) skip the version check of saved files and appear here within a few seconds.`,
+    
     jsonInvalid:`Not valid JSON:`,startFrom:`Start from`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`Both`,templateGit:`Git push and pull`,
     nameRule:`Lower-case letters, digits and hyphens.`,tagsHelp:`Lower-case words, for example gpu, linux.`,
     errors:{network:`Cannot reach the dsh server. The page keeps trying.`,'http-401':`You are not signed in to dsh. Reload the page.`,'http-403':`You are not signed in to dsh. Reload the page.`,unauthorized:`You are not signed in to dsh. Reload the page.`,
@@ -74,16 +75,17 @@ const TEXT={
     addWorkspace:`把目录打开为工作区`,host:`主机`,root:`主机上的目录（绝对路径）`,workspaceName:`工作区名称`,open:`打开`,opening:`正在打开…`,
     reconnect:`重新连接`,confirmRemoveHost:`移除这台主机？`,confirmRemoveWorkspace:`移除这个工作区？其中的会话将不可用；主机上的文件不受影响。`,
     browse:`浏览…`,up:`上一级`,home:`主目录`,showHidden:`显示隐藏目录`,useDirectory:`使用这个目录`,close:`关闭`,noSubdirectories:`没有子目录`,truncated:`只显示前 500 个目录`,
-    git:`Git`,gitInit:`在这里初始化仓库`,notRepo:`这个目录不是 Git 仓库。`,stage:`暂存`,unstage:`取消暂存`,discard:`丢弃`,diff:`差异`,hideDiff:`收起差异`,stageAll:`全部暂存`,unstageAll:`全部取消暂存`,
-    stagedChanges:`已暂存的改动`,changes:`改动`,commitMessage:`提交说明`,commit:`提交`,amend:`修订上一次提交`,author:`作者（仅当主机上没有配置时）`,authorName:`姓名`,authorEmail:`邮箱`,
-    newBranch:`新分支名称`,createBranch:`创建分支`,branch:`分支`,recent:`最近的提交`,nothingChanged:`没有改动。`,confirmDiscard:`丢弃对这个路径的改动？无法撤销。`,diffTruncated:`差异被截断。`,
-    files:`文件`,upload:`上传`,download:`下载`,uploading:`正在上传`,downloading:`正在下载`,emptyFolder:`这个文件夹是空的。`,done:`完成`,failed:`失败`,cancelled:`已取消`,
-    confirmReplace:name=>`这里已经有“${name}”。要替换它吗？`,notAvailable:`不可用`,linkOut:`指向工作区之外的链接`,listTruncated:`只显示前 2000 项`,
+    
+    
+    
+    
+    
     profiles:`档案`,profilesHint:`主机上 Claude Code 与 Codex 进程获得的环境变量与凭据。凭据的值存放在 dsh 的凭据库里，之后不会再显示。`,noProfiles:`还没有档案。`,
     newProfile:`新建档案`,profileName:`档案名称`,profileContent:`内容（JSON）`,save:`保存`,edit:`编辑`,usedBy:`使用它的主机`,noHostUses:`没有主机`,profileOf:`档案`,noProfile:`（无）`,version:`版本`,
     credentials:`凭据`,credentialValue:`值`,setValue:`设置`,clearValue:`清除`,isSet:`已设置`,notSet:`未设置`,noCredentials:`这个档案没有引用凭据。`,confirmRemoveProfile:`移除这个档案？`,
     exportProfiles:`导出`,importProfiles:`导入…`,importPlan:`这次导入将会：`,importApply:`应用`,importCreate:`新建`,importUpdate:`新增一个版本：`,importUnchanged:`保持不变`,importNothing:`没有需要应用的内容。`,
-    pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,openDirectory:`打开目录`,moreActions:`更多操作`,dismiss:`关闭`,hiddenFiles:`隐藏文件`,filterByName:`按名称筛选`,noMatches:`没有匹配项。`,clearFinished:`清除已结束的`,goHosts:`前往主机`,
+    pickHost:`选择主机`,noReadyHost:`请先注册主机；只有就绪的主机可以放工作区。`,loading:`加载中…`,openDirectory:`打开目录`,moreActions:`更多操作`,dismiss:`关闭`,noMatches:`没有匹配项。`,goHosts:`前往主机`,
+    sidebarHint:`文件与 Git：在这个工作区里开一个会话，用右侧栏。主机上其他程序（终端、git、别的编辑器）直接做的改动不经过已保存文件的版本检查，几秒内会显示在那里。`,
     gettingStarted:`开始使用`,step1:`注册一台机器`,step1Hint:`添加一台可以用 ssh 访问的机器。Agent Studio 会向它上传一个小型 helper 并校验。`,step2:`在它上面打开一个目录`,step2Hint:`选一个项目目录，它会成为工作区。`,
     step3:`开一个会话`,step3Hint:`在侧栏里把鼠标移到工作区上，点“新会话”。之后文件、终端和 Agent 都在那台机器上工作。`,
     opened:name=>`“${name}”已打开。在侧栏里把鼠标移到这个工作区上，点“新会话”即可在其中开会话。`,
@@ -93,7 +95,7 @@ const TEXT={
     pickByTag:`按标签选主机`,pickHelp:`在带这个标签的就绪主机里，选空闲核数和内存最多的一台。`,pickRanked:`按空闲资源排序`,pickChosen:`最优`,pickNone:`没有带这个标签的就绪主机。`,pickUse:`使用`,pickSkipped:`未参与比较`,
     cores:count=>`${count} 核`,loadOne:value=>`负载 ${value}`,memoryFree:text=>`内存空闲 ${text}`,diskFree:text=>`磁盘空闲 ${text}`,
     hostMode:`不隔离`,hostModeHelp:`直接在主机上运行，使用那台机器的用户与权限。`,
-    externalWrites:`主机上其他程序（终端、git、别的编辑器）直接做的改动不经过已保存文件的版本检查，几秒内会显示在这里。`,
+    
     jsonInvalid:`不是有效的 JSON：`,startFrom:`从模板开始`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`两者`,templateGit:`Git 推送与拉取`,
     nameRule:`小写字母、数字和连字符。`,tagsHelp:`小写单词，例如 gpu、linux。`,
     errors:{network:`连不上 dsh 服务。页面会继续重试。`,'http-401':`你还没有登录 dsh。请刷新页面。`,'http-403':`你还没有登录 dsh。请刷新页面。`,unauthorized:`你还没有登录 dsh。请刷新页面。`,
@@ -175,7 +177,6 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-btn-ghost{border-color:transparent}
 .as-btn-small{padding:2px 9px;font-size:12px}
 .as-btn[aria-pressed=true]{background:var(--as-hover);border-color:var(--as-accent)}
-.as-seg{display:inline-flex}.as-seg .as-btn{border-radius:0}.as-seg .as-btn:first-child{border-radius:6px 0 0 6px}.as-seg .as-btn:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
 .as-input{font:inherit;font-size:13px;padding:6px 8px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;min-width:0;width:100%}
 select.as-input{width:auto;max-width:100%}
 textarea.as-input{resize:vertical}
@@ -194,7 +195,6 @@ textarea.as-input{resize:vertical}
 .as-list-row{display:flex;align-items:center;gap:8px;padding:3px 8px;min-height:34px;min-width:0}
 .as-list-row+.as-list-row{border-top:1px solid var(--as-soft)}.as-list-row:hover{background:var(--as-hover)}
 .as-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.as-kind{width:16px;text-align:center;font-family:var(--as-mono);font-size:12px;flex:none}
 .as-linkbtn{font:inherit;color:var(--as-accent);background:none;border:0;padding:0;cursor:pointer;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .as-linkbtn:hover{text-decoration:underline}
 .as-sticky{position:sticky;bottom:0;background:var(--dsw-alias-bg-layer-1,Canvas);padding-top:8px}
@@ -204,7 +204,6 @@ textarea.as-input{resize:vertical}
 .as-cred{display:grid;grid-template-columns:minmax(0,1.5fr) 64px minmax(130px,1fr) 84px 64px;gap:8px;align-items:center}.as-cred .as-chip{justify-self:start}
 .as-branch-new{flex:0 1 320px;flex-wrap:nowrap}
 .as-empty{display:flex;flex-direction:column;gap:10px;align-items:flex-start;padding:22px 18px;border:1px dashed var(--as-border);border-radius:var(--as-radius);color:var(--as-text2)}
-.as-bar{height:4px;border-radius:2px;background:var(--as-soft);overflow:hidden;min-width:60px;flex:1 1 80px}.as-bar>i{display:block;height:100%;background:var(--as-accent)}
 .as-note[data-tone=ok]{border-left:3px solid var(--as-ok)}
 .as-step{width:22px;height:22px;border-radius:50%;border:1px solid var(--as-border);display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex:none;margin-top:1px}
 [data-state=done]>.as-step{background:var(--as-ok);border-color:var(--as-ok);color:#fff}[data-state=current]>.as-step{border-color:var(--as-accent);color:var(--as-accent);font-weight:600}
@@ -216,8 +215,7 @@ textarea.as-input{resize:vertical}
   .as-row-wrap{flex-wrap:wrap;padding-top:6px;padding-bottom:6px}.as-row-wrap .as-name{flex:1 1 calc(100% - 30px)}.as-row-wrap .as-name+.as-btn{margin-left:24px}
   .as-actions-end{width:100%}
   .as-card{padding:12px}
-  .as-seg .as-btn{flex:1}.as-seg{flex:1 1 auto}
-}
+  .as-seg .as-btn{flex:1}}
 `;
 
 const TONE={ready:`ok`,connected:`ok`,registering:`warn`,connecting:`warn`,suspended:`bad`,failed:`bad`};
@@ -464,256 +462,12 @@ function HostRow({t,host,workspaces,profiles,checks,run,busy,onDone,go,openHere}
             h(`option`,{value:``},t.noProfile),...profiles.map(profile=>h(`option`,{key:profile.profile_id,value:profile.profile_id},profile.name)))))));
 }
 
-const KIND_LETTER={modified:`M`,added:`A`,deleted:`D`,renamed:`R`,copied:`C`,typechange:`T`,untracked:`?`,conflicted:`U`};
-const KIND_TONE={modified:`var(--as-warn)`,added:`var(--as-ok)`,deleted:`var(--as-danger)`,renamed:`var(--as-accent)`,copied:`var(--as-accent)`,typechange:`var(--as-warn)`,untracked:`var(--as-muted)`,conflicted:`var(--as-danger)`};
-
-function DiffText({text,truncated,t}) {
-  const color=line=>line.startsWith(`+`)&&!line.startsWith(`+++`)?`var(--as-ok)`:line.startsWith(`-`)&&!line.startsWith(`---`)?`var(--as-danger)`:line.startsWith(`@@`)?`var(--as-accent)`:`inherit`;
-  return h(`div`,{'data-testid':`git-diff`,style:{padding:`6px 8px 8px`}},
-    h(`pre`,{className:`as-mono`,style:{margin:0,padding:`8px`,overflow:`auto`,border:`1px solid var(--as-soft)`,borderRadius:`6px`,maxHeight:`300px`}},
-      text.length===0?h(`span`,{className:`as-muted`},`—`):text.split(`\n`).map((line,index)=>h(`div`,{key:index,style:{color:color(line),whiteSpace:`pre`}},line||` `))),
-    truncated?h(`div`,{className:`as-muted`},t.diffTruncated):null);
-}
-
-// One workspace's repository on its host: what changed, staging, committing, branches and recent history.
-function GitPanel({t,workspace}) {
-  const id=workspace.workspace_id;
-  const [data,setData]=useState({loaded:false,status:null,log:[],branches:[]});
-  const [error,setError]=useState(null);
-  const [busy,setBusy]=useState(false);
-  const [diff,setDiff]=useState(null);
-  const [message,setMessage]=useState(``);
-  const [amend,setAmend]=useState(false);
-  const [author,setAuthor]=useState({name:``,email:``});
-  const [newBranch,setNewBranch]=useState(``);
-  const alive=useRef(true);
-  const gitCall=useCallback((method,payload={})=>call(`git.${method}`,{workspace_id:id,...payload}),[id]);
-  const load=useCallback(async()=>{
-    try {
-      const status=await gitCall(`status`);
-      const [log,branches]=status.repository?await Promise.all([gitCall(`log`,{limit:20}),gitCall(`branches`)]):[{commits:[]},{branches:[]}];
-      if(alive.current) setData({loaded:true,status,log:log.commits,branches:branches.branches});
-    } catch(failure) {if(alive.current) {setError(failure);setData(current=>({...current,loaded:true}));}}
-  },[gitCall]);
-  useEffect(()=>{
-    alive.current=true;load();
-    const timer=setInterval(load,5000);
-    return ()=>{alive.current=false;clearInterval(timer);};
-  },[load]);
-  const act=async(method,payload,after)=>{
-    setBusy(true);setError(null);
-    try {const result=await gitCall(method,payload);await load();after?.(result);}
-    catch(failure) {if(alive.current) setError(failure);}
-    finally {if(alive.current) setBusy(false);}
-  };
-  const showDiff=async(entry,staged)=>{
-    if(diff?.path===entry.path && diff.staged===staged) {setDiff(null);return;}
-    setDiff({path:entry.path,staged,loading:true,text:``});
-    try {
-      const result=await gitCall(`diff`,{path:entry.path,staged,untracked:entry.kind===`untracked`});
-      if(alive.current) setDiff({path:entry.path,staged,loading:false,text:result.text,truncated:result.truncated});
-    } catch(failure) {if(alive.current) {setDiff(null);setError(failure);}}
-  };
-  const status=data.status;
-  const staged=status?.entries?.filter(entry=>entry.staged)??[],unstaged=status?.entries?.filter(entry=>entry.unstaged)??[];
-  const identity=author.name.trim()&&author.email.trim()?{name:author.name.trim(),email:author.email.trim()}:undefined;
-  const row=(entry,isStaged)=>{
-    const open=diff?.path===entry.path && diff.staged===isStaged;
-    const shown=entry.orig?`${entry.orig} → ${entry.path}`:entry.path;
-    return h(`div`,{key:`${isStaged?`s`:`u`}:${entry.path}`,'data-testid':`git-change`,'data-path':entry.path,'data-staged':String(isStaged)},
-      h(`div`,{className:`as-list-row as-row-wrap`},
-        h(`span`,{className:`as-kind`,style:{color:KIND_TONE[entry.kind]},title:entry.kind},KIND_LETTER[entry.kind]??`?`),
-        h(`code`,{className:`as-name as-mono`,title:shown},shown),
-        entry.path.endsWith(`/`)?null:h(Button,{label:open?t.hideDiff:t.diff,small:true,variant:`ghost`,pressed:open,onClick:()=>showDiff(entry,isStaged),testId:`git-diff-button`}),
-        isStaged
-          ?h(Button,{label:t.unstage,small:true,disabled:busy,onClick:()=>act(`unstage`,{paths:[entry.path]}),testId:`git-unstage`})
-          :h(Button,{label:t.stage,small:true,disabled:busy,onClick:()=>act(`stage`,{paths:[entry.path]}),testId:`git-stage`}),
-        isStaged?null:h(Button,{label:t.discard,small:true,variant:`danger`,disabled:busy,onClick:()=>{if(globalThis.confirm(t.confirmDiscard)) act(`discard`,{paths:[entry.path],confirm:true},()=>setDiff(null));},testId:`git-discard`})),
-      open?(diff.loading?h(`div`,{className:`as-muted`,style:{padding:`6px 10px`}},t.loading):h(DiffText,{text:diff.text,truncated:diff.truncated,t})):null);
-  };
-  const group=(title,list,isStaged,allLabel,allAction,allTestId)=>h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-    h(`div`,{className:`as-head`},h(`strong`,null,title),h(`span`,{className:`as-count`},String(list.length)),h(`span`,{className:`as-grow`}),
-      list.length?h(Button,{label:allLabel,small:true,variant:`ghost`,disabled:busy,onClick:allAction,testId:allTestId}):null),
-    list.length===0?h(`div`,{className:`as-muted`},t.nothingChanged):h(`div`,{className:`as-scroll`},list.map(entry=>row(entry,isStaged))));
-  const body=!data.loaded?h(`div`,{className:`as-muted`},t.loading)
-    :!status?.repository?h(`div`,{className:`as-head`},h(`span`,{className:`as-muted`},t.notRepo),h(Button,{label:t.gitInit,disabled:busy,onClick:()=>act(`init`),testId:`git-init`}))
-    :h(React.Fragment,null,
-      h(`div`,{className:`as-head`,'data-testid':`git-branch-bar`},
-        h(`span`,{className:`as-muted`},t.branch),
-        h(`select`,{className:`as-input`,value:status.branch.detached?``:status.branch.head??``,disabled:busy,'data-testid':`git-switch`,
-          onChange:event=>event.target.value&&act(`switch`,{branch:event.target.value})},
-          status.branch.detached?h(`option`,{value:``},`(detached)`):null,
-          ...data.branches.filter(branch=>!branch.remote).map(branch=>h(`option`,{key:branch.name,value:branch.name},branch.name))),
-        status.branch.upstream?h(`span`,{className:`as-muted`},`${status.branch.upstream} ↑${status.branch.ahead} ↓${status.branch.behind}`):null,
-        h(`span`,{className:`as-grow`}),
-        h(`div`,{className:`as-actions as-branch-new`},
-          h(TextInput,{value:newBranch,onChange:setNewBranch,testId:`git-new-branch`,placeholder:t.newBranch}),
-          h(Button,{label:t.createBranch,small:true,disabled:busy||!newBranch.trim(),onClick:()=>act(`switch`,{branch:newBranch.trim(),create:true},()=>setNewBranch(``)),testId:`git-create-branch`}))),
-      group(t.stagedChanges,staged,true,t.unstageAll,()=>act(`unstage`,{paths:staged.map(entry=>entry.path)}),`git-unstage-all`),
-      group(t.changes,unstaged,false,t.stageAll,()=>act(`stage`,{paths:unstaged.map(entry=>entry.path)}),`git-stage-all`),
-      h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`8px`}},
-        h(`textarea`,{className:`as-input`,style:{minHeight:`56px`},value:message,placeholder:t.commitMessage,'data-testid':`git-message`,onChange:event=>setMessage(event.target.value)}),
-        h(`details`,null,h(`summary`,{className:`as-muted`,style:{cursor:`pointer`}},t.author),
-          h(`div`,{className:`as-form`,style:{marginTop:`8px`}},
-            h(TextInput,{value:author.name,onChange:value=>setAuthor(current=>({...current,name:value})),testId:`git-author-name`,placeholder:t.authorName}),
-            h(TextInput,{value:author.email,onChange:value=>setAuthor(current=>({...current,email:value})),testId:`git-author-email`,placeholder:t.authorEmail}))),
-        h(`div`,{className:`as-head`},
-          h(`label`,{className:`as-muted`,style:{display:`flex`,gap:`6px`,alignItems:`center`}},h(`input`,{type:`checkbox`,checked:amend,onChange:event=>setAmend(event.target.checked),'data-testid':`git-amend`}),t.amend),
-          h(`span`,{className:`as-grow`}),
-          h(Button,{label:t.commit,variant:`primary`,disabled:busy||!message.trim()||(!amend&&staged.length===0),testId:`git-commit`,
-            onClick:()=>act(`commit`,{message,amend,...(identity?{identity}:{})},()=>{setMessage(``);setAmend(false);setDiff(null);})}))),
-      data.log.length?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},
-        h(`div`,{className:`as-head`},h(`strong`,null,t.recent),h(`span`,{className:`as-count`},String(data.log.length))),
-        h(`div`,{className:`as-scroll`,style:{maxHeight:`220px`}},data.log.map(commit=>h(`div`,{key:commit.hash,className:`as-list-row`,style:{minHeight:`30px`},'data-testid':`git-log-entry`},
-          h(`code`,{className:`as-mono`,style:{color:`var(--as-muted)`}},commit.short),h(`span`,{className:`as-name`,title:commit.subject},commit.subject),
-          h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},`${commit.author} · ${commit.date.slice(0,10)}`))))):null);
-  return h(`div`,{className:`as-card`,style:{background:`transparent`},'data-testid':`git-panel`},
-    error?h(Problem,{t,error,testId:`git-error`,className:`as-note`}):null,
-    body);
-}
-
-
-// Files of a workspace: browse the host's directory, download a file, upload files into it. Bytes travel in
-// bounded chunks over the plugin's RPC (the server confines every path to the workspace and the host program
-// that writes an upload publishes the file only when it is complete), so a transfer can be cancelled at any time.
-const CHUNK=512*1024;
-const humanSize=bytes=>bytes<1024?`${bytes} B`:bytes<1048576?`${(bytes/1024).toFixed(1)} KB`:`${(bytes/1048576).toFixed(1)} MB`;
-const relative=(base,name)=>base?`${base}/${name}`:name;
-const cancellation=()=>Object.assign(new Error(`cancelled`),{code:`cancelled`});
-const toBase64=blob=>new Promise((resolve,reject)=>{
-  const reader=new FileReader();
-  reader.onload=()=>resolve(String(reader.result).split(`,`)[1]??``);
-  reader.onerror=()=>reject(reader.error);
-  reader.readAsDataURL(blob);
-});
-const fromBase64=text=>{const binary=atob(text),bytes=new Uint8Array(binary.length);for(let at=0;at<binary.length;at++) bytes[at]=binary.charCodeAt(at);return bytes;};
-
-async function downloadFile(workspaceId,path,name,progress,cancelled) {
-  const parts=[];let offset=0,version;
-  for(;;) {
-    if(cancelled()) throw cancellation();
-    const window=await call(`file.download`,{workspace_id:workspaceId,path,offset,length:CHUNK,version});
-    version=window.version;parts.push(fromBase64(window.data));offset+=window.length;progress(offset,window.size);
-    if(window.eof) break;
-  }
-  const url=URL.createObjectURL(new Blob(parts,{type:`application/octet-stream`}));
-  const link=document.createElement(`a`);
-  link.href=url;link.download=name;document.body.appendChild(link);link.click();link.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),10000);
-}
-
-async function uploadFile(workspaceId,directory,file,progress,cancelled,confirmReplace) {
-  const request=overwrite=>call(`file.upload.begin`,{workspace_id:workspaceId,path:directory,name:file.name,size:file.size,overwrite});
-  let begun;
-  try {begun=await request(false);}
-  catch(failure) {if(failure.code===`file-exists` && confirmReplace(file.name)) begun=await request(true);else throw failure;}
-  try {
-    for(let offset=0;offset<file.size;offset+=begun.chunk_bytes) {
-      if(cancelled()) throw cancellation();
-      const blob=file.slice(offset,offset+begun.chunk_bytes);
-      await call(`file.upload.chunk`,{upload_id:begun.upload_id,offset,data:await toBase64(blob)});
-      progress(offset+blob.size,file.size);
-    }
-    if(cancelled()) throw cancellation();
-    await call(`file.upload.commit`,{upload_id:begun.upload_id});
-  } catch(failure) {
-    call(`file.upload.abort`,{upload_id:begun.upload_id}).catch(()=>{});
-    throw failure;
-  }
-}
-
-
-function FilesPanel({t,workspace}) {
-  const id=workspace.workspace_id;
-  const [path,setPath]=useState(``);
-  const [listing,setListing]=useState(null);
-  const [error,setError]=useState(null);
-  const [jobs,setJobs]=useState([]);
-  const [hidden,setHidden]=useState(false);
-  const [filter,setFilter]=useState(``);
-  const alive=useRef(true),cancels=useRef(new Map()),counter=useRef(0),picker=useRef(null),current=useRef(path);
-  current.current=path;
-  const load=useCallback(async()=>{
-    const at=current.current;
-    try {
-      const result=await call(`file.list`,{workspace_id:id,path:at});
-      if(alive.current && current.current===at) {setListing(result);setError(null);}
-    } catch(failure) {if(alive.current && current.current===at) {setError(failure);setListing(null);}}
-  },[id]);
-  useEffect(()=>{
-    alive.current=true;setListing(null);setFilter(``);load();
-    const timer=setInterval(load,5000);
-    return ()=>{alive.current=false;clearInterval(timer);};
-  },[load,path]);
-  const patch=(key,change)=>setJobs(list=>list.map(job=>job.key===key?{...job,...change}:job));
-  const start=async(kind,name,work)=>{
-    const key=++counter.current;
-    cancels.current.set(key,false);
-    setJobs(list=>[...list,{key,kind,name,done:0,total:0,state:`running`}]);
-    try {
-      await work(key,(done,total)=>alive.current&&patch(key,{done,total}),()=>cancels.current.get(key)===true);
-      if(alive.current) patch(key,{state:`done`});
-    } catch(failure) {
-      if(alive.current) patch(key,failure.code===`cancelled`?{state:`cancelled`}:{state:`failed`,error:`${failure.code?`${failure.code}: `:``}${failure.message}`});
-    } finally {cancels.current.delete(key);}
-  };
-  const onFiles=async event=>{
-    const files=Array.from(event.target.files??[]);
-    event.target.value=``;
-    const directory=path;
-    for(const file of files) await start(`upload`,file.name,(key,progress,cancelled)=>uploadFile(id,directory,file,progress,cancelled,name=>globalThis.confirm(t.confirmReplace(name))));
-    if(alive.current) load();
-  };
-  const all=listing?.entries??[];
-  const dotted=all.filter(entry=>entry.name.startsWith(`.`)).length;
-  const needle=filter.trim().toLowerCase();
-  const entries=all.filter(entry=>(hidden||!entry.name.startsWith(`.`))&&(!needle||entry.name.toLowerCase().includes(needle)));
-  const segments=path?path.split(`/`):[];
-  const finished=jobs.filter(entry=>entry.state!==`running`).length;
-  const job=entry=>{
-    const percent=entry.total?Math.floor(entry.done*100/entry.total):0;
-    return h(`div`,{key:entry.key,className:`as-head`,style:{fontSize:`13px`},'data-testid':`file-job`,'data-name':entry.name,'data-state':entry.state},
-      h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},`${entry.kind===`upload`?t.uploading:t.downloading}`),
-      h(`span`,{className:`as-title`,style:{fontWeight:500}},entry.name),
-      entry.state===`running`?h(React.Fragment,null,
-          h(`span`,{className:`as-bar`},h(`i`,{style:{width:`${percent}%`}})),
-          h(`span`,{className:`as-muted`},entry.total?`${percent}% · ${humanSize(entry.done)} / ${humanSize(entry.total)}`:`…`),
-          h(Button,{label:t.cancel,small:true,onClick:()=>cancels.current.set(entry.key,true),testId:`file-job-cancel`}))
-        :h(`span`,{className:`as-chip`,'data-tone':entry.state===`done`?`ok`:entry.state===`failed`?`warn`:undefined,style:entry.state===`failed`?{whiteSpace:`normal`}:undefined},
-          entry.state===`done`?t.done:entry.state===`cancelled`?t.cancelled:`${t.failed}: ${entry.error}`));
-  };
-  return h(`div`,{className:`as-card`,style:{background:`transparent`},'data-testid':`files-panel`},
-    error?h(Problem,{t,error,testId:`files-error`,className:`as-note`}):null,
-    h(`div`,{className:`as-head`},
-      h(Button,{label:`↑ ${t.up}`,small:true,disabled:!path,onClick:()=>setPath(segments.slice(0,-1).join(`/`)),testId:`file-up`}),
-      h(`code`,{className:`as-mono as-grow`,'data-testid':`file-path`},`/${path}`),
-      dotted>0?h(Button,{label:`${t.hiddenFiles} (${dotted})`,small:true,variant:`ghost`,pressed:hidden,onClick:()=>setHidden(current=>!current),testId:`file-hidden`}):null,
-      h(`input`,{type:`file`,multiple:true,ref:picker,onChange:onFiles,'data-testid':`file-upload`,style:{display:`none`}}),
-      h(Button,{label:t.upload,small:true,variant:`primary`,onClick:()=>picker.current?.click(),testId:`file-upload-button`})),
-    all.length>12?h(TextInput,{value:filter,onChange:setFilter,testId:`file-filter`,placeholder:t.filterByName}):null,
-    listing===null&&!error?h(`div`,{className:`as-muted`},t.loading):null,
-    listing&&all.length===0?h(`div`,{className:`as-muted`},t.emptyFolder):null,
-    listing&&all.length>0&&entries.length===0?h(`div`,{className:`as-muted`},t.noMatches):null,
-    entries.length>0?h(`div`,{className:`as-scroll`},...entries.map(entry=>h(`div`,{key:entry.name,className:`as-list-row`,'data-testid':`file-entry`,'data-name':entry.name,'data-type':entry.type},
-      h(`span`,{style:{color:entry.type===`directory`?`var(--as-accent)`:`var(--as-muted)`,display:`inline-flex`}},h(Icon,{d:entry.type===`directory`?FOLDER:FILE})),
-      entry.type===`directory`?h(`button`,{type:`button`,className:`as-linkbtn as-name`,title:entry.name,onClick:()=>setPath(relative(path,entry.name)),'data-testid':`file-open`},`${entry.name}/`)
-        :h(`span`,{className:`as-name`,style:entry.type===`other`?{color:`var(--as-muted)`}:undefined,title:entry.type===`other`?t.linkOut:entry.name},entry.name),
-      entry.type===`file`?h(`span`,{className:`as-muted`,style:{whiteSpace:`nowrap`}},humanSize(entry.size??0)):null,
-      entry.type===`file`?h(Button,{label:t.download,small:true,variant:`ghost`,onClick:()=>start(`download`,entry.name,(key,progress,cancelled)=>downloadFile(id,relative(path,entry.name),entry.name,progress,cancelled)),testId:`file-download`}):null))):null,
-    listing?.truncated?h(`div`,{className:`as-muted`},t.listTruncated):null,
-    h(`div`,{className:`as-muted`,'data-testid':`files-note`},t.externalWrites),
-    jobs.length>0?h(`div`,{style:{display:`flex`,flexDirection:`column`,gap:`6px`}},...jobs.map(job),
-      finished>0?h(`div`,null,h(Button,{label:t.clearFinished,small:true,variant:`ghost`,onClick:()=>setJobs(list=>list.filter(entry=>entry.state===`running`)),testId:`file-jobs-clear`})):null):null);
-}
-
 function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
-  const [view,setView]=useState(null);
   const state=workspace.connection?.state??`disconnected`,code=workspace.connection?.code;
   const connected=state===`connected`;
   const key=name=>`${name}:${workspace.workspace_id}`;
   const hint=t.hint[code]??(state===`suspended`?t.hint.suspended:null);
   const why=connected||t.hint[code]?undefined:t.explain[code];
-  const toggle=name=>setView(current=>current===name?null:name);
   const reconnect={label:t.reconnect,testId:`workspace-reconnect`,disabled:busy===key(`reconnect`)||state===`connecting`,
     onClick:()=>run(key(`reconnect`),async()=>{await call(`workspace.reconnect`,{workspace_id:workspace.workspace_id});await onDone();})};
   const remove={label:t.remove,danger:true,testId:`workspace-remove`,disabled:busy===key(`remove`),
@@ -725,14 +479,11 @@ function WorkspaceRow({t,workspace,hostName,run,busy,onDone}) {
       h(`span`,{className:`as-chip`,title:t.hostModeHelp,'data-testid':`workspace-mode`},t.hostMode),
       h(`span`,{className:`as-sub as-grow`,title:where},where),
       h(`div`,{className:`as-actions`},
-        connected?h(`div`,{className:`as-seg`,role:`group`},
-          h(Button,{label:t.files,pressed:view===`files`,onClick:()=>toggle(`files`),testId:`files-toggle`}),
-          h(Button,{label:t.git,pressed:view===`git`,onClick:()=>toggle(`git`),testId:`git-toggle`}))
+        connected?null
         :h(Button,{label:reconnect.label,variant:`primary`,disabled:reconnect.disabled,onClick:reconnect.onClick,testId:reconnect.testId}),
         h(Menu,{label:t.moreActions,testId:`workspace-menu`,items:connected?[reconnect,remove]:[remove]}))),
     hint||why?h(`div`,{className:`as-note`,'data-tone':`warn`,'data-testid':`workspace-note`},why?h(`div`,null,why):null,hint?h(`div`,{className:why?`as-muted`:undefined,style:why?{marginTop:`4px`}:undefined},hint):null):null,
-    view===`files`&&connected?h(FilesPanel,{t,workspace}):null,
-    view===`git`&&connected?h(GitPanel,{t,workspace}):null);
+    null);
 }
 
 const joinPath=(base,name)=>base===`/`?`/${name}`:`${base}/${name}`;
@@ -896,6 +647,8 @@ function WorkspacesTab({t,data,hostName,run,busy,load,go,intent,consumeIntent}) 
     h(SectionHead,{title:t.workspaces,count:data.workspaces.length},adding||empty?null:open),
     opened?h(`div`,{className:`as-note`,'data-tone':`ok`,role:`status`,'data-testid':`opened-note`,style:{display:`flex`,gap:`10px`,alignItems:`flex-start`}},
       h(`span`,{className:`as-grow`},t.opened(opened)),h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>setOpened(null),testId:`opened-dismiss`})):null,
+    // Files and Git are in the session's right sidebar (dsh-better-sidebar, which this plugin makes work on host workspaces).
+    !empty && data.loaded?h(`div`,{className:`as-muted`,'data-testid':`workspaces-hint`},t.sidebarHint):null,
     adding?h(AddWorkspace,{t,hosts:data.hosts,presetHost:preset,run,busy,onDone:load,onClose:()=>setAdding(false),onOpened:setOpened,go}):null,
     (filterHosts||filterText)&&!empty?h(`div`,{className:`as-actions`,'data-testid':`workspace-filters`},
       filterHosts?h(`select`,{className:`as-input`,value:hostFilter,onChange:event=>setHostFilter(event.target.value),'data-testid':`workspace-host-filter`,'aria-label':t.host},
