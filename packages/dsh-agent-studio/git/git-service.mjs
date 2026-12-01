@@ -26,6 +26,7 @@ const BASE_CONFIG=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','
 // The only filter commands accepted from a repository's own configuration: git-lfs as it installs itself.
 const LFS_FILTERS=new Set(['git-lfs clean -- %f','git-lfs smudge -- %f','git-lfs smudge --skip -- %f','git-lfs filter-process','git-lfs filter-process --skip']);
 const GUARD_TTL_MS=1000;
+const IDENTITY_UNKNOWN=/author identity unknown|empty ident name|unable to auto-detect email address|please tell me who you are/i;
 const BASE_ENV={LC_ALL:'C',GIT_TERMINAL_PROMPT:'0',GIT_LITERAL_PATHSPECS:'1',GIT_PAGER:'cat',GIT_EDITOR:':',GIT_ASKPASS:'true'};
 const BRANCH=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 
@@ -210,7 +211,10 @@ export class GitService {
       const said=redact(String(result.stderr||result.stdout||''),secrets);
       // The lines git marks as the failure come first (a push's advice follows them and would push them out of view).
       const lines=said.trim().split('\n'),marked=lines.filter(line=>/^(?:fatal|error):/i.test(line));
-      const detail=(marked.length>0?marked.slice(0,4):lines.slice(-4)).join(' ').slice(0,500);
+      let detail=(marked.length>0?marked.slice(0,4):lines.slice(-4)).join(' ').slice(0,500);
+      // Git words "I do not know who you are" three ways (which one depends on its version and on the account's real name);
+      // all of them mean the same thing and the way out is the same.
+      if(IDENTITY_UNKNOWN.test(said)) detail=`git does not know who is committing on this machine: set user.name and user.email there (git config --global user.name "Your Name"), or give a name and email for this commit. Git said: ${detail}`.slice(0,600);
       throw Object.assign(new StudioError('git-failed',detail || `git ${args[0]} exited ${result.exitCode}`),{exitCode:result.exitCode,stderr:redact(String(result.stderr ?? ''),secrets)});
     }
     return result;

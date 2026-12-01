@@ -200,7 +200,8 @@ test('committing needs an identity, which can be given for that one commit',{ski
     writeFileSync(join(root,'a.txt'),'2\n');
     const anonymous=service(root,false);
     await anonymous.stage(['a.txt']);
-    await assert.rejects(anonymous.commit({message:'no identity'}),error=>error.code==='git-failed' && /identity|user\.(name|email)|unable to auto-detect/i.test(error.message));
+    // Whichever way this git words it (it depends on its version and on the account), the message says how to go on.
+    await assert.rejects(anonymous.commit({message:'no identity'}),error=>error.code==='git-failed' && /set user\.name and user\.email/.test(error.message));
     const result=await anonymous.commit({message:'with identity',identity:{name:'Someone Else',email:'else@example.test'}});
     assert.equal(result.commit.author,'Someone Else');
     for(const bad of [{name:'',email:'x@y'},{name:'N',email:'has space@y'},{name:'N\nM',email:'a@b'},{name:'N'},null]) {
@@ -208,6 +209,16 @@ test('committing needs an identity, which can be given for that one commit',{ski
       await assert.rejects(anonymous.commit({message:'x',identity:bad}),{code:'invalid-git-identity'});
     }
   } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('every way git says it does not know who is committing gets the same advice',async()=>{
+  for(const said of ['Author identity unknown\n\n*** Please tell me who you are.\n\nfatal: unable to auto-detect email address (got \'runner@host.(none)\')',
+    'fatal: empty ident name (for <runner@runnervm.cloudapp.net>) not allowed','fatal: unable to auto-detect email address (got \'x@y.(none)\')']) {
+    const svc=new GitService({root:'/work/p',run:async argv=>argv.includes('commit')?{exitCode:128,stdout:Buffer.alloc(0),stderr:Buffer.from(said)}:{exitCode:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)}});
+    await assert.rejects(svc.commit({message:'m'}),error=>error.code==='git-failed' && /set user\.name and user\.email/.test(error.message) && /git config --global/.test(error.message),said);
+  }
+  const other=new GitService({root:'/work/p',run:async argv=>argv.includes('commit')?{exitCode:1,stdout:Buffer.alloc(0),stderr:Buffer.from('error: pathspec \'x\' did not match')}:{exitCode:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)}});
+  await assert.rejects(other.commit({message:'m'}),error=>error.code==='git-failed' && !/user\.name/.test(error.message),'an unrelated failure gets no identity advice');
 });
 
 test('file names that look like options, pathspecs or traversal are only ever file names',{skip},async()=>{
