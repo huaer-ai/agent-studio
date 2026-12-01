@@ -10,8 +10,9 @@ import {createRequire} from 'node:module';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {startDsh} from './dsh-process.mjs';
 import {REPO} from './test-env.mjs';
-import {HANDLERS,SESSION_METHODS,compileExclude,installSidebarBridge,relativeToWorkspace,statusEntry} from '../../packages/dsh-agent-studio/sidebar/bridge.mjs';
+import {HANDLERS,RELAYED_METHODS,SESSION_METHODS,compileExclude,installSidebarBridge,relativeToWorkspace,statusEntry} from '../../packages/dsh-agent-studio/sidebar/bridge.mjs';
 import {clientPath,clientRelative} from '../../packages/dsh-agent-studio/sidebar/wire.mjs';
+import {rebase,rebaseText} from '../../packages/dsh-agent-studio/sidebar/relay.mjs';
 
 // ---- fakes
 
@@ -42,9 +43,10 @@ async function call(h,method,body,options) {
 
 test('one exact route per session method, none for the rest of the Sidebar, all removed on dispose',()=>{
   const h=harness();
-  assert.deepEqual([...h.routes.keys()].sort(),SESSION_METHODS.map(method=>`/sidebar/api/${method}`).sort());
+  assert.deepEqual([...h.routes.keys()].sort(),[...SESSION_METHODS,...RELAYED_METHODS].map(method=>`/sidebar/api/${method}`).sort());
+  assert.deepEqual(RELAYED_METHODS,['changes.ops'],'the Sidebar answers this one itself');
   assert.ok(h.routes.has('/sidebar/api/fs.trees') && h.routes.has('/sidebar/api/git.status'));
-  for(const other of ['settings.get','session.phase','sidechat.prompt','git.commit-model','changes.ops']) assert.equal(h.routes.has(`/sidebar/api/${other}`),false,`${other} stays the Sidebar's`);
+  for(const other of ['settings.get','session.phase','sidechat.prompt','git.commit-model']) assert.equal(h.routes.has(`/sidebar/api/${other}`),false,`${other} stays the Sidebar's`);
   assert.ok([...h.routes.values()].every(route=>route.kind==='exact'),'exact routes shadow the Sidebar\'s prefix route');
   h.dispose();
   assert.equal(h.routes.size,0);
@@ -78,6 +80,59 @@ test('a session outside any host workspace goes to the Sidebar\'s own handler, w
   const bare=harness();
   const missing=await call(bare,'fs.tree',{sessionId:'session-local'});
   assert.deepEqual([missing.status,missing.body.error.code],[404,'not-found']);
+});
+
+test('the session log\'s paths are given on in the host\'s terms: whole path segments only, in every string',()=>{
+  assert.equal(rebaseText(`${ANCHOR}/src/a.js`,ANCHOR,HOST),`${HOST}/src/a.js`);
+  assert.equal(rebaseText(ANCHOR,ANCHOR,HOST),HOST,'the directory itself');
+  assert.equal(rebaseText(`${ANCHOR}/`,ANCHOR,HOST),`${HOST}/`);
+  assert.equal(rebaseText(`{"file_path":"${ANCHOR}/a.txt","note":"also ${ANCHOR}/b.txt (${ANCHOR})"}`,ANCHOR,HOST),
+    `{"file_path":"${HOST}/a.txt","note":"also ${HOST}/b.txt (${HOST})"}`,'inside the JSON text a call carries, and in prose');
+  // Not the same place: a sibling that shares the prefix, or a longer path that merely contains it.
+  for(const other of [`${ANCHOR}2/a.txt`,`${ANCHOR}-old/a.txt`,`${ANCHOR}.bak`,`/elsewhere${ANCHOR}/a.txt`,`x${ANCHOR}/a.txt`,'/central/anchors/ws-1']) assert.equal(rebaseText(other,ANCHOR,HOST),other,other);
+  // A replacement that looks like a replacement pattern is still just a path.
+  assert.equal(rebaseText(`${ANCHOR}/a`,ANCHOR,'/hosts/$&/x'),'/hosts/$&/x/a');
+  assert.equal(rebaseText('nothing to do','/','/h'),'nothing to do','a root of "/" is never rewritten');
+  const data={events:[{type:'tool/call',seq:1,data:{callId:'c1',name:'write',arguments:`{"file_path":"${ANCHOR}/a.txt"}`}},{type:'x',data:{n:1,flag:true,none:null,list:[`${ANCHOR}/z`,2]}}],lastSeq:1};
+  const out=rebase(data,ANCHOR,HOST);
+  assert.equal(out.events[0].data.arguments,`{"file_path":"${HOST}/a.txt"}`);
+  assert.deepEqual(out.events[1].data,{n:1,flag:true,none:null,list:[`${HOST}/z`,2]});
+  assert.equal(out.lastSeq,1);assert.match(data.events[0].data.arguments,/central/,'the input is not changed');
+});
+
+test('changes.ops is answered by the Sidebar itself, with the events\' paths in the host\'s terms',async()=>{
+  const asked=[];
+  const events=[{type:'tool/call',seq:3,time:1,data:{callId:'c1',name:'edit',arguments:JSON.stringify({file_path:`${ANCHOR}/src/a.js`,old_string:'1',new_string:'2'})}}];
+  const original=()=>async(req,res)=>{
+    let text='';for await (const chunk of req) text+=chunk;
+    asked.push({url:req.url,method:req.method,text});
+    res.writeHead(200,{'content-type':'application/json; charset=utf-8'});res.end(JSON.stringify({ok:true,value:{events,lastSeq:3}}));
+  };
+  const h=harness({original});
+  const res=await call(h,'changes.ops',{sessionId:'session-1',afterSeq:-1,wait:false});
+  assert.equal(res.status,200);
+  assert.deepEqual(JSON.parse(res.body.value.events[0].data.arguments),{file_path:`${HOST}/src/a.js`,old_string:'1',new_string:'2'},'the path is the host\'s');
+  assert.equal(res.body.value.lastSeq,3,'the rest of the answer is the Sidebar\'s');
+  assert.deepEqual(asked,[{url:'/sidebar/api/changes.ops',method:'POST',text:JSON.stringify({sessionId:'session-1',afterSeq:-1,wait:false})}],'the Sidebar got the request as it was');
+  // A session outside any host workspace gets the Sidebar's answer untouched.
+  const local=await call(h,'changes.ops',{sessionId:'session-local'});
+  assert.equal(JSON.parse(local.body.value.events[0].data.arguments).file_path,`${ANCHOR}/src/a.js`,'nothing is rewritten for a local session');
+  // Its refusals go on as they are, and without the Sidebar the method is simply unknown.
+  const refusing=harness({original:()=>async(req,res)=>{for await (const chunk of req) void chunk;res.writeHead(400,{});res.end(JSON.stringify({ok:false,error:{code:'bad-request',message:'afterSeq must be an integer of at least -1'}}));}});
+  const refused=await call(refusing,'changes.ops',{sessionId:'session-1',afterSeq:'x'});
+  assert.deepEqual([refused.status,refused.body.error.code,refused.body.error.message],[400,'bad-request','afterSeq must be an integer of at least -1']);
+  const garbled=harness({original:()=>async(req,res)=>{for await (const chunk of req) void chunk;res.writeHead(200,{});res.end('not json');}});
+  const raw=await (async()=>{const out={};const r=Object.assign(out,{writeHead(status){out.status=status;},end(text){out.text=text;},once(){}});await garbled.routes.get('/sidebar/api/changes.ops').handler(request('changes.ops',{sessionId:'session-1'}),r);return out;})();
+  assert.deepEqual([raw.status,String(raw.text)],[200,'not json'],'an answer it cannot read goes on as it was');
+  const bare=await call(harness(),'changes.ops',{sessionId:'session-1'});
+  assert.deepEqual([bare.status,bare.body.error.code],[404,'not-found']);
+  // The client going away while the Sidebar's handler waits is the Sidebar's to hear, and nothing is sent after it.
+  let heard=0,sent=0;
+  const waiting=harness({original:()=>async(req,res)=>{for await (const chunk of req) void chunk;await new Promise(resolve=>res.once('close',()=>{heard++;resolve();}));}});
+  const listeners=[];
+  await waiting.routes.get('/sidebar/api/changes.ops').handler(request('changes.ops',{sessionId:'session-1',wait:true}),
+    {writeHead(){sent++;},end(){sent++;},once(name,fn){listeners.push([name,fn]);if(name==='close') setTimeout(fn,5);},off(){}});
+  assert.deepEqual([heard,sent],[1,0]);
 });
 
 test('session.cwd names the workspace and does not reveal the central parent directory',async()=>{
@@ -403,6 +458,67 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
   } finally {
     await browser.close();
     for(const workspace of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:workspace.workspace_id}).catch(()=>{});
+    for(const entry of await dsh.rpc('host.list',{})) await dsh.rpc('host.remove',{host_id:entry.host_id}).catch(()=>{});
+    await dsh.stop();
+    rmSync(base,{recursive:true,force:true});
+  }
+});
+
+test('a file open in the Sidebar reloads when the model\'s file tools change it, however the model spelled the path',{skip,timeout:600000},async()=>{
+  const fixture=JSON.parse(readFileSync(fixturePath,'utf8')),host=fixture.hosts[0];
+  process.env.PATH=`${fixture.bin}:${process.env.PATH}`;
+  const base=mkdtempSync(join(tmpdir(),'agent-studio-sidebar-ops-')),project=join(base,'notes');
+  mkdirSync(project,{recursive:true});writeFileSync(join(project,'note.txt'),'version one\n');
+  const dsh=await startDsh({root:mkdtempSync(join(tmpdir(),'agent-studio-sidebar-ops-dsh-')),sdk:SDK,modules,env:{},
+    extraPlugins:[{id:'better-sidebar',name:join(SIDEBAR,'lib/index.js'),config:{}},
+      {id:'test-session-events',name:join(REPO,'scripts/dev/session-events.plugin.mjs'),config:{}}]});
+  const browser=await playwright.chromium.launch();
+  try {
+    const registered=await dsh.rpc('host.register',{name:'ops-host',alias:host.alias,node:process.execPath,install_root:join(host.workspace,'..','helper')});
+    const workspace=await dsh.rpc('workspace.create',{host_id:registered.host_id,root:project,name:'notes'});
+    const context=await browser.newContext({viewport:{width:1500,height:900}});
+    const origin=new URL(dsh.origin);
+    await context.addCookies(dsh.cookie.split('; ').map(pair=>{const [name,...rest]=pair.split('=');return {name,value:rest.join('='),domain:origin.hostname,path:'/'};}));
+    const page=await context.newPage();
+    let sessionId;
+    page.on('request',request=>{
+      if(!request.url().includes('/sidebar/api/') || request.method()!=='POST') return;
+      try {const id=request.postDataJSON()?.sessionId;if(typeof id==='string' && id!=='') sessionId=id;} catch { /* not JSON */ }
+    });
+    await page.goto(`${dsh.origin}/`,{waitUntil:'networkidle',timeout:60000});
+    await page.getByRole('button',{name:'Continue'}).click({timeout:15000}).catch(()=>{});
+    await page.getByText('notes',{exact:true}).first().click({timeout:15000});
+    await page.getByText('New Session',{exact:true}).last().click({timeout:15000});
+    await page.getByRole('button',{name:'Open right sidebar'}).click({timeout:15000});
+    await page.getByText('Browse the workspace tree',{exact:false}).first().click({timeout:15000});
+    await page.getByText('note.txt',{exact:true}).first().click({timeout:30000});
+    await page.getByText('version one',{exact:false}).first().waitFor({timeout:30000});
+    await expectEventually(()=>sessionId!==undefined,'the page told us which session it is');
+    // The open file starts watching the session's tool events; what was there before is not a change. Let that first look finish.
+    await new Promise(resolve=>setTimeout(resolve,6000));
+
+    // What a model's write tool leaves in the log: the call, then its result. The bytes changed on the host first, as the tool did.
+    let calls=0;
+    const modelWrites=async(spelledAs,content)=>{
+      writeFileSync(join(project,'note.txt'),content);
+      const callId=`ops-call-${++calls}`;
+      const reply=await (await fetch(`${dsh.origin}/agent-studio-test/session-events`,{method:'POST',headers:{'content-type':'application/json',cookie:dsh.cookie,origin:dsh.origin},
+        body:JSON.stringify({sessionId,events:[
+          {type:'tool/call',data:{callId,name:'write',arguments:JSON.stringify({file_path:spelledAs,content})}},
+          {type:'tool/result',surfaceOp:'append',data:{message:{source:{callId},content:[{type:'text',text:'wrote the file'}],isError:false}}}]})})).json();
+      assert.equal(reply.ok,true,JSON.stringify(reply));
+    };
+    const seen=async(text,message)=>page.getByText(text,{exact:false}).first().waitFor({timeout:20000}).then(()=>true,()=>false).then(shown=>assert.ok(shown,message));
+    await modelWrites(join(project,'note.txt'),'version two (the host path)\n');
+    await seen('version two','the open file reloaded after a write spelled with the host path');
+    await modelWrites('note.txt','version three (relative)\n');
+    await seen('version three','the open file reloaded after a write spelled relative to the workspace');
+    // A model running inside dsh sees the session's own directory, so that is how it writes the path.
+    await modelWrites(join(workspace.anchor_path,'note.txt'),'version four (the session directory)\n');
+    await seen('version four','the open file reloaded after a write spelled with the session directory');
+  } finally {
+    await browser.close();
+    for(const entry of await dsh.rpc('workspace.list',{})) await dsh.rpc('workspace.remove',{workspace_id:entry.workspace_id}).catch(()=>{});
     for(const entry of await dsh.rpc('host.list',{})) await dsh.rpc('host.remove',{host_id:entry.host_id}).catch(()=>{});
     await dsh.stop();
     rmSync(base,{recursive:true,force:true});

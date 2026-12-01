@@ -19,6 +19,7 @@
 import {posix} from 'node:path';
 import {WireError,clientPath,clientRelative,describe,fail,readBody,relativeToWorkspace,replayable,send} from './wire.mjs';
 import {installRawRoutes} from './raw-routes.mjs';
+import {relayWithHostPaths} from './relay.mjs';
 
 export {relativeToWorkspace};
 export const SIDEBAR_API='/sidebar/api/';
@@ -32,6 +33,11 @@ export const SESSION_METHODS=Object.freeze([
   'git.graph','git.history','git.log','git.commit-diff','git.discard','git.revert','git.cherry-pick','git.show','git.blame','git.suggest-message',
   'archive.build',
 ]);
+/**
+ * Methods the Sidebar answers itself for a host workspace too, because they read dsh's own session log, not the workspace; the
+ * bridge only hands the answer on with the session's directory written as the host's (see relay.mjs).
+ */
+export const RELAYED_METHODS=Object.freeze(['changes.ops']);
 
 // ---- the Sidebar's `explorerExclude` patterns, in the subset that matters for a file tree (names and `**/name`)
 
@@ -236,6 +242,11 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
         if(target===undefined) return fail(res,404,'not-found',`unknown sidebar API method "${method}"`);
         return await target(replayable(req,body),res);
       }
+      if(RELAYED_METHODS.includes(method)) {
+        const target=original();
+        if(target===undefined) return fail(res,404,'not-found',`unknown sidebar API method "${method}"`);
+        return await relayWithHostPaths(target,replayable(req,body),res,current);
+      }
       const handler=handlers[method];
       if(handler===undefined) return fail(res,503,'unavailable',`${method} is not available for host workspaces yet`);
       const value=await handler({payload,session:current,files:files(current.anchor),git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
@@ -247,7 +258,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       fail(res,status,code,message);
     }
   }
-  const disposers=SESSION_METHODS.map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
+  const disposers=[...SESSION_METHODS,...RELAYED_METHODS].map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
   if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,log}));
   return ()=>{for(const dispose of disposers) dispose();};
 }
