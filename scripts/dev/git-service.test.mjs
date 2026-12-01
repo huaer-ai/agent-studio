@@ -7,7 +7,7 @@ import {chmodSync,existsSync,mkdirSync,mkdtempSync,rmSync,writeFileSync,readFile
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {GitService,LIMITS,literalPath,parseConfigList,parseLog,parseStatus,unsafeConfigKeys} from '../../packages/dsh-agent-studio/git/git-service.mjs';
+import {GitService,LIMITS,literalPath,parseConfigList,parseLog,parseNumstat,parseStatus,unsafeConfigKeys} from '../../packages/dsh-agent-studio/git/git-service.mjs';
 
 const hasGit=spawnSync('git',['--version']).status===0;
 const skip=hasGit?false:'git is not installed';
@@ -350,3 +350,128 @@ test('git-lfs\'s own filter definition does not make a repository unusable',{ski
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 const sleepMs=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+// ---- what the Sidebar's Git panel reads and does beyond the first panel: counts, history, graph, whole-tree staging
+
+test('numstat keeps the two sides apart and has no number for a binary file',{skip},async()=>{
+  const root=committed({'a.txt':'1\n2\n3\n','b.txt':'x\n'});
+  writeFileSync(join(root,'a.txt'),'1\n2 changed\n3\n4\n');          // worktree: +2 -1
+  writeFileSync(join(root,'b.txt'),'x\ny\n');git(root,'add','b.txt'); // staged: +1
+  writeFileSync(join(root,'b.txt'),'x\ny\nz\n');                      // and the worktree too: +1
+  writeFileSync(join(root,'bin.dat'),Buffer.from([0,1,2,3,0]));git(root,'add','bin.dat');
+  const {staged,unstaged}=await service(root).numstat();
+  assert.deepEqual(unstaged,{'a.txt':{additions:2,deletions:1},'b.txt':{additions:1,deletions:0}});
+  assert.deepEqual(staged,{'b.txt':{additions:1,deletions:0},'bin.dat':{binary:true}});
+  assert.deepEqual(parseNumstat('3\t0\tnew name with spaces.txt\0-\t-\timg.png\0'),{'new name with spaces.txt':{additions:3,deletions:0},'img.png':{binary:true}});
+  assert.deepEqual(await service(committed({'z.txt':'1\n'})).numstat(),{staged:{},unstaged:{}});
+});
+
+test('diffHead, commitDiff and show: the whole uncommitted change, one commit, and a file at a revision',{skip},async()=>{
+  const root=committed({'a.txt':'one\n','--help':'odd name\n'});
+  const first=git(root,'rev-parse','HEAD').stdout.trim();
+  writeFileSync(join(root,'a.txt'),'two\n');git(root,'add','a.txt');writeFileSync(join(root,'a.txt'),'three\n');
+  const svc=service(root);
+  const head=(await svc.diffHead({path:'a.txt'})).diff;
+  assert.match(head,/-one/);assert.match(head,/\+three/);assert.doesNotMatch(head,/\+two/,'staged and unstaged together, against HEAD');
+  assert.equal((await svc.diffHead({path:'--help'})).diff,'','an unchanged path with an option-looking name has no diff');
+  git(root,'commit','-q','-am','second');
+  const second=git(root,'rev-parse','HEAD').stdout.trim();
+  assert.match((await svc.commitDiff({hash:second})).diff,/\+three/);
+  assert.match((await svc.commitDiff({hash:first.slice(0,10)})).diff,/\+one/);
+  assert.equal((await svc.show({rev:'HEAD',path:'a.txt'})).content,'three\n');
+  assert.equal((await svc.show({rev:first,path:'a.txt'})).content,'one\n');
+  assert.equal((await svc.show({rev:'HEAD',path:'--help'})).content,'odd name\n');
+  assert.equal((await svc.show({rev:'HEAD',path:'nope.txt'})).content,null,'no such path at that revision');
+  writeFileSync(join(root,'a.txt'),'four\n');git(root,'add','a.txt');
+  assert.equal((await svc.show({rev:':',path:'a.txt'})).content,'four\n','":" reads the index');
+  for(const rev of ['-x','--output=/tmp/x','HEAD~1','main',':0','a b']) await assert.rejects(svc.show({rev,path:'a.txt'}),{code:'invalid-git-ref'},rev);
+  await assert.rejects(svc.commitDiff({hash:'--output=/tmp/pwn'}),{code:'invalid-git-ref'});
+  await assert.rejects(svc.show({rev:'HEAD',path:'/etc/passwd'}),{code:'invalid-git-path'});
+  await assert.rejects(svc.diffHead({path:'../x'}),{code:'invalid-git-path'});
+  const fresh=repo({'a.txt':'x\n'});
+  assert.equal((await service(fresh).diffHead({path:'a.txt'})).diff,'','before the first commit an unstaged file has nothing to compare with');
+  git(fresh,'add','a.txt');
+  assert.match((await service(fresh).diffHead({path:'a.txt'})).diff,/\+x/,'and a staged one is compared with the empty tree');
+  writeFileSync(join(root,'a.txt'),'five\n');
+  assert.match((await svc.diffAll({staged:true})).diff,/\+four/);
+  assert.match((await svc.diffAll()).diff,/\+five/,'the whole workspace, both sides apart');
+  assert.equal((await svc.diffAll({staged:true})).diff.includes('five'),false);
+});
+
+test('logAll lists the commits of every branch with parents and decorations',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'});
+  git(root,'switch','-q','-c','feature');writeFileSync(join(root,'f.txt'),'f\n');git(root,'add','-A');git(root,'commit','-q','-m','on feature');
+  git(root,'switch','-q','main');
+  const entries=await service(root).logAll({count:10});
+  assert.deepEqual(entries.map(entry=>entry.subject),['on feature','first']);
+  const [top,bottom]=entries;
+  assert.match(top.hashFull,/^[0-9a-f]{40}$/);assert.equal(top.hash,top.hashFull.slice(0,7));
+  assert.deepEqual(top.parents,[bottom.hashFull]);assert.deepEqual(bottom.parents,[]);
+  assert.match(top.refs,/feature/);assert.match(bottom.refs,/HEAD -> main/);
+  assert.match(top.date,/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}$/,'the format of %ai');
+  assert.equal((await service(root).logAll({count:1,skip:1})).length,1);
+  assert.deepEqual(await service(repo({})).logAll(),[],'no commits yet');
+  await assert.rejects(service(root).logAll({count:0}),{code:'invalid-git-limit'});
+});
+
+test('graph and history: pages, a cursor that refuses a changed repository, branches, tags and HEAD',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'});
+  for(const n of [2,3,4]) {writeFileSync(join(root,'a.txt'),`${n}\n`);git(root,'commit','-q','-am',`c${n}`);}
+  git(root,'tag','v1');git(root,'tag','-a','v2','-m','annotated');
+  git(root,'switch','-q','-c','side','HEAD~2');writeFileSync(join(root,'s.txt'),'s\n');git(root,'add','-A');git(root,'commit','-q','-m','side work\n\nbody line');
+  git(root,'switch','-q','main');
+  const svc=service(root);
+  const page=await svc.graph({count:2});
+  assert.equal(page.isRepo,true);assert.equal(page.entries.length,2);assert.equal(page.hasMore,true);assert.ok(page.nextCursor);
+  assert.deepEqual(page.branches.map(branch=>branch.name).sort(),['main','side']);
+  assert.ok(page.branches.every(branch=>/^refs\/heads\//.test(branch.ref) && /^[0-9a-f]{40}$/.test(branch.hashFull)));
+  const all=await svc.graph({count:50});
+  assert.deepEqual(all.entries.map(entry=>entry.subject).sort(),['c2','c3','c4','first','side work']);
+  assert.equal(all.hasMore,false);assert.equal(all.nextCursor,undefined);
+  const side=all.entries.find(entry=>entry.subject==='side work');
+  assert.equal(side.message.trim(),'side work\n\nbody line','the whole message, not only the subject');
+  assert.match(side.refs.join(),/side/);
+  const tip=all.entries.find(entry=>entry.subject==='c4');
+  assert.deepEqual(tip.refs.slice(0,2),['HEAD','main'].slice(0,2));
+  assert.ok(tip.refs.includes('tag: v1') && tip.refs.includes('tag: v2'),'a lightweight and an annotated tag decorate the commit they name');
+  // The second page continues where the first stopped, and no commit is seen twice.
+  const next=await svc.graph({count:2,cursor:page.nextCursor});
+  const seen=[...page.entries,...next.entries,...(next.hasMore?(await svc.graph({count:2,cursor:next.nextCursor})).entries:[])].map(entry=>entry.hashFull);
+  assert.equal(new Set(seen).size,seen.length);
+  // One branch only.
+  const only=await svc.graph({branch:'refs/heads/side',count:50});
+  assert.deepEqual(only.entries.map(entry=>entry.subject),['side work','c2','first']);
+  await assert.rejects(svc.graph({branch:'refs/heads/nope'}),{code:'bad-request'});
+  await assert.rejects(svc.graph({branch:'--all'}),{code:'invalid-git-ref'});
+  await assert.rejects(svc.graph({cursor:'not a cursor'}),{code:'bad-request'});
+  // A cursor from before a new commit is stale.
+  writeFileSync(join(root,'a.txt'),'5\n');git(root,'commit','-q','-am','c5');
+  await assert.rejects(svc.graph({count:2,cursor:page.nextCursor}),{code:'graph-stale'});
+  // History: the same commits as a flat list.
+  const history=await svc.history({count:2});
+  assert.equal(history.entries.length,2);assert.equal(history.hasMore,true);
+  await assert.rejects(svc.history({count:2,cursor:page.nextCursor}),{code:'graph-stale'},'a cursor from another listing or state');
+  // Not a repository, and a repository without commits.
+  assert.deepEqual(await service(mkdtempSync(join(tmpdir(),'agent-studio-nogit-'))).graph(),{isRepo:false,entries:[],branches:[],hasMore:false,snapshot:''});
+  const empty=await service(repo({})).graph().catch(error=>error);
+  assert.ok(empty.isRepo===true || empty instanceof Error,'an unborn branch is answered or refused, never invented');
+});
+
+test('stageAll and unstageAll act on the whole workspace, and revert and cherry-pick make real commits',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'});
+  writeFileSync(join(root,'a.txt'),'2\n');writeFileSync(join(root,'new.txt'),'n\n');writeFileSync(join(root,'*'),'star\n');
+  const svc=service(root);
+  const staged=await svc.stageAll();
+  assert.deepEqual(staged.entries.filter(entry=>entry.staged).map(entry=>entry.path).sort(),['*','a.txt','new.txt']);
+  assert.deepEqual((await svc.unstageAll()).entries.filter(entry=>entry.staged),[]);
+  await svc.stageAll();await svc.commit({message:'second'});
+  const second=git(root,'rev-parse','HEAD').stdout.trim();
+  await svc.revert({hash:second});
+  assert.equal(readFileSync(join(root,'a.txt'),'utf8'),'1\n');
+  assert.match(git(root,'log','-1','--format=%s').stdout,/Revert "second"/);
+  git(root,'switch','-q','-c','other','HEAD~2');
+  await svc.cherryPick({hash:second});
+  assert.equal(readFileSync(join(root,'a.txt'),'utf8'),'2\n');
+  await assert.rejects(svc.revert({hash:'--abort'}),{code:'invalid-git-ref'});
+  await assert.rejects(svc.cherryPick({hash:'HEAD'}),{code:'invalid-git-ref'});
+});

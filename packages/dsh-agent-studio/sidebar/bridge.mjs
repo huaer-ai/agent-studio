@@ -96,10 +96,23 @@ function listing(anchor,relative,result,excluded) {
   return {path:posix.join(anchor,relative),entries,truncated:result.truncated===true};
 }
 
-export function statusEntry(entry) {
+export function statusEntry(entry,counts={}) {
   const letter=character=>character==='.'?' ':character;
-  return {path:entry.path,xy:entry.kind==='untracked'?'??':`${letter(entry.index)}${letter(entry.worktree)}`};
+  const staged=counts.staged?.[entry.path],unstaged=counts.unstaged?.[entry.path];
+  return {path:entry.path,xy:entry.kind==='untracked'?'??':`${letter(entry.index)}${letter(entry.worktree)}`,
+    ...(staged?{staged}:{}),...(unstaged?{unstaged}:{})};
 }
+
+const optionalPath=(session,payload)=>payload.path===undefined?undefined:relativeToWorkspace(session.anchor,session.cwd,payload.path);
+const requiredPath=(session,payload)=>{
+  if(typeof payload.path!=='string' || payload.path==='') throw new WireError('bad-request','"path" is required');
+  return relativeToWorkspace(session.anchor,session.cwd,payload.path);
+};
+const text=(payload,key)=>{
+  if(typeof payload[key]!=='string' || payload[key]==='') throw new WireError('bad-request',`"${key}" is required`);
+  return payload[key];
+};
+const done=()=>({ok:true});
 
 /** Handlers for a session in a host workspace: `({payload,session,files,git,signal})` → the API's value. */
 export const HANDLERS=Object.freeze({
@@ -134,20 +147,72 @@ export const HANDLERS=Object.freeze({
     const status=await git.status(signal);
     if(!status.repository) return {isRepo:false,entries:[]};
     const branch=status.branch;
+    // Line counts of each side come from two more reads, and only when something changed.
+    const counts=status.entries.length>0?await Promise.resolve().then(()=>git.numstat(signal)).catch(()=>({})):{};
     return {isRepo:true,
       ...(branch.detached || branch.head===null?{}:{branch:branch.head}),
       ...(branch.detached?{detached:true}:{}),
       ...(branch.upstream?{upstream:branch.upstream,ahead:branch.ahead,behind:branch.behind}:{}),
-      entries:status.entries.map(statusEntry),
+      entries:status.entries.map(entry=>statusEntry(entry,counts)),
       ...(status.truncated?{truncated:true}:{}),
       root:session.cwd};
   },
+
+  'git.diff':async({payload,session,git,signal})=>{
+    const path=optionalPath(session,payload),staged=payload.staged===true;
+    return {diff:path===undefined?(await git.diffAll({staged},signal)).diff:(await git.diff({path,staged},signal)).text};
+  },
+  'git.diff-head':async({payload,session,git,signal})=>({diff:(await git.diffHead({path:requiredPath(session,payload)},signal)).diff}),
+  'git.commit-diff':async({payload,git,signal})=>({diff:(await git.commitDiff({hash:text(payload,'hash')},signal)).diff}),
+  'git.show':async({payload,git,signal})=>({content:(await git.show({rev:text(payload,'rev'),path:text(payload,'path')},signal)).content}),
+  // The editor's hover blame: an empty list is the documented answer when there is nothing to say.
+  'git.blame':()=>({lines:[]}),
+
+  'git.stage':async({payload,session,git,signal})=>{
+    const path=optionalPath(session,payload);
+    if(path===undefined) await git.stageAll(signal);else await git.stage([path],signal);
+    return done();
+  },
+  'git.unstage':async({payload,session,git,signal})=>{
+    const path=optionalPath(session,payload);
+    if(path===undefined) await git.unstageAll(signal);else await git.unstage([path],signal);
+    return done();
+  },
+  'git.commit':async({payload,git,signal})=>{await git.commit({message:text(payload,'message')},signal);return done();},
+  'git.discard':async({payload,session,git,signal})=>{
+    const path=requiredPath(session,payload);
+    // The Sidebar restores tracked files only (`git checkout -- path`); an untracked file is not "discarded" here, never deleted.
+    const current=await git.status(signal);
+    if(current.entries?.some(entry=>entry.path===path && entry.kind==='untracked')) throw Object.assign(new Error(`error: pathspec '${path}' did not match any file(s) known to git`),{code:'git-failed'});
+    await git.discard({paths:[path],confirm:true},signal);
+    return done();
+  },
+  'git.revert':async({payload,git,signal})=>{await git.revert({hash:text(payload,'hash')},signal);return done();},
+  'git.cherry-pick':async({payload,git,signal})=>{await git.cherryPick({hash:text(payload,'hash')},signal);return done();},
+
+  'git.branch':async({git,signal})=>{
+    const local=(await git.branches(signal)).branches.filter(branch=>!branch.remote);
+    const current=local.find(branch=>branch.current)?.name ?? '';
+    return {current,names:local.map(branch=>branch.name)};
+  },
+  'git.checkout':async({payload,git,signal})=>{await git.switchBranch({branch:text(payload,'branch')},signal);return done();},
+
+  'git.log':({payload,git,signal})=>git.logAll({
+    count:Number.isInteger(payload.count) && payload.count>0?Math.min(payload.count,200):undefined,
+    skip:Number.isInteger(payload.skip) && payload.skip>=0?payload.skip:undefined},signal),
+  'git.graph':({payload,git,signal})=>git.graph({branch:payload.branch,count:payload.count,cursor:payload.cursor},signal),
+  'git.history':({payload,git,signal})=>git.history({count:payload.count,cursor:payload.cursor},signal),
 });
 
 /** Why a request on a host workspace failed, in the Sidebar's error envelope. */
 function describe(failure) {
   if(failure instanceof WireError) return {status:failure.status,code:failure.code,message:failure.message};
   const code=String(failure?.code ?? 'error');
+  const message0=String(failure?.message ?? code);
+  // The graph cursor's own signals keep their code, so the panel can offer a refresh.
+  if(code==='graph-stale') return {status:409,code,message:message0};
+  if(code==='graph-limit' || code==='bad-request') return {status:400,code,message:message0};
+  if(code.startsWith('invalid-')) return {status:400,code:'bad-request',message:message0};
   const unavailable=code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
   return {status:unavailable?503:400,code:unavailable?'unavailable':code.startsWith('git')?'git-error':'fs-error',
     message:unavailable?`The host workspace is not connected (${code}). Reconnect it in Hosts.`:String(failure?.message ?? code)};

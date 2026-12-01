@@ -147,16 +147,78 @@ test('git.status: branch, upstream, detached and the two-letter state of each pa
 
 test('a method that is not bridged yet says so, and a workspace that is down says to reconnect it',async()=>{
   const unbridged=SESSION_METHODS.filter(method=>!(method in HANDLERS));
-  assert.ok(unbridged.includes('git.graph') && unbridged.includes('fs.read'));
+  assert.ok(unbridged.includes('git.push') && unbridged.includes('fs.read'));
   const h=harness();
-  const res=await call(h,'git.graph',{sessionId:'session-1'});
-  assert.deepEqual([res.status,res.body.error.code,res.body.error.message],[503,'unavailable','git.graph is not available for host workspaces yet']);
+  const res=await call(h,'git.push',{sessionId:'session-1'});
+  assert.deepEqual([res.status,res.body.error.code,res.body.error.message],[503,'unavailable','git.push is not available for host workspaces yet']);
   const down=harness({files:{list:async()=>{throw Object.assign(new Error('environment-connecting'),{code:'environment-connecting'});}}});
   const failed=await call(down,'fs.tree',{sessionId:'session-1'});
   assert.deepEqual([failed.status,failed.body.error.code],[503,'unavailable']);
   assert.match(failed.body.error.message,/not connected.*Reconnect it in Hosts/);
   const wrong=await call(harness({git:{status:async()=>{throw Object.assign(new Error('boom'),{code:'git-failed'});}}}),'git.status',{sessionId:'session-1'});
   assert.deepEqual([wrong.status,wrong.body.error.code,wrong.body.error.message],[400,'git-error','boom']);
+});
+
+test('git.status carries the line counts of each side when something changed',async()=>{
+  const status={repository:true,branch:{head:'main',upstream:null,ahead:0,behind:0,detached:false},entries:[{path:'a.txt',index:'M',worktree:'M',kind:'modified'},{path:'bin',index:'A',worktree:'.',kind:'added'},{path:'u.txt',index:'.',worktree:'?',kind:'untracked'}]};
+  const git={status:async()=>status,numstat:async()=>({staged:{'a.txt':{additions:1,deletions:0},bin:{binary:true}},unstaged:{'a.txt':{additions:2,deletions:3}}})};
+  const entries=(await call(harness({git}),'git.status',{sessionId:'session-1'})).body.value.entries;
+  assert.deepEqual(entries[0],{path:'a.txt',xy:'MM',staged:{additions:1,deletions:0},unstaged:{additions:2,deletions:3}});
+  assert.deepEqual(entries[1],{path:'bin',xy:'A ',staged:{binary:true}});
+  assert.deepEqual(entries[2],{path:'u.txt',xy:'??'},'an untracked file has no counts, never an invented 0');
+  let asked=0;
+  const clean=await call(harness({git:{status:async()=>({...status,entries:[]}),numstat:async()=>{asked++;return {};}}}),'git.status',{sessionId:'session-1'});
+  assert.equal(asked,0,'nothing changed: no extra reads');assert.deepEqual(clean.body.value.entries,[]);
+});
+
+test('git writes: paths in the client\'s namespace become workspace paths, "all" is all, and nothing outside the workspace is touched',async()=>{
+  const log=[];
+  const git=new Proxy({},{get:(_,name)=>async(...args)=>{log.push([name,...args.filter(arg=>arg!==undefined && typeof arg!=='object' || (arg && !arg.aborted && !('onabort' in arg)))]);
+    if(name==='status') return {repository:true,branch:{head:'main'},entries:[{path:'u.txt',index:'.',worktree:'?',kind:'untracked'},{path:'t.txt',index:'.',worktree:'M',kind:'modified'}]};
+    if(name==='diff'||name==='diffAll'||name==='diffHead'||name==='commitDiff') return {diff:`diff of ${name}`,text:'x'};
+    if(name==='branches') return {branches:[{name:'main',remote:false,current:true},{name:'dev',remote:false,current:false},{name:'origin/main',remote:true,current:false}]};
+    if(name==='show') return {content:null};
+    return {};
+  }});
+  const h=harness({git});
+  const id='session-1';
+  assert.deepEqual((await call(h,'git.stage',{sessionId:id,path:`${ANCHOR}/src/a.js`})).body,{ok:true,value:{ok:true}});
+  assert.deepEqual(log.at(-1).slice(0,2),['stage',['src/a.js']].slice(0,2));
+  await call(h,'git.stage',{sessionId:id});await call(h,'git.unstage',{sessionId:id});await call(h,'git.unstage',{sessionId:id,path:'b.txt'});
+  assert.deepEqual(log.filter(entry=>['stageAll','unstageAll','unstage'].includes(entry[0])).map(entry=>entry[0]),['stageAll','unstageAll','unstage']);
+  assert.equal((await call(h,'git.stage',{sessionId:id,path:'/etc/passwd'})).status,400,'a path outside the workspace is refused');
+  assert.equal((await call(h,'git.diff',{sessionId:id,path:'a.txt',staged:true})).body.value.diff,'x');
+  assert.equal((await call(h,'git.diff',{sessionId:id})).body.value.diff,'diff of diffAll','no path: the whole workspace');
+  assert.equal((await call(h,'git.diff-head',{sessionId:id,path:'a.txt'})).body.value.diff,'diff of diffHead');
+  assert.equal((await call(h,'git.commit-diff',{sessionId:id,hash:'abc1234'})).body.value.diff,'diff of commitDiff');
+  assert.equal((await call(h,'git.commit',{sessionId:id,message:''})).status,400,'a commit needs a message');
+  assert.deepEqual((await call(h,'git.branch',{sessionId:id})).body.value,{current:'main',names:['main','dev']},'local branches only');
+  assert.deepEqual((await call(h,'git.blame',{sessionId:id,path:'a.txt',startLine:1,endLine:2})).body.value,{lines:[]});
+  assert.equal((await call(h,'git.show',{sessionId:id,rev:'HEAD',path:'a.txt'})).body.value.content,null);
+  // Discarding restores tracked files; an untracked file is not deleted by it, as in the Sidebar itself.
+  assert.equal((await call(h,'git.discard',{sessionId:id,path:'t.txt'})).status,200);
+  const untracked=await call(h,'git.discard',{sessionId:id,path:'u.txt'});
+  assert.deepEqual([untracked.status,untracked.body.error.code],[400,'git-error']);
+  assert.match(untracked.body.error.message,/did not match any file/);
+  assert.equal(log.filter(entry=>entry[0]==='discard').length,1,'only the tracked path reached the service');
+});
+
+test('git.log, graph and history pass their paging through, and a stale cursor keeps its own code',async()=>{
+  const seen=[];
+  const git={
+    logAll:async options=>{seen.push(['logAll',options]);return [{hash:'abc1234',hashFull:'a'.repeat(40),parents:[],subject:'s',author:'a',date:'2024-01-01 10:00:00 +0000',refs:'HEAD -> main'}];},
+    graph:async options=>{seen.push(['graph',options]);if(options.cursor==='old') throw Object.assign(new Error('Graph changed; refresh'),{code:'graph-stale'});return {isRepo:true,entries:[],branches:[],hasMore:false,snapshot:'x'};},
+    history:async options=>{seen.push(['history',options]);throw Object.assign(new Error('too many'),{code:'graph-limit'});},
+  };
+  const h=harness({git});
+  assert.equal((await call(h,'git.log',{sessionId:'session-1',count:500,skip:3})).body.value[0].subject,'s');
+  assert.deepEqual(seen[0],['logAll',{count:200,skip:3}],'the count is capped');
+  await call(h,'git.log',{sessionId:'session-1',count:'x'});assert.deepEqual(seen[1],['logAll',{count:undefined,skip:undefined}]);
+  assert.equal((await call(h,'git.graph',{sessionId:'session-1',count:50,branch:'refs/heads/main'})).body.value.isRepo,true);
+  const stale=await call(h,'git.graph',{sessionId:'session-1',cursor:'old'});
+  assert.deepEqual([stale.status,stale.body.error.code],[409,'graph-stale']);
+  const limit=await call(h,'git.history',{sessionId:'session-1'});
+  assert.deepEqual([limit.status,limit.body.error.code],[400,'graph-limit']);
 });
 
 // ---- the real Sidebar in a real dsh, in a real browser
@@ -193,7 +255,7 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
   mkdirSync(join(project,'src'),{recursive:true});
   writeFileSync(join(project,'README.md'),'# billing\n');writeFileSync(join(project,'src/main.js'),'console.log(1)\n');
   const git=(...args)=>spawnSync('git',args,{cwd:project,env:{...process.env,GIT_AUTHOR_NAME:'T',GIT_AUTHOR_EMAIL:'t@example.test',GIT_COMMITTER_NAME:'T',GIT_COMMITTER_EMAIL:'t@example.test'}});
-  git('init','-q','-b','main');git('add','-A');git('commit','-qm','initial');
+  git('init','-q','-b','main');git('config','user.name','Sidebar Test');git('config','user.email','sidebar@example.test');git('add','-A');git('commit','-qm','initial');
   writeFileSync(join(project,'src/main.js'),'console.log(2)\n');
   const dsh=await startDsh({root:mkdtempSync(join(tmpdir(),'agent-studio-sidebar-dsh-')),sdk:SDK,modules,env:{},
     extraPlugins:[{id:'better-sidebar',name:join(SIDEBAR,'lib/index.js'),config:{}}]});
@@ -229,6 +291,22 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     await page.getByText('main.js',{exact:true}).last().waitFor({timeout:30000});
     await page.getByText('main*',{exact:true}).waitFor({timeout:30000});
     assert.equal(await page.getByText('This directory is not a git repository').count(),0);
+    // The commit graph reads the host's history, and the changed file carries its line counts.
+    await page.getByText('initial',{exact:true}).waitFor({timeout:30000});
+    await page.getByText('+1',{exact:true}).first().waitFor({timeout:10000});
+    assert.equal(await page.getByText('is not available for host workspaces yet',{exact:false}).count(),0,'nothing in the Git tab is refused');
+
+    // Stage, then commit, from the page; the repository on the host is what changes.
+    const onHost=(...args)=>String(git(...args).stdout).trim();
+    await page.getByRole('button',{name:'Stage',exact:true}).first().click({timeout:15000});
+    await expectEventually(()=>onHost('diff','--cached','--name-only')==='src/main.js','the file is staged on the host');
+    await page.getByRole('textbox',{name:/Message \(Ctrl\+Enter/}).fill('change main from the sidebar');
+    await page.getByRole('button',{name:'Commit',exact:true}).click({timeout:15000});
+    await expectEventually(()=>onHost('log','-1','--format=%s')==='change main from the sidebar','the commit is on the host');
+    assert.equal(onHost('status','--porcelain'),'','and the working tree there is clean');
+    await page.getByText('change main from the sidebar',{exact:true}).waitFor({timeout:30000});
+    await page.getByText('src/main.js',{exact:true}).waitFor({state:'detached',timeout:30000}).catch(()=>{});
+    assert.equal(await page.getByRole('button',{name:'Stage',exact:true}).count(),0,'nothing is left to stage');
     assert.ok(calls.includes('git.status') && calls.some(call=>call.startsWith('fs.trees')),`the page asked the Sidebar's routes (${[...new Set(calls)].join(', ')})`);
     assert.deepEqual(problems,[],'the page raised no errors');
   } finally {
@@ -239,3 +317,9 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     rmSync(base,{recursive:true,force:true});
   }
 });
+
+async function expectEventually(check,message,timeoutMs=30000) {
+  const deadline=Date.now()+timeoutMs;
+  while(Date.now()<deadline) {if(await check()) return;await new Promise(resolve=>setTimeout(resolve,150));}
+  assert.fail(message);
+}

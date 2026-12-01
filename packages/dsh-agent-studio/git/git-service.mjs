@@ -17,6 +17,7 @@
 //    workspace, so a file called `--help`, `-x`, `*` or `:(top)x` means just that;
 //  - output is bounded; a command that fails says why in the error, not "failed".
 import {posix} from 'node:path';
+import {createHash} from 'node:crypto';
 import {StudioError,requireThat} from '../store.mjs';
 
 export const LIMITS=Object.freeze({output:1<<20,diff:512*1024,log:200,paths:500,message:10000});
@@ -41,6 +42,41 @@ const literalPaths=values=>{
   requireThat(Array.isArray(values) && values.length>0 && values.length<=LIMITS.paths,'invalid-git-path',`between 1 and ${LIMITS.paths} paths`);
   return [...new Set(values.map(literalPath))];
 };
+
+const OID=/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/,SHORT_OID=/^[0-9a-f]{7,64}$/;
+/** Output of the history reads (a page of commits with their whole messages), well above the panel's own limit. */
+const HISTORY_BYTES=8*1024*1024,GRAPH_MAX_OFFSET=10000,GRAPH_MAX_TAGS=5000,GRAPH_MAX_BRANCHES=1000;
+const graphFailure=(code,message)=>new StudioError(code,message);
+
+/** `git diff --numstat -z --no-renames` as `{path: {additions,deletions} | {binary:true}}`: no counts exist for a path git has no row for. */
+export function parseNumstat(output) {
+  const counts={};
+  for(const record of String(output).split('\0')) {
+    const match=/^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record);
+    if(match) counts[match[3]]=match[1]==='-'?{binary:true}:{additions:Number(match[1]),deletions:Number(match[2])};
+  }
+  return counts;
+}
+const encodeCursor=(fingerprint,offset)=>Buffer.from(JSON.stringify({version:1,fingerprint,offset})).toString('base64url');
+function decodeCursor(value) {
+  if(value===undefined) return undefined;
+  try {
+    requireThat(typeof value==='string' && value.length<=512,'bad-request');
+    const parsed=JSON.parse(Buffer.from(value,'base64url').toString('utf8'));
+    requireThat(parsed?.version===1 && /^[a-f0-9]{64}$/.test(parsed.fingerprint) && Number.isSafeInteger(parsed.offset) && parsed.offset>=1 && parsed.offset<=GRAPH_MAX_OFFSET,'bad-request');
+    return parsed;
+  } catch { throw graphFailure('bad-request','Invalid graph cursor'); }
+}
+/** Records of `git log --format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00`: six NUL-terminated fields each. */
+function parseGraphRecords(output,decorations) {
+  const fields=String(output).split('\0'),entries=[];
+  for(let at=0;at+5<fields.length;at+=6) {
+    const hashFull=fields[at].trim(),parents=fields[at+1].split(' ').filter(Boolean);
+    if(!OID.test(hashFull) || parents.some(parent=>!OID.test(parent))) throw graphFailure('git-failed','Invalid Git history output');
+    entries.push({hash:hashFull.slice(0,7),hashFull,parents,author:fields[at+2],date:fields[at+3],subject:fields[at+4],message:fields[at+5],refs:decorations?.get(hashFull) ?? []});
+  }
+  return entries;
+}
 
 const KINDS={M:'modified',A:'added',D:'deleted',R:'renamed',C:'copied',T:'typechange',U:'conflicted'};
 
@@ -248,6 +284,158 @@ export class GitService {
       await this.#git(['switch','-q',...(create?['-c']:[]),branch],{signal});
       return this.status(signal,{trusted:true});
     });
+  }
+
+  /** Line counts of every changed path, kept apart for the two sides: `{staged, unstaged}`, each `{path: counts}`. */
+  async numstat(signal) {
+    await this.guard(signal);
+    const flags=['diff','--numstat','-z','--no-renames','--no-ext-diff','--no-textconv','--relative'];
+    const [unstaged,staged]=await Promise.all([
+      this.#git([...flags,'--','.'],{ok:[0,1],readOnly:true,signal}),
+      this.#git([...flags,'--cached','--','.'],{ok:[0,1,128],readOnly:true,signal}),
+    ]);
+    return {staged:parseNumstat(staged.stdout),unstaged:parseNumstat(unstaged.stdout)};
+  }
+
+  /** One path's whole uncommitted change, working tree against HEAD (the editor's gutter); empty before the first commit. */
+  async diffHead({path},signal) {
+    const target=literalPath(path);
+    await this.guard(signal);
+    const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3'];
+    let result=await this.#git(['diff','HEAD',...flags,'--',target],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    // Before the first commit there is no HEAD: the question is then what the index would commit.
+    if(result.exitCode===128) result=await this.#git(['diff','--cached',...flags,'--',target],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    return {diff:result.exitCode===0?String(result.stdout):'',truncated:result.truncated===true};
+  }
+
+  /** The diff of the whole workspace, unstaged or staged; untracked files are not in it (the status lists them). */
+  async diffAll({staged=false}={},signal) {
+    await this.guard(signal);
+    const result=await this.#git(['diff',...(staged?['--cached']:[]),'--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3','--','.'],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    return {diff:result.exitCode===0?String(result.stdout):'',truncated:result.truncated===true};
+  }
+
+  /** What one commit changed. */
+  async commitDiff({hash},signal) {
+    requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
+    await this.guard(signal);
+    const result=await this.#git(['show','--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3','--format=',hash,'--'],{maxBytes:LIMITS.diff,readOnly:true,signal});
+    return {diff:String(result.stdout),truncated:result.truncated===true};
+  }
+
+  /** A file as it was at HEAD, at a commit, or in the index (`rev` ':'); `null` when that revision has no such path. */
+  async show({rev,path},signal) {
+    requireThat(typeof rev==='string' && (rev==='HEAD' || rev===':' || SHORT_OID.test(rev)),'invalid-git-ref');
+    const target=literalPath(path);
+    await this.guard(signal);
+    const result=await this.#git(['show',rev===':'?`:${target}`:`${rev}:${target}`],{ok:[0,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    return {content:result.exitCode===0?String(result.stdout):null};
+  }
+
+  /** The newest commits of every ref, the way the commit list of the Git panel reads them. */
+  async logAll({count=30,skip=0}={},signal) {
+    requireThat(Number.isInteger(count) && count>=1 && count<=LIMITS.log && Number.isInteger(skip) && skip>=0 && skip<=GRAPH_MAX_OFFSET,'invalid-git-limit');
+    await this.guard(signal);
+    const result=await this.#git(['log','--all','--topo-order','-n',String(count),'--skip',String(skip),'--decorate=short','--no-color','--no-show-signature','--no-notes',
+      '--pretty=format:%h%x1f%s%x1f%an%x1f%ai%x1f%H%x1f%D%x1f%P%x1e','--'],{ok:[0,128],maxBytes:HISTORY_BYTES,readOnly:true,signal});
+    if(result.exitCode!==0) return [];
+    return String(result.stdout).split('\x1e').map(record=>record.replace(/^\n/,'')).filter(Boolean).map(record=>{
+      const [hash,subject,author,date,hashFull,refs,parents]=record.split('\x1f');
+      return {hash,hashFull,parents:parents?parents.split(' '):[],subject,author,date,refs:refs ?? ''};
+    });
+  }
+
+  /** The refs and HEAD, and a fingerprint of them: a page cursor from another state of the repository is refused as stale. */
+  async #snapshot({branch,toplevel},signal) {
+    const raw=String((await this.#git(['for-each-ref','--sort=refname','--format=%(refname)%00%(objectname)','refs/heads/','refs/remotes/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal})).stdout);
+    const branches=raw.trimEnd().split('\n').filter(Boolean).map(line=>{
+      const [ref,hashFull]=line.split('\0');
+      if(!ref || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git reference output');
+      return {ref,name:ref.replace(/^refs\/(heads|remotes)\//,''),hashFull};
+    });
+    if(branches.length>GRAPH_MAX_BRANCHES) throw graphFailure('graph-limit',`Too many branches for graph (limit ${GRAPH_MAX_BRANCHES})`);
+    const head=String((await this.#git(['rev-parse','--verify','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
+    const symbolic=String((await this.#git(['symbolic-ref','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
+    if(head && !OID.test(head)) throw graphFailure('git-failed','Invalid HEAD');
+    if(!head && (!symbolic || branches.some(item=>item.ref===symbolic))) throw graphFailure('git-failed','Cannot resolve HEAD');
+    const rawTags=String((await this.#git(['for-each-ref','--sort=refname',`--count=${GRAPH_MAX_TAGS}`,'--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)','refs/tags/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal})).stdout);
+    const tags=rawTags.trimEnd().split('\n').filter(Boolean).flatMap(line=>{
+      const [ref,object,type,peeled,peeledType]=line.split('\0');
+      const hashFull=peeled || object;
+      if((peeled?peeledType:type)!=='commit') return [];
+      if(!ref?.startsWith('refs/tags/') || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git tag output');
+      return [{name:`tag: ${ref.slice('refs/tags/'.length)}`,hashFull}];
+    });
+    const fingerprint=createHash('sha256').update(JSON.stringify({root:toplevel,branch,branches,tags:rawTags,head,symbolic})).digest('hex');
+    const selected=branch===undefined?undefined:branches.find(item=>item.ref===branch);
+    const tips=branch===undefined?[...new Set([...branches.map(item=>item.hashFull),...(head?[head]:[])])].sort():selected?[selected.hashFull]:[];
+    const decorations=new Map();
+    for(const item of [...branches,...tags]) decorations.set(item.hashFull,[...(decorations.get(item.hashFull) ?? []),item.name]);
+    if(head) decorations.set(head,['HEAD',...(decorations.get(head) ?? [])]);
+    return {branches,fingerprint,tips,decorations,selected};
+  }
+
+  /** Commits of all branches (or one) in graph order with their parents, a page at a time; a cursor pins the state it was issued in. */
+  async graph({branch,count=50,cursor}={},signal) {
+    requireThat(typeof count==='number' && Number.isSafeInteger(count) && count>=1,'invalid-git-limit');
+    if(branch!==undefined) requireThat(typeof branch==='string' && branch.length<=1024 && /^refs\/(heads|remotes)\/.+/.test(branch),'invalid-git-ref');
+    const limit=Math.min(count,200),position=decodeCursor(cursor);
+    const where=await this.repository(signal);
+    if(!where.repository) {
+      if(position) throw graphFailure('graph-stale','Graph repository changed; refresh');
+      return {isRepo:false,entries:[],branches:[],hasMore:false,snapshot:''};
+    }
+    const before=await this.#snapshot({branch,toplevel:where.toplevel},signal);
+    if(position && position.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','Graph changed; refresh');
+    if(branch!==undefined && !before.selected) throw graphFailure('bad-request','Unknown graph branch');
+    const offset=position?.offset ?? 0;
+    let entries=[];
+    if(before.tips.length) {
+      const result=await this.#git(['log','--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+        '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00',...before.tips,'--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
+      entries=parseGraphRecords(result.stdout,before.decorations);
+    }
+    const after=await this.#snapshot({branch,toplevel:where.toplevel},signal);
+    if(after.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','Graph changed; refresh');
+    const hasMore=entries.length>limit;
+    if(hasMore && offset+limit>GRAPH_MAX_OFFSET) throw graphFailure('graph-limit',`Graph history limit reached (${GRAPH_MAX_OFFSET})`);
+    return {isRepo:true,root:where.toplevel,entries:entries.slice(0,limit),branches:before.branches,hasMore,...(hasMore?{nextCursor:encodeCursor(before.fingerprint,offset+limit)}:{}),snapshot:before.fingerprint};
+  }
+
+  /** The same pages without the branch list, for a repository with too many branches to draw. */
+  async history({count=50,cursor}={},signal) {
+    requireThat(typeof count==='number' && Number.isSafeInteger(count) && count>=1,'invalid-git-limit');
+    const limit=Math.min(count,200),position=decodeCursor(cursor);
+    const where=await this.repository(signal);
+    if(!where.repository) {
+      if(position) throw graphFailure('graph-stale','History repository changed; refresh');
+      return {isRepo:false,entries:[],hasMore:false,snapshot:''};
+    }
+    const before=await this.#snapshot({toplevel:where.toplevel},signal);
+    if(position && position.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','History changed; refresh');
+    const offset=position?.offset ?? 0;
+    const result=await this.#git(['log','--branches','--remotes','HEAD','--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+      '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00','--'],{ok:[0,128],readOnly:true,maxBytes:HISTORY_BYTES,signal});
+    const entries=result.exitCode===0?parseGraphRecords(result.stdout,before.decorations):[];
+    const after=await this.#snapshot({toplevel:where.toplevel},signal);
+    if(after.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','History changed; refresh');
+    const hasMore=entries.length>limit;
+    if(hasMore && offset+limit>GRAPH_MAX_OFFSET) throw graphFailure('graph-limit',`History limit reached (${GRAPH_MAX_OFFSET})`);
+    return {isRepo:true,root:where.toplevel,entries:entries.slice(0,limit),hasMore,...(hasMore?{nextCursor:encodeCursor(before.fingerprint,offset+limit)}:{}),snapshot:before.fingerprint};
+  }
+
+  /** Stage or unstage everything under the workspace. */
+  async stageAll(signal) {return this.#write(async()=>{await this.#git(['add','-A','--','.'],{signal});return this.status(signal,{trusted:true});});}
+  async unstageAll(signal) {return this.#write(async()=>{await this.#git(['reset','-q','--','.'],{ok:[0,1],signal});return this.status(signal,{trusted:true});});}
+
+  /** Undo one commit with a new commit, or apply one onto the current branch; a conflict is left for a terminal, as git leaves it. */
+  async revert({hash},signal) {
+    requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
+    return this.#write(async()=>{await this.#git(['revert','--no-edit',hash],{signal});return this.status(signal,{trusted:true});});
+  }
+  async cherryPick({hash},signal) {
+    requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
+    return this.#write(async()=>{await this.#git(['cherry-pick',hash],{signal});return this.status(signal,{trusted:true});});
   }
 
   async init(signal) {
