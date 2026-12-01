@@ -1,0 +1,86 @@
+// A small WebSocket server side, for the one socket the bridge answers itself (the file tree's change feed): the handshake,
+// text frames both ways, ping and close. No dependency: the Sidebar's own socket library is its own, not ours to load.
+//
+// Deliberately narrow, and strict about what it does not do: only text frames of bounded size, no extensions, no
+// compression; a frame it cannot make sense of closes the socket with the standard code instead of being guessed at.
+import {createHash} from 'node:crypto';
+
+const GUID='258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_FRAME=64*1024;
+
+/** The Sec-WebSocket-Accept value for a client key. */
+export const acceptKey=key=>createHash('sha1').update(`${key}${GUID}`).digest('base64');
+
+/** One server frame (never masked). */
+export function frame(opcode,payload=Buffer.alloc(0)) {
+  const length=payload.length;
+  const header=length<126?Buffer.from([0x80|opcode,length])
+    :length<65536?Buffer.from([0x80|opcode,126,length>>8,length&0xFF])
+    :Buffer.concat([Buffer.from([0x80|opcode,127]),(()=>{const big=Buffer.alloc(8);big.writeBigUInt64BE(BigInt(length));return big;})()]);
+  return Buffer.concat([header,payload]);
+}
+
+/**
+ * Complete the handshake on an upgraded socket and return the connection, or undefined (the socket is then answered and closed).
+ * @returns {send(text), close(code?, reason?), onMessage(fn), onClose(fn), closed}
+ */
+export function acceptWebSocket(req,socket,head) {
+  const key=req.headers['sec-websocket-key'];
+  if(String(req.headers.upgrade ?? '').toLowerCase()!=='websocket' || typeof key!=='string' || key.length<16 || req.headers['sec-websocket-version']!=='13') {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return undefined;
+  }
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`);
+  const messages=[],closes=[];
+  let buffer=Buffer.alloc(0),closed=false,fragments;
+  const finish=()=>{if(closed) return;closed=true;for(const callback of closes) callback();};
+  const close=(code=1000,reason='')=>{
+    if(closed) return;
+    const text=Buffer.from(reason).subarray(0,100);
+    try {socket.write(frame(0x8,Buffer.concat([Buffer.from([code>>8,code&0xFF]),text])));} catch { /* already gone */ }
+    socket.end();finish();
+  };
+  const deliver=payload=>{for(const callback of messages) callback(payload.toString('utf8'));};
+  const consume=()=>{
+    for(;;) {
+      if(buffer.length<2) return;
+      const first=buffer[0],second=buffer[1];
+      const fin=(first&0x80)!==0,opcode=first&0x0F,masked=(second&0x80)!==0;
+      let length=second&0x7F,offset=2;
+      if((first&0x70)!==0 || !masked) return close(1002,'protocol error');
+      if(length===126) {if(buffer.length<4) return;length=buffer.readUInt16BE(2);offset=4;}
+      else if(length===127) {if(buffer.length<10) return;const big=buffer.readBigUInt64BE(2);if(big>BigInt(MAX_FRAME)) return close(1009,'too big');length=Number(big);offset=10;}
+      if(length>MAX_FRAME) return close(1009,'too big');
+      if(buffer.length<offset+4+length) return;
+      const mask=buffer.subarray(offset,offset+4);
+      const payload=Buffer.from(buffer.subarray(offset+4,offset+4+length));
+      for(let at=0;at<payload.length;at++) payload[at]^=mask[at%4];
+      buffer=buffer.subarray(offset+4+length);
+      if(opcode>=0x8) {
+        if(!fin || length>125) return close(1002,'protocol error');
+        if(opcode===0x8) return close(1000);
+        if(opcode===0x9) socket.write(frame(0xA,payload));
+        continue; // pong and anything else
+      }
+      if(opcode===0x1 || opcode===0x0) {
+        if(opcode===0x1) {if(fragments) return close(1002,'protocol error');fragments=[payload];}
+        else {if(!fragments) return close(1002,'protocol error');fragments.push(payload);}
+        if(fragments.reduce((sum,piece)=>sum+piece.length,0)>MAX_FRAME) return close(1009,'too big');
+        if(fin) {const whole=Buffer.concat(fragments);fragments=undefined;deliver(whole);}
+        continue;
+      }
+      return close(1003,'text only');
+    }
+  };
+  socket.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);consume();});
+  socket.on('close',finish);
+  socket.on('error',()=>{try {socket.destroy();} catch { /* already gone */ }finish();});
+  if(head?.length) {buffer=Buffer.from(head);consume();}
+  return {
+    send:text=>{if(!closed) socket.write(frame(0x1,Buffer.from(String(text),'utf8')));},
+    close,
+    onMessage:callback=>{messages.push(callback);},
+    onClose:callback=>{closes.push(callback);},
+    get closed() {return closed;},
+  };
+}

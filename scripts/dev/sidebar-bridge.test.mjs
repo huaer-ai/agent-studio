@@ -294,6 +294,14 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     assert.equal(await page.getByText(/^ws-[0-9a-f]{8}-/).count(),0,'the anchor\'s internal name is nowhere on the page');
     await page.getByText('src',{exact:true}).first().click();
     await page.getByText('main.js',{exact:true}).waitFor({timeout:30000});
+    // The tree follows the host by itself: a file made there appears, and goes when it is removed, with no refresh.
+    // (The folders it has expanded are registered with the watch a moment after they are listed, and what happens before that is
+    // what the listing already showed.)
+    await new Promise(resolve=>setTimeout(resolve,3000));
+    writeFileSync(join(project,'live.txt'),'x');
+    await page.getByText('live.txt',{exact:true}).waitFor({timeout:20000});
+    rmSync(join(project,'live.txt'));
+    await page.getByText('live.txt',{exact:true}).waitFor({state:'detached',timeout:20000});
 
     // Git: the repository on the host, its changed file and its branch.
     await page.getByRole('button',{name:'New tab'}).first().click();

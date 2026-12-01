@@ -9,6 +9,7 @@
 // install, and a route that cannot be wrapped is left alone and logged.
 import {posix} from 'node:path';
 import {WireError,clientPath,clientRelative,describe,fail,readBody,send} from './wire.mjs';
+import {acceptWebSocket} from './ws.mjs';
 
 export const WRITE_BODY_MAX=8*1024*1024;
 const WINDOW=512*1024;
@@ -64,6 +65,68 @@ export function interceptRoutes(webServer,wrappers,log=()=>{}) {
   };
 }
 
+/** Like {@link interceptRoutes}, for the Sidebar's WebSocket (upgrade) routes. */
+export function interceptUpgrades(webServer,wrappers,log=()=>{}) {
+  const patched=new Map();
+  const apply=route=>{
+    const make=wrappers.get(route?.path);
+    if(make===undefined || patched.has(route)) return route;
+    const original=route.handler;
+    try {
+      route.handler=make(original);
+      patched.set(route,original);
+    } catch(error) {log('wrap-failed',route.path,String(error?.message ?? error));}
+    return route;
+  };
+  const register=webServer.registerUpgrade;
+  webServer.registerUpgrade=function(route,...rest) {return register.call(this,apply(route),...rest);};
+  for(const route of webServer.upgrades?.values?.() ?? []) apply(route);
+  return ()=>{
+    delete webServer.registerUpgrade;
+    for(const [route,original] of patched) route.handler=original;
+    patched.clear();
+  };
+}
+
+/**
+ * The file tree's change feed for host directories: each watched directory is listed again every `intervalMs`, and a
+ * change in what is in it (names, kinds, sizes) is pushed as `{dir}`; a directory that stops being readable is pushed once.
+ * `dir` is the path as the client named it, which is how its tree keys the level.
+ */
+export function createPollingWatcher({list,push,intervalMs=2000,max=64,setTimer=setTimeout,clearTimer=clearTimeout}) {
+  const watched=new Map();
+  let timer,ticking=false,stopped=false;
+  const signature=result=>JSON.stringify(result.entries.map(entry=>[entry.name,entry.type,entry.size ?? null]));
+  async function check(dir,state) {
+    try {
+      const now=signature(await list(state.relative));
+      if(state.failed) {state.failed=false;state.signature=now;push(dir);}
+      else if(state.signature===undefined) state.signature=now;
+      else if(now!==state.signature) {state.signature=now;push(dir);}
+    } catch {
+      if(!state.failed) {state.failed=true;if(state.signature!==undefined) push(dir);}
+    }
+  }
+  async function tick() {
+    timer=undefined;ticking=true;
+    try {await Promise.all([...watched].map(([dir,state])=>check(dir,state)));}
+    finally {ticking=false;}
+    if(!stopped && watched.size>0) timer=setTimer(tick,intervalMs);
+  }
+  const schedule=()=>{if(!stopped && timer===undefined && !ticking) timer=setTimer(tick,0);};
+  return {
+    add(dir,relative) {
+      if(watched.has(dir)) return true;
+      if(watched.size>=max) return false;
+      watched.set(dir,{relative});schedule();return true;
+    },
+    remove(dir) {watched.delete(dir);},
+    close() {stopped=true;clearTimer(timer);watched.clear();},
+    get size() {return watched.size;},
+  };
+}
+
+const POLL_MS=2000;
 const queryOf=req=>new URL(req.url ?? '/','http://dsh.internal').searchParams;
 
 export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
@@ -171,9 +234,36 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
     res.end();
   });
 
-  return interceptRoutes(webServer,new Map([
+  // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.
+  const watch=original=>(req,socket,head)=>{
+    const current=hostSession(req);
+    if(current===undefined) return original(req,socket,head);
+    if(!admit(req)) {socket.destroy();return;}
+    const connection=acceptWebSocket(req,socket,head);
+    if(connection===undefined) return;
+    const watcher=createPollingWatcher({list:relative=>files(current.anchor).list(relative),push:dir=>connection.send(JSON.stringify({dir})),intervalMs:POLL_MS});
+    connection.onClose(()=>watcher.close());
+    connection.onMessage(text=>{
+      let message;
+      try {message=JSON.parse(text);} catch {return;}
+      const path=typeof message?.path==='string' && message.path!==''?message.path:undefined;
+      if(path===undefined) return;
+      try {
+        const relative=clientRelative(current,path);
+        if(message.op==='unwatch') {watcher.remove(path);return;}
+        if(message.op!=='watch') return;
+        connection.send(JSON.stringify({dir:path,ok:watcher.add(path,relative)}));
+      } catch(failure) {
+        connection.send(JSON.stringify({dir:path,ok:false,reason:String(failure?.message ?? failure)}));
+      }
+    });
+  };
+
+  const releaseRoutes=interceptRoutes(webServer,new Map([
     ['/sidebar/write',write],
     ['/sidebar/upload',upload],
     ['/sidebar/file',file],
   ]),log);
+  const releaseUpgrades=interceptUpgrades(webServer,new Map([['/sidebar/ws/fs-watch',watch]]),log);
+  return ()=>{releaseUpgrades();releaseRoutes();};
 }
