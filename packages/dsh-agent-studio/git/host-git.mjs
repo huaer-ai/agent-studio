@@ -5,8 +5,9 @@ import {GitService} from './git-service.mjs';
 export const GIT_TIMEOUT_MS=60000;
 
 /** A `run` for GitService that starts each git command on the host, collected and bounded, with a time limit. */
-export function hostRunner(subprocess,{timeoutMs=GIT_TIMEOUT_MS,graceMs=2000}={}) {
-  return async(argv,{cwd,env,maxBytes,signal}) => {
+export function hostRunner(subprocess,{timeoutMs:defaultTimeoutMs=GIT_TIMEOUT_MS,graceMs=2000}={}) {
+  return async(argv,{cwd,env,maxBytes,signal,timeoutMs:commandTimeoutMs}) => {
+    const timeoutMs=commandTimeoutMs ?? defaultTimeoutMs;
     const limit=AbortSignal.timeout(timeoutMs);
     const combined=signal?AbortSignal.any([signal,limit]):limit;
     combined.throwIfAborted();

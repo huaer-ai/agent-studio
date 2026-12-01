@@ -156,11 +156,12 @@ test('git.status: branch, upstream, detached and the two-letter state of each pa
 
 test('a method that is not bridged yet says so, and a workspace that is down says to reconnect it',async()=>{
   const unbridged=SESSION_METHODS.filter(method=>!(method in HANDLERS));
-  assert.ok(unbridged.includes('git.push') && unbridged.includes('git.suggest-message') && unbridged.includes('archive.build'));
+  assert.ok(unbridged.includes('git.suggest-message') && unbridged.includes('archive.build'));
+  assert.equal(unbridged.includes('git.push') || unbridged.includes('git.pull'),false,'push and pull are bridged');
   assert.equal(unbridged.includes('fs.read'),false,'reading a file is bridged');
   const h=harness();
-  const res=await call(h,'git.push',{sessionId:'session-1'});
-  assert.deepEqual([res.status,res.body.error.code,res.body.error.message],[503,'unavailable','git.push is not available for host workspaces yet']);
+  const res=await call(h,'git.suggest-message',{sessionId:'session-1'});
+  assert.deepEqual([res.status,res.body.error.code,res.body.error.message],[503,'unavailable','git.suggest-message is not available for host workspaces yet']);
   const down=harness({files:{list:async()=>{throw Object.assign(new Error('environment-connecting'),{code:'environment-connecting'});}}});
   const failed=await call(down,'fs.tree',{sessionId:'session-1'});
   assert.deepEqual([failed.status,failed.body.error.code],[503,'unavailable']);
@@ -231,6 +232,37 @@ test('git.log, graph and history pass their paging through, and a stale cursor k
   assert.deepEqual([limit.status,limit.body.error.code],[400,'graph-limit']);
 });
 
+test('git.push and git.pull: the host profile\'s credentials go to the service, an unset token says so, and the Sidebar gets its own answer shape',async()=>{
+  const calls=[];
+  const git={push:async(options)=>{calls.push(['push',options]);return {output:'done'};},pull:async(options)=>{calls.push(['pull',options]);return {output:'done'};}};
+  const credentials=[{host:'github.com',username:'x-access-token',token:'tok'}];
+  const seen=[];
+  const exact=new Map();
+  const webServer={register:route=>{exact.set(route.path,route);return ()=>exact.delete(route.path);}};
+  installSidebarBridge({webServer,admit:()=>true,session:id=>id==='session-1'?live:undefined,files:()=>({}),git:()=>git,original:()=>undefined,rawRoutes:false,
+    credentials:current=>{seen.push(current.workspace.name);return credentials;}});
+  const post=async(method)=>{const res=response();await exact.get(`/sidebar/api/${method}`).handler(request(method,{sessionId:'session-1'}),res);return res;};
+  assert.deepEqual((await post('git.push')).body,{ok:true,value:{ok:true}});
+  assert.deepEqual((await post('git.pull')).body,{ok:true,value:{ok:true}});
+  assert.deepEqual(calls.map(call=>call[0]),['push','pull']);
+  assert.deepEqual(calls[0][1],{credentials},'what the host\'s profile allows, for the hosts it lists');
+  assert.deepEqual(seen,['billing','billing'],'asked for the host workspace\'s own profile');
+  // Without a profile credential configured: the reference is named and git is not run.
+  const unset=new Map();
+  const web2={register:route=>{unset.set(route.path,route);return ()=>unset.delete(route.path);}};
+  installSidebarBridge({webServer:web2,admit:()=>true,session:()=>live,files:()=>({}),git:()=>git,original:()=>undefined,rawRoutes:false,
+    credentials:()=>{throw Object.assign(new Error('the host\'s profile needs AGENT_STUDIO_GIT_TOKEN for git, which is not set'),{code:'credential-not-configured'});}});
+  const res=response();await unset.get('/sidebar/api/git.push').handler(request('git.push',{sessionId:'session-1'}),res);
+  assert.deepEqual([res.status,res.body.error.code],[400,'git-error']);assert.match(res.body.error.message,/AGENT_STUDIO_GIT_TOKEN/);
+  assert.equal(calls.length,2,'git did not run');
+  // git's own refusal is shown as git's.
+  const refusing={push:async()=>{throw Object.assign(new Error('fatal: The current branch main has no upstream branch.'),{code:'git-failed'});}};
+  const web3=new Map();
+  installSidebarBridge({webServer:{register:route=>{web3.set(route.path,route);return ()=>{};}},admit:()=>true,session:()=>live,files:()=>({}),git:()=>refusing,original:()=>undefined,rawRoutes:false});
+  const refused=response();await web3.get('/sidebar/api/git.push').handler(request('git.push',{sessionId:'session-1'}),refused);
+  assert.deepEqual([refused.status,refused.body.error.code],[400,'git-error']);assert.match(refused.body.error.message,/no upstream branch/);
+});
+
 // ---- the real Sidebar in a real dsh, in a real browser
 
 const fixturePath=process.env.AGENT_STUDIO_SSH_FIXTURE ?? join(REPO,'.fixtures/ssh/fixture.json');
@@ -266,6 +298,8 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
   writeFileSync(join(project,'README.md'),'# billing\n');writeFileSync(join(project,'src/main.js'),'console.log(1)\n');
   const git=(...args)=>spawnSync('git',args,{cwd:project,env:{...process.env,GIT_AUTHOR_NAME:'T',GIT_AUTHOR_EMAIL:'t@example.test',GIT_COMMITTER_NAME:'T',GIT_COMMITTER_EMAIL:'t@example.test'}});
   git('init','-q','-b','main');git('config','user.name','Sidebar Test');git('config','user.email','sidebar@example.test');git('add','-A');git('commit','-qm','initial');
+  const remote=join(base,'remote.git');mkdirSync(remote);spawnSync('git',['init','-q','--bare','-b','main'],{cwd:remote});
+  git('remote','add','origin',remote);git('push','-q','-u','origin','main');
   writeFileSync(join(project,'src/main.js'),'console.log(2)\n');
   const dsh=await startDsh({root:mkdtempSync(join(tmpdir(),'agent-studio-sidebar-dsh-')),sdk:SDK,modules,env:{},
     extraPlugins:[{id:'better-sidebar',name:join(SIDEBAR,'lib/index.js'),config:{}}]});
@@ -325,6 +359,19 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     await page.getByText('change main from the sidebar',{exact:true}).waitFor({timeout:30000});
     await page.getByText('src/main.js',{exact:true}).waitFor({state:'detached',timeout:30000}).catch(()=>{});
     assert.equal(await page.getByRole('button',{name:'Stage',exact:true}).count(),0,'nothing is left to stage');
+
+    // Sync (the Sidebar's push after pull): the commit made above reaches the remote; a commit made elsewhere comes in.
+    const atRemote=(...args)=>String(spawnSync('git',args,{cwd:remote}).stdout).trim();
+    await page.getByRole('button',{name:/Sync Changes/}).click({timeout:30000});
+    await expectEventually(()=>atRemote('log','-1','--format=%s','main')==='change main from the sidebar','the commit was pushed to the remote');
+    const elsewhere=mkdtempSync(join(tmpdir(),'agent-studio-sidebar-other-'));
+    const other=(...args)=>spawnSync('git',args,{cwd:elsewhere,env:{...process.env,GIT_AUTHOR_NAME:'O',GIT_AUTHOR_EMAIL:'o@example.test',GIT_COMMITTER_NAME:'O',GIT_COMMITTER_EMAIL:'o@example.test'}});
+    other('clone','-q',remote,'.');writeFileSync(join(elsewhere,'remote.txt'),'from elsewhere\n');other('add','-A');other('commit','-q','-m','made elsewhere');other('push','-q','origin','main');
+    git('fetch','-q'); // the host now knows it is one behind
+    await page.getByRole('button',{name:/Sync Changes/}).click({timeout:30000});
+    await expectEventually(()=>existsSync(join(project,'remote.txt')) && readFileSync(join(project,'remote.txt'),'utf8')==='from elsewhere\n','the commit made elsewhere was pulled into the host\'s working tree');
+    assert.equal(onHost('status','--porcelain'),'','and nothing was left half-merged');
+    rmSync(elsewhere,{recursive:true,force:true});
     // Files: open and edit a document, search, preview an image and upload a file; the host's files are what change.
     await page.getByRole('tab',{name:/Files/}).first().click();
     await page.getByText('README.md',{exact:true}).first().click();

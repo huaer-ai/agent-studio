@@ -128,6 +128,8 @@ export async function apply(ctx,config={}) {
     },
     files:anchor=>transfers.for(anchor),
     git:anchor=>git.for(anchor),
+    // For push and pull: the token of the host's profile, for the hosts it is meant for.
+    credentials:current=>profiles.gitCredentials(current.workspace.host_id),
     // Looked up per request: the Sidebar may load before or after this plugin, or not at all.
     original:()=>ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/,''))?.handler,
   }),'agent-studio: Sidebar bridge for host workspaces');

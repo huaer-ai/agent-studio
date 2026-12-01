@@ -138,15 +138,55 @@ export function parseConfigList(text) {
   }
   return entries;
 }
-/** The keys of a repository's own configuration (local and worktree layers) that name programs git would run, or move the work tree. */
-export function unsafeConfigKeys(entries) {
+// What only a push or a pull would make git run: how to reach a remote (a program to run instead of ssh, a proxy program, a
+// helper for a transport), what to run on the other end of a local-path remote, and a credential helper of the repository's own.
+const NETWORK_KEYS=/^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$/;
+/**
+ * The keys of a repository's own configuration (local and worktree layers) that name programs git would run, or move the work tree.
+ * With `network`, also those a push or pull would run (see NETWORK_KEYS).
+ */
+export function unsafeConfigKeys(entries,{network=false}={}) {
   const bad=[];
   for(const {scope,key,value} of entries) {
     if(scope!=='local' && scope!=='worktree') continue;
     if(/^filter\..+\.(?:clean|smudge|process)$/.test(key)) {if(!LFS_FILTERS.has(value.trim())) bad.push(key);}
     else if(/^include\.path$|^includeif\..+\.path$|^core\.worktree$|^merge\..+\.driver$/.test(key)) bad.push(key);
+    else if(network && NETWORK_KEYS.test(key)) bad.push(key);
   }
   return [...new Set(bad)];
+}
+/** A network command waits for the remote: well beyond the seconds a status deserves. */
+export const NETWORK_TIMEOUT_MS=5*60*1000;
+// Non-interactive and strict: ssh never asks (a passphrase, or whether to trust a host key), forwards nothing, and is the program
+// named here rather than one a repository's configuration names; only ssh, https and local-path remotes are spoken to (never `ext::`
+// command transports or the unauthenticated git protocol).
+const NETWORK_ENV=Object.freeze({GIT_SSH_COMMAND:'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes',GIT_ALLOW_PROTOCOL:'ssh:https:file'});
+const REMOTE_HOST=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+const CONTROL=/[\u0000-\u001f\u007f]/;
+/** Text with every secret replaced. */
+const redact=(text,secrets)=>secrets.reduce((out,secret)=>secret?out.split(secret).join('***'):out,String(text));
+
+/**
+ * Git's credential configuration for a token given to specific hosts. The token and user name travel only in the environment of
+ * the one git process (never in its arguments, a file or the repository's configuration); each host gets its own helper, scoped
+ * by URL, so a remote on any other host is never offered it. The helper answers `get` and nothing else.
+ * @param credentials [{host, username, token}]
+ * @param scheme `https`, the only scheme a token is ever sent over (the tests of the mechanism use a local http server)
+ */
+export function credentialConfig(credentials,scheme='https') {
+  requireThat(Array.isArray(credentials) && credentials.length<=16,'invalid-credentials','at most 16 credentials');
+  const config=['-c','credential.helper='],env={};
+  credentials.forEach((credential,index)=>{
+    requireThat(credential!==null && typeof credential==='object' && typeof credential.host==='string' && REMOTE_HOST.test(credential.host),'invalid-credentials','a credential names a host like github.com');
+    requireThat(typeof credential.token==='string' && credential.token.length>=1 && credential.token.length<=16384 && !CONTROL.test(credential.token),'invalid-credentials','the token is not usable');
+    requireThat(typeof credential.username==='string' && credential.username.length>=1 && credential.username.length<=200 && !CONTROL.test(credential.username),'invalid-credentials','the user name is not usable');
+    const user='AGENT_STUDIO_GIT_USER_'+index,secret='AGENT_STUDIO_GIT_TOKEN_'+index;
+    env[user]=credential.username;
+    env[secret]=credential.token;
+    const helper='!f() { test "$1" = get && printf \'username=%s\\npassword=%s\\n\' "$'+user+'" "$'+secret+'"; }; f';
+    config.push('-c','credential.'+scheme+'://'+credential.host+'.helper='+helper);
+  });
+  return {config,env,secrets:credentials.map(credential=>credential.token)};
 }
 const LOG_FORMAT='%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e';
 
@@ -156,22 +196,28 @@ export class GitService {
    * @param options.root the workspace root on the machine git runs on
    * @param options.git the git executable there (default `git`)
    */
-  constructor({run,root,git='git'}) {
+  constructor({run,root,git='git',credentialScheme='https',protocols}) {
     requireThat(typeof run==='function' && typeof root==='string' && root.startsWith('/'),'invalid-git-service');
     this.run=run;this.root=root;this.git=git;this.queue=Promise.resolve();this.checkedAt=0;
+    // Only the tests of the credential mechanism change these (a local http server instead of https).
+    this.credentialScheme=credentialScheme;this.protocols=protocols;
   }
 
-  async #git(args,{ok=[0],env={},maxBytes=LIMITS.output,signal,readOnly=false}={}) {
-    const result=await this.run([this.git,...BASE_CONFIG,...args],{cwd:this.root,env:{...BASE_ENV,...(readOnly?{GIT_OPTIONAL_LOCKS:'0'}:{}),...env},maxBytes,signal});
+  async #git(args,{ok=[0],env={},maxBytes=LIMITS.output,signal,readOnly=false,timeoutMs,secrets=[]}={}) {
+    const result=await this.run([this.git,...BASE_CONFIG,...args],{cwd:this.root,env:{...BASE_ENV,...(readOnly?{GIT_OPTIONAL_LOCKS:'0'}:{}),...env},maxBytes,signal,...(timeoutMs?{timeoutMs}:{})});
     if(!ok.includes(result.exitCode)) {
-      const detail=String(result.stderr||result.stdout||'').trim().split('\n').slice(-4).join(' ').slice(0,500);
-      throw Object.assign(new StudioError('git-failed',detail || `git ${args[0]} exited ${result.exitCode}`),{exitCode:result.exitCode,stderr:result.stderr});
+      // What git said, without any token it was given (git does not print one, but a remote's message could echo a URL).
+      const said=redact(String(result.stderr||result.stdout||''),secrets);
+      // The lines git marks as the failure come first (a push's advice follows them and would push them out of view).
+      const lines=said.trim().split('\n'),marked=lines.filter(line=>/^(?:fatal|error):/i.test(line));
+      const detail=(marked.length>0?marked.slice(0,4):lines.slice(-4)).join(' ').slice(0,500);
+      throw Object.assign(new StudioError('git-failed',detail || `git ${args[0]} exited ${result.exitCode}`),{exitCode:result.exitCode,stderr:redact(String(result.stderr ?? ''),secrets)});
     }
     return result;
   }
   /** Writes take the repository's index lock one at a time; reads never wait for them. */
-  #write(action) {
-    const guarded=async()=>{await this.guard(undefined,{fresh:true});return action();};
+  #write(action,{network=false}={}) {
+    const guarded=async()=>{await this.guard(undefined,{fresh:true,network});return action();};
     const work=this.queue.then(guarded,guarded);
     this.queue=work.then(()=>undefined,()=>undefined);
     return work;
@@ -181,12 +227,12 @@ export class GitService {
    * Refuse a repository whose own configuration would make git run programs (see the header). A clean verdict
    * is trusted for a moment so a burst of reads costs one check; writes always check afresh.
    */
-  async guard(signal,{fresh=false}={}) {
+  async guard(signal,{fresh=false,network=false}={}) {
     if(!fresh && this.checkedAt>0 && Date.now()-this.checkedAt<GUARD_TTL_MS) return;
     const result=await this.run([this.git,...BASE_CONFIG,'config','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
     // Anything but a listing (not a repository, an old git without --show-scope) is for the real command to report.
     if(result.exitCode!==0) return;
-    const bad=unsafeConfigKeys(parseConfigList(result.stdout));
+    const bad=unsafeConfigKeys(parseConfigList(result.stdout),{network});
     this.checkedAt=0;
     requireThat(bad.length===0,'git-unsafe-config',`the repository's own configuration (${bad.slice(0,5).join(', ')}) makes git run programs; review .git/config in a terminal before using it here`);
     this.checkedAt=Date.now();
@@ -436,6 +482,23 @@ export class GitService {
   async cherryPick({hash},signal) {
     requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
     return this.#write(async()=>{await this.#git(['cherry-pick',hash],{signal});return this.status(signal,{trusted:true});});
+  }
+
+  /**
+   * Push the current branch to its upstream (`git push`); a branch without one fails with git's own message, as in a terminal.
+   * `credentials` ([{host, username, token}], from the host's profile) are offered to https remotes on those hosts only.
+   */
+  async push({credentials=[]}={},signal) {return this.#network(['push','--no-recurse-submodules'],credentials,signal);}
+  /** Bring the upstream's changes in by fast-forward only (`git pull --ff-only`): a diverged branch fails, it is never merged here. */
+  async pull({credentials=[]}={},signal) {return this.#network(['pull','--ff-only','--no-recurse-submodules'],credentials,signal);}
+
+  async #network(args,credentials,signal) {
+    const {config,env,secrets}=credentialConfig(credentials,this.credentialScheme);
+    return this.#write(async()=>{
+      const result=await this.#git([...config,...args],{signal,secrets,timeoutMs:NETWORK_TIMEOUT_MS,
+        env:{...NETWORK_ENV,...(this.protocols?{GIT_ALLOW_PROTOCOL:this.protocols}:{}),...env}});
+      return {output:redact(String(result.stderr||result.stdout).trim().slice(-2000),secrets)};
+    },{network:true});
   }
 
   async init(signal) {

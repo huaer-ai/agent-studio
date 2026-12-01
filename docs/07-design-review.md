@@ -413,22 +413,29 @@ V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的
 - **路径**：页面上看到的路径一律是**主机上的真实路径**（搜索结果、标签页、提示里都是它），因为 agent 的工具输出和你的终端说的也是这个路径，点击才能打开；服务端同时接受主机路径、会话自己的目录（锚点）和相对路径，主机路径之外、`..`、`~` 一律拒绝。中央机器上锚点目录的内部路径不会出现在页面上。新工作区的锚点目录是 `<锚点根>/<工作区 id>/<工作区名>`，因为 dsh 与 Sidebar 都用目录的最后一段做标签，这样根节点显示的是你起的名字；旧工作区保持原样，删除时连同外层的 id 目录一起清理。
 - **文件操作**由[一个在主机上运行的小程序](../packages/dsh-agent-studio/transfer/fsops.host.mjs)完成（读、分页读、状态、保存、重命名、新建文件夹与文件、删除、按名称搜索），一次操作一个进程，结果一行 JSON。它在主机上保证：路径先解析到工作区根目录之内，指向工作区外的链接带不出去；链接作为链接被重命名和删除；工作区根不能被改名或删除；保存先写同目录下的隐藏临时文件再原子改名，带版本时（`expectedMtimeMs`）文件已变或已消失就拒绝（`fs-conflict`），并保持文件原有的权限、CRLF 换行和 BOM；新建从不覆盖已有的。不是 UTF-8 的文本按二进制显示（不允许编辑，因为存成 UTF-8 会损坏它）。
 - **Git** 方法用 Git 服务的新增接口回答（行数统计、差异、对 HEAD 的差异、单个提交的差异、某个版本的文件、提交列表、提交图与历史及其分页游标、整体暂存与取消暂存、回退与摘取），遵守与面板相同的安全规则：钩子、外部差异程序、凭据助手一律关闭，路径是字面量，输出有上限，版本只接受 HEAD、索引或十六进制对象号。和 Sidebar 自己一样，“丢弃”不会删除未跟踪的文件，blame 回答空列表；提交图的过期与超限保留 Sidebar 的错误码（409 `graph-stale`），它的界面据此提示刷新。
+- **push 与 pull**：Sidebar 的“同步”（先拉后推）与单独的推送、拉取现在在主机上执行，行为与它自己的一致：推送是 `git push`（当前分支推到它的上游，没有上游就原样给出 git 的说明），拉取是 `git pull --ff-only`（分叉了就拒绝，不在这里合并），都带 `--no-recurse-submodules`。网络命令比其他 Git 操作更严：
+  - 命令不会停下来问：ssh 是 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes`（用主机用户自己的密钥与 `known_hosts`，主机密钥不认识就失败，不会在这里被悄悄接受），写在环境变量 `GIT_SSH_COMMAND` 里，所以仓库配置里的 `core.sshCommand` 压不过它；只允许 ssh、https 和本地路径的远程（`GIT_ALLOW_PROTOCOL=ssh:https:file`），`ext::` 命令传输和无认证的 git 协议不会被使用；
+  - 仓库自己的配置里出现会让 push 或 pull 去跑程序的键时，只对这两个操作拒绝（`git-unsafe-config`，状态、差异、提交照常）：`core.sshCommand`、`core.gitProxy`、`core.askPass`、`remote.*.uploadpack`、`remote.*.receivepack`、`remote.*.vcs`、仓库自己的 `credential.helper`、`protocol.*.allow`；
+  - 网络命令的时限是 5 分钟（其他 Git 命令是 1 分钟）；
+  - **https 远程的令牌**来自主机的档案：档案内容可以有一个 `git` 段 `{hosts:[github.com],username?:x-access-token,credentials:{token:AGENT_STUDIO_GIT_TOKEN}}`，只存对凭据的引用（粘贴令牌本身会被拒绝），主机名是不带通配符和协议的小写域名（最多 16 个）。推送或拉取时，令牌只放在那一个 git 进程的**环境变量**里，不进命令行、不落盘、不写进仓库配置；每个列出的主机有自己的、按 URL 限定的凭据助手（`credential.https://<主机>.helper`，只回答 `get`），所以指向别的主机的远程永远拿不到它；报错里出现的令牌会被替换。令牌没有设置时操作停下并点名那个引用（`credential-not-configured`）。这个令牌只给 git，不会进入 Claude Code 或 Codex 的进程环境；
+  - 同样的局限：令牌在主机上那个 git 进程的环境里，同一用户能读到，与后端令牌一样（见“环境档案与凭据引用”一节的限制）。
 - **实时刷新**：Sidebar 的文件树通过 WebSocket `/sidebar/ws/fs-watch` 告诉服务端它展开了哪些文件夹，服务端在文件夹有变化时推送 `{dir}`。这条 socket 也是 Sidebar 自己注册的（升级路由），同样原地包装；主机会话由我们接手：用一个[很小的 WebSocket 服务端](../packages/dsh-agent-studio/sidebar/ws.mjs)（只处理文本帧，有大小上限，握手与关闭、ping，不认识的帧按标准关闭码关掉，不增加依赖），对每个被监听的文件夹每 2 秒列一次目录，名称、类型或大小变了就推送一次，读不了了推送一次，恢复了再推送一次；每个 socket 最多监听 64 个文件夹。推送的 `dir` 就是客户端发来的那个路径字符串，因为它的树就是用它给层级编号的。已有的内容变化（大小不变的就地修改）不会被发现，点“刷新”可以看到。
 - **依赖**：Sidebar 作为可选依赖固定在 0.33.0（[deps.lock.json](../scripts/ci/deps.lock.json)），安装时不执行脚本，装不上只是警告，需要它的测试带原因跳过。
 
-**已桥接**：`session.cwd`；文件：`fs.tree`、`fs.trees`（一次请求一次主机往返，按它的 `explorerExclude` 子集过滤，单层失败原地报告）、`fs.read`、`fs.readPage`、`fs.search`、`fs.rename`、`fs.mkdir`、`fs.createFile`、`fs.remove`，原始路由 `/sidebar/write`（保存）、`/sidebar/upload`（分片流式上传，需要的子文件夹自动建，不覆盖已有文件）、`/sidebar/file`（带 Range、媒体类型、下载头）；Git：`git.status`（含两侧行数）、`git.worktrees`、`git.diff`、`git.diff-head`、`git.commit-diff`、`git.show`、`git.blame`（空列表）、`git.stage`、`git.unstage`、`git.commit`、`git.discard`、`git.revert`、`git.cherry-pick`、`git.branch`、`git.checkout`、`git.log`、`git.graph`、`git.history`。
+**已桥接**：`session.cwd`；文件：`fs.tree`、`fs.trees`（一次请求一次主机往返，按它的 `explorerExclude` 子集过滤，单层失败原地报告）、`fs.read`、`fs.readPage`、`fs.search`、`fs.rename`、`fs.mkdir`、`fs.createFile`、`fs.remove`，原始路由 `/sidebar/write`（保存）、`/sidebar/upload`（分片流式上传，需要的子文件夹自动建，不覆盖已有文件）、`/sidebar/file`（带 Range、媒体类型、下载头）；Git：`git.push`、`git.pull`、`git.status`（含两侧行数）、`git.worktrees`、`git.diff`、`git.diff-head`、`git.commit-diff`、`git.show`、`git.blame`（空列表）、`git.stage`、`git.unstage`、`git.commit`、`git.discard`、`git.revert`、`git.cherry-pick`、`git.branch`、`git.checkout`、`git.log`、`git.graph`、`git.history`。
 
 **验证**：
 
 - [file-operations.test.mjs](../scripts/dev/file-operations.test.mjs)：9 个测试，对真实目录与真实 node 子进程：读（文本、BOM、二进制、其他编码、过大、过长行）、分页读、保存（原子、保持模式与 CRLF 与 BOM、过期与已删除的基线）、重命名与新建与删除（链接当链接、不出工作区、不覆盖已有）、搜索（名称、路径、排除、预算）；
-- [git-service.test.mjs](../scripts/dev/git-service.test.mjs)：对真实 git 新增 5 个测试（行数、差异与版本读取、日志、提交图与历史含分页与过期游标、整体暂存与回退）；
+- [git-service.test.mjs](../scripts/dev/git-service.test.mjs)：对真实 git 新增 10 个测试（行数、差异与版本读取、日志、提交图与历史含分页与过期游标、整体暂存与回退，以及推送与拉取：本地裸仓库作远程时的推送、快进拉取与分叉拒绝，八种会让网络命令跑程序的配置键被拒绝且什么都没有运行，`ext::` 传输不会运行，凭据配置只在环境里、按主机限定、异常输入被拒绝，以及对真实 git 与本地 http 服务的检查：令牌只作为 Basic 认证发给列出的主机、不发给别的主机、也不出现在命令行与报错里）；
+- [profiles.test.mjs](../scripts/dev/profiles.test.mjs)：新增 3 个测试（git 段的校验：令牌本身、通配符、协议一律被拒绝；主机的 git 凭据：设置后给出、未设置时点名引用、没有 git 段时为空，值不在数据库与审计里；导出导入与版本）；
 - [sidebar-watch.test.mjs](../scripts/dev/sidebar-watch.test.mjs)：5 个测试，真实 socket 与 Node 自带的 WebSocket 客户端：握手键、双向文本与各种长度的帧、坏握手与超大消息与二进制与未掩码帧的拒绝、变更推送（基线不算新闻、一次变化一次推送、文件夹消失与恢复各一次、数量上限）、升级路由的包装与还原；
-- [sidebar-bridge.test.mjs](../scripts/dev/sidebar-bridge.test.mjs)：20 个带假处理器的单元测试（路由数量与移除、准入与方法、本地会话原样交还、各响应格式、路径的两种命名空间与越界、排除规则、状态码与错误映射、包装顺序与还原、保存、上传、文件字节与 Range），加 1 个真实浏览器测试：真实 Sidebar 加真实 dsh 加真实 OpenSSH 夹具，页面里看到项目文件与 Git 改动和提交图，暂存并提交后主机上真有这条提交且工作区干净，打开文件、编辑并保存后主机上的文件变了，搜索显示主机路径，图片字节经原始路由解码显示，上传的文件出现在主机上，主机上新建与删除的文件在文件树里自己出现与消失（不点刷新）。
+- [sidebar-bridge.test.mjs](../scripts/dev/sidebar-bridge.test.mjs)：20 个带假处理器的单元测试（路由数量与移除、准入与方法、本地会话原样交还、各响应格式、路径的两种命名空间与越界、排除规则、状态码与错误映射、包装顺序与还原、保存、上传、文件字节与 Range），加 1 个真实浏览器测试：真实 Sidebar 加真实 dsh 加真实 OpenSSH 夹具，页面里看到项目文件与 Git 改动和提交图，暂存并提交后主机上真有这条提交且工作区干净，点“同步”后提交到了远程、别处推到远程的提交被拉进主机的工作区，打开文件、编辑并保存后主机上的文件变了，搜索显示主机路径，图片字节经原始路由解码显示，上传的文件出现在主机上，主机上新建与删除的文件在文件树里自己出现与消失（不点刷新）。
 
 **还没有的**：
 
 - HTML 预览（`/sidebar/html`）和“压缩下载”（`archive.build` 现在明确回答暂不支持）；
-- `git.push`、`git.pull`（需要把档案里的凭据安全地交给主机上的 git，单独设计）、AI 提交说明（`git.suggest-message`）、blame 的真实内容、`git.worktrees`（返回空列表）；
+- AI 提交说明（`git.suggest-message`）、blame 的真实内容、`git.worktrees`（返回空列表）、`fetch` 和 `push` 的更多选项（Sidebar 自己也没有）；
 - 它的 `changes.ops`（本会话的文件改动）没有桥接，也没有核对在主机工作区上的表现；
 - 管理页里自己写的那套 Git 与文件面板还在，等推送和实时刷新补上、Sidebar 里验证齐了再删。
 
@@ -513,7 +520,7 @@ V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的
 - 路径一律放在 `--` 之后，并启用 `GIT_LITERAL_PATHSPECS`，文件名里的 `*`、`:` 或以 `-` 开头都按字面处理；空路径、绝对路径、含 NUL 或换行、`.`、`..` 与 `../` 开头的路径被拒绝；分支名限制字符集并再过 `git check-ref-format`；
 - 不允许提示、分页器、编辑器和凭据助手（`GIT_TERMINAL_PROMPT=0`、`GIT_PAGER=cat`、`GIT_EDITOR=:`、`GIT_ASKPASS=true`、清空凭据助手），所以任何一条命令都不会停在等输入；
 - 输出有上限（单条命令 1MB，差异 512KB，日志最多 200 条，一次最多 500 个路径，提交信息 10000 字符），超出时截断并标明；每条命令有 60 秒超时，到时先终止后强杀，失败映射成 `git-timeout` 或 `git-unavailable`；
-- 不含 push、pull、fetch：它们需要凭据，要等环境档案里的凭据引用（V-105）才能安全地做。
+- 这一小节的面板不含 push、pull、fetch；Sidebar 里的推送与拉取见“Sidebar 在主机工作区上的桥接”一节。
 
 **验证**：13 个单元测试（[git-service.test.mjs](../scripts/dev/git-service.test.mjs)）对真实 git 与真实仓库：porcelain v2 与日志记录的解析、已暂存/未暂存/未跟踪/已删除/冲突各类状态、新仓库与分离头与上游的描述、暂存区与工作区与未跟踪与二进制与超大差异（含奇怪文件名）、日志与对虚构引用的拒绝、暂存取消暂存丢弃提交与切换分支的实际效果和丢弃的确认要求、提交身份的单次传入、形似选项或路径规范或越界的文件名只当文件名、仓库里的钩子与外部差异和文本转换程序不会运行、仓库子目录工作区只看到自己那一部分、写入排队。真实 dsh 的冒烟测试（[dsh-smoke.test.mjs](../scripts/dev/dsh-smoke.test.mjs)）经 SSH 夹具在一个不在任何仓库内的主机目录上走完初始化、暂存、差异、提交、丢弃、分支；真实 Chromium 的面板测试（[panel.test.mjs](../scripts/dev/panel.test.mjs)）在页面里完成同一流程并对照服务端结果。目视检查确认分支栏、已暂存与未暂存分组、差异着色和提交区排版正常。
 

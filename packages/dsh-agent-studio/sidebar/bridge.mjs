@@ -190,6 +190,9 @@ export const HANDLERS=Object.freeze({
     await git.discard({paths:[path],confirm:true},signal);
     return done();
   },
+  // Network: the host's own ssh keys for ssh remotes; for https remotes, the token of the host's profile for the hosts it lists.
+  'git.push':async({credentials,git,signal})=>{await git.push({credentials:await credentials()},signal);return done();},
+  'git.pull':async({credentials,git,signal})=>{await git.pull({credentials:await credentials()},signal);return done();},
   'git.revert':async({payload,git,signal})=>{await git.revert({hash:text(payload,'hash')},signal);return done();},
   'git.cherry-pick':async({payload,git,signal})=>{await git.cherryPick({hash:text(payload,'hash')},signal);return done();},
 
@@ -216,7 +219,7 @@ export const HANDLERS=Object.freeze({
  * @param options.original    () → the Sidebar's own `/sidebar/api` handler, or undefined
  * @returns a function that removes the routes
  */
-export function installSidebarBridge({webServer,admit,session,files,git,original,handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
+export function installSidebarBridge({webServer,admit,session,files,git,original,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
   async function serve(method,req,res) {
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
@@ -235,7 +238,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       }
       const handler=handlers[method];
       if(handler===undefined) return fail(res,503,'unavailable',`${method} is not available for host workspaces yet`);
-      const value=await handler({payload,session:current,files:files(current.anchor),git:git(current.anchor),signal:controller.signal});
+      const value=await handler({payload,session:current,files:files(current.anchor),git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
       if(!controller.signal.aborted) send(res,200,{ok:true,value});
     } catch(failure) {
       if(controller.signal.aborted) return;

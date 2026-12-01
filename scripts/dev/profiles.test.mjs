@@ -317,3 +317,72 @@ test('a document exported from one deployment applies to another, and an updated
     assert.deepEqual(changed,[],'an unchanged profile tells nobody');
   } finally {a.close();b.close();}
 });
+
+// ---- the git section: a token for https remotes on listed hosts, for push and pull only
+
+const GIT_TOKEN='ghp_test_SECRET_value_0123456789abcdef';
+const gitSection=(extra={})=>({hosts:['github.com','git.example.com:8443'],credentials:{token:'AGENT_STUDIO_GIT_TOKEN'},...extra});
+
+test('the git section: hosts and a reference, nothing else; a pasted token, a wildcard or a scheme are refused',()=>{
+  const normal=normalizeContent({git:gitSection()});
+  assert.deepEqual(normal,{backends:{},git:{hosts:['git.example.com:8443','github.com'],username:'x-access-token',credentials:{token:'AGENT_STUDIO_GIT_TOKEN'}}});
+  assert.equal(normalizeContent({git:gitSection({username:'bot'})}).git.username,'bot');
+  assert.deepEqual(normalizeContent(content({})).git,undefined,'a profile without a git section has none');
+  const bad=(git,expected)=>assert.throws(()=>normalizeContent({git}),code(expected),JSON.stringify(git).slice(0,90));
+  bad({credentials:{token:'AGENT_STUDIO_GIT_TOKEN'}},'missing-field');
+  bad({hosts:['github.com']},'missing-field');
+  bad({...gitSection(),surprise:1},'unknown-field');
+  bad({...gitSection(),credentials:{token:'AGENT_STUDIO_GIT_TOKEN',other:'AGENT_STUDIO_X'}},'unknown-field');
+  bad(gitSection({hosts:[]}),'invalid-profile');
+  bad(gitSection({hosts:Array.from({length:17},(_,index)=>`h${index}.example.com`)}),'invalid-profile');
+  bad(gitSection({hosts:['github.com','github.com']}),'invalid-profile');
+  for(const host of ['*.github.com','https://github.com','GitHub.com','a b','x/y','github.com/org','',7,null,'-bad.com','bad-.com']) bad(gitSection({hosts:[host]}),'invalid-profile');
+  // The token is never typed here: only a reference in this package's own namespace is accepted.
+  for(const ref of [GIT_TOKEN,'ghp_abc','agent_studio_git','GIT_TOKEN','AGENT_STUDIO_','AGENT_STUDIO_ROOT','AGENT_STUDIO_SSH_X','',7]) bad(gitSection({credentials:{token:ref}}),'invalid-credential-ref');
+  bad(gitSection({username:''}),'invalid-profile');bad(gitSection({username:'a\nb'}),'invalid-profile');bad(gitSection({username:'ghp_abcdefghijklmnopqrstuvwxyz0123'}),'invalid-profile');
+});
+
+test('a host\'s git credentials: the token for the listed hosts once it is set, an error naming the reference until then, nothing without a git section',async()=>{
+  const f=fixture();
+  try {
+    const host=f.host('a'),plain=f.host('b');
+    const profile=f.service.create(f.principal,{name:'with-git',content:{backends:{},git:gitSection()}});
+    const without=f.service.create(f.principal,{name:'no-git',content:content()});
+    assert.deepEqual(f.service.gitCredentials(host),[],'no profile: nothing');
+    await f.service.assign(f.principal,plain,without.profile_id);
+    assert.deepEqual(f.service.gitCredentials(plain),[],'a profile without a git section: nothing');
+    await f.service.assign(f.principal,host,profile.profile_id);
+    assert.throws(()=>f.service.gitCredentials(host),error=>error.code==='credential-not-configured' && /AGENT_STUDIO_GIT_TOKEN/.test(error.message) && !error.message.includes(GIT_TOKEN),'it names the reference, never a value');
+    const before=await f.service.check(f.principal,profile.profile_id);
+    assert.deepEqual(before.credentials,[{backend:'git',variable:'token',ref:'AGENT_STUDIO_GIT_TOKEN',configured:false}]);assert.equal(before.ready,false);
+    await f.credentials.set('AGENT_STUDIO_GIT_TOKEN',GIT_TOKEN);
+    await f.service.refreshAll();
+    assert.deepEqual(f.service.gitCredentials(host),[{host:'git.example.com:8443',username:'x-access-token',token:GIT_TOKEN},{host:'github.com',username:'x-access-token',token:GIT_TOKEN}]);
+    assert.equal((await f.service.check(f.principal,profile.profile_id)).ready,true);
+    assert.deepEqual(f.service.backendEnv(host,'claude'),{},'the token is for git only: no backend process receives it');
+    // Clearing the credential stops the next push or pull, naming the reference.
+    await f.credentials.unset('AGENT_STUDIO_GIT_TOKEN');
+    await f.service.refreshAll();
+    assert.throws(()=>f.service.gitCredentials(host),code('credential-not-configured'));
+    // The value is nowhere that is stored or reported.
+    await f.credentials.set('AGENT_STUDIO_GIT_TOKEN',GIT_TOKEN);await f.service.refreshAll();f.service.gitCredentials(host);
+    const dump=JSON.stringify({profiles:f.service.list(f.principal),versions:f.service.versions(f.principal,profile.profile_id),audit:f.store.db.prepare('SELECT * FROM audit_events').all(),check:await f.service.check(f.principal,profile.profile_id)});
+    assert.equal(dump.includes(GIT_TOKEN),false);
+    f.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    for(const name of readdirSync(f.root).filter(entry=>entry.includes('.sqlite'))) assert.equal(readFileSync(join(f.root,name)).includes(GIT_TOKEN),false,`not in ${name}`);
+  } finally {f.close();}
+});
+
+test('a profile with a git section exports, imports and versions like any other',async()=>{
+  const f=fixture();
+  try {
+    const profile=f.service.create(f.principal,{name:'with-git',content:{backends:{},git:gitSection()}});
+    const document=f.service.exportDocument(f.principal);
+    assert.deepEqual(document.profiles[0].content.git,{hosts:['git.example.com:8443','github.com'],username:'x-access-token',credentials:{token:'AGENT_STUDIO_GIT_TOKEN'}});
+    assert.equal(JSON.stringify(document).includes('ghp_'),false);
+    const changed=f.service.update(f.principal,profile.profile_id,{content:{backends:{},git:gitSection({hosts:['github.com']})}});
+    assert.equal(changed.current_version,2,'a different host list is a new version');
+    const same=f.service.update(f.principal,profile.profile_id,{content:{backends:{},git:gitSection({hosts:['github.com']})}});
+    assert.equal(same.current_version,2,'the same content is not');
+  } finally {f.close();}
+});

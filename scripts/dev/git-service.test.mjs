@@ -7,7 +7,7 @@ import {chmodSync,existsSync,mkdirSync,mkdtempSync,rmSync,writeFileSync,readFile
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {GitService,LIMITS,literalPath,parseConfigList,parseLog,parseNumstat,parseStatus,unsafeConfigKeys} from '../../packages/dsh-agent-studio/git/git-service.mjs';
+import {GitService,LIMITS,credentialConfig,literalPath,parseConfigList,parseLog,parseNumstat,parseStatus,unsafeConfigKeys} from '../../packages/dsh-agent-studio/git/git-service.mjs';
 
 const hasGit=spawnSync('git',['--version']).status===0;
 const skip=hasGit?false:'git is not installed';
@@ -474,4 +474,123 @@ test('stageAll and unstageAll act on the whole workspace, and revert and cherry-
   assert.equal(readFileSync(join(root,'a.txt'),'utf8'),'2\n');
   await assert.rejects(svc.revert({hash:'--abort'}),{code:'invalid-git-ref'});
   await assert.rejects(svc.cherryPick({hash:'HEAD'}),{code:'invalid-git-ref'});
+});
+
+// ---- push and pull: the remote's side of the story, and what a repository's configuration may not make git run
+
+import http from 'node:http';
+
+const bareRemote=()=>{
+  const bare=mkdtempSync(join(tmpdir(),'agent-studio-git-bare-'));
+  git(bare,'init','-q','--bare','-b','main');
+  return bare;
+};
+const cloneOf=bare=>{
+  const dir=mkdtempSync(join(tmpdir(),'agent-studio-git-clone-'));
+  git(dir,'clone','-q',bare,'.');
+  return dir;
+};
+const commitFile=(root,name,content,message)=>{writeFileSync(join(root,name),content);git(root,'add','-A');git(root,'commit','-q','-m',message);};
+
+test('push and pull: the upstream receives a commit, a fast-forward comes in, a diverged branch is refused',{skip},async()=>{
+  const bare=bareRemote();
+  const a=committed({'a.txt':'1\n'});
+  git(a,'remote','add','origin',bare);
+  // No upstream yet: git's own words, as in a terminal.
+  await assert.rejects(service(a).push(),error=>error.code==='git-failed' && /no upstream branch/i.test(error.message));
+  git(a,'push','-q','-u','origin','main');
+  commitFile(a,'a.txt','2\n','second');
+  const pushed=await service(a).push();
+  assert.equal(typeof pushed.output,'string');
+  assert.equal(git(bare,'rev-list','--count','main').stdout.trim(),'2','the remote has the commit');
+  // A second clone gets it by fast-forward.
+  const b=cloneOf(bare);
+  commitFile(a,'a.txt','3\n','third');await service(a).push();
+  await service(b).pull();
+  assert.equal(readFileSync(join(b,'a.txt'),'utf8'),'3\n');
+  // Diverged: a local commit here and another upstream. The pull is refused and nothing is merged.
+  commitFile(b,'b.txt','local\n','local work');
+  commitFile(a,'a.txt','4\n','fourth');await service(a).push();
+  const head=git(b,'rev-parse','HEAD').stdout.trim();
+  await assert.rejects(service(b).pull(),error=>error.code==='git-failed' && /fast-forward|diverg/i.test(error.message));
+  assert.equal(git(b,'rev-parse','HEAD').stdout.trim(),head,'the branch was not touched');
+  assert.equal(git(b,'status','--porcelain').stdout.trim(),'');
+});
+
+test('a repository whose own configuration names programs for a remote is refused for push and pull, while reading still works',{skip},async()=>{
+  for(const [key,value] of [['core.sshCommand','sh -c "touch MARK"'],['core.gitProxy','touch MARK'],['remote.origin.uploadpack','touch MARK'],['remote.origin.receivepack','touch MARK'],
+    ['credential.helper','!touch MARK'],['credential.https://example.com.helper','!touch MARK'],['core.askPass','touch MARK'],['protocol.ext.allow','always']]) {
+    const root=committed({'a.txt':'1\n'}),mark=join(root,'..',`marker-${Math.abs([...key].reduce((hash,char)=>hash*31+char.charCodeAt(0)|0,7))}`);
+    git(root,'config',key,value.replace('MARK',mark));
+    assert.equal((await service(root).status()).repository,true,`${key}: reading is not affected`);
+    await assert.rejects(service(root).push(),{code:'git-unsafe-config'},key);
+    await assert.rejects(service(root).pull(),{code:'git-unsafe-config'},key);
+    assert.equal(existsSync(mark),false,`${key}: nothing ran`);
+  }
+});
+
+test('only ssh, https and local-path remotes are spoken to: an ext:: command transport never runs',{skip},async()=>{
+  const root=committed({'a.txt':'1\n'}),mark=join(root,'..','ext-marker');
+  git(root,'config','remote.origin.url',`ext::sh -c "touch ${mark}"`);
+  git(root,'config','branch.main.remote','origin');git(root,'config','branch.main.merge','refs/heads/main');
+  await assert.rejects(service(root).pull(),error=>/not allowed|transport/i.test(error.message));
+  assert.equal(existsSync(mark),false);
+});
+
+test('credential configuration: the token is only in the environment, each host has its own helper, anything odd is refused',()=>{
+  const {config,env,secrets}=credentialConfig([{host:'github.com',username:'x-access-token',token:'ghp_SECRET'},{host:'git.example.com:8443',username:'bot',token:'tok2'}]);
+  assert.equal(config[0],'-c');assert.equal(config[1],'credential.helper=','any helper the host has is dropped first');
+  const helpers=config.filter((_,index)=>index%2===1).slice(1);
+  assert.equal(helpers.length,2);
+  assert.ok(helpers[0].startsWith('credential.https://github.com.helper=!') && helpers[1].startsWith('credential.https://git.example.com:8443.helper=!'),'scoped by URL');
+  assert.equal(JSON.stringify(config).includes('SECRET'),false,'no token in any argument');assert.equal(JSON.stringify(config).includes('tok2'),false);
+  assert.deepEqual(env,{AGENT_STUDIO_GIT_USER_0:'x-access-token',AGENT_STUDIO_GIT_TOKEN_0:'ghp_SECRET',AGENT_STUDIO_GIT_USER_1:'bot',AGENT_STUDIO_GIT_TOKEN_1:'tok2'});
+  assert.deepEqual(secrets,['ghp_SECRET','tok2']);
+  assert.match(helpers[0],/test "\$1" = get/,'answers get and nothing else');
+  assert.deepEqual(credentialConfig([]).config,['-c','credential.helper=']);
+  const ok={host:'github.com',username:'u',token:'t'};
+  for(const bad of [{...ok,host:'*.github.com'},{...ok,host:'GitHub.com'},{...ok,host:'a b'},{...ok,host:'x/y'},{...ok,host:'http://github.com'},{...ok,host:''},
+    {...ok,token:''},{...ok,token:'a\nb'},{...ok,token:'a\0b'},{...ok,token:7},{...ok,username:''},{...ok,username:'a\nb'},{...ok,username:undefined},null,'github.com']) {
+    assert.throws(()=>credentialConfig([bad]),{code:'invalid-credentials'},JSON.stringify(bad));
+  }
+  assert.throws(()=>credentialConfig(Array.from({length:17},()=>ok)),{code:'invalid-credentials'});
+});
+
+/** A server that records the Authorization header of every request and answers 401 without one, 404 with one. */
+async function authServer(address) {
+  const seen=[];
+  const server=http.createServer((req,res)=>{
+    seen.push(req.headers.authorization ?? null);
+    if(req.headers.authorization===undefined) {res.writeHead(401,{'www-authenticate':'Basic realm="repo"'});res.end();}
+    else {res.writeHead(404);res.end('not found');}
+  });
+  await new Promise(resolve=>server.listen(0,address,resolve));
+  return {seen,port:server.address().port,close:()=>new Promise(resolve=>{server.closeAllConnections?.();server.close(resolve);})};
+}
+
+test('a token is offered to the listed host as Basic authentication, never to another host, and is never in what is reported',{skip,timeout:120000},async()=>{
+  const listed=await authServer('127.0.0.1'),other=await authServer('127.0.0.2');
+  try {
+    const root=committed({'a.txt':'1\n'});
+    git(root,'config','branch.main.remote','origin');git(root,'config','branch.main.merge','refs/heads/main');
+    const asked=[];
+    const recording=async(argv,options)=>{asked.push({argv,env:options.env});return run()(argv,options);};
+    const svc=new GitService({run:recording,root,credentialScheme:'http',protocols:'http:file:ssh:https'});
+    const credential={host:`127.0.0.1:${listed.port}`,username:'bot',token:'tok-SECRET-123'};
+    git(root,'remote','add','origin',`http://127.0.0.1:${listed.port}/r.git`);
+    await assert.rejects(svc.pull({credentials:[credential]}),error=>error.code==='git-failed' && !String(error.message+error.stderr).includes('tok-SECRET-123'),'the remote answers 404, which is reported without the token');
+    assert.ok(listed.seen.includes(`Basic ${Buffer.from('bot:tok-SECRET-123').toString('base64')}`),`the listed host was offered the credential (${JSON.stringify(listed.seen)})`);
+    const pull=asked.at(-1);
+    assert.equal(JSON.stringify(pull.argv).includes('tok-SECRET-123'),false,'the token is not in the command line');
+    assert.equal(pull.env.AGENT_STUDIO_GIT_TOKEN_0,'tok-SECRET-123','only in the environment of that one process');
+    // The same credential, a remote on another host: git is never offered it.
+    git(root,'remote','set-url','origin',`http://127.0.0.2:${other.port}/r.git`);
+    await assert.rejects(svc.pull({credentials:[credential]}));
+    assert.deepEqual(other.seen.filter(header=>header!==null),[],'no credential reached a host that is not listed');
+    // And with none at all: nothing is sent, and git does not stop to ask.
+    git(root,'remote','set-url','origin',`http://127.0.0.1:${listed.port}/r.git`);
+    const before=listed.seen.length;
+    await assert.rejects(svc.pull(),error=>/terminal prompts disabled|could not read|authentication/i.test(error.message));
+    assert.deepEqual(listed.seen.slice(before).filter(header=>header!==null),[],'without credentials no authorization is sent');
+  } finally {await listed.close();await other.close();}
 });

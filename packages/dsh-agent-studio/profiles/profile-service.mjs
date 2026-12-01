@@ -41,9 +41,28 @@ const canonical=value=>Array.isArray(value)?value.map(canonical)
   :value!==null && typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 const digestOf=content=>createHash('sha256').update(JSON.stringify(content)).digest('hex');
 
-/** Validate and normalize a profile's content: `{backends:{claude?:{env?,credentials?},codex?:{...}}}`. */
+const GIT_HOST=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+export const GIT_DEFAULT_USERNAME='x-access-token';
+
+/**
+ * The git section: a token for https remotes on the listed hosts, used by push and pull on the host and by nothing else.
+ * `{hosts:[github.com], username?:x-access-token, credentials:{token:AGENT_STUDIO_GIT_TOKEN}}`
+ */
+function normalizeGit(git) {
+  fields(git,['hosts','username','credentials'],['hosts','credentials']);
+  requireThat(Array.isArray(git.hosts) && git.hosts.length>=1 && git.hosts.length<=16,'invalid-profile','git.hosts lists 1 to 16 hosts');
+  for(const host of git.hosts) requireThat(typeof host==='string' && GIT_HOST.test(host),'invalid-profile',`git.hosts: "${String(host).slice(0,60)}" is not a host name like github.com (no wildcards, no scheme)`);
+  requireThat(new Set(git.hosts).size===git.hosts.length,'invalid-profile','git.hosts lists a host twice');
+  const username=git.username ?? GIT_DEFAULT_USERNAME;
+  requireThat(typeof username==='string' && username.length>=1 && username.length<=200 && PLAIN_VALUE.test(username) && !SECRET_VALUE.test(username),'invalid-profile','git.username must be a short single-line string');
+  fields(git.credentials,['token'],['token']);
+  requireThat(typeof git.credentials.token==='string' && CREDENTIAL_REF.test(git.credentials.token) && !OWN_CONFIGURATION.test(git.credentials.token),'invalid-credential-ref','git.credentials.token: a reference looks like AGENT_STUDIO_GIT_TOKEN');
+  return {hosts:[...git.hosts].sort(),username,credentials:{token:git.credentials.token}};
+}
+
+/** Validate and normalize a profile's content: `{backends:{claude?:{env?,credentials?},codex?:{...}},git?:{hosts,username?,credentials:{token}}}`. */
 export function normalizeContent(input) {
-  fields(input,['backends'],[]);
+  fields(input,['backends','git'],[]);
   const backends=input.backends ?? {};
   requireThat(backends!==null && typeof backends==='object' && !Array.isArray(backends),'invalid-profile','backends must be an object');
   const result={};
@@ -66,7 +85,7 @@ export function normalizeContent(input) {
     }
     if(Object.keys(env).length>0 || Object.keys(credentials).length>0) result[name]={env,credentials};
   }
-  return canonical({backends:result});
+  return canonical({backends:result,...(input.git!==undefined?{git:normalizeGit(input.git)}:{})});
 }
 
 export const credentialRef=ref=>{requireThat(typeof ref==='string' && CREDENTIAL_REF.test(ref) && !OWN_CONFIGURATION.test(ref),'invalid-credential-ref','a reference looks like AGENT_STUDIO_CLAUDE_TOKEN');return ref;};
@@ -256,6 +275,11 @@ export class ProfileService {
         credentials.push({backend,variable,ref,configured});
       }
     }
+    if(content.git) {
+      let configured=false;
+      if(provider) {try {configured=(await provider.describe(content.git.credentials.token)).configured===true;} catch { configured=false; }}
+      credentials.push({backend:'git',variable:'token',ref:content.git.credentials.token,configured});
+    }
     return {profile_id,provider_available:provider!==undefined,credentials,ready:credentials.every(entry=>entry.configured)};
   }
 
@@ -276,6 +300,12 @@ export class ProfileService {
       }
       snapshot.backends[backend]=Object.freeze(env);
     }
+    if(content.git) {
+      let resolved;
+      if(provider) {try {resolved=await provider.resolve(content.git.credentials.token);} catch { resolved=undefined; }}
+      if(resolved?.value) snapshot.git=Object.freeze({hosts:content.git.hosts,username:content.git.username,token:resolved.value});
+      else snapshot.missing.push({backend:'git',ref:content.git.credentials.token});
+    }
     this.snapshots.set(host_id,snapshot);
   }
   async refreshAll() {
@@ -293,6 +323,22 @@ export class ProfileService {
    * nothing extra. A profile whose credential is not configured stops the spawn with that reference's name: a backend
    * that silently ran without its credential would fall back to whatever login the host's own user has.
    */
+  /**
+   * What a push or pull on this host may use: its profile's token with the hosts it is for, as `[{host, username, token}]`
+   * (memory only; empty when the profile has no git section). A token that is not set stops the operation with that
+   * reference's name, as a backend's does: running without it would use whatever the host's own user happens to have.
+   */
+  gitCredentials(host_id) {
+    const snapshot=this.snapshots.get(host_id);
+    if(snapshot===undefined) {
+      requireThat(this.assigned(host_id)===null,'profile-not-ready','the host\'s profile has not been loaded yet; try again');
+      return [];
+    }
+    const missing=snapshot.missing.filter(entry=>entry.backend==='git');
+    if(missing.length>0) throw new StudioError('credential-not-configured',`the host's profile needs ${missing[0].ref} for git, which is not set`);
+    return snapshot.git?snapshot.git.hosts.map(host=>({host,username:snapshot.git.username,token:snapshot.git.token})):[];
+  }
+
   backendEnv(host_id,backend) {
     const snapshot=this.snapshots.get(host_id);
     if(snapshot===undefined) {

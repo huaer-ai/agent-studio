@@ -46,7 +46,7 @@ const TEXT={
     cores:count=>`${count} cores`,loadOne:value=>`load ${value}`,memoryFree:text=>`${text} memory free`,diskFree:text=>`${text} disk free`,
     hostMode:`not isolated`,hostModeHelp:`Runs directly on the host, with that machine's user and permissions.`,
     externalWrites:`Changes made by other programs on the host (a terminal, git, another editor) skip the version check of saved files and appear here within a few seconds.`,
-    jsonInvalid:`Not valid JSON:`,startFrom:`Start from`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`Both`,
+    jsonInvalid:`Not valid JSON:`,startFrom:`Start from`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`Both`,templateGit:`Git push and pull`,
     nameRule:`Lower-case letters, digits and hyphens.`,tagsHelp:`Lower-case words, for example gpu, linux.`,
     errors:{network:`Cannot reach the dsh server. The page keeps trying.`,'http-401':`You are not signed in to dsh. Reload the page.`,'http-403':`You are not signed in to dsh. Reload the page.`,unauthorized:`You are not signed in to dsh. Reload the page.`,
       'host-has-workspaces':`This host still has workspaces. Remove them first.`,'host-name-taken':`A host with this name already exists.`,'invalid-host-name':`Host names use lower-case letters, digits and hyphens, up to 63 characters.`,'invalid-ssh-alias':`The SSH alias may only contain letters, digits and _ . @ -`,
@@ -94,7 +94,7 @@ const TEXT={
     cores:count=>`${count} 核`,loadOne:value=>`负载 ${value}`,memoryFree:text=>`内存空闲 ${text}`,diskFree:text=>`磁盘空闲 ${text}`,
     hostMode:`不隔离`,hostModeHelp:`直接在主机上运行，使用那台机器的用户与权限。`,
     externalWrites:`主机上其他程序（终端、git、别的编辑器）直接做的改动不经过已保存文件的版本检查，几秒内会显示在这里。`,
-    jsonInvalid:`不是有效的 JSON：`,startFrom:`从模板开始`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`两者`,
+    jsonInvalid:`不是有效的 JSON：`,startFrom:`从模板开始`,templateClaude:`Claude Code`,templateCodex:`Codex`,templateBoth:`两者`,templateGit:`Git 推送与拉取`,
     nameRule:`小写字母、数字和连字符。`,tagsHelp:`小写单词，例如 gpu、linux。`,
     errors:{network:`连不上 dsh 服务。页面会继续重试。`,'http-401':`你还没有登录 dsh。请刷新页面。`,'http-403':`你还没有登录 dsh。请刷新页面。`,unauthorized:`你还没有登录 dsh。请刷新页面。`,
       'host-has-workspaces':`这台主机上还有工作区，请先移除它们。`,'host-name-taken':`已经有同名的主机。`,'invalid-host-name':`主机名只能用小写字母、数字和连字符，最长 63 个字符。`,'invalid-ssh-alias':`SSH 别名只能包含字母、数字和 _ . @ -`,
@@ -308,6 +308,8 @@ const TEMPLATES={
   codex:{backends:{codex:{env:{OPENAI_BASE_URL:`https://models.example.com/openai`},credentials:{OPENAI_API_KEY:`AGENT_STUDIO_CODEX_KEY`}}}},
 };
 TEMPLATES.both={backends:{...TEMPLATES.claude.backends,...TEMPLATES.codex.backends}};
+// A token for git push and pull over https, for the listed hosts only (ssh remotes use the host's own keys).
+TEMPLATES.git={backends:{},git:{hosts:[`github.com`],credentials:{token:`AGENT_STUDIO_GIT_TOKEN`}}};
 const PROFILE_TEMPLATE=JSON.stringify(TEMPLATES.claude,null,2);
 const jsonProblem=text=>{try {JSON.parse(text);return null;} catch(error) {return String(error.message);}};
 
@@ -408,7 +410,7 @@ function NewProfile({t,run,busy,onDone,onClose}) {
     h(`div`,{className:`as-head`},h(`strong`,{className:`as-title as-grow`},t.newProfile),h(Button,{label:t.cancel,variant:`ghost`,small:true,onClick:onClose,testId:`new-profile-close`})),
     h(Field,{label:t.profileName},h(TextInput,{value:name,onChange:setName,testId:`profile-name`,placeholder:`team-endpoint`,autoFocus:true})),
     h(`div`,{className:`as-head`},h(`span`,{className:`as-muted`},t.startFrom),
-      ...[[`claude`,t.templateClaude],[`codex`,t.templateCodex],[`both`,t.templateBoth]].map(([key,label])=>h(Button,{key,label,small:true,onClick:()=>setText(template(key)),testId:`profile-template-${key}`}))),
+      ...[[`claude`,t.templateClaude],[`codex`,t.templateCodex],[`both`,t.templateBoth],[`git`,t.templateGit]].map(([key,label])=>h(Button,{key,label,small:true,onClick:()=>setText(template(key)),testId:`profile-template-${key}`}))),
     h(Field,{label:t.profileContent,help:t.profileContentHelp},
       h(`textarea`,{className:`as-input`,style:{minHeight:`150px`,fontFamily:`var(--as-mono)`,fontSize:`12px`},value:text,spellCheck:false,'data-testid':`new-profile-content`,onChange:event=>setText(event.target.value)})),
     invalid!==null?h(`div`,{className:`as-note`,'data-tone':`bad`,role:`alert`,'data-testid':`new-profile-json-error`},`${t.jsonInvalid} ${invalid}`):null,

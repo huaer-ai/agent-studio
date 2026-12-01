@@ -70,6 +70,7 @@ export function describe(failure) {
   if(code==='graph-stale') return {status:409,code,message};
   if(code==='graph-limit' || code==='bad-request') return {status:400,code,message};
   if(FILE_CODES[code]) return {status:FILE_CODES[code][0],code:FILE_CODES[code][1],message};
+  if(code==='credential-not-configured' || code==='profile-not-ready') return {status:400,code:'git-error',message};
   if(PATH_CODES.has(code) || code.startsWith('invalid-')) return {status:400,code:'bad-request',message};
   const unavailable=code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
   return {status:unavailable?503:400,code:unavailable?'unavailable':code.startsWith('git')?'git-error':'fs-error',
