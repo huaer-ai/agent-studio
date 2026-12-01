@@ -17,83 +17,58 @@
 // Paths the client sees are in the namespace of the session's own working directory (the anchor), the same one it
 // sends back; the host's real path never reaches the page through this route.
 import {posix} from 'node:path';
+import {WireError,clientPath,clientRelative,describe,fail,readBody,relativeToWorkspace,replayable,send} from './wire.mjs';
+import {installRawRoutes} from './raw-routes.mjs';
 
+export {relativeToWorkspace};
 export const SIDEBAR_API='/sidebar/api/';
 /** The Sidebar's own limit for one batched listing. */
 const FS_TREES_MAX=64;
-const MAX_BODY=1<<20;
 
 /** Methods of the Sidebar's API that read the session's workspace; everything else (settings, side chat, …) is not ours. */
 export const SESSION_METHODS=Object.freeze([
   'session.cwd','fs.tree','fs.trees','fs.search','fs.read','fs.readPage','fs.rename','fs.mkdir','fs.createFile','fs.remove',
   'git.worktrees','git.status','git.diff','git.diff-head','git.stage','git.unstage','git.commit','git.push','git.pull','git.branch','git.checkout',
   'git.graph','git.history','git.log','git.commit-diff','git.discard','git.revert','git.cherry-pick','git.show','git.blame','git.suggest-message',
+  'archive.build',
 ]);
-
-class WireError extends Error {
-  constructor(code,message,status=400) {super(message);this.code=code;this.status=status;}
-}
-
-const send=(res,status,body)=>{
-  res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
-  res.end(JSON.stringify(body));
-};
-const fail=(res,status,code,message)=>send(res,status,{ok:false,error:{code,message}});
-
-async function readBody(req) {
-  const chunks=[];let total=0;
-  for await (const chunk of req) {
-    const bytes=typeof chunk==='string'?Buffer.from(chunk):chunk;
-    total+=bytes.length;
-    if(total>MAX_BODY) throw new WireError('too-large','request body too large',413);
-    chunks.push(bytes);
-  }
-  return Buffer.concat(chunks);
-}
-
-/** The same request, readable again, for the Sidebar's own handler: everything but the body is the original's. */
-function replayable(req,body) {
-  return Object.create(req,{[Symbol.asyncIterator]:{value:async function*(){yield body;}}});
-}
-
-// ---- namespace: the client's absolute paths are under the session's working directory (the anchor or a folder in it)
-
-/** A path the client sent, as a workspace-relative path ('' for the workspace root). */
-export function relativeToWorkspace(anchor,cwd,raw) {
-  const value=String(raw);
-  if(value==='~' || value.startsWith('~/') || value.includes('\0')) throw new WireError('bad-request','that path is not inside the workspace');
-  const absolute=value.startsWith('/')?posix.normalize(value):posix.normalize(posix.join(cwd,value));
-  const relative=posix.relative(anchor,absolute);
-  if(relative==='..' || relative.startsWith('../') || posix.isAbsolute(relative)) throw new WireError('bad-request','that path is outside the workspace');
-  return relative;
-}
 
 // ---- the Sidebar's `explorerExclude` patterns, in the subset that matters for a file tree (names and `**/name`)
 
 const globToRegExp=glob=>new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*\*/g,'\u0000').replace(/\*/g,'[^/]*').replace(/\u0000/g,'.*').replace(/\?/g,'[^/]')}$`);
-export function compileExclude(raw) {
-  if(!Array.isArray(raw)) return ()=>false;
+function parseExclude(raw) {
   const names=[],paths=[];
+  if(!Array.isArray(raw)) return {names,paths};
   for(const item of raw.slice(0,200)) {
     if(typeof item!=='string' || item==='') continue;
     const body=item.replace(/^\*\*\//,'').replace(/\/+$/,'');
     if(body==='') continue;
     (body.includes('/')?paths:names).push(globToRegExp(body));
   }
+  return {names,paths};
+}
+export function compileExclude(raw) {
+  const {names,paths}=parseExclude(raw);
   if(names.length===0 && paths.length===0) return ()=>false;
   return (name,relative)=>names.some(regex=>regex.test(name)) || paths.some(regex=>regex.test(relative));
+}
+/** The same patterns as regular-expression sources, for the program that walks the tree on the host. */
+export function excludeSources(raw) {
+  const {names,paths}=parseExclude(raw);
+  return {names:names.map(regex=>regex.source),paths:paths.map(regex=>regex.source)};
 }
 
 // ---- adapters: our services' answers in the shapes the Sidebar's client reads
 
-function listing(anchor,relative,result,excluded) {
+/** One level, in the client's terms: `requested` is the path it asked for (echoed, so it can match the answer to the question). */
+function listing(session,requested,relative,result,excluded) {
   const entries=[];
   for(const entry of result.entries) {
     const path=posix.join(relative,entry.name);
     if(excluded(entry.name,path)) continue;
-    entries.push({name:entry.name,path:posix.join(anchor,path),isDir:entry.type==='directory',hidden:entry.name.startsWith('.'),isSymlink:false,broken:false});
+    entries.push({name:entry.name,path:clientPath(session,path),isDir:entry.type==='directory',hidden:entry.name.startsWith('.'),isSymlink:false,broken:false});
   }
-  return {path:posix.join(anchor,relative),entries,truncated:result.truncated===true};
+  return {path:requested,entries,truncated:result.truncated===true};
 }
 
 export function statusEntry(entry,counts={}) {
@@ -103,24 +78,28 @@ export function statusEntry(entry,counts={}) {
     ...(staged?{staged}:{}),...(unstaged?{unstaged}:{})};
 }
 
-const optionalPath=(session,payload)=>payload.path===undefined?undefined:relativeToWorkspace(session.anchor,session.cwd,payload.path);
+const optionalPath=(session,payload)=>payload.path===undefined?undefined:clientRelative(session,payload.path);
 const requiredPath=(session,payload)=>{
   if(typeof payload.path!=='string' || payload.path==='') throw new WireError('bad-request','"path" is required');
-  return relativeToWorkspace(session.anchor,session.cwd,payload.path);
+  return clientRelative(session,payload.path);
 };
 const text=(payload,key)=>{
   if(typeof payload[key]!=='string' || payload[key]==='') throw new WireError('bad-request',`"${key}" is required`);
   return payload[key];
 };
 const done=()=>({ok:true});
+/** The Sidebar's own editing limits: a larger file or a line this long is shown read-only. */
+const READ_LIMITS=Object.freeze({maxEditable:5*1024*1024,head:4096,lineProbe:64*1024,maxLine:20000});
+const PAGE_BYTES=128*1024,SEARCH_MATCHES=200,SEARCH_VISITED=100000;
 
 /** Handlers for a session in a host workspace: `({payload,session,files,git,signal})` → the API's value. */
 export const HANDLERS=Object.freeze({
-  'session.cwd':({session})=>({sessionId:session.sessionId,cwd:session.cwd,root:session.workspace.name,parent:null}),
+  'session.cwd':({session})=>({sessionId:session.sessionId,cwd:session.workspace.remote_root,root:session.workspace.name,parent:null}),
 
   'fs.tree':async({payload,session,files,signal})=>{
-    const relative=payload.path===undefined?relativeToWorkspace(session.anchor,session.cwd,session.cwd):relativeToWorkspace(session.anchor,session.cwd,payload.path);
-    return listing(session.anchor,relative,await files.list(relative,signal),compileExclude(payload.exclude));
+    const requested=payload.path===undefined?session.cwd:String(payload.path);
+    const relative=clientRelative(session,requested);
+    return listing(session,requested,relative,await files.list(relative,signal),compileExclude(payload.exclude));
   },
 
   'fs.trees':async({payload,session,files,signal})=>{
@@ -132,14 +111,38 @@ export const HANDLERS=Object.freeze({
     const levels=await Promise.all(paths.map(async raw=>{
       let relative;
       try {
-        relative=relativeToWorkspace(session.anchor,session.cwd,raw);
-        return listing(session.anchor,relative,await files.list(relative,signal),excluded);
+        relative=clientRelative(session,raw);
+        return listing(session,raw,relative,await files.list(relative,signal),excluded);
       } catch(failure) {
         return {path:raw,entries:[],truncated:false,error:String(failure.message ?? failure)};
       }
     }));
     return {levels};
   },
+
+  // ---- files: each is one program run on the host (transfer/fsops.host.mjs), confined to the workspace there
+
+  'fs.read':({payload,session,files,signal})=>files.operate({op:'read',path:requiredPath(session,payload),...READ_LIMITS},{signal}),
+  'fs.readPage':({payload,session,files,signal})=>files.operate({op:'readPage',path:requiredPath(session,payload),
+    offset:Number.isFinite(payload.offset) && payload.offset>=0?Math.floor(payload.offset):0,pageBytes:PAGE_BYTES},{signal}),
+
+  'fs.search':async({payload,session,files,signal})=>{
+    let query=text(payload,'query');
+    // A query that names a place in this workspace (the client's absolute paths) searches by path below it.
+    if(query.startsWith('/')) {
+      let inside;
+      try {inside=clientRelative(session,query);} catch {return {matches:[],dirs:[],truncated:false};}
+      query=inside===''?'/':`${inside}/`;
+    }
+    const found=await files.operate({op:'search',query,exclude:excludeSources(payload.exclude),maxMatches:SEARCH_MATCHES,maxVisited:SEARCH_VISITED},{signal});
+    const absolute=path=>clientPath(session,path);
+    return {matches:found.matches.map(absolute),dirs:found.dirs.map(absolute),truncated:found.truncated};
+  },
+
+  'fs.rename':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'rename',path:requiredPath(session,payload),name:text(payload,'name')},{signal})).path)}),
+  'fs.mkdir':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'mkdir',path:optionalPath(session,payload) ?? '',name:text(payload,'name')},{signal})).path)}),
+  'fs.createFile':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'createFile',path:optionalPath(session,payload) ?? '',name:text(payload,'name')},{signal})).path)}),
+  'fs.remove':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'remove',path:requiredPath(session,payload)},{signal})).path)}),
 
   'git.worktrees':()=>[],
 
@@ -155,7 +158,7 @@ export const HANDLERS=Object.freeze({
       ...(branch.upstream?{upstream:branch.upstream,ahead:branch.ahead,behind:branch.behind}:{}),
       entries:status.entries.map(entry=>statusEntry(entry,counts)),
       ...(status.truncated?{truncated:true}:{}),
-      root:session.cwd};
+      root:session.workspace.remote_root};
   },
 
   'git.diff':async({payload,session,git,signal})=>{
@@ -204,20 +207,6 @@ export const HANDLERS=Object.freeze({
   'git.history':({payload,git,signal})=>git.history({count:payload.count,cursor:payload.cursor},signal),
 });
 
-/** Why a request on a host workspace failed, in the Sidebar's error envelope. */
-function describe(failure) {
-  if(failure instanceof WireError) return {status:failure.status,code:failure.code,message:failure.message};
-  const code=String(failure?.code ?? 'error');
-  const message0=String(failure?.message ?? code);
-  // The graph cursor's own signals keep their code, so the panel can offer a refresh.
-  if(code==='graph-stale') return {status:409,code,message:message0};
-  if(code==='graph-limit' || code==='bad-request') return {status:400,code,message:message0};
-  if(code.startsWith('invalid-')) return {status:400,code:'bad-request',message:message0};
-  const unavailable=code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
-  return {status:unavailable?503:400,code:unavailable?'unavailable':code.startsWith('git')?'git-error':'fs-error',
-    message:unavailable?`The host workspace is not connected (${code}). Reconnect it in Hosts.`:String(failure?.message ?? code)};
-}
-
 /**
  * @param options.webServer   dsh's web server (register)
  * @param options.admit       (req) → boolean: the Sidebar's own admission rule (connection.admit)
@@ -227,7 +216,7 @@ function describe(failure) {
  * @param options.original    () → the Sidebar's own `/sidebar/api` handler, or undefined
  * @returns a function that removes the routes
  */
-export function installSidebarBridge({webServer,admit,session,files,git,original,handlers=HANDLERS,log=()=>{}}) {
+export function installSidebarBridge({webServer,admit,session,files,git,original,handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
   async function serve(method,req,res) {
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
@@ -256,6 +245,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
     }
   }
   const disposers=SESSION_METHODS.map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
+  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,log}));
   return ()=>{for(const dispose of disposers) dispose();};
 }
 

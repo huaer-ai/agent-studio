@@ -17,6 +17,7 @@ import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat} from '../store.mjs';
 
 export const UPLOAD_SOURCE=readFileSync(new URL('./upload.host.mjs',import.meta.url),'utf8');
+export const OPERATIONS_SOURCE=readFileSync(new URL('./fsops.host.mjs',import.meta.url),'utf8');
 export const LIMITS=Object.freeze({file:100*1024*1024,chunk:512*1024,entries:2000,uploads:8,idleMs:60000,finishMs:60000,path:4096,name:200});
 const BASE64=/^[A-Za-z0-9+/]*={0,2}$/;
 
@@ -39,6 +40,42 @@ export function fileName(input) {
 /** The part of the environment this needs: file system, subprocess, root and the host's node. */
 export class FileTransfer {
   constructor({fs,subprocess,root,node,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.node=node;this.limits=limits;}
+
+  /**
+   * One file operation on the host (./fsops.host.mjs): `read`, `readPage`, `stat`, `rename`, `mkdir`, `createFile`, `remove`,
+   * `write` (the document goes in `input`) and `search`. Paths are relative to the workspace root and are confined there on the
+   * host itself. Resolves with the program's value; a refusal is a StudioError with the program's own code.
+   */
+  async operate(operation,{input,signal,timeoutMs=60000}={}) {
+    requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
+    const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
+      stdio:{stdin:'pipe',stdout:'pipe',stderr:{maxBytes:4096}},graceMs:2000,env:{}});
+    const answer=Promise.withResolvers();
+    let buffer='';
+    handle.stdout.on('data',chunk=>{
+      buffer+=chunk.toString('utf8');
+      const newline=buffer.indexOf('\n');
+      if(newline<0) return;
+      try {answer.resolve(JSON.parse(buffer.slice(0,newline)));} catch {answer.reject(new StudioError('fs-failed','the host program answered something unreadable'));}
+    });
+    handle.stdout.on('error',()=>{});handle.stdin.on('error',()=>{});
+    const stderr=()=>handle.collected?.stderr?.readFrom(0).text.trim().slice(0,400) ?? '';
+    handle.done.then(()=>answer.reject(new StudioError('fs-failed',stderr() || 'the host program ended without an answer')),
+      error=>answer.reject(new StudioError(error?.code ?? 'fs-failed',`the host program could not run: ${error?.message ?? error}`)));
+    const timer=setTimeout(()=>{answer.reject(new StudioError('fs-timeout','the host did not answer in time'));handle.terminate();},timeoutMs);
+    timer.unref?.();
+    const cancel=()=>{answer.reject(signal.reason ?? new StudioError('cancelled','the request was cancelled'));handle.terminate();};
+    signal?.addEventListener('abort',cancel,{once:true});
+    try {
+      handle.stdin.end(input);
+      const reply=await answer.promise;
+      if(!reply.ok) throw new StudioError(String(reply.code ?? 'fs-error'),String(reply.message ?? 'the operation failed'));
+      return reply.value;
+    } finally {
+      clearTimeout(timer);signal?.removeEventListener('abort',cancel);
+      handle.terminate();
+    }
+  }
 
   async #target(path,signal) {
     const rootTarget=await this.fs.resolve('.',{cwd:this.root,signal});

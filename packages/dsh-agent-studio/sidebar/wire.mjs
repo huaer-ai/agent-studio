@@ -1,0 +1,77 @@
+// Shared by the Sidebar bridge's routes: the Sidebar's wire envelope, bounded bodies, workspace paths and error mapping.
+import {posix} from 'node:path';
+
+export class WireError extends Error {
+  constructor(code,message,status=400) {super(message);this.code=code;this.status=status;}
+}
+
+export const send=(res,status,body)=>{
+  res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+  res.end(JSON.stringify(body));
+};
+export const fail=(res,status,code,message)=>send(res,status,{ok:false,error:{code,message}});
+
+export async function readBody(req,limit=1<<20) {
+  const chunks=[];let total=0;
+  for await (const chunk of req) {
+    const bytes=typeof chunk==='string'?Buffer.from(chunk):chunk;
+    total+=bytes.length;
+    if(total>limit) throw new WireError('too-large','request body too large',413);
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** The same request, readable again, for the Sidebar's own handler: everything but the body is the original's. */
+export function replayable(req,body) {
+  return Object.create(req,{[Symbol.asyncIterator]:{value:async function*(){yield body;}}});
+}
+
+// ---- namespace: the client's absolute paths are under the session's working directory (the anchor or a folder in it)
+
+/** A path the client sent, as a workspace-relative path ('' for the workspace root). */
+export function relativeToWorkspace(anchor,cwd,raw) {
+  const value=String(raw);
+  if(value==='~' || value.startsWith('~/') || value.includes('\0')) throw new WireError('bad-request','that path is not inside the workspace');
+  const absolute=value.startsWith('/')?posix.normalize(value):posix.normalize(posix.join(cwd,value));
+  const relative=posix.relative(anchor,absolute);
+  if(relative==='..' || relative.startsWith('../') || posix.isAbsolute(relative)) throw new WireError('bad-request','that path is outside the workspace');
+  return relative;
+}
+
+const under=(root,path)=>path===root || path.startsWith(root.endsWith('/')?root:`${root}/`);
+
+/**
+ * A path the client sent, as a workspace-relative path. The client is shown the host's own paths (they are what the agent's
+ * tool output and the person's terminal say too), so those are accepted; so are the session's own directory (the anchor) and
+ * paths relative to it, which are what dsh itself hands the client first.
+ */
+export function clientRelative(session,raw) {
+  const root=session.workspace?.remote_root,value=String(raw);
+  if(typeof root==='string' && value.startsWith('/') && !value.includes('\0')) {
+    const normalized=posix.normalize(value);
+    if(under(root,normalized)) return posix.relative(root,normalized);
+  }
+  return relativeToWorkspace(session.anchor,session.cwd,raw);
+}
+/** A workspace-relative path as the client is shown it: under the host's real directory. */
+export const clientPath=(session,relative)=>posix.join(session.workspace.remote_root,relative);
+
+const FILE_CODES={'fs-conflict':[409,'fs-conflict'],'file-exists':[409,'fs-conflict'],'fs-directory':[400,'fs-directory'],'not-found':[404,'not-found'],
+  'too-large':[413,'too-large'],'file-too-large':[413,'too-large'],'file-changed':[409,'fs-conflict']};
+const PATH_CODES=new Set(['outside-workspace','invalid-path','invalid-name','invalid-size','invalid-range','invalid-chunk','size-mismatch']);
+
+/** Why a request on a host workspace failed, in the Sidebar's error envelope. */
+export function describe(failure) {
+  if(failure instanceof WireError) return {status:failure.status,code:failure.code,message:failure.message};
+  const code=String(failure?.code ?? 'error');
+  const message=String(failure?.message ?? code);
+  // The graph cursor's own signals keep their code, so the panel can offer a refresh.
+  if(code==='graph-stale') return {status:409,code,message};
+  if(code==='graph-limit' || code==='bad-request') return {status:400,code,message};
+  if(FILE_CODES[code]) return {status:FILE_CODES[code][0],code:FILE_CODES[code][1],message};
+  if(PATH_CODES.has(code) || code.startsWith('invalid-')) return {status:400,code:'bad-request',message};
+  const unavailable=code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
+  return {status:unavailable?503:400,code:unavailable?'unavailable':code.startsWith('git')?'git-error':'fs-error',
+    message:unavailable?`The host workspace is not connected (${code}). Reconnect it in Hosts.`:message};
+}

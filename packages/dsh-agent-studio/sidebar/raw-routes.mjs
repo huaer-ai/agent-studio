@@ -1,0 +1,179 @@
+// The Sidebar's raw routes (not its JSON API) for host workspaces: saving a document, uploading files and serving a file's bytes.
+//
+// The JSON API is one prefix route, which an exact route can shadow (bridge.mjs). These routes are exact routes the Sidebar
+// registers itself, and dsh refuses a second registration of the same path. So they are wrapped instead: the web server's
+// own route record keeps its path, and its handler becomes one that answers for a session in a host workspace and passes
+// everything else, untouched and unread, to the Sidebar's original handler. Wrapping happens when the Sidebar registers
+// (this module takes over `webServer.register` while it is installed) and for routes registered before it, so load order does
+// not matter. It relies on `webServer.exact` (the route table) and on route records being plain objects; both are checked at
+// install, and a route that cannot be wrapped is left alone and logged.
+import {posix} from 'node:path';
+import {WireError,clientPath,clientRelative,describe,fail,readBody,send} from './wire.mjs';
+
+export const WRITE_BODY_MAX=8*1024*1024;
+const WINDOW=512*1024;
+
+const MEDIA_TYPES=Object.freeze({
+  txt:'text/plain; charset=utf-8',md:'text/markdown; charset=utf-8',json:'application/json; charset=utf-8',js:'text/javascript; charset=utf-8',mjs:'text/javascript; charset=utf-8',
+  css:'text/css; charset=utf-8',html:'text/html; charset=utf-8',htm:'text/html; charset=utf-8',xml:'application/xml; charset=utf-8',csv:'text/csv; charset=utf-8',svg:'image/svg+xml',
+  png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',avif:'image/avif',ico:'image/x-icon',bmp:'image/bmp',
+  pdf:'application/pdf',zip:'application/zip',gz:'application/gzip',wasm:'application/wasm',
+  mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',woff:'font/woff',woff2:'font/woff2',ttf:'font/ttf',
+});
+export const mediaTypeOf=path=>MEDIA_TYPES[posix.extname(path).slice(1).toLowerCase()] ?? 'application/octet-stream';
+
+/** One `bytes=a-b` range of a file of `size` bytes, `'unsatisfiable'`, or undefined when the header names no usable range. */
+export function byteRange(header,size) {
+  const match=/^bytes=(\d*)-(\d*)$/.exec(String(header ?? '').trim());
+  if(!match || (match[1]==='' && match[2]==='')) return undefined;
+  let start,end;
+  if(match[1]==='') {
+    const suffix=Number(match[2]);
+    if(suffix===0) return 'unsatisfiable';
+    start=Math.max(0,size-suffix);end=size-1;
+  } else {
+    start=Number(match[1]);end=match[2]===''?size-1:Math.min(Number(match[2]),size-1);
+  }
+  if(start>=size || start>end) return 'unsatisfiable';
+  return {start,end};
+}
+
+/**
+ * Wrap the exact routes in `wrappers` (path → `original => handler`), now and whenever the Sidebar registers them.
+ * @returns a function that puts everything back
+ */
+export function interceptRoutes(webServer,wrappers,log=()=>{}) {
+  const patched=new Map();
+  const apply=route=>{
+    const make=route?.kind==='exact'?wrappers.get(route.path):undefined;
+    if(make===undefined || patched.has(route)) return route;
+    const original=route.handler;
+    try {
+      route.handler=make(original);
+      patched.set(route,original);
+    } catch(error) {log('wrap-failed',route.path,String(error?.message ?? error));}
+    return route;
+  };
+  const register=webServer.register;
+  webServer.register=function(route,...rest) {return register.call(this,apply(route),...rest);};
+  for(const route of webServer.exact?.values?.() ?? []) apply(route);
+  return ()=>{
+    delete webServer.register;
+    for(const [route,original] of patched) route.handler=original;
+    patched.clear();
+  };
+}
+
+const queryOf=req=>new URL(req.url ?? '/','http://dsh.internal').searchParams;
+
+export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
+  /** For a request whose query names a session in a host workspace: the session; otherwise undefined and the original answers. */
+  const hostSession=req=>{
+    const id=queryOf(req).get('sessionId');
+    return id===null?undefined:session(id);
+  };
+  /** Admit, require the method, then run `work`; whatever fails becomes the Sidebar's error envelope. */
+  const guarded=(method,work)=>async(req,res)=>{
+    const controller=new AbortController();
+    res.once?.('close',()=>controller.abort());
+    try {
+      if(!admit(req)) return fail(res,403,'forbidden','forbidden');
+      if(req.method!==method) return fail(res,405,'method-error','method not allowed');
+      await work(req,res,controller.signal);
+    } catch(failure) {
+      if(controller.signal.aborted) return;
+      const {status,code,message}=describe(failure);
+      log(req.url,code);
+      if(res.headersSent) {res.destroy?.();return;}
+      fail(res,status,code,message);
+    }
+  };
+  const wrap=(method,work)=>original=>(req,res)=>{
+    const current=hostSession(req);
+    if(current===undefined) return original(req,res);
+    return guarded(method,(request,response,signal)=>work(request,response,signal,current))(req,res);
+  };
+  const required=(params,name)=>{
+    const value=params.get(name);
+    if(value===null || value==='') throw new WireError('bad-request',`${name} is required`);
+    return value;
+  };
+
+  // The editor's save: the document is the body.
+  const write=wrap('POST',async(req,res,signal,current)=>{
+    const params=queryOf(req);
+    const path=clientRelative(current,required(params,'path'));
+    const raw=params.get('expectedMtimeMs'),parsed=raw===null?Number.NaN:Number(raw);
+    const body=await readBody(req,WRITE_BODY_MAX);
+    const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{})},{input:body,signal});
+    send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs}});
+  });
+
+  // Dropped or chosen files: streamed to a program on the host, which publishes the file only once every byte has arrived.
+  const upload=wrap('POST',async(req,res,signal,current)=>{
+    const params=queryOf(req),transfer=files(current.anchor);
+    const directory=clientRelative(current,required(params,'dir'));
+    const parts=required(params,'relativePath').split('/').filter(part=>part!=='' && part!=='.');
+    if(parts.length===0 || parts.includes('..')) throw new WireError('bad-request','relativePath is not usable');
+    const size=Number(req.headers['content-length']);
+    if(!Number.isSafeInteger(size) || size<0) throw new WireError('bad-request','a content-length is required');
+    const name=parts.pop();
+    // Folders the file sits in are made as needed (an existing one is fine).
+    let at=directory;
+    for(const part of parts) {
+      try {await transfer.operate({op:'mkdir',path:at,name:part},{signal});}
+      catch(failure) {if(failure.code!=='fs-conflict') throw failure;}
+      at=at===''?part:`${at}/${part}`;
+    }
+    const target=await transfer.openUpload({path:at,name,size,overwrite:false},signal);
+    try {
+      let offset=0;
+      for await (const chunk of req) {
+        const bytes=typeof chunk==='string'?Buffer.from(chunk):chunk;
+        for(let from=0;from<bytes.length;from+=WINDOW) {
+          const piece=bytes.subarray(from,from+WINDOW);
+          await target.write(offset,piece);
+          offset+=piece.length;
+        }
+      }
+      const done=await target.finish();
+      send(res,200,{ok:true,value:{path:clientPath(current,posix.join(at,name)),size:done.size}});
+    } catch(failure) {
+      target.abort();
+      throw failure;
+    }
+  });
+
+  // A file's bytes, with ranges, for images, media and downloads: read from the host a window at a time.
+  const file=wrap('GET',async(req,res,signal,current)=>{
+    const params=queryOf(req),transfer=files(current.anchor);
+    const rel=clientRelative(current,required(params,'path'));
+    const info=await transfer.operate({op:'stat',path:rel},{signal});
+    if(!info.isFile) throw new WireError('fs-error','not a file');
+    const type=mediaTypeOf(rel);
+    const headers={'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
+    if(type==='text/html; charset=utf-8' || type==='image/svg+xml') headers['content-security-policy']=type==='image/svg+xml'?"sandbox; object-src 'none'":"sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'";
+    if(params.get('download')==='1') headers['content-disposition']=`attachment; filename*=UTF-8''${encodeURIComponent(posix.basename(rel))}`;
+    const range=byteRange(req.headers.range,info.size);
+    if(range==='unsatisfiable') {res.writeHead(416,{...headers,'content-range':`bytes */${info.size}`});res.end();return;}
+    const start=range?.start ?? 0,end=range?.end ?? info.size-1,length=info.size===0?0:end-start+1;
+    res.writeHead(range?206:200,{...headers,'content-length':String(length),...(range?{'content-range':`bytes ${start}-${end}/${info.size}`}:{})});
+    let offset=start,version;
+    while(length>0 && offset<=end) {
+      if(signal.aborted) return;
+      const window=await transfer.download({path:rel,offset,length:Math.min(WINDOW,end-offset+1),version},signal);
+      version=window.version;
+      const bytes=Buffer.from(window.data,'base64');
+      if(bytes.length===0) break;
+      if(!res.write(bytes)) await new Promise(resolve=>{res.once('drain',resolve);res.once('close',resolve);});
+      offset+=bytes.length;
+    }
+    res.end();
+  });
+
+  return interceptRoutes(webServer,new Map([
+    ['/sidebar/write',write],
+    ['/sidebar/upload',upload],
+    ['/sidebar/file',file],
+  ]),log);
+}

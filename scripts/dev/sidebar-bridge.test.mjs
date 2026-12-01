@@ -11,11 +11,13 @@ import {execFileSync,spawnSync} from 'node:child_process';
 import {startDsh} from './dsh-process.mjs';
 import {REPO} from './test-env.mjs';
 import {HANDLERS,SESSION_METHODS,compileExclude,installSidebarBridge,relativeToWorkspace,statusEntry} from '../../packages/dsh-agent-studio/sidebar/bridge.mjs';
+import {clientPath,clientRelative} from '../../packages/dsh-agent-studio/sidebar/wire.mjs';
 
 // ---- fakes
 
 const ANCHOR='/central/anchors/ws-1/billing';
-const workspace={name:'billing',anchor_path:ANCHOR};
+const HOST='/hosts/a/billing';
+const workspace={name:'billing',anchor_path:ANCHOR,remote_root:HOST};
 const live={sessionId:'session-1',cwd:ANCHOR,anchor:ANCHOR,workspace};
 
 function harness({session=id=>id==='session-1'?live:undefined,admit=()=>true,original=()=>undefined,files={},git={}}={}) {
@@ -81,7 +83,7 @@ test('a session outside any host workspace goes to the Sidebar\'s own handler, w
 test('session.cwd names the workspace and does not reveal the central parent directory',async()=>{
   const h=harness();
   const res=await call(h,'session.cwd',{sessionId:'session-1'});
-  assert.deepEqual(res.body,{ok:true,value:{sessionId:'session-1',cwd:ANCHOR,root:'billing',parent:null}});
+  assert.deepEqual(res.body,{ok:true,value:{sessionId:'session-1',cwd:HOST,root:'billing',parent:null}},'the client is shown the host\'s directory');
 });
 
 test('a listing is one request to the host, directories flagged, paths in the namespace the client sends back',async()=>{
@@ -91,18 +93,18 @@ test('a listing is one request to the host, directories flagged, paths in the na
   const tree=await call(h,'fs.tree',{sessionId:'session-1'});
   assert.deepEqual(asked,['']);
   assert.deepEqual(tree.body.value,{path:ANCHOR,truncated:false,entries:[
-    {name:'src',path:`${ANCHOR}/src`,isDir:true,hidden:false,isSymlink:false,broken:false},
-    {name:'.git',path:`${ANCHOR}/.git`,isDir:true,hidden:true,isSymlink:false,broken:false},
-    {name:'link',path:`${ANCHOR}/link`,isDir:false,hidden:false,isSymlink:false,broken:false},
-    {name:'README.md',path:`${ANCHOR}/README.md`,isDir:false,hidden:false,isSymlink:false,broken:false},
-  ]});
+    {name:'src',path:`${HOST}/src`,isDir:true,hidden:false,isSymlink:false,broken:false},
+    {name:'.git',path:`${HOST}/.git`,isDir:true,hidden:true,isSymlink:false,broken:false},
+    {name:'link',path:`${HOST}/link`,isDir:false,hidden:false,isSymlink:false,broken:false},
+    {name:'README.md',path:`${HOST}/README.md`,isDir:false,hidden:false,isSymlink:false,broken:false},
+  ]},'entries carry the host\'s paths; the level echoes the path it was asked for');
   // Batch: absolute and relative paths, the exclude patterns, and a level that fails is reported in place.
   asked.length=0;
   const failing={list:async relative=>{asked.push(relative);if(relative==='broken') throw Object.assign(new Error('no such directory'),{code:'not-found'});return {entries:[{name:'node_modules',type:'directory'},{name:'a.js',type:'file'}],truncated:false};}};
-  const batch=await call(harness({files:failing}),'fs.trees',{sessionId:'session-1',paths:[ANCHOR,`${ANCHOR}/src`,'lib','broken'],exclude:['**/node_modules']});
-  assert.deepEqual(asked.sort(),['','broken','lib','src']);
+  const batch=await call(harness({files:failing}),'fs.trees',{sessionId:'session-1',paths:[ANCHOR,`${HOST}/src`,'lib','broken'],exclude:['**/node_modules']});
+  assert.deepEqual(asked.sort(),['','broken','lib','src'],'both namespaces and relative paths reach the same workspace');
   const levels=batch.body.value.levels;
-  assert.deepEqual(levels.map(level=>level.path),[ANCHOR,`${ANCHOR}/src`,`${ANCHOR}/lib`,'broken']);
+  assert.deepEqual(levels.map(level=>level.path),[ANCHOR,`${HOST}/src`,'lib','broken'],'each level echoes its question');
   assert.deepEqual(levels[0].entries.map(entry=>entry.name),['a.js'],'the excluded name is not listed');
   assert.deepEqual([levels[3].entries,levels[3].error],[[],'no such directory']);
   // Limits and refusals.
@@ -117,6 +119,13 @@ test('paths outside the workspace and the home shorthand are refused before anyt
   assert.equal(relativeToWorkspace(ANCHOR,ANCHOR,'a/./b'),'a/b');
   assert.equal(relativeToWorkspace(ANCHOR,`${ANCHOR}/src`,'x'),'src/x','relative to the session\'s own folder');
   for(const bad of ['/etc','/central/anchors/ws-1','../x',`${ANCHOR}/../x`,'~','~/x','a\0b']) assert.throws(()=>relativeToWorkspace(ANCHOR,ANCHOR,bad),{code:'bad-request'},bad);
+});
+
+test('the client\'s paths: the host\'s own and the session\'s are both accepted, and only paths inside the workspace',()=>{
+  for(const [input,expected] of [[HOST,''],[`${HOST}/src/a.js`,'src/a.js'],[`${HOST}/src/../b`,'b'],[ANCHOR,''],[`${ANCHOR}/src`,'src'],['src/x','src/x'],['.','']]) assert.equal(clientRelative(live,input),expected,input);
+  // A path that only looks like the host's directory is not inside it.
+  for(const bad of [`${HOST}-other/x`,'/hosts/a','/hosts/a/billing/../../b','/etc/passwd','~/x','../x',`${HOST}/\0`]) assert.throws(()=>clientRelative(live,bad),{code:'bad-request'},bad);
+  assert.equal(clientPath(live,'src/a.js'),`${HOST}/src/a.js`);assert.equal(clientPath(live,''),HOST);
 });
 
 test('exclude patterns: names, **/names and path patterns; junk is ignored',()=>{
@@ -147,7 +156,8 @@ test('git.status: branch, upstream, detached and the two-letter state of each pa
 
 test('a method that is not bridged yet says so, and a workspace that is down says to reconnect it',async()=>{
   const unbridged=SESSION_METHODS.filter(method=>!(method in HANDLERS));
-  assert.ok(unbridged.includes('git.push') && unbridged.includes('fs.read'));
+  assert.ok(unbridged.includes('git.push') && unbridged.includes('git.suggest-message') && unbridged.includes('archive.build'));
+  assert.equal(unbridged.includes('fs.read'),false,'reading a file is bridged');
   const h=harness();
   const res=await call(h,'git.push',{sessionId:'session-1'});
   assert.deepEqual([res.status,res.body.error.code,res.body.error.message],[503,'unavailable','git.push is not available for host workspaces yet']);
@@ -307,6 +317,32 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     await page.getByText('change main from the sidebar',{exact:true}).waitFor({timeout:30000});
     await page.getByText('src/main.js',{exact:true}).waitFor({state:'detached',timeout:30000}).catch(()=>{});
     assert.equal(await page.getByRole('button',{name:'Stage',exact:true}).count(),0,'nothing is left to stage');
+    // Files: open and edit a document, search, preview an image and upload a file; the host's files are what change.
+    await page.getByRole('tab',{name:/Files/}).first().click();
+    await page.getByText('README.md',{exact:true}).first().click();
+    await page.getByRole('button',{name:'Edit',exact:true}).click({timeout:15000});
+    await page.locator('.cm-content').first().click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('edited from the sidebar');
+    await page.getByRole('button',{name:'Save',exact:true}).click();
+    await expectEventually(()=>readFileSync(join(project,'README.md'),'utf8').endsWith('edited from the sidebar'),'the saved document is on the host');
+
+    await page.getByRole('tab',{name:/Files/}).first().click();
+    await page.getByPlaceholder(/Search files by name/).fill('main.js');
+    await page.getByText(join(project,'src/main.js'),{exact:true}).waitFor({timeout:30000});
+    assert.equal(await page.getByText(/state\/anchors/).count(),0,'results show the host\'s paths, not the central directory behind the workspace');
+    await page.getByPlaceholder(/Search files by name/).fill('');
+
+    writeFileSync(join(project,'pic.png'),Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==','base64'));
+    await page.getByRole('button',{name:'Refresh',exact:true}).first().click();
+    await page.getByText('pic.png',{exact:true}).first().click({timeout:30000});
+    await expectEventually(async()=>(await page.$$eval('img',images=>images.filter(image=>image.naturalWidth>0).length))>0,'the image\'s bytes arrived from the host and decode');
+
+    await page.getByRole('tab',{name:/Files/}).first().click();
+    const chooser=page.waitForEvent('filechooser',{timeout:15000});
+    await page.getByRole('button',{name:'Upload files'}).first().click();
+    await (await chooser).setFiles({name:'uploaded.txt',mimeType:'text/plain',buffer:Buffer.from('from the browser\n')});
+    await expectEventually(()=>existsSync(join(project,'uploaded.txt')) && readFileSync(join(project,'uploaded.txt'),'utf8')==='from the browser\n','the uploaded file is on the host');
     assert.ok(calls.includes('git.status') && calls.some(call=>call.startsWith('fs.trees')),`the page asked the Sidebar's routes (${[...new Set(calls)].join(', ')})`);
     assert.deepEqual(problems,[],'the page raised no errors');
   } finally {
@@ -323,3 +359,181 @@ async function expectEventually(check,message,timeoutMs=30000) {
   while(Date.now()<deadline) {if(await check()) return;await new Promise(resolve=>setTimeout(resolve,150));}
   assert.fail(message);
 }
+
+// ---- the raw routes (save, upload, file bytes) and the wrapping that puts them in front of the Sidebar's own
+
+import {byteRange,installRawRoutes,interceptRoutes,mediaTypeOf} from '../../packages/dsh-agent-studio/sidebar/raw-routes.mjs';
+
+function rawRequest(url,{method='POST',body=[],headers={}}={}) {
+  const chunks=body.map(piece=>Buffer.isBuffer(piece)?piece:Buffer.from(piece));
+  let read=false;
+  return {url,method,headers,get consumed() {return read;},[Symbol.asyncIterator]:async function*(){read=true;for(const chunk of chunks) yield chunk;}};
+}
+function rawResponse() {
+  const out={status:undefined,headers:undefined,chunks:[],ended:false,headersSent:false,
+    writeHead(status,headers){out.status=status;out.headers=headers;out.headersSent=true;},
+    write(bytes){out.chunks.push(Buffer.from(bytes));return true;},
+    end(text){if(text!==undefined) out.chunks.push(Buffer.from(text));out.ended=true;},
+    once(){},destroy(){out.destroyed=true;},
+    get text(){return Buffer.concat(out.chunks).toString('utf8');},
+    get json(){return JSON.parse(Buffer.concat(out.chunks).toString('utf8'));},
+  };
+  return out;
+}
+/** A web server with the Sidebar's three raw routes registered, and the bridge's raw routes installed over it. */
+function rawHarness({files={},admit=()=>true,session=id=>id==='session-1'?live:undefined,before=true}={}) {
+  const exact=new Map();
+  const webServer={exact,register(route){if(exact.has(route.path)) throw new Error(`duplicate ${route.path}`);exact.set(route.path,route);return ()=>exact.delete(route.path);}};
+  const calls=[];
+  const original=name=>async(req,res)=>{calls.push(name);res.writeHead(200,{});res.end(`the Sidebar's own ${name}`);};
+  const register=()=>{for(const path of ['/sidebar/write','/sidebar/upload','/sidebar/file','/sidebar/html']) webServer.register({kind:'exact',path,handler:original(path)});};
+  if(before) register();
+  const dispose=installRawRoutes({webServer,admit,session,files:()=>files});
+  if(!before) register();
+  const handle=(path,req)=>{const res=rawResponse();return Promise.resolve(exact.get(path).handler(req,res)).then(()=>res);};
+  return {webServer,exact,calls,dispose,handle};
+}
+const sid='sessionId=session-1';
+
+test('wrapping: routes registered before and after are wrapped once, untouched ones are left alone, and everything is put back',async()=>{
+  for(const before of [true,false]) {
+    const h=rawHarness({before});
+    const own=await h.handle('/sidebar/html',rawRequest(`/sidebar/html?${sid}`,{method:'GET'}));
+    assert.equal(own.text,"the Sidebar's own /sidebar/html",'a route that is not ours is not touched');
+    const local=await h.handle('/sidebar/file',rawRequest('/sidebar/file?sessionId=other&path=x',{method:'GET'}));
+    assert.equal(local.text,"the Sidebar's own /sidebar/file");assert.deepEqual(h.calls,['/sidebar/html','/sidebar/file']);
+    h.dispose();
+    assert.equal(Object.hasOwn(h.webServer,'register'),false,'the web server\'s own register is back');
+    const restored=await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a`,{body:['x']}));
+    assert.equal(restored.text,"the Sidebar's own /sidebar/write",'the original handler is back');
+  }
+  // A route record that cannot be changed is left alone, and said so.
+  const exact=new Map([['/sidebar/write',Object.freeze({kind:'exact',path:'/sidebar/write',handler:()=>{}})]]);
+  const logged=[];
+  const dispose=interceptRoutes({exact,register(){}},new Map([['/sidebar/write',original=>original]]),(...args)=>logged.push(args));
+  assert.equal(logged[0][0],'wrap-failed');dispose();
+});
+
+test('save: a host session\'s document goes to the host with its baseline; a local session reaches the Sidebar untouched',async()=>{
+  const seen=[];
+  const files={operate:async(operation,options)=>{seen.push([operation,options.input?.toString('utf8')]);return {mtimeMs:42};}};
+  const h=rawHarness({files});
+  const saved=await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=${encodeURIComponent(`${ANCHOR}/src/a.js`)}&expectedMtimeMs=7`,{body:['let ','a\n']}));
+  assert.deepEqual(saved.json,{ok:true,value:{ok:true,mtimeMs:42}});
+  assert.deepEqual(seen,[[{op:'write',path:'src/a.js',maxBytes:8*1024*1024,expectedMtimeMs:7},'let a\n']]);
+  await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=n.txt`,{body:['x']}));
+  assert.equal('expectedMtimeMs' in seen[1][0],false,'no baseline: a new file');
+  const local=rawRequest('/sidebar/write?sessionId=local&path=a',{body:['x']});
+  assert.equal((await h.handle('/sidebar/write',local)).text,"the Sidebar's own /sidebar/write");
+  assert.equal(local.consumed,false,'the body was never read for a session that is not ours');
+  // Refusals.
+  assert.equal((await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a`,{method:'GET'}))).status,405);
+  assert.equal((await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}`))).status,400,'a path is required');
+  assert.equal((await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=/etc/passwd`))).status,400);
+  assert.equal((await rawHarness({files,admit:()=>false}).handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a`))).status,403);
+  const conflict=await rawHarness({files:{operate:async()=>{throw Object.assign(new Error('the file changed on the host since it was opened'),{code:'fs-conflict'});}}}).handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a&expectedMtimeMs=1`,{body:['x']}));
+  assert.deepEqual([conflict.status,conflict.json.error.code],[409,'fs-conflict']);
+  const big=await h.handle('/sidebar/write',rawRequest(`/sidebar/write?${sid}&path=a`,{body:[Buffer.alloc(8*1024*1024+1)]}));
+  assert.deepEqual([big.status,big.json.error.code],[413,'too-large']);
+});
+
+test('upload: streamed in windows to a host program, folders made as needed, nothing published when it fails',async()=>{
+  const log=[];
+  const files={
+    operate:async operation=>{log.push(['operate',operation]);if(operation.name==='exists') throw Object.assign(new Error('exists'),{code:'fs-conflict'});return {path:operation.name};},
+    openUpload:async request=>{
+      log.push(['open',request]);
+      return {writes:[],async write(offset,bytes){this.writes.push([offset,bytes.length]);log.push(['write',offset,bytes.length]);},async finish(){log.push(['finish']);return {size:3*512*1024+5};},abort(){log.push(['abort']);}};
+    },
+  };
+  const h=rawHarness({files});
+  const big=Buffer.alloc(3*512*1024+5,1);
+  const res=await h.handle('/sidebar/upload',rawRequest(`/sidebar/upload?${sid}&dir=${encodeURIComponent(`${ANCHOR}/up`)}&relativePath=${encodeURIComponent('exists/sub/file.bin')}`,{body:[big.subarray(0,700000),big.subarray(700000)],headers:{'content-length':String(big.length)}}));
+  assert.deepEqual(res.json,{ok:true,value:{path:`${HOST}/up/exists/sub/file.bin`,size:big.length}});
+  assert.deepEqual(log.filter(entry=>entry[0]==='operate').map(entry=>[entry[1].op,entry[1].path,entry[1].name]),[['mkdir','up','exists'],['mkdir','up/exists','sub']],'an existing folder is fine');
+  assert.deepEqual(log.find(entry=>entry[0]==='open')[1],{path:'up/exists/sub',name:'file.bin',size:big.length,overwrite:false});
+  const writes=log.filter(entry=>entry[0]==='write');
+  assert.ok(writes.every(entry=>entry[2]<=512*1024),'no window is larger than the program accepts');
+  assert.deepEqual(writes.map(entry=>entry[1]),writes.map((_,index)=>writes.slice(0,index).reduce((sum,entry)=>sum+entry[2],0)),'in order, each where the last ended');
+  assert.equal(writes.reduce((sum,entry)=>sum+entry[2],0),big.length);
+  // Refusals before anything is opened.
+  for(const [query,headers,status] of [['relativePath=a%2F..%2Fb',{'content-length':'1'},400],['relativePath=ok.txt',{},400],['dir=x',{'content-length':'1'},400]]) {
+    const refusedUpload=await h.handle('/sidebar/upload',rawRequest(`/sidebar/upload?${sid}&${query.includes('dir=')?'':`dir=${encodeURIComponent(ANCHOR)}&`}${query}`,{body:['x'],headers}));
+    assert.equal(refusedUpload.status,status,query);
+  }
+  // A failure mid-way aborts the program, so nothing is published.
+  log.length=0;
+  const failing={operate:async()=>({}),openUpload:async()=>({write:async()=>{throw Object.assign(new Error('no space'),{code:'no-space'});},finish:async()=>({}),abort(){log.push(['abort']);}})};
+  const broken=await rawHarness({files:failing}).handle('/sidebar/upload',rawRequest(`/sidebar/upload?${sid}&dir=${encodeURIComponent(ANCHOR)}&relativePath=a.txt`,{body:['abc'],headers:{'content-length':'3'}}));
+  assert.deepEqual([broken.status,broken.json.error.code],[400,'fs-error']);assert.deepEqual(log,[['abort']]);
+});
+
+test('file bytes: windows from the host, ranges, media types, downloads, and a clear refusal for a folder',async()=>{
+  const content=Buffer.from('0123456789'.repeat(60000));  // 600000 bytes: more than one window
+  const asked=[];
+  const files={
+    operate:async operation=>{if(operation.op!=='stat') throw new Error('unexpected');return operation.path==='dir'?{isFile:false,size:0}:operation.path==='empty.txt'?{isFile:true,size:0}:{isFile:true,size:content.length};},
+    download:async({path,offset,length,version})=>{asked.push([offset,length,version]);const bytes=content.subarray(offset,offset+length);return {data:bytes.toString('base64'),version:{v:1},length:bytes.length};},
+  };
+  const h=rawHarness({files});
+  const whole=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=${encodeURIComponent(`${ANCHOR}/pic.png`)}`,{method:'GET'}));
+  assert.deepEqual([whole.status,whole.headers['content-type'],whole.headers['content-length'],whole.headers['accept-ranges']],[200,'image/png',String(content.length),'bytes']);
+  assert.ok(Buffer.concat(whole.chunks).equals(content),'every byte, in order');
+  assert.deepEqual(asked.map(entry=>entry[0]),[0,512*1024]);assert.deepEqual(asked[1][2],{v:1},'the version of the first window pins the rest');
+  asked.length=0;
+  const part=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=a.txt`,{method:'GET',headers:{range:'bytes=10-19'}}));
+  assert.deepEqual([part.status,part.headers['content-range'],part.headers['content-length'],part.text],[206,`bytes 10-19/${content.length}`,'10','0123456789']);
+  assert.deepEqual(asked.map(entry=>[entry[0],entry[1]]),[[10,10]],'only the window asked for');
+  assert.equal((await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=a.txt`,{method:'GET',headers:{range:`bytes=${content.length}-`}}))).status,416);
+  const download=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=${encodeURIComponent('my doc.txt')}&download=1`,{method:'GET',headers:{range:'bytes=0-0'}}));
+  assert.match(download.headers['content-disposition'],/^attachment; filename\*=UTF-8''my%20doc\.txt$/);
+  const page=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=index.html`,{method:'GET',headers:{range:'bytes=0-0'}}));
+  assert.match(page.headers['content-security-policy'],/^sandbox/,'a page from a host is never given the application\'s origin');
+  const empty=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=empty.txt`,{method:'GET'}));
+  assert.deepEqual([empty.status,empty.headers['content-length'],empty.ended],[200,'0',true]);
+  const folder=await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=dir`,{method:'GET'}));
+  assert.deepEqual([folder.status,folder.json.error.code],[400,'fs-error']);
+  assert.equal((await h.handle('/sidebar/file',rawRequest(`/sidebar/file?${sid}&path=a`,{method:'POST'}))).status,405);
+});
+
+test('byte ranges and media types',()=>{
+  assert.deepEqual(byteRange('bytes=0-9',100),{start:0,end:9});
+  assert.deepEqual(byteRange('bytes=90-',100),{start:90,end:99});
+  assert.deepEqual(byteRange('bytes=-10',100),{start:90,end:99},'the last ten bytes');
+  assert.deepEqual(byteRange('bytes=5-500',100),{start:5,end:99});
+  for(const bad of ['bytes=100-','bytes=-0','bytes=9-2']) assert.equal(byteRange(bad,100),'unsatisfiable',bad);
+  for(const none of [undefined,'','items=0-1','bytes=a-b','bytes=-','bytes=0-1,5-6']) assert.equal(byteRange(none,100),undefined,String(none));
+  assert.deepEqual(['a.PNG','b.md','c.unknown','d','e.svg'].map(mediaTypeOf),['image/png','text/markdown; charset=utf-8','application/octet-stream','application/octet-stream','image/svg+xml']);
+});
+
+test('file API: reads, search, rename, create and remove answer in the client\'s paths and codes',async()=>{
+  const seen=[];
+  const files={operate:async(operation)=>{seen.push(operation);
+    if(operation.op==='read') return {kind:'text',content:'hi',size:2,mtimeMs:5};
+    if(operation.op==='search') return {matches:['src/a.js','src'],dirs:['src'],truncated:false};
+    if(operation.op==='rename'||operation.op==='mkdir'||operation.op==='createFile'||operation.op==='remove') return {path:operation.op==='rename'?'src/renamed.js':operation.path===''?operation.name:`${operation.path}/${operation.name ?? ''}`.replace(/\/$/,'')};
+    return {};}};
+  const h=harness({files});
+  const id='session-1';
+  assert.deepEqual((await call(h,'fs.read',{sessionId:id,path:`${ANCHOR}/a.txt`})).body.value,{kind:'text',content:'hi',size:2,mtimeMs:5});
+  assert.deepEqual(seen[0],{op:'read',path:'a.txt',maxEditable:5*1024*1024,head:4096,lineProbe:64*1024,maxLine:20000});
+  await call(h,'fs.readPage',{sessionId:id,path:'big.log',offset:300});
+  assert.deepEqual(seen[1],{op:'readPage',path:'big.log',offset:300,pageBytes:128*1024});
+  assert.equal((await call(h,'fs.read',{sessionId:id,path:''})).status,400,'a path is required');
+  const found=(await call(h,'fs.search',{sessionId:id,query:'a',exclude:['**/node_modules','.git','build/out']})).body.value;
+  assert.deepEqual(found,{matches:[`${HOST}/src/a.js`,`${HOST}/src`],dirs:[`${HOST}/src`],truncated:false},'results are the host\'s paths');
+  assert.deepEqual(seen.at(-1).exclude,{names:['^node_modules$','^\\.git$'],paths:['^build\\/out$']});
+  await call(h,'fs.search',{sessionId:id,query:`${HOST}/src`});assert.equal(seen.at(-1).query,'src/','a query naming a place in the workspace searches by path below it');
+  await call(h,'fs.search',{sessionId:id,query:`${ANCHOR}/src`});assert.equal(seen.at(-1).query,'src/');
+  assert.deepEqual((await call(h,'fs.search',{sessionId:id,query:'/etc'})).body.value,{matches:[],dirs:[],truncated:false});
+  assert.deepEqual((await call(h,'fs.rename',{sessionId:id,path:`${HOST}/src/a.js`,name:'renamed.js'})).body.value,{path:`${HOST}/src/renamed.js`});
+  assert.deepEqual((await call(h,'fs.mkdir',{sessionId:id,path:`${ANCHOR}/src`,name:'made'})).body.value,{path:`${HOST}/src/made`});
+  await call(h,'fs.createFile',{sessionId:id,path:ANCHOR,name:'new.txt'});assert.deepEqual(seen.at(-1),{op:'createFile',path:'',name:'new.txt'},'the root row is the workspace root');
+  assert.deepEqual((await call(h,'fs.remove',{sessionId:id,path:`${HOST}/old`})).body.value,{path:`${HOST}/old`});
+  // The host program's refusals keep the Sidebar's codes.
+  for(const [code,status,wire] of [['fs-conflict',409,'fs-conflict'],['not-found',404,'not-found'],['fs-directory',400,'fs-directory'],['outside-workspace',400,'bad-request'],['permission-denied',400,'fs-error'],['too-large',413,'too-large']]) {
+    const res=await call(harness({files:{operate:async()=>{throw Object.assign(new Error(`host said ${code}`),{code});}}}),'fs.read',{sessionId:id,path:'a'});
+    assert.deepEqual([res.status,res.body.error.code],[status,wire],code);
+  }
+  assert.equal(SESSION_METHODS.includes('archive.build'),true);
+});
