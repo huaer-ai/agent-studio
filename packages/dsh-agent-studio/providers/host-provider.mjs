@@ -1,5 +1,5 @@
 // `host` environment provider (ADR-02, FR-02, FR-03): registered machines
-// reached over SSH; persistence is the `hosts` table (schema >= 14).
+// reached over Reverse WebSocket Go Host Daemon (primary) or SSH (fallback).
 import { posix } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { EnvironmentState, HostArch, HostState, StudioError, now, requireThat } from '../store.mjs';
@@ -16,53 +16,17 @@ import {
   readHostResources,
 } from '../hosts/ssh-host.mjs';
 import { openDaemonEnvironment } from '../hosts/daemon-environment.mjs';
+import {
+  HOST_NAME,
+  HOST_TAG,
+  detectArch,
+  hostView,
+  isReverseWs,
+  mergeDaemonTools,
+  normalizeTags,
+} from './host-view.mjs';
 
-export const HOST_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
-export const HOST_TAG = /^[a-z0-9][a-z0-9_.:-]{0,31}$/;
-const MAX_TAGS = 32;
-
-function normalizeTags(tags) {
-  requireThat(Array.isArray(tags) && tags.length <= MAX_TAGS, 'invalid-host-tags');
-  for (const tag of tags) requireThat(typeof tag === 'string' && HOST_TAG.test(tag), 'invalid-host-tag', `invalid tag: ${String(tag)}`);
-  return [...new Set(tags)].sort();
-}
-
-function detectArch(platform) {
-  const raw = String(platform ?? '').toLowerCase();
-  if (!raw.includes('linux')) return null;
-  if (raw.includes('x86_64') || raw.includes('amd64')) return HostArch.amd64;
-  if (raw.includes('aarch64') || raw.includes('arm64')) return HostArch.arm64;
-  return null;
-}
-
-// The schema's transport CHECK only admits 'ssh' (store.mjs is kernel-locked), so a Reverse-WebSocket host is flagged in tools_json.
-export const isReverseWs = row => { try { return JSON.parse(row.tools_json ?? '{}').reverse_ws === true; } catch { return false; } };
-
-function view(row) {
-  if (!row) return row;
-  return {
-    host_id: row.host_id,
-    name: row.name,
-    transport: isReverseWs(row) ? 'daemon' : row.transport,
-    alias: row.alias,
-    tags: JSON.parse(row.tags_json),
-    state: row.state,
-    generation: row.generation,
-    identity: row.identity,
-    hostname: row.hostname,
-    platform: row.platform,
-    arch: row.arch ?? null,
-    daemon_sha256: row.daemon_sha256 ?? null,
-    docker_ready: row.docker_ready === 1,
-    managed_config_dir: row.managed_config_dir ?? null,
-    helper: { version: row.helper_version, path: row.helper_path, sha256: row.helper_sha256 },
-    node: { path: row.node_path, version: row.node_version },
-    tools: JSON.parse(row.tools_json),
-    error_code: row.error_code,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
+export { HOST_NAME, HOST_TAG, isReverseWs };
 
 export class HostProvider {
   constructor({
@@ -74,11 +38,13 @@ export class HostProvider {
     identity = readHostIdentity,
     resources = readHostResources,
     getDaemon = () => undefined,
+    applyPatchHunks,
     residentSearch = true,
     clock = () => new Date(),
   }) {
     this.resourcesImpl = resources;
     this.getDaemon = getDaemon;
+    this.applyPatchHunks = applyPatchHunks;
     this.clock = clock;
     this.store = store;
     this.modules = modules;
@@ -94,7 +60,7 @@ export class HostProvider {
   }
 
   onEvent(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  emit(event) { for (const listener of this.listeners) { try { listener(event); } catch { /* listeners cannot break the provider */ } } }
+  emit(event) { for (const listener of this.listeners) { try { listener(event); } catch (err) { console.warn('host event listener error', err?.message ?? err); } } }
   localDigest() { return this.digest ??= localHelperDigest(this.modules); }
 
   row(principal, host_id) {
@@ -104,14 +70,14 @@ export class HostProvider {
   }
 
   get(principal, host_id) {
-    const host = view(this.row(principal, host_id));
+    const host = hostView(this.row(principal, host_id));
     return { ...host, daemon_online: Boolean(this.getDaemon(host.host_id)) };
   }
 
   list(principal, { tags = [] } = {}) {
     const wanted = normalizeTags(tags);
     return this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND state!=? ORDER BY name').all(principal, HostState.removed)
-      .map(view)
+      .map(hostView)
       .filter(host => wanted.every(tag => host.tags.includes(tag)))
       .map(host => ({
         ...host,
@@ -233,12 +199,24 @@ export class HostProvider {
       const daemon = this.getDaemon(host_id);
       requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
       const info = await daemon.info();
+      const liveId = typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : row.identity;
+      const changed = row.identity !== null && liveId !== null && row.identity !== liveId;
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
+      const mergedTools = mergeDaemonTools(row.tools_json, info.tools);
+      const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
       this.store.transaction(() => {
-        this.store.db.prepare('UPDATE hosts SET state=?,arch=?,docker_ready=?,managed_config_dir=?,error_code=NULL,updated_at=? WHERE host_id=?')
-          .run(HostState.ready, arch ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? row.managed_config_dir, now(), host_id);
-        this.store.audit(principal, 'host.refresh', host_id, HostState.ready, { transport: 'daemon', arch, docker_ready: Boolean(info.docker?.available) });
+        this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
+          docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
+          .run(HostState.ready, changed ? 1 : 0, liveId, nextHost, arch ?? null,
+            info.docker?.available ? 1 : 0, info.managed_config_dir ?? row.managed_config_dir, JSON.stringify(mergedTools), now(), host_id);
+        this.store.audit(principal, 'host.refresh', host_id, changed ? 'identity-changed' : HostState.ready, {
+          transport: 'daemon', identity: liveId, arch, docker_ready: Boolean(info.docker?.available),
+        });
       });
+      if (changed) {
+        await this.closeHost(host_id);
+        this.emit({ type: 'generation', host_id, generation: row.generation + 1 });
+      }
       return this.get(principal, host_id);
     }
     const pinned = executables ?? JSON.parse(row.tools_json).pinned ?? {};
@@ -263,25 +241,14 @@ export class HostProvider {
    * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
    */
   async registerBootstrapped(principal, {
-    name,
-    alias,
-    tags = [],
-    identity,
-    hostname,
-    platform,
-    arch,
-    daemon_sha256,
-    docker_ready = false,
-    managed_config_dir = null,
-    node_path = null,
-    node_version = null,
-    tools = {},
+    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256,
+    docker_ready = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
   }) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
     const normalized = normalizeTags(tags);
-    tools = { ...tools, reverse_ws: true };
+    const storedTools = { ...tools, reverse_ws: true };
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
     const at = now();
@@ -296,7 +263,7 @@ export class HostProvider {
         this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
           daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(alias, JSON.stringify(normalized), HostState.ready, nextGen, identity, hostname ?? null, platform ?? null, arch ?? null,
-            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(tools), at, host_id);
+            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, host_id);
         this.store.audit(principal, 'host.bootstrap', host_id, changed ? 'identity-changed' : HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       } else {
         host_id = `host-${randomUUID()}`;
@@ -304,7 +271,7 @@ export class HostProvider {
           daemon_sha256,docker_ready,managed_config_dir,node_path,node_version,tools_json,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
           .run(host_id, principal, name, 'ssh', alias, JSON.stringify(normalized), HostState.ready, 1, identity, hostname ?? null, platform ?? null, arch ?? null,
-            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(tools), at, at);
+            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, at);
         this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       }
     });
@@ -356,7 +323,10 @@ export class HostProvider {
       const daemon = this.getDaemon(host_id);
       if (isReverseWs(row)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
-        const opened = openDaemonEnvironment({ daemon, host_id, root, key, generation: row.generation, container_id });
+        const opened = openDaemonEnvironment({
+          daemon, host_id, root, key, generation: row.generation, container_id,
+          applyPatchHunks: this.applyPatchHunks,
+        });
         const environment = {
           ...opened,
           node: undefined,
@@ -394,19 +364,11 @@ export class HostProvider {
           })
         : undefined;
       const environment = {
-        key,
-        host_id,
-        generation: row.generation,
-        root,
-        isolation: 'none',
-        fs: opened.fs,
-        subprocess: opened.subprocess,
-        sandbox: opened.sandbox,
-        search,
+        key, host_id, generation: row.generation, root, isolation: 'none',
+        fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search,
         node: row.node_path ?? undefined,
         executables: executablesFromTools(JSON.parse(row.tools_json)),
-        connection: opened.connection,
-        lost: opened.lost,
+        connection: opened.connection, lost: opened.lost,
         close: async () => { this.environments.delete(key); search?.close(); await opened.close(); },
       };
       this.environments.set(key, environment);
@@ -425,14 +387,9 @@ export class HostProvider {
   attach(router, sessionId, environment, { anchor, env } = {}) {
     router.bind(sessionId, {
       key: `${environment.key}#${environment.generation}`,
-      root: environment.root,
-      anchor,
-      env,
-      fs: environment.fs,
-      subprocess: environment.subprocess,
-      sandbox: environment.sandbox,
-      search: environment.search,
-      executables: environment.executables,
+      root: environment.root, anchor, env,
+      fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
+      search: environment.search, executables: environment.executables,
     });
     environment.search?.warm();
     environment.lost.then(error => router.suspend(sessionId, error.code));

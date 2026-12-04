@@ -241,7 +241,7 @@ After=network-online.target
 [Service]
 Environment="PATH=$PATH"
 \${DOCKER_HOST:+Environment="DOCKER_HOST=$DOCKER_HOST"}
-ExecStart=$BIN_PATH --state-dir $STATE_DIR --listen-uds $SOCK_PATH --connect-url $WS_URL --host-id $HOST_ID --token-file $TOKEN_FILE
+ExecStart="$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"
 Restart=always
 RestartSec=2
 
@@ -260,7 +260,7 @@ fi
 
 for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
 [ -S "$SOCK_PATH" ] || { echo "Go Host Daemon socket did not appear at $SOCK_PATH" >&2; exit 1; }
-echo "==> Done! Host $HOST_NAME ($HOST_ID) connected via zero-SSH Reverse WebSocket ($WS_URL)"
+echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse WebSocket -> $WS_URL"
 `;
   }
 
@@ -293,13 +293,16 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) connected via zero-SSH Reverse WebSoc
     const alias = entry.alias ?? fallbackAlias;
 
     const rawTools = payload.tools && typeof payload.tools === 'object' ? payload.tools : {};
+    const absTool = key => (typeof rawTools[key] === 'string' && rawTools[key].startsWith('/') && !/[\0\r\n]/.test(rawTools[key])
+      ? { [key]: rawTools[key].slice(0, 1024) }
+      : {});
     const tools = {
-      ...(typeof rawTools.rg === 'string' && rawTools.rg.startsWith('/') ? { rg: rawTools.rg.slice(0, 1024) } : {}),
-      ...(typeof rawTools.git === 'string' && rawTools.git.startsWith('/') ? { git: rawTools.git.slice(0, 1024) } : {}),
-      ...(rawTools.claude ? { claude: String(rawTools.claude) } : {}),
-      ...(rawTools.codex ? { codex: String(rawTools.codex) } : {}),
-      ...(rawTools.agy ? { agy: String(rawTools.agy) } : {}),
-      ...(rawTools.opencode ? { opencode: String(rawTools.opencode) } : {}),
+      ...absTool('rg'),
+      ...absTool('git'),
+      ...absTool('claude'),
+      ...absTool('codex'),
+      ...absTool('agy'),
+      ...absTool('opencode'),
     };
 
     const host = await this.hosts.registerBootstrapped(entry.principal, {
@@ -320,7 +323,6 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) connected via zero-SSH Reverse WebSoc
 
     if (entry.profile_id && this.profiles) {
       await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
-      await this.syncBoundHosts([host.host_id], { reconnect: false });
     }
     const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
     const ws_url = wsUrlFromOrigin(entry.origin);

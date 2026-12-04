@@ -4,6 +4,8 @@ package rpc
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -31,8 +33,13 @@ type Server struct {
 	initMu     sync.Mutex
 }
 
-// ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions without killing AgentRuns (I11).
+// ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions & unfinished uploads without killing AgentRuns (I11).
 func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error {
+	var idBytes [8]byte
+	_, _ = rand.Read(idBytes[:])
+	connID := hex.EncodeToString(idBytes[:])
+	defer s.uploadManager().AbortOwner(connID)
+
 	var writeMu sync.Mutex
 	send := func(v any) {
 		raw, err := json.Marshal(v)
@@ -74,7 +81,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			send(proto.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &proto.RPCError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		result, rpcErr := s.dispatch(ctx, req, func(ev proto.AgentEvent) {
+		result, rpcErr := s.dispatch(ctx, connID, req, func(ev proto.AgentEvent) {
 			send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
 		}, func(ev hostexec.Event) {
 			send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
@@ -93,19 +100,23 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	return sc.Err()
 }
 
-func (s *Server) dispatch(ctx context.Context, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {
-	if handled, res, rpcErr := s.dispatchDataPlane(req, emitExec); handled {
+func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {
+	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec); handled {
 		return res, rpcErr
 	}
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH
+		identity, shortHost := hostfs.MachineIdentity()
 		return proto.DaemonInfoResult{
 			Version:          proto.DaemonVersion,
 			ProtocolVersion:  proto.ProtocolVersion,
 			OS:               runtime.GOOS,
 			Arch:             arch,
 			PID:              os.Getpid(),
+			Identity:         identity,
+			Hostname:         shortHost,
+			Tools:            hostfs.ProbeTools(),
 			Docker:           s.Sandbox.Probe(ctx),
 			ManagedConfigDir: s.Syncer.ManagedDir(),
 			EgressSocket:     s.Gateway.Status().SocketPath,

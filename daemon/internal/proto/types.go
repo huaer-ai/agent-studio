@@ -92,14 +92,17 @@ type DockerInfo struct {
 
 // DaemonInfoResult is the response of daemon.info.
 type DaemonInfoResult struct {
-	Version          string     `json:"version"`
-	ProtocolVersion  string     `json:"protocol_version"`
-	OS               string     `json:"os"`
-	Arch             string     `json:"arch"`
-	PID              int        `json:"pid"`
-	Docker           DockerInfo `json:"docker"`
-	ManagedConfigDir string     `json:"managed_config_dir"`
-	EgressSocket     string     `json:"egress_socket"`
+	Version          string            `json:"version"`
+	ProtocolVersion  string            `json:"protocol_version"`
+	OS               string            `json:"os"`
+	Arch             string            `json:"arch"`
+	PID              int               `json:"pid"`
+	Identity         string            `json:"identity,omitempty"`
+	Hostname         string            `json:"hostname,omitempty"`
+	Tools            map[string]string `json:"tools,omitempty"`
+	Docker           DockerInfo        `json:"docker"`
+	ManagedConfigDir string            `json:"managed_config_dir"`
+	EgressSocket     string            `json:"egress_socket"`
 }
 
 // EgressRule defines one container-external egress routing rule.

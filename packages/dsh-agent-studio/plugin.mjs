@@ -23,6 +23,7 @@ import { ProfileService, BACKEND_PROTOCOLS } from './profiles/profile-service.mj
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
+import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 
 export const name = 'agent-studio';
 export const inject = [
@@ -47,7 +48,11 @@ export async function apply(ctx, config = {}) {
   for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
-  const hosts = new HostProvider({ store, modules, residentSearch: config.residentSearch !== false, getDaemon: id => daemons?.getClient(id) });
+  const hosts = new HostProvider({
+    store, modules, residentSearch: config.residentSearch !== false,
+    getDaemon: id => daemons?.getClient(id),
+    applyPatchHunks: applyHunks,
+  });
   const router = new SessionRouter();
   let credentialProvider;
   let workspaces;
@@ -80,6 +85,10 @@ export async function apply(ctx, config = {}) {
     onHostOnline: async host_id => {
       await syncBoundHosts([host_id], { reconnect: false });
       await workspaces?.reconnectSuspendedOnHost(host_id);
+    },
+    onIdentityMismatch: async (host_id, generation) => {
+      await hosts.closeHost(host_id);
+      hosts.emit({ type: 'generation', host_id, generation });
     },
   });
 

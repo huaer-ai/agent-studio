@@ -1,23 +1,68 @@
 // Zero-SSH, zero-Node dsh environment backed directly by Go Host Daemon RPC (Reverse WebSocket / UDS).
-// Implements dsh FileSystem, SubprocessRuntime (incl. collected bounded output & terminal), and SandboxProvider.
+// Implements dsh FileSystem (incl. patchText), SubprocessRuntime (incl. Docker /workspace cwd mapping), and SandboxProvider.
 import { posix } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { StudioError } from '../store.mjs';
 
-function makeFsError(err, signal) {
+function makeFsError(err, signal, explicitCode) {
   if (signal?.aborted) {
     const e = new Error(err?.message ?? 'operation aborted', { cause: err });
     e.name = 'FsError';
     e.code = 'FS_ABORTED';
     return e;
   }
-  const code = typeof err?.fsCode === 'string' && err.fsCode.startsWith('FS_') ? err.fsCode : 'FS_IO_ERROR';
+  const code = explicitCode ?? (typeof err?.fsCode === 'string' && err.fsCode.startsWith('FS_') ? err.fsCode : 'FS_IO_ERROR');
   const e = new Error(err?.message ?? String(err), { cause: err });
   e.name = 'FsError';
   e.code = code;
   return e;
+}
+
+/** Map a host workspace cwd into the Docker sandbox's /workspace mount (P0 #1). */
+export function translateContainerCwd(hostRoot, cwd) {
+  if (!cwd) return '/workspace';
+  const cleanRoot = posix.normalize(hostRoot || '/');
+  const cleanCwd = posix.normalize(cwd);
+  if (cleanCwd === '/workspace' || cleanCwd.startsWith('/workspace/')) return cleanCwd;
+  const rel = posix.relative(cleanRoot, cleanCwd);
+  if (rel === '') return '/workspace';
+  if (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel)) return posix.join('/workspace', rel);
+  return '/workspace';
+}
+
+/** Built-in PatchHunk applier fallback when @deepseek-ai/dsh-fs-patch is not injected (unit tests). */
+export function applyHunksFallback(before, hunks) {
+  const lines = before.replace(/\r\n/g, '\n').split('\n');
+  let cursor = 0;
+  for (const hunk of hunks ?? []) {
+    const oldLines = hunk.oldLines ?? [];
+    const newLines = hunk.newLines ?? [];
+    let searchStart = cursor;
+    if (hunk.context) {
+      const idx = lines.findIndex((l, i) => i >= cursor && l.includes(hunk.context));
+      if (idx < 0) return { ok: false, failure: { hunkLineNumber: hunk.lineNumber ?? 0, stage: 'context' } };
+      searchStart = idx;
+    }
+    let matchAt = -1;
+    if (oldLines.length === 0) {
+      matchAt = hunk.isEndOfFile ? lines.length : searchStart;
+    } else {
+      const start = hunk.isEndOfFile ? Math.max(0, lines.length - oldLines.length) : searchStart;
+      for (let i = start; i <= lines.length - oldLines.length; i++) {
+        let ok = true;
+        for (let j = 0; j < oldLines.length; j++) {
+          if (lines[i + j] !== oldLines[j]) { ok = false; break; }
+        }
+        if (ok) { matchAt = i; break; }
+      }
+    }
+    if (matchAt < 0) return { ok: false, failure: { hunkLineNumber: hunk.lineNumber ?? 0, stage: 'oldLines' } };
+    lines.splice(matchAt, oldLines.length, ...newLines);
+    cursor = matchAt + newLines.length;
+  }
+  return { ok: true, after: lines.join('\n') };
 }
 
 class BoundedCollector {
@@ -58,16 +103,13 @@ class BoundedCollector {
 }
 
 class DaemonFileSystem {
-  constructor(daemon, { sandboxMode = 'off' } = {}) {
+  constructor(daemon, { sandboxMode = 'off', applyPatchHunks = applyHunksFallback } = {}) {
     this.daemon = daemon;
     this.sandboxMode = sandboxMode;
+    this.applyPatchHunks = applyPatchHunks;
   }
-  processPath(target) {
-    return String(target.targetKey);
-  }
-  fileUrl(target) {
-    return pathToFileURL(this.processPath(target)).href;
-  }
+  processPath(target) { return String(target.targetKey); }
+  fileUrl(target) { return pathToFileURL(this.processPath(target)).href; }
   contains(parent, child) {
     const rel = posix.relative(this.processPath(parent), this.processPath(child));
     return rel === '' || (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel));
@@ -117,15 +159,47 @@ class DaemonFileSystem {
     const ver = typeof expected === 'string' ? expected : (expected?.version ?? '');
     return this.#call(() => this.daemon.fsEdit(target, edit, ver, { signal }), signal);
   }
+  async patchText(target, hunks, expected, signal) {
+    const info = await this.stat(target, signal);
+    if (!info) throw makeFsError(new Error(`cannot patch "${target.displayPath}": file not found`), signal, 'FS_STALE_VERSION');
+    if (info.type !== 'file') throw makeFsError(new Error(`cannot patch "${target.displayPath}": not a regular file`), signal, 'FS_NOT_REGULAR_FILE');
+    const ver = typeof expected === 'string' ? expected : expected?.version;
+    if (ver && info.version !== ver) throw makeFsError(new Error('file changed since last read'), signal, 'FS_STALE_VERSION');
+    const before = await this.readText(target, signal);
+    const patched = this.applyPatchHunks(before, hunks);
+    if (!patched.ok) {
+      throw makeFsError(new Error(`cannot patch "${target.displayPath}": hunk at line ${patched.failure?.hunkLineNumber ?? 0} (${patched.failure?.stage ?? 'mismatch'}) does not match`), signal, 'FS_PATCH_MISMATCH');
+    }
+    const wr = await this.writeText(target, patched.after, { kind: 'replaceIfVersion', version: info.version }, signal);
+    return { version: wr.version, before, after: patched.after };
+  }
   deleteFile(target, expected, signal) {
     const ver = typeof expected === 'string' ? expected : (expected?.version ?? '');
     return this.#call(() => this.daemon.fsDelete(target, ver, { signal }), signal);
   }
-  moveFile(source, destination, options, signal) {
+  async moveFile(source, destination, options = {}, signal) {
+    if (source.targetKey === destination.targetKey) {
+      throw makeFsError(new Error(`cannot move "${source.displayPath}" to itself`), signal, 'FS_SAME_TARGET');
+    }
+    const srcVer = options?.expectedSource?.version ?? options?.expectedSourceVersion ?? '';
+    if (Array.isArray(options?.hunks)) {
+      const sInfo = await this.stat(source, signal);
+      if (!sInfo || (srcVer && sInfo.version !== srcVer)) throw makeFsError(new Error('source changed since last read'), signal, 'FS_STALE_VERSION');
+      const before = await this.readText(source, signal);
+      const patched = this.applyPatchHunks(before, options.hunks);
+      if (!patched.ok) throw makeFsError(new Error('patch hunk mismatch during moveFile'), signal, 'FS_PATCH_MISMATCH');
+      const dstOutcome = await this.writeText(destination, patched.after, options.expectedDestination ?? null, signal);
+      try {
+        await this.deleteFile(source, { version: sInfo.version }, signal);
+        return { sourceBefore: before, destination: dstOutcome, sourceDeleted: true };
+      } catch (err) {
+        return { sourceBefore: before, destination: dstOutcome, sourceDeleted: false, sourceFailure: { code: err?.code ?? 'FS_IO_ERROR', message: err?.message ?? String(err) } };
+      }
+    }
     return this.#call(() => this.daemon.fsMove({
       source,
       destination,
-      expectedSourceVersion: options?.expectedSourceVersion ?? '',
+      expectedSourceVersion: srcVer,
       expectedDestination: options?.expectedDestination ?? null,
     }, { signal }), signal);
   }
@@ -139,7 +213,7 @@ function normalizeEnv(env) {
 }
 
 class DaemonProcess {
-  constructor(daemon, spec, container_id) {
+  constructor(daemon, spec, container_id, hostRoot) {
     this.daemon = daemon;
     this.spec = spec;
     this.id = `exec-${randomUUID()}`;
@@ -176,7 +250,6 @@ class DaemonProcess {
       closedRes.resolve();
     };
 
-    // Register notification listener BEFORE calling exec.start so fast commands never miss stdout/exit events.
     const unsubEvent = daemon.onNotification('exec.event', ev => {
       if (!ev || ev.id !== this.id) return;
       if (ev.kind === 'stdout' && ev.data_b64) {
@@ -207,19 +280,13 @@ class DaemonProcess {
 
     const onAbort = () => this.terminate();
     spec.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const cleanup = () => {
-      unsubEvent();
-      unsubClose();
-      spec.signal?.removeEventListener('abort', onAbort);
-    };
+    const cleanup = () => { unsubEvent(); unsubClose(); spec.signal?.removeEventListener('abort', onAbort); };
 
     const flushStdin = () => {
       if (!this.startedReady || this.exited) return;
       while (this.stdinQueue.length > 0) {
         const item = this.stdinQueue.shift();
-        void daemon.execStdin({ id: this.id, data_b64: item.b64, eof: item.eof })
-          .catch(err => { void err; });
+        void daemon.execStdin({ id: this.id, data_b64: item.b64, eof: item.eof }).catch(err => { void err; });
       }
     };
 
@@ -236,10 +303,11 @@ class DaemonProcess {
       });
     }
 
+    const effectiveCwd = container_id ? translateContainerCwd(hostRoot, spec.cwd) : (spec.cwd ?? '/');
     this.started = daemon.execStart({
       id: this.id,
       argv: spec.argv,
-      cwd: spec.cwd ?? '/',
+      cwd: effectiveCwd,
       env: normalizeEnv(spec.env),
       ...(container_id ? { container_id } : {}),
       stdin_pipe: stdio.stdin === 'pipe',
@@ -261,26 +329,17 @@ class DaemonProcess {
     if (this.exited) return;
     void this.daemon.execKill(this.id, this.spec.graceMs ?? 1500).catch(err => { void err; });
   }
-
-  closeStreams() {
-    this.stdin?.destroy();
-    this.stdout?.destroy();
-    this.stderr?.destroy();
-  }
-
-  async waitForExit() {
-    try { await this.done; } catch (err) { void err; }
-    return true;
-  }
+  closeStreams() { this.stdin?.destroy(); this.stdout?.destroy(); this.stderr?.destroy(); }
+  async waitForExit() { try { await this.done; } catch (err) { void err; } return true; }
 }
 
 class DaemonSubprocess {
-  constructor(daemon, { container_id } = {}) {
+  constructor(daemon, { container_id, root } = {}) {
     this.daemon = daemon;
     this.container_id = container_id;
+    this.root = root;
     this.live = new Set();
   }
-
   async resolveExecutable(command, env, signal) {
     const res = await this.daemon.execWhich(command, normalizeEnv(env), { signal });
     if (!res?.path) {
@@ -291,20 +350,14 @@ class DaemonSubprocess {
     }
     return res.path;
   }
-
-  async terminalEnvironment() {
-    return { platform: 'posix', defaultShell: '/bin/bash' };
-  }
-
+  async terminalEnvironment() { return { platform: 'posix', defaultShell: '/bin/bash' }; }
   spawn(spec) {
     spec.signal?.throwIfAborted();
-    const handle = new DaemonProcess(this.daemon, spec, this.container_id);
+    const handle = new DaemonProcess(this.daemon, spec, this.container_id, this.root);
     this.live.add(handle);
     void handle.done.finally(() => this.live.delete(handle)).catch(err => { void err; });
     return handle;
   }
-
-  /** Lightweight zero-Node interactive shell handle over Go Host Daemon exec.start. */
   async spawnTerminal(spec) {
     const proc = this.spawn({
       argv: spec.argv?.length ? spec.argv : ['/bin/bash', '-i'],
@@ -324,41 +377,32 @@ class DaemonSubprocess {
       output,
       done: proc.done,
       resize: async () => {},
-      write: async data => { proc.stdin?.write(data); },
+      write: async data => { if (!proc.exited) proc.stdin?.write(data); },
       inspectForeground: async () => undefined,
       inspectActivity: async () => ({ active: !proc.exited }),
       signalForeground: async () => proc.pid ?? 1,
       terminate: async () => { proc.terminate(); await proc.waitForExit(); output.destroy(); },
     };
   }
-
-  close() {
-    for (const handle of this.live) handle.terminate();
-    this.live.clear();
-  }
-}
-
-class DaemonSandbox {
-  constructor({ container_id } = {}) {
-    this.container_id = container_id;
-  }
-  async confine(argv, _policy, signal) {
-    signal?.throwIfAborted();
-    return {
-      argv,
-      enforcement: this.container_id ? 'full' : 'partial',
-      denialSignatures: [],
-      runnerFailureRules: [],
-    };
-  }
+  close() { for (const handle of this.live) handle.terminate(); this.live.clear(); }
 }
 
 /**
- * Open a zero-SSH, zero-Node dsh environment on a host with a live Go Host Daemon connection.
+ * SandboxProvider over Go Host Daemon: Docker --network none sandboxes achieve 'full' container isolation;
+ * bare-host environments (EnvironmentKind.host) are explicitly unisolated per kernel K2 ('partial').
  */
-export function openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id }) {
-  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off' });
-  const subprocess = new DaemonSubprocess(daemon, { container_id });
+class DaemonSandbox {
+  constructor({ container_id } = {}) { this.container_id = container_id; }
+  async confine(argv, _policy, signal) {
+    signal?.throwIfAborted();
+    return { argv, enforcement: this.container_id ? 'full' : 'partial', denialSignatures: [], runnerFailureRules: [] };
+  }
+}
+
+/** Open a zero-SSH, zero-Node dsh environment on a host with a live Go Host Daemon connection. */
+export function openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id, applyPatchHunks }) {
+  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', applyPatchHunks });
+  const subprocess = new DaemonSubprocess(daemon, { container_id, root });
   const sandbox = new DaemonSandbox({ container_id });
   const lost = Promise.withResolvers();
   let closed = false;
@@ -366,17 +410,10 @@ export function openDaemonEnvironment({ daemon, host_id, root, key, generation, 
     if (closed) return;
     lost.resolve(new StudioError('channel-disconnected', reason));
   });
-
   return {
-    key,
-    host_id,
-    generation,
-    root,
+    key, host_id, generation, root,
     isolation: container_id ? 'docker-sandbox' : 'none',
-    fs,
-    subprocess,
-    sandbox,
-    daemon,
+    fs, subprocess, sandbox, daemon,
     lost: lost.promise,
     close: async () => {
       if (closed) return;

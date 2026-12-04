@@ -153,9 +153,15 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 
 	if p.StdinData != "" && stdin != nil {
 		go func() {
-			_, _ = io.WriteString(stdin, p.StdinData)
+			entry.mu.Lock()
+			defer entry.mu.Unlock()
+			if entry.stdin == nil {
+				return
+			}
+			_, _ = io.WriteString(entry.stdin, p.StdinData)
 			if !p.StdinPipe {
-				_ = stdin.Close()
+				_ = entry.stdin.Close()
+				entry.stdin = nil
 			}
 		}()
 	}

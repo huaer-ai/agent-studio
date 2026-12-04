@@ -28,6 +28,9 @@
           "os": { "type": "string" },
           "arch": { "type": "string" },
           "pid": { "type": "integer" },
+          "identity": { "type": "string" },
+          "hostname": { "type": "string" },
+          "tools": { "type": "object", "additionalProperties": { "type": "string" } },
           "docker": {
             "type": "object",
             "properties": {

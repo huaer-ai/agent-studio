@@ -1,9 +1,13 @@
 package hostfs
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -50,5 +54,59 @@ func TestResolveWriteCASEditDeleteAndBrowse(t *testing.T) {
 	del, err := DeleteFile(target, ed.Version)
 	if err != nil || del.Before == nil || *del.Before != "line1\nline2-edited\n" {
 		t.Fatalf("DeleteFile failed: %+v err=%v", del, err)
+	}
+}
+
+func TestReadTextRejectsOversizedFileAndMachineIdentity(t *testing.T) {
+	dir := t.TempDir()
+	bigPath := filepath.Join(dir, "huge.txt")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("a"), MaxTextBytes+64), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := Resolve(bigPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadText(target); err == nil {
+		t.Fatal("expected FS_TOO_LARGE for oversized ReadText")
+	} else {
+		var fe *FSError
+		if !errors.As(err, &fe) || fe.Code != "FS_TOO_LARGE" {
+			t.Fatalf("expected FS_TOO_LARGE, got %v", err)
+		}
+	}
+	id, host := MachineIdentity()
+	if len(id) != 64 || host == "" {
+		t.Fatalf("invalid MachineIdentity: id=%q host=%q", id, host)
+	}
+}
+
+func TestUploadManagerRaceFreeAndOwnerDisconnectCleanup(t *testing.T) {
+	dir := t.TempDir()
+	um := NewUploadManager()
+	id, err := um.Begin("conn-1", dir, "", "abandoned.bin", 100, 1024, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Concurrent WriteChunk calls against the same upload must be race-free under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = um.WriteChunk(id, 0, base64.StdEncoding.EncodeToString([]byte("abcd")))
+		}()
+	}
+	wg.Wait()
+	// Disconnecting owner must close fd and delete temp file.
+	um.AbortOwner("conn-1")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".as-upload-") {
+			t.Fatalf("leaked temp upload file after AbortOwner: %s", e.Name())
+		}
 	}
 }

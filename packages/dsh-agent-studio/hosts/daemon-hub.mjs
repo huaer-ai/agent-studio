@@ -11,6 +11,7 @@ export const DAEMON_WS_PATH = '/agent-studio/daemon-ws';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const PING_INTERVAL_MS = 20_000;
+const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value), 'utf8').digest('hex');
@@ -51,6 +52,48 @@ function rejectUpgrade(socket, status, reason) {
   socket.destroy();
 }
 
+/** O(N) chunked byte accumulator avoiding quadratic Buffer.concat copies on multi-megabyte WS frames. */
+class ByteQueue {
+  constructor(initial) {
+    this.chunks = initial && initial.length > 0 ? [Buffer.from(initial)] : [];
+    this.length = this.chunks.reduce((n, b) => n + b.length, 0);
+  }
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.length += chunk.length;
+  }
+  peekHeader(n) {
+    if (this.length < n) return null;
+    if (this.chunks[0].length >= n) return this.chunks[0].subarray(0, n);
+    const flat = Buffer.concat(this.chunks, this.length);
+    this.chunks = [flat];
+    return flat.subarray(0, n);
+  }
+  consume(n) {
+    if (n === 0) return Buffer.alloc(0);
+    if (this.chunks.length === 1) {
+      const first = this.chunks[0];
+      const out = Buffer.from(first.subarray(0, n));
+      this.chunks = first.length > n ? [first.subarray(n)] : [];
+      this.length -= n;
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let copied = 0;
+    while (copied < n) {
+      const head = this.chunks[0];
+      const take = Math.min(head.length, n - copied);
+      head.copy(out, copied, 0, take);
+      copied += take;
+      if (take === head.length) this.chunks.shift();
+      else this.chunks[0] = head.subarray(take);
+    }
+    this.length -= n;
+    return out;
+  }
+}
+
 /**
  * Upgrade one raw TCP/TLS socket to RFC 6455 WebSocket and return a DaemonClient transport adapter.
  * Supports masked client frames up to 16 MiB, fragmented messages, ping/pong, and clean teardown.
@@ -69,7 +112,7 @@ export function acceptWebSocket(req, socket, head) {
     + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
   );
 
-  let buf = head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+  const queue = new ByteQueue(head);
   let fragments = [];
   let fragBytes = 0;
   let closed = false;
@@ -94,22 +137,29 @@ export function acceptWebSocket(req, socket, head) {
   };
 
   const drain = () => {
-    while (!closed && buf.length >= 2) {
-      const b0 = buf[0];
-      const b1 = buf[1];
+    while (!closed && queue.length >= 2) {
+      const h2 = queue.peekHeader(2);
+      const b0 = h2[0], b1 = h2[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
+      if (!VALID_OPCODES.has(opcode)) {
+        socket.destroy();
+        finish('protocol-error');
+        return;
+      }
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
       let offset = 2;
 
       if (len === 126) {
-        if (buf.length < 4) return;
-        len = buf.readUInt16BE(2);
+        const h4 = queue.peekHeader(4);
+        if (!h4) return;
+        len = h4.readUInt16BE(2);
         offset = 4;
       } else if (len === 127) {
-        if (buf.length < 10) return;
-        const big = buf.readBigUInt64BE(2);
+        const h10 = queue.peekHeader(10);
+        if (!h10) return;
+        const big = h10.readBigUInt64BE(2);
         if (big > BigInt(MAX_FRAME_BYTES)) {
           socket.destroy();
           finish('frame-too-large');
@@ -124,13 +174,11 @@ export function acceptWebSocket(req, socket, head) {
         return;
       }
       const maskLen = masked ? 4 : 0;
-      if (buf.length < offset + maskLen + len) return;
+      if (queue.length < offset + maskLen + len) return;
 
-      const mask = masked ? buf.subarray(offset, offset + 4) : null;
-      offset += maskLen;
-      const payload = Buffer.from(buf.subarray(offset, offset + len));
-      buf = buf.subarray(offset + len);
-
+      const frame = queue.consume(offset + maskLen + len);
+      const mask = masked ? frame.subarray(offset, offset + 4) : null;
+      const payload = frame.subarray(offset + maskLen);
       if (mask) {
         for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       }
@@ -146,20 +194,18 @@ export function acceptWebSocket(req, socket, head) {
         continue;
       }
       if (opcode === 0xA) continue;
-      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
-        fragments.push(payload);
-        fragBytes += payload.length;
-        if (fragBytes > MAX_FRAME_BYTES) {
-          socket.destroy();
-          finish('message-too-large');
-          return;
-        }
-        if (fin) {
-          const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
-          fragments = [];
-          fragBytes = 0;
-          emitMessage(full.toString('utf8'));
-        }
+      fragments.push(payload);
+      fragBytes += payload.length;
+      if (fragBytes > MAX_FRAME_BYTES) {
+        socket.destroy();
+        finish('message-too-large');
+        return;
+      }
+      if (fin) {
+        const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, fragBytes);
+        fragments = [];
+        fragBytes = 0;
+        emitMessage(full.toString('utf8'));
       }
     }
   };
@@ -167,7 +213,6 @@ export function acceptWebSocket(req, socket, head) {
   let lastSeen = Date.now();
   const pingTimer = setInterval(() => {
     if (closed || socket.destroyed) return;
-    // Half-dead link (NAT dropped, host powered off): nothing, not even a pong, for 3 ping periods.
     if (Date.now() - lastSeen > PING_INTERVAL_MS * 3) { socket.destroy(); return; }
     socket.write(encodeServerFrame(0x9, Buffer.from('hb')));
   }, PING_INTERVAL_MS);
@@ -177,12 +222,12 @@ export function acceptWebSocket(req, socket, head) {
   socket.once('end', () => socket.destroy());
   socket.on('data', chunk => {
     lastSeen = Date.now();
-    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+    queue.push(chunk);
     drain();
   });
   socket.once('close', () => finish('socket-closed'));
   socket.once('error', err => finish(err?.message ?? 'socket-error'));
-  if (buf.length > 0) queueMicrotask(drain);
+  if (queue.length > 0) queueMicrotask(drain);
 
   return {
     sendLine(line) {
@@ -215,13 +260,10 @@ export function acceptWebSocket(req, socket, head) {
  * Central Reverse WebSocket Hub managing per-host hashed Bearer tokens and live outbound Go Host Daemon sessions.
  */
 export class DaemonHub {
-  constructor({ root, store, daemons, logger, onHostOnline = async () => {}, onHostOffline = () => {} }) {
+  constructor({ root, store, daemons, logger, onHostOnline = async () => {}, onHostOffline = () => {}, onIdentityMismatch = async () => {} }) {
     this.tokenFile = join(root, 'daemon-tokens.json');
-    this.store = store;
-    this.daemons = daemons;
-    this.logger = logger;
-    this.onHostOnline = onHostOnline;
-    this.onHostOffline = onHostOffline;
+    this.store = store; this.daemons = daemons; this.logger = logger;
+    this.onHostOnline = onHostOnline; this.onHostOffline = onHostOffline; this.onIdentityMismatch = onIdentityMismatch;
     this.tokenHashes = this.#loadTokens();
     this.live = new Map();
   }
@@ -246,11 +288,17 @@ export class DaemonHub {
     renameSync(tmp, this.tokenFile);
   }
 
-  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; returns the plaintext token once. */
+  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; kicks any existing session immediately. */
   issueHostToken(host_id) {
     const token = randomBytes(32).toString('hex');
     this.tokenHashes.set(host_id, sha256Hex(token));
     this.#saveTokens();
+    const prev = this.live.get(host_id);
+    if (prev) {
+      this.live.delete(host_id);
+      this.daemons.disconnectHost(host_id);
+      prev.close();
+    }
     return token;
   }
 
@@ -266,6 +314,7 @@ export class DaemonHub {
     const cur = this.live.get(host_id);
     if (cur) {
       this.live.delete(host_id);
+      this.daemons.disconnectHost(host_id);
       cur.close();
     }
   }
@@ -291,7 +340,7 @@ export class DaemonHub {
       rejectUpgrade(socket, 401, 'Unauthorized');
       return;
     }
-    const row = this.store.db.prepare('SELECT host_id,state,arch,daemon_sha256 FROM hosts WHERE host_id=? AND state!=?')
+    const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
       .get(host_id, HostState.removed);
     if (!row) {
       rejectUpgrade(socket, 403, 'Forbidden');
@@ -313,6 +362,7 @@ export class DaemonHub {
     client.onClose(() => {
       if (this.live.get(host_id) === client) {
         this.live.delete(host_id);
+        if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
         this.onHostOffline(host_id, client);
       }
     });
@@ -323,20 +373,33 @@ export class DaemonHub {
   async #initializeHost(host_id, row, client, hdrArch, hdrSha) {
     try {
       const info = await client.info({ timeoutMs: 15_000 });
+      // I4 / F2: verify reconnecting machine's stable identity; refuse & suspend if machine was swapped.
+      if (row.identity && typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) && info.identity !== row.identity) {
+        const nextGen = (row.generation ?? 1) + 1;
+        this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
+          .run(nextGen, 'host-identity-changed', now(), host_id);
+        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', {
+          expected: row.identity.slice(0, 12),
+          found: info.identity.slice(0, 12),
+          transport: 'daemon',
+        });
+        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
+        if (this.live.get(host_id) === client) this.live.delete(host_id);
+        if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
+        client.close();
+        await this.onIdentityMismatch(host_id, nextGen);
+        return;
+      }
+
       const arch = Object.values(HostArch).includes(info.arch)
         ? info.arch
         : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
+      const mergedTools = mergeHostTools(row.tools_json, info.tools);
       this.store.db.prepare(
-        'UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,updated_at=? WHERE host_id=?',
-      ).run(
-        arch ?? null,
-        sha ?? null,
-        info.docker?.available ? 1 : 0,
-        info.managed_config_dir ?? null,
-        now(),
-        host_id,
-      );
+        'UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,updated_at=? WHERE host_id=?',
+      ).run(arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
+        typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : null, JSON.stringify(mergedTools), now(), host_id);
       this.logger?.info?.('agent-studio: host %s online via Reverse WebSocket (%s, docker=%s)', host_id, arch ?? 'unknown', Boolean(info.docker?.available));
       await this.onHostOnline(host_id, client);
     } catch (err) {
@@ -348,4 +411,18 @@ export class DaemonHub {
     for (const client of this.live.values()) client.close();
     this.live.clear();
   }
+}
+
+function mergeHostTools(existingJson, probed) {
+  let base = {};
+  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch { base = {}; }
+  const out = { ...base, reverse_ws: true };
+  if (probed && typeof probed === 'object') {
+    for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
+      if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {
+        out[key] = probed[key].slice(0, 1024);
+      }
+    }
+  }
+  return out;
 }

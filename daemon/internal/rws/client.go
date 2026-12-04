@@ -29,21 +29,24 @@ const (
 
 // Config defines outbound connection parameters for Reverse WebSocket mode.
 type Config struct {
-	URL        string
-	HostID     string
-	Token      string
-	Arch       string
-	DaemonSHA  string
-	MinBackoff time.Duration
-	MaxBackoff time.Duration
+	URL         string
+	HostID      string
+	Token       string
+	Arch        string
+	DaemonSHA   string
+	MinBackoff  time.Duration
+	MaxBackoff  time.Duration
+	PingPeriod  time.Duration
+	ReadTimeout time.Duration
 }
 
 // Conn is a full-duplex RFC 6455 text-message WebSocket client connection.
 type Conn struct {
-	raw     net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
-	closed  bool
+	raw         net.Conn
+	br          *bufio.Reader
+	readTimeout time.Duration
+	writeMu     sync.Mutex
+	closed      bool
 }
 
 // Dial performs an RFC 6455 HTTP 101 WebSocket upgrade with Bearer authentication.
@@ -73,7 +76,8 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	var raw net.Conn
 	if secure {
 		serverName, _, _ := net.SplitHostPort(host)
-		raw, err = tls.DialWithDialer(dialer, "tcp", host, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12})
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}}
+		raw, err = tlsDialer.DialContext(ctx, "tcp", host)
 	} else {
 		raw, err = dialer.DialContext(ctx, "tcp", host)
 	}
@@ -134,7 +138,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		_ = raw.Close()
 		return nil, errors.New("websocket accept key mismatch")
 	}
-	return &Conn{raw: raw, br: br}, nil
+	return &Conn{raw: raw, br: br, readTimeout: cfg.ReadTimeout}, nil
 }
 
 func computeAccept(key string) string {
@@ -193,9 +197,13 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 }
 
 // ReadText reads the next complete text message, automatically replying to Ping control frames.
+// If readTimeout > 0, each frame read refreshes the socket read deadline so silent NAT drops fail fast.
 func (c *Conn) ReadText() ([]byte, error) {
 	var msg []byte
 	for {
+		if c.readTimeout > 0 {
+			_ = c.raw.SetReadDeadline(time.Now().Add(c.readTimeout))
+		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return nil, err
@@ -314,7 +322,8 @@ func (w *wsLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// ConnectLoop keeps a persistent outbound Reverse WebSocket session alive with exponential backoff and ping keepalive.
+// ConnectLoop keeps a persistent outbound Reverse WebSocket session alive with exponential backoff,
+// ping keepalive, and Pong read-deadline detection against silent NAT/firewall blackholes.
 func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io.Reader, io.Writer) error) {
 	minB := cfg.MinBackoff
 	if minB <= 0 {
@@ -323,6 +332,13 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 	maxB := cfg.MaxBackoff
 	if maxB <= 0 {
 		maxB = 30 * time.Second
+	}
+	pingPeriod := cfg.PingPeriod
+	if pingPeriod <= 0 {
+		pingPeriod = 15 * time.Second
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = pingPeriod * 3
 	}
 	backoff := minB
 
@@ -343,10 +359,10 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 				continue
 			}
 		}
-		backoff = minB
+		connectedAt := time.Now()
 		connCtx, cancel := context.WithCancel(ctx)
 		go func() {
-			ticker := time.NewTicker(15 * time.Second)
+			ticker := time.NewTicker(pingPeriod)
 			defer ticker.Stop()
 			for {
 				select {
@@ -368,10 +384,18 @@ func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io
 		_ = serve(connCtx, r, w)
 		cancel()
 		_ = conn.Close()
+		if time.Since(connectedAt) >= 10*time.Second {
+			backoff = minB
+		} else {
+			backoff *= 2
+			if backoff > maxB {
+				backoff = maxB
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(minB):
+		case <-time.After(backoff):
 		}
 	}
 }

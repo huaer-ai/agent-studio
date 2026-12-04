@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Live zero-SSH / zero-Node E2E (Q12): a REAL dsh + the REAL static Go Host Daemon started by the generated
 // `curl -fsSL .../bootstrap.sh | bash`, run with a PATH that has NO ssh and NO node. The daemon dials OUT over
-// Reverse WebSocket; everything (dsh native tools, Sidebar file ops, uploads, Git, browse, select, sandbox seam,
-// reconnect) then runs over that single link.
+// Reverse WebSocket; everything (dsh native tools, Sidebar zero-Node file ops + CAS, chunked uploads, Git,
+// browse, select, host.refresh, Profile + Egress Gateway, AgentRun dispatch, reconnect) runs over that link.
 //
 //   node daemon/sandbox/verify-zero-ssh.mjs
 import assert from 'node:assert/strict';
@@ -14,7 +14,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
-// The dsh process harness lives with the dev tests; load it by path so this stays a standalone deploy check.
 const { startDsh } = await import(new URL('scripts/dev/dsh-process.mjs', `file://${REPO}/`).href);
 const SDK = process.env.AGENT_STUDIO_SDK ?? join(REPO, '.deps/lib/node_modules/@deepseek-ai/dsh');
 const MODULES = process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO, '.deps/ssh/node_modules');
@@ -37,10 +36,18 @@ mkdirSync(join(project, 'src'), { recursive: true });
 writeFileSync(join(project, 'a.txt'), 'hello from the host\n');
 writeFileSync(join(project, 'src', 'b.txt'), 'bytes on the host\n');
 const dsh = await startDsh({ root: dshRoot, sdk: SDK, modules: MODULES, env: { AGENT_STUDIO_DAEMON_DIST: DIST, AGENT_STUDIO_DIAGNOSTICS: '1' } });
-// EnvironmentChannel state value of a serving workspace (ChannelState.connected in the kernel).
 const CHANNEL_UP = 'connected';
 const ok = msg => console.log(`[PASS] ${msg}`);
 const text = r => r.content.map(b => b.text ?? '').join('');
+
+async function sidebarPost(method, body) {
+  const res = await fetch(`${dsh.origin}/sidebar/api/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: dsh.cookie, origin: dsh.origin },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, json: await res.json() };
+}
 
 let lastErr;
 async function waitFor(fn, what, ms = 20000) {
@@ -60,10 +67,28 @@ try {
   const host = await waitFor(async () => (await dsh.rpc('host.list', {})).find(h => h.name === 'zero-ssh-box' && h.daemon_online), 'host online via reverse WS');
   assert.equal(host.transport, 'daemon');
   assert.equal(host.node.path, null, 'host reports NO node');
+  assert.equal(host.tools.reverse_ws, undefined, 'internal reverse_ws marker must not leak in public host.tools');
   assert.ok(host.managed_config_dir);
   ok(`bootstrap: host online over Reverse WS (no ssh, no node on host) arch=${host.arch}`);
   assert.equal((await fetch(boot.script_url)).status, 401);
   ok('bootstrap token is single-use');
+
+  // host.refresh over Reverse WS (verifies daemon.info identity + tools with zero SSH)
+  const refreshed = await dsh.rpc('host.refresh', { host_id: host.host_id });
+  assert.equal(refreshed.identity, host.identity);
+  assert.ok(refreshed.tools.git?.startsWith('/'));
+  ok('host.refresh over Reverse WS verified identity & tools');
+
+  // Profile sync + Egress Gateway over Reverse WS
+  const prof = await dsh.rpc('profile.apply', {
+    name: 'zs-profile',
+    content: { egress_rules: [{ match: 'api.example.com', action: 'direct' }], env: { ZS_ENV: '1' } },
+  });
+  await dsh.rpc('host.profile', { host_id: host.host_id, profile_id: prof.profile_id });
+  const eg = await dsh.rpc('egress.status', { host_id: host.host_id });
+  assert.equal(eg.listening, true);
+  assert.equal(eg.rules_count, 1);
+  ok('profile.apply + host.profile + Egress Gateway live over Reverse WS');
 
   const browse = await dsh.rpc('host.browse', { host_id: host.host_id, path: project });
   assert.deepEqual(browse.entries, ['src']);
@@ -93,11 +118,9 @@ try {
   await git('git.init');
   execFileSync(join(bin, 'git'), ['config', '--local', 'user.name', 't'], { cwd: project });
   execFileSync(join(bin, 'git'), ['config', '--local', 'user.email', 't@t'], { cwd: project });
-  const st = await git('git.status');
-  assert.equal(st.repository, true);
+  assert.equal((await git('git.status')).repository, true);
   await dsh.rpc('git.stage', { workspace_id: ws.workspace_id, paths: ['a.txt'] });
-  const c = await dsh.rpc('git.commit', { workspace_id: ws.workspace_id, message: 'zero-ssh commit' });
-  assert.equal(c.commit.subject, 'zero-ssh commit');
+  assert.equal((await dsh.rpc('git.commit', { workspace_id: ws.workspace_id, message: 'zero-ssh commit' })).commit.subject, 'zero-ssh commit');
   ok('Git init/status/stage/commit via exec.* (zero SSH)');
 
   const created = await dsh.rpc('diag.native', { namespace: 'session', method: 'create', args: { request: { workspaceId: ws.dsh_workspace_id } } });
@@ -114,16 +137,40 @@ try {
   assert.ok(text(await tool('glob', { pattern: '**/*.txt' })).includes('a.txt'));
   ok('dsh native bash/read/write/edit/grep/glob over daemon');
 
-  // I11: drop the link by killing the daemon; the supervisor-less restart re-dials and the workspace recovers by itself.
+  // Sidebar zero-Node file ops via bridge (fs.read, fs.search, fs.mkdir, fs.rename, fs.remove)
+  const sbRead = await sidebarPost('fs.read', { sessionId: created.sessionId, path: join(ws.anchor_path, 'a.txt') });
+  assert.equal(sbRead.status, 200);
+  assert.equal(sbRead.json.value.content, 'hello from the host\n');
+  const sbSearch = await sidebarPost('fs.search', { sessionId: created.sessionId, query: 'b.txt' });
+  assert.equal(sbSearch.status, 200);
+  assert.ok(sbSearch.json.value.matches.some(p => p.endsWith('/src/b.txt')));
+  const sbMk = await sidebarPost('fs.mkdir', { sessionId: created.sessionId, path: ws.anchor_path, name: 'dir1' });
+  assert.equal(sbMk.status, 200);
+  const sbRen = await sidebarPost('fs.rename', { sessionId: created.sessionId, path: join(ws.anchor_path, 'dir1'), name: 'dir2' });
+  assert.equal(sbRen.status, 200);
+  const sbRm = await sidebarPost('fs.remove', { sessionId: created.sessionId, path: join(ws.anchor_path, 'dir2') });
+  assert.equal(sbRm.status, 200);
+  ok('Sidebar zero-Node fs.read/search/mkdir/rename/remove over daemon');
+
+  // AgentRun dispatch, attach replay, and interrupt over Reverse WS
+  const run = await dsh.rpc('agent.dispatch', {
+    op_id: 'zs-op-1',
+    environment_id: ws.workspace_id,
+    session_id: created.sessionId,
+    backend: 'opencode',
+    argv: ['/bin/sh', '-c', 'echo agent-over-rws; sleep 10'],
+  });
+  assert.ok(run.run_id);
+  const attached = await dsh.rpc('agent.control', { op_id: 'zs-op-2', run_id: run.run_id, command: 'attach', last_seq: 0 });
+  assert.equal(attached.run?.run_id ?? attached.run_id, run.run_id);
+  const stopped = await dsh.rpc('agent.control', { op_id: 'zs-op-3', run_id: run.run_id, command: 'interrupt', force: true });
+  assert.equal(stopped.run?.run_id ?? stopped.run_id, run.run_id);
+  ok('AgentRun dispatch + attach + interrupt over Reverse WS');
+
+  // Link loss -> fail-closed -> daemon re-dials -> workspace recovers automatically
   const pid = Number(readFileSync(join(home, '.agent-studio/daemon-state/daemon.pid'), 'utf8'));
   process.kill(pid, 'SIGKILL');
-  const seen = new Set();
-  await waitFor(async () => {
-    const c = (await dsh.rpc('workspace.get', { workspace_id: ws.workspace_id })).connection;
-    seen.add(`${c.state}:${c.code ?? ''}`);
-    return c.state !== CHANNEL_UP;
-  }, `workspace to leave connected (saw ${[...seen]})`);
-  console.log('   states:', [...seen].join(' '));
+  await waitFor(async () => (await dsh.rpc('workspace.get', { workspace_id: ws.workspace_id })).connection.state !== CHANNEL_UP, 'workspace suspended');
   ok('link loss -> workspace fails closed');
   const tokenFile = join(home, '.agent-studio/daemon-state/host.token');
   const child = spawnSync('bash', ['-c', `nohup "${home}/.agent-studio/daemon/agent-studio-daemon" --state-dir "${home}/.agent-studio/daemon-state" --listen-uds "${home}/.agent-studio/daemon-state/daemon.sock" --connect-url "${boot.ws_url}" --host-id "${host.host_id}" --token-file "${tokenFile}" >/dev/null 2>&1 </dev/null &`], { env: { PATH: bin, HOME: home } });
@@ -132,7 +179,6 @@ try {
   assert.equal((await dsh.rpc('file.list', { workspace_id: ws.workspace_id, path: '' })).entries.length > 0, true);
   ok('daemon re-dials -> workspace reconnects automatically');
 
-  // A wrong token is refused at the WebSocket upgrade.
   const bad = await fetch(`${boot.origin}/agent-studio/daemon-ws`, { headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', 'sec-websocket-version': '13', authorization: `Bearer ${'0'.repeat(64)}`, 'x-agent-studio-host-id': host.host_id } }).then(r => r.status, () => 'refused');
   assert.ok(bad === 401 || bad === 'refused');
   ok('bad host token rejected at upgrade');
@@ -143,7 +189,7 @@ try {
   try {
     const pidFile = join(home, '.agent-studio/daemon-state/daemon.pid');
     if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
-  } catch { /* already gone */ }
+  } catch (err) { void err; }
   spawnSync('pkill', ['-f', `${home}/.agent-studio/daemon/agent-studio-daemon`]);
   await dsh.stop();
   for (const p of [dshRoot, home, bin, join(project, '..')]) rmSync(p, { recursive: true, force: true });

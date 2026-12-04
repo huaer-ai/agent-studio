@@ -15,6 +15,8 @@ import (
 const (
 	MaxBrowseEntries = 500
 	MaxReadBytes     = 10 * 1024 * 1024
+	// MaxTextBytes caps single-frame JSON text RPC payloads (including before+after diffs) below the 16 MiB WS frame limit.
+	MaxTextBytes = 6 * 1024 * 1024
 )
 
 // FSError carries a dsh FS_ERROR_CODES code across RPC.
@@ -162,11 +164,7 @@ func Lstat(path, cwd string) (*Info, error) {
 }
 
 func ReadText(target Target) (string, error) {
-	data, err := os.ReadFile(target.TargetKey)
-	if err != nil {
-		return "", mapOS(err)
-	}
-	return string(data), nil
+	return readBoundedText(target.TargetKey, MaxTextBytes)
 }
 
 func ReadBytes(target Target, maxBytes int64) (string, error) {
@@ -275,6 +273,9 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) (os.FileInfo, e
 }
 
 func WriteText(target Target, content string, expected *WriteIntent) (WriteResult, error) {
+	if int64(len(content)) > MaxTextBytes {
+		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
+	}
 	fi, err := os.Stat(target.TargetKey)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -295,12 +296,11 @@ func WriteText(target Target, content string, expected *WriteIntent) (WriteResul
 				return WriteResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 			}
 		}
-		raw, err := os.ReadFile(target.TargetKey)
-		if err != nil {
-			return WriteResult{}, mapOS(err)
+		if fi.Size() <= MaxTextBytes {
+			if s, rerr := readBoundedText(target.TargetKey, MaxTextBytes); rerr == nil {
+				before = &s
+			}
 		}
-		s := string(raw)
-		before = &s
 	} else if expected != nil && expected.Kind == "replaceIfVersion" {
 		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
 	}
@@ -356,11 +356,10 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 	if expectedVersion != "" && versionOf(fi) != expectedVersion {
 		return EditResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 	}
-	raw, err := os.ReadFile(target.TargetKey)
+	before, err := readBoundedText(target.TargetKey, MaxTextBytes)
 	if err != nil {
-		return EditResult{}, mapOS(err)
+		return EditResult{}, err
 	}
-	before := string(raw)
 	if edit.OldString == "" || !strings.Contains(before, edit.OldString) {
 		return EditResult{}, fsErr("FS_CONFLICT", "oldString not found")
 	}
@@ -372,6 +371,9 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 		after = strings.ReplaceAll(before, edit.OldString, edit.NewString)
 	} else {
 		after = strings.Replace(before, edit.OldString, edit.NewString, 1)
+	}
+	if int64(len(after)) > MaxTextBytes {
+		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
 	}
 	nextFi, err := atomicWriteFile(target.TargetKey, []byte(after), fi.Mode().Perm())
 	if err != nil {
@@ -389,9 +391,8 @@ func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
 		return DeleteResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 	}
 	var before *string
-	if fi.Mode().IsRegular() && fi.Size() <= MaxReadBytes {
-		if raw, rerr := os.ReadFile(target.TargetKey); rerr == nil {
-			s := string(raw)
+	if fi.Mode().IsRegular() && fi.Size() <= MaxTextBytes {
+		if s, rerr := readBoundedText(target.TargetKey, MaxTextBytes); rerr == nil {
 			before = &s
 		}
 	}
@@ -409,11 +410,10 @@ func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteInte
 	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
 		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
 	}
-	raw, err := os.ReadFile(src.TargetKey)
+	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
 	if err != nil {
-		return MoveResult{}, mapOS(err)
+		return MoveResult{}, err
 	}
-	s := string(raw)
 	wr, err := WriteText(dst, s, expectedDst)
 	if err != nil {
 		return MoveResult{}, err

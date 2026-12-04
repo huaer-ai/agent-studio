@@ -1,10 +1,6 @@
 package hostfs
 
 import (
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 )
 
@@ -241,152 +236,3 @@ func matchesAny(res []*regexp.Regexp, s string) bool {
 	}
 	return false
 }
-
-// UploadManager manages zero-Node streaming atomic uploads to the host filesystem (Q4=B).
-type UploadManager struct {
-	mu      sync.Mutex
-	uploads map[string]*activeUpload
-}
-
-type activeUpload struct {
-	file      *os.File
-	tmpPath   string
-	dstPath   string
-	size      int64
-	written   int64
-	overwrite bool
-}
-
-func NewUploadManager() *UploadManager {
-	return &UploadManager{uploads: make(map[string]*activeUpload)}
-}
-
-func isInside(rootReal, p string) bool {
-	return p == rootReal || strings.HasPrefix(p, rootReal+string(filepath.Separator))
-}
-
-// Begin validates destination containment & overwrite rules and opens a private temp file.
-func (u *UploadManager) Begin(root, dir, name string, size, maxBytes int64, overwrite bool) (string, error) {
-	if size < 0 || (maxBytes > 0 && size > maxBytes) {
-		return "", fsErr("file-too-large", "upload exceeds size limit")
-	}
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00\r\n") {
-		return "", fsErr("invalid-name", "invalid file name")
-	}
-	rootReal, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", mapOS(err)
-	}
-	parentJoin := rootReal
-	if dir != "" {
-		parentJoin = filepath.Join(rootReal, dir)
-	}
-	parentReal, err := filepath.EvalSymlinks(parentJoin)
-	if err != nil {
-		return "", mapOS(err)
-	}
-	if !isInside(rootReal, parentReal) {
-		return "", fsErr("outside-workspace", "upload target leaves workspace")
-	}
-	dst := filepath.Join(parentReal, name)
-	if fi, serr := os.Lstat(dst); serr == nil {
-		if !overwrite {
-			return "", fsErr("already-exists", "file already exists")
-		}
-		if fi.IsDir() {
-			return "", fsErr("is-directory", "destination is a directory")
-		}
-	}
-	tmp, err := os.CreateTemp(parentReal, ".as-upload-*")
-	if err != nil {
-		return "", mapOS(err)
-	}
-	var idBytes [12]byte
-	_, _ = rand.Read(idBytes[:])
-	id := hex.EncodeToString(idBytes[:])
-	u.mu.Lock()
-	u.uploads[id] = &activeUpload{file: tmp, tmpPath: tmp.Name(), dstPath: dst, size: size, overwrite: overwrite}
-	u.mu.Unlock()
-	return id, nil
-}
-
-// WriteChunk appends base64 bytes at the expected sequential offset.
-func (u *UploadManager) WriteChunk(id string, offset int64, b64 string) (int64, error) {
-	u.mu.Lock()
-	up := u.uploads[id]
-	u.mu.Unlock()
-	if up == nil {
-		return 0, fsErr("upload-not-found", "upload session not found")
-	}
-	if offset != up.written {
-		return 0, fsErr("upload-out-of-order", "chunk offset mismatch")
-	}
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil {
-		return 0, fsErr("invalid-chunk", "invalid base64 chunk")
-	}
-	if up.written+int64(len(raw)) > up.size {
-		return 0, fsErr("size-mismatch", "more data than announced")
-	}
-	if _, err := up.file.Write(raw); err != nil {
-		return 0, mapOS(err)
-	}
-	up.written += int64(len(raw))
-	return up.written, nil
-}
-
-// Commit verifies byte count, fsyncs, and atomically renames the uploaded file into place.
-func (u *UploadManager) Commit(id string) (int64, error) {
-	u.mu.Lock()
-	up := u.uploads[id]
-	delete(u.uploads, id)
-	u.mu.Unlock()
-	if up == nil {
-		return 0, fsErr("upload-not-found", "upload session not found")
-	}
-	cleanup := func() {
-		_ = up.file.Close()
-		_ = os.Remove(up.tmpPath)
-	}
-	if up.written != up.size {
-		cleanup()
-		return 0, fsErr("size-mismatch", "incomplete upload")
-	}
-	if !up.overwrite {
-		if _, err := os.Lstat(up.dstPath); err == nil {
-			cleanup()
-			return 0, fsErr("already-exists", "file already exists")
-		}
-	}
-	if err := up.file.Chmod(0o644); err != nil {
-		cleanup()
-		return 0, mapOS(err)
-	}
-	if err := up.file.Sync(); err != nil {
-		cleanup()
-		return 0, mapOS(err)
-	}
-	if err := up.file.Close(); err != nil {
-		_ = os.Remove(up.tmpPath)
-		return 0, mapOS(err)
-	}
-	if err := os.Rename(up.tmpPath, up.dstPath); err != nil {
-		_ = os.Remove(up.tmpPath)
-		return 0, mapOS(err)
-	}
-	return up.written, nil
-}
-
-// Abort closes and deletes an in-flight upload's temporary file.
-func (u *UploadManager) Abort(id string) {
-	u.mu.Lock()
-	up := u.uploads[id]
-	delete(u.uploads, id)
-	u.mu.Unlock()
-	if up != nil {
-		_ = up.file.Close()
-		_ = os.Remove(up.tmpPath)
-	}
-}
-
-var _ = errors.New
