@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -25,6 +26,10 @@ import (
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "uds-bridge" {
 		runUDSBridge(os.Args[2:])
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "connect-uds" {
+		runConnectUDS(os.Args[2:])
 		return
 	}
 
@@ -136,4 +141,35 @@ func runUDSBridge(args []string) {
 		fmt.Fprintf(os.Stderr, "uds-bridge error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// runConnectUDS bridges SSH stdin/stdout to a persistent host-side agent-studio-daemon Unix socket
+// so disconnecting SSH closes only this tunnel while the host daemon & AgentRuns survive (I11).
+func runConnectUDS(args []string) {
+	fs := flag.NewFlagSet("connect-uds", flag.ExitOnError)
+	sock := fs.String("socket", "", "path to persistent daemon.sock")
+	_ = fs.Parse(args)
+	if *sock == "" {
+		fmt.Fprintln(os.Stderr, "connect-uds: --socket is required")
+		os.Exit(2)
+	}
+	conn, err := net.DialTimeout("unix", *sock, 5*time.Second)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "connect-uds: dial %s failed: %v\n", *sock, err)
+		os.Exit(1)
+	}
+	defer func() { _ = conn.Close() }()
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(conn, os.Stdin)
+		if uc, ok := conn.(*net.UnixConn); ok {
+			_ = uc.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(os.Stdout, conn)
+		done <- struct{}{}
+	}()
+	<-done
 }

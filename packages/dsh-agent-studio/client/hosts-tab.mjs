@@ -7,15 +7,33 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
   const { useState, useEffect } = React;
 
   function RegisterHost({ t, onDone, onClose, run, busy }) {
-    const empty = { name: '', alias: '', tags: '', node: '', installRoot: '', claude: '', codex: '' };
+    const empty = { name: '', alias: '', tags: '', node: '', installRoot: '', claude: '', codex: '', origin: globalThis.location?.origin ?? '' };
+    const [mode, setMode] = useState('ssh');
     const [form, setForm] = useState(empty);
+    const [boot, setBoot] = useState(null);
+    const [copied, setCopied] = useState(false);
     const set = key => value => setForm(current => ({ ...current, [key]: value }));
     const name = form.name.trim(), alias = form.alias.trim();
     const nameBad = name !== '' && !NAME_RULE.test(name), aliasBad = alias !== '' && !ALIAS_RULE.test(alias);
-    const pending = busy === 'register';
-    const ready = !pending && name !== '' && alias !== '' && !nameBad && !aliasBad;
+    const pending = busy === 'register' || busy === 'bootstrap';
+    const readySsh = !pending && name !== '' && alias !== '' && !nameBad && !aliasBad;
+    const readyBash = !pending && name !== '' && !nameBad && !aliasBad;
     const submit = () => {
-      if (!ready) return;
+      if (mode === 'bash') {
+        if (!readyBash) return;
+        run('bootstrap', async () => {
+          const res = await call('host.bootstrap_token', {
+            name,
+            ...(alias ? { alias } : {}),
+            tags: parseTags(form.tags),
+            ...(form.origin.trim() ? { origin: form.origin.trim() } : {}),
+          });
+          setBoot(res);
+          setCopied(false);
+        });
+        return;
+      }
+      if (!readySsh) return;
       run('register', async () => {
         const executables = { ...(form.claude.trim() ? { claude: form.claude.trim() } : {}), ...(form.codex.trim() ? { codex: form.codex.trim() } : {}) };
         await call('host.register', {
@@ -29,22 +47,38 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
         onClose();
       });
     };
+    const copyCmd = async () => {
+      if (!boot?.command) return;
+      try { await globalThis.navigator?.clipboard?.writeText(boot.command); setCopied(true); }
+      catch (err) { console.warn('clipboard copy unavailable', err?.message ?? err); }
+    };
     return h('form', { className: 'as-card', 'data-testid': 'register-host', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
-      h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.registerHost), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'register-host-close' })),
-      h('div', { className: 'as-muted' }, t.registerHint),
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-title as-grow' }, t.registerHost),
+        h(Button, { label: t.modeSsh, small: true, pressed: mode === 'ssh', onClick: () => { setMode('ssh'); setBoot(null); }, testId: 'register-mode-ssh' }),
+        h(Button, { label: t.modeBash, small: true, pressed: mode === 'bash', onClick: () => setMode('bash'), testId: 'register-mode-bash' }),
+        h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'register-host-close' })),
+      h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : t.registerHint),
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('div', { className: 'as-form' },
           h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
-          h(Field, { label: t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: 'my-server' })),
-          h(Field, { label: t.tags, help: t.tagsHelp }, h(TextInput, { value: form.tags, onChange: set('tags'), testId: 'host-tags', placeholder: 'linux, gpu' }))),
-        h('details', null, h('summary', { className: 'as-muted', style: { cursor: 'pointer' } }, t.advanced),
+          h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'ubuntu@10.147.18.30' : 'my-server' })),
+          h(Field, { label: t.tags, help: t.tagsHelp }, h(TextInput, { value: form.tags, onChange: set('tags'), testId: 'host-tags', placeholder: 'linux, gpu' })),
+          mode === 'bash' ? h(Field, { label: t.bootstrapOrigin, wide: true }, h(TextInput, { value: form.origin, onChange: set('origin'), testId: 'bootstrap-origin', placeholder: 'http://10.147.18.30:8787' })) : null),
+        mode === 'ssh' ? h('details', null, h('summary', { className: 'as-muted', style: { cursor: 'pointer' } }, t.advanced),
           h('div', { className: 'as-form', style: { marginTop: '10px' } },
             h(Field, { label: t.nodePath }, h(TextInput, { value: form.node, onChange: set('node'), placeholder: '/usr/bin/node' })),
             h(Field, { label: t.installRoot }, h(TextInput, { value: form.installRoot, onChange: set('installRoot'), placeholder: '$HOME/.agent-studio/helper' })),
             h(Field, { label: t.claudePath }, h(TextInput, { value: form.claude, onChange: set('claude'), testId: 'host-claude', placeholder: '/home/me/.local/bin/claude' })),
-            h(Field, { label: t.codexPath }, h(TextInput, { value: form.codex, onChange: set('codex'), testId: 'host-codex', placeholder: '/home/me/.nvm/versions/node/v22/bin/codex' }))))),
-      pending ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'registering' }, t.registering) : null,
-      h('div', { className: 'as-actions' }, h(Button, { label: t.register, variant: 'primary', submit: true, disabled: !ready, testId: 'host-register' })));
+            h(Field, { label: t.codexPath }, h(TextInput, { value: form.codex, onChange: set('codex'), testId: 'host-codex', placeholder: '/home/me/.nvm/versions/node/v22/bin/codex' })))) : null),
+      boot ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'bootstrap-command-box' },
+        h('code', { className: 'as-mono', style: { display: 'block', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
+        h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(boot.expires_at)),
+        h('div', { className: 'as-actions', style: { marginTop: '8px' } },
+          h(Button, { label: copied ? t.copied : t.copyCommand, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
+          h(Button, { label: t.refreshNow, small: true, onClick: () => onDone(), testId: 'bootstrap-refresh' }))) : null,
+      pending ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'registering' }, mode === 'bash' ? t.generating : t.registering) : null,
+      h('div', { className: 'as-actions' }, h(Button, { label: mode === 'bash' ? t.generateCommand : t.register, variant: 'primary', submit: true, disabled: mode === 'bash' ? !readyBash : !readySsh, testId: mode === 'bash' ? 'host-bootstrap-generate' : 'host-register' })));
   }
 
   function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere }) {
@@ -91,6 +125,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             h('span', { className: 'as-muted' }, `${t.workspaces}: ${mine}`),
             host.tools?.rg ? h('span', { className: 'as-muted' }, 'rg') : null,
             host.tools?.git ? h('span', { className: 'as-muted' }, 'git') : null,
+            host.daemon_sha256 ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-daemon' }, t.daemonReady) : null,
             host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-docker' }, 'Docker') : null,
             host.state === 'ready' ? h(Button, { label: t.openHere, small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
             h('span', { className: 'as-grow' }),

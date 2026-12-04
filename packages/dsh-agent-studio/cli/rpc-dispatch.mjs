@@ -4,7 +4,7 @@ import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 
-const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables'];
+const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
 function cliPaths(value) {
   if (value === undefined) return undefined;
@@ -19,11 +19,22 @@ function cliPaths(value) {
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, profiles, git, transfers,
-  daemons, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, bootstrap, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
   const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
   const withProfile = host => ({ ...host, profile_id: profiles.assigned(host.host_id) });
+
+  async function autoStartHostDaemon(principal, host) {
+    if (!daemons || !daemons.hasBinaryFor(host.arch)) return;
+    try {
+      await daemons.ensureConnected(host.host_id);
+      store.audit(principal, 'host.daemon_start', host.host_id, 'connected', { arch: host.arch });
+    } catch (error) {
+      store.audit(principal, 'host.daemon_start', host.host_id, 'deferred', { code: error?.code ?? 'daemon-start-failed', message: error?.message ?? String(error) });
+      ctx.logger?.warn?.('agent-studio: automatic Go Host Daemon startup deferred for %s: %s', host.name, error?.message ?? String(error));
+    }
+  }
 
   async function profileForSession(principal, session_id) {
     const active = coordinator.activeForSession(principal, session_id);
@@ -40,9 +51,27 @@ export function createRpcDispatcher({
         fields(input, []);
         return { version: '0.5', principal_id: principal, hosts: hosts.list(principal).length, workspaces: workspaces.list(principal).length, runs: coordinator.list(principal).length };
 
-      case 'host.register':
+      case 'host.register': {
         fields(input, HOST_REGISTER, ['name', 'alias']);
-        return hosts.register(principal, { name: input.name, alias: input.alias, tags: input.tags, node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+        const registered = await hosts.register(principal, { name: input.name, alias: input.alias, tags: input.tags, node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+        await autoStartHostDaemon(principal, registered);
+        if (input.profile_id !== undefined && input.profile_id !== null) {
+          await profiles.assign(principal, registered.host_id, text(input.profile_id, 'profile_id'));
+          await syncBoundHosts([registered.host_id], { reconnect: false });
+        }
+        return withProfile(hosts.get(principal, registered.host_id));
+      }
+      case 'host.bootstrap_token': {
+        fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin'], ['name']);
+        requireThat(bootstrap !== undefined, 'bootstrap-unavailable', 'bootstrap service is not mounted');
+        return bootstrap.issueToken(principal, {
+          name: text(input.name, 'name', 63),
+          ...(input.alias !== undefined && input.alias !== '' ? { alias: text(input.alias, 'alias', 128) } : {}),
+          ...(input.tags !== undefined ? { tags: input.tags } : {}),
+          ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
+          ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
+        });
+      }
       case 'host.list':
         fields(input, ['tags']);
         return hosts.list(principal, { tags: input.tags }).map(withProfile);
@@ -66,9 +95,15 @@ export function createRpcDispatcher({
         await syncBoundHosts([hostId], { reconnect: true });
         return res;
       }
-      case 'host.refresh':
+      case 'host.refresh': {
         fields(input, ['host_id', 'node', 'install_root', 'source', 'executables'], ['host_id']);
-        return hosts.refresh(principal, text(input.host_id, 'host_id'), { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+        const hostId = text(input.host_id, 'host_id');
+        daemons?.disconnectHost(hostId);
+        const refreshed = await hosts.refresh(principal, hostId, { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+        await autoStartHostDaemon(principal, refreshed);
+        if (profiles.assigned(hostId)) await syncBoundHosts([hostId], { reconnect: false });
+        return withProfile(hosts.get(principal, hostId));
+      }
       case 'host.browse':
         fields(input, ['host_id', 'path', 'hidden'], ['host_id']);
         return hosts.browse(principal, text(input.host_id, 'host_id'), { path: input.path === undefined ? undefined : text(input.path, 'path', 4096), hidden: input.hidden === true });
@@ -79,6 +114,7 @@ export function createRpcDispatcher({
         fields(input, ['host_id'], ['host_id']);
         const host_id = text(input.host_id, 'host_id');
         requireThat(workspaces.list(principal, { host_id, include_failed: true }).length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
+        daemons?.disconnectHost(host_id);
         await hosts.remove(principal, host_id);
         profiles.dropHost(host_id);
         return { host_id, removed: true };

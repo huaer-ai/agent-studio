@@ -225,6 +225,62 @@ export class HostProvider {
     return this.get(principal, host_id);
   }
 
+  /**
+   * Register or update a host initialized via one-liner bootstrap script (`curl ... | bash`)
+   * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
+   */
+  async registerBootstrapped(principal, {
+    name,
+    alias,
+    tags = [],
+    identity,
+    hostname,
+    platform,
+    arch,
+    daemon_sha256,
+    docker_ready = false,
+    managed_config_dir = null,
+    node_path = null,
+    node_version = null,
+    tools = {},
+  }) {
+    requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
+    requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
+    requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
+    const normalized = normalizeTags(tags);
+    const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
+      .get(principal, name, HostState.removed);
+    const at = now();
+    let host_id;
+    let changed = false;
+    let nextGen = 1;
+    this.store.transaction(() => {
+      if (existing) {
+        host_id = existing.host_id;
+        changed = existing.identity !== null && existing.identity !== identity;
+        nextGen = existing.generation + (changed ? 1 : 0);
+        this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
+          daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
+          .run(alias, JSON.stringify(normalized), HostState.ready, nextGen, identity, hostname ?? null, platform ?? null, arch ?? null,
+            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(tools), at, host_id);
+        this.store.audit(principal, 'host.bootstrap', host_id, changed ? 'identity-changed' : HostState.ready, { name, alias, arch, docker_ready: Boolean(docker_ready) });
+      } else {
+        host_id = `host-${randomUUID()}`;
+        this.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,identity,hostname,platform,arch,
+          daemon_sha256,docker_ready,managed_config_dir,node_path,node_version,tools_json,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          .run(host_id, principal, name, 'ssh', alias, JSON.stringify(normalized), HostState.ready, 1, identity, hostname ?? null, platform ?? null, arch ?? null,
+            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(tools), at, at);
+        this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, arch, docker_ready: Boolean(docker_ready) });
+      }
+    });
+    if (changed) {
+      await this.closeHost(host_id);
+      this.emit({ type: 'generation', host_id, generation: nextGen });
+    }
+    return this.get(principal, host_id);
+  }
+
   setTags(principal, host_id, tags) {
     this.row(principal, host_id);
     const normalized = normalizeTags(tags);

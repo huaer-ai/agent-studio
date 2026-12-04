@@ -79,14 +79,32 @@ export function createSshDaemonConnector({
     const resolvedDir = await sshExec(alias, `dir="${remoteDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
     const resolvedState = await sshExec(alias, `dir="${stateDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
     const remoteBin = `${resolvedDir}/agent-studio-daemon`;
+    const remoteSock = `${resolvedState}/daemon.sock`;
     const currentSha = await sshExec(alias, `if [ -x ${JSON.stringify(remoteBin)} ]; then sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
+    let upgraded = false;
     if (currentSha !== expectedSha) {
       await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}`, remoteBin, { sshBin });
       const verifiedSha = await sshExec(alias, `sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'`, { sshBin });
       requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
+      upgraded = true;
     }
 
-    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, `${remoteBin} --state-dir ${resolvedState}`], {
+    // Ensure one persistent host-side Go Host Daemon is listening on daemon.sock so SSH disconnects never kill running AgentRuns (I11).
+    const ensureCmd = [
+      `SOCK=${JSON.stringify(remoteSock)}; BIN=${JSON.stringify(remoteBin)}; STATE=${JSON.stringify(resolvedState)}; PIDFILE=${JSON.stringify(`${resolvedState}/daemon.pid`)}`,
+      upgraded ? 'if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi; rm -f "$SOCK"' : '',
+      'if ! [ -S "$SOCK" ] || ! "$BIN" connect-uds --socket "$SOCK" </dev/null >/dev/null 2>&1; then',
+      '  if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi',
+      '  rm -f "$SOCK"',
+      '  nohup "$BIN" --state-dir "$STATE" --listen-uds "$SOCK" >"$STATE/daemon.log" 2>&1 </dev/null &',
+      '  echo $! > "$PIDFILE"',
+      '  for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 0.05; done',
+      'fi',
+      '[ -S "$SOCK" ]',
+    ].filter(Boolean).join('\n');
+    await sshExec(alias, ensureCmd, { sshBin });
+
+    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const client = DaemonClient.fromStdio(child);
@@ -124,6 +142,16 @@ export class DaemonDeployer {
     this.clients = new Map();
   }
 
+  /** Check whether a compiled static Go binary exists locally for the given HostArch (or any arch if omitted). */
+  hasBinaryFor(arch) {
+    if (!this.distDir) return false;
+    if (arch) {
+      const filename = BINARY_BY_ARCH[arch];
+      return Boolean(filename && existsSync(join(this.distDir, filename)));
+    }
+    return Object.values(BINARY_BY_ARCH).some(filename => existsSync(join(this.distDir, filename)));
+  }
+
   /** Select and hash the matching static Go binary for a host architecture (N3). */
   artifactForArch(arch) {
     const filename = BINARY_BY_ARCH[arch];
@@ -131,6 +159,15 @@ export class DaemonDeployer {
     const path = join(this.distDir, filename);
     const sha256 = binaryDigest(path);
     return { arch, filename, path, sha256 };
+  }
+
+  /** Close and forget any cached DaemonClient for one host (called on host.remove / host.refresh). */
+  disconnectHost(host_id) {
+    const client = this.clients.get(host_id);
+    if (client) {
+      client.close();
+      this.clients.delete(host_id);
+    }
   }
 
   /** Register an already-connected DaemonClient for a host (used in tests and UDS/SSH connectors). */

@@ -70,13 +70,20 @@ export const COMMANDS={
   'host select':{usage:'host select [--tag TAG]... [--require-docker]   (ready hosts carrying every tag, ranked by room to spare, with the numbers and the one chosen)',spec:{lists:['tag'],flags:['require-docker']},
     run:(args,io)=>io.call('host.select',present({tags:args.options.tag,require_docker:args.options['require-docker']===true?true:undefined}))},
   'host get':{usage:'host get HOST_ID',run:(args,io)=>{exact(args,1,'host get HOST_ID');return io.call('host.get',{host_id:args.positional[0]});}},
-  'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH] [--agy PATH] [--opencode PATH]',
-    spec:{values:['name','alias','node','install-root','claude','codex','agy','opencode','source'],lists:['tag']},
+  'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--profile PROFILE_ID] [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH] [--agy PATH] [--opencode PATH]',
+    spec:{values:['name','alias','profile','node','install-root','claude','codex','agy','opencode','source'],lists:['tag']},
     run:(args,io)=>{
       const o=args.options;
       if(!o.name || !o.alias) throw new UsageError('usage: agent-studio host register --name NAME --alias SSH_ALIAS [options]');
       const executables=present({claude:o.claude,codex:o.codex,agy:o.agy,opencode:o.opencode});
-      return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
+      return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
+    }},
+  'host bootstrap':{usage:'host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]   (generate one-liner curl|bash onboarding command)',
+    spec:{values:['name','alias','profile','origin'],lists:['tag']},
+    run:(args,io)=>{
+      const o=args.options;
+      if(!o.name) throw new UsageError('usage: agent-studio host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]');
+      return io.call('host.bootstrap_token',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,origin:o.origin}));
     }},
   'host refresh':{usage:'host refresh HOST_ID [--node PATH] [--install-root PATH]',spec:{values:['node','install-root']},
     run:(args,io)=>{exact(args,1,'host refresh HOST_ID');return io.call('host.refresh',present({host_id:args.positional[0],node:args.options.node,install_root:args.options['install-root']}));}},

@@ -16,6 +16,9 @@
 ## 核心设计
 
 - **一个中央 `dsh` 宿主（零 Core Fork）**：主对话历史、搜索、凭据库与双层控制面统一在中央 `dsh`；执行主机仅运行单文件静态 Go `Host Daemon`，不部署完整 `dsh`。
+- **零手动主机接入（`dsh` 插件内双模式）**：
+  - **SSH 自动部署**：在 `dsh` 插件「主机 → 注册主机」填写名称与 SSH 别名，自动按架构上传并校验 SHA-256 静态 Go `Host Daemon`、拉起守护进程、探测 Docker 与 5 大 CLI 并下发 Profile；
+  - **一键 Bash 命令接入**：在「主机 → 注册主机 → 一键 Bash 命令接入」（或 CLI `agent-studio host bootstrap --name <name>` / 总控工具 `studio_host_bootstrap`）签发 10 分钟一次性令牌，生成带中央地址的 `curl -fsSL "http://<dsh-origin>/agent-studio/bootstrap.sh?token=..." | bash`，粘贴到目标机执行即自动下载校验、以 `systemd --user` / 后台 UDS 启动常驻 Go Daemon 并自动回调注册上线。
 - **容器外 `Egress Gateway` 防绕过与零明文密钥入容器**：Docker 沙箱强制 `--network none` 并仅挂载宿主机 UDS；分流规则、上游代理账密、LLM/Git/远程 MCP 凭据仅在宿主机内存外置注入，容器内绝不落真实密钥。
 - **进程保活与 `last_seq` 无缝续播**：中央断线或重启不终止正在运行的沙箱 Code Agent，重连按 `last_seq` 补齐全部输出与待审批卡片且不重放已提交副作用。
 - **双层控制面**：

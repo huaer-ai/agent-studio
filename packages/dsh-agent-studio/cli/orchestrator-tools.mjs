@@ -149,6 +149,21 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     method: 'host.list',
   },
   {
+    name: 'studio_host_bootstrap',
+    description: 'Generate a short-lived one-liner curl|bash command (with central dsh address & single-use token) that installs & starts the static Go Host Daemon on a Linux host and registers it automatically.',
+    parameters: {
+      required: ['name'],
+      properties: {
+        name: { type: 'string' },
+        alias: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        profile_id: { type: 'string' },
+        origin: { type: 'string' },
+      },
+    },
+    method: 'host.bootstrap_token',
+  },
+  {
     name: 'studio_host_select',
     description: 'Select the best ready host by tags, Docker requirement, and real-time CPU/memory headroom.',
     parameters: { properties: { tags: { type: 'array', items: { type: 'string' } }, require_docker: { type: 'boolean' } } },

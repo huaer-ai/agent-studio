@@ -12,6 +12,7 @@ import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
 import { installRemoteBackendAdapter } from './router/remote-adapter.mjs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
+import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
 import { installShims } from './shims.mjs';
 import { WorkspaceGit } from './git/host-git.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
@@ -64,12 +65,21 @@ export async function apply(ctx, config = {}) {
     credentials: () => credentialProvider,
   });
 
-  const daemonDistDir = config.daemonDistDir ?? new URL('../../daemon/dist', import.meta.url).pathname;
+  const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
     store,
     profiles,
     distDir: daemonDistDir,
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
+  });
+
+  const bootstrap = new BootstrapService({
+    hosts,
+    profiles,
+    daemons,
+    distDir: daemonDistDir,
+    getOrigin: () => ctx.webServer.getOrigin(),
+    syncBoundHosts,
   });
 
   ctx.inject(['credentials'], scope => {
@@ -194,7 +204,7 @@ export async function apply(ctx, config = {}) {
 
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, profiles, git, transfers,
-    daemons, coordinator, syncBoundHosts,
+    daemons, bootstrap, coordinator, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,
@@ -240,6 +250,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.connection.rpc.handle('/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => installClientAssets({ webServer: ctx.webServer, admit: req => ctx.connection.admit(req) }), 'agent-studio: client assets');
+  ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
 
   void ctx.loader.await().then(() => {
     const origin = ctx.webServer.getOrigin();
