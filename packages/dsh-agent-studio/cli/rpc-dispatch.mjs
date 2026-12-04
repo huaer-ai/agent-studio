@@ -19,14 +19,14 @@ function cliPaths(value) {
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, profiles, git, transfers,
-  daemons, bootstrap, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
   const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
   const withProfile = host => ({ ...host, profile_id: profiles.assigned(host.host_id) });
 
   async function autoStartHostDaemon(principal, host) {
-    if (!daemons || !daemons.hasBinaryFor(host.arch)) return;
+    if (!daemons || host.transport === 'daemon' || !daemons.hasBinaryFor(host.arch)) return;
     try {
       await daemons.ensureConnected(host.host_id);
       store.audit(principal, 'host.daemon_start', host.host_id, 'connected', { arch: host.arch });
@@ -98,7 +98,8 @@ export function createRpcDispatcher({
       case 'host.refresh': {
         fields(input, ['host_id', 'node', 'install_root', 'source', 'executables'], ['host_id']);
         const hostId = text(input.host_id, 'host_id');
-        daemons?.disconnectHost(hostId);
+        // A Reverse-WS host dials in by itself: keep its live link; only SSH-transport hosts are re-dialed.
+        if (hosts.get(principal, hostId).transport !== 'daemon') daemons?.disconnectHost(hostId);
         const refreshed = await hosts.refresh(principal, hostId, { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
         await autoStartHostDaemon(principal, refreshed);
         if (profiles.assigned(hostId)) await syncBoundHosts([hostId], { reconnect: false });
@@ -115,6 +116,7 @@ export function createRpcDispatcher({
         const host_id = text(input.host_id, 'host_id');
         requireThat(workspaces.list(principal, { host_id, include_failed: true }).length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
         daemons?.disconnectHost(host_id);
+        daemonHub?.revokeHostToken(host_id);
         await hosts.remove(principal, host_id);
         profiles.dropHost(host_id);
         return { host_id, removed: true };

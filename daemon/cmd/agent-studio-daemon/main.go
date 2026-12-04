@@ -1,9 +1,13 @@
 // agent-studio-daemon: zero-dependency static Go Host Daemon & container-external Egress Gateway (Q10=A, N3).
+// Primary transport: outbound Reverse WebSocket (--connect-url) with zero SSH & zero Node.js on host.
+// Also supports persistent local UDS (--listen-uds) and stdio / connect-uds for optional SSH fallback.
 // Supports linux/amd64 and linux/arm64 static compilation (CGO_ENABLED=0).
 package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
@@ -12,13 +16,18 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/rpc"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/rws"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
@@ -36,12 +45,18 @@ func main() {
 	var (
 		stateDir    string
 		listenUDS   string
+		connectURL  string
+		hostID      string
+		tokenFile   string
 		showVersion bool
 		showArch    bool
 	)
 	defaultState := filepath.Join(os.Getenv("HOME"), ".agent-studio-daemon")
 	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
-	flag.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for multi-connection persistent RPC mode")
+	flag.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for local/SSH persistent RPC mode")
+	flag.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
+	flag.StringVar(&hostID, "host-id", os.Getenv("AGENT_STUDIO_HOST_ID"), "registered host_id sent in Reverse WebSocket handshake")
+	flag.StringVar(&tokenFile, "token-file", os.Getenv("AGENT_STUDIO_TOKEN_FILE"), "path to 0600 file holding persistent Bearer host token")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
 	flag.Parse()
@@ -78,12 +93,48 @@ func main() {
 		Syncer:     syncer.New(managedDir),
 		Sandbox:    sandbox.NewManager(managedDir, egressDir, stateDir, nil),
 		Supervisor: runner.NewSupervisor(),
+		Exec:       hostexec.NewManager(),
+		Uploads:    hostfs.NewUploadManager(),
 	}
 
-	if listenUDS != "" {
-		if err := serveUDS(ctx, listenUDS, srv); err != nil {
-			fmt.Fprintf(os.Stderr, "agent-studio-daemon: uds server error: %v\n", err)
+	if listenUDS != "" || connectURL != "" {
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		if listenUDS != "" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := serveUDS(ctx, listenUDS, srv); err != nil {
+					errCh <- fmt.Errorf("uds server: %w", err)
+					stop()
+				}
+			}()
+		}
+		if connectURL != "" {
+			token := readToken(tokenFile)
+			if token == "" {
+				fmt.Fprintln(os.Stderr, "agent-studio-daemon: --connect-url requires --token-file (or AGENT_STUDIO_TOKEN_FILE / AGENT_STUDIO_HOST_TOKEN)")
+				os.Exit(2)
+			}
+			cfg := rws.Config{
+				URL:       connectURL,
+				HostID:    hostID,
+				Token:     token,
+				Arch:      runtime.GOOS + "/" + runtime.GOARCH,
+				DaemonSHA: selfSHA256(),
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rws.ConnectLoop(ctx, cfg, srv.ServeConn)
+			}()
+		}
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			fmt.Fprintf(os.Stderr, "agent-studio-daemon: %v\n", err)
 			os.Exit(1)
+		default:
 		}
 		return
 	}
@@ -92,6 +143,34 @@ func main() {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: stdio rpc error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func readToken(path string) string {
+	if path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if tok := strings.TrimSpace(string(raw)); tok != "" {
+				return tok
+			}
+		}
+	}
+	return strings.TrimSpace(os.Getenv("AGENT_STUDIO_HOST_TOKEN"))
+}
+
+func selfSHA256() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {

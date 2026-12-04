@@ -13,6 +13,7 @@ import { AgentRunCoordinator } from './router/agent-run.mjs';
 import { installRemoteBackendAdapter } from './router/remote-adapter.mjs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
+import { DaemonHub } from './hosts/daemon-hub.mjs';
 import { installShims } from './shims.mjs';
 import { WorkspaceGit } from './git/host-git.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
@@ -46,7 +47,7 @@ export async function apply(ctx, config = {}) {
   for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
-  const hosts = new HostProvider({ store, modules, residentSearch: config.residentSearch !== false });
+  const hosts = new HostProvider({ store, modules, residentSearch: config.residentSearch !== false, getDaemon: id => daemons?.getClient(id) });
   const router = new SessionRouter();
   let credentialProvider;
   let workspaces;
@@ -73,10 +74,20 @@ export async function apply(ctx, config = {}) {
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
   });
 
+  // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
+  const daemonHub = new DaemonHub({
+    root, store, daemons, logger: ctx.logger,
+    onHostOnline: async host_id => {
+      await syncBoundHosts([host_id], { reconnect: false });
+      await workspaces?.reconnectSuspendedOnHost(host_id);
+    },
+  });
+
   const bootstrap = new BootstrapService({
     hosts,
     profiles,
     daemons,
+    daemonHub,
     distDir: daemonDistDir,
     getOrigin: () => ctx.webServer.getOrigin(),
     syncBoundHosts,
@@ -167,7 +178,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => async () => {
     terminal.dispose(); workingDirectory.dispose(); agentServices.dispose();
-    spawning.dispose(); routing.dispose(); daemons.dispose();
+    spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaces.dispose(); await hosts.dispose(); store.close();
   }, 'agent-studio: routing, connections and database');
 
@@ -204,7 +215,7 @@ export async function apply(ctx, config = {}) {
 
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, profiles, git, transfers,
-    daemons, bootstrap, coordinator, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,
@@ -251,6 +262,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => ctx.connection.rpc.handle('/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => installClientAssets({ webServer: ctx.webServer, admit: req => ctx.connection.admit(req) }), 'agent-studio: client assets');
   ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
+  ctx.effect(() => daemonHub.mount(ctx.webServer), 'agent-studio: Reverse WebSocket daemon hub');
 
   void ctx.loader.await().then(() => {
     const origin = ctx.webServer.getOrigin();

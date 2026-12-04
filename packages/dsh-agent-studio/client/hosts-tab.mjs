@@ -126,6 +126,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             host.tools?.rg ? h('span', { className: 'as-muted' }, 'rg') : null,
             host.tools?.git ? h('span', { className: 'as-muted' }, 'git') : null,
             host.daemon_sha256 ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-daemon' }, t.daemonReady) : null,
+            host.transport === 'daemon' ? h('span', { className: 'as-chip', 'data-tone': host.daemon_online ? 'ok' : 'warn', 'data-testid': 'host-ws' }, host.daemon_online ? t.daemonOnline : t.daemonOffline) : null,
             host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-docker' }, 'Docker') : null,
             host.state === 'ready' ? h(Button, { label: t.openHere, small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
             h('span', { className: 'as-grow' }),

@@ -15,6 +15,7 @@ import {readFileSync} from 'node:fs';
 import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat} from '../store.mjs';
+import {DaemonUpload,operateViaDaemon} from './daemon-fsops.mjs';
 
 export const UPLOAD_SOURCE=readFileSync(new URL('./upload.host.mjs',import.meta.url),'utf8');
 export const OPERATIONS_SOURCE=readFileSync(new URL('./fsops.host.mjs',import.meta.url),'utf8');
@@ -37,16 +38,18 @@ export function fileName(input) {
   return input;
 }
 
-/** The part of the environment this needs: file system, subprocess, root and the host's node. */
+/** The part of the environment this needs: file system, subprocess, root, optional Go Host Daemon, and optional host node. */
 export class FileTransfer {
-  constructor({fs,subprocess,root,node,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.node=node;this.limits=limits;}
+  constructor({fs,subprocess,root,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.node=node;this.daemon=daemon;this.limits=limits;}
 
   /**
-   * One file operation on the host (./fsops.host.mjs): `read`, `readPage`, `stat`, `rename`, `mkdir`, `createFile`, `remove`,
-   * `write` (the document goes in `input`) and `search`. Paths are relative to the workspace root and are confined there on the
-   * host itself. Resolves with the program's value; a refusal is a StudioError with the program's own code.
+   * One file operation on the host: uses zero-Node Go Host Daemon when connected without Node (or daemon transport),
+   * otherwise runs ./fsops.host.mjs over the environment subprocess.
    */
   async operate(operation,{input,signal,timeoutMs=60000}={}) {
+    if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+      return operateViaDaemon(this.daemon,this.root,operation,{input,signal});
+    }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
     const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
       stdio:{stdin:'pipe',stdout:'pipe',stderr:{maxBytes:4096}},graceMs:2000,env:{}});
@@ -115,12 +118,23 @@ export class FileTransfer {
     return {data:Buffer.from(bytes).toString('base64'),offset,length:bytes.length,size:info.size,version:info.version,eof:offset+bytes.length>=info.size};
   }
 
-  /** Start an upload: the host program checks the destination and answers before any data is sent. */
+  /** Start an upload: uses Go Host Daemon streaming upload when running zero-Node, else upload.host.mjs. */
   async openUpload({path,name,size,overwrite=false},signal) {
     const dir=relativePath(path);
     fileName(name);
     requireThat(Number.isSafeInteger(size) && size>=0,'invalid-size');
     requireThat(size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
+    if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+      try {
+        const res=await this.daemon.fsUploadBegin({root:this.root,dir,name,size,maxBytes:this.limits.file,overwrite:overwrite===true},{signal});
+        return new DaemonUpload({daemon:this.daemon,id:res.upload_id,size,limits:this.limits});
+      } catch(error) {
+        const code=error?.fsCode;
+        if(code==='already-exists' || code==='FS_ALREADY_EXISTS') throw new StudioError('file-exists',error.message);
+        if(code && !code.startsWith('FS_')) throw new StudioError(code,error.message);
+        throw new StudioError('upload-failed',error?.message ?? 'upload could not start');
+      }
+    }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'upload-unavailable','this host has no registered node');
     const spec={root:this.root,dir,name,size,max:this.limits.file,overwrite:overwrite===true};
     // The request's own signal only covers waiting for the host's answer: the program outlives this call.
@@ -220,7 +234,7 @@ export class WorkspaceTransfers {
     const entry=this.router.serving(anchor);
     const known=this.transfers.get(anchor);
     if(known?.key===entry.key && known.entry===entry) return known.transfer;
-    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,node:entry.node,limits:this.limits});
+    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,node:entry.node,daemon:entry.daemon,limits:this.limits});
     this.transfers.set(anchor,{key:entry.key,entry,transfer});
     return transfer;
   }

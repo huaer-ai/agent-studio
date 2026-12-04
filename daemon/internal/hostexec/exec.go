@@ -1,0 +1,268 @@
+// Package hostexec implements a multiplexed streaming subprocess runner over daemon_rpc,
+// allowing central dsh to execute Git, ripgrep, shells, and tools on the host with zero SSH and zero Node.js.
+package hostexec
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// StartParams starts one host (or sandbox container) subprocess.
+type StartParams struct {
+	ID          string             `json:"id"`
+	Argv        []string           `json:"argv"`
+	Cwd         string             `json:"cwd"`
+	Env         map[string]*string `json:"env,omitempty"`
+	ContainerID string             `json:"container_id,omitempty"`
+	StdinPipe   bool               `json:"stdin_pipe,omitempty"`
+	StdinData   string             `json:"stdin_data,omitempty"`
+}
+
+// Event is pushed as an `exec.event` JSON-RPC notification.
+type Event struct {
+	ID       string  `json:"id"`
+	Kind     string  `json:"kind"` // stdout | stderr | exit
+	DataB64  string  `json:"data_b64,omitempty"`
+	ExitCode *int    `json:"exit_code,omitempty"`
+	Signal   *string `json:"signal,omitempty"`
+}
+
+type procEntry struct {
+	mu     sync.Mutex
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	exited bool
+}
+
+// Manager tracks active short-lived host data-plane processes (Git, rg, tools).
+type Manager struct {
+	mu    sync.Mutex
+	procs map[string]*procEntry
+}
+
+func NewManager() *Manager {
+	return &Manager{procs: make(map[string]*procEntry)}
+}
+
+// Which resolves an executable on the host PATH (or explicit override PATH in env).
+func Which(command string, env map[string]*string) (string, error) {
+	if strings.Contains(command, "/") {
+		if fi, err := os.Stat(command); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return command, nil
+		}
+		return "", os.ErrNotExist
+	}
+	if env != nil {
+		if p, ok := env["PATH"]; ok && p != nil {
+			for _, dir := range strings.Split(*p, ":") {
+				if dir == "" {
+					continue
+				}
+				cand := dir + "/" + command
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+					return cand, nil
+				}
+			}
+			return "", os.ErrNotExist
+		}
+	}
+	return exec.LookPath(command)
+}
+
+func buildEnv(overrides map[string]*string) []string {
+	merged := make(map[string]string)
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			merged[k] = v
+		}
+	}
+	for k, v := range overrides {
+		if v == nil {
+			delete(merged, k)
+		} else {
+			merged[k] = *v
+		}
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+// Start spawns a process and streams stdout/stderr/exit notifications via emit.
+func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
+	if p.ID == "" || len(p.Argv) == 0 {
+		return 0, errors.New("id and argv are required")
+	}
+	var cmd *exec.Cmd
+	if p.ContainerID != "" {
+		args := []string{"exec", "-i"}
+		if p.Cwd != "" {
+			args = append(args, "-w", p.Cwd)
+		}
+		for k, v := range p.Env {
+			if v != nil {
+				args = append(args, "-e", k+"="+*v)
+			}
+		}
+		args = append(args, p.ContainerID)
+		args = append(args, p.Argv...)
+		cmd = exec.Command("docker", args...)
+	} else {
+		cmd = exec.Command(p.Argv[0], p.Argv[1:]...)
+		if p.Cwd != "" {
+			cmd.Dir = p.Cwd
+		}
+		if p.Env != nil {
+			cmd.Env = buildEnv(p.Env)
+		}
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return 0, err
+	}
+	var stdin io.WriteCloser
+	if p.StdinPipe || p.StdinData != "" {
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return 0, err
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	entry := &procEntry{cmd: cmd, stdin: stdin}
+	m.mu.Lock()
+	m.procs[p.ID] = entry
+	m.mu.Unlock()
+
+	if p.StdinData != "" && stdin != nil {
+		go func() {
+			_, _ = io.WriteString(stdin, p.StdinData)
+			if !p.StdinPipe {
+				_ = stdin.Close()
+			}
+		}()
+	}
+
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		pump := func(kind string, r io.Reader) {
+			defer wg.Done()
+			buf := make([]byte, 32*1024)
+			for {
+				n, rerr := r.Read(buf)
+				if n > 0 {
+					emit(Event{ID: p.ID, Kind: kind, DataB64: base64.StdEncoding.EncodeToString(buf[:n])})
+				}
+				if rerr != nil {
+					return
+				}
+			}
+		}
+		go pump("stdout", stdout)
+		go pump("stderr", stderr)
+		wg.Wait()
+		werr := cmd.Wait()
+		code := 0
+		var sigStr *string
+		if werr != nil {
+			var ee *exec.ExitError
+			if errors.As(werr, &ee) {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					s := ws.Signal().String()
+					sigStr = &s
+					code = -1
+				} else {
+					code = ee.ExitCode()
+				}
+			} else {
+				code = -1
+			}
+		}
+		entry.mu.Lock()
+		entry.exited = true
+		entry.mu.Unlock()
+		m.mu.Lock()
+		delete(m.procs, p.ID)
+		m.mu.Unlock()
+		var exitPtr *int
+		if sigStr == nil {
+			exitPtr = &code
+		}
+		emit(Event{ID: p.ID, Kind: "exit", ExitCode: exitPtr, Signal: sigStr})
+	}()
+	return cmd.Process.Pid, nil
+}
+
+// WriteStdin delivers base64 bytes (and optional EOF) to a running exec process.
+func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
+	m.mu.Lock()
+	entry := m.procs[id]
+	m.mu.Unlock()
+	if entry == nil {
+		return errors.New("process not found")
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.stdin == nil {
+		return errors.New("stdin not piped")
+	}
+	if dataB64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(dataB64)
+		if err != nil {
+			return err
+		}
+		if _, err := entry.stdin.Write(raw); err != nil {
+			return err
+		}
+	}
+	if eof {
+		_ = entry.stdin.Close()
+		entry.stdin = nil
+	}
+	return nil
+}
+
+// Kill terminates a running process group (SIGTERM, escalating to SIGKILL after graceMs).
+func (m *Manager) Kill(id string, graceMs int) error {
+	m.mu.Lock()
+	entry := m.procs[id]
+	m.mu.Unlock()
+	if entry == nil || entry.cmd.Process == nil {
+		return nil
+	}
+	pid := entry.cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if graceMs <= 0 {
+		graceMs = 1500
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
+		defer cancel()
+		<-ctx.Done()
+		entry.mu.Lock()
+		done := entry.exited
+		entry.mu.Unlock()
+		if !done {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}()
+	return nil
+}

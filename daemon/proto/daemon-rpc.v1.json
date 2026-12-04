@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Agent Studio Host Daemon RPC v1",
-  "description": "Canonical JSON-RPC 2.0 over NDJSON (stdio/SSH or UDS) contract between Central dsh Control Plane and Go Host Daemon.",
+  "description": "Canonical JSON-RPC 2.0 over NDJSON (Reverse WebSocket primary, optional stdio/SSH or UDS) contract between Central dsh Control Plane and Go Host Daemon.",
   "protocol_version": "1.0.0",
   "transport": {
     "framing": "ndjson",
-    "modes": ["stdio", "unix_socket"],
-    "notifications": ["agent.event"]
+    "modes": ["reverse_ws", "unix_socket", "stdio"],
+    "notifications": ["agent.event", "exec.event"]
   },
   "enums": {
     "HostArch": ["linux/amd64", "linux/arm64"],
@@ -212,6 +212,32 @@
         "properties": { "env_id": { "type": "string" } }
       },
       "result": { "required": ["runs"] }
-    }
+    },
+    "fs.resolve": { "description": "Canonicalize a path relative to cwd into {targetKey, displayPath}." },
+    "fs.stat": { "description": "Stat a resolved Target (follows symlinks), returning Info or null." },
+    "fs.lstat": { "description": "Lstat a path without following symlinks." },
+    "fs.readText": { "description": "Read a UTF-8 file." },
+    "fs.readBytes": { "description": "Read up to maxBytes of a file as base64." },
+    "fs.readRange": { "description": "Read a byte window [offset, offset+length) as base64." },
+    "fs.list": { "description": "List direct entries of a directory Target." },
+    "fs.write": { "description": "Atomically write text with optional CAS WriteIntent (createIfAbsent / replaceIfVersion)." },
+    "fs.writeBytes": { "description": "Atomically write base64 bytes with optional overwrite or expectedMtimeMs CAS check." },
+    "fs.edit": { "description": "Atomic string replacement edit with optional expectedVersion CAS." },
+    "fs.delete": { "description": "Delete a file with optional expectedVersion CAS." },
+    "fs.move": { "description": "Move a file with CAS guards on source and destination." },
+    "fs.mkdir": { "description": "Create a directory." },
+    "fs.rename": { "description": "Rename a path (optional noClobber)." },
+    "fs.remove": { "description": "Remove a file or directory tree." },
+    "fs.search": { "description": "Search relative paths under root with regex excludes and visit budgets." },
+    "fs.uploadBegin": { "description": "Start a zero-Node streaming atomic upload session." },
+    "fs.uploadChunk": { "description": "Write sequential base64 chunk to an active upload session." },
+    "fs.uploadCommit": { "description": "Verify size, fsync, and atomically rename completed upload." },
+    "fs.uploadAbort": { "description": "Abort and delete temp file of an active upload." },
+    "host.browse": { "description": "List subdirectories of a host path for workspace browsing." },
+    "host.resources": { "description": "Probe host CPU cores, 1m load, memory, and free disk space." },
+    "exec.start": { "description": "Spawn a host or sandbox subprocess streaming stdout/stderr/exit via exec.event." },
+    "exec.stdin": { "description": "Write base64 stdin (and optional EOF) to a running exec subprocess." },
+    "exec.kill": { "description": "Terminate a running exec process group (SIGTERM -> SIGKILL)." },
+    "exec.which": { "description": "Resolve an executable on the host PATH." }
   }
 }

@@ -190,7 +190,12 @@ export class WorkspaceProvider {
           throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
         }
       }
-      environment = await this.hosts.openEnvironment(row.principal_id, { host_id: row.host_id, root: row.remote_root, key: `ws:${workspace_id}` });
+      environment = await this.hosts.openEnvironment(row.principal_id, {
+        host_id: row.host_id,
+        root: row.remote_root,
+        key: `ws:${workspace_id}`,
+        container_id: row.container_id ?? undefined,
+      });
       await this.profiles?.refresh(row.host_id);
       const target = await environment.fs.resolve('.', { cwd: row.remote_root });
       const info = await environment.fs.stat(target);
@@ -198,6 +203,7 @@ export class WorkspaceProvider {
       if (this.disposed || this.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(workspace_id)?.state === EnvironmentState.removed) {
         throw new StudioError('workspace-not-found');
       }
+      const activeDaemon = environment.daemon ?? daemonClient ?? this.daemons?.getClient(row.host_id);
       this.router.bindWorkspace(row.anchor_path, {
         key: `${environment.key}#${environment.generation}`,
         root: row.remote_root,
@@ -209,11 +215,11 @@ export class WorkspaceProvider {
         watch: this.watch,
         raw: environment.fs,
         node: environment.node,
+        daemon: activeDaemon,
         backendEnv: this.profiles ? name => this.profiles.backendEnv(row.host_id, name) : undefined,
       });
       environment.search?.warm();
       // I11: if a Go Host Daemon client is bound to this environment, seamlessly reattach surviving runs with last_seq.
-      const activeDaemon = environment.daemon ?? daemonClient ?? this.daemons?.getClient(row.host_id);
       if (activeDaemon) await activeDaemon.attachActiveRuns(workspace_id);
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
@@ -283,6 +289,16 @@ export class WorkspaceProvider {
     const rows = this.store.db.prepare('SELECT workspace_id FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
     await Promise.allSettled(rows.map(async row => {
       await this.close(row.workspace_id);
+      await this.connect(row.workspace_id).catch(() => this.schedule(row.workspace_id));
+    }));
+  }
+
+  /** Immediately reconnect any suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS. */
+  async reconnectSuspendedOnHost(host_id) {
+    const rows = this.store.db.prepare('SELECT workspace_id FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
+    await Promise.allSettled(rows.map(async row => {
+      const cur = this.state.get(row.workspace_id);
+      if (cur?.state === ChannelState.connected || (cur?.code && PERMANENT_RETRY_STOP.has(cur.code))) return;
       await this.connect(row.workspace_id).catch(() => this.schedule(row.workspace_id));
     }));
   }

@@ -187,6 +187,7 @@ export class DaemonDeployer {
     if (existing) return existing;
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
     requireThat(row !== undefined, 'host-not-found');
+    requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
     requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
     const artifact = row.arch ? this.artifactForArch(row.arch) : undefined;
     const client = await this.connectFn(row, artifact);

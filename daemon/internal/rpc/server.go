@@ -12,18 +12,23 @@ import (
 	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
-// Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, and AgentRun Supervisor.
+// Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, AgentRun Supervisor, and Zero-Node Data Plane.
 type Server struct {
 	Gateway    *egress.Gateway
 	Syncer     *syncer.Syncer
 	Sandbox    *sandbox.Manager
 	Supervisor *runner.Supervisor
+	Exec       *hostexec.Manager
+	Uploads    *hostfs.UploadManager
+	initMu     sync.Mutex
 }
 
 // ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions without killing AgentRuns (I11).
@@ -58,7 +63,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -71,6 +76,8 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 		result, rpcErr := s.dispatch(ctx, req, func(ev proto.AgentEvent) {
 			send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
+		}, func(ev hostexec.Event) {
+			send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
 		}, addUnsub)
 		if len(req.ID) == 0 {
 			continue
@@ -86,7 +93,10 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	return sc.Err()
 }
 
-func (s *Server) dispatch(ctx context.Context, req proto.Request, emit func(proto.AgentEvent), addUnsub func(func())) (any, *proto.RPCError) {
+func (s *Server) dispatch(ctx context.Context, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {
+	if handled, res, rpcErr := s.dispatchDataPlane(req, emitExec); handled {
+		return res, rpcErr
+	}
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH

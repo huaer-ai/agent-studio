@@ -66,3 +66,4 @@
   - Go 单元测试（含 `-race`）：`daemon/internal/{egress,ringbuf,runner,sandbox,syncer,rpc}`（含 `sandbox.list` 标签枚举与双架构静态 ELF 验证）
   - 控制面与真实 Go Daemon 端到端：`scripts/dev/daemon-rpc.test.mjs`、`scripts/dev/step3-control-plane.test.mjs`（含真实 OpenSSH 静态二进制上传校验连接）
   - 真实浏览器 UI 与内核不变量：`scripts/dev/panel.test.mjs`（真实 Chromium）、`scripts/dev/kernel-invariants.test.mjs`、`scripts/dev/state.test.mjs`
+  - 零 SSH / 零 Node 真机链路：`daemon/sandbox/verify-zero-ssh.mjs`（一行 `curl|bash` 引导，守护进程反向 WebSocket 外连，覆盖文件/上传/Git/原生工具/断线重连/错误令牌拒绝）；Go 侧 `daemon/internal/{rws,hostfs,hostexec}` 与 `daemon/internal/rpc/data_plane_test.go`

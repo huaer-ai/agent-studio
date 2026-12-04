@@ -1,11 +1,13 @@
-// One-liner host onboarding (`curl -fsSL <origin>/agent-studio/bootstrap.sh?token=... | bash`):
+// One-liner zero-SSH host onboarding (`curl -fsSL <origin>/agent-studio/bootstrap.sh?token=... | bash`):
 // issues short-lived single-use tokens, serves the matching static Go Host Daemon binary (amd64/arm64),
-// starts the persistent host daemon (systemd --user or background UDS), and auto-registers the host back into dsh.
+// registers the host back into dsh to mint a persistent per-host Bearer token, and starts the persistent
+// Go Host Daemon connecting outbound via Reverse WebSocket (/agent-studio/daemon-ws) — zero SSH, zero Node.js!
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, StudioError, requireThat } from '../store.mjs';
 import { binaryDigest } from './daemon-deployer.mjs';
+import { DAEMON_WS_PATH } from './daemon-hub.mjs';
 
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 const MAX_ACTIVE_TOKENS = 32;
@@ -31,6 +33,12 @@ function cleanOrigin(raw) {
   return parsed.origin;
 }
 
+function wsUrlFromOrigin(origin) {
+  const parsed = new URL(origin);
+  const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${parsed.host}${DAEMON_WS_PATH}`;
+}
+
 function normalizeTags(tags) {
   if (tags === undefined) return [];
   requireThat(Array.isArray(tags) && tags.length <= 20, 'invalid-tags');
@@ -41,10 +49,11 @@ function normalizeTags(tags) {
 }
 
 export class BootstrapService {
-  constructor({ hosts, profiles, daemons, distDir, getOrigin, syncBoundHosts = async () => {} }) {
+  constructor({ hosts, profiles, daemons, daemonHub, distDir, getOrigin, syncBoundHosts = async () => {} }) {
     this.hosts = hosts;
     this.profiles = profiles;
     this.daemons = daemons;
+    this.daemonHub = daemonHub;
     this.distDir = distDir;
     this.getOrigin = getOrigin;
     this.syncBoundHosts = syncBoundHosts;
@@ -106,6 +115,7 @@ export class BootstrapService {
       token,
       expires_at: new Date(expiresAt).toISOString(),
       origin: resolvedOrigin,
+      ws_url: wsUrlFromOrigin(resolvedOrigin),
       script_url,
       command: `curl -fsSL "${script_url}" | bash`,
       available_arches: Object.keys(digests),
@@ -123,11 +133,10 @@ set -euo pipefail
 ORIGIN=${JSON.stringify(entry.origin)}
 TOKEN=${JSON.stringify(rawToken)}
 HOST_NAME=${JSON.stringify(entry.name)}
-PRESET_ALIAS=${JSON.stringify(entry.alias ?? '')}
 SHA_AMD64=${JSON.stringify(shaAmd64)}
 SHA_ARM64=${JSON.stringify(shaArm64)}
 
-echo "==> Agent Studio Host Bootstrap (\${HOST_NAME})"
+echo "==> Agent Studio Zero-SSH Host Bootstrap (\${HOST_NAME})"
 RAW_ARCH="$(uname -m)"
 case "$RAW_ARCH" in
   x86_64|amd64) ARCH="linux/amd64"; BIN_NAME="agent-studio-daemon-linux-amd64"; EXPECTED_SHA="$SHA_AMD64" ;;
@@ -140,6 +149,7 @@ DAEMON_DIR="$HOME/.agent-studio/daemon"
 STATE_DIR="$HOME/.agent-studio/daemon-state"
 BIN_PATH="$DAEMON_DIR/agent-studio-daemon"
 SOCK_PATH="$STATE_DIR/daemon.sock"
+TOKEN_FILE="$STATE_DIR/host.token"
 mkdir -p "$DAEMON_DIR" "$STATE_DIR"
 chmod 0700 "$DAEMON_DIR" "$STATE_DIR"
 
@@ -159,38 +169,6 @@ if [ "$CUR_SHA" != "$EXPECTED_SHA" ]; then
   mv -f "$TMP_BIN" "$BIN_PATH"
 fi
 
-echo "==> Starting persistent Go Host Daemon (UDS: $SOCK_PATH)"
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
-  UNIT_DIR="$HOME/.config/systemd/user"
-  mkdir -p "$UNIT_DIR"
-  cat > "$UNIT_DIR/agent-studio-daemon.service" <<UNIT
-[Unit]
-Description=Agent Studio Host Daemon
-After=network-online.target
-
-[Service]
-Environment="PATH=$PATH"
-\${DOCKER_HOST:+Environment="DOCKER_HOST=$DOCKER_HOST"}
-ExecStart=$BIN_PATH --state-dir $STATE_DIR --listen-uds $SOCK_PATH
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=default.target
-UNIT
-  systemctl --user daemon-reload
-  systemctl --user enable --now agent-studio-daemon.service
-  systemctl --user restart agent-studio-daemon.service
-else
-  if [ -f "$STATE_DIR/daemon.pid" ]; then kill "$(cat "$STATE_DIR/daemon.pid")" >/dev/null 2>&1 || true; rm -f "$STATE_DIR/daemon.pid"; fi
-  rm -f "$SOCK_PATH"
-  nohup "$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" >"$STATE_DIR/daemon.log" 2>&1 </dev/null &
-  echo $! > "$STATE_DIR/daemon.pid"
-fi
-
-for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
-[ -S "$SOCK_PATH" ] || { echo "Go Host Daemon socket did not appear at $SOCK_PATH" >&2; exit 1; }
-
 HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
 PLATFORM="$(uname -s) $(uname -m)"
 MID=""
@@ -205,8 +183,8 @@ fi
 NODE_PATH="$(command -v node 2>/dev/null || true)"
 NODE_VER=""
 [ -n "$NODE_PATH" ] && NODE_VER="$("$NODE_PATH" -v 2>/dev/null || true)"
-HAS_RG="false"; command -v rg >/dev/null 2>&1 && HAS_RG="true"
-HAS_GIT="false"; command -v git >/dev/null 2>&1 && HAS_GIT="true"
+RG_BIN="$(command -v rg 2>/dev/null || true)"
+GIT_BIN="$(command -v git 2>/dev/null || true)"
 CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
 CODEX_BIN="$(command -v codex 2>/dev/null || true)"
 AGY_BIN="$(command -v agy 2>/dev/null || true)"
@@ -229,8 +207,8 @@ PAYLOAD="$(cat <<JSON
   "node_path": "$(jstr "$NODE_PATH")",
   "node_version": "$(jstr "$NODE_VER")",
   "tools": {
-    "rg": $HAS_RG,
-    "git": $HAS_GIT,
+    "rg": "$(jstr "$RG_BIN")",
+    "git": "$(jstr "$GIT_BIN")",
     "claude": "$(jstr "$CLAUDE_BIN")",
     "codex": "$(jstr "$CODEX_BIN")",
     "agy": "$(jstr "$AGY_BIN")",
@@ -242,7 +220,47 @@ JSON
 
 echo "==> Registering host with central dsh ($ORIGIN)"
 RESP="$(curl -fsSL -X POST "$ORIGIN/agent-studio/register-callback" -H 'content-type: application/json' -d "$PAYLOAD")"
-echo "==> Done! $RESP"
+jget() { printf '%s' "$RESP" | sed -n "s/.*\\"$1\\":\\"\\([^\\"]*\\)\\".*/\\1/p"; }
+HOST_ID="$(jget host_id)"
+HOST_TOKEN="$(jget host_token)"
+WS_URL="$(jget ws_url)"
+[ -n "$HOST_ID" ] && [ -n "$HOST_TOKEN" ] && [ -n "$WS_URL" ] || { echo "Invalid registration response: $RESP" >&2; exit 1; }
+
+(umask 077; printf '%s\\n' "$HOST_TOKEN" > "$TOKEN_FILE")
+chmod 0600 "$TOKEN_FILE"
+
+echo "==> Starting persistent Go Host Daemon (Reverse WS -> $WS_URL, UDS: $SOCK_PATH)"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  UNIT_DIR="$HOME/.config/systemd/user"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_DIR/agent-studio-daemon.service" <<UNIT
+[Unit]
+Description=Agent Studio Host Daemon (Reverse WS)
+After=network-online.target
+
+[Service]
+Environment="PATH=$PATH"
+\${DOCKER_HOST:+Environment="DOCKER_HOST=$DOCKER_HOST"}
+ExecStart=$BIN_PATH --state-dir $STATE_DIR --listen-uds $SOCK_PATH --connect-url $WS_URL --host-id $HOST_ID --token-file $TOKEN_FILE
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable --now agent-studio-daemon.service
+  systemctl --user restart agent-studio-daemon.service
+else
+  if [ -f "$STATE_DIR/daemon.pid" ]; then kill "$(cat "$STATE_DIR/daemon.pid")" >/dev/null 2>&1 || true; rm -f "$STATE_DIR/daemon.pid"; fi
+  rm -f "$SOCK_PATH"
+  nohup "$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE" >"$STATE_DIR/daemon.log" 2>&1 </dev/null &
+  echo $! > "$STATE_DIR/daemon.pid"
+fi
+
+for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
+[ -S "$SOCK_PATH" ] || { echo "Go Host Daemon socket did not appear at $SOCK_PATH" >&2; exit 1; }
+echo "==> Done! Host $HOST_NAME ($HOST_ID) connected via zero-SSH Reverse WebSocket ($WS_URL)"
 `;
   }
 
@@ -276,8 +294,8 @@ echo "==> Done! $RESP"
 
     const rawTools = payload.tools && typeof payload.tools === 'object' ? payload.tools : {};
     const tools = {
-      rg: rawTools.rg === true,
-      git: rawTools.git === true,
+      ...(typeof rawTools.rg === 'string' && rawTools.rg.startsWith('/') ? { rg: rawTools.rg.slice(0, 1024) } : {}),
+      ...(typeof rawTools.git === 'string' && rawTools.git.startsWith('/') ? { git: rawTools.git.slice(0, 1024) } : {}),
       ...(rawTools.claude ? { claude: String(rawTools.claude) } : {}),
       ...(rawTools.codex ? { codex: String(rawTools.codex) } : {}),
       ...(rawTools.agy ? { agy: String(rawTools.agy) } : {}),
@@ -304,7 +322,9 @@ echo "==> Done! $RESP"
       await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
       await this.syncBoundHosts([host.host_id], { reconnect: false });
     }
-    return host;
+    const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
+    const ws_url = wsUrlFromOrigin(entry.origin);
+    return { ...host, host_token, ws_url };
   }
 }
 
@@ -385,10 +405,21 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
       if (req.method !== 'POST') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {
         const payload = await readJsonBody(req);
-        const host = await bootstrap.completeCallback(payload, req.socket?.remoteAddress);
+        const result = await bootstrap.completeCallback(payload, req.socket?.remoteAddress);
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json; charset=utf-8');
-        res.end(JSON.stringify({ ok: true, host_id: host.host_id, name: host.name, state: host.state, arch: host.arch, docker_ready: host.docker_ready }));
+        res.setHeader('cache-control', 'no-store');
+        res.end(JSON.stringify({
+          ok: true,
+          host_id: result.host_id,
+          name: result.name,
+          state: result.state,
+          transport: result.transport,
+          arch: result.arch,
+          docker_ready: result.docker_ready,
+          host_token: result.host_token,
+          ws_url: result.ws_url,
+        }));
       } catch (err) { respondError(res, err); }
     },
   }));
