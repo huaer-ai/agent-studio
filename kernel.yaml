@@ -145,8 +145,8 @@ glossary:
     source: human
 
   HostDaemon:
-    def: 部署在每台执行主机上的零依赖单文件静态 Go 守护进程（必须同时支持 linux/amd64 与 linux/arm64），统一管理裸机目录、Docker 沙箱、托管隔离目录、受管 Agent 运行时进程与单调 seq 环形事件缓冲
-    not: 在每个 Docker 容器里塞 sshd 或强依赖主机 Node/Python 运行时
+    def: 部署在每台执行主机上的零依赖单文件静态 Go 守护进程（必须同时支持 linux/amd64 与 linux/arm64），主动向中央 dsh 发起反向 WebSocket 外连（/agent-studio/daemon-ws，持久每主机令牌），统一管理裸机目录文件与子进程数据面、Docker 沙箱、托管隔离目录、受管 Agent 运行时进程与单调 seq 环形事件缓冲
+    not: 在每个 Docker 容器里塞 sshd，或强依赖主机 SSH 入站、Node/Python 运行时
     source: human
 
   EgressGateway:
@@ -194,7 +194,7 @@ object:
       id: {type: string, def: 持久化主键 host_id, immutable: true}
       principal_id: {type: string, immutable: true}
       name: {type: string, def: 同一所有者下非移除主机唯一短名（小写字母数字与连字符，1-63 字符）}
-      endpoint: {type: string, def: OpenSSH 别名或 Host Daemon 受控连接地址}
+      endpoint: {type: string, def: 反向 WebSocket 接入主机记录其来源地址；可选 SSH 回退时为 OpenSSH 别名}
       state: HostState
       generation: {type: int, def: 已接受机器身份代次，换机刷新时递增}
       identity: {type: string?, def: 机器稳定身份 SHA-256（machine-id + hostname）}
@@ -552,7 +552,7 @@ action:
 
   registerHost:
     term: 纳管执行端主机
-    def: 登记执行端地址、部署并校验零依赖静态 Go Host Daemon 摘要、探测机器身份与 Docker 能力；若指定 profile_id 则自动加载托管隔离目录与外置网关规则，成功转 ready
+    def: 登记执行端（首选一行 curl|bash 引导：主机下载并校验静态 Go Host Daemon、领取持久主机令牌并由守护进程反向 WebSocket 外连，全程零 SSH 零 Node；可选 SSH 自动部署作回退）、探测机器身份与 Docker 能力；若指定 profile_id 则自动加载托管隔离目录与外置网关规则，成功转 ready
     module: providers
     on: [Host, Profile]
     params:
@@ -891,7 +891,7 @@ rule:
     def: 主机下仍有任意非移除环境（含 creating/ready/failed/unknown）时禁止移除该主机，且守卫必须下沉到 HostProvider/存储边界
     kind: guard
     on: [Host, Environment]
-    enforced_by: [packages/dsh-agent-studio/plugin.mjs::host-has-workspaces]
+    enforced_by: [packages/dsh-agent-studio/providers/host-provider.mjs::host-has-workspaces, packages/dsh-agent-studio/cli/rpc-dispatch.mjs::host-has-workspaces]
     why: 现有实现只在 plugin.mjs 查了 ready 工作区且 HostProvider.remove 未守卫，须彻底收口
     source: human
     at: [packages/dsh-agent-studio/plugin.mjs:205]
@@ -1114,7 +1114,7 @@ contract:
     source: human
 
   daemon_rpc:
-    def: 中央控制面与静态 Go Host Daemon / Egress Gateway 之间的常驻双向协议（环境/沙箱生命周期、隔离目录与分流规则同步、AgentRun 启动/审批/中断与 seq 事件流续传）
+    def: 中央控制面与静态 Go Host Daemon / Egress Gateway 之间的常驻双向协议，主传输为守护进程外连的反向 WebSocket（UDS/SSH stdio 为可选回退）；承载环境/沙箱生命周期、隔离目录与分流规则同步、零 Node 数据面（fs.*、exec.*、host.browse/resources、分片上传）、AgentRun 启动/审批/中断与 seq 事件流续传
     kind: rpc
     exposes:
       - registerHost
@@ -1196,12 +1196,12 @@ dependency:
     source: human
 
   openssh:
-    def: OpenSSH 受控通道（StrictHostKeyChecking=yes、BatchMode=yes、ForwardAgent=no），用于首建信任、上传校验静态 Go Host Daemon 与建立双向控制隧道
+    def: 可选回退：OpenSSH 受控通道（StrictHostKeyChecking=yes、BatchMode=yes、ForwardAgent=no），仅用于无法外连中央时由中央主动上传校验静态 Go Host Daemon 并建立控制隧道；首选路径为守护进程反向 WebSocket，不依赖 SSH
     kind: platform
     port: [packages/dsh-agent-studio/hosts/]
     assumes: 部署环境已配置受控 SSH 别名与 known_hosts；远端主机仅需 POSIX 环境即可拉起零依赖 Go Host Daemon
-    replaceable: hard
-    why: 复用既有受控 SSH 信任链完成首次引导部署静态 Go Host Daemon 与加密控制隧道
+    replaceable: easy
+    why: 保留既有受控 SSH 信任链作可选回退；首选反向 WebSocket 已使 SSH 非必需
     source: human
 
 # 质量约束（K12）：规模、延迟、成本、安全、隐私的硬线。
@@ -1547,6 +1547,19 @@ decision:
     why: 用户拍板 Q11 选 Docker Hub 或 GitHub（ghcr.io）镜像仓库，并补充硬限制：Go 守护进程与沙箱镜像必须同时支持 linux/amd64（x86）与 linux/arm64
     source: human
 
+  Q12:
+    def: 中央与执行主机之间的主通信与数据面传输：是否依赖 SSH 与主机 Node
+    question: 主通信信道应由中央 SSH 进入主机，还是由主机守护进程主动反向外连中央？
+    options:
+      A: 沿用 SSH 作唯一通道（需入站 SSH、别名与主机 Node 数据面 helper）
+      B: 反向 WebSocket 为主（守护进程外连 /agent-studio/daemon-ws，一行 curl|bash 接入，穿透 NAT，Go 守护进程自带零 Node 文件/子进程数据面），SSH 仅作可选回退
+      C: 自建 VPN/隧道网络承载全部流量
+    chosen: B
+    affects: [Host, HostDaemon, daemon_rpc, openssh, registerHost, I6, I11, N3]
+    date: "2026-12-04"
+    why: 用户拍板一步落地反向 WebSocket 主通道与零 SSH/零 Node 数据面；已由真实 dsh + 真实静态 Go 守护进程在无 ssh、无 node 的 PATH 下端到端验证（daemon/sandbox/verify-zero-ssh.mjs）
+    source: human
+
 # 变更记录：改内核时追加一条
 log:
   - date: "2026-12-03"
@@ -1593,6 +1606,10 @@ log:
     change: 用户确认锁定目标内核（status=confirmed），并确立总控工具 studio_* 命名隔离以与 ds-harness-remote 的 remote_* 零冲突共存
     why: Q1–Q11 全部裁决收口，正式进入按内核重构与新执行底座实施阶段
     affected: [orchestrator, owner_rpc]
+  - date: "2026-12-04"
+    change: 拍板 Q12：反向 WebSocket 为主传输（守护进程外连中央 /agent-studio/daemon-ws，持久每主机令牌，仅存哈希），Go 守护进程自带零 Node 数据面（fs/exec/browse/resources/分片上传），一行 curl|bash 零 SSH 零 Node 接入；OpenSSH 降为可选回退；同步修正 I6 的强制点到 HostProvider 与 rpc-dispatch
+    why: 穿透 NAT 与防火墙、主机无需入站 SSH 或 Node，同时保持 fail-closed 与断线续传（I11）
+    affected: [Host, HostDaemon, daemon_rpc, openssh, registerHost, I6, Q12]
 
 # ═══════════ 检查器设置（不属于模型）═══════════
 check:
