@@ -150,19 +150,29 @@ func writeContainerIdentityFiles(identityDir string, uid, gid int) error {
 	}
 
 	for name, body := range map[string]string{"passwd": passwd.String(), "group": group.String()} {
-		p := filepath.Join(identityDir, name)
-		tmp := p + ".tmp"
-		if err := os.WriteFile(tmp, []byte(body), 0o444); err != nil {
+		if err := writeIdentityFile(identityDir, name, body); err != nil {
 			return err
 		}
-		if err := os.Chmod(tmp, 0o444); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
-		if err := os.Rename(tmp, p); err != nil {
-			_ = os.Remove(tmp)
-			return err
-		}
+	}
+	return nil
+}
+
+func writeIdentityFile(dir, name, body string) error {
+	// Stage beside the target for an atomic rename. A file left by an
+	// interrupted writer may already be read-only; never reopen its path.
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	if _, err = tmp.WriteString(body); err == nil {
+		err = tmp.Chmod(0o444)
+	}
+	err = errors.Join(err, tmp.Close())
+	if err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
 	}
 	return nil
 }

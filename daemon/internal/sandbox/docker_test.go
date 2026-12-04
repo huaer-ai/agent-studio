@@ -184,6 +184,55 @@ func TestSandboxCreateRootfulAlignsHostIdentityAndFixesPermissions(t *testing.T)
 	}
 }
 
+func TestIdentityFilesRebuildAfterInterruptedWrite(t *testing.T) {
+	dir := t.TempDir()
+	if err := writeContainerIdentityFiles(dir, 1001, 1002); err != nil {
+		t.Fatal(err)
+	}
+	// An older daemon stopped after chmod but before rename. Rebuilding must
+	// not reopen those files, even if the daemon has permission to do so.
+	for _, name := range []string{"passwd.tmp", "group.tmp"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("interrupted"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeContainerIdentityFiles(dir, 2001, 2002); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"passwd": "agent:x:2001:2002:", "group": "agent:x:2002:"} {
+		path := filepath.Join(dir, name)
+		body, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(body), want) {
+			t.Fatalf("rebuilt %s: want %q in %q, err=%v", name, want, body, err)
+		}
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != 0o444 {
+			t.Fatalf("rebuilt %s: want mode 0444, got %v, err=%v", name, st, err)
+		}
+		stale, err := os.ReadFile(path + ".tmp")
+		if err != nil || string(stale) != "interrupted" {
+			t.Fatalf("rebuild touched preexisting %s.tmp: got %q, err=%v", name, stale, err)
+		}
+	}
+}
+
+func TestIdentityFilesCleanUpAfterRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	// A directory cannot be replaced by a regular file, even when running as root.
+	for _, name := range []string{"passwd", "group"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeContainerIdentityFiles(dir, 1001, 1002); err == nil {
+		t.Fatal("expected rename to fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected only original directories after failed rename, got %v, err=%v", entries, err)
+	}
+}
+
 func TestBindIdentityMapping(t *testing.T) {
 	for _, tc := range []struct {
 		rootless   bool

@@ -8,6 +8,7 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { waitForBridgeReady } from './bridge-ready.mjs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -128,22 +129,13 @@ async function waitForFile(filePath, timeoutMs = 8000) {
   assert.ok(existsSync(filePath), `timed out waiting for ${filePath}`);
 }
 
-async function waitForBridgeReady(containerId, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      await dockerExec(containerId, 'node', '-e', `
-        const s = require('node:net').createConnection({ host: '127.0.0.1', port: 18080, timeout: 500 });
-        s.on('connect', () => { s.destroy(); process.exit(0); });
-        s.on('error', () => process.exit(1));
-        s.on('timeout', () => { s.destroy(); process.exit(1); });
-      `);
-      return;
-    } catch (err) {
-      if (Date.now() >= deadline) throw new Error(`uds-bridge 127.0.0.1:18080 did not become ready: ${err.message}`);
-      await new Promise(r => setTimeout(r, 100));
-    }
-  }
+function probeBridge(containerId, timeout) {
+  return execFileAsync('docker', ['exec', containerId, 'node', '-e', `
+    const s = require('node:net').createConnection({ host: '127.0.0.1', port: 18080, timeout: 500 });
+    s.on('connect', () => s.destroy());
+    s.on('error', err => { console.error(err.message); process.exitCode = 1; });
+    s.on('timeout', () => s.destroy(new Error('socket timed out')));
+  `], { timeout, killSignal: 'SIGKILL' });
 }
 
 async function waitForRunDone(client, runId, timeoutMs = 10000) {
@@ -250,11 +242,13 @@ async function main() {
     console.log(`[PASS] I10 managed_config_dir (${diskFiles.length} sanitized files, 0 secrets on disk)`);
 
     if (!noDocker && info.docker.available) {
-      // Only a root-owned daemon on rootful Docker drops to a distinct UID (10001:<egid>).
-      // Neither Rootless Docker (0:0 -> host user) nor normal rootful non-root needs chmod on projectDir.
+      // Use a host-created repository with an existing tracked file. No safe.directory override.
+      await execFileAsync('git', ['-C', projectDir, 'init', '-q']);
+      await execFileAsync('git', ['-C', projectDir, 'add', '--', 'existing.txt']);
       if (!info.docker.rootless && process.geteuid() === 0) {
-        chmodSync(projectDir, 0o770);
-        chmodSync(join(projectDir, 'existing.txt'), 0o664);
+        // Model a developer-owned checkout for a root-run daemon dropping to UID 10001.
+        // Only this disposable host fixture changes owner, never a caller's project.
+        await execFileAsync('chown', ['-R', `10001:${process.getegid()}`, '--', projectDir]);
       }
       const created = await client.createSandbox({
         env_id: 'deploy-e2e-1',
@@ -286,7 +280,7 @@ async function main() {
 
       const mounts = JSON.parse(await docker('inspect', '--format', '{{json .Mounts}}', containerId));
       for (const [path, writable] of [['/etc/agent-studio/managed', false], ['/run/agent-studio', false],
-        ['/var/lib/agent-studio/state', true], ['/workspace', true]]) {
+        ['/etc/passwd', false], ['/etc/group', false], ['/var/lib/agent-studio/state', true], ['/workspace', true]]) {
         assert.equal(mounts.find(m => m.Destination === path)?.RW, writable, `expected ${path} mounted ${writable ? 'rw' : 'ro'}`);
       }
       // Verify real in-container file ops: edit existing 0644 file, create nested subdir & 0600 files (cleaned by host rmSync),
@@ -301,7 +295,7 @@ async function main() {
         mkdir -p /workspace/nested/sub
         printf 'nested-ok' > /workspace/nested/sub/priv.txt
         chmod 600 /workspace/nested/sub/priv.txt
-        git -C /workspace init -q && git -C /workspace status --porcelain >/dev/null
+        test "$(git -C /workspace status --porcelain -- existing.txt)" = 'AM existing.txt'
         if ( : > /run/agent-studio/should-fail ) 2>/dev/null; then echo 'egress dir writable!' >&2; exit 2; fi
         if ( : > /etc/agent-studio/managed/should-fail ) 2>/dev/null; then echo 'managed dir writable!' >&2; exit 2; fi
       `);
@@ -310,6 +304,7 @@ async function main() {
       }
       assert.equal(readFileSync(join(projectDir, 'existing.txt'), 'utf8'), 'after-edit\n');
       assert.equal(readFileSync(join(projectDir, 'nested/sub/priv.txt'), 'utf8'), 'nested-ok');
+      rmSync(join(projectDir, 'nested'), { recursive: true });
       console.log(`[PASS] sandbox uid=${uid} (${userInfo.username}): os.userInfo/getpass/git/0644 edit/nested 0600 + ro mounts verified`);
 
       // Assertion 1: Zero secrets in container env or mounted /etc/agent-studio/managed.
@@ -332,7 +327,7 @@ async function main() {
       }
 
       // Wait for PID 1 `uds-bridge` to listen on 127.0.0.1:18080 before issuing HTTP requests.
-      await waitForBridgeReady(containerId, 8000);
+      await waitForBridgeReady(timeout => probeBridge(containerId, timeout));
 
       // Assertion 3: Container uds-bridge -> host Egress Gateway injects real secrets & enforces default-deny.
       const llmCode = await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_llm/testllm/v1/models');
