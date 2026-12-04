@@ -2,7 +2,7 @@
 // Pure dsh plugin (N4: 0 lines modifying dsh core), compatible with dsh-better-sidebar & ds-harness-remote.
 import { mkdirSync, chmodSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
+import { EnvironmentKind, EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
 import { HostProvider } from './providers/host-provider.mjs';
 import { WorkspaceProvider } from './providers/workspace-provider.mjs';
 import { SessionRouter, routeWorkspaceFiles, routeHostSubprocess } from './router/session-router.mjs';
@@ -10,7 +10,7 @@ import { routeAgentServices, routeWorkingDirectory, routeAgentEntryPoints, route
 import { routePresentation } from './router/presentation.mjs';
 import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
-import { installRemoteBackendAdapter } from './router/remote-adapter.mjs';
+import { installDshLlmBridge } from './cli/dsh-llm-bridge.mjs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
 import { DaemonHub } from './hosts/daemon-hub.mjs';
@@ -40,7 +40,9 @@ export async function apply(ctx, config = {}) {
   const root = config.root ?? process.env.AGENT_STUDIO_ROOT;
   const modules = config.modules ?? process.env.AGENT_STUDIO_SSH_MODULES;
   requireThat(typeof root === 'string' && root.startsWith('/'), 'studio-root-required', 'set config.root or AGENT_STUDIO_ROOT to an absolute directory');
-  requireThat(typeof modules === 'string' && modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to the node_modules holding the dsh SSH packages');
+  if (modules !== undefined) {
+    requireThat(typeof modules === 'string' && modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to an absolute path when using SSH fallback');
+  }
   privateDirectory(root);
   const anchorsRoot = join(root, 'anchors');
   privateDirectory(anchorsRoot);
@@ -155,11 +157,14 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { skillPicker.dispose(); skillPicker = { dispose() {} }; });
   });
 
-  // Zero-fork remote LLM adapter covering external 4 Code Agent backends via Go Host Daemon (N4).
+  const sessionDefaults = new Map();
+
+  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4).
   ctx.inject(['llm'], scope => {
-    const reg = installRemoteBackendAdapter(scope, {
+    const reg = installDshLlmBridge(scope, {
       coordinator,
       principal: store.principal,
+      sessionDefaults,
       modelsForBackend: backend => {
         const allowed = BACKEND_PROTOCOLS[backend] ?? [];
         const items = [];
@@ -168,7 +173,12 @@ export async function apply(ctx, config = {}) {
             if (!allowed.includes(spec.api)) continue;
             for (const m of spec.models ?? []) {
               const id = typeof m === 'string' ? m : m?.id;
-              if (id) items.push({ id: `${route}/${id}`, name: `${route}/${id}` });
+              if (id) items.push({
+                id: `${route}/${id}`,
+                name: `${route}/${id}`,
+                ...(typeof m === 'object' && m?.contextWindow ? { contextWindow: m.contextWindow } : {}),
+                ...(typeof m === 'object' && m?.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts } : {}),
+              });
             }
           }
         }
@@ -218,13 +228,15 @@ export async function apply(ctx, config = {}) {
     },
     files: anchor => transfers.for(anchor),
     git: anchor => git.for(anchor),
-    credentials: current => profiles.gitCredentials(current.workspace.host_id),
+    credentials: current => current.workspace.kind === EnvironmentKind.sandbox
+      ? profiles.gitHosts(current.workspace.host_id).map(host => ({ host }))
+      : profiles.gitCredentials(current.workspace.host_id),
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
   const dispatch = createRpcDispatcher({
-    ctx, store, hosts, workspaces, profiles, git, transfers,
-    daemons, daemonHub, bootstrap, coordinator, syncBoundHosts,
+    ctx, store, hosts, workspaces, router, profiles, git, transfers,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,

@@ -103,10 +103,24 @@ class BoundedCollector {
 }
 
 class DaemonFileSystem {
-  constructor(daemon, { sandboxMode = 'off', applyPatchHunks = applyHunksFallback } = {}) {
+  constructor(daemon, { sandboxMode = 'off', hostRoot = null, applyPatchHunks = applyHunksFallback } = {}) {
     this.daemon = daemon;
     this.sandboxMode = sandboxMode;
+    this.hostRoot = hostRoot ? posix.normalize(hostRoot) : null;
     this.applyPatchHunks = applyPatchHunks;
+  }
+  #mapSandboxPath(raw) {
+    if (!this.hostRoot || typeof raw !== 'string') return raw;
+    if (raw === '/workspace') return this.hostRoot;
+    if (raw.startsWith('/workspace/')) return posix.join(this.hostRoot, raw.slice('/workspace/'.length));
+    return raw;
+  }
+  #assertConfined(resolvedPath, signal) {
+    if (this.sandboxMode !== 'workspace-write' || !this.hostRoot) return;
+    const rel = posix.relative(this.hostRoot, posix.normalize(String(resolvedPath)));
+    if (rel === '..' || rel.startsWith('../') || posix.isAbsolute(rel)) {
+      throw makeFsError(new Error(`path escapes sandbox root: ${resolvedPath}`), signal, 'FS_PERMISSION_DENIED');
+    }
   }
   processPath(target) { return String(target.targetKey); }
   fileUrl(target) { return pathToFileURL(this.processPath(target)).href; }
@@ -118,16 +132,27 @@ class DaemonFileSystem {
     try { return await fn(); }
     catch (err) { throw makeFsError(err, signal); }
   }
-  resolve(path, opts) {
-    return this.#call(() => this.daemon.fsResolve(path, opts?.cwd ?? '/', { signal: opts?.signal }), opts?.signal);
+  async resolve(path, opts) {
+    const mappedPath = this.#mapSandboxPath(path);
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? this.hostRoot ?? '/');
+    const target = await this.#call(() => this.daemon.fsResolve(mappedPath, mappedCwd, { signal: opts?.signal }), opts?.signal);
+    this.#assertConfined(target.targetKey, opts?.signal);
+    return target;
   }
   async stat(target, signal) {
+    this.#assertConfined(target?.targetKey ?? '', signal);
     const res = await this.#call(() => this.daemon.fsStat(target, { signal }), signal);
     return res?.info ?? undefined;
   }
   async lstat(path, opts, signal) {
     const sig = signal ?? opts?.signal;
-    const res = await this.#call(() => this.daemon.fsLstat(path, opts?.cwd ?? '/', { signal: sig }), sig);
+    const mappedPath = this.#mapSandboxPath(path);
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? this.hostRoot ?? '/');
+    if (this.sandboxMode === 'workspace-write' && this.hostRoot) {
+      const candidate = posix.isAbsolute(mappedPath) ? posix.normalize(mappedPath) : posix.resolve(mappedCwd, mappedPath);
+      this.#assertConfined(candidate, sig);
+    }
+    const res = await this.#call(() => this.daemon.fsLstat(mappedPath, mappedCwd, { signal: sig }), sig);
     return res?.info ?? undefined;
   }
   async readText(target, signal) {
@@ -401,7 +426,7 @@ class DaemonSandbox {
 
 /** Open a zero-SSH, zero-Node dsh environment on a host with a live Go Host Daemon connection. */
 export function openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id, applyPatchHunks }) {
-  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', applyPatchHunks });
+  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', hostRoot: container_id ? root : null, applyPatchHunks });
   const subprocess = new DaemonSubprocess(daemon, { container_id, root });
   const sandbox = new DaemonSandbox({ container_id });
   const lost = Promise.withResolvers();

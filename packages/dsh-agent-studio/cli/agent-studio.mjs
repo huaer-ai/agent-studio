@@ -65,10 +65,11 @@ function readFileChunk(path,offset,length) {
 }
 
 async function runMcp(argv,root) {
-  const flags={allowWrite:false,allowDestructive:false};
+  const flags={allowWrite:false,allowDestructive:false,allowOrchestrator:false};
   for(const item of argv) {
     if(item==='--allow-write') flags.allowWrite=true;
     else if(item==='--allow-destructive') flags.allowDestructive=true;
+    else if(item==='--allow-orchestrator') flags.allowOrchestrator=true;
     else throw new UsageError(`unknown option for mcp: ${item}`);
   }
   // dsh may not be running yet when an agent's client starts this server: connect on the first call, and again when a session lapsed.

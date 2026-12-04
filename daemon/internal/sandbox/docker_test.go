@@ -121,3 +121,62 @@ func TestSandboxListParsesManagedContainerLabels(t *testing.T) {
 		t.Fatalf("unexpected containers parsed: %+v", res.Containers)
 	}
 }
+
+type fakeStdinRunner struct {
+	fakeRunner
+	stdinCalls []string
+}
+
+func (f *fakeStdinRunner) RunWithStdin(_ context.Context, stdin, name string, args ...string) (string, string, error) {
+	f.calls = append(f.calls, append([]string{name}, args...))
+	f.stdinCalls = append(f.stdinCalls, stdin)
+	return f.fn(args)
+}
+
+func TestSandboxLabelsVolumeAndPrivateRegistryLogin(t *testing.T) {
+	dir := t.TempDir()
+	runner := &fakeStdinRunner{
+		fakeRunner: fakeRunner{
+			fn: func(args []string) (string, string, error) {
+				switch args[0] {
+				case "info":
+					return "29.4.3|[name=rootless]", "", nil
+				case "login":
+					return "Login Succeeded\n", "", nil
+				case "run":
+					return "cid-priv\n", "", nil
+				case "ps":
+					return "cid-priv|ws-priv|running|owner-1|3\n", "", nil
+				default:
+					return "", "unexpected", errors.New("unexpected")
+				}
+			},
+		},
+	}
+	mgr := NewManager(dir+"/managed", dir+"/egress", dir+"/state", runner)
+	_, err := mgr.Create(context.Background(), proto.SandboxCreateParams{
+		EnvID:           "ws-priv",
+		Owner:           "owner-1",
+		Generation:      3,
+		WorkspaceVolume: "studio-vol-1",
+		Image:           "registry.corp.internal/team/sandbox:v1",
+		RegistryAuth:    &proto.RegistryAuth{Server: "registry.corp.internal", Username: "bot", Password: "secret-reg-password"},
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if len(runner.stdinCalls) != 1 || strings.TrimSpace(runner.stdinCalls[0]) != "secret-reg-password" {
+		t.Fatalf("expected docker login password via stdin, got %+v", runner.stdinCalls)
+	}
+	runJoined := strings.Join(runner.calls[2], " ")
+	if !strings.Contains(runJoined, "agent-studio.owner=owner-1") || !strings.Contains(runJoined, "agent-studio.generation=3") || !strings.Contains(runJoined, "studio-vol-1:/workspace:rw") {
+		t.Fatalf("missing owner/generation labels or volume mount: %s", runJoined)
+	}
+	if strings.Contains(runJoined, "secret-reg-password") {
+		t.Fatalf("registry password must NEVER appear in docker run args: %s", runJoined)
+	}
+	listRes, err := mgr.List(context.Background())
+	if err != nil || len(listRes.Containers) != 1 || listRes.Containers[0].Owner != "owner-1" || listRes.Containers[0].Generation != 3 {
+		t.Fatalf("unexpected list result: %+v err=%v", listRes, err)
+	}
+}

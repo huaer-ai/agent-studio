@@ -66,6 +66,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
   coordinator,
   store,
   profileForSession = () => undefined,
+  sessionDefaults,
 }) {
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
   requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
@@ -95,6 +96,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
 
   if (active) {
     const switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+    sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
     store.audit(principal, 'session.switch_model', session_id, 'switched', {
       run_id: active.id,
       backend: normBackend,
@@ -112,6 +114,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     };
   }
 
+  sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
   store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
   return {
     mode: 'configured',
@@ -176,6 +179,39 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     method: 'workspace.list',
   },
   {
+    name: 'studio_workspace_create',
+    description: 'Create and register a host workspace or isolated Docker --network none sandbox environment in Agent Studio (returns workspace_id usable by studio_agent_dispatch).',
+    parameters: {
+      required: ['host_id', 'root', 'name'],
+      properties: {
+        host_id: { type: 'string' },
+        root: { type: 'string' },
+        name: { type: 'string' },
+        kind: { type: 'string', enum: ['host', 'sandbox'] },
+        image: { type: 'string' },
+      },
+    },
+    method: 'workspace.create',
+  },
+  {
+    name: 'studio_workspace_remove',
+    description: 'Remove an environment (host workspace or Docker sandbox) and persist a fail-closed tombstone.',
+    parameters: { required: ['workspace_id'], properties: { workspace_id: { type: 'string' } } },
+    method: 'workspace.remove',
+  },
+  {
+    name: 'studio_workspace_reconcile',
+    description: 'Reconcile unknown/failed environments against live Docker container labels and reconnect ready environments.',
+    parameters: { properties: { host_id: { type: 'string' } } },
+    method: 'workspace.reconcile',
+  },
+  {
+    name: 'studio_egress_status',
+    description: 'Inspect live container-external Egress Gateway UDS listener status and denied/proxied counters on a host.',
+    parameters: { required: ['host_id'], properties: { host_id: { type: 'string' } } },
+    method: 'egress.status',
+  },
+  {
     name: 'studio_profile_list',
     description: 'List unified single-version environment profiles (egress_rules, model_config, skills, mcp_servers, plugins, secrets refs — never secret values).',
     parameters: { properties: {} },
@@ -190,13 +226,13 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   {
     name: 'studio_profile_apply',
     description: 'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, GitHub/GitLab plugins, sandbox_spec) and immediately sync bound hosts.',
-    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object' } } },
+    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object', additionalProperties: true } } },
     method: 'profile.apply',
   },
   {
     name: 'studio_host_assign_profile',
     description: 'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
-    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { type: ['string', 'null'] } } },
+    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { oneOf: [{ type: 'string' }, { type: 'null' }] } } },
     method: 'host.profile',
   },
   {

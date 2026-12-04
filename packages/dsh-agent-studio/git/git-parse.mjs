@@ -161,7 +161,7 @@ const REMOTE_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-
 const CONTROL = /[\u0000-\u001f\u007f]/;
 export const redact = (text, secrets) => secrets.reduce((out, secret) => secret ? out.split(secret).join('***') : out, String(text));
 
-/** Scoped per-host Git credential helper passed via env only (never written to disk or repo config). */
+/** Scoped per-host Git credential helper passed via env only (bare host only — NEVER used in Docker sandboxes). */
 export function credentialConfig(credentials, scheme = 'https') {
   requireThat(Array.isArray(credentials) && credentials.length <= 16, 'invalid-credentials', 'at most 16 credentials');
   const config = ['-c', 'credential.helper='], env = {};
@@ -176,4 +176,19 @@ export function credentialConfig(credentials, scheme = 'https') {
     config.push('-c', 'credential.' + scheme + '://' + credential.host + '.helper=' + helper);
   });
   return { config, env, secrets: credentials.map(credential => credential.token) };
+}
+
+/**
+ * Zero-secret Git gateway rewrite for Docker --network none sandboxes (I10):
+ * redirects HTTPS remotes to the container-external Egress Gateway (`/_git/<host>/`) so tokens never enter the container.
+ */
+export function gatewayGitConfig(hosts, { gatewayBase = 'http://127.0.0.1:18080/_git', scheme = 'https' } = {}) {
+  requireThat(Array.isArray(hosts) && hosts.length <= 16, 'invalid-credentials', 'at most 16 git hosts');
+  const config = ['-c', 'credential.helper='];
+  for (const raw of hosts) {
+    const host = typeof raw === 'string' ? raw : raw?.host;
+    requireThat(typeof host === 'string' && REMOTE_HOST.test(host), 'invalid-credentials', 'a git gateway host must look like github.com');
+    config.push('-c', `url.${gatewayBase}/${host.toLowerCase()}/.insteadOf=${scheme}://${host}/`);
+  }
+  return { config, env: {}, secrets: [] };
 }

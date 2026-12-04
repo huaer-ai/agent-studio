@@ -8,8 +8,8 @@ const h=React.createElement,{useState,useEffect,useCallback,useRef}=React;
 
 const PANEL_ID=`agent-studio-hosts`;
 const POLL_MS=3000;
-const TABS=[`workspaces`,`hosts`,`profiles`];
-const TONE={ready:`ok`,connected:`ok`,registering:`warn`,connecting:`warn`,suspended:`bad`,failed:`bad`};
+const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
+const TONE={ready:`ok`,connected:`ok`,completed:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
 async function call(method,payload={}) {
@@ -79,6 +79,7 @@ function loadModules() {
       dictionary:i18n.dictionary,
       HostsTab:hostsMod.createHostsTab(deps),
       WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
+      RunsTab:workspacesMod.createRunsTab(deps),
       ProfilesTab:profilesMod.createProfilesTab(deps),
     }));
   }
@@ -88,7 +89,7 @@ function loadModules() {
 function Panel() {
   const [mods,setMods]=useState(null);
   const [modError,setModError]=useState(null);
-  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],checks:{},loaded:false});
+  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},loaded:false});
   const [error,setError]=useState(null);
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
@@ -104,10 +105,27 @@ function Panel() {
 
   const load=useCallback(async()=>{
     try {
-      const [hosts,workspaces,profiles]=await Promise.all([call(`host.list`),call(`workspace.list`),call(`profile.list`)]);
+      const [hosts,workspaces,profiles,runsRes]=await Promise.all([
+        call(`host.list`),
+        call(`workspace.list`,{include_failed:true}),
+        call(`profile.list`),
+        call(`agent.list`,{}).catch(()=>({runs:[]})),
+      ]);
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
-      const checked=await Promise.all(used.map(id=>call(`profile.check`,{profile_id:id}).then(result=>[id,result],()=>null)));
-      if(alive.current) {setData({hosts,workspaces,profiles,checks:Object.fromEntries(checked.filter(Boolean)),loaded:true});setLoadError(null);}
+      const onlineHosts=hosts.filter(host=>host.daemon_online);
+      const [checked,egressPairs]=await Promise.all([
+        Promise.all(used.map(id=>call(`profile.check`,{profile_id:id}).then(result=>[id,result],()=>null))),
+        Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id}).then(result=>[host.host_id,result],()=>null))),
+      ]);
+      if(alive.current) {
+        setData({
+          hosts,workspaces,profiles,runs:runsRes?.runs??[],
+          egress:Object.fromEntries(egressPairs.filter(Boolean)),
+          checks:Object.fromEntries(checked.filter(Boolean)),
+          loaded:true,
+        });
+        setLoadError(null);
+      }
     } catch(failure) {
       if(alive.current) setLoadError(failure);
     }
@@ -139,9 +157,9 @@ function Panel() {
   const hostsReady=data.hosts.filter(host=>host.state===`ready`).length;
   const connected=data.workspaces.filter(workspace=>workspace.connection?.state===`connected`).length;
   const badHosts=data.hosts.filter(host=>host.state===`failed`||host.state===`suspended`).length;
-  const badWorkspaces=data.workspaces.filter(workspace=>[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
+  const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
-  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length};
+  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
 
@@ -162,6 +180,7 @@ function Panel() {
           t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
       tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName})
         :tab===`hosts`?h(mods.HostsTab,{...common,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+        :tab===`runs`?h(mods.RunsTab,{...common,hostName})
         :h(mods.ProfilesTab,{...common,hostName})));
 }
 

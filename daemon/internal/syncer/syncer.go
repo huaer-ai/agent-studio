@@ -4,6 +4,7 @@
 package syncer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,11 +17,18 @@ import (
 // Syncer owns the isolated read-only managed_config_dir on the host.
 type Syncer struct {
 	managedDir string
+	fetcher    Fetcher
 }
 
 // New creates a Syncer rooted at managedDir.
 func New(managedDir string) *Syncer {
 	return &Syncer{managedDir: managedDir}
+}
+
+// WithFetcher configures host-side remote plugin/skill repository synchronization.
+func (s *Syncer) WithFetcher(f Fetcher) *Syncer {
+	s.fetcher = f
+	return s
 }
 
 // ManagedDir returns the host path mounted read-only into sandboxes.
@@ -55,6 +63,7 @@ type MaterializedPlugin struct {
 	Source      string         `json:"source,omitempty"`
 	Marketplace string         `json:"marketplace,omitempty"`
 	GitGateway  string         `json:"git_gateway_url,omitempty"`
+	LocalPath   string         `json:"local_path,omitempty"`
 	Enabled     bool           `json:"enabled"`
 	Config      map[string]any `json:"config,omitempty"`
 }
@@ -70,9 +79,15 @@ type Manifest struct {
 	Plugins    []MaterializedPlugin              `json:"plugins,omitempty"`
 }
 
-// Sync atomically writes non-secret Profile assets into managedDir.
-// Resolved secrets are deliberately NOT accepted here so secrets can NEVER leak onto disk (I10).
+// Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
 func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
+	return s.SyncWithSecrets(context.Background(), profileID, digest, content, nil)
+}
+
+// SyncWithSecrets atomically writes non-secret Profile assets, 5-backend config projections,
+// and gateway-backed gitconfig into managedDir. resolveSecret is used strictly in host RAM for
+// transient host-side git authentication and is NEVER written to disk (I10).
+func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (int, []string, error) {
 	if err := os.MkdirAll(s.managedDir, 0o750); err != nil {
 		return 0, nil, err
 	}
@@ -92,7 +107,7 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 			manifest.Models[route] = MaterializedModelRoute{
 				API:               spec.API,
 				BaseURL:           fmt.Sprintf("http://127.0.0.1:18080/_llm/%s", route),
-				PlaceholderAPIKey: "agent-studio-egress-managed",
+				PlaceholderAPIKey: placeholderKey,
 				Models:            spec.Models,
 			}
 		}
@@ -138,13 +153,40 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 			Enabled:     enabled,
 			Config:      pl.Config,
 		}
+		var cloneURL string
 		// Route GitHub & GitLab (including self-hosted GitLab) plugin repos through container-external Egress Gateway.
 		if (pl.SourceKind == "github" || pl.SourceKind == "gitlab") && host != "" && pl.Repo != "" {
-			mp.GitGateway = fmt.Sprintf("http://127.0.0.1:18080/_git/%s/%s.git", strings.ToLower(host), strings.TrimPrefix(pl.Repo, "/"))
+			cleanRepo := strings.TrimPrefix(pl.Repo, "/")
+			mp.GitGateway = fmt.Sprintf("http://127.0.0.1:18080/_git/%s/%s.git", strings.ToLower(host), cleanRepo)
+			cloneURL = fmt.Sprintf("https://%s/%s.git", host, cleanRepo)
+		} else if pl.SourceKind == "git" && pl.Source != "" {
+			cloneURL = pl.Source
+		}
+		if enabled && s.fetcher != nil && cloneURL != "" && !isSyntheticTestHost(host) {
+			dest := filepath.Join(s.managedDir, "plugins", safeAssetName(pl.Name))
+			var token string
+			if resolveSecret != nil && pl.CredentialRef != "" {
+				token = resolveSecret(pl.CredentialRef)
+			}
+			authHdr := buildGitAuthHeader(pl.SourceKind, token)
+			if err := s.fetcher.SyncGit(ctx, dest, cloneURL, pl.Ref, authHdr); err != nil {
+				warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, err))
+			} else {
+				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + safeAssetName(pl.Name)
+			}
 		}
 		manifest.Plugins = append(manifest.Plugins, mp)
 	}
 
+	if err := os.MkdirAll(filepath.Join(s.managedDir, "skills"), 0o750); err != nil {
+		return 0, nil, err
+	}
+	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
+		return 0, nil, err
+	}
+	if err := s.writeBackendProjections(manifest, content); err != nil {
+		return 0, nil, err
+	}
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "manifest.json"), manifest); err != nil {
 		return 0, nil, err
 	}

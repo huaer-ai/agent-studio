@@ -205,3 +205,120 @@ func TestUDSBridgeAndRuleMatching(t *testing.T) {
 		t.Fatalf("expected 403 via UDS bridge, got %d", resp.StatusCode)
 	}
 }
+
+func TestEgressSSRFMissingCredentialsGoogleHeaderAndLLMGateway(t *testing.T) {
+	var seenGoogKey, seenProxyAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenGoogKey = r.Header.Get("x-goog-api-key")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+
+	// Mock upstream HTTP proxy verifying /_llm/ follows upstream_proxy rules with auth.
+	upProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProxyAuth = r.Header.Get("Proxy-Authorization")
+		seenGoogKey = r.Header.Get("x-goog-api-key")
+		_, _ = io.WriteString(w, "via-upstream-proxy")
+	}))
+	defer upProxy.Close()
+
+	sock := filepath.Join(t.TempDir(), "egress-sec.sock")
+	gw := NewGateway(sock)
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = gw.Close(context.Background()) }()
+
+	udsClient := udsHTTPClient(sock)
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: func(*http.Request) (*url.URL, error) { return url.Parse("http://unix-proxy") },
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+
+	// 1. SSRF: wildcard direct rule MUST still block loopback/metadata/RFC1918 targets.
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		EgressRules: []proto.EgressRule{
+			{Match: "api.anthropic.com", Action: "llm_gateway"},
+			{Match: "*", Action: "direct"},
+		},
+	}, nil))
+	for _, target := range []string{upstream.URL + "/ssrf", "http://169.254.169.254/latest/meta-data/", "http://localhost:80/"} {
+		resp, err := proxyClient.Get(target)
+		if err != nil {
+			t.Fatalf("SSRF proxy request %s transport err: %v", target, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Agent-Studio-Egress") != "ssrf-blocked" {
+			t.Fatalf("expected 403 ssrf-blocked for %s, got %d (%s)", target, resp.StatusCode, resp.Header.Get("X-Agent-Studio-Egress"))
+		}
+	}
+
+	// 2. llm_gateway action MUST block direct proxy bypass.
+	resp, err := proxyClient.Get("http://api.anthropic.com/v1/messages")
+	if err != nil {
+		t.Fatalf("llm_gateway bypass request err: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Agent-Studio-Egress") != "use-llm-gateway" {
+		t.Fatalf("expected 403 use-llm-gateway, got %d (%s)", resp.StatusCode, resp.Header.Get("X-Agent-Studio-Egress"))
+	}
+
+	// 3. F10 missing credential MUST reject with 503 credential-missing instead of unauthenticated forwarding.
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"gemini": {API: "google-generative-ai", BaseURL: upstream.URL, APIKeyRef: "AGENT_STUDIO_GEMINI_KEY"},
+			},
+		},
+		MCPServers: map[string]proto.MCPServerSpec{
+			"docs": {Transport: "http", URL: upstream.URL, Credentials: map[string]string{"AUTHORIZATION": "AGENT_STUDIO_MCP_KEY"}},
+		},
+		Git: &proto.GitConfig{
+			Hosts:       []string{"github.com"},
+			Credentials: map[string]string{"token": "AGENT_STUDIO_GIT_TOKEN"},
+		},
+	}, map[string]string{}))
+	for _, route := range []string{"/_llm/gemini/v1beta/models", "/_mcp/docs/tools", "/_git/github.com/org/repo.git/info/refs"} {
+		r, err := udsClient.Get("http://" + GatewayHost + route)
+		if err != nil {
+			t.Fatalf("missing cred route %s err: %v", route, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusServiceUnavailable || r.Header.Get("X-Agent-Studio-Egress") != "credential-missing" {
+			t.Fatalf("expected 503 credential-missing for %s, got %d (%s)", route, r.StatusCode, r.Header.Get("X-Agent-Studio-Egress"))
+		}
+	}
+
+	// 4. google-generative-ai injects x-goog-api-key and /_llm/ routes through upstream_proxy when configured.
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		EgressRules: []proto.EgressRule{
+			{Match: "127.0.0.1", Action: "upstream_proxy", Upstream: upProxy.URL, CredentialRef: "AGENT_STUDIO_PROXY_AUTH"},
+		},
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"gemini": {API: "google-generative-ai", BaseURL: upstream.URL, APIKeyRef: "AGENT_STUDIO_GEMINI_KEY"},
+			},
+		},
+	}, map[string]string{
+		"AGENT_STUDIO_GEMINI_KEY": "AIza-REAL-KEY",
+		"AGENT_STUDIO_PROXY_AUTH": "user:pass",
+	}))
+	req, _ := http.NewRequest(http.MethodGet, "http://"+GatewayHost+"/_llm/gemini/v1beta/models", nil)
+	req.Header.Set("x-goog-api-key", "placeholder-in-container")
+	r, err := udsClient.Do(req)
+	if err != nil {
+		t.Fatalf("gemini via upstream_proxy failed: %v", err)
+	}
+	body, _ := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK || string(body) != "via-upstream-proxy" {
+		t.Fatalf("expected via-upstream-proxy 200, got %d %s", r.StatusCode, string(body))
+	}
+	if seenGoogKey != "AIza-REAL-KEY" || !strings.HasPrefix(seenProxyAuth, "Basic ") {
+		t.Fatalf("expected x-goog-api-key and Basic Proxy-Authorization, got key=%q proxy=%q", seenGoogKey, seenProxyAuth)
+	}
+}

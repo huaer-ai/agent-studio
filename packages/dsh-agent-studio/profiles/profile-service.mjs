@@ -347,6 +347,59 @@ export class ProfileService {
     return snapshot.git ? snapshot.git.hosts.map(host => ({ host, username: snapshot.git.username, token: snapshot.git.token })) : [];
   }
 
+  /**
+   * Return configured Git hosts for sandbox Egress Gateway routing (I10: validates token exists fail-closed
+   * WITHOUT returning plaintext tokens that could leak into a sandbox container).
+   */
+  gitHosts(host_id) {
+    const snapshot = this.snapshots.get(host_id);
+    if (snapshot === undefined) {
+      requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
+      return [];
+    }
+    const missing = snapshot.missing.filter(entry => entry.backend === 'git');
+    if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
+    return snapshot.git ? [...snapshot.git.hosts] : [];
+  }
+
+  /** Resolve every declared AGENT_STUDIO_* ref in a Profile into memory only (shared by DaemonDeployer & sandbox registry login). */
+  async resolveAllSecrets(content) {
+    const provider = this.credentials?.();
+    if (!provider || !content) return {};
+    const refs = new Set(collectCredentialRefs(content).map(item => item.ref));
+    const out = {};
+    for (const ref of refs) {
+      try {
+        const hit = await provider.resolve(ref);
+        if (hit?.value) out[ref] = hit.value;
+      } catch (err) {
+        console.warn(`credential resolve failed for ${ref}:`, err?.message ?? err);
+      }
+    }
+    return out;
+  }
+
+  /** Resolve optional private registry credentials for host-side `docker login --password-stdin` (never enters container). */
+  async resolveRegistryAuth(principal, host_id, image) {
+    const pid = this.assigned(host_id);
+    if (!pid) return undefined;
+    const spec = this.get(principal, pid).content?.sandbox_spec;
+    const ref = spec?.registry_credential_ref;
+    if (!ref) return undefined;
+    const provider = this.credentials?.();
+    requireThat(provider !== undefined, 'credentials-unavailable', 'credential provider required for private registry');
+    const hit = await provider.resolve(ref);
+    requireThat(Boolean(hit?.value), 'credential-not-configured', `registry credential ${ref} is not set`);
+    const targetImage = image || spec?.image || '';
+    const firstSeg = targetImage.split('/')[0] ?? '';
+    const server = (firstSeg.includes('.') || firstSeg.includes(':') || firstSeg === 'localhost') ? firstSeg : 'registry-1.docker.io';
+    const raw = String(hit.value);
+    const sep = raw.indexOf(':');
+    const username = sep > 0 ? raw.slice(0, sep) : 'token';
+    const password = sep > 0 ? raw.slice(sep + 1) : raw;
+    return { server, username, password };
+  }
+
   backendEnv(host_id, backend) {
     const snapshot = this.snapshots.get(host_id);
     if (snapshot === undefined) {

@@ -21,10 +21,25 @@ type CommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
 }
 
+// StdinCommandRunner optionally supplies stdin bytes (used for transient `docker login --password-stdin`).
+type StdinCommandRunner interface {
+	RunWithStdin(ctx context.Context, stdin, name string, args ...string) (stdout, stderr string, err error)
+}
+
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return out.String(), errBuf.String(), err
+}
+
+func (execRunner) RunWithStdin(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(stdin)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -78,8 +93,17 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
-	if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
-		return nil, errors.New("workspace_root must be an absolute path")
+	var workspaceMount string
+	if strings.TrimSpace(p.WorkspaceVolume) != "" {
+		if !safeIDRe.MatchString(p.WorkspaceVolume) {
+			return nil, errors.New("invalid workspace_volume")
+		}
+		workspaceMount = p.WorkspaceVolume + ":/workspace:rw"
+	} else {
+		if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
+			return nil, errors.New("workspace_root must be an absolute path")
+		}
+		workspaceMount = p.WorkspaceRoot + ":/workspace:rw"
 	}
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
@@ -104,6 +128,14 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		"--name", containerName,
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
+	}
+	if strings.TrimSpace(p.Owner) != "" {
+		args = append(args, "--label", "agent-studio.owner="+strings.TrimSpace(p.Owner))
+	}
+	if p.Generation > 0 {
+		args = append(args, "--label", "agent-studio.generation="+strconv.Itoa(p.Generation))
+	}
+	args = append(args,
 		// I10: mandatory zero container network interface; all egress goes through host-mounted UDS.
 		"--network", "none",
 		"--cap-drop", "ALL",
@@ -113,13 +145,13 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		"--pids-limit", strconv.Itoa(pids),
 		"-w", "/workspace",
 		// Project workspace (rw)
-		"-v", p.WorkspaceRoot + ":/workspace:rw",
+		"-v", workspaceMount,
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
-		"-v", m.managedConfigDir + ":/etc/agent-studio/managed:ro",
+		"-v", m.managedConfigDir+":/etc/agent-studio/managed:ro",
 		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
-		"-v", m.egressSocketDir + ":/run/agent-studio:rw",
+		"-v", m.egressSocketDir+":/run/agent-studio:rw",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
-		"-v", agentStateDir + ":/var/lib/agent-studio/state:rw",
+		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
 		// Only safe non-secret structural environment variables enter the container.
 		"-e", "HOME=/var/lib/agent-studio/state",
 		"-e", "AGENT_STUDIO_EGRESS_SOCK=/run/agent-studio/egress.sock",
@@ -129,7 +161,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		"-e", "HTTPS_PROXY=http://127.0.0.1:18080",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
 		p.Image,
-	}
+	)
 	return args, nil
 }
 
@@ -138,6 +170,11 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	info := m.Probe(ctx)
 	if !info.Available {
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
+	}
+	if p.RegistryAuth != nil && p.RegistryAuth.Server != "" && p.RegistryAuth.Password != "" {
+		if err := m.loginRegistry(ctx, p.RegistryAuth); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
 	}
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
@@ -166,6 +203,21 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		EgressSocketMount: "/run/agent-studio/egress.sock",
 		AgentStateDir:     agentStateDir,
 	}, nil
+}
+
+func (m *Manager) loginRegistry(ctx context.Context, auth *proto.RegistryAuth) error {
+	loginArgs := []string{"login", auth.Server, "--username", auth.Username, "--password-stdin"}
+	var stderr string
+	var err error
+	if sr, ok := m.runner.(StdinCommandRunner); ok {
+		_, stderr, err = sr.RunWithStdin(ctx, auth.Password+"\n", m.dockerBin, loginArgs...)
+	} else {
+		_, stderr, err = m.runner.Run(ctx, m.dockerBin, loginArgs...)
+	}
+	if err != nil {
+		return fmt.Errorf("docker login %s failed: %s (%w)", auth.Server, strings.TrimSpace(stderr), err)
+	}
+	return nil
 }
 
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
@@ -203,7 +255,7 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 		m.dockerBin,
 		"ps", "-a",
 		"--filter", "label=agent-studio.managed=true",
-		"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}",
+		"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}|{{.Label \"agent-studio.owner\"}}|{{.Label \"agent-studio.generation\"}}",
 	)
 	if err != nil {
 		return proto.SandboxListResult{}, fmt.Errorf("docker ps failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -214,17 +266,26 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "|", 3)
+		parts := strings.Split(line, "|")
 		if len(parts) < 3 {
 			continue
 		}
 		status := strings.TrimSpace(parts[2])
-		entries = append(entries, proto.SandboxListEntry{
+		entry := proto.SandboxListEntry{
 			ContainerID: strings.TrimSpace(parts[0]),
 			EnvID:       strings.TrimSpace(parts[1]),
 			Running:     strings.EqualFold(status, "running"),
 			Status:      status,
-		})
+		}
+		if len(parts) >= 4 {
+			entry.Owner = strings.TrimSpace(parts[3])
+		}
+		if len(parts) >= 5 {
+			if gen, parseErr := strconv.Atoi(strings.TrimSpace(parts[4])); parseErr == nil {
+				entry.Generation = gen
+			}
+		}
+		entries = append(entries, entry)
 	}
 	return proto.SandboxListResult{Containers: entries}, nil
 }

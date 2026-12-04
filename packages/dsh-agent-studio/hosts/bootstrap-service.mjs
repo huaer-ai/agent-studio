@@ -315,6 +315,7 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
       arch,
       daemon_sha256: expectedSha,
       docker_ready: payload.docker_ready === true,
+      docker_rootless: payload.rootless === true,
       managed_config_dir: typeof payload.managed_config_dir === 'string' ? payload.managed_config_dir.slice(0, 1024) : null,
       node_path: typeof payload.node_path === 'string' && payload.node_path ? payload.node_path.slice(0, 1024) : null,
       node_version: typeof payload.node_version === 'string' && payload.node_version ? payload.node_version.slice(0, 64) : null,

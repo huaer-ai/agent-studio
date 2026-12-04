@@ -12,6 +12,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const RPC_CONTRACT = JSON.parse(readFileSync(new URL('../proto/daemon-rpc.v1.json', import.meta.url), 'utf8'));
+const [RUN_RUNNING, RUN_COMPLETED] = RPC_CONTRACT.enums.RunState;
+
 function connectDaemonUDS(sockPath) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(sockPath);
@@ -115,7 +118,7 @@ async function waitForRunDone(client, runId, timeoutMs = 10000) {
   let att;
   while (Date.now() < deadline) {
     att = await client.attachAgent(runId, 0);
-    if (att.state !== 'running') return att;
+    if (att.state !== RUN_RUNNING) return att;
     await new Promise(r => setTimeout(r, 100));
   }
   return att;
@@ -267,7 +270,7 @@ async function main() {
         container_id: containerId,
         argv: ['/bin/sh', '-c', 'cat /workspace/sentinel.txt && echo sandbox-run-ok'],
       });
-      assert.equal(started.state, 'running');
+      assert.equal(started.state, RUN_RUNNING);
       const attached = await waitForRunDone(client, 'deploy-container-run-1', 15000);
       const output = attached.events.map(e => e.data?.text ?? '').join('\n');
       assert.ok(output.includes('host-project-must-survive') && output.includes('sandbox-run-ok'), `unexpected container run output: ${output}`);
@@ -309,7 +312,7 @@ async function main() {
       await client.startAgent({ run_id: runId, env_id: 'cli-probe', backend, workdir: work, argv: [path, '--version'] });
       const att = await waitForRunDone(client, runId, 10000);
       const ver = att.events.map(e => e.data?.text ?? '').join(' ').trim();
-      assert.equal(att.state, 'completed', `${backend} --version failed: ${ver}`);
+      assert.equal(att.state, RUN_COMPLETED, `${backend} --version failed: ${ver}`);
       detectedClis.push(`${backend}=${ver}`);
     }
     console.log(`[PASS] Go Host Daemon managed CLI probes (${detectedClis.length}/5): ${detectedClis.join(' | ')}`);

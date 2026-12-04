@@ -38,7 +38,7 @@ export class WorkspaceGit {
     const entry=this.router.serving(anchor);
     const known=this.services.get(anchor);
     if(known?.key===entry.key && known.entry===entry) return known.service;
-    const service=new GitService({run:hostRunner(entry.subprocess),root:entry.root,git:entry.executables?.git ?? 'git'});
+    const service=new GitService({run:hostRunner(entry.subprocess),root:entry.root,git:entry.executables?.git ?? 'git',sandbox:entry.isolation==='docker-sandbox'});
     this.services.set(anchor,{key:entry.key,entry,service});
     return service;
   }

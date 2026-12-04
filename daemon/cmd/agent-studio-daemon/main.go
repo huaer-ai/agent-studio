@@ -90,9 +90,9 @@ func main() {
 
 	srv := &rpc.Server{
 		Gateway:    gw,
-		Syncer:     syncer.New(managedDir),
+		Syncer:     syncer.New(managedDir).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
 		Sandbox:    sandbox.NewManager(managedDir, egressDir, stateDir, nil),
-		Supervisor: runner.NewSupervisor(),
+		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir),
 		Exec:       hostexec.NewManager(),
 		Uploads:    hostfs.NewUploadManager(),
 	}

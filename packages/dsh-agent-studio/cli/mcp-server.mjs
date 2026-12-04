@@ -52,34 +52,76 @@ export const TOOLS=Object.freeze([
   {name:'host_remove',mode:'destructive',method:'host.remove',description:'Remove a host that has no workspaces. Requires confirm: true.',schema:object({host_id:id,confirm:{type:'boolean'}},['host_id','confirm']),map:a=>({host_id:a.host_id})},
 ]);
 
-const ANNOTATIONS={read:{readOnlyHint:true,openWorldHint:false},write:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},destructive:{readOnlyHint:false,destructiveHint:true,openWorldHint:false}};
+export const ORCHESTRATOR_TOOLS=Object.freeze([
+  {name:'host_bootstrap',mode:'orchestrator',method:'host.bootstrap_token',description:'Generate a one-liner curl|bash onboarding command for a new Linux execution host.',
+    schema:object({name:{type:'string',minLength:1,maxLength:63},alias:{type:'string',minLength:1,maxLength:128},tags:{type:'array',items:{type:'string'},maxItems:20},profile_id:id,origin:{type:'string',minLength:1,maxLength:512}},['name'])},
+  {name:'profile_apply',mode:'orchestrator',method:'profile.apply',description:'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, plugins, sandbox_spec) and immediately sync bound hosts.',
+    schema:object({name:{type:'string',minLength:1,maxLength:100},content:{type:'object',additionalProperties:true}},['name','content'])},
+  {name:'host_assign_profile',mode:'orchestrator',method:'host.profile',description:'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
+    schema:object({host_id:id,profile_id:{oneOf:[id,{type:'null'}]}},['host_id','profile_id'])},
+  {name:'workspace_reconcile',mode:'orchestrator',method:'workspace.reconcile',description:'Reconcile unknown/failed environments against live Docker container labels and reconnect ready workspaces.',
+    schema:object({host_id:id})},
+  {name:'egress_status',mode:'orchestrator',method:'egress.status',description:'Inspect live container-external Egress Gateway UDS listener state and routing counters.',
+    schema:object({host_id:id},['host_id'])},
+  {name:'agent_dispatch',mode:'orchestrator',method:'agent.dispatch',description:'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
+    schema:object({op_id:id,environment_id:id,session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},prompt:{type:'string',maxLength:65536},native_session_id:id},['op_id','environment_id','session_id','backend'])},
+  {name:'agent_control',mode:'orchestrator',method:'agent.control',description:'Control a managed AgentRun: attach (replay from last_seq), send input, approve/deny a pending approval, or interrupt.',
+    schema:object({op_id:id,run_id:id,command:{type:'string',enum:['attach','input','approve','interrupt']},last_seq:{type:'integer',minimum:0},text:{type:'string',maxLength:65536},eof:{type:'boolean'},approval_id:id,decision:{type:'string',enum:['allow','deny']},reason:{type:'string',maxLength:500},force:{type:'boolean'}},['op_id','run_id','command'])},
+  {name:'agent_list',mode:'orchestrator',method:'agent.list',description:'List active and completed AgentRuns across hosts/sandboxes.',
+    schema:object({environment_id:id,session_id:id})},
+  {name:'agent_get',mode:'orchestrator',method:'agent.get',description:'Get one managed AgentRun summary.',
+    schema:object({run_id:id},['run_id'])},
+  {name:'session_switch_model',mode:'orchestrator',method:'session.switch_model',description:'Switch model or reasoning effort within the same backend live, or report fork_required for cross-backend switch.',
+    schema:object({session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64}},['session_id','backend','model'])},
+]);
+
+const ANNOTATIONS={
+  read:{readOnlyHint:true,openWorldHint:false},
+  write:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
+  destructive:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
+  orchestrator:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
+};
+
+function matchesRule(rule,value) {
+  if(Array.isArray(rule.oneOf)) return rule.oneOf.some(sub=>matchesRule(sub,value));
+  if(rule.type==='null') return value===null;
+  if(rule.type==='string') {
+    if(typeof value!=='string' || value.length<(rule.minLength ?? 0) || value.length>(rule.maxLength ?? Infinity)) return false;
+    if((rule.maxLength ?? 0)<=4096 && /[\u0000-\u001f]/.test(value)) return false;
+    if(Array.isArray(rule.enum) && !rule.enum.includes(value)) return false;
+    return true;
+  }
+  if(rule.type==='boolean') return typeof value==='boolean';
+  if(rule.type==='integer') return Number.isInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
+  if(rule.type==='array') return Array.isArray(value) && value.length<=(rule.maxItems ?? Infinity) && value.every(item=>typeof item==='string' && item.length<=200 && !/[\u0000-\u001f]/.test(item));
+  if(rule.type==='object') return value!==null && typeof value==='object' && !Array.isArray(value);
+  return false;
+}
 
 function validate(schema,args) {
   if(args===null || typeof args!=='object' || Array.isArray(args)) return 'the arguments must be an object';
   for(const key of Object.keys(args)) if(!Object.hasOwn(schema.properties,key)) return `unknown argument: ${key.slice(0,60)}`;
   for(const key of schema.required) if(!Object.hasOwn(args,key)) return `missing argument: ${key}`;
   for(const [key,value] of Object.entries(args)) {
-    const rule=schema.properties[key];
-    const ok=rule.type==='string'?typeof value==='string' && value.length>=(rule.minLength ?? 0) && value.length<=(rule.maxLength ?? Infinity) && !/[\u0000-\u001f]/.test(value)
-      :rule.type==='boolean'?typeof value==='boolean'
-      :rule.type==='integer'?Number.isInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity)
-      :rule.type==='array'?Array.isArray(value) && value.length<=(rule.maxItems ?? Infinity) && value.every(item=>typeof item==='string' && item.length<=200 && !/[\u0000-\u001f]/.test(item))
-      :false;
-    if(!ok) return `invalid argument: ${key}`;
+    if(!matchesRule(schema.properties[key],value)) return `invalid argument: ${key}`;
   }
   return undefined;
 }
 
 /** Whether a tool is offered under the given permissions. */
-export const offered=(tool,{allowWrite,allowDestructive})=>tool.mode==='read' || (tool.mode==='write' && (allowWrite || allowDestructive)) || (tool.mode==='destructive' && allowDestructive);
+export const offered=(tool,{allowWrite,allowDestructive,allowOrchestrator=false})=>tool.mode==='read'
+  || (tool.mode==='write' && (allowWrite || allowDestructive))
+  || (tool.mode==='destructive' && allowDestructive)
+  || (tool.mode==='orchestrator' && allowOrchestrator);
 
 /**
  * @param options.call (method, payload, {signal}) => value, the RPC
- * @param options.allowWrite/allowDestructive which tools are offered
+ * @param options.allowWrite/allowDestructive/allowOrchestrator which tools are offered
  */
-export function createServer({call,allowWrite=false,allowDestructive=false,version='0.5.0'}) {
-  const permissions={allowWrite,allowDestructive};
-  const tools=TOOLS.filter(tool=>offered(tool,permissions));
+export function createServer({call,allowWrite=false,allowDestructive=false,allowOrchestrator=false,version='0.5.0'}) {
+  const permissions={allowWrite,allowDestructive,allowOrchestrator};
+  const catalog=allowOrchestrator?[...TOOLS,...ORCHESTRATOR_TOOLS]:TOOLS;
+  const tools=catalog.filter(tool=>offered(tool,permissions));
   const byName=new Map(tools.map(tool=>[tool.name,tool]));
   const inflight=new Map();
   let initialized=false;

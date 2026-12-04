@@ -149,6 +149,12 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown egress gateway route", http.StatusForbidden)
 		return
 	}
+	if route.MissingCredential != "" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
+		http.Error(w, "credential-missing: "+route.MissingCredential, http.StatusServiceUnavailable)
+		return
+	}
 
 	target := *route.TargetBase
 	target.Path = singleJoiningSlash(route.TargetBase.Path, restPath)
@@ -163,13 +169,40 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	// Strip placeholder auth from container before injecting real host-side credentials (anti-exfiltration).
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("x-api-key")
+	outReq.Header.Del("x-goog-api-key")
 	outReq.Header.Del("Proxy-Authorization")
 	for k, v := range route.Headers {
 		outReq.Header.Set(k, v)
 	}
 	outReq.Host = target.Host
 
-	resp, err := g.transport.RoundTrip(outReq)
+	tr := g.transport
+	if rule := pol.Match(target.Host); rule != nil {
+		if rule.Raw.Action == "deny" && rule.MatchLower != "*" {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "denied")
+			http.Error(w, "egress target denied by policy", http.StatusForbidden)
+			return
+		}
+		if rule.Raw.Action == "upstream_proxy" {
+			if rule.MissingCredential != "" {
+				g.deniedCount.Add(1)
+				w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
+				http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
+				return
+			}
+			if rule.UpstreamURL != nil {
+				pt := newUpstreamProxyTransport(rule)
+				if rule.ProxyAuthHdr != "" && target.Scheme == "http" {
+					outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
+				}
+				tr = pt
+				defer pt.CloseIdleConnections()
+			}
+		}
+	}
+
+	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
@@ -188,14 +221,17 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
 		target += ":443"
 	}
 	rule := pol.Match(target)
-	if rule == nil || rule.Raw.Action == "deny" {
-		g.deniedCount.Add(1)
-		w.Header().Set("X-Agent-Studio-Egress", "denied")
-		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+	if !g.allowProxyRule(w, rule) {
 		return
 	}
 	upConn, err := g.dialRule(r.Context(), rule, target)
 	if err != nil {
+		if errors.Is(err, ErrSSRFBlocked) {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("dial upstream failed: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -222,10 +258,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		targetHost = r.Host
 	}
 	rule := pol.Match(targetHost)
-	if rule == nil || rule.Raw.Action == "deny" {
-		g.deniedCount.Add(1)
-		w.Header().Set("X-Agent-Studio-Egress", "denied")
-		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+	if !g.allowProxyRule(w, rule) {
 		return
 	}
 	outURL := *r.URL
@@ -244,20 +277,31 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
 
-	tr := g.transport
+	var tr *http.Transport
 	if rule.Raw.Action == "upstream_proxy" && rule.UpstreamURL != nil {
-		proxyURL := rule.UpstreamURL
-		tr = &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		}
+		tr = newUpstreamProxyTransport(rule)
 		if rule.ProxyAuthHdr != "" {
 			outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
 		}
-		defer tr.CloseIdleConnections()
+	} else {
+		baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+		allowPriv := rule.AllowPrivate
+		tr = &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return safeDialContext(ctx, baseDialer, allowPriv, network, addr)
+			},
+		}
 	}
+	defer tr.CloseIdleConnections()
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if errors.Is(err, ErrSSRFBlocked) {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("proxy upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -266,6 +310,36 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+func (g *Gateway) allowProxyRule(w http.ResponseWriter, rule *CompiledRule) bool {
+	if rule == nil || rule.Raw.Action == "deny" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+		return false
+	}
+	if rule.Raw.Action == "llm_gateway" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "use-llm-gateway")
+		http.Error(w, "direct proxy blocked for llm_gateway target; use /_llm/<provider> reverse gateway", http.StatusForbidden)
+		return false
+	}
+	if rule.MissingCredential != "" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
+		http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
+	tr := &http.Transport{Proxy: http.ProxyURL(rule.UpstreamURL)}
+	if rule.ProxyAuthHdr != "" {
+		tr.ProxyConnectHeader = http.Header{"Proxy-Authorization": []string{rule.ProxyAuthHdr}}
+	}
+	return tr
 }
 
 func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
@@ -303,54 +377,7 @@ func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPo
 		}
 		return conn, nil
 	}
-	return dialer.DialContext(ctx, "tcp", targetHostPort)
-}
-
-// RunUDSBridge listens on a local TCP loopback address inside a --network none container
-// and forwards raw TCP streams into the host-mounted Egress Gateway Unix Domain Socket.
-func RunUDSBridge(ctx context.Context, listenAddr, socketPath string) error {
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return err
-	}
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		go func(client net.Conn) {
-			up, err := net.DialTimeout("unix", socketPath, 10*time.Second)
-			if err != nil {
-				_ = client.Close()
-				return
-			}
-			tunnel(client, up)
-		}(c)
-	}
-}
-
-func tunnel(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	pipe := func(dst, src net.Conn) {
-		defer wg.Done()
-		_, _ = io.Copy(dst, src)
-		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
-			_ = tc.CloseWrite()
-		}
-	}
-	go pipe(a, b)
-	go pipe(b, a)
-	wg.Wait()
-	_ = a.Close()
-	_ = b.Close()
+	return safeDialContext(ctx, dialer, rule.AllowPrivate, "tcp", targetHostPort)
 }
 
 func splitFirstSegment(s string) (string, string) {

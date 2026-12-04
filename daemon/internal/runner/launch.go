@@ -8,7 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
+	"path/filepath"
+	"sort"
 	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -101,14 +102,23 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	}
 }
 
-func buildCommand(ctx context.Context, p proto.AgentStartParams, argv []string) *exec.Cmd {
+func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir string) *exec.Cmd {
+	merged := managedEnvForBackend(managedDir, backend, p.ContainerID != "")
+	for k, v := range p.Env {
+		merged[k] = v
+	}
 	if p.ContainerID != "" {
 		args := []string{"exec", "-i"}
 		if p.Workdir != "" {
 			args = append(args, "-w", p.Workdir)
 		}
-		for k, v := range p.Env {
-			args = append(args, "-e", k+"="+v)
+		keys := make([]string, 0, len(merged))
+		for k := range merged {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+merged[k])
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, argv...)
@@ -118,14 +128,91 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, argv []string) 
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
-	if len(p.Env) > 0 {
+	if len(merged) > 0 {
 		env := append([]string{}, os.Environ()...)
-		for k, v := range p.Env {
+		for k, v := range merged {
 			env = append(env, k+"="+v)
 		}
 		cmd.Env = env
 	}
 	return cmd
+}
+
+type managedManifestEnv struct {
+	Env map[string]string `json:"env"`
+}
+
+type managedModelEntry struct {
+	API               string `json:"api"`
+	BaseURL           string `json:"baseURL"`
+	PlaceholderAPIKey string `json:"placeholderApiKey"`
+}
+
+func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool) map[string]string {
+	out := make(map[string]string)
+	if managedDir == "" {
+		return out
+	}
+	root := managedDir
+	if inContainer {
+		root = "/etc/agent-studio/managed"
+	}
+	if raw, err := os.ReadFile(filepath.Join(managedDir, "manifest.json")); err == nil {
+		var mf managedManifestEnv
+		if json.Unmarshal(raw, &mf) == nil {
+			for k, v := range mf.Env {
+				out[k] = v
+			}
+		}
+	}
+	if !inContainer {
+		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
+		return out
+	}
+	if _, err := os.Stat(filepath.Join(managedDir, "gitconfig")); err == nil {
+		out["GIT_CONFIG_GLOBAL"] = root + "/gitconfig"
+	}
+	if raw, err := os.ReadFile(filepath.Join(managedDir, "models.json")); err == nil {
+		var models map[string]managedModelEntry
+		if json.Unmarshal(raw, &models) == nil {
+			names := make([]string, 0, len(models))
+			for k := range models {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			for _, k := range names {
+				entry := models[k]
+				key := entry.PlaceholderAPIKey
+				if key == "" {
+					key = "agent-studio-egress-managed"
+				}
+				switch entry.API {
+				case "anthropic-messages":
+					if _, ok := out["ANTHROPIC_BASE_URL"]; !ok {
+						out["ANTHROPIC_BASE_URL"] = entry.BaseURL
+						out["ANTHROPIC_API_KEY"] = key
+					}
+				case "openai-responses", "openai-completions":
+					if _, ok := out["OPENAI_BASE_URL"]; !ok {
+						out["OPENAI_BASE_URL"] = entry.BaseURL
+						out["OPENAI_API_KEY"] = key
+					}
+				case "google-generative-ai":
+					if _, ok := out["GEMINI_API_BASE_URL"]; !ok {
+						out["GEMINI_API_BASE_URL"] = entry.BaseURL
+						out["GEMINI_API_KEY"] = key
+					}
+				}
+			}
+		}
+	}
+	switch backend {
+	case proto.BackendOpencode:
+		out["OPENCODE_CONFIG"] = root + "/backends/opencode/opencode.json"
+	case proto.BackendClaudeCode:
+		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
+	}
+	return out
 }
 
 func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) {
@@ -175,40 +262,4 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	run.mu.Unlock()
 
 	run.buf.Append("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
-}
-
-func (r *ManagedProcess) ingestLine(stream, line string) {
-	if strings.HasPrefix(strings.TrimSpace(line), "{") {
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(line), &obj); err == nil {
-			// Capture native session / thread / conversation IDs emitted by Claude Code, Codex, Agy, and OpenCode.
-			for _, key := range []string{"session_id", "sessionID", "thread_id", "conversation_id"} {
-				if sid, ok := obj[key].(string); ok && sid != "" {
-					r.mu.Lock()
-					if r.nativeSessionID == "" {
-						r.nativeSessionID = sid
-					}
-					r.mu.Unlock()
-					break
-				}
-			}
-			if kind, ok := obj["event"].(string); ok && kind != "" {
-				if kind == "approval_request" {
-					if aid, ok := obj["approval_id"].(string); ok && aid != "" {
-						r.mu.Lock()
-						r.approvals[aid] = "pending"
-						r.pendingApprovalID = aid
-						r.mu.Unlock()
-					}
-				}
-				r.buf.Append(kind, obj)
-				return
-			}
-			if typ, ok := obj["type"].(string); ok && typ != "" {
-				r.buf.Append("assistant_delta", obj)
-				return
-			}
-		}
-	}
-	r.buf.Append(stream, map[string]any{"text": line})
 }

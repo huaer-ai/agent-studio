@@ -201,15 +201,26 @@ type EgressStatusResult struct {
 	ProxiedCount int64  `json:"proxied_count"`
 }
 
+// RegistryAuth carries transient host-side Docker registry login credentials (never passed to container).
+type RegistryAuth struct {
+	Server   string `json:"server"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 // SandboxCreateParams is the request of sandbox.create.
 type SandboxCreateParams struct {
-	EnvID         string  `json:"env_id"`
-	Name          string  `json:"name,omitempty"`
-	WorkspaceRoot string  `json:"workspace_root"`
-	Image         string  `json:"image"`
-	CPUs          float64 `json:"cpus,omitempty"`
-	MemoryMB      int     `json:"memory_mb,omitempty"`
-	PIDsLimit     int     `json:"pids_limit,omitempty"`
+	EnvID           string        `json:"env_id"`
+	Owner           string        `json:"owner,omitempty"`
+	Generation      int           `json:"generation,omitempty"`
+	Name            string        `json:"name,omitempty"`
+	WorkspaceRoot   string        `json:"workspace_root"`
+	WorkspaceVolume string        `json:"workspace_volume,omitempty"`
+	Image           string        `json:"image"`
+	CPUs            float64       `json:"cpus,omitempty"`
+	MemoryMB        int           `json:"memory_mb,omitempty"`
+	PIDsLimit       int           `json:"pids_limit,omitempty"`
+	RegistryAuth    *RegistryAuth `json:"registry_auth,omitempty"`
 }
 
 // SandboxCreateResult is the response of sandbox.create.
@@ -236,6 +247,8 @@ type SandboxInspectResult struct {
 // SandboxListEntry / SandboxListResult enumerate managed containers by label (Q3=B, E12).
 type SandboxListEntry struct {
 	EnvID       string `json:"env_id"`
+	Owner       string `json:"owner,omitempty"`
+	Generation  int    `json:"generation,omitempty"`
 	ContainerID string `json:"container_id"`
 	Running     bool   `json:"running"`
 	Status      string `json:"status"`

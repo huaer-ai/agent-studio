@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -162,5 +164,71 @@ func TestResolveArgvMatchesReal5Backends(t *testing.T) {
 				t.Fatalf("%s: arg[%d]=%q, want %q (full=%v)", tc.name, i, got[i], tc.want[i], got)
 			}
 		}
+	}
+}
+
+func TestRunnerParsesRealClaudeCodexOpencodeStreamJSONAndManagedEnv(t *testing.T) {
+	managed := t.TempDir()
+	_ = os.WriteFile(filepath.Join(managed, "gitconfig"), []byte("[url \"http://127.0.0.1:18080/_git/github.com/\"]\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(managed, "models.json"), []byte(`{"anthropic":{"api":"anthropic-messages","baseURL":"http://127.0.0.1:18080/_llm/anthropic","placeholderApiKey":"agent-studio-egress-managed"}}`), 0o644)
+
+	env := managedEnvForBackend(managed, proto.BackendClaudeCode, true)
+	if env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:18080/_llm/anthropic" || env["GIT_CONFIG_GLOBAL"] != "/etc/agent-studio/managed/gitconfig" {
+		t.Fatalf("unexpected container managed env: %+v", env)
+	}
+
+	sup := NewSupervisor().WithManagedDir(managed)
+	script := `
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-real-99"}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello from claude"},{"type":"tool_use","id":"tc-1","name":"bash","input":{"cmd":"ls"}}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"hello from codex"}}'
+printf '%s\n' '{"type":"text","part":{"text":"hello from opencode"}}'
+printf '%s\n' '{"type":"control_request","request_id":"req-77","request":{"subtype":"can_use_tool"}}'
+`
+	_, err := sup.Start(proto.AgentStartParams{
+		RunID:   "run-real-parse",
+		EnvID:   "ws-parse",
+		Backend: proto.BackendClaudeCode,
+		Workdir: t.TempDir(),
+		Argv:    []string{"/bin/sh", "-c", script},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	done := waitForState(t, sup, "run-real-parse", proto.RunStatusAt(1))
+	if done.NativeSessionID != "claude-real-99" {
+		t.Fatalf("expected captured native_session_id claude-real-99, got %q", done.NativeSessionID)
+	}
+	att, unsub, err := sup.Attach("run-real-parse", 0, nil)
+	if err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	if unsub != nil {
+		unsub()
+	}
+	var sawNative, sawTool, sawApproval bool
+	var texts []string
+	for _, ev := range att.Events {
+		switch ev.Kind {
+		case "native_session":
+			if ev.Data["session_id"] == "claude-real-99" {
+				sawNative = true
+			}
+		case "assistant_delta":
+			if txt, ok := ev.Data["text"].(string); ok {
+				texts = append(texts, txt)
+			}
+		case "tool_call":
+			if ev.Data["name"] == "bash" {
+				sawTool = true
+			}
+		case "approval_request":
+			if ev.Data["approval_id"] == "req-77" {
+				sawApproval = true
+			}
+		}
+	}
+	if !sawNative || !sawTool || !sawApproval || len(texts) != 3 {
+		t.Fatalf("expected native_session+tool_call+approval_request+3 deltas, got native=%v tool=%v approval=%v texts=%v", sawNative, sawTool, sawApproval, texts)
 	}
 }

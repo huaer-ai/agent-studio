@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { HostArch, HostState, StudioError, now, requireThat } from '../store.mjs';
+import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 const BINARY_BY_ARCH = Object.freeze({
@@ -19,9 +19,11 @@ const UNAME_TO_ARCH = Object.freeze({
   arm64: HostArch.arm64,
 });
 
+const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
+
 function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(sshBin, ['-T', '-o', 'BatchMode=yes', alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(sshBin, [...SSH_HARDENED_ARGS, alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
       else resolve(stdout.trim());
     });
@@ -32,7 +34,7 @@ function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' 
   return new Promise((resolve, reject) => {
     const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
     const cmd = `mkdir -p ${JSON.stringify(dir)} && cat > ${JSON.stringify(remoteTmp)} && chmod 0755 ${JSON.stringify(remoteTmp)} && mv -f ${JSON.stringify(remoteTmp)} ${JSON.stringify(remoteBin)}`;
-    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = createReadStream(localPath);
     let stderr = '';
     child.stderr.on('data', chunk => { stderr += chunk; });
@@ -104,7 +106,7 @@ export function createSshDaemonConnector({
     ].filter(Boolean).join('\n');
     await sshExec(alias, ensureCmd, { sshBin });
 
-    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const client = DaemonClient.fromStdio(child);
@@ -193,13 +195,17 @@ export class DaemonDeployer {
     const client = await this.connectFn(row, artifact);
     const info = await client.info();
     const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
+    let toolsObj = {};
+    try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
+    toolsObj.docker_rootless = Boolean(info.docker?.rootless);
     this.store.db.prepare(
-      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,updated_at=? WHERE host_id=?`,
+      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
     ).run(
       detectedArch ?? null,
       artifact?.sha256 ?? row.daemon_sha256 ?? null,
       info.docker?.available ? 1 : 0,
       info.managed_config_dir ?? null,
+      JSON.stringify(toolsObj),
       now(),
       host_id,
     );
@@ -221,10 +227,10 @@ export class DaemonDeployer {
       const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
       return { synced: true, ...res };
     }
-    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, 'ready');
+    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) return { synced: false, reason: 'profile-not-found' };
     const content = JSON.parse(row.content_json);
-    const resolved_secrets = await this.#resolveProfileSecrets(content);
+    const resolved_secrets = await this.profiles.resolveAllSecrets(content);
     const res = await client.syncProfile({
       profile_id: row.profile_id,
       digest: row.digest,
@@ -232,41 +238,6 @@ export class DaemonDeployer {
       resolved_secrets,
     });
     return { synced: true, ...res };
-  }
-
-  async #resolveProfileSecrets(content) {
-    const provider = this.profiles?.credentials?.();
-    if (!provider) return {};
-    const refs = new Set();
-    for (const entry of Object.values(content.backends ?? {})) {
-      for (const ref of Object.values(entry.credentials ?? {})) refs.add(ref);
-    }
-    if (content.git?.credentials?.token) refs.add(content.git.credentials.token);
-    for (const spec of Object.values(content.model_config?.providers ?? {})) {
-      if (spec.apiKeyRef) refs.add(spec.apiKeyRef);
-    }
-    for (const srv of Object.values(content.mcp_servers ?? {})) {
-      for (const ref of Object.values(srv.credentials ?? {})) refs.add(ref);
-    }
-    for (const rule of content.egress_rules ?? []) {
-      if (rule.credential_ref) refs.add(rule.credential_ref);
-    }
-    for (const pl of content.plugins ?? []) {
-      if (pl.credential_ref) refs.add(pl.credential_ref);
-    }
-    if (content.sandbox_spec?.registry_credential_ref) refs.add(content.sandbox_spec.registry_credential_ref);
-    for (const ref of content.secrets ?? []) refs.add(ref);
-
-    const out = {};
-    for (const ref of refs) {
-      try {
-        const hit = await provider.resolve(ref);
-        if (hit?.value) out[ref] = hit.value;
-      } catch (err) {
-        console.warn(`credential resolve failed for ${ref}`, err?.message ?? err);
-      }
-    }
-    return out;
   }
 
   dispose() {

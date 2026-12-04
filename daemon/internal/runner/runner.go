@@ -4,7 +4,6 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -58,13 +57,20 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu   sync.RWMutex
-	runs map[string]*ManagedProcess
+	mu         sync.RWMutex
+	runs       map[string]*ManagedProcess
+	managedDir string
 }
 
 // NewSupervisor creates a process supervisor.
 func NewSupervisor() *Supervisor {
 	return &Supervisor{runs: make(map[string]*ManagedProcess)}
+}
+
+// WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
+func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
+	s.managedDir = dir
+	return s
 }
 
 // Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
@@ -90,7 +96,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := buildCommand(runCtx, p, argv)
+	cmd := buildCommand(runCtx, p, backend, argv, s.managedDir)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -139,7 +145,11 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		"model":   p.Model,
 		"pid":     run.pid,
 	})
-	if p.Prompt != "" {
+	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
+	if promptInArgv {
+		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.
+		_ = stdin.Close()
+	} else if p.Prompt != "" {
 		_, _ = io.WriteString(stdin, p.Prompt+"\n")
 	}
 
@@ -227,12 +237,7 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	if run.pendingApprovalID == p.ApprovalID {
 		run.pendingApprovalID = ""
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"type":        "approval_response",
-		"approval_id": p.ApprovalID,
-		"decision":    p.Decision,
-		"reason":      p.Reason,
-	})
+	payload := formatApprovalPayload(run.backend, p)
 	if !run.status.IsTerminal() {
 		_, _ = run.stdin.Write(append(payload, '\n'))
 	}
@@ -274,11 +279,7 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	}
 	backend := run.backend
 	effort := run.reasoningEffort
-	ctrl, _ := json.Marshal(map[string]any{
-		"type":             "switch_model",
-		"model":            p.Model,
-		"reasoning_effort": effort,
-	})
+	ctrl := formatSwitchModelPayload(backend, p.Model, effort)
 	_, _ = run.stdin.Write(append(ctrl, '\n'))
 	run.mu.Unlock()
 

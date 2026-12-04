@@ -115,19 +115,28 @@ export class WorkspaceProvider {
     let daemonClient = null;
     let creatingContainer = false;
     try {
-      if (kind === EnvironmentKind.sandbox && this.daemons) {
+      if (kind === EnvironmentKind.sandbox) {
+        requireThat(Boolean(this.daemons), 'daemon-unavailable', 'Go Host Daemon is required to create Docker sandboxes');
         const pid = this.profiles?.assigned(host_id);
         const spec = pid ? this.profiles.get(principal, pid).content?.sandbox_spec : undefined;
+        const resolvedImage = image ?? spec?.image ?? DEFAULT_SANDBOX_IMAGE;
+        const registryAuth = this.profiles?.resolveRegistryAuth
+          ? await this.profiles.resolveRegistryAuth(principal, host_id, resolvedImage)
+          : undefined;
         creatingContainer = true;
         daemonClient = this.daemons.getClient(host_id) ?? await this.daemons.ensureConnected(host_id);
         const created = await daemonClient.createSandbox({
           env_id: workspace_id,
+          owner: principal,
+          generation: host.generation ?? 1,
           name,
           workspace_root: root,
-          image: image ?? spec?.image ?? DEFAULT_SANDBOX_IMAGE,
+          ...(spec?.workspace_volume ? { workspace_volume: spec.workspace_volume } : {}),
+          image: resolvedImage,
           ...(spec?.cpus !== undefined ? { cpus: spec.cpus } : {}),
           ...(spec?.memory_mb !== undefined ? { memory_mb: spec.memory_mb } : {}),
           ...(spec?.pids_limit !== undefined ? { pids_limit: spec.pids_limit } : {}),
+          ...(registryAuth ? { registry_auth: registryAuth } : {}),
         });
         creatingContainer = false;
         containerId = created.container_id;
@@ -207,6 +216,7 @@ export class WorkspaceProvider {
       this.router.bindWorkspace(row.anchor_path, {
         key: `${environment.key}#${environment.generation}`,
         root: row.remote_root,
+        isolation: environment.isolation ?? (row.kind === EnvironmentKind.sandbox ? 'docker-sandbox' : 'none'),
         fs: environment.fs,
         subprocess: environment.subprocess,
         sandbox: environment.sandbox,
@@ -304,16 +314,26 @@ export class WorkspaceProvider {
   }
 
   /** Startup or explicit reconcile (Q2=B, Q3=B, E12): restore persistent tombstones, converge unknown/failed sandboxes by container labels, and reconnect ready workspaces. */
-  async reconcile() {
+  async reconcile({ host_id: filterHostId } = {}) {
     // Restore cross-restart persistent removal tombstones so stale sessions fail closed after restart (Q2=B, I3).
     const tombstones = this.store.db.prepare('SELECT anchor_path FROM workspaces WHERE tombstone=1 OR state=?').all(EnvironmentState.removed);
     for (const dead of tombstones) {
       this.router.suspendWorkspace(dead.anchor_path, 'workspace-removed');
     }
     let reconciled = 0;
+    const stuckHosts = this.store.db.prepare('SELECT * FROM workspaces WHERE kind=? AND state=?')
+      .all(EnvironmentKind.host, EnvironmentState.creating)
+      .filter(r => !filterHostId || r.host_id === filterHostId);
+    for (const row of stuckHosts) {
+      this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
+        .run(EnvironmentState.failed, 'host-create-interrupted', now(), row.workspace_id);
+      this.store.audit(row.principal_id, 'workspace.reconcile', row.workspace_id, EnvironmentState.failed, { reason: 'host-create-interrupted' });
+      reconciled += 1;
+    }
     const pendingSandboxes = this.store.db.prepare(
       'SELECT * FROM workspaces WHERE kind=? AND state IN (?,?,?)',
-    ).all(EnvironmentKind.sandbox, EnvironmentState.unknown, EnvironmentState.creating, EnvironmentState.failed);
+    ).all(EnvironmentKind.sandbox, EnvironmentState.unknown, EnvironmentState.creating, EnvironmentState.failed)
+      .filter(r => !filterHostId || r.host_id === filterHostId);
     if (pendingSandboxes.length > 0 && this.daemons) {
       const byHost = new Map();
       for (const row of pendingSandboxes) {
@@ -350,7 +370,8 @@ export class WorkspaceProvider {
         }
       }
     }
-    const rows = this.store.db.prepare('SELECT * FROM workspaces WHERE state=?').all(EnvironmentState.ready);
+    const rows = this.store.db.prepare('SELECT * FROM workspaces WHERE state=?').all(EnvironmentState.ready)
+      .filter(r => !filterHostId || r.host_id === filterHostId);
     for (const row of rows) {
       this.router.suspendWorkspace(row.anchor_path, 'environment-connecting');
       this.setConnection(row.workspace_id, ChannelState.suspended, 'environment-connecting');
@@ -364,22 +385,31 @@ export class WorkspaceProvider {
     if (environment) await environment.close();
   }
 
-  /** Remove a ready, creating, failed or unknown environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8). */
+  /** Remove a ready, creating, failed or unknown environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4). */
   async remove(principal, workspace_id) {
     const row = this.anyLiveRow(principal, workspace_id);
-    if (row.dsh_workspace_id) await this.registry.delete(row.dsh_workspace_id);
-    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,updated_at=? WHERE workspace_id=?')
-      .run(EnvironmentState.removed, now(), workspace_id);
-    this.router.suspendWorkspace(row.anchor_path, 'workspace-removed');
-    await this.close(workspace_id);
     if (row.kind === EnvironmentKind.sandbox && row.container_id && this.daemons) {
       try {
         const daemon = this.daemons.getClient(row.host_id) ?? await this.daemons.ensureConnected(row.host_id);
         await daemon.removeSandbox(row.container_id, true);
       } catch (cleanupError) {
+        const code = cleanupError?.code ?? '';
+        if (row.state === EnvironmentState.ready && AMBIGUOUS_DAEMON_ERRORS.has(code)) {
+          this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
+            .run(EnvironmentState.unknown, 'environment-result-unknown', now(), workspace_id);
+          this.router.suspendWorkspace(row.anchor_path, 'environment-result-unknown');
+          this.setConnection(workspace_id, ChannelState.suspended, 'environment-result-unknown');
+          this.store.audit(principal, 'workspace.remove', workspace_id, EnvironmentState.unknown, { container_id: row.container_id, code });
+          throw new StudioError('environment-result-unknown', `sandbox removal outcome unknown (${code}); run workspace.reconcile when host reconnects`);
+        }
         this.store.audit(principal, 'workspace.sandbox_cleanup', workspace_id, 'error', { container_id: row.container_id, message: cleanupError?.message ?? String(cleanupError) });
       }
     }
+    if (row.dsh_workspace_id) await this.registry.delete(row.dsh_workspace_id);
+    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,updated_at=? WHERE workspace_id=?')
+      .run(EnvironmentState.removed, now(), workspace_id);
+    this.router.suspendWorkspace(row.anchor_path, 'workspace-removed');
+    await this.close(workspace_id);
     this.state.delete(workspace_id);
     this.attempts.delete(workspace_id);
     await rm(this.anchorHome(row.anchor_path), { recursive: true, force: true });
