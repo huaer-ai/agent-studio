@@ -46,7 +46,7 @@
 | 凭据与密钥 | 目标分流规则、上游代理账密、LLM Key、GitHub/GitLab Token、远程 MCP 认证头**永不进入容器磁盘与环境变量** |
 | 资源配额 | `--cpus`、`--memory`、`--pids-limit` 均设默认值并受 `Profile.sandbox_spec` 约束 |
 
-daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由 daemon 显式 `chmod` 维护（同 UID 映射时保持 `0700` 私有，root daemon 组映射时放开所需组权限，不受 `UMask=0077` 影响），创建沙箱绝不更改项目目录的权限或所有者。Rootless Docker 与标准非 root daemon 均直接对齐宿主用户属主，无需修改项目权限；仅当 rootful daemon 以 root 运行（降权为 `10001:<egid>`）时，才需要项目目录对对应宿主组可读写。上述标准 Docker 配置假设未启用 `userns-remap`；启用该选项时 UID/GID 会再次映射，本方案不自动适配。不应使用 `chmod 777` 或在容器中提权来修复挂载。升级 daemon 后需要重建既有容器，才能应用新的运行身份和只读挂载；重建不会删除宿主项目和后端状态目录。
+daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由 daemon 显式 `chmod` 维护（同 UID 映射时保持 `0700` 私有，root daemon 组映射时放开所需组权限，不受 `UMask=0077` 影响），创建沙箱绝不更改项目目录的权限或所有者。Rootless Docker 与标准非 root daemon 均直接对齐宿主用户属主，无需修改项目权限；标准 rootful Docker 下，如果宿主 daemon 以 root 运行，容器会降权为 `10001:<egid>`。项目文件须允许该身份读写；组权限可以满足文件读写，但不能通过 Git 的仓库属主检查。此模式下建议使用宿主上由 UID `10001` 拥有的专用工作副本（包括工作区根目录和 `.git`），无需改动开发者原仓库的属主。上述标准 Docker 配置假设未启用 `userns-remap`；启用该选项时 UID/GID 会再次映射，本方案不自动适配。不应使用 `chmod 777` 或在容器中提权来修复挂载。升级 daemon 后需要重建既有容器，才能应用新的运行身份和只读挂载；重建不会删除宿主项目和后端状态目录。
 
 ## 4. 统一单版本 `Profile` 与双层控制面
 
