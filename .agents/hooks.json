@@ -1,0 +1,23 @@
+{
+  "kernel-map": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)\"/.kernel-map/bin/guard_kernel.py --agent agy",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 \"$(git rev-parse --show-toplevel)\"/.kernel-map/bin/check_alignment.py --hook stop --agent agy",
+        "timeout": 900
+      }
+    ]
+  }
+}

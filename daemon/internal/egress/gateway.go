@@ -1,0 +1,386 @@
+package egress
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+// GatewayHost is the virtual hostname containers target for reverse-proxied LLM/MCP/Git routes.
+const GatewayHost = "agent-studio.egress"
+
+// Gateway runs strictly on the host over a Unix Domain Socket mounted into --network none containers (I10).
+type Gateway struct {
+	socketPath   string
+	mu           sync.RWMutex
+	policy       *Policy
+	listener     net.Listener
+	server       *http.Server
+	transport    *http.Transport
+	deniedCount  atomic.Int64
+	proxiedCount atomic.Int64
+}
+
+// NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
+func NewGateway(socketPath string) *Gateway {
+	return &Gateway{
+		socketPath: socketPath,
+		policy:     &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
+		transport: &http.Transport{
+			DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		},
+	}
+}
+
+// UpdatePolicy hot-swaps routing rules and in-memory secret injectors immediately (Q1=C).
+func (g *Gateway) UpdatePolicy(policy *Policy) {
+	g.mu.Lock()
+	g.policy = policy
+	g.mu.Unlock()
+}
+
+func (g *Gateway) currentPolicy() *Policy {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.policy
+}
+
+// Start binds the host-side Unix Domain Socket and begins serving proxy/gateway requests.
+func (g *Gateway) Start() error {
+	if err := os.MkdirAll(filepath.Dir(g.socketPath), 0o750); err != nil {
+		return err
+	}
+	_ = os.Remove(g.socketPath)
+	ln, err := net.Listen("unix", g.socketPath)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(g.socketPath, 0o660); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	g.mu.Lock()
+	g.listener = ln
+	g.server = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second}
+	g.mu.Unlock()
+	go func() { _ = g.server.Serve(ln) }()
+	return nil
+}
+
+// Close shuts down the listener and removes the socket file.
+func (g *Gateway) Close(ctx context.Context) error {
+	g.mu.Lock()
+	srv := g.server
+	g.listener = nil
+	g.mu.Unlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+	_ = os.Remove(g.socketPath)
+	return err
+}
+
+// Status reports live gateway status and counters.
+func (g *Gateway) Status() proto.EgressStatusResult {
+	g.mu.RLock()
+	listening := g.listener != nil
+	rules := len(g.policy.Rules)
+	g.mu.RUnlock()
+	return proto.EgressStatusResult{
+		SocketPath:   g.socketPath,
+		Listening:    listening,
+		RulesCount:   rules,
+		DeniedCount:  g.deniedCount.Load(),
+		ProxiedCount: g.proxiedCount.Load(),
+	}
+}
+
+// ServeHTTP handles reverse-proxy gateway calls (_llm/_mcp/_git), HTTP CONNECT tunnels, and plain HTTP proxy requests.
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/_llm/") || strings.HasPrefix(r.URL.Path, "/_mcp/") || strings.HasPrefix(r.URL.Path, "/_git/") || extractHost(r.Host) == GatewayHost {
+		g.handleReverseGateway(w, r)
+		return
+	}
+	if r.Method == http.MethodConnect {
+		g.handleConnect(w, r)
+		return
+	}
+	g.handleHTTPProxy(w, r)
+}
+
+func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
+	pol := g.currentPolicy()
+	path := r.URL.Path
+	var route GatewayRoute
+	var restPath string
+	var ok bool
+
+	switch {
+	case strings.HasPrefix(path, "/_llm/"):
+		name, rest := splitFirstSegment(strings.TrimPrefix(path, "/_llm/"))
+		route, ok = pol.LLMRoutes[name]
+		restPath = rest
+	case strings.HasPrefix(path, "/_mcp/"):
+		name, rest := splitFirstSegment(strings.TrimPrefix(path, "/_mcp/"))
+		route, ok = pol.MCPRoutes[name]
+		restPath = rest
+	case strings.HasPrefix(path, "/_git/"):
+		host, rest := splitFirstSegment(strings.TrimPrefix(path, "/_git/"))
+		route, ok = pol.GitRoutes[strings.ToLower(host)]
+		restPath = rest
+	}
+	if !ok || route.TargetBase == nil {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "unknown-route")
+		http.Error(w, "unknown egress gateway route", http.StatusForbidden)
+		return
+	}
+
+	target := *route.TargetBase
+	target.Path = singleJoiningSlash(route.TargetBase.Path, restPath)
+	target.RawQuery = r.URL.RawQuery
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	if err != nil {
+		http.Error(w, "bad gateway request", http.StatusBadRequest)
+		return
+	}
+	copyHeaders(outReq.Header, r.Header)
+	// Strip placeholder auth from container before injecting real host-side credentials (anti-exfiltration).
+	outReq.Header.Del("Authorization")
+	outReq.Header.Del("x-api-key")
+	outReq.Header.Del("Proxy-Authorization")
+	for k, v := range route.Headers {
+		outReq.Header.Set(k, v)
+	}
+	outReq.Host = target.Host
+
+	resp, err := g.transport.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	g.proxiedCount.Add(1)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
+	pol := g.currentPolicy()
+	target := r.Host
+	if !strings.Contains(target, ":") {
+		target += ":443"
+	}
+	rule := pol.Match(target)
+	if rule == nil || rule.Raw.Action == "deny" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+		return
+	}
+	upConn, err := g.dialRule(r.Context(), rule, target)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("dial upstream failed: %v", err), http.StatusBadGateway)
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upConn.Close()
+		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, _, err := hijacker.Hijack()
+	if err != nil {
+		_ = upConn.Close()
+		return
+	}
+	g.proxiedCount.Add(1)
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	tunnel(clientConn, upConn)
+}
+
+func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
+	pol := g.currentPolicy()
+	targetHost := r.URL.Host
+	if targetHost == "" {
+		targetHost = r.Host
+	}
+	rule := pol.Match(targetHost)
+	if rule == nil || rule.Raw.Action == "deny" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "egress target denied by policy", http.StatusForbidden)
+		return
+	}
+	outURL := *r.URL
+	if outURL.Scheme == "" {
+		outURL.Scheme = "http"
+	}
+	if outURL.Host == "" {
+		outURL.Host = targetHost
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	if err != nil {
+		http.Error(w, "bad proxy request", http.StatusBadRequest)
+		return
+	}
+	copyHeaders(outReq.Header, r.Header)
+	outReq.Header.Del("Proxy-Authorization")
+	outReq.Header.Del("Proxy-Connection")
+
+	tr := g.transport
+	if rule.Raw.Action == "upstream_proxy" && rule.UpstreamURL != nil {
+		proxyURL := rule.UpstreamURL
+		tr = &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+		}
+		if rule.ProxyAuthHdr != "" {
+			outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
+		}
+		defer tr.CloseIdleConnections()
+	}
+
+	resp, err := tr.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("proxy upstream error: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	g.proxiedCount.Add(1)
+	copyHeaders(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	if rule.Raw.Action == "upstream_proxy" {
+		if rule.UpstreamURL == nil {
+			return nil, errors.New("upstream_proxy rule missing valid upstream url")
+		}
+		proxyAddr := rule.UpstreamURL.Host
+		if !strings.Contains(proxyAddr, ":") {
+			proxyAddr += ":80"
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
+		if err != nil {
+			return nil, err
+		}
+		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetHostPort, targetHostPort)
+		if rule.ProxyAuthHdr != "" {
+			req += fmt.Sprintf("Proxy-Authorization: %s\r\n", rule.ProxyAuthHdr)
+		}
+		req += "\r\n"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_ = conn.Close()
+			return nil, fmt.Errorf("upstream proxy CONNECT rejected with status %d", resp.StatusCode)
+		}
+		return conn, nil
+	}
+	return dialer.DialContext(ctx, "tcp", targetHostPort)
+}
+
+// RunUDSBridge listens on a local TCP loopback address inside a --network none container
+// and forwards raw TCP streams into the host-mounted Egress Gateway Unix Domain Socket.
+func RunUDSBridge(ctx context.Context, listenAddr, socketPath string) error {
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func(client net.Conn) {
+			up, err := net.DialTimeout("unix", socketPath, 10*time.Second)
+			if err != nil {
+				_ = client.Close()
+				return
+			}
+			tunnel(client, up)
+		}(c)
+	}
+}
+
+func tunnel(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	pipe := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+	}
+	go pipe(a, b)
+	go pipe(b, a)
+	wg.Wait()
+	_ = a.Close()
+	_ = b.Close()
+}
+
+func splitFirstSegment(s string) (string, string) {
+	idx := strings.IndexByte(s, '/')
+	if idx < 0 {
+		return s, "/"
+	}
+	return s[:idx], s[idx:]
+}
+
+func singleJoiningSlash(a, b string) string {
+	aslash := strings.HasSuffix(a, "/")
+	bslash := strings.HasPrefix(b, "/")
+	switch {
+	case aslash && bslash:
+		return a + b[1:]
+	case !aslash && !bslash:
+		return a + "/" + b
+	default:
+		return a + b
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+// ParseUpstreamURL exposes URL helper for tests.
+func ParseUpstreamURL(raw string) (*url.URL, error) { return url.Parse(raw) }

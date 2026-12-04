@@ -24,7 +24,7 @@ const fail=(code,message)=>{throw new StateError(code,message);};
 export const MANIFEST_FORMAT=1;
 const DATABASE='bindings.sqlite';
 // Tables worth counting in the manifest, so a person can see what a backup holds without opening it.
-const COUNTED=['hosts','workspaces','environment_profiles','environment_profile_versions','host_profiles','audit_events'];
+const COUNTED=['hosts','workspaces','environment_profiles','host_profiles','audit_events'];
 
 const sha256=path=>createHash('sha256').update(readFileSync(path)).digest('hex');
 const pluginVersion=()=>JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;

@@ -263,7 +263,7 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     await credential.waitFor({timeout:30000});
     assert.equal(await credential.getByTestId('credential-state').getAttribute('data-configured'),'false');
     const [created]=await dsh.rpc('profile.list',{});
-    assert.equal(created.name,'team-endpoint');assert.equal(created.current_version,1);
+    assert.equal(created.name,'team-endpoint');assert.ok(created.digest);
 
     // Give the host the profile.
     await tab('hosts');
@@ -288,21 +288,23 @@ test('the Profiles section: create a profile, give a host the profile, set and c
     await warning.waitFor({state:'detached',timeout:30000});
     await tab('profiles');
 
-    // Editing adds a version; a refused edit is explained and changes nothing.
+    // Editing updates in place (Q9=A); a refused edit is explained and changes nothing.
+    const beforeDigest=await profile.getByTestId('profile-digest').textContent();
     await profile.getByTestId('profile-edit').click();
     const content=JSON.parse(await profile.getByTestId('profile-content').inputValue());
     content.backends.claude.env.ANTHROPIC_MODEL='panel-model';
     await profile.getByTestId('profile-content').fill(JSON.stringify(content));
     await profile.getByTestId('profile-save').click();
-    await profile.getByText('version 2',{exact:false}).waitFor({timeout:30000});
-    assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).content.backends.claude.env.ANTHROPIC_MODEL,'panel-model');
+    await expectEventually(async()=>(await profile.getByTestId('profile-digest').textContent())!==beforeDigest,'the profile digest updated');
+    const updated=await dsh.rpc('profile.get',{profile_id:created.profile_id});
+    assert.equal(updated.content.backends.claude.env.ANTHROPIC_MODEL,'panel-model');
     await profile.getByTestId('profile-edit').click();
     content.backends.claude.env.PATH='/tmp/evil';
     await profile.getByTestId('profile-content').fill(JSON.stringify(content));
     await profile.getByTestId('profile-save').click();
     await page.getByTestId('error').waitFor({timeout:30000});
     assert.match(await page.getByTestId('error').textContent(),/invalid-profile-variable/);
-    assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).current_version,2,'nothing changed');
+    assert.equal((await dsh.rpc('profile.get',{profile_id:created.profile_id})).digest,updated.digest,'nothing changed');
     await profile.getByTestId('profile-content').fill('{ not json');
     await profile.getByTestId('profile-json-error').waitFor({timeout:10000});
     assert.equal(await profile.getByTestId('profile-save').isDisabled(),true,'content that is not JSON cannot be saved');
@@ -372,7 +374,7 @@ test('profiles as a document in the page: export downloads a file, import previe
     await plan.waitFor({timeout:30000});
     await plan.getByTestId('profile-import-apply').click();
     await page.locator('[data-testid=profile][data-profile=doc-three]').waitFor({timeout:30000});
-    assert.deepEqual((await dsh.rpc('profile.list',{})).map(profile=>[profile.name,profile.current_version]),[['doc-one',2],['doc-three',1],['doc-two',1]]);
+    assert.deepEqual((await dsh.rpc('profile.list',{})).map(profile=>profile.name),['doc-one','doc-three','doc-two']);
     assert.equal((await dsh.rpc('profile.get',{profile_id:first.profile_id})).content.backends.claude.env.ANTHROPIC_MODEL,'one-changed');
 
     // A file with nothing to do says so and cannot be applied; a file that is not a document is explained.

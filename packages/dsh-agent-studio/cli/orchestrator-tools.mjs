@@ -1,0 +1,278 @@
+// Layer 2 Central Orchestrator `studio_*` tools (zero collision with ds-harness-remote's `remote_*`)
+// and T3 Code-style intra-backend live model switching (`switchSessionModel`).
+import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+
+const VALID_BACKENDS = new Set(Object.values(AgentBackend));
+const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
+
+/**
+ * Validate that (backend, model) is protocol-compatible with the host's Profile.model_config.
+ * Throws explicit StudioError('incompatible-backend-protocol') when a provider protocol disagrees with the backend.
+ */
+export function validateBackendModel(profileContent, backend, model) {
+  const norm = normalizeBackend(backend);
+  requireThat(VALID_BACKENDS.has(norm), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  const providers = profileContent?.model_config?.providers;
+  if (!providers || Object.keys(providers).length === 0) return;
+
+  const allowedProtocols = BACKEND_PROTOCOLS[norm] ?? [];
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const explicitBinding = bindings[norm] ?? (norm === AgentBackend.claudeCode ? bindings.claude : undefined);
+  if (explicitBinding) {
+    const prov = providers[explicitBinding.provider];
+    if (prov) {
+      requireThat(
+        allowedProtocols.includes(prov.api),
+        'incompatible-backend-protocol',
+        `backend ${norm} does not support provider protocol ${prov.api}`,
+      );
+    }
+  }
+
+  // If the caller names a model as "provider/model" or matches a provider's declared models list, verify protocol compatibility.
+  if (typeof model === 'string' && model.includes('/')) {
+    const [route] = model.split('/', 1);
+    const prov = providers[route];
+    if (prov) {
+      requireThat(
+        allowedProtocols.includes(prov.api),
+        'incompatible-backend-protocol',
+        `backend ${norm} cannot use provider ${route} (${prov.api})`,
+      );
+    }
+  }
+  for (const [route, prov] of Object.entries(providers)) {
+    const listed = Array.isArray(prov.models)
+      ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
+      : [];
+    if (listed.includes(model)) {
+      requireThat(
+        allowedProtocols.includes(prov.api),
+        'incompatible-backend-protocol',
+        `model ${model} belongs to provider ${route} (${prov.api}), incompatible with ${norm}`,
+      );
+    }
+  }
+}
+
+/**
+ * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
+ * - Same backend as active run -> hot-switch model/reasoning_effort on Go Host Daemon live.
+ * - Different backend (e.g. claude-code -> codex/agy/opencode) -> refuse mutating state in place
+ *   and return `{ mode: 'fork_required', ... }` so the session forks cleanly.
+ */
+export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort }, {
+  coordinator,
+  store,
+  profileForSession = () => undefined,
+}) {
+  requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
+  requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
+  const normBackend = normalizeBackend(backend);
+  requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+
+  const profileContent = await profileForSession(principal, session_id);
+  validateBackendModel(profileContent, normBackend, model);
+
+  const active = coordinator.activeForSession(principal, session_id);
+  if (active && active.backend !== normBackend) {
+    store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
+      previous_backend: active.backend,
+      next_backend: normBackend,
+      model,
+    });
+    return {
+      mode: 'fork_required',
+      session_id,
+      previous_backend: active.backend,
+      previous_model: active.model,
+      backend: normBackend,
+      model,
+      reasoning_effort: reasoning_effort || undefined,
+    };
+  }
+
+  if (active) {
+    const switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+    store.audit(principal, 'session.switch_model', session_id, 'switched', {
+      run_id: active.id,
+      backend: normBackend,
+      model,
+      reasoning_effort: reasoning_effort || undefined,
+    });
+    return {
+      mode: 'switched',
+      session_id,
+      run_id: active.id,
+      backend: normBackend,
+      model,
+      reasoning_effort: reasoning_effort || undefined,
+      seq: switched.seq,
+    };
+  }
+
+  store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
+  return {
+    mode: 'configured',
+    session_id,
+    backend: normBackend,
+    model,
+    reasoning_effort: reasoning_effort || undefined,
+  };
+}
+
+const jsonOutput = {
+  schema: { type: 'object', additionalProperties: true },
+  render(_args, value) {
+    return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
+  },
+};
+
+const wrapTool = ({ name, description, parameters, method, map = args => args }, invoke) => ({
+  name,
+  description,
+  parameters: { type: 'object', additionalProperties: false, ...parameters },
+  output: jsonOutput,
+  async execute(args, exec) {
+    const payload = map(args ?? {});
+    const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
+  },
+});
+
+const ORCHESTRATOR_SPECS = Object.freeze([
+  {
+    name: 'studio_host_list',
+    description: 'List registered execution hosts with arch (linux/amd64|linux/arm64), Docker readiness, tags, and bound profile.',
+    parameters: { properties: { tags: { type: 'array', items: { type: 'string' } } } },
+    method: 'host.list',
+  },
+  {
+    name: 'studio_host_select',
+    description: 'Select the best ready host by tags, Docker requirement, and real-time CPU/memory headroom.',
+    parameters: { properties: { tags: { type: 'array', items: { type: 'string' } }, require_docker: { type: 'boolean' } } },
+    method: 'host.select',
+  },
+  {
+    name: 'studio_workspace_list',
+    description: 'List host workspaces and Docker sandboxes with live connection status.',
+    parameters: { properties: { host_id: { type: 'string' }, include_failed: { type: 'boolean' } } },
+    method: 'workspace.list',
+  },
+  {
+    name: 'studio_profile_list',
+    description: 'List unified single-version environment profiles (egress_rules, model_config, skills, mcp_servers, plugins, secrets refs — never secret values).',
+    parameters: { properties: {} },
+    method: 'profile.list',
+  },
+  {
+    name: 'studio_profile_get',
+    description: 'Get one environment profile definition (never returns plaintext secret values).',
+    parameters: { required: ['profile_id'], properties: { profile_id: { type: 'string' } } },
+    method: 'profile.get',
+  },
+  {
+    name: 'studio_profile_apply',
+    description: 'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, GitHub/GitLab plugins, sandbox_spec) and immediately sync bound hosts.',
+    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object' } } },
+    method: 'profile.apply',
+  },
+  {
+    name: 'studio_host_assign_profile',
+    description: 'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
+    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { type: ['string', 'null'] } } },
+    method: 'host.profile',
+  },
+  {
+    name: 'studio_profile_check',
+    description: 'Check whether all credential references used by a profile are configured (boolean status only, never values).',
+    parameters: { required: ['profile_id'], properties: { profile_id: { type: 'string' } } },
+    method: 'profile.check',
+  },
+  {
+    name: 'studio_sandbox_create',
+    description: 'Create a hardened Docker --network none sandbox with container-external Egress Gateway UDS mount on a ready host.',
+    parameters: {
+      required: ['host_id', 'env_id', 'workspace_root', 'image'],
+      properties: {
+        host_id: { type: 'string' }, env_id: { type: 'string' }, workspace_root: { type: 'string' },
+        image: { type: 'string' }, cpus: { type: 'number' }, memory_mb: { type: 'integer' }, pids_limit: { type: 'integer' },
+      },
+    },
+    method: 'sandbox.create',
+  },
+  {
+    name: 'studio_sandbox_inspect',
+    description: 'Inspect live Docker sandbox container status on a host.',
+    parameters: { required: ['host_id', 'container_id'], properties: { host_id: { type: 'string' }, container_id: { type: 'string' } } },
+    method: 'sandbox.inspect',
+  },
+  {
+    name: 'studio_sandbox_remove',
+    description: 'Stop and remove a Docker sandbox container on a host.',
+    parameters: { required: ['host_id', 'container_id'], properties: { host_id: { type: 'string' }, container_id: { type: 'string' }, force: { type: 'boolean' } } },
+    method: 'sandbox.remove',
+  },
+  {
+    name: 'studio_agent_dispatch',
+    description: 'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
+    parameters: {
+      required: ['op_id', 'environment_id', 'session_id', 'backend'],
+      properties: {
+        op_id: { type: 'string' }, environment_id: { type: 'string' }, session_id: { type: 'string' },
+        backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
+        prompt: { type: 'string' }, native_session_id: { type: 'string' },
+      },
+    },
+    method: 'agent.dispatch',
+  },
+  {
+    name: 'studio_agent_control',
+    description: 'Control a managed AgentRun: attach (replay from last_seq), send input, approve/deny a pending approval, or interrupt.',
+    parameters: {
+      required: ['op_id', 'run_id', 'command'],
+      properties: {
+        op_id: { type: 'string' }, run_id: { type: 'string' }, command: { type: 'string', enum: ['attach', 'input', 'approve', 'interrupt'] },
+        last_seq: { type: 'integer' }, text: { type: 'string' }, eof: { type: 'boolean' },
+        approval_id: { type: 'string' }, decision: { type: 'string', enum: ['allow', 'deny'] }, reason: { type: 'string' }, force: { type: 'boolean' },
+      },
+    },
+    method: 'agent.control',
+  },
+  {
+    name: 'studio_agent_list',
+    description: 'List active and completed AgentRuns across hosts/sandboxes.',
+    parameters: { properties: { environment_id: { type: 'string' }, session_id: { type: 'string' } } },
+    method: 'agent.list',
+  },
+  {
+    name: 'studio_session_switch_model',
+    description: 'Switch model or reasoning effort within the same backend live (T3 Code style), or report fork_required for cross-backend switch.',
+    parameters: {
+      required: ['session_id', 'backend', 'model'],
+      properties: { session_id: { type: 'string' }, backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' } },
+    },
+    method: 'session.switch_model',
+  },
+]);
+
+/** Build the array of dsh-tools compatible ToolDefinitions prefixed with `studio_`. */
+export function createOrchestratorTools({ invoke }) {
+  return ORCHESTRATOR_SPECS.map(spec => wrapTool(spec, invoke));
+}
+
+/** Register all `studio_*` Layer 2 orchestrator tools on dsh's ctx.tools (zero core fork, N4). */
+export function installOrchestratorTools(ctx, { invoke }) {
+  if (!ctx?.tools?.register) {
+    throw new StudioError('dsh-tools-unavailable', 'ctx.tools.register is not mounted');
+  }
+  const definitions = createOrchestratorTools({ invoke });
+  const disposers = definitions.map(def => ctx.tools.register(def));
+  return {
+    names: definitions.map(def => def.name),
+    dispose() {
+      for (const dispose of disposers) dispose?.();
+    },
+  };
+}

@@ -1,0 +1,230 @@
+// Single-version Profile validation & normalization (Q9=A, I2).
+// Covers: egress_rules, dsh-inspired multi-protocol model_config + 5-backend compatibility,
+// global skills, mcp_servers, plugins, secrets refs, controlled env, git, and sandbox_spec.
+import { createHash } from 'node:crypto';
+import { StudioError, fields, requireThat } from '../store.mjs';
+
+export const BACKENDS = Object.freeze(['dsh', 'claude', 'claude-code', 'codex', 'agy', 'opencode']);
+export const DOCUMENT_FORMAT = 'agent-studio-profiles/1';
+export const CREDENTIAL_REF = /^AGENT_STUDIO_[A-Z0-9_]{1,100}$/;
+export const LIMITS = Object.freeze({ variables: 32, value: 4096, secret: 16384, name: 100, profiles: 100, rules: 128, skills: 64, mcp: 64, plugins: 64 });
+
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+const FORBIDDEN_ENV = /^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|PS[1-4]|PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|GCONV_PATH|LOCPATH|NLSPATH|TZDIR|HOSTALIASES|MALLOC_[A-Z0-9_]*|SSLKEYLOGFILE|NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GIT_[A-Z0-9_]*|SSH_[A-Z0-9_]*|DSH_[A-Z0-9_]*|AGENT_STUDIO_[A-Z0-9_]*)$/;
+const PLAIN_VALUE = /^[^\u0000-\u0008\u000a-\u001f\u007f]*$/;
+const SECRET_NAME = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|AUTH|CREDENTIALS?|PRIVATE_?KEY|ACCESS_?KEY)(?:_|$)/i;
+const SECRET_VALUE = /^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
+const OWN_CONFIGURATION = /^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
+const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+export const GIT_DEFAULT_USERNAME = 'x-access-token';
+
+export const MODEL_PROTOCOLS = Object.freeze([
+  'anthropic-messages',
+  'openai-responses',
+  'openai-completions',
+  'google-generative-ai',
+]);
+export const BACKEND_PROTOCOLS = Object.freeze({
+  dsh: MODEL_PROTOCOLS,
+  claude: ['anthropic-messages'],
+  'claude-code': ['anthropic-messages'],
+  codex: ['openai-responses', 'openai-completions'],
+  agy: MODEL_PROTOCOLS,
+  opencode: MODEL_PROTOCOLS,
+});
+const EGRESS_ACTIONS = Object.freeze(['upstream_proxy', 'direct', 'llm_gateway', 'deny']);
+const MCP_TRANSPORTS = Object.freeze(['http', 'sse', 'stdio']);
+export const PLUGIN_SOURCES = Object.freeze(['github', 'gitlab', 'git', 'npm', 'marketplace']);
+
+export const canonical = value => Array.isArray(value)
+  ? value.map(canonical)
+  : value !== null && typeof value === 'object'
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
+    : value;
+
+export const digestOf = content => createHash('sha256').update(JSON.stringify(content)).digest('hex');
+
+export const credentialRef = ref => {
+  requireThat(typeof ref === 'string' && CREDENTIAL_REF.test(ref) && !OWN_CONFIGURATION.test(ref), 'invalid-credential-ref', 'a reference looks like AGENT_STUDIO_CLAUDE_TOKEN');
+  return ref;
+};
+
+export const credentialValue = value => {
+  requireThat(typeof value === 'string' && value.length >= 1 && value.length <= LIMITS.secret && !/[\u0000-\u001f\u007f]/.test(value), 'invalid-credential-value', 'a non-empty single-line value');
+  return value;
+};
+
+function checkPlainString(value, label, max = LIMITS.value) {
+  requireThat(typeof value === 'string' && value.length <= max && PLAIN_VALUE.test(value), 'invalid-profile', `${label}: must be a short single-line string`);
+  requireThat(!SECRET_VALUE.test(value), 'secret-in-plain-value', `${label} looks like a secret: use a CredentialRef (AGENT_STUDIO_*)`);
+}
+
+function normalizeEnvAndCreds(scope, env = {}, credentials = {}) {
+  for (const [label, map] of [['env', env], ['credentials', credentials]]) {
+    requireThat(map !== null && typeof map === 'object' && !Array.isArray(map), 'invalid-profile', `${scope}.${label} must be an object`);
+  }
+  requireThat(Object.keys(env).length + Object.keys(credentials).length <= LIMITS.variables, 'invalid-profile', `at most ${LIMITS.variables} variables in ${scope}`);
+  for (const [variable, value] of Object.entries(env)) {
+    requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable), 'invalid-profile-variable', `${scope}: ${variable.slice(0, 60)} cannot be set by a profile`);
+    requireThat(typeof value === 'string' && value.length <= LIMITS.value && PLAIN_VALUE.test(value), 'invalid-profile', `${scope}.${variable}: the value must be a short single-line string`);
+    requireThat(!SECRET_NAME.test(variable) && !SECRET_VALUE.test(value), 'secret-in-plain-value', `${scope}.${variable} looks like a secret: put it in credentials (a reference like AGENT_STUDIO_CLAUDE_TOKEN), not in a plain value`);
+  }
+  for (const [variable, ref] of Object.entries(credentials)) {
+    requireThat(ENV_NAME.test(variable) && !FORBIDDEN_ENV.test(variable), 'invalid-profile-variable', `${scope}: ${variable.slice(0, 60)} cannot be set by a profile`);
+    requireThat(!Object.hasOwn(env, variable), 'invalid-profile', `${scope}.${variable} is both a plain value and a credential`);
+    credentialRef(ref);
+  }
+  return { env, credentials };
+}
+
+function normalizeGit(git) {
+  fields(git, ['hosts', 'username', 'credentials'], ['hosts', 'credentials']);
+  requireThat(Array.isArray(git.hosts) && git.hosts.length >= 1 && git.hosts.length <= 16, 'invalid-profile', 'git.hosts lists 1 to 16 hosts');
+  for (const host of git.hosts) requireThat(typeof host === 'string' && GIT_HOST.test(host), 'invalid-profile', `git.hosts: "${String(host).slice(0, 60)}" is not a host name like github.com (no wildcards, no scheme)`);
+  requireThat(new Set(git.hosts).size === git.hosts.length, 'invalid-profile', 'git.hosts lists a host twice');
+  const username = git.username ?? GIT_DEFAULT_USERNAME;
+  requireThat(typeof username === 'string' && username.length >= 1 && username.length <= 200 && PLAIN_VALUE.test(username) && !SECRET_VALUE.test(username), 'invalid-profile', 'git.username must be a short single-line string');
+  fields(git.credentials, ['token'], ['token']);
+  credentialRef(git.credentials.token);
+  return { hosts: [...git.hosts].sort(), username, credentials: { token: git.credentials.token } };
+}
+
+function normalizeEgressRules(rules) {
+  requireThat(Array.isArray(rules) && rules.length <= LIMITS.rules, 'invalid-profile', `egress_rules must be an array of at most ${LIMITS.rules} rules`);
+  return rules.map((rule, index) => {
+    fields(rule, ['match', 'action', 'upstream', 'credential_ref'], ['match', 'action']);
+    checkPlainString(rule.match, `egress_rules[${index}].match`, 256);
+    requireThat(rule.match.trim().length > 0, 'invalid-profile', `egress_rules[${index}].match cannot be empty`);
+    requireThat(EGRESS_ACTIONS.includes(rule.action), 'invalid-profile', `egress_rules[${index}].action must be one of ${EGRESS_ACTIONS.join(', ')}`);
+    if (rule.upstream !== undefined) checkPlainString(rule.upstream, `egress_rules[${index}].upstream`, 512);
+    if (rule.credential_ref !== undefined) credentialRef(rule.credential_ref);
+    return rule;
+  });
+}
+
+function normalizeModelConfig(modelConfig) {
+  fields(modelConfig, ['providers', 'backend_bindings'], []);
+  const providers = modelConfig.providers ?? {};
+  requireThat(providers !== null && typeof providers === 'object' && !Array.isArray(providers), 'invalid-profile', 'model_config.providers must be an object');
+  const normalizedProviders = {};
+  for (const [route, spec] of Object.entries(providers)) {
+    fields(spec, ['api', 'baseURL', 'apiKeyRef', 'displayName', 'headers', 'models', 'compat', 'reasoningEfforts', 'defaultContextWindow', 'defaultMaxTokens'], ['api', 'baseURL']);
+    requireThat(MODEL_PROTOCOLS.includes(spec.api), 'invalid-profile', `model_config.providers.${route}.api unsupported: ${String(spec.api)}`);
+    checkPlainString(spec.baseURL, `model_config.providers.${route}.baseURL`, 512);
+    if (spec.apiKeyRef !== undefined) credentialRef(spec.apiKeyRef);
+    if (spec.headers !== undefined) {
+      requireThat(spec.headers !== null && typeof spec.headers === 'object' && !Array.isArray(spec.headers), 'invalid-profile', `model_config.providers.${route}.headers must be an object`);
+      for (const [k, v] of Object.entries(spec.headers)) {
+        requireThat(!SECRET_NAME.test(k), 'secret-in-plain-value', `model_config.providers.${route}.headers.${k} looks like a secret`);
+        checkPlainString(v, `model_config.providers.${route}.headers.${k}`);
+      }
+    }
+    normalizedProviders[route] = spec;
+  }
+  const bindings = modelConfig.backend_bindings ?? {};
+  requireThat(bindings !== null && typeof bindings === 'object' && !Array.isArray(bindings), 'invalid-profile', 'model_config.backend_bindings must be an object');
+  for (const [backend, binding] of Object.entries(bindings)) {
+    requireThat(BACKENDS.includes(backend), 'invalid-profile', `unknown backend in model_config.backend_bindings: ${backend}`);
+    fields(binding, ['provider', 'model', 'reasoningEffort', 'params'], ['provider', 'model']);
+    const provider = normalizedProviders[binding.provider];
+    requireThat(provider !== undefined, 'invalid-profile', `model_config.backend_bindings.${backend} references unknown provider "${binding.provider}"`);
+    requireThat(BACKEND_PROTOCOLS[backend].includes(provider.api), 'incompatible-backend-protocol', `${backend} does not support protocol ${provider.api}`);
+  }
+  return { providers: normalizedProviders, ...(Object.keys(bindings).length > 0 ? { backend_bindings: bindings } : {}) };
+}
+
+function normalizeMcpServers(servers) {
+  requireThat(servers !== null && typeof servers === 'object' && !Array.isArray(servers), 'invalid-profile', 'mcp_servers must be an object');
+  requireThat(Object.keys(servers).length <= LIMITS.mcp, 'invalid-profile', `at most ${LIMITS.mcp} mcp_servers`);
+  const out = {};
+  for (const [name, entry] of Object.entries(servers)) {
+    fields(entry, ['transport', 'url', 'command', 'args', 'env', 'credentials', 'headers', 'backends'], ['transport']);
+    requireThat(MCP_TRANSPORTS.includes(entry.transport), 'invalid-profile', `mcp_servers.${name}.transport invalid`);
+    if (entry.transport === 'stdio') {
+      requireThat(typeof entry.command === 'string' && entry.command.trim().length > 0, 'invalid-profile', `mcp_servers.${name}.command required for stdio`);
+    } else {
+      requireThat(typeof entry.url === 'string' && /^https?:\/\//.test(entry.url), 'invalid-profile', `mcp_servers.${name}.url must be http(s)`);
+      checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
+    }
+    if (entry.env !== undefined || entry.credentials !== undefined) {
+      normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});
+    }
+    if (entry.headers !== undefined) {
+      for (const [k, v] of Object.entries(entry.headers)) {
+        requireThat(!SECRET_NAME.test(k), 'secret-in-plain-value', `mcp_servers.${name}.headers.${k} looks like a secret`);
+        checkPlainString(v, `mcp_servers.${name}.headers.${k}`);
+      }
+    }
+    out[name] = entry;
+  }
+  return out;
+}
+
+function normalizePlugins(plugins) {
+  requireThat(Array.isArray(plugins) && plugins.length <= LIMITS.plugins, 'invalid-profile', `plugins must be an array of at most ${LIMITS.plugins}`);
+  return plugins.map((item, idx) => {
+    fields(item, ['name', 'backend', 'source_kind', 'source', 'host', 'repo', 'ref', 'marketplace', 'enabled', 'credential_ref', 'config'], ['name']);
+    checkPlainString(item.name, `plugins[${idx}].name`, 200);
+    if (item.backend !== undefined) requireThat(BACKENDS.includes(item.backend), 'invalid-profile', `plugins[${idx}].backend unknown`);
+    if (item.source_kind !== undefined) {
+      requireThat(PLUGIN_SOURCES.includes(item.source_kind), 'invalid-profile', `plugins[${idx}].source_kind must be one of ${PLUGIN_SOURCES.join(', ')}`);
+      if (item.source_kind === 'github' || item.source_kind === 'gitlab') {
+        requireThat(typeof item.repo === 'string' && item.repo.includes('/') || typeof item.source === 'string' && item.source.length > 0, 'invalid-profile', `plugins[${idx}]: github/gitlab plugin requires repo (owner/name) or source`);
+      }
+    }
+    if (item.host !== undefined) {
+      requireThat(typeof item.host === 'string' && GIT_HOST.test(item.host), 'invalid-profile', `plugins[${idx}].host must be a valid host name (e.g. github.com, gitlab.com or self-hosted gitlab)`);
+    }
+    if (item.repo !== undefined) checkPlainString(item.repo, `plugins[${idx}].repo`, 300);
+    if (item.ref !== undefined) checkPlainString(item.ref, `plugins[${idx}].ref`, 200);
+    if (item.source !== undefined) checkPlainString(item.source, `plugins[${idx}].source`, 512);
+    if (item.marketplace !== undefined) checkPlainString(item.marketplace, `plugins[${idx}].marketplace`, 512);
+    if (item.credential_ref !== undefined) credentialRef(item.credential_ref);
+    return item;
+  });
+}
+
+function normalizeSandboxSpec(spec) {
+  fields(spec, ['image', 'cpus', 'memory_mb', 'pids_limit', 'workspace_volume', 'registry_credential_ref'], []);
+  if (spec.image !== undefined) checkPlainString(spec.image, 'sandbox_spec.image', 300);
+  if (spec.cpus !== undefined) requireThat(typeof spec.cpus === 'number' && spec.cpus > 0 && spec.cpus <= 128, 'invalid-profile', 'sandbox_spec.cpus out of range');
+  if (spec.memory_mb !== undefined) requireThat(Number.isInteger(spec.memory_mb) && spec.memory_mb >= 256, 'invalid-profile', 'sandbox_spec.memory_mb must be >= 256');
+  if (spec.pids_limit !== undefined) requireThat(Number.isInteger(spec.pids_limit) && spec.pids_limit >= 32, 'invalid-profile', 'sandbox_spec.pids_limit must be >= 32');
+  if (spec.registry_credential_ref !== undefined) credentialRef(spec.registry_credential_ref);
+  return spec;
+}
+
+/** Validate and normalize a single-version profile's content. */
+export function normalizeContent(input) {
+  fields(input, ['backends', 'git', 'env', 'secrets', 'egress_rules', 'model_config', 'skills', 'mcp_servers', 'plugins', 'sandbox_spec'], []);
+  const backends = input.backends ?? {};
+  requireThat(backends !== null && typeof backends === 'object' && !Array.isArray(backends), 'invalid-profile', 'backends must be an object');
+  const resultBackends = {};
+  for (const name of Object.keys(backends)) {
+    requireThat(BACKENDS.includes(name), 'invalid-profile', `unknown backend: ${name.slice(0, 40)}`);
+    const entry = backends[name];
+    fields(entry, ['env', 'credentials'], []);
+    const { env, credentials } = normalizeEnvAndCreds(name, entry.env ?? {}, entry.credentials ?? {});
+    if (Object.keys(env).length > 0 || Object.keys(credentials).length > 0) resultBackends[name] = { env, credentials };
+  }
+  const out = { backends: resultBackends };
+  if (input.git !== undefined) out.git = normalizeGit(input.git);
+  if (input.env !== undefined) {
+    out.env = normalizeEnvAndCreds('env', input.env, {}).env;
+  }
+  if (input.secrets !== undefined) {
+    requireThat(Array.isArray(input.secrets) && input.secrets.length <= LIMITS.variables, 'invalid-profile', 'secrets must be a list of CredentialRef');
+    out.secrets = [...new Set(input.secrets.map(credentialRef))].sort();
+  }
+  if (input.egress_rules !== undefined) out.egress_rules = normalizeEgressRules(input.egress_rules);
+  if (input.model_config !== undefined) out.model_config = normalizeModelConfig(input.model_config);
+  if (input.skills !== undefined) {
+    requireThat(Array.isArray(input.skills) && input.skills.length <= LIMITS.skills, 'invalid-profile', `skills must be an array of at most ${LIMITS.skills}`);
+    for (const [i, skill] of input.skills.entries()) checkPlainString(skill, `skills[${i}]`, 300);
+    out.skills = [...new Set(input.skills)].sort();
+  }
+  if (input.mcp_servers !== undefined) out.mcp_servers = normalizeMcpServers(input.mcp_servers);
+  if (input.plugins !== undefined) out.plugins = normalizePlugins(input.plugins);
+  if (input.sandbox_spec !== undefined) out.sandbox_spec = normalizeSandboxSpec(input.sandbox_spec);
+  return canonical(out);
+}

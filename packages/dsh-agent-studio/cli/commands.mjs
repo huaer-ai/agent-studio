@@ -67,15 +67,15 @@ export const COMMANDS={
   'status':{usage:'status',run:(args,io)=>io.call('status',{})},
 
   'host list':{usage:'host list [--tag TAG]...',spec:{lists:['tag']},run:(args,io)=>io.call('host.list',args.options.tag?{tags:args.options.tag}:{})},
-  'host select':{usage:'host select [--tag TAG]...   (ready hosts carrying every tag, ranked by room to spare, with the numbers and the one chosen)',spec:{lists:['tag']},
-    run:(args,io)=>io.call('host.select',args.options.tag?{tags:args.options.tag}:{})},
+  'host select':{usage:'host select [--tag TAG]... [--require-docker]   (ready hosts carrying every tag, ranked by room to spare, with the numbers and the one chosen)',spec:{lists:['tag'],flags:['require-docker']},
+    run:(args,io)=>io.call('host.select',present({tags:args.options.tag,require_docker:args.options['require-docker']===true?true:undefined}))},
   'host get':{usage:'host get HOST_ID',run:(args,io)=>{exact(args,1,'host get HOST_ID');return io.call('host.get',{host_id:args.positional[0]});}},
-  'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH]',
-    spec:{values:['name','alias','node','install-root','claude','codex','source'],lists:['tag']},
+  'host register':{usage:'host register --name NAME --alias SSH_ALIAS [--tag TAG]... [--node PATH] [--install-root PATH] [--claude PATH] [--codex PATH] [--agy PATH] [--opencode PATH]',
+    spec:{values:['name','alias','node','install-root','claude','codex','agy','opencode','source'],lists:['tag']},
     run:(args,io)=>{
       const o=args.options;
       if(!o.name || !o.alias) throw new UsageError('usage: agent-studio host register --name NAME --alias SSH_ALIAS [options]');
-      const executables=present({claude:o.claude,codex:o.codex});
+      const executables=present({claude:o.claude,codex:o.codex,agy:o.agy,opencode:o.opencode});
       return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
     }},
   'host refresh':{usage:'host refresh HOST_ID [--node PATH] [--install-root PATH]',spec:{values:['node','install-root']},
@@ -90,35 +90,33 @@ export const COMMANDS={
 
   'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
   'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
-  'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
-    spec:{values:['host','root','name'],lists:['tag']},
+  'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME [--kind host|sandbox] [--image IMAGE]   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
+    spec:{values:['host','root','name','kind','image'],lists:['tag']},
     run:async(args,io)=>{
       const o=args.options;
-      if((!o.host && !o.tag) || (o.host && o.tag) || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME');
+      if((!o.host && !o.tag) || (o.host && o.tag) || !o.root || !o.name) throw new UsageError('usage: agent-studio workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME [--kind host|sandbox] [--image IMAGE]');
       let host_id=o.host;
       if(o.tag) {
-        const selection=await io.call('host.select',{tags:o.tag});
+        const selection=await io.call('host.select',present({tags:o.tag,require_docker:o.kind==='sandbox'?true:undefined}));
         if(selection.chosen===null) throw new ClientError('no-matching-host',`no host can take it: ${selection.reason}${selection.excluded.length?` (${selection.excluded.map(entry=>`${entry.name}: ${entry.reason}`).join(', ')})`:''}`);
         const chosen=selection.candidates[0];
         io.note?.(`selected host ${chosen.name} (room to spare ${chosen.score}, ${chosen.workspaces} workspace(s)) out of ${selection.candidates.length} candidate(s)`);
         host_id=chosen.host_id;
       }
-      return io.call('workspace.create',{host_id,root:o.root,name:o.name});
+      return io.call('workspace.create',present({host_id,root:o.root,name:o.name,kind:o.kind,image:o.image}));
     }},
+  'workspace reconcile':{usage:'workspace reconcile',run:(args,io)=>{exact(args,0,'workspace reconcile');return io.call('workspace.reconcile',{});}},
   'workspace reconnect':{usage:'workspace reconnect WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace reconnect WORKSPACE_ID');return io.call('workspace.reconnect',{workspace_id:args.positional[0]});}},
   'workspace remove':{usage:'workspace remove WORKSPACE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'workspace remove WORKSPACE_ID --yes');destructive(args,'Removing a workspace');return io.call('workspace.remove',{workspace_id:args.positional[0]});}},
 
   'profile list':{usage:'profile list',run:(args,io)=>io.call('profile.list',{})},
-  'profile get':{usage:'profile get PROFILE_ID [--version N]',spec:{values:['version']},
+  'profile get':{usage:'profile get PROFILE_ID',
     run:(args,io)=>{
-      exact(args,1,'profile get PROFILE_ID [--version N]');
-      const version=args.options.version===undefined?undefined:Number(args.options.version);
-      if(version!==undefined && !(Number.isInteger(version) && version>=1)) throw new UsageError('--version must be a whole number from 1');
-      return io.call('profile.get',present({profile_id:args.positional[0],version}));
+      exact(args,1,'profile get PROFILE_ID');
+      return io.call('profile.get',{profile_id:args.positional[0]});
     }},
-  'profile versions':{usage:'profile versions PROFILE_ID',run:(args,io)=>{exact(args,1,'profile versions PROFILE_ID');return io.call('profile.versions',{profile_id:args.positional[0]});}},
   'profile check':{usage:'profile check PROFILE_ID',run:(args,io)=>{exact(args,1,'profile check PROFILE_ID');return io.call('profile.check',{profile_id:args.positional[0]});}},
-  'profile apply':{usage:'profile apply NAME --file FILE|-   (creates the profile or adds a version when the content changed)',spec:{values:['file']},
+  'profile apply':{usage:'profile apply NAME --file FILE|-   (creates the profile or updates it in place when the content changed)',spec:{values:['file']},
     run:async(args,io)=>{exact(args,1,'profile apply NAME --file FILE|-');if(!args.options.file) throw new UsageError('--file is required');
       return io.call('profile.apply',{name:args.positional[0],content:await readJson(io,args.options.file,'the profile content')});}},
   'profile create':{usage:'profile create NAME --file FILE|-',spec:{values:['file']},
@@ -135,23 +133,13 @@ export const COMMANDS={
       await io.writeFile(args.options.out,`${JSON.stringify(document,null,2)}\n`);
       return {saved_to:args.options.out,profiles:document.profiles.length};
     }},
-  'profile import':{usage:'profile import --file FILE|- [--dry-run]   (creates, versions or leaves each profile by name; all or nothing; --dry-run only says what it would do)',spec:{values:['file'],flags:['dry-run']},
+  'profile import':{usage:'profile import --file FILE|- [--dry-run]   (creates, updates or leaves each profile by name; all or nothing; --dry-run only says what it would do)',spec:{values:['file'],flags:['dry-run']},
     run:async(args,io)=>{
       exact(args,0,'profile import --file FILE|- [--dry-run]');
       if(!args.options.file) throw new UsageError('--file is required');
       return io.call('profile.import',{document:await readJson(io,args.options.file,'the profile document'),dry_run:args.options['dry-run']===true});
     }},
   'profile remove':{usage:'profile remove PROFILE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'profile remove PROFILE_ID --yes');destructive(args,'Removing a profile');return io.call('profile.remove',{profile_id:args.positional[0]});}},
-
-  // Rolling a profile back adds a new version with the old content: versions are never changed or removed.
-  'profile rollback':{usage:'profile rollback PROFILE_ID --version N   (a new version holding the content of version N)',spec:{values:['version']},
-    run:async(args,io)=>{
-      exact(args,1,'profile rollback PROFILE_ID --version N');
-      const version=Number(args.options.version);
-      if(!(Number.isInteger(version) && version>=1)) throw new UsageError('--version N (a whole number from 1) is required');
-      const old=await io.call('profile.get',{profile_id:args.positional[0],version});
-      return io.call('profile.update',{profile_id:args.positional[0],content:old.content});
-    }},
 
   'credential describe':{usage:'credential describe REF...',run:(args,io)=>{need(args,1,'credential describe REF...');return io.call('credential.describe',{refs:args.positional});}},
   // The value comes from stdin (or a prompt that does not echo), never from the command line, where `ps` and shell history would keep it.

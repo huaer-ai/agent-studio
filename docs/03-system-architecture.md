@@ -74,7 +74,7 @@
 | 装配 | 接收档案版本，在环境内落地配置；返回装配摘要用于核验 |
 | 事件 | 推送世代变化、健康变化、外部删除 |
 
-首期实现 `host` 与 `sandbox-docker`。后续 provider 可独立发布为插件；Coder provider 可复用 v0.4 的 Coder 代码（[coder_broker.py](../packages/dsh-agent-studio/adapters/coder_broker.py)、[Coder 模板](../infra/coder-fresh/template/main.tf)）。
+首期实现 `host` 与 `sandbox-docker`。后续 provider 可独立发布为插件；Coder 模板见[Coder 模板](../infra/coder-fresh/template/main.tf)（旧 v0.4 `adapters/coder_broker.py` 已按内核 Q5=C 退役）。
 
 ## 6. 工作区数据面
 
@@ -125,7 +125,7 @@
 
 - 每台主机一条常驻多路复用连接，打开会话时预热；心跳租期到期视为断线。
 - helper 常驻：中央断线时远端进程继续运行，PTY 输出缓存在有界环形缓冲区中。
-- 重连时带上次事件序号：helper 补发事件，或要求客户端全量刷新；进程和 PTY 按原身份（helper 会话、进程 ID、PID、启动时间）接回，不重发命令、输入或审批。v0.4 的恢复逻辑在此复用（[task-recovery.mjs](../packages/dsh-agent-studio/task-recovery.mjs)）。
+- 重连时带上次事件序号：helper（静态 Go Host Daemon）补发事件，或要求客户端全量刷新；进程和 PTY 按原身份接回，不重发命令、输入或审批（旧 v0.4 `task-recovery.mjs` 已按内核 Q5=C 退役）。
 - 副作用请求的去重沿用 v0.4 规则：主体、绑定、世代作用域；参数摘要；执行前原子登记；结果可查；日志保留期；无法证明未执行时保持 unknown。
 
 ## 11. 时限
@@ -169,12 +169,12 @@
 
 | v0.4 模块 | v0.5 去向 |
 |---|---|
-| [store.mjs](../packages/dsh-agent-studio/store.mjs)、[bindings.mjs](../packages/dsh-agent-studio/bindings.mjs) | 保留；增加 Host、Provider、Profile、作业表 |
-| [bound-provider.mjs](../packages/dsh-agent-studio/adapters/bound-provider.mjs)、host-files、bound-reads、bound-watch | 语义保留，重构为路由器；去掉每次操作的 broker 身份复查、远端 Python 读 worker 和 2.5 秒轮询 |
-| [helper-channel.mjs](../packages/dsh-agent-studio/adapters/helper-channel.mjs)、helper 扩展 | 演进为常驻 helper：推送、Git、rg、重连 |
-| [local-provider.mjs](../packages/dsh-agent-studio/adapters/local-provider.mjs) | `local` 环境；可切换为官方 fs-local／subprocess-local |
-| [model-session.mjs](../packages/dsh-agent-studio/model-session.mjs) | dsh 原生 Agent 后端的模型端点接入 |
-| [acp-session.mjs](../packages/dsh-agent-studio/acp-session.mjs) | ACP 兜底路径；放开时长、轮次、输出与 MCP 限制，改为主对话框后端 |
-| [environment-manager.mjs](../packages/dsh-agent-studio/environment-manager.mjs)、Coder broker | 抽象为 provider 契约；Coder 成为可选 provider |
-| [task-recovery.mjs](../packages/dsh-agent-studio/task-recovery.mjs) | 断线重连的进程与 PTY 接回 |
+| [store.mjs](../packages/dsh-agent-studio/store.mjs)、`bindings.mjs` | `store.mjs` 保留并解耦净化；`bindings.mjs` 已按内核 Q5=C 退役 |
+| `adapters/bound-provider.mjs`、host-files、bound-reads、bound-watch | 已按内核 Q5=C 退役，由路由器与数据面替代 |
+| `adapters/helper-channel.mjs`、helper 扩展 | 已按内核 Q5=C 退役，演进为静态 Go Host Daemon |
+| `adapters/local-provider.mjs` | 已按内核 Q5=C 退役，本机直接委托官方 fs-local／subprocess-local |
+| `model-session.mjs` | 已按内核 Q5=C 退役，由统一多协议模型目录与原生/远程 LLM Adapter 替代 |
+| `acp-session.mjs` | 已按内核 Q5=C 退役，外部后端统一经 Go Host Daemon 托管 |
+| `environment-manager.mjs`、Coder broker | 已按内核 Q5=C 退役 |
+| `task-recovery.mjs` | 已按内核 Q5=C 退役，由 Go Host Daemon `seq` 环形缓冲替代 |
 | 压缩包投影（sidebar-projection.mjs、预览启动器、被投影的 `*-sidebar.mjs`） | 已退出并删除（2026-12-01），改用官方 UI slots；见[集成方案](04-integration-plan.md)第 9 节 |

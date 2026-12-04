@@ -16,6 +16,11 @@ class DocumentationChecks(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = pathlib.Path(self.directory.name)
         shutil.copy2(ROOT / 'README.md', self.root / 'README.md')
+        for doc_file in ('kernel.yaml', 'KERNEL.md'):
+            if (ROOT / doc_file).exists():
+                shutil.copy2(ROOT / doc_file, self.root / doc_file)
+        if (ROOT / 'daemon').exists():
+            shutil.copytree(ROOT / 'daemon', self.root / 'daemon', ignore=shutil.ignore_patterns('dist'))
         shutil.copytree(ROOT / 'docs', self.root / 'docs')
         shutil.copytree(ROOT / 'scripts', self.root / 'scripts')
         shutil.copytree(ROOT / 'infra', self.root / 'infra')

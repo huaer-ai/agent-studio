@@ -1,0 +1,342 @@
+// Package runner supervises persistent AgentRun processes across 5 backends (dsh, claude-code, codex, agy, opencode)
+// with I11 survival across central disconnects, monotonic seq replay, idempotent approvals, and live model switching.
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
+)
+
+// ManagedProcess owns one daemon-supervised process lifecycle, ring buffer, and approval deduplication table.
+type ManagedProcess struct {
+	mu                sync.Mutex
+	id                string
+	envID             string
+	backend           proto.BackendName
+	status            proto.WireRunStatus
+	model             string
+	reasoningEffort   string
+	nativeSessionID   string
+	pendingApprovalID string
+	pid               int
+	exitCode          *int
+	errMsg            string
+	buf               *ringbuf.Buffer
+	stdin             io.WriteCloser
+	cmd               *exec.Cmd
+	cancel            context.CancelFunc
+	approvals         map[string]string // approval_id -> "pending" | "allow" | "deny"
+}
+
+func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
+	return proto.AgentRunSummary{
+		RunID:             r.id,
+		EnvID:             r.envID,
+		Backend:           r.backend,
+		State:             r.status,
+		Model:             r.model,
+		ReasoningEffort:   r.reasoningEffort,
+		NativeSessionID:   r.nativeSessionID,
+		PendingApprovalID: r.pendingApprovalID,
+		PID:               r.pid,
+		ExitCode:          r.exitCode,
+		LastSeq:           r.buf.LastSeq(),
+		Error:             r.errMsg,
+	}
+}
+
+// Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
+type Supervisor struct {
+	mu   sync.RWMutex
+	runs map[string]*ManagedProcess
+}
+
+// NewSupervisor creates a process supervisor.
+func NewSupervisor() *Supervisor {
+	return &Supervisor{runs: make(map[string]*ManagedProcess)}
+}
+
+// Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
+func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, error) {
+	if strings.TrimSpace(p.RunID) == "" {
+		return proto.AgentRunSummary{}, errors.New("run_id is required")
+	}
+	if !proto.ValidBackend(p.Backend) {
+		return proto.AgentRunSummary{}, fmt.Errorf("unsupported backend: %s", p.Backend)
+	}
+	backend := proto.NormalizeBackend(p.Backend)
+
+	s.mu.Lock()
+	if _, exists := s.runs[p.RunID]; exists {
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, errors.New("run-already-exists")
+	}
+	argv := resolveArgv(p, backend)
+	if len(argv) == 0 {
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, errors.New("empty command argv")
+	}
+
+	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
+	runCtx, cancel := context.WithCancel(context.Background())
+	cmd := buildCommand(runCtx, p, argv)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, err
+	}
+
+	run := &ManagedProcess{
+		id:              p.RunID,
+		envID:           p.EnvID,
+		backend:         backend,
+		status:          proto.RunStatusAt(0),
+		model:           p.Model,
+		reasoningEffort: p.ReasoningEffort,
+		nativeSessionID: p.NativeSessionID,
+		buf:             ringbuf.New(p.RunID, 2048),
+		stdin:           stdin,
+		cmd:             cmd,
+		cancel:          cancel,
+		approvals:       make(map[string]string),
+	}
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, fmt.Errorf("start agent failed: %w", err)
+	}
+	run.pid = cmd.Process.Pid
+	s.runs[p.RunID] = run
+	s.mu.Unlock()
+
+	run.buf.Append("started", map[string]any{
+		"backend": string(backend),
+		"model":   p.Model,
+		"pid":     run.pid,
+	})
+	if p.Prompt != "" {
+		_, _ = io.WriteString(stdin, p.Prompt+"\n")
+	}
+
+	go s.monitor(run, stdout, stderr)
+
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.summaryLocked(), nil
+}
+
+// Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
+func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
+	s.mu.RLock()
+	run := s.runs[runID]
+	s.mu.RUnlock()
+	if run == nil {
+		return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
+	}
+	var unsub func()
+	if subFn != nil {
+		unsub = run.buf.Subscribe(subFn)
+	}
+	events, currentLast, truncated := run.buf.Replay(lastSeq)
+	run.mu.Lock()
+	status := run.status
+	pendingApproval := run.pendingApprovalID
+	run.mu.Unlock()
+	return proto.AgentAttachResult{
+		RunID:             runID,
+		State:             status,
+		PendingApprovalID: pendingApproval,
+		LastSeq:           currentLast,
+		Truncated:         truncated,
+		Events:            events,
+	}, unsub, nil
+}
+
+// SendInput writes text to the running process's stdin.
+func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult, error) {
+	s.mu.RLock()
+	run := s.runs[p.RunID]
+	s.mu.RUnlock()
+	if run == nil {
+		return proto.AgentInputResult{}, errors.New("run-not-found")
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.status.IsTerminal() {
+		return proto.AgentInputResult{}, errors.New("run-already-exited")
+	}
+	if p.Text != "" {
+		if _, err := io.WriteString(run.stdin, p.Text); err != nil {
+			return proto.AgentInputResult{}, err
+		}
+	}
+	if p.EOF {
+		_ = run.stdin.Close()
+	}
+	return proto.AgentInputResult{RunID: p.RunID, Accepted: true}, nil
+}
+
+// Approve resolves a pending approval idempotently without replaying already committed decisions (I11).
+func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResult, error) {
+	if p.Decision != "allow" && p.Decision != "deny" {
+		return proto.AgentApproveResult{}, errors.New("invalid approval decision")
+	}
+	s.mu.RLock()
+	run := s.runs[p.RunID]
+	s.mu.RUnlock()
+	if run == nil {
+		return proto.AgentApproveResult{}, errors.New("run-not-found")
+	}
+	run.mu.Lock()
+	prev := run.approvals[p.ApprovalID]
+	if prev == "allow" || prev == "deny" {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{
+			RunID:      p.RunID,
+			ApprovalID: p.ApprovalID,
+			Decision:   prev,
+			Applied:    false,
+		}, nil
+	}
+	run.approvals[p.ApprovalID] = p.Decision
+	if run.pendingApprovalID == p.ApprovalID {
+		run.pendingApprovalID = ""
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"type":        "approval_response",
+		"approval_id": p.ApprovalID,
+		"decision":    p.Decision,
+		"reason":      p.Reason,
+	})
+	if !run.status.IsTerminal() {
+		_, _ = run.stdin.Write(append(payload, '\n'))
+	}
+	run.mu.Unlock()
+
+	run.buf.Append("approval_resolved", map[string]any{
+		"approval_id": p.ApprovalID,
+		"decision":    p.Decision,
+		"reason":      p.Reason,
+	})
+	return proto.AgentApproveResult{
+		RunID:      p.RunID,
+		ApprovalID: p.ApprovalID,
+		Decision:   p.Decision,
+		Applied:    true,
+	}, nil
+}
+
+// SwitchModel performs an intra-backend live model switch (T3 Code style) and records it on the seq stream.
+func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwitchModelResult, error) {
+	if strings.TrimSpace(p.Model) == "" {
+		return proto.AgentSwitchModelResult{}, errors.New("model is required")
+	}
+	s.mu.RLock()
+	run := s.runs[p.RunID]
+	s.mu.RUnlock()
+	if run == nil {
+		return proto.AgentSwitchModelResult{}, errors.New("run-not-found")
+	}
+	run.mu.Lock()
+	if run.status.IsTerminal() {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
+	}
+	prevModel := run.model
+	run.model = p.Model
+	if p.ReasoningEffort != "" {
+		run.reasoningEffort = p.ReasoningEffort
+	}
+	backend := run.backend
+	effort := run.reasoningEffort
+	ctrl, _ := json.Marshal(map[string]any{
+		"type":             "switch_model",
+		"model":            p.Model,
+		"reasoning_effort": effort,
+	})
+	_, _ = run.stdin.Write(append(ctrl, '\n'))
+	run.mu.Unlock()
+
+	ev := run.buf.Append("model_switched", map[string]any{
+		"backend":          string(backend),
+		"previous_model":   prevModel,
+		"model":            p.Model,
+		"reasoning_effort": effort,
+	})
+	return proto.AgentSwitchModelResult{
+		RunID:           p.RunID,
+		Backend:         backend,
+		Model:           p.Model,
+		ReasoningEffort: effort,
+		Seq:             ev.Seq,
+	}, nil
+}
+
+// Cancel stops a running process cleanly.
+func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
+	s.mu.RLock()
+	run := s.runs[p.RunID]
+	s.mu.RUnlock()
+	if run == nil {
+		return proto.AgentCancelResult{}, errors.New("run-not-found")
+	}
+	run.mu.Lock()
+	if !run.status.IsTerminal() {
+		run.status = proto.RunStatusAt(2)
+		run.pendingApprovalID = ""
+		if run.cmd.Process != nil {
+			if p.Force {
+				_ = run.cmd.Process.Kill()
+			} else {
+				_ = run.cmd.Process.Signal(syscall.SIGTERM)
+			}
+		}
+		go func(cancel context.CancelFunc) {
+			time.Sleep(2 * time.Second)
+			cancel()
+		}(run.cancel)
+	}
+	status := run.status
+	run.mu.Unlock()
+	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
+}
+
+// List returns summaries of managed AgentRuns, optionally filtered by envID.
+func (s *Supervisor) List(envID string) proto.AgentListResult {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]proto.AgentRunSummary, 0, len(s.runs))
+	for _, run := range s.runs {
+		run.mu.Lock()
+		if envID == "" || run.envID == envID {
+			out = append(out, run.summaryLocked())
+		}
+		run.mu.Unlock()
+	}
+	return proto.AgentListResult{Runs: out}
+}

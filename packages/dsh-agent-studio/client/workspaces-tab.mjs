@@ -1,0 +1,196 @@
+// Workspaces tab components: workspace cards, host directory picker, tag-based host ranking, and onboarding steps.
+const joinPath = (base, name) => base === '/' ? `/${name}` : `${base}/${name}`;
+const FOLDER = 'M1.5 4.5v7.5h13V6h-6L7 4.5z';
+
+const humanKb = kb => {
+  if (kb === null || kb === undefined) return null;
+  for (const [size, unit] of [[1073741824, 'TB'], [1048576, 'GB'], [1024, 'MB']]) if (kb >= size) return `${(kb / size).toFixed(kb / size >= 10 ? 0 : 1)} ${unit}`;
+  return `${kb} KB`;
+};
+
+export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, SectionHead }) {
+  const h = React.createElement;
+  const { useState, useEffect, useCallback, useRef } = React;
+
+  function WorkspaceRow({ t, workspace, hostName, run, busy, onDone }) {
+    const state = workspace.connection?.state ?? 'disconnected', code = workspace.connection?.code;
+    const connected = state === 'connected';
+    const key = name => `${name}:${workspace.workspace_id}`;
+    const hint = t.hint[code] ?? (state === 'suspended' ? t.hint.suspended : null);
+    const why = connected || t.hint[code] ? undefined : t.explain[code];
+    const reconnect = {
+      label: t.reconnect, testId: 'workspace-reconnect', disabled: busy === key('reconnect') || state === 'connecting',
+      onClick: () => run(key('reconnect'), async () => { await call('workspace.reconnect', { workspace_id: workspace.workspace_id }); await onDone(); }),
+    };
+    const remove = {
+      label: t.remove, danger: true, testId: 'workspace-remove', disabled: busy === key('remove'),
+      onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace)) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id }); await onDone(); }); },
+    };
+    const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
+    return h('div', { className: 'as-card', 'data-tone': state === 'suspended' ? 'bad' : undefined, 'data-testid': 'workspace', 'data-workspace': workspace.name },
+      h('div', { className: 'as-head' },
+        h('span', { className: 'as-title' }, workspace.name), h(Badge, { state, label: `${t.state[state] ?? state}${code ? ` (${code})` : ''}` }),
+        h('span', { className: 'as-chip', title: workspace.kind === 'sandbox' ? t.sandboxModeHelp : t.hostModeHelp, 'data-testid': 'workspace-mode', 'data-tone': workspace.kind === 'sandbox' ? 'ok' : undefined }, workspace.kind === 'sandbox' ? t.sandboxMode : t.hostMode),
+        h('span', { className: 'as-sub as-grow', title: where }, where),
+        h('div', { className: 'as-actions' },
+          connected ? null : h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }),
+          h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: connected ? [reconnect, remove] : [remove] }))),
+      hint || why ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'workspace-note' },
+        why ? h('div', null, why) : null,
+        hint ? h('div', { className: why ? 'as-muted' : undefined, style: why ? { marginTop: '4px' } : undefined }, hint) : null) : null);
+  }
+
+  function DirectoryPicker({ t, picker, browse, use, close }) {
+    const entries = picker.entries ?? [];
+    return h('div', { className: 'as-card', style: { background: 'transparent' }, 'data-testid': 'directory-picker' },
+      h('div', { className: 'as-head' },
+        h('code', { className: 'as-mono as-grow', 'data-testid': 'picker-path' }, picker.path ?? '…'),
+        h(Button, { label: `↑ ${t.up}`, small: true, disabled: picker.loading || !picker.parent, onClick: () => browse(picker.parent), testId: 'picker-up' }),
+        h(Button, { label: t.home, small: true, disabled: picker.loading, onClick: () => browse(picker.home), testId: 'picker-home' })),
+      h('label', { className: 'as-muted', style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+        h('input', { type: 'checkbox', checked: picker.hidden, onChange: event => browse(picker.path, event.target.checked), 'data-testid': 'picker-hidden' }), t.showHidden),
+      picker.error ? h(Problem, { t, error: picker.error, testId: 'picker-error', className: 'as-note' }) : null,
+      h('div', { className: 'as-scroll', style: { maxHeight: '240px' } },
+        picker.loading && entries.length === 0 ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.loading)
+          : entries.length === 0 && !picker.error ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.noSubdirectories)
+          : entries.map(name => h('button', {
+            key: name, type: 'button', className: 'as-list-row as-menu-item', style: { width: '100%', borderRadius: 0 },
+            'data-testid': 'dir-entry', 'data-name': name, disabled: picker.loading, onClick: () => browse(joinPath(picker.path, name)),
+          }, h('span', { style: { color: 'var(--as-accent)', display: 'inline-flex' } }, h(Icon, { d: FOLDER })), h('span', { className: 'as-name' }, `${name}/`)))),
+      picker.truncated ? h('div', { className: 'as-muted' }, t.truncated) : null,
+      h('div', { className: 'as-actions' },
+        h(Button, { label: t.useDirectory, variant: 'primary', disabled: !picker.path || picker.loading, onClick: () => use(picker.path), testId: 'picker-use' }),
+        h(Button, { label: t.close, onClick: close, testId: 'picker-close' })));
+  }
+
+  function PickByTag({ t, hosts, selected, onUse }) {
+    const tags = [...new Set(hosts.filter(host => host.state === 'ready').flatMap(host => host.tags))].sort();
+    const [choice, setChoice] = useState(null);
+    const alive = useRef(true);
+    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+    if (tags.length === 0) return null;
+    const pick = async tag => {
+      setChoice({ tag, loading: true });
+      try {
+        const result = await call('host.select', { tags: [tag] });
+        if (!alive.current) return;
+        setChoice({ tag, result });
+        if (result.chosen) onUse(result.chosen);
+      } catch (error) { if (alive.current) setChoice({ tag, error }); }
+    };
+    const facts = resources => [
+      resources.cores !== null ? t.cores(resources.cores) : null,
+      resources.load1 !== null ? t.loadOne(resources.load1) : null,
+      humanKb(resources.memory_available_kb) ? t.memoryFree(humanKb(resources.memory_available_kb)) : null,
+      humanKb(resources.disk_free_kb) ? t.diskFree(humanKb(resources.disk_free_kb)) : null,
+    ].filter(Boolean).join(' · ');
+    const result = choice?.result;
+    return h('div', { className: 'as-wide', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'pick-by-tag' },
+      h('div', { className: 'as-head', title: t.pickHelp }, h('span', { className: 'as-muted' }, t.pickByTag),
+        ...tags.map(tag => h(Button, { key: tag, label: tag, small: true, pressed: choice?.tag === tag, disabled: choice?.loading === true, onClick: () => pick(tag), testId: 'pick-tag' }))),
+      choice ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'pick-result' },
+        choice.loading ? h('div', { className: 'as-muted' }, t.loading)
+          : choice.error ? h(Problem, { t, error: choice.error, className: 'as-note' })
+          : result.candidates.length === 0 ? h('div', { className: 'as-muted' }, t.pickNone)
+          : h(React.Fragment, null,
+            h('div', { className: 'as-muted' }, t.pickRanked),
+            h('div', { className: 'as-scroll', style: { maxHeight: '180px' } }, ...result.candidates.map((candidate, index) => h('div', { key: candidate.host_id, className: 'as-list-row as-pick-row', 'data-testid': 'pick-candidate', 'data-host': candidate.name },
+              h('span', { className: 'as-title', style: { fontWeight: 500, whiteSpace: 'nowrap' } }, candidate.name),
+              index === 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.pickChosen) : null,
+              h('span', { className: 'as-sub as-grow', title: facts(candidate.resources) }, facts(candidate.resources) || '—'),
+              h(Button, { label: t.pickUse, small: true, disabled: candidate.host_id === selected, onClick: () => onUse(candidate.host_id), testId: 'pick-use' }))))),
+        result && result.excluded.length > 0 ? h('div', { className: 'as-muted' }, `${t.pickSkipped}: ${result.excluded.map(entry => `${entry.name} (${entry.detail ?? entry.reason})`).join(', ')}`) : null) : null);
+  }
+
+  function AddWorkspace({ t, hosts, presetHost, run, busy, onDone, onClose, onOpened, go }) {
+    const ready = hosts.filter(host => host.state === 'ready');
+    const [form, setForm] = useState({ host_id: presetHost ?? '', root: '', name: '', kind: 'host' });
+    const [picker, setPicker] = useState(null);
+    const set = key => value => setForm(current => ({ ...current, [key]: value }));
+    const selectedHost = ready.find(host => host.host_id === form.host_id) ?? ready[0];
+    const hostId = selectedHost?.host_id ?? '';
+    const effectiveKind = selectedHost?.docker_ready ? form.kind : 'host';
+    const pending = busy === 'open';
+    const canOpen = !pending && hostId !== '' && form.root.trim() !== '' && form.name.trim() !== '';
+    const browse = useCallback(async (path, hidden) => {
+      const showHidden = hidden ?? picker?.hidden ?? false;
+      setPicker(current => ({ ...(current ?? { entries: [] }), loading: true, error: null, hidden: showHidden }));
+      try {
+        const listing = await call('host.browse', { host_id: hostId, ...(path ? { path } : {}), hidden: showHidden });
+        setPicker({ ...listing, loading: false, error: null, hidden: showHidden });
+      } catch (failure) {
+        setPicker(current => ({ ...(current ?? { entries: [] }), loading: false, error: failure, hidden: showHidden }));
+      }
+    }, [hostId, picker?.hidden]);
+    const choose = path => { setForm(current => ({ ...current, root: path, name: current.name || path.split('/').filter(Boolean).pop() || 'root' })); setPicker(null); };
+    const open = () => {
+      if (!canOpen) return;
+      const name = form.name.trim();
+      run('open', async () => {
+        await call('workspace.create', { host_id: hostId, root: form.root.trim(), name, ...(effectiveKind === 'sandbox' ? { kind: 'sandbox' } : {}) });
+        setForm({ host_id: hostId, root: '', name: '', kind: 'host' }); setPicker(null);
+        await onDone();
+        onOpened?.(name);
+        onClose();
+      });
+    };
+    return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
+      h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.addWorkspace), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
+      ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : h('div', { className: 'as-form' },
+        h(Field, { label: t.host }, h('select', { className: 'as-input', value: hostId, onChange: event => { set('host_id')(event.target.value); setPicker(null); }, 'data-testid': 'workspace-host' },
+          ...ready.map(host => h('option', { key: host.host_id, value: host.host_id }, `${host.name}${host.tags.length ? ` · ${host.tags.join(', ')}` : ''}`)))),
+        selectedHost?.docker_ready ? h(Field, { label: t.environmentKind }, h('select', { className: 'as-input', value: effectiveKind, onChange: event => set('kind')(event.target.value), 'data-testid': 'workspace-kind' },
+          h('option', { value: 'host' }, t.kindHost),
+          h('option', { value: 'sandbox' }, t.kindSandbox))) : null,
+        h(PickByTag, { t, hosts, selected: hostId, onUse: id => { set('host_id')(id); setPicker(null); } }),
+        h(Field, { label: t.root, wide: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
+          h(TextInput, { value: form.root, onChange: set('root'), testId: 'workspace-root', placeholder: '/home/me/project', autoFocus: true }),
+          h(Button, { label: t.browse, disabled: !hostId, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
+        picker ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: choose, close: () => setPicker(null) })) : null,
+        h(Field, { label: t.workspaceName }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'workspace-name' }))),
+      ready.length === 0 ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
+  }
+
+  function Steps({ t, data, go, openForm }) {
+    const hostReady = data.hosts.some(host => host.state === 'ready');
+    const current = !hostReady ? 1 : data.workspaces.length === 0 ? 2 : 3;
+    const action = number => number !== current ? null
+      : number === 1 ? (data.hosts.length === 0 ? h(Button, { label: t.registerHost, variant: 'primary', onClick: () => go('hosts', { register: true }), testId: 'steps-register' }) : h(Button, { label: t.goHosts, variant: 'primary', onClick: () => go('hosts'), testId: 'steps-hosts' }))
+      : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', onClick: openForm, testId: 'steps-open' }) : null;
+    return h('div', { className: 'as-card', 'data-testid': 'getting-started' },
+      h('strong', null, t.gettingStarted),
+      ...[[1, t.step1, t.step1Hint], [2, t.step2, t.step2Hint], [3, t.step3, t.step3Hint]].map(([number, title, hint]) =>
+        h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start', opacity: number > current ? 0.65 : 1 }, 'data-step': String(number), 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
+          h('span', { className: 'as-step', 'aria-hidden': true }, number < current ? '✓' : String(number)),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, title), h('span', { className: 'as-muted' }, hint), action(number)))));
+  }
+
+  return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent }) {
+    const [adding, setAdding] = useState(Boolean(intent?.openDirectory));
+    const [preset] = useState(intent?.host_id);
+    const [opened, setOpened] = useState(null);
+    const [hostFilter, setHostFilter] = useState('');
+    const [query, setQuery] = useState('');
+    useEffect(() => { if (intent) consumeIntent(); }, []);
+    const empty = data.loaded && data.workspaces.length === 0;
+    const needle = query.trim().toLowerCase();
+    const shown = data.workspaces.filter(workspace => (!hostFilter || workspace.host_id === hostFilter) && (!needle || `${workspace.name} ${workspace.remote_root}`.toLowerCase().includes(needle)));
+    const withWorkspaces = data.hosts.filter(host => data.workspaces.some(workspace => workspace.host_id === host.host_id));
+    const filterHosts = withWorkspaces.length > 1, filterText = data.workspaces.length > 8;
+    const open = h(Button, { label: t.openDirectory, variant: 'primary', onClick: () => setAdding(true), testId: 'add-workspace-open' });
+    return h('div', { className: 'as-section' },
+      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, adding || empty ? null : open),
+      opened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'flex-start' } },
+        h('span', { className: 'as-grow' }, t.opened(opened)), h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
+      !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
+      adding ? h(AddWorkspace, { t, hosts: data.hosts, presetHost: preset, run, busy, onDone: load, onClose: () => setAdding(false), onOpened: setOpened, go }) : null,
+      (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
+        filterHosts ? h('select', { className: 'as-input', value: hostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
+          h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
+        filterText ? h('div', { style: { flex: '1 1 200px' } }, h(TextInput, { value: query, onChange: setQuery, testId: 'workspace-search', placeholder: t.searchWorkspaces })) : null) : null,
+      !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
+        : empty ? (adding ? null : h(Steps, { t, data, go, openForm: () => setAdding(true) }))
+        : shown.length === 0 ? h('div', { className: 'as-muted' }, t.noMatches)
+        : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load })));
+  };
+}

@@ -1,0 +1,6 @@
+#!/bin/sh
+# kernel-map: refuse a commit whose changed files are not aligned with the kernel.
+# Bypass on purpose with: git commit --no-verify
+root="$(git rev-parse --show-toplevel)" || exit 0
+cd "$root" || exit 0
+exec python3 .kernel-map/bin/check_alignment.py --base HEAD --scope changed --no-commands

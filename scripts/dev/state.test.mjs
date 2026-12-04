@@ -31,8 +31,7 @@ function makeState(name='state') {
   };
   host('host-a','alpha');
   const anchor=workspace('ws-1','host-a');
-  store.db.prepare("INSERT INTO environment_profiles VALUES('p1',?,'team',1,'ready','t','t')").run(principal);
-  store.db.prepare("INSERT INTO environment_profile_versions VALUES('p1',1,'{\"backends\":{}}','d','t')").run();
+  store.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p1',?,'team','{\"backends\":{}}','d','ready','t','t')").run(principal);
   return {base,state,store,principal,host,workspace,anchor,clean:()=>{try {store.close();} catch { /* closed */ }rmSync(base,{recursive:true,force:true});}};
 }
 const read=(path,sql)=>{const db=new DatabaseSync(path,{readOnly:true});try {return db.prepare(sql).all();} finally {db.close();}};
@@ -47,7 +46,7 @@ test('a backup is a consistent snapshot taken while the store is open, with a ma
     const out=join(s.base,'backup');
     const manifest=backupState({state:s.state,out,clock:()=>new Date('2026-11-29T12:00:00Z')});
     assert.equal(manifest.format,1);assert.equal(manifest.schema_version,CURRENT_SCHEMA_VERSION);assert.equal(manifest.created_at,'2026-11-29T12:00:00.000Z');
-    assert.deepEqual(manifest.rows,{hosts:2,workspaces:1,environment_profiles:1,environment_profile_versions:1,host_profiles:0,audit_events:0});
+    assert.deepEqual(manifest.rows,{hosts:2,workspaces:1,environment_profiles:1,host_profiles:0,audit_events:0});
     assert.match(manifest.sha256,/^[0-9a-f]{64}$/);assert.ok(manifest.not_included.some(item=>/credential/.test(item)));
     assert.deepEqual(hostNames(join(out,'bindings.sqlite')),['alpha','beta']);
     assert.deepEqual(readdirSync(out).sort(),['bindings.sqlite','manifest.json'],'nothing else: no login or readiness file, no anchors');
@@ -165,24 +164,59 @@ test('a restore refuses a backup made elsewhere, whose anchors dsh would not fin
 test('upgrade and rollback, data side: a backup of the previous release survives the migration and can be put back',()=>{
   const s=makeState();
   try {
-    // The previous release's state: this schema without what version 13 added (profiles and their assignment).
-    s.store.db.exec('DROP TABLE host_profiles; DROP TABLE environment_profile_versions; DROP TABLE environment_profiles; DELETE FROM schema_migrations WHERE version>=13; PRAGMA user_version=12;');
+    // The previous release's state: v13 schema with multi-version environment_profile_versions.
+    s.store.db.exec(`
+      DROP TABLE host_profiles;
+      DROP TABLE environment_profiles;
+      CREATE TABLE environment_profiles(
+        profile_id TEXT PRIMARY KEY,
+        principal_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        state TEXT NOT NULL DEFAULT 'ready',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE environment_profile_versions(
+        profile_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        content_json TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(profile_id, version)
+      );
+      CREATE TABLE host_profiles(
+        host_id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL,
+        assigned_at TEXT NOT NULL
+      );
+      INSERT INTO environment_profiles VALUES('p1','${s.principal}','team',2,'ready','t','t');
+      INSERT INTO environment_profile_versions VALUES('p1',1,'{"backends":{"claude":{"env":{"ANTHROPIC_MODEL":"old"}}}}','d1','t');
+      INSERT INTO environment_profile_versions VALUES('p1',2,'{"backends":{"claude":{"env":{"ANTHROPIC_MODEL":"latest"}}}}','d2','t');
+      INSERT INTO host_profiles VALUES('host-a','p1','t');
+      DELETE FROM schema_migrations WHERE version>=14;
+      PRAGMA user_version=13;
+    `);
     s.store.close();
     const before=join(s.base,'before-upgrade');
     const manifest=backupState({state:s.state,out:before});
-    assert.equal(manifest.schema_version,12);assert.deepEqual(manifest.rows,{hosts:1,workspaces:1,audit_events:0});
-    // Upgrade: the new code opens the state and migrates it; what was there is still there.
+    assert.equal(manifest.schema_version,13);assert.deepEqual(manifest.rows,{hosts:1,workspaces:1,environment_profiles:1,host_profiles:1,audit_events:0});
+    // Upgrade: v13 -> v14 collapses profile versions to latest in-place and drops environment_profile_versions.
     const upgraded=new Store(s.state);
     assert.equal(upgraded.db.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);
     assert.equal(upgraded.db.prepare('SELECT name FROM hosts').get().name,'alpha');
     assert.equal(upgraded.db.prepare('SELECT remote_root FROM workspaces').get().remote_root,'/srv/ws-1');
-    upgraded.db.prepare("INSERT INTO environment_profiles VALUES('p9',?,'after',1,'ready','t','t')").run(upgraded.principal); // work done after the upgrade
+    const migratedProfile=upgraded.db.prepare('SELECT content_json,digest FROM environment_profiles WHERE profile_id=?').get('p1');
+    assert.equal(JSON.parse(migratedProfile.content_json).backends.claude.env.ANTHROPIC_MODEL,'latest');
+    assert.equal(migratedProfile.digest,'d2');
+    assert.equal(upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='environment_profile_versions'").get(),undefined,'legacy versions table dropped');
+    upgraded.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p9',?,'after','{\"backends\":{}}','d9','ready','t','t')").run(upgraded.principal);
     upgraded.close();
     // Rollback of the data: put the pre-upgrade backup back. It is the previous schema again, and nothing is lost for good.
     const result=restoreState({from:before,state:s.state});
-    assert.equal(result.schema_version,12);
-    assert.equal(read(join(s.state,'bindings.sqlite'),'PRAGMA user_version')[0].user_version,12);
-    assert.deepEqual(read(result.previous_state+'/bindings.sqlite','SELECT name FROM environment_profiles').map(row=>row.name),['after'],'the upgraded state, with the work done after, is kept aside');
+    assert.equal(result.schema_version,13);
+    assert.equal(read(join(s.state,'bindings.sqlite'),'PRAGMA user_version')[0].user_version,13);
+    assert.deepEqual(read(result.previous_state+'/bindings.sqlite','SELECT name FROM environment_profiles ORDER BY name').map(row=>row.name),['after','team'],'the upgraded state, with the work done after, is kept aside');
     // And the upgrade can simply be done again.
     const again=new Store(s.state);
     assert.equal(again.db.prepare('PRAGMA user_version').get().user_version,CURRENT_SCHEMA_VERSION);
@@ -220,11 +254,7 @@ test('the state commands: errors come out as codes and messages, a restore needs
   } finally {s.clean();}
 });
 
-test('a profile rolls back by adding a version with the old content; nothing is rewritten',async()=>{
-  const calls=[];
-  const io={call:async(method,payload)=>{calls.push([method,payload]);return method==='profile.get'?{content:{backends:{claude:{env:{ANTHROPIC_MODEL:'old'}}}}}:{profile_id:'p1',current_version:3};}};
-  const value=await execute(['profile','rollback','p1','--version','1'],io);
-  assert.deepEqual(calls,[['profile.get',{profile_id:'p1',version:1}],['profile.update',{profile_id:'p1',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'old'}}}}}]]);
-  assert.equal(value.current_version,3);
-  for(const line of [['profile','rollback','p1'],['profile','rollback','p1','--version','0'],['profile','rollback','p1','--version','x'],['profile','rollback']]) await assert.rejects(execute(line,io),error=>error instanceof UsageError,line.join(' '));
+test('retired profile rollback command is refused under Q9=A single-version profiles',async()=>{
+  const io={call:async()=>{throw new Error('should not call RPC');}};
+  await assert.rejects(execute(['profile','rollback','p1','--version','1'],io),error=>error instanceof UsageError);
 });

@@ -70,7 +70,7 @@ test('upgrade and rollback of a state with real data: online backup, migration, 
     const backup=cli(stateDir,['state','backup','--out',online]);
     assert.equal(backup.status,0,backup.stderr);
     assert.equal(backup.json().schema_version,CURRENT_SCHEMA_VERSION);
-    assert.deepEqual([backup.json().rows.hosts,backup.json().rows.workspaces,backup.json().rows.environment_profiles,backup.json().rows.environment_profile_versions],[1,1,1,2]);
+    assert.deepEqual([backup.json().rows.hosts,backup.json().rows.workspaces,backup.json().rows.environment_profiles],[1,1,1]);
     assert.equal(cli(stateDir,['state','verify',online]).status,0);
     const refused=cli(stateDir,['state','restore','--from',online,'--yes']);
     assert.equal(refused.status,1);assert.match(refused.stderr,/dsh-running/);
@@ -78,7 +78,7 @@ test('upgrade and rollback of a state with real data: online backup, migration, 
     // ---- The state of the previous release: this schema without profiles. (What a downgrade of the code leaves behind.)
     const stopped=await dsh.stop();assert.equal(stopped.code,0);
     const db=new DatabaseSync(join(stateDir,'bindings.sqlite'));
-    db.exec('DROP TABLE host_profiles; DROP TABLE environment_profile_versions; DROP TABLE environment_profiles; DELETE FROM schema_migrations WHERE version>=13; PRAGMA user_version=12;');
+    db.exec('DROP TABLE host_profiles; DROP TABLE environment_profiles; DELETE FROM schema_migrations WHERE version>=13; PRAGMA user_version=12;');
     db.close();
     const preUpgrade=join(base,'backup-pre-upgrade');
     assert.equal(cli(stateDir,['state','backup','--out',preUpgrade]).json().schema_version,12);
@@ -107,15 +107,11 @@ test('upgrade and rollback of a state with real data: online backup, migration, 
     assert.equal(await connected(dsh,workspace.workspace_id),true,'after the rollback the workspace is served again');
     assert.deepEqual(await dsh.rpc('profile.list',{}),[],'the rolled-back state is the previous one');
 
-    // ---- A profile rolls back by adding a version holding the old content.
+    // ---- Single-version profile update (Q9=A) updates in place and keeps a clean digest.
     const made=await dsh.rpc('profile.create',{name:'drill',content:content('model-one')});
-    await dsh.rpc('profile.update',{profile_id:made.profile_id,content:content('model-two')});
-    const rolled=cli(stateDir,['profile','rollback',made.profile_id,'--version','1']);
-    assert.equal(rolled.status,0,rolled.stderr);
-    assert.equal(rolled.json().current_version,3);
-    assert.equal(rolled.json().content.backends.claude.env.ANTHROPIC_MODEL,'model-one');
-    assert.deepEqual((await dsh.rpc('profile.versions',{profile_id:made.profile_id})).map(row=>row.version),[3,2,1],'no version was changed or removed');
-    assert.equal((await dsh.rpc('profile.get',{profile_id:made.profile_id,version:2})).content.backends.claude.env.ANTHROPIC_MODEL,'model-two');
+    const updated=await dsh.rpc('profile.update',{profile_id:made.profile_id,content:content('model-two')});
+    assert.notEqual(updated.digest,made.digest);
+    assert.equal((await dsh.rpc('profile.get',{profile_id:made.profile_id})).content.backends.claude.env.ANTHROPIC_MODEL,'model-two');
 
     // ---- The helper on the host: a release that no longer matches its digest is refused, and a fresh one repairs it.
     const release=readdirSync(helperRoot)[0];

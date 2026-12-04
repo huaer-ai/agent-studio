@@ -1,0 +1,2943 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "title": "kernel-map kernel.yaml / kernel.toml (metamodel 2)",
+ "type": "object",
+ "required": [
+  "metamodel",
+  "kernel"
+ ],
+ "additionalProperties": false,
+ "properties": {
+  "metamodel": {
+   "const": 2
+  },
+  "kernel": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "name",
+    "purpose",
+    "status"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "description": ""
+    },
+    "purpose": {
+     "type": "string",
+     "description": "三句话以内：为谁、解决什么、最核心的流程"
+    },
+    "non_goals": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ],
+     "description": "刻意不做什么（反例边界）：写清系统拒绝成为什么，挡住偏离初心的功能蔓延"
+    },
+    "status": {
+     "enum": [
+      "draft",
+      "confirmed"
+     ],
+     "description": ""
+    },
+    "date": {
+     "type": "string",
+     "description": ""
+    },
+    "guard": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     ],
+     "description": "模块之外、也只能由人改的路径，如 db/migrations/"
+    },
+    "acceptance": {
+     "type": "string",
+     "description": "验收测试目录，默认 tests/acceptance/"
+    }
+   }
+  },
+  "dimensions": {
+   "type": "object",
+   "additionalProperties": false,
+   "properties": {
+    "K1": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K2": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K3": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K4": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K5": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K6": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K7": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K8": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K9": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K10": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K11": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K12": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "K13": {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "na": {
+       "type": "string"
+      },
+      "pending": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  },
+  "systems": {
+   "type": "object",
+   "description": "系统地图：多系统仓库根 kernel.yaml 的 systems（地图不放元素）",
+   "propertyNames": {
+    "pattern": "^[a-z][a-z0-9_-]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "path"
+    ],
+    "properties": {
+     "def": {
+      "type": "string",
+      "description": "一句话：这个系统管什么"
+     },
+     "path": {
+      "type": "string",
+      "description": "这个系统自己的内核（kernel.yaml）所在的目录，相对仓库根；各系统的目录不能互相包含，也不能是仓库根"
+     },
+     "owner": {
+      "type": "string",
+      "description": "负责的团队或人"
+     },
+     "exports": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "别的系统的代码可以直接 import 的路径（已发布的客户端、共享类型），必须在这个系统的 path 里；其余只能经契约调用"
+     }
+    }
+   }
+  },
+  "log": {
+   "type": "array",
+   "items": {
+    "type": "object"
+   }
+  },
+  "check": {
+   "type": "object",
+   "properties": {
+    "view": {
+     "enum": [
+      "full",
+      "compact"
+     ],
+     "description": "KERNEL.md 写成哪一种：full 完整（默认）· compact 紧凑（去掉来源列、重复的术语、流程图、变更记录；视图超过 24 KB 时用它）。render --write、工作台保存和检查器核对“视图过期”都按它"
+    }
+   }
+  },
+  "scenario": {
+   "type": "object",
+   "description": "核心场景：系统为什么存在：3–5 条核心用户旅程，把主角、主干动作和最终结果串成故事，用来牵引模型、区分主干与枝节。",
+   "propertyNames": {
+    "pattern": "^S\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "title",
+     "def",
+     "outcome"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "一句话故事：谁在什么情形下完成什么目标"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "title": {
+      "type": "string",
+      "description": "场景短标题，如 下单并完成支付、路由到目标主机执行"
+     },
+     "actor": {
+      "type": "string",
+      "description": "发起这条旅程的主角（可选；省略时由首步动作的执行者看出）"
+     },
+     "steps": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "依次经过的核心动作；空表示尚未落地（缺口 C30）"
+     },
+     "outcome": {
+      "type": "string",
+      "description": "成功时世界变成什么样（用户得到什么结果）"
+     },
+     "examples": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "验证这条主干旅程的验收例子（可选）"
+     }
+    }
+   }
+  },
+  "glossary": {
+   "type": "object",
+   "description": "术语：术语表里单独的一条，编号就是这个词。只为“不是任何元素、但必须说清”的词而设；对象、动作等元素自己的 term 字段已经进了术语表，不必重复。",
+   "propertyNames": {
+    "pattern": "^[^\\s.]+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这个词的意思"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "means": {
+      "type": "string",
+      "description": "这个词指的是哪个元素（可选）"
+     }
+    }
+   }
+  },
+  "value": {
+   "type": "object",
+   "description": "值类型：带语义的值：金额以分为单位、时间一律 UTC、ID 的格式。属性的类型可以引用它。一组固定取值、可以任选的（如币种），写成 base = enum；会按规则从一个值变到另一个值的，写成状态机。写了 const 的是具名常量，也就是业务参数（支付时限、重试次数、税率）：它不能当属性的类型，由规则（uses）和自动触发（after）引用。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "base"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这个值是什么、怎么解释"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "base": {
+      "enum": [
+       "string",
+       "text",
+       "int",
+       "decimal",
+       "float",
+       "bool",
+       "date",
+       "datetime",
+       "duration",
+       "uuid",
+       "bytes",
+       "json",
+       "enum"
+      ],
+      "description": "基础类型；enum 表示从 values 里取值"
+     },
+     "values": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "base = enum 时的取值"
+     },
+     "unit": {
+      "type": "string",
+      "description": "单位，如 分、ms"
+     },
+     "format": {
+      "type": "string",
+      "description": "格式或正则"
+     },
+     "range": {
+      "type": "string",
+      "description": "取值范围，如 0..、1..100"
+     },
+     "tz": {
+      "type": "string",
+      "description": "时区约定"
+     },
+     "const": {
+      "type": [
+       "string",
+       "number",
+       "boolean"
+      ],
+      "description": "写了它，这个值就是一个具名常量（业务参数），这里是它的取值，如 30m、3、0.06；range 写允许调到的范围"
+     },
+     "anchor": {
+      "type": "string",
+      "description": "代码里的定义；常量指向代码里唯一定义它的地方"
+     }
+    }
+   }
+  },
+  "object": {
+   "type": "object",
+   "description": "对象：系统里的东西（实体），有自己的标识。属性的类型只能是基础类型、值类型、对象或状态机；类型是对象的属性表示组合：被包含的对象随它一起存在。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "term",
+     "def",
+     "module",
+     "key",
+     "props",
+     "persisted"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "一句话说明它是什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "module": {
+      "type": "string",
+      "description": "定义它的模块"
+     },
+     "key": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "标识它的属性；几个属性合起来才唯一时写成列表，如 [order, sku]"
+     },
+     "props": {
+      "type": "object",
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "object",
+         "properties": {
+          "derived": {
+           "type": "string"
+          },
+          "unique": {
+           "type": "boolean"
+          },
+          "pii": {
+           "type": "boolean"
+          },
+          "immutable": {
+           "type": "boolean"
+          },
+          "type": {
+           "type": "string"
+          },
+          "def": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "type"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      },
+      "description": "属性：名字 = 类型表达式（T、T?、[T]），或 {type, def, unique, immutable, pii, derived}；immutable 表示创建后不能再改，derived 写它怎么由别的属性算出来（派生属性不能被动作直接写）"
+     },
+     "persisted": {
+      "type": "boolean",
+      "description": "是否持久化；true 时 K11 要求写生命周期"
+     },
+     "owner": {
+      "type": "string",
+      "description": "K6：表示归属者的属性"
+     },
+     "tenant": {
+      "type": "string",
+      "description": "K6：表示租户的属性"
+     },
+     "readers": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "K6：谁看得见"
+     },
+     "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+       "retain": {
+        "type": "string"
+       },
+       "delete": {
+        "enum": [
+         "hard",
+         "soft",
+         "anonymize",
+         "archive",
+         "never"
+        ]
+       },
+       "migrate": {
+        "type": "string"
+       },
+       "stock": {
+        "type": "string"
+       }
+      },
+      "description": "K11：{retain 保留多久, delete 删除方式, migrate 迁移策略, stock 存量体检结论}"
+     },
+     "anchor": {
+      "type": "string",
+      "description": "代码里的唯一定义"
+     }
+    }
+   }
+  },
+  "link": {
+   "type": "object",
+   "description": "关系：两个各有标识的对象之间的引用（外键、引用字段）。对象属性里直接嵌套的对象（如 [OrderLine]）是组合，已经隐含一条关系，不必再写；要给组合补基数或删除策略时才写，via 指向那个属性。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "from",
+     "to",
+     "card"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这条关系的含义"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "from": {
+      "type": "string",
+      "description": "关系的一端"
+     },
+     "to": {
+      "type": "string",
+      "description": "关系的另一端"
+     },
+     "card": {
+      "enum": [
+       "1:1",
+       "1:n",
+       "n:1",
+       "n:m"
+      ],
+      "description": "基数，按 from:to 读：1:n 表示一个 from 对应多个 to"
+     },
+     "via": {
+      "type": "string",
+      "description": "承载关系的属性：from 或 to 上的一个属性，类型是另一端的对象，或另一端键的类型（外键）"
+     },
+     "on_delete": {
+      "enum": [
+       "cascade",
+       "restrict",
+       "nullify",
+       "none"
+      ],
+      "description": "删除 from 时 to 怎样"
+     }
+    }
+   }
+  },
+  "module": {
+   "type": "object",
+   "description": "模块：边界。kind = kernel 的模块整块属于内核（只能由人改）；branch 是可整块重生成的树枝；shared 是共享件。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w-]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "kind",
+     "paths",
+     "depends_on"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这个模块负责什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "kernel",
+       "branch",
+       "shared"
+      ],
+      "description": "层：内核 / 树枝 / 共享件"
+     },
+     "paths": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "目录"
+     },
+     "depends_on": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "可以依赖的模块；[] 表示不依赖任何模块，\"*\" 表示不限"
+     }
+    }
+   }
+  },
+  "machine": {
+   "type": "object",
+   "description": "状态机：某个对象的某个属性能处于哪些状态、怎么变。每条迁移都由一个动作触发。值会按规则变化（有先后、有限制）的属性写成状态机；只是从一组值里任选的，写成枚举值类型。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "object",
+     "field",
+     "states",
+     "initial",
+     "transitions"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这套状态描述什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "object": {
+      "type": "string",
+      "description": "状态属于哪个对象"
+     },
+     "field": {
+      "type": "string",
+      "description": "对象上承载状态的属性；它的类型必须就是这个状态机"
+     },
+     "states": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "状态 = 定义"
+     },
+     "initial": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "初始状态：创建对象的动作让它处于这里"
+     },
+     "terminal": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "终止状态"
+     },
+     "transitions": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "required": [
+        "from",
+        "to",
+        "by"
+       ],
+       "additionalProperties": false,
+       "properties": {
+        "from": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         ]
+        },
+        "to": {
+         "type": "string"
+        },
+        "by": {
+         "type": "string"
+        }
+       }
+      },
+      "description": "[{from, to, by}]：by 是触发迁移的动作"
+     },
+     "writes_in": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "只有这里可以给状态字段赋值；省略即对象所属模块"
+     },
+     "literals": {
+      "enum": [
+       "forbid",
+       "warn",
+       "allow"
+      ],
+      "description": "写入区之外裸用状态值：禁止 / 提示 / 允许（默认 warn）"
+     },
+     "scope": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这套状态适用的目录（默认全部）"
+     },
+     "anchor": {
+      "type": "string",
+      "description": "枚举的定义"
+     }
+    }
+   }
+  },
+  "action": {
+   "type": "object",
+   "description": "动作：系统里的核心操作：既可以是改变对象的写动作（默认 mutate：创建 creates、删除 deletes、状态迁移、改属性 writes），也可以是只读查询/决策（read）、路由/转发/代理（route）、或编排多个下级动作的主干动作（orchestrate，下级动作写 invokes）。写清谁能做（actors）、前提（requires）、一致性、调用的外部依赖。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "term",
+     "def",
+     "module",
+     "on"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "一句话说明它做什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "mutate",
+       "read",
+       "route",
+       "orchestrate"
+      ],
+      "description": "类型：mutate 改数据或状态（默认）· read 只读查询或决策 · route 路由、转发或代理 · orchestrate 编排或协调多个动作"
+     },
+     "module": {
+      "type": "string",
+      "description": "入口函数所在的模块"
+     },
+     "on": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "作用于哪些对象（创建、删除、改动、读取或路由的对象都要在这里）"
+     },
+     "params": {
+      "type": "object",
+      "additionalProperties": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "object",
+         "properties": {
+          "derived": {
+           "type": "string"
+          },
+          "unique": {
+           "type": "boolean"
+          },
+          "pii": {
+           "type": "boolean"
+          },
+          "immutable": {
+           "type": "boolean"
+          },
+          "type": {
+           "type": "string"
+          },
+          "def": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "type"
+         ],
+         "additionalProperties": false
+        }
+       ]
+      },
+      "description": "参数：名字 = 类型表达式"
+     },
+     "creates": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "创建哪些对象；新对象处于状态机的初始状态"
+     },
+     "deletes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "删除哪些对象"
+     },
+     "writes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "改了哪些已有对象的普通属性。状态字段的改变写在状态机的迁移里，创建时写入的属性不用列"
+     },
+     "invokes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "编排或路由时同步调用的其他动作（如路由到目标主机执行、串联子步骤）"
+     },
+     "requires": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "前置规则（kind = guard 或 authz）"
+     },
+     "actors": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "K6：谁能触发（自动触发的动作写系统角色）"
+     },
+     "triggers": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "properties": {
+        "enters": {
+         "type": "string"
+        },
+        "done": {
+         "type": "string"
+        },
+        "every": {
+         "type": "string"
+        },
+        "after": {
+         "type": "string"
+        },
+        "mode": {
+         "enum": [
+          "same",
+          "later"
+         ]
+        }
+       }
+      },
+      "description": "自动触发：系统在什么时候自己执行它。每条写且只写 enters（进入某状态）、done（另一个动作成功后）、every（定时）之一；可加 after（再等多久：时长或时长常量）和 mode（same 与触发它的动作同一事务；later 事后执行、最终一致，默认）"
+     },
+     "calls": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "K10：用到的外部依赖"
+     },
+     "emits": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "K9：发出的事件或消息（kind = event 的契约）"
+     },
+     "atomic": {
+      "type": "boolean",
+      "description": "K7：全部效果要么一起成功，要么都不发生"
+     },
+     "idempotent_by": {
+      "type": "string",
+      "description": "K7：幂等键（一个参数名），或 natural（天然幂等）、none（不幂等）"
+     },
+     "concurrency": {
+      "enum": [
+       "serial",
+       "optimistic",
+       "pessimistic",
+       "none"
+      ],
+      "description": "K7：并发控制"
+     },
+     "anchor": {
+      "type": "string",
+      "description": "唯一的入口函数"
+     }
+    }
+   }
+  },
+  "rule": {
+   "type": "object",
+   "description": "规则：invariant 永远为真；guard 是动作的前提；authz 是授权条件。每条都要写由什么强制。“处于某状态时某属性必须有值/为空”用 when + present/absent 写成结构，不写在 def 里。",
+   "propertyNames": {
+    "pattern": "^I\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "kind"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "规则本身：一句能判断真假的话"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "invariant",
+       "guard",
+       "authz"
+      ],
+      "description": "invariant 不变量：任何时候都成立 · guard 前提：动作执行前必须成立 · authz 授权：谁可以做"
+     },
+     "on": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "约束什么：对象，或对象的某个属性（Object.prop）。状态条件规则可以不写，由 present、absent 推出"
+     },
+     "when": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "状态条件（只用于 invariant）：对象处于这些状态（Machine.state）时，present 里的属性必须有值，absent 里的必须为空"
+     },
+     "present": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "状态条件：处于 when 的状态时必须有值的属性"
+     },
+     "absent": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "状态条件：处于 when 的状态时必须为空的属性（类型要允许为空：T?）"
+     },
+     "roles": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "authz：条件里提到的角色"
+     },
+     "uses": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "规则里用到的常量（写了 const 的值类型），如最多几行、免运费门槛"
+     },
+     "enforced_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "由什么强制：类型、数据库约束、断言函数、测试；空表示没有强制（内核缺口）。断言函数要被每个可能破坏它的动作调用，检查器会核对"
+     }
+    }
+   }
+  },
+  "role": {
+   "type": "object",
+   "description": "角色：谁：人、系统内部的执行者、外部系统。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "kind"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "这是谁"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "human",
+       "system",
+       "external"
+      ],
+      "description": "human 人 · system 系统内部的执行者（定时任务、后台进程）· external 外部系统"
+     },
+     "anchor": {
+      "type": "string",
+      "description": "代码里的身份类型或授权策略"
+     }
+    }
+   }
+  },
+  "failure": {
+   "type": "object",
+   "description": "失败：某个动作在某种原因下失败时，系统怎么做、对象停在哪个状态、用户看到什么。",
+   "propertyNames": {
+    "pattern": "^F\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "during",
+     "cause",
+     "response",
+     "user_sees"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "可选：这种失败的概述"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "during": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "在哪些动作里发生"
+     },
+     "cause": {
+      "enum": [
+       "timeout",
+       "unavailable",
+       "rejected",
+       "conflict",
+       "duplicate",
+       "invalid",
+       "partial",
+       "crash"
+      ],
+      "description": "原因"
+     },
+     "dependency": {
+      "type": "string",
+      "description": "出错的外部依赖"
+     },
+     "rule": {
+      "type": "string",
+      "description": "cause = rejected 时，被违反的规则"
+     },
+     "response": {
+      "enum": [
+       "retry",
+       "compensate",
+       "fail",
+       "degrade",
+       "queue"
+      ],
+      "description": "系统怎么做：重试 · 补偿 · 直接失败 · 降级 · 排队稍后处理"
+     },
+     "retry": {
+      "type": "string",
+      "description": "重试策略"
+     },
+     "leaves": {
+      "type": "string",
+      "description": "对象停在哪个状态（Machine.state）"
+     },
+     "user_sees": {
+      "type": "string",
+      "description": "用户看到什么（文案或错误码）"
+     },
+     "error": {
+      "type": "string",
+      "description": "显式的错误类型"
+     }
+    }
+   }
+  },
+  "contract": {
+   "type": "object",
+   "description": "契约：别人依赖的形状：API、事件、文件格式、持久化 schema。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w.-]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "kind",
+     "exposes",
+     "compat"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "对外承诺的是什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "http",
+       "event",
+       "rpc",
+       "file",
+       "db",
+       "cli",
+       "lib"
+      ],
+      "description": "形式"
+     },
+     "direction": {
+      "enum": [
+       "out",
+       "in"
+      ],
+      "description": "方向：out 我们提供或发出（默认）；in 别人发来、我们接收，如订阅的外部事件、回调"
+     },
+     "exposes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "暴露的动作（操作）或对象（数据形状）；入站事件写消息的对象和收到后执行的动作"
+     },
+     "spec": {
+      "type": "string",
+      "description": "唯一来源，如 openapi.yaml、schema.proto、db/migrations/"
+     },
+     "compat": {
+      "enum": [
+       "frozen",
+       "additive",
+       "versioned",
+       "internal"
+      ],
+      "description": "兼容策略：冻结 / 只增不改 / 版本化 / 仅内部"
+     },
+     "consumers": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "谁在依赖"
+     },
+     "tested_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "契约测试"
+     },
+     "from": {
+      "type": "string",
+      "description": "入站事件（kind = event、direction = in）来自仓库里另一个系统：写“系统.契约”，是对方的出站事件契约；在系统地图里核对。单个内核只检查格式"
+     },
+     "locked": {
+      "type": "boolean",
+      "description": "spec 是否只能由人改：true 锁住；false 永不锁；不写时，spec 在树枝或共享件模块的路径里就不锁，其余锁住"
+     }
+    }
+   }
+  },
+  "dependency": {
+   "type": "object",
+   "description": "外部依赖：系统接在哪些外部服务、模型、平台上；对它们做了什么假设；能不能换。",
+   "propertyNames": {
+    "pattern": "^[A-Za-z_][\\w.-]*$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "def",
+     "kind",
+     "replaceable"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "用它来做什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "kind": {
+      "enum": [
+       "service",
+       "model",
+       "platform",
+       "store",
+       "library"
+      ],
+      "description": "类别"
+     },
+     "port": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "适配器所在目录（在某个模块里）：只有这里可以直接使用它"
+     },
+     "packages": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它的包名或 import 名，如 stripe、@aws-sdk/client-s3"
+     },
+     "assumes": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "我们对它的假设"
+     },
+     "replaceable": {
+      "enum": [
+       "easy",
+       "hard",
+       "no"
+      ],
+      "description": "换掉它的难度"
+     },
+     "env": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "相关的环境变量名（只写名字）"
+     },
+     "provided_by": {
+      "type": "string",
+      "description": "这个依赖是仓库里的另一个系统：写“系统.契约”，经过对方的接口契约（http、rpc……）调用，kind 写 service；在系统地图里核对。单个内核只检查格式"
+     }
+    }
+   }
+  },
+  "quality": {
+   "type": "object",
+   "description": "质量约束：规模、延迟、成本、安全、隐私的硬线。",
+   "propertyNames": {
+    "pattern": "^N\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "metric",
+     "threshold"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "可选：这条线的概述"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "target": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "约束谁；省略表示整个系统"
+     },
+     "metric": {
+      "type": "string",
+      "description": "指标，如 P95 延迟、单次成本"
+     },
+     "threshold": {
+      "type": "string",
+      "description": "阈值，如 < 300 ms"
+     },
+     "measured_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "怎么测；空表示没有测量（内核缺口）"
+     }
+    }
+   }
+  },
+  "example": {
+   "type": "object",
+   "description": "验收例子：给定……当（某个动作）……则……。一个例子只演练一个动作。",
+   "propertyNames": {
+    "pattern": "^E\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "given",
+     "when",
+     "then"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "可选：这个例子演示什么"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "given": {
+      "type": "string",
+      "description": "给定：开始时的情形"
+     },
+     "when": {
+      "type": "string",
+      "description": "当：执行哪个动作"
+     },
+     "then": {
+      "type": "string",
+      "description": "则：应该发生什么"
+     },
+     "outcome": {
+      "enum": [
+       "ok",
+       "rejected",
+       "failed"
+      ],
+      "description": "成功 · 被规则拒绝 · 失败；默认 ok"
+     },
+     "starts_in": {
+      "type": "string",
+      "description": "开始时对象处于哪个状态；对象由这个动作创建时不写"
+     },
+     "ends_in": {
+      "type": "string",
+      "description": "结束时对象处于哪个状态"
+     },
+     "verifies": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "验证哪些规则"
+     },
+     "fails": {
+      "type": "string",
+      "description": "outcome = failed 时演示的失败"
+     }
+    }
+   }
+  },
+  "decision": {
+   "type": "object",
+   "description": "决定：没有 chosen 就是待决问题；有了就是一条记录在案的决定。deviates 写“平均项目会怎么做”。待决时，受影响的元素在自己的 pending 里写上它；做出决定后，把它们记进 affects 留档。",
+   "propertyNames": {
+    "pattern": "^Q\\d+$"
+   },
+   "additionalProperties": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "question",
+     "options"
+    ],
+    "properties": {
+     "term": {
+      "type": "string",
+      "description": "业务上怎么叫它：人说的那个词，会进术语表"
+     },
+     "def": {
+      "type": "string",
+      "description": "可选：问题的背景"
+     },
+     "not": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "它不是什么（反例、易混淆的词）"
+     },
+     "avoid": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "代码里不许用来指它的名字（同义词、旧名）；检查器会拦"
+     },
+     "why": {
+      "type": "string",
+      "description": "理由：为什么是这样"
+     },
+     "source": {
+      "enum": [
+       "human",
+       "code",
+       "inferred",
+       "default"
+      ],
+      "description": "来源：human 人确认 · code 从代码读出 · inferred 推测 · default 按常见做法填写。省略即 inferred"
+     },
+     "at": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "证据位置 path:line"
+     },
+     "pending": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "这个元素取决于哪些还没做的决定"
+     },
+     "question": {
+      "type": "string",
+      "description": "要决定的问题"
+     },
+     "options": {
+      "type": "object",
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "选项 = 后果"
+     },
+     "chosen": {
+      "type": "string",
+      "description": "选中的选项；省略表示待决"
+     },
+     "affects": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      ],
+      "description": "受影响的元素（留档）。待决时以各元素的 pending 为准，这里不用写"
+     },
+     "deviates": {
+      "type": "string",
+      "description": "与平均项目不同：常见做法是什么"
+     },
+     "date": {
+      "type": "string",
+      "description": "决定的日期"
+     }
+    }
+   }
+  }
+ }
+}

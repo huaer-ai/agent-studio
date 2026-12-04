@@ -219,9 +219,9 @@ export class WorkspaceTransfers {
   for(anchor) {
     const entry=this.router.serving(anchor);
     const known=this.transfers.get(anchor);
-    if(known?.key===entry.key) return known.transfer;
+    if(known?.key===entry.key && known.entry===entry) return known.transfer;
     const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,node:entry.node,limits:this.limits});
-    this.transfers.set(anchor,{key:entry.key,transfer});
+    this.transfers.set(anchor,{key:entry.key,entry,transfer});
     return transfer;
   }
   async begin(principal,workspace,anchor,request,signal) {

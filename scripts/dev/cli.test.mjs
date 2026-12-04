@@ -57,8 +57,7 @@ test('every command is one RPC call of the panel\'s own methods, with exactly th
     ['workspace reconnect w1',['workspace.reconnect',{workspace_id:'w1'}]],
     ['workspace remove w1 --yes',['workspace.remove',{workspace_id:'w1'}]],
     ['profile list',['profile.list',{}]],
-    ['profile get p1 --version 2',['profile.get',{profile_id:'p1',version:2}]],
-    ['profile versions p1',['profile.versions',{profile_id:'p1'}]],
+    ['profile get p1',['profile.get',{profile_id:'p1'}]],
     ['profile check p1',['profile.check',{profile_id:'p1'}]],
     ['profile remove p1 --yes',['profile.remove',{profile_id:'p1'}]],
     ['credential describe AGENT_STUDIO_A AGENT_STUDIO_B',['credential.describe',{refs:['AGENT_STUDIO_A','AGENT_STUDIO_B']}]],
@@ -79,7 +78,7 @@ test('every command is one RPC call of the panel\'s own methods, with exactly th
 });
 
 test('wrong usage is refused before anything is sent, and destructive commands need --yes',async()=>{
-  for(const line of ['','nonsense','host','host nonsense','host get','host get a b','host register --name x','workspace create --host h','profile get p --version 0','profile get p --version x','host remove h1','workspace remove w1','profile remove p1','credential unset REF','profile apply name','git diff w1','host list --bogus','rpc']) {
+  for(const line of ['','nonsense','host','host nonsense','host get','host get a b','host register --name x','workspace create --host h','profile get p --version 1','profile versions p1','host remove h1','workspace remove w1','profile remove p1','credential unset REF','profile apply name','git diff w1','host list --bogus','rpc']) {
     const io=fakeIo();
     await assert.rejects(execute(line.split(' ').filter(Boolean),io),error=>error instanceof UsageError,line);
     assert.deepEqual(io.calls,[],`nothing was sent for: ${line}`);

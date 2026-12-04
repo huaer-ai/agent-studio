@@ -83,25 +83,21 @@ test('what a profile may contain: known backends, safe variable names, own-names
   for(const value of ['',7,'a\nb','x'.repeat(16385)]) assert.throws(()=>credentialValue(value),code('invalid-credential-value'));
 });
 
-test('profiles are versioned: an update adds a version, the same content again does not, old versions stay readable',()=>{
+test('profiles update in place (Q9=A): identical content is a no-op, changes update digest immediately',()=>{
   const f=fixture();
   try {
     const created=f.service.create(f.principal,{name:'team',content:content()});
-    assert.equal(created.version,1);assert.equal(created.current_version,1);
+    assert.ok(created.digest);
     assert.throws(()=>f.service.create(f.principal,{name:'team',content:content()}),code('profile-exists'));
     const same=f.service.update(f.principal,created.profile_id,{content:content()});
-    assert.equal(same.current_version,1,'identical content is not a change');
-    assert.equal(same.digest,created.digest);
+    assert.equal(same.digest,created.digest,'identical content is not a change');
     const changed=f.service.update(f.principal,created.profile_id,{content:content({codex:{env:{OPENAI_BASE_URL:'https://other.example.test'}}})});
-    assert.equal(changed.current_version,2);assert.notEqual(changed.digest,created.digest);
-    assert.deepEqual(f.service.versions(f.principal,created.profile_id).map(row=>row.version),[2,1]);
-    assert.deepEqual(f.service.get(f.principal,created.profile_id,{version:1}).content,created.content,'version 1 is exactly what it was');
-    assert.throws(()=>f.service.get(f.principal,created.profile_id,{version:9}),code('profile-version-not-found'));
-    // Declarative: apply by name creates, then adds a version only for a change.
+    assert.notEqual(changed.digest,created.digest);
+    assert.deepEqual(f.service.get(f.principal,created.profile_id).content,changed.content);
+    // Declarative: apply by name creates, then updates in place only for a change.
     const applied=f.service.apply(f.principal,{name:'declared',content:content()});
-    assert.equal(applied.current_version,1);
-    assert.equal(f.service.apply(f.principal,{name:'declared',content:content()}).current_version,1);
-    assert.equal(f.service.apply(f.principal,{name:'declared',content:{backends:{}}}).current_version,2);
+    assert.equal(f.service.apply(f.principal,{name:'declared',content:content()}).digest,applied.digest);
+    assert.notEqual(f.service.apply(f.principal,{name:'declared',content:{backends:{}}}).digest,applied.digest);
     assert.deepEqual(f.service.list(f.principal).map(profile=>profile.name),['declared','team']);
     // Renaming into a taken name is refused.
     assert.throws(()=>f.service.update(f.principal,applied.profile_id,{name:'team',content:content()}),code('profile-exists'));
@@ -163,7 +159,7 @@ test('a profile in use cannot be removed; an assignment survives only while the 
     assert.deepEqual(f.service.remove(f.principal,profile.profile_id),{profile_id:profile.profile_id,removed:true});
     assert.throws(()=>f.service.get(f.principal,profile.profile_id),code('profile-not-found'));
     // The name is free again.
-    assert.equal(f.service.create(f.principal,{name:'team',content:content()}).current_version,1);
+    assert.ok(f.service.create(f.principal,{name:'team',content:content()}).digest);
     // Another principal sees nothing of it.
     assert.throws(()=>f.service.get('someone-else',f.service.list(f.principal)[0].profile_id),code('profile-not-found'));
   } finally {f.close();}
@@ -178,7 +174,7 @@ test('a credential value is never written to the database, the audit log or any 
     f.service.backendEnv(host,'claude');
     await f.service.check(f.principal,profile.profile_id);
     f.service.update(f.principal,profile.profile_id,{content:content({codex:{}})});
-    const dump=JSON.stringify({profiles:f.service.list(f.principal),versions:f.service.versions(f.principal,profile.profile_id),
+    const dump=JSON.stringify({profiles:f.service.list(f.principal),
       audit:f.store.db.prepare('SELECT * FROM audit_events').all(),check:await f.service.check(f.principal,profile.profile_id)});
     assert.equal(dump.includes(SECRET),false,'not in anything the service returns or audits');
     f.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
@@ -246,11 +242,11 @@ test('export is a declarative document: names and contents in order, nothing env
   } finally {f.close();}
 });
 
-test('import creates, versions or leaves each profile by name, is idempotent, and a dry run changes nothing',()=>{
+test('import creates, updates in place or leaves each profile by name, is idempotent, and a dry run changes nothing',()=>{
   const f=fixture();
   try {
     const existing=f.service.create(f.principal,{name:'keep',content:content()});
-    f.service.create(f.principal,{name:'change',content:content()});
+    const toChange=f.service.create(f.principal,{name:'change',content:content()});
     const document={format:DOCUMENT_FORMAT,profiles:[
       {name:'keep',content:content()},
       {name:'change',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'next'}}}}},
@@ -258,17 +254,17 @@ test('import creates, versions or leaves each profile by name, is idempotent, an
     const dry=f.service.import(f.principal,document,{dryRun:true});
     assert.deepEqual(dry.results.map(entry=>[entry.name,entry.action]),[['keep','unchanged'],['change','update'],['brand-new','create']]);
     assert.equal(dry.dry_run,true);
-    assert.deepEqual(f.service.list(f.principal).map(profile=>[profile.name,profile.current_version]),[['change',1],['keep',1]],'a dry run changed nothing');
+    assert.deepEqual(f.service.list(f.principal).map(profile=>profile.name),['change','keep'],'a dry run changed nothing');
     const applied=f.service.import(f.principal,document);
     assert.equal(applied.dry_run,false);
-    assert.deepEqual(applied.results.map(entry=>[entry.name,entry.action,entry.version]),[['keep','unchanged',1],['change','updated',2],['brand-new','created',1]]);
+    assert.deepEqual(applied.results.map(entry=>[entry.name,entry.action]),[['keep','unchanged'],['change','updated'],['brand-new','created']]);
     assert.equal(applied.results[0].profile_id,existing.profile_id,'matched by name, so the profile keeps its identity');
-    assert.deepEqual(f.service.list(f.principal).map(profile=>[profile.name,profile.current_version]),[['brand-new',1],['change',2],['keep',1]]);
-    assert.equal(f.service.get(f.principal,applied.results[1].profile_id,{version:1}).content.backends.claude.env.ANTHROPIC_BASE_URL,'https://models.example.test/v1','the old version is still there');
+    assert.notEqual(f.service.get(f.principal,toChange.profile_id).digest,toChange.digest);
+    assert.equal(f.service.get(f.principal,toChange.profile_id).content.backends.claude.env.ANTHROPIC_MODEL,'next');
     // Again: nothing to do, and nothing written.
-    const before=f.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profile_versions").get().n;
+    const before=f.store.db.prepare('SELECT updated_at FROM environment_profiles WHERE profile_id=?').get(toChange.profile_id).updated_at;
     assert.ok(f.service.import(f.principal,document).results.every(entry=>entry.action==='unchanged'));
-    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM environment_profile_versions").get().n,before);
+    assert.equal(f.store.db.prepare('SELECT updated_at FROM environment_profiles WHERE profile_id=?').get(toChange.profile_id).updated_at,before);
     const audit=f.store.db.prepare("SELECT outcome,details_json FROM audit_events WHERE action='profile.import' ORDER BY rowid").all().map(row=>JSON.parse(row.details_json));
     assert.deepEqual(audit,[{created:1,updated:1,unchanged:1},{created:0,updated:0,unchanged:3}]);
   } finally {f.close();}
@@ -307,9 +303,11 @@ test('a document exported from one deployment applies to another, and an updated
     const second=new ProfileService({store:b.store,credentials:()=>b.credentials,onChange:hosts=>changed.push(...hosts)});
     assert.deepEqual(second.import(b.principal,document).results.map(entry=>entry.action),['created','created']);
     assert.deepEqual(second.exportDocument(b.principal),document,'the round trip is exact');
-    // A host uses it; importing a changed content must reach that host's snapshot.
+    // A host uses it; both binding and importing a changed content must immediately notify bound hosts (Q1=C).
     const host=b.host('h');
     await second.assign(b.principal,host,second.list(b.principal).find(profile=>profile.name==='team').profile_id);
+    assert.deepEqual(changed,[host]);
+    changed.length=0;
     second.import(b.principal,{format:DOCUMENT_FORMAT,profiles:[{name:'team',content:{backends:{claude:{env:{ANTHROPIC_MODEL:'changed'}}}}}]});
     assert.deepEqual(changed,[host]);
     changed.length=0;
@@ -366,14 +364,14 @@ test('a host\'s git credentials: the token for the listed hosts once it is set, 
     assert.throws(()=>f.service.gitCredentials(host),code('credential-not-configured'));
     // The value is nowhere that is stored or reported.
     await f.credentials.set('AGENT_STUDIO_GIT_TOKEN',GIT_TOKEN);await f.service.refreshAll();f.service.gitCredentials(host);
-    const dump=JSON.stringify({profiles:f.service.list(f.principal),versions:f.service.versions(f.principal,profile.profile_id),audit:f.store.db.prepare('SELECT * FROM audit_events').all(),check:await f.service.check(f.principal,profile.profile_id)});
+    const dump=JSON.stringify({profiles:f.service.list(f.principal),audit:f.store.db.prepare('SELECT * FROM audit_events').all(),check:await f.service.check(f.principal,profile.profile_id)});
     assert.equal(dump.includes(GIT_TOKEN),false);
     f.store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     for(const name of readdirSync(f.root).filter(entry=>entry.includes('.sqlite'))) assert.equal(readFileSync(join(f.root,name)).includes(GIT_TOKEN),false,`not in ${name}`);
   } finally {f.close();}
 });
 
-test('a profile with a git section exports, imports and versions like any other',async()=>{
+test('a profile with a git section exports, imports and updates in place like any other',async()=>{
   const f=fixture();
   try {
     const profile=f.service.create(f.principal,{name:'with-git',content:{backends:{},git:gitSection()}});
@@ -381,8 +379,8 @@ test('a profile with a git section exports, imports and versions like any other'
     assert.deepEqual(document.profiles[0].content.git,{hosts:['git.example.com:8443','github.com'],username:'x-access-token',credentials:{token:'AGENT_STUDIO_GIT_TOKEN'}});
     assert.equal(JSON.stringify(document).includes('ghp_'),false);
     const changed=f.service.update(f.principal,profile.profile_id,{content:{backends:{},git:gitSection({hosts:['github.com']})}});
-    assert.equal(changed.current_version,2,'a different host list is a new version');
+    assert.notEqual(changed.digest,profile.digest,'a different host list updates the digest');
     const same=f.service.update(f.principal,profile.profile_id,{content:{backends:{},git:gitSection({hosts:['github.com']})}});
-    assert.equal(same.current_version,2,'the same content is not');
+    assert.equal(same.digest,changed.digest,'the same content is a no-op');
   } finally {f.close();}
 });

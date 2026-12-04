@@ -153,12 +153,19 @@ mv "$tmp" "$root"`;
     let stderr='',settled=false;
     const timer=setTimeout(()=>{child.kill('SIGKILL');pack.kill('SIGKILL');finish(new StudioError('ssh-timeout','helper upload timed out'));},timeoutMs);
     const finish=error=>{if(settled) return;settled=true;clearTimeout(timer);error?reject(error):resolve();};
+    const onPipeError=error=>{
+      pack.kill('SIGTERM');
+      if(error?.code!=='EPIPE') stderr=`${stderr}\n${error?.message ?? error}`.slice(-4096);
+    };
     child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-4096);});
+    child.stdin.on('error',onPipeError);
+    pack.stdout.on('error',onPipeError);
     pack.stdout.pipe(child.stdin);
     pack.on('error',error=>finish(new StudioError('helper-pack-failed',error.message)));
     child.on('error',error=>finish(new StudioError('ssh-connect-failed',error.message)));
-    pack.on('close',code=>{if(code!==0) finish(new StudioError('helper-pack-failed',`tar exited ${code}`));});
+    pack.on('close',code=>{if(code!==0 && !settled) finish(new StudioError('helper-pack-failed',`tar exited ${code}`));});
     child.on('close',code=>{
+      pack.kill('SIGTERM');
       const last=stderr.trim().split('\n').slice(-1)[0];
       code===0?finish():finish(new StudioError(code===255?sshFailureCode(last):'helper-upload-failed',`ssh ${alias}: ${last || `exit ${code}`}`));
     });

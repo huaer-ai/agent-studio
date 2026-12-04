@@ -72,9 +72,9 @@ node scripts/bench/workspace-latency.mjs --rtt 0,30,100,200 --iterations 20
 
 | 环节 | 现状 | 每次操作的代价 |
 |---|---|---|
-| 身份复查 | 每个文件、任务操作都经 `authorized()` → `Bindings.check()` → `provider.verify()` → `checkCurrent()`（[bound-provider.mjs](../packages/dsh-agent-studio/adapters/bound-provider.mjs)、[bindings.mjs](../packages/dsh-agent-studio/bindings.mjs)）；`checkCurrent` 启动 Python broker，调用 `users/me`、`workspaces/{id}`、`workspacebuilds/{id}/resources` 三个 Coder API（[coder_broker.py](../packages/dsh-agent-studio/adapters/coder_broker.py)） | 每次操作都有 1 次进程启动和 3 次以上 HTTPS 往返，之后才是真正的 helper 调用 |
-| Git 和搜索 | [BoundReads.run](../packages/dsh-agent-studio/adapters/bound-reads.mjs) 每次把约 260 行 Python 脚本作为 argv 发到远端执行：`process/start` → 多次 `process/read` → `status` → `cancel` → `release`，每一步都重走身份复查链 | 至少 4–5 次身份复查、5 次以上 helper 往返、1 次远端 Python 冷启动；且每个绑定只允许 4 个并发 |
-| 监听 | [BoundWatch](../packages/dsh-agent-studio/adapters/bound-watch.mjs) 每目录 2.5 秒轮询一次完整 list，用指纹比对；最多 32 目录、16 个客户端 | 改动最迟 2.5 秒以上才可见；32 个目录意味着每秒约 13 次身份复查链 |
+| 身份复查 | 每个文件、任务操作都经 `authorized()` → `Bindings.check()` → `provider.verify()` → `checkCurrent()`（旧 v0.4 `adapters/bound-provider.mjs`、`bindings.mjs`，已退役）；`checkCurrent` 启动 Python broker，调用 `users/me`、`workspaces/{id}`、`workspacebuilds/{id}/resources` 三个 Coder API（旧 v0.4 `adapters/coder_broker.py`） | 每次操作都有 1 次进程启动和 3 次以上 HTTPS 往返，之后才是真正的 helper 调用 |
+| Git 和搜索 | 旧 v0.4 `BoundReads.run`（`adapters/bound-reads.mjs`）每次把约 260 行 Python 脚本作为 argv 发到远端执行：`process/start` → 多次 `process/read` → `status` → `cancel` → `release`，每一步都重走身份复查链 | 至少 4–5 次身份复查、5 次以上 helper 往返、1 次远端 Python 冷启动；且每个绑定只允许 4 个并发 |
+| 监听 | 旧 v0.4 `BoundWatch`（`adapters/bound-watch.mjs`）每目录 2.5 秒轮询一次完整 list，用指纹比对；最多 32 目录、16 个客户端 | 改动最迟 2.5 秒以上才可见；32 个目录意味着每秒约 13 次身份复查链 |
 | 读写上限 | 单文件 196608 字节，Git 输出合计 196608 字节，目录 1000 项 | 大一点的文件或 diff 直接失败 |
 | 终端输出 | `process/read` 轮询，`waitMs:100` | 每批输出至少一次往返，空闲时也在轮询 |
 | 侧栏接入 | 对已安装压缩包做唯一匹配的投影补丁，另接管 better-sidebar 的 `/sidebar/api` | 每次上游发版都要重审；侧栏和原生文件面是两套数据路径 |

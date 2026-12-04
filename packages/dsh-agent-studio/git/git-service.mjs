@@ -16,180 +16,19 @@
 //  - every path is a literal pathspec (`GIT_LITERAL_PATHSPECS`) after `--`, relative and inside the
 //    workspace, so a file called `--help`, `-x`, `*` or `:(top)x` means just that;
 //  - output is bounded; a command that fails says why in the error, not "failed".
-import {posix} from 'node:path';
-import {createHash} from 'node:crypto';
-import {StudioError,requireThat} from '../store.mjs';
+import { createHash } from 'node:crypto';
+import { StudioError, requireThat } from '../store.mjs';
+import {
+  BASE_CONFIG, BASE_ENV, BRANCH, GRAPH_MAX_BRANCHES, GRAPH_MAX_OFFSET, GRAPH_MAX_TAGS, GUARD_TTL_MS,
+  HISTORY_BYTES, IDENTITY_UNKNOWN, LIMITS, LOG_FORMAT, NETWORK_ENV, NETWORK_TIMEOUT_MS, OID, SHORT_OID,
+  credentialConfig, decodeCursor, encodeCursor, graphFailure, literalPath, literalPaths,
+  parseConfigList, parseGraphRecords, parseLog, parseNumstat, parseStatus, redact, unsafeConfigKeys,
+} from './git-parse.mjs';
 
-export const LIMITS=Object.freeze({output:1<<20,diff:512*1024,log:200,paths:500,message:10000});
-const BASE_CONFIG=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','core.pager=cat','-c','core.editor=:','-c','credential.helper=','-c','advice.detachedHead=false','-c','color.ui=false',
-  '-c','gpg.program=false','-c','gpg.openpgp.program=false','-c','gpg.x509.program=false','-c','gpg.ssh.program=false','-c','log.showSignature=false'];
-// The only filter commands accepted from a repository's own configuration: git-lfs as it installs itself.
-const LFS_FILTERS=new Set(['git-lfs clean -- %f','git-lfs smudge -- %f','git-lfs smudge --skip -- %f','git-lfs filter-process','git-lfs filter-process --skip']);
-const GUARD_TTL_MS=1000;
-const IDENTITY_UNKNOWN=/author identity unknown|empty ident name|unable to auto-detect email address|please tell me who you are/i;
-const BASE_ENV={LC_ALL:'C',GIT_TERMINAL_PROMPT:'0',GIT_LITERAL_PATHSPECS:'1',GIT_PAGER:'cat',GIT_EDITOR:':',GIT_ASKPASS:'true'};
-const BRANCH=/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
-
-/** A relative path inside the workspace that git must treat literally; anything else is refused. */
-export function literalPath(value) {
-  requireThat(typeof value==='string' && value.length>0 && value.length<=4096 && !value.includes('\0') && !value.includes('\n'),'invalid-git-path');
-  // A leading `-` or `:` is harmless: every path follows `--` and pathspec magic is switched off.
-  requireThat(!value.startsWith('/'),'invalid-git-path',`not a relative path: ${value.slice(0,80)}`);
-  const normalized=posix.normalize(value),bare=normalized.replace(/\/+$/,'');
-  requireThat(bare!=='' && bare!=='.' && bare!=='..' && !bare.startsWith('../'),'invalid-git-path',`outside the workspace: ${value.slice(0,80)}`);
-  return normalized;
-}
-const literalPaths=values=>{
-  requireThat(Array.isArray(values) && values.length>0 && values.length<=LIMITS.paths,'invalid-git-path',`between 1 and ${LIMITS.paths} paths`);
-  return [...new Set(values.map(literalPath))];
+export {
+  LIMITS, NETWORK_TIMEOUT_MS, literalPath, parseNumstat, parseStatus, parseLog,
+  parseConfigList, unsafeConfigKeys, credentialConfig,
 };
-
-const OID=/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/,SHORT_OID=/^[0-9a-f]{7,64}$/;
-/** Output of the history reads (a page of commits with their whole messages), well above the panel's own limit. */
-const HISTORY_BYTES=8*1024*1024,GRAPH_MAX_OFFSET=10000,GRAPH_MAX_TAGS=5000,GRAPH_MAX_BRANCHES=1000;
-const graphFailure=(code,message)=>new StudioError(code,message);
-
-/** `git diff --numstat -z --no-renames` as `{path: {additions,deletions} | {binary:true}}`: no counts exist for a path git has no row for. */
-export function parseNumstat(output) {
-  const counts={};
-  for(const record of String(output).split('\0')) {
-    const match=/^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record);
-    if(match) counts[match[3]]=match[1]==='-'?{binary:true}:{additions:Number(match[1]),deletions:Number(match[2])};
-  }
-  return counts;
-}
-const encodeCursor=(fingerprint,offset)=>Buffer.from(JSON.stringify({version:1,fingerprint,offset})).toString('base64url');
-function decodeCursor(value) {
-  if(value===undefined) return undefined;
-  try {
-    requireThat(typeof value==='string' && value.length<=512,'bad-request');
-    const parsed=JSON.parse(Buffer.from(value,'base64url').toString('utf8'));
-    requireThat(parsed?.version===1 && /^[a-f0-9]{64}$/.test(parsed.fingerprint) && Number.isSafeInteger(parsed.offset) && parsed.offset>=1 && parsed.offset<=GRAPH_MAX_OFFSET,'bad-request');
-    return parsed;
-  } catch { throw graphFailure('bad-request','Invalid graph cursor'); }
-}
-/** Records of `git log --format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00`: six NUL-terminated fields each. */
-function parseGraphRecords(output,decorations) {
-  const fields=String(output).split('\0'),entries=[];
-  for(let at=0;at+5<fields.length;at+=6) {
-    const hashFull=fields[at].trim(),parents=fields[at+1].split(' ').filter(Boolean);
-    if(!OID.test(hashFull) || parents.some(parent=>!OID.test(parent))) throw graphFailure('git-failed','Invalid Git history output');
-    entries.push({hash:hashFull.slice(0,7),hashFull,parents,author:fields[at+2],date:fields[at+3],subject:fields[at+4],message:fields[at+5],refs:decorations?.get(hashFull) ?? []});
-  }
-  return entries;
-}
-
-const KINDS={M:'modified',A:'added',D:'deleted',R:'renamed',C:'copied',T:'typechange',U:'conflicted'};
-
-/** Parse `git status --porcelain=v2 --branch -z` into the branch and a flat list of changed paths. */
-export function parseStatus(output,prefix='') {
-  const branch={head:null,oid:null,upstream:null,ahead:0,behind:0,detached:false};
-  const entries=[];
-  const fields=output.split('\0');
-  const inside=path=>prefix===''?path:path.startsWith(prefix)?path.slice(prefix.length):undefined;
-  for(let at=0;at<fields.length;at++) {
-    const field=fields[at];
-    if(field==='') continue;
-    if(field.startsWith('# ')) {
-      const [key,...rest]=field.slice(2).split(' ');
-      const value=rest.join(' ');
-      if(key==='branch.head') {branch.head=value;branch.detached=value==='(detached)';}
-      else if(key==='branch.oid') branch.oid=value==='(initial)'?null:value;
-      else if(key==='branch.upstream') branch.upstream=value;
-      else if(key==='branch.ab') {const [ahead,behind]=value.split(' ');branch.ahead=Number(ahead.slice(1));branch.behind=Number(behind.slice(1));}
-      continue;
-    }
-    const type=field[0];
-    if(type==='?') {
-      const path=inside(field.slice(2));
-      if(path!==undefined) entries.push({path,index:'.',worktree:'?',kind:'untracked',staged:false,unstaged:true});
-    } else if(type==='1' || type==='2' || type==='u') {
-      const parts=field.split(' ');
-      const xy=parts[1];
-      const skip=type==='1'?8:type==='2'?9:10;
-      const path=parts.slice(skip).join(' ');
-      let orig;
-      if(type==='2') orig=fields[++at]; // the origin path follows as its own field
-      const relative=inside(path);
-      if(relative===undefined) continue;
-      const [index,worktree]=[xy[0],xy[1]];
-      const conflicted=type==='u';
-      const letter=conflicted?'U':index!=='.'?index:worktree;
-      entries.push({path:relative,...(orig!==undefined?{orig:inside(orig) ?? orig}:{}),index,worktree,
-        kind:conflicted?'conflicted':KINDS[letter] ?? 'modified',staged:!conflicted && index!=='.',unstaged:conflicted || worktree!=='.'});
-    }
-  }
-  entries.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
-  return {branch,entries};
-}
-
-/** Parse `git log` records written with the separators of {@link LOG_FORMAT}. */
-export function parseLog(output) {
-  return output.split('\x1e').map(record=>record.replace(/^\n/,'')).filter(Boolean).map(record=>{
-    const [hash,short,author,email,date,parents,refs,subject]=record.split('\x1f');
-    return {hash,short,author,email,date,parents:parents?parents.split(' '):[],refs:refs?refs.split(', ').filter(Boolean):[],subject};
-  });
-}
-/** Entries of `git config --show-scope --list -z`: scope and key, then key and value, each ended by NUL. */
-export function parseConfigList(text) {
-  const parts=String(text).split('\0'),entries=[];
-  for(let at=0;at+1<parts.length;at+=2) {
-    const newline=parts[at+1].indexOf('\n');
-    entries.push({scope:parts[at],key:(newline===-1?parts[at+1]:parts[at+1].slice(0,newline)).toLowerCase(),value:newline===-1?'':parts[at+1].slice(newline+1)});
-  }
-  return entries;
-}
-// What only a push or a pull would make git run: how to reach a remote (a program to run instead of ssh, a proxy program, a
-// helper for a transport), what to run on the other end of a local-path remote, and a credential helper of the repository's own.
-const NETWORK_KEYS=/^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$/;
-/**
- * The keys of a repository's own configuration (local and worktree layers) that name programs git would run, or move the work tree.
- * With `network`, also those a push or pull would run (see NETWORK_KEYS).
- */
-export function unsafeConfigKeys(entries,{network=false}={}) {
-  const bad=[];
-  for(const {scope,key,value} of entries) {
-    if(scope!=='local' && scope!=='worktree') continue;
-    if(/^filter\..+\.(?:clean|smudge|process)$/.test(key)) {if(!LFS_FILTERS.has(value.trim())) bad.push(key);}
-    else if(/^include\.path$|^includeif\..+\.path$|^core\.worktree$|^merge\..+\.driver$/.test(key)) bad.push(key);
-    else if(network && NETWORK_KEYS.test(key)) bad.push(key);
-  }
-  return [...new Set(bad)];
-}
-/** A network command waits for the remote: well beyond the seconds a status deserves. */
-export const NETWORK_TIMEOUT_MS=5*60*1000;
-// Non-interactive and strict: ssh never asks (a passphrase, or whether to trust a host key), forwards nothing, and is the program
-// named here rather than one a repository's configuration names; only ssh, https and local-path remotes are spoken to (never `ext::`
-// command transports or the unauthenticated git protocol).
-const NETWORK_ENV=Object.freeze({GIT_SSH_COMMAND:'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes',GIT_ALLOW_PROTOCOL:'ssh:https:file'});
-const REMOTE_HOST=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
-const CONTROL=/[\u0000-\u001f\u007f]/;
-/** Text with every secret replaced. */
-const redact=(text,secrets)=>secrets.reduce((out,secret)=>secret?out.split(secret).join('***'):out,String(text));
-
-/**
- * Git's credential configuration for a token given to specific hosts. The token and user name travel only in the environment of
- * the one git process (never in its arguments, a file or the repository's configuration); each host gets its own helper, scoped
- * by URL, so a remote on any other host is never offered it. The helper answers `get` and nothing else.
- * @param credentials [{host, username, token}]
- * @param scheme `https`, the only scheme a token is ever sent over (the tests of the mechanism use a local http server)
- */
-export function credentialConfig(credentials,scheme='https') {
-  requireThat(Array.isArray(credentials) && credentials.length<=16,'invalid-credentials','at most 16 credentials');
-  const config=['-c','credential.helper='],env={};
-  credentials.forEach((credential,index)=>{
-    requireThat(credential!==null && typeof credential==='object' && typeof credential.host==='string' && REMOTE_HOST.test(credential.host),'invalid-credentials','a credential names a host like github.com');
-    requireThat(typeof credential.token==='string' && credential.token.length>=1 && credential.token.length<=16384 && !CONTROL.test(credential.token),'invalid-credentials','the token is not usable');
-    requireThat(typeof credential.username==='string' && credential.username.length>=1 && credential.username.length<=200 && !CONTROL.test(credential.username),'invalid-credentials','the user name is not usable');
-    const user='AGENT_STUDIO_GIT_USER_'+index,secret='AGENT_STUDIO_GIT_TOKEN_'+index;
-    env[user]=credential.username;
-    env[secret]=credential.token;
-    const helper='!f() { test "$1" = get && printf \'username=%s\\npassword=%s\\n\' "$'+user+'" "$'+secret+'"; }; f';
-    config.push('-c','credential.'+scheme+'://'+credential.host+'.helper='+helper);
-  });
-  return {config,env,secrets:credentials.map(credential=>credential.token)};
-}
-const LOG_FORMAT='%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%D%x1f%s%x1e';
 
 export class GitService {
   /**

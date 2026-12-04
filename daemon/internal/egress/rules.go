@@ -1,0 +1,173 @@
+// Package egress implements the container-external Egress Gateway (I10):
+// target-based routing, upstream proxy auth injection, and zero-secret-in-container LLM/Git/MCP reverse proxy.
+package egress
+
+import (
+	"encoding/base64"
+	"net"
+	"net/url"
+	"strings"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+// CompiledRule is a pre-parsed egress rule with resolved host-side credentials (memory-only).
+type CompiledRule struct {
+	Raw          proto.EgressRule
+	MatchLower   string
+	CIDR         *net.IPNet
+	UpstreamURL  *url.URL
+	ProxyAuthHdr string
+}
+
+// GatewayRoute maps a named reverse-proxy slot (_llm/<name>, _mcp/<name>, _git/<host>)
+// to its real upstream base URL and host-side injected headers (never exposed inside container).
+type GatewayRoute struct {
+	TargetBase *url.URL
+	Headers    map[string]string
+}
+
+// Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
+type Policy struct {
+	Rules     []CompiledRule
+	LLMRoutes map[string]GatewayRoute
+	MCPRoutes map[string]GatewayRoute
+	GitRoutes map[string]GatewayRoute
+}
+
+// BuildPolicy compiles ProfileContent + resolved in-memory secrets into a Policy.
+// Secrets live strictly in host RAM and are never serialized to disk or passed into containers.
+func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Policy {
+	p := &Policy{
+		Rules:     make([]CompiledRule, 0, len(content.EgressRules)),
+		LLMRoutes: make(map[string]GatewayRoute),
+		MCPRoutes: make(map[string]GatewayRoute),
+		GitRoutes: make(map[string]GatewayRoute),
+	}
+	for _, rule := range content.EgressRules {
+		cr := CompiledRule{
+			Raw:        rule,
+			MatchLower: strings.ToLower(strings.TrimSpace(rule.Match)),
+		}
+		if _, ipNet, err := net.ParseCIDR(cr.MatchLower); err == nil {
+			cr.CIDR = ipNet
+		}
+		if rule.Upstream != "" {
+			if u, err := url.Parse(rule.Upstream); err == nil && u.Host != "" {
+				cr.UpstreamURL = u
+			}
+		}
+		if rule.CredentialRef != "" {
+			if val := secrets[rule.CredentialRef]; val != "" {
+				cr.ProxyAuthHdr = "Basic " + base64.StdEncoding.EncodeToString([]byte(val))
+			}
+		}
+		p.Rules = append(p.Rules, cr)
+	}
+
+	if content.ModelConfig != nil {
+		for name, spec := range content.ModelConfig.Providers {
+			u, err := url.Parse(spec.BaseURL)
+			if err != nil || u.Host == "" {
+				continue
+			}
+			hdrs := make(map[string]string, len(spec.Headers)+1)
+			for k, v := range spec.Headers {
+				hdrs[k] = v
+			}
+			if spec.APIKeyRef != "" {
+				if key := secrets[spec.APIKeyRef]; key != "" {
+					if spec.API == "anthropic-messages" {
+						hdrs["x-api-key"] = key
+					} else {
+						hdrs["Authorization"] = "Bearer " + key
+					}
+				}
+			}
+			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs}
+		}
+	}
+
+	for name, srv := range content.MCPServers {
+		if srv.Transport == "stdio" || srv.URL == "" {
+			continue
+		}
+		u, err := url.Parse(srv.URL)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		hdrs := make(map[string]string, len(srv.Headers)+len(srv.Credentials))
+		for k, v := range srv.Headers {
+			hdrs[k] = v
+		}
+		for k, ref := range srv.Credentials {
+			if val := secrets[ref]; val != "" {
+				if strings.EqualFold(k, "AUTHORIZATION") {
+					hdrs["Authorization"] = val
+				} else {
+					hdrs[k] = val
+				}
+			}
+		}
+		p.MCPRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs}
+	}
+
+	if content.Git != nil {
+		tokenRef := content.Git.Credentials["token"]
+		token := secrets[tokenRef]
+		user := content.Git.Username
+		if user == "" {
+			user = "x-access-token"
+		}
+		for _, host := range content.Git.Hosts {
+			u, err := url.Parse("https://" + host)
+			if err != nil || u.Host == "" {
+				continue
+			}
+			hdrs := map[string]string{}
+			if token != "" {
+				hdrs["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+token))
+			}
+			p.GitRoutes[strings.ToLower(host)] = GatewayRoute{TargetBase: u, Headers: hdrs}
+		}
+	}
+	return p
+}
+
+// Match returns the first matching rule for targetHostPort (e.g. "api.github.com:443"), or nil (default-deny).
+func (p *Policy) Match(targetHostPort string) *CompiledRule {
+	if p == nil {
+		return nil
+	}
+	host := extractHost(targetHostPort)
+	ip := net.ParseIP(host)
+	for i := range p.Rules {
+		r := &p.Rules[i]
+		if matchPattern(r, host, ip) {
+			return r
+		}
+	}
+	return nil
+}
+
+func extractHost(hostPort string) string {
+	h := strings.TrimSpace(hostPort)
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return strings.ToLower(strings.Trim(host, "[]"))
+	}
+	return strings.ToLower(strings.Trim(h, "[]"))
+}
+
+func matchPattern(r *CompiledRule, host string, ip net.IP) bool {
+	if r.MatchLower == "*" {
+		return true
+	}
+	if r.CIDR != nil && ip != nil {
+		return r.CIDR.Contains(ip)
+	}
+	if strings.HasPrefix(r.MatchLower, "*.") {
+		suffix := r.MatchLower[1:] // ".example.com"
+		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
+	}
+	return host == r.MatchLower
+}

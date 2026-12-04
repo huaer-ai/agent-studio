@@ -1,0 +1,139 @@
+// agent-studio-daemon: zero-dependency static Go Host Daemon & container-external Egress Gateway (Q10=A, N3).
+// Supports linux/amd64 and linux/arm64 static compilation (CGO_ENABLED=0).
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/rpc"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "uds-bridge" {
+		runUDSBridge(os.Args[2:])
+		return
+	}
+
+	var (
+		stateDir    string
+		listenUDS   string
+		showVersion bool
+		showArch    bool
+	)
+	defaultState := filepath.Join(os.Getenv("HOME"), ".agent-studio-daemon")
+	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
+	flag.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for multi-connection persistent RPC mode")
+	flag.BoolVar(&showVersion, "version", false, "print version and exit")
+	flag.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
+	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("agent-studio-daemon %s (protocol %s, %s/%s)\n", proto.DaemonVersion, proto.ProtocolVersion, runtime.GOOS, runtime.GOARCH)
+		return
+	}
+	if showArch {
+		fmt.Printf("%s/%s\n", runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	managedDir := filepath.Join(stateDir, "managed")
+	egressDir := filepath.Join(stateDir, "egress")
+	egressSock := filepath.Join(egressDir, "egress.sock")
+
+	gw := egress.NewGateway(egressSock)
+	if err := gw.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "agent-studio-daemon: start egress gateway failed: %v\n", err)
+		os.Exit(1)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = gw.Close(shutCtx)
+	}()
+
+	srv := &rpc.Server{
+		Gateway:    gw,
+		Syncer:     syncer.New(managedDir),
+		Sandbox:    sandbox.NewManager(managedDir, egressDir, stateDir, nil),
+		Supervisor: runner.NewSupervisor(),
+	}
+
+	if listenUDS != "" {
+		if err := serveUDS(ctx, listenUDS, srv); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-studio-daemon: uds server error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := srv.ServeConn(ctx, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "agent-studio-daemon: stdio rpc error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	_ = os.Remove(path)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(path)
+	}()
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func(c net.Conn) {
+			defer func() { _ = c.Close() }()
+			_ = srv.ServeConn(ctx, c, c)
+		}(conn)
+	}
+}
+
+func runUDSBridge(args []string) {
+	fs := flag.NewFlagSet("uds-bridge", flag.ExitOnError)
+	listen := fs.String("listen", "127.0.0.1:18080", "container loopback TCP address")
+	sock := fs.String("socket", "/run/agent-studio/egress.sock", "host-mounted Egress Gateway UDS")
+	_ = fs.Parse(args)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := egress.RunUDSBridge(ctx, *listen, *sock); err != nil {
+		fmt.Fprintf(os.Stderr, "uds-bridge error: %v\n", err)
+		os.Exit(1)
+	}
+}

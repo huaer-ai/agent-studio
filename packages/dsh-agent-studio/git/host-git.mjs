@@ -37,9 +37,9 @@ export class WorkspaceGit {
   for(anchor) {
     const entry=this.router.serving(anchor);
     const known=this.services.get(anchor);
-    if(known?.key===entry.key) return known.service;
+    if(known?.key===entry.key && known.entry===entry) return known.service;
     const service=new GitService({run:hostRunner(entry.subprocess),root:entry.root,git:entry.executables?.git ?? 'git'});
-    this.services.set(anchor,{key:entry.key,service});
+    this.services.set(anchor,{key:entry.key,entry,service});
     return service;
   }
   forget(anchor) {this.services.delete(anchor);}

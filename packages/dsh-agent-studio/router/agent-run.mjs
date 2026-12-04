@@ -1,0 +1,328 @@
+// Control-plane AgentRun runtime proxy, RunState machine, and unified dispatch/control coordinator
+// (anchors kernel.yaml object.AgentRun, machine.RunState, action.dispatchAgentRun, action.controlAgentRun).
+import { randomUUID } from 'node:crypto';
+import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+
+/** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
+export const RunState = Object.freeze({
+  running: 'running',
+  completed: 'completed',
+  interrupted: 'interrupted',
+  failed: 'failed',
+});
+
+const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
+const VALID_BACKENDS = new Set(Object.values(AgentBackend));
+const CONTROL_COMMANDS = new Set(['attach', 'input', 'approve', 'interrupt']);
+
+const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
+
+/**
+ * Control-plane representation of one Go Host Daemon supervised AgentRun (I11).
+ * Persisted=false: runtime state is reconciled from Go Host Daemon via last_seq on reconnect.
+ */
+export class AgentRun {
+  constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', native_session_id = '' }) {
+    this.id = id;
+    this.environment_id = environment_id;
+    this.session_id = session_id;
+    this.backend = normalizeBackend(backend);
+    this.model = model;
+    this.reasoning_effort = reasoning_effort;
+    this.native_session_id = native_session_id;
+    this.state = RunState.running;
+    this.last_seq = 0;
+    this.pending_approval_id = null;
+    this.exit_code = null;
+    this.error = null;
+    this.created_at = new Date().toISOString();
+    this.updated_at = this.created_at;
+  }
+
+  transition(next) {
+    requireThat(Object.values(RunState).includes(next), 'invalid-run-state', `unknown run state: ${next}`);
+    if (this.state === next) return;
+    requireThat(!TERMINAL_RUN_STATES.has(this.state), 'run-already-terminal', `run ${this.id} already in ${this.state}`);
+    this.state = next;
+    if (TERMINAL_RUN_STATES.has(next)) this.pending_approval_id = null;
+    this.updated_at = new Date().toISOString();
+  }
+
+  applyEvent(ev) {
+    if (typeof ev?.seq === 'number' && ev.seq > this.last_seq) this.last_seq = ev.seq;
+    const data = ev?.data ?? {};
+    if (ev?.kind === 'native_session' && typeof data.session_id === 'string' && data.session_id) {
+      this.native_session_id = data.session_id;
+    } else if (ev?.kind === 'approval_request' && typeof data.approval_id === 'string' && data.approval_id) {
+      this.pending_approval_id = data.approval_id;
+    } else if (ev?.kind === 'approval_resolved' && data.approval_id === this.pending_approval_id) {
+      this.pending_approval_id = null;
+    } else if (ev?.kind === 'model_switched' && typeof data.model === 'string' && data.model) {
+      this.model = data.model;
+      if (typeof data.reasoning_effort === 'string') this.reasoning_effort = data.reasoning_effort;
+    } else if (ev?.kind === 'exited') {
+      this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
+      const target = data.state === RunState.interrupted ? RunState.interrupted
+        : this.exit_code === 0 ? RunState.completed : RunState.failed;
+      if (!TERMINAL_RUN_STATES.has(this.state)) this.transition(target);
+    }
+    this.updated_at = new Date().toISOString();
+  }
+
+  view() {
+    return {
+      run_id: this.id,
+      environment_id: this.environment_id,
+      session_id: this.session_id,
+      backend: this.backend,
+      model: this.model,
+      reasoning_effort: this.reasoning_effort || undefined,
+      native_session_id: this.native_session_id || undefined,
+      state: this.state,
+      last_seq: this.last_seq,
+      pending_approval_id: this.pending_approval_id,
+      exit_code: this.exit_code,
+      error: this.error,
+      created_at: this.created_at,
+      updated_at: this.updated_at,
+    };
+  }
+}
+
+/**
+ * Coordinates Layer 1 direct-session remote runs & Layer 2 orchestrator multi-sandbox dispatches
+ * over Go Host Daemon RPC with op_id idempotency and monotonic seq tracking.
+ */
+export class AgentRunCoordinator {
+  /**
+   * @param options.store      Agent Studio Store (audit trail)
+   * @param options.resolveEnv (principal, environment_id) => { workspace, host, daemon, workdir, container_id?, profileContent? }
+   * @param options.checkModel (profileContent, backend, model) => void (throws incompatible-backend-protocol on mismatch)
+   */
+  constructor({ store, resolveEnv, checkModel = () => {} }) {
+    this.store = store;
+    this.resolveEnv = resolveEnv;
+    this.checkModel = checkModel;
+    this.runs = new Map();
+    this.owners = new Map();
+    this.dispatchOps = new Map();
+    this.controlOps = new Map();
+    this.listeners = new Map();
+    this.daemonHooked = new WeakSet();
+  }
+
+  subscribe(run_id, listener) {
+    if (!this.listeners.has(run_id)) this.listeners.set(run_id, new Set());
+    this.listeners.get(run_id).add(listener);
+    return () => {
+      const set = this.listeners.get(run_id);
+      if (!set) return;
+      set.delete(listener);
+      if (set.size === 0) this.listeners.delete(run_id);
+    };
+  }
+
+  #hookDaemon(daemon) {
+    if (!daemon || this.daemonHooked.has(daemon)) return;
+    this.daemonHooked.add(daemon);
+    daemon.onEvent(ev => {
+      const run = this.runs.get(ev.run_id);
+      if (!run) return;
+      run.applyEvent(ev);
+      const subs = this.listeners.get(ev.run_id);
+      if (!subs) return;
+      for (const fn of subs) {
+        try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); }
+      }
+    });
+  }
+
+  #requireRun(principal, run_id) {
+    const run = this.runs.get(run_id);
+    requireThat(run !== undefined && this.owners.get(run_id) === principal, 'run-not-found');
+    return run;
+  }
+
+  get(principal, run_id) {
+    return this.#requireRun(principal, run_id).view();
+  }
+
+  /** Find the latest active (running) run bound to a central dsh session_id. */
+  activeForSession(principal, session_id) {
+    let latest;
+    for (const [id, run] of this.runs) {
+      if (this.owners.get(id) === principal && run.session_id === session_id && run.state === RunState.running) {
+        latest = run;
+      }
+    }
+    return latest;
+  }
+
+  list(principal, { environment_id, session_id } = {}) {
+    const out = [];
+    for (const [id, run] of this.runs) {
+      if (this.owners.get(id) !== principal) continue;
+      if (environment_id && run.environment_id !== environment_id) continue;
+      if (session_id && run.session_id !== session_id) continue;
+      out.push(run.view());
+    }
+    return out;
+  }
+
+  /**
+   * Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun).
+   * Idempotent by op_id: retrying the same op_id returns the existing AgentRun without re-spawning.
+   */
+  async dispatchAgentRun(principal, {
+    op_id,
+    environment_id,
+    session_id,
+    backend,
+    model = '',
+    reasoning_effort = '',
+    prompt,
+    argv,
+    native_session_id,
+    env,
+  }) {
+    requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
+    const opKey = `${principal}:${op_id}`;
+    if (this.dispatchOps.has(opKey)) {
+      const existingId = this.dispatchOps.get(opKey);
+      const existing = this.runs.get(existingId);
+      if (existing) return existing.view();
+    }
+
+    const normBackend = normalizeBackend(backend);
+    requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+    requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
+    requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
+
+    const resolved = await this.resolveEnv(principal, environment_id);
+    requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
+    if (model) this.checkModel(resolved.profileContent, normBackend, model);
+    this.#hookDaemon(resolved.daemon);
+
+    const run_id = `run-${randomUUID()}`;
+    const run = new AgentRun({
+      id: run_id,
+      environment_id,
+      session_id,
+      backend: normBackend,
+      model,
+      reasoning_effort,
+      native_session_id: native_session_id ?? '',
+    });
+    this.runs.set(run_id, run);
+    this.owners.set(run_id, principal);
+    this.dispatchOps.set(opKey, run_id);
+
+    try {
+      const started = await resolved.daemon.startAgent({
+        run_id,
+        env_id: environment_id,
+        backend: normBackend,
+        workdir: resolved.workdir,
+        ...(resolved.container_id ? { container_id: resolved.container_id } : {}),
+        ...(argv ? { argv } : {}),
+        ...(prompt ? { prompt } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoning_effort ? { reasoning_effort } : {}),
+        ...(native_session_id ? { native_session_id } : {}),
+        ...(env ? { env } : {}),
+      });
+      if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
+      const attached = await resolved.daemon.attachAgent(run_id, 0);
+      for (const ev of attached?.events ?? []) run.applyEvent(ev);
+      this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
+        environment_id, session_id, backend: normBackend, model,
+      });
+      return run.view();
+    } catch (error) {
+      run.error = error?.message ?? String(error);
+      run.transition(RunState.failed);
+      this.store.audit(principal, 'agent.dispatch', run_id, RunState.failed, {
+        environment_id, backend: normBackend, code: error?.code ?? 'dispatch-failed',
+      });
+      throw error instanceof StudioError ? error : new StudioError('dispatch-failed', error?.message ?? String(error));
+    }
+  }
+
+  /**
+   * Real-time control of a managed AgentRun: attach (last_seq replay), input, approve, interrupt
+   * (kernel action.controlAgentRun, idempotent by op_id).
+   */
+  async controlAgentRun(principal, {
+    op_id,
+    run_id,
+    command,
+    last_seq,
+    text,
+    eof,
+    approval_id,
+    decision,
+    reason,
+    force,
+  }) {
+    requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
+    requireThat(CONTROL_COMMANDS.has(command), 'invalid-input', `command must be one of ${[...CONTROL_COMMANDS].join(', ')}`);
+    const run = this.#requireRun(principal, run_id);
+
+    const opKey = `${principal}:${op_id}`;
+    if (command !== 'attach' && this.controlOps.has(opKey)) {
+      return this.controlOps.get(opKey);
+    }
+
+    const resolved = await this.resolveEnv(principal, run.environment_id);
+    requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${run.environment_id}`);
+    this.#hookDaemon(resolved.daemon);
+
+    let result;
+    if (command === 'attach') {
+      const fromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.last_seq;
+      const attached = await resolved.daemon.attachAgent(run_id, fromSeq);
+      for (const ev of attached.events ?? []) run.applyEvent(ev);
+      if (attached.pending_approval_id) run.pending_approval_id = attached.pending_approval_id;
+      result = { run: run.view(), truncated: attached.truncated === true, events: attached.events ?? [] };
+    } else if (command === 'input') {
+      requireThat(typeof text === 'string', 'invalid-input', 'text is required for input');
+      const sent = await resolved.daemon.sendInput({ run_id, text, eof: eof === true });
+      result = { run: run.view(), accepted: sent.accepted === true };
+    } else if (command === 'approve') {
+      requireThat(typeof approval_id === 'string' && approval_id.length > 0, 'invalid-input', 'approval_id is required');
+      requireThat(decision === 'allow' || decision === 'deny', 'invalid-input', 'decision must be allow or deny');
+      const ap = await resolved.daemon.approve({ run_id, approval_id, decision, ...(reason ? { reason } : {}) });
+      if (run.pending_approval_id === approval_id) run.pending_approval_id = null;
+      result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
+    } else {
+      await resolved.daemon.cancelAgent(run_id, force === true);
+      if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.interrupted);
+      result = { run: run.view(), interrupted: true };
+    }
+
+    if (command !== 'attach') {
+      this.controlOps.set(opKey, result);
+      this.store.audit(principal, 'agent.control', run_id, command, {
+        environment_id: run.environment_id, approval_id, decision,
+      });
+    }
+    return result;
+  }
+
+  /** Apply an intra-backend model switch on the underlying Go Host Daemon run (used by switchSessionModel). */
+  async applyModelSwitch(principal, run_id, { model, reasoning_effort }) {
+    const run = this.#requireRun(principal, run_id);
+    const resolved = await this.resolveEnv(principal, run.environment_id);
+    requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${run.environment_id}`);
+    this.#hookDaemon(resolved.daemon);
+    const sw = await resolved.daemon.switchModel({
+      run_id,
+      model,
+      ...(reasoning_effort ? { reasoning_effort } : {}),
+    });
+    run.model = model;
+    if (reasoning_effort) run.reasoning_effort = reasoning_effort;
+    if (typeof sw?.seq === 'number' && sw.seq > run.last_seq) run.last_seq = sw.seq;
+    return { run: run.view(), seq: sw?.seq ?? run.last_seq };
+  }
+}

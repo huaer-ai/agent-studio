@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Build and optionally push multi-arch (linux/amd64 + linux/arm64) sandbox base image
+# to Docker Hub (e.g. docker.io/<org>/agent-studio-sandbox:v0.5) or GitHub Container Registry
+# (e.g. ghcr.io/<org>/agent-studio-sandbox:v0.5). Supports Q11=B & quality.N3.
+set -euo pipefail
+
+IMAGE="${1:-ghcr.io/deepseek-ai/agent-studio-sandbox:latest}"
+MODE="${2:---load}" # pass --push to publish multi-arch manifest list to Docker Hub or ghcr.io
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DAEMON_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ "${MODE}" == "--push" ]]; then
+  docker buildx build \
+    --platform linux/amd64,linux/arm64 \
+    -f "${SCRIPT_DIR}/Dockerfile" \
+    -t "${IMAGE}" \
+    --push \
+    "${DAEMON_DIR}"
+else
+  # Local single-host validation build for current arch.
+  docker build \
+    -f "${SCRIPT_DIR}/Dockerfile" \
+    -t "${IMAGE}" \
+    "${DAEMON_DIR}"
+fi

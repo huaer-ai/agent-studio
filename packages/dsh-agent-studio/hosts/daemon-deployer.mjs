@@ -1,0 +1,240 @@
+// Cross-arch (linux/amd64 + linux/arm64) Go Host Daemon binary locator, SHA-256 verifier,
+// persistent DaemonClient pool, and hot Profile syncer (Q10=A, N3, I10, Q1=C).
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { HostArch, HostState, StudioError, now, requireThat } from '../store.mjs';
+import { DaemonClient } from './daemon-client.mjs';
+
+const BINARY_BY_ARCH = Object.freeze({
+  [HostArch.amd64]: 'agent-studio-daemon-linux-amd64',
+  [HostArch.arm64]: 'agent-studio-daemon-linux-arm64',
+});
+
+const UNAME_TO_ARCH = Object.freeze({
+  x86_64: HostArch.amd64,
+  amd64: HostArch.amd64,
+  aarch64: HostArch.arm64,
+  arm64: HostArch.arm64,
+});
+
+function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(sshBin, ['-T', '-o', 'BatchMode=yes', alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' } = {}) {
+  return new Promise((resolve, reject) => {
+    const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
+    const cmd = `mkdir -p ${JSON.stringify(dir)} && cat > ${JSON.stringify(remoteTmp)} && chmod 0755 ${JSON.stringify(remoteTmp)} && mv -f ${JSON.stringify(remoteTmp)} ${JSON.stringify(remoteBin)}`;
+    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const stream = createReadStream(localPath);
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const onStdinError = err => {
+      stream.destroy();
+      if (err?.code !== 'EPIPE') reject(new StudioError('daemon-upload-failed', err.message));
+    };
+    child.stdin.on('error', onStdinError);
+    stream.on('error', err => { child.kill('SIGTERM'); reject(new StudioError('daemon-upload-failed', err.message)); });
+    child.on('error', err => { stream.destroy(); reject(new StudioError('daemon-upload-failed', err.message)); });
+    child.on('exit', code => {
+      stream.destroy();
+      if (code === 0) resolve();
+      else reject(new StudioError('daemon-upload-failed', `${alias}: upload exited ${code}: ${stderr.trim()}`));
+    });
+    stream.pipe(child.stdin);
+  });
+}
+
+/**
+ * Create a turnkey SSH transport connector that detects remote Linux arch (amd64/arm64),
+ * uploads & SHA-256 verifies the matching static Go Host Daemon binary if needed, and
+ * launches `agent-studio-daemon --state-dir ...` over an authenticated SSH stdio tunnel.
+ */
+export function createSshDaemonConnector({
+  distDir,
+  sshBin = 'ssh',
+  remoteDir = '$HOME/.agent-studio/daemon',
+  stateDir = '$HOME/.agent-studio/daemon-state',
+} = {}) {
+  return async function connectOverSsh(hostRow, preselectedArtifact) {
+    const alias = hostRow.alias;
+    let arch = hostRow.arch;
+    if (!arch) {
+      const uname = (await sshExec(alias, 'uname -m', { sshBin })).toLowerCase();
+      arch = UNAME_TO_ARCH[uname];
+      requireThat(arch !== undefined, 'unsupported-host-arch', `unsupported remote arch "${uname}" on ${alias}`);
+    }
+    const filename = BINARY_BY_ARCH[arch];
+    const localPath = preselectedArtifact?.path ?? join(distDir, filename);
+    const expectedSha = preselectedArtifact?.sha256 ?? binaryDigest(localPath);
+
+    // Resolve remote $HOME safely on the target host and check existing binary digest.
+    const resolvedDir = await sshExec(alias, `dir="${remoteDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedState = await sshExec(alias, `dir="${stateDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const remoteBin = `${resolvedDir}/agent-studio-daemon`;
+    const currentSha = await sshExec(alias, `if [ -x ${JSON.stringify(remoteBin)} ]; then sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
+    if (currentSha !== expectedSha) {
+      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}`, remoteBin, { sshBin });
+      const verifiedSha = await sshExec(alias, `sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'`, { sshBin });
+      requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
+    }
+
+    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, `${remoteBin} --state-dir ${resolvedState}`], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = DaemonClient.fromStdio(child);
+    const origClose = client.close.bind(client);
+    client.close = () => {
+      origClose();
+      child.kill('SIGTERM');
+    };
+    return client;
+  };
+}
+
+/** Compute the hex SHA-256 digest of a local static Go Host Daemon binary. */
+export function binaryDigest(filePath) {
+  requireThat(existsSync(filePath), 'daemon-binary-missing', `static Go daemon binary not found: ${filePath}`);
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+/**
+ * Manages Go Host Daemon static artifacts (linux/amd64 + linux/arm64), live per-host DaemonClient
+ * connections, and immediate hot Profile synchronization to host Egress Gateway (Q1=C, I10).
+ */
+export class DaemonDeployer {
+  /**
+   * @param options.store      Agent Studio Store (schema >= 14)
+   * @param options.profiles   ProfileService (provides profile content + in-memory credential resolution)
+   * @param options.distDir    directory containing agent-studio-daemon-linux-{amd64,arm64}
+   * @param options.connectFn  (hostRow, artifact) => Promise<DaemonClient>
+   */
+  constructor({ store, profiles, distDir, connectFn }) {
+    this.store = store;
+    this.profiles = profiles;
+    this.distDir = distDir;
+    this.connectFn = connectFn;
+    this.clients = new Map();
+  }
+
+  /** Select and hash the matching static Go binary for a host architecture (N3). */
+  artifactForArch(arch) {
+    const filename = BINARY_BY_ARCH[arch];
+    requireThat(filename !== undefined, 'unsupported-host-arch', `unsupported host arch: ${String(arch)}; expected linux/amd64 or linux/arm64`);
+    const path = join(this.distDir, filename);
+    const sha256 = binaryDigest(path);
+    return { arch, filename, path, sha256 };
+  }
+
+  /** Register an already-connected DaemonClient for a host (used in tests and UDS/SSH connectors). */
+  registerClient(host_id, client) {
+    this.clients.set(host_id, client);
+  }
+
+  getClient(host_id) {
+    const client = this.clients.get(host_id);
+    if (client && !client.closed) return client;
+    return undefined;
+  }
+
+  /** Ensure a host has an active verified Go Host Daemon connection and persist its probed facts. */
+  async ensureConnected(host_id) {
+    const existing = this.getClient(host_id);
+    if (existing) return existing;
+    const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    requireThat(row !== undefined, 'host-not-found');
+    requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
+    const artifact = row.arch ? this.artifactForArch(row.arch) : undefined;
+    const client = await this.connectFn(row, artifact);
+    const info = await client.info();
+    const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
+    this.store.db.prepare(
+      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,updated_at=? WHERE host_id=?`,
+    ).run(
+      detectedArch ?? null,
+      artifact?.sha256 ?? row.daemon_sha256 ?? null,
+      info.docker?.available ? 1 : 0,
+      info.managed_config_dir ?? null,
+      now(),
+      host_id,
+    );
+    this.clients.set(host_id, client);
+    return client;
+  }
+
+  /**
+   * Push the host's currently bound single-version Profile + in-memory resolved credentials
+   * to the Go Host Daemon (syncs non-secret managed_config_dir and hot-reloads Egress Gateway).
+   * Secrets are NEVER persisted to SQLite or host disk (I10, Q1=C).
+   */
+  async syncHostProfile(host_id) {
+    const client = this.getClient(host_id);
+    if (!client) return { synced: false, reason: 'daemon-not-connected' };
+    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if (!assignment) {
+      // Unbound host -> push empty default-deny policy so stale credentials/rules are purged immediately.
+      const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
+      return { synced: true, ...res };
+    }
+    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, 'ready');
+    if (!row) return { synced: false, reason: 'profile-not-found' };
+    const content = JSON.parse(row.content_json);
+    const resolved_secrets = await this.#resolveProfileSecrets(content);
+    const res = await client.syncProfile({
+      profile_id: row.profile_id,
+      digest: row.digest,
+      content,
+      resolved_secrets,
+    });
+    return { synced: true, ...res };
+  }
+
+  async #resolveProfileSecrets(content) {
+    const provider = this.profiles?.credentials?.();
+    if (!provider) return {};
+    const refs = new Set();
+    for (const entry of Object.values(content.backends ?? {})) {
+      for (const ref of Object.values(entry.credentials ?? {})) refs.add(ref);
+    }
+    if (content.git?.credentials?.token) refs.add(content.git.credentials.token);
+    for (const spec of Object.values(content.model_config?.providers ?? {})) {
+      if (spec.apiKeyRef) refs.add(spec.apiKeyRef);
+    }
+    for (const srv of Object.values(content.mcp_servers ?? {})) {
+      for (const ref of Object.values(srv.credentials ?? {})) refs.add(ref);
+    }
+    for (const rule of content.egress_rules ?? []) {
+      if (rule.credential_ref) refs.add(rule.credential_ref);
+    }
+    for (const pl of content.plugins ?? []) {
+      if (pl.credential_ref) refs.add(pl.credential_ref);
+    }
+    if (content.sandbox_spec?.registry_credential_ref) refs.add(content.sandbox_spec.registry_credential_ref);
+    for (const ref of content.secrets ?? []) refs.add(ref);
+
+    const out = {};
+    for (const ref of refs) {
+      try {
+        const hit = await provider.resolve(ref);
+        if (hit?.value) out[ref] = hit.value;
+      } catch (err) {
+        console.warn(`credential resolve failed for ${ref}`, err?.message ?? err);
+      }
+    }
+    return out;
+  }
+
+  dispose() {
+    for (const client of this.clients.values()) client.close();
+    this.clients.clear();
+  }
+}
+
+export { DaemonClient };

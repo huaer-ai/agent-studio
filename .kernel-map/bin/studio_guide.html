@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>方法与理论 · 内核工作台</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --panel2: #f1f3f6; --line: #e2e5ea; --line2: #cfd4dc;
+  --text: #1c2330; --muted: #667085; --faint: #98a2b3;
+  --accent: #3b5bdb; --accent-bg: #edf1ff;
+  --noun: #2563eb; --noun-bg: #eaf1ff; --verb: #0f8a7e; --verb-bg: #e4f6f3;
+  --scene: #0c8599; --scene-bg: #e3fafc;
+  --promise: #b26a00; --promise-bg: #fdf3e1; --evidence: #7048e8; --evidence-bg: #f1ecff;
+  --gov: #5b6b82; --gov-bg: #eef1f5; --mq: #5b6b82;
+  --err: #d92d20; --err-bg: #fdeceb; --gap: #dc6803; --gap-bg: #fef2e6; --hint: #667085; --hint-bg: #f2f4f7;
+  --ok: #12825b; --ok-bg: #e5f6ef;
+  --shadow: 0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.08);
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0f1218; --panel: #161a22; --panel2: #1c212b; --line: #272d39; --line2: #353d4c;
+  --text: #e4e7ec; --muted: #98a2b3; --faint: #667085;
+  --accent: #7c95ff; --accent-bg: #1d2440;
+  --noun: #6ea0ff; --noun-bg: #172338; --verb: #3cc9b6; --verb-bg: #12292a; --scene: #3bc9db; --scene-bg: #102a30; --promise: #f0b24a; --promise-bg: #2c2312;
+  --evidence: #a68bff; --evidence-bg: #221d38; --gov: #9aa8bd; --gov-bg: #1f242d; --mq: #4a5870;
+  --err: #ff6b5f; --err-bg: #3a1a18; --gap: #ff9a3d; --gap-bg: #36230f; --hint: #98a2b3; --hint-bg: #1f242d;
+  --ok: #34c38f; --ok-bg: #12291f; --shadow: 0 1px 2px rgba(0,0,0,.4);
+} }
+:root[data-theme="dark"] {
+  --bg: #0f1218; --panel: #161a22; --panel2: #1c212b; --line: #272d39; --line2: #353d4c;
+  --text: #e4e7ec; --muted: #98a2b3; --faint: #667085;
+  --accent: #7c95ff; --accent-bg: #1d2440;
+  --noun: #6ea0ff; --noun-bg: #172338; --verb: #3cc9b6; --verb-bg: #12292a; --scene: #3bc9db; --scene-bg: #102a30; --promise: #f0b24a; --promise-bg: #2c2312;
+  --evidence: #a68bff; --evidence-bg: #221d38; --gov: #9aa8bd; --gov-bg: #1f242d; --mq: #4a5870;
+  --err: #ff6b5f; --err-bg: #3a1a18; --gap: #ff9a3d; --gap-bg: #36230f; --hint: #98a2b3; --hint-bg: #1f242d;
+  --ok: #34c38f; --ok-bg: #12291f; --shadow: 0 1px 2px rgba(0,0,0,.4);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.85 var(--sans); -webkit-text-size-adjust: 100%; overflow-wrap: anywhere; }
+code { font-family: var(--mono); font-size: .84em; background: var(--panel2); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+.wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 64px; }
+nav.toc { display: none; }
+@media (min-width: 960px) {
+  .wrap { grid-template-columns: 184px minmax(0, 1fr); padding: 0 32px; }
+  nav.toc { display: block; position: sticky; top: 24px; align-self: start; margin-top: 72px; padding: 0 0 24px; max-height: calc(100vh - 48px); overflow: auto; font-size: 13px; line-height: 1.5; }
+}
+nav.toc .t { color: var(--faint); font-size: 11px; letter-spacing: .14em; margin-bottom: 14px; }
+nav.toc a { display: block; color: var(--muted); text-decoration: none; padding: 5px 0 5px 12px; border-left: 2px solid var(--line); }
+nav.toc a.sub { padding-left: 24px; font-size: 12.5px; }
+nav.toc a:hover { color: var(--text); }
+nav.toc a.on { color: var(--accent); border-left-color: var(--accent); }
+nav.toc a.top { margin-top: 12px; font-weight: 600; color: var(--text); }
+main { max-width: 760px; min-width: 0; padding-bottom: 96px; }
+header.hero { padding: 72px 0 40px; }
+.eyebrow { color: var(--faint); font-size: 12px; letter-spacing: .18em; margin-bottom: 18px; }
+h1 { font-size: clamp(32px, 6vw, 46px); line-height: 1.2; letter-spacing: .01em; margin: 0 0 20px; font-weight: 700; }
+.lede { font-size: 18px; color: var(--muted); margin: 0; line-height: 1.8; max-width: 34em; }
+.lede b { color: var(--text); font-weight: 600; }
+section.part { padding-top: 56px; }
+.num { display: block; font-family: var(--mono); font-size: 12px; color: var(--accent); letter-spacing: .14em; margin-bottom: 8px; }
+h2 { font-size: clamp(24px, 4vw, 30px); line-height: 1.3; margin: 0 0 18px; font-weight: 700; padding-top: 28px; border-top: 1px solid var(--line); }
+h3 { font-size: 19px; line-height: 1.4; margin: 52px 0 12px; font-weight: 650; }
+h3 .k { font-family: var(--mono); font-size: 12px; color: var(--faint); font-weight: 400; margin-right: 8px; letter-spacing: .08em; }
+p { margin: 0 0 16px; }
+p.note, .cap { font-size: 14px; color: var(--muted); line-height: 1.7; }
+.cap { margin: 10px 0 0; text-align: center; }
+ul, ol { padding-left: 1.3em; margin: 0 0 16px; }
+li { margin-bottom: 6px; }
+li::marker { color: var(--faint); }
+strong { font-weight: 650; }
+.pull { margin: 24px 0; padding: 4px 0 4px 20px; border-left: 3px solid var(--accent); font-size: 18px; line-height: 1.7; }
+.cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin: 20px 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; box-shadow: var(--shadow); font-size: 15px; line-height: 1.7; min-width: 0; }
+.card h4 { margin: 0 0 6px; font-size: 15px; display: flex; gap: 8px; align-items: baseline; }
+.card h4 i { font-style: normal; font-family: var(--mono); font-size: 12px; color: var(--faint); }
+.card p { margin: 0; color: var(--muted); }
+.card ol, .card ul { font-size: 14.5px; color: var(--muted); margin: 8px 0 0; padding-left: 1.2em; }
+.card li { margin-bottom: 4px; }
+.tw { overflow-x: auto; margin: 18px 0 22px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; line-height: 1.6; }
+th, td { text-align: left; vertical-align: top; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+th { font-size: 12px; font-weight: 600; color: var(--muted); background: var(--panel2); letter-spacing: .04em; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td:first-child { white-space: nowrap; font-weight: 600; }
+td.w, th.w { white-space: normal; }
+.tag { display: inline-block; padding: 0 8px; border-radius: 999px; font-size: 12.5px; font-weight: 600; line-height: 1.7; }
+.t-err { background: var(--err-bg); color: var(--err); } .t-gap { background: var(--gap-bg); color: var(--gap); }
+.t-hint { background: var(--hint-bg); color: var(--hint); } .t-ok { background: var(--ok-bg); color: var(--ok); }
+.gs { --g: var(--scene); --gb: var(--scene-bg); }
+.gn { --g: var(--noun); --gb: var(--noun-bg); } .gv { --g: var(--verb); --gb: var(--verb-bg); }
+.gp { --g: var(--promise); --gb: var(--promise-bg); } .ge { --g: var(--evidence); --gb: var(--evidence-bg); }
+.gg { --g: var(--gov); --gb: var(--gov-bg); }
+.gt { background: var(--gb); color: var(--g); }
+.fig { margin: 28px 0; }
+.fig svg { display: block; width: 100%; height: auto; font-family: var(--sans); }
+.scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 8px; }
+.scroll svg { min-width: 700px; }
+.swipe { display: none; margin: 8px 0 0; } @media (max-width: 760px) { .swipe { display: block; } }
+.fig svg.only-n { display: none; }
+@media (max-width: 640px) { .fig svg.only-n { display: block; } .fig svg.only-w { display: none; } .fig.loop { max-width: 400px; margin-inline: auto; } }
+/* svg parts */
+.sk { filter: url(#wob); }
+.reg { fill: var(--gb); fill-opacity: .55; stroke: var(--g); stroke-opacity: .55; stroke-width: 1.4; stroke-dasharray: 5 4; }
+.rl { fill: var(--g); font-size: 12.5px; font-weight: 650; letter-spacing: .1em; }
+.nd rect { fill: var(--panel); stroke: var(--g); stroke-width: 1.6; }
+.nd .a { fill: var(--text); font-size: 13.5px; font-weight: 600; text-anchor: middle; }
+.nd .b { fill: var(--muted); font-size: 10.5px; font-family: var(--mono); text-anchor: middle; }
+.ed { fill: none; stroke: var(--faint); stroke-width: 1.5; stroke-linecap: round; marker-end: url(#ar); }
+.ed.d { stroke-dasharray: 4 4; }
+.ed.red { stroke: var(--gap); marker-end: url(#arg); } .ed.acc { stroke: var(--accent); marker-end: url(#ara); }
+.lb { fill: var(--muted); font-size: 11px; font-family: var(--mono); text-anchor: middle; paint-order: stroke; stroke: var(--panel); stroke-width: 4px; stroke-linejoin: round; }
+.lb.s { font-family: var(--sans); font-size: 13.5px; }
+.lb.red { fill: var(--gap); } .lb.acc { fill: var(--accent); } .lb.l { text-anchor: start; }
+.note-t { fill: var(--muted); font-size: 10.5px; font-family: var(--mono); text-anchor: middle; }
+.lp rect { fill: var(--panel); stroke: var(--line2); stroke-width: 1.5; }
+.lp.h rect { fill: var(--accent-bg); stroke: var(--accent); }
+.lp.f rect { fill: var(--gap-bg); stroke: var(--gap); }
+.lp .a { fill: var(--text); font-size: 14.5px; font-weight: 650; text-anchor: middle; }
+.lp .b { fill: var(--muted); font-size: 12px; font-family: var(--mono); text-anchor: middle; }
+.lp.f .a { fill: var(--gap); }
+/* buttons and lists */
+.flows { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin: 20px 0; }
+.flows .card ol { counter-reset: s; list-style: none; padding: 0; }
+.flows .card li { counter-increment: s; padding-left: 26px; position: relative; }
+.flows .card li::before { content: counter(s); position: absolute; left: 0; top: 2px; width: 18px; height: 18px; border-radius: 50%; background: var(--accent-bg); color: var(--accent); font-size: 11px; font-weight: 700; text-align: center; line-height: 18px; }
+.views { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; margin: 20px 0; }
+.vw { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 20px; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.vw:last-child { border-bottom: 0; }
+.vw h4 { margin: 0; font-size: 15.5px; } .vw h4 i { font-style: normal; font-family: var(--mono); font-size: 11.5px; color: var(--faint); font-weight: 400; margin-left: 8px; }
+.vw p { margin: 2px 0 0; font-size: 14px; line-height: 1.65; color: var(--muted); }
+a.open { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border-radius: 8px; border: 1px solid var(--line2); background: var(--panel); color: var(--accent); text-decoration: none; font-size: 13.5px; white-space: nowrap; }
+a.open:hover { background: var(--accent-bg); border-color: var(--accent); }
+@media (max-width: 520px) { .vw { grid-template-columns: minmax(0, 1fr); } a.open { justify-self: start; } th, td { padding: 9px 11px; } }
+.dims { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin: 20px 0; }
+.dg { border: 1px solid var(--line); border-top: 3px solid var(--g); border-radius: 10px; background: var(--panel); padding: 12px 14px; font-size: 14px; line-height: 1.6; }
+.dg h4 { margin: 0 0 8px; font-size: 13px; color: var(--g); letter-spacing: .08em; }
+.dg div { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 2px 6px; margin-bottom: 5px; }
+.dg b { font-family: var(--mono); font-size: 11.5px; color: var(--faint); font-weight: 500; padding-top: 2px; }
+.dg span { grid-column: 2; color: var(--muted); font-size: 12.5px; display: block; }
+footer { margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--line); font-size: 13px; color: var(--faint); }
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc" id="toc">
+  <div class="t">方法与理论</div>
+  <a href="#problem">1 问题</a>
+  <a href="#theory">2 理论</a>
+  <a class="sub" href="#layers">内核与肉体</a>
+  <a class="sub" href="#tests">判定测试</a>
+  <a class="sub" href="#meta">内核是数据</a>
+  <a class="sub" href="#pair">配对</a>
+  <a class="sub" href="#closure">咬合与闭合</a>
+  <a class="sub" href="#levels">三级发现</a>
+  <a class="sub" href="#dims">十三个维度</a>
+  <a href="#plan">3 落地</a>
+  <a class="sub" href="#loop">控制回路</a>
+  <a class="sub" href="#owners">谁管哪些路径</a>
+  <a class="sub" href="#flows">三种工作流</a>
+  <a class="sub" href="#cmds">命令</a>
+  <a class="sub" href="#multi">一个仓库多个系统</a>
+  <a href="#studio">4 在工作台里做</a>
+</nav>
+<main>
+<header class="hero">
+  <div class="eyebrow">KERNEL-MAP · 图文介绍</div>
+  <h1>让人握住内核，<br>让 AI 对齐内核</h1>
+  <p class="lede">AI 写代码几乎不花钱，人的理解带宽没有变。系统还管不管得住，取决于<b>人手里有没有一份足够小、足够完整的模型</b>，以及<b>有没有一个不靠模型的检查器</b>盯着 AI 写的每一行。</p>
+</header>
+
+<section class="part" id="problem">
+  <h2><span class="num">01 · 问题</span>写得越快，越看不懂</h2>
+  <p>仓库里的东西多到看不完；AI 每次都能把功能“做出来”，却说不清为什么这样做。失控的项目，通常同时得了三种病。</p>
+  <div class="cards">
+    <div class="card"><h4><i>病 1</i>内核从没写下来</h4><p>系统“是什么、什么算对”只散落在代码里。换个人、换个模型，理解就丢了。</p></div>
+    <div class="card"><h4><i>病 2</i>默认值替人做了决定</h4><p>人在决策点点了“同意”，却说不出为什么。系统的形状，其实是平均项目的形状。</p></div>
+    <div class="card"><h4><i>病 3</i>在叶子上反复修补</h4><p>结构性错误被当成局部 bug 修，修复永远追不上新增的耦合，越改越乱。</p></div>
+  </div>
+  <p class="pull">办法不是读更多代码，而是只握住<strong>该人握的那一小块</strong>，其余交给机器，并让机器无法绕开它。</p>
+  <p>kernel-map 分三步：把内核找出来，填进固定的元模型；指出内核自身的问题和代码的错位；再装上控制回路，让 AI 自动对齐。</p>
+</section>
+
+<section class="part" id="theory">
+  <h2><span class="num">02 · 理论</span>内核是数据，肉体可以重长</h2>
+
+  <h3 id="layers"><span class="k">2.1</span>系统 = 内核 + 肉体</h3>
+  <p>内核是人必须握住的系统模型；肉体是对齐内核即可、可以整块重新生成的实现。再往下分四层：</p>
+  <div class="tw"><table>
+    <tr><th>层</th><th>比喻</th><th class="w">包含</th><th>谁决定</th><th>可再生</th></tr>
+    <tr><td>内核</td><td>DNA</td><td class="w"><code>kernel.yaml</code> 里的全部元素，及 <code>kind: kernel</code> 的模块、验收测试、契约文件</td><td>人</td><td>否</td></tr>
+    <tr><td>边界</td><td>细胞膜</td><td class="w"><code>module</code>：目录与依赖白名单</td><td>人</td><td>否</td></tr>
+    <tr><td>树枝</td><td>器官</td><td class="w"><code>kind: branch</code> 的模块</td><td>人认结构，AI 实现</td><td>整枝可以</td></tr>
+    <tr><td>肉体</td><td>体细胞</td><td class="w">树枝内部的实现、UI、胶水、适配器内部、多数单元测试</td><td>AI</td><td>是</td></tr>
+  </table></div>
+  <p class="note">另有“共享件”（日志、HTTP 客户端，被大量依赖却不定义领域，改动影响面大）和“非系统”（生成物、第三方、构建产物，忽略）。界面实现是肉体，但谁能做什么、何时能做、显示什么状态、出错提示什么，都写在内核元素里；业务规则不许藏在界面里。</p>
+
+  <h3 id="tests"><span class="k">2.2</span>五个判定测试</h3>
+  <p>任何文件、类型、函数、一行规则，依次问：</p>
+  <div class="tw"><table>
+    <tr><th>测试</th><th class="w">问题</th><th class="w">结论</th></tr>
+    <tr><td>再生测试</td><td class="w">删掉它，只给 AI 看 <code>KERNEL.md</code>，能重新生成等价的吗？</td><td class="w">能：肉体。不能：内核，或<strong>藏在肉体里的内核</strong></td></tr>
+    <tr><td>意义测试</td><td class="w">回答的是“是什么、什么算对”，还是“怎么做到”？</td><td class="w">前者是内核</td></tr>
+    <tr><td>外部承诺测试</td><td class="w">用户、其他系统或已存的数据依赖它的形状吗？</td><td class="w">依赖：内核，而且不可逆</td></tr>
+    <tr><td>传播测试</td><td class="w">改它要连带改多少地方？</td><td class="w">很多：折痕（内核、边界或共享件）</td></tr>
+    <tr><td>理由测试</td><td class="w">用户能用一句话说出它为什么这样吗？</td><td class="w">说不出：还没真正决定，最值得讨论</td></tr>
+  </table></div>
+  <p>最有价值的发现是藏在肉体里的内核：写在路由里的折扣规则、散在三个文件里的 <code>status === 'paid'</code>、只存在于某条 SQL 的“软删除”约定。上提，就是把它写成一个元素：一条 <code>rule</code>、某台 <code>machine</code> 的一个状态、对象的 <code>lifecycle.delete: soft</code>。</p>
+
+  <h3 id="meta"><span class="k">2.3</span>内核是数据：元模型</h3>
+  <p>内核不是散文。它是填进固定模型的数据，像 DNA 用碱基表达：顶层先写 <code>purpose</code>（为什么存在）和 <code>non_goals</code>（刻意不做），下面由 <strong>十六种元素</strong>、分六组扣在一起。先由 3–5 条 <code>scenario</code>（核心场景）牵引系统主干，再展开名词、动词、承诺、证据和治理；动作既支持改状态（<code>mutate</code>），也明确支持只读（<code>read</code>）、路由（<code>route</code>）和编排（<code>orchestrate</code> + <code>invokes</code>）。每种元素字段固定，字段的值是指向别的元素的<strong>有类型的引用</strong>；未知字段、悬空引用、越界引用都是错误。一件事只写一处。</p>
+  <div class="fig">
+    <div class="scroll"><svg viewBox="0 0 880 570" role="img" aria-label="元模型元素的分组与引用关系">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+        <marker id="arg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="var(--gap)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+        <marker id="ara" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+        <filter id="wob" filterUnits="userSpaceOnUse" x="0" y="0" width="880" height="570"><feTurbulence type="fractalNoise" baseFrequency=".022" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="3.2"/></filter>
+      </defs>
+      <g class="sk">
+        <rect class="reg gn" x="14" y="36" width="262" height="520" rx="16"/>
+        <rect class="reg gv" x="304" y="36" width="304" height="396" rx="16"/>
+        <rect class="reg gp" x="636" y="36" width="230" height="396" rx="16"/>
+        <rect class="reg ge" x="304" y="456" width="304" height="100" rx="16"/>
+        <rect class="reg gg" x="636" y="456" width="230" height="100" rx="16"/>
+        <!-- edges -->
+        <path class="ed" d="M172 94c34-14 34 22 0 14"/>
+        <path class="ed" d="M96 184 118 128"/>
+        <path class="ed" d="M80 280V228"/>
+        <path class="ed" d="M104 224 188 280"/>
+        <path class="ed" d="M326 124C250 140 190 170 132 190"/>
+        <path class="ed" d="M376 130 428 208"/>
+        <path class="ed" d="M398 232C300 238 200 224 134 212"/>
+        <path class="ed" d="M472 210 512 130"/>
+        <path class="ed" d="M548 130V332"/>
+        <path class="ed" d="M480 252 516 330"/>
+        <path class="ed" d="M386 330 424 254"/>
+        <path class="ed d" d="M320 352C284 280 284 190 330 134"/>
+        <path class="ed" d="M698 120C640 140 560 190 500 218"/>
+        <path class="ed" d="M502 240H698"/>
+        <path class="ed" d="M698 338C620 310 560 280 496 252"/>
+        <path class="ed acc" d="M452 480V252"/>
+      </g>
+      <g class="gn"><text class="rl" x="30" y="60">名词 · 系统是什么</text></g>
+      <g class="gv"><text class="rl" x="320" y="60">动词 · 系统怎么变</text></g>
+      <g class="gp"><text class="rl" x="652" y="60">承诺 · 对外许了什么</text></g>
+      <g class="ge"><text class="rl" x="320" y="480">证据 · 怎么知道对</text></g>
+      <g class="gg"><text class="rl" x="652" y="480">治理 · 谁决定</text></g>
+      <!-- nodes -->
+      <g class="nd gn"><g transform="translate(120 100)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">模块</text><text class="b" y="13">module</text></g>
+        <g transform="translate(80 204)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">对象</text><text class="b" y="13">object</text></g>
+        <g transform="translate(80 300)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">关系</text><text class="b" y="13">link</text></g>
+        <g transform="translate(212 300)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">值类型</text><text class="b" y="13">value</text></g>
+        <g transform="translate(146 440)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">术语</text><text class="b" y="13">glossary</text></g></g>
+      <g class="nd gv"><g transform="translate(376 110)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">状态机</text><text class="b" y="13">machine</text></g>
+        <g transform="translate(550 110)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">规则</text><text class="b" y="13">rule</text></g>
+        <g transform="translate(450 232)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">动作</text><text class="b" y="13">action</text></g>
+        <g transform="translate(376 352)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">失败</text><text class="b" y="13">failure</text></g>
+        <g transform="translate(550 352)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">角色</text><text class="b" y="13">role</text></g></g>
+      <g class="nd gp"><g transform="translate(751 110)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">契约</text><text class="b" y="13">contract</text></g>
+        <g transform="translate(751 240)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">外部依赖</text><text class="b" y="13">dependency</text></g>
+        <g transform="translate(751 350)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">质量约束</text><text class="b" y="13">quality</text></g></g>
+      <g class="nd ge"><g transform="translate(452 504)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">验收例子</text><text class="b" y="13">example</text></g></g>
+      <g class="nd gg"><g transform="translate(751 504)"><rect x="-52" y="-20" width="104" height="40" rx="9"/><text class="a" y="-1">决定</text><text class="b" y="13">decision</text></g></g>
+      <!-- labels -->
+      <text class="lb" x="224" y="94">depends_on</text>
+      <text class="lb" x="104" y="160">module</text>
+      <text class="lb" x="80" y="256">from / to</text>
+      <text class="lb" x="168" y="256">props</text>
+      <text class="lb" x="236" y="156">object · field</text>
+      <text class="lb" x="418" y="168">transitions.by</text>
+      <text class="lb" x="318" y="229">on · creates · writes</text>
+      <text class="lb" x="502" y="168">requires</text>
+      <text class="lb" x="566" y="226">roles</text>
+      <text class="lb" x="520" y="296">actors</text>
+      <text class="lb" x="384" y="296">during</text>
+      <text class="lb" x="292" y="256">leaves</text>
+      <text class="lb" x="624" y="162">exposes</text>
+      <text class="lb" x="602" y="234">calls</text>
+      <text class="lb" x="604" y="306">target</text>
+      <text class="lb acc" x="452" y="400">when · verifies</text>
+      <text class="lb acc" x="452" y="418">starts_in · ends_in</text>
+      <text class="note-t" x="146" y="486">means → 任意元素</text>
+      <text class="note-t" x="751" y="538">任意元素的 pending → 它</text>
+      <text class="note-t" x="146" y="530">动作、对象都落在某个 module 里</text>
+    </svg></div>
+    <p class="cap swipe">图较宽，可左右滑动。</p>
+    <p class="cap">箭头是“引用”：谁在哪个字段里指向谁。顶层的 <code>scenario</code>（核心场景）用 <code>steps</code> 串起主干动作、用 <code>examples</code> 关联主干例子；下方构成闭环：对象由状态机描述，迁移由动作触发（只读/路由/编排动作还可经 <code>invokes</code> 串起下级动作），动作要满足规则、由角色发起、调用外部依赖（于是要有失败语义），被例子演练，例子验证规则。虚线：失败停留的状态。</p>
+  </div>
+  <p>图里没画全的引用，验证器照样逐条检查：引用存在，而且种类对。</p>
+  <div class="tw"><table>
+    <tr><th>组</th><th class="w">元素</th><th class="w">回答</th></tr>
+    <tr><td><span class="tag gt gs">场景</span></td><td class="w"><code>scenario</code> 核心场景（3–5 条核心用户旅程）</td><td class="w">为什么存在、主干怎么走</td></tr>
+    <tr><td><span class="tag gt gn">名词</span></td><td class="w"><code>glossary</code> 术语 · <code>value</code> 值类型 · <code>object</code> 对象 · <code>link</code> 关系 · <code>module</code> 模块</td><td class="w">系统是什么</td></tr>
+    <tr><td><span class="tag gt gv">动词</span></td><td class="w"><code>machine</code> 状态机 · <code>action</code> 动作（改状态 / 只读 / 路由 / 编排） · <code>rule</code> 规则 · <code>role</code> 角色 · <code>failure</code> 失败</td><td class="w">系统怎么变</td></tr>
+    <tr><td><span class="tag gt gp">承诺</span></td><td class="w"><code>contract</code> 契约 · <code>dependency</code> 外部依赖 · <code>quality</code> 质量约束</td><td class="w">对外承诺了什么（不可逆）</td></tr>
+    <tr><td><span class="tag gt ge">证据</span></td><td class="w"><code>example</code> 验收例子</td><td class="w">怎么知道它是对的</td></tr>
+    <tr><td><span class="tag gt gg">治理</span></td><td class="w"><code>decision</code> 决定（没选的就是待决问题）</td><td class="w">谁决定、还缺什么</td></tr>
+  </table></div>
+  <p class="note">项目的内核就是一份 <code>kernel.yaml</code>；<code>KERNEL.md</code> 只是它生成的视图，给人读，也给 AI 当上下文。所有图、表单和 <code>KERNEL.md</code> 都由同一份数据算出，永远一致。</p>
+
+  <h3 id="pair"><span class="k">2.4</span>配对：每个元素在代码里有另一半</h3>
+  <p>内核是一条链，代码是另一条。配不上，就是断链，检查器会报。</p>
+  <div class="tw"><table>
+    <tr><th>元素</th><th class="w">代码里的另一半</th><th class="w">断链时报什么</th></tr>
+    <tr><td>object · value</td><td class="w"><code>anchor</code> 指向唯一的类型定义</td><td class="w">别处又定义一次：重定义概念</td></tr>
+    <tr><td>machine</td><td class="w">枚举，加唯一能给状态字段赋值的写入区</td><td class="w">未声明的状态、绕过迁移</td></tr>
+    <tr><td>action</td><td class="w">唯一的入口函数</td><td class="w">找不到锚点：配对断裂</td></tr>
+    <tr><td>rule</td><td class="w"><code>enforced_by</code>：类型、数据库约束、断言、测试</td><td class="w">没有强制，或动作没调用断言：不变量未守住</td></tr>
+    <tr><td>dependency</td><td class="w"><code>port</code> 是唯一能用它的目录</td><td class="w">端口之外 import：依赖泄漏</td></tr>
+    <tr><td>module</td><td class="w">目录与 import 白名单</td><td class="w">越界依赖：边界</td></tr>
+    <tr><td>example</td><td class="w">验收目录里带编号的测试（<code>E3</code>）</td><td class="w">没有测试：内核缺口</td></tr>
+  </table></div>
+
+  <h3 id="closure"><span class="k">2.5</span>咬合与闭合：元规则</h3>
+  <p>引用把元素扣在一起，元规则让它们咬合。验证器逐条检查，不依赖任何模型。几条典型的：</p>
+  <ul>
+    <li>状态机的每条迁移由一个动作触发，且这个动作作用于该状态机的对象；每个状态可达，终止状态没有出口。</li>
+    <li>每个动作至少有一个成功的例子，例子的起止状态是这个动作真实的迁移。</li>
+    <li>每条规则有强制；每个外部调用写了失败语义；每个对外契约有唯一来源。</li>
+    <li>不可变的属性没有动作去改；跨模块的引用都守边界。</li>
+    <li>十三个维度每一个都要有元素，或声明“不适用”（附理由）、“待决”（附问题）。<strong>不允许默默跳过</strong>。</li>
+  </ul>
+  <p>“没想到”因此变成看得见的“待决”。</p>
+
+  <h3 id="levels"><span class="k">2.6</span>三级发现：各要求谁做什么</h3>
+  <div class="tw"><table>
+    <tr><th>级别</th><th class="w">含义</th><th class="w">谁来处理</th></tr>
+    <tr><td><span class="tag t-err">错误</span></td><td class="w">模型本身不合法：悬空引用、字段不对、维度被跳过。有错误的内核不能拿来检查代码，钩子保持安静</td><td class="w">起草者先修，AI 或人都可以</td></tr>
+    <tr><td><span class="tag t-gap">缺口</span></td><td class="w">模型合法但不完整：规则无强制、动作无例子、调用无失败语义。对齐检查报为“内核缺口”，<code>--strict</code> 与 CI 下失败</td><td class="w">只有人能补；AI 只能提议</td></tr>
+    <tr><td><span class="tag t-hint">提示</span></td><td class="w">值得一看：待决清单、冗余、术语冲突、元素超过八十个</td><td class="w">人择时看，不挡路</td></tr>
+  </table></div>
+  <p class="note">对齐检查里还有两级：<strong>违规</strong>（代码没对齐内核）交给 AI 当场修；<strong>需人审</strong>（内核文件被改动）交给人。</p>
+
+  <h3 id="dims"><span class="k">2.7</span>十三个维度：算出来的投影</h3>
+  <p>K1–K13 不是要手填的章节，而是元素的投影。工作台总览按它们逐项显示：已定、部分待决、待决、不适用、缺失。</p>
+  <div class="dims">
+    <div class="dg gn"><h4>名词</h4>
+      <div><b>K1</b>术语<span>term、def、not、avoid，glossary</span></div>
+      <div><b>K2</b>实体与数据<span>value、object、link</span></div>
+      <div><b>K3</b>边界<span>module</span></div></div>
+    <div class="dg gv"><h4>动词</h4>
+      <div><b>K4</b>状态与迁移<span>machine，action.triggers</span></div>
+      <div><b>K5</b>不变量<span>rule（不变量、前提）</span></div>
+      <div><b>K6</b>权限与归属<span>role、actors、authz 规则</span></div>
+      <div><b>K7</b>一致性与并发<span>atomic、幂等键、触发 mode</span></div>
+      <div><b>K8</b>失败语义<span>failure</span></div></div>
+    <div class="dg gp"><h4>承诺</h4>
+      <div><b>K9</b>对外契约<span>contract</span></div>
+      <div><b>K10</b>外部依赖<span>dependency、action.calls</span></div>
+      <div><b>K11</b>数据生命周期<span>persisted、lifecycle</span></div>
+      <div><b>K12</b>质量约束<span>quality、pii 标记</span></div></div>
+    <div class="dg ge"><h4>证据</h4>
+      <div><b>K13</b>验收例子<span>example</span></div></div>
+  </div>
+  <p class="note">K1–K3、K13 不能不适用；K4–K12 可以，但要写理由。每个维度没握住时都有典型症状，见 <code>references/kernel-anatomy.md</code>。</p>
+</section>
+
+<section class="part" id="plan">
+  <h2><span class="num">03 · 落地</span>用这套工具管住软件工程</h2>
+
+  <h3 id="loop"><span class="k">3.1</span>控制回路</h3>
+  <p>回路的要点：AI 改得了肉体，改不了内核；每写一处代码，一个不靠模型的检查器立刻给反馈；对不齐就退回去，反复对不齐就停下来找人。</p>
+  <div class="fig loop">
+    <svg class="only-w" viewBox="0 0 860 350" role="img" aria-label="控制回路">
+      <defs><filter id="wob2" filterUnits="userSpaceOnUse" x="0" y="0" width="860" height="350"><feTurbulence type="fractalNoise" baseFrequency=".02" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="1.3"/></filter></defs>
+      <g style="filter:url(#wob2)">
+        <path class="ed acc" d="M180 80H230"/><path class="ed" d="M400 80H450"/><path class="ed" d="M620 80H670"/>
+        <path class="ed red" d="M700 124V190H560V124"/>
+        <path class="ed red d" d="M650 190V250H630"/>
+        <path class="ed red" d="M810 124V320H150V124"/>
+        <path class="ed red" d="M535 272V320"/>
+      </g>
+      <g class="lp h" transform="translate(95 80)"><rect x="-85" y="-44" width="170" height="88" rx="12"/><text class="a" y="-8">人</text><text class="b" y="12">在工作台改</text><text class="b" y="28">kernel.yaml</text></g>
+      <g class="lp" transform="translate(315 80)"><rect x="-85" y="-44" width="170" height="88" rx="12"/><text class="a" y="-8">KERNEL.md</text><text class="b" y="12">kernel_model.py</text><text class="b" y="28">render 生成</text></g>
+      <g class="lp" transform="translate(535 80)"><rect x="-85" y="-44" width="170" height="88" rx="12"/><text class="a" y="-8">AI 写代码</text><text class="b" y="12">只动肉体</text><text class="b" y="28">改不了内核</text></g>
+      <g class="lp" transform="translate(755 80)"><rect x="-85" y="-44" width="170" height="88" rx="12"/><text class="a" y="-8">钩子 + 检查</text><text class="b" y="12">check_alignment</text><text class="b" y="28">编辑后·收工·提交</text></g>
+      <g class="lp f" transform="translate(535 250)"><rect x="-95" y="-26" width="190" height="52" rx="12"/><text class="a" y="-2">熔断</text><text class="b" y="16">连续两轮仍不对齐，停下</text></g>
+      <text class="lb s" x="205" y="68">读</text>
+      <text class="lb s" x="425" y="68">写</text>
+      <text class="lb s" x="645" y="68">即查</text>
+      <text class="lb s red" x="630" y="176">违规：退回 AI 修</text>
+      <text class="lb s red" x="740" y="236">两轮仍违规</text>
+      <text class="lb s red" x="330" y="312">内核缺口 / 熔断：交给人，改内核、补决定</text>
+    </svg>
+    <svg class="only-n" viewBox="0 0 380 560" role="img" aria-label="控制回路（竖排）">
+      <g>
+        <path class="ed acc" d="M190 66V96"/><path class="ed" d="M190 152V182"/><path class="ed" d="M190 238V268"/>
+        <path class="ed red" d="M290 294H340V210H290"/>
+        <path class="ed red d" d="M190 324V400"/>
+        <path class="ed red" d="M70 294H24V54H70"/>
+        <path class="ed red" d="M70 436H24V294"/>
+      </g>
+      <g class="lp h" transform="translate(190 36)"><rect x="-120" y="-30" width="240" height="60" rx="12"/><text class="a" y="-2">人 · 工作台</text><text class="b" y="16">改 kernel.yaml</text></g>
+      <g class="lp" transform="translate(190 124)"><rect x="-120" y="-28" width="240" height="56" rx="12"/><text class="a" y="-2">KERNEL.md</text><text class="b" y="16">由 kernel.yaml 生成</text></g>
+      <g class="lp" transform="translate(190 210)"><rect x="-120" y="-28" width="240" height="56" rx="12"/><text class="a" y="-2">AI 写代码</text><text class="b" y="16">只动肉体，改不了内核</text></g>
+      <g class="lp" transform="translate(190 296)"><rect x="-120" y="-28" width="240" height="56" rx="12"/><text class="a" y="-2">钩子 + check_alignment</text><text class="b" y="16">编辑后 · 收工 · 提交</text></g>
+      <g class="lp f" transform="translate(190 436)"><rect x="-120" y="-30" width="240" height="60" rx="12"/><text class="a" y="-2">熔断</text><text class="b" y="16">连续两轮仍不对齐，停下</text></g>
+      <text class="lb s" x="236" y="86">读</text><text class="lb s" x="236" y="172">写</text><text class="lb s" x="236" y="258">每改一处</text>
+      <text class="lb s red" x="358" y="252" transform="rotate(-90 358 252)">违规：退回 AI</text>
+      <text class="lb s red" x="234" y="366">两轮仍违规</text>
+      <text class="lb s red" x="8" y="190" transform="rotate(-90 8 190)">内核缺口 / 熔断：交给人</text>
+    </svg>
+    <p class="cap">橙色是回流：违规回到 AI，缺口和熔断回到人。</p>
+  </div>
+  <p>回路的五个环节读同一份 <code>kernel.yaml</code>：</p>
+  <ol>
+    <li><strong>guard</strong>：AI 要编辑前拦截。内核、检查脚本、钩子配置一律改不了，只能提议。</li>
+    <li><strong>单文件检查</strong>：AI 每改完一个文件，立刻报越界依赖、未声明状态、绕过迁移、术语漂移……AI 当场修。</li>
+    <li><strong>收工检查</strong>：AI 想结束时全量检查加改动检查，不对齐就让它继续。</li>
+    <li><strong>熔断</strong>：连续两轮仍不对齐就停下。问题多半在内核：模型不对，或缺一个决定。</li>
+    <li><strong>git 与 CI</strong>：同一个检查器的最后两道墙，对没有钩子的工具也有效。</li>
+  </ol>
+  <p class="note">支持 Claude Code、Codex、OpenCode、Antigravity、Gemini CLI、Cursor 风格钩子，以及 git 与 CI。钩子拦不住 shell 命令写文件，最后一道墙是 CI 加 CODEOWNERS。检查器只检查模型写到的东西，模型之外靠验收测试和人。</p>
+
+  <h3 id="owners"><span class="k">3.2</span>谁管哪些路径</h3>
+  <div class="tw"><table>
+    <tr><th>归属</th><th class="w">路径</th><th class="w">说明</th></tr>
+    <tr><td><span class="tag t-ok">只有人</span></td><td class="w"><code>kernel.yaml</code>、<code>KERNEL.md</code>、<code>kind: kernel</code> 的模块、<code>kernel.guard</code>、验收目录、<code>kind: kernel</code> 模块里的契约 <code>spec</code> 文件</td><td class="w">guard 从模型里算出，AI 改不了。树枝或共享件模块里的契约 spec 不锁，除非契约写了 <code>locked: true</code>（<code>locked: false</code> 则永不锁）</td></tr>
+    <tr><td><span class="tag t-ok">只有人</span></td><td class="w"><code>.kernel-map/bin/</code>、钩子配置</td><td class="w">检查器本身也不让 AI 动，它关不掉检查</td></tr>
+    <tr><td><span class="tag t-hint">人认结构</span></td><td class="w">模块的 <code>paths</code> 与 <code>depends_on</code></td><td class="w">边界变更要批准</td></tr>
+    <tr><td><span class="tag t-gap">AI</span></td><td class="w"><code>kind: branch</code> 模块内的实现、UI、胶水、适配器内部、单元测试</td><td class="w">肉体：对齐即可，脏了整块重生成；验收看行为，不审实现</td></tr>
+  </table></div>
+  <p class="note"><strong>检查器设置</strong>（<code>check</code>，不属于模型）：<code>check.ignore</code> 写一个路径或一组路径，按路径段匹配目录（<code>archive</code> 匹配 <code>archive/</code> 下的一切，不会误中 <code>archive2/</code>）；被忽略的文件跳过全部检查。<code>check.view: compact</code> 让生成的 <code>KERNEL.md</code> 用紧凑版：内核大了（<code>KERNEL.md</code> 超过 24 KB，超出 Antigravity 单个文件的读取上限）就该设它，或者把内核按子系统拆开。</p>
+
+  <h3 id="flows"><span class="k">3.3</span>三种工作流</h3>
+  <div class="flows">
+    <div class="card"><h4>新工程：先定内核</h4><ol>
+      <li>先写清 <code>purpose</code>、<code>non_goals</code>（刻意不做）和 3–5 条核心场景，以及和同类“平均项目”哪里不同。</li>
+      <li>从 <code>assets/kernel.template.yaml</code> 起步，顺着核心场景里的主干动作往外推（改状态 / 只读 / 路由 / 编排都支持）。</li>
+      <li>凭常见做法填的标 <code>default</code>，请人确认；不同的写成带 <code>deviates</code> 的决定。</li>
+      <li><code>validate</code> 无错误，<code>render --write</code> 生成视图。</li>
+      <li>人在工作台确认，<code>kernel.status</code> 改为 <code>confirmed</code>，装上回路。</li></ol></div>
+    <div class="card"><h4>接手失控的仓库</h4><ol>
+      <li><strong>盘点</strong>：<code>inventory.py</code> 只读，先找出 <code>README</code> / PRD 意图文档与代码线索。</li>
+      <li><strong>起草</strong>：先用文档锚定目的、<code>non_goals</code> 与核心场景，再用 <code>kernel_model.py draft</code> 填代码事实。</li>
+      <li><strong>意图对照</strong>：强制对照文档，把“代码多做、偏离初心”与“初心要求、代码没做”列为头号诊断。</li>
+      <li><strong>分诊与收拢决定</strong>：待决不超过十个，按影响排序（意图偏差排最前），每根树枝给分诊结论。</li>
+      <li>人在工作台逐个确认，再装回路。</li></ol></div>
+    <div class="card"><h4>日常</h4><ol>
+      <li>AI 改肉体，人不读实现。</li>
+      <li>回路自动对齐：违规当场退回，AI 自己修。</li>
+      <li>人只在决定处介入：内核缺口、待决问题、内核变更的审阅。</li>
+      <li>连续两轮仍不对齐，熔断；多半该改内核，而不是再补叶子。</li>
+      <li>仓库太乱时，先 <code>scope: changed</code> 只追究改动，逐步收紧。</li></ol></div>
+  </div>
+  <p class="note">从代码抽出的内核可能只是当初 AI 的默认选择。把它当作证据交给人裁决，而不是答案。</p>
+
+  <h3 id="cmds"><span class="k">3.4</span>命令速查</h3>
+  <div class="tw"><table>
+    <tr><th>命令</th><th class="w">用途</th></tr>
+    <tr><td><code>kernel_model.py validate</code></td><td class="w">验证内核，报错误、缺口、提示</td></tr>
+    <tr><td><code>kernel_model.py render --write</code></td><td class="w">由 <code>kernel.yaml</code> 生成 <code>KERNEL.md</code></td></tr>
+    <tr><td><code>kernel_model.py draft --inventory …</code></td><td class="w">由盘点结果起草内核</td></tr>
+    <tr><td><code>inventory.py &lt;仓库&gt;</code></td><td class="w">盘点现有仓库，只读</td></tr>
+    <tr><td><code>check_alignment.py --root . --base HEAD</code></td><td class="w">检查代码是否对齐；<code>--scope changed</code> 只看改动，<code>--strict</code> 缺口也失败</td></tr>
+    <tr><td><code>guard_kernel.py</code></td><td class="w">钩子里运行，保护人专属路径；不用手动执行</td></tr>
+    <tr><td><code>install_loop.py --agents … --git-hook --ci github</code></td><td class="w">一条命令装好钩子、git、CI，并把脚本复制到 <code>.kernel-map/bin/</code></td></tr>
+    <tr><td><code>kernel_studio.py --root .</code></td><td class="w">起本机工作台；<code>--readonly</code> 只读</td></tr>
+  </table></div>
+
+  <h3 id="multi"><span class="k">3.5</span>一个仓库多个系统</h3>
+  <p>一个仓库里有几个互相独立的系统时，不要把它们塞进一份内核，而是<b>一个系统一份内核，仓库根上放一张地图</b>。</p>
+  <div class="fig">
+    <svg viewBox="0 0 860 300" role="img" aria-label="系统地图：根上的地图、两个系统各自的内核，以及它们之间的契约">
+      <defs>
+        <marker id="mar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="var(--muted)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+        <marker id="marv" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="var(--verb)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker>
+      </defs>
+      <rect x="250" y="12" width="360" height="62" rx="10" fill="var(--gov-bg)" stroke="var(--line2)"/>
+      <text x="430" y="38" text-anchor="middle" font-size="14" font-weight="650" fill="var(--text)">地图：根上的 kernel.yaml</text>
+      <text x="430" y="58" text-anchor="middle" font-size="12" fill="var(--muted)" font-family="var(--mono)">systems: orders · billing　（不写元素）</text>
+      <path d="M340 74 L170 128" stroke="var(--line2)" stroke-width="1.4" stroke-dasharray="4 4" fill="none"/>
+      <path d="M520 74 L690 128" stroke="var(--line2)" stroke-width="1.4" stroke-dasharray="4 4" fill="none"/>
+      <rect x="40" y="128" width="260" height="120" rx="10" fill="var(--noun-bg)" stroke="var(--noun)"/>
+      <text x="170" y="154" text-anchor="middle" font-size="14" font-weight="650" fill="var(--text)">orders</text>
+      <text x="170" y="174" text-anchor="middle" font-size="12" fill="var(--muted)" font-family="var(--mono)">services/orders/kernel.yaml</text>
+      <text x="170" y="198" text-anchor="middle" font-size="12" fill="var(--text)">dependency.payment_gateway</text>
+      <text x="170" y="216" text-anchor="middle" font-size="11.5" fill="var(--muted)" font-family="var(--mono)">provided_by: billing.billing_api</text>
+      <text x="170" y="236" text-anchor="middle" font-size="11.5" fill="var(--muted)" font-family="var(--mono)">contract.payment_events_in · from</text>
+      <rect x="560" y="128" width="260" height="120" rx="10" fill="var(--noun-bg)" stroke="var(--noun)"/>
+      <text x="690" y="154" text-anchor="middle" font-size="14" font-weight="650" fill="var(--text)">billing</text>
+      <text x="690" y="174" text-anchor="middle" font-size="12" fill="var(--muted)" font-family="var(--mono)">services/billing/kernel.yaml</text>
+      <text x="690" y="198" text-anchor="middle" font-size="12" fill="var(--text)">contract.billing_api</text>
+      <text x="690" y="216" text-anchor="middle" font-size="12" fill="var(--text)">contract.payment_events</text>
+      <text x="690" y="236" text-anchor="middle" font-size="11.5" fill="var(--muted)" font-family="var(--mono)">exports: services/billing/client/</text>
+      <path d="M302 172 L556 172" stroke="var(--muted)" stroke-width="1.6" fill="none" marker-end="url(#mar)"/>
+      <text x="430" y="164" text-anchor="middle" font-size="11.5" fill="var(--muted)">调用 billing_api</text>
+      <path d="M556 214 L302 214" stroke="var(--verb)" stroke-width="1.6" stroke-dasharray="5 4" fill="none" marker-end="url(#marv)"/>
+      <text x="430" y="238" text-anchor="middle" font-size="11.5" fill="var(--verb)">事件 payment_events</text>
+      <text x="430" y="282" text-anchor="middle" font-size="12" fill="var(--faint)">各用各的数据库；越过边界只走契约，或 exports 里的已发布路径</text>
+    </svg>
+  </div>
+  <div class="tw"><table>
+    <tr><th>怎么做</th><th class="w">说明</th></tr>
+    <tr><td>拆还是不拆</td><td class="w">共用数据、对象或不变量：<b>一份内核</b>。数据各管各的、只经契约说话：<b>分开</b>。元素超过八十个，也该拆。</td></tr>
+    <tr><td>地图</td><td class="w">根上的 <code>kernel.yaml</code> 多一个 <code>systems</code>，只写 <code>kernel</code>、<code>systems</code>、<code>decision</code>、<code>log</code>、<code>check</code>。每个系统写 <code>def</code>、<code>path</code>，可选 <code>owner</code>、<code>exports</code>。</td></tr>
+    <tr><td>系统之间的联系</td><td class="w">写在子内核里：<code>dependency.provided_by: "billing.billing_api"</code> 是一次调用；<code>contract.from: "billing.payment_events"</code> 是收一个事件。地图上的箭头和契约表由它们算出来，不单独写。系统之间不共用数据库（db 契约不能被别的系统用）。</td></tr>
+    <tr><td>exports 与跨系统直接引用</td><td class="w"><code>exports</code> 是别的系统的代码可以直接 import 的路径（已发布的客户端、共享类型）。其余文件被别的系统直接 import，检查器报<b>跨系统直接引用</b>（违规）；不属于任何系统的代码报<b>系统外代码</b>。</td></tr>
+    <tr><td>钩子怎么分路</td><td class="w">钩子按文件路径找它属于哪个系统，用那个系统的内核检查；所有系统的内核文件都归人，guard 一并保护。命令照旧在仓库根运行。</td></tr>
+    <tr><td>在工作台里</td><td class="w">顶栏切换 <b>地图 · orders · billing</b>，徽标是错误或缺口数。系统地图页把系统画成方框，点一个方框就进它的内核；<code>provided_by</code> 和 <code>from</code> 是从别的系统的契约里选，点值就跳过去。</td></tr>
+  </table></div>
+</section>
+
+<section class="part" id="studio">
+  <h2><span class="num">04 · 工作台</span>在这里怎么做</h2>
+  <p>内核由人握住，但人不该手改几百行数据。工作台把模型画成图，点哪儿改哪儿，每次修改即时验证，所有图都是算出来的，不单独存。下面每个视图一句话，按钮直接带你过去。</p>
+  <div class="views">
+    <div class="vw"><div><h4>总览<i>overview</i></h4><p>第一眼先看系统目的、<code>non_goals</code> 和核心场景卡片，再看十三个维度的状态、错误和缺口的数量、经人确认的比例。</p></div><a class="open" href="/?view=overview" data-view="overview">打开此视图 →</a></div>
+    <div class="vw"><div><h4>系统上下文<i>context</i></h4><p>角色、各模块里的动作、契约和外部依赖：谁和系统打交道，系统又依赖谁。</p></div><a class="open" href="/?view=context" data-view="context">打开此视图 →</a></div>
+    <div class="vw"><div><h4>业务流程<i>flow</i></h4><p>泳道图：支持按核心场景一键聚焦高亮；展示谁执行哪个动作（改状态 / 只读 / 路由 / 编排与 <code>invokes</code> 调用链）、对象经过哪些状态，哪里自动触发、调用外部、怎样失败。</p></div><a class="open" href="/?view=flow" data-view="flow">打开此视图 →</a></div>
+    <div class="vw"><div><h4>模块边界<i>modules</i></h4><p>模块与依赖白名单。越界依赖和循环依赖从这里看。</p></div><a class="open" href="/?view=modules" data-view="modules">打开此视图 →</a></div>
+    <div class="vw"><div><h4>数据模型<i>data</i></h4><p>ER 图：对象、属性、基数、外键。确认数据长什么样。</p></div><a class="open" href="/?view=data" data-view="data">打开此视图 →</a></div>
+    <div class="vw"><div><h4>状态机<i>machines</i></h4><p>每台状态机的迁移图：状态、触发迁移的动作、不可达的状态。</p></div><a class="open" href="/?view=machines" data-view="machines">打开此视图 →</a></div>
+    <div class="vw"><div><h4>关系网<i>relations</i></h4><p>以任一元素为中心，看谁引用它、它引用谁。改之前先看影响面。</p></div><a class="open" href="/?view=relations" data-view="relations">打开此视图 →</a></div>
+    <div class="vw"><div><h4>元素清单<i>elements</i></h4><p>按种类列出全部元素。筛选、新建，逐个过一遍并“确认”，把推测和默认变成人的决定。</p></div><a class="open" href="/?view=elements" data-view="elements">打开此视图 →</a></div>
+    <div class="vw"><div><h4>决定<i>decisions</i></h4><p>待决问题看板：选项与后果，选定时写下理由。这是最该花时间的地方。</p></div><a class="open" href="/?view=decisions" data-view="decisions">打开此视图 →</a></div>
+    <div class="vw"><div><h4>代码对齐<i>check</i></h4><p>直接运行对齐检查：违规、需人审、内核缺口、提示，附位置和修法。</p></div><a class="open" href="/?view=check" data-view="check">打开此视图 →</a></div>
+    <div class="vw"><div><h4>文件与视图<i>source</i></h4><p>看 <code>kernel.yaml</code> 与生成的 <code>KERNEL.md</code>，确认保存后会写成什么。</p></div><a class="open" href="/?view=source" data-view="source">打开此视图 →</a></div>
+  </div>
+  <p class="note">图上的问题标记（✕ 错误、! 缺口、◇ 待决）点开就地处理；从节点圆点拖到另一个节点就连线（连不了的节点会变淡；动作和契约怎么连看契约的种类：入站事件由契约暴露动作，出站事件由动作发出，数据库契约只暴露对象）；删除被引用的元素时，对话框先列出每处要改的引用，“删除并移除这些引用”一步改完，也可以撤销；每一步可撤销，<code>Ctrl+S</code> 保存。需要给别人看而不让改，加 <code>--readonly</code>。</p>
+  <footer>kernel-map · 内核是人握住的模型，肉体是可以重长的实现。</footer>
+</section>
+</main>
+</div>
+<script>
+(function () {
+  var root = document.documentElement, embedded = window.parent !== window;
+  function theme(t) { if (t === "dark" || t === "light") root.setAttribute("data-theme", t); }
+  try {
+    var q = new URLSearchParams(location.search).get("theme");
+    if (q) theme(q); else { var s = localStorage.getItem("kernel-studio-theme"); if (s) theme(s); }
+  } catch (e) { /* ignore */ }
+  window.addEventListener("message", function (e) {
+    if (e.origin !== location.origin || !e.data || e.data.kernelGuide !== "theme") return;
+    theme(e.data.theme);
+  });
+  document.addEventListener("click", function (e) {
+    var a = e.target.closest && e.target.closest("a.open");
+    if (!a || !embedded) return;
+    e.preventDefault();
+    parent.postMessage({ kernelGuide: "nav", view: a.getAttribute("data-view") }, location.origin);
+  });
+  var links = [].slice.call(document.querySelectorAll("#toc a")), ids = links.map(function (a) { return a.getAttribute("href").slice(1); });
+  function spy() {
+    var cur = 0, y = window.innerHeight * .3;
+    ids.forEach(function (id, i) { var el = document.getElementById(id); if (el && el.getBoundingClientRect().top < y) cur = i; });
+    links.forEach(function (a, i) { a.classList.toggle("on", i === cur); });
+  }
+  window.addEventListener("scroll", spy, { passive: true }); spy();
+})();
+</script>
+</body>
+</html>

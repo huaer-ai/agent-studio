@@ -36,12 +36,13 @@ test('the central placeholders forward to a real CLI when there is one and other
     assert.deepEqual(SHIMMED_CLIS,['claude','codex']);
     installShims(root); // idempotent
     for(const name of SHIMMED_CLIS) {
-      const alone=spawnSync(join(shims,name),['--version'],{env:{PATH:`${shims}:/usr/bin:/bin`},encoding:'utf8'});
+      const empty=join(root,'empty');mkdirSync(empty,{recursive:true});
+      const alone=spawnSync(join(shims,name),['--version'],{env:{PATH:`${shims}:${empty}`},encoding:'utf8'});
       assert.equal(alone.status,127,'no real CLI: exit 127, which the plugins report as an unavailable model list');
       assert.match(alone.stderr,new RegExp(`${name} is not installed on the central machine`));
       const real=join(root,'real');mkdirSync(real,{recursive:true});
       writeFileSync(join(real,name),`#!/bin/sh\necho "real ${name} with $*"\n`);chmodSync(join(real,name),0o755);
-      const forwarded=spawnSync(join(shims,name),['app-server','--flag'],{env:{PATH:`${shims}:${real}:/usr/bin:/bin`},encoding:'utf8'});
+      const forwarded=spawnSync(join(shims,name),['app-server','--flag'],{env:{PATH:`${shims}:${real}:${empty}`},encoding:'utf8'});
       assert.equal(forwarded.status,0);
       assert.equal(forwarded.stdout.trim(),`real ${name} with app-server --flag`,'a placeholder never runs itself in a loop');
     }
@@ -148,7 +149,7 @@ test('an environment profile gives each backend CLI its endpoint and credentials
   await assert.rejects(dsh.rpc('credential.describe',{refs:['ANTHROPIC_API_KEY']}),error=>error.code==='agent-studio/invalid-credential-ref');
 
   const profile=await dsh.rpc('profile.create',{name:'team-endpoint',content});
-  assert.equal(profile.current_version,1);
+  assert.ok(profile.digest);
   const assigned=await dsh.rpc('host.profile',{host_id:registered.host_id,profile_id:profile.profile_id});
   assert.equal(assigned.profile_id,profile.profile_id);
   assert.equal((await dsh.rpc('host.get',{host_id:registered.host_id})).profile_id,profile.profile_id);
@@ -196,15 +197,14 @@ test('an environment profile gives each backend CLI its endpoint and credentials
   for(let attempt=0;attempt<10 && seen!==THIRD;attempt++) {seen=variable(await run('claude-code','claude'),'ANTHROPIC_AUTH_TOKEN');if(seen!==THIRD) await sleep(300);}
   assert.equal(seen,THIRD,'the next backend process got the value set in dsh\'s own settings');
 
-  // A new version only affects processes started afterwards, and the old one stays readable.
+  // Single-version in-place profile update (Q9=A) updates digest and applies immediately.
   const next=await dsh.rpc('profile.update',{profile_id:profile.profile_id,content:{backends:{...content.backends,claude:{...content.backends.claude,env:{...content.backends.claude.env,ANTHROPIC_MODEL:'next-model'}}}}});
-  assert.equal(next.current_version,2);
+  assert.notEqual(next.digest,profile.digest);
   assert.equal(variable(await run('claude-code','claude'),'ANTHROPIC_MODEL'),'next-model');
-  assert.equal((await dsh.rpc('profile.get',{profile_id:profile.profile_id,version:1})).content.backends.claude.env.ANTHROPIC_MODEL,'team-model');
-  assert.equal((await dsh.rpc('profile.update',{profile_id:profile.profile_id,content:next.content})).current_version,2,'the same content is not a new version');
+  assert.equal((await dsh.rpc('profile.update',{profile_id:profile.profile_id,content:next.content})).digest,next.digest,'the same content is a no-op');
 
   // No value anywhere Agent Studio keeps or returns.
-  const answers=JSON.stringify([await dsh.rpc('profile.list',{}),await dsh.rpc('host.list',{}),await dsh.rpc('workspace.list',{}),await dsh.rpc('profile.check',{profile_id:profile.profile_id}),await dsh.rpc('profile.versions',{profile_id:profile.profile_id})]);
+  const answers=JSON.stringify([await dsh.rpc('profile.list',{}),await dsh.rpc('host.list',{}),await dsh.rpc('workspace.list',{}),await dsh.rpc('profile.check',{profile_id:profile.profile_id})]);
   for(const value of [SECRET,SECOND,THIRD,CODEX_SECRET]) assert.equal(answers.includes(value),false,'not in an RPC answer');
   for(const name of readdirSync(join(state.root,'state')).filter(entry=>entry.includes('.sqlite'))) {
     for(const value of [SECRET,SECOND,THIRD,CODEX_SECRET]) assert.equal(readFileSync(join(state.root,'state',name)).includes(value),false,`not in ${name}`);

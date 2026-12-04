@@ -1,0 +1,260 @@
+// Package rpc implements the JSON-RPC 2.0 over NDJSON server for contract.daemon_rpc.
+package rpc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"runtime"
+	"sync"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+)
+
+// Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, and AgentRun Supervisor.
+type Server struct {
+	Gateway    *egress.Gateway
+	Syncer     *syncer.Syncer
+	Sandbox    *sandbox.Manager
+	Supervisor *runner.Supervisor
+}
+
+// ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions without killing AgentRuns (I11).
+func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error {
+	var writeMu sync.Mutex
+	send := func(v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		_, _ = w.Write(append(raw, '\n'))
+		writeMu.Unlock()
+	}
+
+	var subMu sync.Mutex
+	unsubs := make([]func(), 0)
+	defer func() {
+		subMu.Lock()
+		for _, fn := range unsubs {
+			fn()
+		}
+		subMu.Unlock()
+	}()
+	addUnsub := func(fn func()) {
+		if fn == nil {
+			return
+		}
+		subMu.Lock()
+		unsubs = append(unsubs, fn)
+		subMu.Unlock()
+	}
+
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req proto.Request
+		if err := json.Unmarshal(line, &req); err != nil {
+			send(proto.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &proto.RPCError{Code: -32700, Message: "parse error"}})
+			continue
+		}
+		result, rpcErr := s.dispatch(ctx, req, func(ev proto.AgentEvent) {
+			send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
+		}, addUnsub)
+		if len(req.ID) == 0 {
+			continue
+		}
+		resp := proto.Response{JSONRPC: "2.0", ID: req.ID}
+		if rpcErr != nil {
+			resp.Error = rpcErr
+		} else {
+			resp.Result = result
+		}
+		send(resp)
+	}
+	return sc.Err()
+}
+
+func (s *Server) dispatch(ctx context.Context, req proto.Request, emit func(proto.AgentEvent), addUnsub func(func())) (any, *proto.RPCError) {
+	switch req.Method {
+	case "daemon.info":
+		arch := runtime.GOOS + "/" + runtime.GOARCH
+		return proto.DaemonInfoResult{
+			Version:          proto.DaemonVersion,
+			ProtocolVersion:  proto.ProtocolVersion,
+			OS:               runtime.GOOS,
+			Arch:             arch,
+			PID:              os.Getpid(),
+			Docker:           s.Sandbox.Probe(ctx),
+			ManagedConfigDir: s.Syncer.ManagedDir(),
+			EgressSocket:     s.Gateway.Status().SocketPath,
+		}, nil
+
+	case "profile.sync":
+		var p proto.ProfileSyncParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		pluginsSynced, warnings, err := s.Syncer.Sync(p.ProfileID, p.Digest, p.Content)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
+		s.Gateway.UpdatePolicy(pol)
+		return proto.ProfileSyncResult{
+			Digest:           p.Digest,
+			ManagedDir:       s.Syncer.ManagedDir(),
+			EgressRulesCount: len(pol.Rules),
+			PluginsSynced:    pluginsSynced,
+			Warnings:         warnings,
+		}, nil
+
+	case "egress.status":
+		return s.Gateway.Status(), nil
+
+	case "sandbox.create":
+		var p proto.SandboxCreateParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Sandbox.Create(ctx, p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "sandbox.inspect":
+		var p proto.SandboxInspectParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Sandbox.Inspect(ctx, p.ContainerID)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "sandbox.list":
+		res, err := s.Sandbox.List(ctx)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "sandbox.remove":
+		var p proto.SandboxRemoveParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Sandbox.Remove(ctx, p.ContainerID, p.Force)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.start":
+		var p proto.AgentStartParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Supervisor.Start(p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.attach":
+		var p proto.AgentAttachParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, emit)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		addUnsub(unsub)
+		return res, nil
+
+	case "agent.input":
+		var p proto.AgentInputParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Supervisor.SendInput(p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.approve":
+		var p proto.AgentApproveParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Supervisor.Approve(p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.switch_model":
+		var p proto.AgentSwitchModelParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Supervisor.SwitchModel(p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.cancel":
+		var p proto.AgentCancelParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Supervisor.Cancel(p)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "agent.list":
+		var p proto.AgentListParams
+		if len(req.Params) > 0 {
+			if err := decodeParams(req.Params, &p); err != nil {
+				return nil, invalidParams(err)
+			}
+		}
+		return s.Supervisor.List(p.EnvID), nil
+
+	default:
+		return nil, &proto.RPCError{Code: -32601, Message: "method not found: " + req.Method}
+	}
+}
+
+func decodeParams(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 {
+		return errors.New("missing params")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func invalidParams(err error) *proto.RPCError {
+	return &proto.RPCError{Code: -32602, Message: err.Error()}
+}
+
+func internalErr(err error) *proto.RPCError {
+	return &proto.RPCError{Code: -32000, Message: err.Error()}
+}

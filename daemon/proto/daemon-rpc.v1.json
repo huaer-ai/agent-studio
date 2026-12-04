@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Studio Host Daemon RPC v1",
+  "description": "Canonical JSON-RPC 2.0 over NDJSON (stdio/SSH or UDS) contract between Central dsh Control Plane and Go Host Daemon.",
+  "protocol_version": "1.0.0",
+  "transport": {
+    "framing": "ndjson",
+    "modes": ["stdio", "unix_socket"],
+    "notifications": ["agent.event"]
+  },
+  "enums": {
+    "HostArch": ["linux/amd64", "linux/arm64"],
+    "AgentBackend": ["dsh", "claude-code", "codex", "agy", "opencode"],
+    "RunState": ["running", "completed", "interrupted", "failed"],
+    "EgressAction": ["upstream_proxy", "direct", "llm_gateway", "deny"],
+    "PluginSourceKind": ["github", "gitlab", "git", "npm", "marketplace"],
+    "EventKind": ["started", "stdout", "stderr", "assistant_delta", "tool_call", "tool_result", "approval_request", "approval_resolved", "model_switched", "native_session", "exited", "error"]
+  },
+  "methods": {
+    "daemon.info": {
+      "description": "Return static binary version, detected HostArch, Docker/Rootless capability, managed config root, and Egress Gateway UDS path.",
+      "params": {},
+      "result": {
+        "required": ["version", "protocol_version", "os", "arch", "pid", "docker", "managed_config_dir", "egress_socket"],
+        "properties": {
+          "version": { "type": "string" },
+          "protocol_version": { "type": "string" },
+          "os": { "type": "string" },
+          "arch": { "type": "string" },
+          "pid": { "type": "integer" },
+          "docker": {
+            "type": "object",
+            "properties": {
+              "available": { "type": "boolean" },
+              "rootless": { "type": "boolean" },
+              "server_version": { "type": "string" }
+            }
+          },
+          "managed_config_dir": { "type": "string" },
+          "egress_socket": { "type": "string" }
+        }
+      }
+    },
+    "profile.sync": {
+      "description": "Synchronize non-secret Profile assets (skills, mcp_servers, GitHub/GitLab/npm plugins) into isolated read-only host managed_config_dir and hot-reload in-memory Egress Gateway rules & credential injectors (I10, Q1=C). Secrets are NEVER written to disk.",
+      "params": {
+        "required": ["profile_id", "digest", "content"],
+        "properties": {
+          "profile_id": { "type": "string" },
+          "digest": { "type": "string" },
+          "content": { "type": "object" },
+          "resolved_secrets": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "result": {
+        "required": ["digest", "managed_dir", "egress_rules_count", "plugins_synced"],
+        "properties": {
+          "digest": { "type": "string" },
+          "managed_dir": { "type": "string" },
+          "egress_rules_count": { "type": "integer" },
+          "plugins_synced": { "type": "integer" },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "egress.status": {
+      "description": "Inspect live Egress Gateway UDS listener state and routing counters.",
+      "params": {},
+      "result": {
+        "required": ["socket_path", "listening", "rules_count", "denied_count", "proxied_count"],
+        "properties": {
+          "socket_path": { "type": "string" },
+          "listening": { "type": "boolean" },
+          "rules_count": { "type": "integer" },
+          "denied_count": { "type": "integer" },
+          "proxied_count": { "type": "integer" }
+        }
+      }
+    },
+    "sandbox.create": {
+      "description": "Create and start an isolated Docker sandbox with --network none, read-only managed_config_dir, persistent per-sandbox agent state dir, and container-external Egress Gateway UDS mount (I10).",
+      "params": {
+        "required": ["env_id", "workspace_root", "image"],
+        "properties": {
+          "env_id": { "type": "string" },
+          "name": { "type": "string" },
+          "workspace_root": { "type": "string" },
+          "image": { "type": "string" },
+          "cpus": { "type": "number" },
+          "memory_mb": { "type": "integer" },
+          "pids_limit": { "type": "integer" }
+        }
+      },
+      "result": {
+        "required": ["env_id", "container_id", "network_mode", "rootless", "egress_socket_mount", "agent_state_dir"]
+      }
+    },
+    "sandbox.inspect": {
+      "description": "Inspect live Docker container state for startup reconcile (Q3=B) and external destruction detection.",
+      "params": {
+        "required": ["container_id"],
+        "properties": { "container_id": { "type": "string" } }
+      },
+      "result": {
+        "required": ["exists", "running", "status", "container_id"]
+      }
+    },
+    "sandbox.list": {
+      "description": "List all Docker containers labeled agent-studio.managed=true for startup & explicit reconcileEnvironments (Q3=B, E12).",
+      "params": {},
+      "result": {
+        "required": ["containers"]
+      }
+    },
+    "sandbox.remove": {
+      "description": "Stop and remove a managed Docker sandbox container.",
+      "params": {
+        "required": ["container_id"],
+        "properties": {
+          "container_id": { "type": "string" },
+          "force": { "type": "boolean" }
+        }
+      },
+      "result": { "required": ["container_id", "removed"] }
+    },
+    "agent.start": {
+      "description": "Start a persistent managed AgentRun (5 backends) inside a host workspace or sandbox container; survives central disconnect (I11).",
+      "params": {
+        "required": ["run_id", "env_id", "backend", "workdir"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "env_id": { "type": "string" },
+          "backend": { "type": "string" },
+          "workdir": { "type": "string" },
+          "container_id": { "type": "string" },
+          "argv": { "type": "array", "items": { "type": "string" } },
+          "prompt": { "type": "string" },
+          "model": { "type": "string" },
+          "reasoning_effort": { "type": "string" },
+          "native_session_id": { "type": "string" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      },
+      "result": {
+        "required": ["run_id", "state", "backend", "last_seq"]
+      }
+    },
+    "agent.attach": {
+      "description": "Attach to a live or recently exited AgentRun and replay missed events with seq > last_seq (I11).",
+      "params": {
+        "required": ["run_id"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "last_seq": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "result": {
+        "required": ["run_id", "state", "last_seq", "truncated", "events"]
+      }
+    },
+    "agent.input": {
+      "description": "Send interactive input to a running AgentRun.",
+      "params": {
+        "required": ["run_id", "text"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "text": { "type": "string" },
+          "eof": { "type": "boolean" }
+        }
+      },
+      "result": { "required": ["run_id", "accepted"] }
+    },
+    "agent.approve": {
+      "description": "Resolve a pending approval request by approval_id (idempotent, never replays committed side effects).",
+      "params": {
+        "required": ["run_id", "approval_id", "decision"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "approval_id": { "type": "string" },
+          "decision": { "enum": ["allow", "deny"] },
+          "reason": { "type": "string" }
+        }
+      },
+      "result": { "required": ["run_id", "approval_id", "decision", "applied"] }
+    },
+    "agent.switch_model": {
+      "description": "Intra-backend live model switch for an active session/run (T3 Code style).",
+      "params": {
+        "required": ["run_id", "model"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "model": { "type": "string" },
+          "reasoning_effort": { "type": "string" }
+        }
+      },
+      "result": { "required": ["run_id", "backend", "model", "seq"] }
+    },
+    "agent.cancel": {
+      "description": "Cancel a running AgentRun cleanly.",
+      "params": {
+        "required": ["run_id"],
+        "properties": {
+          "run_id": { "type": "string" },
+          "force": { "type": "boolean" }
+        }
+      },
+      "result": { "required": ["run_id", "state"] }
+    },
+    "agent.list": {
+      "description": "List active and recently completed AgentRuns managed by this Host Daemon.",
+      "params": {
+        "properties": { "env_id": { "type": "string" } }
+      },
+      "result": { "required": ["runs"] }
+    }
+  }
+}

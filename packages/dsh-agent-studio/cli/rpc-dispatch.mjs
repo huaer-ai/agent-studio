@@ -1,0 +1,343 @@
+// Unified owner RPC method dispatcher shared by Web panel, CLI, MCP server, and Layer 2 studio_* orchestrator tools.
+import { randomUUID } from 'node:crypto';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
+import { switchSessionModel } from './orchestrator-tools.mjs';
+
+const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables'];
+
+function cliPaths(value) {
+  if (value === undefined) return undefined;
+  requireThat(
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      && Object.keys(value).every(key => ['claude', 'codex', 'agy', 'opencode'].includes(key)),
+    'invalid-executables',
+    'executables may only name claude, codex, agy, or opencode',
+  );
+  return value;
+}
+
+export function createRpcDispatcher({
+  ctx, store, hosts, workspaces, profiles, git, transfers,
+  daemons, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+}) {
+  const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+  const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
+  const withProfile = host => ({ ...host, profile_id: profiles.assigned(host.host_id) });
+
+  async function profileForSession(principal, session_id) {
+    const active = coordinator.activeForSession(principal, session_id);
+    if (!active) return undefined;
+    const ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === active.environment_id);
+    if (!ws) return undefined;
+    const pid = profiles.assigned(ws.host_id);
+    return pid ? profiles.get(principal, pid).content : undefined;
+  }
+
+  return async function dispatch(method, input, signal, principal) {
+    switch (method) {
+      case 'status':
+        fields(input, []);
+        return { version: '0.5', principal_id: principal, hosts: hosts.list(principal).length, workspaces: workspaces.list(principal).length, runs: coordinator.list(principal).length };
+
+      case 'host.register':
+        fields(input, HOST_REGISTER, ['name', 'alias']);
+        return hosts.register(principal, { name: input.name, alias: input.alias, tags: input.tags, node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+      case 'host.list':
+        fields(input, ['tags']);
+        return hosts.list(principal, { tags: input.tags }).map(withProfile);
+      case 'host.get':
+        fields(input, ['host_id'], ['host_id']);
+        return withProfile(hosts.get(principal, text(input.host_id, 'host_id')));
+      case 'host.select': {
+        fields(input, ['tags', 'require_docker']);
+        const selection = await hosts.rank(principal, { tags: input.tags, require_docker: input.require_docker === true });
+        store.audit(principal, 'host.select', selection.chosen ?? 'none', selection.chosen ? 'chosen' : selection.reason, {
+          tags: selection.tags,
+          candidates: selection.candidates.map(e => ({ host_id: e.host_id, score: e.score, workspaces: e.workspaces })),
+          excluded: selection.excluded.map(e => ({ host_id: e.host_id, reason: e.reason })),
+        });
+        return selection;
+      }
+      case 'host.profile': {
+        fields(input, ['host_id', 'profile_id'], ['host_id', 'profile_id']);
+        const hostId = text(input.host_id, 'host_id');
+        const res = await profiles.assign(principal, hostId, input.profile_id === null ? null : text(input.profile_id, 'profile_id'));
+        await syncBoundHosts([hostId], { reconnect: true });
+        return res;
+      }
+      case 'host.refresh':
+        fields(input, ['host_id', 'node', 'install_root', 'source', 'executables'], ['host_id']);
+        return hosts.refresh(principal, text(input.host_id, 'host_id'), { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
+      case 'host.browse':
+        fields(input, ['host_id', 'path', 'hidden'], ['host_id']);
+        return hosts.browse(principal, text(input.host_id, 'host_id'), { path: input.path === undefined ? undefined : text(input.path, 'path', 4096), hidden: input.hidden === true });
+      case 'host.tags':
+        fields(input, ['host_id', 'tags'], ['host_id', 'tags']);
+        return hosts.setTags(principal, text(input.host_id, 'host_id'), input.tags);
+      case 'host.remove': {
+        fields(input, ['host_id'], ['host_id']);
+        const host_id = text(input.host_id, 'host_id');
+        requireThat(workspaces.list(principal, { host_id, include_failed: true }).length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
+        await hosts.remove(principal, host_id);
+        profiles.dropHost(host_id);
+        return { host_id, removed: true };
+      }
+
+      case 'profile.list': fields(input, []); return profiles.list(principal);
+      case 'profile.get': fields(input, ['profile_id'], ['profile_id']); return profiles.get(principal, text(input.profile_id, 'profile_id'));
+      case 'profile.check': fields(input, ['profile_id'], ['profile_id']); return profiles.check(principal, text(input.profile_id, 'profile_id'));
+      case 'profile.create': fields(input, ['name', 'content'], ['name', 'content']); return profiles.create(principal, { name: input.name, content: input.content });
+      case 'profile.update':
+      case 'profile.apply': {
+        fields(input, ['profile_id', 'name', 'content'], method === 'profile.apply' ? ['name', 'content'] : ['profile_id', 'content']);
+        const result = method === 'profile.apply'
+          ? profiles.apply(principal, { name: input.name, content: input.content })
+          : profiles.update(principal, text(input.profile_id, 'profile_id'), { name: input.name, content: input.content });
+        if (result.hosts?.length > 0) await syncBoundHosts(result.hosts, { reconnect: true });
+        else await profiles.refreshAll();
+        return result;
+      }
+      case 'profile.export':
+        fields(input, ['profile_ids']);
+        requireThat(input.profile_ids === undefined || (Array.isArray(input.profile_ids) && input.profile_ids.length <= 100), 'invalid-input', 'profile_ids');
+        return profiles.exportDocument(principal, { profile_ids: input.profile_ids?.map(id => text(id, 'profile_id')) });
+      case 'profile.import': {
+        fields(input, ['document', 'dry_run'], ['document']);
+        const result = profiles.import(principal, input.document, { dryRun: input.dry_run === true });
+        if (!result.dry_run) {
+          const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
+          await syncBoundHosts(bound, { reconnect: true });
+        }
+        return result;
+      }
+      case 'profile.remove': fields(input, ['profile_id'], ['profile_id']); return profiles.remove(principal, text(input.profile_id, 'profile_id'));
+
+      case 'credential.describe': {
+        fields(input, ['refs'], ['refs']);
+        requireThat(Array.isArray(input.refs) && input.refs.length <= 50, 'invalid-input', 'refs');
+        const provider = getCredentialProvider(); requireThat(provider !== undefined, 'credentials-unavailable', 'no credential store is mounted');
+        const result = {};
+        for (const ref of input.refs) { const info = await provider.describe(credentialRef(ref)); result[ref] = { configured: info.configured === true, writable: info.writable === true }; }
+        return result;
+      }
+      case 'credential.set':
+      case 'credential.unset': {
+        fields(input, ['ref', 'value'], method === 'credential.set' ? ['ref', 'value'] : ['ref']);
+        const provider = getCredentialProvider(); requireThat(provider !== undefined, 'credentials-unavailable', 'no credential store is mounted');
+        const ref = credentialRef(input.ref);
+        if (method === 'credential.set') await provider.set(ref, credentialValue(input.value)); else await provider.unset(ref);
+        store.audit(principal, method, ref, 'done', {});
+        const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
+        await syncBoundHosts(bound, { reconnect: false });
+        return { ref, configured: method === 'credential.set' };
+      }
+
+      case 'workspace.create':
+        fields(input, ['host_id', 'root', 'name', 'kind', 'image'], ['host_id', 'root', 'name']);
+        return workspaces.create(principal, {
+          host_id: text(input.host_id, 'host_id'),
+          root: text(input.root, 'root', 4096),
+          name: text(input.name, 'name', 100),
+          ...(input.kind !== undefined ? { kind: input.kind } : {}),
+          ...(input.image !== undefined ? { image: text(input.image, 'image', 500) } : {}),
+        });
+      case 'workspace.reconcile': {
+        fields(input, []);
+        const rec = await workspaces.reconcile();
+        await rec.settled;
+        return { workspaces: rec.workspaces, tombstones: rec.tombstones, reconciled: rec.reconciled };
+      }
+      case 'workspace.list': fields(input, ['host_id', 'include_failed']); return workspaces.list(principal, { host_id: input.host_id, include_failed: input.include_failed === true });
+      case 'workspace.get': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      case 'workspace.reconnect': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.reconnect(principal, text(input.workspace_id, 'workspace_id'));
+      case 'workspace.remove': {
+        fields(input, ['workspace_id'], ['workspace_id']);
+        const wsId = text(input.workspace_id, 'workspace_id');
+        const anchor = workspaces.anyLiveRow(principal, wsId).anchor_path;
+        await workspaces.remove(principal, wsId);
+        git.forget(anchor);
+        transfers.forget(anchor, wsId);
+        return { workspace_id: wsId, removed: true };
+      }
+
+      // ---- Step 2/3: Go Host Daemon, Docker --network none Sandbox, Managed AgentRuns & Model Switching
+      case 'daemon.info': {
+        fields(input, ['host_id'], ['host_id']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        return client.info();
+      }
+      case 'daemon.sync_profile':
+        fields(input, ['host_id'], ['host_id']);
+        return daemons.syncHostProfile(text(input.host_id, 'host_id'));
+      case 'egress.status': {
+        fields(input, ['host_id'], ['host_id']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        return client.egressStatus();
+      }
+      case 'sandbox.create': {
+        fields(input, ['host_id', 'env_id', 'name', 'workspace_root', 'image', 'cpus', 'memory_mb', 'pids_limit'], ['host_id', 'env_id', 'workspace_root', 'image']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const created = await client.createSandbox({ env_id: input.env_id, name: input.name, workspace_root: input.workspace_root, image: input.image, cpus: input.cpus, memory_mb: input.memory_mb, pids_limit: input.pids_limit });
+        store.audit(principal, 'sandbox.create', input.env_id, 'ready', { host_id: input.host_id, container_id: created.container_id, rootless: created.rootless });
+        return created;
+      }
+      case 'sandbox.inspect': {
+        fields(input, ['host_id', 'container_id'], ['host_id', 'container_id']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        return client.inspectSandbox(text(input.container_id, 'container_id'));
+      }
+      case 'sandbox.list': {
+        fields(input, ['host_id'], ['host_id']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        return client.listSandboxes();
+      }
+      case 'sandbox.remove': {
+        fields(input, ['host_id', 'container_id', 'force'], ['host_id', 'container_id']);
+        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const res = await client.removeSandbox(text(input.container_id, 'container_id'), input.force !== false);
+        store.audit(principal, 'sandbox.remove', input.container_id, 'removed', { host_id: input.host_id });
+        return res;
+      }
+      case 'agent.dispatch':
+        fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
+        return coordinator.dispatchAgentRun(principal, input);
+      case 'agent.control':
+        fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
+        return coordinator.controlAgentRun(principal, input);
+      case 'agent.list':
+        fields(input, ['environment_id', 'session_id']);
+        return { runs: coordinator.list(principal, input) };
+      case 'agent.get':
+        fields(input, ['run_id'], ['run_id']);
+        return coordinator.get(principal, text(input.run_id, 'run_id'));
+      case 'session.switch_model':
+        fields(input, ['session_id', 'backend', 'model', 'reasoning_effort'], ['session_id', 'backend', 'model']);
+        return switchSessionModel(principal, input, { coordinator, store, profileForSession });
+
+      // ---- Git & File Data Plane
+      case 'git.status': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).status(signal);
+      case 'git.diff': fields(input, ['workspace_id', 'path', 'staged', 'untracked'], ['workspace_id', 'path']); return gitOf(principal, input).diff({ path: input.path, staged: input.staged === true, untracked: input.untracked === true }, signal);
+      case 'git.log': fields(input, ['workspace_id', 'limit', 'ref'], ['workspace_id']); return gitOf(principal, input).log({ limit: input.limit, ref: input.ref }, signal);
+      case 'git.branches': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).branches(signal);
+      case 'git.stage': case 'git.unstage': case 'git.discard': case 'git.commit': case 'git.switch': case 'git.init': {
+        fields(input, ['workspace_id', 'paths', 'confirm', 'message', 'amend', 'identity', 'branch', 'create'], ['workspace_id']);
+        const service = gitOf(principal, input), op = method.slice(4);
+        const result = op === 'stage' ? await service.stage(input.paths, signal)
+          : op === 'unstage' ? await service.unstage(input.paths, signal)
+          : op === 'discard' ? await service.discard({ paths: input.paths, confirm: input.confirm }, signal)
+          : op === 'commit' ? await service.commit({ message: input.message, amend: input.amend === true, identity: input.identity }, signal)
+          : op === 'switch' ? await service.switchBranch({ branch: input.branch, create: input.create === true }, signal)
+          : await service.init(signal);
+        store.audit(principal, method, input.workspace_id, 'done', { paths: Array.isArray(input.paths) ? input.paths.length : undefined, branch: input.branch, message_length: typeof input.message === 'string' ? input.message.length : undefined });
+        return result;
+      }
+      case 'file.list': fields(input, ['workspace_id', 'path'], ['workspace_id']); return transfers.for(workspaceOf(principal, input).anchor_path).list(input.path ?? '', signal);
+      case 'file.download': {
+        fields(input, ['workspace_id', 'path', 'offset', 'length', 'version'], ['workspace_id', 'path']);
+        const result = await transfers.for(workspaceOf(principal, input).anchor_path).download({ path: input.path, offset: input.offset, length: input.length, version: input.version }, signal);
+        if (!(input.offset > 0)) store.audit(principal, 'file.download', input.workspace_id, 'started', { path: String(input.path).slice(0, 200), size: result.size });
+        return result;
+      }
+      case 'file.upload.begin': {
+        fields(input, ['workspace_id', 'path', 'name', 'size', 'overwrite'], ['workspace_id', 'name', 'size']);
+        const workspace = workspaceOf(principal, input);
+        const started = await transfers.begin(principal, workspace.workspace_id, workspace.anchor_path, { path: input.path ?? '', name: input.name, size: input.size, overwrite: input.overwrite === true }, signal);
+        store.audit(principal, 'file.upload', workspace.workspace_id, 'started', { path: `${input.path ?? ''}/${String(input.name).slice(0, 200)}`, size: input.size, overwrite: input.overwrite === true });
+        return started;
+      }
+      case 'file.upload.chunk': fields(input, ['upload_id', 'offset', 'data'], ['upload_id', 'offset', 'data']); return transfers.chunk(principal, text(input.upload_id, 'upload_id'), { offset: input.offset, data: input.data });
+      case 'file.upload.commit': {
+        fields(input, ['upload_id'], ['upload_id']);
+        const result = await transfers.commit(principal, text(input.upload_id, 'upload_id'));
+        store.audit(principal, 'file.upload', text(input.upload_id, 'upload_id'), 'done', { size: result.size });
+        return result;
+      }
+      case 'file.upload.abort': fields(input, ['upload_id'], ['upload_id']); return transfers.abort(principal, text(input.upload_id, 'upload_id'));
+
+      // ---- Test-only diagnostics (never enabled in deployment)
+      case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool':
+      case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames':
+      case 'diag.watch.close': case 'diag.search':
+        return dispatchDiagnostic({ ctx, hosts, workspaces, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches });
+
+      default:
+        throw new StudioError('unknown-method');
+    }
+  };
+}
+
+async function dispatchDiagnostic({ ctx, hosts, workspaces, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches }) {
+  requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS === '1', 'unknown-method');
+  if (method === 'diag.session.create') {
+    fields(input, ['workspace_id'], ['workspace_id']);
+    const workspace = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+    const sessionId = randomUUID();
+    diagnosticSessions.set(sessionId, await ctx.agents.create({ sessionId, meta: { cwd: workspace.anchor_path } }));
+    await ctx.workspaceRegistry.get(workspace.dsh_workspace_id).attachSession(sessionId);
+    return { session_id: sessionId };
+  }
+  if (method === 'diag.session.close') {
+    fields(input, ['session_id'], ['session_id']);
+    await diagnosticSessions.get(input.session_id)?.dispose(); diagnosticSessions.delete(input.session_id);
+    return { closed: true };
+  }
+  if (method === 'diag.spawn') {
+    fields(input, ['cwd', 'argv', 'env'], ['cwd', 'argv']);
+    const handle = ctx.subprocess.spawn({ argv: input.argv, cwd: input.cwd, graceMs: 1000, env: input.env ?? {}, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } });
+    let stdout = ''; for await (const chunk of handle.stdout) stdout += chunk;
+    handle.stderr.resume();
+    return { stdout, exit_code: (await handle.done).exitCode };
+  }
+  if (method === 'diag.tool') {
+    fields(input, ['session_id', 'name', 'args'], ['session_id', 'name', 'args']);
+    const agent = ctx.agents.get(input.session_id); requireThat(agent !== undefined, 'session-not-live');
+    const batch = await agent.ctx.tools.execute({ agent, signal, calls: [{ type: 'tool-call', id: `diag-${randomUUID()}`, name: input.name, arguments: JSON.stringify(input.args) }] });
+    const { result } = batch.results[0];
+    return { is_error: result.isError === true, content: result.content, meta: result.meta ?? null, value: result.value ?? null };
+  }
+  if (method === 'diag.search') {
+    return [...hosts.environments.values()].map(environment => ({ key: environment.key, search: environment.search?.state ?? 'none' }));
+  }
+  if (method === 'diag.watch.open') {
+    fields(input, ['workspace_id', 'path'], ['workspace_id']);
+    const workspace = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+    const controller = new AbortController(), frames = [], watch_id = randomUUID();
+    const feed = ctx.workspaceFiles.changes({ sessionId: `diag-${watch_id}`, workspaceRoot: workspace.anchor_path }, input.path ?? '.', controller.signal);
+    void (async () => { try { for await (const frame of feed) frames.push(frame); } catch (error) { frames.push({ kind: 'error', message: String(error?.message ?? error) }); } })();
+    diagnosticWatches.set(watch_id, { controller, frames });
+    return { watch_id };
+  }
+  if (method === 'diag.watch.frames') { fields(input, ['watch_id'], ['watch_id']); return { frames: diagnosticWatches.get(input.watch_id)?.frames ?? [] }; }
+  if (method === 'diag.watch.close') {
+    fields(input, ['watch_id'], ['watch_id']);
+    diagnosticWatches.get(input.watch_id)?.controller.abort(); diagnosticWatches.delete(input.watch_id);
+    return { closed: true };
+  }
+  if (method === 'diag.preStep') {
+    fields(input, ['session_id'], ['session_id']);
+    const agent = ctx.agents.get(input.session_id); requireThat(agent !== undefined, 'session-not-live');
+    const [{ createUserMessage }, { scopeTarget }] = await loadPreStepModules();
+    const message = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } });
+    const decision = await ctx.agents.withInitiator(agent, () => ctx.waterfall(scopeTarget(agent, agent), 'agent/pre-step',
+      { agent, messages: [message], turn: 1, step: 1, signal, modelSelection: {} }, async () => ({ kind: 'enter', messages: [message] })));
+    return { kind: decision.kind, texts: (decision.messages ?? []).flatMap(entry => entry.content.filter(block => block.type === 'text').map(block => block.text)) };
+  }
+  if (method === 'diag.prompt') {
+    fields(input, ['session_id'], ['session_id']);
+    const agent = ctx.agents.get(input.session_id); requireThat(agent !== undefined, 'session-not-live');
+    const assembly = await agent.ctx.systemPrompt.assemble({ agent, signal });
+    return { text: [...assembly.sections, ...assembly.contexts].map(entry => `${entry.name}: ${entry.text}`).join('\n') };
+  }
+  if (method === 'diag.terminal') {
+    fields(input, ['session_id', 'action', 'terminal_id'], ['session_id', 'action']);
+    const agent = ctx.agents.get(input.session_id), controller = agent?.ctx.get('terminalController');
+    requireThat(controller !== undefined, 'terminal-unavailable');
+    if (input.action === 'shells') return (await controller.shells(agent, signal)).map(shell => ({ name: shell.name, path: shell.path }));
+    if (input.action === 'create') return controller.create(agent, { id: input.terminal_id, cols: 80, rows: 24 }, signal);
+    if (input.action === 'close') { await controller.close(agent, input.terminal_id); return { closed: true }; }
+    throw new StudioError('unknown-method');
+  }
+  fields(input, ['namespace', 'method', 'args'], ['namespace', 'method', 'args']);
+  return ctx.typertGateway.invoke({ namespace: input.namespace, method: input.method, args: input.args, peer: ctx.connection.browserPeer, signal });
+}
