@@ -73,7 +73,14 @@ type Manifest struct {
 // Sync atomically writes non-secret Profile assets into managedDir.
 // Resolved secrets are deliberately NOT accepted here so secrets can NEVER leak onto disk (I10).
 func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
-	if err := os.MkdirAll(s.managedDir, 0o750); err != nil {
+	dirMode := os.FileMode(0o700)
+	if os.Geteuid() == 0 {
+		dirMode = 0o750
+	}
+	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
+		return 0, nil, err
+	}
+	if err := os.Chmod(s.managedDir, dirMode); err != nil {
 		return 0, nil, err
 	}
 
@@ -167,7 +174,12 @@ func writeJSONAtomic(path string, value any) error {
 	}
 	raw = append(raw, '\n')
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o640); err != nil {
+		return err
+	}
+	// Explicitly chmod so restrictive umask (e.g. 0077) cannot strip group read in group-mapped mode.
+	if err := os.Chmod(tmp, 0o640); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

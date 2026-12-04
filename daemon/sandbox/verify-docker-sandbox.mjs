@@ -13,6 +13,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const RPC_CONTRACT = JSON.parse(readFileSync(new URL('../proto/daemon-rpc.v1.json', import.meta.url), 'utf8'));
+const [RUN_RUNNING, RUN_COMPLETED] = RPC_CONTRACT.enums.RunState;
+
 function connectDaemonUDS(sockPath) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(sockPath);
@@ -125,12 +128,30 @@ async function waitForFile(filePath, timeoutMs = 8000) {
   assert.ok(existsSync(filePath), `timed out waiting for ${filePath}`);
 }
 
+async function waitForBridgeReady(containerId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      await dockerExec(containerId, 'node', '-e', `
+        const s = require('node:net').createConnection({ host: '127.0.0.1', port: 18080, timeout: 500 });
+        s.on('connect', () => { s.destroy(); process.exit(0); });
+        s.on('error', () => process.exit(1));
+        s.on('timeout', () => { s.destroy(); process.exit(1); });
+      `);
+      return;
+    } catch (err) {
+      if (Date.now() >= deadline) throw new Error(`uds-bridge 127.0.0.1:18080 did not become ready: ${err.message}`);
+      await new Promise(r => setTimeout(r, 100));
+    }
+  }
+}
+
 async function waitForRunDone(client, runId, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
   let att;
   while (Date.now() < deadline) {
     att = await client.attachAgent(runId, 0);
-    if (att.state !== 'running') return att;
+    if (att.state !== RUN_RUNNING) return att;
     await new Promise(r => setTimeout(r, 100));
   }
   return att;
@@ -144,6 +165,8 @@ async function main() {
   const sockPath = join(work, 'daemon.sock');
   mkdirSync(projectDir, { recursive: true });
   writeFileSync(join(projectDir, 'sentinel.txt'), 'host-project-must-survive\n');
+  writeFileSync(join(projectDir, 'existing.txt'), 'before-edit\n', { mode: 0o644 });
+  chmodSync(join(projectDir, 'existing.txt'), 0o644);
 
   const observed = { llmAuth: null, mcpToken: null };
   const upstream = http.createServer((req, res) => {
@@ -227,9 +250,12 @@ async function main() {
     console.log(`[PASS] I10 managed_config_dir (${diskFiles.length} sanitized files, 0 secrets on disk)`);
 
     if (!noDocker && info.docker.available) {
-      // Rootless Docker and a root-owned daemon use a distinct sandbox UID with the host group.
-      // Only this disposable project is group-writable; normal rootful users need no permission changes.
-      if (info.docker.rootless || process.geteuid() === 0) chmodSync(projectDir, 0o770);
+      // Only a root-owned daemon on rootful Docker drops to a distinct UID (10001:<egid>).
+      // Neither Rootless Docker (0:0 -> host user) nor normal rootful non-root needs chmod on projectDir.
+      if (!info.docker.rootless && process.geteuid() === 0) {
+        chmodSync(projectDir, 0o770);
+        chmodSync(join(projectDir, 'existing.txt'), 0o664);
+      }
       const created = await client.createSandbox({
         env_id: 'deploy-e2e-1',
         name: 'deploy-e2e',
@@ -248,23 +274,43 @@ async function main() {
       console.log('[PASS] sandbox.list: labeled container discovered');
 
       const uid = await dockerExec(containerId, 'id', '-u');
-      assert.match(uid, /^[1-9]\d*$/, 'sandbox commands must run as a non-root user');
+      if (created.rootless) {
+        assert.equal(uid, '0', 'rootless sandbox maps container UID 0 to unprivileged host user');
+      } else {
+        assert.match(uid, /^[1-9]\d*$/, 'rootful sandbox commands must run as a non-root user');
+      }
+      const userInfo = JSON.parse(await dockerExec(containerId, 'node', '-e', 'console.log(JSON.stringify(require("node:os").userInfo()))'));
+      assert.ok(userInfo.username && userInfo.homedir === '/var/lib/agent-studio/state', `unexpected os.userInfo(): ${JSON.stringify(userInfo)}`);
+      const pyUser = await dockerExec(containerId, 'python3', '-c', 'import getpass; print(getpass.getuser())');
+      assert.equal(pyUser, userInfo.username, 'Python getpass.getuser() must match os.userInfo().username');
+
       const mounts = JSON.parse(await docker('inspect', '--format', '{{json .Mounts}}', containerId));
       for (const [path, writable] of [['/etc/agent-studio/managed', false], ['/run/agent-studio', false],
         ['/var/lib/agent-studio/state', true], ['/workspace', true]]) {
         assert.equal(mounts.find(m => m.Destination === path)?.RW, writable, `expected ${path} mounted ${writable ? 'rw' : 'ro'}`);
       }
-      // A rw mount is not sufficient: permissions must allow the actual sandbox user to write.
+      // Verify real in-container file ops: edit existing 0644 file, create nested subdir & 0600 files (cleaned by host rmSync),
+      // git status without dubious ownership, and read-only enforcement on /run/agent-studio & /etc/agent-studio/managed.
       await dockerExec(containerId, '/bin/sh', '-ec', `
         test "$AGENT_STUDIO_STATE_DIR" = /var/lib/agent-studio/state
-        probe=$(mktemp "$AGENT_STUDIO_STATE_DIR/verify-state.XXXXXX")
-        printf 'state-ok' > "$probe"
-        test "$(cat "$probe")" = state-ok
-        rm "$probe"
-        printf 'workspace-ok' > /workspace/verify-write.txt
+        mkdir -p "$AGENT_STUDIO_STATE_DIR/sub"
+        printf 'state-ok' > "$AGENT_STUDIO_STATE_DIR/sub/private-state"
+        chmod 600 "$AGENT_STUDIO_STATE_DIR/sub/private-state"
+        test "$(cat "$AGENT_STUDIO_STATE_DIR/sub/private-state")" = state-ok
+        printf 'after-edit\\n' > /workspace/existing.txt
+        mkdir -p /workspace/nested/sub
+        printf 'nested-ok' > /workspace/nested/sub/priv.txt
+        chmod 600 /workspace/nested/sub/priv.txt
+        git -C /workspace init -q && git -C /workspace status --porcelain >/dev/null
+        if ( : > /run/agent-studio/should-fail ) 2>/dev/null; then echo 'egress dir writable!' >&2; exit 2; fi
+        if ( : > /etc/agent-studio/managed/should-fail ) 2>/dev/null; then echo 'managed dir writable!' >&2; exit 2; fi
       `);
-      assert.equal(readFileSync(join(projectDir, 'verify-write.txt'), 'utf8'), 'workspace-ok');
-      console.log(`[PASS] sandbox uid=${uid}: read-only managed config/egress mounts, writable state/workspace`);
+      if (created.rootless) {
+        await dockerExec(containerId, '/bin/sh', '-ec', 'if ( : > /etc/should-fail ) 2>/dev/null; then echo "rootless rootfs writable!" >&2; exit 2; fi');
+      }
+      assert.equal(readFileSync(join(projectDir, 'existing.txt'), 'utf8'), 'after-edit\n');
+      assert.equal(readFileSync(join(projectDir, 'nested/sub/priv.txt'), 'utf8'), 'nested-ok');
+      console.log(`[PASS] sandbox uid=${uid} (${userInfo.username}): os.userInfo/getpass/git/0644 edit/nested 0600 + ro mounts verified`);
 
       // Assertion 1: Zero secrets in container env or mounted /etc/agent-studio/managed.
       const envDump = await dockerExec(containerId, '/bin/sh', '-ec', 'env && cat /etc/agent-studio/managed/*.json');
@@ -284,6 +330,9 @@ async function main() {
         assert.ok(netCheck.startsWith('BLOCKED:'), `expected --network none to block direct egress, got: ${netCheck}`);
         console.log(`[PASS] I10 physical isolation (--network none): ${host} ${netCheck}`);
       }
+
+      // Wait for PID 1 `uds-bridge` to listen on 127.0.0.1:18080 before issuing HTTP requests.
+      await waitForBridgeReady(containerId, 8000);
 
       // Assertion 3: Container uds-bridge -> host Egress Gateway injects real secrets & enforces default-deny.
       const llmCode = await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_llm/testllm/v1/models');
@@ -305,9 +354,9 @@ async function main() {
         container_id: containerId,
         argv: ['/bin/sh', '-c', 'cat /workspace/sentinel.txt && echo sandbox-run-ok'],
       });
-      assert.equal(started.state, 'running');
+      assert.equal(started.state, RUN_RUNNING);
       const attached = await waitForRunDone(client, 'deploy-container-run-1', 15000);
-      assert.equal(attached.state, 'completed', 'container AgentRun must finish');
+      assert.equal(attached.state, RUN_COMPLETED, 'container AgentRun must finish');
       let lastSeq = 0;
       for (const event of attached.events) {
         assert.ok(Number.isSafeInteger(event.seq) && event.seq > lastSeq, 'replayed seq must strictly increase');
@@ -354,7 +403,7 @@ async function main() {
       await client.startAgent({ run_id: runId, env_id: 'cli-probe', backend, workdir: work, argv: [path, '--version'] });
       const att = await waitForRunDone(client, runId, 10000);
       const ver = att.events.map(e => e.data?.text ?? '').join(' ').trim();
-      assert.equal(att.state, 'completed', `${backend} --version failed: ${ver}`);
+      assert.equal(att.state, RUN_COMPLETED, `${backend} --version failed: ${ver}`);
       detectedClis.push(`${backend}=${ver}`);
     }
     const coverage = detectedClis.length === 5 ? 'PASS' : detectedClis.length ? 'PARTIAL' : 'SKIP';

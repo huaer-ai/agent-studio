@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,10 +67,24 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	if !strings.Contains(joined, dir+"/managed:/etc/agent-studio/managed:ro") {
 		t.Fatalf("expected read-only managed mount, got: %s", joined)
 	}
-	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:ro") || !strings.Contains(joined, "--user 10001:0 ") {
-		t.Fatalf("expected read-only egress mount and non-root user with rootless-mapped group, got: %s", joined)
+	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:ro") || !strings.Contains(joined, "--user 0:0 ") {
+		t.Fatalf("expected read-only egress mount and rootless userns-mapped 0:0 identity, got: %s", joined)
 	}
-	for path, want := range map[string]os.FileMode{res.AgentStateDir: 0o770, filepath.Dir(res.AgentStateDir): 0o700} {
+	if !slices.Contains(runCall, "--read-only") || !strings.Contains(joined, "--tmpfs /tmp:rw,nosuid,nodev") {
+		t.Fatalf("expected rootless --read-only rootfs with /tmp tmpfs, got: %s", joined)
+	}
+	identityDir := filepath.Join(filepath.Dir(res.AgentStateDir), "identity")
+	if !strings.Contains(joined, identityDir+"/passwd:/etc/passwd:ro") || !strings.Contains(joined, identityDir+"/group:/etc/group:ro") {
+		t.Fatalf("expected synthesized read-only /etc/passwd and /etc/group mounts, got: %s", joined)
+	}
+	for path, want := range map[string]os.FileMode{
+		res.AgentStateDir:                   0o700,
+		filepath.Dir(res.AgentStateDir):     0o700,
+		dir + "/managed":                    0o700,
+		dir + "/egress":                     0o700,
+		filepath.Join(identityDir, "passwd"): 0o444,
+		filepath.Join(identityDir, "group"):  0o444,
+	} {
 		st, err := os.Stat(path)
 		if err != nil || st.Mode().Perm() != want {
 			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
@@ -92,20 +107,127 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	}
 }
 
-func TestBindIdentityNeverRunsAsRoot(t *testing.T) {
-	for _, tc := range []struct {
-		rootless bool
-		uid, gid int
-		user     string
-		mode     os.FileMode
-	}{
-		{false, 1234, 2345, "1234:2345", 0o700},
-		{false, 0, 0, "10001:0", 0o770},
-		{true, 1234, 2345, "10001:0", 0o770},
+func TestSandboxCreateRootfulAlignsHostIdentityAndFixesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	egressDir := filepath.Join(dir, "egress")
+	stateRoot := filepath.Join(dir, "state")
+	existingState := filepath.Join(stateRoot, "sandboxes", "ws-rf", "agent-state")
+	// Pre-create with overly broad / wrong modes to verify explicit Chmod overrides umask and pre-existing perms.
+	for _, p := range []string{managed, egressDir, existingState} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := &fakeRunner{
+		fn: func(args []string) (string, string, error) {
+			if args[0] == "info" {
+				return "29.4.3|[name=seccomp,profile=builtin]", "", nil
+			}
+			if args[0] == "run" {
+				return "cid-rootful\n", "", nil
+			}
+			return "", "unexpected", errors.New("unexpected")
+		},
+	}
+
+	mgr := NewManager(managed, egressDir, stateRoot, runner)
+	res, err := mgr.Create(context.Background(), proto.SandboxCreateParams{
+		EnvID:         "ws-rf",
+		WorkspaceRoot: "/srv/project",
+		Image:         "ghcr.io/org/agent-sandbox:latest",
+	})
+	if err != nil {
+		t.Fatalf("rootful Create failed: %v", err)
+	}
+	if res.Rootless {
+		t.Fatalf("expected rootless=false, got %+v", res)
+	}
+
+	wantUser, wantStateMode, wantSharedMode := bindIdentity(false, os.Geteuid(), os.Getegid())
+	runCall := runner.calls[1]
+	joined := strings.Join(runCall, " ")
+	if !strings.Contains(joined, "--user "+wantUser+" ") {
+		t.Fatalf("expected --user %s, got: %s", wantUser, joined)
+	}
+	if slices.Contains(runCall, "--read-only") {
+		t.Fatalf("rootful non-root container should not force --read-only: %s", joined)
+	}
+	if !strings.Contains(joined, "-e USER=agent") || !strings.Contains(joined, "-e LOGNAME=agent") {
+		t.Fatalf("expected USER/LOGNAME=agent env vars, got: %s", joined)
+	}
+
+	for path, want := range map[string]os.FileMode{
+		res.AgentStateDir: wantStateMode,
+		managed:           wantSharedMode,
+		egressDir:         wantSharedMode,
 	} {
-		user, mode := bindIdentity(tc.rootless, tc.uid, tc.gid)
-		if user != tc.user || mode != tc.mode {
-			t.Errorf("bindIdentity(%t, %d, %d) = %s, %o; want %s, %o", tc.rootless, tc.uid, tc.gid, user, mode, tc.user, tc.mode)
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != want {
+			t.Fatalf("expected %s mode %o after Create, got %v (%v)", path, want, st, err)
+		}
+	}
+
+	identityDir := filepath.Join(filepath.Dir(res.AgentStateDir), "identity")
+	passwdBytes, err := os.ReadFile(filepath.Join(identityDir, "passwd"))
+	if err != nil {
+		t.Fatalf("read synthesized passwd failed: %v", err)
+	}
+	wantUID, wantGID, _ := parseContainerUser(wantUser, false)
+	wantLine := fmt.Sprintf("agent:x:%d:%d:", wantUID, wantGID)
+	if !strings.Contains(string(passwdBytes), wantLine) {
+		t.Fatalf("synthesized passwd missing %q:\n%s", wantLine, string(passwdBytes))
+	}
+}
+
+func TestBindIdentityMapping(t *testing.T) {
+	for _, tc := range []struct {
+		rootless   bool
+		uid, gid   int
+		user       string
+		stateMode  os.FileMode
+		sharedMode os.FileMode
+	}{
+		{false, 1234, 2345, "1234:2345", 0o700, 0o700},
+		{false, 0, 0, "10001:0", 0o770, 0o750},
+		{true, 1234, 2345, "0:0", 0o700, 0o700},
+	} {
+		user, stateMode, sharedMode := bindIdentity(tc.rootless, tc.uid, tc.gid)
+		if user != tc.user || stateMode != tc.stateMode || sharedMode != tc.sharedMode {
+			t.Errorf("bindIdentity(%t, %d, %d) = (%s, %o, %o); want (%s, %o, %o)",
+				tc.rootless, tc.uid, tc.gid, user, stateMode, sharedMode, tc.user, tc.stateMode, tc.sharedMode)
+		}
+	}
+}
+
+func TestBuildCreateArgsValidatesUserParameter(t *testing.T) {
+	mgr := NewManager("/tmp/m", "/tmp/e", "/tmp/s", nil)
+	base := proto.SandboxCreateParams{EnvID: "ws-u", WorkspaceRoot: "/srv/proj", Image: "img:1"}
+
+	for _, tc := range []struct {
+		user     string
+		rootless bool
+		wantOK   bool
+	}{
+		{"", false, false},
+		{"root", false, false},
+		{"agent", false, false},
+		{"1000", false, false},
+		{"-1:1000", false, false},
+		{"0:0", false, false},
+		{"0:1000", false, false},
+		{"0:1000", true, false},
+		{"1000:1000", false, true},
+		{"10001:0", false, true},
+		{"0:0", true, true},
+	} {
+		_, err := mgr.BuildCreateArgs(base, "/tmp/s/sandboxes/ws-u/agent-state", tc.user, tc.rootless)
+		if (err == nil) != tc.wantOK {
+			t.Errorf("BuildCreateArgs(user=%q, rootless=%t) err=%v; wantOK=%t", tc.user, tc.rootless, err, tc.wantOK)
 		}
 	}
 }

@@ -60,7 +60,18 @@ func (g *Gateway) currentPolicy() *Policy {
 
 // Start binds the host-side Unix Domain Socket and begins serving proxy/gateway requests.
 func (g *Gateway) Start() error {
-	if err := os.MkdirAll(filepath.Dir(g.socketPath), 0o750); err != nil {
+	dirMode := os.FileMode(0o700)
+	sockMode := os.FileMode(0o600)
+	if os.Geteuid() == 0 {
+		// Root-owned daemon drops rootful containers to 10001:<egid>; allow group traversal/connect.
+		dirMode = 0o750
+		sockMode = 0o660
+	}
+	sockDir := filepath.Dir(g.socketPath)
+	if err := os.MkdirAll(sockDir, dirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(sockDir, dirMode); err != nil {
 		return err
 	}
 	_ = os.Remove(g.socketPath)
@@ -68,7 +79,7 @@ func (g *Gateway) Start() error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(g.socketPath, 0o660); err != nil {
+	if err := os.Chmod(g.socketPath, sockMode); err != nil {
 		_ = ln.Close()
 		return err
 	}
