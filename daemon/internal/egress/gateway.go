@@ -24,14 +24,17 @@ const GatewayHost = "agent-studio.egress"
 
 // Gateway runs strictly on the host over a Unix Domain Socket mounted into --network none containers (I10).
 type Gateway struct {
-	socketPath   string
-	mu           sync.RWMutex
-	policy       *Policy
-	listener     net.Listener
-	server       *http.Server
-	transport    *http.Transport
-	deniedCount  atomic.Int64
-	proxiedCount atomic.Int64
+	socketPath    string
+	mu            sync.RWMutex
+	policy        *Policy
+	listener      net.Listener
+	server        *http.Server
+	loopbackSrv   *http.Server
+	loopbackAddr  string
+	loopbackToken string
+	transport     *http.Transport
+	deniedCount   atomic.Int64
+	proxiedCount  atomic.Int64
 }
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
@@ -76,12 +79,18 @@ func (g *Gateway) Start() error {
 	g.listener = ln
 	g.server = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second}
 	g.mu.Unlock()
+	if err := g.startLoopback(); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(g.socketPath)
+		return err
+	}
 	go func() { _ = g.server.Serve(ln) }()
 	return nil
 }
 
 // Close shuts down the listener and removes the socket file.
 func (g *Gateway) Close(ctx context.Context) error {
+	g.closeLoopback(ctx)
 	g.mu.Lock()
 	srv := g.server
 	g.listener = nil
@@ -90,6 +99,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 	if srv != nil {
 		err = srv.Shutdown(ctx)
 	}
+	g.transport.CloseIdleConnections()
 	_ = os.Remove(g.socketPath)
 	return err
 }

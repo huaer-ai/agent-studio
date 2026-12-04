@@ -1,8 +1,10 @@
 // Regression tests for DshLlmBridgeAdapter: remote tool calls stay observational and never trigger local tools.execute.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { AgentBackend } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
+import { switchSessionModel } from './orchestrator-tools.mjs';
 
 describe('DshLlmBridgeAdapter remote tool call observation', () => {
   it('renders paired remote tool_call + tool_result as observational text and emits zero tool-call blocks', async () => {
@@ -63,5 +65,100 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\] ok/);
     assert.equal(chunks.at(-1)?.type, 'finish');
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+  });
+
+  it('transcribes Codex mcp_tool_call status=failed + error.message as failed (never ok) without emitting tool-call blocks', async () => {
+    const events = [
+      {
+        seq: 1,
+        kind: 'tool_call',
+        data: {
+          id: 'mcp-7',
+          name: 'mcp_tool_call',
+          input: { id: 'mcp-7', type: 'mcp_tool_call', server: 'github', tool: 'create_issue', status: 'in_progress' },
+        },
+      },
+      {
+        seq: 2,
+        kind: 'tool_result',
+        data: {
+          id: 'mcp-7',
+          type: 'mcp_tool_call',
+          server: 'github',
+          tool: 'create_issue',
+          status: 'failed',
+          error: { message: '403 Forbidden: missing repo scope' },
+        },
+      },
+      { seq: 3, kind: 'exited', data: { state: RunState.completed, exit_code: 0 } },
+    ];
+
+    const coordinator = {
+      async dispatchAgentRun() { return { run_id: 'run-obs-2', state: RunState.running }; },
+      subscribe() { return () => {}; },
+      async controlAgentRun() {
+        return {
+          run: { run_id: 'run-obs-2', state: RunState.completed, exit_code: 0, native_session_id: 'codex-1' },
+          events,
+        };
+      },
+      get() { return { run_id: 'run-obs-2', native_session_id: 'codex-1' }; },
+    };
+
+    const adapter = new DshLlmBridgeAdapter({
+      coordinator,
+      principal: 'owner-1',
+      modelsForBackend: () => [{ id: 'oz/gpt-5.4', name: 'oz/gpt-5.4' }],
+      resolveSessionEnv: () => ({ environment_id: 'ws-1' }),
+    });
+
+    const chunks = [];
+    const textParts = [];
+    for await (const chunk of adapter.stream({
+      provider: 'studio:codex',
+      model: 'oz/gpt-5.4',
+      sessionId: 'sess-codex',
+      messages: [{ role: 'user', content: 'open issue' }],
+    })) {
+      chunks.push(chunk);
+      if (chunk.type === 'text-delta') textParts.push(chunk.text);
+    }
+
+    assert.deepEqual(chunks.filter(c => c.type === 'tool-call-delta' || c.block?.type === 'tool-call'), []);
+    const rendered = textParts.join('');
+    assert.match(rendered, /\[remote tool call: mcp_tool_call \(mcp-7\)\]/);
+    assert.match(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(failed\)\] 403 Forbidden: missing repo scope/);
+    assert.doesNotMatch(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(ok\)\]/);
+  });
+
+  it('switchSessionModel returns fork_required instead of fake switched when switching providers on an active claude-code run', async () => {
+    let applyCalls = 0;
+    const audits = [];
+    const sessionDefaults = new Map();
+    const res = await switchSessionModel(
+      'owner-1',
+      { session_id: 'sess-1', backend: AgentBackend.claudeCode, model: 'z/claude-opus-4-6' },
+      {
+        coordinator: {
+          activeForSession: () => ({ id: 'run-1', backend: AgentBackend.claudeCode, model: 'a/claude-haiku-4-5' }),
+          applyModelSwitch: async () => { applyCalls += 1; return { seq: 9 }; },
+        },
+        store: { audit: (_p, _a, _r, outcome, details) => audits.push({ outcome, details }) },
+        profileForSession: () => ({
+          model_config: {
+            providers: {
+              a: { api: 'anthropic-messages', baseURL: 'https://a.example/v1', models: ['claude-haiku-4-5'] },
+              z: { api: 'anthropic-messages', baseURL: 'https://z.example/v1', models: ['claude-opus-4-6'] },
+            },
+          },
+        }),
+        sessionDefaults,
+      },
+    );
+    assert.equal(res.mode, 'fork_required');
+    assert.equal(res.reason, 'provider_changed');
+    assert.equal(applyCalls, 0);
+    assert.equal(sessionDefaults.size, 0);
+    assert.equal(audits[0]?.outcome, 'fork_required');
   });
 });

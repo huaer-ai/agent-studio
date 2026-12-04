@@ -104,12 +104,16 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	}
 }
 
-func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute string) *exec.Cmd {
-	merged := managedEnvForBackend(managedDir, backend, p.ContainerID != "", selectedRoute)
+func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute string, hostGW HostGatewayFunc) (*exec.Cmd, error) {
+	inContainer := p.ContainerID != ""
+	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, hostGW, p.Env)
+	if err != nil {
+		return nil, err
+	}
 	for k, v := range p.Env {
 		merged[k] = v
 	}
-	if p.ContainerID != "" {
+	if inContainer {
 		args := []string{"exec", "-i"}
 		if p.Workdir != "" {
 			args = append(args, "-w", p.Workdir)
@@ -124,167 +128,85 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, argv...)
-		return exec.CommandContext(ctx, "docker", args...)
+		return exec.CommandContext(ctx, "docker", args...), nil
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
 	if len(merged) > 0 {
-		env := append([]string{}, os.Environ()...)
-		for k, v := range merged {
-			env = append(env, k+"="+v)
+		base := os.Environ()
+		env := make([]string, 0, len(base)+len(merged))
+		for _, kv := range base {
+			k, _, _ := strings.Cut(kv, "=")
+			if _, overridden := merged[k]; !overridden {
+				env = append(env, kv)
+			}
+		}
+		keys := make([]string, 0, len(merged))
+		for k := range merged {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+merged[k])
 		}
 		cmd.Env = env
 	}
-	return cmd
+	return cmd, nil
 }
 
-type managedManifestEnv struct {
-	Env map[string]string `json:"env"`
-}
-
-type managedModelEntry struct {
-	API               string `json:"api"`
-	BaseURL           string `json:"baseURL"`
-	PlaceholderAPIKey string `json:"placeholderApiKey"`
-	Models            []any  `json:"models,omitempty"`
-}
-
-func loadManagedModels(managedDir string) map[string]managedModelEntry {
-	if managedDir == "" {
-		return nil
-	}
-	raw, err := os.ReadFile(filepath.Join(managedDir, "models.json"))
-	if err != nil {
-		return nil
-	}
-	var models map[string]managedModelEntry
-	if json.Unmarshal(raw, &models) != nil {
-		return nil
-	}
-	return models
-}
-
-func modelEntryHasID(models []any, want string) bool {
-	for _, item := range models {
-		switch v := item.(type) {
-		case string:
-			if v == want {
-				return true
-			}
-		case map[string]any:
-			if id, ok := v["id"].(string); ok && id == want {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func backendCompatibleAPI(backend proto.BackendName, api string) bool {
-	switch backend {
-	case proto.BackendClaudeCode:
-		return api == "anthropic-messages"
-	case proto.BackendCodex:
-		return api == "openai-responses" || api == "openai-completions"
-	default:
-		return true
-	}
-}
-
-// selectModelRoute maps a selected "<route>/<model>" or bare "<model>" against managedDir/models.json
-// so requests always target the chosen provider route rather than the alphabetically first one.
-func selectModelRoute(managedDir string, backend proto.BackendName, rawModel string) (selectedRoute, upstreamModel string, err error) {
-	if rawModel == "" {
-		return "", "", nil
-	}
-	models := loadManagedModels(managedDir)
-	if len(models) == 0 {
-		return "", rawModel, nil
-	}
-	if route, bare, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route != "" {
-		if entry, ok := models[route]; ok {
-			if bare == "" {
-				return "", "", fmt.Errorf("empty model id for provider route %q", route)
-			}
-			if !backendCompatibleAPI(backend, entry.API) {
-				return "", "", fmt.Errorf("provider %q (%s) is incompatible with backend %s", route, entry.API, backend)
-			}
-			if backend == proto.BackendOpencode {
-				return route, rawModel, nil
-			}
-			return route, bare, nil
-		}
-	}
-	names := make([]string, 0, len(models))
-	for k := range models {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	for _, k := range names {
-		if backendCompatibleAPI(backend, models[k].API) && modelEntryHasID(models[k].Models, rawModel) {
-			if backend == proto.BackendOpencode {
-				return k, k + "/" + rawModel, nil
-			}
-			return k, rawModel, nil
-		}
-	}
-	if route, _, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route != "" {
-		return "", "", fmt.Errorf("unknown model provider route %q", route)
-	}
-	return "", rawModel, nil
-}
-
-func applyModelRouteEnv(out map[string]string, entry managedModelEntry, overwrite bool) {
-	key := entry.PlaceholderAPIKey
-	if key == "" {
-		key = "agent-studio-egress-managed"
-	}
-	switch entry.API {
-	case "anthropic-messages":
-		if _, ok := out["ANTHROPIC_BASE_URL"]; overwrite || !ok {
-			out["ANTHROPIC_BASE_URL"] = entry.BaseURL
-			out["ANTHROPIC_API_KEY"] = key
-		}
-	case "openai-responses", "openai-completions":
-		if _, ok := out["OPENAI_BASE_URL"]; overwrite || !ok {
-			out["OPENAI_BASE_URL"] = entry.BaseURL
-			out["OPENAI_API_KEY"] = key
-		}
-	case "google-generative-ai":
-		if _, ok := out["GEMINI_API_BASE_URL"]; overwrite || !ok {
-			out["GEMINI_API_BASE_URL"] = entry.BaseURL
-			out["GEMINI_API_KEY"] = key
-		}
-	}
-}
-
-func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute string) map[string]string {
+func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
 	out := make(map[string]string)
 	if managedDir == "" {
-		return out
+		return out, nil
 	}
 	root := managedDir
 	if inContainer {
 		root = "/etc/agent-studio/managed"
 	}
-	if raw, err := os.ReadFile(filepath.Join(managedDir, "manifest.json")); err == nil {
-		var mf managedManifestEnv
-		if json.Unmarshal(raw, &mf) == nil {
-			for k, v := range mf.Env {
-				out[k] = v
-			}
-		}
+	mf := loadManagedManifest(managedDir)
+	for k, v := range mf.Env {
+		out[k] = v
 	}
+	models := loadManagedModels(managedDir)
 	if !inContainer {
 		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
-		return out
+		if selectedRoute != "" {
+			if entry, ok := models[selectedRoute]; ok && !hasExplicitProtocolBaseURL(explicitEnv, entry.API) {
+				var baseURL, token string
+				if hostGW != nil {
+					baseURL, token = hostGW()
+				}
+				if baseURL == "" {
+					return nil, fmt.Errorf("host-route-unavailable: bare-host execution cannot reach provider route %q without an active host egress loopback gateway", selectedRoute)
+				}
+				hostEntry := entry
+				hostEntry.BaseURL = strings.TrimRight(baseURL, "/") + "/_llm/" + selectedRoute
+				if token != "" {
+					hostEntry.PlaceholderAPIKey = token
+				}
+				applyModelRouteEnv(out, hostEntry, true)
+				if backend == proto.BackendOpencode {
+					if cfg, err := json.Marshal(map[string]any{
+						"provider": map[string]any{
+							selectedRoute: map[string]any{
+								"api":     hostEntry.API,
+								"options": map[string]any{"baseURL": hostEntry.BaseURL, "apiKey": hostEntry.PlaceholderAPIKey},
+							},
+						},
+					}); err == nil {
+						out["OPENCODE_CONFIG_CONTENT"] = string(cfg)
+					}
+				}
+			}
+		}
+		return out, nil
 	}
 	if _, err := os.Stat(filepath.Join(managedDir, "gitconfig")); err == nil {
 		out["GIT_CONFIG_GLOBAL"] = root + "/gitconfig"
 	}
-	if models := loadManagedModels(managedDir); len(models) > 0 {
+	if len(models) > 0 {
 		if selectedRoute != "" {
 			if entry, ok := models[selectedRoute]; ok {
 				applyModelRouteEnv(out, entry, true)
@@ -305,7 +227,7 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 	case proto.BackendClaudeCode:
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
 	}
-	return out
+	return out, nil
 }
 
 func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) {

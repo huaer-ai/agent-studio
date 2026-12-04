@@ -66,10 +66,35 @@ function summarizePayload(value, maxLen = 400) {
   return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
 }
 
+const FAILED_TOOL_STATUSES = new Set(['failed', 'error', 'denied', 'cancelled', 'canceled', 'aborted', 'timed_out', 'timeout']);
+
+function toolResultStatus(data) {
+  if (!data || typeof data !== 'object') return 'ok';
+  if (data.is_error === true) return 'error';
+  if (typeof data.status === 'string') {
+    const norm = data.status.trim().toLowerCase();
+    if (FAILED_TOOL_STATUSES.has(norm)) return norm;
+  }
+  if (data.error) return 'error';
+  if (typeof data.exit_code === 'number' && data.exit_code !== 0) return `exit=${data.exit_code}`;
+  return 'ok';
+}
+
 function extractToolResultText(data) {
   if (!data || typeof data !== 'object') return summarizePayload(data);
-  if (Array.isArray(data.content)) {
-    const parts = data.content
+  if (data.error) {
+    if (typeof data.error === 'string') return summarizePayload(data.error);
+    if (typeof data.error === 'object') {
+      const msg = data.error.message ?? data.error.error;
+      if (typeof msg === 'string' && msg) return summarizePayload(msg);
+      return summarizePayload(data.error);
+    }
+  }
+  const contentBlocks = Array.isArray(data.content)
+    ? data.content
+    : (Array.isArray(data.result?.content) ? data.result.content : null);
+  if (contentBlocks) {
+    const parts = contentBlocks
       .map(part => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : summarizePayload(part, 200))))
       .filter(Boolean);
     if (parts.length > 0) return summarizePayload(parts.join(' '));
@@ -248,9 +273,7 @@ export class DshLlmBridgeAdapter {
       } else if (ev.kind === 'tool_result') {
         const id = String(ev.data?.tool_use_id ?? ev.data?.tool_call_id ?? ev.data?.id ?? `tr-${ev.seq}`);
         const name = observedTools.get(id) ?? String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
-        const status = ev.data?.is_error
-          ? 'error'
-          : (typeof ev.data?.exit_code === 'number' && ev.data.exit_code !== 0 ? `exit=${ev.data.exit_code}` : 'ok');
+        const status = toolResultStatus(ev.data);
         const summary = extractToolResultText(ev.data);
         emitText(`\n[remote tool result: ${name} (${id}) (${status})] ${summary}\n`);
       } else if (ev.kind === 'exited') {

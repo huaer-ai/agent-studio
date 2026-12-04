@@ -7,12 +7,7 @@ import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
 // Permanent errors that never self-heal with backoff retries.
-const PERMANENT_RETRY_STOP = new Set([
-  'host-identity-changed',
-  'container-destroyed-externally',
-  'ssh-auth-failed',
-  'ssh-host-key-failed',
-]);
+const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'ssh-auth-failed', 'ssh-host-key-failed']);
 
 export const folderName = name => {
   const safe = String(name).replace(/[\/\\\u0000-\u001f]/g, '_').trim();
@@ -42,19 +37,11 @@ function view(row, state) {
 
 const DEFAULT_SANDBOX_IMAGE = 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest';
 const AMBIGUOUS_DAEMON_ERRORS = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-unreachable']);
+const REMOVE_PENDING_CODE = 'remove-result-unknown';
 
 export class WorkspaceProvider {
   constructor({ store, hosts, router, registry, anchorsRoot, retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, timers = { set: setTimeout, clear: clearTimeout } }) {
-    this.profiles = profiles;
-    this.daemons = daemons;
-    this.store = store;
-    this.hosts = hosts;
-    this.router = router;
-    this.registry = registry;
-    this.anchorsRoot = anchorsRoot;
-    this.retry = retry;
-    this.watch = watch;
-    this.timers = timers;
+    Object.assign(this, { store, hosts, router, registry, anchorsRoot, retry, watch, profiles, daemons, timers });
     this.state = new Map();
     this.connecting = new Map();
     this.attempts = new Map();
@@ -161,18 +148,22 @@ export class WorkspaceProvider {
       const code = error.code ?? 'workspace-create-failed';
       // F4 / Q3=B: if daemon communication dropped mid-container-create, persist `unknown` so reconcile converges without duplicating containers.
       const ambiguous = creatingContainer && AMBIGUOUS_DAEMON_ERRORS.has(code);
+      let cleanupFailed = false;
       if (containerId && daemonClient && !ambiguous) {
         try { await daemonClient.removeSandbox(containerId, true); } catch (cleanupError) {
+          cleanupFailed = true;
           this.store.audit(principal, 'workspace.sandbox_cleanup', workspace_id, 'error', { container_id: containerId, message: cleanupError?.message ?? String(cleanupError) });
         }
       }
       await this.close(workspace_id);
-      this.router.unbindWorkspace(anchor);
+      if (cleanupFailed) this.router.suspendWorkspace(anchor, REMOVE_PENDING_CODE);
+      else this.router.unbindWorkspace(anchor);
       await rm(this.anchorHome(anchor), { recursive: true, force: true });
-      const nextState = ambiguous ? EnvironmentState.unknown : EnvironmentState.failed;
+      const nextState = (ambiguous || cleanupFailed) ? EnvironmentState.unknown : EnvironmentState.failed;
+      const nextCode = cleanupFailed ? REMOVE_PENDING_CODE : code;
       this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
-        .run(nextState, code, now(), workspace_id);
-      this.store.audit(principal, 'workspace.create', workspace_id, nextState, { code });
+        .run(nextState, nextCode, now(), workspace_id);
+      this.store.audit(principal, 'workspace.create', workspace_id, nextState, { code: nextCode });
       throw error;
     }
     return this.get(principal, workspace_id);
@@ -188,7 +179,7 @@ export class WorkspaceProvider {
 
   async openAndBind(workspace_id) {
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(workspace_id);
-    requireThat(row && row.state !== EnvironmentState.removed, 'workspace-not-found');
+    requireThat(row && row.state !== EnvironmentState.removed && row.error_code !== REMOVE_PENDING_CODE, 'workspace-not-found');
     this.setConnection(workspace_id, ChannelState.connecting);
     this.router.suspendWorkspace(row.anchor_path, 'environment-connecting');
     let environment;
@@ -341,6 +332,12 @@ export class WorkspaceProvider {
       'SELECT * FROM workspaces WHERE kind=? AND state IN (?,?,?)',
     ).all(EnvironmentKind.sandbox, EnvironmentState.unknown, EnvironmentState.creating, EnvironmentState.failed)
       .filter(r => !filterHostId || r.host_id === filterHostId);
+    for (const row of pendingSandboxes) {
+      if (row.state === EnvironmentState.unknown && row.error_code === REMOVE_PENDING_CODE) {
+        this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE);
+        this.setConnection(row.workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
+      }
+    }
     if (pendingSandboxes.length > 0 && this.daemons) {
       const byHost = new Map();
       for (const row of pendingSandboxes) {
@@ -361,7 +358,13 @@ export class WorkspaceProvider {
         const byEnv = new Map((listed.containers ?? []).map(c => [c.env_id, c]));
         for (const row of list) {
           const match = byEnv.get(row.workspace_id);
-          if (match) {
+          const removePending = row.state === EnvironmentState.unknown && row.error_code === REMOVE_PENDING_CODE;
+          if (removePending) {
+            if (!match) {
+              await this.#finalizeRemoved(row.principal_id, row);
+              reconciled += 1;
+            }
+          } else if (match) {
             await mkdir(row.anchor_path, { recursive: true, mode: 0o700 });
             const dshId = row.dsh_workspace_id ?? (await this.registry.create(row.anchor_path, row.name)).id;
             this.store.db.prepare('UPDATE workspaces SET state=?,container_id=?,dsh_workspace_id=?,error_code=NULL,updated_at=? WHERE workspace_id=?')
@@ -392,6 +395,17 @@ export class WorkspaceProvider {
     if (environment) await environment.close();
   }
 
+  async #finalizeRemoved(principal, row) {
+    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,error_code=NULL,updated_at=? WHERE workspace_id=?')
+      .run(EnvironmentState.removed, now(), row.workspace_id);
+    this.router.suspendWorkspace(row.anchor_path, 'workspace-removed');
+    await this.close(row.workspace_id);
+    this.state.delete(row.workspace_id);
+    this.attempts.delete(row.workspace_id);
+    await rm(this.anchorHome(row.anchor_path), { recursive: true, force: true });
+    this.store.audit(principal, 'workspace.remove', row.workspace_id, EnvironmentState.removed, { kind: row.kind, container_id: row.container_id ?? null });
+  }
+
   /** Remove a ready, creating, failed or unknown environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4). */
   async remove(principal, workspace_id) {
     const row = this.anyLiveRow(principal, workspace_id);
@@ -406,26 +420,18 @@ export class WorkspaceProvider {
         const daemon = this.daemons.getClient(row.host_id) ?? await this.daemons.ensureConnected(row.host_id);
         await daemon.removeSandbox(row.container_id, true);
       } catch (cleanupError) {
-        const code = cleanupError?.code ?? '';
-        if (row.state === EnvironmentState.ready && AMBIGUOUS_DAEMON_ERRORS.has(code)) {
-          this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
-            .run(EnvironmentState.unknown, 'environment-result-unknown', now(), workspace_id);
-          this.router.suspendWorkspace(row.anchor_path, 'environment-result-unknown');
-          this.setConnection(workspace_id, ChannelState.suspended, 'environment-result-unknown');
-          this.store.audit(principal, 'workspace.remove', workspace_id, EnvironmentState.unknown, { container_id: row.container_id, code });
-          throw new StudioError('environment-result-unknown', `sandbox removal outcome unknown (${code}); run workspace.reconcile when host reconnects`);
-        }
-        this.store.audit(principal, 'workspace.sandbox_cleanup', workspace_id, 'error', { container_id: row.container_id, message: cleanupError?.message ?? String(cleanupError) });
+        const code = cleanupError?.code || 'sandbox-remove-failed';
+        // Preserve deletion intent across retries & reconcile until container absence is confirmed (E8/F4).
+        this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
+          .run(EnvironmentState.unknown, REMOVE_PENDING_CODE, now(), workspace_id);
+        this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE);
+        this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
+        await this.close(workspace_id);
+        this.store.audit(principal, 'workspace.remove', workspace_id, EnvironmentState.unknown, { container_id: row.container_id, code });
+        throw new StudioError('environment-result-unknown', `sandbox removal unconfirmed (${code}); retry workspace.remove or reconcile once host reconnects`);
       }
     }
-    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,updated_at=? WHERE workspace_id=?')
-      .run(EnvironmentState.removed, now(), workspace_id);
-    this.router.suspendWorkspace(row.anchor_path, 'workspace-removed');
-    await this.close(workspace_id);
-    this.state.delete(workspace_id);
-    this.attempts.delete(workspace_id);
-    await rm(this.anchorHome(row.anchor_path), { recursive: true, force: true });
-    this.store.audit(principal, 'workspace.remove', workspace_id, EnvironmentState.removed, { kind: row.kind, container_id: row.container_id ?? null });
+    await this.#finalizeRemoved(principal, row);
   }
 
   async dispose() {

@@ -56,11 +56,37 @@ export function validateBackendModel(profileContent, backend, model) {
   }
 }
 
+function resolveModelRoute(profileContent, backend, model) {
+  const providers = profileContent?.model_config?.providers ?? {};
+  const names = Object.keys(providers).sort();
+  if (names.length === 0) return '';
+  if (typeof model === 'string' && model.includes('/')) {
+    const slash = model.indexOf('/');
+    const route = model.slice(0, slash);
+    if (route && Object.hasOwn(providers, route)) return route;
+  }
+  if (typeof model === 'string' && model.length > 0) {
+    const allowed = BACKEND_PROTOCOLS[backend] ?? [];
+    for (const route of names) {
+      const prov = providers[route];
+      if (!allowed.includes(prov.api)) continue;
+      const listed = Array.isArray(prov.models)
+        ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
+        : [];
+      if (listed.includes(model)) return route;
+    }
+  }
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const bound = bindings[backend] ?? (backend === AgentBackend.claudeCode ? bindings.claude : undefined);
+  if ((!model || model.length === 0) && bound?.provider && Object.hasOwn(providers, bound.provider)) return bound.provider;
+  return '';
+}
+
 /**
  * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
- * - Same backend as active run -> hot-switch model/reasoning_effort on Go Host Daemon live.
- * - Different backend (e.g. claude-code -> codex/agy/opencode) -> refuse mutating state in place
- *   and return `{ mode: 'fork_required', ... }` so the session forks cleanly.
+ * - Same backend & same provider route -> hot-switch model/reasoning_effort on Go Host Daemon live.
+ * - Different backend OR different provider route (for CLIs whose endpoint is env-pinned at launch)
+ *   -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
  */
 export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort }, {
   coordinator,
@@ -95,7 +121,53 @@ export async function switchSessionModel(principal, { session_id, backend, model
   }
 
   if (active) {
-    const switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+    const prevRoute = resolveModelRoute(profileContent, normBackend, active.model);
+    const nextRoute = resolveModelRoute(profileContent, normBackend, model);
+    const providerChanged = normBackend !== AgentBackend.opencode && nextRoute !== '' && prevRoute !== '' && nextRoute !== prevRoute;
+    if (providerChanged) {
+      store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
+        run_id: active.id,
+        reason: 'provider_changed',
+        previous_provider: prevRoute,
+        next_provider: nextRoute,
+        backend: normBackend,
+        model,
+      });
+      return {
+        mode: 'fork_required',
+        reason: 'provider_changed',
+        session_id,
+        previous_backend: active.backend,
+        previous_model: active.model,
+        backend: normBackend,
+        model,
+        reasoning_effort: reasoning_effort || undefined,
+      };
+    }
+    let switched;
+    try {
+      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+    } catch (err) {
+      if (String(err?.message ?? '').includes('provider-switch-requires-restart')) {
+        store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
+          run_id: active.id,
+          reason: 'provider_changed',
+          backend: normBackend,
+          model,
+        });
+        return {
+          mode: 'fork_required',
+          reason: 'provider_changed',
+          session_id,
+          previous_backend: active.backend,
+          previous_model: active.model,
+          backend: normBackend,
+          model,
+          reasoning_effort: reasoning_effort || undefined,
+        };
+      }
+      throw err;
+    }
     sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
     store.audit(principal, 'session.switch_model', session_id, 'switched', {
       run_id: active.id,

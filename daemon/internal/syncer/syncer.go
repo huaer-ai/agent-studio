@@ -68,15 +68,23 @@ type MaterializedPlugin struct {
 	Config      map[string]any `json:"config,omitempty"`
 }
 
+// MaterializedBackendBinding records a non-secret default provider/model binding per AgentBackend.
+type MaterializedBackendBinding struct {
+	Provider        string `json:"provider"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+}
+
 // Manifest is the atomic non-secret manifest written to managed_config_dir/manifest.json.
 type Manifest struct {
-	ProfileID  string                            `json:"profile_id"`
-	Digest     string                            `json:"digest"`
-	Env        map[string]string                 `json:"env,omitempty"`
-	Skills     []string                          `json:"skills,omitempty"`
-	Models     map[string]MaterializedModelRoute `json:"models,omitempty"`
-	MCPServers map[string]MaterializedMCPServer  `json:"mcp_servers,omitempty"`
-	Plugins    []MaterializedPlugin              `json:"plugins,omitempty"`
+	ProfileID       string                                `json:"profile_id"`
+	Digest          string                                `json:"digest"`
+	Env             map[string]string                     `json:"env,omitempty"`
+	Skills          []string                              `json:"skills,omitempty"`
+	Models          map[string]MaterializedModelRoute     `json:"models,omitempty"`
+	BackendBindings map[string]MaterializedBackendBinding `json:"backend_bindings,omitempty"`
+	MCPServers      map[string]MaterializedMCPServer      `json:"mcp_servers,omitempty"`
+	Plugins         []MaterializedPlugin                  `json:"plugins,omitempty"`
 }
 
 // Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
@@ -93,13 +101,14 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	manifest := Manifest{
-		ProfileID:  profileID,
-		Digest:     digest,
-		Env:        content.Env,
-		Skills:     content.Skills,
-		Models:     make(map[string]MaterializedModelRoute),
-		MCPServers: make(map[string]MaterializedMCPServer),
-		Plugins:    make([]MaterializedPlugin, 0, len(content.Plugins)),
+		ProfileID:       profileID,
+		Digest:          digest,
+		Env:             content.Env,
+		Skills:          content.Skills,
+		Models:          make(map[string]MaterializedModelRoute),
+		BackendBindings: make(map[string]MaterializedBackendBinding),
+		MCPServers:      make(map[string]MaterializedMCPServer),
+		Plugins:         make([]MaterializedPlugin, 0, len(content.Plugins)),
 	}
 
 	if content.ModelConfig != nil {
@@ -109,6 +118,13 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 				BaseURL:           fmt.Sprintf("http://127.0.0.1:18080/_llm/%s", route),
 				PlaceholderAPIKey: placeholderKey,
 				Models:            spec.Models,
+			}
+		}
+		for backend, rawBinding := range content.ModelConfig.BackendBindings {
+			var b MaterializedBackendBinding
+			if json.Unmarshal(rawBinding, &b) == nil && b.Provider != "" && b.Model != "" {
+				normBackend := string(proto.NormalizeBackend(proto.BackendName(backend)))
+				manifest.BackendBindings[normBackend] = b
 			}
 		}
 	}

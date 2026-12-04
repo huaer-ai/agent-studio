@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -43,6 +44,9 @@ type Manager struct {
 	egressSocketDir  string
 	stateRoot        string
 	runner           CommandRunner
+	mu               sync.Mutex
+	dockerHost       string
+	hostResolved     bool
 }
 
 // NewManager creates a Docker sandbox manager.
@@ -59,9 +63,54 @@ func NewManager(managedConfigDir, egressSocketDir, stateRoot string, runner Comm
 	}
 }
 
+// resolveDockerHost pins the effective Docker engine endpoint (DOCKER_HOST or active docker context)
+// before isolated `--config` runs so private-registry pulls never jump from a named rootless context to rootful.
+func (m *Manager) resolveDockerHost(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	if m.hostResolved {
+		h := m.dockerHost
+		m.mu.Unlock()
+		return h, nil
+	}
+	m.mu.Unlock()
+
+	if envHost := strings.TrimSpace(os.Getenv("DOCKER_HOST")); envHost != "" {
+		m.mu.Lock()
+		m.dockerHost = envHost
+		m.hostResolved = true
+		m.mu.Unlock()
+		return envHost, nil
+	}
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		return "", fmt.Errorf("resolve docker context endpoint: %s (%w)", strings.TrimSpace(stderr), err)
+	}
+	ep := strings.TrimSpace(out)
+	if ep == "" {
+		return "", errors.New("resolve docker context endpoint: empty endpoint")
+	}
+	m.mu.Lock()
+	m.dockerHost = ep
+	m.hostResolved = true
+	m.mu.Unlock()
+	return ep, nil
+}
+
+func (m *Manager) dockerArgs(host, cfgDir string, subcmd ...string) []string {
+	prefix := make([]string, 0, 4+len(subcmd))
+	if host != "" {
+		prefix = append(prefix, "-H", host)
+	}
+	if cfgDir != "" {
+		prefix = append(prefix, "--config", cfgDir)
+	}
+	return append(prefix, subcmd...)
+}
+
 // Probe checks Docker daemon availability and detects Rootless Docker (Q11=B).
 func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
-	out, _, err := m.runner.Run(ctx, m.dockerBin, "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")
+	host, _ := m.resolveDockerHost(ctx)
+	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")...)
 	if err != nil {
 		return proto.DockerInfo{Available: false}
 	}
@@ -153,6 +202,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if !info.Available {
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
+	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
 	args, err := m.BuildCreateArgs(p, agentStateDir)
 	if err != nil {
@@ -167,15 +217,20 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(m.egressSocketDir, 0o750); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	var tmpCfgDir string
 	if p.RegistryAuth != nil && strings.TrimSpace(p.RegistryAuth.Server) != "" && p.RegistryAuth.Password != "" {
-		tmpCfgDir, cleanup, cfgErr := writeEphemeralDockerConfig(p.RegistryAuth)
+		if host == "" {
+			return proto.SandboxCreateResult{}, fmt.Errorf("cannot isolate private registry auth without pinned docker host endpoint: %w", hostErr)
+		}
+		var cleanup func()
+		var cfgErr error
+		tmpCfgDir, cleanup, cfgErr = writeEphemeralDockerConfig(p.RegistryAuth)
 		if cfgErr != nil {
 			return proto.SandboxCreateResult{}, cfgErr
 		}
 		defer cleanup()
-		args = append([]string{"--config", tmpCfgDir}, args...)
 	}
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, tmpCfgDir, args...)...)
 	if err != nil {
 		return proto.SandboxCreateResult{}, fmt.Errorf("docker run failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
@@ -231,7 +286,8 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 	if strings.TrimSpace(containerID) == "" {
 		return proto.SandboxInspectResult{}, errors.New("container_id required")
 	}
-	out, _, err := m.runner.Run(ctx, m.dockerBin, "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)
+	host, _ := m.resolveDockerHost(ctx)
+	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
 	if err != nil {
 		return proto.SandboxInspectResult{
 			Exists:      false,
@@ -256,12 +312,15 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 
 // List enumerates all Docker containers labeled agent-studio.managed=true (Q3=B, E12).
 func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
+	host, _ := m.resolveDockerHost(ctx)
 	out, stderr, err := m.runner.Run(
 		ctx,
 		m.dockerBin,
-		"ps", "-a",
-		"--filter", "label=agent-studio.managed=true",
-		"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}|{{.Label \"agent-studio.owner\"}}|{{.Label \"agent-studio.generation\"}}",
+		m.dockerArgs(host, "",
+			"ps", "-a",
+			"--filter", "label=agent-studio.managed=true",
+			"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}|{{.Label \"agent-studio.owner\"}}|{{.Label \"agent-studio.generation\"}}",
+		)...,
 	)
 	if err != nil {
 		return proto.SandboxListResult{}, fmt.Errorf("docker ps failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -306,7 +365,8 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 		args = append(args, "-f")
 	}
 	args = append(args, containerID)
-	_, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)
+	host, _ := m.resolveDockerHost(ctx)
+	_, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
 	if err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}

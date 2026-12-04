@@ -25,6 +25,8 @@ type ManagedProcess struct {
 	backend           proto.BackendName
 	status            proto.WireRunStatus
 	model             string
+	providerRoute     string
+	inContainer       bool
 	reasoningEffort   string
 	nativeSessionID   string
 	pendingApprovalID string
@@ -57,9 +59,10 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu         sync.RWMutex
-	runs       map[string]*ManagedProcess
-	managedDir string
+	mu          sync.RWMutex
+	runs        map[string]*ManagedProcess
+	managedDir  string
+	hostGateway HostGatewayFunc
 }
 
 // NewSupervisor creates a process supervisor.
@@ -73,6 +76,12 @@ func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
 	return s
 }
 
+// WithHostGateway configures a reachable host-side egress loopback gateway for bare-host AgentRuns.
+func (s *Supervisor) WithHostGateway(fn HostGatewayFunc) *Supervisor {
+	s.hostGateway = fn
+	return s
+}
+
 // Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
 func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, error) {
 	if strings.TrimSpace(p.RunID) == "" {
@@ -82,12 +91,18 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, fmt.Errorf("unsupported backend: %s", p.Backend)
 	}
 	backend := proto.NormalizeBackend(p.Backend)
-	selectedRoute, upstreamModel, routeErr := selectModelRoute(s.managedDir, backend, p.Model)
+	selectedRoute, upstreamModel, effectiveModel, effectiveEffort, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if routeErr != nil {
 		return proto.AgentRunSummary{}, routeErr
 	}
+	inContainer := p.ContainerID != ""
+	boundRoute := selectedRoute
+	if boundRoute == "" && inContainer {
+		boundRoute = defaultProtocolRoute(loadManagedModels(s.managedDir), backend)
+	}
 	launchParams := p
 	launchParams.Model = upstreamModel
+	launchParams.ReasoningEffort = effectiveEffort
 
 	s.mu.Lock()
 	if _, exists := s.runs[p.RunID]; exists {
@@ -102,7 +117,12 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute)
+	cmd, cmdErr := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, s.hostGateway)
+	if cmdErr != nil {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, cmdErr
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -127,8 +147,10 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		envID:           p.EnvID,
 		backend:         backend,
 		status:          proto.RunStatusAt(0),
-		model:           p.Model,
-		reasoningEffort: p.ReasoningEffort,
+		model:           effectiveModel,
+		providerRoute:   boundRoute,
+		inContainer:     inContainer,
+		reasoningEffort: effectiveEffort,
 		nativeSessionID: p.NativeSessionID,
 		buf:             ringbuf.New(p.RunID, 2048),
 		stdin:           stdin,
@@ -148,7 +170,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	run.buf.Append("started", map[string]any{
 		"backend": string(backend),
-		"model":   p.Model,
+		"model":   effectiveModel,
 		"pid":     run.pid,
 	})
 	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
@@ -280,12 +302,21 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	}
 	prevModel := run.model
 	backend := run.backend
-	_, upstreamModel, routeErr := selectModelRoute(s.managedDir, backend, p.Model)
+	newRoute, upstreamModel, effectiveModel, _, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if routeErr != nil {
 		run.mu.Unlock()
 		return proto.AgentSwitchModelResult{}, routeErr
 	}
-	run.model = p.Model
+	// Active CLI processes with process-env pinned provider URLs cannot hot-switch endpoints across providers.
+	canHotSwitchProvider := backend == proto.BackendOpencode && run.inContainer
+	if !canHotSwitchProvider && newRoute != "" && newRoute != run.providerRoute {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("provider-switch-requires-restart: active %s run is bound to provider %q and cannot hot-switch to %q; restart or fork session", backend, run.providerRoute, newRoute)
+	}
+	if effectiveModel == "" {
+		effectiveModel = p.Model
+	}
+	run.model = effectiveModel
 	if p.ReasoningEffort != "" {
 		run.reasoningEffort = p.ReasoningEffort
 	}
@@ -297,13 +328,13 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	ev := run.buf.Append("model_switched", map[string]any{
 		"backend":          string(backend),
 		"previous_model":   prevModel,
-		"model":            p.Model,
+		"model":            effectiveModel,
 		"reasoning_effort": effort,
 	})
 	return proto.AgentSwitchModelResult{
 		RunID:           p.RunID,
 		Backend:         backend,
-		Model:           p.Model,
+		Model:           effectiveModel,
 		ReasoningEffort: effort,
 		Seq:             ev.Seq,
 	}, nil

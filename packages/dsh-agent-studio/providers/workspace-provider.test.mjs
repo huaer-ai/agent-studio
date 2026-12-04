@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EnvironmentKind, EnvironmentState, HostState, Store, now } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, StudioError, now } from '../store.mjs';
 import { SessionRouter } from '../router/session-router.mjs';
 import { ProfileService } from '../profiles/profile-service.mjs';
 import { WorkspaceProvider } from './workspace-provider.mjs';
@@ -42,15 +42,31 @@ function makeFixture() {
   };
 
   let createdCount = 0;
+  let removeError = null;
   const removedContainers = [];
+  const liveContainers = new Map();
   const daemonClient = {
-    async createSandbox() {
+    async createSandbox(params) {
       createdCount += 1;
-      return { container_id: `cid-${createdCount}` };
+      const cid = `cid-${createdCount}`;
+      liveContainers.set(params.env_id, { env_id: params.env_id, container_id: cid, running: true });
+      return { container_id: cid };
     },
-    async inspectSandbox() { return { exists: true, running: true }; },
+    async inspectSandbox(cid) {
+      const exists = [...liveContainers.values()].some(c => c.container_id === cid);
+      return { exists, running: exists };
+    },
+    async listSandboxes() {
+      return { containers: [...liveContainers.values()] };
+    },
     async attachActiveRuns() {},
-    async removeSandbox(cid) { removedContainers.push(cid); },
+    async removeSandbox(cid) {
+      if (removeError) throw removeError;
+      removedContainers.push(cid);
+      for (const [envId, entry] of liveContainers) {
+        if (entry.container_id === cid) liveContainers.delete(envId);
+      }
+    },
   };
   const daemons = {
     getClient: () => daemonClient,
@@ -59,9 +75,10 @@ function makeFixture() {
 
   let failDelete = false;
   let seq = 0;
+  let registryCreateCount = 0;
   const deletedRegistryIds = [];
   const registry = {
-    async create() { return { id: `dsh-ws-${++seq}` }; },
+    async create() { registryCreateCount += 1; return { id: `dsh-ws-${++seq}` }; },
     async delete(id) {
       if (failDelete) throw new Error('dsh registry persistence failed');
       deletedRegistryIds.push(id);
@@ -80,13 +97,17 @@ function makeFixture() {
 
   return {
     store,
+    router,
     profiles,
     workspaces,
     hostId,
+    liveContainers,
     removedContainers,
     deletedRegistryIds,
     getCreatedCount: () => createdCount,
+    getRegistryCreateCount: () => registryCreateCount,
     setFailDelete: v => { failDelete = v; },
+    setRemoveError: err => { removeError = err; },
     async cleanup() {
       await workspaces.dispose();
       store.close();
@@ -153,6 +174,95 @@ describe('WorkspaceProvider regression guards', () => {
       assert.equal(row.state, EnvironmentState.removed);
       assert.equal(row.tombstone, 1);
       assert.equal(row.dsh_workspace_id, null);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('preserves deletion intent across timeout + reconcile (never re-registers or restores ready while container exists) (E8/F4)', async () => {
+    const fx = makeFixture();
+    try {
+      const ws = await fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId,
+        root: '/srv/repo-timeout',
+        name: 'timeout-reconcile',
+        kind: EnvironmentKind.sandbox,
+      });
+      const createsBefore = fx.getRegistryCreateCount();
+
+      // 1. registry.delete succeeds, then removeSandbox times out -> state=unknown (remove-result-unknown), router suspended.
+      fx.setRemoveError(new StudioError('daemon-timeout', 'rpc timed out'));
+      await assert.rejects(
+        () => fx.workspaces.remove(fx.store.principal, ws.workspace_id),
+        err => err.code === 'environment-result-unknown',
+      );
+      let row = fx.store.db.prepare('SELECT state, tombstone, error_code, dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(row.state, EnvironmentState.unknown);
+      assert.equal(row.error_code, 'remove-result-unknown');
+      assert.equal(row.tombstone, 0);
+      assert.equal(row.dsh_workspace_id, null);
+      assert.equal(fx.router.workspaces.get(ws.anchor_path)?.unavailable, 'remove-result-unknown');
+
+      // 2. Reconcile while container STILL exists on host -> MUST NOT re-register with dsh or restore ready!
+      const rec1 = await fx.workspaces.reconcile();
+      await rec1.settled;
+      assert.equal(fx.getRegistryCreateCount(), createsBefore);
+      row = fx.store.db.prepare('SELECT state, tombstone, error_code, dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(row.state, EnvironmentState.unknown);
+      assert.equal(row.error_code, 'remove-result-unknown');
+      assert.equal(row.tombstone, 0);
+      assert.equal(row.dsh_workspace_id, null);
+      assert.equal(fx.workspaces.state.get(ws.workspace_id)?.state, ChannelState.suspended);
+
+      // 3. Once container is confirmed absent on host, reconcile finalizes removed + tombstone=1.
+      fx.liveContainers.delete(ws.workspace_id);
+      const rec2 = await fx.workspaces.reconcile();
+      await rec2.settled;
+      row = fx.store.db.prepare('SELECT state, tombstone, error_code FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(row.state, EnvironmentState.removed);
+      assert.equal(row.tombstone, 1);
+      assert.equal(fx.router.workspaces.get(ws.anchor_path)?.unavailable, 'workspace-removed');
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('keeps unknown + suspended across two consecutive disconnects on remove retry and only tombstones after removal succeeds (E8/F4)', async () => {
+    const fx = makeFixture();
+    try {
+      const ws = await fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId,
+        root: '/srv/repo-double-drop',
+        name: 'double-disconnect',
+        kind: EnvironmentKind.sandbox,
+      });
+
+      fx.setRemoveError(new StudioError('daemon-disconnected', 'link lost #1'));
+      await assert.rejects(
+        () => fx.workspaces.remove(fx.store.principal, ws.workspace_id),
+        err => err.code === 'environment-result-unknown',
+      );
+      assert.equal(fx.deletedRegistryIds.length, 1);
+
+      // Second disconnect during retry on `unknown` row MUST NOT write removed/tombstone while container may still live.
+      fx.setRemoveError(new StudioError('daemon-disconnected', 'link lost #2'));
+      await assert.rejects(
+        () => fx.workspaces.remove(fx.store.principal, ws.workspace_id),
+        err => err.code === 'environment-result-unknown',
+      );
+      assert.equal(fx.deletedRegistryIds.length, 1);
+      let row = fx.store.db.prepare('SELECT state, tombstone, error_code FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(row.state, EnvironmentState.unknown);
+      assert.equal(row.error_code, 'remove-result-unknown');
+      assert.equal(row.tombstone, 0);
+
+      // Third attempt succeeds once host reconnects -> container removed and tombstone persisted.
+      fx.setRemoveError(null);
+      await fx.workspaces.remove(fx.store.principal, ws.workspace_id);
+      assert.deepEqual(fx.removedContainers, ['cid-1']);
+      row = fx.store.db.prepare('SELECT state, tombstone FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(row.state, EnvironmentState.removed);
+      assert.equal(row.tombstone, 1);
     } finally {
       await fx.cleanup();
     }

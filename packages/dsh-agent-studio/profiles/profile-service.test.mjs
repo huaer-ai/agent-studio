@@ -61,13 +61,52 @@ describe('ProfileService.resolveRegistryAuth registry host binding', () => {
       assert.equal(authHub, undefined);
       assert.deepEqual(fx.resolvedRefs, []);
 
-      // Override to same Registry A (case and :443 normalized) -> sends Registry A credentials strictly for registry-a.internal.
+      // Override to same Registry A with explicit :443 -> same-origin matches, AND server preserves target's Docker CLI lookup key (:443 + case).
       const authA = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'REGISTRY-A.INTERNAL:443/team/other:v2');
       assert.deepEqual(authA, {
-        server: 'registry-a.internal',
+        server: 'REGISTRY-A.INTERNAL:443',
         username: 'bot-a',
         password: 'secret-a-password',
       });
+
+      // Lowercase :443 explicit port preserves exact non-Hub lookup key `registry-a.internal:443`.
+      const authAPort = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'registry-a.internal:443/team/other:v2');
+      assert.deepEqual(authAPort, {
+        server: 'registry-a.internal:443',
+        username: 'bot-a',
+        password: 'secret-a-password',
+      });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
+  it('treats single-label uppercase domain as a private registry per Docker reference rules and refuses unparseable refs', async () => {
+    const fx = makeFixture({ AGENT_STUDIO_UPPER_REG: 'bot-u:secret-u' });
+    try {
+      const prof = fx.profiles.create(fx.store.principal, {
+        name: 'upper-reg-profile',
+        content: {
+          sandbox_spec: {
+            image: 'MyRegistry/team/sandbox:v1',
+            registry_credential_ref: 'AGENT_STUDIO_UPPER_REG',
+          },
+        },
+      });
+      await fx.profiles.assign(fx.store.principal, fx.hostId, prof.profile_id);
+      fx.resolvedRefs.length = 0;
+
+      // Docker Hub override MUST NOT match MyRegistry (and credential resolver MUST NEVER be called).
+      assert.equal(await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'ubuntu:24.04'), undefined);
+      assert.equal(await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'docker.io/library/ubuntu:24.04'), undefined);
+      // Malformed/unparseable image refs MUST refuse credential resolution.
+      assert.equal(await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'https://MyRegistry/team/sandbox:v1'), undefined);
+      assert.equal(await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'MyRegistry:99999/team/sandbox:v1'), undefined);
+      assert.deepEqual(fx.resolvedRefs, []);
+
+      // Matching MyRegistry target DOES resolve credentials under the exact Docker lookup key.
+      const matched = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'MyRegistry/other/img:v2');
+      assert.deepEqual(matched, { server: 'MyRegistry', username: 'bot-u', password: 'secret-u' });
     } finally {
       fx.cleanup();
     }

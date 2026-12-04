@@ -4,6 +4,7 @@
 // never live in SQLite or host plaintext config: profiles hold AGENT_STUDIO_* refs,
 // resolved into memory / external Egress Gateway only.
 import { HostState, ProfileState, StudioError, fields, id, now, requireThat, text } from '../store.mjs';
+import { parseImageRegistry, parseRegistryServer } from './registry.mjs';
 import {
   BACKENDS,
   BACKEND_PROTOCOLS,
@@ -32,28 +33,6 @@ export {
   credentialValue,
   normalizeContent,
 };
-
-function canonicalRegistryHost(rawHost) {
-  const lower = String(rawHost ?? '').trim().toLowerCase().replace(/:443$/, '');
-  if (!lower) return '';
-  return (lower === 'docker.io' || lower === 'index.docker.io' || lower === 'registry-1.docker.io') ? 'registry-1.docker.io' : lower;
-}
-
-function registryServerHost(rawServer) {
-  const trimmed = String(rawServer ?? '').trim();
-  return trimmed ? canonicalRegistryHost(trimmed.replace(/^https?:\/\//i, '').split('/')[0]) : '';
-}
-
-function imageRegistryHost(imageRef) {
-  const trimmed = String(imageRef ?? '').trim();
-  if (!trimmed) return '';
-  const slash = trimmed.indexOf('/');
-  if (slash > 0) {
-    const first = trimmed.slice(0, slash);
-    if (first.includes('.') || first.includes(':') || first.toLowerCase() === 'localhost') return canonicalRegistryHost(first);
-  }
-  return 'registry-1.docker.io';
-}
 
 function view(row, hosts = []) {
   return {
@@ -408,9 +387,9 @@ export class ProfileService {
     const spec = this.get(principal, pid).content?.sandbox_spec;
     const ref = spec?.registry_credential_ref;
     if (!ref) return undefined;
-    const boundServer = spec.registry_server ? registryServerHost(spec.registry_server) : imageRegistryHost(spec.image);
-    const targetServer = imageRegistryHost(image || spec.image);
-    if (!boundServer || !targetServer || targetServer !== boundServer) return undefined;
+    const bound = spec.registry_server ? parseRegistryServer(spec.registry_server) : parseImageRegistry(spec.image);
+    const target = parseImageRegistry(image || spec.image);
+    if (!bound || !target || target.canonical !== bound.canonical) return undefined;
     const provider = this.credentials?.();
     requireThat(provider !== undefined, 'credentials-unavailable', 'credential provider required for private registry');
     const hit = await provider.resolve(ref);
@@ -419,7 +398,7 @@ export class ProfileService {
     const sep = raw.indexOf(':');
     const username = sep > 0 ? raw.slice(0, sep) : 'token';
     const password = sep > 0 ? raw.slice(sep + 1) : raw;
-    return { server: boundServer, username, password };
+    return { server: target.authKey, username, password };
   }
 
   backendEnv(host_id, backend) {
