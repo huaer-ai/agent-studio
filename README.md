@@ -47,6 +47,12 @@
 需要 Node 24+（`node:sqlite`）、Python 3.12+；如需本地编译与测试 Go `Host Daemon`，需 Go 1.24+。
 
 ```bash
+# 宿主机一键安装、构建并执行真机 / Docker --network none 沙箱完整验收（如在 10.147.18.30 本机执行）
+bash scripts/deploy/install-and-test.sh --local --install-dsh-profile
+
+# 或从本机通过 SSH 一键推送代码并在远端宿主机部署验收
+bash scripts/deploy/install-and-test.sh --remote ubuntu@10.147.18.30 --install-dsh-profile
+
 # 运行完整离线检查（文档、Python、Go -race + 双架构静态构建、内核对齐、Node 单测）
 scripts/ci/run-offline.sh
 

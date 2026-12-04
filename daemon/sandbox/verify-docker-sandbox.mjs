@@ -1,0 +1,333 @@
+#!/usr/bin/env node
+// Real-host & real-Docker (--network none) end-to-end verification for Go Host Daemon + Egress Gateway.
+// Exercises I10 (zero secrets in disk/env, default-deny, host-side /_llm/ and /_mcp/ secret injection),
+// I11 (managed AgentRun monotonic seq replay), and Docker sandbox create/list/inspect/remove lifecycle.
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createConnection } from 'node:net';
+import { createInterface } from 'node:readline';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+function connectDaemonUDS(sockPath) {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection(sockPath);
+    sock.once('error', reject);
+    sock.once('connect', () => {
+      sock.off('error', reject);
+      const pending = new Map();
+      let nextId = 1;
+      const rl = createInterface({ input: sock, crlfDelay: Infinity });
+      rl.on('line', line => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && pending.has(msg.id)) {
+          const { res, rej } = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) rej(new Error(`${msg.error.code}: ${msg.error.message}`));
+          else res(msg.result);
+        }
+      });
+      const call = (method, params) => new Promise((res, rej) => {
+        const id = nextId++;
+        pending.set(id, { res, rej });
+        sock.write(`${JSON.stringify(params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params })}\n`);
+      });
+      resolve({
+        closed: false,
+        info: () => call('daemon.info'),
+        syncProfile: p => call('profile.sync', p),
+        createSandbox: p => call('sandbox.create', p),
+        listSandboxes: () => call('sandbox.list', {}),
+        inspectSandbox: container_id => call('sandbox.inspect', { container_id }),
+        removeSandbox: (container_id, force = true) => call('sandbox.remove', { container_id, force }),
+        startAgent: p => call('agent.start', p),
+        attachAgent: (run_id, last_seq = 0) => call('agent.attach', { run_id, last_seq }),
+        close() { this.closed = true; rl.close(); sock.destroy(); },
+      });
+    });
+  });
+}
+
+const REPO = fileURLToPath(new URL('../..', import.meta.url));
+const argv = process.argv.slice(2);
+const noDocker = argv.includes('--no-docker');
+const imageArgIdx = argv.indexOf('--image');
+const SANDBOX_IMAGE = imageArgIdx >= 0 ? argv[imageArgIdx + 1] : (process.env.SANDBOX_IMAGE || 'agent-studio-sandbox:local');
+const DAEMON_BIN = join(REPO, 'daemon/dist', process.arch === 'arm64' ? 'agent-studio-daemon-linux-arm64' : 'agent-studio-daemon-linux-amd64');
+
+const SECRET_LLM = 'sk-host-only-llm-secret-do-not-leak-9f3a';
+const SECRET_MCP = 'mcp-host-only-token-do-not-leak-7c2b';
+
+function collectStrings(dir) {
+  const out = [];
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) out.push(...collectStrings(full));
+    else out.push({ path: full, body: readFileSync(full, 'utf8') });
+  }
+  return out;
+}
+
+function httpGet(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method: 'GET', headers }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function httpProxyAttempt(proxyHost, proxyPort, targetUrl) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: proxyHost, port: proxyPort, method: 'GET', path: targetUrl, headers: { Host: new URL(targetUrl).host } }, res => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function dockerExec(containerId, shellCmd) {
+  return execFileSync('docker', ['exec', containerId, '/bin/sh', '-c', shellCmd], { encoding: 'utf8', timeout: 30000 });
+}
+
+async function waitForFile(filePath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(filePath) && Date.now() < deadline) await new Promise(r => setTimeout(r, 40));
+  assert.ok(existsSync(filePath), `timed out waiting for ${filePath}`);
+}
+
+async function waitForRunDone(client, runId, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  let att;
+  while (Date.now() < deadline) {
+    att = await client.attachAgent(runId, 0);
+    if (att.state !== 'running') return att;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return att;
+}
+
+async function main() {
+  assert.ok(existsSync(DAEMON_BIN), `Go Host Daemon binary missing: ${DAEMON_BIN} (run: make -C daemon verify-static)`);
+  const work = mkdtempSync(join(tmpdir(), 'as-deploy-e2e-'));
+  const stateDir = join(work, 'daemon-state');
+  const projectDir = join(work, 'project');
+  const sockPath = join(work, 'daemon.sock');
+  mkdirSync(projectDir, { recursive: true });
+  writeFileSync(join(projectDir, 'sentinel.txt'), 'host-project-must-survive\n');
+
+  const observed = { llmAuth: null, mcpToken: null };
+  const upstream = http.createServer((req, res) => {
+    if (req.url?.startsWith('/v1/models')) {
+      observed.llmAuth = req.headers.authorization ?? null;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, route: 'llm' }));
+      return;
+    }
+    if (req.url?.startsWith('/mcp/tools')) {
+      observed.mcpToken = req.headers['x-mcp-token'] ?? null;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, route: 'mcp' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+  const upPort = upstream.address().port;
+
+  const daemonProc = spawn(DAEMON_BIN, ['--state-dir', stateDir, '--listen-uds', sockPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let daemonErr = '';
+  daemonProc.stderr.on('data', chunk => { daemonErr += chunk; });
+
+  let client;
+  let bridgeProc;
+  let containerId;
+  try {
+    await waitForFile(sockPath, 8000);
+    client = await connectDaemonUDS(sockPath);
+
+    const info = await client.info();
+    console.log(`[PASS] daemon.info: version=${info.version} arch=${info.arch} docker.available=${info.docker.available} rootless=${info.docker.rootless}`);
+
+    const syncRes = await client.syncProfile({
+      profile_id: 'deploy-e2e-profile',
+      digest: 'deploy-e2e-v1',
+      content: {
+        egress_rules: [
+          { match: 'allowed.example.invalid', action: 'direct' },
+        ],
+        model_config: {
+          providers: {
+            testllm: {
+              api: 'openai-responses',
+              baseURL: `http://127.0.0.1:${upPort}`,
+              apiKeyRef: 'AGENT_STUDIO_TEST_LLM_KEY',
+              models: ['gpt-5.4'],
+            },
+          },
+        },
+        mcp_servers: {
+          testmcp: {
+            transport: 'http',
+            url: `http://127.0.0.1:${upPort}/mcp`,
+            credentials: { 'X-Mcp-Token': 'AGENT_STUDIO_TEST_MCP_TOKEN' },
+          },
+        },
+        skills: ['kernel-map'],
+        plugins: [
+          { name: 'gh-plug', source_kind: 'github', repo: 'deepseek-ai/example', ref: 'main' },
+          { name: 'gl-plug', source_kind: 'gitlab', host: 'gitlab.corp.internal', repo: 'infra/tools', ref: 'main' },
+        ],
+        secrets: ['AGENT_STUDIO_TEST_LLM_KEY', 'AGENT_STUDIO_TEST_MCP_TOKEN'],
+      },
+      resolved_secrets: {
+        AGENT_STUDIO_TEST_LLM_KEY: SECRET_LLM,
+        AGENT_STUDIO_TEST_MCP_TOKEN: SECRET_MCP,
+      },
+    });
+    assert.equal(syncRes.plugins_synced, 2);
+
+    // I10: verify managed_config_dir contains ZERO secrets on disk.
+    const diskFiles = collectStrings(info.managed_config_dir);
+    assert.ok(diskFiles.length >= 3, 'managed_config_dir must materialize sanitized manifest/models/mcp/plugins');
+    for (const f of diskFiles) {
+      assert.equal(f.body.includes(SECRET_LLM), false, `LLM secret leaked to ${f.path}`);
+      assert.equal(f.body.includes(SECRET_MCP), false, `MCP secret leaked to ${f.path}`);
+    }
+    console.log(`[PASS] I10 managed_config_dir (${diskFiles.length} sanitized files, 0 secrets on disk)`);
+
+    if (!noDocker && info.docker.available) {
+      // Full real Docker --network none sandbox verification!
+      const created = await client.createSandbox({
+        env_id: 'deploy-e2e-1',
+        name: 'deploy-e2e',
+        workspace_root: projectDir,
+        image: SANDBOX_IMAGE,
+        cpus: 2,
+        memory_mb: 1024,
+        pids_limit: 256,
+      });
+      containerId = created.container_id;
+      assert.equal(created.network_mode, 'none', 'container MUST run with --network none');
+      console.log(`[PASS] sandbox.create: container=${containerId.slice(0, 12)} network=none rootless=${created.rootless}`);
+
+      const listed = await client.listSandboxes();
+      assert.ok(listed.containers.some(c => c.env_id === 'deploy-e2e-1' && c.running), 'sandbox.list must discover running container by label');
+      console.log('[PASS] sandbox.list: labeled container discovered');
+
+      // Wait briefly for container PID 1 `agent-studio-daemon uds-bridge` to bind 127.0.0.1:18080 inside container.
+      await new Promise(r => setTimeout(r, 600));
+
+      // Assertion 1: Zero secrets in container env or mounted /etc/agent-studio/managed.
+      const envDump = dockerExec(containerId, 'env && cat /etc/agent-studio/managed/*.json');
+      assert.equal(envDump.includes(SECRET_LLM), false, 'LLM secret leaked inside container!');
+      assert.equal(envDump.includes(SECRET_MCP), false, 'MCP secret leaked inside container!');
+      console.log('[PASS] I10 inside container: 0 secrets in container env or /etc/agent-studio/managed');
+
+      // Assertion 2: Physical --network none isolation blocks direct public & LAN TCP egress.
+      const netCheck = dockerExec(
+        containerId,
+        'node -e "const n=require(\'node:net\');const s=n.createConnection({host:\'1.1.1.1\',port:443,timeout:1500});s.on(\'connect\',()=>{console.log(\'LEAK\');process.exit(2);});s.on(\'error\',e=>{console.log(\'BLOCKED:\'+e.code);process.exit(0);});s.on(\'timeout\',()=>{console.log(\'BLOCKED:TIMEOUT\');s.destroy();process.exit(0);});"',
+      ).trim();
+      assert.ok(netCheck.startsWith('BLOCKED:'), `expected --network none to block direct egress, got: ${netCheck}`);
+      console.log(`[PASS] I10 physical isolation (--network none): direct egress ${netCheck}`);
+
+      // Assertion 3: Container uds-bridge -> host Egress Gateway injects real secrets & enforces default-deny.
+      const llmCode = dockerExec(containerId, 'curl -sS --noproxy "*" -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/_llm/testllm/v1/models').trim();
+      const mcpCode = dockerExec(containerId, 'curl -sS --noproxy "*" -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/_mcp/testmcp/tools').trim();
+      const denyCode = dockerExec(containerId, 'curl -sS -o /dev/null -w "%{http_code}" -x http://127.0.0.1:18080 http://blocked.example.com/secret').trim();
+      assert.equal(llmCode, '200', `LLM gateway failed with HTTP ${llmCode}`);
+      assert.equal(mcpCode, '200', `MCP gateway failed with HTTP ${mcpCode}`);
+      assert.equal(denyCode, '403', `expected default-deny HTTP 403, got ${denyCode}`);
+      assert.equal(observed.llmAuth, `Bearer ${SECRET_LLM}`, 'Egress Gateway must inject LLM Bearer secret outside container');
+      assert.equal(observed.mcpToken, SECRET_MCP, 'Egress Gateway must inject MCP token outside container');
+      console.log('[PASS] I10 inside-container UDS bridge -> Egress Gateway: host-side LLM & MCP secret injection + 403 default-deny verified');
+
+      // Assertion 4: Managed AgentRun inside real container with monotonic seq replay (I11).
+      const started = await client.startAgent({
+        run_id: 'deploy-container-run-1',
+        env_id: 'deploy-e2e-1',
+        backend: 'codex',
+        workdir: '/workspace',
+        container_id: containerId,
+        argv: ['/bin/sh', '-c', 'cat /workspace/sentinel.txt && echo sandbox-run-ok'],
+      });
+      assert.equal(started.state, 'running');
+      const attached = await waitForRunDone(client, 'deploy-container-run-1', 15000);
+      const output = attached.events.map(e => e.data?.text ?? '').join('\n');
+      assert.ok(output.includes('host-project-must-survive') && output.includes('sandbox-run-ok'), `unexpected container run output: ${output}`);
+      console.log(`[PASS] I11 in-container AgentRun: seq replay (${attached.last_seq} events) verified`);
+
+      // Assertion 5: sandbox.remove destroys container without touching host project files.
+      await client.removeSandbox(containerId, true);
+      const after = await client.inspectSandbox(containerId);
+      assert.equal(after.exists, false);
+      containerId = null;
+      assert.equal(readFileSync(join(projectDir, 'sentinel.txt'), 'utf8').trim(), 'host-project-must-survive');
+      console.log('[PASS] sandbox.remove: container removed, host project untouched');
+    } else {
+      // No dockerd mode: still verify live `agent-studio-daemon uds-bridge` -> `egress.sock` secret injection + default-deny!
+      const bridgePort = 18080 + (process.pid % 500);
+      bridgeProc = spawn(DAEMON_BIN, ['uds-bridge', '--listen', `127.0.0.1:${bridgePort}`, '--socket', info.egress_socket], { stdio: ['ignore', 'pipe', 'pipe'] });
+      await new Promise(r => setTimeout(r, 350));
+
+      const llmRes = await httpGet(`http://127.0.0.1:${bridgePort}/_llm/testllm/v1/models`);
+      assert.equal(llmRes.status, 200);
+      assert.equal(observed.llmAuth, `Bearer ${SECRET_LLM}`);
+      const mcpRes = await httpGet(`http://127.0.0.1:${bridgePort}/_mcp/testmcp/tools`);
+      assert.equal(mcpRes.status, 200);
+      assert.equal(observed.mcpToken, SECRET_MCP);
+      const deniedRes = await httpProxyAttempt('127.0.0.1', bridgePort, 'http://blocked.example.com/secret');
+      assert.equal(deniedRes.status, 403, `expected default-deny 403, got ${deniedRes.status}`);
+      console.log('[PASS] uds-bridge -> Egress Gateway (no-docker mode): LLM & MCP host-side secret injection + 403 default-deny verified');
+    }
+
+    // Non-destructive live check of installed real CLIs through Go Host Daemon Supervisor.
+    const detectedClis = [];
+    for (const [backend, bin] of [['dsh', 'dsh'], ['claude-code', 'claude'], ['codex', 'codex'], ['agy', 'agy'], ['opencode', 'opencode']]) {
+      let path = '';
+      try { path = execFileSync('which', [bin], { encoding: 'utf8' }).trim(); } catch (err) {
+        if (err.status !== 1) throw err;
+      }
+      if (!path) continue;
+      const runId = `cli-probe-${backend}`;
+      await client.startAgent({ run_id: runId, env_id: 'cli-probe', backend, workdir: work, argv: [path, '--version'] });
+      const att = await waitForRunDone(client, runId, 10000);
+      const ver = att.events.map(e => e.data?.text ?? '').join(' ').trim();
+      assert.equal(att.state, 'completed', `${backend} --version failed: ${ver}`);
+      detectedClis.push(`${backend}=${ver}`);
+    }
+    console.log(`[PASS] Go Host Daemon managed CLI probes (${detectedClis.length}/5): ${detectedClis.join(' | ')}`);
+  } finally {
+    if (containerId && client && !client.closed) {
+      try { await client.removeSandbox(containerId, true); } catch (err) { console.error('cleanup removeSandbox failed:', err.message); }
+    }
+    if (bridgeProc) bridgeProc.kill('SIGTERM');
+    if (client) client.close();
+    daemonProc.kill('SIGTERM');
+    await new Promise(r => daemonProc.once('exit', r));
+    upstream.close();
+    rmSync(work, { recursive: true, force: true });
+    if (daemonErr.trim()) console.error('daemon stderr:', daemonErr.trim());
+  }
+}
+
+main().catch(err => {
+  console.error('[FAIL] verify-docker-sandbox:', err?.stack ?? err);
+  process.exit(1);
+});

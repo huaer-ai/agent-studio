@@ -20,28 +20,82 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	}
 	switch backend {
 	case proto.BackendClaudeCode:
-		args := []string{"claude", "--output-format", "stream-json", "--input-format", "stream-json"}
+		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose.
+		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
+		if p.Prompt == "" {
+			args = append(args, "--input-format", "stream-json")
+		}
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--effort", p.ReasoningEffort)
 		}
 		if p.NativeSessionID != "" {
 			args = append(args, "--resume", p.NativeSessionID)
 		}
+		if p.Prompt != "" {
+			args = append(args, p.Prompt)
+		}
 		return args
+
 	case proto.BackendCodex:
-		return []string{"codex", "app-server"}
+		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server`.
+		if p.Prompt == "" {
+			return []string{"codex", "app-server"}
+		}
+		args := []string{"codex", "exec"}
+		if p.NativeSessionID != "" {
+			args = append(args, "resume", p.NativeSessionID)
+		} else {
+			args = append(args, "--skip-git-repo-check")
+		}
+		args = append(args, "--json")
+		if p.Model != "" {
+			args = append(args, "-m", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+p.ReasoningEffort)
+		}
+		args = append(args, p.Prompt)
+		return args
+
 	case proto.BackendAgy:
-		args := []string{"agy", "acp"}
+		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		if p.Prompt == "" {
+			return []string{"agy", "acp"}
+		}
+		args := []string{"agy", "--print", "--output-format", "stream-json"}
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
 		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--effort", p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, "--conversation", p.NativeSessionID)
+		}
+		args = append(args, p.Prompt)
 		return args
+
 	case proto.BackendOpencode:
-		args := []string{"opencode", "serve", "--stdio"}
-		if p.Model != "" {
-			args = append(args, "--model", p.Model)
+		// Verified against real opencode 1.18.x / 2.0: non-interactive uses `opencode run --format json [-m] [--variant] [-s]`, stdio ACP uses `opencode acp`.
+		if p.Prompt == "" {
+			return []string{"opencode", "acp"}
 		}
+		args := []string{"opencode", "run", "--format", "json"}
+		if p.Model != "" {
+			args = append(args, "-m", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--variant", p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, "-s", p.NativeSessionID)
+		}
+		args = append(args, p.Prompt)
 		return args
+
 	default:
 		return []string{"dsh"}
 	}
@@ -127,6 +181,17 @@ func (r *ManagedProcess) ingestLine(stream, line string) {
 	if strings.HasPrefix(strings.TrimSpace(line), "{") {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(line), &obj); err == nil {
+			// Capture native session / thread / conversation IDs emitted by Claude Code, Codex, Agy, and OpenCode.
+			for _, key := range []string{"session_id", "sessionID", "thread_id", "conversation_id"} {
+				if sid, ok := obj[key].(string); ok && sid != "" {
+					r.mu.Lock()
+					if r.nativeSessionID == "" {
+						r.nativeSessionID = sid
+					}
+					r.mu.Unlock()
+					break
+				}
+			}
 			if kind, ok := obj["event"].(string); ok && kind != "" {
 				if kind == "approval_request" {
 					if aid, ok := obj["approval_id"].(string); ok && aid != "" {
@@ -136,14 +201,11 @@ func (r *ManagedProcess) ingestLine(stream, line string) {
 						r.mu.Unlock()
 					}
 				}
-				if kind == "native_session" {
-					if sid, ok := obj["session_id"].(string); ok && sid != "" {
-						r.mu.Lock()
-						r.nativeSessionID = sid
-						r.mu.Unlock()
-					}
-				}
 				r.buf.Append(kind, obj)
+				return
+			}
+			if typ, ok := obj["type"].(string); ok && typ != "" {
+				r.buf.Append("assistant_delta", obj)
 				return
 			}
 		}

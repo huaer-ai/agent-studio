@@ -107,3 +107,60 @@ done
 		t.Fatalf("unexpected final run summary: %+v", done)
 	}
 }
+
+func TestResolveArgvMatchesReal5Backends(t *testing.T) {
+	cases := []struct {
+		name    string
+		backend proto.BackendName
+		params  proto.AgentStartParams
+		want    []string
+	}{
+		{
+			name:    "claude prompt with model, effort, resume",
+			backend: proto.BackendClaudeCode,
+			params:  proto.AgentStartParams{Prompt: "fix bug", Model: "claude-sonnet-4-5", ReasoningEffort: "high", NativeSessionID: "sess-1"},
+			want:    []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-4-5", "--effort", "high", "--resume", "sess-1", "fix bug"},
+		},
+		{
+			name:    "codex exec prompt with model and effort",
+			backend: proto.BackendCodex,
+			params:  proto.AgentStartParams{Prompt: "run tests", Model: "gpt-5.4", ReasoningEffort: "high"},
+			want:    []string{"codex", "exec", "--skip-git-repo-check", "--json", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high", "run tests"},
+		},
+		{
+			name:    "agy print prompt with conversation resume",
+			backend: proto.BackendAgy,
+			params:  proto.AgentStartParams{Prompt: "summarize", Model: "gemini-2.5-pro", ReasoningEffort: "medium", NativeSessionID: "conv-9"},
+			want:    []string{"agy", "--print", "--output-format", "stream-json", "--model", "gemini-2.5-pro", "--effort", "medium", "--conversation", "conv-9", "summarize"},
+		},
+		{
+			name:    "agy interactive acp",
+			backend: proto.BackendAgy,
+			params:  proto.AgentStartParams{},
+			want:    []string{"agy", "acp"},
+		},
+		{
+			name:    "opencode run prompt with variant and session",
+			backend: proto.BackendOpencode,
+			params:  proto.AgentStartParams{Prompt: "audit", Model: "openai/gpt-5", ReasoningEffort: "high", NativeSessionID: "oc-7"},
+			want:    []string{"opencode", "run", "--format", "json", "-m", "openai/gpt-5", "--variant", "high", "-s", "oc-7", "audit"},
+		},
+		{
+			name:    "opencode interactive acp",
+			backend: proto.BackendOpencode,
+			params:  proto.AgentStartParams{},
+			want:    []string{"opencode", "acp"},
+		},
+	}
+	for _, tc := range cases {
+		got := resolveArgv(tc.params, tc.backend)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: arg[%d]=%q, want %q (full=%v)", tc.name, i, got[i], tc.want[i], got)
+			}
+		}
+	}
+}
