@@ -3,6 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -64,8 +66,14 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	if !strings.Contains(joined, dir+"/managed:/etc/agent-studio/managed:ro") {
 		t.Fatalf("expected read-only managed mount, got: %s", joined)
 	}
-	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:rw") {
-		t.Fatalf("expected egress UDS dir mount, got: %s", joined)
+	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:ro") || !strings.Contains(joined, "--user 10001:0 ") {
+		t.Fatalf("expected read-only egress mount and non-root user with rootless-mapped group, got: %s", joined)
+	}
+	for path, want := range map[string]os.FileMode{res.AgentStateDir: 0o770, filepath.Dir(res.AgentStateDir): 0o700} {
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != want {
+			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
+		}
 	}
 	if !slices.Contains(runCall, "no-new-privileges:true") || !slices.Contains(runCall, "ALL") {
 		t.Fatalf("expected hardened container flags, got: %v", runCall)
@@ -81,6 +89,24 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	rm, err := mgr.Remove(context.Background(), "cid-abc123", true)
 	if err != nil || !rm.Removed {
 		t.Fatalf("unexpected remove: %+v err=%v", rm, err)
+	}
+}
+
+func TestBindIdentityNeverRunsAsRoot(t *testing.T) {
+	for _, tc := range []struct {
+		rootless bool
+		uid, gid int
+		user     string
+		mode     os.FileMode
+	}{
+		{false, 1234, 2345, "1234:2345", 0o700},
+		{false, 0, 0, "10001:0", 0o770},
+		{true, 1234, 2345, "10001:0", 0o770},
+	} {
+		user, mode := bindIdentity(tc.rootless, tc.uid, tc.gid)
+		if user != tc.user || mode != tc.mode {
+			t.Errorf("bindIdentity(%t, %d, %d) = %s, %o; want %s, %o", tc.rootless, tc.uid, tc.gid, user, mode, tc.user, tc.mode)
+		}
 	}
 }
 

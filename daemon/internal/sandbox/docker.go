@@ -73,8 +73,21 @@ func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
 	}
 }
 
-// BuildCreateArgs constructs the exact hardened docker run arguments (I10: --network none, :ro managed config, UDS mount, zero secrets).
-func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir string) ([]string, error) {
+// bindIdentity chooses a non-root process identity, without importing the host's
+// supplementary groups. In rootless Docker, container GID 0 maps to the user's
+// host GID; container UID 0 would also map to that user but is not needed.
+func bindIdentity(rootless bool, uid, gid int) (string, os.FileMode) {
+	if rootless {
+		return "10001:0", 0o770
+	}
+	if uid == 0 {
+		return "10001:" + strconv.Itoa(gid), 0o770
+	}
+	return strconv.Itoa(uid) + ":" + strconv.Itoa(gid), 0o700
+}
+
+// BuildCreateArgs constructs the exact hardened docker run arguments (I10).
+func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, user string) ([]string, error) {
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
@@ -102,6 +115,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--user", user,
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
 		// I10: mandatory zero container network interface; all egress goes through host-mounted UDS.
@@ -117,7 +131,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
 		"-v", m.managedConfigDir + ":/etc/agent-studio/managed:ro",
 		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
-		"-v", m.egressSocketDir + ":/run/agent-studio:rw",
+		"-v", m.egressSocketDir + ":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
 		"-v", agentStateDir + ":/var/lib/agent-studio/state:rw",
 		// Only safe non-secret structural environment variables enter the container.
@@ -140,6 +154,13 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
+	user, stateMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
+	args, err := m.BuildCreateArgs(p, agentStateDir, user)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	// Parents stay private; only the bind-mounted leaf needs group write when
+	// the container UID differs from the host owner. Never chmod the project.
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -149,8 +170,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(m.egressSocketDir, 0o750); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	args, err := m.BuildCreateArgs(p, agentStateDir)
-	if err != nil {
+	if err := os.Chmod(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)

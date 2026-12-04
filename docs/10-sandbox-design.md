@@ -30,7 +30,7 @@
         └── 容器内 PID 1：`agent-studio-daemon uds-bridge`（127.0.0.1:18080 → /run/agent-studio/egress.sock）
               ├── /workspace                         (rw)  项目目录
               ├── /etc/agent-studio/managed          (ro)  宿主机只读托管目录（零明文密钥）
-              ├── /run/agent-studio                  (rw)  仅暴露容器外 Egress Gateway UDS
+              ├── /run/agent-studio                  (ro)  可连接容器外 Egress Gateway UDS，不可替换套接字
               └── /var/lib/agent-studio/state        (rw)  后端原生断点状态（HOME，不污染宿主机 ~/.claude）
 ```
 
@@ -41,10 +41,12 @@
 | 维度 | 强制策略 |
 | --- | --- |
 | 网络 | 强制 `--network none`，容器无任何外部网卡；全部出网必须经宿主机挂载的 UDS 进入容器外 `Egress Gateway` |
-| 权限 | `--cap-drop ALL`、`--security-opt no-new-privileges:true`、非 root 用户（`agent`, UID 10001）；优先 Rootless Docker，兼容标准 Docker 并在界面标注 |
+| 权限 | `--cap-drop ALL`、`--security-opt no-new-privileges:true`、容器进程始终使用非零 UID，不传入宿主用户的附加组。标准 Docker 使用 daemon 的有效 UID:GID；若 daemon 为 root，则用 `10001` 和 daemon 的有效 GID。Rootless Docker 使用 `10001:0`，其中组 0 映射到宿主用户的主组 |
 | 文件系统 | 仅挂载工作区（`rw`）、只读托管配置（`ro`）、UDS 目录、以及独立 `agent-state` 目录；不挂载宿主机 `$HOME` 或 `docker.sock` |
 | 凭据与密钥 | 目标分流规则、上游代理账密、LLM Key、GitHub/GitLab Token、远程 MCP 认证头**永不进入容器磁盘与环境变量** |
 | 资源配额 | `--cpus`、`--memory`、`--pids-limit` 均设默认值并受 `Profile.sandbox_spec` 约束 |
+
+创建沙箱不会更改项目目录的权限或所有者。请让项目对相应的宿主 UID 可写；依赖组映射时，项目还需允许该组访问和写入，配置目录、配置文件和网关目录需对该组可读/可遍历。上述标准 Docker 配置假设未启用 `userns-remap`；启用该选项时 UID/GID 会再次映射，本方案不自动适配。不应使用 `chmod 777` 或在容器中提权来修复挂载。升级 daemon 后需要重建既有容器，才能应用新的运行身份和只读挂载；重建不会删除宿主项目和后端状态目录。
 
 ## 4. 统一单版本 `Profile` 与双层控制面
 
