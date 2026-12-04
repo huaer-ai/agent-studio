@@ -51,11 +51,43 @@ function normalizeModelMetadata(provider, item) {
   return out;
 }
 
+function summarizePayload(value, maxLen = 400) {
+  let text;
+  if (typeof value === 'string') {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value ?? {});
+    } catch (err) {
+      text = `[unserializable: ${err?.message ?? 'error'}]`;
+    }
+  }
+  const compact = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
+}
+
+function extractToolResultText(data) {
+  if (!data || typeof data !== 'object') return summarizePayload(data);
+  if (Array.isArray(data.content)) {
+    const parts = data.content
+      .map(part => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : summarizePayload(part, 200))))
+      .filter(Boolean);
+    if (parts.length > 0) return summarizePayload(parts.join(' '));
+  }
+  for (const key of ['content', 'aggregated_output', 'output', 'result', 'text']) {
+    if (data[key] !== undefined && data[key] !== null && data[key] !== '') {
+      return summarizePayload(data[key]);
+    }
+  }
+  return summarizePayload(data);
+}
+
 /**
  * Full @deepseek-ai/dsh-llm LlmAdapter implementation:
  * - Implements providerInfo, providerRetryPolicy, imageRequestPricing, imageRequestTarget,
  *   listModels, resolveModel, prepareCall, stream;
- * - Emits BlockAssembler-compliant indexed chunks (block-start, text-delta, tool-call-delta, block-end, finish);
+ * - Emits BlockAssembler-compliant indexed chunks (block-start, text-delta, finish) and renders
+ *   remote-executed tool calls/results strictly as paired observational text (never local tool-call requests);
  * - Deduplicates attach replay + live subscribe by monotonic seq;
  * - Persists native_session_id per (dsh session, backend) across turns and respects session model defaults.
  */
@@ -162,6 +194,7 @@ export class DshLlmBridgeAdapter {
     let nextBlockIndex = 0;
     let openTextIndex = null;
     let lastErrorMessage = '';
+    const observedTools = new Map();
 
     const emitText = text => {
       if (!text) return;
@@ -207,13 +240,19 @@ export class DshLlmBridgeAdapter {
         lastErrorMessage = String(ev.data?.message ?? ev.data?.error ?? 'agent error');
         emitText(`\n[error] ${lastErrorMessage}\n`);
       } else if (ev.kind === 'tool_call') {
-        openTextIndex = null;
-        const idx = nextBlockIndex++;
-        const id = String(ev.data?.id ?? `tc-${ev.seq}`);
-        const name = String(ev.data?.name ?? 'remote_tool');
-        const args = JSON.stringify(ev.data?.input ?? ev.data?.args ?? {});
-        queue.push({ type: 'tool-call-delta', index: idx, id, name, argumentsDelta: args });
-        queue.push({ type: 'block-end', index: idx, block: { type: 'tool-call', id, name, arguments: args } });
+        const id = String(ev.data?.id ?? ev.data?.tool_use_id ?? `tc-${ev.seq}`);
+        const name = String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
+        observedTools.set(id, name);
+        const args = summarizePayload(ev.data?.input ?? ev.data?.args ?? {});
+        emitText(`\n[remote tool call: ${name} (${id})] ${args}\n`);
+      } else if (ev.kind === 'tool_result') {
+        const id = String(ev.data?.tool_use_id ?? ev.data?.tool_call_id ?? ev.data?.id ?? `tr-${ev.seq}`);
+        const name = observedTools.get(id) ?? String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
+        const status = ev.data?.is_error
+          ? 'error'
+          : (typeof ev.data?.exit_code === 'number' && ev.data.exit_code !== 0 ? `exit=${ev.data.exit_code}` : 'ok');
+        const summary = extractToolResultText(ev.data);
+        emitText(`\n[remote tool result: ${name} (${id}) (${status})] ${summary}\n`);
       } else if (ev.kind === 'exited') {
         finished = true;
         queue.push(finishChunk(ev.data?.state, ev.data?.exit_code));

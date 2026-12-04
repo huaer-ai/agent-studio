@@ -4,6 +4,8 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,25 +23,10 @@ type CommandRunner interface {
 	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
 }
 
-// StdinCommandRunner optionally supplies stdin bytes (used for transient `docker login --password-stdin`).
-type StdinCommandRunner interface {
-	RunWithStdin(ctx context.Context, stdin, name string, args ...string) (stdout, stderr string, err error)
-}
-
 type execRunner struct{}
 
 func (execRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return out.String(), errBuf.String(), err
-}
-
-func (execRunner) RunWithStdin(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin = strings.NewReader(stdin)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -93,18 +80,13 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
-	var workspaceMount string
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
-		if !safeIDRe.MatchString(p.WorkspaceVolume) {
-			return nil, errors.New("invalid workspace_volume")
-		}
-		workspaceMount = p.WorkspaceVolume + ":/workspace:rw"
-	} else {
-		if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
-			return nil, errors.New("workspace_root must be an absolute path")
-		}
-		workspaceMount = p.WorkspaceRoot + ":/workspace:rw"
+		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
+	if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
+		return nil, errors.New("workspace_root must be an absolute path")
+	}
+	workspaceMount := p.WorkspaceRoot + ":/workspace:rw"
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
 	}
@@ -171,12 +153,11 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if !info.Available {
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
-	if p.RegistryAuth != nil && p.RegistryAuth.Server != "" && p.RegistryAuth.Password != "" {
-		if err := m.loginRegistry(ctx, p.RegistryAuth); err != nil {
-			return proto.SandboxCreateResult{}, err
-		}
-	}
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
+	args, err := m.BuildCreateArgs(p, agentStateDir)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -186,9 +167,13 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(m.egressSocketDir, 0o750); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	args, err := m.BuildCreateArgs(p, agentStateDir)
-	if err != nil {
-		return proto.SandboxCreateResult{}, err
+	if p.RegistryAuth != nil && strings.TrimSpace(p.RegistryAuth.Server) != "" && p.RegistryAuth.Password != "" {
+		tmpCfgDir, cleanup, cfgErr := writeEphemeralDockerConfig(p.RegistryAuth)
+		if cfgErr != nil {
+			return proto.SandboxCreateResult{}, cfgErr
+		}
+		defer cleanup()
+		args = append([]string{"--config", tmpCfgDir}, args...)
 	}
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)
 	if err != nil {
@@ -205,19 +190,40 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}, nil
 }
 
-func (m *Manager) loginRegistry(ctx context.Context, auth *proto.RegistryAuth) error {
-	loginArgs := []string{"login", auth.Server, "--username", auth.Username, "--password-stdin"}
-	var stderr string
-	var err error
-	if sr, ok := m.runner.(StdinCommandRunner); ok {
-		_, stderr, err = sr.RunWithStdin(ctx, auth.Password+"\n", m.dockerBin, loginArgs...)
-	} else {
-		_, stderr, err = m.runner.Run(ctx, m.dockerBin, loginArgs...)
+// writeEphemeralDockerConfig writes a single-use 0600 Docker config.json (no credsStore/credHelpers)
+// in a 0700 temp directory so private image pulls never mutate host ~/.docker/config.json or OS credential helpers.
+func writeEphemeralDockerConfig(auth *proto.RegistryAuth) (string, func(), error) {
+	server := strings.TrimSpace(auth.Server)
+	if server == "" || auth.Password == "" {
+		return "", nil, errors.New("invalid registry auth")
 	}
+	tmpDir, err := os.MkdirTemp("", "as-docker-auth-")
 	if err != nil {
-		return fmt.Errorf("docker login %s failed: %s (%w)", auth.Server, strings.TrimSpace(stderr), err)
+		return "", nil, fmt.Errorf("create ephemeral docker config dir: %w", err)
 	}
-	return nil
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(auth.Username + ":" + auth.Password))
+	auths := map[string]map[string]string{
+		server: {"auth": encoded},
+	}
+	lower := strings.ToLower(server)
+	if lower == "registry-1.docker.io" || lower == "docker.io" || lower == "index.docker.io" {
+		auths["https://index.docker.io/v1/"] = map[string]string{"auth": encoded}
+	}
+	raw, err := json.Marshal(map[string]any{"auths": auths})
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "config.json"), append(raw, '\n'), 0o600); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return tmpDir, cleanup, nil
 }
 
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).

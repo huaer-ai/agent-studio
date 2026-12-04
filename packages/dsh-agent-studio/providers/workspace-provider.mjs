@@ -99,7 +99,17 @@ export class WorkspaceProvider {
     requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
     const host = this.hosts.get(principal, host_id);
     requireThat(host.state === HostState.ready, 'host-not-ready');
-    if (kind === EnvironmentKind.sandbox) requireThat(host.docker_ready === true, 'docker-unavailable');
+    let sandboxSpec;
+    if (kind === EnvironmentKind.sandbox) {
+      requireThat(host.docker_ready === true, 'docker-unavailable');
+      const pid = this.profiles?.assigned(host_id);
+      sandboxSpec = pid ? this.profiles.get(principal, pid).content?.sandbox_spec : undefined;
+      requireThat(
+        !sandboxSpec?.workspace_volume,
+        'unsupported-workspace-volume',
+        'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem',
+      );
+    }
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
@@ -117,9 +127,7 @@ export class WorkspaceProvider {
     try {
       if (kind === EnvironmentKind.sandbox) {
         requireThat(Boolean(this.daemons), 'daemon-unavailable', 'Go Host Daemon is required to create Docker sandboxes');
-        const pid = this.profiles?.assigned(host_id);
-        const spec = pid ? this.profiles.get(principal, pid).content?.sandbox_spec : undefined;
-        const resolvedImage = image ?? spec?.image ?? DEFAULT_SANDBOX_IMAGE;
+        const resolvedImage = image ?? sandboxSpec?.image ?? DEFAULT_SANDBOX_IMAGE;
         const registryAuth = this.profiles?.resolveRegistryAuth
           ? await this.profiles.resolveRegistryAuth(principal, host_id, resolvedImage)
           : undefined;
@@ -131,11 +139,10 @@ export class WorkspaceProvider {
           generation: host.generation ?? 1,
           name,
           workspace_root: root,
-          ...(spec?.workspace_volume ? { workspace_volume: spec.workspace_volume } : {}),
           image: resolvedImage,
-          ...(spec?.cpus !== undefined ? { cpus: spec.cpus } : {}),
-          ...(spec?.memory_mb !== undefined ? { memory_mb: spec.memory_mb } : {}),
-          ...(spec?.pids_limit !== undefined ? { pids_limit: spec.pids_limit } : {}),
+          ...(sandboxSpec?.cpus !== undefined ? { cpus: sandboxSpec.cpus } : {}),
+          ...(sandboxSpec?.memory_mb !== undefined ? { memory_mb: sandboxSpec.memory_mb } : {}),
+          ...(sandboxSpec?.pids_limit !== undefined ? { pids_limit: sandboxSpec.pids_limit } : {}),
           ...(registryAuth ? { registry_auth: registryAuth } : {}),
         });
         creatingContainer = false;
@@ -388,6 +395,12 @@ export class WorkspaceProvider {
   /** Remove a ready, creating, failed or unknown environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4). */
   async remove(principal, workspace_id) {
     const row = this.anyLiveRow(principal, workspace_id);
+    // E8: confirm dsh registry removal BEFORE destroying the sandbox container; clear dsh_workspace_id once deleted so retries stay idempotent.
+    if (row.dsh_workspace_id) {
+      await this.registry.delete(row.dsh_workspace_id);
+      this.store.db.prepare('UPDATE workspaces SET dsh_workspace_id=NULL,updated_at=? WHERE workspace_id=?')
+        .run(now(), workspace_id);
+    }
     if (row.kind === EnvironmentKind.sandbox && row.container_id && this.daemons) {
       try {
         const daemon = this.daemons.getClient(row.host_id) ?? await this.daemons.ensureConnected(row.host_id);
@@ -405,7 +418,6 @@ export class WorkspaceProvider {
         this.store.audit(principal, 'workspace.sandbox_cleanup', workspace_id, 'error', { container_id: row.container_id, message: cleanupError?.message ?? String(cleanupError) });
       }
     }
-    if (row.dsh_workspace_id) await this.registry.delete(row.dsh_workspace_id);
     this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,updated_at=? WHERE workspace_id=?')
       .run(EnvironmentState.removed, now(), workspace_id);
     this.router.suspendWorkspace(row.anchor_path, 'workspace-removed');

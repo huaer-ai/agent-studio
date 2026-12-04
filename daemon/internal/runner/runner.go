@@ -82,13 +82,19 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, fmt.Errorf("unsupported backend: %s", p.Backend)
 	}
 	backend := proto.NormalizeBackend(p.Backend)
+	selectedRoute, upstreamModel, routeErr := selectModelRoute(s.managedDir, backend, p.Model)
+	if routeErr != nil {
+		return proto.AgentRunSummary{}, routeErr
+	}
+	launchParams := p
+	launchParams.Model = upstreamModel
 
 	s.mu.Lock()
 	if _, exists := s.runs[p.RunID]; exists {
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
-	argv := resolveArgv(p, backend)
+	argv := resolveArgv(launchParams, backend)
 	if len(argv) == 0 {
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("empty command argv")
@@ -96,7 +102,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := buildCommand(runCtx, p, backend, argv, s.managedDir)
+	cmd := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -273,13 +279,18 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
 	}
 	prevModel := run.model
+	backend := run.backend
+	_, upstreamModel, routeErr := selectModelRoute(s.managedDir, backend, p.Model)
+	if routeErr != nil {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, routeErr
+	}
 	run.model = p.Model
 	if p.ReasoningEffort != "" {
 		run.reasoningEffort = p.ReasoningEffort
 	}
-	backend := run.backend
 	effort := run.reasoningEffort
-	ctrl := formatSwitchModelPayload(backend, p.Model, effort)
+	ctrl := formatSwitchModelPayload(backend, upstreamModel, effort)
 	_, _ = run.stdin.Write(append(ctrl, '\n'))
 	run.mu.Unlock()
 

@@ -151,3 +151,55 @@ func TestSyncerProjectionsGitConfigAndPluginFetchZeroSecretsOnDisk(t *testing.T)
 		return nil
 	})
 }
+
+func TestSyncerGitConfigOnlyRewritesConfiguredGitRoutes(t *testing.T) {
+	// 1. Plugins from GitHub & self-hosted GitLab WITHOUT git.hosts must NOT add any gitconfig insteadOf rules.
+	dirNoGit := filepath.Join(t.TempDir(), "managed-no-git")
+	s1 := New(dirNoGit)
+	_, _, err := s1.Sync("p-plugins-only", "d-1", proto.ProfileContent{
+		Plugins: []proto.PluginSpec{
+			{Name: "gh-ops", Backend: "claude-code", SourceKind: "github", Repo: "org/claude-gh", Ref: "v1.0"},
+			{Name: "gl-self", Backend: "opencode", SourceKind: "gitlab", Host: "gitlab.corp.internal", Repo: "group/gl-plugin", Ref: "main"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	gc1, err := os.ReadFile(filepath.Join(dirNoGit, "gitconfig"))
+	if err != nil {
+		t.Fatalf("read gitconfig: %v", err)
+	}
+	if strings.Contains(string(gc1), "insteadOf") || strings.Contains(string(gc1), "github.com") || strings.Contains(string(gc1), "gitlab.corp.internal") {
+		t.Fatalf("plugins without git.hosts must NOT emit gitconfig rewrites, got:\n%s", string(gc1))
+	}
+
+	// 2. When git.hosts configures only gitlab.corp.internal, a GitHub plugin must NOT rewrite github.com.
+	dirPartial := filepath.Join(t.TempDir(), "managed-partial")
+	s2 := New(dirPartial)
+	_, _, err = s2.Sync("p-partial", "d-2", proto.ProfileContent{
+		Git: &proto.GitConfig{Hosts: []string{"gitlab.corp.internal"}, Credentials: map[string]string{"token": "AGENT_STUDIO_GIT"}},
+		Plugins: []proto.PluginSpec{
+			{Name: "gh-ops", Backend: "claude-code", SourceKind: "github", Repo: "org/claude-gh", Ref: "v1.0"},
+		},
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"a": {API: "anthropic-messages", BaseURL: "https://a.example/v1"},
+				"z": {API: "anthropic-messages", BaseURL: "https://z.example/v1"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sync partial failed: %v", err)
+	}
+	gc2, _ := os.ReadFile(filepath.Join(dirPartial, "gitconfig"))
+	if !strings.Contains(string(gc2), "insteadOf = https://gitlab.corp.internal/") {
+		t.Fatalf("expected configured git.hosts rewrite for gitlab.corp.internal, got:\n%s", string(gc2))
+	}
+	if strings.Contains(string(gc2), "github.com") {
+		t.Fatalf("must NOT emit gitconfig rewrite for unconfigured plugin host github.com, got:\n%s", string(gc2))
+	}
+	claudeSettings, _ := os.ReadFile(filepath.Join(dirPartial, "backends/claude-code/settings.json"))
+	if strings.Contains(string(claudeSettings), "ANTHROPIC_BASE_URL") {
+		t.Fatalf("multi-provider settings.json must not pin alphabetically first ANTHROPIC_BASE_URL, got:\n%s", string(claudeSettings))
+	}
+}

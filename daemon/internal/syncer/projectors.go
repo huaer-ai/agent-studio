@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,7 +39,7 @@ func (s *Syncer) writeBackendProjections(m Manifest, content proto.ProfileConten
 	if err := s.writeDshConfig(filepath.Join(backendsRoot, "dsh", "config.json"), m); err != nil {
 		return err
 	}
-	return s.writeGitConfig(filepath.Join(s.managedDir, "gitconfig"), content, m.Plugins)
+	return s.writeGitConfig(filepath.Join(s.managedDir, "gitconfig"), content)
 }
 
 func mcpForBackend(all map[string]MaterializedMCPServer, backend string) map[string]any {
@@ -74,9 +75,11 @@ func (s *Syncer) writeClaudeConfig(path string, m Manifest) error {
 	for k, v := range m.Env {
 		env[k] = v
 	}
-	if route := pickRouteByAPI(m.Models, "anthropic-messages"); route != nil {
-		env["ANTHROPIC_BASE_URL"] = route.BaseURL
-		env["ANTHROPIC_API_KEY"] = placeholderKey
+	if countRoutesByAPI(m.Models, "anthropic-messages") == 1 {
+		if route := pickRouteByAPI(m.Models, "anthropic-messages"); route != nil {
+			env["ANTHROPIC_BASE_URL"] = route.BaseURL
+			env["ANTHROPIC_API_KEY"] = placeholderKey
+		}
 	}
 	enabled := make([]string, 0)
 	for _, pl := range pluginsForBackend(m.Plugins, "claude-code") {
@@ -173,18 +176,17 @@ func (s *Syncer) writeDshConfig(path string, m Manifest) error {
 	return writeJSONAtomic(path, doc)
 }
 
-func (s *Syncer) writeGitConfig(path string, content proto.ProfileContent, plugins []MaterializedPlugin) error {
+func (s *Syncer) writeGitConfig(path string, content proto.ProfileContent) error {
 	hostSet := make(map[string]struct{})
 	if content.Git != nil {
 		for _, h := range content.Git.Hosts {
-			if clean := strings.ToLower(strings.TrimSpace(h)); clean != "" {
+			clean := strings.ToLower(strings.TrimSpace(h))
+			if clean == "" {
+				continue
+			}
+			if u, err := url.Parse("https://" + clean); err == nil && u.Host != "" {
 				hostSet[clean] = struct{}{}
 			}
-		}
-	}
-	for _, pl := range plugins {
-		if (pl.SourceKind == "github" || pl.SourceKind == "gitlab") && pl.Host != "" {
-			hostSet[strings.ToLower(strings.TrimSpace(pl.Host))] = struct{}{}
 		}
 	}
 	hosts := make([]string, 0, len(hostSet))
@@ -199,6 +201,16 @@ func (s *Syncer) writeGitConfig(path string, content proto.ProfileContent, plugi
 		fmt.Fprintf(&b, "[url \"http://127.0.0.1:18080/_git/%s/\"]\n\tinsteadOf = https://%s/\n", h, h)
 	}
 	return writeFileAtomic(path, []byte(b.String()))
+}
+
+func countRoutesByAPI(models map[string]MaterializedModelRoute, api string) int {
+	n := 0
+	for _, r := range models {
+		if r.API == api {
+			n++
+		}
+	}
+	return n
 }
 
 func pickRouteByAPI(models map[string]MaterializedModelRoute, api string) *MaterializedModelRoute {

@@ -185,12 +185,19 @@ function normalizePlugins(plugins) {
 }
 
 function normalizeSandboxSpec(spec) {
-  fields(spec, ['image', 'cpus', 'memory_mb', 'pids_limit', 'workspace_volume', 'registry_credential_ref'], []);
+  fields(spec, ['image', 'cpus', 'memory_mb', 'pids_limit', 'workspace_volume', 'registry_credential_ref', 'registry_server'], []);
   if (spec.image !== undefined) checkPlainString(spec.image, 'sandbox_spec.image', 300);
+  if (spec.registry_server !== undefined) {
+    checkPlainString(spec.registry_server, 'sandbox_spec.registry_server', 256);
+    requireThat(spec.registry_server.trim().length > 0 && !/\s/.test(spec.registry_server), 'invalid-profile', 'sandbox_spec.registry_server must be a registry host');
+  }
   if (spec.cpus !== undefined) requireThat(typeof spec.cpus === 'number' && spec.cpus > 0 && spec.cpus <= 128, 'invalid-profile', 'sandbox_spec.cpus out of range');
   if (spec.memory_mb !== undefined) requireThat(Number.isInteger(spec.memory_mb) && spec.memory_mb >= 256, 'invalid-profile', 'sandbox_spec.memory_mb must be >= 256');
   if (spec.pids_limit !== undefined) requireThat(Number.isInteger(spec.pids_limit) && spec.pids_limit >= 32, 'invalid-profile', 'sandbox_spec.pids_limit must be >= 32');
-  if (spec.registry_credential_ref !== undefined) credentialRef(spec.registry_credential_ref);
+  if (spec.registry_credential_ref !== undefined) {
+    credentialRef(spec.registry_credential_ref);
+    requireThat(Boolean(spec.registry_server || spec.image), 'invalid-profile', 'sandbox_spec.registry_credential_ref must be bound to sandbox_spec.registry_server or sandbox_spec.image');
+  }
   return spec;
 }
 
