@@ -52,11 +52,21 @@ func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) s
 	}
 	r.model = curModel
 	if managedDir != "" {
+		models := loadManagedModels(managedDir)
+		if prefix, bare, hasSlash := strings.Cut(curModel, "/"); hasSlash && prefix != "" && bare != "" {
+			if entry, ok := models[prefix]; ok && backendCompatibleAPI(r.backend, entry.API) {
+				r.providerRoute = prefix
+				return r.model
+			}
+		}
+		if r.providerRoute != "" {
+			return r.model
+		}
 		if resolvedRoute, _, _, _, err := selectModelRoute(managedDir, r.backend, curModel, ""); err == nil && resolvedRoute != "" {
 			r.providerRoute = resolvedRoute
 			return r.model
 		}
-		if r.providerRoute != "" || len(loadManagedModels(managedDir)) > 0 {
+		if len(models) > 0 {
 			return r.model
 		}
 	}
@@ -180,16 +190,9 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		targetModel = requestedModel
 	}
 	if requestedModel != "" && targetModel != "" && curModel != "" && curModel != targetModel {
-		modAck, _ := r.sendJSONRPCRequest("acp-model", "session/set_config_option", map[string]any{
-			"sessionId": establishedID,
-			"configId":  modelConfigID,
-			"value":     targetModel,
-		}, timeout)
+		modAck, _ := r.sendJSONRPCRequest("acp-model", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": modelConfigID, "value": targetModel}, timeout)
 		if !modAck.ok && !modelAdvertised && strings.Contains(modAck.errMsg, "-32601") {
-			modAck, _ = r.sendJSONRPCRequest("acp-model-legacy", "session/set_model", map[string]any{
-				"sessionId": establishedID,
-				"modelId":   targetModel,
-			}, timeout)
+			modAck, _ = r.sendJSONRPCRequest("acp-model-legacy", "session/set_model", map[string]any{"sessionId": establishedID, "modelId": targetModel}, timeout)
 		}
 		if !modAck.ok {
 			return fmt.Errorf("acp-model-override-failed: %s", modAck.errMsg)
@@ -216,11 +219,7 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 	if desiredEffort == "" || normalizeACPEffortValue(desiredEffort) == curEffort {
 		return nil
 	}
-	effAck, _ := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{
-		"sessionId": establishedID,
-		"configId":  effortConfigID,
-		"value":     desiredEffort,
-	}, timeout)
+	effAck, _ := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": effortConfigID, "value": desiredEffort}, timeout)
 	r.mu.Lock()
 	if effAck.ok {
 		if effAck.hasConfigOpts {

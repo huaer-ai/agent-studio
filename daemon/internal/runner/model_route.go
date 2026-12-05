@@ -74,6 +74,27 @@ func bindingForBackend(bindings map[string]managedBackendBinding, backend proto.
 	return managedBackendBinding{}, false
 }
 
+func resolveBoundProviderRoute(managedDir string, backend proto.BackendName, selectedRoute string, inContainer bool) string {
+	if selectedRoute != "" || managedDir == "" {
+		return selectedRoute
+	}
+	models := loadManagedModels(managedDir)
+	mf := loadManagedManifest(managedDir)
+	b, ok := mf.BackendBindings[string(backend)]
+	if !ok && backend == proto.BackendClaudeCode {
+		b, ok = mf.BackendBindings["claude"]
+	}
+	if ok && b.Provider != "" {
+		if entry, exists := models[b.Provider]; exists && backendCompatibleAPI(backend, entry.API) {
+			return b.Provider
+		}
+	}
+	if inContainer {
+		return defaultProtocolRoute(models, backend)
+	}
+	return ""
+}
+
 func defaultProtocolRoute(models map[string]managedModelEntry, backend proto.BackendName) string {
 	names := make([]string, 0, len(models))
 	for k := range models {

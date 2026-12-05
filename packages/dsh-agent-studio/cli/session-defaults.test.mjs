@@ -176,5 +176,46 @@ describe('sessionDefaults same-run overlapping switch ordering (review #62020808
     await pB2;
     for (const fn of listeners) fn({ run_id: rB.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
     assert.equal((await runNextTurn('sess-bc-2')).model, 'oaic/c', 'late B RPC reply arriving after C seq=3 must NOT regress defaults to B');
+
+    // Case C (review #6202310125): run already switched to p/a (seq=2); request p/a + high (next_turn, held);
+    // request p/c (unknown); deliver next_turn(p/a + high); NO p/c confirmation arrives -> exit -> next turn MUST start p/a + high!
+    for (const confirmC of [false, true]) {
+      const sid = confirmC ? 'sess-nt-conf' : 'sess-nt-unconf';
+      let rejNt, entNt;
+      const gateNt = new Promise((_res, rej) => { rejNt = rej; });
+      const enteredNt = new Promise(r => { entNt = r; });
+      const rNt = await coordinator.dispatchAgentRun('owner-1', {
+        op_id: `op-${sid}`, environment_id: 'ws-1', session_id: sid, backend: AgentBackend.claudeCode, model: 'p/init',
+      });
+      switchHandler = ({ model, reasoning_effort }) => {
+        if (model === 'p/a' && !reasoning_effort) return Promise.resolve({ run_id: rNt.run_id, backend: 'claude-code', model: 'p/a', reasoning_effort: '', seq: 2 });
+        if (model === 'p/a' && reasoning_effort === 'high') { entNt(); return gateNt; }
+        return Promise.reject(new Error('model-switch-result-unknown: timeout p/c'));
+      };
+      assert.equal((await switchSessionModel('owner-1', { session_id: sid, backend: AgentBackend.claudeCode, model: 'p/a' }, { coordinator, store: { audit() {} }, sessionDefaults })).mode, 'switched');
+      const pHigh = switchSessionModel('owner-1', { session_id: sid, backend: AgentBackend.claudeCode, model: 'p/a', reasoning_effort: 'high' }, { coordinator, store: { audit() {} }, sessionDefaults });
+      await enteredNt;
+      assert.equal((await switchSessionModel('owner-1', { session_id: sid, backend: AgentBackend.claudeCode, model: 'p/c' }, { coordinator, store: { audit() {} }, sessionDefaults })).mode, 'unknown');
+      rejNt(new Error('model-switch-next-turn-only: claude-code control_request set_model cannot change reasoning_effort without model restart'));
+      assert.equal((await pHigh).mode, 'next_turn');
+      if (confirmC) {
+        for (const fn of listeners) fn({ run_id: rNt.run_id, seq: 3, kind: 'model_switched', data: { model: 'p/c', reasoning_effort: '' } });
+      }
+      for (const fn of listeners) fn({ run_id: rNt.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      const idx = dispatches.length;
+      const done = (async () => {
+        for await (const _c of bridge.stream({ provider: 'studio:claude-code', sessionId: sid, model: 'p/init', messages: [{ role: 'user', content: 'next' }] })) { /* drain */ }
+      })();
+      while (dispatches.length <= idx) await new Promise(r => setTimeout(r, 5));
+      const d = dispatches[idx];
+      for (const fn of listeners) fn({ run_id: d.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      await done;
+      if (confirmC) {
+        assert.equal(d.model, 'p/c', 'when newer pending p/c DOES confirm, next turn dispatches p/c');
+      } else {
+        assert.equal(d.model, 'p/a', 'unconfirmed newer p/c must NOT drop promised next_turn p/a');
+        assert.equal(d.reasoning_effort, 'high', 'unconfirmed newer p/c must NOT swallow promised next_turn effort high');
+      }
+    }
   });
 });

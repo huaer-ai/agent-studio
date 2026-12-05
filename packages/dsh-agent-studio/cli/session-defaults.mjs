@@ -88,8 +88,9 @@ export function recordExplicitSessionDefault(sessionDefaults, sessionId, { backe
   tracker.lastAppliedReqSeq = effectiveReqSeq;
   const cur = sessionDefaults.get(sessionId);
   const nextSeq = typeof seq === 'number' && seq > 0 ? seq : 0;
-  const newerPendingConfirmed = tracker.pending && tracker.pending.requestSeq > effectiveReqSeq
-    && cur?.run_id === tracker.pending.runId && cur.seq > 0 && (nextSeq === 0 || nextSeq < cur.seq);
+  const newerPendingConfirmed = Boolean(
+    tracker.pending && tracker.pending.requestSeq > effectiveReqSeq && tracker.pending.confirmed,
+  );
   const staleSameRun = run_id && cur?.run_id === run_id && cur.seq > 0 && nextSeq > 0 && nextSeq < cur.seq;
   if (newerPendingConfirmed || staleSameRun) return true;
   sessionDefaults.set(sessionId, {
@@ -159,6 +160,7 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
       pending.preModelSeq = Math.max(pending.preModelSeq, confirmedSeq);
       pending.preModel = runView.model;
       pending.preEffort = runView.reasoning_effort || undefined;
+      pending.confirmed = true;
     }
   }
   // Stop live subscription once terminal, but keep `pending` intact for subsequent attach replay until a newer request or run takes over.
@@ -185,7 +187,7 @@ export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal,
     tracker.watcher = null;
     prev();
   }
-  const pending = { runId, backend, requestSeq, preModel, preEffort, preModelSeq };
+  const pending = { runId, backend, requestSeq, preModel, preEffort, preModelSeq, confirmed: false };
   tracker.pending = pending;
 
   let selfUnsub = null;
@@ -211,6 +213,7 @@ export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal,
       pending.preModelSeq = Math.max(pending.preModelSeq, confirmedSeq);
       pending.preModel = model;
       pending.preEffort = effort;
+      pending.confirmed = true;
     }
   };
 

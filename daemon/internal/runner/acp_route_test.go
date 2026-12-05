@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
 // TestAgyInterleavedRouteRecoveryPreservesSelectedRoute covers review #6202001292 Finding 3:
@@ -200,5 +202,72 @@ done`
 	}
 	if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-hs-ns", Model: "oaic/third"}); err != nil || sw.Model != "oaic/third" {
 		t.Fatalf("first same-provider SwitchModel(oaic/third) after handshake org/third must succeed without restart, got sw=%+v err=%v", sw, err)
+	}
+}
+
+// TestACPHandshakePreservesBoundProviderWhenMultipleProvidersShareBareModel covers review #6202310125:
+// Both "aaa" and "oaic" provide bare model "shared"; non-container OpenCode is bound to "oaic/shared".
+// When backend ACK returns bare "shared" in session/new, session/load, or explicit handshake model override,
+// bound provider MUST stay "oaic" (NOT lexicographical first "aaa") so first SwitchModel("oaic/next") succeeds.
+func TestACPHandshakePreservesBoundProviderWhenMultipleProvidersShareBareModel(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	content := proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"aaa":  {API: "openai-completions", BaseURL: "https://aaa.example/v1", Models: []any{map[string]any{"id": "shared", "name": "Shared A"}}},
+				"oaic": {API: "openai-completions", BaseURL: "https://oaic.example/v1", Models: []any{map[string]any{"id": "shared", "name": "Shared O"}, map[string]any{"id": "next", "name": "Next O"}}},
+			},
+			BackendBindings: map[string]json.RawMessage{
+				"opencode": json.RawMessage(`{"provider":"oaic","model":"shared"}`),
+			},
+		},
+	}
+	if _, _, err := syncer.New(managed).Sync("p-amb", "d-amb", content); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	initModelFile := filepath.Join(dir, "init-model")
+	ocShim := `#!/bin/sh
+while IFS= read -r line; do
+  tmp=${line#*'"id":"'}; rid=${tmp%%'"'*}
+  initm=$(cat ` + initModelFile + ` 2>/dev/null || echo shared)
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_amb","configOptions":[{"id":"model","category":"model","currentValue":"%s"}]}}\n' "$rid" "$initm" ;;
+    *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_amb","configOptions":[{"id":"model","category":"model","currentValue":"%s"}]}}\n' "$rid" "$initm" ;;
+    *'"configId":"model"'*'"value":"oaic/shared"'*|*'"value":"oaic/shared"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"shared"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"oaic/next"'*|*'"value":"oaic/next"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/next"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(ocShim), 0o755); err != nil {
+		t.Fatalf("write ocShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:29997", "tok-amb" })
+	sup.switchTimeout = 300 * time.Millisecond
+
+	for _, tc := range []struct {
+		name      string
+		initModel string
+		start     proto.AgentStartParams
+	}{
+		{"session-new", "shared", proto.AgentStartParams{RunID: "run-amb-new", EnvID: "ws-amb", Backend: proto.BackendOpencode, Workdir: dir}},
+		{"session-load", "shared", proto.AgentStartParams{RunID: "run-amb-load", EnvID: "ws-amb", Backend: proto.BackendOpencode, Workdir: dir, NativeSessionID: "ses_amb"}},
+		{"handshake-override", "other-init", proto.AgentStartParams{RunID: "run-amb-ovr", EnvID: "ws-amb", Backend: proto.BackendOpencode, Workdir: dir, Model: "oaic/shared"}},
+	} {
+		_ = os.WriteFile(initModelFile, []byte(tc.initModel), 0o600)
+		if _, err := sup.Start(tc.start); err != nil {
+			t.Fatalf("%s: Start failed: %v", tc.name, err)
+		}
+		defer func(id string) { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: id, Force: true}) }(tc.start.RunID)
+		if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: tc.start.RunID, Model: "oaic/next"}); err != nil || sw.Model != "oaic/next" {
+			t.Fatalf("%s: first SwitchModel(oaic/next) must succeed on bound oaic without rebinding to aaa, got sw=%+v err=%v", tc.name, sw, err)
+		}
 	}
 }

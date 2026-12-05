@@ -142,10 +142,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, routeErr
 	}
 	inContainer := p.ContainerID != ""
-	boundRoute := selectedRoute
-	if boundRoute == "" && inContainer {
-		boundRoute = defaultProtocolRoute(loadManagedModels(s.managedDir), backend)
-	}
+	boundRoute := resolveBoundProviderRoute(s.managedDir, backend, selectedRoute, inContainer)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
