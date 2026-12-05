@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
 
 type switchAck struct {
@@ -110,29 +111,39 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 	}
 	delete(r.pendingSwitches, reqID)
 	if !p.timedOut {
-		r.mu.Unlock()
+		// Deliver into buffered channel BEFORE releasing r.mu so timer.C can NEVER observe a missing pending entry AND empty channel.
 		select {
 		case p.ch <- ack:
 		default:
 		}
+		r.mu.Unlock()
 		return true
 	}
-	// Late response arrived after timeout: reuse unified monotonic commit checks.
+	// Late response arrived after timeout: commit state and append ring event atomically under r.mu.
 	backend := r.backend
 	curModel := r.model
 	if ack.ok && !r.status.IsTerminal() {
 		switch p.kind {
 		case "model":
 			appliedEffort := p.nextEffort
+			actualModel := p.effectiveModel
+			actualRoute := p.newRoute
 			if p.isACP {
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
+				if ack.currentModel != "" {
+					actualModel = ack.currentModel
+					if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
+						actualRoute = actualModel[:idx]
+					}
+				}
 				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
 			}
-			evKind, evData, _, _ := r.tryCommitModelLocked(reqID, p.prevModel, p.effectiveModel, p.newRoute, appliedEffort, p.unapplied, p.opGen, p.effortGen, true)
+			evKind, evData, _, _ := r.tryCommitModelLocked(reqID, p.prevModel, actualModel, actualRoute, appliedEffort, p.unapplied, p.opGen, p.effortGen, true)
+			ev, cbs := r.buf.AppendOnly(evKind, evData)
 			r.mu.Unlock()
-			r.buf.Append(evKind, evData)
+			ringbuf.Notify(ev, cbs)
 			return true
 		case "effort":
 			nextEffort := p.nextEffort
@@ -141,14 +152,14 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				nextEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.nextEffort, false)
 			}
 			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, nextEffort, p.modelGen, p.opGen, true)
+			ev, cbs := r.buf.AppendOnly(evKind, evData)
 			r.mu.Unlock()
-			r.buf.Append(evKind, evData)
+			ringbuf.Notify(ev, cbs)
 			return true
 		}
 	}
-	r.mu.Unlock()
 	if !ack.ok && (p.kind == "model" || p.kind == "effort") {
-		r.buf.Append("model_switch_rejected", map[string]any{
+		ev, cbs := r.buf.AppendOnly("model_switch_rejected", map[string]any{
 			"request_id":      reqID,
 			"backend":         string(backend),
 			"requested_model": p.effectiveModel,
@@ -156,7 +167,11 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 			"error":           ack.errMsg,
 			"late":            true,
 		})
+		r.mu.Unlock()
+		ringbuf.Notify(ev, cbs)
+		return true
 	}
+	r.mu.Unlock()
 	return true
 }
 
@@ -202,7 +217,7 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 	case <-timer.C:
 		r.mu.Lock()
 		if cur, stillPending := r.pendingSwitches[reqID]; stillPending && cur == meta {
-			// Keep pending correlation so late ACK reconciles state, and mark timed-out generation unknown so retries never skip wire sends.
+			// Single synchronization boundary with resolvePendingSwitch: timer owns timeout & marks generation unknown.
 			cur.timedOut = true
 			if cur.kind == "model" && cur.opGen > r.timedOutModelGen {
 				r.timedOutModelGen = cur.opGen
@@ -210,19 +225,17 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 			if cur.kind == "effort" && cur.opGen > r.timedOutEffortGen {
 				r.timedOutEffortGen = cur.opGen
 			}
-		}
-		r.mu.Unlock()
-		select {
-		case ack := <-meta.ch:
-			return ack, false, nil
-		default:
+			r.mu.Unlock()
 			return switchAck{}, true, nil
 		}
+		r.mu.Unlock()
+		// pendingSwitches[reqID] was already removed by resolvePendingSwitch/failPendingSwitchesLocked after buffering ack in meta.ch.
+		return <-meta.ch, false, nil
 	}
 }
 
-// SwitchModel performs an intra-backend live model switch across ALL launch modes with explicit
-// request_id positive ACK confirmation, monotonic generation fencing, and protocol-accurate effort handling.
+// SwitchModel performs an intra-backend live model switch across ALL launch modes with per-run serialization,
+// explicit request_id positive ACK confirmation, atomic timeout/ACK handoff, and protocol-accurate effort handling.
 func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwitchModelResult, error) {
 	if strings.TrimSpace(p.Model) == "" {
 		return proto.AgentSwitchModelResult{}, errors.New("model is required")
@@ -233,6 +246,9 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if run == nil {
 		return proto.AgentSwitchModelResult{}, errors.New("run-not-found")
 	}
+
+	run.switchMu.Lock()
+	defer run.switchMu.Unlock()
 
 	run.mu.Lock()
 	if run.status.IsTerminal() {
@@ -383,9 +399,10 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 	curModel := run.model
 	curEffort := run.reasoningEffort
 	curUnapplied := run.unappliedReasoningEffort
+	ev, cbs := run.buf.AppendOnly(evKind, evData)
 	run.mu.Unlock()
 
-	ev := run.buf.Append(evKind, evData)
+	ringbuf.Notify(ev, cbs)
 	if !committed {
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-superseded: switch %s superseded by active %s", reqID, activeVal)
 	}

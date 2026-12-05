@@ -96,10 +96,29 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   return { host, sandboxSpec };
 }
 
+async function withExistingDaemon(daemons, hostId, fn) {
+  let daemon = daemons.getClient?.(hostId);
+  let ephemeral = false;
+  if (!daemon) {
+    if (typeof daemons.probeOccupancyClient === 'function') {
+      const probed = await daemons.probeOccupancyClient(hostId);
+      daemon = probed?.client;
+      ephemeral = Boolean(probed?.ephemeral);
+    } else if (typeof daemons.ensureConnected === 'function') {
+      daemon = await daemons.ensureConnected(hostId);
+    }
+  }
+  requireThat(Boolean(daemon), 'daemon-unavailable', `host daemon unavailable for ${hostId}`);
+  try {
+    return await fn(daemon);
+  } finally {
+    if (ephemeral && typeof daemon?.close === 'function') daemon.close();
+  }
+}
+
 export async function listHostSandboxes({ daemons, store, host_id, principal_id }) {
   try {
-    const daemon = daemons.getClient(host_id) ?? await daemons.ensureConnected(host_id);
-    const listed = await daemon.listSandboxes();
+    const listed = await withExistingDaemon(daemons, host_id, daemon => daemon.listSandboxes());
     return new Map((listed.containers ?? []).map(c => [c.env_id, c]));
   } catch (reconcileError) {
     store.audit(principal_id, 'workspace.reconcile', host_id, 'unreachable', { message: reconcileError?.message ?? String(reconcileError) });
@@ -121,17 +140,19 @@ export function buildRouterEntry({ environment, row, watch, activeDaemon, profil
 export async function removeSandboxOnDaemon({ daemons, store, row, workspace_id, nowFn }) {
   let containerId = row.container_id;
   if (!daemons) throw Object.assign(new Error('Go Host Daemon is required to confirm sandbox removal'), { code: 'daemon-unavailable' });
-  const daemon = daemons.getClient(row.host_id) ?? await daemons.ensureConnected(row.host_id);
-  if (!containerId) {
-    const listed = await daemon.listSandboxes();
-    const match = (listed.containers ?? []).find(c => c.env_id === workspace_id);
-    if (match?.container_id) {
-      containerId = match.container_id;
-      store.db.prepare('UPDATE workspaces SET container_id=?,updated_at=? WHERE workspace_id=?').run(containerId, nowFn(), workspace_id);
+  // F5/I11: connect ONLY to the existing daemon socket during removal (never deploy/upgrade/restart a shared host daemon).
+  return withExistingDaemon(daemons, row.host_id, async daemon => {
+    if (!containerId) {
+      const listed = await daemon.listSandboxes();
+      const match = (listed.containers ?? []).find(c => c.env_id === workspace_id);
+      if (match?.container_id) {
+        containerId = match.container_id;
+        store.db.prepare('UPDATE workspaces SET container_id=?,updated_at=? WHERE workspace_id=?').run(containerId, nowFn(), workspace_id);
+      }
     }
-  }
-  if (containerId) await daemon.removeSandbox(containerId, true);
-  return containerId;
+    if (containerId) await daemon.removeSandbox(containerId, true);
+    return containerId;
+  });
 }
 
 export async function runAuditedCleanup(store, principal, action, resourceId, details, fn) {
@@ -155,12 +176,13 @@ function hostHasDaemon(daemons, hostId, liveClient) {
   if (liveClient) return true;
   const db = daemons?.store?.db;
   if (!db) return true;
-  const hostRow = db.prepare('SELECT daemon_sha256, tools_json FROM hosts WHERE host_id=?').get(hostId);
+  const hostRow = db.prepare('SELECT daemon_sha256, managed_config_dir, tools_json FROM hosts WHERE host_id=?').get(hostId);
   if (!hostRow) return false;
-  if (hostRow.daemon_sha256) return true;
+  // Detect both new daemon_managed hosts AND upgraded pre-flag SQLite rows written by older DaemonDeployer (managed_config_dir / docker_rootless boolean).
+  if (hostRow.daemon_sha256 || hostRow.managed_config_dir) return true;
   try {
     const tools = JSON.parse(hostRow.tools_json ?? '{}') ?? {};
-    return Boolean(tools.reverse_ws || tools.daemon_managed);
+    return Boolean(tools.reverse_ws || tools.daemon_managed || typeof tools.docker_rootless === 'boolean');
   } catch (err) {
     console.warn('hostHasDaemon tools_json parse warning:', err?.message ?? err);
     return true;

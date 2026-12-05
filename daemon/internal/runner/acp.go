@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
 
 const defaultACPInitTimeout = 8 * time.Second
@@ -266,8 +267,11 @@ func (s *Supervisor) switchModelACP(
 	wait time.Duration,
 ) (proto.AgentSwitchModelResult, error) {
 	backend := run.backend
+	actualModel := effectiveModel
+	actualRoute := newRoute
 	postModelEffort := normalizeACPEffortValue(prevEffort)
 	wantModelSend := modelChanged || p.ReasoningEffort == ""
+	desiredEffort := normalizeACPEffortValue(p.ReasoningEffort)
 	if wantModelSend {
 		ctrl := formatACPSetConfigOptionPayload(reqID, sessionID, modelConfigID, upstreamModel)
 		meta := &pendingSwitch{
@@ -324,78 +328,108 @@ func (s *Supervisor) switchModelACP(
 		if !ack.ok {
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
-		run.mu.Lock()
-		if modelGen <= run.committedModelGen {
-			curModel := run.model
-			run.mu.Unlock()
-			run.buf.Append("model_switch_superseded", map[string]any{
-				"request_id":      reqID,
-				"backend":         string(backend),
-				"requested_model": effectiveModel,
-				"active_model":    curModel,
-				"late":            false,
-			})
-			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-superseded: switch to %s superseded by active model %s", effectiveModel, curModel)
+		// Finding 6: adopt backend's explicitly confirmed model from configOptions/currentModelId instead of blindly reporting requested model.
+		modelMismatch := false
+		if ack.currentModel != "" && ack.currentModel != upstreamModel && ack.currentModel != effectiveModel {
+			actualModel = ack.currentModel
+			modelMismatch = true
+			if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
+				actualRoute = actualModel[:idx]
+			}
 		}
 		if ack.hasConfigOpts {
+			run.mu.Lock()
 			run.updateACPConfigOptionsLocked(ack.configOptions)
 			effortConfigID = run.acpEffortConfigID
+			run.mu.Unlock()
 		}
-		run.mu.Unlock()
 		postModelEffort = resolvePostModelACPEffort(ack, effortConfigID, prevEffort, modelChanged)
+		needPhase2 := !modelMismatch && p.ReasoningEffort != "" && (desiredEffort != postModelEffort || effortUnknown)
+		phase1EffGen := effortGen
+		if needPhase2 {
+			phase1EffGen = 0
+		}
+		// Finding 3/5: commit Phase 1 atomically (state + ring seq) BEFORE sending Phase 2 so effort timeout & late ACKs never invert or partial-commit stale state.
+		phase1Res, phase1Err := commitModelSwitch(run, p.RunID, reqID, backend, prevModel, actualModel, actualRoute, postModelEffort, "", true, false, modelGen, phase1EffGen)
+		if phase1Err != nil {
+			return proto.AgentSwitchModelResult{}, phase1Err
+		}
+		if modelMismatch {
+			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend confirmed active model %q instead of requested %q", actualModel, upstreamModel)
+		}
+		if !needPhase2 {
+			return phase1Res, nil
+		}
 	}
 
-	appliedEffort := postModelEffort
-	var unappliedEffort string
-	desiredEffort := normalizeACPEffortValue(p.ReasoningEffort)
 	wantEffortSend := p.ReasoningEffort != "" && (desiredEffort != postModelEffort || effortUnknown)
-	effReqID := reqID
-	if wantEffortSend {
-		run.mu.Lock()
-		run.switchSeq++
-		effReqID = fmt.Sprintf("sw-%d", run.switchSeq)
-		run.mu.Unlock()
-		effCtrl := formatACPSetConfigOptionPayload(effReqID, sessionID, effortConfigID, p.ReasoningEffort)
-		effMeta := &pendingSwitch{
-			ch:             make(chan switchAck, 1),
-			kind:           "effort",
-			isACP:          true,
-			opGen:          effortGen,
-			modelGen:       modelGen,
-			prevModel:      effectiveModel,
-			effectiveModel: effectiveModel,
-			prevEffort:     postModelEffort,
-			nextEffort:     desiredEffort,
-		}
-		effAck, effTimedOut, effErr := run.sendSwitchAndWait(effReqID, effCtrl, effMeta, wait)
-		if effErr != nil {
-			if wantModelSend {
-				_, _ = commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, true, false, modelGen, effortGen)
-			}
-			return proto.AgentSwitchModelResult{}, effErr
-		}
-		if effTimedOut {
-			if wantModelSend {
-				_, _ = commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, true, false, modelGen, effortGen-1)
-			}
-			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm effort %s within timeout", backend, effReqID)
-		}
-		if !effAck.ok {
-			if !wantModelSend {
-				return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", effAck.errMsg)
-			}
-			unappliedEffort = p.ReasoningEffort
-		} else {
-			if effAck.hasConfigOpts {
-				run.mu.Lock()
-				run.updateACPConfigOptionsLocked(effAck.configOptions)
-				effortConfigID = run.acpEffortConfigID
-				run.mu.Unlock()
-				appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
-			} else {
-				appliedEffort = desiredEffort
-			}
-		}
+	if !wantEffortSend {
+		return commitModelSwitch(run, p.RunID, reqID, backend, prevModel, actualModel, "", postModelEffort, "", false, false, modelGen, effortGen)
 	}
-	return commitModelSwitch(run, p.RunID, effReqID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, wantModelSend, wantEffortSend, modelGen, effortGen)
+	run.mu.Lock()
+	run.switchSeq++
+	effReqID := fmt.Sprintf("sw-%d", run.switchSeq)
+	run.effortSwitchGen++
+	effGen := run.effortSwitchGen
+	curModelGen := run.committedModelGen
+	run.mu.Unlock()
+
+	effCtrl := formatACPSetConfigOptionPayload(effReqID, sessionID, effortConfigID, p.ReasoningEffort)
+	effMeta := &pendingSwitch{
+		ch:             make(chan switchAck, 1),
+		kind:           "effort",
+		isACP:          true,
+		opGen:          effGen,
+		modelGen:       curModelGen,
+		prevModel:      actualModel,
+		effectiveModel: actualModel,
+		prevEffort:     postModelEffort,
+		nextEffort:     desiredEffort,
+	}
+	effAck, effTimedOut, effErr := run.sendSwitchAndWait(effReqID, effCtrl, effMeta, wait)
+	if effErr != nil {
+		if wantModelSend {
+			run.mu.Lock()
+			run.unappliedReasoningEffort = p.ReasoningEffort
+			run.mu.Unlock()
+		}
+		return proto.AgentSwitchModelResult{}, effErr
+	}
+	if effTimedOut {
+		// Phase 1 is already committed & recorded in ring; late effort ACK will reconcile cleanly onto actualModel at a higher seq.
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm effort %s within timeout", backend, effReqID)
+	}
+	if !effAck.ok {
+		if !wantModelSend {
+			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", effAck.errMsg)
+		}
+		run.mu.Lock()
+		run.unappliedReasoningEffort = p.ReasoningEffort
+		ev, cbs := run.buf.AppendOnly("model_switched", map[string]any{
+			"backend":                    string(backend),
+			"previous_model":             actualModel,
+			"model":                      actualModel,
+			"reasoning_effort":           postModelEffort,
+			"unapplied_reasoning_effort": p.ReasoningEffort,
+		})
+		run.mu.Unlock()
+		ringbuf.Notify(ev, cbs)
+		return proto.AgentSwitchModelResult{
+			RunID:                    p.RunID,
+			Backend:                  backend,
+			Model:                    actualModel,
+			ReasoningEffort:          postModelEffort,
+			UnappliedReasoningEffort: p.ReasoningEffort,
+			Seq:                      ev.Seq,
+		}, nil
+	}
+	appliedEffort := desiredEffort
+	if effAck.hasConfigOpts {
+		run.mu.Lock()
+		run.updateACPConfigOptionsLocked(effAck.configOptions)
+		effortConfigID = run.acpEffortConfigID
+		run.mu.Unlock()
+		appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
+	}
+	return commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, actualModel, "", appliedEffort, "", false, true, curModelGen, effGen)
 }

@@ -355,5 +355,26 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(afterLate.model, 'mycorp/corp-sonnet-1');
     assert.equal(afterLate.reasoning_effort, 'low');
     assert.equal(afterLate.unapplied_reasoning_effort, undefined);
+
+    // Finding 5: Stale RPC response (seq=2: B/low) arriving AFTER newer event (seq=3: C/high) must NEVER overwrite model/effort snapshot!
+    const sessionDefaults = new Map();
+    const staleSw = await switchSessionModel(
+      'owner-1',
+      { session_id: 'sess-oc-plain', backend: AgentBackend.opencode, model: 'mycorp/corp-opus-1', reasoning_effort: 'medium' },
+      { coordinator, store: { audit() {} }, profileForSession: () => undefined, sessionDefaults },
+    );
+    assert.equal(staleSw.model, 'mycorp/corp-sonnet-1', 'stale seq=2 RPC must not revert seq=3 model');
+    assert.equal(staleSw.reasoning_effort, 'low', 'stale seq=2 RPC must not revert seq=3 effort');
+    assert.equal(staleSw.seq, 3);
+    assert.equal(sessionDefaults.get('sess-oc-plain')?.model, 'mycorp/corp-sonnet-1');
+    assert.equal(coordinator.get('owner-1', dispatched.run_id).model, 'mycorp/corp-sonnet-1');
+    assert.equal(coordinator.get('owner-1', dispatched.run_id).last_seq, 3);
+
+    // Stale event (seq=2) arriving after seq=3 must also be ignored for model/effort.
+    for (const fn of listeners) {
+      fn({ run_id: dispatched.run_id, seq: 2, kind: 'model_switched', data: { model: 'mycorp/corp-opus-1', reasoning_effort: 'high' } });
+    }
+    assert.equal(coordinator.get('owner-1', dispatched.run_id).model, 'mycorp/corp-sonnet-1');
+    assert.equal(coordinator.get('owner-1', dispatched.run_id).reasoning_effort, 'low');
   });
 });

@@ -33,8 +33,10 @@ func New(runID string, capacity int) *Buffer {
 	}
 }
 
-// Append records one event, assigns the next monotonic seq, and notifies subscribers.
-func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
+// AppendOnly records one event and assigns the next monotonic seq without invoking subscriber callbacks.
+// Callers holding another mutex can call AppendOnly inside their lock and Notify outside to keep state
+// mutations strictly ordered with ring seq numbers without risking subscriber callback lock inversion.
+func (b *Buffer) AppendOnly(kind string, data map[string]any) (proto.AgentEvent, []func(proto.AgentEvent)) {
 	b.mu.Lock()
 	ev := proto.AgentEvent{
 		RunID:     b.runID,
@@ -55,10 +57,20 @@ func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
 		callbacks = append(callbacks, fn)
 	}
 	b.mu.Unlock()
+	return ev, callbacks
+}
 
+// Notify invokes subscriber callbacks snapshotted by AppendOnly.
+func Notify(ev proto.AgentEvent, callbacks []func(proto.AgentEvent)) {
 	for _, fn := range callbacks {
 		fn(ev)
 	}
+}
+
+// Append records one event, assigns the next monotonic seq, and notifies subscribers.
+func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
+	ev, callbacks := b.AppendOnly(kind, data)
+	Notify(ev, callbacks)
 	return ev
 }
 

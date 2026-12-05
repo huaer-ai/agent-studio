@@ -306,6 +306,12 @@ done`
 		t.Fatalf("expected model switched with effort retained=high and unapplied=low, got sw=%+v err=%v", sw, err)
 	}
 	_, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-acp-strict", Force: true})
+	// Explicit startup effort rejection on strict shim -> keeps session's actual effort ("low") and surfaces UnappliedReasoningEffort="medium".
+	unappStart, err := sup.Start(proto.AgentStartParams{RunID: "run-acp-unapp", EnvID: "ws-acp", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "medium"})
+	if err != nil || unappStart.ReasoningEffort != "low" || unappStart.UnappliedReasoningEffort != "medium" {
+		t.Fatalf("rejected startup effort must keep actual effort=low and report unapplied=medium: start=%+v err=%v", unappStart, err)
+	}
+	_, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-acp-unapp", Force: true})
 
 	// Part 2: Real OpenCode 1.18.35 end-to-end ACP handshake + confirmed model/effort switch + invalid model rejection!
 	home, herr := os.UserHomeDir()
@@ -359,7 +365,9 @@ done`
 		t.Fatalf("run summary must clear stale effort after switching to plain model, got %q", got)
 	}
 
-	// Plain model without variants + requested effort "high" -> real OpenCode rejects effort, Start reports unapplied!
+	// Plain Anthropic model + requested effort "high":
+	// - OpenCode 1.18.35 rejects effort on plain models -> ReasoningEffort=="" && UnappliedReasoningEffort=="high"
+	// - OpenCode 2.3.2 supports adaptive thinking natively and sends output_config.effort=high -> ReasoningEffort=="high" && UnappliedReasoningEffort==""
 	plainStart, err := realSup.Start(proto.AgentStartParams{
 		RunID: "run-real-oc-plain", EnvID: "ws-real-oc", Backend: proto.BackendOpencode, Workdir: clean,
 		Model: "mycorp/corp-plain-1", ReasoningEffort: "high", Env: realEnv,
@@ -368,7 +376,9 @@ done`
 		t.Fatalf("real opencode plain Start failed: %v", err)
 	}
 	defer func() { _, _ = realSup.Cancel(proto.AgentCancelParams{RunID: "run-real-oc-plain", Force: true}) }()
-	if plainStart.NativeSessionID == "" || plainStart.ReasoningEffort != "" || plainStart.UnappliedReasoningEffort != "high" {
-		t.Fatalf("real opencode plain model must report unapplied effort=high instead of claiming applied: %+v", plainStart)
+	rejectedCleanly := plainStart.ReasoningEffort == "" && plainStart.UnappliedReasoningEffort == "high"
+	appliedCleanly := plainStart.ReasoningEffort == "high" && plainStart.UnappliedReasoningEffort == ""
+	if plainStart.NativeSessionID == "" || (!rejectedCleanly && !appliedCleanly) {
+		t.Fatalf("real opencode plain model must report either rejected (unapplied=high) or confirmed adaptive (effort=high): %+v", plainStart)
 	}
 }

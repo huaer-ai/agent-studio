@@ -251,7 +251,7 @@ export class HostProvider {
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
     const normalized = normalizeTags(tags);
-    const storedTools = { ...tools, reverse_ws: true, docker_rootless: docker_rootless === true };
+    const storedTools = { ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true };
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
     const at = now();

@@ -20,6 +20,7 @@ import (
 // ManagedProcess owns one daemon-supervised process lifecycle, ring buffer, and approval deduplication table.
 type ManagedProcess struct {
 	mu                       sync.Mutex
+	switchMu                 sync.Mutex // serializes SwitchModel wire exchanges per run so multi-step ACP writes never interleave
 	id                       string
 	envID                    string
 	backend                  proto.BackendName
@@ -244,9 +245,10 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		if run.unappliedReasoningEffort != "" {
 			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
 		}
+		ev, cbs := run.buf.AppendOnly("started", startedData)
 		summary := run.summaryLocked()
 		run.mu.Unlock()
-		ev := run.buf.Append("started", startedData)
+		ringbuf.Notify(ev, cbs)
 		summary.LastSeq = ev.Seq
 		return summary, nil
 	}

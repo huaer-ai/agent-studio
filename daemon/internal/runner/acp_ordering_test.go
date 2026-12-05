@@ -128,97 +128,176 @@ done`
 	}
 }
 
-func TestNonTimeoutOutOfOrderAckCannotRollBackNewerModelOrEffort(t *testing.T) {
+func TestConcurrentTwoPhaseSwitchesSerializeAndStaleCommitsRefuseRollback(t *testing.T) {
 	dir, managed := setupOrderingProfile(t)
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatalf("mkdir bin: %v", err)
 	}
-	// Backend answers C immediately and B after 120ms (both WELL within 2s timeout!).
-	// Same for effort: high answers immediately, medium answers after 120ms.
-	oooShim := `#!/bin/sh
+	wireLog := filepath.Join(dir, "wire.log")
+	stateFile := filepath.Join(dir, "final_state.txt")
+	// Tracks exact wire sequence and backend final (model, effort) across concurrent 2-phase B/high and C/medium calls.
+	serShim := `#!/bin/sh
+WIRE="` + wireLog + `"
+STATE="` + stateFile + `"
+cur_m="oaic/corp-r1"; cur_e="low"
+printf '%s %s\n' "$cur_m" "$cur_e" > "$STATE"
 while IFS= read -r line; do
   rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_ooo","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
-    *'"configId":"model"'*'"value":"oaic/second"'*|*'"value":"oaic/second"'*'"configId":"model"'*)
-      (sleep 0.15; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid") & ;;
-    *'"configId":"model"'*'"value":"oaic/third"'*|*'"value":"oaic/third"'*'"configId":"model"'*)
-      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
-    *'"configId":"effort"'*'"value":"medium"'*|*'"value":"medium"'*'"configId":"effort"'*)
-      (sleep 0.15; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid") & ;;
-    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
-      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid" ;;
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_ser","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*)
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      cur_m="$val"; cur_e="low"
+      printf 'model=%s\n' "$val" >> "$WIRE"
+      printf '%s %s\n' "$cur_m" "$cur_e" > "$STATE"
+      sleep 0.05
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"%s"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" "$cur_m" ;;
+    *'"configId":"effort"'*)
+      val=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      cur_e="$val"
+      printf 'effort=%s\n' "$val" >> "$WIRE"
+      printf '%s %s\n' "$cur_m" "$cur_e" > "$STATE"
+      sleep 0.05
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"%s"},{"id":"effort","category":"thought_level","currentValue":"%s"}]}}\n' "$rid" "$cur_m" "$cur_e" ;;
   esac
 done`
-	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(oooShim), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(serShim), 0o755); err != nil {
 		t.Fatalf("write shim: %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
-		return "http://127.0.0.1:29995", "tok-ooo"
+		return "http://127.0.0.1:29995", "tok-ser"
 	})
 	sup.switchTimeout = 2 * time.Second
 
-	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-ooo", EnvID: "ws-ooo", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "low"}); err != nil {
+	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-ser", EnvID: "ws-ser", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "low"}); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-ooo", Force: true}) }()
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-ser", Force: true}) }()
 
-	// 1. Model out-of-order ACKs (both non-timeout): send B, then C; C commits first, B returns later and MUST NOT roll back C.
-	var errB, errC error
-	var swC proto.AgentSwitchModelResult
+	// Finding 3: Concurrent B/high and C/medium MUST serialize cleanly — NEVER interleave model=B -> model=C -> effort=medium -> effort=high!
+	var sw1, sw2 proto.AgentSwitchModelResult
+	var err1, err2 error
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); _, errB = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ooo", Model: "oaic/second"}) }()
-	time.Sleep(30 * time.Millisecond)
-	go func() { defer wg.Done(); swC, errC = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ooo", Model: "oaic/third"}) }()
+	go func() { defer wg.Done(); sw1, err1 = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ser", Model: "oaic/second", ReasoningEffort: "high"}) }()
+	time.Sleep(15 * time.Millisecond)
+	go func() { defer wg.Done(); sw2, err2 = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ser", Model: "oaic/third", ReasoningEffort: "medium"}) }()
 	wg.Wait()
-
-	if errC != nil || swC.Model != "oaic/third" {
-		t.Fatalf("newer switch C must succeed, got sw=%+v err=%v", swC, errC)
+	if err1 != nil || err2 != nil {
+		t.Fatalf("serialized concurrent switches must both succeed cleanly, got err1=%v err2=%v", err1, err2)
 	}
-	if errB == nil || !strings.Contains(errB.Error(), "model-switch-superseded") {
-		t.Fatalf("stale non-timeout ACK B must report model-switch-superseded, got err=%v", errB)
+	rawWire, _ := os.ReadFile(wireLog)
+	lines := strings.Fields(string(rawWire))
+	if len(lines) != 4 || !(lines[0] == "model=oaic/second" && lines[1] == "effort=high" && lines[2] == "model=oaic/third" && lines[3] == "effort=medium") &&
+		!(lines[0] == "model=oaic/third" && lines[1] == "effort=medium" && lines[2] == "model=oaic/second" && lines[3] == "effort=high") {
+		t.Fatalf("2-phase switches interleaved on the wire: %v", lines)
 	}
-	if got := findRun(sup, "ws-ooo", "run-ooo").Model; got != "oaic/third" {
-		t.Fatalf("stale non-timeout ACK B rolled back confirmed model C: got %q", got)
+	rawFinal, _ := os.ReadFile(stateFile)
+	finalParts := strings.Fields(string(rawFinal))
+	cur := findRun(sup, "ws-ser", "run-ser")
+	if len(finalParts) != 2 || cur.Model != finalParts[0] || cur.ReasoningEffort != finalParts[1] {
+		t.Fatalf("daemon state must match actual backend state: backend=%v daemon=(%s,%s) sw1=%+v sw2=%+v", finalParts, cur.Model, cur.ReasoningEffort, sw1, sw2)
 	}
-
-	// 2. Effort out-of-order ACKs (both non-timeout): send medium, then high; high commits first, medium returns later and MUST NOT roll back high.
-	var errMed, errHigh error
-	var swHigh proto.AgentSwitchModelResult
-	wg.Add(2)
-	go func() { defer wg.Done(); _, errMed = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ooo", Model: "oaic/third", ReasoningEffort: "medium"}) }()
-	time.Sleep(30 * time.Millisecond)
-	go func() { defer wg.Done(); swHigh, errHigh = sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ooo", Model: "oaic/third", ReasoningEffort: "high"}) }()
-	wg.Wait()
-
-	if errHigh != nil || swHigh.ReasoningEffort != "high" {
-		t.Fatalf("newer effort high must succeed, got sw=%+v err=%v", swHigh, errHigh)
-	}
-	if errMed == nil || !strings.Contains(errMed.Error(), "model-switch-superseded") {
-		t.Fatalf("stale non-timeout effort ACK medium must report model-switch-superseded, got err=%v", errMed)
-	}
-	if got := findRun(sup, "ws-ooo", "run-ooo").ReasoningEffort; got != "high" {
-		t.Fatalf("stale non-timeout effort ACK medium rolled back high: got %q", got)
-	}
-	att, unsub, _ := sup.Attach("run-ooo", 0, nil)
+	att, unsub, _ := sup.Attach("run-ser", 0, nil)
 	if unsub != nil {
 		unsub()
 	}
-	var lastSwitchedModel, lastSwitchedEffort string
+	var lastM, lastE string
 	for _, ev := range att.Events {
 		if ev.Kind == "model_switched" {
-			lastSwitchedModel, _ = ev.Data["model"].(string)
-			lastSwitchedEffort, _ = ev.Data["reasoning_effort"].(string)
+			lastM, _ = ev.Data["model"].(string)
+			lastE, _ = ev.Data["reasoning_effort"].(string)
 		}
 	}
-	if lastSwitchedModel != "oaic/third" || lastSwitchedEffort != "high" {
-		t.Fatalf("last model_switched event must be oaic/third + high (never rolled back), got model=%q effort=%q", lastSwitchedModel, lastSwitchedEffort)
+	if lastM != finalParts[0] || lastE != finalParts[1] {
+		t.Fatalf("ring tail must equal backend & daemon state: backend=%v ring=(%s,%s)", finalParts, lastM, lastE)
+	}
+
+	// Finding 4/5 white-box: stale non-late commitModelSwitch with older modelGen MUST be rejected as superseded and NEVER roll back ring/state.
+	sup.mu.RLock()
+	runObj := sup.runs["run-ser"]
+	sup.mu.RUnlock()
+	if _, err := commitModelSwitch(runObj, "run-ser", "sw-stale", proto.BackendOpencode, cur.Model, "oaic/corp-r1", "oaic", "low", "", true, false, 1, 1); err == nil || !strings.Contains(err.Error(), "model-switch-superseded") {
+		t.Fatalf("stale non-late commitModelSwitch must fail with model-switch-superseded, got err=%v", err)
+	}
+	if after := findRun(sup, "ws-ser", "run-ser"); after.Model != cur.Model || after.ReasoningEffort != cur.ReasoningEffort {
+		t.Fatalf("stale non-late commit rolled back state: before=(%s,%s) after=(%s,%s)", cur.Model, cur.ReasoningEffort, after.Model, after.ReasoningEffort)
+	}
+}
+
+func TestPhase1CommittedBeforeEffortTimeoutAndMismatchAdoptsActualModel(t *testing.T) {
+	dir, managed := setupOrderingProfile(t)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	// - model=oaic/second ACKs immediately with effort=low; effort=high ACKs after 150ms (past 60ms timeout)
+	// - model=oaic/corp-r1 returns OK but configOptions reports actual model=oaic/third (Finding 6 mismatch!)
+	shim := `#!/bin/sh
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_p1","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"oaic/second"'*|*'"value":"oaic/second"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
+      (sleep 0.14; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+    *'"configId":"model"'*'"value":"oaic/corp-r1"'*|*'"value":"oaic/corp-r1"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(shim), 0o755); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
+		return "http://127.0.0.1:29997", "tok-p1"
+	})
+	sup.switchTimeout = 60 * time.Millisecond
+
+	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-p1", EnvID: "ws-p1", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "low"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-p1", Force: true}) }()
+
+	// Finding 3b: B model succeeds -> committed immediately BEFORE effort=high times out -> late high ACK lands cleanly on B (NEVER A/high then B/low!).
+	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-p1", Model: "oaic/second", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
+		t.Fatalf("expected effort timeout unknown, got: %v", err)
+	}
+	time.Sleep(220 * time.Millisecond)
+	cur := findRun(sup, "ws-p1", "run-p1")
+	if cur.Model != "oaic/second" || cur.ReasoningEffort != "high" {
+		t.Fatalf("late effort ACK must reconcile cleanly onto committed oaic/second + high, got: %+v", cur)
+	}
+	att, unsub, _ := sup.Attach("run-p1", 0, nil)
+	if unsub != nil {
+		unsub()
+	}
+	var switched []string
+	for _, ev := range att.Events {
+		if ev.Kind == "model_switched" {
+			switched = append(switched, ev.Data["model"].(string)+":"+ev.Data["reasoning_effort"].(string))
+		}
+	}
+	if len(switched) != 2 || switched[0] != "oaic/second:low" || switched[1] != "oaic/second:high" {
+		t.Fatalf("expected monotonic ring order [oaic/second:low oaic/second:high], got: %v", switched)
+	}
+
+	// Finding 6: backend returns OK for requested oaic/corp-r1 but configOptions confirms oaic/third -> RPC rejects mismatch AND daemon adopts oaic/third!
+	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-p1", Model: "oaic/corp-r1"}); err == nil || !strings.Contains(err.Error(), "model-switch-rejected") || !strings.Contains(err.Error(), "oaic/third") {
+		t.Fatalf("mismatched confirmed model must reject requested switch while naming actual model, got: %v", err)
+	}
+	afterMis := findRun(sup, "ws-p1", "run-p1")
+	if afterMis.Model != "oaic/third" || afterMis.ReasoningEffort != "medium" {
+		t.Fatalf("daemon must adopt backend's confirmed actual model/effort (oaic/third, medium), got: %+v", afterMis)
 	}
 }
 

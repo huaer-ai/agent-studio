@@ -242,4 +242,66 @@ describe('F5 remove/dispatch mutual exclusion & I11 SSH daemon persistence/read-
       await fx.cleanup();
     }
   });
+
+  it('detects upgraded pre-flag SSH host rows (managed_config_dir / docker_rootless) while keeping pure SSH hosts removable, and removes SSH sandboxes read-only without upgrading shared daemon', async () => {
+    const fx = makeControlFixture();
+    try {
+      // Finding 1: Exact SQLite row written by older 4589b0d DaemonDeployer when arch was NULL:
+      // arch='linux/amd64', managed_config_dir='/test', daemon_sha256=NULL, tools_json='{"docker_rootless":false}'.
+      fx.store.db.prepare('UPDATE hosts SET arch=?,managed_config_dir=?,daemon_sha256=NULL,docker_ready=1,tools_json=? WHERE host_id=?')
+        .run(HostArch.amd64, '/test', JSON.stringify({ docker_rootless: false }), fx.hostId);
+      const wsLegacyUpgraded = await fx.makeWorkspaceProvider().create(fx.store.principal, {
+        host_id: fx.hostId, root: '/srv/upgraded-bare', name: 'upgraded-bare', kind: EnvironmentKind.host,
+      });
+
+      const connectModes = [];
+      const removedContainers = [];
+      const daemonRuns = new Map([['run-old-ssh', { run_id: 'run-old-ssh', env_id: wsLegacyUpgraded.workspace_id, state: RunState.running }]]);
+      const probeClient = {
+        closed: false,
+        async listAgents(envId) { return { runs: [...daemonRuns.values()].filter(r => r.env_id === envId) }; },
+        async listSandboxes() { return { containers: [] }; },
+        async removeSandbox(cid) { removedContainers.push(cid); },
+        close() { this.closed = true; },
+      };
+      const coldDeployer = new DaemonDeployer({
+        store: fx.store, profiles: fx.profiles,
+        connectFn: async (_row, _art, opts) => {
+          connectModes.push(Boolean(opts?.probeOnly));
+          return { ...probeClient, closed: false };
+        },
+      });
+      const coldWs = fx.makeWorkspaceProvider(coldDeployer, createWorkspaceInUseCheck({
+        sessions: { list: () => [], get: () => undefined },
+        workspaceRegistry: fx.registry, router: fx.router, daemons: coldDeployer,
+      }));
+
+      // 1a. Upgraded pre-flag SSH bare-host with running agent MUST probe via probeOnly=true and refuse remove!
+      await assert.rejects(() => coldWs.remove(fx.store.principal, wsLegacyUpgraded.workspace_id), err => err.code === 'workspace-in-use');
+      assert.deepEqual(connectModes, [true], 'upgraded pre-flag SSH bare-host must probe existing daemon read-only');
+
+      // 1b. Pure SSH host (no daemon_sha256, no managed_config_dir, no docker_rootless/reverse_ws/daemon_managed) removes with 0 daemon calls!
+      const pureHostId = 'host-pure-ssh';
+      const at = now();
+      fx.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,docker_ready,tools_json,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`).run(pureHostId, fx.store.principal, 'pure-ssh', 'ssh', 'pure-ssh', '[]', HostState.ready, 1, JSON.stringify({ rg: '/usr/bin/rg' }), at, at);
+      const wsPure = await fx.makeWorkspaceProvider().create(fx.store.principal, {
+        host_id: pureHostId, root: '/srv/pure', name: 'pure', kind: EnvironmentKind.host,
+      });
+      connectModes.length = 0;
+      await coldWs.remove(fx.store.principal, wsPure.workspace_id);
+      assert.deepEqual(connectModes, [], 'truly pure SSH host must not probe Go daemon on remove');
+
+      // Finding 2: Cold removal of idle SSH sandbox A on host also running B MUST use probeOnly=true for BOTH listAgents AND removeSandbox (never deploy/restart)!
+      const wsSbId = 'ws-sb-idle-a';
+      fx.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,container_id,anchor_path,generation,state,tombstone,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,1,?,0,?,?)`).run(wsSbId, fx.store.principal, 'sb-a', fx.hostId, EnvironmentKind.sandbox, '/workspace', 'cid-sb-a', join(fx.dir, 'anchors', wsSbId, 'sb-a'), EnvironmentState.ready, at, at);
+      connectModes.length = 0;
+      await coldWs.remove(fx.store.principal, wsSbId);
+      assert.deepEqual(removedContainers, ['cid-sb-a']);
+      assert.ok(connectModes.length >= 2 && connectModes.every(m => m === true), `sandbox remove must ONLY use probeOnly=true connections (never deploy/restart), saw: ${JSON.stringify(connectModes)}`);
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });
