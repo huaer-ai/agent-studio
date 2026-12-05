@@ -71,6 +71,21 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		subMu.Unlock()
 	}
 
+	sendResp := func(id json.RawMessage, result any, rpcErr *proto.RPCError) {
+		if len(id) == 0 {
+			return
+		}
+		resp := proto.Response{JSONRPC: "2.0", ID: id}
+		if rpcErr != nil {
+			resp.Error = rpcErr
+		} else {
+			resp.Result = result
+		}
+		send(resp)
+	}
+	sendBusy := func(id json.RawMessage, method string) {
+		sendResp(id, nil, &proto.RPCError{Code: -32001, Message: "daemon-busy: too many concurrent " + method + " requests"})
+	}
 	emitAgent := func(ev proto.AgentEvent) {
 		send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
 	}
@@ -79,16 +94,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 	handleReq := func(req proto.Request) {
 		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, addUnsub)
-		if len(req.ID) == 0 {
-			return
-		}
-		resp := proto.Response{JSONRPC: "2.0", ID: req.ID}
-		if rpcErr != nil {
-			resp.Error = rpcErr
-		} else {
-			resp.Result = result
-		}
-		send(resp)
+		sendResp(req.ID, result, rpcErr)
 	}
 
 	var wg sync.WaitGroup
@@ -117,11 +123,55 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			continue
 		}
 		if req.Method == "profile.sync" {
-			profileSyncCh <- req
+			select {
+			case profileSyncCh <- req:
+			default:
+				sendBusy(req.ID, req.Method)
+			}
+			continue
+		}
+		if req.Method == "agent.start" {
+			var p proto.AgentStartParams
+			if err := decodeParams(req.Params, &p); err != nil {
+				sendResp(req.ID, nil, invalidParams(err))
+				continue
+			}
+			select {
+			case asyncSem <- struct{}{}:
+			default:
+				sendBusy(req.ID, req.Method)
+				continue
+			}
+			// Claim run_id synchronously BEFORE reading the next frame so a back-to-back
+			// agent.cancel / agent.list / agent.attach NEVER races ahead of startup registration!
+			res, err := s.Supervisor.ReserveStart(p)
+			if err != nil {
+				<-asyncSem
+				sendResp(req.ID, nil, internalErr(err))
+				continue
+			}
+			wg.Add(1)
+			go func(id json.RawMessage, r *runner.StartReservation) {
+				defer func() {
+					<-asyncSem
+					wg.Done()
+				}()
+				out, runErr := s.Supervisor.RunReserved(r)
+				if runErr != nil {
+					sendResp(id, nil, internalErr(runErr))
+					return
+				}
+				sendResp(id, out, nil)
+			}(req.ID, res)
 			continue
 		}
 		if isAsyncRPCMethod(req.Method) {
-			asyncSem <- struct{}{}
+			select {
+			case asyncSem <- struct{}{}:
+			default:
+				sendBusy(req.ID, req.Method)
+				continue
+			}
 			wg.Add(1)
 			go func(r proto.Request) {
 				defer func() {
@@ -137,11 +187,11 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	return sc.Err()
 }
 
-// isAsyncRPCMethod identifies slow/external-I/O control RPCs that must not head-of-line block
-// fast queries or cancellations (agent.list, agent.cancel, agent.attach, fs.*, exec.*) on the same NDJSON/WS stream.
+// isAsyncRPCMethod identifies slow/external-I/O control RPCs (excluding agent.start and profile.sync,
+// which have dedicated non-blocking reservation/FIFO paths above) that must not block fast queries/cancels.
 func isAsyncRPCMethod(method string) bool {
 	switch method {
-	case "agent.start", "agent.switch_model",
+	case "agent.switch_model",
 		"sandbox.create", "sandbox.inspect", "sandbox.list", "sandbox.remove",
 		"daemon.info":
 		return true

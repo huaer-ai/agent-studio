@@ -141,54 +141,45 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 
 // Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
 func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, error) {
-	if strings.TrimSpace(p.RunID) == "" {
-		return proto.AgentRunSummary{}, errors.New("run_id is required")
+	res, err := s.ReserveStart(p)
+	if err != nil {
+		return proto.AgentRunSummary{}, err
 	}
-	if !proto.ValidBackend(p.Backend) {
-		return proto.AgentRunSummary{}, fmt.Errorf("unsupported backend: %s", p.Backend)
-	}
-	backend := proto.NormalizeBackend(p.Backend)
-	selectedRoute, upstreamModel, effectiveModel, effectiveEffort, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
-	if routeErr != nil {
-		return proto.AgentRunSummary{}, routeErr
-	}
-	inContainer := p.ContainerID != ""
-	launchParams := p
-	launchParams.Model = upstreamModel
-	launchParams.ReasoningEffort = effectiveEffort
+	return s.RunReserved(res)
+}
 
-	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	sr := &startingRun{
-		id: p.RunID, envID: p.EnvID, backend: backend,
-		model: effectiveModel, effort: effectiveEffort, setupCancel: setupCancel,
-	}
-	s.mu.Lock()
-	if s.starting == nil {
-		s.starting = make(map[string]*startingRun)
-	}
-	if _, exists := s.runs[p.RunID]; exists {
-		s.mu.Unlock()
-		setupCancel()
-		return proto.AgentRunSummary{}, errors.New("run-already-exists")
-	}
-	if _, pending := s.starting[p.RunID]; pending {
-		s.mu.Unlock()
-		setupCancel()
-		return proto.AgentRunSummary{}, errors.New("run-already-exists")
-	}
-	s.starting[p.RunID] = sr
-	s.mu.Unlock()
+// RunReserved completes slow setup and launches a run previously claimed via ReserveStart.
+func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunSummary, retErr error) {
+	p := res.params
+	sr := res.sr
 	defer func() {
-		setupCancel()
+		sr.setupCancel()
 		s.mu.Lock()
-		if s.starting[p.RunID] == sr {
+		stillStarting := s.starting[p.RunID] == sr
+		wasCanceled := sr.canceled
+		if stillStarting {
 			delete(s.starting, p.RunID)
 		}
 		s.mu.Unlock()
+		if stillStarting && retErr != nil {
+			termState := proto.RunStatusAt(3)
+			if wasCanceled {
+				termState = proto.RunStatusAt(2)
+			}
+			sr.buf.Append("exited", map[string]any{
+				"exit_code": -1,
+				"state":     string(termState),
+				"error":     retErr.Error(),
+			})
+		}
 	}()
 
+	if s.isStartingCanceled(sr) {
+		return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
+	}
+
 	// Perform slow setup (Docker probe, host config) OUTSIDE s.mu with a cancellable bounded timeout.
-	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway)
+	argv, argvErr := resolveArgvForManaged(res.launchParams, res.backend, s.managedDir, res.selectedRoute, s.hostGateway)
 	if argvErr != nil {
 		return proto.AgentRunSummary{}, argvErr
 	}
@@ -197,13 +188,10 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	}
 	// Process context belongs to the daemon, NEVER to the transient RPC connection or setup timeout (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, boundRoute, cmdErr := buildCommandWithRoute(setupCtx, runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	cmd, boundRoute, cmdErr := buildCommandWithRoute(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
 	if cmdErr != nil {
 		cancel()
-		s.mu.RLock()
-		wasCanceled := sr.canceled
-		s.mu.RUnlock()
-		if wasCanceled {
+		if s.isStartingCanceled(sr) {
 			return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
 		}
 		return proto.AgentRunSummary{}, cmdErr
@@ -224,18 +212,18 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, err
 	}
 
-	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
-	protocol := resolveProtocol(p, backend, argv)
-	appliedEffort, initialNativeSession := effectiveEffort, p.NativeSessionID
+	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh
+	protocol := resolveProtocol(p, res.backend, argv)
+	appliedEffort, initialNativeSession := res.effectiveEffort, p.NativeSessionID
 	if protocol == protocolACP {
 		appliedEffort, initialNativeSession = "", ""
 	}
 	run := &ManagedProcess{
-		id: p.RunID, envID: p.EnvID, backend: backend, protocol: protocol, status: proto.RunStatusAt(0),
-		model: effectiveModel, providerRoute: boundRoute, inContainer: inContainer,
+		id: p.RunID, envID: p.EnvID, backend: res.backend, protocol: protocol, status: proto.RunStatusAt(0),
+		model: res.effectiveModel, providerRoute: boundRoute, inContainer: res.inContainer,
 		oneShot: promptInArgv, stdinClosed: promptInArgv, reasoningEffort: appliedEffort,
 		nativeSessionID: initialNativeSession, acpModelConfigID: "model", acpEffortConfigID: "effort",
-		buf: ringbuf.New(p.RunID, 2048), stdin: stdin, cmd: cmd, cancel: cancel,
+		buf: sr.buf, stdin: stdin, cmd: cmd, cancel: cancel,
 		approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
 	}
 
@@ -257,13 +245,13 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	if protocol == protocolACP {
 		go s.monitor(run, stdout, stderr)
-		if hsErr := run.handshakeACP(s.managedDir, p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), selectedRoute, upstreamModel, strings.TrimSpace(p.ReasoningEffort), effectiveEffort, s.acpInitTimeout); hsErr != nil {
+		if hsErr := run.handshakeACP(s.managedDir, p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), res.selectedRoute, res.upstreamModel, strings.TrimSpace(p.ReasoningEffort), res.effectiveEffort, s.acpInitTimeout); hsErr != nil {
 			s.abortFailedStart(run, p.RunID)
 			return proto.AgentRunSummary{}, hsErr
 		}
 		run.mu.Lock()
 		startedData := map[string]any{
-			"backend":          string(backend),
+			"backend":          string(res.backend),
 			"model":            run.model,
 			"reasoning_effort": run.reasoningEffort,
 			"pid":              run.pid,
@@ -272,7 +260,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
 		}
 		ev, cbs := run.buf.AppendOnly("started", startedData)
-		summary := run.summaryLocked()
+		summary = run.summaryLocked()
 		run.mu.Unlock()
 		ringbuf.Notify(ev, cbs)
 		summary.LastSeq = ev.Seq
@@ -280,8 +268,8 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	}
 
 	startedData := map[string]any{
-		"backend":          string(backend),
-		"model":            effectiveModel,
+		"backend":          string(res.backend),
+		"model":            res.effectiveModel,
 		"reasoning_effort": appliedEffort,
 		"pid":              run.pid,
 	}
@@ -301,12 +289,39 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 }
 
 // Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
+// Also supports attaching to accepted runs currently in startup preparation so reconnects never fail with run-not-found.
 func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
 	s.mu.RLock()
 	run := s.runs[runID]
+	var sr *startingRun
+	var srCanceled bool
+	if run == nil {
+		sr = s.starting[runID]
+		if sr != nil {
+			srCanceled = sr.canceled
+		}
+	}
 	s.mu.RUnlock()
 	if run == nil {
-		return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
+		if sr == nil {
+			return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
+		}
+		var unsub func()
+		if subFn != nil && !srCanceled {
+			unsub = sr.buf.Subscribe(subFn)
+		}
+		events, currentLast, truncated := sr.buf.Replay(lastSeq)
+		status := proto.RunStatusAt(0)
+		if srCanceled {
+			status = proto.RunStatusAt(2)
+		}
+		return proto.AgentAttachResult{
+			RunID:     runID,
+			State:     status,
+			LastSeq:   currentLast,
+			Truncated: truncated,
+			Events:    events,
+		}, unsub, nil
 	}
 	var unsub func()
 	if subFn != nil {

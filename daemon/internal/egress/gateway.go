@@ -32,7 +32,8 @@ type Gateway struct {
 	loopbackSrv   *http.Server
 	loopbackAddr  string
 	loopbackToken string
-	sseEndpoints  map[string]map[string]struct{}
+	sseSessions   map[string]*sseRouteSession
+	sseRouteGen   uint64
 	transport     *http.Transport
 	deniedCount   atomic.Int64
 	proxiedCount  atomic.Int64
@@ -41,9 +42,9 @@ type Gateway struct {
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
 func NewGateway(socketPath string) *Gateway {
 	return &Gateway{
-		socketPath:   socketPath,
-		policy:       &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
-		sseEndpoints: make(map[string]map[string]struct{}),
+		socketPath:  socketPath,
+		policy:      &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
+		sseSessions: make(map[string]*sseRouteSession),
 		transport: &http.Transport{
 			DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		},
@@ -54,7 +55,7 @@ func NewGateway(socketPath string) *Gateway {
 func (g *Gateway) UpdatePolicy(policy *Policy) {
 	g.mu.Lock()
 	g.policy = policy
-	g.sseEndpoints = make(map[string]map[string]struct{})
+	g.reconcileSSESessionsLocked(policy)
 	g.mu.Unlock()
 }
 
@@ -148,26 +149,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	pol := g.currentPolicy()
-	path := r.URL.Path
-	var route GatewayRoute
-	var routeKind, routeName, restPath string
-	var ok bool
-
-	switch {
-	case strings.HasPrefix(path, "/_llm/"):
-		routeKind = "llm"
-		routeName, restPath = splitFirstSegment(strings.TrimPrefix(path, "/_llm/"))
-		route, ok = pol.LLMRoutes[routeName]
-	case strings.HasPrefix(path, "/_mcp/"):
-		routeKind = "mcp"
-		routeName, restPath = splitFirstSegment(strings.TrimPrefix(path, "/_mcp/"))
-		route, ok = pol.MCPRoutes[routeName]
-	case strings.HasPrefix(path, "/_git/"):
-		routeKind = "git"
-		host, rest := splitFirstSegment(strings.TrimPrefix(path, "/_git/"))
-		routeName, restPath = strings.ToLower(host), rest
-		route, ok = pol.GitRoutes[routeName]
-	}
+	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, r.URL.EscapedPath())
 	if !ok || route.TargetBase == nil {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "unknown-route")
@@ -181,12 +163,16 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, targetOK := g.resolveReverseTarget(routeKind, routeName, route, restPath, r.URL.RawQuery)
+	target, targetOK := g.resolveReverseTarget(routeKind, routeName, route, restEsc, r.URL.RawQuery)
 	if !targetOK {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "sse-endpoint-denied")
 		http.Error(w, "unauthorized MCP SSE endpoint path", http.StatusForbidden)
 		return
+	}
+	var sseRouteGen uint64
+	if routeKind == "mcp" && route.Transport == "sse" {
+		sseRouteGen = g.currentSSERouteGen(routeName)
 	}
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
@@ -195,6 +181,9 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyHeaders(outReq.Header, r.Header)
+	if routeKind == "mcp" && route.Transport == "sse" {
+		outReq.Header.Set("Accept-Encoding", "identity")
+	}
 	// Strip placeholder auth from container before injecting real host-side credentials (anti-exfiltration).
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("x-api-key")
@@ -240,9 +229,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	g.proxiedCount.Add(1)
 	copyHeaders(w.Header(), resp.Header)
 	if isMCPSSEStream(routeKind, route, resp) {
-		w.Header().Del("Content-Length")
-		w.WriteHeader(resp.StatusCode)
-		g.copyMCPSSEStream(w, resp.Body, target, routeName)
+		g.serveMCPSSEStream(w, resp, target, routeName, sseRouteGen)
 		return
 	}
 	w.WriteHeader(resp.StatusCode)
@@ -413,27 +400,6 @@ func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPo
 		return conn, nil
 	}
 	return safeDialContext(ctx, dialer, rule.AllowPrivate, "tcp", targetHostPort)
-}
-
-func splitFirstSegment(s string) (string, string) {
-	idx := strings.IndexByte(s, '/')
-	if idx < 0 {
-		return s, ""
-	}
-	return s[:idx], s[idx:]
-}
-
-func singleJoiningSlash(a, b string) string {
-	aslash := strings.HasSuffix(a, "/")
-	bslash := strings.HasPrefix(b, "/")
-	switch {
-	case aslash && bslash:
-		return a + b[1:]
-	case !aslash && !bslash:
-		return a + "/" + b
-	default:
-		return a + b
-	}
 }
 
 func copyHeaders(dst, src http.Header) {
