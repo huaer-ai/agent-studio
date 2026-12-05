@@ -213,7 +213,7 @@ func TestActiveRunRejectsCrossProviderSwitchWithoutFakeSuccess(t *testing.T) {
 	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
 		return "http://127.0.0.1:19999", "tok-test"
 	})
-	script := `while IFS= read -r line; do echo "stdin:$line"; case "$line" in *EXIT*) exit 0 ;; esac; done`
+	script := `while IFS= read -r line; do echo "stdin:$line"; case "$line" in *"set_model"*) rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p'); printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;; *EXIT*) exit 0 ;; esac; done`
 	started, err := sup.Start(proto.AgentStartParams{
 		RunID:   "run-switch-guard",
 		EnvID:   "ws-sw",

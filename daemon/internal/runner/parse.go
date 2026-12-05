@@ -70,8 +70,11 @@ func (r *ManagedProcess) recordPendingApproval(aid string) {
 func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	sid, newlyCaptured := r.captureSessionID(obj)
 
-	// 0. Correlate backend confirmations / rejections for pending live SwitchModel requests.
+	// 0. Correlate backend confirmations / rejections for pending ACP handshake or live SwitchModel requests.
 	if r.tryResolveSwitchResponse(obj) {
+		if newlyCaptured && sid != "" {
+			r.buf.Append("native_session", map[string]any{"session_id": sid})
+		}
 		return
 	}
 
@@ -357,7 +360,7 @@ func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model
 			},
 		})
 		return b
-	case proto.BackendCodex, proto.BackendAgy, proto.BackendOpencode:
+	case proto.BackendAgy, proto.BackendOpencode:
 		b, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
 			"id":      reqID,
@@ -377,4 +380,18 @@ func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model
 		})
 		return b
 	}
+}
+
+func formatSetEffortPayload(reqID, sessionID, effort string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "session/set_config_option",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"configId":  "effort",
+			"value":     effort,
+		},
+	})
+	return b
 }

@@ -37,6 +37,10 @@ echo '{"event":"approval_request","approval_id":"appr-1","tool":"bash","cmd":"gi
 while IFS= read -r line; do
   echo "got:$line"
   case "$line" in
+    *"set_model"*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid"
+      ;;
     *DONE*) exit 0 ;;
   esac
 done

@@ -175,7 +175,7 @@ func selectModelRoute(managedDir string, backend proto.BackendName, rawModel, ra
 			if backend == proto.BackendOpencode {
 				return k, k + "/" + rawModel, k + "/" + rawModel, effectiveEffort, nil
 			}
-			return k, rawModel, k + "/" + rawModel, effectiveEffort, nil
+			return k, rawModel, rawModel, effectiveEffort, nil
 		}
 	}
 	if route, _, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route != "" {
@@ -251,6 +251,17 @@ func buildOpencodeConfigJSON(route string, entry managedModelEntry, upstreamMode
 					outLim = 8192
 				}
 				mObj["limit"] = map[string]any{"context": cw, "output": outLim}
+			}
+			if efforts, ok := v["reasoningEfforts"].([]any); ok && len(efforts) > 0 {
+				variants := make(map[string]any, len(efforts))
+				for _, rawEff := range efforts {
+					if eff, ok := rawEff.(string); ok && eff != "" {
+						variants[eff] = map[string]any{}
+					}
+				}
+				if len(variants) > 0 {
+					mObj["variants"] = variants
+				}
 			}
 			modelsMap[id] = mObj
 		}

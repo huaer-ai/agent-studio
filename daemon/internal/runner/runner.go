@@ -19,57 +19,60 @@ import (
 
 // ManagedProcess owns one daemon-supervised process lifecycle, ring buffer, and approval deduplication table.
 type ManagedProcess struct {
-	mu                sync.Mutex
-	id                string
-	envID             string
-	backend           proto.BackendName
-	status            proto.WireRunStatus
-	model             string
-	providerRoute     string
-	inContainer       bool
-	oneShot           bool
-	customArgv        bool
-	stdinClosed       bool
-	reasoningEffort   string
-	nativeSessionID   string
-	pendingApprovalID string
-	pid               int
-	exitCode          *int
-	errMsg            string
-	buf               *ringbuf.Buffer
-	stdin             io.WriteCloser
-	cmd               *exec.Cmd
-	cancel            context.CancelFunc
-	approvals         map[string]string // approval_id -> "pending" | "allow" | "deny"
-	pendingSwitches   map[string]chan switchAck
-	switchSeq         uint64
+	mu                       sync.Mutex
+	id                       string
+	envID                    string
+	backend                  proto.BackendName
+	protocol                 runProtocol
+	status                   proto.WireRunStatus
+	model                    string
+	providerRoute            string
+	inContainer              bool
+	oneShot                  bool
+	stdinClosed              bool
+	reasoningEffort          string
+	unappliedReasoningEffort string
+	nativeSessionID          string
+	pendingApprovalID        string
+	pid                      int
+	exitCode                 *int
+	errMsg                   string
+	buf                      *ringbuf.Buffer
+	stdin                    io.WriteCloser
+	cmd                      *exec.Cmd
+	cancel                   context.CancelFunc
+	approvals                map[string]string // approval_id -> "pending" | "allow" | "deny"
+	pendingSwitches          map[string]*pendingSwitch
+	switchSeq                uint64
 }
 
 func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 	return proto.AgentRunSummary{
-		RunID:             r.id,
-		EnvID:             r.envID,
-		Backend:           r.backend,
-		State:             r.status,
-		Model:             r.model,
-		ReasoningEffort:   r.reasoningEffort,
-		NativeSessionID:   r.nativeSessionID,
-		PendingApprovalID: r.pendingApprovalID,
-		PID:               r.pid,
-		ExitCode:          r.exitCode,
-		LastSeq:           r.buf.LastSeq(),
-		Error:             r.errMsg,
+		RunID:                    r.id,
+		EnvID:                    r.envID,
+		Backend:                  r.backend,
+		State:                    r.status,
+		Model:                    r.model,
+		ReasoningEffort:          r.reasoningEffort,
+		UnappliedReasoningEffort: r.unappliedReasoningEffort,
+		NativeSessionID:          r.nativeSessionID,
+		PendingApprovalID:        r.pendingApprovalID,
+		PID:                      r.pid,
+		ExitCode:                 r.exitCode,
+		LastSeq:                  r.buf.LastSeq(),
+		Error:                    r.errMsg,
 	}
 }
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu            sync.RWMutex
-	runs          map[string]*ManagedProcess
-	managedDir    string
-	hostGateway   HostGatewayFunc
-	dockerHost    DockerHostFunc
-	switchTimeout time.Duration
+	mu             sync.RWMutex
+	runs           map[string]*ManagedProcess
+	managedDir     string
+	hostGateway    HostGatewayFunc
+	dockerHost     DockerHostFunc
+	switchTimeout  time.Duration
+	acpInitTimeout time.Duration
 }
 
 // NewSupervisor creates a process supervisor.
@@ -176,23 +179,22 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	}
 
 	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
+	protocol := resolveProtocol(p, backend, argv)
 	appliedEffort := effectiveEffort
-	var unappliedEffort string
-	if backend == proto.BackendOpencode && p.Prompt == "" && len(p.Argv) == 0 && effectiveEffort != "" {
-		// OpenCode ACP has no --variant CLI flag or session-creation variant confirmation yet; do not claim applied effort.
+	if protocol == protocolACP {
+		// ACP startup applies effort only if handshakeACP explicitly confirms session/set_config_option(effort).
 		appliedEffort = ""
-		unappliedEffort = effectiveEffort
 	}
 	run := &ManagedProcess{
 		id:              p.RunID,
 		envID:           p.EnvID,
 		backend:         backend,
+		protocol:        protocol,
 		status:          proto.RunStatusAt(0),
 		model:           effectiveModel,
 		providerRoute:   boundRoute,
 		inContainer:     inContainer,
 		oneShot:         promptInArgv,
-		customArgv:      len(p.Argv) > 0,
 		stdinClosed:     promptInArgv,
 		reasoningEffort: appliedEffort,
 		nativeSessionID: p.NativeSessionID,
@@ -201,7 +203,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		cmd:             cmd,
 		cancel:          cancel,
 		approvals:       make(map[string]string),
-		pendingSwitches: make(map[string]chan switchAck),
+		pendingSwitches: make(map[string]*pendingSwitch),
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -213,13 +215,31 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	s.runs[p.RunID] = run
 	s.mu.Unlock()
 
-	startedData := map[string]any{
-		"backend": string(backend),
-		"model":   effectiveModel,
-		"pid":     run.pid,
+	if protocol == protocolACP {
+		go s.monitor(run, stdout, stderr)
+		run.handshakeACP(p.Workdir, p.NativeSessionID, effectiveEffort, s.acpInitTimeout)
+		run.mu.Lock()
+		startedData := map[string]any{
+			"backend":          string(backend),
+			"model":            run.model,
+			"reasoning_effort": run.reasoningEffort,
+			"pid":              run.pid,
+		}
+		if run.unappliedReasoningEffort != "" {
+			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
+		}
+		summary := run.summaryLocked()
+		run.mu.Unlock()
+		ev := run.buf.Append("started", startedData)
+		summary.LastSeq = ev.Seq
+		return summary, nil
 	}
-	if unappliedEffort != "" {
-		startedData["unapplied_reasoning_effort"] = unappliedEffort
+
+	startedData := map[string]any{
+		"backend":          string(backend),
+		"model":            effectiveModel,
+		"reasoning_effort": appliedEffort,
+		"pid":              run.pid,
 	}
 	run.buf.Append("started", startedData)
 	if promptInArgv {

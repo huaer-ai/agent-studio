@@ -166,6 +166,17 @@ func opencodeModelsCatalog(models []any) map[string]any {
 				}
 				entry["limit"] = map[string]any{"context": cw, "output": outLim}
 			}
+			if efforts, ok := v["reasoningEfforts"].([]any); ok && len(efforts) > 0 {
+				variants := make(map[string]any, len(efforts))
+				for _, rawEff := range efforts {
+					if eff, ok := rawEff.(string); ok && eff != "" {
+						variants[eff] = map[string]any{}
+					}
+				}
+				if len(variants) > 0 {
+					entry["variants"] = variants
+				}
+			}
 			out[id] = entry
 		}
 	}

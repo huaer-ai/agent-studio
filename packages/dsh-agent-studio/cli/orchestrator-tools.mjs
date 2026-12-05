@@ -150,71 +150,30 @@ export async function switchSessionModel(principal, { session_id, backend, model
     } catch (err) {
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
-        const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unconfirmed';
+        const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
         sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
-        store.audit(principal, 'session.switch_model', session_id, 'next_turn', {
-          run_id: active.id,
-          reason,
-          backend: normBackend,
-          model,
-          reasoning_effort: reasoning_effort || undefined,
-        });
-        return {
-          mode: 'next_turn',
-          reason,
-          session_id,
-          run_id: active.id,
-          previous_model: active.model,
-          backend: normBackend,
-          model,
-          reasoning_effort: reasoning_effort || undefined,
-        };
+        store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        return { mode: 'next_turn', reason, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+      }
+      if (msg.includes('model-switch-result-unknown')) {
+        store.audit(principal, 'session.switch_model', session_id, 'unknown', { run_id: active.id, reason: 'confirmation_timeout', backend: normBackend, model, message: msg });
+        return { mode: 'unknown', reason: 'confirmation_timeout', session_id, run_id: active.id, current_model: active.model, requested_model: model, backend: normBackend, reasoning_effort: active.reasoning_effort || undefined };
       }
       if (msg.includes('model-switch-rejected')) {
-        store.audit(principal, 'session.switch_model', session_id, 'rejected', {
-          run_id: active.id,
-          backend: normBackend,
-          model,
-          message: msg,
-        });
+        store.audit(principal, 'session.switch_model', session_id, 'rejected', { run_id: active.id, backend: normBackend, model, message: msg });
         throw err;
       }
       if (msg.includes('provider-switch-requires-restart')) {
-        store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
-          run_id: active.id,
-          reason: 'provider_changed',
-          backend: normBackend,
-          model,
-        });
-        return {
-          mode: 'fork_required',
-          reason: 'provider_changed',
-          session_id,
-          previous_backend: active.backend,
-          previous_model: active.model,
-          backend: normBackend,
-          model,
-          reasoning_effort: reasoning_effort || undefined,
-        };
+        store.audit(principal, 'session.switch_model', session_id, 'fork_required', { run_id: active.id, reason: 'provider_changed', backend: normBackend, model });
+        return { mode: 'fork_required', reason: 'provider_changed', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
       }
       throw err;
     }
+    const appliedEffort = switched?.run ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
+    const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
     sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
-    store.audit(principal, 'session.switch_model', session_id, 'switched', {
-      run_id: active.id,
-      backend: normBackend,
-      model,
-      reasoning_effort: reasoning_effort || undefined,
-    });
-    return {
-      mode: 'switched',
-      session_id,
-      run_id: active.id,
-      backend: normBackend,
-      model,
-      reasoning_effort: reasoning_effort || undefined,
-      seq: switched.seq,
-    };
+    store.audit(principal, 'session.switch_model', session_id, 'switched', { run_id: active.id, backend: normBackend, model, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}) });
+    return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }
 
   sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });

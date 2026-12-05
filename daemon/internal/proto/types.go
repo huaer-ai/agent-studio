@@ -293,18 +293,19 @@ type AgentStartParams struct {
 
 // AgentRunSummary summarizes a managed process's live state on the wire.
 type AgentRunSummary struct {
-	RunID             string        `json:"run_id"`
-	EnvID             string        `json:"env_id"`
-	Backend           BackendName   `json:"backend"`
-	State             WireRunStatus `json:"state"`
-	Model             string        `json:"model,omitempty"`
-	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
-	NativeSessionID   string        `json:"native_session_id,omitempty"`
-	PendingApprovalID string        `json:"pending_approval_id,omitempty"`
-	PID               int           `json:"pid,omitempty"`
-	ExitCode          *int          `json:"exit_code,omitempty"`
-	LastSeq           uint64        `json:"last_seq"`
-	Error             string        `json:"error,omitempty"`
+	RunID                    string        `json:"run_id"`
+	EnvID                    string        `json:"env_id"`
+	Backend                  BackendName   `json:"backend"`
+	State                    WireRunStatus `json:"state"`
+	Model                    string        `json:"model,omitempty"`
+	ReasoningEffort          string        `json:"reasoning_effort,omitempty"`
+	UnappliedReasoningEffort string        `json:"unapplied_reasoning_effort,omitempty"`
+	NativeSessionID          string        `json:"native_session_id,omitempty"`
+	PendingApprovalID        string        `json:"pending_approval_id,omitempty"`
+	PID                      int           `json:"pid,omitempty"`
+	ExitCode                 *int          `json:"exit_code,omitempty"`
+	LastSeq                  uint64        `json:"last_seq"`
+	Error                    string        `json:"error,omitempty"`
 }
 
 // AgentAttachParams / AgentAttachResult replay events after last_seq (I11).
@@ -353,11 +354,12 @@ type AgentSwitchModelParams struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 type AgentSwitchModelResult struct {
-	RunID           string      `json:"run_id"`
-	Backend         BackendName `json:"backend"`
-	Model           string      `json:"model"`
-	ReasoningEffort string      `json:"reasoning_effort,omitempty"`
-	Seq             uint64      `json:"seq"`
+	RunID                    string      `json:"run_id"`
+	Backend                  BackendName `json:"backend"`
+	Model                    string      `json:"model"`
+	ReasoningEffort          string      `json:"reasoning_effort,omitempty"`
+	UnappliedReasoningEffort string      `json:"unapplied_reasoning_effort,omitempty"`
+	Seq                      uint64      `json:"seq"`
 }
 
 // AgentCancelParams cancels a managed run.

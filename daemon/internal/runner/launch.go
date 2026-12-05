@@ -16,6 +16,58 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+type runProtocol string
+
+const (
+	protocolClaudeStream   runProtocol = "claude-stream"
+	protocolCodexAppServer runProtocol = "codex-app-server"
+	protocolACP            runProtocol = "acp"
+	protocolAgyStream      runProtocol = "agy-stream"
+	protocolDsh            runProtocol = "dsh"
+	protocolCustom         runProtocol = "custom"
+)
+
+func resolveProtocol(p proto.AgentStartParams, backend proto.BackendName, argv []string) runProtocol {
+	if len(p.Argv) > 0 {
+		return protocolCustom
+	}
+	switch backend {
+	case proto.BackendClaudeCode:
+		return protocolClaudeStream
+	case proto.BackendCodex:
+		return protocolCodexAppServer
+	case proto.BackendOpencode:
+		if p.Prompt == "" {
+			return protocolACP
+		}
+		return protocolCustom
+	case proto.BackendAgy:
+		if len(argv) >= 2 && argv[1] == "acp" {
+			return protocolACP
+		}
+		return protocolAgyStream
+	default:
+		return protocolDsh
+	}
+}
+
+func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string) {
+	if os.Getenv("HTTP_PROXY") == "" && os.Getenv("http_proxy") == "" && os.Getenv("HTTPS_PROXY") == "" && os.Getenv("https_proxy") == "" {
+		return
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if _, set := explicitEnv[key]; set {
+			continue
+		}
+		cur := os.Getenv(key)
+		if cur == "" {
+			out[key] = "127.0.0.1,localhost"
+		} else if !strings.Contains(cur, "127.0.0.1") {
+			out[key] = cur + ",127.0.0.1,localhost"
+		}
+	}
+}
+
 func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	if len(p.Argv) > 0 {
 		return p.Argv
@@ -229,8 +281,11 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 					if cfg := buildOpencodeConfigJSON(selectedRoute, hostEntry, upstreamModel); cfg != "" {
 						out["OPENCODE_CONFIG_CONTENT"] = cfg
 					}
+					appendLoopbackNoProxy(out, explicitEnv)
 				}
 			}
+		} else if backend == proto.BackendOpencode {
+			appendLoopbackNoProxy(out, explicitEnv)
 		}
 		return out, nil
 	}

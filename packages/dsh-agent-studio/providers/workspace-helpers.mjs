@@ -1,6 +1,7 @@
 // Shared constants and pure helpers for WorkspaceProvider (zero state transitions; all EnvironmentState writes stay in workspace-provider.mjs).
 import { posix } from 'node:path';
-import { ChannelState, EnvironmentKind } from '../store.mjs';
+import { ChannelState, EnvironmentKind, HostState, requireThat } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
 export const DEFAULT_SANDBOX_IMAGE = 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest';
@@ -79,6 +80,60 @@ export function restoreWorkspaceRoute(router, anchorPath, prevRoute) {
   else router.unbindWorkspace(anchorPath);
 }
 
+export function validateWorkspaceCreate({ principal, host_id, root, name, kind, hosts, profiles }) {
+  requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
+  requireThat(typeof root === 'string' && root.startsWith('/') && posix.normalize(root) === root, 'invalid-environment-root');
+  requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
+  const host = hosts.get(principal, host_id);
+  requireThat(host.state === HostState.ready, 'host-not-ready');
+  let sandboxSpec;
+  if (kind === EnvironmentKind.sandbox) {
+    requireThat(host.docker_ready === true, 'docker-unavailable');
+    const pid = profiles?.assigned(host_id);
+    sandboxSpec = pid ? profiles.get(principal, pid).content?.sandbox_spec : undefined;
+    requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
+  }
+  return { host, sandboxSpec };
+}
+
+export async function listHostSandboxes({ daemons, store, host_id, principal_id }) {
+  try {
+    const daemon = daemons.getClient(host_id) ?? await daemons.ensureConnected(host_id);
+    const listed = await daemon.listSandboxes();
+    return new Map((listed.containers ?? []).map(c => [c.env_id, c]));
+  } catch (reconcileError) {
+    store.audit(principal_id, 'workspace.reconcile', host_id, 'unreachable', { message: reconcileError?.message ?? String(reconcileError) });
+    return null;
+  }
+}
+
+export function buildRouterEntry({ environment, row, watch, activeDaemon, profiles }) {
+  return {
+    key: `${environment.key}#${environment.generation}`, root: row.remote_root,
+    isolation: environment.isolation ?? (row.kind === EnvironmentKind.sandbox ? 'docker-sandbox' : 'none'),
+    fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
+    search: environment.search, executables: environment.executables, watch,
+    raw: environment.fs, node: environment.node, daemon: activeDaemon,
+    backendEnv: profiles ? name => profiles.backendEnv(row.host_id, name) : undefined,
+  };
+}
+
+export async function removeSandboxOnDaemon({ daemons, store, row, workspace_id, nowFn }) {
+  let containerId = row.container_id;
+  if (!daemons) throw Object.assign(new Error('Go Host Daemon is required to confirm sandbox removal'), { code: 'daemon-unavailable' });
+  const daemon = daemons.getClient(row.host_id) ?? await daemons.ensureConnected(row.host_id);
+  if (!containerId) {
+    const listed = await daemon.listSandboxes();
+    const match = (listed.containers ?? []).find(c => c.env_id === workspace_id);
+    if (match?.container_id) {
+      containerId = match.container_id;
+      store.db.prepare('UPDATE workspaces SET container_id=?,updated_at=? WHERE workspace_id=?').run(containerId, nowFn(), workspace_id);
+    }
+  }
+  if (containerId) await daemon.removeSandbox(containerId, true);
+  return containerId;
+}
+
 export async function runAuditedCleanup(store, principal, action, resourceId, details, fn) {
   try {
     await fn();
@@ -87,4 +142,57 @@ export async function runAuditedCleanup(store, principal, action, resourceId, de
     store.audit(principal, action, resourceId, 'error', { ...details, message: err?.message ?? String(err) });
     return false;
   }
+}
+
+function pathWithinAnchor(candidate, anchor) {
+  if (typeof candidate !== 'string' || !candidate.startsWith('/') || typeof anchor !== 'string' || !anchor.startsWith('/')) return false;
+  const c = posix.normalize(candidate).replace(/\/+$/, '') || '/';
+  const a = posix.normalize(anchor).replace(/\/+$/, '') || '/';
+  return c === a || c.startsWith(`${a}/`);
+}
+
+/**
+ * F5 host-level active session / AgentRun occupancy check (because @deepseek-ai/dsh-workspace's
+ * deleteKnown removes known IDs without checking active sessions). Queries dsh's authoritative
+ * `workspace/session-activity` waterfall (running turns, background jobs, subagents, schedules),
+ * live agent status, and supervised running AgentRuns on this environment.
+ */
+export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator } = {}) {
+  return async (principal, row) => {
+    const anchor = row?.anchor_path;
+    const candidateIds = new Set();
+    const liveList = typeof sessions?.list === 'function' ? sessions.list() : [];
+    for (const session of liveList) {
+      const cwd = workingDirectory?.get?.(session) ?? session?.header?.cwd;
+      if (pathWithinAnchor(cwd, anchor) && session?.id) candidateIds.add(session.id);
+    }
+    if (row?.dsh_workspace_id) {
+      const entity = typeof workspaceRegistry?.get === 'function'
+        ? workspaceRegistry.get(row.dsh_workspace_id)
+        : (typeof workspaceRegistry?.list === 'function' ? workspaceRegistry.list().find(item => item?.id === row.dsh_workspace_id) : undefined);
+      for (const sid of entity?.sessionIds ?? []) candidateIds.add(sid);
+    }
+    if (router?.sessions) {
+      for (const [sid, entry] of router.sessions) {
+        if (entry?.anchor && pathWithinAnchor(entry.anchor, anchor)) candidateIds.add(sid);
+      }
+    }
+    for (const sid of candidateIds) {
+      if (typeof querySessionActivity === 'function') {
+        const activity = await querySessionActivity(sid);
+        if (Array.isArray(activity) && activity.length > 0) {
+          return { reason: 'active-dsh-session', session_id: sid, activity: activity.map(a => a?.kind ?? 'active') };
+        }
+      }
+      if (agents?.get?.(sid)?.status === 'running') {
+        return { reason: 'active-dsh-agent', session_id: sid };
+      }
+    }
+    const coord = getCoordinator?.();
+    if (coord && typeof coord.list === 'function') {
+      const activeRun = coord.list(principal, { environment_id: row.workspace_id }).find(r => r.state === RunState.running);
+      if (activeRun) return { reason: 'active-agent-run', run_id: activeRun.run_id };
+    }
+    return null;
+  };
 }

@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, StudioError, now } from '../store.mjs';
 import { SessionRouter } from '../router/session-router.mjs';
+import { RunState } from '../router/agent-run.mjs';
 import { WorkspaceProvider } from './workspace-provider.mjs';
+import { createWorkspaceInUseCheck } from './workspace-helpers.mjs';
 
 function deferred() {
   let resolve, reject;
@@ -14,7 +16,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function makeRaceFixture({ resolveAuthHook, createSandboxHook, regCreateHook, regDeleteHook } = {}) {
+function makeRaceFixture({ resolveAuthHook, createSandboxHook, regCreateHook, regDeleteHook, inUse } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'as-ws-race-'));
   const store = new Store(dir);
   const router = new SessionRouter();
@@ -67,16 +69,30 @@ function makeRaceFixture({ resolveAuthHook, createSandboxHook, regCreateHook, re
 
   let regSeq = 0;
   const liveRegistrations = new Set();
+  const byPath = new Map();
+  // Faithful @deepseek-ai/dsh-workspace@0.2.2-rc.5 semantics: path-idempotent create, unconditional deleteKnown.
   const registry = {
     async create(anchor, name) {
       if (regCreateHook) await regCreateHook(anchor, name);
+      if (byPath.has(anchor)) {
+        const id = byPath.get(anchor);
+        liveRegistrations.add(id);
+        return { id, path: anchor, sessionIds: [] };
+      }
       const id = `dsh-ws-${++regSeq}`;
+      byPath.set(anchor, id);
       liveRegistrations.add(id);
-      return { id };
+      return { id, path: anchor, sessionIds: [] };
+    },
+    list() {
+      return [...byPath.entries()].filter(([, id]) => liveRegistrations.has(id)).map(([path, id]) => ({ id, path, sessionIds: [] }));
     },
     async delete(id) {
       if (regDeleteHook) await regDeleteHook(id);
       liveRegistrations.delete(id);
+      for (const [p, existing] of byPath) {
+        if (existing === id) byPath.delete(p);
+      }
     },
   };
 
@@ -90,14 +106,20 @@ function makeRaceFixture({ resolveAuthHook, createSandboxHook, regCreateHook, re
     },
   };
 
-  const workspaces = new WorkspaceProvider({
-    store, hosts, router, registry, anchorsRoot: join(dir, 'anchors'), profiles, daemons,
-  });
+  const providers = [];
+  const makeProvider = (overrideInUse = inUse) => {
+    const wp = new WorkspaceProvider({
+      store, hosts, router, registry, anchorsRoot: join(dir, 'anchors'), profiles, daemons, inUse: overrideInUse,
+    });
+    providers.push(wp);
+    return wp;
+  };
+  const workspaces = makeProvider();
   return {
-    store, router, workspaces, hostId, liveContainers, liveRegistrations,
+    store, router, workspaces, hostId, liveContainers, liveRegistrations, registry, makeProvider,
     getCreateSandboxCalls: () => createSandboxCalls,
     async cleanup() {
-      await workspaces.dispose();
+      for (const wp of providers) await wp.dispose();
       store.close();
       rmSync(dir, { recursive: true, force: true });
     },
@@ -240,6 +262,147 @@ describe('WorkspaceProvider concurrent create/reconcile/remove fencing and F5 co
       assert.equal(row.tombstone, 0);
       assert.equal(fx.router.workspaces.get(ws.anchor_path)?.unavailable, 'remove-result-unknown');
       assert.equal(fx.liveContainers.size, 1);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('F5 host occupancy check blocks remove before deleteKnown/removeSandbox when a dsh session has active work or AgentRun is running', async () => {
+    const liveSessions = new Map();
+    const sessionActivity = new Map();
+    const activeRuns = [];
+    let fx;
+    const inUse = createWorkspaceInUseCheck({
+      sessions: { list: () => [...liveSessions.values()], get: id => liveSessions.get(id) },
+      workingDirectory: { get: s => s.cwd },
+      workspaceRegistry: { list: () => fx.registry.list() },
+      querySessionActivity: async sid => sessionActivity.get(sid) ?? [],
+      getCoordinator: () => ({ list: (_p, { environment_id }) => activeRuns.filter(r => r.environment_id === environment_id) }),
+    });
+    fx = makeRaceFixture({ inUse });
+    try {
+      const ws = await fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId, root: '/srv/f5-live', name: 'f5-live', kind: EnvironmentKind.sandbox,
+      });
+      // Active dsh session (running turn reported via dsh's workspace/session-activity waterfall; registry.deleteKnown would NOT reject!).
+      liveSessions.set('sess-live-1', { id: 'sess-live-1', cwd: join(ws.anchor_path, 'src') });
+      sessionActivity.set('sess-live-1', [{ kind: 'turn' }]);
+      await assert.rejects(() => fx.workspaces.remove(fx.store.principal, ws.workspace_id), err => err.code === 'workspace-in-use');
+      assert.equal(fx.liveRegistrations.has(ws.dsh_workspace_id), true, 'registry entry must remain intact');
+      assert.equal(fx.liveContainers.size, 1, 'sandbox container must remain intact');
+      assert.equal(fx.router.serving(ws.anchor_path).root, '/srv/f5-live', 'live route must stay active');
+      assert.equal(fx.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(ws.workspace_id).state, EnvironmentState.ready);
+
+      // Turn finishes (session still in ctx.sessions but idle), active running AgentRun -> still refused!
+      sessionActivity.delete('sess-live-1');
+      activeRuns.push({ run_id: 'run-busy-1', environment_id: ws.workspace_id, state: RunState.running });
+      await assert.rejects(() => fx.workspaces.remove(fx.store.principal, ws.workspace_id), err => err.code === 'workspace-in-use');
+      assert.equal(fx.liveRegistrations.has(ws.dsh_workspace_id), true);
+      assert.equal(fx.liveContainers.size, 1);
+
+      // Once active work finishes (even though idle session stays in ctx.sessions), remove succeeds cleanly.
+      activeRuns[0].state = RunState.completed;
+      await fx.workspaces.remove(fx.store.principal, ws.workspace_id);
+      assert.equal(fx.liveRegistrations.size, 0);
+      assert.equal(fx.liveContainers.size, 0);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('concurrent reconcile with path-idempotent registry never lets CAS loser delete the winning registration', async () => {
+    let createCalls = 0;
+    const bothInCreate = deferred();
+    const releaseCreate = deferred();
+    const fx = makeRaceFixture({
+      regCreateHook: async () => {
+        createCalls += 1;
+        if (createCalls === 2) bothInCreate.resolve();
+        await releaseCreate.promise;
+      },
+    });
+    try {
+      const wsId = 'ws-idemp-rec';
+      const anchor = join(fx.store.path, '..', 'anchors', wsId, 'idemp');
+      fx.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,container_id,anchor_path,generation,state,tombstone,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,1,?,0,?,?)`).run(wsId, fx.store.principal, 'idemp', fx.hostId, EnvironmentKind.sandbox, '/srv/idemp', 'cid-idemp', anchor, EnvironmentState.unknown, now(), now());
+      fx.liveContainers.set(wsId, { env_id: wsId, container_id: 'cid-idemp', running: true });
+
+      // Two independent WorkspaceProvider instances race reconcile on the same SQLite DB & path-idempotent registry.
+      const wp2 = fx.makeProvider();
+      const p1 = fx.workspaces.reconcile();
+      const p2 = wp2.reconcile();
+      await bothInCreate.promise;
+      releaseCreate.resolve();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      await Promise.all([r1.settled, r2.settled]);
+
+      const row = fx.store.db.prepare('SELECT state, dsh_workspace_id, tombstone FROM workspaces WHERE workspace_id=?').get(wsId);
+      assert.equal(row.state, EnvironmentState.ready);
+      assert.equal(row.tombstone, 0);
+      assert.ok(row.dsh_workspace_id, 'winning dsh_workspace_id must be recorded');
+      assert.equal(fx.liveRegistrations.has(row.dsh_workspace_id), true, 'CAS loser must NOT delete the winning idempotent registration');
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('persists pending registration ID across restart when compensating registry.delete fails, then cleans up on reconcile', async () => {
+    const regStarted = deferred();
+    const regRelease = deferred();
+    let failDeleteOnce = true;
+    const fx = makeRaceFixture({
+      regCreateHook: async () => { regStarted.resolve(); await regRelease.promise; },
+      regDeleteHook: async () => {
+        if (failDeleteOnce) {
+          failDeleteOnce = false;
+          throw new StudioError('registry-io-error', 'disk busy');
+        }
+      },
+    });
+    try {
+      const createPromise = fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId, root: '/srv/comp-fail', name: 'comp-fail', kind: EnvironmentKind.host,
+      });
+      await regStarted.promise;
+      const wsId = fx.store.db.prepare('SELECT workspace_id FROM workspaces WHERE name=?').get('comp-fail').workspace_id;
+      await fx.workspaces.remove(fx.store.principal, wsId);
+      regRelease.resolve();
+      await assert.rejects(() => createPromise, err => err.code === 'workspace-removed');
+
+      // First compensation failed: row must persist the leaked dsh_workspace_id under remove-result-unknown.
+      let row = fx.store.db.prepare('SELECT state, error_code, dsh_workspace_id, tombstone FROM workspaces WHERE workspace_id=?').get(wsId);
+      assert.equal(row.state, EnvironmentState.unknown);
+      assert.equal(row.error_code, 'remove-result-unknown');
+      assert.ok(row.dsh_workspace_id);
+      assert.equal(fx.liveRegistrations.has(row.dsh_workspace_id), true);
+
+      // Simulated central restart: fresh WorkspaceProvider reconciles and finishes deleting the persisted registration ID.
+      const restarted = fx.makeProvider();
+      const rec = await restarted.reconcile();
+      await rec.settled;
+      assert.equal(fx.liveRegistrations.size, 0, 'persisted late registration ID must be cleaned on restart reconcile');
+      row = fx.store.db.prepare('SELECT state, error_code, dsh_workspace_id, tombstone FROM workspaces WHERE workspace_id=?').get(wsId);
+      assert.deepEqual({ state: row.state, dsh_workspace_id: row.dsh_workspace_id, tombstone: row.tombstone }, { state: EnvironmentState.removed, dsh_workspace_id: null, tombstone: 1 });
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('rolls back ready state atomically when ready audit INSERT fails inside create transaction', async () => {
+    const fx = makeRaceFixture();
+    try {
+      fx.store.db.exec(`CREATE TRIGGER fail_ready_audit BEFORE INSERT ON audit_events
+        WHEN NEW.action='workspace.create' AND NEW.outcome='ready'
+        BEGIN SELECT RAISE(ABORT, 'simulated-audit-failure'); END;`);
+      await assert.rejects(() => fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId, root: '/srv/audit-fail', name: 'audit-fail', kind: EnvironmentKind.sandbox,
+      }), /simulated-audit-failure/);
+
+      assert.equal(fx.liveRegistrations.size, 0, 'registration must be cleaned up');
+      assert.equal(fx.liveContainers.size, 0, 'sandbox container must be cleaned up');
+      const row = fx.store.db.prepare('SELECT state FROM workspaces WHERE name=?').get('audit-fail');
+      assert.equal(row.state, EnvironmentState.failed, 'row must NOT remain ready when ready audit failed');
     } finally {
       await fx.cleanup();
     }

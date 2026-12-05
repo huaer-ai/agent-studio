@@ -163,9 +163,11 @@ try {
   assert.ok(run.run_id);
   const attached = await dsh.rpc('agent.control', { op_id: 'zs-op-2', run_id: run.run_id, command: 'attach', last_seq: 0 });
   assert.equal(attached.run?.run_id ?? attached.run_id, run.run_id);
+  // F5: active running AgentRun must block workspace.remove with workspace-in-use while keeping registration & route intact.
+  await assert.rejects(() => dsh.rpc('workspace.remove', { workspace_id: ws.workspace_id }), err => err.code === 'agent-studio/workspace-in-use');
   const stopped = await dsh.rpc('agent.control', { op_id: 'zs-op-3', run_id: run.run_id, command: 'interrupt', force: true });
   assert.equal(stopped.run?.run_id ?? stopped.run_id, run.run_id);
-  ok('AgentRun dispatch + attach + interrupt over Reverse WS');
+  ok('AgentRun dispatch + attach + F5 active-run remove guard + interrupt over Reverse WS');
 
   // Link loss -> fail-closed -> daemon re-dials -> workspace recovers automatically
   const pid = Number(readFileSync(join(home, '.agent-studio/daemon-state/daemon.pid'), 'utf8'));

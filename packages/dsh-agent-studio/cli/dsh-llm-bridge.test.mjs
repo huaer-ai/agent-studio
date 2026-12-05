@@ -2,7 +2,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentBackend } from '../store.mjs';
-import { RunState } from '../router/agent-run.mjs';
+import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 
@@ -225,5 +225,135 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(sessionDefaults.size, 0);
     assert.equal(audits.length, 1);
     assert.equal(audits[0]?.outcome, 'rejected');
+  });
+
+  it('switchSessionModel distinguishes result-unknown from next_turn without mutating sessionDefaults, and propagates unapplied_reasoning_effort', async () => {
+    const audits = [];
+    const sessionDefaults = new Map();
+    const activeRun = { id: 'run-cl-1', backend: AgentBackend.claudeCode, model: 'a/claude-haiku-4-5', reasoning_effort: 'low' };
+    const profile = {
+      model_config: {
+        providers: {
+          a: { api: 'anthropic-messages', baseURL: 'https://a.example/v1', models: ['claude-haiku-4-5', 'claude-sonnet-4-6'] },
+        },
+      },
+    };
+
+    // 1. Sent switch timed out waiting for backend ACK -> mode='unknown', sessionDefaults MUST NOT be updated!
+    const unk = await switchSessionModel(
+      'owner-1',
+      { session_id: 'sess-unk', backend: AgentBackend.claudeCode, model: 'a/claude-sonnet-4-6', reasoning_effort: 'high' },
+      {
+        coordinator: {
+          activeForSession: () => activeRun,
+          applyModelSwitch: async () => {
+            throw new Error('model-switch-result-unknown: backend claude-code did not respond before timeout');
+          },
+        },
+        store: { audit: (_p, _a, _r, outcome, details) => audits.push({ outcome, details }) },
+        profileForSession: () => profile,
+        sessionDefaults,
+      },
+    );
+    assert.equal(unk.mode, 'unknown');
+    assert.equal(unk.current_model, 'a/claude-haiku-4-5');
+    assert.equal(unk.requested_model, 'a/claude-sonnet-4-6');
+    assert.equal(sessionDefaults.size, 0, 'unknown result must NOT update next-turn defaults');
+    assert.equal(audits.at(-1)?.outcome, 'unknown');
+
+    // 2. Model ACK confirmed model only, effort unapplied -> returns actual confirmed effort + unapplied_reasoning_effort.
+    const sw = await switchSessionModel(
+      'owner-1',
+      { session_id: 'sess-unk', backend: AgentBackend.claudeCode, model: 'a/claude-sonnet-4-6', reasoning_effort: 'high' },
+      {
+        coordinator: {
+          activeForSession: () => activeRun,
+          applyModelSwitch: async () => ({
+            seq: 11,
+            run: { run_id: 'run-cl-1', model: 'a/claude-sonnet-4-6', reasoning_effort: 'low', unapplied_reasoning_effort: 'high' },
+            unapplied_reasoning_effort: 'high',
+          }),
+        },
+        store: { audit: (_p, _a, _r, outcome, details) => audits.push({ outcome, details }) },
+        profileForSession: () => profile,
+        sessionDefaults,
+      },
+    );
+    assert.equal(sw.mode, 'switched');
+    assert.equal(sw.reasoning_effort, 'low');
+    assert.equal(sw.unapplied_reasoning_effort, 'high');
+    assert.equal(audits.at(-1)?.details?.reasoning_effort, 'low');
+    assert.equal(audits.at(-1)?.details?.unapplied_reasoning_effort, 'high');
+  });
+
+  it('AgentRunCoordinator propagates daemon start summary, unapplied_reasoning_effort, and late model_switched events', async () => {
+    const listeners = new Set();
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent({ run_id, backend }) {
+        // Simulates Go daemon AgentRunSummary for no-prompt OpenCode when effort=high was not applied (omitempty omits reasoning_effort).
+        return {
+          run_id,
+          backend,
+          model: 'mycorp/corp-plain-1',
+          unapplied_reasoning_effort: 'high',
+          native_session_id: 'ses_plain_1',
+          last_seq: 1,
+        };
+      },
+      async attachAgent(run_id) {
+        return {
+          run_id,
+          events: [
+            { seq: 1, kind: 'started', data: { backend: 'opencode', model: 'mycorp/corp-plain-1', reasoning_effort: '', unapplied_reasoning_effort: 'high' } },
+          ],
+        };
+      },
+      async switchModel({ run_id }) {
+        return {
+          run_id,
+          backend: 'opencode',
+          model: 'mycorp/corp-opus-1',
+          reasoning_effort: '',
+          unapplied_reasoning_effort: 'medium',
+          seq: 2,
+        };
+      },
+    };
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }),
+    });
+
+    const dispatched = await coordinator.dispatchAgentRun('owner-1', {
+      op_id: 'op-oc-unapplied',
+      environment_id: 'ws-oc',
+      session_id: 'sess-oc-plain',
+      backend: AgentBackend.opencode,
+      model: 'mycorp/corp-plain-1',
+      reasoning_effort: 'high',
+    });
+    assert.equal(dispatched.reasoning_effort, undefined, 'dispatch must not report unapplied effort as applied');
+    assert.equal(dispatched.unapplied_reasoning_effort, 'high');
+    assert.equal(dispatched.native_session_id, 'ses_plain_1');
+
+    const fetched = coordinator.get('owner-1', dispatched.run_id);
+    assert.equal(fetched.reasoning_effort, undefined, 'get must not report unapplied effort as applied');
+    assert.equal(fetched.unapplied_reasoning_effort, 'high');
+
+    // applyModelSwitch must not overwrite reasoning_effort when daemon flags unapplied_reasoning_effort.
+    const sw = await coordinator.applyModelSwitch('owner-1', dispatched.run_id, { model: 'mycorp/corp-opus-1', reasoning_effort: 'medium' });
+    assert.equal(sw.run.model, 'mycorp/corp-opus-1');
+    assert.equal(sw.run.reasoning_effort, undefined);
+    assert.equal(sw.unapplied_reasoning_effort, 'medium');
+
+    // Late model_switched event arriving after a timeout reconciles public summary cleanly.
+    for (const fn of listeners) {
+      fn({ run_id: dispatched.run_id, seq: 3, kind: 'model_switched', data: { model: 'mycorp/corp-sonnet-1', reasoning_effort: 'low', late: true } });
+    }
+    const afterLate = coordinator.get('owner-1', dispatched.run_id);
+    assert.equal(afterLate.model, 'mycorp/corp-sonnet-1');
+    assert.equal(afterLate.reasoning_effort, 'low');
+    assert.equal(afterLate.unapplied_reasoning_effort, undefined);
   });
 });

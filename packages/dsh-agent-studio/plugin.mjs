@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { EnvironmentKind, EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
 import { HostProvider } from './providers/host-provider.mjs';
 import { WorkspaceProvider } from './providers/workspace-provider.mjs';
+import { createWorkspaceInUseCheck } from './providers/workspace-helpers.mjs';
 import { SessionRouter, routeWorkspaceFiles, routeHostSubprocess } from './router/session-router.mjs';
 import { routeAgentServices, routeWorkingDirectory, routeAgentEntryPoints, routeSessionRequests, routeToolCalls } from './router/agent-routing.mjs';
 import { routePresentation } from './router/presentation.mjs';
@@ -114,12 +115,24 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { credentialProvider = undefined; });
   });
 
+  let coordinator;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
+    inUse: createWorkspaceInUseCheck({
+      sessions: ctx.sessions,
+      agents: ctx.agents,
+      workingDirectory: ctx.workingDirectory,
+      workspaceRegistry: ctx.workspaceRegistry,
+      router,
+      querySessionActivity: typeof ctx.waterfall === 'function'
+        ? sessionId => ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+        : undefined,
+      getCoordinator: () => coordinator,
+    }),
   });
 
-  const coordinator = new AgentRunCoordinator({
+  coordinator = new AgentRunCoordinator({
     store,
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
     resolveEnv: async (principal, environment_id) => {
