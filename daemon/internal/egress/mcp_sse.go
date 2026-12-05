@@ -6,219 +6,64 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
+	"strconv"
 	"strings"
 )
 
-const sseEndpointPrefix = "/__sse_endpoint"
-
-func splitFirstSegment(s string) (string, string) {
-	idx := strings.IndexByte(s, '/')
-	if idx < 0 {
-		return s, ""
+// registerSSEEndpoint records an advertised endpoint path for a specific route generation.
+// Duplicates never evict or fail; on capacity pressure only inactive (closed-stream) entries are
+// reclaimed before refusing new paths so active live SSE sessions are NEVER bulk-revoked.
+func (g *Gateway) registerSSEEndpoint(routeName string, routeGen uint64, escapedPath string, owned map[string]bool) string {
+	if routeName == "" || routeGen == 0 {
+		return "stale-sse-route-generation"
 	}
-	return s[:idx], s[idx:]
-}
-
-func singleJoiningSlash(a, b string) string {
-	aslash := strings.HasSuffix(a, "/")
-	bslash := strings.HasPrefix(b, "/")
-	switch {
-	case aslash && bslash:
-		return a + b[1:]
-	case !aslash && !bslash:
-		return a + "/" + b
-	default:
-		return a + b
-	}
-}
-
-func lookupReverseRoute(pol *Policy, escPath string) (routeKind, routeName, restEsc string, route GatewayRoute, ok bool) {
-	switch {
-	case strings.HasPrefix(escPath, "/_llm/"):
-		routeKind = "llm"
-		rawName, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_llm/"))
-		if decoded, err := url.PathUnescape(rawName); err == nil {
-			routeName, restEsc = decoded, rest
-			route, ok = pol.LLMRoutes[routeName]
-		}
-	case strings.HasPrefix(escPath, "/_mcp/"):
-		routeKind = "mcp"
-		rawName, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_mcp/"))
-		if decoded, err := url.PathUnescape(rawName); err == nil {
-			routeName, restEsc = decoded, rest
-			route, ok = pol.MCPRoutes[routeName]
-		}
-	case strings.HasPrefix(escPath, "/_git/"):
-		routeKind = "git"
-		rawHost, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_git/"))
-		if decoded, err := url.PathUnescape(rawHost); err == nil {
-			routeName, restEsc = strings.ToLower(decoded), rest
-			route, ok = pol.GitRoutes[routeName]
-		}
-	}
-	return routeKind, routeName, restEsc, route, ok
-}
-
-type sseRouteSession struct {
-	gen       uint64
-	signature string
-	paths     map[string]struct{}
-}
-
-func sseRouteSignature(r GatewayRoute) string {
-	var b strings.Builder
-	b.WriteString(r.Transport)
-	b.WriteByte('\x00')
-	if r.TargetBase != nil {
-		b.WriteString(r.TargetBase.String())
-	}
-	b.WriteByte('\x00')
-	b.WriteString(r.MissingCredential)
-	if len(r.Headers) > 0 {
-		keys := make([]string, 0, len(r.Headers))
-		for k := range r.Headers {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			b.WriteByte('\x00')
-			b.WriteString(k)
-			b.WriteByte('=')
-			b.WriteString(r.Headers[k])
-		}
-	}
-	return b.String()
-}
-
-// reconcileSSESessionsLocked preserves live SSE endpoint sessions across identical Profile re-syncs
-// while evicting changed/deleted routes and bumping their generation so stale streams cannot repopulate them.
-func (g *Gateway) reconcileSSESessionsLocked(policy *Policy) {
-	next := make(map[string]*sseRouteSession)
-	if policy != nil {
-		for name, route := range policy.MCPRoutes {
-			if route.Transport != "sse" || route.TargetBase == nil {
-				continue
-			}
-			sig := sseRouteSignature(route)
-			if old := g.sseSessions[name]; old != nil && old.signature == sig {
-				next[name] = old
-				continue
-			}
-			g.sseRouteGen++
-			next[name] = &sseRouteSession{
-				gen:       g.sseRouteGen,
-				signature: sig,
-				paths:     make(map[string]struct{}),
-			}
-		}
-	}
-	g.sseSessions = next
-}
-
-func (g *Gateway) currentSSERouteGen(routeName string) uint64 {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if sess := g.sseSessions[routeName]; sess != nil {
-		return sess.gen
-	}
-	return 0
-}
-
-func (g *Gateway) allowSSEEndpoint(routeName string, routeGen uint64, escapedPath string) bool {
-	if routeName == "" || routeGen == 0 || escapedPath == "" || hasUnsafePathSegment(escapedPath) {
-		return false
+	if escapedPath == "" || hasUnsafePathSegment(escapedPath) {
+		return "unsafe-endpoint-path"
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	sess := g.sseSessions[routeName]
 	if sess == nil || sess.gen != routeGen {
-		return false
+		return "stale-sse-route-generation"
 	}
-	if len(sess.paths) >= 64 {
-		sess.paths = make(map[string]struct{})
+	if _, exists := sess.paths[escapedPath]; exists {
+		if !owned[escapedPath] {
+			sess.paths[escapedPath]++
+			owned[escapedPath] = true
+		}
+		return ""
 	}
-	sess.paths[escapedPath] = struct{}{}
-	return true
+	if len(sess.paths) >= maxSSEEndpointPaths {
+		for p, refs := range sess.paths {
+			if refs <= 0 {
+				delete(sess.paths, p)
+				break
+			}
+		}
+		if len(sess.paths) >= maxSSEEndpointPaths {
+			return "sse-endpoint-capacity-exceeded"
+		}
+	}
+	sess.paths[escapedPath] = 1
+	owned[escapedPath] = true
+	return ""
 }
 
-func (g *Gateway) isAllowedSSEEndpoint(routeName, escapedPath string) bool {
-	if routeName == "" || escapedPath == "" || hasUnsafePathSegment(escapedPath) {
-		return false
+func (g *Gateway) releaseSSEStreamPaths(routeName string, routeGen uint64, owned map[string]bool) {
+	if len(owned) == 0 {
+		return
 	}
-	g.mu.RLock()
-	defer g.mu.RUnlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	sess := g.sseSessions[routeName]
-	if sess == nil {
-		return false
+	if sess == nil || sess.gen != routeGen {
+		return
 	}
-	_, ok := sess.paths[escapedPath]
-	return ok
-}
-
-func hasUnsafePathSegment(escapedPath string) bool {
-	for _, seg := range strings.Split(escapedPath, "/") {
-		if seg == ".." {
-			return true
-		}
-		unesc, err := url.PathUnescape(seg)
-		if err != nil || unesc == ".." {
-			return true
+	for p := range owned {
+		if refs, ok := sess.paths[p]; ok && refs > 0 {
+			sess.paths[p] = refs - 1
 		}
 	}
-	return false
-}
-
-func mergeRawQuery(baseQuery, reqQuery string) string {
-	switch {
-	case baseQuery == "":
-		return reqQuery
-	case reqQuery == "":
-		return baseQuery
-	default:
-		return baseQuery + "&" + reqQuery
-	}
-}
-
-// resolveReverseTarget preserves the exact configured TargetBase path & fixed query parameters when
-// restEsc is empty (no synthetic trailing slash), preserves legal path-segment escaping (e.g. %2F),
-// and handles same-origin rewritten SSE MCP endpoints.
-func (g *Gateway) resolveReverseTarget(routeKind, routeName string, route GatewayRoute, restEsc, reqQuery string) (url.URL, bool) {
-	target := *route.TargetBase
-	if routeKind == "mcp" && (restEsc == sseEndpointPrefix || strings.HasPrefix(restEsc, sseEndpointPrefix+"/")) {
-		if route.Transport != "sse" {
-			return url.URL{}, false
-		}
-		epEsc := strings.TrimPrefix(restEsc, sseEndpointPrefix)
-		if epEsc == "" {
-			epEsc = "/"
-		}
-		if !g.isAllowedSSEEndpoint(routeName, epEsc) {
-			return url.URL{}, false
-		}
-		epPath, err := url.PathUnescape(epEsc)
-		if err != nil {
-			return url.URL{}, false
-		}
-		target.Path = epPath
-		target.RawPath = epEsc
-		target.RawQuery = reqQuery
-		return target, true
-	}
-	if restEsc == "" {
-		target.Path = route.TargetBase.Path
-		target.RawPath = route.TargetBase.RawPath
-	} else {
-		joinedEsc := singleJoiningSlash(route.TargetBase.EscapedPath(), restEsc)
-		joinedPath, err := url.PathUnescape(joinedEsc)
-		if err != nil {
-			return url.URL{}, false
-		}
-		target.Path = joinedPath
-		target.RawPath = joinedEsc
-	}
-	target.RawQuery = mergeRawQuery(route.TargetBase.RawQuery, reqQuery)
-	return target, true
 }
 
 func isMCPSSEStream(routeKind string, route GatewayRoute, resp *http.Response) bool {
@@ -247,20 +92,17 @@ func sameOrigin(a, b url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) && canonicalHostPort(a) == canonicalHostPort(b)
 }
 
-// rewriteMCPSSEEndpoint rewrites a same-origin MCP SSE `event: endpoint` URI under
-// `/_mcp/<routeName>/__sse_endpoint<escapedPath>[?<query>]` so follow-up POST requests stay inside
-// the authenticated `/_mcp/` allowlist without expanding gateway scope or losing segment escapes.
-func (g *Gateway) rewriteMCPSSEEndpoint(routeName string, routeGen uint64, upstreamTarget url.URL, rawEndpoint string) (string, bool) {
+func (g *Gateway) rewriteMCPSSEEndpoint(routeName string, routeGen uint64, upstreamTarget url.URL, rawEndpoint string, owned map[string]bool) (string, string) {
 	ep := strings.TrimSpace(rawEndpoint)
 	if ep == "" {
-		return "", false
+		return "", "empty-endpoint"
 	}
 	resolved, err := upstreamTarget.Parse(ep)
 	if err != nil {
-		return "", false
+		return "", "invalid-endpoint-url"
 	}
 	if !sameOrigin(*resolved, upstreamTarget) {
-		return "", false
+		return "", "cross-origin-endpoint"
 	}
 	escPath := resolved.EscapedPath()
 	if escPath == "" {
@@ -269,14 +111,14 @@ func (g *Gateway) rewriteMCPSSEEndpoint(routeName string, routeGen uint64, upstr
 	if !strings.HasPrefix(escPath, "/") {
 		escPath = "/" + escPath
 	}
-	if !g.allowSSEEndpoint(routeName, routeGen, escPath) {
-		return "", false
+	if reason := g.registerSSEEndpoint(routeName, routeGen, escPath, owned); reason != "" {
+		return "", reason
 	}
-	rewritten := "/_mcp/" + url.PathEscape(routeName) + sseEndpointPrefix + escPath
+	rewritten := "/_mcp/" + url.PathEscape(routeName) + sseEndpointPrefix + "/g" + strconv.FormatUint(routeGen, 10) + escPath
 	if resolved.RawQuery != "" {
 		rewritten += "?" + resolved.RawQuery
 	}
-	return rewritten, true
+	return rewritten, ""
 }
 
 // serveMCPSSEStream handles identity or gzip-encoded MCP SSE streams, stripping Content-Encoding
@@ -305,8 +147,12 @@ func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, 
 }
 
 // copyMCPSSEStream forwards an SSE stream with immediate per-event flushing while rewriting
-// same-origin `event: endpoint` URIs into the scoped `/_mcp/<name>/__sse_endpoint/...` path.
+// same-origin `event: endpoint` URIs into `/_mcp/<name>/__sse_endpoint/g<gen><escapedPath>`.
+// Failed endpoint rewrites NEVER fall through as raw upstream endpoints: they emit an explicit error event and close.
 func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstreamTarget url.URL, routeName string, routeGen uint64) {
+	owned := make(map[string]bool)
+	defer g.releaseSSEStreamPaths(routeName, routeGen, owned)
+
 	flusher, canFlush := w.(http.Flusher)
 	if canFlush {
 		flusher.Flush()
@@ -320,17 +166,25 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 		if len(rawBlock) == 0 {
 			return true
 		}
-		if eventType == "endpoint" && len(dataLines) > 0 {
-			if rewritten, ok := g.rewriteMCPSSEEndpoint(routeName, routeGen, upstreamTarget, strings.Join(dataLines, "\n")); ok {
-				if _, err := io.WriteString(w, "event: endpoint\ndata: "+rewritten+"\n\n"); err != nil {
-					return false
-				}
+		if eventType == "endpoint" {
+			rewritten, reason := g.rewriteMCPSSEEndpoint(routeName, routeGen, upstreamTarget, strings.Join(dataLines, "\n"), owned)
+			if reason != "" {
+				g.deniedCount.Add(1)
+				_, _ = io.WriteString(w, "event: error\ndata: "+reason+"\n\n")
 				if canFlush {
 					flusher.Flush()
 				}
 				rawBlock, eventType, dataLines = rawBlock[:0], "", dataLines[:0]
-				return true
+				return false
 			}
+			if _, err := io.WriteString(w, "event: endpoint\ndata: "+rewritten+"\n\n"); err != nil {
+				return false
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+			rawBlock, eventType, dataLines = rawBlock[:0], "", dataLines[:0]
+			return true
 		}
 		for _, ln := range rawBlock {
 			if _, err := io.WriteString(w, ln); err != nil {

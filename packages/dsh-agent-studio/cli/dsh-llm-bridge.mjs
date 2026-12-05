@@ -175,8 +175,17 @@ export class DshLlmBridgeAdapter {
   async *stream(options) {
     const backend = PROVIDER_TO_BACKEND[options.provider];
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
+    const abortedFinish = () => ({ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } });
+    if (options.signal?.aborted) {
+      yield abortedFinish();
+      return;
+    }
     const sessionId = options.sessionId ?? `ephemeral-${randomUUID()}`;
     const envTarget = await this.resolveSessionEnv(sessionId);
+    if (options.signal?.aborted) {
+      yield abortedFinish();
+      return;
+    }
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
 
     const prevBackend = this.lastBackendBySession.get(sessionId);
@@ -193,25 +202,56 @@ export class DshLlmBridgeAdapter {
     const effectiveEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
     const prompt = latestPromptText(options.messages);
 
-    const run = await this.coordinator.dispatchAgentRun(this.principal, {
-      op_id: `turn:${sessionId}:${randomUUID()}`,
-      environment_id: envTarget.environment_id,
-      session_id: sessionId,
-      backend,
-      model: effectiveModel,
-      reasoning_effort: effectiveEffort,
-      prompt,
-      ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
-      ...(envTarget.argv ? { argv: envTarget.argv } : {}),
-    });
-
-    const onAbort = () => {
-      void this.coordinator.controlAgentRun(this.principal, {
-        op_id: `abort:${run.run_id}:${randomUUID()}`,
-        run_id: run.run_id,
+    let interruptSent = false;
+    let interruptPromise = null;
+    const sendInterruptOnce = runId => {
+      if (!runId || interruptSent) return interruptPromise ?? Promise.resolve();
+      interruptSent = true;
+      interruptPromise = this.coordinator.controlAgentRun(this.principal, {
+        op_id: `abort:${runId}:${randomUUID()}`,
+        run_id: runId,
         command: 'interrupt',
       }).catch(err => console.warn('dsh-llm-bridge abort failed', err));
+      return interruptPromise;
     };
+
+    const priorActiveId = this.coordinator.activeForSession?.(this.principal, sessionId)?.id ?? null;
+    const onAbortDuringDispatch = () => {
+      const live = this.coordinator.activeForSession?.(this.principal, sessionId);
+      if (live?.id && live.id !== priorActiveId) void sendInterruptOnce(live.id);
+    };
+    options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
+
+    let run;
+    try {
+      run = await this.coordinator.dispatchAgentRun(this.principal, {
+        op_id: `turn:${sessionId}:${randomUUID()}`,
+        environment_id: envTarget.environment_id,
+        session_id: sessionId,
+        backend,
+        model: effectiveModel,
+        reasoning_effort: effectiveEffort,
+        prompt,
+        ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
+        ...(envTarget.argv ? { argv: envTarget.argv } : {}),
+      });
+    } catch (err) {
+      if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
+        if (interruptPromise) await interruptPromise;
+        yield abortedFinish();
+        return;
+      }
+      throw err;
+    } finally {
+      options.signal?.removeEventListener('abort', onAbortDuringDispatch);
+    }
+
+    if (options.signal?.aborted) {
+      await sendInterruptOnce(run.run_id);
+      yield abortedFinish();
+      return;
+    }
+    const onAbort = () => { void sendInterruptOnce(run.run_id); };
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const queue = [];

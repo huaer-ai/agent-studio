@@ -148,32 +148,26 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
-	pol := g.currentPolicy()
-	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, r.URL.EscapedPath())
-	if !ok || route.TargetBase == nil {
+	snap := g.snapshotReverseRoute(r.URL.EscapedPath(), r.URL.RawQuery)
+	if snap.notFound {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "unknown-route")
 		http.Error(w, "unknown egress gateway route", http.StatusForbidden)
 		return
 	}
-	if route.MissingCredential != "" {
+	if snap.route.MissingCredential != "" {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
-		http.Error(w, "credential-missing: "+route.MissingCredential, http.StatusServiceUnavailable)
+		http.Error(w, "credential-missing: "+snap.route.MissingCredential, http.StatusServiceUnavailable)
 		return
 	}
-
-	target, targetOK := g.resolveReverseTarget(routeKind, routeName, route, restEsc, r.URL.RawQuery)
-	if !targetOK {
+	if snap.sseDenied {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "sse-endpoint-denied")
 		http.Error(w, "unauthorized MCP SSE endpoint path", http.StatusForbidden)
 		return
 	}
-	var sseRouteGen uint64
-	if routeKind == "mcp" && route.Transport == "sse" {
-		sseRouteGen = g.currentSSERouteGen(routeName)
-	}
+	pol, routeKind, routeName, route, target, sseRouteGen := snap.pol, snap.routeKind, snap.routeName, snap.route, snap.target, snap.sseRouteGen
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
 	if err != nil {

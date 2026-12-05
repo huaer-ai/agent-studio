@@ -426,7 +426,7 @@ func TestLoopbackMCPSSEFlushesFirstEventWhileUpstreamRemainsOpen(t *testing.T) {
 		}
 	}
 	joined := strings.Join(lines, "")
-	if !strings.Contains(joined, "event: endpoint") || !strings.Contains(joined, "data: /_mcp/sse-srv/__sse_endpoint/messages?session=42") {
+	if !strings.Contains(joined, "event: endpoint") || !strings.Contains(joined, "data: /_mcp/sse-srv/__sse_endpoint/g1/messages?session=42") {
 		t.Fatalf("unexpected rewritten SSE first event: %q", joined)
 	}
 }

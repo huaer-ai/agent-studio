@@ -157,21 +157,36 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		s.mu.Lock()
 		stillStarting := s.starting[p.RunID] == sr
 		wasCanceled := sr.canceled
-		if stillStarting {
-			delete(s.starting, p.RunID)
+		if !stillStarting {
+			s.mu.Unlock()
+			return
 		}
+		termState := proto.RunStatusAt(3)
+		if wasCanceled {
+			termState = proto.RunStatusAt(2)
+		}
+		errMsg := ""
+		if retErr != nil {
+			errMsg = retErr.Error()
+		}
+		code := -1
+		// Enqueue exited into sr.buf and atomically transfer starting -> terminal ManagedProcess
+		// inside s.mu so there is ZERO visibility gap and disconnected subscribers can Attach & replay (I11).
+		ev, subs := sr.buf.AppendOnly("exited", map[string]any{
+			"exit_code": code,
+			"state":     string(termState),
+			"error":     errMsg,
+		})
+		s.runs[p.RunID] = &ManagedProcess{
+			id: p.RunID, envID: p.EnvID, backend: res.backend, status: termState,
+			model: res.effectiveModel, reasoningEffort: res.effectiveEffort,
+			inContainer: res.inContainer, stdinClosed: true, exitCode: &code, errMsg: errMsg,
+			buf: sr.buf, cancel: func() {},
+			approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
+		}
+		delete(s.starting, p.RunID)
 		s.mu.Unlock()
-		if stillStarting && retErr != nil {
-			termState := proto.RunStatusAt(3)
-			if wasCanceled {
-				termState = proto.RunStatusAt(2)
-			}
-			sr.buf.Append("exited", map[string]any{
-				"exit_code": -1,
-				"state":     string(termState),
-				"error":     retErr.Error(),
-			})
-		}
+		ringbuf.Notify(ev, subs)
 	}()
 
 	if s.isStartingCanceled(sr) {

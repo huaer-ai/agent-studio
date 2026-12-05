@@ -134,12 +134,15 @@ func TestSSESessionSurvivesIdenticalPolicyEvictsChangedAndBlocksStaleRepopulate(
 		t.Fatalf("changed SSE route must evict old endpoint: expected 403, got %d", code)
 	}
 
-	// 4. Old open SSE stream emitting a late endpoint event MUST NOT repopulate the new route!
+	// 4. Old open SSE stream emitting a late endpoint event MUST NOT repopulate the new route
+	//    and MUST emit an explicit error event instead of falling through raw /stale-inject!
 	close(staleEmit)
-	_, _ = br.ReadString('\n') // event: endpoint
-	_, _ = br.ReadString('\n') // data: ...
-	_, _ = br.ReadString('\n') // blank line
-	if code := postTo(baseURL + "/_mcp/legacy/__sse_endpoint/stale-inject?session=2"); code != http.StatusForbidden {
+	ev2, _ := br.ReadString('\n')
+	data2, _ := br.ReadString('\n')
+	if strings.TrimSpace(ev2) != "event: error" || !strings.Contains(data2, "stale-sse-route-generation") {
+		t.Fatalf("expected explicit error event on stale stream endpoint, got ev=%q data=%q", ev2, data2)
+	}
+	if code := postTo(baseURL + "/_mcp/legacy/__sse_endpoint/g2/stale-inject?session=2"); code != http.StatusForbidden {
 		t.Fatalf("stale stream repopulated changed route: expected 403, got %d", code)
 	}
 }
@@ -338,7 +341,7 @@ func TestSSEFollowUpPreservesEscapedPathSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 	epURI := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(dataLine), "data:"))
-	if epURI != "/_mcp/esc/__sse_endpoint/messages/a%2Fb?session=42" {
+	if epURI != "/_mcp/esc/__sse_endpoint/g1/messages/a%2Fb?session=42" {
 		t.Fatalf("expected escaped endpoint, got %q", epURI)
 	}
 
@@ -361,7 +364,7 @@ func TestSSEFollowUpPreservesEscapedPathSegment(t *testing.T) {
 	mu.Unlock()
 
 	// Unescaped /messages/a/b MUST NOT match advertised /messages/a%2Fb!
-	badReq, _ := http.NewRequest(http.MethodPost, baseURL+"/_mcp/esc/__sse_endpoint/messages/a/b?session=42", strings.NewReader(`{}`))
+	badReq, _ := http.NewRequest(http.MethodPost, baseURL+"/_mcp/esc/__sse_endpoint/g1/messages/a/b?session=42", strings.NewReader(`{}`))
 	badReq.Header.Set("Authorization", "Bearer "+tok)
 	badResp, err := client.Do(badReq)
 	if err != nil {
