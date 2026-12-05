@@ -2,7 +2,7 @@
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
-import { reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
+import { allocateSwitchRequestSeq, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
@@ -99,6 +99,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
   requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
   reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
 
   const profileContent = await profileForSession(principal, session_id);
@@ -146,7 +147,6 @@ export async function switchSessionModel(principal, { session_id, backend, model
         reasoning_effort: reasoning_effort || undefined,
       };
     }
-    const expectedEpoch = sessionDefaults?.get(session_id)?.epoch ?? 0;
     const preModel = active.model;
     const preEffort = active.reasoning_effort || undefined;
     const preModelSeq = typeof active.model_seq === 'number' ? active.model_seq : 0;
@@ -167,7 +167,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
         const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
-        recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, expectedEpoch, {
+        recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, {
           backend: normBackend, model, reasoning_effort: reasoning_effort || undefined,
         });
         store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
@@ -176,7 +176,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
       if (msg.includes('model-switch-result-unknown')) {
         watchUnknownModelSwitch(sessionDefaults, coordinator, principal, session_id, {
           runId: active.id, backend: normBackend, fallbackModel: model,
-          expectedEpoch, preModel, preEffort, preModelSeq, lateDuringCall, exitedDuringCall,
+          requestSeq, preModel, preEffort, preModelSeq, lateDuringCall, exitedDuringCall,
         });
         store.audit(principal, 'session.switch_model', session_id, 'unknown', { run_id: active.id, reason: 'confirmation_timeout', backend: normBackend, model, message: msg });
         return { mode: 'unknown', reason: 'confirmation_timeout', session_id, run_id: active.id, current_model: active.model, requested_model: model, backend: normBackend, reasoning_effort: active.reasoning_effort || undefined };
@@ -200,7 +200,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     const appliedEffort = hasRunSnapshot ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
     const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
     const rawModelSeq = coordinator.runs instanceof Map ? (coordinator.runs.get(active.id)?.model_seq ?? 0) : 0;
-    recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, expectedEpoch, {
+    recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, {
       backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort,
       run_id: active.id, seq: Math.max(switched.seq ?? 0, rawModelSeq),
     });
@@ -208,7 +208,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }
 
-  recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+  recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, requestSeq });
   store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
   return {
     mode: 'configured',

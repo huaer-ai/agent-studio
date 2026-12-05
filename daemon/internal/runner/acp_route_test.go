@@ -1,0 +1,165 @@
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+// TestAgyInterleavedRouteRecoveryPreservesSelectedRoute covers review #6202001292 Finding 3:
+// Agy bare "third/low" -> "high" times out -> "medium" requested -> old late ACK confirms "other/third"
+// then new ACK confirms "oaic/third + medium" (tested both timely and late) -> subsequent same-route
+// SwitchModel("oaic/third") MUST succeed without provider-switch-requires-restart.
+func TestAgyInterleavedRouteRecoveryPreservesSelectedRoute(t *testing.T) {
+	dir, managed := setupOrderingProfile(t)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	agyShim := `#!/bin/sh
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_agy_r","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
+      (sleep 0.10; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"other/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+    *'"configId":"effort"'*'"value":"medium"'*|*'"value":"medium"'*'"configId":"effort"'*)
+      (sleep 0.16; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid") & ;;
+    *'"configId":"model"'*'"value":"third"'*|*'"value":"third"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyShim), 0o755); err != nil {
+		t.Fatalf("write agyShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
+		return "http://127.0.0.1:29993", "tok-r3"
+	})
+
+	for _, lateNewAck := range []bool{false, true} {
+		runID := "run-agy-timely"
+		if lateNewAck {
+			runID = "run-agy-late"
+		}
+		sup.switchTimeout = 400 * time.Millisecond
+		if _, err := sup.Start(proto.AgentStartParams{RunID: runID, EnvID: "ws-r3", Backend: proto.BackendAgy, Workdir: dir}); err != nil {
+			t.Fatalf("Start %s failed: %v", runID, err)
+		}
+		defer func(id string) { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: id, Force: true}) }(runID)
+		if swInit, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "third"}); err != nil || swInit.Model != "third" || swInit.ReasoningEffort != "low" {
+			t.Fatalf("%s: init bare third/low failed: sw=%+v err=%v", runID, swInit, err)
+		}
+		sup.switchTimeout = 50 * time.Millisecond
+		if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "third", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
+			t.Fatalf("%s: expected timeout on high, got: %v", runID, err)
+		}
+		if !lateNewAck {
+			sup.switchTimeout = 400 * time.Millisecond
+			swMed, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "third", ReasoningEffort: "medium"})
+			if err != nil || swMed.Model != "third" || swMed.ReasoningEffort != "medium" {
+				t.Fatalf("%s: timely medium ACK after late other/third must succeed as third/medium, got sw=%+v err=%v", runID, swMed, err)
+			}
+		} else {
+			if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "third", ReasoningEffort: "medium"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
+				t.Fatalf("%s: expected timeout on medium in lateNewAck mode, got: %v", runID, err)
+			}
+			deadline := time.Now().Add(600 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if cur := findRun(sup, "ws-r3", runID); cur.Model == "third" && cur.ReasoningEffort == "medium" {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			sup.switchTimeout = 400 * time.Millisecond
+		}
+		if cur := findRun(sup, "ws-r3", runID); cur.Model != "third" || cur.ReasoningEffort != "medium" {
+			t.Fatalf("%s: expected List third/medium before follow-up switch, got %+v", runID, cur)
+		}
+		if swAgain, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "oaic/third"}); err != nil || swAgain.Model != "oaic/third" {
+			t.Fatalf("%s: subsequent same-route oaic/third must succeed without restart, got sw=%+v err=%v", runID, swAgain, err)
+		}
+	}
+}
+
+// TestAgyNamespacedUpstreamIDPreservesSelectedProviderRoute covers all 8 combinations of review #6202080804:
+// {org/third, oaic/org/third} x {model switch, effort-only switch} x {timely ACK, late ACK}.
+// Backend confirms exact upstream ID "org/third"; selected provider MUST remain "oaic" so follow-up SwitchModel("oaic/third") succeeds.
+func TestAgyNamespacedUpstreamIDPreservesSelectedProviderRoute(t *testing.T) {
+	dir, managed := setupOrderingProfile(t)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	delayFile := filepath.Join(dir, "delay")
+	agyShim := `#!/bin/sh
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  d=$(cat ` + delayFile + ` 2>/dev/null || echo 0)
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_ns","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"org/third"'*|*'"value":"org/third"'*'"configId":"model"'*)
+      (sleep "$d"; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"org/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid") & ;;
+    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
+      (sleep "$d"; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"org/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+    *'"configId":"model"'*'"value":"third"'*|*'"value":"third"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyShim), 0o755); err != nil {
+		t.Fatalf("write agyShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:29994", "tok-ns" })
+	for i, tc := range []struct {
+		model      string
+		effortOnly bool
+		late       bool
+	}{
+		{"org/third", false, false}, {"org/third", false, true}, {"org/third", true, false}, {"org/third", true, true},
+		{"oaic/org/third", false, false}, {"oaic/org/third", false, true}, {"oaic/org/third", true, false}, {"oaic/org/third", true, true},
+	} {
+		runID := "run-ns-" + string(rune('a'+i))
+		_ = os.WriteFile(delayFile, []byte("0"), 0o600)
+		sup.switchTimeout = 300 * time.Millisecond
+		if _, err := sup.Start(proto.AgentStartParams{RunID: runID, EnvID: "ws-ns", Backend: proto.BackendAgy, Workdir: dir}); err != nil {
+			t.Fatalf("%s start failed: %v", runID, err)
+		}
+		defer func(id string) { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: id, Force: true}) }(runID)
+		if tc.effortOnly {
+			if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: tc.model}); err != nil {
+				t.Fatalf("%s prep %s failed: %v", runID, tc.model, err)
+			}
+		}
+		if tc.late {
+			_ = os.WriteFile(delayFile, []byte("0.08"), 0o600)
+			sup.switchTimeout = 30 * time.Millisecond
+		}
+		req := proto.AgentSwitchModelParams{RunID: runID, Model: tc.model}
+		if tc.effortOnly {
+			req.ReasoningEffort = "high"
+		}
+		_, err := sup.SwitchModel(req)
+		if tc.late {
+			if err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
+				t.Fatalf("%s expected timeout, got %v", runID, err)
+			}
+			time.Sleep(140 * time.Millisecond)
+		} else if err != nil {
+			t.Fatalf("%s timely switch (%+v) failed: %v", runID, tc, err)
+		}
+		_ = os.WriteFile(delayFile, []byte("0"), 0o600)
+		sup.switchTimeout = 300 * time.Millisecond
+		if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: runID, Model: "oaic/third"}); err != nil || sw.Model != "oaic/third" {
+			t.Fatalf("%s (%+v): follow-up oaic/third must succeed without provider-switch-requires-restart, got sw=%+v err=%v", runID, tc, sw, err)
+		}
+	}
+}

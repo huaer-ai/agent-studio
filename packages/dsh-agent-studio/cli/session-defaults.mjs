@@ -1,5 +1,5 @@
-// Shared session default model/effort tracker with per-(run_id, seq) monotonicity,
-// listener ownership validation, and unified live + attach-replay reconciliation (E7/I11/E13).
+// Shared session default model/effort tracker with initiation-time request ordering (requestSeq),
+// per-(run_id, seq) monotonicity, listener ownership, and unified live + attach-replay reconciliation (E7/I11/E13).
 import { RunState } from '../router/agent-run.mjs';
 
 const trackerByDefaults = new WeakMap();
@@ -12,10 +12,18 @@ function trackerFor(sessionDefaults, sessionId) {
   }
   let tracker = bySession.get(sessionId);
   if (!tracker) {
-    tracker = { watcher: null, pending: null };
+    tracker = { nextReqSeq: 0, lastAppliedReqSeq: 0, watcher: null, pending: null };
     bySession.set(sessionId, tracker);
   }
   return tracker;
+}
+
+/** Allocate a strictly monotonic initiation-time ticket for one switchSessionModel call. */
+export function allocateSwitchRequestSeq(sessionDefaults, sessionId) {
+  if (!sessionDefaults || !sessionId) return 0;
+  const tracker = trackerFor(sessionDefaults, sessionId);
+  tracker.nextReqSeq += 1;
+  return tracker.nextReqSeq;
 }
 
 function clearOwnedWatcher(tracker, unsub) {
@@ -24,9 +32,9 @@ function clearOwnedWatcher(tracker, unsub) {
   unsub();
 }
 
-function isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch) {
-  const cur = sessionDefaults.get(sessionId);
-  if ((cur?.epoch ?? 0) !== expectedEpoch) return false;
+function isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq) {
+  const tracker = trackerByDefaults.get(sessionDefaults)?.get(sessionId);
+  if (tracker && requestSeq < tracker.lastAppliedReqSeq) return false;
   if (typeof coordinator?.list === 'function') {
     const runs = coordinator.list(principal, { session_id: sessionId });
     if (runs.length > 0 && runs.at(-1).run_id !== runId) return false;
@@ -42,52 +50,54 @@ function isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, r
  * Idempotent confirmation writer shared by live `model_switched` events and reconnect `attach` replay.
  * Compares `seq` ONLY within the same `run_id` so a prior run's high seq never masks a newer run's confirmation.
  */
-function applyConfirmedDefault(sessionDefaults, sessionId, { backend, model, reasoning_effort, epoch, run_id, seq }) {
+function applyConfirmedDefault(sessionDefaults, sessionId, { backend, model, reasoning_effort, requestSeq, run_id, seq }) {
+  const tracker = trackerByDefaults.get(sessionDefaults)?.get(sessionId);
+  if (tracker && requestSeq < tracker.lastAppliedReqSeq) return false;
   const cur = sessionDefaults.get(sessionId);
-  if ((cur?.epoch ?? 0) !== epoch) return false;
   const nextSeq = typeof seq === 'number' && seq > 0 ? seq : 0;
   if (cur?.run_id === run_id && cur.seq && nextSeq > 0 && nextSeq < cur.seq) return false;
   sessionDefaults.set(sessionId, {
     backend,
     model,
     reasoning_effort: reasoning_effort || undefined,
-    epoch,
     run_id,
     seq: nextSeq,
   });
   return true;
 }
 
-/** Record an explicit switch/configured/next_turn default, bumping epoch and cancelling any prior unknown watcher. */
-export function recordExplicitSessionDefault(sessionDefaults, sessionId, { backend, model, reasoning_effort, run_id, seq = 0 }) {
-  if (!sessionDefaults) return;
+/** Record an explicit switch/configured/next_turn default if not superseded by a newer request ticket. */
+export function recordExplicitSessionDefault(sessionDefaults, sessionId, { backend, model, reasoning_effort, run_id, seq = 0, requestSeq = 0 }) {
+  if (!sessionDefaults) return false;
   const tracker = trackerFor(sessionDefaults, sessionId);
+  const effectiveReqSeq = requestSeq > 0 ? requestSeq : ++tracker.nextReqSeq;
+  if (effectiveReqSeq < tracker.lastAppliedReqSeq) return false;
   if (tracker.watcher) {
     const prev = tracker.watcher.unsub;
     tracker.watcher = null;
     prev();
   }
   tracker.pending = null;
-  const nextEpoch = (sessionDefaults.get(sessionId)?.epoch ?? 0) + 1;
+  tracker.lastAppliedReqSeq = effectiveReqSeq;
   sessionDefaults.set(sessionId, {
     backend,
     model,
     reasoning_effort: reasoning_effort || undefined,
-    epoch: nextEpoch,
     ...(run_id ? { run_id } : {}),
     seq,
   });
+  return true;
 }
 
 /**
- * Record an explicit switch/next_turn default ONLY if the originating (runId, expectedEpoch)
- * still owns the session — prevents a late-settling RPC from an old run from clobbering a newer `configured` choice.
+ * Record an explicit switch/next_turn default ONLY if the originating (runId, requestSeq)
+ * still owns the session — allows same-run later requests (reqSeq 2 after reqSeq 1) while blocking
+ * stale RPCs from older runs or requests superseded by a newer explicit choice (e.g. configured C).
  */
-export function recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch, payload) {
+export function recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq, payload) {
   if (!sessionDefaults) return false;
-  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch)) return false;
-  recordExplicitSessionDefault(sessionDefaults, sessionId, payload);
-  return true;
+  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq)) return false;
+  return recordExplicitSessionDefault(sessionDefaults, sessionId, { ...payload, requestSeq });
 }
 
 /**
@@ -100,7 +110,7 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
   const pending = tracker?.pending;
   if (!pending) return;
 
-  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, pending.runId, pending.expectedEpoch)) {
+  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, pending.runId, pending.requestSeq)) {
     tracker.pending = null;
     if (tracker.watcher?.runId === pending.runId) clearOwnedWatcher(tracker, tracker.watcher.unsub);
     return;
@@ -129,7 +139,7 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
       backend: pending.backend,
       model: runView.model,
       reasoning_effort: runView.reasoning_effort || undefined,
-      epoch: pending.expectedEpoch,
+      requestSeq: pending.requestSeq,
       run_id: pending.runId,
       seq: confirmedSeq,
     })) {
@@ -138,7 +148,7 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
       pending.preEffort = runView.reasoning_effort || undefined;
     }
   }
-  // Stop live subscription once terminal, but keep `pending` intact for subsequent attach replay until epoch bumps or a newer run starts.
+  // Stop live subscription once terminal, but keep `pending` intact for subsequent attach replay until a newer request or run takes over.
   if (runView.state && runView.state !== RunState.running) {
     if (tracker.watcher?.runId === pending.runId) clearOwnedWatcher(tracker, tracker.watcher.unsub);
   }
@@ -146,27 +156,28 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
 
 /**
  * Watch for late confirmation after a `model-switch-result-unknown` timeout.
- * Verifies run/epoch ownership BEFORE replacing any existing session watcher so a late-returning
- * older run's `unknown` can never evict a newer run's active watcher.
+ * Verifies run/requestSeq ownership BEFORE replacing any existing session watcher so a late-returning
+ * older run or older request can never evict a newer watcher.
  */
 export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal, sessionId, {
-  runId, backend, fallbackModel, expectedEpoch, preModel, preEffort, preModelSeq, lateDuringCall, exitedDuringCall,
+  runId, backend, fallbackModel, requestSeq, preModel, preEffort, preModelSeq, lateDuringCall, exitedDuringCall,
 }) {
   if (!sessionDefaults || !coordinator) return;
-  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch)) return;
+  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq)) return;
 
   const tracker = trackerFor(sessionDefaults, sessionId);
+  if (tracker.pending && tracker.pending.runId === runId && tracker.pending.requestSeq > requestSeq) return;
   if (tracker.watcher) {
     const prev = tracker.watcher.unsub;
     tracker.watcher = null;
     prev();
   }
-  const pending = { runId, backend, expectedEpoch, preModel, preEffort, preModelSeq };
+  const pending = { runId, backend, requestSeq, preModel, preEffort, preModelSeq };
   tracker.pending = pending;
 
   let selfUnsub = null;
   const applyLateEvent = (ev, runView) => {
-    if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch)) {
+    if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq)) {
       if (tracker.pending === pending) tracker.pending = null;
       clearOwnedWatcher(tracker, selfUnsub);
       return;
@@ -182,7 +193,7 @@ export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal,
     const model = runView?.model || ev.data?.model || fallbackModel;
     const effort = (runView ? runView.reasoning_effort : ev.data?.reasoning_effort) || undefined;
     if (applyConfirmedDefault(sessionDefaults, sessionId, {
-      backend, model, reasoning_effort: effort, epoch: expectedEpoch, run_id: runId, seq: confirmedSeq,
+      backend, model, reasoning_effort: effort, requestSeq, run_id: runId, seq: confirmedSeq,
     })) {
       pending.preModelSeq = Math.max(pending.preModelSeq, confirmedSeq);
       pending.preModel = model;

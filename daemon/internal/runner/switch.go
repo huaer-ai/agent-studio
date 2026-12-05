@@ -97,10 +97,6 @@ func (r *ManagedProcess) tryCommitEffortLocked(reqID, confirmedModel, confirmedR
 	}
 	if confirmedRoute != "" {
 		r.providerRoute = confirmedRoute
-	} else if confirmedModel != "" {
-		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
-			r.providerRoute = confirmedModel[:idx]
-		}
 	}
 	r.reasoningEffort = nextEffort
 	r.unappliedReasoningEffort = unapplied

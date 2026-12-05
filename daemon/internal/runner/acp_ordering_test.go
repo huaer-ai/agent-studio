@@ -27,6 +27,7 @@ func setupOrderingProfile(t *testing.T) (string, string) {
 						map[string]any{"id": "corp-r1", "name": "R1", "reasoningEfforts": []any{"low", "medium", "high"}},
 						map[string]any{"id": "second", "name": "Second", "reasoningEfforts": []any{"low", "medium", "high"}},
 						map[string]any{"id": "third", "name": "Third", "reasoningEfforts": []any{"low", "medium", "high"}},
+						map[string]any{"id": "org/third", "name": "Org Third", "reasoningEfforts": []any{"low", "medium", "high"}},
 						map[string]any{"id": "plain", "name": "Plain"},
 					},
 				},

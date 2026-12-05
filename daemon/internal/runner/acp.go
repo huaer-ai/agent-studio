@@ -243,28 +243,28 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 	return nil
 }
 
-// resolveConfirmedACPModel compares confirmed against catalog/effective ID, upstream ID, and selected route+"/"+upstream.
-// Returns (resolvedModel, confirmedRoute, mismatch). When confirmed is empty, returns ("", "", false) to preserve current state.
+// resolveConfirmedACPModel compares confirmed against effectiveModel, upstreamModel, and route+"/"+upstreamModel.
+// On match, preserves selected route (never misparsing "/" inside upstream IDs like "org/third" as a provider).
 func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel string) (string, string, bool) {
 	if confirmed == "" {
 		return "", "", false
 	}
+	qualified := ""
+	if route != "" && upstreamModel != "" {
+		qualified = route + "/" + upstreamModel
+		if strings.HasPrefix(upstreamModel, route+"/") {
+			qualified = upstreamModel
+		}
+	}
+	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) || (qualified != "" && confirmed == qualified) {
+		if effectiveModel != "" {
+			return effectiveModel, route, false
+		}
+		return confirmed, route, false
+	}
 	confirmedRoute := ""
 	if idx := strings.IndexByte(confirmed, '/'); idx > 0 {
 		confirmedRoute = confirmed[:idx]
-	}
-	qualified := ""
-	if route != "" && upstreamModel != "" && !strings.Contains(upstreamModel, "/") {
-		qualified = route + "/" + upstreamModel
-	}
-	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) || (qualified != "" && confirmed == qualified) {
-		if confirmedRoute == "" {
-			confirmedRoute = route
-		}
-		if effectiveModel != "" {
-			return effectiveModel, confirmedRoute, false
-		}
-		return confirmed, confirmedRoute, false
 	}
 	return confirmed, confirmedRoute, true
 }
