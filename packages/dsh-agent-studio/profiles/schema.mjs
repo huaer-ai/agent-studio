@@ -160,18 +160,64 @@ function normalizeMcpServers(servers) {
   return out;
 }
 
+function pluginAssetName(raw) {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  let out = '';
+  for (const ch of lower) out += /^[a-z0-9\-_.]$/.test(ch) ? ch : '_';
+  const trimmed = out.replace(/^[._]+|[._]+$/g, '');
+  return trimmed || 'asset';
+}
+
+function normalizeGitRepoPath(raw, label, sourceKind = '') {
+  requireThat(typeof raw === 'string', 'invalid-profile', `${label} must be a string`);
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+  const parts = cleaned.split('/');
+  requireThat(
+    parts.length >= 2 && parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !/[\s?#:\\@]/.test(seg)),
+    'invalid-profile',
+    `${label} must be a valid owner/repo path`,
+  );
+  if (sourceKind === 'github') {
+    requireThat(parts.length === 2, 'invalid-profile', `${label} must be an owner/repo path for github`);
+  } else if (sourceKind === 'gitlab') {
+    requireThat(!parts.includes('-'), 'invalid-profile', `${label} must be a repository path, not a GitLab web UI URL`);
+  }
+  return parts.join('/');
+}
+
+function parseGitHubOrGitLabSourceURL(raw, label, sourceKind) {
+  requireThat(typeof raw === 'string' && /^https:\/\//i.test(raw.trim()), 'invalid-profile', `${label} must be an https://<host>/<owner>/<repo>[.git] URL`);
+  const trimmed = raw.trim();
+  const pathStart = trimmed.indexOf('/', 8);
+  requireThat(pathStart > 8, 'invalid-profile', `${label} must include /<owner>/<repo> path`);
+  requireThat(!/(?:^|\/)\.\.?(?:\/|$)/.test(trimmed.slice(pathStart)), 'invalid-profile', `${label} must not contain dot path segments`);
+  let u;
+  try { u = new URL(trimmed); } catch {
+    requireThat(false, 'invalid-profile', `${label} is not a valid https URL`);
+  }
+  requireThat(u.protocol === 'https:', 'invalid-profile', `${label} must use https://`);
+  requireThat(!u.username && !u.password, 'secret-in-plain-value', `${label} must not embed credentials; use credential_ref`);
+  requireThat(!u.search && !u.hash, 'invalid-profile', `${label} must not include query string or fragment`);
+  const host = u.host.toLowerCase();
+  requireThat(GIT_HOST.test(host), 'invalid-profile', `${label} host "${host}" is not a valid git host`);
+  const repo = normalizeGitRepoPath(u.pathname, label, sourceKind);
+  return { host, repo };
+}
+
 function normalizePlugins(plugins) {
   requireThat(Array.isArray(plugins) && plugins.length <= LIMITS.plugins, 'invalid-profile', `plugins must be an array of at most ${LIMITS.plugins}`);
+  const seenAssets = new Map();
   return plugins.map((item, idx) => {
     fields(item, ['name', 'backend', 'source_kind', 'source', 'host', 'repo', 'ref', 'marketplace', 'enabled', 'credential_ref', 'config'], ['name']);
     checkPlainString(item.name, `plugins[${idx}].name`, 200);
-    if (item.backend !== undefined) requireThat(BACKENDS.includes(item.backend), 'invalid-profile', `plugins[${idx}].backend unknown`);
-    if (item.source_kind !== undefined) {
-      requireThat(PLUGIN_SOURCES.includes(item.source_kind), 'invalid-profile', `plugins[${idx}].source_kind must be one of ${PLUGIN_SOURCES.join(', ')}`);
-      if (item.source_kind === 'github' || item.source_kind === 'gitlab') {
-        requireThat(typeof item.repo === 'string' && item.repo.includes('/') || typeof item.source === 'string' && item.source.length > 0, 'invalid-profile', `plugins[${idx}]: github/gitlab plugin requires repo (owner/name) or source`);
-      }
+    requireThat(item.name.trim().length > 0, 'invalid-profile', `plugins[${idx}].name cannot be empty`);
+    const asset = pluginAssetName(item.name);
+    if (seenAssets.has(asset)) {
+      const prev = seenAssets.get(asset);
+      requireThat(false, 'invalid-profile', `plugins[${idx}]: name "${item.name}" collides with "${prev}" on managed directory "${asset}"`);
     }
+    seenAssets.set(asset, item.name);
+    if (item.backend !== undefined) requireThat(BACKENDS.includes(item.backend), 'invalid-profile', `plugins[${idx}].backend unknown`);
     if (item.host !== undefined) {
       requireThat(typeof item.host === 'string' && GIT_HOST.test(item.host), 'invalid-profile', `plugins[${idx}].host must be a valid host name (e.g. github.com, gitlab.com or self-hosted gitlab)`);
     }
@@ -180,7 +226,29 @@ function normalizePlugins(plugins) {
     if (item.source !== undefined) checkPlainString(item.source, `plugins[${idx}].source`, 512);
     if (item.marketplace !== undefined) checkPlainString(item.marketplace, `plugins[${idx}].marketplace`, 512);
     if (item.credential_ref !== undefined) credentialRef(item.credential_ref);
-    return item;
+    const out = { ...item };
+    if (item.source_kind !== undefined) {
+      requireThat(PLUGIN_SOURCES.includes(item.source_kind), 'invalid-profile', `plugins[${idx}].source_kind must be one of ${PLUGIN_SOURCES.join(', ')}`);
+      if (item.source_kind === 'github' || item.source_kind === 'gitlab') {
+        const hasRepo = typeof item.repo === 'string' && item.repo.trim().length > 0;
+        const hasSource = typeof item.source === 'string' && item.source.trim().length > 0;
+        requireThat(hasRepo || hasSource, 'invalid-profile', `plugins[${idx}]: github/gitlab plugin requires repo (owner/name) or https source URL`);
+        let resolvedHost = item.host ? item.host.toLowerCase() : '';
+        let resolvedRepo = hasRepo ? normalizeGitRepoPath(item.repo, `plugins[${idx}].repo`, item.source_kind) : '';
+        if (hasSource) {
+          const parsed = parseGitHubOrGitLabSourceURL(item.source, `plugins[${idx}].source`, item.source_kind);
+          if (resolvedHost) requireThat(resolvedHost === parsed.host, 'invalid-profile', `plugins[${idx}].host "${resolvedHost}" conflicts with source host "${parsed.host}"`);
+          if (resolvedRepo) requireThat(resolvedRepo === parsed.repo, 'invalid-profile', `plugins[${idx}].repo "${resolvedRepo}" conflicts with source repo "${parsed.repo}"`);
+          resolvedHost = parsed.host;
+          resolvedRepo = parsed.repo;
+        }
+        if (resolvedHost) out.host = resolvedHost;
+        out.repo = resolvedRepo;
+      } else if (item.source_kind === 'git') {
+        requireThat(typeof item.source === 'string' && item.source.trim().length > 0, 'invalid-profile', `plugins[${idx}]: git plugin requires non-empty source`);
+      }
+    }
+    return out;
   });
 }
 

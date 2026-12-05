@@ -18,6 +18,7 @@ import (
 type Syncer struct {
 	managedDir string
 	fetcher    Fetcher
+	euidFn     func() int
 }
 
 // New creates a Syncer rooted at managedDir.
@@ -29,6 +30,13 @@ func New(managedDir string) *Syncer {
 func (s *Syncer) WithFetcher(f Fetcher) *Syncer {
 	s.fetcher = f
 	return s
+}
+
+func (s *Syncer) effectiveDirMode() os.FileMode {
+	if s.euidFn != nil {
+		return managedDirModeForUID(s.euidFn())
+	}
+	return managedDirMode()
 }
 
 // ManagedDir returns the host path mounted read-only into sandboxes.
@@ -87,11 +95,61 @@ type Manifest struct {
 	Plugins         []MaterializedPlugin                  `json:"plugins,omitempty"`
 }
 
-func managedDirMode() os.FileMode {
-	if os.Geteuid() == 0 {
+func managedDirModeForUID(uid int) os.FileMode {
+	if uid == 0 {
 		return 0o750
 	}
 	return 0o700
+}
+
+func managedDirMode() os.FileMode {
+	return managedDirModeForUID(os.Geteuid())
+}
+
+type plannedPlugin struct {
+	spec       proto.PluginSpec
+	assetName  string
+	enabled    bool
+	host       string
+	repo       string
+	gitGateway string
+	cloneURL   string
+	fetchHost  string
+}
+
+func planPlugins(specs []proto.PluginSpec) ([]plannedPlugin, error) {
+	seenAssets := make(map[string]string, len(specs))
+	planned := make([]plannedPlugin, 0, len(specs))
+	for _, pl := range specs {
+		if strings.TrimSpace(pl.Name) == "" {
+			return nil, fmt.Errorf("plugin name cannot be empty")
+		}
+		assetName := safeAssetName(pl.Name)
+		if prev, dup := seenAssets[assetName]; dup {
+			return nil, fmt.Errorf("plugin-name-collision: plugins %q and %q map to the same managed directory %q", prev, pl.Name, assetName)
+		}
+		seenAssets[assetName] = pl.Name
+		host, repo, gitGateway, cloneURL, fetchHost, err := resolvePluginSpec(pl)
+		if err != nil {
+			return nil, err
+		}
+		enabled := true
+		if pl.Enabled != nil {
+			enabled = *pl.Enabled
+		}
+		pl.Ref = strings.TrimSpace(pl.Ref)
+		planned = append(planned, plannedPlugin{
+			spec:       pl,
+			assetName:  assetName,
+			enabled:    enabled,
+			host:       host,
+			repo:       repo,
+			gitGateway: gitGateway,
+			cloneURL:   cloneURL,
+			fetchHost:  fetchHost,
+		})
+	}
+	return planned, nil
 }
 
 // Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
@@ -103,7 +161,13 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 // and gateway-backed gitconfig into managedDir. resolveSecret is used strictly in host RAM for
 // transient host-side git authentication and is NEVER written to disk (I10).
 func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (int, []string, error) {
-	dirMode := managedDirMode()
+	// Pre-validate all plugin names and sources BEFORE touching disk so collisions or invalid specs never partially overwrite state.
+	planned, err := planPlugins(content.Plugins)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	dirMode := s.effectiveDirMode()
 	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
 		return 0, nil, err
 	}
@@ -154,52 +218,80 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	var warnings []string
-	for _, pl := range content.Plugins {
-		enabled := true
-		if pl.Enabled != nil {
-			enabled = *pl.Enabled
-		}
-		host := pl.Host
-		if host == "" {
-			switch pl.SourceKind {
-			case "github":
-				host = "github.com"
-			case "gitlab":
-				host = "gitlab.com"
-			}
-		}
+	pluginsDir := filepath.Join(s.managedDir, "plugins")
+	for _, pp := range planned {
+		pl := pp.spec
 		mp := MaterializedPlugin{
 			Name:        pl.Name,
 			Backend:     pl.Backend,
 			SourceKind:  pl.SourceKind,
-			Host:        host,
-			Repo:        pl.Repo,
+			Host:        pp.host,
+			Repo:        pp.repo,
 			Ref:         pl.Ref,
 			Source:      pl.Source,
 			Marketplace: pl.Marketplace,
-			Enabled:     enabled,
+			GitGateway:  pp.gitGateway,
+			Enabled:     pp.enabled,
 			Config:      pl.Config,
 		}
-		var cloneURL string
-		// Route GitHub & GitLab (including self-hosted GitLab) plugin repos through container-external Egress Gateway.
-		if (pl.SourceKind == "github" || pl.SourceKind == "gitlab") && host != "" && pl.Repo != "" {
-			cleanRepo := strings.TrimPrefix(pl.Repo, "/")
-			mp.GitGateway = fmt.Sprintf("http://127.0.0.1:18080/_git/%s/%s.git", strings.ToLower(host), cleanRepo)
-			cloneURL = fmt.Sprintf("https://%s/%s.git", host, cleanRepo)
-		} else if pl.SourceKind == "git" && pl.Source != "" {
-			cloneURL = pl.Source
-		}
-		if enabled && s.fetcher != nil && cloneURL != "" && !isSyntheticTestHost(host) {
-			dest := filepath.Join(s.managedDir, "plugins", safeAssetName(pl.Name))
+		if pp.enabled && s.fetcher != nil && pp.cloneURL != "" && !isSyntheticTestHost(pp.fetchHost) {
+			if err := os.MkdirAll(pluginsDir, dirMode); err != nil {
+				return 0, nil, err
+			}
+			if err := os.Chmod(pluginsDir, dirMode); err != nil {
+				return 0, nil, err
+			}
+			dest := filepath.Join(pluginsDir, pp.assetName)
+			metaPath := pluginMetaPath(s.managedDir, pp.assetName)
 			var token string
 			if resolveSecret != nil && pl.CredentialRef != "" {
 				token = resolveSecret(pl.CredentialRef)
 			}
 			authHdr := buildGitAuthHeader(pl.SourceKind, token)
-			if err := s.fetcher.SyncGit(ctx, dest, cloneURL, pl.Ref, authHdr); err != nil {
-				warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, err))
+			fetcher := s.fetcher
+			isGitFetcher := false
+			switch gf := fetcher.(type) {
+			case GitFetcher:
+				isGitFetcher = true
+				if gf.DirMode == 0 {
+					gf.DirMode = dirMode
+					fetcher = gf
+				}
+			case *GitFetcher:
+				isGitFetcher = true
+				if gf != nil && gf.DirMode == 0 {
+					cp := *gf
+					cp.DirMode = dirMode
+					fetcher = cp
+				}
+			}
+			if err := fetcher.SyncGit(ctx, dest, pp.cloneURL, pl.Ref, authHdr); err != nil {
+				if canReuseCachedPlugin(dest, metaPath, pl.SourceKind, pp.cloneURL, pl.Ref) {
+					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
+						warnings = append(warnings, fmt.Sprintf("plugin %s cache permission warning: %v", pl.Name, permErr))
+					} else {
+						mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
+						warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, err))
+					}
+				} else {
+					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, err))
+				}
 			} else {
-				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + safeAssetName(pl.Name)
+				if !isGitFetcher {
+					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
+						return 0, nil, fmt.Errorf("normalize plugin %q permissions: %w", pl.Name, permErr)
+					}
+				}
+				meta := pluginCacheMeta{
+					Name:       pl.Name,
+					SourceKind: pl.SourceKind,
+					CloneURL:   pp.cloneURL,
+					Ref:        pl.Ref,
+				}
+				if metaErr := writeJSONAtomic(metaPath, meta); metaErr != nil {
+					return 0, nil, fmt.Errorf("write plugin %q cache metadata: %w", pl.Name, metaErr)
+				}
+				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 			}
 		}
 		manifest.Plugins = append(manifest.Plugins, mp)
@@ -215,7 +307,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
 		return 0, nil, err
 	}
-	if err := s.writeBackendProjections(manifest, content); err != nil {
+	if err := s.writeBackendProjections(dirMode, manifest, content); err != nil {
 		return 0, nil, err
 	}
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "manifest.json"), manifest); err != nil {

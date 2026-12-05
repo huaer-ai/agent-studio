@@ -16,8 +16,7 @@ const placeholderKey = "agent-studio-egress-managed"
 
 // writeBackendProjections renders non-secret native configuration files for all 5 AgentBackends
 // and a gateway-backed gitconfig into managedDir without writing any secrets or raw upstream URLs (I10).
-func (s *Syncer) writeBackendProjections(m Manifest, content proto.ProfileContent) error {
-	dirMode := managedDirMode()
+func (s *Syncer) writeBackendProjections(dirMode os.FileMode, m Manifest, content proto.ProfileContent) error {
 	backendsRoot := filepath.Join(s.managedDir, "backends")
 	if err := os.MkdirAll(backendsRoot, dirMode); err != nil {
 		return err
@@ -272,7 +271,7 @@ func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 	for _, pl := range pluginsForBackend(m.Plugins, "opencode") {
 		if pl.LocalPath != "" {
 			plugins = append(plugins, pl.LocalPath)
-		} else {
+		} else if !isGitPluginSource(pl.SourceKind) {
 			plugins = append(plugins, pl.Name)
 		}
 	}

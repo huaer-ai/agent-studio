@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HostState, Store, now } from '../store.mjs';
 import { ProfileService } from './profile-service.mjs';
+import { normalizeContent } from './schema.mjs';
 
 function makeFixture(secretMap = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'as-profile-test-'));
@@ -171,5 +172,65 @@ describe('ProfileService.resolveRegistryAuth registry host binding', () => {
     } finally {
       fx.cleanup();
     }
+  });
+});
+
+describe('Profile schema plugin collision & source URL normalization (review #6203336406)', () => {
+  it('rejects colliding normalized plugin names and names both entries', () => {
+    assert.throws(
+      () => normalizeContent({
+        plugins: [
+          { name: 'TeamTools', source_kind: 'github', repo: 'org/repo-a' },
+          { name: 'teamtools', source_kind: 'github', repo: 'org/repo-b' },
+        ],
+      }),
+      err => err.code === 'invalid-profile' && err.message.includes('TeamTools') && err.message.includes('teamtools'),
+    );
+    assert.throws(
+      () => normalizeContent({
+        plugins: [
+          { name: 'foo/bar', source_kind: 'github', repo: 'org/repo-a' },
+          { name: 'foo_bar', source_kind: 'github', repo: 'org/repo-b' },
+        ],
+      }),
+      err => err.code === 'invalid-profile' && err.message.includes('foo/bar') && err.message.includes('foo_bar'),
+    );
+  });
+
+  it('normalizes valid github/gitlab https source URLs into canonical host and repo', () => {
+    const norm = normalizeContent({
+      plugins: [
+        { name: 'editor-tools', backend: 'opencode', source_kind: 'github', source: 'https://github.com/review-fixture/editor.git' },
+        { name: 'gl-editor', backend: 'opencode', source_kind: 'gitlab', source: 'https://gitlab.corp.internal:8443/group/sub/editor/' },
+      ],
+    });
+    assert.equal(norm.plugins[0].host, 'github.com');
+    assert.equal(norm.plugins[0].repo, 'review-fixture/editor');
+    assert.equal(norm.plugins[1].host, 'gitlab.corp.internal:8443');
+    assert.equal(norm.plugins[1].repo, 'group/sub/editor');
+  });
+
+  it('rejects unsupported github/gitlab source URLs, conflicts, and empty git source', () => {
+    for (const bad of [
+      { name: 'p-ssh', source_kind: 'github', source: 'ssh://git@github.com/org/repo.git' },
+      { name: 'p-http', source_kind: 'gitlab', source: 'http://gitlab.com/org/repo.git' },
+      { name: 'p-scp', source_kind: 'github', source: 'git@github.com:org/repo.git' },
+      { name: 'p-gh-web', source_kind: 'github', source: 'https://github.com/org/repo/tree/main' },
+      { name: 'p-gl-web', source_kind: 'gitlab', source: 'https://gitlab.com/group/repo/-/tree/main' },
+      { name: 'p-dot', source_kind: 'github', source: 'https://github.com/org/../repo.git' },
+      { name: 'p-host-conflict', source_kind: 'gitlab', host: 'gitlab.a.internal', source: 'https://gitlab.b.internal/org/repo.git' },
+      { name: 'p-repo-conflict', source_kind: 'github', repo: 'org/a', source: 'https://github.com/org/b.git' },
+      { name: 'p-git-empty', source_kind: 'git' },
+    ]) {
+      assert.throws(
+        () => normalizeContent({ plugins: [bad] }),
+        err => err.code === 'invalid-profile',
+        `expected invalid-profile for ${JSON.stringify(bad)}`,
+      );
+    }
+    assert.throws(
+      () => normalizeContent({ plugins: [{ name: 'p-cred', source_kind: 'github', source: 'https://user:pass@github.com/org/repo.git' }] }),
+      err => err.code === 'secret-in-plain-value',
+    );
   });
 });
