@@ -32,7 +32,10 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 	return out.String(), errBuf.String(), err
 }
 
-var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+var (
+	safeIDRe        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	containerUserRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
+)
 
 // Manager drives Docker container lifecycle on the execution host.
 type Manager struct {
@@ -73,8 +76,109 @@ func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
 	}
 }
 
-// BuildCreateArgs constructs the exact hardened docker run arguments (I10: --network none, :ro managed config, UDS mount, zero secrets).
-func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir string) ([]string, error) {
+// bindIdentity chooses the container process identity and daemon-owned mount modes without
+// importing host supplementary groups.
+//   - Rootless Docker (Q11 primary): container 0:0 maps inside RootlessKit's userns to the
+//     unprivileged host user, preserving repo file ownership, git safety, and host cleanup.
+//     Paired with --cap-drop ALL, no-new-privileges, and --read-only rootfs.
+//   - Standard rootful Docker with non-root daemon: align with host euid:egid (non-root).
+//   - Standard rootful Docker with root daemon (uid 0): drop to non-root 10001:<gid> with
+//     group-accessible daemon directories (never run rootful containers as host UID 0).
+func bindIdentity(rootless bool, uid, gid int) (user string, stateMode, sharedDirMode os.FileMode) {
+	if rootless {
+		return "0:0", 0o700, 0o700
+	}
+	if uid == 0 {
+		return "10001:" + strconv.Itoa(gid), 0o770, 0o750
+	}
+	return strconv.Itoa(uid) + ":" + strconv.Itoa(gid), 0o700, 0o700
+}
+
+func parseContainerUser(user string, rootless bool) (int, int, error) {
+	if !containerUserRe.MatchString(user) {
+		return 0, 0, errors.New("container user must be numeric uid:gid")
+	}
+	parts := strings.SplitN(user, ":", 2)
+	uid, err1 := strconv.ParseUint(parts[0], 10, 32)
+	gid, err2 := strconv.ParseUint(parts[1], 10, 32)
+	if err1 != nil || err2 != nil {
+		return 0, 0, errors.New("container user uid/gid out of range")
+	}
+	if !rootless && uid == 0 {
+		return 0, 0, errors.New("rootful sandbox user must be non-root (uid > 0)")
+	}
+	if rootless && uid == 0 && gid != 0 {
+		return 0, 0, errors.New("rootless uid 0 must pair with gid 0")
+	}
+	return int(uid), int(gid), nil
+}
+
+// writeContainerIdentityFiles synthesizes minimal read-only /etc/passwd and /etc/group files
+// so arbitrary mapped host UIDs resolve cleanly in getpwuid_r / Node os.userInfo() / Python getpass / git.
+func writeContainerIdentityFiles(identityDir string, uid, gid int) error {
+	if err := os.MkdirAll(identityDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(identityDir, 0o700); err != nil {
+		return err
+	}
+
+	var passwd strings.Builder
+	var group strings.Builder
+	if uid == 0 {
+		passwd.WriteString("root:x:0:0:root:/var/lib/agent-studio/state:/bin/bash\n")
+		passwd.WriteString("agent:x:10001:10001:Agent Studio:/var/lib/agent-studio/state:/bin/bash\n")
+		passwd.WriteString("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
+		group.WriteString("root:x:0:\n")
+		group.WriteString("agent:x:10001:\n")
+		group.WriteString("nogroup:x:65534:\n")
+	} else {
+		passwd.WriteString("root:x:0:0:root:/root:/bin/bash\n")
+		fmt.Fprintf(&passwd, "agent:x:%d:%d:Agent Studio:/var/lib/agent-studio/state:/bin/bash\n", uid, gid)
+		if uid != 65534 {
+			passwd.WriteString("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
+		}
+		if gid == 0 {
+			group.WriteString("root:x:0:agent\n")
+		} else {
+			group.WriteString("root:x:0:\n")
+			fmt.Fprintf(&group, "agent:x:%d:\n", gid)
+		}
+		if gid != 65534 {
+			group.WriteString("nogroup:x:65534:\n")
+		}
+	}
+
+	for name, body := range map[string]string{"passwd": passwd.String(), "group": group.String()} {
+		if err := writeIdentityFile(identityDir, name, body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeIdentityFile(dir, name, body string) error {
+	// Stage beside the target for an atomic rename. A file left by an
+	// interrupted writer may already be read-only; never reopen its path.
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	if _, err = tmp.WriteString(body); err == nil {
+		err = tmp.Chmod(0o444)
+	}
+	err = errors.Join(err, tmp.Close())
+	if err == nil {
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
+}
+
+// BuildCreateArgs constructs the exact hardened docker run arguments (I10).
+func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, user string, rootless bool) ([]string, error) {
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
@@ -83,6 +187,10 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 	}
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
+	}
+	uid, _, err := parseContainerUser(user, rootless)
+	if err != nil {
+		return nil, err
 	}
 
 	cpus := p.CPUs
@@ -98,30 +206,52 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		pids = 256
 	}
 
+	identityDir := filepath.Join(filepath.Dir(agentStateDir), "identity")
+	userName := "agent"
+	if uid == 0 {
+		userName = "root"
+	}
+
 	containerName := "agent-studio-" + p.EnvID
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--user", user,
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
 		// I10: mandatory zero container network interface; all egress goes through host-mounted UDS.
 		"--network", "none",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
+	}
+	if rootless {
+		// Prevent rootless container UID 0 from modifying container rootfs (/etc, /usr, /bin).
+		args = append(args,
+			"--read-only",
+			"--tmpfs", "/tmp:rw,nosuid,nodev",
+			"--tmpfs", "/var/tmp:rw,nosuid,nodev",
+		)
+	}
+	args = append(args,
 		"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
 		"--memory", fmt.Sprintf("%dm", memMB),
 		"--pids-limit", strconv.Itoa(pids),
 		"-w", "/workspace",
 		// Project workspace (rw)
-		"-v", p.WorkspaceRoot + ":/workspace:rw",
+		"-v", p.WorkspaceRoot+":/workspace:rw",
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
-		"-v", m.managedConfigDir + ":/etc/agent-studio/managed:ro",
+		"-v", m.managedConfigDir+":/etc/agent-studio/managed:ro",
 		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
-		"-v", m.egressSocketDir + ":/run/agent-studio:rw",
+		"-v", m.egressSocketDir+":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
-		"-v", agentStateDir + ":/var/lib/agent-studio/state:rw",
+		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
+		// Synthesized read-only identity files so getpwuid / os.userInfo() / getpass work for any mapped host UID.
+		"-v", filepath.Join(identityDir, "passwd")+":/etc/passwd:ro",
+		"-v", filepath.Join(identityDir, "group")+":/etc/group:ro",
 		// Only safe non-secret structural environment variables enter the container.
 		"-e", "HOME=/var/lib/agent-studio/state",
+		"-e", "USER="+userName,
+		"-e", "LOGNAME="+userName,
 		"-e", "AGENT_STUDIO_EGRESS_SOCK=/run/agent-studio/egress.sock",
 		"-e", "AGENT_STUDIO_MANAGED_DIR=/etc/agent-studio/managed",
 		"-e", "AGENT_STUDIO_STATE_DIR=/var/lib/agent-studio/state",
@@ -129,7 +259,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		"-e", "HTTPS_PROXY=http://127.0.0.1:18080",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
 		p.Image,
-	}
+	)
 	return args, nil
 }
 
@@ -140,17 +270,37 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
+	user, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
+	args, err := m.BuildCreateArgs(p, agentStateDir, user, info.Rootless)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	uid, gid, err := parseContainerUser(user, info.Rootless)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	// Parents stay private; explicitly Chmod daemon-owned directories so restrictive umask (e.g. 0077)
+	// or pre-existing modes cannot break container access. Never chmod the user's project directory.
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := os.MkdirAll(m.managedConfigDir, 0o750); err != nil {
+	if err := os.Chmod(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := os.MkdirAll(m.egressSocketDir, 0o750); err != nil {
+	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	args, err := m.BuildCreateArgs(p, agentStateDir)
-	if err != nil {
+	if err := os.Chmod(m.managedConfigDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.MkdirAll(m.egressSocketDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.Chmod(m.egressSocketDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	identityDir := filepath.Join(filepath.Dir(agentStateDir), "identity")
+	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)

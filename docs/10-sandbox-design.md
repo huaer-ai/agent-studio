@@ -30,7 +30,7 @@
         └── 容器内 PID 1：`agent-studio-daemon uds-bridge`（127.0.0.1:18080 → /run/agent-studio/egress.sock）
               ├── /workspace                         (rw)  项目目录
               ├── /etc/agent-studio/managed          (ro)  宿主机只读托管目录（零明文密钥）
-              ├── /run/agent-studio                  (rw)  仅暴露容器外 Egress Gateway UDS
+              ├── /run/agent-studio                  (ro)  可连接容器外 Egress Gateway UDS，不可替换套接字
               └── /var/lib/agent-studio/state        (rw)  后端原生断点状态（HOME，不污染宿主机 ~/.claude）
 ```
 
@@ -41,10 +41,12 @@
 | 维度 | 强制策略 |
 | --- | --- |
 | 网络 | 强制 `--network none`，容器无任何外部网卡；全部出网必须经宿主机挂载的 UDS 进入容器外 `Egress Gateway` |
-| 权限 | `--cap-drop ALL`、`--security-opt no-new-privileges:true`、非 root 用户（`agent`, UID 10001）；优先 Rootless Docker，兼容标准 Docker 并在界面标注 |
-| 文件系统 | 仅挂载工作区（`rw`）、只读托管配置（`ro`）、UDS 目录、以及独立 `agent-state` 目录；不挂载宿主机 `$HOME` 或 `docker.sock` |
+| 权限 | `--cap-drop ALL`、`--security-opt no-new-privileges:true`，不传入宿主用户的附加组。Rootless Docker（优先模式）在 userns 内使用 `0:0`（映射到宿主机当前非特权用户，无宿主机 root 权限，避免 subuid 文件与 `git dubious ownership`）并叠加 `--read-only` 根文件系统与 `/tmp`、`/var/tmp` tmpfs；标准 rootful Docker 非 root daemon 对齐有效 UID:GID，root daemon 降权为 `10001:<egid>`。容器只读挂载运行时合成的 `/etc/passwd` 与 `/etc/group`（并设置 `USER`/`LOGNAME`）以保证 `os.userInfo()`、`getpass` 与 `git` 正常解析 |
+| 文件系统 | 仅挂载工作区（`rw`）、只读托管配置（`ro`）、UDS 目录（`ro`）、独立 `agent-state` 目录（`rw`）及只读合成身份文件；不挂载宿主机 `$HOME` 或 `docker.sock` |
 | 凭据与密钥 | 目标分流规则、上游代理账密、LLM Key、GitHub/GitLab Token、远程 MCP 认证头**永不进入容器磁盘与环境变量** |
 | 资源配额 | `--cpus`、`--memory`、`--pids-limit` 均设默认值并受 `Profile.sandbox_spec` 约束 |
+
+daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由 daemon 显式 `chmod` 维护（同 UID 映射时保持 `0700` 私有，root daemon 组映射时放开所需组权限，不受 `UMask=0077` 影响），创建沙箱绝不更改项目目录的权限或所有者。Rootless Docker 与标准非 root daemon 均直接对齐宿主用户属主，无需修改项目权限；标准 rootful Docker 下，如果宿主 daemon 以 root 运行，容器会降权为 `10001:<egid>`。项目文件须允许该身份读写；组权限可以满足文件读写，但不能通过 Git 的仓库属主检查。此模式下建议使用宿主上由 UID `10001` 拥有的专用工作副本（包括工作区根目录和 `.git`），无需改动开发者原仓库的属主。上述标准 Docker 配置假设未启用 `userns-remap`；启用该选项时 UID/GID 会再次映射，本方案不自动适配。不应使用 `chmod 777` 或在容器中提权来修复挂载。升级 daemon 后需要重建既有容器，才能应用新的运行身份和只读挂载；重建不会删除宿主项目和后端状态目录。
 
 ## 4. 统一单版本 `Profile` 与双层控制面
 

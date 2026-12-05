@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -203,5 +204,32 @@ func TestUDSBridgeAndRuleMatching(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 via UDS bridge, got %d", resp.StatusCode)
+	}
+}
+
+func TestGatewayStartEnforcesExplicitDirectoryAndSocketPermissions(t *testing.T) {
+	sockDir := filepath.Join(t.TempDir(), "egress")
+	if err := os.MkdirAll(sockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(sockDir, "egress.sock")
+	gw := NewGateway(sock)
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = gw.Close(context.Background()) }()
+
+	wantDir, wantSock := os.FileMode(0o700), os.FileMode(0o600)
+	if os.Geteuid() == 0 {
+		wantDir, wantSock = 0o750, 0o660
+	}
+	if st, err := os.Stat(sockDir); err != nil || st.Mode().Perm() != wantDir {
+		t.Fatalf("expected egress dir mode %o, got %v (%v)", wantDir, st, err)
+	}
+	if st, err := os.Stat(sock); err != nil || st.Mode().Perm() != wantSock {
+		t.Fatalf("expected egress socket mode %o, got %v (%v)", wantSock, st, err)
 	}
 }

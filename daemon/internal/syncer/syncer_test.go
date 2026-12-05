@@ -65,4 +65,16 @@ func TestSyncerMaterializesSanitizedAssetsWithoutSecrets(t *testing.T) {
 	if m.Plugins[1].GitGateway != "http://127.0.0.1:18080/_git/gitlab.corp.internal:8443/group/sub/gl-plugin.git" {
 		t.Fatalf("unexpected self-hosted GitLab plugin gateway: %+v", m.Plugins[1])
 	}
+
+	// Verify explicit Chmod guarantees deterministic permissions regardless of process umask.
+	wantDir := os.FileMode(0o700)
+	if os.Geteuid() == 0 {
+		wantDir = 0o750
+	}
+	if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != wantDir {
+		t.Fatalf("expected managedDir mode %o, got %v (%v)", wantDir, st, err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "manifest.json")); err != nil || st.Mode().Perm() != 0o640 {
+		t.Fatalf("expected manifest.json mode 640, got %v (%v)", st, err)
+	}
 }
