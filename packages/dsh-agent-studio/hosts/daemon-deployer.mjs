@@ -65,8 +65,28 @@ export function createSshDaemonConnector({
   remoteDir = '$HOME/.agent-studio/daemon',
   stateDir = '$HOME/.agent-studio/daemon-state',
 } = {}) {
-  return async function connectOverSsh(hostRow, preselectedArtifact) {
+  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false } = {}) {
     const alias = hostRow.alias;
+    if (probeOnly) {
+      // Read-only occupancy probe (F5/I11): attach ONLY to an already-running daemon socket; NEVER upload, kill, or restart.
+      const resolved = await sshExec(
+        alias,
+        `dir="${remoteDir}"; st="${stateDir}"; [ -x "$dir/agent-studio-daemon" ] && [ -S "$st/daemon.sock" ] && printf '%s\\n%s\\n' "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"`,
+        { sshBin },
+      );
+      const [remoteBin, remoteSock] = resolved.split('\n').map(s => s.trim());
+      requireThat(Boolean(remoteBin && remoteSock), 'daemon-not-running', `existing host daemon socket unavailable on ${alias}`);
+      const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const client = DaemonClient.fromStdio(child);
+      const origClose = client.close.bind(client);
+      client.close = () => {
+        origClose();
+        child.kill('SIGTERM');
+      };
+      return client;
+    }
     let arch = hostRow.arch;
     if (!arch) {
       const uname = (await sshExec(alias, 'uname -m', { sshBin })).toLowerCase();
@@ -198,11 +218,13 @@ export class DaemonDeployer {
     let toolsObj = {};
     try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
     toolsObj.docker_rootless = Boolean(info.docker?.rootless);
+    toolsObj.daemon_managed = true;
+    const resolvedSha = artifact?.sha256 ?? row.daemon_sha256 ?? (detectedArch && this.hasBinaryFor(detectedArch) ? this.artifactForArch(detectedArch).sha256 : null);
     this.store.db.prepare(
       `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
     ).run(
       detectedArch ?? null,
-      artifact?.sha256 ?? row.daemon_sha256 ?? null,
+      resolvedSha,
       info.docker?.available ? 1 : 0,
       info.managed_config_dir ?? null,
       JSON.stringify(toolsObj),
@@ -211,6 +233,21 @@ export class DaemonDeployer {
     );
     this.clients.set(host_id, client);
     return client;
+  }
+
+  /**
+   * Obtain a read-only DaemonClient to query surviving runs without deploying, upgrading, or restarting
+   * any host daemon process (F5/I11). Fails closed if the existing daemon socket cannot be reached.
+   */
+  async probeOccupancyClient(host_id) {
+    const existing = this.getClient(host_id);
+    if (existing) return { client: existing, ephemeral: false };
+    const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    requireThat(row !== undefined, 'host-not-found');
+    requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+    requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
+    const client = await this.connectFn(row, undefined, { probeOnly: true });
+    return { client, ephemeral: true };
   }
 
   /**

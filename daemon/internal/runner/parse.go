@@ -330,6 +330,18 @@ func extractACPConfigOptions(res map[string]any) ([]acpConfigOption, bool) {
 	return opts, true
 }
 
+func extractACPCurrentModel(res map[string]any, opts []acpConfigOption) string {
+	if opt, ok := findACPConfigOption(opts, "model", "model"); ok && opt.CurrentValue != "" {
+		return opt.CurrentValue
+	}
+	if modelsObj, ok := res["models"].(map[string]any); ok {
+		if cur, _ := modelsObj["currentModelId"].(string); cur != "" {
+			return cur
+		}
+	}
+	return ""
+}
+
 func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 	if ev, _ := obj["event"].(string); ev == "model_switch_ack" {
 		if reqID, _ := obj["request_id"].(string); reqID != "" {
@@ -363,6 +375,7 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 				ack := switchAck{ok: true}
 				if resMap, ok := rawRes.(map[string]any); ok {
 					ack.configOptions, ack.hasConfigOpts = extractACPConfigOptions(resMap)
+					ack.currentModel = extractACPCurrentModel(resMap, ack.configOptions)
 					if sid, _ := resMap["sessionId"].(string); sid != "" {
 						ack.sessionID = sid
 					} else if sid, _ := resMap["session_id"].(string); sid != "" {

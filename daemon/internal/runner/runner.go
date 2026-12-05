@@ -46,8 +46,10 @@ type ManagedProcess struct {
 	switchSeq                uint64
 	modelSwitchGen           uint64
 	committedModelGen        uint64
+	timedOutModelGen         uint64
 	effortSwitchGen          uint64
 	committedEffortGen       uint64
+	timedOutEffortGen        uint64
 	acpModelConfigID         string
 	acpModelAdvertised       bool
 	acpEffortConfigID        string
@@ -228,7 +230,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	if protocol == protocolACP {
 		go s.monitor(run, stdout, stderr)
-		if hsErr := run.handshakeACP(p.Workdir, p.NativeSessionID, effectiveEffort, s.acpInitTimeout); hsErr != nil {
+		if hsErr := run.handshakeACP(p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), upstreamModel, strings.TrimSpace(p.ReasoningEffort), effectiveEffort, s.acpInitTimeout); hsErr != nil {
 			s.abortFailedStart(run, p.RunID)
 			return proto.AgentRunSummary{}, hsErr
 		}

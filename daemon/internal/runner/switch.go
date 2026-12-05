@@ -14,6 +14,7 @@ type switchAck struct {
 	errMsg        string
 	hasConfigOpts bool
 	configOptions []acpConfigOption
+	currentModel  string
 	sessionID     string
 }
 
@@ -36,6 +37,70 @@ type pendingSwitch struct {
 
 const defaultSwitchAckTimeout = 2 * time.Second
 
+// tryCommitModelLocked is the single authoritative commit check shared by BOTH normal ACKs and late ACKs
+// so out-of-order responses can NEVER roll back a newer confirmed model or emit a regressive model_switched event.
+func (r *ManagedProcess) tryCommitModelLocked(reqID, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
+	if modelGen <= r.committedModelGen {
+		return "model_switch_superseded", map[string]any{
+			"request_id":      reqID,
+			"backend":         string(r.backend),
+			"requested_model": effectiveModel,
+			"active_model":    r.model,
+			"late":            late,
+		}, false, r.model
+	}
+	r.model = effectiveModel
+	if newRoute != "" {
+		r.providerRoute = newRoute
+	}
+	r.reasoningEffort = appliedEffort
+	r.unappliedReasoningEffort = unappliedEffort
+	r.committedModelGen = modelGen
+	if effortGen > r.committedEffortGen {
+		r.committedEffortGen = effortGen
+	}
+	evData := map[string]any{
+		"backend":          string(r.backend),
+		"previous_model":   prevModel,
+		"model":            effectiveModel,
+		"reasoning_effort": appliedEffort,
+	}
+	if late {
+		evData["late"] = true
+	}
+	if unappliedEffort != "" {
+		evData["unapplied_reasoning_effort"] = unappliedEffort
+	}
+	return "model_switched", evData, true, r.model
+}
+
+// tryCommitEffortLocked is the single authoritative effort-only commit check shared by normal ACKs and late ACKs.
+func (r *ManagedProcess) tryCommitEffortLocked(reqID, nextEffort string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
+	if effortGen <= r.committedEffortGen || modelGen < r.committedModelGen {
+		return "model_switch_superseded", map[string]any{
+			"request_id":       reqID,
+			"backend":          string(r.backend),
+			"requested_effort": nextEffort,
+			"active_effort":    r.reasoningEffort,
+			"active_model":     r.model,
+			"late":             late,
+		}, false, r.reasoningEffort
+	}
+	r.reasoningEffort = nextEffort
+	r.unappliedReasoningEffort = ""
+	r.committedEffortGen = effortGen
+	evData := map[string]any{
+		"backend":          string(r.backend),
+		"previous_model":   r.model,
+		"model":            r.model,
+		"reasoning_effort": nextEffort,
+	}
+	if late {
+		evData["late"] = true
+	}
+	return "model_switched", evData, true, r.reasoningEffort
+}
+
 func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool {
 	r.mu.Lock()
 	p, exists := r.pendingSwitches[reqID]
@@ -52,24 +117,12 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 		}
 		return true
 	}
-	// Late response arrived after timeout: enforce monotonic generation ordering so superseded ACKs never overwrite newer confirmed state.
+	// Late response arrived after timeout: reuse unified monotonic commit checks.
 	backend := r.backend
 	curModel := r.model
-	curEffort := r.reasoningEffort
 	if ack.ok && !r.status.IsTerminal() {
 		switch p.kind {
 		case "model":
-			if p.opGen <= r.committedModelGen {
-				r.mu.Unlock()
-				r.buf.Append("model_switch_superseded", map[string]any{
-					"request_id":      reqID,
-					"backend":         string(backend),
-					"requested_model": p.effectiveModel,
-					"active_model":    curModel,
-					"late":            true,
-				})
-				return true
-			}
 			appliedEffort := p.nextEffort
 			if p.isACP {
 				if ack.hasConfigOpts {
@@ -77,56 +130,19 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				}
 				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
 			}
-			r.model = p.effectiveModel
-			if p.newRoute != "" {
-				r.providerRoute = p.newRoute
-			}
-			r.reasoningEffort = appliedEffort
-			r.unappliedReasoningEffort = p.unapplied
-			r.committedModelGen = p.opGen
-			if p.effortGen > r.committedEffortGen {
-				r.committedEffortGen = p.effortGen
-			}
+			evKind, evData, _, _ := r.tryCommitModelLocked(reqID, p.prevModel, p.effectiveModel, p.newRoute, appliedEffort, p.unapplied, p.opGen, p.effortGen, true)
 			r.mu.Unlock()
-			evData := map[string]any{
-				"backend":          string(backend),
-				"previous_model":   p.prevModel,
-				"model":            p.effectiveModel,
-				"reasoning_effort": appliedEffort,
-				"late":             true,
-			}
-			if p.unapplied != "" {
-				evData["unapplied_reasoning_effort"] = p.unapplied
-			}
-			r.buf.Append("model_switched", evData)
+			r.buf.Append(evKind, evData)
 			return true
 		case "effort":
-			if p.opGen <= r.committedEffortGen || p.modelGen < r.committedModelGen {
-				r.mu.Unlock()
-				r.buf.Append("model_switch_superseded", map[string]any{
-					"request_id":       reqID,
-					"backend":          string(backend),
-					"requested_effort": p.nextEffort,
-					"active_effort":    curEffort,
-					"active_model":     curModel,
-					"late":             true,
-				})
-				return true
-			}
-			if ack.hasConfigOpts {
+			nextEffort := p.nextEffort
+			if p.isACP && ack.hasConfigOpts {
 				r.updateACPConfigOptionsLocked(ack.configOptions)
+				nextEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.nextEffort, false)
 			}
-			r.reasoningEffort = p.nextEffort
-			r.unappliedReasoningEffort = ""
-			r.committedEffortGen = p.opGen
+			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, nextEffort, p.modelGen, p.opGen, true)
 			r.mu.Unlock()
-			r.buf.Append("model_switched", map[string]any{
-				"backend":          string(backend),
-				"previous_model":   curModel,
-				"model":            curModel,
-				"reasoning_effort": p.nextEffort,
-				"late":             true,
-			})
+			r.buf.Append(evKind, evData)
 			return true
 		}
 	}
@@ -186,8 +202,14 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 	case <-timer.C:
 		r.mu.Lock()
 		if cur, stillPending := r.pendingSwitches[reqID]; stillPending && cur == meta {
-			// Keep pending correlation so late ACK or late rejection reconciles state cleanly.
+			// Keep pending correlation so late ACK reconciles state, and mark timed-out generation unknown so retries never skip wire sends.
 			cur.timedOut = true
+			if cur.kind == "model" && cur.opGen > r.timedOutModelGen {
+				r.timedOutModelGen = cur.opGen
+			}
+			if cur.kind == "effort" && cur.opGen > r.timedOutEffortGen {
+				r.timedOutEffortGen = cur.opGen
+			}
 		}
 		r.mu.Unlock()
 		select {
@@ -250,8 +272,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if effectiveModel == "" {
 		effectiveModel = p.Model
 	}
-	modelChanged := effectiveModel != prevModel
-	effortChanged := p.ReasoningEffort != "" && p.ReasoningEffort != prevEffort
+	modelUnknown := run.timedOutModelGen > run.committedModelGen
+	effortUnknown := run.timedOutEffortGen > run.committedEffortGen
+	modelChanged := effectiveModel != prevModel || modelUnknown
+	effortChanged := p.ReasoningEffort != "" && (normalizeACPEffortValue(p.ReasoningEffort) != normalizeACPEffortValue(prevEffort) || effortUnknown)
 	if backend == proto.BackendClaudeCode && !modelChanged && effortChanged {
 		run.mu.Unlock()
 		return proto.AgentSwitchModelResult{}, errors.New("model-switch-next-turn-only: claude-code control_request set_model cannot change reasoning_effort without model restart")
@@ -269,13 +293,13 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	run.switchSeq++
 	reqID := fmt.Sprintf("sw-%d", run.switchSeq)
 	var modelGen, effortGen uint64
-	if modelChanged || !effortChanged || protocol != protocolACP {
+	if modelChanged || (protocol == protocolACP && p.ReasoningEffort == "") || protocol != protocolACP {
 		run.modelSwitchGen++
 		modelGen = run.modelSwitchGen
 	} else {
 		modelGen = run.committedModelGen
 	}
-	if p.ReasoningEffort != "" || (protocol == protocolACP && modelChanged) {
+	if effortChanged || (protocol == protocolACP && modelChanged) {
 		run.effortSwitchGen++
 		effortGen = run.effortSwitchGen
 	} else {
@@ -289,7 +313,7 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	}
 
 	if protocol == protocolACP {
-		return s.switchModelACP(run, p, reqID, sessionID, modelConfigID, modelAdvertised, effortConfigID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel, modelChanged, modelGen, effortGen, wait)
+		return s.switchModelACP(run, p, reqID, sessionID, modelConfigID, modelAdvertised, effortConfigID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel, modelChanged, effortUnknown, modelGen, effortGen, wait)
 	}
 
 	appliedEffort := prevEffort
@@ -326,45 +350,51 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if !ack.ok {
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 	}
-	return commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen)
+	return commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, true, false, modelGen, effortGen)
 }
 
-func commitModelSwitch(run *ManagedProcess, runID string, backend proto.BackendName, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort string, modelGen, effortGen uint64) (proto.AgentSwitchModelResult, error) {
+func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.BackendName, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort string, commitModel, commitEffort bool, modelGen, effortGen uint64) (proto.AgentSwitchModelResult, error) {
 	run.mu.Lock()
 	if run.status.IsTerminal() {
 		run.mu.Unlock()
 		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
 	}
-	run.model = effectiveModel
-	run.reasoningEffort = appliedEffort
-	run.unappliedReasoningEffort = unappliedEffort
-	if newRoute != "" {
-		run.providerRoute = newRoute
+	if !commitModel && !commitEffort {
+		res := proto.AgentSwitchModelResult{
+			RunID:                    runID,
+			Backend:                  backend,
+			Model:                    run.model,
+			ReasoningEffort:          run.reasoningEffort,
+			UnappliedReasoningEffort: run.unappliedReasoningEffort,
+			Seq:                      run.buf.LastSeq(),
+		}
+		run.mu.Unlock()
+		return res, nil
 	}
-	if modelGen > run.committedModelGen {
-		run.committedModelGen = modelGen
+	var evKind string
+	var evData map[string]any
+	var committed bool
+	var activeVal string
+	if commitModel {
+		evKind, evData, committed, activeVal = run.tryCommitModelLocked(reqID, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen, false)
+	} else {
+		evKind, evData, committed, activeVal = run.tryCommitEffortLocked(reqID, appliedEffort, modelGen, effortGen, false)
 	}
-	if effortGen > run.committedEffortGen {
-		run.committedEffortGen = effortGen
-	}
+	curModel := run.model
+	curEffort := run.reasoningEffort
+	curUnapplied := run.unappliedReasoningEffort
 	run.mu.Unlock()
 
-	evData := map[string]any{
-		"backend":          string(backend),
-		"previous_model":   prevModel,
-		"model":            effectiveModel,
-		"reasoning_effort": appliedEffort,
+	ev := run.buf.Append(evKind, evData)
+	if !committed {
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-superseded: switch %s superseded by active %s", reqID, activeVal)
 	}
-	if unappliedEffort != "" {
-		evData["unapplied_reasoning_effort"] = unappliedEffort
-	}
-	ev := run.buf.Append("model_switched", evData)
 	return proto.AgentSwitchModelResult{
 		RunID:                    runID,
 		Backend:                  backend,
-		Model:                    effectiveModel,
-		ReasoningEffort:          appliedEffort,
-		UnappliedReasoningEffort: unappliedEffort,
+		Model:                    curModel,
+		ReasoningEffort:          curEffort,
+		UnappliedReasoningEffort: curUnapplied,
 		Seq:                      ev.Seq,
 	}, nil
 }

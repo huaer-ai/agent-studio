@@ -139,12 +139,13 @@ export async function apply(ctx, config = {}) {
     resolveEnv: async (principal, environment_id) => {
       const ws = workspaces.get(principal, environment_id);
       const daemon = daemons.getClient(ws.host_id) ?? await daemons.ensureConnected(ws.host_id);
-      const pid = profiles.assigned(ws.host_id);
+      const fresh = workspaces.get(principal, environment_id);
+      const pid = profiles.assigned(fresh.host_id);
       return {
-        workspace: ws,
+        workspace: fresh,
         daemon,
-        workdir: ws.kind === 'sandbox' ? '/workspace' : ws.remote_root,
-        container_id: ws.container_id ?? undefined,
+        workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
+        container_id: fresh.container_id ?? undefined,
         profileContent: pid ? profiles.get(principal, pid).content : undefined,
       };
     },

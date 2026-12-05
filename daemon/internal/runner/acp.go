@@ -18,6 +18,14 @@ type acpConfigOption struct {
 	CurrentValue string
 }
 
+func normalizeACPEffortValue(v string) string {
+	s := strings.TrimSpace(v)
+	if strings.EqualFold(s, "default") {
+		return ""
+	}
+	return s
+}
+
 func findACPConfigOption(opts []acpConfigOption, id, category string) (acpConfigOption, bool) {
 	for _, opt := range opts {
 		if (id != "" && opt.ID == id) || (category != "" && opt.Category == category) {
@@ -35,6 +43,22 @@ func (r *ManagedProcess) updateACPConfigOptionsLocked(opts []acpConfigOption) {
 	if opt, ok := findACPConfigOption(opts, "effort", "thought_level"); ok && opt.ID != "" {
 		r.acpEffortConfigID = opt.ID
 	}
+}
+
+func (r *ManagedProcess) applyACPModelFromAckLocked(ack switchAck) string {
+	curModel := ack.currentModel
+	if curModel == "" && ack.hasConfigOpts {
+		if opt, ok := findACPConfigOption(ack.configOptions, r.acpModelConfigID, "model"); ok && opt.CurrentValue != "" {
+			curModel = opt.CurrentValue
+		}
+	}
+	if curModel != "" {
+		r.model = curModel
+		if idx := strings.IndexByte(curModel, '/'); idx > 0 {
+			r.providerRoute = curModel[:idx]
+		}
+	}
+	return r.model
 }
 
 // sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request to an ACP process and waits for
@@ -87,9 +111,10 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 // 1. initialize (protocolVersion 1) — mandatory; failure aborts Start
 // 2. session/load (when explicitly resuming nativeSessionID; NEVER silently falls back to session/new)
 //    OR session/new (cwd + mcpServers: []) — mandatory; failure or missing sessionId aborts Start
-// 3. optional session/set_config_option(configId: effortID, value: desiredEffort) when effort was requested.
-// Only optional effort degrades to unappliedReasoningEffort; mandatory handshake failures return an error.
-func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, desiredEffort string, timeout time.Duration) error {
+// 3. restore actual session model & effort from configOptions/currentModelId; if caller explicitly requested a
+//    different model, apply & confirm it before emitting started (abort Start on failure)
+// 4. optional session/set_config_option(configId: effortID, value: desiredEffort) when effort differs from actual.
+func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedModel, upstreamModel, requestedEffort, profileEffort string, timeout time.Duration) error {
 	if workdir == "" {
 		workdir = "."
 	}
@@ -142,10 +167,57 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, desiredEffort
 	if sessAck.hasConfigOpts {
 		r.updateACPConfigOptionsLocked(sessAck.configOptions)
 	}
+	curModel := r.applyACPModelFromAckLocked(sessAck)
+	curEffort := resolvePostModelACPEffort(sessAck, r.acpEffortConfigID, "", false)
+	r.reasoningEffort = curEffort
+	modelConfigID := r.acpModelConfigID
+	modelAdvertised := r.acpModelAdvertised
 	effortConfigID := r.acpEffortConfigID
 	r.mu.Unlock()
 
-	if desiredEffort == "" {
+	// If caller explicitly asked for a specific model that differs from the loaded/new session's actual model, apply & confirm it before emitting started.
+	targetModel := upstreamModel
+	if targetModel == "" {
+		targetModel = requestedModel
+	}
+	if requestedModel != "" && targetModel != "" && curModel != "" && curModel != targetModel {
+		modAck, _ := r.sendJSONRPCRequest("acp-model", "session/set_config_option", map[string]any{
+			"sessionId": establishedID,
+			"configId":  modelConfigID,
+			"value":     targetModel,
+		}, timeout)
+		if !modAck.ok && !modelAdvertised && strings.Contains(modAck.errMsg, "-32601") {
+			modAck, _ = r.sendJSONRPCRequest("acp-model-legacy", "session/set_model", map[string]any{
+				"sessionId": establishedID,
+				"modelId":   targetModel,
+			}, timeout)
+		}
+		if !modAck.ok {
+			return fmt.Errorf("acp-model-override-failed: %s", modAck.errMsg)
+		}
+		r.mu.Lock()
+		if modAck.hasConfigOpts {
+			r.updateACPConfigOptionsLocked(modAck.configOptions)
+		}
+		if modAck.currentModel == "" && (!modAck.hasConfigOpts || func() bool { _, ok := findACPConfigOption(modAck.configOptions, r.acpModelConfigID, "model"); return !ok }()) {
+			r.model = targetModel
+			if idx := strings.IndexByte(targetModel, '/'); idx > 0 {
+				r.providerRoute = targetModel[:idx]
+			}
+		} else {
+			r.applyACPModelFromAckLocked(modAck)
+		}
+		effortConfigID = r.acpEffortConfigID
+		curEffort = resolvePostModelACPEffort(modAck, effortConfigID, curEffort, true)
+		r.reasoningEffort = curEffort
+		r.mu.Unlock()
+	}
+
+	desiredEffort := requestedEffort
+	if requestedSessionID == "" && desiredEffort == "" {
+		desiredEffort = profileEffort
+	}
+	if desiredEffort == "" || normalizeACPEffortValue(desiredEffort) == curEffort {
 		return nil
 	}
 	effAck, _ := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{
@@ -157,11 +229,13 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, desiredEffort
 	if effAck.ok {
 		if effAck.hasConfigOpts {
 			r.updateACPConfigOptionsLocked(effAck.configOptions)
+			r.reasoningEffort = resolvePostModelACPEffort(effAck, r.acpEffortConfigID, normalizeACPEffortValue(desiredEffort), false)
+		} else {
+			r.reasoningEffort = normalizeACPEffortValue(desiredEffort)
 		}
-		r.reasoningEffort = desiredEffort
 		r.unappliedReasoningEffort = ""
 	} else {
-		r.reasoningEffort = ""
+		r.reasoningEffort = curEffort
 		r.unappliedReasoningEffort = desiredEffort
 	}
 	r.mu.Unlock()
@@ -171,14 +245,14 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, desiredEffort
 func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string, modelChanged bool) string {
 	if ack.hasConfigOpts {
 		if opt, ok := findACPConfigOption(ack.configOptions, effortConfigID, "thought_level"); ok {
-			return opt.CurrentValue
+			return normalizeACPEffortValue(opt.CurrentValue)
 		}
 		return ""
 	}
 	if modelChanged {
 		return ""
 	}
-	return prevEffort
+	return normalizeACPEffortValue(prevEffort)
 }
 
 func (s *Supervisor) switchModelACP(
@@ -187,12 +261,12 @@ func (s *Supervisor) switchModelACP(
 	reqID, sessionID, modelConfigID string,
 	modelAdvertised bool,
 	effortConfigID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel string,
-	modelChanged bool,
+	modelChanged, effortUnknown bool,
 	modelGen, effortGen uint64,
 	wait time.Duration,
 ) (proto.AgentSwitchModelResult, error) {
 	backend := run.backend
-	postModelEffort := prevEffort
+	postModelEffort := normalizeACPEffortValue(prevEffort)
 	wantModelSend := modelChanged || p.ReasoningEffort == ""
 	if wantModelSend {
 		ctrl := formatACPSetConfigOptionPayload(reqID, sessionID, modelConfigID, upstreamModel)
@@ -250,21 +324,36 @@ func (s *Supervisor) switchModelACP(
 		if !ack.ok {
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
+		run.mu.Lock()
+		if modelGen <= run.committedModelGen {
+			curModel := run.model
+			run.mu.Unlock()
+			run.buf.Append("model_switch_superseded", map[string]any{
+				"request_id":      reqID,
+				"backend":         string(backend),
+				"requested_model": effectiveModel,
+				"active_model":    curModel,
+				"late":            false,
+			})
+			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-superseded: switch to %s superseded by active model %s", effectiveModel, curModel)
+		}
 		if ack.hasConfigOpts {
-			run.mu.Lock()
 			run.updateACPConfigOptionsLocked(ack.configOptions)
 			effortConfigID = run.acpEffortConfigID
-			run.mu.Unlock()
 		}
+		run.mu.Unlock()
 		postModelEffort = resolvePostModelACPEffort(ack, effortConfigID, prevEffort, modelChanged)
 	}
 
 	appliedEffort := postModelEffort
 	var unappliedEffort string
-	if p.ReasoningEffort != "" && p.ReasoningEffort != postModelEffort {
+	desiredEffort := normalizeACPEffortValue(p.ReasoningEffort)
+	wantEffortSend := p.ReasoningEffort != "" && (desiredEffort != postModelEffort || effortUnknown)
+	effReqID := reqID
+	if wantEffortSend {
 		run.mu.Lock()
 		run.switchSeq++
-		effReqID := fmt.Sprintf("sw-%d", run.switchSeq)
+		effReqID = fmt.Sprintf("sw-%d", run.switchSeq)
 		run.mu.Unlock()
 		effCtrl := formatACPSetConfigOptionPayload(effReqID, sessionID, effortConfigID, p.ReasoningEffort)
 		effMeta := &pendingSwitch{
@@ -276,23 +365,23 @@ func (s *Supervisor) switchModelACP(
 			prevModel:      effectiveModel,
 			effectiveModel: effectiveModel,
 			prevEffort:     postModelEffort,
-			nextEffort:     p.ReasoningEffort,
+			nextEffort:     desiredEffort,
 		}
 		effAck, effTimedOut, effErr := run.sendSwitchAndWait(effReqID, effCtrl, effMeta, wait)
 		if effErr != nil {
-			if modelChanged {
-				_, _ = commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, modelGen, effortGen)
+			if wantModelSend {
+				_, _ = commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, true, false, modelGen, effortGen)
 			}
 			return proto.AgentSwitchModelResult{}, effErr
 		}
 		if effTimedOut {
-			if modelChanged {
-				_, _ = commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, modelGen, effortGen-1)
+			if wantModelSend {
+				_, _ = commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, postModelEffort, p.ReasoningEffort, true, false, modelGen, effortGen-1)
 			}
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm effort %s within timeout", backend, effReqID)
 		}
 		if !effAck.ok {
-			if !modelChanged {
+			if !wantModelSend {
 				return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", effAck.errMsg)
 			}
 			unappliedEffort = p.ReasoningEffort
@@ -300,10 +389,13 @@ func (s *Supervisor) switchModelACP(
 			if effAck.hasConfigOpts {
 				run.mu.Lock()
 				run.updateACPConfigOptionsLocked(effAck.configOptions)
+				effortConfigID = run.acpEffortConfigID
 				run.mu.Unlock()
+				appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
+			} else {
+				appliedEffort = desiredEffort
 			}
-			appliedEffort = p.ReasoningEffort
 		}
 	}
-	return commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen)
+	return commitModelSwitch(run, p.RunID, effReqID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, wantModelSend, wantEffortSend, modelGen, effortGen)
 }

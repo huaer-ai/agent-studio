@@ -163,6 +163,10 @@ export async function switchSessionModel(principal, { session_id, backend, model
         store.audit(principal, 'session.switch_model', session_id, 'rejected', { run_id: active.id, backend: normBackend, model, message: msg });
         throw err;
       }
+      if (msg.includes('model-switch-superseded')) {
+        store.audit(principal, 'session.switch_model', session_id, 'superseded', { run_id: active.id, backend: normBackend, model, message: msg });
+        throw err;
+      }
       if (msg.includes('provider-switch-requires-restart')) {
         store.audit(principal, 'session.switch_model', session_id, 'fork_required', { run_id: active.id, reason: 'provider_changed', backend: normBackend, model });
         return { mode: 'fork_required', reason: 'provider_changed', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };

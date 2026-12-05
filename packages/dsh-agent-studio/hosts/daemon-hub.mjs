@@ -416,7 +416,7 @@ export class DaemonHub {
 function mergeHostTools(existingJson, probed, dockerRootless = false) {
   let base = {};
   try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeHostTools parse error:', err?.message ?? err); base = {}; }
-  const out = { ...base, reverse_ws: true, docker_rootless: dockerRootless === true };
+  const out = { ...base, reverse_ws: true, daemon_managed: true, docker_rootless: dockerRootless === true };
   if (probed && typeof probed === 'object') {
     for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
       if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {

@@ -159,7 +159,8 @@ function hostHasDaemon(daemons, hostId, liveClient) {
   if (!hostRow) return false;
   if (hostRow.daemon_sha256) return true;
   try {
-    return Boolean(JSON.parse(hostRow.tools_json ?? '{}')?.reverse_ws);
+    const tools = JSON.parse(hostRow.tools_json ?? '{}') ?? {};
+    return Boolean(tools.reverse_ws || tools.daemon_managed);
   } catch (err) {
     console.warn('hostHasDaemon tools_json parse warning:', err?.message ?? err);
     return true;
@@ -173,41 +174,50 @@ function hostHasDaemon(daemons, hostId, liveClient) {
  */
 export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator, daemons } = {}) {
   return async (principal, row) => {
-    const anchor = row?.anchor_path;
-    const candidateIds = new Set();
-    const liveList = typeof sessions?.list === 'function' ? sessions.list() : [];
-    for (const session of liveList) {
-      const cwd = workingDirectory?.get?.(session) ?? session?.header?.cwd;
-      if (pathWithinAnchor(cwd, anchor) && session?.id) candidateIds.add(session.id);
+    const coord = getCoordinator?.();
+    // F5: wait for any in-flight dispatchAgentRun that passed workspaces.get() before remove gated new dispatches to finish registering.
+    if (coord && typeof coord.drainPendingDispatches === 'function') {
+      await coord.drainPendingDispatches(row.workspace_id);
     }
-    if (row?.dsh_workspace_id) {
-      const entity = typeof workspaceRegistry?.get === 'function'
-        ? workspaceRegistry.get(row.dsh_workspace_id)
-        : (typeof workspaceRegistry?.list === 'function' ? workspaceRegistry.list().find(item => item?.id === row.dsh_workspace_id) : undefined);
-      for (const sid of entity?.sessionIds ?? []) candidateIds.add(sid);
-    }
-    if (router?.sessions) {
-      for (const [sid, entry] of router.sessions) {
-        if (entry?.anchor && pathWithinAnchor(entry.anchor, anchor)) candidateIds.add(sid);
+    const checkLocalOccupancy = async () => {
+      const anchor = row?.anchor_path;
+      const candidateIds = new Set();
+      const liveList = typeof sessions?.list === 'function' ? sessions.list() : [];
+      for (const session of liveList) {
+        const cwd = workingDirectory?.get?.(session) ?? session?.header?.cwd;
+        if (pathWithinAnchor(cwd, anchor) && session?.id) candidateIds.add(session.id);
       }
-    }
-    for (const sid of candidateIds) {
-      if (typeof querySessionActivity === 'function') {
-        const activity = await querySessionActivity(sid);
-        if (Array.isArray(activity) && activity.length > 0) {
-          return { reason: 'active-dsh-session', session_id: sid, activity: activity.map(a => a?.kind ?? 'active') };
+      if (row?.dsh_workspace_id) {
+        const entity = typeof workspaceRegistry?.get === 'function'
+          ? workspaceRegistry.get(row.dsh_workspace_id)
+          : (typeof workspaceRegistry?.list === 'function' ? workspaceRegistry.list().find(item => item?.id === row.dsh_workspace_id) : undefined);
+        for (const sid of entity?.sessionIds ?? []) candidateIds.add(sid);
+      }
+      if (router?.sessions) {
+        for (const [sid, entry] of router.sessions) {
+          if (entry?.anchor && pathWithinAnchor(entry.anchor, anchor)) candidateIds.add(sid);
         }
       }
-      if (agents?.get?.(sid)?.status === 'running') {
-        return { reason: 'active-dsh-agent', session_id: sid };
+      for (const sid of candidateIds) {
+        if (typeof querySessionActivity === 'function') {
+          const activity = await querySessionActivity(sid);
+          if (Array.isArray(activity) && activity.length > 0) {
+            return { reason: 'active-dsh-session', session_id: sid, activity: activity.map(a => a?.kind ?? 'active') };
+          }
+        }
+        if (agents?.get?.(sid)?.status === 'running') {
+          return { reason: 'active-dsh-agent', session_id: sid };
+        }
       }
-    }
-    const coord = getCoordinator?.();
-    if (coord && typeof coord.list === 'function') {
-      const activeRun = coord.list(principal, { environment_id: row.workspace_id }).find(r => r.state === RunState.running);
-      if (activeRun) return { reason: 'active-agent-run', run_id: activeRun.run_id };
-    }
-    // I11: query authoritative Go Host Daemon for surviving runs (even after central restart when coordinator Map is empty).
+      if (coord && typeof coord.list === 'function') {
+        const activeRun = coord.list(principal, { environment_id: row.workspace_id }).find(r => r.state === RunState.running);
+        if (activeRun) return { reason: 'active-agent-run', run_id: activeRun.run_id };
+      }
+      return null;
+    };
+    const localBefore = await checkLocalOccupancy();
+    if (localBefore) return localBefore;
+    // I11: query authoritative Go Host Daemon for surviving runs using read-only socket probe (never deploys/restarts daemon).
     const needDaemonCheck = daemons && (
       row.state === EnvironmentState.ready
       || row.state === EnvironmentState.creating
@@ -215,28 +225,47 @@ export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, 
     );
     if (needDaemonCheck) {
       let daemon = daemons.getClient?.(row.host_id);
+      let ephemeral = false;
       const daemonManaged = hostHasDaemon(daemons, row.host_id, daemon);
       const mustVerify = row.kind === EnvironmentKind.sandbox || (daemonManaged && row.state === EnvironmentState.ready) || Boolean(daemon);
-      if (!daemon && mustVerify && typeof daemons.ensureConnected === 'function') {
-        try {
-          daemon = await daemons.ensureConnected(row.host_id);
-        } catch (connErr) {
-          throw new StudioError('workspace-occupancy-unknown', `cannot verify active runs on host ${row.host_id}: ${connErr?.message ?? String(connErr)}`);
+      if (!daemon && mustVerify) {
+        if (typeof daemons.probeOccupancyClient === 'function') {
+          try {
+            const probed = await daemons.probeOccupancyClient(row.host_id);
+            daemon = probed?.client;
+            ephemeral = Boolean(probed?.ephemeral);
+          } catch (connErr) {
+            throw new StudioError('workspace-occupancy-unknown', `cannot verify active runs on host ${row.host_id}: ${connErr?.message ?? String(connErr)}`);
+          }
+        } else if (typeof daemons.ensureConnected === 'function') {
+          try {
+            daemon = await daemons.ensureConnected(row.host_id);
+          } catch (connErr) {
+            throw new StudioError('workspace-occupancy-unknown', `cannot verify active runs on host ${row.host_id}: ${connErr?.message ?? String(connErr)}`);
+          }
         }
       }
-      if (daemon && typeof daemon.listAgents === 'function') {
-        let listed;
-        try {
-          listed = await daemon.listAgents(row.workspace_id);
-        } catch (listErr) {
-          throw new StudioError('workspace-occupancy-unknown', `failed to query active runs on host ${row.host_id}: ${listErr?.message ?? String(listErr)}`);
+      try {
+        if (daemon && typeof daemon.listAgents === 'function') {
+          let listed;
+          try {
+            listed = await daemon.listAgents(row.workspace_id);
+          } catch (listErr) {
+            throw new StudioError('workspace-occupancy-unknown', `failed to query active runs on host ${row.host_id}: ${listErr?.message ?? String(listErr)}`);
+          }
+          const liveDaemonRun = (listed?.runs ?? []).find(r => r.state === RunState.running);
+          if (liveDaemonRun) return { reason: 'active-daemon-run', run_id: liveDaemonRun.run_id };
+        } else if (mustVerify) {
+          throw new StudioError('workspace-occupancy-unknown', `host daemon unavailable to verify occupancy for ${row.workspace_id}`);
         }
-        const liveDaemonRun = (listed?.runs ?? []).find(r => r.state === RunState.running);
-        if (liveDaemonRun) return { reason: 'active-daemon-run', run_id: liveDaemonRun.run_id };
-      } else if (mustVerify) {
-        throw new StudioError('workspace-occupancy-unknown', `host daemon unavailable to verify occupancy for ${row.workspace_id}`);
+      } finally {
+        if (ephemeral && typeof daemon?.close === 'function') daemon.close();
       }
     }
-    return null;
+    // Re-check local sessions & coordinator after async daemon RPC in case a session turn began while probing.
+    if (coord && typeof coord.drainPendingDispatches === 'function') {
+      await coord.drainPendingDispatches(row.workspace_id);
+    }
+    return checkLocalOccupancy();
   };
 }

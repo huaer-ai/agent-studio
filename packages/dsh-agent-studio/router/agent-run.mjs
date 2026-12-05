@@ -117,6 +117,16 @@ export class AgentRunCoordinator {
     this.controlOps = new Map();
     this.listeners = new Map();
     this.daemonHooked = new WeakSet();
+    this.pendingDispatches = new Map();
+  }
+
+  /** Wait for any in-flight dispatchAgentRun on this environment to finish registering in this.runs or fail (F5). */
+  async drainPendingDispatches(environment_id) {
+    while (true) {
+      const pending = this.pendingDispatches.get(environment_id);
+      if (!pending || pending.size === 0) return;
+      await Promise.allSettled([...pending]);
+    }
   }
 
   subscribe(run_id, listener) {
@@ -206,24 +216,42 @@ export class AgentRunCoordinator {
     requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
     requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
 
-    const resolved = await this.resolveEnv(principal, environment_id);
-    requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
-    if (model) this.checkModel(resolved.profileContent, normBackend, model);
-    this.#hookDaemon(resolved.daemon);
+    let releaseDispatch;
+    const dispatchGate = new Promise(resolve => { releaseDispatch = resolve; });
+    let envPending = this.pendingDispatches.get(environment_id);
+    if (!envPending) { envPending = new Set(); this.pendingDispatches.set(environment_id, envPending); }
+    envPending.add(dispatchGate);
+    const finishRegistration = () => {
+      if (!releaseDispatch) return;
+      const done = releaseDispatch;
+      releaseDispatch = null;
+      envPending.delete(dispatchGate);
+      if (envPending.size === 0) this.pendingDispatches.delete(environment_id);
+      done();
+    };
+    let resolved, run_id, run;
+    try {
+      resolved = await this.resolveEnv(principal, environment_id);
+      requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
+      if (model) this.checkModel(resolved.profileContent, normBackend, model);
+      this.#hookDaemon(resolved.daemon);
 
-    const run_id = `run-${randomUUID()}`;
-    const run = new AgentRun({
-      id: run_id,
-      environment_id,
-      session_id,
-      backend: normBackend,
-      model,
-      reasoning_effort,
-      native_session_id: native_session_id ?? '',
-    });
-    this.runs.set(run_id, run);
-    this.owners.set(run_id, principal);
-    this.dispatchOps.set(opKey, run_id);
+      run_id = `run-${randomUUID()}`;
+      run = new AgentRun({
+        id: run_id,
+        environment_id,
+        session_id,
+        backend: normBackend,
+        model,
+        reasoning_effort,
+        native_session_id: native_session_id ?? '',
+      });
+      this.runs.set(run_id, run);
+      this.owners.set(run_id, principal);
+      this.dispatchOps.set(opKey, run_id);
+    } finally {
+      finishRegistration();
+    }
 
     try {
       const started = await resolved.daemon.startAgent({
