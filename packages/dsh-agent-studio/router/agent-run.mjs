@@ -123,6 +123,7 @@ export class AgentRunCoordinator {
     this.runs = new Map();
     this.owners = new Map();
     this.dispatchOps = new Map();
+    this.inFlightDispatches = new Map();
     this.controlOps = new Map();
     this.listeners = new Map();
     this.daemonHooked = new WeakSet();
@@ -214,6 +215,9 @@ export class AgentRunCoordinator {
   }) {
     requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
     const opKey = `${principal}:${op_id}`;
+    if (this.inFlightDispatches.has(opKey)) {
+      return this.inFlightDispatches.get(opKey);
+    }
     if (this.dispatchOps.has(opKey)) {
       const existingId = this.dispatchOps.get(opKey);
       const existing = this.runs.get(existingId);
@@ -225,82 +229,95 @@ export class AgentRunCoordinator {
     requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
     requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
 
-    let releaseDispatch;
-    const dispatchGate = new Promise(resolve => { releaseDispatch = resolve; });
-    let envPending = this.pendingDispatches.get(environment_id);
-    if (!envPending) { envPending = new Set(); this.pendingDispatches.set(environment_id, envPending); }
-    envPending.add(dispatchGate);
-    const finishRegistration = () => {
-      if (!releaseDispatch) return;
-      const done = releaseDispatch;
-      releaseDispatch = null;
-      envPending.delete(dispatchGate);
-      if (envPending.size === 0) this.pendingDispatches.delete(environment_id);
-      done();
-    };
-    let resolved, run_id, run;
-    try {
-      resolved = await this.resolveEnv(principal, environment_id);
-      requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
-      if (model) this.checkModel(resolved.profileContent, normBackend, model);
-      this.#hookDaemon(resolved.daemon);
+    const inFlight = (async () => {
+      let releaseDispatch;
+      const dispatchGate = new Promise(resolve => { releaseDispatch = resolve; });
+      let envPending = this.pendingDispatches.get(environment_id);
+      if (!envPending) { envPending = new Set(); this.pendingDispatches.set(environment_id, envPending); }
+      envPending.add(dispatchGate);
+      const finishRegistration = () => {
+        if (!releaseDispatch) return;
+        const done = releaseDispatch;
+        releaseDispatch = null;
+        envPending.delete(dispatchGate);
+        if (envPending.size === 0) this.pendingDispatches.delete(environment_id);
+        done();
+      };
+      let resolved, run_id, run;
+      try {
+        resolved = await this.resolveEnv(principal, environment_id);
+        requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
+        if (model) this.checkModel(resolved.profileContent, normBackend, model);
+        this.#hookDaemon(resolved.daemon);
 
-      run_id = `run-${randomUUID()}`;
-      run = new AgentRun({
-        id: run_id,
-        environment_id,
-        session_id,
-        backend: normBackend,
-        model,
-        reasoning_effort,
-        native_session_id: native_session_id ?? '',
-      });
-      this.runs.set(run_id, run);
-      this.owners.set(run_id, principal);
-      this.dispatchOps.set(opKey, run_id);
-    } finally {
-      finishRegistration();
-    }
-
-    try {
-      const started = await resolved.daemon.startAgent({
-        run_id,
-        env_id: environment_id,
-        backend: normBackend,
-        workdir: resolved.workdir,
-        ...(resolved.container_id ? { container_id: resolved.container_id } : {}),
-        ...(argv ? { argv } : {}),
-        ...(prompt ? { prompt } : {}),
-        ...(model ? { model } : {}),
-        ...(reasoning_effort ? { reasoning_effort } : {}),
-        ...(native_session_id ? { native_session_id } : {}),
-        ...(env ? { env } : {}),
-      });
-      if (started && typeof started === 'object') {
-        const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
-        if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
-          if (typeof started.model === 'string' && started.model) run.model = started.model;
-          if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
-          else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
-          if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
-          if (startSeq > run.model_seq) run.model_seq = startSeq;
-        }
-        if (typeof started.native_session_id === 'string' && started.native_session_id) run.native_session_id = started.native_session_id;
+        run_id = `run-${randomUUID()}`;
+        run = new AgentRun({
+          id: run_id,
+          environment_id,
+          session_id,
+          backend: normBackend,
+          model,
+          reasoning_effort,
+          native_session_id: native_session_id ?? '',
+        });
+        this.runs.set(run_id, run);
+        this.owners.set(run_id, principal);
+        this.dispatchOps.set(opKey, run_id);
+      } finally {
+        finishRegistration();
       }
-      if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
-      const attached = await resolved.daemon.attachAgent(run_id, 0);
-      for (const ev of attached?.events ?? []) run.applyEvent(ev);
-      this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
-        environment_id, session_id, backend: normBackend, model,
-      });
-      return run.view();
-    } catch (error) {
-      run.error = error?.message ?? String(error);
-      run.transition(RunState.failed);
-      this.store.audit(principal, 'agent.dispatch', run_id, RunState.failed, {
-        environment_id, backend: normBackend, code: error?.code ?? 'dispatch-failed',
-      });
-      throw error instanceof StudioError ? error : new StudioError('dispatch-failed', error?.message ?? String(error));
+
+      try {
+        const started = await resolved.daemon.startAgent({
+          run_id,
+          env_id: environment_id,
+          backend: normBackend,
+          workdir: resolved.workdir,
+          ...(resolved.container_id ? { container_id: resolved.container_id } : {}),
+          ...(argv ? { argv } : {}),
+          ...(prompt ? { prompt } : {}),
+          ...(model ? { model } : {}),
+          ...(reasoning_effort ? { reasoning_effort } : {}),
+          ...(native_session_id ? { native_session_id } : {}),
+          ...(env ? { env } : {}),
+        });
+        if (started && typeof started === 'object') {
+          const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
+          if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
+            if (typeof started.model === 'string' && started.model) run.model = started.model;
+            if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
+            else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
+            if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
+            if (startSeq > run.model_seq) run.model_seq = startSeq;
+          }
+          if (typeof started.native_session_id === 'string' && started.native_session_id) run.native_session_id = started.native_session_id;
+        }
+        if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
+        const attached = await resolved.daemon.attachAgent(run_id, 0);
+        for (const ev of attached?.events ?? []) run.applyEvent(ev);
+        this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
+          environment_id, session_id, backend: normBackend, model,
+        });
+        return run.view();
+      } catch (error) {
+        const msg = error?.message ?? String(error);
+        const canceled = error?.code === 'run-canceled-during-startup' || msg.includes('run-canceled-during-startup');
+        const targetState = canceled ? RunState.interrupted : RunState.failed;
+        const errCode = canceled ? 'run-canceled-during-startup' : (error?.code ?? 'dispatch-failed');
+        run.error = msg;
+        if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
+        const auditState = run.state === RunState.interrupted ? RunState.interrupted : targetState;
+        this.store.audit(principal, 'agent.dispatch', run_id, auditState, {
+          environment_id, backend: normBackend, code: errCode,
+        });
+        throw error instanceof StudioError ? error : new StudioError(errCode, msg);
+      }
+    })();
+    this.inFlightDispatches.set(opKey, inFlight);
+    try {
+      return await inFlight;
+    } finally {
+      if (this.inFlightDispatches.get(opKey) === inFlight) this.inFlightDispatches.delete(opKey);
     }
   }
 
