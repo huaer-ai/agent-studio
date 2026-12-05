@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HostState, Store, now } from '../store.mjs';
 import { ProfileService } from './profile-service.mjs';
-import { normalizeContent } from './schema.mjs';
+import { normalizeContent, pluginAssetName } from './schema.mjs';
 
 function makeFixture(secretMap = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'as-profile-test-'));
@@ -218,7 +218,9 @@ describe('Profile schema plugin collision & source URL normalization (review #62
       { name: 'p-gh-web', source_kind: 'github', source: 'https://github.com/org/repo/tree/main' },
       { name: 'p-gl-web', source_kind: 'gitlab', source: 'https://gitlab.com/group/repo/-/tree/main' },
       { name: 'p-dot', source_kind: 'github', source: 'https://github.com/org/../repo.git' },
+      { name: 'p-pct', source_kind: 'github', source: 'https://github.com/org/%2e%2e/repo.git' },
       { name: 'p-host-conflict', source_kind: 'gitlab', host: 'gitlab.a.internal', source: 'https://gitlab.b.internal/org/repo.git' },
+      { name: 'p-port-conflict', source_kind: 'gitlab', host: 'gitlab.corp.internal:8443', source: 'https://gitlab.corp.internal/org/repo.git' },
       { name: 'p-repo-conflict', source_kind: 'github', repo: 'org/a', source: 'https://github.com/org/b.git' },
       { name: 'p-git-empty', source_kind: 'git' },
     ]) {
@@ -232,5 +234,84 @@ describe('Profile schema plugin collision & source URL normalization (review #62
       () => normalizeContent({ plugins: [{ name: 'p-cred', source_kind: 'github', source: 'https://user:pass@github.com/org/repo.git' }] }),
       err => err.code === 'secret-in-plain-value',
     );
+  });
+
+  it('allows distinct npm packages without checkout dir collision, normalizes :443, keeps Unicode folding aligned, and round-trips >300-char GitLab repos (review #6203550992)', () => {
+    // 1. npm plugins do not materialize checkout directories -> @acme/editor & acme_editor both allowed.
+    const npmNorm = normalizeContent({
+      plugins: [
+        { name: '@acme/editor', backend: 'opencode', source_kind: 'npm' },
+        { name: 'acme_editor', backend: 'opencode', source_kind: 'npm' },
+      ],
+    });
+    assert.deepEqual(npmNorm.plugins.map(p => p.name), ['@acme/editor', 'acme_editor']);
+
+    // 2. Default HTTPS port :443 matches identically across explicit host and source URL; :8443 preserved.
+    const p443 = normalizeContent({
+      plugins: [
+        { name: 'gl-443', source_kind: 'gitlab', host: 'gitlab.corp.internal:443', source: 'https://gitlab.corp.internal:443/group/sub/editor.git' },
+        { name: 'gl-8443', source_kind: 'gitlab', host: 'gitlab.corp.internal:8443', source: 'https://gitlab.corp.internal:8443/group/sub/other.git' },
+      ],
+    });
+    assert.equal(p443.plugins[0].host, 'gitlab.corp.internal');
+    assert.equal(p443.plugins[1].host, 'gitlab.corp.internal:8443');
+    assert.deepEqual(normalizeContent(p443), p443);
+
+    // 3. Unicode ASCII-only folding matches Go syncer.safeAssetName identically (İdea -> dea, idea -> idea).
+    assert.equal(pluginAssetName('İdea'), 'dea');
+    assert.equal(pluginAssetName('idea'), 'idea');
+    const uniOk = normalizeContent({
+      plugins: [
+        { name: 'İdea', source_kind: 'github', repo: 'org/repo-a' },
+        { name: 'idea', source_kind: 'github', repo: 'org/repo-b' },
+      ],
+    });
+    assert.equal(uniOk.plugins.length, 2);
+    assert.throws(
+      () => normalizeContent({
+        plugins: [
+          { name: 'İdea', source_kind: 'github', repo: 'org/repo-a' },
+          { name: 'dea', source_kind: 'github', repo: 'org/repo-b' },
+        ],
+      }),
+      err => err.code === 'invalid-profile' && err.message.includes('İdea') && err.message.includes('dea'),
+    );
+
+    // 4. Long (>300 char, <=512 char) multi-level GitLab source URL persists a repo that round-trips on update & export/import.
+    const longRepo = Array.from({ length: 10 }, (_, i) => `group-segment-${String(i).padStart(2, '0')}-aaaaaaaaaaaaaaa`).join('/');
+    assert.ok(longRepo.length > 310 && longRepo.length < 400);
+    const longSource = `https://gitlab.corp.internal/${longRepo}.git`;
+    assert.ok(longSource.length < 512);
+    const fx = makeFixture();
+    try {
+      const created = fx.profiles.create(fx.store.principal, {
+        name: 'long-gitlab',
+        content: {
+          plugins: [{ name: 'deep-gl', backend: 'opencode', source_kind: 'gitlab', source: longSource }],
+        },
+      });
+      assert.equal(created.content.plugins[0].repo, longRepo);
+      const updated = fx.profiles.update(fx.store.principal, created.profile_id, {
+        content: { ...created.content, env: { FOO: 'bar' } },
+      });
+      assert.equal(updated.content.plugins[0].repo, longRepo);
+      const exported = fx.profiles.exportDocument(fx.store.principal);
+      const preview = fx.profiles.import(fx.store.principal, exported, { dryRun: true });
+      assert.equal(preview.results[0].name, 'long-gitlab');
+      assert.equal(preview.results[0].action, 'unchanged');
+
+      // Re-importing into a brand-new central store MUST also succeed verbatim.
+      const fx2 = makeFixture();
+      try {
+        const imported = fx2.profiles.import(fx2.store.principal, exported);
+        assert.equal(imported.results[0].action, 'created');
+        const loaded = fx2.profiles.get(fx2.store.principal, imported.results[0].profile_id);
+        assert.equal(loaded.content.plugins[0].repo, longRepo);
+      } finally {
+        fx2.cleanup();
+      }
+    } finally {
+      fx.cleanup();
+    }
   });
 });

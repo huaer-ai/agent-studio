@@ -10,15 +10,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
 // Syncer owns the isolated read-only managed_config_dir on the host.
 type Syncer struct {
-	managedDir string
-	fetcher    Fetcher
-	euidFn     func() int
+	mu                sync.Mutex
+	managedDir        string
+	fetcher           Fetcher
+	euidFn            func() int
+	writePluginMetaFn func(path string, meta pluginCacheMeta) error
 }
 
 // New creates a Syncer rooted at managedDir.
@@ -118,17 +121,20 @@ type plannedPlugin struct {
 }
 
 func planPlugins(specs []proto.PluginSpec) ([]plannedPlugin, error) {
-	seenAssets := make(map[string]string, len(specs))
+	seenGitAssets := make(map[string]string, len(specs))
 	planned := make([]plannedPlugin, 0, len(specs))
 	for _, pl := range specs {
 		if strings.TrimSpace(pl.Name) == "" {
 			return nil, fmt.Errorf("plugin name cannot be empty")
 		}
 		assetName := safeAssetName(pl.Name)
-		if prev, dup := seenAssets[assetName]; dup {
-			return nil, fmt.Errorf("plugin-name-collision: plugins %q and %q map to the same managed directory %q", prev, pl.Name, assetName)
+		if isGitPluginSource(pl.SourceKind) {
+			// Only Git-backed plugins materialize checkout directories under managedDir/plugins/.
+			if prev, dup := seenGitAssets[assetName]; dup {
+				return nil, fmt.Errorf("plugin-name-collision: plugins %q and %q map to the same managed directory %q", prev, pl.Name, assetName)
+			}
+			seenGitAssets[assetName] = pl.Name
 		}
-		seenAssets[assetName] = pl.Name
 		host, repo, gitGateway, cloneURL, fetchHost, err := resolvePluginSpec(pl)
 		if err != nil {
 			return nil, err
@@ -166,6 +172,9 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	if err != nil {
 		return 0, nil, err
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	dirMode := s.effectiveDirMode()
 	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
@@ -218,7 +227,6 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	var warnings []string
-	pluginsDir := filepath.Join(s.managedDir, "plugins")
 	for _, pp := range planned {
 		pl := pp.spec
 		mp := MaterializedPlugin{
@@ -235,14 +243,6 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 			Config:      pl.Config,
 		}
 		if pp.enabled && s.fetcher != nil && pp.cloneURL != "" && !isSyntheticTestHost(pp.fetchHost) {
-			if err := os.MkdirAll(pluginsDir, dirMode); err != nil {
-				return 0, nil, err
-			}
-			if err := os.Chmod(pluginsDir, dirMode); err != nil {
-				return 0, nil, err
-			}
-			dest := filepath.Join(pluginsDir, pp.assetName)
-			metaPath := pluginMetaPath(s.managedDir, pp.assetName)
 			var token string
 			if resolveSecret != nil && pl.CredentialRef != "" {
 				token = resolveSecret(pl.CredentialRef)
@@ -265,32 +265,18 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 					fetcher = cp
 				}
 			}
-			if err := fetcher.SyncGit(ctx, dest, pp.cloneURL, pl.Ref, authHdr); err != nil {
-				if canReuseCachedPlugin(dest, metaPath, pl.SourceKind, pp.cloneURL, pl.Ref) {
-					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
-						warnings = append(warnings, fmt.Sprintf("plugin %s cache permission warning: %v", pl.Name, permErr))
-					} else {
-						mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
-						warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, err))
-					}
+			fetchErr, commitErr := s.stageAndPublishPlugin(ctx, fetcher, isGitFetcher, dirMode, pp, authHdr)
+			if commitErr != nil {
+				return 0, nil, commitErr
+			}
+			if fetchErr != nil {
+				if canReusePublishedPlugin(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode) {
+					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
+					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, fetchErr))
 				} else {
-					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, err))
+					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, fetchErr))
 				}
 			} else {
-				if !isGitFetcher {
-					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
-						return 0, nil, fmt.Errorf("normalize plugin %q permissions: %w", pl.Name, permErr)
-					}
-				}
-				meta := pluginCacheMeta{
-					Name:       pl.Name,
-					SourceKind: pl.SourceKind,
-					CloneURL:   pp.cloneURL,
-					Ref:        pl.Ref,
-				}
-				if metaErr := writeJSONAtomic(metaPath, meta); metaErr != nil {
-					return 0, nil, fmt.Errorf("write plugin %q cache metadata: %w", pl.Name, metaErr)
-				}
 				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 			}
 		}
@@ -298,10 +284,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	skillsDir := filepath.Join(s.managedDir, "skills")
-	if err := os.MkdirAll(skillsDir, dirMode); err != nil {
-		return 0, nil, err
-	}
-	if err := os.Chmod(skillsDir, dirMode); err != nil {
+	if err := ensureDirMode(skillsDir, dirMode); err != nil {
 		return 0, nil, err
 	}
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
@@ -323,22 +306,4 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 		return 0, nil, err
 	}
 	return len(manifest.Plugins), warnings, nil
-}
-
-func writeJSONAtomic(path string, value any) error {
-	raw, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o640); err != nil {
-		return err
-	}
-	// Explicitly chmod so restrictive umask (e.g. 0077) cannot strip group read in group-mapped mode.
-	if err := os.Chmod(tmp, 0o640); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
 }

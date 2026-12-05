@@ -3,7 +3,6 @@ package syncer
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -37,7 +36,7 @@ type GitFetcher struct {
 
 // SyncGit clones a shallow copy of cloneURL into a staging directory, strips .git metadata
 // (guaranteeing zero auth config or repo bloat in the read-only sandbox mount), normalizes
-// group-mapped permissions without following symlinks, and atomically swaps it into destDir.
+// group-mapped permissions without following symlinks, and swaps it into destDir.
 func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHeader string) error {
 	timeout := f.Timeout
 	if timeout <= 0 {
@@ -50,14 +49,11 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	if dirMode == 0 {
 		dirMode = managedDirMode()
 	}
-	pluginsDir := filepath.Dir(destDir)
-	if err := os.MkdirAll(pluginsDir, dirMode); err != nil {
+	parentDir := filepath.Dir(destDir)
+	if err := ensureDirMode(parentDir, dirMode); err != nil {
 		return err
 	}
-	if err := os.Chmod(pluginsDir, dirMode); err != nil {
-		return err
-	}
-	tmpRoot, err := os.MkdirTemp(pluginsDir, "."+filepath.Base(destDir)+".stage-*")
+	tmpRoot, err := os.MkdirTemp(parentDir, "."+filepath.Base(destDir)+".stage-*")
 	if err != nil {
 		return err
 	}
@@ -149,35 +145,30 @@ func normalizePluginTreePermissions(root string, dirMode os.FileMode) error {
 	})
 }
 
-type pluginCacheMeta struct {
-	Name       string `json:"name"`
-	SourceKind string `json:"source_kind"`
-	CloneURL   string `json:"clone_url"`
-	Ref        string `json:"ref"`
-}
-
-func pluginMetaPath(managedDir, assetName string) string {
-	return filepath.Join(managedDir, "plugins", assetName+".meta.json")
-}
-
-func canReuseCachedPlugin(destDir, metaPath, sourceKind, cloneURL, ref string) bool {
-	info, err := os.Lstat(destDir)
-	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
-		return false
-	}
-	raw, err := os.ReadFile(metaPath)
-	if err != nil {
-		return false
-	}
-	var meta pluginCacheMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		return false
-	}
-	return meta.SourceKind == sourceKind && meta.CloneURL == cloneURL && meta.Ref == ref
-}
-
 func isGitPluginSource(sourceKind string) bool {
 	return sourceKind == "github" || sourceKind == "gitlab" || sourceKind == "git"
+}
+
+func canonicalHttpsHost(raw string) (string, error) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return "", nil
+	}
+	if !gitHostRe.MatchString(lower) {
+		return "", fmt.Errorf("invalid git host %q", raw)
+	}
+	colon := strings.LastIndexByte(lower, ':')
+	if colon == -1 {
+		return lower, nil
+	}
+	port, err := strconv.Atoi(lower[colon+1:])
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("invalid port in git host %q", raw)
+	}
+	if port == 443 {
+		return lower[:colon], nil
+	}
+	return fmt.Sprintf("%s:%d", lower[:colon], port), nil
 }
 
 func normalizeGitRepoPath(raw, sourceKind string) (string, error) {
@@ -192,7 +183,7 @@ func normalizeGitRepoPath(raw, sourceKind string) (string, error) {
 		return "", fmt.Errorf("invalid repository path %q: expected owner/repo", raw)
 	}
 	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, " \t\r\n?#:\\@") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, " \t\r\n?#:\\@%") {
 			return "", fmt.Errorf("invalid repository path segment %q in %q", seg, raw)
 		}
 	}
@@ -224,9 +215,12 @@ func parseGitHubOrGitLabSourceURL(raw, sourceKind string) (string, string, error
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", "", fmt.Errorf("plugin source URL %q must not include query string or fragment", raw)
 	}
-	host := strings.TrimSuffix(strings.ToLower(u.Host), ":443")
-	if !gitHostRe.MatchString(host) {
-		return "", "", fmt.Errorf("invalid git host %q in plugin source URL", host)
+	if strings.Contains(u.RawPath, "%") || strings.Contains(trimmed, "%") {
+		return "", "", fmt.Errorf("plugin source URL %q must not contain percent-encoded path segments", raw)
+	}
+	host, hostErr := canonicalHttpsHost(u.Host)
+	if hostErr != nil || host == "" {
+		return "", "", fmt.Errorf("invalid git host %q in plugin source URL", u.Host)
 	}
 	repo, err := normalizeGitRepoPath(u.Path, sourceKind)
 	if err != nil {
@@ -236,12 +230,16 @@ func parseGitHubOrGitLabSourceURL(raw, sourceKind string) (string, string, error
 }
 
 func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, fetchHost string, err error) {
-	host = strings.ToLower(strings.TrimSpace(pl.Host))
-	if host != "" && !gitHostRe.MatchString(host) {
+	rawHost := strings.ToLower(strings.TrimSpace(pl.Host))
+	if rawHost != "" && !gitHostRe.MatchString(rawHost) {
 		return "", "", "", "", "", fmt.Errorf("plugin %q has invalid host %q", pl.Name, pl.Host)
 	}
 	switch pl.SourceKind {
 	case "github", "gitlab":
+		host, err = canonicalHttpsHost(rawHost)
+		if err != nil {
+			return "", "", "", "", "", fmt.Errorf("plugin %q: %w", pl.Name, err)
+		}
 		hasRepo := strings.TrimSpace(pl.Repo) != ""
 		hasSource := strings.TrimSpace(pl.Source) != ""
 		if !hasRepo && !hasSource {
@@ -288,9 +286,9 @@ func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, f
 			}
 			fetchHost = strings.ToLower(u.Hostname())
 		}
-		return host, strings.TrimSpace(pl.Repo), "", src, fetchHost, nil
+		return rawHost, strings.TrimSpace(pl.Repo), "", src, fetchHost, nil
 	default:
-		return host, strings.TrimSpace(pl.Repo), "", "", host, nil
+		return rawHost, strings.TrimSpace(pl.Repo), "", "", rawHost, nil
 	}
 }
 
@@ -305,9 +303,14 @@ func buildGitAuthHeader(sourceKind, token string) string {
 	return "Authorization: Basic " + cred
 }
 
+// safeAssetName maps any plugin name to a safe ASCII directory segment using locale- and
+// Unicode-case-table-independent ASCII folding (matching schema.mjs pluginAssetName identically).
 func safeAssetName(raw string) string {
 	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+	for _, r := range raw {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
 			b.WriteRune(r)
 		} else {

@@ -381,15 +381,3 @@ func sanitizeTOMLKey(s string) string {
 	}
 	return b.String()
 }
-
-func writeFileAtomic(path string, raw []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o640); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o640); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
-}

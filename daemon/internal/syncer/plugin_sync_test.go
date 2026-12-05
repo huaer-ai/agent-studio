@@ -75,41 +75,58 @@ func readOpencodePlugins(t *testing.T, managedDir string) []string {
 }
 
 // assertMappedGroupCanReadAndExec verifies every path component from managedDir down to target
-// grants traversal/read (and execute when wantExec is true) to a mapped non-root UID (10001)
-// sharing only the daemon's primary GID (mirroring rootful root-daemon container 10001:<egid>).
+// (including across relative symlinks into managedDir/plugin-store/...) grants traversal/read
+// (and execute when wantExec is true) to a mapped non-root UID (10001) sharing only the daemon's
+// primary GID (mirroring rootful root-daemon container 10001:<egid>).
 func assertMappedGroupCanReadAndExec(t *testing.T, managedDir, target string, wantExec bool) {
 	t.Helper()
-	rel, err := filepath.Rel(managedDir, target)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		t.Fatalf("target %q not under %q: %v", target, managedDir, err)
-	}
-	cur := managedDir
-	parts := strings.Split(rel, string(filepath.Separator))
-	for i, part := range append([]string{""}, parts...) {
-		if part != "" {
-			cur = filepath.Join(cur, part)
+	checkChain := func(root, leaf string) {
+		rel, err := filepath.Rel(root, leaf)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			t.Fatalf("target %q escapes managedDir %q: %v", leaf, root, err)
 		}
-		st, err := os.Lstat(cur)
-		if err != nil {
-			t.Fatalf("lstat %s: %v", cur, err)
-		}
-		perm := st.Mode().Perm()
-		if i < len(parts) {
-			if perm&0o050 != 0o050 {
-				t.Fatalf("dir %s mode %04o lacks group r-x required by 10001:<egid>", cur, perm)
+		cur := root
+		parts := strings.Split(rel, string(filepath.Separator))
+		for i, part := range append([]string{""}, parts...) {
+			if part != "" {
+				cur = filepath.Join(cur, part)
 			}
-			continue
-		}
-		if perm&0o040 == 0 {
-			t.Fatalf("file %s mode %04o lacks group read required by 10001:<egid>", cur, perm)
-		}
-		if wantExec && perm&0o010 == 0 {
-			t.Fatalf("executable %s mode %04o lost group execute bit", cur, perm)
-		}
-		if !wantExec && perm&0o111 != 0 {
-			t.Fatalf("non-executable %s mode %04o unexpectedly executable", cur, perm)
+			st, err := os.Lstat(cur)
+			if err != nil {
+				t.Fatalf("lstat %s: %v", cur, err)
+			}
+			if st.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			perm := st.Mode().Perm()
+			if i < len(parts) {
+				if perm&0o050 != 0o050 {
+					t.Fatalf("dir %s mode %04o lacks group r-x required by 10001:<egid>", cur, perm)
+				}
+				continue
+			}
+			if perm&0o040 == 0 {
+				t.Fatalf("file %s mode %04o lacks group read required by 10001:<egid>", cur, perm)
+			}
+			if wantExec && perm&0o010 == 0 {
+				t.Fatalf("executable %s mode %04o lost group execute bit", cur, perm)
+			}
+			if !wantExec && perm&0o111 != 0 {
+				t.Fatalf("non-executable %s mode %04o unexpectedly executable", cur, perm)
+			}
 		}
 	}
+	checkChain(managedDir, target)
+	resolvedManaged, err := filepath.EvalSymlinks(managedDir)
+	if err != nil {
+		t.Fatalf("eval symlinks for managedDir %s: %v", managedDir, err)
+	}
+	resolved, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		t.Fatalf("eval symlinks for %s: %v", target, err)
+	}
+	checkChain(resolvedManaged, resolved)
+
 	// When running as root, actually open & read the file as mapped UID 10001:<egid> (zero supplementary groups).
 	if os.Geteuid() == 0 {
 		cmd := exec.Command("/bin/sh", "-ec", `cat "$1" >/dev/null`, "sh", target)
@@ -126,8 +143,32 @@ func assertMappedGroupCanReadAndExec(t *testing.T, managedDir, target string, wa
 }
 
 func TestPluginSyncGroupPermissionsUnderStrictUmask0077AndNoSymlinkFollow(t *testing.T) {
-	tmp := t.TempDir()
-	outsideSecret := filepath.Join(tmp, "outside-secret.txt")
+	// Under root, place the test root directly in /tmp with 0755 traversal ONLY on the test
+	// ancestor (mirroring a container bind-mount root at /etc/agent-studio/managed) without
+	// relaxing any daemon-managed permissions.
+	var tmp string
+	if os.Geteuid() == 0 {
+		var err error
+		tmp, err = os.MkdirTemp("/tmp", "as-syncer-umask-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+		if err := os.Chmod(tmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		tmp = t.TempDir()
+	}
+
+	outsideDir := filepath.Join(tmp, "outside-private")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideSecret := filepath.Join(outsideDir, "outside-secret.txt")
 	if err := os.WriteFile(outsideSecret, []byte("private-host-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
