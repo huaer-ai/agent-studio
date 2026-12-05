@@ -231,7 +231,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	if protocol == protocolACP {
 		go s.monitor(run, stdout, stderr)
-		if hsErr := run.handshakeACP(p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), upstreamModel, strings.TrimSpace(p.ReasoningEffort), effectiveEffort, s.acpInitTimeout); hsErr != nil {
+		if hsErr := run.handshakeACP(s.managedDir, p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), upstreamModel, strings.TrimSpace(p.ReasoningEffort), effectiveEffort, s.acpInitTimeout); hsErr != nil {
 			s.abortFailedStart(run, p.RunID)
 			return proto.AgentRunSummary{}, hsErr
 		}

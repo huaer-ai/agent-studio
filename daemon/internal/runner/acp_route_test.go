@@ -163,3 +163,42 @@ done`
 		}
 	}
 }
+
+// TestAgyHandshakeNamespacedModelPreservesBoundProviderRoute covers review #6202232260 Item 2:
+// When session/new handshake returns namespaced upstream model "org/third" under bound provider "oaic",
+// handshake MUST resolve providerRoute="oaic" (never "org") so the very first hot SwitchModel("oaic/third") succeeds.
+func TestAgyHandshakeNamespacedModelPreservesBoundProviderRoute(t *testing.T) {
+	dir, managed := setupOrderingProfile(t)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	agyShim := `#!/bin/sh
+while IFS= read -r line; do
+  tmp=${line#*'"id":"'}; rid=${tmp%%'"'*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_hs","configOptions":[{"id":"model","category":"model","currentValue":"org/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"third"'*|*'"value":"third"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyShim), 0o755); err != nil {
+		t.Fatalf("write agyShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:29995", "tok-hs" })
+	sup.switchTimeout = 300 * time.Millisecond
+
+	startRes, err := sup.Start(proto.AgentStartParams{RunID: "run-hs-ns", EnvID: "ws-hs", Backend: proto.BackendAgy, Workdir: dir})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-hs-ns", Force: true}) }()
+	if startRes.Model != "org/third" {
+		t.Fatalf("expected handshake model org/third, got %+v", startRes)
+	}
+	if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-hs-ns", Model: "oaic/third"}); err != nil || sw.Model != "oaic/third" {
+		t.Fatalf("first same-provider SwitchModel(oaic/third) after handshake org/third must succeed without restart, got sw=%+v err=%v", sw, err)
+	}
+}

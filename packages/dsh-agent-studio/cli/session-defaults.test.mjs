@@ -102,4 +102,79 @@ describe('sessionDefaults same-run overlapping switch ordering (review #62020808
     const next2 = await runNextTurn('sess-same-ooo');
     assert.equal(next2.model, 'oaic/c', 'same-run out-of-order stale B after C must NOT overwrite C');
   });
+
+  it('keeps newer C unknown watcher alive when older B RPC settles late so C confirmation drives next-turn startAgent (review #6202232260)', async () => {
+    const listeners = new Set();
+    const dispatches = [];
+    let switchHandler = async () => { throw new Error('unexpected'); };
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent(params) {
+        dispatches.push(params);
+        return { run_id: params.run_id, backend: params.backend, model: params.model || 'oaic/a', reasoning_effort: params.reasoning_effort || '', last_seq: 1 };
+      },
+      async attachAgent(run_id) { return { run_id, events: [] }; },
+      async switchModel(args) { return switchHandler(args); },
+    };
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }) });
+    const sessionDefaults = new Map();
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner-1', sessionDefaults, resolveSessionEnv: () => ({ environment_id: 'ws-1' }) });
+    const runNextTurn = async sessionId => {
+      const idx = dispatches.length;
+      const done = (async () => {
+        for await (const _c of bridge.stream({ provider: 'studio:opencode', sessionId, model: 'oaic/a', messages: [{ role: 'user', content: 'next' }] })) { /* drain */ }
+      })();
+      while (dispatches.length <= idx) await new Promise(r => setTimeout(r, 5));
+      const d = dispatches[idx];
+      for (const fn of listeners) fn({ run_id: d.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      await done;
+      return d;
+    };
+
+    // Case A (exact review repro): A -> request B (live model_switched B seq=2, hold RPC) -> request C (unknown)
+    // -> deliver B RPC ok -> deliver model_switched(C, seq=3) -> exited(4) -> next turn MUST start C!
+    let relB, entB;
+    const gateB = new Promise(res => { relB = res; });
+    const enteredB = new Promise(r => { entB = r; });
+    const rA = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-bc-1', environment_id: 'ws-1', session_id: 'sess-bc-1', backend: AgentBackend.opencode, model: 'oaic/a' });
+    switchHandler = ({ model }) => {
+      if (model === 'oaic/b') { entB(); return gateB; }
+      return Promise.reject(new Error('model-switch-result-unknown: timeout c'));
+    };
+    const pB = switchSessionModel('owner-1', { session_id: 'sess-bc-1', backend: AgentBackend.opencode, model: 'oaic/b' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    await enteredB;
+    for (const fn of listeners) fn({ run_id: rA.run_id, seq: 2, kind: 'model_switched', data: { model: 'oaic/b', reasoning_effort: '' } });
+    const resC = await switchSessionModel('owner-1', { session_id: 'sess-bc-1', backend: AgentBackend.opencode, model: 'oaic/c' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(resC.mode, 'unknown');
+    // Now deliver B's delayed RPC success BEFORE C confirms!
+    relB({ run_id: rA.run_id, backend: 'opencode', model: 'oaic/b', reasoning_effort: '', seq: 2 });
+    assert.equal((await pB).mode, 'switched');
+    assert.equal(sessionDefaults.get('sess-bc-1')?.model, 'oaic/b', 'B may record as latest confirmed while C is still pending');
+    // Now C confirms at seq=3 and run exits at seq=4!
+    for (const fn of listeners) {
+      fn({ run_id: rA.run_id, seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: '' } });
+      fn({ run_id: rA.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    }
+    assert.equal(coordinator.get('owner-1', rA.run_id).model, 'oaic/c');
+    assert.equal((await runNextTurn('sess-bc-1')).model, 'oaic/c', 'late B RPC reply must NOT cancel newer C watcher');
+
+    // Case B (reverse arrival): C confirms seq=3 BEFORE late B RPC reply arrives -> B must NOT overwrite C back to B!
+    let relB2, entB2;
+    const gateB2 = new Promise(res => { relB2 = res; });
+    const enteredB2 = new Promise(r => { entB2 = r; });
+    const rB = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-bc-2', environment_id: 'ws-1', session_id: 'sess-bc-2', backend: AgentBackend.opencode, model: 'oaic/a' });
+    switchHandler = ({ model }) => {
+      if (model === 'oaic/b') { entB2(); return gateB2; }
+      return Promise.reject(new Error('model-switch-result-unknown: timeout c2'));
+    };
+    const pB2 = switchSessionModel('owner-1', { session_id: 'sess-bc-2', backend: AgentBackend.opencode, model: 'oaic/b' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    await enteredB2;
+    for (const fn of listeners) fn({ run_id: rB.run_id, seq: 2, kind: 'model_switched', data: { model: 'oaic/b', reasoning_effort: '' } });
+    assert.equal((await switchSessionModel('owner-1', { session_id: 'sess-bc-2', backend: AgentBackend.opencode, model: 'oaic/c' }, { coordinator, store: { audit() {} }, sessionDefaults })).mode, 'unknown');
+    for (const fn of listeners) fn({ run_id: rB.run_id, seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: '' } });
+    relB2({ run_id: rB.run_id, backend: 'opencode', model: 'oaic/b', reasoning_effort: '', seq: 2 });
+    await pB2;
+    for (const fn of listeners) fn({ run_id: rB.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    assert.equal((await runNextTurn('sess-bc-2')).model, 'oaic/c', 'late B RPC reply arriving after C seq=3 must NOT regress defaults to B');
+  });
 });

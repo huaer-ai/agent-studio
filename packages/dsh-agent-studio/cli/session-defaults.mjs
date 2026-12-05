@@ -66,25 +66,38 @@ function applyConfirmedDefault(sessionDefaults, sessionId, { backend, model, rea
   return true;
 }
 
-/** Record an explicit switch/configured/next_turn default if not superseded by a newer request ticket. */
+/**
+ * Record an explicit switch/configured/next_turn default if not superseded by a newer request ticket.
+ * Separates default-write authority from watcher cancellation: an older completed request (e.g. B, reqSeq=1)
+ * never cancels a newer pending `unknown` watcher/reconciler (e.g. C, reqSeq=2) and never overwrites a
+ * higher-seq confirmation already landed on the same run.
+ */
 export function recordExplicitSessionDefault(sessionDefaults, sessionId, { backend, model, reasoning_effort, run_id, seq = 0, requestSeq = 0 }) {
   if (!sessionDefaults) return false;
   const tracker = trackerFor(sessionDefaults, sessionId);
   const effectiveReqSeq = requestSeq > 0 ? requestSeq : ++tracker.nextReqSeq;
   if (effectiveReqSeq < tracker.lastAppliedReqSeq) return false;
-  if (tracker.watcher) {
+  if (tracker.watcher && effectiveReqSeq >= tracker.watcher.requestSeq) {
     const prev = tracker.watcher.unsub;
     tracker.watcher = null;
     prev();
   }
-  tracker.pending = null;
+  if (tracker.pending && effectiveReqSeq >= tracker.pending.requestSeq) {
+    tracker.pending = null;
+  }
   tracker.lastAppliedReqSeq = effectiveReqSeq;
+  const cur = sessionDefaults.get(sessionId);
+  const nextSeq = typeof seq === 'number' && seq > 0 ? seq : 0;
+  const newerPendingConfirmed = tracker.pending && tracker.pending.requestSeq > effectiveReqSeq
+    && cur?.run_id === tracker.pending.runId && cur.seq > 0 && (nextSeq === 0 || nextSeq < cur.seq);
+  const staleSameRun = run_id && cur?.run_id === run_id && cur.seq > 0 && nextSeq > 0 && nextSeq < cur.seq;
+  if (newerPendingConfirmed || staleSameRun) return true;
   sessionDefaults.set(sessionId, {
     backend,
     model,
     reasoning_effort: reasoning_effort || undefined,
     ...(run_id ? { run_id } : {}),
-    seq,
+    seq: nextSeq,
   });
   return true;
 }
@@ -203,7 +216,7 @@ export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal,
 
   if (!exitedDuringCall && typeof coordinator.subscribe === 'function') {
     selfUnsub = coordinator.subscribe(runId, applyLateEvent);
-    tracker.watcher = { runId, unsub: selfUnsub };
+    tracker.watcher = { runId, requestSeq, unsub: selfUnsub };
   }
   if (lateDuringCall) applyLateEvent(lateDuringCall.ev, lateDuringCall.runView);
   reconcileSessionDefault(sessionDefaults, coordinator, principal, sessionId);

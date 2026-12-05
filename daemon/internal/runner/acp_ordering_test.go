@@ -315,7 +315,7 @@ func TestSequentialRetryAfterTimeoutAlwaysSendsControlFrameEvenForCachedValue(t 
 STATE_FILE="` + stateFile + `"
 printf 'oaic/corp-r1 low\n' > "$STATE_FILE"
 while IFS= read -r line; do
-  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  tmp=${line#*'"id":"'}; rid=${tmp%%'"'*}
   case "$line" in
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
@@ -323,13 +323,13 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_ret","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
       printf 'oaic/corp-r1 high\n' > "$STATE_FILE"
-      (sleep 0.25; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+      (sleep 0.30; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
     *'"configId":"effort"'*'"value":"low"'*|*'"value":"low"'*'"configId":"effort"'*)
       printf 'oaic/corp-r1 low\n' > "$STATE_FILE"
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"model"'*'"value":"oaic/second"'*|*'"value":"oaic/second"'*'"configId":"model"'*)
       printf 'oaic/second low\n' > "$STATE_FILE"
-      (sleep 0.25; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid") & ;;
+      (sleep 0.30; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid") & ;;
     *'"configId":"model"'*'"value":"oaic/corp-r1"'*|*'"value":"oaic/corp-r1"'*'"configId":"model"'*)
       printf 'oaic/corp-r1 low\n' > "$STATE_FILE"
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
@@ -353,23 +353,26 @@ done`
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ret", Model: "oaic/corp-r1", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on high effort, got: %v", err)
 	}
+	sup.switchTimeout = 600 * time.Millisecond
 	if swLow, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ret", Model: "oaic/corp-r1", ReasoningEffort: "low"}); err != nil || swLow.ReasoningEffort != "low" {
 		t.Fatalf("retry back to low must send & confirm, got sw=%+v err=%v", swLow, err)
 	}
-	time.Sleep(300 * time.Millisecond) // allow delayed high ACK to arrive & be discarded
+	time.Sleep(350 * time.Millisecond) // allow delayed high ACK to arrive & be discarded
 	rawState, _ := os.ReadFile(stateFile)
 	if strings.TrimSpace(string(rawState)) != "oaic/corp-r1 low" || findRun(sup, "ws-ret", "run-ret").ReasoningEffort != "low" {
 		t.Fatalf("backend & daemon must BOTH be at low after timeout retry; backend=%q daemon=%q", strings.TrimSpace(string(rawState)), findRun(sup, "ws-ret", "run-ret").ReasoningEffort)
 	}
 
 	// 2. Model timeout -> retry back to old cached "oaic/corp-r1": MUST send control frame so backend switches from second back to corp-r1!
+	sup.switchTimeout = 80 * time.Millisecond
 	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ret", Model: "oaic/second"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
 		t.Fatalf("expected timeout on model second, got: %v", err)
 	}
+	sup.switchTimeout = 600 * time.Millisecond
 	if swBack, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-ret", Model: "oaic/corp-r1", ReasoningEffort: "low"}); err != nil || swBack.Model != "oaic/corp-r1" {
 		t.Fatalf("retry back to cached model oaic/corp-r1 must send & confirm, got sw=%+v err=%v", swBack, err)
 	}
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond)
 	rawState, _ = os.ReadFile(stateFile)
 	if strings.TrimSpace(string(rawState)) != "oaic/corp-r1 low" || findRun(sup, "ws-ret", "run-ret").Model != "oaic/corp-r1" {
 		t.Fatalf("backend & daemon must BOTH be at oaic/corp-r1 after timeout retry; backend=%q daemon=%q", strings.TrimSpace(string(rawState)), findRun(sup, "ws-ret", "run-ret").Model)

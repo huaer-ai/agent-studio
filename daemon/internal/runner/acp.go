@@ -46,20 +46,34 @@ func (r *ManagedProcess) updateACPConfigOptionsLocked(opts []acpConfigOption) {
 	}
 }
 
-func (r *ManagedProcess) applyACPModelFromAckLocked(ack switchAck) string {
+func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) string {
+	if curModel == "" {
+		return r.model
+	}
+	r.model = curModel
+	if managedDir != "" {
+		if resolvedRoute, _, _, _, err := selectModelRoute(managedDir, r.backend, curModel, ""); err == nil && resolvedRoute != "" {
+			r.providerRoute = resolvedRoute
+			return r.model
+		}
+		if r.providerRoute != "" || len(loadManagedModels(managedDir)) > 0 {
+			return r.model
+		}
+	}
+	if idx := strings.IndexByte(curModel, '/'); idx > 0 {
+		r.providerRoute = curModel[:idx]
+	}
+	return r.model
+}
+
+func (r *ManagedProcess) applyACPModelFromAckLocked(managedDir string, ack switchAck) string {
 	curModel := ack.currentModel
 	if curModel == "" && ack.hasConfigOpts {
 		if opt, ok := findACPConfigOption(ack.configOptions, r.acpModelConfigID, "model"); ok && opt.CurrentValue != "" {
 			curModel = opt.CurrentValue
 		}
 	}
-	if curModel != "" {
-		r.model = curModel
-		if idx := strings.IndexByte(curModel, '/'); idx > 0 {
-			r.providerRoute = curModel[:idx]
-		}
-	}
-	return r.model
+	return r.applyACPModelValueLocked(managedDir, curModel)
 }
 
 // sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request to an ACP process and waits for
@@ -109,20 +123,12 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 }
 
 // handshakeACP drives the mandatory ACP JSON-RPC 2.0 session establishment sequence:
-// 1. initialize (protocolVersion 1) — mandatory; failure aborts Start
-// 2. session/load (when explicitly resuming nativeSessionID; NEVER silently falls back to session/new)
-//    OR session/new (cwd + mcpServers: []) — mandatory; failure or missing sessionId aborts Start
-// 3. restore actual session model & effort from configOptions/currentModelId; if caller explicitly requested a
-//    different model, apply & confirm it before emitting started (abort Start on failure)
-// 4. optional session/set_config_option(configId: effortID, value: desiredEffort) when effort differs from actual.
-func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedModel, upstreamModel, requestedEffort, profileEffort string, timeout time.Duration) error {
+// initialize -> session/load|session/new -> optional model override -> optional effort override.
+func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, requestedModel, upstreamModel, requestedEffort, profileEffort string, timeout time.Duration) error {
 	if workdir == "" {
 		workdir = "."
 	}
-	initAck, _ := r.sendJSONRPCRequest("acp-init", "initialize", map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
-	}, timeout)
+	initAck, _ := r.sendJSONRPCRequest("acp-init", "initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}, timeout)
 	if !initAck.ok {
 		return fmt.Errorf("acp-initialize-failed: %s", initAck.errMsg)
 	}
@@ -130,11 +136,7 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 	var sessAck switchAck
 	var establishedID string
 	if requestedSessionID != "" {
-		sessAck, _ = r.sendJSONRPCRequest("acp-sess-load", "session/load", map[string]any{
-			"sessionId":  requestedSessionID,
-			"cwd":        workdir,
-			"mcpServers": []any{},
-		}, timeout)
+		sessAck, _ = r.sendJSONRPCRequest("acp-sess-load", "session/load", map[string]any{"sessionId": requestedSessionID, "cwd": workdir, "mcpServers": []any{}}, timeout)
 		if !sessAck.ok {
 			return fmt.Errorf("acp-session-resume-failed: %s", sessAck.errMsg)
 		}
@@ -143,10 +145,7 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 			establishedID = requestedSessionID
 		}
 	} else {
-		sessAck, _ = r.sendJSONRPCRequest("acp-sess-new", "session/new", map[string]any{
-			"cwd":        workdir,
-			"mcpServers": []any{},
-		}, timeout)
+		sessAck, _ = r.sendJSONRPCRequest("acp-sess-new", "session/new", map[string]any{"cwd": workdir, "mcpServers": []any{}}, timeout)
 		if !sessAck.ok {
 			return fmt.Errorf("acp-session-new-failed: %s", sessAck.errMsg)
 		}
@@ -168,7 +167,7 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 	if sessAck.hasConfigOpts {
 		r.updateACPConfigOptionsLocked(sessAck.configOptions)
 	}
-	curModel := r.applyACPModelFromAckLocked(sessAck)
+	curModel := r.applyACPModelFromAckLocked(managedDir, sessAck)
 	curEffort := resolvePostModelACPEffort(sessAck, r.acpEffortConfigID, "", false)
 	r.reasoningEffort = curEffort
 	modelConfigID := r.acpModelConfigID
@@ -176,7 +175,6 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 	effortConfigID := r.acpEffortConfigID
 	r.mu.Unlock()
 
-	// If caller explicitly asked for a specific model that differs from the loaded/new session's actual model, apply & confirm it before emitting started.
 	targetModel := upstreamModel
 	if targetModel == "" {
 		targetModel = requestedModel
@@ -201,12 +199,9 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 			r.updateACPConfigOptionsLocked(modAck.configOptions)
 		}
 		if modAck.currentModel == "" && (!modAck.hasConfigOpts || func() bool { _, ok := findACPConfigOption(modAck.configOptions, r.acpModelConfigID, "model"); return !ok }()) {
-			r.model = targetModel
-			if idx := strings.IndexByte(targetModel, '/'); idx > 0 {
-				r.providerRoute = targetModel[:idx]
-			}
+			r.applyACPModelValueLocked(managedDir, targetModel)
 		} else {
-			r.applyACPModelFromAckLocked(modAck)
+			r.applyACPModelFromAckLocked(managedDir, modAck)
 		}
 		effortConfigID = r.acpEffortConfigID
 		curEffort = resolvePostModelACPEffort(modAck, effortConfigID, curEffort, true)
