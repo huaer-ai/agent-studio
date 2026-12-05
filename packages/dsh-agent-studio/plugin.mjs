@@ -2,15 +2,16 @@
 // Pure dsh plugin (N4: 0 lines modifying dsh core), compatible with dsh-better-sidebar & ds-harness-remote.
 import { mkdirSync, chmodSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
+import { EnvironmentKind, EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
 import { HostProvider } from './providers/host-provider.mjs';
 import { WorkspaceProvider } from './providers/workspace-provider.mjs';
+import { createWorkspaceInUseCheck } from './providers/workspace-helpers.mjs';
 import { SessionRouter, routeWorkspaceFiles, routeHostSubprocess } from './router/session-router.mjs';
 import { routeAgentServices, routeWorkingDirectory, routeAgentEntryPoints, routeSessionRequests, routeToolCalls } from './router/agent-routing.mjs';
 import { routePresentation } from './router/presentation.mjs';
 import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
-import { installRemoteBackendAdapter } from './router/remote-adapter.mjs';
+import { installDshLlmBridge } from './cli/dsh-llm-bridge.mjs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
 import { DaemonHub } from './hosts/daemon-hub.mjs';
@@ -40,7 +41,9 @@ export async function apply(ctx, config = {}) {
   const root = config.root ?? process.env.AGENT_STUDIO_ROOT;
   const modules = config.modules ?? process.env.AGENT_STUDIO_SSH_MODULES;
   requireThat(typeof root === 'string' && root.startsWith('/'), 'studio-root-required', 'set config.root or AGENT_STUDIO_ROOT to an absolute directory');
-  requireThat(typeof modules === 'string' && modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to the node_modules holding the dsh SSH packages');
+  if (modules !== undefined) {
+    requireThat(typeof modules === 'string' && modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to an absolute path when using SSH fallback');
+  }
   privateDirectory(root);
   const anchorsRoot = join(root, 'anchors');
   privateDirectory(anchorsRoot);
@@ -112,23 +115,37 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { credentialProvider = undefined; });
   });
 
+  let coordinator;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
+    inUse: createWorkspaceInUseCheck({
+      sessions: ctx.sessions,
+      agents: ctx.agents,
+      workingDirectory: ctx.workingDirectory,
+      workspaceRegistry: ctx.workspaceRegistry,
+      router,
+      querySessionActivity: typeof ctx.waterfall === 'function'
+        ? sessionId => ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+        : undefined,
+      getCoordinator: () => coordinator,
+      daemons,
+    }),
   });
 
-  const coordinator = new AgentRunCoordinator({
+  coordinator = new AgentRunCoordinator({
     store,
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
     resolveEnv: async (principal, environment_id) => {
       const ws = workspaces.get(principal, environment_id);
       const daemon = daemons.getClient(ws.host_id) ?? await daemons.ensureConnected(ws.host_id);
-      const pid = profiles.assigned(ws.host_id);
+      const fresh = workspaces.get(principal, environment_id);
+      const pid = profiles.assigned(fresh.host_id);
       return {
-        workspace: ws,
+        workspace: fresh,
         daemon,
-        workdir: ws.kind === 'sandbox' ? '/workspace' : ws.remote_root,
-        container_id: ws.container_id ?? undefined,
+        workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
+        container_id: fresh.container_id ?? undefined,
         profileContent: pid ? profiles.get(principal, pid).content : undefined,
       };
     },
@@ -155,11 +172,14 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { skillPicker.dispose(); skillPicker = { dispose() {} }; });
   });
 
-  // Zero-fork remote LLM adapter covering external 4 Code Agent backends via Go Host Daemon (N4).
+  const sessionDefaults = new Map();
+
+  // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4).
   ctx.inject(['llm'], scope => {
-    const reg = installRemoteBackendAdapter(scope, {
+    const reg = installDshLlmBridge(scope, {
       coordinator,
       principal: store.principal,
+      sessionDefaults,
       modelsForBackend: backend => {
         const allowed = BACKEND_PROTOCOLS[backend] ?? [];
         const items = [];
@@ -168,7 +188,12 @@ export async function apply(ctx, config = {}) {
             if (!allowed.includes(spec.api)) continue;
             for (const m of spec.models ?? []) {
               const id = typeof m === 'string' ? m : m?.id;
-              if (id) items.push({ id: `${route}/${id}`, name: `${route}/${id}` });
+              if (id) items.push({
+                id: `${route}/${id}`,
+                name: `${route}/${id}`,
+                ...(typeof m === 'object' && m?.contextWindow ? { contextWindow: m.contextWindow } : {}),
+                ...(typeof m === 'object' && m?.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts } : {}),
+              });
             }
           }
         }
@@ -218,13 +243,15 @@ export async function apply(ctx, config = {}) {
     },
     files: anchor => transfers.for(anchor),
     git: anchor => git.for(anchor),
-    credentials: current => profiles.gitCredentials(current.workspace.host_id),
+    credentials: current => current.workspace.kind === EnvironmentKind.sandbox
+      ? profiles.gitHosts(current.workspace.host_id).map(host => ({ host }))
+      : profiles.gitCredentials(current.workspace.host_id),
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
   const dispatch = createRpcDispatcher({
-    ctx, store, hosts, workspaces, profiles, git, transfers,
-    daemons, daemonHub, bootstrap, coordinator, syncBoundHosts,
+    ctx, store, hosts, workspaces, router, profiles, git, transfers,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,

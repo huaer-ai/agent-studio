@@ -23,6 +23,7 @@ const fail=(code,message)=>{throw new StateError(code,message);};
 
 export const MANIFEST_FORMAT=1;
 const DATABASE='bindings.sqlite';
+const DAEMON_TOKENS='daemon-tokens.json';
 // Tables worth counting in the manifest, so a person can see what a backup holds without opening it.
 const COUNTED=['hosts','workspaces','environment_profiles','host_profiles','audit_events'];
 
@@ -75,8 +76,16 @@ export function backupState({state,out,clock=()=>new Date()}) {
     try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;}
     catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
+    let daemonTokensSha;
+    const srcTokens=join(state,DAEMON_TOKENS);
+    if(existsSync(srcTokens)) {
+      const dstTokens=join(out,DAEMON_TOKENS);
+      copyFileSync(srcTokens,dstTokens);
+      chmodSync(dstTokens,0o600);
+      daemonTokensSha=sha256(dstTokens);
+    }
     manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:snapshot.prepare('PRAGMA user_version').get().user_version,
-      database:DATABASE,sha256:sha256(target),rows:counts(snapshot),
+      database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
   } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
   finally {snapshot.close();}
@@ -95,6 +104,11 @@ export function verifyBackup(from) {
   const snapshot=join(from,DATABASE);
   if(!existsSync(snapshot)) fail('no-snapshot',`${DATABASE} is missing from the backup`);
   if(sha256(snapshot)!==manifest.sha256) fail('backup-tampered',`${DATABASE} does not match the checksum in the manifest`);
+  if(manifest.daemon_tokens_sha256) {
+    const tokenSnap=join(from,DAEMON_TOKENS);
+    if(!existsSync(tokenSnap)) fail('no-snapshot',`${DAEMON_TOKENS} is missing from the backup`);
+    if(sha256(tokenSnap)!==manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} does not match the checksum in the manifest`);
+  }
   const db=open(snapshot,{readOnly:true});
   try {
     let integrity,version;
@@ -125,7 +139,10 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
   const stamp=clock().toISOString().replace(/[:.]/g,'-');
   let previous;
-  const existing=['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)).filter(path=>existsSync(path));
+  const existing=[
+    ...['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
+    ...(manifest.daemon_tokens_sha256?[join(state,DAEMON_TOKENS)]:[]),
+  ].filter(path=>existsSync(path));
   if(existing.length>0) {
     previous=join(state,`previous-${stamp}`);
     mkdirSync(previous,{mode:0o700});
@@ -134,6 +151,11 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   const target=join(state,DATABASE);
   copyFileSync(join(resolve(from),DATABASE),target);
   chmodSync(target,0o600);
+  if(manifest.daemon_tokens_sha256) {
+    const tokenDst=join(state,DAEMON_TOKENS);
+    copyFileSync(join(resolve(from),DAEMON_TOKENS),tokenDst);
+    chmodSync(tokenDst,0o600);
+  }
   const anchors=[];
   for(const anchor of workspaces) {
     if(!existsSync(anchor)) {mkdirSync(anchor,{recursive:true,mode:0o700});chmodSync(anchor,0o700);anchors.push(anchor);}

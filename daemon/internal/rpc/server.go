@@ -127,7 +127,9 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		pluginsSynced, warnings, err := s.Syncer.Sync(p.ProfileID, p.Digest, p.Content)
+		pluginsSynced, warnings, err := s.Syncer.SyncWithSecrets(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+			return p.ResolvedSecrets[ref]
+		})
 		if err != nil {
 			return nil, internalErr(err)
 		}

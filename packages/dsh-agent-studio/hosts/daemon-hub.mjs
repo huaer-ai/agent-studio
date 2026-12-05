@@ -395,7 +395,7 @@ export class DaemonHub {
         ? info.arch
         : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
-      const mergedTools = mergeHostTools(row.tools_json, info.tools);
+      const mergedTools = mergeHostTools(row.tools_json, info.tools, info.docker?.rootless === true);
       this.store.db.prepare(
         'UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,updated_at=? WHERE host_id=?',
       ).run(arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
@@ -413,10 +413,10 @@ export class DaemonHub {
   }
 }
 
-function mergeHostTools(existingJson, probed) {
+function mergeHostTools(existingJson, probed, dockerRootless = false) {
   let base = {};
-  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch { base = {}; }
-  const out = { ...base, reverse_ws: true };
+  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeHostTools parse error:', err?.message ?? err); base = {}; }
+  const out = { ...base, reverse_ws: true, daemon_managed: true, docker_rootless: dockerRootless === true };
   if (probed && typeof probed === 'object') {
     for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
       if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {

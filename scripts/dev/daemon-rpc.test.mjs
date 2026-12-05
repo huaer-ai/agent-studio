@@ -119,7 +119,7 @@ test('Node DaemonClient ↔ real Go Host Daemon: Egress Gateway external secret 
     const script = [
       'echo \'{"event":"native_session","session_id":"oc-native-99"}\'',
       'echo \'{"event":"approval_request","approval_id":"ap-99","tool":"bash"}\'',
-      'while IFS= read -r line; do echo "rx:$line"; case "$line" in *FINISH*) exit 0;; esac; done',
+      'while IFS= read -r line; do echo "rx:$line"; case "$line" in *"session/set_config_option"*) rid=$(printf "%s" "$line" | sed -n \'s/.*"id":"\\([^"]*\\)".*/\\1/p\'); printf \'{"jsonrpc":"2.0","id":"%s","result":{}}\\n\' "$rid";; *FINISH*) exit 0;; esac; done',
     ].join('\n');
     const started = await client1.startAgent({
       run_id: 'run-i11',

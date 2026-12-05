@@ -61,7 +61,10 @@ export class HostProvider {
 
   onEvent(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   emit(event) { for (const listener of this.listeners) { try { listener(event); } catch (err) { console.warn('host event listener error', err?.message ?? err); } } }
-  localDigest() { return this.digest ??= localHelperDigest(this.modules); }
+  localDigest() {
+    requireThat(typeof this.modules === 'string' && this.modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to use SSH fallback transport');
+    return this.digest ??= localHelperDigest(this.modules);
+  }
 
   row(principal, host_id) {
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
@@ -202,7 +205,7 @@ export class HostProvider {
       const liveId = typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : row.identity;
       const changed = row.identity !== null && liveId !== null && row.identity !== liveId;
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-      const mergedTools = mergeDaemonTools(row.tools_json, info.tools);
+      const mergedTools = mergeDaemonTools(row.tools_json, info.tools, info.docker?.rootless === true);
       const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
       this.store.transaction(() => {
         this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
@@ -242,13 +245,13 @@ export class HostProvider {
    */
   async registerBootstrapped(principal, {
     name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256,
-    docker_ready = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
+    docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
   }) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
     const normalized = normalizeTags(tags);
-    const storedTools = { ...tools, reverse_ws: true };
+    const storedTools = { ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true };
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
     const at = now();
@@ -297,8 +300,11 @@ export class HostProvider {
       .get(principal, host_id, EnvironmentState.removed);
     requireThat(!live, 'host-has-workspaces', 'remove or move its workspaces first');
     await this.closeHost(host_id);
-    this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
-    this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
+    this.store.transaction(() => {
+      this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+      this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
+      this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
+    });
   }
 
   async browse(principal, host_id, { path, hidden = false } = {}) {
@@ -321,7 +327,7 @@ export class HostProvider {
     requireThat(!this.environments.has(key) && !this.opening.has(key), 'environment-already-open');
     const work = (async () => {
       const daemon = this.getDaemon(host_id);
-      if (isReverseWs(row)) {
+      if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
         const opened = openDaemonEnvironment({
           daemon, host_id, root, key, generation: row.generation, container_id,

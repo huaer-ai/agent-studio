@@ -22,16 +22,18 @@ const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode :
  * Persisted=false: runtime state is reconciled from Go Host Daemon via last_seq on reconnect.
  */
 export class AgentRun {
-  constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', native_session_id = '' }) {
+  constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', unapplied_reasoning_effort = '', native_session_id = '' }) {
     this.id = id;
     this.environment_id = environment_id;
     this.session_id = session_id;
     this.backend = normalizeBackend(backend);
     this.model = model;
     this.reasoning_effort = reasoning_effort;
+    this.unapplied_reasoning_effort = unapplied_reasoning_effort;
     this.native_session_id = native_session_id;
     this.state = RunState.running;
     this.last_seq = 0;
+    this.model_seq = 0;
     this.pending_approval_id = null;
     this.exit_code = null;
     this.error = null;
@@ -51,15 +53,29 @@ export class AgentRun {
   applyEvent(ev) {
     if (typeof ev?.seq === 'number' && ev.seq > this.last_seq) this.last_seq = ev.seq;
     const data = ev?.data ?? {};
-    if (ev?.kind === 'native_session' && typeof data.session_id === 'string' && data.session_id) {
+    const evSeq = typeof ev?.seq === 'number' ? ev.seq : 0;
+    const newerModel = evSeq > 0 ? evSeq >= this.model_seq : this.model_seq === 0;
+    if (ev?.kind === 'started') {
+      if (newerModel) {
+        if (typeof data.model === 'string' && data.model) this.model = data.model;
+        if (typeof data.reasoning_effort === 'string') this.reasoning_effort = data.reasoning_effort;
+        else if (typeof data.unapplied_reasoning_effort === 'string' && data.unapplied_reasoning_effort) this.reasoning_effort = '';
+        if (typeof data.unapplied_reasoning_effort === 'string') this.unapplied_reasoning_effort = data.unapplied_reasoning_effort;
+        if (evSeq > this.model_seq) this.model_seq = evSeq;
+      }
+    } else if (ev?.kind === 'native_session' && typeof data.session_id === 'string' && data.session_id) {
       this.native_session_id = data.session_id;
     } else if (ev?.kind === 'approval_request' && typeof data.approval_id === 'string' && data.approval_id) {
       this.pending_approval_id = data.approval_id;
     } else if (ev?.kind === 'approval_resolved' && data.approval_id === this.pending_approval_id) {
       this.pending_approval_id = null;
     } else if (ev?.kind === 'model_switched' && typeof data.model === 'string' && data.model) {
-      this.model = data.model;
-      if (typeof data.reasoning_effort === 'string') this.reasoning_effort = data.reasoning_effort;
+      if (newerModel) {
+        this.model = data.model;
+        if (typeof data.reasoning_effort === 'string') this.reasoning_effort = data.reasoning_effort;
+        this.unapplied_reasoning_effort = typeof data.unapplied_reasoning_effort === 'string' ? data.unapplied_reasoning_effort : '';
+        if (evSeq > this.model_seq) this.model_seq = evSeq;
+      }
     } else if (ev?.kind === 'exited') {
       this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
       const target = data.state === RunState.interrupted ? RunState.interrupted
@@ -77,6 +93,7 @@ export class AgentRun {
       backend: this.backend,
       model: this.model,
       reasoning_effort: this.reasoning_effort || undefined,
+      ...(this.unapplied_reasoning_effort ? { unapplied_reasoning_effort: this.unapplied_reasoning_effort } : {}),
       native_session_id: this.native_session_id || undefined,
       state: this.state,
       last_seq: this.last_seq,
@@ -109,6 +126,16 @@ export class AgentRunCoordinator {
     this.controlOps = new Map();
     this.listeners = new Map();
     this.daemonHooked = new WeakSet();
+    this.pendingDispatches = new Map();
+  }
+
+  /** Wait for any in-flight dispatchAgentRun on this environment to finish registering in this.runs or fail (F5). */
+  async drainPendingDispatches(environment_id) {
+    while (true) {
+      const pending = this.pendingDispatches.get(environment_id);
+      if (!pending || pending.size === 0) return;
+      await Promise.allSettled([...pending]);
+    }
   }
 
   subscribe(run_id, listener) {
@@ -198,24 +225,42 @@ export class AgentRunCoordinator {
     requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
     requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
 
-    const resolved = await this.resolveEnv(principal, environment_id);
-    requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
-    if (model) this.checkModel(resolved.profileContent, normBackend, model);
-    this.#hookDaemon(resolved.daemon);
+    let releaseDispatch;
+    const dispatchGate = new Promise(resolve => { releaseDispatch = resolve; });
+    let envPending = this.pendingDispatches.get(environment_id);
+    if (!envPending) { envPending = new Set(); this.pendingDispatches.set(environment_id, envPending); }
+    envPending.add(dispatchGate);
+    const finishRegistration = () => {
+      if (!releaseDispatch) return;
+      const done = releaseDispatch;
+      releaseDispatch = null;
+      envPending.delete(dispatchGate);
+      if (envPending.size === 0) this.pendingDispatches.delete(environment_id);
+      done();
+    };
+    let resolved, run_id, run;
+    try {
+      resolved = await this.resolveEnv(principal, environment_id);
+      requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
+      if (model) this.checkModel(resolved.profileContent, normBackend, model);
+      this.#hookDaemon(resolved.daemon);
 
-    const run_id = `run-${randomUUID()}`;
-    const run = new AgentRun({
-      id: run_id,
-      environment_id,
-      session_id,
-      backend: normBackend,
-      model,
-      reasoning_effort,
-      native_session_id: native_session_id ?? '',
-    });
-    this.runs.set(run_id, run);
-    this.owners.set(run_id, principal);
-    this.dispatchOps.set(opKey, run_id);
+      run_id = `run-${randomUUID()}`;
+      run = new AgentRun({
+        id: run_id,
+        environment_id,
+        session_id,
+        backend: normBackend,
+        model,
+        reasoning_effort,
+        native_session_id: native_session_id ?? '',
+      });
+      this.runs.set(run_id, run);
+      this.owners.set(run_id, principal);
+      this.dispatchOps.set(opKey, run_id);
+    } finally {
+      finishRegistration();
+    }
 
     try {
       const started = await resolved.daemon.startAgent({
@@ -231,6 +276,17 @@ export class AgentRunCoordinator {
         ...(native_session_id ? { native_session_id } : {}),
         ...(env ? { env } : {}),
       });
+      if (started && typeof started === 'object') {
+        const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
+        if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
+          if (typeof started.model === 'string' && started.model) run.model = started.model;
+          if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
+          else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
+          if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
+          if (startSeq > run.model_seq) run.model_seq = startSeq;
+        }
+        if (typeof started.native_session_id === 'string' && started.native_session_id) run.native_session_id = started.native_session_id;
+      }
       if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
       const attached = await resolved.daemon.attachAgent(run_id, 0);
       for (const ev of attached?.events ?? []) run.applyEvent(ev);
@@ -320,9 +376,26 @@ export class AgentRunCoordinator {
       model,
       ...(reasoning_effort ? { reasoning_effort } : {}),
     });
-    run.model = model;
-    if (reasoning_effort) run.reasoning_effort = reasoning_effort;
-    if (typeof sw?.seq === 'number' && sw.seq > run.last_seq) run.last_seq = sw.seq;
-    return { run: run.view(), seq: sw?.seq ?? run.last_seq };
+    const swSeq = typeof sw?.seq === 'number' ? sw.seq : 0;
+    if (swSeq > 0 ? swSeq >= run.model_seq : run.model_seq === 0) {
+      run.model = typeof sw?.model === 'string' && sw.model ? sw.model : model;
+      if (typeof sw?.reasoning_effort === 'string') {
+        run.reasoning_effort = sw.reasoning_effort;
+      } else if (typeof sw?.unapplied_reasoning_effort === 'string' && sw.unapplied_reasoning_effort) {
+        // Backend confirmed model only; keep prior applied reasoning_effort unchanged.
+      } else if (typeof sw?.backend === 'string') {
+        run.reasoning_effort = '';
+      } else if (reasoning_effort) {
+        run.reasoning_effort = reasoning_effort;
+      }
+      run.unapplied_reasoning_effort = typeof sw?.unapplied_reasoning_effort === 'string' ? sw.unapplied_reasoning_effort : '';
+      if (swSeq > run.model_seq) run.model_seq = swSeq;
+    }
+    if (swSeq > run.last_seq) run.last_seq = swSeq;
+    return {
+      run: run.view(),
+      seq: Math.max(swSeq, run.last_seq),
+      ...(run.unapplied_reasoning_effort ? { unapplied_reasoning_effort: run.unapplied_reasoning_effort } : {}),
+    };
   }
 }

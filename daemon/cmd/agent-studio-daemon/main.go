@@ -88,12 +88,13 @@ func main() {
 		_ = gw.Close(shutCtx)
 	}()
 
+	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
 	srv := &rpc.Server{
 		Gateway:    gw,
-		Syncer:     syncer.New(managedDir),
-		Sandbox:    sandbox.NewManager(managedDir, egressDir, stateDir, nil),
-		Supervisor: runner.NewSupervisor(),
-		Exec:       hostexec.NewManager(),
+		Syncer:     syncer.New(managedDir).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
+		Sandbox:    sb,
+		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost),
+		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
 		Uploads:    hostfs.NewUploadManager(),
 	}
 

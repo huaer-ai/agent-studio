@@ -13,11 +13,14 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
   const { useState, useEffect, useCallback, useRef } = React;
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone }) {
-    const state = workspace.connection?.state ?? 'disconnected', code = workspace.connection?.code;
-    const connected = state === 'connected';
+    const envState = workspace.state ?? 'ready';
+    const isEnvReady = envState === 'ready';
+    const state = isEnvReady ? (workspace.connection?.state ?? 'disconnected') : envState;
+    const code = isEnvReady ? workspace.connection?.code : workspace.error_code;
+    const connected = isEnvReady && state === 'connected';
     const key = name => `${name}:${workspace.workspace_id}`;
     const hint = t.hint[code] ?? (state === 'suspended' ? t.hint.suspended : null);
-    const why = connected || t.hint[code] ? undefined : t.explain[code];
+    const why = connected || t.hint[code] ? undefined : (t.explain[code] ?? t.errors[code]);
     const reconnect = {
       label: t.reconnect, testId: 'workspace-reconnect', disabled: busy === key('reconnect') || state === 'connecting',
       onClick: () => run(key('reconnect'), async () => { await call('workspace.reconnect', { workspace_id: workspace.workspace_id }); await onDone(); }),
@@ -27,13 +30,13 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace)) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id }); await onDone(); }); },
     };
     const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
-    return h('div', { className: 'as-card', 'data-tone': state === 'suspended' ? 'bad' : undefined, 'data-testid': 'workspace', 'data-workspace': workspace.name },
+    return h('div', { className: 'as-card', 'data-tone': (state === 'suspended' || state === 'failed') ? 'bad' : state === 'unknown' ? 'warn' : undefined, 'data-testid': 'workspace', 'data-workspace': workspace.name },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, workspace.name), h(Badge, { state, label: `${t.state[state] ?? state}${code ? ` (${code})` : ''}` }),
         h('span', { className: 'as-chip', title: workspace.kind === 'sandbox' ? t.sandboxModeHelp : t.hostModeHelp, 'data-testid': 'workspace-mode', 'data-tone': workspace.kind === 'sandbox' ? 'ok' : undefined }, workspace.kind === 'sandbox' ? t.sandboxMode : t.hostMode),
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
-          connected ? null : h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }),
+          isEnvReady && !connected ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: connected ? [reconnect, remove] : [remove] }))),
       hint || why ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,
@@ -63,7 +66,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         h(Button, { label: t.close, onClick: close, testId: 'picker-close' })));
   }
 
-  function PickByTag({ t, hosts, selected, onUse }) {
+  function PickByTag({ t, hosts, selected, requireDocker = false, onUse }) {
     const tags = [...new Set(hosts.filter(host => host.state === 'ready').flatMap(host => host.tags))].sort();
     const [choice, setChoice] = useState(null);
     const alive = useRef(true);
@@ -72,7 +75,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     const pick = async tag => {
       setChoice({ tag, loading: true });
       try {
-        const result = await call('host.select', { tags: [tag] });
+        const result = await call('host.select', { tags: [tag], ...(requireDocker ? { require_docker: true } : {}) });
         if (!alive.current) return;
         setChoice({ tag, result });
         if (result.chosen) onUse(result.chosen);
@@ -104,7 +107,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
 
   function AddWorkspace({ t, hosts, presetHost, run, busy, onDone, onClose, onOpened, go }) {
     const ready = hosts.filter(host => host.state === 'ready');
-    const [form, setForm] = useState({ host_id: presetHost ?? '', root: '', name: '', kind: 'host' });
+    const [form, setForm] = useState({ host_id: presetHost ?? '', root: '', name: '', kind: 'host', image: '' });
     const [picker, setPicker] = useState(null);
     const set = key => value => setForm(current => ({ ...current, [key]: value }));
     const selectedHost = ready.find(host => host.host_id === form.host_id) ?? ready[0];
@@ -127,8 +130,12 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       if (!canOpen) return;
       const name = form.name.trim();
       run('open', async () => {
-        await call('workspace.create', { host_id: hostId, root: form.root.trim(), name, ...(effectiveKind === 'sandbox' ? { kind: 'sandbox' } : {}) });
-        setForm({ host_id: hostId, root: '', name: '', kind: 'host' }); setPicker(null);
+        await call('workspace.create', {
+          host_id: hostId, root: form.root.trim(), name,
+          ...(effectiveKind === 'sandbox' ? { kind: 'sandbox' } : {}),
+          ...(effectiveKind === 'sandbox' && form.image.trim() ? { image: form.image.trim() } : {}),
+        });
+        setForm({ host_id: hostId, root: '', name: '', kind: 'host', image: '' }); setPicker(null);
         await onDone();
         onOpened?.(name);
         onClose();
@@ -142,7 +149,8 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         selectedHost?.docker_ready ? h(Field, { label: t.environmentKind }, h('select', { className: 'as-input', value: effectiveKind, onChange: event => set('kind')(event.target.value), 'data-testid': 'workspace-kind' },
           h('option', { value: 'host' }, t.kindHost),
           h('option', { value: 'sandbox' }, t.kindSandbox))) : null,
-        h(PickByTag, { t, hosts, selected: hostId, onUse: id => { set('host_id')(id); setPicker(null); } }),
+        effectiveKind === 'sandbox' ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest' })) : null,
+        h(PickByTag, { t, hosts, selected: hostId, requireDocker: effectiveKind === 'sandbox', onUse: id => { set('host_id')(id); setPicker(null); } }),
         h(Field, { label: t.root, wide: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
           h(TextInput, { value: form.root, onChange: set('root'), testId: 'workspace-root', placeholder: '/home/me/project', autoFocus: true }),
           h(Button, { label: t.browse, disabled: !hostId, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
@@ -178,8 +186,12 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     const withWorkspaces = data.hosts.filter(host => data.workspaces.some(workspace => workspace.host_id === host.host_id));
     const filterHosts = withWorkspaces.length > 1, filterText = data.workspaces.length > 8;
     const open = h(Button, { label: t.openDirectory, variant: 'primary', onClick: () => setAdding(true), testId: 'add-workspace-open' });
+    const reconcileBtn = !empty ? h(Button, {
+      label: busy === 'reconcile' ? t.reconciling : t.reconcile, small: true, disabled: busy === 'reconcile', testId: 'workspace-reconcile',
+      onClick: () => run('reconcile', async () => { await call('workspace.reconcile', {}); await load(); }),
+    }) : null;
     return h('div', { className: 'as-section' },
-      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, adding || empty ? null : open),
+      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
       opened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'flex-start' } },
         h('span', { className: 'as-grow' }, t.opened(opened)), h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
       !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
@@ -192,5 +204,77 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         : empty ? (adding ? null : h(Steps, { t, data, go, openForm: () => setAdding(true) }))
         : shown.length === 0 ? h('div', { className: 'as-muted' }, t.noMatches)
         : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load })));
+  };
+}
+
+export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  function RunRow({ t, entry, run, busy, onDone }) {
+    const [logs, setLogs] = useState(null);
+    const [model, setModel] = useState(entry.model ?? '');
+    const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
+    const active = entry.state === 'running';
+    const act = (tag, payload) => run(`${tag}:${entry.run_id}`, async () => {
+      await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, ...payload });
+      await onDone();
+    });
+    const toggleLogs = () => {
+      if (logs !== null) { setLogs(null); return; }
+      run(`attach:${entry.run_id}`, async () => {
+        const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: 0 });
+        setLogs(res.events ?? []);
+      });
+    };
+    const doSwitch = () => {
+      if (!model.trim()) return;
+      run(`switch:${entry.run_id}`, async () => {
+        await call('session.switch_model', {
+          session_id: entry.session_id, backend: entry.backend, model: model.trim(),
+          ...(effort.trim() ? { reasoning_effort: effort.trim() } : {}),
+        });
+        await onDone();
+      });
+    };
+    return h('div', { className: 'as-card', 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
+      h('div', { className: 'as-head' },
+        h('span', { className: 'as-title' }, `${entry.backend} · ${entry.model || 'default'}`),
+        h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
+        h('span', { className: 'as-chip' }, t.seqLabel(entry.last_seq ?? 0)),
+        h('span', { className: 'as-sub as-grow as-mono' }, `${entry.environment_id} / ${entry.session_id}`),
+        h('div', { className: 'as-actions' },
+          h(Button, { label: logs !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
+          active ? h(Button, { label: t.runInterrupt, small: true, disabled: busy === `interrupt:${entry.run_id}`, onClick: () => act('interrupt', { command: 'interrupt' }), testId: 'run-interrupt' }) : null)),
+      entry.pending_approval_id ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'run-approval' },
+        h('div', null, t.pendingApproval(entry.pending_approval_id)),
+        h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+          h(Button, { label: t.runApprove, small: true, variant: 'primary', onClick: () => act('approve', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'allow' }), testId: 'run-approve' }),
+          h(Button, { label: t.runDeny, small: true, onClick: () => act('deny', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'deny' }), testId: 'run-deny' }))) : null,
+      active ? h('div', { className: 'as-actions' },
+        h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, testId: 'run-model-input' })),
+        h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, testId: 'run-effort-input' })),
+        h(Button, { label: t.switchModel, small: true, disabled: !model.trim() || busy === `switch:${entry.run_id}`, onClick: doSwitch, testId: 'run-switch-model' })) : null,
+      logs !== null ? h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
+        logs.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—') : null);
+  }
+
+  return function RunsTab({ t, data, hostName, run, busy, load }) {
+    const runs = data.runs ?? [];
+    const gateways = Object.entries(data.egress ?? {});
+    return h('div', { className: 'as-section' },
+      h(SectionHead, { title: t.egressTitle, count: gateways.length }),
+      gateways.length === 0 ? h('div', { className: 'as-muted' }, t.noEgress)
+        : gateways.map(([hostId, st]) => h('div', { key: hostId, className: 'as-card', 'data-testid': 'egress-card' },
+          h('div', { className: 'as-head' },
+            h('span', { className: 'as-title' }, hostName(hostId) ?? hostId),
+            h(Badge, { state: st.listening ? 'connected' : 'suspended', label: st.listening ? t.state.connected : t.state.disconnected }),
+            h('span', { className: 'as-chip' }, t.egressRules(st.rules_count ?? 0)),
+            h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
+            h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
+            h('span', { className: 'as-sub as-grow as-mono' }, st.socket_path ?? '')))),
+      h(SectionHead, { title: t.runs, count: runs.length }),
+      runs.length === 0 ? h(Empty, { text: t.noRuns })
+        : runs.map(entry => h(RunRow, { key: entry.run_id, t, entry, run, busy, onDone: load })));
   };
 }

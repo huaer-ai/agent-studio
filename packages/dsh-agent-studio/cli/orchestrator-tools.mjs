@@ -2,6 +2,7 @@
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { allocateSwitchRequestSeq, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
@@ -56,21 +57,50 @@ export function validateBackendModel(profileContent, backend, model) {
   }
 }
 
+function resolveModelRoute(profileContent, backend, model) {
+  const providers = profileContent?.model_config?.providers ?? {};
+  const names = Object.keys(providers).sort();
+  if (names.length === 0) return '';
+  if (typeof model === 'string' && model.includes('/')) {
+    const slash = model.indexOf('/');
+    const route = model.slice(0, slash);
+    if (route && Object.hasOwn(providers, route)) return route;
+  }
+  if (typeof model === 'string' && model.length > 0) {
+    const allowed = BACKEND_PROTOCOLS[backend] ?? [];
+    for (const route of names) {
+      const prov = providers[route];
+      if (!allowed.includes(prov.api)) continue;
+      const listed = Array.isArray(prov.models)
+        ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
+        : [];
+      if (listed.includes(model)) return route;
+    }
+  }
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const bound = bindings[backend] ?? (backend === AgentBackend.claudeCode ? bindings.claude : undefined);
+  if ((!model || model.length === 0) && bound?.provider && Object.hasOwn(providers, bound.provider)) return bound.provider;
+  return '';
+}
+
 /**
  * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
- * - Same backend as active run -> hot-switch model/reasoning_effort on Go Host Daemon live.
- * - Different backend (e.g. claude-code -> codex/agy/opencode) -> refuse mutating state in place
- *   and return `{ mode: 'fork_required', ... }` so the session forks cleanly.
+ * - Same backend & same provider route -> hot-switch model/reasoning_effort on Go Host Daemon live.
+ * - Different backend OR different provider route (for CLIs whose endpoint is env-pinned at launch)
+ *   -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
  */
 export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort }, {
   coordinator,
   store,
   profileForSession = () => undefined,
+  sessionDefaults,
 }) {
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
   requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
+  reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
 
   const profileContent = await profileForSession(principal, session_id);
   validateBackendModel(profileContent, normBackend, model);
@@ -94,24 +124,91 @@ export async function switchSessionModel(principal, { session_id, backend, model
   }
 
   if (active) {
-    const switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
-    store.audit(principal, 'session.switch_model', session_id, 'switched', {
-      run_id: active.id,
-      backend: normBackend,
-      model,
-      reasoning_effort: reasoning_effort || undefined,
+    const prevRoute = resolveModelRoute(profileContent, normBackend, active.model);
+    const nextRoute = resolveModelRoute(profileContent, normBackend, model);
+    const providerChanged = normBackend !== AgentBackend.opencode && nextRoute !== '' && prevRoute !== '' && nextRoute !== prevRoute;
+    if (providerChanged) {
+      store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
+        run_id: active.id,
+        reason: 'provider_changed',
+        previous_provider: prevRoute,
+        next_provider: nextRoute,
+        backend: normBackend,
+        model,
+      });
+      return {
+        mode: 'fork_required',
+        reason: 'provider_changed',
+        session_id,
+        previous_backend: active.backend,
+        previous_model: active.model,
+        backend: normBackend,
+        model,
+        reasoning_effort: reasoning_effort || undefined,
+      };
+    }
+    const preModel = active.model;
+    const preEffort = active.reasoning_effort || undefined;
+    const preModelSeq = typeof active.model_seq === 'number' ? active.model_seq : 0;
+    let lateDuringCall = null;
+    let exitedDuringCall = false;
+    const preUnsub = (sessionDefaults && typeof coordinator.subscribe === 'function')
+      ? coordinator.subscribe(active.id, (ev, runView) => {
+          if (ev?.kind === 'model_switched') lateDuringCall = { ev, runView };
+          if (ev?.kind === 'exited') exitedDuringCall = true;
+        })
+      : () => {};
+    let switched;
+    try {
+      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+      preUnsub();
+    } catch (err) {
+      preUnsub();
+      const msg = String(err?.message ?? '');
+      if (msg.includes('model-switch-next-turn-only')) {
+        const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
+        recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, {
+          backend: normBackend, model, reasoning_effort: reasoning_effort || undefined,
+        });
+        store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        return { mode: 'next_turn', reason, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+      }
+      if (msg.includes('model-switch-result-unknown')) {
+        watchUnknownModelSwitch(sessionDefaults, coordinator, principal, session_id, {
+          runId: active.id, backend: normBackend, fallbackModel: model,
+          requestSeq, preModel, preEffort, preModelSeq, lateDuringCall, exitedDuringCall,
+        });
+        store.audit(principal, 'session.switch_model', session_id, 'unknown', { run_id: active.id, reason: 'confirmation_timeout', backend: normBackend, model, message: msg });
+        return { mode: 'unknown', reason: 'confirmation_timeout', session_id, run_id: active.id, current_model: active.model, requested_model: model, backend: normBackend, reasoning_effort: active.reasoning_effort || undefined };
+      }
+      if (msg.includes('model-switch-rejected')) {
+        store.audit(principal, 'session.switch_model', session_id, 'rejected', { run_id: active.id, backend: normBackend, model, message: msg });
+        throw err;
+      }
+      if (msg.includes('model-switch-superseded')) {
+        store.audit(principal, 'session.switch_model', session_id, 'superseded', { run_id: active.id, backend: normBackend, model, message: msg });
+        throw err;
+      }
+      if (msg.includes('provider-switch-requires-restart')) {
+        store.audit(principal, 'session.switch_model', session_id, 'fork_required', { run_id: active.id, reason: 'provider_changed', backend: normBackend, model });
+        return { mode: 'fork_required', reason: 'provider_changed', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+      }
+      throw err;
+    }
+    const hasRunSnapshot = Boolean(switched?.run);
+    const appliedModel = hasRunSnapshot && switched.run.model ? switched.run.model : model;
+    const appliedEffort = hasRunSnapshot ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
+    const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
+    const rawModelSeq = coordinator.runs instanceof Map ? (coordinator.runs.get(active.id)?.model_seq ?? 0) : 0;
+    recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, {
+      backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort,
+      run_id: active.id, seq: Math.max(switched.seq ?? 0, rawModelSeq),
     });
-    return {
-      mode: 'switched',
-      session_id,
-      run_id: active.id,
-      backend: normBackend,
-      model,
-      reasoning_effort: reasoning_effort || undefined,
-      seq: switched.seq,
-    };
+    store.audit(principal, 'session.switch_model', session_id, 'switched', { run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}) });
+    return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }
 
+  recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, requestSeq });
   store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
   return {
     mode: 'configured',
@@ -176,6 +273,39 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     method: 'workspace.list',
   },
   {
+    name: 'studio_workspace_create',
+    description: 'Create and register a host workspace or isolated Docker --network none sandbox environment in Agent Studio (returns workspace_id usable by studio_agent_dispatch).',
+    parameters: {
+      required: ['host_id', 'root', 'name'],
+      properties: {
+        host_id: { type: 'string' },
+        root: { type: 'string' },
+        name: { type: 'string' },
+        kind: { type: 'string', enum: ['host', 'sandbox'] },
+        image: { type: 'string' },
+      },
+    },
+    method: 'workspace.create',
+  },
+  {
+    name: 'studio_workspace_remove',
+    description: 'Remove an environment (host workspace or Docker sandbox) and persist a fail-closed tombstone.',
+    parameters: { required: ['workspace_id'], properties: { workspace_id: { type: 'string' } } },
+    method: 'workspace.remove',
+  },
+  {
+    name: 'studio_workspace_reconcile',
+    description: 'Reconcile unknown/failed environments against live Docker container labels and reconnect ready environments.',
+    parameters: { properties: { host_id: { type: 'string' } } },
+    method: 'workspace.reconcile',
+  },
+  {
+    name: 'studio_egress_status',
+    description: 'Inspect live container-external Egress Gateway UDS listener status and denied/proxied counters on a host.',
+    parameters: { required: ['host_id'], properties: { host_id: { type: 'string' } } },
+    method: 'egress.status',
+  },
+  {
     name: 'studio_profile_list',
     description: 'List unified single-version environment profiles (egress_rules, model_config, skills, mcp_servers, plugins, secrets refs — never secret values).',
     parameters: { properties: {} },
@@ -190,13 +320,13 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   {
     name: 'studio_profile_apply',
     description: 'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, GitHub/GitLab plugins, sandbox_spec) and immediately sync bound hosts.',
-    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object' } } },
+    parameters: { required: ['name', 'content'], properties: { name: { type: 'string' }, content: { type: 'object', additionalProperties: true } } },
     method: 'profile.apply',
   },
   {
     name: 'studio_host_assign_profile',
     description: 'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
-    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { type: ['string', 'null'] } } },
+    parameters: { required: ['host_id', 'profile_id'], properties: { host_id: { type: 'string' }, profile_id: { oneOf: [{ type: 'string' }, { type: 'null' }] } } },
     method: 'host.profile',
   },
   {

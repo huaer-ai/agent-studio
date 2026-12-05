@@ -2,8 +2,9 @@ package sandbox
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,23 +24,44 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) (string
 	return f.fn(args)
 }
 
+func parseGlobalFlags(args []string) (host, cfgDir, subcmd string) {
+	i := 0
+	for i < len(args) {
+		if args[i] == "-H" && i+1 < len(args) {
+			host = args[i+1]
+			i += 2
+			continue
+		}
+		if args[i] == "--config" && i+1 < len(args) {
+			cfgDir = args[i+1]
+			i += 2
+			continue
+		}
+		return host, cfgDir, args[i]
+	}
+	return host, cfgDir, ""
+}
+
 func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
 	dir := t.TempDir()
 	runner := &fakeRunner{
 		fn: func(args []string) (string, string, error) {
-			if args[0] == "info" {
+			_, _, sub := parseGlobalFlags(args)
+			switch sub {
+			case "context":
+				return "unix:///run/user/1000/docker.sock\n", "", nil
+			case "info":
 				return "29.4.3|[name=rootless]", "", nil
-			}
-			if args[0] == "run" {
+			case "run":
 				return "cid-abc123\n", "", nil
-			}
-			if args[0] == "inspect" {
+			case "inspect":
 				return "true|running\n", "", nil
-			}
-			if args[0] == "rm" {
+			case "rm":
 				return "cid-abc123\n", "", nil
+			default:
+				return "", "unknown", errors.New("unknown")
 			}
-			return "", "unknown", errors.New("unknown")
 		},
 	}
 
@@ -59,8 +81,19 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 		t.Fatalf("unexpected Create result: %+v", res)
 	}
 
-	runCall := runner.calls[1]
+	var runCall []string
+	for _, c := range runner.calls {
+		if _, _, sub := parseGlobalFlags(c[1:]); sub == "run" {
+			runCall = c
+		}
+	}
+	if len(runCall) == 0 {
+		t.Fatalf("expected docker run call, got %v", runner.calls)
+	}
 	joined := strings.Join(runCall, " ")
+	if !strings.Contains(joined, "-H unix:///run/user/1000/docker.sock") {
+		t.Fatalf("expected pinned rootless engine endpoint, got: %s", joined)
+	}
 	if !strings.Contains(joined, "--network none") {
 		t.Fatalf("expected mandatory --network none, got: %s", joined)
 	}
@@ -107,180 +140,6 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	}
 }
 
-func TestSandboxCreateRootfulAlignsHostIdentityAndFixesPermissions(t *testing.T) {
-	dir := t.TempDir()
-	managed := filepath.Join(dir, "managed")
-	egressDir := filepath.Join(dir, "egress")
-	stateRoot := filepath.Join(dir, "state")
-	existingState := filepath.Join(stateRoot, "sandboxes", "ws-rf", "agent-state")
-	// Pre-create with overly broad / wrong modes to verify explicit Chmod overrides umask and pre-existing perms.
-	for _, p := range []string{managed, egressDir, existingState} {
-		if err := os.MkdirAll(p, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	runner := &fakeRunner{
-		fn: func(args []string) (string, string, error) {
-			if args[0] == "info" {
-				return "29.4.3|[name=seccomp,profile=builtin]", "", nil
-			}
-			if args[0] == "run" {
-				return "cid-rootful\n", "", nil
-			}
-			return "", "unexpected", errors.New("unexpected")
-		},
-	}
-
-	mgr := NewManager(managed, egressDir, stateRoot, runner)
-	res, err := mgr.Create(context.Background(), proto.SandboxCreateParams{
-		EnvID:         "ws-rf",
-		WorkspaceRoot: "/srv/project",
-		Image:         "ghcr.io/org/agent-sandbox:latest",
-	})
-	if err != nil {
-		t.Fatalf("rootful Create failed: %v", err)
-	}
-	if res.Rootless {
-		t.Fatalf("expected rootless=false, got %+v", res)
-	}
-
-	wantUser, wantStateMode, wantSharedMode := bindIdentity(false, os.Geteuid(), os.Getegid())
-	runCall := runner.calls[1]
-	joined := strings.Join(runCall, " ")
-	if !strings.Contains(joined, "--user "+wantUser+" ") {
-		t.Fatalf("expected --user %s, got: %s", wantUser, joined)
-	}
-	if slices.Contains(runCall, "--read-only") {
-		t.Fatalf("rootful non-root container should not force --read-only: %s", joined)
-	}
-	if !strings.Contains(joined, "-e USER=agent") || !strings.Contains(joined, "-e LOGNAME=agent") {
-		t.Fatalf("expected USER/LOGNAME=agent env vars, got: %s", joined)
-	}
-
-	for path, want := range map[string]os.FileMode{
-		res.AgentStateDir: wantStateMode,
-		managed:           wantSharedMode,
-		egressDir:         wantSharedMode,
-	} {
-		st, err := os.Stat(path)
-		if err != nil || st.Mode().Perm() != want {
-			t.Fatalf("expected %s mode %o after Create, got %v (%v)", path, want, st, err)
-		}
-	}
-
-	identityDir := filepath.Join(filepath.Dir(res.AgentStateDir), "identity")
-	passwdBytes, err := os.ReadFile(filepath.Join(identityDir, "passwd"))
-	if err != nil {
-		t.Fatalf("read synthesized passwd failed: %v", err)
-	}
-	wantUID, wantGID, _ := parseContainerUser(wantUser, false)
-	wantLine := fmt.Sprintf("agent:x:%d:%d:", wantUID, wantGID)
-	if !strings.Contains(string(passwdBytes), wantLine) {
-		t.Fatalf("synthesized passwd missing %q:\n%s", wantLine, string(passwdBytes))
-	}
-}
-
-func TestIdentityFilesRebuildAfterInterruptedWrite(t *testing.T) {
-	dir := t.TempDir()
-	if err := writeContainerIdentityFiles(dir, 1001, 1002); err != nil {
-		t.Fatal(err)
-	}
-	// An older daemon stopped after chmod but before rename. Rebuilding must
-	// not reopen those files, even if the daemon has permission to do so.
-	for _, name := range []string{"passwd.tmp", "group.tmp"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("interrupted"), 0o444); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writeContainerIdentityFiles(dir, 2001, 2002); err != nil {
-		t.Fatal(err)
-	}
-	for name, want := range map[string]string{"passwd": "agent:x:2001:2002:", "group": "agent:x:2002:"} {
-		path := filepath.Join(dir, name)
-		body, err := os.ReadFile(path)
-		if err != nil || !strings.Contains(string(body), want) {
-			t.Fatalf("rebuilt %s: want %q in %q, err=%v", name, want, body, err)
-		}
-		st, err := os.Stat(path)
-		if err != nil || st.Mode().Perm() != 0o444 {
-			t.Fatalf("rebuilt %s: want mode 0444, got %v, err=%v", name, st, err)
-		}
-		stale, err := os.ReadFile(path + ".tmp")
-		if err != nil || string(stale) != "interrupted" {
-			t.Fatalf("rebuild touched preexisting %s.tmp: got %q, err=%v", name, stale, err)
-		}
-	}
-}
-
-func TestIdentityFilesCleanUpAfterRenameFailure(t *testing.T) {
-	dir := t.TempDir()
-	// A directory cannot be replaced by a regular file, even when running as root.
-	for _, name := range []string{"passwd", "group"} {
-		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writeContainerIdentityFiles(dir, 1001, 1002); err == nil {
-		t.Fatal("expected rename to fail")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("expected only original directories after failed rename, got %v, err=%v", entries, err)
-	}
-}
-
-func TestBindIdentityMapping(t *testing.T) {
-	for _, tc := range []struct {
-		rootless   bool
-		uid, gid   int
-		user       string
-		stateMode  os.FileMode
-		sharedMode os.FileMode
-	}{
-		{false, 1234, 2345, "1234:2345", 0o700, 0o700},
-		{false, 0, 0, "10001:0", 0o770, 0o750},
-		{true, 1234, 2345, "0:0", 0o700, 0o700},
-	} {
-		user, stateMode, sharedMode := bindIdentity(tc.rootless, tc.uid, tc.gid)
-		if user != tc.user || stateMode != tc.stateMode || sharedMode != tc.sharedMode {
-			t.Errorf("bindIdentity(%t, %d, %d) = (%s, %o, %o); want (%s, %o, %o)",
-				tc.rootless, tc.uid, tc.gid, user, stateMode, sharedMode, tc.user, tc.stateMode, tc.sharedMode)
-		}
-	}
-}
-
-func TestBuildCreateArgsValidatesUserParameter(t *testing.T) {
-	mgr := NewManager("/tmp/m", "/tmp/e", "/tmp/s", nil)
-	base := proto.SandboxCreateParams{EnvID: "ws-u", WorkspaceRoot: "/srv/proj", Image: "img:1"}
-
-	for _, tc := range []struct {
-		user     string
-		rootless bool
-		wantOK   bool
-	}{
-		{"", false, false},
-		{"root", false, false},
-		{"agent", false, false},
-		{"1000", false, false},
-		{"-1:1000", false, false},
-		{"0:0", false, false},
-		{"0:1000", false, false},
-		{"0:1000", true, false},
-		{"1000:1000", false, true},
-		{"10001:0", false, true},
-		{"0:0", true, true},
-	} {
-		_, err := mgr.BuildCreateArgs(base, "/tmp/s/sandboxes/ws-u/agent-state", tc.user, tc.rootless)
-		if (err == nil) != tc.wantOK {
-			t.Errorf("BuildCreateArgs(user=%q, rootless=%t) err=%v; wantOK=%t", tc.user, tc.rootless, err, tc.wantOK)
-		}
-	}
-}
-
 func TestSandboxInspectDetectsExternallyDestroyedContainer(t *testing.T) {
 	runner := &fakeRunner{
 		fn: func(args []string) (string, string, error) {
@@ -298,9 +157,10 @@ func TestSandboxInspectDetectsExternallyDestroyedContainer(t *testing.T) {
 }
 
 func TestSandboxListParsesManagedContainerLabels(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
 	runner := &fakeRunner{
 		fn: func(args []string) (string, string, error) {
-			if args[0] == "ps" {
+			if _, _, sub := parseGlobalFlags(args); sub == "ps" {
 				return "cid-1|ws-alpha|running\ncid-2|ws-beta|exited\n", "", nil
 			}
 			return "", "unexpected", errors.New("unexpected")
@@ -316,5 +176,194 @@ func TestSandboxListParsesManagedContainerLabels(t *testing.T) {
 	}
 	if res.Containers[0].EnvID != "ws-alpha" || !res.Containers[0].Running || res.Containers[1].EnvID != "ws-beta" || res.Containers[1].Running {
 		t.Fatalf("unexpected containers parsed: %+v", res.Containers)
+	}
+}
+
+func TestSandboxRejectsWorkspaceVolumeFailClosed(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+	dir := t.TempDir()
+	runner := &fakeRunner{
+		fn: func(args []string) (string, string, error) {
+			if _, _, sub := parseGlobalFlags(args); sub == "info" {
+				return "29.4.3|[name=rootless]", "", nil
+			}
+			t.Fatalf("unexpected docker call after workspace_volume rejection: %v", args)
+			return "", "", errors.New("unexpected")
+		},
+	}
+	mgr := NewManager(dir+"/managed", dir+"/egress", dir+"/state", runner)
+	_, err := mgr.Create(context.Background(), proto.SandboxCreateParams{
+		EnvID:           "ws-vol",
+		WorkspaceRoot:   "/srv/project",
+		WorkspaceVolume: "studio-vol-1",
+		Image:           "ghcr.io/org/agent-sandbox:latest",
+	})
+	if err == nil || !strings.Contains(err.Error(), "unsupported-workspace-volume") {
+		t.Fatalf("expected unsupported-workspace-volume error, got: %v", err)
+	}
+}
+
+func TestSandboxLabelsAndEphemeralRegistryAuthPreservesHostConfigAndPinnedEngine(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
+	const rootlessEndpoint = "unix:///run/user/1000/docker.sock"
+	dir := t.TempDir()
+	hostDockerCfgDir := filepath.Join(dir, "host-docker-config")
+	if err := os.MkdirAll(hostDockerCfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir host docker config: %v", err)
+	}
+	hostCfgPath := filepath.Join(hostDockerCfgDir, "config.json")
+	originalHostCfg := `{"auths":{"registry.corp.internal:443":{"auth":"b3JpZ2luYWw6YWNjb3VudA=="}},"credsStore":"secretservice","currentContext":"rootless"}`
+	if err := os.WriteFile(hostCfgPath, []byte(originalHostCfg), 0o600); err != nil {
+		t.Fatalf("write host docker config: %v", err)
+	}
+	t.Setenv("DOCKER_CONFIG", hostDockerCfgDir)
+
+	var seenCfgDirs []string
+	var seenRunCalls [][]string
+	failRun := false
+	runner := &fakeRunner{
+		fn: func(args []string) (string, string, error) {
+			host, cfgDir, sub := parseGlobalFlags(args)
+			if sub == "context" {
+				if cfgDir != "" {
+					t.Fatalf("context inspect must use host config, not ephemeral --config: %v", args)
+				}
+				return rootlessEndpoint + "\n", "", nil
+			}
+			if host != rootlessEndpoint {
+				t.Fatalf("expected every docker command (%s) to pin -H %s, got args=%v", sub, rootlessEndpoint, args)
+			}
+			if sub == "info" {
+				return "29.4.3|[name=rootless]", "", nil
+			}
+			if sub == "login" || slices.Contains(args, "login") {
+				t.Fatalf("must NOT invoke persistent docker login: %v", args)
+			}
+			if sub == "run" {
+				if cfgDir == "" || cfgDir == hostDockerCfgDir {
+					t.Fatalf("expected isolated ephemeral --config dir, got %q", cfgDir)
+				}
+				seenCfgDirs = append(seenCfgDirs, cfgDir)
+				seenRunCalls = append(seenRunCalls, append([]string{"docker"}, args...))
+				raw, err := os.ReadFile(filepath.Join(cfgDir, "config.json"))
+				if err != nil {
+					t.Fatalf("read ephemeral config.json during docker run: %v", err)
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal(raw, &parsed); err != nil {
+					t.Fatalf("unmarshal ephemeral config.json: %v", err)
+				}
+				if _, hasStore := parsed["credsStore"]; hasStore {
+					t.Fatalf("ephemeral config must not set credsStore: %s", string(raw))
+				}
+				wantAuth := base64.StdEncoding.EncodeToString([]byte("bot:secret-reg-password"))
+				auths, _ := parsed["auths"].(map[string]any)
+				entry, _ := auths["registry.corp.internal:443"].(map[string]any)
+				if entry["auth"] != wantAuth {
+					t.Fatalf("expected exact non-Hub lookup key registry.corp.internal:443 in ephemeral auths: %s", string(raw))
+				}
+				if failRun {
+					return "", "pull access denied", errors.New("exit 125")
+				}
+				return "cid-priv\n", "", nil
+			}
+			if sub == "ps" {
+				return "cid-priv|ws-priv|running|owner-1|3\n", "", nil
+			}
+			if sub == "inspect" {
+				return "true|running\n", "", nil
+			}
+			if sub == "rm" {
+				return "cid-priv\n", "", nil
+			}
+			return "", "unexpected", errors.New("unexpected")
+		},
+	}
+
+	mgr := NewManager(dir+"/managed", dir+"/egress", dir+"/state", runner)
+	params := proto.SandboxCreateParams{
+		EnvID:         "ws-priv",
+		Owner:         "owner-1",
+		Generation:    3,
+		WorkspaceRoot: "/srv/project",
+		Image:         "registry.corp.internal:443/team/sandbox:v1",
+		RegistryAuth:  &proto.RegistryAuth{Server: "registry.corp.internal:443", Username: "bot", Password: "secret-reg-password"},
+	}
+
+	// 1. Success path: pinned rootless endpoint + ephemeral config removed + host config untouched.
+	res, err := mgr.Create(context.Background(), params)
+	if err != nil || !res.Rootless {
+		t.Fatalf("Create failed: res=%+v err=%v", res, err)
+	}
+	runJoined := strings.Join(seenRunCalls[0], " ")
+	if !strings.Contains(runJoined, "agent-studio.owner=owner-1") || !strings.Contains(runJoined, "agent-studio.generation=3") || !strings.Contains(runJoined, "/srv/project:/workspace:rw") {
+		t.Fatalf("missing owner/generation labels or bind mount: %s", runJoined)
+	}
+	if strings.Contains(runJoined, "secret-reg-password") {
+		t.Fatalf("registry password must NEVER appear in docker run args: %s", runJoined)
+	}
+	if _, err := os.Stat(seenCfgDirs[0]); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral auth dir must be removed after Create success: %v", err)
+	}
+	afterSuccess, _ := os.ReadFile(hostCfgPath)
+	if string(afterSuccess) != originalHostCfg {
+		t.Fatalf("host DOCKER_CONFIG mutated on success: %s", string(afterSuccess))
+	}
+
+	// 2. Failure path: docker run fails -> ephemeral config STILL removed, host config untouched.
+	failRun = true
+	if _, err := mgr.Create(context.Background(), params); err == nil {
+		t.Fatalf("expected Create failure when docker run fails")
+	}
+	if len(seenCfgDirs) != 2 {
+		t.Fatalf("expected 2 ephemeral config dirs, got %v", seenCfgDirs)
+	}
+	if _, err := os.Stat(seenCfgDirs[1]); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral auth dir must be removed after Create failure: %v", err)
+	}
+	afterFailure, _ := os.ReadFile(hostCfgPath)
+	if string(afterFailure) != originalHostCfg {
+		t.Fatalf("host DOCKER_CONFIG mutated on failure: %s", string(afterFailure))
+	}
+
+	// 3. List, Inspect, Remove ALL reuse the exact same pinned rootless engine endpoint.
+	listRes, err := mgr.List(context.Background())
+	if err != nil || len(listRes.Containers) != 1 || listRes.Containers[0].Owner != "owner-1" || listRes.Containers[0].Generation != 3 {
+		t.Fatalf("unexpected list result: %+v err=%v", listRes, err)
+	}
+	if insp, err := mgr.Inspect(context.Background(), "cid-priv"); err != nil || !insp.Exists {
+		t.Fatalf("unexpected inspect: %+v err=%v", insp, err)
+	}
+	if rm, err := mgr.Remove(context.Background(), "cid-priv", true); err != nil || !rm.Removed {
+		t.Fatalf("unexpected remove: %+v err=%v", rm, err)
+	}
+}
+
+func TestSandboxRefusesIsolatedRegistryAuthWhenEngineEndpointUnresolved(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "")
+	dir := t.TempDir()
+	runner := &fakeRunner{
+		fn: func(args []string) (string, string, error) {
+			_, _, sub := parseGlobalFlags(args)
+			switch sub {
+			case "context":
+				return "", "unknown command: context", errors.New("exit 1")
+			case "info":
+				return "29.4.3|[name=rootless]", "", nil
+			default:
+				t.Fatalf("must NOT call docker %s when engine endpoint cannot be pinned", sub)
+				return "", "", errors.New("unexpected")
+			}
+		},
+	}
+	mgr := NewManager(dir+"/managed", dir+"/egress", dir+"/state", runner)
+	_, err := mgr.Create(context.Background(), proto.SandboxCreateParams{
+		EnvID:         "ws-noctx",
+		WorkspaceRoot: "/srv/project",
+		Image:         "registry.corp.internal/team/sandbox:v1",
+		RegistryAuth:  &proto.RegistryAuth{Server: "registry.corp.internal", Username: "bot", Password: "pw"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "pinned docker host endpoint") {
+		t.Fatalf("expected fail-closed error when docker endpoint cannot be pinned, got: %v", err)
 	}
 }

@@ -1,6 +1,11 @@
 package runner
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,6 +37,10 @@ echo '{"event":"approval_request","approval_id":"appr-1","tool":"bash","cmd":"gi
 while IFS= read -r line; do
   echo "got:$line"
   case "$line" in
+    *"set_model"*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid"
+      ;;
     *DONE*) exit 0 ;;
   esac
 done
@@ -162,5 +171,137 @@ func TestResolveArgvMatchesReal5Backends(t *testing.T) {
 				t.Fatalf("%s: arg[%d]=%q, want %q (full=%v)", tc.name, i, got[i], tc.want[i], got)
 			}
 		}
+	}
+}
+
+func TestRunnerParsesRealClaudeCodexOpencodeStreamJSONAndManagedEnv(t *testing.T) {
+	managed := t.TempDir()
+	_ = os.WriteFile(filepath.Join(managed, "gitconfig"), []byte("[url \"http://127.0.0.1:18080/_git/github.com/\"]\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(managed, "models.json"), []byte(`{"anthropic":{"api":"anthropic-messages","baseURL":"http://127.0.0.1:18080/_llm/anthropic","placeholderApiKey":"agent-studio-egress-managed"}}`), 0o644)
+
+	env, err := managedEnvForBackend(managed, proto.BackendClaudeCode, true, "", "", nil, nil)
+	if err != nil || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:18080/_llm/anthropic" || env["GIT_CONFIG_GLOBAL"] != "/etc/agent-studio/managed/gitconfig" {
+		t.Fatalf("unexpected container managed env: %+v err=%v", env, err)
+	}
+
+	sup := NewSupervisor().WithManagedDir(managed)
+	script := `
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-real-99"}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"hello from claude"},{"type":"tool_use","id":"tc-1","name":"bash","input":{"cmd":"ls"}}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"hello from codex"}}'
+printf '%s\n' '{"type":"text","part":{"text":"hello from opencode"}}'
+printf '%s\n' '{"type":"control_request","request_id":"req-77","request":{"subtype":"can_use_tool"}}'
+`
+	_, err = sup.Start(proto.AgentStartParams{
+		RunID:   "run-real-parse",
+		EnvID:   "ws-parse",
+		Backend: proto.BackendClaudeCode,
+		Workdir: t.TempDir(),
+		Argv:    []string{"/bin/sh", "-c", script},
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	done := waitForState(t, sup, "run-real-parse", proto.RunStatusAt(1))
+	if done.NativeSessionID != "claude-real-99" {
+		t.Fatalf("expected captured native_session_id claude-real-99, got %q", done.NativeSessionID)
+	}
+	att, unsub, err := sup.Attach("run-real-parse", 0, nil)
+	if err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	if unsub != nil {
+		unsub()
+	}
+	var sawNative, sawTool, sawApproval bool
+	var texts []string
+	for _, ev := range att.Events {
+		switch ev.Kind {
+		case "native_session":
+			if ev.Data["session_id"] == "claude-real-99" {
+				sawNative = true
+			}
+		case "assistant_delta":
+			if txt, ok := ev.Data["text"].(string); ok {
+				texts = append(texts, txt)
+			}
+		case "tool_call":
+			if ev.Data["name"] == "bash" {
+				sawTool = true
+			}
+		case "approval_request":
+			if ev.Data["approval_id"] == "req-77" {
+				sawApproval = true
+			}
+		}
+	}
+	if !sawNative || !sawTool || !sawApproval || len(texts) != 3 {
+		t.Fatalf("expected native_session+tool_call+approval_request+3 deltas, got native=%v tool=%v approval=%v texts=%v", sawNative, sawTool, sawApproval, texts)
+	}
+}
+
+func TestRunnerRoutesSelectedProviderAndStripsRoutePrefix(t *testing.T) {
+	managed := t.TempDir()
+	modelsJSON := `{
+		"a": {"api": "anthropic-messages", "baseURL": "http://127.0.0.1:18080/_llm/a", "placeholderApiKey": "key-a", "models": ["claude-haiku-4-5"]},
+		"z": {"api": "anthropic-messages", "baseURL": "http://127.0.0.1:18080/_llm/z", "placeholderApiKey": "key-z", "models": [{"id": "claude-opus-4-6"}]},
+		"oa": {"api": "openai-responses", "baseURL": "http://127.0.0.1:18080/_llm/oa", "placeholderApiKey": "key-oa", "models": ["gpt-4.1"]},
+		"oz": {"api": "openai-responses", "baseURL": "http://127.0.0.1:18080/_llm/oz", "placeholderApiKey": "key-oz", "models": ["gpt-5.4"]}
+	}`
+	if err := os.WriteFile(filepath.Join(managed, "models.json"), []byte(modelsJSON), 0o644); err != nil {
+		t.Fatalf("write models.json: %v", err)
+	}
+
+	// 1. Selecting z/claude-opus-4-6 must target provider z (NOT alphabetically first a) and pass bare model ID to claude CLI.
+	route, upstream, _, _, err := selectModelRoute(managed, proto.BackendClaudeCode, "z/claude-opus-4-6", "")
+	if err != nil || route != "z" || upstream != "claude-opus-4-6" {
+		t.Fatalf("expected route=z upstream=claude-opus-4-6, got route=%q upstream=%q err=%v", route, upstream, err)
+	}
+	p := proto.AgentStartParams{ContainerID: "cid-1", Workdir: "/workspace", Model: upstream, Prompt: "hello"}
+	argv := resolveArgv(p, proto.BackendClaudeCode)
+	cmd, err := buildCommand(context.Background(), p, proto.BackendClaudeCode, argv, managed, route, upstream, nil, nil)
+	if err != nil {
+		t.Fatalf("buildCommand failed: %v", err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !slices.Contains(cmd.Args, "ANTHROPIC_BASE_URL=http://127.0.0.1:18080/_llm/z") || !slices.Contains(cmd.Args, "ANTHROPIC_API_KEY=key-z") {
+		t.Fatalf("expected provider z URL and key in docker exec args, got: %s", joined)
+	}
+	if strings.Contains(joined, "/_llm/a") || strings.Contains(joined, "z/claude-opus-4-6") || !strings.Contains(joined, "--model claude-opus-4-6") {
+		t.Fatalf("must not route to provider a or pass route prefix to claude CLI: %s", joined)
+	}
+
+	// 2. Same check for two OpenAI providers on codex: selecting oz/gpt-5.4 routes to oz and passes -m gpt-5.4.
+	oRoute, oUpstream, _, _, err := selectModelRoute(managed, proto.BackendCodex, "oz/gpt-5.4", "")
+	if err != nil || oRoute != "oz" || oUpstream != "gpt-5.4" {
+		t.Fatalf("expected route=oz upstream=gpt-5.4, got route=%q upstream=%q err=%v", oRoute, oUpstream, err)
+	}
+	oEnv, err := managedEnvForBackend(managed, proto.BackendCodex, true, oRoute, oUpstream, nil, nil)
+	if err != nil || oEnv["OPENAI_BASE_URL"] != "http://127.0.0.1:18080/_llm/oz" || oEnv["OPENAI_API_KEY"] != "key-oz" {
+		t.Fatalf("expected codex to route to oz, got: %+v err=%v", oEnv, err)
+	}
+
+	// 3. Bare model ID declared only under z also resolves to provider z.
+	bRoute, bUpstream, _, _, err := selectModelRoute(managed, proto.BackendClaudeCode, "claude-opus-4-6", "")
+	if err != nil || bRoute != "z" || bUpstream != "claude-opus-4-6" {
+		t.Fatalf("expected bare model to resolve to z, got route=%q upstream=%q err=%v", bRoute, bUpstream, err)
+	}
+
+	// 4. OpenCode retains provider/model format while setting the selected provider base URL.
+	ocRoute, ocUpstream, _, _, err := selectModelRoute(managed, proto.BackendOpencode, "z/claude-opus-4-6", "")
+	if err != nil || ocRoute != "z" || ocUpstream != "z/claude-opus-4-6" {
+		t.Fatalf("expected opencode route=z upstream=z/claude-opus-4-6, got route=%q upstream=%q err=%v", ocRoute, ocUpstream, err)
+	}
+
+	// 5. Unknown provider route fails closed instead of silently falling back to provider a.
+	sup := NewSupervisor().WithManagedDir(managed)
+	if _, err := sup.Start(proto.AgentStartParams{
+		RunID:   "run-bad-route",
+		EnvID:   "ws-1",
+		Backend: proto.BackendClaudeCode,
+		Model:   "missing/claude-opus-4-6",
+		Prompt:  "do not leak to a",
+	}); err == nil {
+		t.Fatalf("expected unknown model provider route to fail closed")
 	}
 }

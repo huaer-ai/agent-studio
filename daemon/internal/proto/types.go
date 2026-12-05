@@ -201,15 +201,26 @@ type EgressStatusResult struct {
 	ProxiedCount int64  `json:"proxied_count"`
 }
 
+// RegistryAuth carries transient host-side Docker registry login credentials (never passed to container).
+type RegistryAuth struct {
+	Server   string `json:"server"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
 // SandboxCreateParams is the request of sandbox.create.
 type SandboxCreateParams struct {
-	EnvID         string  `json:"env_id"`
-	Name          string  `json:"name,omitempty"`
-	WorkspaceRoot string  `json:"workspace_root"`
-	Image         string  `json:"image"`
-	CPUs          float64 `json:"cpus,omitempty"`
-	MemoryMB      int     `json:"memory_mb,omitempty"`
-	PIDsLimit     int     `json:"pids_limit,omitempty"`
+	EnvID           string        `json:"env_id"`
+	Owner           string        `json:"owner,omitempty"`
+	Generation      int           `json:"generation,omitempty"`
+	Name            string        `json:"name,omitempty"`
+	WorkspaceRoot   string        `json:"workspace_root"`
+	WorkspaceVolume string        `json:"workspace_volume,omitempty"`
+	Image           string        `json:"image"`
+	CPUs            float64       `json:"cpus,omitempty"`
+	MemoryMB        int           `json:"memory_mb,omitempty"`
+	PIDsLimit       int           `json:"pids_limit,omitempty"`
+	RegistryAuth    *RegistryAuth `json:"registry_auth,omitempty"`
 }
 
 // SandboxCreateResult is the response of sandbox.create.
@@ -236,6 +247,8 @@ type SandboxInspectResult struct {
 // SandboxListEntry / SandboxListResult enumerate managed containers by label (Q3=B, E12).
 type SandboxListEntry struct {
 	EnvID       string `json:"env_id"`
+	Owner       string `json:"owner,omitempty"`
+	Generation  int    `json:"generation,omitempty"`
 	ContainerID string `json:"container_id"`
 	Running     bool   `json:"running"`
 	Status      string `json:"status"`
@@ -280,18 +293,19 @@ type AgentStartParams struct {
 
 // AgentRunSummary summarizes a managed process's live state on the wire.
 type AgentRunSummary struct {
-	RunID             string        `json:"run_id"`
-	EnvID             string        `json:"env_id"`
-	Backend           BackendName   `json:"backend"`
-	State             WireRunStatus `json:"state"`
-	Model             string        `json:"model,omitempty"`
-	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
-	NativeSessionID   string        `json:"native_session_id,omitempty"`
-	PendingApprovalID string        `json:"pending_approval_id,omitempty"`
-	PID               int           `json:"pid,omitempty"`
-	ExitCode          *int          `json:"exit_code,omitempty"`
-	LastSeq           uint64        `json:"last_seq"`
-	Error             string        `json:"error,omitempty"`
+	RunID                    string        `json:"run_id"`
+	EnvID                    string        `json:"env_id"`
+	Backend                  BackendName   `json:"backend"`
+	State                    WireRunStatus `json:"state"`
+	Model                    string        `json:"model,omitempty"`
+	ReasoningEffort          string        `json:"reasoning_effort,omitempty"`
+	UnappliedReasoningEffort string        `json:"unapplied_reasoning_effort,omitempty"`
+	NativeSessionID          string        `json:"native_session_id,omitempty"`
+	PendingApprovalID        string        `json:"pending_approval_id,omitempty"`
+	PID                      int           `json:"pid,omitempty"`
+	ExitCode                 *int          `json:"exit_code,omitempty"`
+	LastSeq                  uint64        `json:"last_seq"`
+	Error                    string        `json:"error,omitempty"`
 }
 
 // AgentAttachParams / AgentAttachResult replay events after last_seq (I11).
@@ -340,11 +354,12 @@ type AgentSwitchModelParams struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 type AgentSwitchModelResult struct {
-	RunID           string      `json:"run_id"`
-	Backend         BackendName `json:"backend"`
-	Model           string      `json:"model"`
-	ReasoningEffort string      `json:"reasoning_effort,omitempty"`
-	Seq             uint64      `json:"seq"`
+	RunID                    string      `json:"run_id"`
+	Backend                  BackendName `json:"backend"`
+	Model                    string      `json:"model"`
+	ReasoningEffort          string      `json:"reasoning_effort,omitempty"`
+	UnappliedReasoningEffort string      `json:"unapplied_reasoning_effort,omitempty"`
+	Seq                      uint64      `json:"seq"`
 }
 
 // AgentCancelParams cancels a managed run.

@@ -4,6 +4,7 @@
 package syncer
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -16,11 +17,26 @@ import (
 // Syncer owns the isolated read-only managed_config_dir on the host.
 type Syncer struct {
 	managedDir string
+	fetcher    Fetcher
+	euidFn     func() int
 }
 
 // New creates a Syncer rooted at managedDir.
 func New(managedDir string) *Syncer {
 	return &Syncer{managedDir: managedDir}
+}
+
+// WithFetcher configures host-side remote plugin/skill repository synchronization.
+func (s *Syncer) WithFetcher(f Fetcher) *Syncer {
+	s.fetcher = f
+	return s
+}
+
+func (s *Syncer) effectiveDirMode() os.FileMode {
+	if s.euidFn != nil {
+		return managedDirModeForUID(s.euidFn())
+	}
+	return managedDirMode()
 }
 
 // ManagedDir returns the host path mounted read-only into sandboxes.
@@ -55,28 +71,103 @@ type MaterializedPlugin struct {
 	Source      string         `json:"source,omitempty"`
 	Marketplace string         `json:"marketplace,omitempty"`
 	GitGateway  string         `json:"git_gateway_url,omitempty"`
+	LocalPath   string         `json:"local_path,omitempty"`
 	Enabled     bool           `json:"enabled"`
 	Config      map[string]any `json:"config,omitempty"`
 }
 
-// Manifest is the atomic non-secret manifest written to managed_config_dir/manifest.json.
-type Manifest struct {
-	ProfileID  string                            `json:"profile_id"`
-	Digest     string                            `json:"digest"`
-	Env        map[string]string                 `json:"env,omitempty"`
-	Skills     []string                          `json:"skills,omitempty"`
-	Models     map[string]MaterializedModelRoute `json:"models,omitempty"`
-	MCPServers map[string]MaterializedMCPServer  `json:"mcp_servers,omitempty"`
-	Plugins    []MaterializedPlugin              `json:"plugins,omitempty"`
+// MaterializedBackendBinding records a non-secret default provider/model binding per AgentBackend.
+type MaterializedBackendBinding struct {
+	Provider        string `json:"provider"`
+	Model           string `json:"model"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
 }
 
-// Sync atomically writes non-secret Profile assets into managedDir.
-// Resolved secrets are deliberately NOT accepted here so secrets can NEVER leak onto disk (I10).
-func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
-	dirMode := os.FileMode(0o700)
-	if os.Geteuid() == 0 {
-		dirMode = 0o750
+// Manifest is the atomic non-secret manifest written to managed_config_dir/manifest.json.
+type Manifest struct {
+	ProfileID       string                                `json:"profile_id"`
+	Digest          string                                `json:"digest"`
+	Env             map[string]string                     `json:"env,omitempty"`
+	Skills          []string                              `json:"skills,omitempty"`
+	Models          map[string]MaterializedModelRoute     `json:"models,omitempty"`
+	BackendBindings map[string]MaterializedBackendBinding `json:"backend_bindings,omitempty"`
+	MCPServers      map[string]MaterializedMCPServer      `json:"mcp_servers,omitempty"`
+	Plugins         []MaterializedPlugin                  `json:"plugins,omitempty"`
+}
+
+func managedDirModeForUID(uid int) os.FileMode {
+	if uid == 0 {
+		return 0o750
 	}
+	return 0o700
+}
+
+func managedDirMode() os.FileMode {
+	return managedDirModeForUID(os.Geteuid())
+}
+
+type plannedPlugin struct {
+	spec       proto.PluginSpec
+	assetName  string
+	enabled    bool
+	host       string
+	repo       string
+	gitGateway string
+	cloneURL   string
+	fetchHost  string
+}
+
+func planPlugins(specs []proto.PluginSpec) ([]plannedPlugin, error) {
+	seenAssets := make(map[string]string, len(specs))
+	planned := make([]plannedPlugin, 0, len(specs))
+	for _, pl := range specs {
+		if strings.TrimSpace(pl.Name) == "" {
+			return nil, fmt.Errorf("plugin name cannot be empty")
+		}
+		assetName := safeAssetName(pl.Name)
+		if prev, dup := seenAssets[assetName]; dup {
+			return nil, fmt.Errorf("plugin-name-collision: plugins %q and %q map to the same managed directory %q", prev, pl.Name, assetName)
+		}
+		seenAssets[assetName] = pl.Name
+		host, repo, gitGateway, cloneURL, fetchHost, err := resolvePluginSpec(pl)
+		if err != nil {
+			return nil, err
+		}
+		enabled := true
+		if pl.Enabled != nil {
+			enabled = *pl.Enabled
+		}
+		pl.Ref = strings.TrimSpace(pl.Ref)
+		planned = append(planned, plannedPlugin{
+			spec:       pl,
+			assetName:  assetName,
+			enabled:    enabled,
+			host:       host,
+			repo:       repo,
+			gitGateway: gitGateway,
+			cloneURL:   cloneURL,
+			fetchHost:  fetchHost,
+		})
+	}
+	return planned, nil
+}
+
+// Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
+func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
+	return s.SyncWithSecrets(context.Background(), profileID, digest, content, nil)
+}
+
+// SyncWithSecrets atomically writes non-secret Profile assets, 5-backend config projections,
+// and gateway-backed gitconfig into managedDir. resolveSecret is used strictly in host RAM for
+// transient host-side git authentication and is NEVER written to disk (I10).
+func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (int, []string, error) {
+	// Pre-validate all plugin names and sources BEFORE touching disk so collisions or invalid specs never partially overwrite state.
+	planned, err := planPlugins(content.Plugins)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	dirMode := s.effectiveDirMode()
 	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
 		return 0, nil, err
 	}
@@ -85,13 +176,14 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 	}
 
 	manifest := Manifest{
-		ProfileID:  profileID,
-		Digest:     digest,
-		Env:        content.Env,
-		Skills:     content.Skills,
-		Models:     make(map[string]MaterializedModelRoute),
-		MCPServers: make(map[string]MaterializedMCPServer),
-		Plugins:    make([]MaterializedPlugin, 0, len(content.Plugins)),
+		ProfileID:       profileID,
+		Digest:          digest,
+		Env:             content.Env,
+		Skills:          content.Skills,
+		Models:          make(map[string]MaterializedModelRoute),
+		BackendBindings: make(map[string]MaterializedBackendBinding),
+		MCPServers:      make(map[string]MaterializedMCPServer),
+		Plugins:         make([]MaterializedPlugin, 0, len(content.Plugins)),
 	}
 
 	if content.ModelConfig != nil {
@@ -99,8 +191,15 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 			manifest.Models[route] = MaterializedModelRoute{
 				API:               spec.API,
 				BaseURL:           fmt.Sprintf("http://127.0.0.1:18080/_llm/%s", route),
-				PlaceholderAPIKey: "agent-studio-egress-managed",
+				PlaceholderAPIKey: placeholderKey,
 				Models:            spec.Models,
+			}
+		}
+		for backend, rawBinding := range content.ModelConfig.BackendBindings {
+			var b MaterializedBackendBinding
+			if json.Unmarshal(rawBinding, &b) == nil && b.Provider != "" && b.Model != "" {
+				normBackend := string(proto.NormalizeBackend(proto.BackendName(backend)))
+				manifest.BackendBindings[normBackend] = b
 			}
 		}
 	}
@@ -119,39 +218,98 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 	}
 
 	var warnings []string
-	for _, pl := range content.Plugins {
-		enabled := true
-		if pl.Enabled != nil {
-			enabled = *pl.Enabled
-		}
-		host := pl.Host
-		if host == "" {
-			switch pl.SourceKind {
-			case "github":
-				host = "github.com"
-			case "gitlab":
-				host = "gitlab.com"
-			}
-		}
+	pluginsDir := filepath.Join(s.managedDir, "plugins")
+	for _, pp := range planned {
+		pl := pp.spec
 		mp := MaterializedPlugin{
 			Name:        pl.Name,
 			Backend:     pl.Backend,
 			SourceKind:  pl.SourceKind,
-			Host:        host,
-			Repo:        pl.Repo,
+			Host:        pp.host,
+			Repo:        pp.repo,
 			Ref:         pl.Ref,
 			Source:      pl.Source,
 			Marketplace: pl.Marketplace,
-			Enabled:     enabled,
+			GitGateway:  pp.gitGateway,
+			Enabled:     pp.enabled,
 			Config:      pl.Config,
 		}
-		// Route GitHub & GitLab (including self-hosted GitLab) plugin repos through container-external Egress Gateway.
-		if (pl.SourceKind == "github" || pl.SourceKind == "gitlab") && host != "" && pl.Repo != "" {
-			mp.GitGateway = fmt.Sprintf("http://127.0.0.1:18080/_git/%s/%s.git", strings.ToLower(host), strings.TrimPrefix(pl.Repo, "/"))
+		if pp.enabled && s.fetcher != nil && pp.cloneURL != "" && !isSyntheticTestHost(pp.fetchHost) {
+			if err := os.MkdirAll(pluginsDir, dirMode); err != nil {
+				return 0, nil, err
+			}
+			if err := os.Chmod(pluginsDir, dirMode); err != nil {
+				return 0, nil, err
+			}
+			dest := filepath.Join(pluginsDir, pp.assetName)
+			metaPath := pluginMetaPath(s.managedDir, pp.assetName)
+			var token string
+			if resolveSecret != nil && pl.CredentialRef != "" {
+				token = resolveSecret(pl.CredentialRef)
+			}
+			authHdr := buildGitAuthHeader(pl.SourceKind, token)
+			fetcher := s.fetcher
+			isGitFetcher := false
+			switch gf := fetcher.(type) {
+			case GitFetcher:
+				isGitFetcher = true
+				if gf.DirMode == 0 {
+					gf.DirMode = dirMode
+					fetcher = gf
+				}
+			case *GitFetcher:
+				isGitFetcher = true
+				if gf != nil && gf.DirMode == 0 {
+					cp := *gf
+					cp.DirMode = dirMode
+					fetcher = cp
+				}
+			}
+			if err := fetcher.SyncGit(ctx, dest, pp.cloneURL, pl.Ref, authHdr); err != nil {
+				if canReuseCachedPlugin(dest, metaPath, pl.SourceKind, pp.cloneURL, pl.Ref) {
+					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
+						warnings = append(warnings, fmt.Sprintf("plugin %s cache permission warning: %v", pl.Name, permErr))
+					} else {
+						mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
+						warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, err))
+					}
+				} else {
+					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, err))
+				}
+			} else {
+				if !isGitFetcher {
+					if permErr := normalizePluginTreePermissions(dest, dirMode); permErr != nil {
+						return 0, nil, fmt.Errorf("normalize plugin %q permissions: %w", pl.Name, permErr)
+					}
+				}
+				meta := pluginCacheMeta{
+					Name:       pl.Name,
+					SourceKind: pl.SourceKind,
+					CloneURL:   pp.cloneURL,
+					Ref:        pl.Ref,
+				}
+				if metaErr := writeJSONAtomic(metaPath, meta); metaErr != nil {
+					return 0, nil, fmt.Errorf("write plugin %q cache metadata: %w", pl.Name, metaErr)
+				}
+				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
+			}
 		}
 		manifest.Plugins = append(manifest.Plugins, mp)
 	}
 
+	skillsDir := filepath.Join(s.managedDir, "skills")
+	if err := os.MkdirAll(skillsDir, dirMode); err != nil {
+		return 0, nil, err
+	}
+	if err := os.Chmod(skillsDir, dirMode); err != nil {
+		return 0, nil, err
+	}
+	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
+		return 0, nil, err
+	}
+	if err := s.writeBackendProjections(dirMode, manifest, content); err != nil {
+		return 0, nil, err
+	}
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "manifest.json"), manifest); err != nil {
 		return 0, nil, err
 	}

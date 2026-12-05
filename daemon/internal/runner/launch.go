@@ -3,16 +3,70 @@ package runner
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
+
+type runProtocol string
+
+const (
+	protocolClaudeStream   runProtocol = "claude-stream"
+	protocolCodexAppServer runProtocol = "codex-app-server"
+	protocolACP            runProtocol = "acp"
+	protocolAgyStream      runProtocol = "agy-stream"
+	protocolDsh            runProtocol = "dsh"
+	protocolCustom         runProtocol = "custom"
+)
+
+func resolveProtocol(p proto.AgentStartParams, backend proto.BackendName, argv []string) runProtocol {
+	if len(p.Argv) > 0 {
+		return protocolCustom
+	}
+	switch backend {
+	case proto.BackendClaudeCode:
+		return protocolClaudeStream
+	case proto.BackendCodex:
+		return protocolCodexAppServer
+	case proto.BackendOpencode:
+		if p.Prompt == "" {
+			return protocolACP
+		}
+		return protocolCustom
+	case proto.BackendAgy:
+		if len(argv) >= 2 && argv[1] == "acp" {
+			return protocolACP
+		}
+		return protocolAgyStream
+	default:
+		return protocolDsh
+	}
+}
+
+func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string) {
+	if os.Getenv("HTTP_PROXY") == "" && os.Getenv("http_proxy") == "" && os.Getenv("HTTPS_PROXY") == "" && os.Getenv("https_proxy") == "" {
+		return
+	}
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if _, set := explicitEnv[key]; set {
+			continue
+		}
+		cur := os.Getenv(key)
+		if cur == "" {
+			out[key] = "127.0.0.1,localhost"
+		} else if !strings.Contains(cur, "127.0.0.1") {
+			out[key] = cur + ",127.0.0.1,localhost"
+		}
+	}
+}
 
 func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	if len(p.Argv) > 0 {
@@ -40,9 +94,16 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 		return args
 
 	case proto.BackendCodex:
-		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server`.
+		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server [-c model=...]`.
 		if p.Prompt == "" {
-			return []string{"codex", "app-server"}
+			args := []string{"codex", "app-server"}
+			if p.Model != "" {
+				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", p.ReasoningEffort))
+			}
+			return args
 		}
 		args := []string{"codex", "exec"}
 		if p.NativeSessionID != "" {
@@ -61,9 +122,22 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 		return args
 
 	case proto.BackendAgy:
-		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
 		if p.Prompt == "" {
-			return []string{"agy", "acp"}
+			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" {
+				return []string{"agy", "acp"}
+			}
+			args := []string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}
+			if p.Model != "" {
+				args = append(args, "--model", p.Model)
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "--effort", p.ReasoningEffort)
+			}
+			if p.NativeSessionID != "" {
+				args = append(args, "--conversation", p.NativeSessionID)
+			}
+			return args
 		}
 		args := []string{"agy", "--print", "--output-format", "stream-json"}
 		if p.Model != "" {
@@ -101,31 +175,158 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	}
 }
 
-func buildCommand(ctx context.Context, p proto.AgentStartParams, argv []string) *exec.Cmd {
-	if p.ContainerID != "" {
-		args := []string{"exec", "-i"}
+func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
+	cmd, _, err := buildCommandWithRoute(ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost)
+	return cmd, err
+}
+
+func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, string, error) {
+	inContainer := p.ContainerID != ""
+	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, upstreamModel, hostGW, p.Env)
+	if err != nil {
+		return nil, "", err
+	}
+	for k, v := range p.Env {
+		merged[k] = v
+	}
+	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
+	if inContainer {
+		args := make([]string, 0, 12+len(argv))
+		if dockerHost != nil {
+			host, hostErr := dockerHost(ctx)
+			if hostErr != nil {
+				return nil, "", hostErr
+			}
+			if host != "" {
+				args = append(args, "-H", host)
+			}
+		}
+		args = append(args, "exec", "-i")
 		if p.Workdir != "" {
 			args = append(args, "-w", p.Workdir)
 		}
-		for k, v := range p.Env {
-			args = append(args, "-e", k+"="+v)
+		keys := make([]string, 0, len(merged))
+		for k := range merged {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+merged[k])
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, argv...)
-		return exec.CommandContext(ctx, "docker", args...)
+		return exec.CommandContext(ctx, "docker", args...), boundRoute, nil
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
-	if len(p.Env) > 0 {
-		env := append([]string{}, os.Environ()...)
-		for k, v := range p.Env {
-			env = append(env, k+"="+v)
+	if len(merged) > 0 {
+		base := os.Environ()
+		env := make([]string, 0, len(base)+len(merged))
+		for _, kv := range base {
+			k, _, _ := strings.Cut(kv, "=")
+			if _, overridden := merged[k]; !overridden {
+				env = append(env, kv)
+			}
+		}
+		keys := make([]string, 0, len(merged))
+		for k := range merged {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+merged[k])
 		}
 		cmd.Env = env
 	}
-	return cmd
+	return cmd, boundRoute, nil
+}
+
+func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
+	out := make(map[string]string)
+	if managedDir == "" {
+		return out, nil
+	}
+	root := managedDir
+	if inContainer {
+		root = "/etc/agent-studio/managed"
+	}
+	mf := loadManagedManifest(managedDir)
+	for k, v := range mf.Env {
+		out[k] = v
+	}
+	models := loadManagedModels(managedDir)
+	if !inContainer {
+		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
+		if selectedRoute != "" {
+			if entry, ok := models[selectedRoute]; ok {
+				hostEntry := entry
+				explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, entry.API)
+				if explicitURL != "" {
+					// Honor caller's explicit endpoint override while still projecting OpenCode custom provider & default model.
+					hostEntry.BaseURL = explicitURL
+					if explicitKey != "" {
+						hostEntry.PlaceholderAPIKey = explicitKey
+					}
+				} else {
+					var baseURL, token string
+					if hostGW != nil {
+						baseURL, token = hostGW()
+					}
+					if baseURL == "" {
+						return nil, fmt.Errorf("host-route-unavailable: bare-host execution cannot reach provider route %q without an active host egress loopback gateway", selectedRoute)
+					}
+					hostEntry.BaseURL = strings.TrimRight(baseURL, "/") + "/_llm/" + selectedRoute
+					if token != "" {
+						hostEntry.PlaceholderAPIKey = token
+					}
+					applyModelRouteEnv(out, hostEntry, true)
+				}
+				if backend == proto.BackendOpencode {
+					if cfg := buildOpencodeConfigJSON(selectedRoute, hostEntry, upstreamModel); cfg != "" {
+						out["OPENCODE_CONFIG_CONTENT"] = cfg
+					}
+					appendLoopbackNoProxy(out, explicitEnv)
+				}
+			}
+		} else if backend == proto.BackendOpencode {
+			appendLoopbackNoProxy(out, explicitEnv)
+		}
+		return out, nil
+	}
+	if _, err := os.Stat(filepath.Join(managedDir, "gitconfig")); err == nil {
+		out["GIT_CONFIG_GLOBAL"] = root + "/gitconfig"
+	}
+	if len(models) > 0 {
+		if selectedRoute != "" {
+			if entry, ok := models[selectedRoute]; ok {
+				applyModelRouteEnv(out, entry, true)
+			}
+		}
+		names := make([]string, 0, len(models))
+		for k := range models {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			applyModelRouteEnv(out, models[k], false)
+		}
+	}
+	switch backend {
+	case proto.BackendOpencode:
+		out["OPENCODE_CONFIG"] = root + "/backends/opencode/opencode.json"
+		if selectedRoute != "" {
+			if entry, ok := models[selectedRoute]; ok {
+				if cfg := buildOpencodeConfigJSON(selectedRoute, entry, upstreamModel); cfg != "" {
+					out["OPENCODE_CONFIG_CONTENT"] = cfg
+				}
+			}
+		}
+	case proto.BackendClaudeCode:
+		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
+	}
+	return out, nil
 }
 
 func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) {
@@ -164,6 +365,7 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	}
 	run.exitCode = &code
 	run.pendingApprovalID = ""
+	run.failPendingSwitchesLocked("process exited before confirming model switch")
 	if run.status != proto.RunStatusAt(2) {
 		if code == 0 {
 			run.status = proto.RunStatusAt(1)
@@ -175,40 +377,4 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	run.mu.Unlock()
 
 	run.buf.Append("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
-}
-
-func (r *ManagedProcess) ingestLine(stream, line string) {
-	if strings.HasPrefix(strings.TrimSpace(line), "{") {
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(line), &obj); err == nil {
-			// Capture native session / thread / conversation IDs emitted by Claude Code, Codex, Agy, and OpenCode.
-			for _, key := range []string{"session_id", "sessionID", "thread_id", "conversation_id"} {
-				if sid, ok := obj[key].(string); ok && sid != "" {
-					r.mu.Lock()
-					if r.nativeSessionID == "" {
-						r.nativeSessionID = sid
-					}
-					r.mu.Unlock()
-					break
-				}
-			}
-			if kind, ok := obj["event"].(string); ok && kind != "" {
-				if kind == "approval_request" {
-					if aid, ok := obj["approval_id"].(string); ok && aid != "" {
-						r.mu.Lock()
-						r.approvals[aid] = "pending"
-						r.pendingApprovalID = aid
-						r.mu.Unlock()
-					}
-				}
-				r.buf.Append(kind, obj)
-				return
-			}
-			if typ, ok := obj["type"].(string); ok && typ != "" {
-				r.buf.Append("assistant_delta", obj)
-				return
-			}
-		}
-	}
-	r.buf.Append(stream, map[string]any{"text": line})
 }

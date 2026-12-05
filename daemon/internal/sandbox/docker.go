@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -32,10 +33,7 @@ func (execRunner) Run(ctx context.Context, name string, args ...string) (string,
 	return out.String(), errBuf.String(), err
 }
 
-var (
-	safeIDRe        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
-	containerUserRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
-)
+var safeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 // Manager drives Docker container lifecycle on the execution host.
 type Manager struct {
@@ -44,6 +42,9 @@ type Manager struct {
 	egressSocketDir  string
 	stateRoot        string
 	runner           CommandRunner
+	mu               sync.Mutex
+	dockerHost       string
+	hostResolved     bool
 }
 
 // NewManager creates a Docker sandbox manager.
@@ -60,9 +61,60 @@ func NewManager(managedConfigDir, egressSocketDir, stateRoot string, runner Comm
 	}
 }
 
+// resolveDockerHost pins the effective Docker engine endpoint (DOCKER_HOST or active docker context)
+// before isolated `--config` runs so private-registry pulls never jump from a named rootless context to rootful.
+func (m *Manager) resolveDockerHost(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	if m.hostResolved {
+		h := m.dockerHost
+		m.mu.Unlock()
+		return h, nil
+	}
+	m.mu.Unlock()
+
+	if envHost := strings.TrimSpace(os.Getenv("DOCKER_HOST")); envHost != "" {
+		m.mu.Lock()
+		m.dockerHost = envHost
+		m.hostResolved = true
+		m.mu.Unlock()
+		return envHost, nil
+	}
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if err != nil {
+		return "", fmt.Errorf("resolve docker context endpoint: %s (%w)", strings.TrimSpace(stderr), err)
+	}
+	ep := strings.TrimSpace(out)
+	if ep == "" {
+		return "", errors.New("resolve docker context endpoint: empty endpoint")
+	}
+	m.mu.Lock()
+	m.dockerHost = ep
+	m.hostResolved = true
+	m.mu.Unlock()
+	return ep, nil
+}
+
+// DockerHost returns the pinned Docker engine endpoint shared across sandbox lifecycle,
+// runner `docker exec`, and hostexec `docker exec` so mid-lifetime context switches cannot split engines.
+func (m *Manager) DockerHost(ctx context.Context) (string, error) {
+	return m.resolveDockerHost(ctx)
+}
+
+func (m *Manager) dockerArgs(host, cfgDir string, subcmd ...string) []string {
+	prefix := make([]string, 0, 4+len(subcmd))
+	if host != "" {
+		prefix = append(prefix, "-H", host)
+	}
+	if cfgDir != "" {
+		prefix = append(prefix, "--config", cfgDir)
+	}
+	return append(prefix, subcmd...)
+}
+
 // Probe checks Docker daemon availability and detects Rootless Docker (Q11=B).
 func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
-	out, _, err := m.runner.Run(ctx, m.dockerBin, "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")
+	host, _ := m.resolveDockerHost(ctx)
+	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "info", "--format", "{{.ServerVersion}}|{{.SecurityOptions}}")...)
 	if err != nil {
 		return proto.DockerInfo{Available: false}
 	}
@@ -76,115 +128,18 @@ func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
 	}
 }
 
-// bindIdentity chooses the container process identity and daemon-owned mount modes without
-// importing host supplementary groups.
-//   - Rootless Docker (Q11 primary): container 0:0 maps inside RootlessKit's userns to the
-//     unprivileged host user, preserving repo file ownership, git safety, and host cleanup.
-//     Paired with --cap-drop ALL, no-new-privileges, and --read-only rootfs.
-//   - Standard rootful Docker with non-root daemon: align with host euid:egid (non-root).
-//   - Standard rootful Docker with root daemon (uid 0): drop to non-root 10001:<gid> with
-//     group-accessible daemon directories (never run rootful containers as host UID 0).
-func bindIdentity(rootless bool, uid, gid int) (user string, stateMode, sharedDirMode os.FileMode) {
-	if rootless {
-		return "0:0", 0o700, 0o700
-	}
-	if uid == 0 {
-		return "10001:" + strconv.Itoa(gid), 0o770, 0o750
-	}
-	return strconv.Itoa(uid) + ":" + strconv.Itoa(gid), 0o700, 0o700
-}
-
-func parseContainerUser(user string, rootless bool) (int, int, error) {
-	if !containerUserRe.MatchString(user) {
-		return 0, 0, errors.New("container user must be numeric uid:gid")
-	}
-	parts := strings.SplitN(user, ":", 2)
-	uid, err1 := strconv.ParseUint(parts[0], 10, 32)
-	gid, err2 := strconv.ParseUint(parts[1], 10, 32)
-	if err1 != nil || err2 != nil {
-		return 0, 0, errors.New("container user uid/gid out of range")
-	}
-	if !rootless && uid == 0 {
-		return 0, 0, errors.New("rootful sandbox user must be non-root (uid > 0)")
-	}
-	if rootless && uid == 0 && gid != 0 {
-		return 0, 0, errors.New("rootless uid 0 must pair with gid 0")
-	}
-	return int(uid), int(gid), nil
-}
-
-// writeContainerIdentityFiles synthesizes minimal read-only /etc/passwd and /etc/group files
-// so arbitrary mapped host UIDs resolve cleanly in getpwuid_r / Node os.userInfo() / Python getpass / git.
-func writeContainerIdentityFiles(identityDir string, uid, gid int) error {
-	if err := os.MkdirAll(identityDir, 0o700); err != nil {
-		return err
-	}
-	if err := os.Chmod(identityDir, 0o700); err != nil {
-		return err
-	}
-
-	var passwd strings.Builder
-	var group strings.Builder
-	if uid == 0 {
-		passwd.WriteString("root:x:0:0:root:/var/lib/agent-studio/state:/bin/bash\n")
-		passwd.WriteString("agent:x:10001:10001:Agent Studio:/var/lib/agent-studio/state:/bin/bash\n")
-		passwd.WriteString("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
-		group.WriteString("root:x:0:\n")
-		group.WriteString("agent:x:10001:\n")
-		group.WriteString("nogroup:x:65534:\n")
-	} else {
-		passwd.WriteString("root:x:0:0:root:/root:/bin/bash\n")
-		fmt.Fprintf(&passwd, "agent:x:%d:%d:Agent Studio:/var/lib/agent-studio/state:/bin/bash\n", uid, gid)
-		if uid != 65534 {
-			passwd.WriteString("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
-		}
-		if gid == 0 {
-			group.WriteString("root:x:0:agent\n")
-		} else {
-			group.WriteString("root:x:0:\n")
-			fmt.Fprintf(&group, "agent:x:%d:\n", gid)
-		}
-		if gid != 65534 {
-			group.WriteString("nogroup:x:65534:\n")
-		}
-	}
-
-	for name, body := range map[string]string{"passwd": passwd.String(), "group": group.String()} {
-		if err := writeIdentityFile(identityDir, name, body); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeIdentityFile(dir, name, body string) error {
-	// Stage beside the target for an atomic rename. A file left by an
-	// interrupted writer may already be read-only; never reopen its path.
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
-	if err != nil {
-		return err
-	}
-	if _, err = tmp.WriteString(body); err == nil {
-		err = tmp.Chmod(0o444)
-	}
-	err = errors.Join(err, tmp.Close())
-	if err == nil {
-		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
-	}
-	if err != nil {
-		return errors.Join(err, os.Remove(tmp.Name()))
-	}
-	return nil
-}
-
 // BuildCreateArgs constructs the exact hardened docker run arguments (I10).
 func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, user string, rootless bool) ([]string, error) {
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
+	if strings.TrimSpace(p.WorkspaceVolume) != "" {
+		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
+	}
 	if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
 		return nil, errors.New("workspace_root must be an absolute path")
 	}
+	workspaceMount := p.WorkspaceRoot + ":/workspace:rw"
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
 	}
@@ -219,11 +174,19 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"--user", user,
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
+	}
+	if strings.TrimSpace(p.Owner) != "" {
+		args = append(args, "--label", "agent-studio.owner="+strings.TrimSpace(p.Owner))
+	}
+	if p.Generation > 0 {
+		args = append(args, "--label", "agent-studio.generation="+strconv.Itoa(p.Generation))
+	}
+	args = append(args,
 		// I10: mandatory zero container network interface; all egress goes through host-mounted UDS.
 		"--network", "none",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
-	}
+	)
 	if rootless {
 		// Prevent rootless container UID 0 from modifying container rootfs (/etc, /usr, /bin).
 		args = append(args,
@@ -238,7 +201,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"--pids-limit", strconv.Itoa(pids),
 		"-w", "/workspace",
 		// Project workspace (rw)
-		"-v", p.WorkspaceRoot+":/workspace:rw",
+		"-v", workspaceMount,
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
 		"-v", m.managedConfigDir+":/etc/agent-studio/managed:ro",
 		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
@@ -269,6 +232,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if !info.Available {
 		return proto.SandboxCreateResult{}, errors.New("docker-unavailable")
 	}
+	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
 	user, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
 	args, err := m.BuildCreateArgs(p, agentStateDir, user, info.Rootless)
@@ -278,6 +242,10 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	uid, gid, err := parseContainerUser(user, info.Rootless)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
+	}
+	needsRegistryAuth := p.RegistryAuth != nil && strings.TrimSpace(p.RegistryAuth.Server) != "" && p.RegistryAuth.Password != ""
+	if needsRegistryAuth && host == "" {
+		return proto.SandboxCreateResult{}, fmt.Errorf("cannot isolate private registry auth without pinned docker host endpoint: %w", hostErr)
 	}
 	// Parents stay private; explicitly Chmod daemon-owned directories so restrictive umask (e.g. 0077)
 	// or pre-existing modes cannot break container access. Never chmod the user's project directory.
@@ -303,7 +271,17 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)
+	var tmpCfgDir string
+	if needsRegistryAuth {
+		var cleanup func()
+		var cfgErr error
+		tmpCfgDir, cleanup, cfgErr = writeEphemeralDockerConfig(p.RegistryAuth)
+		if cfgErr != nil {
+			return proto.SandboxCreateResult{}, cfgErr
+		}
+		defer cleanup()
+	}
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, tmpCfgDir, args...)...)
 	if err != nil {
 		return proto.SandboxCreateResult{}, fmt.Errorf("docker run failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
@@ -323,7 +301,8 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 	if strings.TrimSpace(containerID) == "" {
 		return proto.SandboxInspectResult{}, errors.New("container_id required")
 	}
-	out, _, err := m.runner.Run(ctx, m.dockerBin, "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)
+	host, _ := m.resolveDockerHost(ctx)
+	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
 	if err != nil {
 		return proto.SandboxInspectResult{
 			Exists:      false,
@@ -348,12 +327,15 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 
 // List enumerates all Docker containers labeled agent-studio.managed=true (Q3=B, E12).
 func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
+	host, _ := m.resolveDockerHost(ctx)
 	out, stderr, err := m.runner.Run(
 		ctx,
 		m.dockerBin,
-		"ps", "-a",
-		"--filter", "label=agent-studio.managed=true",
-		"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}",
+		m.dockerArgs(host, "",
+			"ps", "-a",
+			"--filter", "label=agent-studio.managed=true",
+			"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}|{{.Label \"agent-studio.owner\"}}|{{.Label \"agent-studio.generation\"}}",
+		)...,
 	)
 	if err != nil {
 		return proto.SandboxListResult{}, fmt.Errorf("docker ps failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -364,17 +346,26 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "|", 3)
+		parts := strings.Split(line, "|")
 		if len(parts) < 3 {
 			continue
 		}
 		status := strings.TrimSpace(parts[2])
-		entries = append(entries, proto.SandboxListEntry{
+		entry := proto.SandboxListEntry{
 			ContainerID: strings.TrimSpace(parts[0]),
 			EnvID:       strings.TrimSpace(parts[1]),
 			Running:     strings.EqualFold(status, "running"),
 			Status:      status,
-		})
+		}
+		if len(parts) >= 4 {
+			entry.Owner = strings.TrimSpace(parts[3])
+		}
+		if len(parts) >= 5 {
+			if gen, parseErr := strconv.Atoi(strings.TrimSpace(parts[4])); parseErr == nil {
+				entry.Generation = gen
+			}
+		}
+		entries = append(entries, entry)
 	}
 	return proto.SandboxListResult{Containers: entries}, nil
 }
@@ -389,7 +380,8 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 		args = append(args, "-f")
 	}
 	args = append(args, containerID)
-	_, stderr, err := m.runner.Run(ctx, m.dockerBin, args...)
+	host, _ := m.resolveDockerHost(ctx)
+	_, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
 	if err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}

@@ -177,7 +177,7 @@ test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendA
     const script = [
       'echo \'{"event":"native_session","session_id":"claude-native-s3"}\'',
       'echo \'{"event":"approval_request","approval_id":"ap-s3","tool":"bash"}\'',
-      'while IFS= read -r line; do echo "echo:$line"; case "$line" in *BYE*) exit 0;; esac; done',
+      'while IFS= read -r line; do echo "echo:$line"; case "$line" in *"set_model"*) rid=$(printf "%s" "$line" | sed -n \'s/.*"request_id":"\\([^"]*\\)".*/\\1/p\'); printf \'{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\\n\' "$rid";; *BYE*) exit 0;; esac; done',
     ].join('\n');
     const run1 = await coordinator.dispatchAgentRun(f.principal, {
       op_id: 'op-dispatch-1',
@@ -216,7 +216,11 @@ test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendA
       reasoning_effort: 'high',
     }, { coordinator, store: f.store, profileForSession: () => multiProtocolProfile });
     assert.equal(sw.mode, 'switched');
+    assert.equal(sw.reasoning_effort, undefined);
+    assert.equal(sw.unapplied_reasoning_effort, 'high');
     assert.equal(coordinator.get(f.principal, run1.run_id).model, 'claude-opus-4-6');
+    assert.equal(coordinator.get(f.principal, run1.run_id).reasoning_effort, undefined);
+    assert.equal(coordinator.get(f.principal, run1.run_id).unapplied_reasoning_effort, 'high');
 
     await assert.rejects(
       switchSessionModel(f.principal, {
