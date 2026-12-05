@@ -17,9 +17,20 @@ const placeholderKey = "agent-studio-egress-managed"
 // writeBackendProjections renders non-secret native configuration files for all 5 AgentBackends
 // and a gateway-backed gitconfig into managedDir without writing any secrets or raw upstream URLs (I10).
 func (s *Syncer) writeBackendProjections(m Manifest, content proto.ProfileContent) error {
+	dirMode := managedDirMode()
 	backendsRoot := filepath.Join(s.managedDir, "backends")
+	if err := os.MkdirAll(backendsRoot, dirMode); err != nil {
+		return err
+	}
+	if err := os.Chmod(backendsRoot, dirMode); err != nil {
+		return err
+	}
 	for _, b := range []string{"claude-code", "codex", "opencode", "agy", "dsh"} {
-		if err := os.MkdirAll(filepath.Join(backendsRoot, b), 0o750); err != nil {
+		bDir := filepath.Join(backendsRoot, b)
+		if err := os.MkdirAll(bDir, dirMode); err != nil {
+			return err
+		}
+		if err := os.Chmod(bDir, dirMode); err != nil {
 			return err
 		}
 	}
@@ -374,7 +385,11 @@ func sanitizeTOMLKey(s string) string {
 
 func writeFileAtomic(path string, raw []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o640); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o640); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

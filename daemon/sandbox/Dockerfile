@@ -27,6 +27,8 @@ RUN chmod 0755 /usr/local/bin/agent-studio-daemon
 USER agent
 WORKDIR /workspace
 ENV HOME=/var/lib/agent-studio/state \
+    USER=agent \
+    LOGNAME=agent \
     AGENT_STUDIO_EGRESS_SOCK=/run/agent-studio/egress.sock \
     AGENT_STUDIO_MANAGED_DIR=/etc/agent-studio/managed \
     AGENT_STUDIO_STATE_DIR=/var/lib/agent-studio/state \

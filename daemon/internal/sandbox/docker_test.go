@@ -100,8 +100,28 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	if !strings.Contains(joined, dir+"/managed:/etc/agent-studio/managed:ro") {
 		t.Fatalf("expected read-only managed mount, got: %s", joined)
 	}
-	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:rw") {
-		t.Fatalf("expected egress UDS dir mount, got: %s", joined)
+	if !strings.Contains(joined, dir+"/egress:/run/agent-studio:ro") || !strings.Contains(joined, "--user 0:0 ") {
+		t.Fatalf("expected read-only egress mount and rootless userns-mapped 0:0 identity, got: %s", joined)
+	}
+	if !slices.Contains(runCall, "--read-only") || !strings.Contains(joined, "--tmpfs /tmp:rw,nosuid,nodev") {
+		t.Fatalf("expected rootless --read-only rootfs with /tmp tmpfs, got: %s", joined)
+	}
+	identityDir := filepath.Join(filepath.Dir(res.AgentStateDir), "identity")
+	if !strings.Contains(joined, identityDir+"/passwd:/etc/passwd:ro") || !strings.Contains(joined, identityDir+"/group:/etc/group:ro") {
+		t.Fatalf("expected synthesized read-only /etc/passwd and /etc/group mounts, got: %s", joined)
+	}
+	for path, want := range map[string]os.FileMode{
+		res.AgentStateDir:                   0o700,
+		filepath.Dir(res.AgentStateDir):     0o700,
+		dir + "/managed":                    0o700,
+		dir + "/egress":                     0o700,
+		filepath.Join(identityDir, "passwd"): 0o444,
+		filepath.Join(identityDir, "group"):  0o444,
+	} {
+		st, err := os.Stat(path)
+		if err != nil || st.Mode().Perm() != want {
+			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
+		}
 	}
 	if !slices.Contains(runCall, "no-new-privileges:true") || !slices.Contains(runCall, "ALL") {
 		t.Fatalf("expected hardened container flags, got: %v", runCall)

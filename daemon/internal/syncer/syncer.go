@@ -87,6 +87,13 @@ type Manifest struct {
 	Plugins         []MaterializedPlugin                  `json:"plugins,omitempty"`
 }
 
+func managedDirMode() os.FileMode {
+	if os.Geteuid() == 0 {
+		return 0o750
+	}
+	return 0o700
+}
+
 // Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
 func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
 	return s.SyncWithSecrets(context.Background(), profileID, digest, content, nil)
@@ -96,7 +103,11 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 // and gateway-backed gitconfig into managedDir. resolveSecret is used strictly in host RAM for
 // transient host-side git authentication and is NEVER written to disk (I10).
 func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (int, []string, error) {
-	if err := os.MkdirAll(s.managedDir, 0o750); err != nil {
+	dirMode := managedDirMode()
+	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
+		return 0, nil, err
+	}
+	if err := os.Chmod(s.managedDir, dirMode); err != nil {
 		return 0, nil, err
 	}
 
@@ -194,7 +205,11 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 		manifest.Plugins = append(manifest.Plugins, mp)
 	}
 
-	if err := os.MkdirAll(filepath.Join(s.managedDir, "skills"), 0o750); err != nil {
+	skillsDir := filepath.Join(s.managedDir, "skills")
+	if err := os.MkdirAll(skillsDir, dirMode); err != nil {
+		return 0, nil, err
+	}
+	if err := os.Chmod(skillsDir, dirMode); err != nil {
 		return 0, nil, err
 	}
 	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
@@ -225,7 +240,12 @@ func writeJSONAtomic(path string, value any) error {
 	}
 	raw = append(raw, '\n')
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o640); err != nil {
+		return err
+	}
+	// Explicitly chmod so restrictive umask (e.g. 0077) cannot strip group read in group-mapped mode.
+	if err := os.Chmod(tmp, 0o640); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)

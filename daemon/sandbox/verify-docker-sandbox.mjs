@@ -6,8 +6,10 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { waitForBridgeReady } from './bridge-ready.mjs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +57,8 @@ function connectDaemonUDS(sockPath) {
   });
 }
 
+const execFileAsync = promisify(execFile);
+const HTTP_TIMEOUT_MS = 10_000;
 const REPO = fileURLToPath(new URL('../..', import.meta.url));
 const argv = process.argv.slice(2);
 const noDocker = argv.includes('--no-docker');
@@ -79,7 +83,7 @@ function collectStrings(dir) {
 
 function httpGet(url, headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request(url, { method: 'GET', headers }, res => {
+    const req = http.request(url, { method: 'GET', headers, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }, res => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { body += chunk; });
@@ -92,7 +96,7 @@ function httpGet(url, headers = {}) {
 
 function httpProxyAttempt(proxyHost, proxyPort, targetUrl) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: proxyHost, port: proxyPort, method: 'GET', path: targetUrl, headers: { Host: new URL(targetUrl).host } }, res => {
+    const req = http.request({ host: proxyHost, port: proxyPort, method: 'GET', signal: AbortSignal.timeout(HTTP_TIMEOUT_MS), path: targetUrl, headers: { Host: new URL(targetUrl).host } }, res => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { body += chunk; });
@@ -103,14 +107,35 @@ function httpProxyAttempt(proxyHost, proxyPort, targetUrl) {
   });
 }
 
-function dockerExec(containerId, shellCmd) {
-  return execFileSync('docker', ['exec', containerId, '/bin/sh', '-c', shellCmd], { encoding: 'utf8', timeout: 30000 });
+async function docker(...args) {
+  // The mock upstream lives on this event loop; never block it waiting for docker exec.
+  const { stdout } = await execFileAsync('docker', args, { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' });
+  return stdout.trim();
+}
+
+function dockerExec(containerId, ...args) {
+  return docker('exec', containerId, ...args);
+}
+
+function curlCode(containerId, ...args) {
+  // Bound the in-container process too: killing the Docker CLI alone need not stop curl.
+  return dockerExec(containerId, 'curl', '-sS', '--connect-timeout', '3', '--max-time', String(HTTP_TIMEOUT_MS / 1000),
+    '-o', '/dev/null', '-w', '%{http_code}', ...args);
 }
 
 async function waitForFile(filePath, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
   while (!existsSync(filePath) && Date.now() < deadline) await new Promise(r => setTimeout(r, 40));
   assert.ok(existsSync(filePath), `timed out waiting for ${filePath}`);
+}
+
+function probeBridge(containerId, timeout) {
+  return execFileAsync('docker', ['exec', containerId, 'node', '-e', `
+    const s = require('node:net').createConnection({ host: '127.0.0.1', port: 18080, timeout: 500 });
+    s.on('connect', () => s.destroy());
+    s.on('error', err => { console.error(err.message); process.exitCode = 1; });
+    s.on('timeout', () => s.destroy(new Error('socket timed out')));
+  `], { timeout, killSignal: 'SIGKILL' });
 }
 
 async function waitForRunDone(client, runId, timeoutMs = 10000) {
@@ -132,6 +157,8 @@ async function main() {
   const sockPath = join(work, 'daemon.sock');
   mkdirSync(projectDir, { recursive: true });
   writeFileSync(join(projectDir, 'sentinel.txt'), 'host-project-must-survive\n');
+  writeFileSync(join(projectDir, 'existing.txt'), 'before-edit\n', { mode: 0o644 });
+  chmodSync(join(projectDir, 'existing.txt'), 0o644);
 
   const observed = { llmAuth: null, mcpToken: null };
   const upstream = http.createServer((req, res) => {
@@ -215,7 +242,14 @@ async function main() {
     console.log(`[PASS] I10 managed_config_dir (${diskFiles.length} sanitized files, 0 secrets on disk)`);
 
     if (!noDocker && info.docker.available) {
-      // Full real Docker --network none sandbox verification!
+      // Use a host-created repository with an existing tracked file. No safe.directory override.
+      await execFileAsync('git', ['-C', projectDir, 'init', '-q']);
+      await execFileAsync('git', ['-C', projectDir, 'add', '--', 'existing.txt']);
+      if (!info.docker.rootless && process.geteuid() === 0) {
+        // Model a developer-owned checkout for a root-run daemon dropping to UID 10001.
+        // Only this disposable host fixture changes owner, never a caller's project.
+        await execFileAsync('chown', ['-R', `10001:${process.getegid()}`, '--', projectDir]);
+      }
       const created = await client.createSandbox({
         env_id: 'deploy-e2e-1',
         name: 'deploy-e2e',
@@ -233,27 +267,72 @@ async function main() {
       assert.ok(listed.containers.some(c => c.env_id === 'deploy-e2e-1' && c.running), 'sandbox.list must discover running container by label');
       console.log('[PASS] sandbox.list: labeled container discovered');
 
-      // Wait briefly for container PID 1 `agent-studio-daemon uds-bridge` to bind 127.0.0.1:18080 inside container.
-      await new Promise(r => setTimeout(r, 600));
+      const uid = await dockerExec(containerId, 'id', '-u');
+      if (created.rootless) {
+        assert.equal(uid, '0', 'rootless sandbox maps container UID 0 to unprivileged host user');
+      } else {
+        assert.match(uid, /^[1-9]\d*$/, 'rootful sandbox commands must run as a non-root user');
+      }
+      const userInfo = JSON.parse(await dockerExec(containerId, 'node', '-e', 'console.log(JSON.stringify(require("node:os").userInfo()))'));
+      assert.ok(userInfo.username && userInfo.homedir === '/var/lib/agent-studio/state', `unexpected os.userInfo(): ${JSON.stringify(userInfo)}`);
+      const pyUser = await dockerExec(containerId, 'python3', '-c', 'import getpass; print(getpass.getuser())');
+      assert.equal(pyUser, userInfo.username, 'Python getpass.getuser() must match os.userInfo().username');
+
+      const mounts = JSON.parse(await docker('inspect', '--format', '{{json .Mounts}}', containerId));
+      for (const [path, writable] of [['/etc/agent-studio/managed', false], ['/run/agent-studio', false],
+        ['/etc/passwd', false], ['/etc/group', false], ['/var/lib/agent-studio/state', true], ['/workspace', true]]) {
+        assert.equal(mounts.find(m => m.Destination === path)?.RW, writable, `expected ${path} mounted ${writable ? 'rw' : 'ro'}`);
+      }
+      // Verify real in-container file ops: edit existing 0644 file, create nested subdir & 0600 files (cleaned by host rmSync),
+      // git status without dubious ownership, and read-only enforcement on /run/agent-studio & /etc/agent-studio/managed.
+      await dockerExec(containerId, '/bin/sh', '-ec', `
+        test "$AGENT_STUDIO_STATE_DIR" = /var/lib/agent-studio/state
+        mkdir -p "$AGENT_STUDIO_STATE_DIR/sub"
+        printf 'state-ok' > "$AGENT_STUDIO_STATE_DIR/sub/private-state"
+        chmod 600 "$AGENT_STUDIO_STATE_DIR/sub/private-state"
+        test "$(cat "$AGENT_STUDIO_STATE_DIR/sub/private-state")" = state-ok
+        printf 'after-edit\\n' > /workspace/existing.txt
+        mkdir -p /workspace/nested/sub
+        printf 'nested-ok' > /workspace/nested/sub/priv.txt
+        chmod 600 /workspace/nested/sub/priv.txt
+        test "$(git -C /workspace status --porcelain -- existing.txt)" = 'AM existing.txt'
+        if ( : > /run/agent-studio/should-fail ) 2>/dev/null; then echo 'egress dir writable!' >&2; exit 2; fi
+        if ( : > /etc/agent-studio/managed/should-fail ) 2>/dev/null; then echo 'managed dir writable!' >&2; exit 2; fi
+      `);
+      if (created.rootless) {
+        await dockerExec(containerId, '/bin/sh', '-ec', 'if ( : > /etc/should-fail ) 2>/dev/null; then echo "rootless rootfs writable!" >&2; exit 2; fi');
+      }
+      assert.equal(readFileSync(join(projectDir, 'existing.txt'), 'utf8'), 'after-edit\n');
+      assert.equal(readFileSync(join(projectDir, 'nested/sub/priv.txt'), 'utf8'), 'nested-ok');
+      rmSync(join(projectDir, 'nested'), { recursive: true });
+      console.log(`[PASS] sandbox uid=${uid} (${userInfo.username}): os.userInfo/getpass/git/0644 edit/nested 0600 + ro mounts verified`);
 
       // Assertion 1: Zero secrets in container env or mounted /etc/agent-studio/managed.
-      const envDump = dockerExec(containerId, 'env && cat /etc/agent-studio/managed/*.json');
+      const envDump = await dockerExec(containerId, '/bin/sh', '-ec', 'env && cat /etc/agent-studio/managed/*.json');
       assert.equal(envDump.includes(SECRET_LLM), false, 'LLM secret leaked inside container!');
       assert.equal(envDump.includes(SECRET_MCP), false, 'MCP secret leaked inside container!');
       console.log('[PASS] I10 inside container: 0 secrets in container env or /etc/agent-studio/managed');
 
       // Assertion 2: Physical --network none isolation blocks direct public & LAN TCP egress.
-      const netCheck = dockerExec(
-        containerId,
-        'node -e "const n=require(\'node:net\');const s=n.createConnection({host:\'1.1.1.1\',port:443,timeout:1500});s.on(\'connect\',()=>{console.log(\'LEAK\');process.exit(2);});s.on(\'error\',e=>{console.log(\'BLOCKED:\'+e.code);process.exit(0);});s.on(\'timeout\',()=>{console.log(\'BLOCKED:TIMEOUT\');s.destroy();process.exit(0);});"',
-      ).trim();
-      assert.ok(netCheck.startsWith('BLOCKED:'), `expected --network none to block direct egress, got: ${netCheck}`);
-      console.log(`[PASS] I10 physical isolation (--network none): direct egress ${netCheck}`);
+      assert.equal(await docker('inspect', '--format', '{{.HostConfig.NetworkMode}}', containerId), 'none');
+      for (const host of ['1.1.1.1', '192.168.1.1']) {
+        const netCheck = await dockerExec(containerId, 'node', '-e', `
+          const s = require('node:net').createConnection({ host: process.argv[1], port: 443, timeout: 1500 });
+          s.on('connect', () => { console.error('unexpected direct egress'); process.exit(2); });
+          s.on('error', e => console.log('BLOCKED:' + e.code));
+          s.on('timeout', () => { console.log('BLOCKED:TIMEOUT'); s.destroy(); });
+        `, host);
+        assert.ok(netCheck.startsWith('BLOCKED:'), `expected --network none to block direct egress, got: ${netCheck}`);
+        console.log(`[PASS] I10 physical isolation (--network none): ${host} ${netCheck}`);
+      }
+
+      // Wait for PID 1 `uds-bridge` to listen on 127.0.0.1:18080 before issuing HTTP requests.
+      await waitForBridgeReady(timeout => probeBridge(containerId, timeout));
 
       // Assertion 3: Container uds-bridge -> host Egress Gateway injects real secrets & enforces default-deny.
-      const llmCode = dockerExec(containerId, 'curl -sS --noproxy "*" -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/_llm/testllm/v1/models').trim();
-      const mcpCode = dockerExec(containerId, 'curl -sS --noproxy "*" -o /dev/null -w "%{http_code}" http://127.0.0.1:18080/_mcp/testmcp/tools').trim();
-      const denyCode = dockerExec(containerId, 'curl -sS -o /dev/null -w "%{http_code}" -x http://127.0.0.1:18080 http://blocked.example.com/secret').trim();
+      const llmCode = await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_llm/testllm/v1/models');
+      const mcpCode = await curlCode(containerId, '--noproxy', '*', 'http://127.0.0.1:18080/_mcp/testmcp/tools');
+      const denyCode = await curlCode(containerId, '--noproxy', '', '-x', 'http://127.0.0.1:18080', 'http://blocked.example.com/secret');
       assert.equal(llmCode, '200', `LLM gateway failed with HTTP ${llmCode}`);
       assert.equal(mcpCode, '200', `MCP gateway failed with HTTP ${mcpCode}`);
       assert.equal(denyCode, '403', `expected default-deny HTTP 403, got ${denyCode}`);
@@ -272,6 +351,13 @@ async function main() {
       });
       assert.equal(started.state, RUN_RUNNING);
       const attached = await waitForRunDone(client, 'deploy-container-run-1', 15000);
+      assert.equal(attached.state, RUN_COMPLETED, 'container AgentRun must finish');
+      let lastSeq = 0;
+      for (const event of attached.events) {
+        assert.ok(Number.isSafeInteger(event.seq) && event.seq > lastSeq, 'replayed seq must strictly increase');
+        lastSeq = event.seq;
+      }
+      assert.equal(lastSeq, attached.last_seq);
       const output = attached.events.map(e => e.data?.text ?? '').join('\n');
       assert.ok(output.includes('host-project-must-survive') && output.includes('sandbox-run-ok'), `unexpected container run output: ${output}`);
       console.log(`[PASS] I11 in-container AgentRun: seq replay (${attached.last_seq} events) verified`);
@@ -304,8 +390,8 @@ async function main() {
     const detectedClis = [];
     for (const [backend, bin] of [['dsh', 'dsh'], ['claude-code', 'claude'], ['codex', 'codex'], ['agy', 'agy'], ['opencode', 'opencode']]) {
       let path = '';
-      try { path = execFileSync('which', [bin], { encoding: 'utf8' }).trim(); } catch (err) {
-        if (err.status !== 1) throw err;
+      try { path = (await execFileAsync('which', [bin], { encoding: 'utf8', timeout: 3000 })).stdout.trim(); } catch (err) {
+        if (err.code !== 1) throw err;
       }
       if (!path) continue;
       const runId = `cli-probe-${backend}`;
@@ -315,7 +401,8 @@ async function main() {
       assert.equal(att.state, RUN_COMPLETED, `${backend} --version failed: ${ver}`);
       detectedClis.push(`${backend}=${ver}`);
     }
-    console.log(`[PASS] Go Host Daemon managed CLI probes (${detectedClis.length}/5): ${detectedClis.join(' | ')}`);
+    const coverage = detectedClis.length === 5 ? 'PASS' : detectedClis.length ? 'PARTIAL' : 'SKIP';
+    console.log(`[${coverage}] Go Host Daemon managed CLI probes (${detectedClis.length}/5): ${detectedClis.join(' | ') || 'no supported CLI installed on host'}`);
   } finally {
     if (containerId && client && !client.closed) {
       try { await client.removeSandbox(containerId, true); } catch (err) { console.error('cleanup removeSandbox failed:', err.message); }

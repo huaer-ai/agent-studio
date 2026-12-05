@@ -4,8 +4,6 @@ package sandbox
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -130,8 +128,8 @@ func (m *Manager) Probe(ctx context.Context) proto.DockerInfo {
 	}
 }
 
-// BuildCreateArgs constructs the exact hardened docker run arguments (I10: --network none, :ro managed config, UDS mount, zero secrets).
-func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir string) ([]string, error) {
+// BuildCreateArgs constructs the exact hardened docker run arguments (I10).
+func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, user string, rootless bool) ([]string, error) {
 	if !safeIDRe.MatchString(p.EnvID) {
 		return nil, errors.New("invalid env_id")
 	}
@@ -144,6 +142,10 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 	workspaceMount := p.WorkspaceRoot + ":/workspace:rw"
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
+	}
+	uid, _, err := parseContainerUser(user, rootless)
+	if err != nil {
+		return nil, err
 	}
 
 	cpus := p.CPUs
@@ -159,10 +161,17 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		pids = 256
 	}
 
+	identityDir := filepath.Join(filepath.Dir(agentStateDir), "identity")
+	userName := "agent"
+	if uid == 0 {
+		userName = "root"
+	}
+
 	containerName := "agent-studio-" + p.EnvID
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--user", user,
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
 	}
@@ -177,6 +186,16 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		"--network", "none",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
+	)
+	if rootless {
+		// Prevent rootless container UID 0 from modifying container rootfs (/etc, /usr, /bin).
+		args = append(args,
+			"--read-only",
+			"--tmpfs", "/tmp:rw,nosuid,nodev",
+			"--tmpfs", "/var/tmp:rw,nosuid,nodev",
+		)
+	}
+	args = append(args,
 		"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
 		"--memory", fmt.Sprintf("%dm", memMB),
 		"--pids-limit", strconv.Itoa(pids),
@@ -186,11 +205,16 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir str
 		// Host managed non-secret config/skills/plugins/mcp (read-only)
 		"-v", m.managedConfigDir+":/etc/agent-studio/managed:ro",
 		// Container-external Egress Gateway UDS directory ONLY (zero proxy rules or secrets inside)
-		"-v", m.egressSocketDir+":/run/agent-studio:rw",
+		"-v", m.egressSocketDir+":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
 		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
+		// Synthesized read-only identity files so getpwuid / os.userInfo() / getpass work for any mapped host UID.
+		"-v", filepath.Join(identityDir, "passwd")+":/etc/passwd:ro",
+		"-v", filepath.Join(identityDir, "group")+":/etc/group:ro",
 		// Only safe non-secret structural environment variables enter the container.
 		"-e", "HOME=/var/lib/agent-studio/state",
+		"-e", "USER="+userName,
+		"-e", "LOGNAME="+userName,
 		"-e", "AGENT_STUDIO_EGRESS_SOCK=/run/agent-studio/egress.sock",
 		"-e", "AGENT_STUDIO_MANAGED_DIR=/etc/agent-studio/managed",
 		"-e", "AGENT_STUDIO_STATE_DIR=/var/lib/agent-studio/state",
@@ -210,24 +234,45 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	args, err := m.BuildCreateArgs(p, agentStateDir)
+	user, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
+	args, err := m.BuildCreateArgs(p, agentStateDir, user, info.Rootless)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	uid, gid, err := parseContainerUser(user, info.Rootless)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	needsRegistryAuth := p.RegistryAuth != nil && strings.TrimSpace(p.RegistryAuth.Server) != "" && p.RegistryAuth.Password != ""
+	if needsRegistryAuth && host == "" {
+		return proto.SandboxCreateResult{}, fmt.Errorf("cannot isolate private registry auth without pinned docker host endpoint: %w", hostErr)
+	}
+	// Parents stay private; explicitly Chmod daemon-owned directories so restrictive umask (e.g. 0077)
+	// or pre-existing modes cannot break container access. Never chmod the user's project directory.
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := os.MkdirAll(m.managedConfigDir, 0o750); err != nil {
+	if err := os.Chmod(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := os.MkdirAll(m.egressSocketDir, 0o750); err != nil {
+	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.Chmod(m.managedConfigDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.MkdirAll(m.egressSocketDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.Chmod(m.egressSocketDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	identityDir := filepath.Join(filepath.Dir(agentStateDir), "identity")
+	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
 	var tmpCfgDir string
-	if p.RegistryAuth != nil && strings.TrimSpace(p.RegistryAuth.Server) != "" && p.RegistryAuth.Password != "" {
-		if host == "" {
-			return proto.SandboxCreateResult{}, fmt.Errorf("cannot isolate private registry auth without pinned docker host endpoint: %w", hostErr)
-		}
+	if needsRegistryAuth {
 		var cleanup func()
 		var cfgErr error
 		tmpCfgDir, cleanup, cfgErr = writeEphemeralDockerConfig(p.RegistryAuth)
@@ -249,41 +294,6 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		EgressSocketMount: "/run/agent-studio/egress.sock",
 		AgentStateDir:     agentStateDir,
 	}, nil
-}
-
-// writeEphemeralDockerConfig writes a single-use 0600 Docker config.json (no credsStore/credHelpers)
-// in a 0700 temp directory so private image pulls never mutate host ~/.docker/config.json or OS credential helpers.
-func writeEphemeralDockerConfig(auth *proto.RegistryAuth) (string, func(), error) {
-	server := strings.TrimSpace(auth.Server)
-	if server == "" || auth.Password == "" {
-		return "", nil, errors.New("invalid registry auth")
-	}
-	tmpDir, err := os.MkdirTemp("", "as-docker-auth-")
-	if err != nil {
-		return "", nil, fmt.Errorf("create ephemeral docker config dir: %w", err)
-	}
-	cleanup := func() { _ = os.RemoveAll(tmpDir) }
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	encoded := base64.StdEncoding.EncodeToString([]byte(auth.Username + ":" + auth.Password))
-	auths := map[string]map[string]string{
-		server: {"auth": encoded},
-	}
-	if server == "registry-1.docker.io" || server == "docker.io" || server == "index.docker.io" {
-		auths["https://index.docker.io/v1/"] = map[string]string{"auth": encoded}
-	}
-	raw, err := json.Marshal(map[string]any{"auths": auths})
-	if err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	if err := os.WriteFile(filepath.Join(tmpDir, "config.json"), append(raw, '\n'), 0o600); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return tmpDir, cleanup, nil
 }
 
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
