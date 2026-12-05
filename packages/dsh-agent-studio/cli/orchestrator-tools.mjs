@@ -173,10 +173,12 @@ export async function switchSessionModel(principal, { session_id, backend, model
       }
       throw err;
     }
-    const appliedModel = switched?.run?.model || model;
-    const appliedEffort = switched?.run ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
+    const hasRunSnapshot = Boolean(switched?.run);
+    const appliedModel = hasRunSnapshot && switched.run.model ? switched.run.model : model;
+    const appliedEffort = hasRunSnapshot ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
     const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
-    sessionDefaults?.set(session_id, { backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort ?? (reasoning_effort || undefined) });
+    // Finding 3: when an authoritative run snapshot exists, preserve empty/default effort (never refill stale/unapplied caller effort).
+    sessionDefaults?.set(session_id, { backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort });
     store.audit(principal, 'session.switch_model', session_id, 'switched', { run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}) });
     return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }

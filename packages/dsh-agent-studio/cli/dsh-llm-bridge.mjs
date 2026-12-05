@@ -215,7 +215,8 @@ export class DshLlmBridgeAdapter {
     const queue = [];
     let wake = null;
     let finished = false;
-    let lastEmittedSeq = 0;
+    let contiguousSeq = 0;
+    const seenSeqs = new Set();
     let nextBlockIndex = 0;
     let openTextIndex = null;
     let lastErrorMessage = '';
@@ -247,8 +248,15 @@ export class DshLlmBridgeAdapter {
     };
 
     const ingestEvent = ev => {
-      if (!ev || (typeof ev.seq === 'number' && ev.seq <= lastEmittedSeq)) return;
-      if (typeof ev.seq === 'number') lastEmittedSeq = ev.seq;
+      if (!ev) return;
+      if (typeof ev.seq === 'number') {
+        if (ev.seq <= contiguousSeq || seenSeqs.has(ev.seq)) return;
+        seenSeqs.add(ev.seq);
+        while (seenSeqs.has(contiguousSeq + 1)) {
+          contiguousSeq += 1;
+          seenSeqs.delete(contiguousSeq);
+        }
+      }
 
       if (ev.kind === 'native_session' && typeof ev.data?.session_id === 'string' && ev.data.session_id) {
         this.nativeSessions.set(sessionKey, ev.data.session_id);

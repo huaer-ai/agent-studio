@@ -273,23 +273,15 @@ func (s *Supervisor) switchModelACP(
 	wantModelSend := modelChanged || p.ReasoningEffort == ""
 	desiredEffort := normalizeACPEffortValue(p.ReasoningEffort)
 	if wantModelSend {
-		ctrl := formatACPSetConfigOptionPayload(reqID, sessionID, modelConfigID, upstreamModel)
-		meta := &pendingSwitch{
-			ch:             make(chan switchAck, 1),
-			kind:           "model",
-			isACP:          true,
-			modelChanged:   modelChanged,
-			opGen:          modelGen,
-			modelGen:       modelGen,
-			effortGen:      effortGen,
-			prevModel:      prevModel,
-			effectiveModel: effectiveModel,
-			newRoute:       newRoute,
-			prevEffort:     prevEffort,
-			nextEffort:     "",
-			unapplied:      p.ReasoningEffort,
+		makeModelMeta := func() *pendingSwitch {
+			return &pendingSwitch{
+				ch: make(chan switchAck, 1), kind: "model", isACP: true, modelChanged: modelChanged,
+				opGen: modelGen, modelGen: modelGen, effortGen: effortGen, prevModel: prevModel,
+				effectiveModel: effectiveModel, newRoute: newRoute, prevEffort: prevEffort, unapplied: p.ReasoningEffort,
+			}
 		}
-		ack, timedOut, sendErr := run.sendSwitchAndWait(reqID, ctrl, meta, wait)
+		ctrl := formatACPSetConfigOptionPayload(reqID, sessionID, modelConfigID, upstreamModel)
+		ack, timedOut, sendErr := run.sendSwitchAndWait(reqID, ctrl, makeModelMeta(), wait)
 		if sendErr != nil {
 			return proto.AgentSwitchModelResult{}, sendErr
 		}
@@ -302,22 +294,7 @@ func (s *Supervisor) switchModelACP(
 			run.switchSeq++
 			fbID := fmt.Sprintf("sw-%d", run.switchSeq)
 			run.mu.Unlock()
-			fbMeta := &pendingSwitch{
-				ch:             make(chan switchAck, 1),
-				kind:           "model",
-				isACP:          true,
-				modelChanged:   modelChanged,
-				opGen:          modelGen,
-				modelGen:       modelGen,
-				effortGen:      effortGen,
-				prevModel:      prevModel,
-				effectiveModel: effectiveModel,
-				newRoute:       newRoute,
-				prevEffort:     prevEffort,
-				nextEffort:     "",
-				unapplied:      p.ReasoningEffort,
-			}
-			ack, timedOut, sendErr = run.sendSwitchAndWait(fbID, formatLegacyACPSetModelPayload(fbID, sessionID, upstreamModel), fbMeta, wait)
+			ack, timedOut, sendErr = run.sendSwitchAndWait(fbID, formatLegacyACPSetModelPayload(fbID, sessionID, upstreamModel), makeModelMeta(), wait)
 			if sendErr != nil {
 				return proto.AgentSwitchModelResult{}, sendErr
 			}
@@ -326,6 +303,9 @@ func (s *Supervisor) switchModelACP(
 			}
 		}
 		if !ack.ok {
+			if ack.processExited {
+				return proto.AgentSwitchModelResult{}, fmt.Errorf("run-already-exited: %s", ack.errMsg)
+			}
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
 		// Finding 6: adopt backend's explicitly confirmed model from configOptions/currentModelId instead of blindly reporting requested model.
@@ -400,36 +380,53 @@ func (s *Supervisor) switchModelACP(
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm effort %s within timeout", backend, effReqID)
 	}
 	if !effAck.ok {
+		if effAck.processExited {
+			return proto.AgentSwitchModelResult{}, fmt.Errorf("run-already-exited: %s", effAck.errMsg)
+		}
 		if !wantModelSend {
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", effAck.errMsg)
 		}
 		run.mu.Lock()
+		if run.status.IsTerminal() {
+			run.mu.Unlock()
+			return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
+		}
 		run.unappliedReasoningEffort = p.ReasoningEffort
 		ev, cbs := run.buf.AppendOnly("model_switched", map[string]any{
-			"backend":                    string(backend),
-			"previous_model":             actualModel,
-			"model":                      actualModel,
-			"reasoning_effort":           postModelEffort,
-			"unapplied_reasoning_effort": p.ReasoningEffort,
+			"backend": string(backend), "previous_model": actualModel, "model": actualModel,
+			"reasoning_effort": postModelEffort, "unapplied_reasoning_effort": p.ReasoningEffort,
 		})
 		run.mu.Unlock()
 		ringbuf.Notify(ev, cbs)
 		return proto.AgentSwitchModelResult{
-			RunID:                    p.RunID,
-			Backend:                  backend,
-			Model:                    actualModel,
-			ReasoningEffort:          postModelEffort,
-			UnappliedReasoningEffort: p.ReasoningEffort,
-			Seq:                      ev.Seq,
+			RunID: p.RunID, Backend: backend, Model: actualModel,
+			ReasoningEffort: postModelEffort, UnappliedReasoningEffort: p.ReasoningEffort, Seq: ev.Seq,
 		}, nil
 	}
-	appliedEffort := desiredEffort
+	appliedEffort, unappliedEffort, confirmedModel := desiredEffort, "", actualModel
 	if effAck.hasConfigOpts {
 		run.mu.Lock()
 		run.updateACPConfigOptionsLocked(effAck.configOptions)
 		effortConfigID = run.acpEffortConfigID
 		run.mu.Unlock()
 		appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
+		if desiredEffort != "" && appliedEffort != desiredEffort {
+			unappliedEffort = p.ReasoningEffort
+		}
 	}
-	return commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, actualModel, "", appliedEffort, "", false, true, curModelGen, effGen)
+	// Finding 2: if Phase 2 ACK explicitly confirms a different active model C, adopt C in state/replay AND reject requested B!
+	if effAck.currentModel != "" && effAck.currentModel != actualModel {
+		confirmedModel = effAck.currentModel
+		confirmedRoute := ""
+		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
+			confirmedRoute = confirmedModel[:idx]
+		}
+		run.mu.Lock()
+		run.modelSwitchGen++
+		nextMGen := run.modelSwitchGen
+		run.mu.Unlock()
+		_, _ = commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, true, false, nextMGen, effGen)
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend confirmed active model %q instead of requested %q", confirmedModel, actualModel)
+	}
+	return commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, "", appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
 }

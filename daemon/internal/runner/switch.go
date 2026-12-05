@@ -12,6 +12,7 @@ import (
 
 type switchAck struct {
 	ok            bool
+	processExited bool
 	errMsg        string
 	hasConfigOpts bool
 	configOptions []acpConfigOption
@@ -76,7 +77,8 @@ func (r *ManagedProcess) tryCommitModelLocked(reqID, prevModel, effectiveModel, 
 }
 
 // tryCommitEffortLocked is the single authoritative effort-only commit check shared by normal ACKs and late ACKs.
-func (r *ManagedProcess) tryCommitEffortLocked(reqID, nextEffort string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
+// If the backend explicitly confirmed a different active model in configOptions, it updates model & providerRoute too.
+func (r *ManagedProcess) tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
 	if effortGen <= r.committedEffortGen || modelGen < r.committedModelGen {
 		return "model_switch_superseded", map[string]any{
 			"request_id":       reqID,
@@ -87,17 +89,27 @@ func (r *ManagedProcess) tryCommitEffortLocked(reqID, nextEffort string, modelGe
 			"late":             late,
 		}, false, r.reasoningEffort
 	}
+	prevModel := r.model
+	if confirmedModel != "" && confirmedModel != r.model {
+		r.model = confirmedModel
+		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
+			r.providerRoute = confirmedModel[:idx]
+		}
+	}
 	r.reasoningEffort = nextEffort
-	r.unappliedReasoningEffort = ""
+	r.unappliedReasoningEffort = unapplied
 	r.committedEffortGen = effortGen
 	evData := map[string]any{
 		"backend":          string(r.backend),
-		"previous_model":   r.model,
+		"previous_model":   prevModel,
 		"model":            r.model,
 		"reasoning_effort": nextEffort,
 	}
 	if late {
 		evData["late"] = true
+	}
+	if unapplied != "" {
+		evData["unapplied_reasoning_effort"] = unapplied
 	}
 	return "model_switched", evData, true, r.reasoningEffort
 }
@@ -119,16 +131,14 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 		r.mu.Unlock()
 		return true
 	}
-	// Late response arrived after timeout: commit state and append ring event atomically under r.mu.
+	// Late response arrived after timeout: verify generation BEFORE mutating any configOptions metadata or state!
 	backend := r.backend
 	curModel := r.model
 	if ack.ok && !r.status.IsTerminal() {
 		switch p.kind {
 		case "model":
-			appliedEffort := p.nextEffort
-			actualModel := p.effectiveModel
-			actualRoute := p.newRoute
-			if p.isACP {
+			appliedEffort, actualModel, actualRoute, unapplied := p.nextEffort, p.effectiveModel, p.newRoute, p.unapplied
+			if p.opGen > r.committedModelGen && p.isACP {
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
@@ -139,19 +149,28 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 					}
 				}
 				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
+				if unapplied != "" && normalizeACPEffortValue(unapplied) == normalizeACPEffortValue(appliedEffort) {
+					unapplied = ""
+				}
 			}
-			evKind, evData, _, _ := r.tryCommitModelLocked(reqID, p.prevModel, actualModel, actualRoute, appliedEffort, p.unapplied, p.opGen, p.effortGen, true)
+			evKind, evData, _, _ := r.tryCommitModelLocked(reqID, p.prevModel, actualModel, actualRoute, appliedEffort, unapplied, p.opGen, p.effortGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)
 			r.mu.Unlock()
 			ringbuf.Notify(ev, cbs)
 			return true
 		case "effort":
-			nextEffort := p.nextEffort
-			if p.isACP && ack.hasConfigOpts {
-				r.updateACPConfigOptionsLocked(ack.configOptions)
-				nextEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.nextEffort, false)
+			nextEffort, confirmedModel, unapplied := p.nextEffort, "", ""
+			if p.opGen > r.committedEffortGen && p.modelGen >= r.committedModelGen && p.isACP {
+				if ack.hasConfigOpts {
+					r.updateACPConfigOptionsLocked(ack.configOptions)
+					nextEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.nextEffort, false)
+					if p.nextEffort != "" && nextEffort != normalizeACPEffortValue(p.nextEffort) {
+						unapplied = p.nextEffort
+					}
+				}
+				confirmedModel = ack.currentModel
 			}
-			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, nextEffort, p.modelGen, p.opGen, true)
+			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied, p.modelGen, p.opGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)
 			r.mu.Unlock()
 			ringbuf.Notify(ev, cbs)
@@ -180,7 +199,7 @@ func (r *ManagedProcess) failPendingSwitchesLocked(reason string) {
 		delete(r.pendingSwitches, id)
 		if !p.timedOut {
 			select {
-			case p.ch <- switchAck{ok: false, errMsg: reason}:
+			case p.ch <- switchAck{ok: false, processExited: true, errMsg: reason}:
 			default:
 			}
 		}
@@ -364,6 +383,9 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: backend %s did not confirm request %s within timeout", backend, reqID)
 	}
 	if !ack.ok {
+		if ack.processExited {
+			return proto.AgentSwitchModelResult{}, fmt.Errorf("run-already-exited: %s", ack.errMsg)
+		}
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 	}
 	return commitModelSwitch(run, p.RunID, reqID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, true, false, modelGen, effortGen)
@@ -377,12 +399,8 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 	}
 	if !commitModel && !commitEffort {
 		res := proto.AgentSwitchModelResult{
-			RunID:                    runID,
-			Backend:                  backend,
-			Model:                    run.model,
-			ReasoningEffort:          run.reasoningEffort,
-			UnappliedReasoningEffort: run.unappliedReasoningEffort,
-			Seq:                      run.buf.LastSeq(),
+			RunID: runID, Backend: backend, Model: run.model,
+			ReasoningEffort: run.reasoningEffort, UnappliedReasoningEffort: run.unappliedReasoningEffort, Seq: run.buf.LastSeq(),
 		}
 		run.mu.Unlock()
 		return res, nil
@@ -394,7 +412,7 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 	if commitModel {
 		evKind, evData, committed, activeVal = run.tryCommitModelLocked(reqID, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen, false)
 	} else {
-		evKind, evData, committed, activeVal = run.tryCommitEffortLocked(reqID, appliedEffort, modelGen, effortGen, false)
+		evKind, evData, committed, activeVal = run.tryCommitEffortLocked(reqID, effectiveModel, appliedEffort, unappliedEffort, modelGen, effortGen, false)
 	}
 	curModel := run.model
 	curEffort := run.reasoningEffort

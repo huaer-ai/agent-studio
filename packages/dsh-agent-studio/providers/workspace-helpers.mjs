@@ -116,9 +116,11 @@ async function withExistingDaemon(daemons, hostId, fn) {
   }
 }
 
-export async function listHostSandboxes({ daemons, store, host_id, principal_id }) {
+export async function listHostSandboxes({ daemons, store, host_id, principal_id, allowStart = false }) {
   try {
-    const listed = await withExistingDaemon(daemons, host_id, daemon => daemon.listSandboxes());
+    const listed = allowStart
+      ? await (daemons.getClient?.(host_id) ?? await daemons.ensureConnected(host_id)).listSandboxes()
+      : await withExistingDaemon(daemons, host_id, daemon => daemon.listSandboxes());
     return new Map((listed.containers ?? []).map(c => [c.env_id, c]));
   } catch (reconcileError) {
     store.audit(principal_id, 'workspace.reconcile', host_id, 'unreachable', { message: reconcileError?.message ?? String(reconcileError) });

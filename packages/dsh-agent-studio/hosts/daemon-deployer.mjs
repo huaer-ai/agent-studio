@@ -65,27 +65,36 @@ export function createSshDaemonConnector({
   remoteDir = '$HOME/.agent-studio/daemon',
   stateDir = '$HOME/.agent-studio/daemon-state',
 } = {}) {
-  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false } = {}) {
+  const attachExisting = async (alias, { requireRunning = true } = {}) => {
+    const resolved = await sshExec(
+      alias,
+      `dir="${remoteDir}"; st="${stateDir}"; if [ -x "$dir/agent-studio-daemon" ] && [ -S "$st/daemon.sock" ] && "$dir/agent-studio-daemon" connect-uds --socket "$st/daemon.sock" </dev/null >/dev/null 2>&1; then printf '%s\\n%s\\n' "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; fi`,
+      { sshBin },
+    );
+    const [remoteBin, remoteSock] = resolved.split('\n').map(s => s.trim());
+    if (!remoteBin || !remoteSock) {
+      if (requireRunning) requireThat(false, 'daemon-not-running', `existing host daemon socket unavailable on ${alias}`);
+      return null;
+    }
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = DaemonClient.fromStdio(child);
+    const origClose = client.close.bind(client);
+    client.close = () => {
+      origClose();
+      child.kill('SIGTERM');
+    };
+    return client;
+  };
+
+  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false, allowUpgrade = false } = {}) {
     const alias = hostRow.alias;
-    if (probeOnly) {
-      // Read-only occupancy probe (F5/I11): attach ONLY to an already-running daemon socket; NEVER upload, kill, or restart.
-      const resolved = await sshExec(
-        alias,
-        `dir="${remoteDir}"; st="${stateDir}"; [ -x "$dir/agent-studio-daemon" ] && [ -S "$st/daemon.sock" ] && printf '%s\\n%s\\n' "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"`,
-        { sshBin },
-      );
-      const [remoteBin, remoteSock] = resolved.split('\n').map(s => s.trim());
-      requireThat(Boolean(remoteBin && remoteSock), 'daemon-not-running', `existing host daemon socket unavailable on ${alias}`);
-      const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      const client = DaemonClient.fromStdio(child);
-      const origClose = client.close.bind(client);
-      client.close = () => {
-        origClose();
-        child.kill('SIGTERM');
-      };
-      return client;
+    if (probeOnly) return attachExisting(alias, { requireRunning: true });
+    // I11: prefer attaching to an already-running host daemon without replacing/restarting it during ordinary reconnects.
+    if (!allowUpgrade) {
+      const live = await attachExisting(alias, { requireRunning: false });
+      if (live) return live;
     }
     let arch = hostRow.arch;
     if (!arch) {
@@ -204,15 +213,15 @@ export class DaemonDeployer {
   }
 
   /** Ensure a host has an active verified Go Host Daemon connection and persist its probed facts. */
-  async ensureConnected(host_id) {
+  async ensureConnected(host_id, { allowUpgrade = false } = {}) {
     const existing = this.getClient(host_id);
     if (existing) return existing;
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
     requireThat(row !== undefined, 'host-not-found');
     requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
     requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
-    const artifact = row.arch ? this.artifactForArch(row.arch) : undefined;
-    const client = await this.connectFn(row, artifact);
+    const artifact = (row.arch && this.hasBinaryFor(row.arch)) ? this.artifactForArch(row.arch) : undefined;
+    const client = await this.connectFn(row, artifact, { allowUpgrade });
     const info = await client.info();
     const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
     let toolsObj = {};

@@ -294,7 +294,7 @@ export class WorkspaceProvider {
       .filter(r => (!filterHostId || r.host_id === filterHostId) && !this.creatingIds.has(r.workspace_id) && !this.removingIds.has(r.workspace_id));
     if (pendingSandboxes.length > 0 && this.daemons) {
       for (const [host_id, list] of groupRowsByHost(pendingSandboxes)) {
-        const byEnv = await listHostSandboxes({ daemons: this.daemons, store: this.store, host_id, principal_id: list[0].principal_id });
+        const byEnv = await listHostSandboxes({ daemons: this.daemons, store: this.store, host_id, principal_id: list[0].principal_id, allowStart: list.some(r => r.error_code !== REMOVE_PENDING_CODE) });
         if (!byEnv) continue;
         for (const row of list) {
           if (this.reconcilingIds.has(row.workspace_id)) continue;

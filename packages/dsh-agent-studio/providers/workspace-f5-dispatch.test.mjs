@@ -304,4 +304,61 @@ describe('F5 remove/dispatch mutual exclusion & I11 SSH daemon persistence/read-
       await fx.cleanup();
     }
   });
+
+  it('converges create-interrupted unknown sandbox on SSH host when daemon not yet running (E12) AND attaches existing daemon without upgrading on ordinary reconnect (I11)', async () => {
+    const fx = makeControlFixture();
+    try {
+      const at = now();
+      const wsUnkId = 'ws-unk-create';
+      fx.store.db.prepare('UPDATE hosts SET arch=?,docker_ready=1 WHERE host_id=?').run(HostArch.amd64, fx.hostId);
+      fx.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,container_id,anchor_path,generation,state,error_code,tombstone,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,1,?,?,0,?,?)`).run(wsUnkId, fx.store.principal, 'unk-sb', fx.hostId, EnvironmentKind.sandbox, '/workspace', null, join(fx.dir, 'anchors', wsUnkId, 'unk-sb'), EnvironmentState.unknown, 'daemon-disconnected', at, at);
+
+      // 1. Finding 6 (E12): daemon not yet running (probeOnly fails), but ensureConnected starts it cleanly -> unknown sandbox converges to ready!
+      let daemonRunning = false;
+      const calls = [];
+      const recDeployer = new DaemonDeployer({
+        store: fx.store, profiles: fx.profiles,
+        connectFn: async (_row, _art, opts) => {
+          calls.push(opts ?? {});
+          if (opts?.probeOnly && !daemonRunning) throw Object.assign(new Error('not running'), { code: 'daemon-not-running' });
+          daemonRunning = true;
+          return {
+            closed: false,
+            async info() { return { arch: HostArch.amd64, docker: { available: true, rootless: false }, managed_config_dir: '/m' }; },
+            async listSandboxes() { return { containers: [{ env_id: wsUnkId, container_id: 'cid-recovered', running: true }] }; },
+            async listAgents() { return { runs: [] }; },
+            async attachActiveRuns() { return []; },
+            close() {},
+          };
+        },
+      });
+      const recWs = fx.makeWorkspaceProvider(recDeployer);
+      const rec = await recWs.reconcile();
+      await rec.settled;
+      assert.equal(rec.reconciled, 1, 'reconcile must start/connect daemon for create-interrupted unknown sandbox');
+      assert.equal(calls[0]?.allowUpgrade, false, 'reconcile connect must NOT request daemon upgrade');
+      const converged = fx.store.db.prepare('SELECT state, container_id FROM workspaces WHERE workspace_id=?').get(wsUnkId);
+      assert.deepEqual({ state: converged.state, container_id: converged.container_id }, { state: EnvironmentState.ready, container_id: 'cid-recovered' });
+
+      // 2. I11 boundary: createSshDaemonConnector with allowUpgrade=false (default) attaches directly to already-running socket WITHOUT sha256sum/upload/kill!
+      const sshLog = join(fx.dir, 'ssh-existing.log');
+      const fakeSsh = join(fx.dir, 'fake-ssh-existing');
+      writeFileSync(
+        fakeSsh,
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}\ncase "$*" in\n  *"connect-uds --socket"*'printf'*) printf '/opt/d/agent-studio-daemon\\n/opt/s/daemon.sock\\n' ;;\n  *"connect-uds --socket"*) cat >/dev/null ;;\nesac\n`,
+        'utf8',
+      );
+      chmodSync(fakeSsh, 0o755);
+      const connector = createSshDaemonConnector({ distDir: fx.dir, sshBin: fakeSsh });
+      const attachedClient = await connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { allowUpgrade: false });
+      attachedClient.close();
+      const logText = await import('node:fs').then(m => m.readFileSync(sshLog, 'utf8'));
+      assert.equal(logText.includes('sha256sum'), false, 'ordinary reconnect to running daemon must NOT upgrade binary');
+      assert.equal(logText.includes('kill'), false, 'ordinary reconnect to running daemon must NOT kill running daemon');
+      assert.equal(logText.includes('nohup'), false, 'ordinary reconnect to running daemon must NOT restart daemon');
+    } finally {
+      await fx.cleanup();
+    }
+  });
 });
