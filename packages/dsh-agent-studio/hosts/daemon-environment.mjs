@@ -5,9 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { StudioError } from '../store.mjs';
-import { applyHunksFallback, mapSandboxPath, translateContainerCwd } from './daemon-paths.mjs';
+import { applyHunksFallback, hostToContainerPath, mapSandboxPath, translateContainerCwd } from './daemon-paths.mjs';
 
-export { applyHunksFallback, mapSandboxPath, translateContainerCwd };
+export { applyHunksFallback, hostToContainerPath, mapSandboxPath, translateContainerCwd };
 
 function makeFsError(err, signal, explicitCode) {
   if (signal?.aborted) {
@@ -77,7 +77,10 @@ class DaemonFileSystem {
       throw makeFsError(new Error(`path escapes sandbox root: ${resolvedPath}`), signal, 'FS_PERMISSION_DENIED');
     }
   }
-  processPath(target) { return String(target.targetKey); }
+  processPath(target) {
+    const hostPath = String(target.targetKey);
+    return this.sandboxMode === 'workspace-write' && this.hostRoot ? hostToContainerPath(this.hostRoot, hostPath) : hostPath;
+  }
   fileUrl(target) { return pathToFileURL(this.processPath(target)).href; }
   contains(parent, child) {
     const rel = posix.relative(this.processPath(parent), this.processPath(child));
@@ -88,8 +91,9 @@ class DaemonFileSystem {
     catch (err) { throw makeFsError(err, signal); }
   }
   async resolve(path, opts) {
+    const defaultCwd = this.sandboxMode === 'workspace-write' && this.hostRoot ? '/workspace' : (this.hostRoot ?? '/');
     const mappedPath = this.#mapSandboxPath(path);
-    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? this.hostRoot ?? '/');
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? defaultCwd);
     const target = await this.#call(() => this.daemon.fsResolve(mappedPath, mappedCwd, { signal: opts?.signal }), opts?.signal);
     this.#assertConfined(target.targetKey, opts?.signal);
     return target;
@@ -101,8 +105,9 @@ class DaemonFileSystem {
   }
   async lstat(path, opts, signal) {
     const sig = signal ?? opts?.signal;
+    const defaultCwd = this.sandboxMode === 'workspace-write' && this.hostRoot ? '/workspace' : (this.hostRoot ?? '/');
     const mappedPath = this.#mapSandboxPath(path);
-    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? this.hostRoot ?? '/');
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? defaultCwd);
     if (this.sandboxMode === 'workspace-write' && this.hostRoot) {
       const candidate = posix.isAbsolute(mappedPath) ? posix.normalize(mappedPath) : posix.resolve(mappedCwd, mappedPath);
       this.#assertConfined(candidate, sig);

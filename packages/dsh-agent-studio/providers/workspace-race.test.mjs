@@ -238,7 +238,8 @@ describe('WorkspaceProvider concurrent create/reconcile/remove fencing and F5 co
       const ws = await fx.workspaces.create(fx.store.principal, {
         host_id: fx.hostId, root: '/srv/f5', name: 'f5-ws', kind: EnvironmentKind.sandbox,
       });
-      assert.equal(fx.router.serving(ws.anchor_path).root, '/srv/f5');
+      assert.equal(fx.router.serving(ws.anchor_path).root, '/workspace');
+      assert.equal(fx.router.serving(ws.anchor_path).hostRoot, '/srv/f5');
 
       // 1. Deterministic F5 conflict (`workspace-in-use`): reverts pending deletion, restores ready state & live route, keeps container.
       deleteErr = new StudioError('workspace-in-use', 'active sessions exist');
@@ -248,7 +249,8 @@ describe('WorkspaceProvider concurrent create/reconcile/remove fencing and F5 co
       assert.equal(row.error_code, null);
       assert.equal(row.dsh_workspace_id, ws.dsh_workspace_id);
       assert.equal(row.tombstone, 0);
-      assert.equal(fx.router.serving(ws.anchor_path).root, '/srv/f5', 'live route must be restored after deterministic conflict');
+      assert.equal(fx.router.serving(ws.anchor_path).root, '/workspace', 'live route must be restored after deterministic conflict');
+      assert.equal(fx.router.serving(ws.anchor_path).hostRoot, '/srv/f5');
       assert.equal(fx.workspaces.state.get(ws.workspace_id)?.state, ChannelState.connected);
       assert.equal(fx.liveContainers.size, 1);
 
@@ -290,7 +292,8 @@ describe('WorkspaceProvider concurrent create/reconcile/remove fencing and F5 co
       await assert.rejects(() => fx.workspaces.remove(fx.store.principal, ws.workspace_id), err => err.code === 'workspace-in-use');
       assert.equal(fx.liveRegistrations.has(ws.dsh_workspace_id), true, 'registry entry must remain intact');
       assert.equal(fx.liveContainers.size, 1, 'sandbox container must remain intact');
-      assert.equal(fx.router.serving(ws.anchor_path).root, '/srv/f5-live', 'live route must stay active');
+      assert.equal(fx.router.serving(ws.anchor_path).root, '/workspace', 'live route must stay active');
+      assert.equal(fx.router.serving(ws.anchor_path).hostRoot, '/srv/f5-live');
       assert.equal(fx.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(ws.workspace_id).state, EnvironmentState.ready);
 
       // Turn finishes (session still in ctx.sessions but idle), active running AgentRun -> still refused!

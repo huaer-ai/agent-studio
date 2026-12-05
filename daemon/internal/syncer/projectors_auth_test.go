@@ -256,3 +256,65 @@ func TestClaudeCodeEnabledPluginsEmitsSettingsObjectContract(t *testing.T) {
 		t.Fatalf("empty profile enabledPlugins must be {}, got %T %#v", emptyDoc["enabledPlugins"], emptyDoc["enabledPlugins"])
 	}
 }
+
+func TestCodexMCPProjectionQuotesSpecialKeysWithoutCollision(t *testing.T) {
+	tmp := t.TempDir()
+	managedDir := filepath.Join(tmp, "managed")
+	_, warnings, err := New(managedDir).Sync("p-codex-keys", "d-keys", proto.ProfileContent{
+		MCPServers: map[string]proto.MCPServerSpec{
+			"a.b": {Transport: "stdio", Command: "node", Args: []string{"ab.mjs"}, Backends: []string{"codex"}},
+			"a_b": {Transport: "stdio", Command: "node", Args: []string{"a_b.mjs"}, Backends: []string{"codex"}},
+		},
+	})
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("Sync failed: warnings=%v err=%v", warnings, err)
+	}
+
+	codexHome := filepath.Join(managedDir, "backends/codex")
+	tomlPath := filepath.Join(codexHome, "config.toml")
+	rawToml, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	if !strings.Contains(string(rawToml), `[mcp_servers."a.b"]`) || !strings.Contains(string(rawToml), `[mcp_servers.a_b]`) {
+		t.Fatalf("expected distinct quoted and bare TOML tables, got:\n%s", string(rawToml))
+	}
+
+	pyCmd := exec.Command("python3", "-c", `import json, sys, tomllib; print(json.dumps(tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]))`, tomlPath)
+	pyOut, err := pyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("tomllib rejected config.toml:\n%s\nerr=%s (%v)", string(rawToml), string(pyOut), err)
+	}
+	var parsed map[string]struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	if err := json.Unmarshal(pyOut, &parsed); err != nil {
+		t.Fatalf("unmarshal tomllib output: %v", err)
+	}
+	if !slices.Equal(parsed["a.b"].Args, []string{"ab.mjs"}) || !slices.Equal(parsed["a_b"].Args, []string{"a_b.mjs"}) {
+		t.Fatalf("tomllib key mismatch: %#v", parsed)
+	}
+
+	if codexBin, lookErr := exec.LookPath("codex"); lookErr == nil {
+		for name, wantArg := range map[string]string{"a.b": "ab.mjs", "a_b": "a_b.mjs"} {
+			cmd := exec.Command(codexBin, "mcp", "get", "--json", name)
+			cmd.Env = append(os.Environ(), "CODEX_HOME="+codexHome)
+			out, runErr := cmd.Output()
+			if runErr != nil {
+				t.Fatalf("codex mcp get --json %q failed: %v", name, runErr)
+			}
+			var doc struct {
+				Transport struct {
+					Args []string `json:"args"`
+				} `json:"transport"`
+			}
+			if err := json.Unmarshal(out, &doc); err != nil {
+				t.Fatalf("unmarshal codex output for %q (%s): %v", name, string(out), err)
+			}
+			if !slices.Equal(doc.Transport.Args, []string{wantArg}) {
+				t.Fatalf("codex mcp get %q args = %v, want [%s]", name, doc.Transport.Args, wantArg)
+			}
+		}
+	}
+}

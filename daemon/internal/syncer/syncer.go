@@ -23,6 +23,7 @@ type Syncer struct {
 	fetcher           Fetcher
 	euidFn            func() int
 	writePluginMetaFn func(path string, meta pluginCacheMeta) error
+	removeAllFn       func(path string) error
 }
 
 // New creates a Syncer rooted at managedDir.
@@ -235,6 +236,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 
 	var warnings []string
 	var stagedPlugins []stagedPluginPublish
+	var reusedPlugins []stagedPluginPublish
 	var stagedFiles []stagedFile
 	activeGens := make(map[string]string)
 	committed := false
@@ -296,8 +298,14 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 				return 0, nil, commitErr
 			}
 			if fetchErr != nil {
-				if existingGen, ok := readVerifiedPublishedGen(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode); ok {
+				if existingGen, existingMeta, ok := readVerifiedPublishedGen(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode); ok {
 					activeGens[pp.assetName] = existingGen
+					reusedPlugins = append(reusedPlugins, stagedPluginPublish{
+						assetName: pp.assetName,
+						genID:     existingGen,
+						genDir:    filepath.Join(s.managedDir, "plugin-store", pp.assetName, existingGen),
+						meta:      existingMeta,
+					})
 					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, fetchErr))
 				} else if hydrated, ok := s.stageHydrateFromHostCache(pp, dirMode); ok {
@@ -348,23 +356,9 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 		stagedFiles = append(stagedFiles, sf)
 	}
 
-	// Commit point: publish staged plugin symlinks (recording prior targets for rollback) and rename all staged projections.
-	type prevLink struct {
-		path    string
-		target  string
-		existed bool
-	}
-	var swappedLinks []prevLink
-	rollbackLinks := func() {
-		for i := len(swappedLinks) - 1; i >= 0; i-- {
-			pl := swappedLinks[i]
-			if pl.existed {
-				_ = publishPluginSymlink(filepath.Dir(pl.path), pl.path, pl.target)
-			} else {
-				_ = os.Remove(pl.path)
-			}
-		}
-	}
+	// Commit point: swap all staged plugin symlinks and staged projection files while keeping
+	// backups of EVERY replaced file and legacy plugin directory until ALL swaps succeed.
+	var swapped []swappedEntry
 	if len(stagedPlugins) > 0 {
 		pluginsDir := filepath.Join(s.managedDir, "plugins")
 		if err := ensureDirMode(pluginsDir, dirMode); err != nil {
@@ -372,23 +366,35 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 		}
 		for _, pub := range stagedPlugins {
 			pubPath := filepath.Join(pluginsDir, pub.assetName)
-			oldTarget, oldErr := os.Readlink(pubPath)
-			if err := publishPluginSymlink(pluginsDir, pubPath, pub.relTarget); err != nil {
-				rollbackLinks()
-				return 0, nil, fmt.Errorf("publish plugin %q symlink: %w", pub.assetName, err)
+			prev, swapErr := replaceSymlinkKeepingBackup(pluginsDir, pubPath, pub.relTarget)
+			if swapErr != nil {
+				rollbackSwappedEntries(swapped)
+				return 0, nil, fmt.Errorf("publish plugin %q symlink: %w", pub.assetName, swapErr)
 			}
-			swappedLinks = append(swappedLinks, prevLink{path: pubPath, target: oldTarget, existed: oldErr == nil})
+			swapped = append(swapped, prev)
 		}
 	}
 	for _, sf := range stagedFiles {
-		if err := os.Rename(sf.tmpPath, sf.targetPath); err != nil {
-			rollbackLinks()
-			return 0, nil, err
+		prev, bakErr := backupExistingRegularFile(sf.targetPath)
+		if bakErr != nil {
+			rollbackSwappedEntries(swapped)
+			return 0, nil, bakErr
 		}
+		if renameErr := os.Rename(sf.tmpPath, sf.targetPath); renameErr != nil {
+			if prev.kind == prevBackup && prev.backupPath != "" {
+				_ = os.Remove(prev.backupPath)
+			}
+			rollbackSwappedEntries(swapped)
+			return 0, nil, renameErr
+		}
+		swapped = append(swapped, prev)
 	}
 	committed = true
+	cleanupSwappedBackups(swapped)
 
-	// Phase 3: prune superseded generations, update out-of-mount host cache, and revoke removed plugins.
-	s.postCommitPruneAndRevoke(activeGens, stagedPlugins)
+	// Phase 3: mirror verified gens to host cache, prune superseded gens, and revoke removed/disabled plugins.
+	if revokeErr := s.postCommitPruneAndRevoke(activeGens, stagedPlugins, reusedPlugins); revokeErr != nil {
+		return len(manifest.Plugins), warnings, revokeErr
+	}
 	return len(manifest.Plugins), warnings, nil
 }

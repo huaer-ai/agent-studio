@@ -128,10 +128,24 @@ export async function listHostSandboxes({ daemons, store, host_id, principal_id,
   }
 }
 
+export async function inspectConnectedSandbox({ daemons, row }) {
+  try {
+    const daemon = daemons.getClient?.(row.host_id) ?? await daemons.ensureConnected?.(row.host_id);
+    if (!daemon || typeof daemon.inspectSandbox !== 'function') return null;
+    return await daemon.inspectSandbox(row.container_id);
+  } catch (err) {
+    void err;
+    return null;
+  }
+}
+
 export function buildRouterEntry({ environment, row, watch, activeDaemon, profiles }) {
+  const isSandbox = row.kind === EnvironmentKind.sandbox;
   return {
-    key: `${environment.key}#${environment.generation}`, root: row.remote_root,
-    isolation: environment.isolation ?? (row.kind === EnvironmentKind.sandbox ? 'docker-sandbox' : 'none'),
+    key: `${environment.key}#${environment.generation}`,
+    root: isSandbox ? '/workspace' : row.remote_root,
+    hostRoot: row.remote_root,
+    isolation: environment.isolation ?? (isSandbox ? 'docker-sandbox' : 'none'),
     fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
     search: environment.search, executables: environment.executables, watch,
     raw: environment.fs, node: environment.node, daemon: activeDaemon,

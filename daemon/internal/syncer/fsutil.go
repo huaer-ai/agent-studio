@@ -16,6 +16,79 @@ type stagedFile struct {
 	targetPath string
 }
 
+type prevEntryKind int
+
+const (
+	prevAbsent prevEntryKind = iota
+	prevSymlink
+	prevBackup
+)
+
+type swappedEntry struct {
+	path       string
+	kind       prevEntryKind
+	oldTarget  string
+	backupPath string
+}
+
+func backupExistingRegularFile(targetPath string) (swappedEntry, error) {
+	st, err := os.Lstat(targetPath)
+	if os.IsNotExist(err) {
+		return swappedEntry{path: targetPath, kind: prevAbsent}, nil
+	}
+	if err != nil {
+		return swappedEntry{}, err
+	}
+	if st.Mode()&fs.ModeSymlink != 0 {
+		oldTarget, rErr := os.Readlink(targetPath)
+		if rErr != nil {
+			return swappedEntry{}, rErr
+		}
+		return swappedEntry{path: targetPath, kind: prevSymlink, oldTarget: oldTarget}, nil
+	}
+	if !st.Mode().IsRegular() {
+		// Leave non-regular obstacles (e.g. a directory blocking a file) untouched so os.Rename fails cleanly.
+		return swappedEntry{path: targetPath, kind: prevAbsent}, nil
+	}
+	tok, err := randomToken(8)
+	if err != nil {
+		return swappedEntry{}, err
+	}
+	bakPath := filepath.Join(filepath.Dir(targetPath), "."+filepath.Base(targetPath)+".bak-"+tok)
+	if linkErr := os.Link(targetPath, bakPath); linkErr != nil {
+		if copyErr := copyRegularFile(targetPath, bakPath, st.Mode().Perm()); copyErr != nil {
+			return swappedEntry{}, copyErr
+		}
+	}
+	return swappedEntry{path: targetPath, kind: prevBackup, backupPath: bakPath}, nil
+}
+
+func rollbackSwappedEntries(entries []swappedEntry) {
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		switch e.kind {
+		case prevBackup:
+			// Atomically restore the original file or legacy directory from its backup.
+			if st, err := os.Lstat(e.path); err == nil && st.Mode()&fs.ModeSymlink != 0 {
+				_ = os.Remove(e.path)
+			}
+			_ = os.Rename(e.backupPath, e.path)
+		case prevSymlink:
+			_, _ = replaceSymlinkKeepingBackup(filepath.Dir(e.path), e.path, e.oldTarget)
+		case prevAbsent:
+			_ = os.Remove(e.path)
+		}
+	}
+}
+
+func cleanupSwappedBackups(entries []swappedEntry) {
+	for _, e := range entries {
+		if e.kind == prevBackup && e.backupPath != "" {
+			_ = os.RemoveAll(e.backupPath)
+		}
+	}
+}
+
 func ensureDirMode(path string, mode os.FileMode) error {
 	if err := os.MkdirAll(path, mode); err != nil {
 		return err

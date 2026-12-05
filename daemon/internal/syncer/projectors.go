@@ -151,7 +151,7 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 		if route.API != "openai-responses" && route.API != "openai-completions" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n[model_providers.%s]\n", sanitizeTOMLKey(name))
+		fmt.Fprintf(&b, "\n[model_providers.%s]\n", formatTOMLKey(name))
 		fmt.Fprintf(&b, "name = %s\n", quoteTOMLString(name))
 		fmt.Fprintf(&b, "base_url = %s\n", quoteTOMLString(route.BaseURL))
 		b.WriteString("env_key = \"OPENAI_API_KEY\"\n")
@@ -167,7 +167,7 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "codex") {
 			continue
 		}
-		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", sanitizeTOMLKey(name))
+		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", formatTOMLKey(name))
 		if srv.Transport == "stdio" {
 			fmt.Fprintf(&b, "command = %s\n", quoteTOMLString(srv.Command))
 			if len(srv.Args) > 0 {
@@ -413,17 +413,16 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func sanitizeTOMLKey(s string) string {
-	var b strings.Builder
+// formatTOMLKey emits a lossless TOML table key: bare when valid [A-Za-z0-9_-]+, quoted otherwise
+// so distinct Profile names such as "a.b" and "a_b" never collide into duplicate TOML tables.
+func formatTOMLKey(s string) string {
+	if s == "" {
+		return quoteTOMLString("")
+	}
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return quoteTOMLString(s)
 		}
 	}
-	if b.Len() == 0 {
-		return "default"
-	}
-	return b.String()
+	return s
 }

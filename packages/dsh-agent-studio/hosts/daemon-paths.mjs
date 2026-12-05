@@ -7,35 +7,45 @@ function normalizePosixDir(p) {
 }
 
 /**
- * Map a host workspace cwd into the Docker sandbox's /workspace mount.
- * Canonical paths under hostRoot are matched BEFORE container /workspace aliases so a hostRoot
- * located under /workspace (e.g. /workspace/project) maps /workspace/project/src -> /workspace/src.
+ * Translate a host path inside hostRoot back to the Docker sandbox's /workspace namespace.
+ */
+export function hostToContainerPath(hostRoot, hostPath) {
+  if (!hostRoot || typeof hostPath !== 'string' || !hostPath.startsWith('/')) return hostPath;
+  const cleanRoot = normalizePosixDir(hostRoot);
+  const cleanPath = normalizePosixDir(hostPath);
+  const rel = posix.relative(cleanRoot, cleanPath);
+  if (rel === '') return '/workspace';
+  if (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel)) return posix.join('/workspace', rel);
+  return cleanPath;
+}
+
+/**
+ * Map a sandbox cwd into the Docker container's /workspace namespace.
+ * Callers routed through SessionRouter already pass container-namespace paths (/workspace/...),
+ * so /workspace paths are preserved verbatim (never collapsing nested /workspace/project to /workspace);
+ * non-overlapping host paths under hostRoot (e.g. /home/user/project/src) are mapped into /workspace/src.
  */
 export function translateContainerCwd(hostRoot, cwd) {
   if (!cwd) return '/workspace';
-  const cleanRoot = normalizePosixDir(hostRoot);
   const cleanCwd = normalizePosixDir(cwd);
+  if (cleanCwd === '/workspace' || cleanCwd.startsWith('/workspace/')) return cleanCwd;
+  const cleanRoot = normalizePosixDir(hostRoot);
   const rel = posix.relative(cleanRoot, cleanCwd);
   if (rel === '') return '/workspace';
   if (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel)) return posix.join('/workspace', rel);
-  if (cleanCwd === '/workspace' || cleanCwd.startsWith('/workspace/')) return cleanCwd;
   return '/workspace';
 }
 
 /**
- * Map a path or cwd passed to DaemonFileSystem onto host namespace while strictly distinguishing
- * canonical hostRoot paths from container /workspace aliases (never double-mapping /workspace/project).
- * Does NOT relax confinement: paths that traverse out of hostRoot stay unmapped so confinement rejects them.
+ * Map a container-namespace path (/workspace/...) passed to DaemonFileSystem onto hostRoot on the host.
+ * Because sandbox routes use /workspace as their canonical root at the router boundary, /workspace/project/notes.md
+ * ALWAYS resolves to <hostRoot>/project/notes.md even when hostRoot itself is /workspace/project.
+ * Paths that normalize outside /workspace are left unmapped so confinement rejects escapes with FS_PERMISSION_DENIED.
  */
 export function mapSandboxPath(hostRoot, raw) {
   if (!hostRoot || typeof raw !== 'string' || !raw.startsWith('/')) return raw;
   const cleanRoot = normalizePosixDir(hostRoot);
-  const rootPrefix = cleanRoot === '/' ? '/' : `${cleanRoot}/`;
-  const collapsed = raw.replace(/\/+/g, '/');
-  // Canonical host path explicitly rooted under hostRoot (including traversal attempts like hostRoot/../other).
-  if (collapsed === cleanRoot || collapsed.startsWith(rootPrefix)) return normalizePosixDir(collapsed);
-  const clean = normalizePosixDir(collapsed);
-  if (clean === cleanRoot || clean.startsWith(rootPrefix)) return clean;
+  const clean = normalizePosixDir(raw);
   if (clean === '/workspace') return cleanRoot;
   if (clean.startsWith('/workspace/')) return posix.join(cleanRoot, clean.slice('/workspace/'.length));
   return raw;

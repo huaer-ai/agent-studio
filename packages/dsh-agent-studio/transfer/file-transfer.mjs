@@ -40,7 +40,7 @@ export function fileName(input) {
 
 /** The part of the environment this needs: file system, subprocess, root, optional Go Host Daemon, and optional host node. */
 export class FileTransfer {
-  constructor({fs,subprocess,root,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.node=node;this.daemon=daemon;this.limits=limits;}
+  constructor({fs,subprocess,root,hostRoot,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.hostRoot=hostRoot ?? root;this.node=node;this.daemon=daemon;this.limits=limits;}
 
   /**
    * One file operation on the host: uses zero-Node Go Host Daemon when connected without Node (or daemon transport),
@@ -48,7 +48,7 @@ export class FileTransfer {
    */
   async operate(operation,{input,signal,timeoutMs=60000}={}) {
     if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
-      return operateViaDaemon(this.daemon,this.root,operation,{input,signal});
+      return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal});
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
     const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
@@ -126,7 +126,7 @@ export class FileTransfer {
     requireThat(size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
     if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
       try {
-        const res=await this.daemon.fsUploadBegin({root:this.root,dir,name,size,maxBytes:this.limits.file,overwrite:overwrite===true},{signal});
+        const res=await this.daemon.fsUploadBegin({root:this.hostRoot,dir,name,size,maxBytes:this.limits.file,overwrite:overwrite===true},{signal});
         return new DaemonUpload({daemon:this.daemon,id:res.upload_id,size,limits:this.limits});
       } catch(error) {
         const code=error?.fsCode;
@@ -234,7 +234,7 @@ export class WorkspaceTransfers {
     const entry=this.router.serving(anchor);
     const known=this.transfers.get(anchor);
     if(known?.key===entry.key && known.entry===entry) return known.transfer;
-    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,node:entry.node,daemon:entry.daemon,limits:this.limits});
+    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,hostRoot:entry.hostRoot ?? entry.root,node:entry.node,daemon:entry.daemon,limits:this.limits});
     this.transfers.set(anchor,{key:entry.key,entry,transfer});
     return transfer;
   }

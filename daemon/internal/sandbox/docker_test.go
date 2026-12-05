@@ -112,6 +112,7 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	}
 	for path, want := range map[string]os.FileMode{
 		res.AgentStateDir:                   0o700,
+		filepath.Join(res.AgentStateDir, ".codex"): 0o700,
 		filepath.Dir(res.AgentStateDir):     0o700,
 		dir + "/managed":                    0o700,
 		dir + "/egress":                     0o700,
@@ -122,6 +123,9 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 		if err != nil || st.Mode().Perm() != want {
 			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
 		}
+	}
+	if target, err := os.Readlink(filepath.Join(res.AgentStateDir, ".codex", "config.toml")); err != nil || target != "/etc/agent-studio/managed/backends/codex/config.toml" {
+		t.Fatalf("expected writable .codex/config.toml symlink to managed projection, got %q (%v)", target, err)
 	}
 	if !slices.Contains(runCall, "no-new-privileges:true") || !slices.Contains(runCall, "ALL") {
 		t.Fatalf("expected hardened container flags, got: %v", runCall)

@@ -121,7 +121,7 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
-	argv := resolveArgv(launchParams, backend)
+	argv := resolveArgvForManaged(launchParams, backend, s.managedDir)
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
@@ -151,7 +151,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
-	argv := resolveArgv(launchParams, backend)
+	argv := resolveArgvForManaged(launchParams, backend, s.managedDir)
 	if len(argv) == 0 {
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("empty command argv")

@@ -255,6 +255,23 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.Chmod(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	// Pre-wire a writable Codex home inside the sandbox's persistent agent-state mount whose config.toml
+	// symlinks to the read-only managed Codex projection so Codex reads managed MCP/providers and writes session state freely.
+	codexStateDir := filepath.Join(agentStateDir, ".codex")
+	if err := os.MkdirAll(codexStateDir, stateMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	if err := os.Chmod(codexStateDir, stateMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	codexCfgLink := filepath.Join(codexStateDir, "config.toml")
+	const managedCodexCfg = "/etc/agent-studio/managed/backends/codex/config.toml"
+	if cur, rErr := os.Readlink(codexCfgLink); rErr != nil || cur != managedCodexCfg {
+		_ = os.Remove(codexCfgLink)
+		if err := os.Symlink(managedCodexCfg, codexCfgLink); err != nil {
+			return proto.SandboxCreateResult{}, err
+		}
+	}
 	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}

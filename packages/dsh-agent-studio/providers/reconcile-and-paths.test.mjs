@@ -1,5 +1,6 @@
-// Regression tests for review #6203740469 items 2 (reconcile skips healthy connections & honors host filter)
-// and 4 (sandbox host root under /workspace without double-mapping or relaxing confinement).
+// Regression tests for reviews #6203740469 & #6204346560:
+// - Reconcile skips healthy connections, honors host_id filter, AND independently catches externally destroyed sandboxes (B / F3).
+// - Sandbox hostRoot under /workspace distinguishes anchor vs container paths at the router boundary without double-mapping or relaxing confinement (C).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -7,6 +8,8 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostArch, HostState, Store, now } from '../store.mjs';
 import { SessionRouter } from '../router/session-router.mjs';
+import { createActs } from '../router/agent-act.mjs';
+import { routeAgentServices } from '../router/agent-routing.mjs';
 import { HostProvider } from './host-provider.mjs';
 import { WorkspaceProvider } from './workspace-provider.mjs';
 import { openDaemonEnvironment, translateContainerCwd } from '../hosts/daemon-environment.mjs';
@@ -19,12 +22,17 @@ function makeReconcileFixture() {
   const liveContainers = new Map(); // hostId -> Map<envId, {env_id, container_id, running}>
   const fakeDaemons = new Map();
   const openedDirs = new Map(); // hostId -> Set<dir>
+  const filesByHost = new Map(); // hostId -> Map<absHostPath, string>
+  const inspectCalls = [];
+  const execCalls = [];
 
   const makeFakeDaemon = hostId => {
     const closeListeners = [];
+    const notifListeners = new Map();
     return {
       hostId,
       async inspectSandbox(cid) {
+        inspectCalls.push({ hostId, cid });
         const map = liveContainers.get(hostId) ?? new Map();
         for (const c of map.values()) if (c.container_id === cid) return { exists: true, running: c.running };
         return { exists: false, running: false };
@@ -50,13 +58,40 @@ function makeReconcileFixture() {
       },
       async fsStat(target) {
         const dirs = openedDirs.get(hostId) ?? new Set();
+        const files = filesByHost.get(hostId) ?? new Map();
         if (dirs.has(target.targetKey)) return { info: { type: 'directory', size: 0, version: 'v1' } };
+        if (files.has(target.targetKey)) {
+          const text = files.get(target.targetKey);
+          return { info: { type: 'file', size: Buffer.byteLength(text), version: 'v1' } };
+        }
         return { info: undefined };
       },
       async fsLstat(path, cwd) {
         const targetKey = posix.isAbsolute(path) ? posix.normalize(path) : posix.resolve(cwd, path);
-        const dirs = openedDirs.get(hostId) ?? new Set();
-        return { info: dirs.has(targetKey) ? { type: 'directory', size: 0, version: 'v1' } : undefined };
+        return this.fsStat({ targetKey });
+      },
+      async fsReadText(target) {
+        const files = filesByHost.get(hostId) ?? new Map();
+        if (!files.has(target.targetKey)) throw Object.assign(new Error(`ENOENT: ${target.targetKey}`), { fsCode: 'FS_NOT_FOUND' });
+        return { text: files.get(target.targetKey), version: 'v1' };
+      },
+      async fsWrite(target, content) {
+        if (!filesByHost.has(hostId)) filesByHost.set(hostId, new Map());
+        filesByHost.get(hostId).set(target.targetKey, content);
+        return { version: 'v2' };
+      },
+      async execStart(spec) {
+        execCalls.push({ hostId, ...spec });
+        queueMicrotask(() => {
+          for (const fn of notifListeners.get('exec.event') ?? []) fn({ id: spec.id, kind: 'exit', exit_code: 0 });
+        });
+        return { pid: 4242 };
+      },
+      async execKill() { return { ok: true }; },
+      onNotification(event, fn) {
+        if (!notifListeners.has(event)) notifListeners.set(event, new Set());
+        notifListeners.get(event).add(fn);
+        return () => notifListeners.get(event)?.delete(fn);
       },
       async attachActiveRuns() {},
       onClose(fn) { closeListeners.push(fn); return () => {}; },
@@ -82,34 +117,36 @@ function makeReconcileFixture() {
     retry: { minMs: 20, maxMs: 50 },
   });
 
-  const addHost = (hostId, dirs = []) => {
+  const addHost = (hostId, dirs = [], files = {}) => {
     store.db.prepare(
       `INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,arch,docker_ready,tools_json,created_at,updated_at)
        VALUES(?,?,?,'ssh',?,'[]',?,1,?,1,'{}',?,?)`,
     ).run(hostId, store.principal, hostId, hostId, HostState.ready, HostArch.arm64, now(), now());
     openedDirs.set(hostId, new Set(dirs));
+    filesByHost.set(hostId, new Map(Object.entries(files)));
     fakeDaemons.set(hostId, makeFakeDaemon(hostId));
   };
 
   return {
-    root, store, router, hosts, workspaces, liveContainers, fakeDaemons, openedDirs, addHost,
+    root, store, router, hosts, workspaces, liveContainers, fakeDaemons, openedDirs, filesByHost, inspectCalls, execCalls, addHost,
     cleanup: async () => { await workspaces.dispose(); store.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
 
-describe('Workspace reconcile healthy preservation & host filter (review #6203740469 item 2)', () => {
-  it('skips healthy connected environments, converges pending environments, and respects host_id filter', async () => {
+describe('Workspace reconcile healthy preservation, host filter & external container removal (B / F3)', () => {
+  it('skips healthy connected environments, converges pending environments, respects host_id filter, and catches externally deleted sandboxes while daemon stays online', async () => {
     const fx = makeReconcileFixture();
     try {
-      fx.addHost('host-1', ['/srv/h1-healthy', '/srv/h1-pending']);
+      fx.addHost('host-1', ['/srv/h1-healthy', '/srv/h1-pending', '/srv/h1-doomed']);
       fx.addHost('host-2', ['/srv/h2-healthy', '/srv/h2-pending']);
 
       const h1Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-healthy', name: 'h1-ok', kind: EnvironmentKind.sandbox });
+      const h1Doomed = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-doomed', name: 'h1-doomed', kind: EnvironmentKind.sandbox });
       const h2Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-2', root: '/srv/h2-healthy', name: 'h2-ok', kind: EnvironmentKind.sandbox });
       assert.equal(h1Healthy.connection.state, ChannelState.connected);
+      assert.equal(h1Doomed.connection.state, ChannelState.connected);
       assert.equal(h2Healthy.connection.state, ChannelState.connected);
 
-      // Seed one pending unknown sandbox on host-1 and one on host-2.
       const seedPending = (wsId, hostId, remoteRoot, name) => {
         const anchor = join(fx.root, 'anchors', wsId, name);
         fx.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,container_id,anchor_path,generation,state,tombstone,created_at,updated_at)
@@ -126,27 +163,40 @@ describe('Workspace reconcile healthy preservation & host filter (review #620374
       const origSuspend = fx.router.suspendWorkspace.bind(fx.router);
       fx.router.suspendWorkspace = (anchor, code) => { suspendedAnchors.push({ anchor, code }); return origSuspend(anchor, code); };
 
-      // 1. Reconcile scoped to host-1: h1-pend converges, h1-ok is NEVER suspended/interrupted, host-2 untouched!
+      // Externally remove h1Doomed's container while host-1's Go Host Daemon stays online!
+      fx.liveContainers.get('host-1').delete(h1Doomed.workspace_id);
+      fx.inspectCalls.length = 0;
+
+      // 1. Reconcile scoped to host-1:
+      //    - h1Doomed container is inspected, detected missing -> generation 1 -> 2, suspended(container-destroyed-externally), router.serving() rejects!
+      //    - h1Healthy is inspected, confirmed alive -> NEVER suspended or reopened!
+      //    - ws-h1-pend converges to ready/connected; host-2 stays completely untouched!
       const rec1 = await fx.workspaces.reconcile({ host_id: 'host-1' });
       await rec1.settled;
-      assert.equal(rec1.reconciled, 1);
+      assert.ok(fx.inspectCalls.some(c => c.hostId === 'host-1' && c.cid === h1Doomed.container_id), 'reconcile must inspect connected sandbox container liveness');
+      const doomedView = fx.workspaces.get(fx.store.principal, h1Doomed.workspace_id);
+      assert.equal(doomedView.generation, 2, 'externally destroyed sandbox must bump generation 1 -> 2');
+      assert.equal(doomedView.connection.state, ChannelState.suspended);
+      assert.equal(doomedView.connection.code, 'container-destroyed-externally');
+      assert.throws(() => fx.router.serving(h1Doomed.anchor_path), err => err.code === 'container-destroyed-externally', 'router.serving must fail closed for externally destroyed container');
+      assert.equal(fx.hosts.environments.has(`ws:${h1Doomed.workspace_id}`), false, 'dead handle must be closed');
+
       assert.equal(fx.workspaces.get(fx.store.principal, h1Healthy.workspace_id).connection.state, ChannelState.connected);
       assert.equal(fx.hosts.environments.get(`ws:${h1Healthy.workspace_id}`), h1EnvBefore, 'healthy env on host-1 must NOT be closed or reopened');
-      assert.equal(suspendedAnchors.some(s => s.anchor === h1Healthy.anchor_path), false, 'healthy env on host-1 must NEVER be suspended during reconcile');
+      assert.equal(suspendedAnchors.some(s => s.anchor === h1Healthy.anchor_path), false, 'healthy env on host-1 must NEVER be suspended');
       assert.equal(fx.workspaces.get(fx.store.principal, 'ws-h1-pend').connection.state, ChannelState.connected);
-      // host-2 pending row MUST remain untouched when scoped to host-1!
       assert.equal(fx.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get('ws-h2-pend').state, EnvironmentState.unknown);
       assert.equal(fx.hosts.environments.get(`ws:${h2Healthy.workspace_id}`), h2EnvBefore);
 
-      // 2. Unscoped reconcile({}): h2-pend converges, all 3 existing healthy environments stay uninterrupted!
+      // 2. Unscoped reconcile({}): host-2 pending converges, healthy envs remain uninterrupted, already-dead h1Doomed does not inflate generation further.
       const recAll = await fx.workspaces.reconcile({});
       await recAll.settled;
-      assert.equal(recAll.reconciled, 1);
       assert.equal(fx.workspaces.get(fx.store.principal, 'ws-h2-pend').connection.state, ChannelState.connected);
       assert.equal(fx.workspaces.get(fx.store.principal, h1Healthy.workspace_id).connection.state, ChannelState.connected);
       assert.equal(fx.workspaces.get(fx.store.principal, h2Healthy.workspace_id).connection.state, ChannelState.connected);
       assert.equal(fx.hosts.environments.get(`ws:${h1Healthy.workspace_id}`), h1EnvBefore);
       assert.equal(fx.hosts.environments.get(`ws:${h2Healthy.workspace_id}`), h2EnvBefore);
+      assert.equal(fx.workspaces.get(fx.store.principal, h1Doomed.workspace_id).generation, 2);
     } finally {
       await fx.cleanup();
     }
@@ -164,13 +214,7 @@ describe('Workspace reconcile healthy preservation & host filter (review #620374
     const WorkspacesTab = createWorkspacesTab({
       React: fakeReact,
       call: async (method, payload) => { calls.push({ method, payload }); },
-      Badge: 'Badge',
-      Button: 'Button',
-      Field: 'Field',
-      TextInput: 'TextInput',
-      Menu: 'Menu',
-      Empty: 'Empty',
-      SectionHead: 'SectionHead',
+      Badge: 'Badge', Button: 'Button', Field: 'Field', TextInput: 'TextInput', Menu: 'Menu', Empty: 'Empty', SectionHead: 'SectionHead',
     });
     const tree = WorkspacesTab({
       t: { workspaces: 'Workspaces', reconcile: 'Reconcile', reconciling: '...', openDirectory: 'Open', allHosts: 'All', host: 'Host', sidebarHint: '', loading: '', noMatches: '' },
@@ -182,21 +226,12 @@ describe('Workspace reconcile healthy preservation & host filter (review #620374
           { workspace_id: 'ws-2', host_id: 'host-2', name: 'w2', remote_root: '/srv/b' },
         ],
       },
-      hostName: id => id,
-      run: async (_k, fn) => fn(),
-      busy: null,
-      load: async () => {},
-      go: () => {},
-      intent: null,
-      consumeIntent: () => {},
+      hostName: id => id, run: async (_k, fn) => fn(), busy: null, load: async () => {}, go: () => {}, intent: null, consumeIntent: () => {},
     });
     const findByTestId = (node, id) => {
       if (!node || typeof node !== 'object') return null;
       if (node.props?.testId === id) return node;
-      for (const child of node.children ?? []) {
-        const hit = findByTestId(child, id);
-        if (hit) return hit;
-      }
+      for (const child of node.children ?? []) { const hit = findByTestId(child, id); if (hit) return hit; }
       return null;
     };
     const btn = findByTestId(tree, 'workspace-reconcile');
@@ -206,54 +241,87 @@ describe('Workspace reconcile healthy preservation & host filter (review #620374
   });
 });
 
-describe('Sandbox hostRoot under /workspace without double-mapping or confinement bypass (review #6203740469 item 4)', () => {
-  it('creates and reconnects sandboxes rooted at both /workspace/project and /home/user/project while preserving strict confinement', async () => {
+describe('Sandbox path namespace boundary under /workspace/project vs /home/user/project (C)', () => {
+  it('distinguishes top-level notes.md vs nested project/notes.md for both anchor and container paths, keeps cwd exact, and enforces strict confinement', async () => {
     const fx = makeReconcileFixture();
     try {
-      fx.addHost('host-ws', ['/workspace/project', '/workspace/project/src', '/home/user/project', '/home/user/project/src']);
+      fx.addHost(
+        'host-ws',
+        ['/workspace/project', '/workspace/project/project', '/home/user/project', '/home/user/project/project'],
+        {
+          '/workspace/project/notes.md': 'TOP_LEVEL_WS',
+          '/workspace/project/project/notes.md': 'NESTED_FILE_WS',
+          '/home/user/project/notes.md': 'TOP_LEVEL_HOME',
+          '/home/user/project/project/notes.md': 'NESTED_FILE_HOME',
+        },
+      );
 
-      for (const [name, rootPath] of [['ws-under-workspace', '/workspace/project'], ['ws-under-home', '/home/user/project']]) {
-        const ws = await fx.workspaces.create(fx.store.principal, {
-          host_id: 'host-ws', root: rootPath, name, kind: EnvironmentKind.sandbox,
-        });
+      for (const [name, rootPath, tag] of [
+        ['ws-under-workspace', '/workspace/project', 'WS'],
+        ['ws-under-home', '/home/user/project', 'HOME'],
+      ]) {
+        const ws = await fx.workspaces.create(fx.store.principal, { host_id: 'host-ws', root: rootPath, name, kind: EnvironmentKind.sandbox });
         assert.equal(ws.connection.state, ChannelState.connected, `create failed for ${rootPath}`);
         const reconnected = await fx.workspaces.reconnect(fx.store.principal, ws.workspace_id);
         assert.equal(reconnected.connection.state, ChannelState.connected, `reconnect failed for ${rootPath}`);
+
+        // Wire real routeAgentServices + AgentActTracker to test the exact production call boundary!
+        const hostFs = {
+          async resolve() { throw new Error('must not hit central fs'); },
+          async lstat() { throw new Error('must not hit central fs'); },
+          processPath() { throw new Error('must not hit central fs'); },
+          async readText() { throw new Error('must not hit central fs'); },
+          async writeText() { throw new Error('must not hit central fs'); },
+        };
+        const hostSubprocess = {
+          spawn() { throw new Error('must not hit central subprocess'); },
+          spawnTerminal() { throw new Error('must not hit central subprocess'); },
+        };
+        const acts = createActs({ router: fx.router });
+        const routing = routeAgentServices({ fs: hostFs, subprocess: hostSubprocess }, fx.router, acts);
+        try {
+          const act = { anchor: ws.anchor_path, strict: true };
+          await acts.run(act, async () => {
+            // 1. Anchor path <anchor>/notes.md -> reads & writes TOP-LEVEL file ONLY.
+            const topTarget = await hostFs.resolve(`${ws.anchor_path}/notes.md`, { cwd: ws.anchor_path });
+            assert.equal(await hostFs.readText(topTarget), `TOP_LEVEL_${tag}`);
+            assert.equal(hostFs.processPath(topTarget), `${ws.anchor_path}/notes.md`);
+            await hostFs.writeText(topTarget, `TOP_EDITED_${tag}`);
+            assert.equal(fx.filesByHost.get('host-ws').get(`${rootPath}/notes.md`), `TOP_EDITED_${tag}`);
+            assert.equal(fx.filesByHost.get('host-ws').get(`${rootPath}/project/notes.md`), `NESTED_FILE_${tag}`);
+
+            // 2. Container-copied path /workspace/project/notes.md -> reads & writes NESTED file ONLY (never top-level!).
+            const nestedTarget = await hostFs.resolve('/workspace/project/notes.md', { cwd: ws.anchor_path });
+            assert.equal(await hostFs.readText(nestedTarget), `NESTED_FILE_${tag}`);
+            assert.equal(hostFs.processPath(nestedTarget), `${ws.anchor_path}/project/notes.md`);
+            await hostFs.writeText(nestedTarget, `NESTED_EDITED_${tag}`);
+            assert.equal(fx.filesByHost.get('host-ws').get(`${rootPath}/project/notes.md`), `NESTED_EDITED_${tag}`);
+            assert.equal(fx.filesByHost.get('host-ws').get(`${rootPath}/notes.md`), `TOP_EDITED_${tag}`);
+
+            // 3. Subprocess cwd: anchor root -> /workspace; container-copied /workspace/project -> /workspace/project (NOT /workspace!).
+            fx.execCalls.length = 0;
+            const pRoot = hostSubprocess.spawn({ argv: ['pwd'], cwd: ws.anchor_path });
+            await pRoot.done;
+            const pNested = hostSubprocess.spawn({ argv: ['pwd'], cwd: '/workspace/project' });
+            await pNested.done;
+            assert.equal(fx.execCalls[0].cwd, '/workspace', `anchor root cwd for ${rootPath}`);
+            assert.equal(fx.execCalls[1].cwd, '/workspace/project', `container-copied /workspace/project cwd for ${rootPath} must stay /workspace/project`);
+          });
+        } finally {
+          routing.dispose();
+        }
       }
 
-      // Verify DaemonFileSystem path resolution and strict confinement when hostRoot = /workspace/project.
+      // Direct DaemonFileSystem & translateContainerCwd confinement checks.
       const env = openDaemonEnvironment({
-        daemon: fx.fakeDaemons.get('host-ws'),
-        host_id: 'host-ws',
-        root: '/workspace/project',
-        key: 'ws:direct-check',
-        generation: 1,
-        container_id: 'cid-check',
+        daemon: fx.fakeDaemons.get('host-ws'), host_id: 'host-ws', root: '/workspace/project', key: 'ws:direct-check', generation: 1, container_id: 'cid-check',
       });
-      assert.equal((await env.fs.resolve('.', { cwd: '/workspace/project' })).targetKey, '/workspace/project');
-      assert.equal((await env.fs.resolve('/workspace/project/src', { cwd: '/workspace/project' })).targetKey, '/workspace/project/src');
-      assert.equal((await env.fs.resolve('/workspace/src', { cwd: '/workspace/project' })).targetKey, '/workspace/project/src');
-      assert.equal((await env.fs.resolve('/workspace', { cwd: '/workspace/project' })).targetKey, '/workspace/project');
-
-      // Subprocess container cwd translation must map /workspace/project/src -> /workspace/src!
-      assert.equal(translateContainerCwd('/workspace/project', '/workspace/project'), '/workspace');
-      assert.equal(translateContainerCwd('/workspace/project/', '/workspace/project/src/'), '/workspace/src');
-      assert.equal(translateContainerCwd('/workspace/project', '/workspace/project/src'), '/workspace/src');
-      assert.equal(translateContainerCwd('/workspace/project', '/workspace/src'), '/workspace/src');
+      assert.equal(translateContainerCwd('/workspace/project', '/workspace'), '/workspace');
+      assert.equal(translateContainerCwd('/workspace/project', '/workspace/project'), '/workspace/project');
       assert.equal(translateContainerCwd('/home/user/project', '/home/user/project/src'), '/workspace/src');
-
-      // Confinement MUST NOT be relaxed for any traversal or out-of-root path!
-      for (const escapePath of ['/workspace/project/../secret.txt', '/workspace//project/../secret.txt', '/workspace/../etc/passwd', '/etc/passwd', '../secret.txt']) {
-        await assert.rejects(
-          () => env.fs.resolve(escapePath, { cwd: '/workspace/project' }),
-          err => err.code === 'FS_PERMISSION_DENIED',
-          `expected FS_PERMISSION_DENIED for resolve(${escapePath})`,
-        );
-        await assert.rejects(
-          () => env.fs.lstat(escapePath, { cwd: '/workspace/project' }),
-          err => err.code === 'FS_PERMISSION_DENIED',
-          `expected FS_PERMISSION_DENIED for lstat(${escapePath})`,
-        );
+      for (const escapePath of ['/workspace/../etc/passwd', '/workspace/project/../../etc/passwd', '/etc/passwd', '../secret.txt']) {
+        await assert.rejects(() => env.fs.resolve(escapePath, { cwd: '/workspace' }), err => err.code === 'FS_PERMISSION_DENIED', `resolve(${escapePath})`);
+        await assert.rejects(() => env.fs.lstat(escapePath, { cwd: '/workspace' }), err => err.code === 'FS_PERMISSION_DENIED', `lstat(${escapePath})`);
       }
       await env.close();
     } finally {

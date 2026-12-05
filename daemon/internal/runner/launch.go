@@ -69,13 +69,19 @@ func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string)
 }
 
 func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
+	return resolveArgvForManaged(p, backend, "")
+}
+
+func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir string) []string {
 	if len(p.Argv) > 0 {
 		return p.Argv
 	}
 	switch backend {
 	case proto.BackendClaudeCode:
-		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose.
+		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose,
+		// and managed settings/local Git plugins must be passed explicitly via --settings and --plugin-dir.
 		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
+		args = append(args, claudeManagedFlags(managedDir, p.ContainerID != "")...)
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
 		}
@@ -293,6 +299,21 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 		} else if backend == proto.BackendOpencode {
 			appendLoopbackNoProxy(out, explicitEnv)
 		}
+		if backend == proto.BackendCodex {
+			if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
+				codexHome, err := ensureManagedCodexHome(managedDir, false)
+				if err != nil {
+					return nil, err
+				}
+				if codexHome != "" {
+					out["CODEX_HOME"] = codexHome
+				}
+			}
+		} else if backend == proto.BackendClaudeCode {
+			if settingsPath := managedClaudeSettingsPath(managedDir, false); settingsPath != "" {
+				out["CLAUDE_SETTINGS_PATH"] = settingsPath
+			}
+		}
 		return out, nil
 	}
 	if _, err := os.Stat(filepath.Join(managedDir, "gitconfig")); err == nil {
@@ -325,6 +346,12 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 		}
 	case proto.BackendClaudeCode:
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
+	case proto.BackendCodex:
+		if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
+			if codexHome, err := ensureManagedCodexHome(managedDir, true); err == nil && codexHome != "" {
+				out["CODEX_HOME"] = codexHome
+			}
+		}
 	}
 	return out, nil
 }
