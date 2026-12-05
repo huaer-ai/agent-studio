@@ -14,42 +14,41 @@ import (
 
 const placeholderKey = "agent-studio-egress-managed"
 
-// writeBackendProjections renders non-secret native configuration files for all 5 AgentBackends
-// and a gateway-backed gitconfig into managedDir without writing any secrets or raw upstream URLs (I10).
-func (s *Syncer) writeBackendProjections(dirMode os.FileMode, m Manifest, content proto.ProfileContent) error {
+// stageBackendProjections renders non-secret native configuration files for all 5 AgentBackends
+// and a gateway-backed gitconfig into staged temp files without publishing any live file yet (I10).
+func (s *Syncer) stageBackendProjections(dirMode os.FileMode, m Manifest, content proto.ProfileContent) ([]stagedFile, error) {
 	backendsRoot := filepath.Join(s.managedDir, "backends")
-	if err := os.MkdirAll(backendsRoot, dirMode); err != nil {
-		return err
-	}
-	if err := os.Chmod(backendsRoot, dirMode); err != nil {
-		return err
+	if err := ensureDirMode(backendsRoot, dirMode); err != nil {
+		return nil, err
 	}
 	for _, b := range []string{"claude-code", "codex", "opencode", "agy", "dsh"} {
-		bDir := filepath.Join(backendsRoot, b)
-		if err := os.MkdirAll(bDir, dirMode); err != nil {
-			return err
-		}
-		if err := os.Chmod(bDir, dirMode); err != nil {
-			return err
+		if err := ensureDirMode(filepath.Join(backendsRoot, b), dirMode); err != nil {
+			return nil, err
 		}
 	}
-
-	if err := s.writeClaudeConfig(filepath.Join(backendsRoot, "claude-code", "settings.json"), m); err != nil {
-		return err
+	var out []stagedFile
+	cleanup := func() {
+		for _, sf := range out {
+			_ = os.Remove(sf.tmpPath)
+		}
 	}
-	if err := s.writeCodexConfig(filepath.Join(backendsRoot, "codex", "config.toml"), m); err != nil {
-		return err
+	steps := []func() (stagedFile, error){
+		func() (stagedFile, error) { return s.stageClaudeConfig(filepath.Join(backendsRoot, "claude-code", "settings.json"), m) },
+		func() (stagedFile, error) { return s.stageCodexConfig(filepath.Join(backendsRoot, "codex", "config.toml"), m) },
+		func() (stagedFile, error) { return s.stageOpencodeConfig(filepath.Join(backendsRoot, "opencode", "opencode.json"), m) },
+		func() (stagedFile, error) { return s.stageAgyConfig(filepath.Join(backendsRoot, "agy", "config.json"), m) },
+		func() (stagedFile, error) { return s.stageDshConfig(filepath.Join(backendsRoot, "dsh", "config.json"), m) },
+		func() (stagedFile, error) { return s.stageGitConfig(filepath.Join(s.managedDir, "gitconfig"), content) },
 	}
-	if err := s.writeOpencodeConfig(filepath.Join(backendsRoot, "opencode", "opencode.json"), m); err != nil {
-		return err
+	for _, step := range steps {
+		sf, err := step()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		out = append(out, sf)
 	}
-	if err := s.writeAgyConfig(filepath.Join(backendsRoot, "agy", "config.json"), m); err != nil {
-		return err
-	}
-	if err := s.writeDshConfig(filepath.Join(backendsRoot, "dsh", "config.json"), m); err != nil {
-		return err
-	}
-	return s.writeGitConfig(filepath.Join(s.managedDir, "gitconfig"), content)
+	return out, nil
 }
 
 func mcpForBackend(all map[string]MaterializedMCPServer, backend string) map[string]any {
@@ -80,7 +79,14 @@ func pluginsForBackend(all []MaterializedPlugin, backend string) []MaterializedP
 	return out
 }
 
-func (s *Syncer) writeClaudeConfig(path string, m Manifest) error {
+func claudePluginKey(pl MaterializedPlugin) string {
+	if pl.Marketplace != "" && !strings.Contains(pl.Name, "@") {
+		return pl.Name + "@" + pl.Marketplace
+	}
+	return pl.Name
+}
+
+func (s *Syncer) stageClaudeConfig(path string, m Manifest) (stagedFile, error) {
 	env := make(map[string]string, len(m.Env)+2)
 	for k, v := range m.Env {
 		env[k] = v
@@ -91,19 +97,52 @@ func (s *Syncer) writeClaudeConfig(path string, m Manifest) error {
 			env["ANTHROPIC_API_KEY"] = placeholderKey
 		}
 	}
-	enabled := make([]string, 0)
+	// Claude Code settings contract requires enabledPlugins to be an object mapping plugin ID -> bool.
+	enabled := make(map[string]bool)
 	for _, pl := range pluginsForBackend(m.Plugins, "claude-code") {
-		enabled = append(enabled, pl.Name)
+		enabled[claudePluginKey(pl)] = true
 	}
 	doc := map[string]any{
 		"env":            env,
 		"mcpServers":     mcpForBackend(m.MCPServers, "claude-code"),
 		"enabledPlugins": enabled,
 	}
-	return writeJSONAtomic(path, doc)
+	return stageJSONAtomic(path, doc)
 }
 
-func (s *Syncer) writeCodexConfig(path string, m Manifest) error {
+func quoteTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 	var b strings.Builder
 	b.WriteString("# Generated by agent-studio-daemon (non-secret egress gateway projection)\n")
 	names := sortedKeys(m.Models)
@@ -113,9 +152,9 @@ func (s *Syncer) writeCodexConfig(path string, m Manifest) error {
 			continue
 		}
 		fmt.Fprintf(&b, "\n[model_providers.%s]\n", sanitizeTOMLKey(name))
-		fmt.Fprintf(&b, "name = %q\n", name)
-		fmt.Fprintf(&b, "base_url = %q\n", route.BaseURL)
-		fmt.Fprintf(&b, "env_key = %q\n", "OPENAI_API_KEY")
+		fmt.Fprintf(&b, "name = %s\n", quoteTOMLString(name))
+		fmt.Fprintf(&b, "base_url = %s\n", quoteTOMLString(route.BaseURL))
+		b.WriteString("env_key = \"OPENAI_API_KEY\"\n")
 		if route.API == "openai-responses" {
 			b.WriteString("wire_api = \"responses\"\n")
 		} else {
@@ -130,12 +169,19 @@ func (s *Syncer) writeCodexConfig(path string, m Manifest) error {
 		}
 		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", sanitizeTOMLKey(name))
 		if srv.Transport == "stdio" {
-			fmt.Fprintf(&b, "command = %q\n", srv.Command)
+			fmt.Fprintf(&b, "command = %s\n", quoteTOMLString(srv.Command))
+			if len(srv.Args) > 0 {
+				quoted := make([]string, len(srv.Args))
+				for i, a := range srv.Args {
+					quoted[i] = quoteTOMLString(a)
+				}
+				fmt.Fprintf(&b, "args = [%s]\n", strings.Join(quoted, ", "))
+			}
 		} else {
-			fmt.Fprintf(&b, "url = %q\n", srv.URL)
+			fmt.Fprintf(&b, "url = %s\n", quoteTOMLString(srv.URL))
 		}
 	}
-	return writeFileAtomic(path, []byte(b.String()))
+	return stageFileAtomic(path, []byte(b.String()))
 }
 
 func opencodeNPMAdapter(api string) string {
@@ -251,7 +297,7 @@ func mcpForOpencode(all map[string]MaterializedMCPServer) map[string]any {
 	return out
 }
 
-func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
+func (s *Syncer) stageOpencodeConfig(path string, m Manifest) (stagedFile, error) {
 	providers := make(map[string]any, len(m.Models))
 	for name, route := range m.Models {
 		prov := map[string]any{
@@ -288,30 +334,30 @@ func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 			doc["model"] = b.Provider + "/" + b.Model
 		}
 	}
-	return writeJSONAtomic(path, doc)
+	return stageJSONAtomic(path, doc)
 }
 
-func (s *Syncer) writeAgyConfig(path string, m Manifest) error {
+func (s *Syncer) stageAgyConfig(path string, m Manifest) (stagedFile, error) {
 	doc := map[string]any{
 		"providers":  m.Models,
 		"mcpServers": mcpForBackend(m.MCPServers, "agy"),
 		"plugins":    pluginsForBackend(m.Plugins, "agy"),
 		"skills":     m.Skills,
 	}
-	return writeJSONAtomic(path, doc)
+	return stageJSONAtomic(path, doc)
 }
 
-func (s *Syncer) writeDshConfig(path string, m Manifest) error {
+func (s *Syncer) stageDshConfig(path string, m Manifest) (stagedFile, error) {
 	doc := map[string]any{
 		"providers":  m.Models,
 		"mcpServers": mcpForBackend(m.MCPServers, "dsh"),
 		"skills":     m.Skills,
 		"env":        m.Env,
 	}
-	return writeJSONAtomic(path, doc)
+	return stageJSONAtomic(path, doc)
 }
 
-func (s *Syncer) writeGitConfig(path string, content proto.ProfileContent) error {
+func (s *Syncer) stageGitConfig(path string, content proto.ProfileContent) (stagedFile, error) {
 	hostSet := make(map[string]struct{})
 	if content.Git != nil {
 		for _, h := range content.Git.Hosts {
@@ -335,7 +381,7 @@ func (s *Syncer) writeGitConfig(path string, content proto.ProfileContent) error
 	for _, h := range hosts {
 		fmt.Fprintf(&b, "[url \"http://127.0.0.1:18080/_git/%s/\"]\n\tinsteadOf = https://%s/\n", h, h)
 	}
-	return writeFileAtomic(path, []byte(b.String()))
+	return stageFileAtomic(path, []byte(b.String()))
 }
 
 func countRoutesByAPI(models map[string]MaterializedModelRoute, api string) int {

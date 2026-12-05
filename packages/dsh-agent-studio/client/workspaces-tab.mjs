@@ -182,13 +182,14 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     useEffect(() => { if (intent) consumeIntent(); }, []);
     const empty = data.loaded && data.workspaces.length === 0;
     const needle = query.trim().toLowerCase();
-    const shown = data.workspaces.filter(workspace => (!hostFilter || workspace.host_id === hostFilter) && (!needle || `${workspace.name} ${workspace.remote_root}`.toLowerCase().includes(needle)));
     const withWorkspaces = data.hosts.filter(host => data.workspaces.some(workspace => workspace.host_id === host.host_id));
     const filterHosts = withWorkspaces.length > 1, filterText = data.workspaces.length > 8;
+    const activeHostFilter = filterHosts && withWorkspaces.some(host => host.host_id === hostFilter) ? hostFilter : '';
+    const shown = data.workspaces.filter(workspace => (!activeHostFilter || workspace.host_id === activeHostFilter) && (!needle || `${workspace.name} ${workspace.remote_root}`.toLowerCase().includes(needle)));
     const open = h(Button, { label: t.openDirectory, variant: 'primary', onClick: () => setAdding(true), testId: 'add-workspace-open' });
     const reconcileBtn = !empty ? h(Button, {
       label: busy === 'reconcile' ? t.reconciling : t.reconcile, small: true, disabled: busy === 'reconcile', testId: 'workspace-reconcile',
-      onClick: () => run('reconcile', async () => { await call('workspace.reconcile', {}); await load(); }),
+      onClick: () => run('reconcile', async () => { await call('workspace.reconcile', activeHostFilter ? { host_id: activeHostFilter } : {}); await load(); }),
     }) : null;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
@@ -197,7 +198,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
       adding ? h(AddWorkspace, { t, hosts: data.hosts, presetHost: preset, run, busy, onDone: load, onClose: () => setAdding(false), onOpened: setOpened, go }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
-        filterHosts ? h('select', { className: 'as-input', value: hostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
+        filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
         filterText ? h('div', { style: { flex: '1 1 200px' } }, h(TextInput, { value: query, onChange: setQuery, testId: 'workspace-search', placeholder: t.searchWorkspaces })) : null) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)

@@ -19,6 +19,7 @@ import (
 type Syncer struct {
 	mu                sync.Mutex
 	managedDir        string
+	cacheDir          string
 	fetcher           Fetcher
 	euidFn            func() int
 	writePluginMetaFn func(path string, meta pluginCacheMeta) error
@@ -27,6 +28,12 @@ type Syncer struct {
 // New creates a Syncer rooted at managedDir.
 func New(managedDir string) *Syncer {
 	return &Syncer{managedDir: managedDir}
+}
+
+// WithCacheDir configures the out-of-mount host directory for staging and offline plugin cache.
+func (s *Syncer) WithCacheDir(dir string) *Syncer {
+	s.cacheDir = dir
+	return s
 }
 
 // WithFetcher configures host-side remote plugin/skill repository synchronization.
@@ -227,6 +234,25 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	var warnings []string
+	var stagedPlugins []stagedPluginPublish
+	var stagedFiles []stagedFile
+	activeGens := make(map[string]string)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, sf := range stagedFiles {
+			_ = os.Remove(sf.tmpPath)
+		}
+		for _, sp := range stagedPlugins {
+			_ = os.RemoveAll(sp.genDir)
+			_ = os.Remove(filepath.Dir(sp.genDir))
+		}
+	}()
+
+	// Phase 1: stage ALL plugin generations into unreferenced plugin-store/<asset>/<gen> dirs.
+	// Nothing live (plugins/<asset> symlinks, old generations, or projections) changes yet.
 	for _, pp := range planned {
 		pl := pp.spec
 		mp := MaterializedPlugin{
@@ -265,45 +291,104 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 					fetcher = cp
 				}
 			}
-			fetchErr, commitErr := s.stageAndPublishPlugin(ctx, fetcher, isGitFetcher, dirMode, pp, authHdr)
+			pub, fetchErr, commitErr := s.stagePluginGeneration(ctx, fetcher, isGitFetcher, dirMode, pp, authHdr)
 			if commitErr != nil {
 				return 0, nil, commitErr
 			}
 			if fetchErr != nil {
-				if canReusePublishedPlugin(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode) {
+				if existingGen, ok := readVerifiedPublishedGen(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode); ok {
+					activeGens[pp.assetName] = existingGen
 					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, fetchErr))
+				} else if hydrated, ok := s.stageHydrateFromHostCache(pp, dirMode); ok {
+					stagedPlugins = append(stagedPlugins, hydrated)
+					activeGens[pp.assetName] = hydrated.genID
+					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
+					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (hydrated from host cache): %v", pl.Name, fetchErr))
 				} else {
 					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, fetchErr))
 				}
 			} else {
+				stagedPlugins = append(stagedPlugins, pub)
+				activeGens[pp.assetName] = pub.genID
 				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 			}
 		}
 		manifest.Plugins = append(manifest.Plugins, mp)
 	}
 
+	// Phase 2: stage ALL projection & manifest files to disk BEFORE flipping any live symlink or file.
 	skillsDir := filepath.Join(s.managedDir, "skills")
 	if err := ensureDirMode(skillsDir, dirMode); err != nil {
 		return 0, nil, err
 	}
-	if err := writeJSONAtomic(filepath.Join(s.managedDir, "skills", "index.json"), map[string]any{"skills": manifest.Skills}); err != nil {
+	sfSkills, err := stageJSONAtomic(filepath.Join(skillsDir, "index.json"), map[string]any{"skills": manifest.Skills})
+	if err != nil {
 		return 0, nil, err
 	}
-	if err := s.writeBackendProjections(dirMode, manifest, content); err != nil {
+	stagedFiles = append(stagedFiles, sfSkills)
+	backendStaged, err := s.stageBackendProjections(dirMode, manifest, content)
+	if err != nil {
 		return 0, nil, err
 	}
-	if err := writeJSONAtomic(filepath.Join(s.managedDir, "manifest.json"), manifest); err != nil {
-		return 0, nil, err
+	stagedFiles = append(stagedFiles, backendStaged...)
+	for _, item := range []struct {
+		name string
+		val  any
+	}{
+		{"models.json", manifest.Models},
+		{"mcp-servers.json", manifest.MCPServers},
+		{"plugins.json", manifest.Plugins},
+		{"manifest.json", manifest},
+	} {
+		sf, sErr := stageJSONAtomic(filepath.Join(s.managedDir, item.name), item.val)
+		if sErr != nil {
+			return 0, nil, sErr
+		}
+		stagedFiles = append(stagedFiles, sf)
 	}
-	if err := writeJSONAtomic(filepath.Join(s.managedDir, "models.json"), manifest.Models); err != nil {
-		return 0, nil, err
+
+	// Commit point: publish staged plugin symlinks (recording prior targets for rollback) and rename all staged projections.
+	type prevLink struct {
+		path    string
+		target  string
+		existed bool
 	}
-	if err := writeJSONAtomic(filepath.Join(s.managedDir, "mcp-servers.json"), manifest.MCPServers); err != nil {
-		return 0, nil, err
+	var swappedLinks []prevLink
+	rollbackLinks := func() {
+		for i := len(swappedLinks) - 1; i >= 0; i-- {
+			pl := swappedLinks[i]
+			if pl.existed {
+				_ = publishPluginSymlink(filepath.Dir(pl.path), pl.path, pl.target)
+			} else {
+				_ = os.Remove(pl.path)
+			}
+		}
 	}
-	if err := writeJSONAtomic(filepath.Join(s.managedDir, "plugins.json"), manifest.Plugins); err != nil {
-		return 0, nil, err
+	if len(stagedPlugins) > 0 {
+		pluginsDir := filepath.Join(s.managedDir, "plugins")
+		if err := ensureDirMode(pluginsDir, dirMode); err != nil {
+			return 0, nil, err
+		}
+		for _, pub := range stagedPlugins {
+			pubPath := filepath.Join(pluginsDir, pub.assetName)
+			oldTarget, oldErr := os.Readlink(pubPath)
+			if err := publishPluginSymlink(pluginsDir, pubPath, pub.relTarget); err != nil {
+				rollbackLinks()
+				return 0, nil, fmt.Errorf("publish plugin %q symlink: %w", pub.assetName, err)
+			}
+			swappedLinks = append(swappedLinks, prevLink{path: pubPath, target: oldTarget, existed: oldErr == nil})
+		}
 	}
+	for _, sf := range stagedFiles {
+		if err := os.Rename(sf.tmpPath, sf.targetPath); err != nil {
+			rollbackLinks()
+			return 0, nil, err
+		}
+	}
+	committed = true
+
+	// Phase 3: prune superseded generations, update out-of-mount host cache, and revoke removed plugins.
+	s.postCommitPruneAndRevoke(activeGens, stagedPlugins)
 	return len(manifest.Plugins), warnings, nil
 }

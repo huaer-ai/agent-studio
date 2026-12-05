@@ -253,3 +253,156 @@ func TestNpmPluginsBypassCheckoutCollisionAndPort443AndUnicodeFolding(t *testing
 		t.Fatalf("expected collision between İdea and dea, got: %v", err)
 	}
 }
+
+func TestWholeProfileFailureOnSecondPluginPreservesFirstPluginOldContent(t *testing.T) {
+	tmp := t.TempDir()
+	repoA := filepath.Join(tmp, "editor-a")
+	repoB := filepath.Join(tmp, "editor-b")
+	fmtV1 := filepath.Join(tmp, "formatter-1")
+	fmtV2 := filepath.Join(tmp, "formatter-2")
+	for _, r := range []struct{ dir, marker string }{
+		{repoA, "EDITOR_A\n"},
+		{repoB, "EDITOR_B\n"},
+		{fmtV1, "FMT_V1\n"},
+		{fmtV2, "FMT_V2\n"},
+	} {
+		initLocalPluginRepo(t, r.dir, "main", map[string]struct {
+			body string
+			mode os.FileMode
+		}{"marker.txt": {body: r.marker, mode: 0o644}}, nil)
+	}
+
+	managedDir := filepath.Join(tmp, "managed")
+	cacheDir := filepath.Join(tmp, "plugin-cache")
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+
+	// 1. Publish Profile v1: editor=A + formatter=V1.
+	v1 := proto.ProfileContent{
+		Plugins: []proto.PluginSpec{
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"},
+			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "file://" + fmtV1, Ref: "main"},
+		},
+	}
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-whole", "digest-v1", v1, nil); err != nil || len(warnings) != 0 {
+		t.Fatalf("v1 sync failed: warnings=%v err=%v", warnings, err)
+	}
+	editorMarker := filepath.Join(managedDir, "plugins/editor/marker.txt")
+	if got, _ := os.ReadFile(editorMarker); strings.TrimSpace(string(got)) != "EDITOR_A" {
+		t.Fatalf("v1 editor marker = %q, want EDITOR_A", string(got))
+	}
+
+	// 2. Attempt Profile v2: editor=B + formatter=V2, injecting ENOSPC on the SECOND plugin's meta write.
+	v2 := proto.ProfileContent{
+		Plugins: []proto.PluginSpec{
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
+			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "file://" + fmtV2, Ref: "main"},
+		},
+	}
+	s.writePluginMetaFn = func(path string, meta pluginCacheMeta) error {
+		if meta.Name == "formatter" {
+			return errors.New("no space left on device")
+		}
+		return writeJSONAtomic(path, meta)
+	}
+	if _, _, err := s.SyncWithSecrets(context.Background(), "p-whole", "digest-v2", v2, nil); err == nil {
+		t.Fatal("expected v2 sync to fail on second plugin ENOSPC")
+	}
+	s.writePluginMetaFn = nil
+
+	// Old manifest, digest, AND live editor checkout MUST still serve EDITOR_A (not B!).
+	manifestRaw, _ := os.ReadFile(filepath.Join(managedDir, "manifest.json"))
+	if !strings.Contains(string(manifestRaw), `"digest-v1"`) {
+		t.Fatalf("failed v2 sync mutated manifest digest: %s", string(manifestRaw))
+	}
+	if got, _ := os.ReadFile(editorMarker); strings.TrimSpace(string(got)) != "EDITOR_A" {
+		t.Fatalf("failed v2 sync leaked EDITOR_B into old config view: got %q", string(got))
+	}
+	// Verify no orphaned uncommitted generation leaked into plugin-store/editor/.
+	edGens, err := os.ReadDir(filepath.Join(managedDir, "plugin-store/editor"))
+	if err != nil || len(edGens) != 1 {
+		t.Fatalf("expected only old generation in plugin-store/editor after rollback, got %v (%v)", edGens, err)
+	}
+
+	// 3. Retry v2 cleanly -> now editor serves EDITOR_B and formatter serves FMT_V2.
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-whole", "digest-v2", v2, nil); err != nil || len(warnings) != 0 {
+		t.Fatalf("v2 retry failed: warnings=%v err=%v", warnings, err)
+	}
+	if got, _ := os.ReadFile(editorMarker); strings.TrimSpace(string(got)) != "EDITOR_B" {
+		t.Fatalf("after v2 commit editor marker = %q, want EDITOR_B", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(managedDir, "plugins/formatter/marker.txt")); strings.TrimSpace(string(got)) != "FMT_V2" {
+		t.Fatalf("after v2 commit formatter marker = %q, want FMT_V2", string(got))
+	}
+}
+
+func TestRemovedAndDisabledPluginsRevokedFromSandboxManagedMount(t *testing.T) {
+	tmp := t.TempDir()
+	const revokedMarker = "REVOKED_PRIVATE_PLUGIN_SOURCE_MARKER_9911"
+	repo := filepath.Join(tmp, "private-plug")
+	parkedRepo := filepath.Join(tmp, "private-plug-parked")
+	initLocalPluginRepo(t, repo, "main", map[string]struct {
+		body string
+		mode os.FileMode
+	}{"secret-src.js": {body: revokedMarker + "\n", mode: 0o644}}, nil)
+
+	managedDir := filepath.Join(tmp, "managed")
+	cacheDir := filepath.Join(tmp, "plugin-cache")
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	spec := proto.PluginSpec{Name: "private-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repo, Ref: "main"}
+
+	// 1. Sync enabled plugin -> visible inside managedDir.
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-rev", "d1", proto.ProfileContent{Plugins: []proto.PluginSpec{spec}}, nil); err != nil || len(warnings) != 0 {
+		t.Fatalf("initial sync failed: warnings=%v err=%v", warnings, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(managedDir, "plugins/private-plug/secret-src.js")); !strings.Contains(string(got), revokedMarker) {
+		t.Fatalf("expected marker after sync 1, got %q", string(got))
+	}
+
+	// 2. Sync empty Profile -> ZERO bytes or entries of private-plug remain anywhere in managedDir!
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-rev", "d2", proto.ProfileContent{}, nil); err != nil || len(warnings) != 0 {
+		t.Fatalf("empty profile sync failed: warnings=%v err=%v", warnings, err)
+	}
+	if got := readOpencodePlugins(t, managedDir); len(got) != 0 {
+		t.Fatalf("expected empty opencode plugins, got %v", got)
+	}
+	assertMarkerAbsentUnderDir := func(label string) {
+		t.Helper()
+		if _, err := os.Lstat(filepath.Join(managedDir, "plugins/private-plug")); !os.IsNotExist(err) {
+			t.Fatalf("%s: symlink plugins/private-plug still exists: %v", label, err)
+		}
+		if _, err := os.Lstat(filepath.Join(managedDir, "plugin-store/private-plug")); !os.IsNotExist(err) {
+			t.Fatalf("%s: plugin-store/private-plug still exists: %v", label, err)
+		}
+		_ = filepath.WalkDir(managedDir, func(p string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			b, _ := os.ReadFile(p)
+			if strings.Contains(string(b), revokedMarker) {
+				t.Fatalf("%s: revoked plugin source still readable inside sandbox mount at %s", label, p)
+			}
+			return nil
+		})
+	}
+	assertMarkerAbsentUnderDir("after empty profile")
+
+	// 3. Re-enable while repo temporarily offline -> hydrates from out-of-mount host cache!
+	if err := os.Rename(repo, parkedRepo); err != nil {
+		t.Fatal(err)
+	}
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-rev", "d3", proto.ProfileContent{Plugins: []proto.PluginSpec{spec}}, nil); err != nil || len(warnings) == 0 {
+		t.Fatalf("expected offline hydration with warning: warnings=%v err=%v", warnings, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(managedDir, "plugins/private-plug/secret-src.js")); !strings.Contains(string(got), revokedMarker) {
+		t.Fatalf("expected offline re-enabled plugin to hydrate from out-of-mount cache, got %q", string(got))
+	}
+
+	// 4. Disable plugin (enabled=false) -> revoked again from managedDir!
+	disabled := false
+	disabledSpec := spec
+	disabledSpec.Enabled = &disabled
+	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-rev", "d4", proto.ProfileContent{Plugins: []proto.PluginSpec{disabledSpec}}, nil); err != nil || len(warnings) != 0 {
+		t.Fatalf("disabled profile sync failed: warnings=%v err=%v", warnings, err)
+	}
+	assertMarkerAbsentUnderDir("after disabling plugin")
+}

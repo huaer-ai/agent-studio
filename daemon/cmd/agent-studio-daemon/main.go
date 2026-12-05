@@ -91,7 +91,7 @@ func main() {
 	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
 	srv := &rpc.Server{
 		Gateway:    gw,
-		Syncer:     syncer.New(managedDir).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
+		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
 		Sandbox:    sb,
 		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),

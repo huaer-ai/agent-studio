@@ -296,10 +296,12 @@ func buildGitAuthHeader(sourceKind, token string) string {
 	if token == "" {
 		return ""
 	}
+	// Both GitHub and GitLab Git-over-HTTPS require HTTP Basic authentication (not REST PRIVATE-TOKEN).
+	username := "x-access-token"
 	if sourceKind == "gitlab" {
-		return "PRIVATE-TOKEN: " + token
+		username = "oauth2"
 	}
-	cred := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	cred := base64.StdEncoding.EncodeToString([]byte(username + ":" + token))
 	return "Authorization: Basic " + cred
 }
 

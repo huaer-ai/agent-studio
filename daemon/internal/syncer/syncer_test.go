@@ -127,8 +127,8 @@ func TestSyncerProjectionsGitConfigAndPluginFetchZeroSecretsOnDisk(t *testing.T)
 	if len(ff.calls) != 2 {
 		t.Fatalf("expected 2 fetched plugin repos, got %+v", ff.calls)
 	}
-	if !strings.HasPrefix(ff.calls[0].auth, "Authorization: Basic ") || ff.calls[1].auth != "PRIVATE-TOKEN: "+glSecret {
-		t.Fatalf("unexpected auth headers passed in memory: %+v", ff.calls)
+	if !strings.HasPrefix(ff.calls[0].auth, "Authorization: Basic ") || !strings.HasPrefix(ff.calls[1].auth, "Authorization: Basic ") || strings.Contains(ff.calls[1].auth, "PRIVATE-TOKEN") {
+		t.Fatalf("expected Git HTTPS Basic auth headers for both GitHub and GitLab, got: %+v", ff.calls)
 	}
 
 	// Verify all 5 backend projections + gitconfig exist and contain ZERO secrets!
