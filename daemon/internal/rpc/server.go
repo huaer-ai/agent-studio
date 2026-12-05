@@ -3,6 +3,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -70,25 +71,16 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		subMu.Unlock()
 	}
 
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var req proto.Request
-		if err := json.Unmarshal(line, &req); err != nil {
-			send(proto.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &proto.RPCError{Code: -32700, Message: "parse error"}})
-			continue
-		}
-		result, rpcErr := s.dispatch(ctx, connID, req, func(ev proto.AgentEvent) {
-			send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
-		}, func(ev hostexec.Event) {
-			send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
-		}, addUnsub)
+	emitAgent := func(ev proto.AgentEvent) {
+		send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
+	}
+	emitExec := func(ev hostexec.Event) {
+		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
+	}
+	handleReq := func(req proto.Request) {
+		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, addUnsub)
 		if len(req.ID) == 0 {
-			continue
+			return
 		}
 		resp := proto.Response{JSONRPC: "2.0", ID: req.ID}
 		if rpcErr != nil {
@@ -98,7 +90,64 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 		send(resp)
 	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	asyncSem := make(chan struct{}, 32)
+	profileSyncCh := make(chan proto.Request, 16)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for r := range profileSyncCh {
+			handleReq(r)
+		}
+	}()
+	defer close(profileSyncCh)
+
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	for sc.Scan() {
+		line := bytes.Clone(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req proto.Request
+		if err := json.Unmarshal(line, &req); err != nil {
+			send(proto.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &proto.RPCError{Code: -32700, Message: "parse error"}})
+			continue
+		}
+		if req.Method == "profile.sync" {
+			profileSyncCh <- req
+			continue
+		}
+		if isAsyncRPCMethod(req.Method) {
+			asyncSem <- struct{}{}
+			wg.Add(1)
+			go func(r proto.Request) {
+				defer func() {
+					<-asyncSem
+					wg.Done()
+				}()
+				handleReq(r)
+			}(req)
+			continue
+		}
+		handleReq(req)
+	}
 	return sc.Err()
+}
+
+// isAsyncRPCMethod identifies slow/external-I/O control RPCs that must not head-of-line block
+// fast queries or cancellations (agent.list, agent.cancel, agent.attach, fs.*, exec.*) on the same NDJSON/WS stream.
+func isAsyncRPCMethod(method string) bool {
+	switch method {
+	case "agent.start", "agent.switch_model",
+		"sandbox.create", "sandbox.inspect", "sandbox.list", "sandbox.remove",
+		"daemon.info":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {

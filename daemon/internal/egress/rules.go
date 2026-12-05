@@ -29,6 +29,7 @@ type GatewayRoute struct {
 	TargetBase        *url.URL
 	Headers           map[string]string
 	MissingCredential string
+	Transport         string
 }
 
 // Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
@@ -136,7 +137,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 				missing = ref
 			}
 		}
-		p.MCPRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
+		p.MCPRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing, Transport: srv.Transport}
 	}
 
 	if content.Git != nil {

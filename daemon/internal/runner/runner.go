@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -78,7 +77,7 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 type Supervisor struct {
 	mu                sync.RWMutex
 	runs              map[string]*ManagedProcess
-	starting          map[string]struct{}
+	starting          map[string]*startingRun
 	managedDir        string
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
@@ -89,7 +88,7 @@ type Supervisor struct {
 
 // NewSupervisor creates a process supervisor.
 func NewSupervisor() *Supervisor {
-	return &Supervisor{runs: make(map[string]*ManagedProcess), starting: make(map[string]struct{})}
+	return &Supervisor{runs: make(map[string]*ManagedProcess), starting: make(map[string]*startingRun)}
 }
 
 // WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
@@ -158,28 +157,37 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
 
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	sr := &startingRun{
+		id: p.RunID, envID: p.EnvID, backend: backend,
+		model: effectiveModel, effort: effectiveEffort, setupCancel: setupCancel,
+	}
 	s.mu.Lock()
 	if s.starting == nil {
-		s.starting = make(map[string]struct{})
+		s.starting = make(map[string]*startingRun)
 	}
 	if _, exists := s.runs[p.RunID]; exists {
 		s.mu.Unlock()
+		setupCancel()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
 	if _, pending := s.starting[p.RunID]; pending {
 		s.mu.Unlock()
+		setupCancel()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
-	s.starting[p.RunID] = struct{}{}
+	s.starting[p.RunID] = sr
 	s.mu.Unlock()
 	defer func() {
+		setupCancel()
 		s.mu.Lock()
-		delete(s.starting, p.RunID)
+		if s.starting[p.RunID] == sr {
+			delete(s.starting, p.RunID)
+		}
 		s.mu.Unlock()
 	}()
 
-	// Perform potentially slow setup (Docker probe, host config generation) OUTSIDE s.mu with a bounded timeout
-	// so a slow Docker engine never blocks Cancel/List/Attach or unrelated bare-host runs.
+	// Perform slow setup (Docker probe, host config) OUTSIDE s.mu with a cancellable bounded timeout.
 	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway)
 	if argvErr != nil {
 		return proto.AgentRunSummary{}, argvErr
@@ -187,13 +195,17 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	if len(argv) == 0 {
 		return proto.AgentRunSummary{}, errors.New("empty command argv")
 	}
-	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer setupCancel()
 	// Process context belongs to the daemon, NEVER to the transient RPC connection or setup timeout (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
 	cmd, boundRoute, cmdErr := buildCommandWithRoute(setupCtx, runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
 	if cmdErr != nil {
 		cancel()
+		s.mu.RLock()
+		wasCanceled := sr.canceled
+		s.mu.RUnlock()
+		if wasCanceled {
+			return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
+		}
 		return proto.AgentRunSummary{}, cmdErr
 	}
 	stdin, err := cmd.StdinPipe()
@@ -214,11 +226,9 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
 	protocol := resolveProtocol(p, backend, argv)
-	appliedEffort := effectiveEffort
-	initialNativeSession := p.NativeSessionID
+	appliedEffort, initialNativeSession := effectiveEffort, p.NativeSessionID
 	if protocol == protocolACP {
-		appliedEffort = ""
-		initialNativeSession = ""
+		appliedEffort, initialNativeSession = "", ""
 	}
 	run := &ManagedProcess{
 		id: p.RunID, envID: p.EnvID, backend: backend, protocol: protocol, status: proto.RunStatusAt(0),
@@ -230,12 +240,18 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	}
 
 	s.mu.Lock()
+	if sr.canceled {
+		cancel()
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
+	}
 	if err := cmd.Start(); err != nil {
 		cancel()
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, fmt.Errorf("start agent failed: %w", err)
 	}
 	run.pid = cmd.Process.Pid
+	delete(s.starting, p.RunID)
 	s.runs[p.RunID] = run
 	s.mu.Unlock()
 
@@ -282,25 +298,6 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	return run.summaryLocked(), nil
-}
-
-func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string) {
-	s.mu.Lock()
-	if s.runs[runID] == run {
-		delete(s.runs, runID)
-	}
-	s.mu.Unlock()
-	run.mu.Lock()
-	run.status = proto.RunStatusAt(3)
-	if run.stdin != nil {
-		_ = run.stdin.Close()
-		run.stdinClosed = true
-	}
-	if run.cmd != nil && run.cmd.Process != nil {
-		_ = run.cmd.Process.Kill()
-	}
-	run.cancel()
-	run.mu.Unlock()
 }
 
 // Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
@@ -402,48 +399,4 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		Decision:   p.Decision,
 		Applied:    true,
 	}, nil
-}
-
-// Cancel stops a running process cleanly.
-func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
-	s.mu.RLock()
-	run := s.runs[p.RunID]
-	s.mu.RUnlock()
-	if run == nil {
-		return proto.AgentCancelResult{}, errors.New("run-not-found")
-	}
-	run.mu.Lock()
-	if !run.status.IsTerminal() {
-		run.status = proto.RunStatusAt(2)
-		run.pendingApprovalID = ""
-		if run.cmd.Process != nil {
-			if p.Force {
-				_ = run.cmd.Process.Kill()
-			} else {
-				_ = run.cmd.Process.Signal(syscall.SIGTERM)
-			}
-		}
-		go func(cancel context.CancelFunc) {
-			time.Sleep(2 * time.Second)
-			cancel()
-		}(run.cancel)
-	}
-	status := run.status
-	run.mu.Unlock()
-	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
-}
-
-// List returns summaries of managed AgentRuns, optionally filtered by envID.
-func (s *Supervisor) List(envID string) proto.AgentListResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]proto.AgentRunSummary, 0, len(s.runs))
-	for _, run := range s.runs {
-		run.mu.Lock()
-		if envID == "" || run.envID == envID {
-			out = append(out, run.summaryLocked())
-		}
-		run.mu.Unlock()
-	}
-	return proto.AgentListResult{Runs: out}
 }

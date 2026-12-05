@@ -88,28 +88,37 @@ func validateCodexMCPTransports(mf syncer.Manifest, hasMF bool) error {
 	return nil
 }
 
+// codexOverrideProviderID uses a prefix strictly disjoint from syncer.CodexProviderID ("agent_studio_<route>")
+// so a Profile route literally named "override" can never collide with or leak env_key into explicit overrides.
+const codexOverrideProviderID = "as_explicit_override"
+
 // codexProviderFlags selects the mapped Profile provider per-run via `-c model_provider=...`
 // (without mutating shared CODEX_HOME defaults) and honors explicit OPENAI_BASE_URL overrides.
 func codexProviderFlags(managedDir, selectedRoute string, inContainer bool, hostGW HostGatewayFunc, explicitEnv map[string]string) []string {
 	if explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, "openai-responses"); explicitURL != "" {
 		flags := []string{
-			"-c", `model_provider="agent_studio_override"`,
-			"-c", `model_providers.agent_studio_override.name="override"`,
-			"-c", "model_providers.agent_studio_override.base_url=" + syncer.QuoteTOMLString(explicitURL),
-			"-c", `model_providers.agent_studio_override.wire_api="responses"`,
+			"-c", "model_provider=" + syncer.QuoteTOMLString(codexOverrideProviderID),
+			"-c", "model_providers." + codexOverrideProviderID + `.name="override"`,
+			"-c", "model_providers." + codexOverrideProviderID + ".base_url=" + syncer.QuoteTOMLString(explicitURL),
+			"-c", "model_providers." + codexOverrideProviderID + `.wire_api="responses"`,
 		}
 		hasKey := explicitKey != ""
 		if !hasKey {
 			if _, explicitlyCleared := explicitEnv["OPENAI_API_KEY"]; !explicitlyCleared {
 				if inContainer {
-					hasKey = len(loadManagedModels(managedDir)) > 0
+					for _, m := range loadManagedModels(managedDir) {
+						if m.API == "openai-responses" || m.API == "openai-completions" {
+							hasKey = true
+							break
+						}
+					}
 				} else {
 					hasKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
 				}
 			}
 		}
 		if hasKey {
-			flags = append(flags, "-c", `model_providers.agent_studio_override.env_key="OPENAI_API_KEY"`)
+			flags = append(flags, "-c", "model_providers."+codexOverrideProviderID+`.env_key="OPENAI_API_KEY"`)
 		}
 		return flags
 	}
