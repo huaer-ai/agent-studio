@@ -141,7 +141,43 @@ func opencodeNPMAdapter(api string) string {
 	}
 }
 
-func opencodeModelsCatalog(models []any) map[string]any {
+// opencodeVariantSpec maps a Profile reasoningEffort name onto real provider-specific AI SDK parameters
+// so OpenCode sends actual reasoning/thinking parameters on HTTP requests (never empty no-op variants).
+func opencodeVariantSpec(api, effort string) (map[string]any, bool) {
+	norm := strings.ToLower(strings.TrimSpace(effort))
+	switch api {
+	case "openai-completions", "openai-responses":
+		switch norm {
+		case "minimal", "low", "medium", "high", "xhigh", "none":
+			return map[string]any{"reasoningEffort": norm}, true
+		}
+	case "anthropic-messages":
+		switch norm {
+		case "minimal":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 1024}}, true
+		case "low":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 4000}}, true
+		case "medium":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 8000}}, true
+		case "high":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 16000}}, true
+		case "xhigh", "max":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 32000}}, true
+		case "none", "off":
+			return map[string]any{"thinking": map[string]any{"type": "disabled"}}, true
+		}
+	case "google-generative-ai":
+		switch norm {
+		case "minimal", "low", "medium", "high":
+			return map[string]any{"thinkingConfig": map[string]any{"thinkingLevel": norm}}, true
+		case "none", "off":
+			return map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}, true
+		}
+	}
+	return nil, false
+}
+
+func opencodeModelsCatalog(api string, models []any) map[string]any {
 	out := make(map[string]any, len(models))
 	for _, item := range models {
 		switch v := item.(type) {
@@ -170,7 +206,9 @@ func opencodeModelsCatalog(models []any) map[string]any {
 				variants := make(map[string]any, len(efforts))
 				for _, rawEff := range efforts {
 					if eff, ok := rawEff.(string); ok && eff != "" {
-						variants[eff] = map[string]any{}
+						if spec, mapped := opencodeVariantSpec(api, eff); mapped {
+							variants[eff] = spec
+						}
 					}
 				}
 				if len(variants) > 0 {
@@ -214,7 +252,7 @@ func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 				"apiKey":  placeholderKey,
 			},
 		}
-		if catalog := opencodeModelsCatalog(route.Models); len(catalog) > 0 {
+		if catalog := opencodeModelsCatalog(route.API, route.Models); len(catalog) > 0 {
 			prov["models"] = catalog
 		}
 		providers[name] = prov

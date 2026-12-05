@@ -44,6 +44,13 @@ type ManagedProcess struct {
 	approvals                map[string]string // approval_id -> "pending" | "allow" | "deny"
 	pendingSwitches          map[string]*pendingSwitch
 	switchSeq                uint64
+	modelSwitchGen           uint64
+	committedModelGen        uint64
+	effortSwitchGen          uint64
+	committedEffortGen       uint64
+	acpModelConfigID         string
+	acpModelAdvertised       bool
+	acpEffortConfigID        string
 }
 
 func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
@@ -181,29 +188,33 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
 	protocol := resolveProtocol(p, backend, argv)
 	appliedEffort := effectiveEffort
+	initialNativeSession := p.NativeSessionID
 	if protocol == protocolACP {
-		// ACP startup applies effort only if handshakeACP explicitly confirms session/set_config_option(effort).
+		// ACP startup applies effort & nativeSessionID ONLY after mandatory handshake confirms them.
 		appliedEffort = ""
+		initialNativeSession = ""
 	}
 	run := &ManagedProcess{
-		id:              p.RunID,
-		envID:           p.EnvID,
-		backend:         backend,
-		protocol:        protocol,
-		status:          proto.RunStatusAt(0),
-		model:           effectiveModel,
-		providerRoute:   boundRoute,
-		inContainer:     inContainer,
-		oneShot:         promptInArgv,
-		stdinClosed:     promptInArgv,
-		reasoningEffort: appliedEffort,
-		nativeSessionID: p.NativeSessionID,
-		buf:             ringbuf.New(p.RunID, 2048),
-		stdin:           stdin,
-		cmd:             cmd,
-		cancel:          cancel,
-		approvals:       make(map[string]string),
-		pendingSwitches: make(map[string]*pendingSwitch),
+		id:                p.RunID,
+		envID:             p.EnvID,
+		backend:           backend,
+		protocol:          protocol,
+		status:            proto.RunStatusAt(0),
+		model:             effectiveModel,
+		providerRoute:     boundRoute,
+		inContainer:       inContainer,
+		oneShot:           promptInArgv,
+		stdinClosed:       promptInArgv,
+		reasoningEffort:   appliedEffort,
+		nativeSessionID:   initialNativeSession,
+		acpModelConfigID:  "model",
+		acpEffortConfigID: "effort",
+		buf:               ringbuf.New(p.RunID, 2048),
+		stdin:             stdin,
+		cmd:               cmd,
+		cancel:            cancel,
+		approvals:         make(map[string]string),
+		pendingSwitches:   make(map[string]*pendingSwitch),
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -217,7 +228,10 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	if protocol == protocolACP {
 		go s.monitor(run, stdout, stderr)
-		run.handshakeACP(p.Workdir, p.NativeSessionID, effectiveEffort, s.acpInitTimeout)
+		if hsErr := run.handshakeACP(p.Workdir, p.NativeSessionID, effectiveEffort, s.acpInitTimeout); hsErr != nil {
+			s.abortFailedStart(run, p.RunID)
+			return proto.AgentRunSummary{}, hsErr
+		}
 		run.mu.Lock()
 		startedData := map[string]any{
 			"backend":          string(backend),
@@ -254,6 +268,25 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	return run.summaryLocked(), nil
+}
+
+func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string) {
+	s.mu.Lock()
+	if s.runs[runID] == run {
+		delete(s.runs, runID)
+	}
+	s.mu.Unlock()
+	run.mu.Lock()
+	run.status = proto.RunStatusAt(3)
+	if run.stdin != nil {
+		_ = run.stdin.Close()
+		run.stdinClosed = true
+	}
+	if run.cmd != nil && run.cmd.Process != nil {
+		_ = run.cmd.Process.Kill()
+	}
+	run.cancel()
+	run.mu.Unlock()
 }
 
 // Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).

@@ -1,6 +1,6 @@
 // Shared constants and pure helpers for WorkspaceProvider (zero state transitions; all EnvironmentState writes stay in workspace-provider.mjs).
 import { posix } from 'node:path';
-import { ChannelState, EnvironmentKind, HostState, requireThat } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
@@ -151,13 +151,27 @@ function pathWithinAnchor(candidate, anchor) {
   return c === a || c.startsWith(`${a}/`);
 }
 
+function hostHasDaemon(daemons, hostId, liveClient) {
+  if (liveClient) return true;
+  const db = daemons?.store?.db;
+  if (!db) return true;
+  const hostRow = db.prepare('SELECT daemon_sha256, tools_json FROM hosts WHERE host_id=?').get(hostId);
+  if (!hostRow) return false;
+  if (hostRow.daemon_sha256) return true;
+  try {
+    return Boolean(JSON.parse(hostRow.tools_json ?? '{}')?.reverse_ws);
+  } catch (err) {
+    console.warn('hostHasDaemon tools_json parse warning:', err?.message ?? err);
+    return true;
+  }
+}
+
 /**
- * F5 host-level active session / AgentRun occupancy check (because @deepseek-ai/dsh-workspace's
- * deleteKnown removes known IDs without checking active sessions). Queries dsh's authoritative
- * `workspace/session-activity` waterfall (running turns, background jobs, subagents, schedules),
- * live agent status, and supervised running AgentRuns on this environment.
+ * F5/I11 host-level active session & daemon AgentRun occupancy check (because @deepseek-ai/dsh-workspace's
+ * deleteKnown removes known IDs without checking active sessions, and after a central restart the in-memory
+ * coordinator Map starts empty while Go Host Daemon still supervises surviving AgentRuns).
  */
-export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator } = {}) {
+export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator, daemons } = {}) {
   return async (principal, row) => {
     const anchor = row?.anchor_path;
     const candidateIds = new Set();
@@ -192,6 +206,36 @@ export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, 
     if (coord && typeof coord.list === 'function') {
       const activeRun = coord.list(principal, { environment_id: row.workspace_id }).find(r => r.state === RunState.running);
       if (activeRun) return { reason: 'active-agent-run', run_id: activeRun.run_id };
+    }
+    // I11: query authoritative Go Host Daemon for surviving runs (even after central restart when coordinator Map is empty).
+    const needDaemonCheck = daemons && (
+      row.state === EnvironmentState.ready
+      || row.state === EnvironmentState.creating
+      || (row.state === EnvironmentState.unknown && row.error_code !== REMOVE_PENDING_CODE && row.kind === EnvironmentKind.sandbox)
+    );
+    if (needDaemonCheck) {
+      let daemon = daemons.getClient?.(row.host_id);
+      const daemonManaged = hostHasDaemon(daemons, row.host_id, daemon);
+      const mustVerify = row.kind === EnvironmentKind.sandbox || (daemonManaged && row.state === EnvironmentState.ready) || Boolean(daemon);
+      if (!daemon && mustVerify && typeof daemons.ensureConnected === 'function') {
+        try {
+          daemon = await daemons.ensureConnected(row.host_id);
+        } catch (connErr) {
+          throw new StudioError('workspace-occupancy-unknown', `cannot verify active runs on host ${row.host_id}: ${connErr?.message ?? String(connErr)}`);
+        }
+      }
+      if (daemon && typeof daemon.listAgents === 'function') {
+        let listed;
+        try {
+          listed = await daemon.listAgents(row.workspace_id);
+        } catch (listErr) {
+          throw new StudioError('workspace-occupancy-unknown', `failed to query active runs on host ${row.host_id}: ${listErr?.message ?? String(listErr)}`);
+        }
+        const liveDaemonRun = (listed?.runs ?? []).find(r => r.state === RunState.running);
+        if (liveDaemonRun) return { reason: 'active-daemon-run', run_id: liveDaemonRun.run_id };
+      } else if (mustVerify) {
+        throw new StudioError('workspace-occupancy-unknown', `host daemon unavailable to verify occupancy for ${row.workspace_id}`);
+      }
     }
     return null;
   };

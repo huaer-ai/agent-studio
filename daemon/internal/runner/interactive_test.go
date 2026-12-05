@@ -183,10 +183,24 @@ func TestNoPromptInteractiveStartupDeliversBoundModelToCodexAgyOpencode(t *testi
 		t.Fatalf("mkdir bin: %v", err)
 	}
 	shim := "#!/bin/sh\nprintf 'ARGV=%s\\nOPENAI=%s\\nGEMINI=%s\\nOC=%s\\n' \"$*\" \"$OPENAI_BASE_URL\" \"$GEMINI_API_BASE_URL\" \"$OPENCODE_CONFIG_CONTENT\"\n"
-	for _, name := range []string{"codex", "agy", "opencode"} {
+	for _, name := range []string{"codex", "agy"} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(shim), 0o755); err != nil {
 			t.Fatalf("write shim %s: %v", name, err)
 		}
+	}
+	ocShim := `#!/bin/sh
+printf 'ARGV=%s\nOC=%s\n' "$*" "$OPENCODE_CONFIG_CONTENT"
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_np_1","configOptions":[{"id":"model","category":"model","currentValue":"mycorp/corp-sonnet-1"}]}}\n' "$rid" ;;
+    *'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"effort not found"}}\n' "$rid"; exit 0 ;;
+  esac
+done
+`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(ocShim), 0o755); err != nil {
+		t.Fatalf("write shim opencode: %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 

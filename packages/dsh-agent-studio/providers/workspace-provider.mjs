@@ -388,19 +388,23 @@ export class WorkspaceProvider {
 
   /** Remove a ready, creating, failed or unknown environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4, F5). */
   async remove(principal, workspace_id) {
-    const row = this.anyLiveRow(principal, workspace_id);
-    const busy = this.inUse ? await this.inUse(principal, row) : null;
-    if (busy) {
-      this.store.audit(principal, 'workspace.remove', workspace_id, 'conflict', { code: 'workspace-in-use', ...busy });
-      throw new StudioError('workspace-in-use', `workspace ${row.name} is in use (${busy.reason})`);
+    let row, prevState, prevErrorCode, prevConn, prevRoute;
+    // F5/E8: claim deletion atomically only if state, dsh_workspace_id, container_id, and updated_at match what inUse checked; re-check if concurrent create/reconcile mutated the row.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      row = this.anyLiveRow(principal, workspace_id);
+      const busy = this.inUse ? await this.inUse(principal, row) : null;
+      if (busy) {
+        this.store.audit(principal, 'workspace.remove', workspace_id, 'conflict', { code: 'workspace-in-use', ...busy });
+        throw new StudioError('workspace-in-use', `workspace ${row.name} is in use (${busy.reason})`);
+      }
+      prevState = row.state; prevErrorCode = row.error_code ?? null;
+      prevConn = this.state.get(workspace_id); prevRoute = this.router.workspaces.get(row.anchor_path);
+      const claim = this.store.db.prepare(
+        `UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0 AND COALESCE(error_code,'')=? AND COALESCE(dsh_workspace_id,'')=? AND COALESCE(container_id,'')=? AND updated_at=?`,
+      ).run(EnvironmentState.unknown, REMOVE_PENDING_CODE, now(), workspace_id, principal, row.state, row.error_code ?? '', row.dsh_workspace_id ?? '', row.container_id ?? '', row.updated_at);
+      if (claim.changes === 1) break;
+      if (attempt === 4) throw new StudioError('workspace-remove-conflict', 'workspace changed concurrently during remove; retry');
     }
-    const prevState = row.state;
-    const prevErrorCode = row.error_code ?? null;
-    const prevConn = this.state.get(workspace_id);
-    const prevRoute = this.router.workspaces.get(row.anchor_path);
-    // E8/F4: persist deletion intent and suspend routing BEFORE unregistering or destroying the container.
-    this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=?')
-      .run(EnvironmentState.unknown, REMOVE_PENDING_CODE, now(), workspace_id);
     this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE);
     this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
     if (row.dsh_workspace_id) {

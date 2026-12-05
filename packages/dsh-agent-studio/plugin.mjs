@@ -129,6 +129,7 @@ export async function apply(ctx, config = {}) {
         ? sessionId => ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
         : undefined,
       getCoordinator: () => coordinator,
+      daemons,
     }),
   });
 

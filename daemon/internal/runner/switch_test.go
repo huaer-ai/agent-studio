@@ -243,28 +243,36 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       if [ "$inited" = "1" ]; then
-        printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_strict_1"}}\n' "$rid"
+        printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_strict_1","configOptions":[{"id":"model","category":"model","currentValue":"mycorp/corp-sonnet-1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid"
       else
         printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32600,"message":"not initialized"}}\n' "$rid"
       fi
       ;;
+    *'"method":"session/set_model"'*)
+      # OpenCode 2.3.2 rejects legacy session/set_model with -32601 Method not found!
+      printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32601,"message":"Method not found"}}\n' "$rid"
+      ;;
     *'"method":"session/set_config_option"'*)
       case "$line" in
-        *'"sessionId":"ses_strict_1"'*'"configId":"effort"'*'"value":"high"'*|*'"configId":"effort"'*'"sessionId":"ses_strict_1"'*'"value":"high"'*)
-          printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[]}}\n' "$rid"
+        *'"configId":"model"'*)
+          case "$line" in
+            *'"value":"mycorp/corp-opus-1"'*)
+              printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"mycorp/corp-opus-1"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid"
+              ;;
+            *)
+              printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"model not found"}}\n' "$rid"
+              ;;
+          esac
           ;;
-        *)
-          printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"effort unsupported"}}\n' "$rid"
-          ;;
-      esac
-      ;;
-    *'"method":"session/set_model"'*)
-      case "$line" in
-        *'"modelId":"mycorp/corp-opus-1"'*'"sessionId":"ses_strict_1"'*|*'"sessionId":"ses_strict_1"'*'"modelId":"mycorp/corp-opus-1"'*)
-          printf '{"jsonrpc":"2.0","id":"%s","result":{}}\n' "$rid"
-          ;;
-        *)
-          printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"model not found"}}\n' "$rid"
+        *'"configId":"effort"'*)
+          case "$line" in
+            *'"value":"high"'*)
+              printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"mycorp/corp-sonnet-1"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid"
+              ;;
+            *)
+              printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"effort unsupported"}}\n' "$rid"
+              ;;
+          esac
           ;;
       esac
       ;;
@@ -341,6 +349,14 @@ done`
 	}
 	if got := findRun(realSup, "ws-real-oc", "run-real-oc").Model; got != "mycorp/corp-opus-1" {
 		t.Fatalf("real opencode rejected switch must preserve model, got %q", got)
+	}
+	// Switching from effort=low model to plain model (no variants) without specifying effort MUST clear effort (never carry over)!
+	plainSw, err := realSup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-real-oc", Model: "mycorp/corp-plain-1"})
+	if err != nil || plainSw.Model != "mycorp/corp-plain-1" || plainSw.ReasoningEffort != "" {
+		t.Fatalf("switching to plain model must clear stale effort, got sw=%+v err=%v", plainSw, err)
+	}
+	if got := findRun(realSup, "ws-real-oc", "run-real-oc").ReasoningEffort; got != "" {
+		t.Fatalf("run summary must clear stale effort after switching to plain model, got %q", got)
 	}
 
 	// Plain model without variants + requested effort "high" -> real OpenCode rejects effort, Start reports unapplied!

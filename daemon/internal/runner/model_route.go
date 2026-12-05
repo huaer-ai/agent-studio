@@ -221,6 +221,40 @@ func opencodeNPMAdapter(api string) string {
 	}
 }
 
+func opencodeVariantSpec(api, effort string) (map[string]any, bool) {
+	norm := strings.ToLower(strings.TrimSpace(effort))
+	switch api {
+	case "openai-completions", "openai-responses":
+		switch norm {
+		case "minimal", "low", "medium", "high", "xhigh", "none":
+			return map[string]any{"reasoningEffort": norm}, true
+		}
+	case "anthropic-messages":
+		switch norm {
+		case "minimal":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 1024}}, true
+		case "low":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 4000}}, true
+		case "medium":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 8000}}, true
+		case "high":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 16000}}, true
+		case "xhigh", "max":
+			return map[string]any{"thinking": map[string]any{"type": "enabled", "budgetTokens": 32000}}, true
+		case "none", "off":
+			return map[string]any{"thinking": map[string]any{"type": "disabled"}}, true
+		}
+	case "google-generative-ai":
+		switch norm {
+		case "minimal", "low", "medium", "high":
+			return map[string]any{"thinkingConfig": map[string]any{"thinkingLevel": norm}}, true
+		case "none", "off":
+			return map[string]any{"thinkingConfig": map[string]any{"thinkingBudget": 0}}, true
+		}
+	}
+	return nil, false
+}
+
 // buildOpencodeConfigJSON builds a self-contained OpenCode custom-provider config (npm adapter + options + models catalog + default model)
 // so both `opencode run` and no-prompt `opencode acp` resolve Profile-defined custom aliases without pre-installed host config.
 func buildOpencodeConfigJSON(route string, entry managedModelEntry, upstreamModel string) string {
@@ -256,7 +290,9 @@ func buildOpencodeConfigJSON(route string, entry managedModelEntry, upstreamMode
 				variants := make(map[string]any, len(efforts))
 				for _, rawEff := range efforts {
 					if eff, ok := rawEff.(string); ok && eff != "" {
-						variants[eff] = map[string]any{}
+						if spec, mapped := opencodeVariantSpec(entry.API, eff); mapped {
+							variants[eff] = spec
+						}
 					}
 				}
 				if len(variants) > 0 {

@@ -213,7 +213,17 @@ func TestSyncerOpencodeProjectionWithCustomModelAndStdioRemoteMCP(t *testing.T) 
 				"mycorp": {
 					API:     "anthropic-messages",
 					BaseURL: "https://llm.mycorp.internal/v1",
-					Models:  []any{map[string]any{"id": "corp-sonnet-1", "name": "Corp Sonnet 1", "contextWindow": 200000}},
+					Models:  []any{map[string]any{"id": "corp-sonnet-1", "name": "Corp Sonnet 1", "contextWindow": 200000, "reasoningEfforts": []any{"low", "high"}}},
+				},
+				"oaic": {
+					API:     "openai-completions",
+					BaseURL: "https://llm.oaic.internal/v1",
+					Models:  []any{map[string]any{"id": "qwen-r1", "name": "Qwen R1", "reasoningEfforts": []any{"high"}}},
+				},
+				"unknownapi": {
+					API:     "custom-unmapped",
+					BaseURL: "https://llm.unknown.internal/v1",
+					Models:  []any{map[string]any{"id": "u1", "name": "U1", "reasoningEfforts": []any{"high"}}},
 				},
 			},
 			BackendBindings: map[string]json.RawMessage{
@@ -249,6 +259,29 @@ func TestSyncerOpencodeProjectionWithCustomModelAndStdioRemoteMCP(t *testing.T) 
 	remoteSrv, _ := mcpMap["remote_docs"].(map[string]any)
 	if remoteSrv["type"] != "remote" || remoteSrv["url"] != "http://127.0.0.1:18080/_mcp/remote_docs" {
 		t.Fatalf("opencode http MCP must project type=remote, got: %+v", remoteSrv)
+	}
+	provs, _ := doc["provider"].(map[string]any)
+	mycorpProv, _ := provs["mycorp"].(map[string]any)
+	mycorpModels, _ := mycorpProv["models"].(map[string]any)
+	sonnet, _ := mycorpModels["corp-sonnet-1"].(map[string]any)
+	anthVariants, _ := sonnet["variants"].(map[string]any)
+	highAnth, _ := anthVariants["high"].(map[string]any)
+	if highThinking, _ := highAnth["thinking"].(map[string]any); highThinking["type"] != "enabled" || highThinking["budgetTokens"] != float64(16000) {
+		t.Fatalf("anthropic high variant must map to real thinking budgetTokens, got: %+v", highAnth)
+	}
+	oaicProv, _ := provs["oaic"].(map[string]any)
+	oaicModels, _ := oaicProv["models"].(map[string]any)
+	qwen, _ := oaicModels["qwen-r1"].(map[string]any)
+	oaicVariants, _ := qwen["variants"].(map[string]any)
+	highOaic, _ := oaicVariants["high"].(map[string]any)
+	if highOaic["reasoningEffort"] != "high" {
+		t.Fatalf("openai-completions high variant must map to reasoningEffort=high (never empty {}), got: %+v", highOaic)
+	}
+	unkProv, _ := provs["unknownapi"].(map[string]any)
+	unkModels, _ := unkProv["models"].(map[string]any)
+	u1, _ := unkModels["u1"].(map[string]any)
+	if _, hasEmptyVariants := u1["variants"]; hasEmptyVariants {
+		t.Fatalf("unmapped provider API must NOT emit empty variants: %+v", u1)
 	}
 
 	// Verify real OpenCode binary accepts the exact projected opencode.json containing custom model + stdio & remote MCP!

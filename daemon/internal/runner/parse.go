@@ -50,7 +50,7 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 	}
 	r.mu.Lock()
 	changed := r.nativeSessionID != sid
-	if r.nativeSessionID == "" {
+	if changed {
 		r.nativeSessionID = sid
 	}
 	r.mu.Unlock()
@@ -311,6 +311,25 @@ func formatApprovalPayload(backend proto.BackendName, p proto.AgentApproveParams
 	}
 }
 
+func extractACPConfigOptions(res map[string]any) ([]acpConfigOption, bool) {
+	rawList, ok := res["configOptions"].([]any)
+	if !ok {
+		return nil, false
+	}
+	opts := make([]acpConfigOption, 0, len(rawList))
+	for _, raw := range rawList {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := item["id"].(string)
+		cat, _ := item["category"].(string)
+		cur, _ := item["currentValue"].(string)
+		opts = append(opts, acpConfigOption{ID: id, Category: cat, CurrentValue: cur})
+	}
+	return opts, true
+}
+
 func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 	if ev, _ := obj["event"].(string); ev == "model_switch_ack" {
 		if reqID, _ := obj["request_id"].(string); reqID != "" {
@@ -319,7 +338,7 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 			if okFlag {
 				errMsg = ""
 			}
-			return r.resolvePendingSwitch(reqID, okFlag, errMsg)
+			return r.resolvePendingSwitch(reqID, switchAck{ok: okFlag, errMsg: errMsg})
 		}
 	}
 	if typ, _ := obj["type"].(string); typ == "control_response" {
@@ -327,9 +346,9 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 			if reqID, _ := resp["request_id"].(string); reqID != "" {
 				sub, _ := resp["subtype"].(string)
 				if sub == "success" {
-					return r.resolvePendingSwitch(reqID, true, "")
+					return r.resolvePendingSwitch(reqID, switchAck{ok: true})
 				}
-				return r.resolvePendingSwitch(reqID, false, extractErrorMessage(resp))
+				return r.resolvePendingSwitch(reqID, switchAck{ok: false, errMsg: extractErrorMessage(resp)})
 			}
 		}
 	}
@@ -338,10 +357,19 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 		if rawID, hasID := obj["id"]; hasID && rawID != nil {
 			reqID := fmt.Sprint(rawID)
 			if errObj, hasErr := obj["error"]; hasErr && errObj != nil {
-				return r.resolvePendingSwitch(reqID, false, extractErrorMessage(obj))
+				return r.resolvePendingSwitch(reqID, switchAck{ok: false, errMsg: extractErrorMessage(obj)})
 			}
-			if _, hasRes := obj["result"]; hasRes {
-				return r.resolvePendingSwitch(reqID, true, "")
+			if rawRes, hasRes := obj["result"]; hasRes {
+				ack := switchAck{ok: true}
+				if resMap, ok := rawRes.(map[string]any); ok {
+					ack.configOptions, ack.hasConfigOpts = extractACPConfigOptions(resMap)
+					if sid, _ := resMap["sessionId"].(string); sid != "" {
+						ack.sessionID = sid
+					} else if sid, _ := resMap["session_id"].(string); sid != "" {
+						ack.sessionID = sid
+					}
+				}
+				return r.resolvePendingSwitch(reqID, ack)
 			}
 		}
 	}
@@ -361,16 +389,7 @@ func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model
 		})
 		return b
 	case proto.BackendAgy, proto.BackendOpencode:
-		b, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      reqID,
-			"method":  "session/set_model",
-			"params": map[string]any{
-				"sessionId": sessionID,
-				"modelId":   model,
-			},
-		})
-		return b
+		return formatACPSetConfigOptionPayload(reqID, sessionID, "model", model)
 	default:
 		b, _ := json.Marshal(map[string]any{
 			"type":             "switch_model",
@@ -382,15 +401,28 @@ func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model
 	}
 }
 
-func formatSetEffortPayload(reqID, sessionID, effort string) []byte {
+func formatLegacyACPSetModelPayload(reqID, sessionID, model string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "session/set_model",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"modelId":   model,
+		},
+	})
+	return b
+}
+
+func formatACPSetConfigOptionPayload(reqID, sessionID, configID, value string) []byte {
 	b, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      reqID,
 		"method":  "session/set_config_option",
 		"params": map[string]any{
 			"sessionId": sessionID,
-			"configId":  "effort",
-			"value":     effort,
+			"configId":  configID,
+			"value":     value,
 		},
 	})
 	return b

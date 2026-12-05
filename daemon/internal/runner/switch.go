@@ -10,14 +10,22 @@ import (
 )
 
 type switchAck struct {
-	ok     bool
-	errMsg string
+	ok            bool
+	errMsg        string
+	hasConfigOpts bool
+	configOptions []acpConfigOption
+	sessionID     string
 }
 
 type pendingSwitch struct {
 	ch             chan switchAck
 	timedOut       bool
 	kind           string // "rpc" | "model" | "effort"
+	isACP          bool
+	modelChanged   bool
+	opGen          uint64
+	modelGen       uint64
+	effortGen      uint64
 	prevModel      string
 	effectiveModel string
 	newRoute       string
@@ -28,7 +36,7 @@ type pendingSwitch struct {
 
 const defaultSwitchAckTimeout = 2 * time.Second
 
-func (r *ManagedProcess) resolvePendingSwitch(reqID string, ok bool, errMsg string) bool {
+func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool {
 	r.mu.Lock()
 	p, exists := r.pendingSwitches[reqID]
 	if !exists {
@@ -39,29 +47,52 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ok bool, errMsg stri
 	if !p.timedOut {
 		r.mu.Unlock()
 		select {
-		case p.ch <- switchAck{ok: ok, errMsg: errMsg}:
+		case p.ch <- ack:
 		default:
 		}
 		return true
 	}
-	// Late backend response arrived after caller timed out: reconcile run state & emit event so summary never drifts.
+	// Late response arrived after timeout: enforce monotonic generation ordering so superseded ACKs never overwrite newer confirmed state.
 	backend := r.backend
 	curModel := r.model
-	if ok && !r.status.IsTerminal() {
+	curEffort := r.reasoningEffort
+	if ack.ok && !r.status.IsTerminal() {
 		switch p.kind {
 		case "model":
+			if p.opGen <= r.committedModelGen {
+				r.mu.Unlock()
+				r.buf.Append("model_switch_superseded", map[string]any{
+					"request_id":      reqID,
+					"backend":         string(backend),
+					"requested_model": p.effectiveModel,
+					"active_model":    curModel,
+					"late":            true,
+				})
+				return true
+			}
+			appliedEffort := p.nextEffort
+			if p.isACP {
+				if ack.hasConfigOpts {
+					r.updateACPConfigOptionsLocked(ack.configOptions)
+				}
+				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
+			}
 			r.model = p.effectiveModel
 			if p.newRoute != "" {
 				r.providerRoute = p.newRoute
 			}
-			r.reasoningEffort = p.nextEffort
+			r.reasoningEffort = appliedEffort
 			r.unappliedReasoningEffort = p.unapplied
+			r.committedModelGen = p.opGen
+			if p.effortGen > r.committedEffortGen {
+				r.committedEffortGen = p.effortGen
+			}
 			r.mu.Unlock()
 			evData := map[string]any{
 				"backend":          string(backend),
 				"previous_model":   p.prevModel,
 				"model":            p.effectiveModel,
-				"reasoning_effort": p.nextEffort,
+				"reasoning_effort": appliedEffort,
 				"late":             true,
 			}
 			if p.unapplied != "" {
@@ -70,8 +101,24 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ok bool, errMsg stri
 			r.buf.Append("model_switched", evData)
 			return true
 		case "effort":
+			if p.opGen <= r.committedEffortGen || p.modelGen < r.committedModelGen {
+				r.mu.Unlock()
+				r.buf.Append("model_switch_superseded", map[string]any{
+					"request_id":       reqID,
+					"backend":          string(backend),
+					"requested_effort": p.nextEffort,
+					"active_effort":    curEffort,
+					"active_model":     curModel,
+					"late":             true,
+				})
+				return true
+			}
+			if ack.hasConfigOpts {
+				r.updateACPConfigOptionsLocked(ack.configOptions)
+			}
 			r.reasoningEffort = p.nextEffort
 			r.unappliedReasoningEffort = ""
+			r.committedEffortGen = p.opGen
 			r.mu.Unlock()
 			r.buf.Append("model_switched", map[string]any{
 				"backend":          string(backend),
@@ -84,13 +131,13 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ok bool, errMsg stri
 		}
 	}
 	r.mu.Unlock()
-	if !ok && (p.kind == "model" || p.kind == "effort") {
+	if !ack.ok && (p.kind == "model" || p.kind == "effort") {
 		r.buf.Append("model_switch_rejected", map[string]any{
 			"request_id":      reqID,
 			"backend":         string(backend),
 			"requested_model": p.effectiveModel,
 			"model":           curModel,
-			"error":           errMsg,
+			"error":           ack.errMsg,
 			"late":            true,
 		})
 	}
@@ -143,7 +190,6 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 			cur.timedOut = true
 		}
 		r.mu.Unlock()
-		// Drain if ack raced right as timer fired.
 		select {
 		case ack := <-meta.ch:
 			return ack, false, nil
@@ -154,11 +200,7 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 }
 
 // SwitchModel performs an intra-backend live model switch across ALL launch modes with explicit
-// request_id positive ACK confirmation, distinguishing:
-//   - model-switch-next-turn-only: deterministically unsupported live (checked BEFORE writing stdin)
-//   - model-switch-rejected: explicit backend error response (zero state mutation, zero model_switched)
-//   - model-switch-result-unknown: sent to backend, timed out (pending correlation preserved for late response)
-//   - confirmed: mutates run state only for attributes actually confirmed by the backend
+// request_id positive ACK confirmation, monotonic generation fencing, and protocol-accurate effort handling.
 func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwitchModelResult, error) {
 	if strings.TrimSpace(p.Model) == "" {
 		return proto.AgentSwitchModelResult{}, errors.New("model is required")
@@ -215,12 +257,29 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 		return proto.AgentSwitchModelResult{}, errors.New("model-switch-next-turn-only: claude-code control_request set_model cannot change reasoning_effort without model restart")
 	}
 	sessionID := run.nativeSessionID
+	modelConfigID := run.acpModelConfigID
+	if modelConfigID == "" {
+		modelConfigID = "model"
+	}
+	modelAdvertised := run.acpModelAdvertised
+	effortConfigID := run.acpEffortConfigID
+	if effortConfigID == "" {
+		effortConfigID = "effort"
+	}
 	run.switchSeq++
 	reqID := fmt.Sprintf("sw-%d", run.switchSeq)
-	var effortReqID string
-	if protocol == protocolACP && effortChanged {
-		run.switchSeq++
-		effortReqID = fmt.Sprintf("sw-%d", run.switchSeq)
+	var modelGen, effortGen uint64
+	if modelChanged || !effortChanged || protocol != protocolACP {
+		run.modelSwitchGen++
+		modelGen = run.modelSwitchGen
+	} else {
+		modelGen = run.committedModelGen
+	}
+	if p.ReasoningEffort != "" || (protocol == protocolACP && modelChanged) {
+		run.effortSwitchGen++
+		effortGen = run.effortSwitchGen
+	} else {
+		effortGen = run.committedEffortGen
 	}
 	run.mu.Unlock()
 
@@ -229,12 +288,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 		wait = defaultSwitchAckTimeout
 	}
 
-	// ACP path: confirm session/set_model and (separately) session/set_config_option(configId="effort").
 	if protocol == protocolACP {
-		return s.switchModelACP(run, p, reqID, effortReqID, sessionID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel, modelChanged, effortChanged, wait)
+		return s.switchModelACP(run, p, reqID, sessionID, modelConfigID, modelAdvertised, effortConfigID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel, modelChanged, modelGen, effortGen, wait)
 	}
 
-	// Claude Code (`set_model` carries model ONLY) vs Dsh (`switch_model` carries both).
 	appliedEffort := prevEffort
 	var unappliedEffort string
 	if effortChanged {
@@ -248,6 +305,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	meta := &pendingSwitch{
 		ch:             make(chan switchAck, 1),
 		kind:           "model",
+		modelChanged:   modelChanged,
+		opGen:          modelGen,
+		modelGen:       modelGen,
+		effortGen:      effortGen,
 		prevModel:      prevModel,
 		effectiveModel: effectiveModel,
 		newRoute:       newRoute,
@@ -265,82 +326,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if !ack.ok {
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 	}
-	return commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort)
+	return commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen)
 }
 
-func (s *Supervisor) switchModelACP(
-	run *ManagedProcess,
-	p proto.AgentSwitchModelParams,
-	reqID, effortReqID, sessionID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel string,
-	modelChanged, effortChanged bool,
-	wait time.Duration,
-) (proto.AgentSwitchModelResult, error) {
-	backend := run.backend
-	if modelChanged || !effortChanged {
-		ctrl := formatSwitchModelPayload(backend, reqID, sessionID, upstreamModel, "")
-		meta := &pendingSwitch{
-			ch:             make(chan switchAck, 1),
-			kind:           "model",
-			prevModel:      prevModel,
-			effectiveModel: effectiveModel,
-			newRoute:       newRoute,
-			prevEffort:     prevEffort,
-			nextEffort:     prevEffort,
-			unapplied:      p.ReasoningEffort,
-		}
-		if !effortChanged {
-			meta.unapplied = ""
-		}
-		ack, timedOut, sendErr := run.sendSwitchAndWait(reqID, ctrl, meta, wait)
-		if sendErr != nil {
-			return proto.AgentSwitchModelResult{}, sendErr
-		}
-		if timedOut {
-			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm session/set_model %s within timeout", backend, reqID)
-		}
-		if !ack.ok {
-			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
-		}
-	}
-
-	appliedEffort := prevEffort
-	var unappliedEffort string
-	if effortChanged {
-		effCtrl := formatSetEffortPayload(effortReqID, sessionID, p.ReasoningEffort)
-		effMeta := &pendingSwitch{
-			ch:             make(chan switchAck, 1),
-			kind:           "effort",
-			prevModel:      effectiveModel,
-			effectiveModel: effectiveModel,
-			prevEffort:     prevEffort,
-			nextEffort:     p.ReasoningEffort,
-		}
-		effAck, effTimedOut, effErr := run.sendSwitchAndWait(effortReqID, effCtrl, effMeta, wait)
-		if effErr != nil {
-			if modelChanged {
-				_, _ = commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, prevEffort, p.ReasoningEffort)
-			}
-			return proto.AgentSwitchModelResult{}, effErr
-		}
-		if effTimedOut {
-			if modelChanged {
-				_, _ = commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, prevEffort, p.ReasoningEffort)
-			}
-			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-result-unknown: ACP backend %s did not confirm effort %s within timeout", backend, effortReqID)
-		}
-		if !effAck.ok {
-			if !modelChanged {
-				return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", effAck.errMsg)
-			}
-			unappliedEffort = p.ReasoningEffort
-		} else {
-			appliedEffort = p.ReasoningEffort
-		}
-	}
-	return commitModelSwitch(run, p.RunID, backend, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort)
-}
-
-func commitModelSwitch(run *ManagedProcess, runID string, backend proto.BackendName, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort string) (proto.AgentSwitchModelResult, error) {
+func commitModelSwitch(run *ManagedProcess, runID string, backend proto.BackendName, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort string, modelGen, effortGen uint64) (proto.AgentSwitchModelResult, error) {
 	run.mu.Lock()
 	if run.status.IsTerminal() {
 		run.mu.Unlock()
@@ -351,6 +340,12 @@ func commitModelSwitch(run *ManagedProcess, runID string, backend proto.BackendN
 	run.unappliedReasoningEffort = unappliedEffort
 	if newRoute != "" {
 		run.providerRoute = newRoute
+	}
+	if modelGen > run.committedModelGen {
+		run.committedModelGen = modelGen
+	}
+	if effortGen > run.committedEffortGen {
+		run.committedEffortGen = effortGen
 	}
 	run.mu.Unlock()
 
