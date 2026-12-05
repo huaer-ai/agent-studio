@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -35,6 +36,16 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 		}
 	}
 	if sid == "" {
+		if res, ok := obj["result"].(map[string]any); ok {
+			for _, key := range []string{"sessionId", "session_id"} {
+				if v, ok := res[key].(string); ok && v != "" {
+					sid = v
+					break
+				}
+			}
+		}
+	}
+	if sid == "" {
 		return "", false
 	}
 	r.mu.Lock()
@@ -58,6 +69,11 @@ func (r *ManagedProcess) recordPendingApproval(aid string) {
 
 func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	sid, newlyCaptured := r.captureSessionID(obj)
+
+	// 0. Correlate backend confirmations / rejections for pending live SwitchModel requests.
+	if r.tryResolveSwitchResponse(obj) {
+		return
+	}
 
 	// 1. Explicit studio envelope protocol (used by shims, fixtures, and custom wrappers).
 	if kind, ok := obj["event"].(string); ok && kind != "" {
@@ -246,6 +262,9 @@ func extractErrorMessage(obj map[string]any) string {
 		}
 		if sub, ok := obj[key].(map[string]any); ok {
 			if s, ok := sub["message"].(string); ok && s != "" {
+				if code, hasCode := sub["code"]; hasCode && code != nil {
+					return fmt.Sprintf("%v %s", code, s)
+				}
 				return s
 			}
 		}
@@ -289,11 +308,49 @@ func formatApprovalPayload(backend proto.BackendName, p proto.AgentApproveParams
 	}
 }
 
-func formatSwitchModelPayload(backend proto.BackendName, model, effort string) []byte {
+func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
+	if ev, _ := obj["event"].(string); ev == "model_switch_ack" {
+		if reqID, _ := obj["request_id"].(string); reqID != "" {
+			okFlag, _ := obj["ok"].(bool)
+			errMsg := extractErrorMessage(obj)
+			if okFlag {
+				errMsg = ""
+			}
+			return r.resolvePendingSwitch(reqID, okFlag, errMsg)
+		}
+	}
+	if typ, _ := obj["type"].(string); typ == "control_response" {
+		if resp, ok := obj["response"].(map[string]any); ok {
+			if reqID, _ := resp["request_id"].(string); reqID != "" {
+				sub, _ := resp["subtype"].(string)
+				if sub == "success" {
+					return r.resolvePendingSwitch(reqID, true, "")
+				}
+				return r.resolvePendingSwitch(reqID, false, extractErrorMessage(resp))
+			}
+		}
+	}
+	// ACP / JSON-RPC 2.0 response: must have id, no method, and result or error.
+	if _, hasMethod := obj["method"]; !hasMethod {
+		if rawID, hasID := obj["id"]; hasID && rawID != nil {
+			reqID := fmt.Sprint(rawID)
+			if errObj, hasErr := obj["error"]; hasErr && errObj != nil {
+				return r.resolvePendingSwitch(reqID, false, extractErrorMessage(obj))
+			}
+			if _, hasRes := obj["result"]; hasRes {
+				return r.resolvePendingSwitch(reqID, true, "")
+			}
+		}
+	}
+	return false
+}
+
+func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model, effort string) []byte {
 	switch backend {
 	case proto.BackendClaudeCode:
 		b, _ := json.Marshal(map[string]any{
-			"type": "control_request",
+			"type":       "control_request",
+			"request_id": reqID,
 			"request": map[string]any{
 				"subtype": "set_model",
 				"model":   model,
@@ -303,16 +360,18 @@ func formatSwitchModelPayload(backend proto.BackendName, model, effort string) [
 	case proto.BackendCodex, proto.BackendAgy, proto.BackendOpencode:
 		b, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
+			"id":      reqID,
 			"method":  "session/set_model",
 			"params": map[string]any{
-				"model":            model,
-				"reasoning_effort": effort,
+				"sessionId": sessionID,
+				"modelId":   model,
 			},
 		})
 		return b
 	default:
 		b, _ := json.Marshal(map[string]any{
 			"type":             "switch_model",
+			"request_id":       reqID,
 			"model":            model,
 			"reasoning_effort": effort,
 		})

@@ -115,16 +115,16 @@ func backendCompatibleAPI(backend proto.BackendName, api string) bool {
 	}
 }
 
-func hasExplicitProtocolBaseURL(env map[string]string, api string) bool {
+func explicitProtocolEndpoint(env map[string]string, api string) (baseURL, apiKey string) {
 	switch api {
 	case "anthropic-messages":
-		return env["ANTHROPIC_BASE_URL"] != ""
+		return env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_API_KEY"]
 	case "openai-responses", "openai-completions":
-		return env["OPENAI_BASE_URL"] != ""
+		return env["OPENAI_BASE_URL"], env["OPENAI_API_KEY"]
 	case "google-generative-ai":
-		return env["GEMINI_API_BASE_URL"] != ""
+		return env["GEMINI_API_BASE_URL"], env["GEMINI_API_KEY"]
 	default:
-		return false
+		return "", ""
 	}
 }
 

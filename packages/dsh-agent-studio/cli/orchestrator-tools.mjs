@@ -150,17 +150,18 @@ export async function switchSessionModel(principal, { session_id, backend, model
     } catch (err) {
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
+        const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unconfirmed';
         sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
         store.audit(principal, 'session.switch_model', session_id, 'next_turn', {
           run_id: active.id,
-          reason: 'non_interactive_run',
+          reason,
           backend: normBackend,
           model,
           reasoning_effort: reasoning_effort || undefined,
         });
         return {
           mode: 'next_turn',
-          reason: 'non_interactive_run',
+          reason,
           session_id,
           run_id: active.id,
           previous_model: active.model,
@@ -168,6 +169,15 @@ export async function switchSessionModel(principal, { session_id, backend, model
           model,
           reasoning_effort: reasoning_effort || undefined,
         };
+      }
+      if (msg.includes('model-switch-rejected')) {
+        store.audit(principal, 'session.switch_model', session_id, 'rejected', {
+          run_id: active.id,
+          backend: normBackend,
+          model,
+          message: msg,
+        });
+        throw err;
       }
       if (msg.includes('provider-switch-requires-restart')) {
         store.audit(principal, 'session.switch_model', session_id, 'fork_required', {

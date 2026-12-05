@@ -172,6 +172,26 @@ func opencodeModelsCatalog(models []any) map[string]any {
 	return out
 }
 
+func mcpForOpencode(all map[string]MaterializedMCPServer) map[string]any {
+	out := make(map[string]any)
+	for name, srv := range all {
+		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "opencode") {
+			continue
+		}
+		if srv.Transport == "stdio" {
+			cmd := make([]string, 0, 1+len(srv.Args))
+			if srv.Command != "" {
+				cmd = append(cmd, srv.Command)
+			}
+			cmd = append(cmd, srv.Args...)
+			out[name] = map[string]any{"type": "local", "command": cmd}
+		} else {
+			out[name] = map[string]any{"type": "remote", "url": srv.URL}
+		}
+	}
+	return out
+}
+
 func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 	providers := make(map[string]any, len(m.Models))
 	for name, route := range m.Models {
@@ -199,7 +219,7 @@ func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 	doc := map[string]any{
 		"$schema":  "https://opencode.ai/config.json",
 		"provider": providers,
-		"mcp":      mcpForBackend(m.MCPServers, "opencode"),
+		"mcp":      mcpForOpencode(m.MCPServers),
 		"plugin":   plugins,
 	}
 	if b, ok := m.BackendBindings["opencode"]; ok && b.Provider != "" && b.Model != "" {

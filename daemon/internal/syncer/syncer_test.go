@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -201,5 +202,71 @@ func TestSyncerGitConfigOnlyRewritesConfiguredGitRoutes(t *testing.T) {
 	claudeSettings, _ := os.ReadFile(filepath.Join(dirPartial, "backends/claude-code/settings.json"))
 	if strings.Contains(string(claudeSettings), "ANTHROPIC_BASE_URL") {
 		t.Fatalf("multi-provider settings.json must not pin alphabetically first ANTHROPIC_BASE_URL, got:\n%s", string(claudeSettings))
+	}
+}
+
+func TestSyncerOpencodeProjectionWithCustomModelAndStdioRemoteMCP(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "managed")
+	_, _, err := New(dir).Sync("p-oc-mcp", "d-oc-mcp", proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"mycorp": {
+					API:     "anthropic-messages",
+					BaseURL: "https://llm.mycorp.internal/v1",
+					Models:  []any{map[string]any{"id": "corp-sonnet-1", "name": "Corp Sonnet 1", "contextWindow": 200000}},
+				},
+			},
+			BackendBindings: map[string]json.RawMessage{
+				"opencode": json.RawMessage(`{"provider":"mycorp","model":"corp-sonnet-1"}`),
+			},
+		},
+		MCPServers: map[string]proto.MCPServerSpec{
+			"docs":        {Transport: "stdio", Command: "true", Args: []string{"--flag"}},
+			"remote_docs": {Transport: "http", URL: "https://mcp.corp.internal/docs"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	ocPath := filepath.Join(dir, "backends/opencode/opencode.json")
+	raw, err := os.ReadFile(ocPath)
+	if err != nil {
+		t.Fatalf("read opencode.json: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal opencode.json: %v", err)
+	}
+	mcpMap, _ := doc["mcp"].(map[string]any)
+	localSrv, _ := mcpMap["docs"].(map[string]any)
+	if localSrv["type"] != "local" {
+		t.Fatalf("opencode stdio MCP must project type=local, got: %s", string(raw))
+	}
+	cmdArr, _ := localSrv["command"].([]any)
+	if len(cmdArr) != 2 || cmdArr[0] != "true" || cmdArr[1] != "--flag" {
+		t.Fatalf("opencode stdio MCP must combine command+args into array, got: %v", cmdArr)
+	}
+	remoteSrv, _ := mcpMap["remote_docs"].(map[string]any)
+	if remoteSrv["type"] != "remote" || remoteSrv["url"] != "http://127.0.0.1:18080/_mcp/remote_docs" {
+		t.Fatalf("opencode http MCP must project type=remote, got: %+v", remoteSrv)
+	}
+
+	// Verify real OpenCode binary accepts the exact projected opencode.json containing custom model + stdio & remote MCP!
+	if home, herr := os.UserHomeDir(); herr == nil {
+		realBin := filepath.Join(home, ".opencode", "bin", "opencode")
+		if fi, serr := os.Stat(realBin); serr == nil && !fi.IsDir() {
+			clean := t.TempDir()
+			cmd := exec.Command(realBin, "models", "mycorp", "--pure")
+			cmd.Env = append(os.Environ(),
+				"XDG_CONFIG_HOME="+filepath.Join(clean, "cfg"),
+				"XDG_DATA_HOME="+filepath.Join(clean, "data"),
+				"XDG_CACHE_HOME="+filepath.Join(clean, "cache"),
+				"OPENCODE_CONFIG="+ocPath,
+			)
+			out, runErr := cmd.CombinedOutput()
+			if runErr != nil || !strings.Contains(string(out), "mycorp/corp-sonnet-1") {
+				t.Fatalf("real opencode rejected projected opencode.json with stdio+remote MCP: err=%v out=%s\nconfig=%s", runErr, string(out), string(raw))
+			}
+		}
 	}
 }

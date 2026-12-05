@@ -192,4 +192,38 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(sessionDefaults.get('sess-oneshot')?.model, 'a/claude-sonnet-4-6');
     assert.equal(audits[0]?.outcome, 'next_turn');
   });
+
+  it('switchSessionModel preserves run summary and audits rejected (never switched) when backend explicitly rejects switch', async () => {
+    const audits = [];
+    const sessionDefaults = new Map();
+    const activeRun = { id: 'run-oc-1', backend: AgentBackend.opencode, model: 'mycorp/corp-sonnet-1' };
+    await assert.rejects(
+      () => switchSessionModel(
+        'owner-1',
+        { session_id: 'sess-oc', backend: AgentBackend.opencode, model: 'mycorp/corp-opus-1' },
+        {
+          coordinator: {
+            activeForSession: () => activeRun,
+            applyModelSwitch: async () => {
+              throw new Error('model-switch-rejected: -32602 Invalid params');
+            },
+          },
+          store: { audit: (_p, _a, _r, outcome, details) => audits.push({ outcome, details }) },
+          profileForSession: () => ({
+            model_config: {
+              providers: {
+                mycorp: { api: 'anthropic-messages', baseURL: 'https://mycorp.example/v1', models: ['corp-sonnet-1', 'corp-opus-1'] },
+              },
+            },
+          }),
+          sessionDefaults,
+        },
+      ),
+      /model-switch-rejected/,
+    );
+    assert.equal(activeRun.model, 'mycorp/corp-sonnet-1');
+    assert.equal(sessionDefaults.size, 0);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0]?.outcome, 'rejected');
+  });
 });

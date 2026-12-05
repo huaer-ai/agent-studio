@@ -202,20 +202,29 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 	if !inContainer {
 		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
 		if selectedRoute != "" {
-			if entry, ok := models[selectedRoute]; ok && !hasExplicitProtocolBaseURL(explicitEnv, entry.API) {
-				var baseURL, token string
-				if hostGW != nil {
-					baseURL, token = hostGW()
-				}
-				if baseURL == "" {
-					return nil, fmt.Errorf("host-route-unavailable: bare-host execution cannot reach provider route %q without an active host egress loopback gateway", selectedRoute)
-				}
+			if entry, ok := models[selectedRoute]; ok {
 				hostEntry := entry
-				hostEntry.BaseURL = strings.TrimRight(baseURL, "/") + "/_llm/" + selectedRoute
-				if token != "" {
-					hostEntry.PlaceholderAPIKey = token
+				explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, entry.API)
+				if explicitURL != "" {
+					// Honor caller's explicit endpoint override while still projecting OpenCode custom provider & default model.
+					hostEntry.BaseURL = explicitURL
+					if explicitKey != "" {
+						hostEntry.PlaceholderAPIKey = explicitKey
+					}
+				} else {
+					var baseURL, token string
+					if hostGW != nil {
+						baseURL, token = hostGW()
+					}
+					if baseURL == "" {
+						return nil, fmt.Errorf("host-route-unavailable: bare-host execution cannot reach provider route %q without an active host egress loopback gateway", selectedRoute)
+					}
+					hostEntry.BaseURL = strings.TrimRight(baseURL, "/") + "/_llm/" + selectedRoute
+					if token != "" {
+						hostEntry.PlaceholderAPIKey = token
+					}
+					applyModelRouteEnv(out, hostEntry, true)
 				}
-				applyModelRouteEnv(out, hostEntry, true)
 				if backend == proto.BackendOpencode {
 					if cfg := buildOpencodeConfigJSON(selectedRoute, hostEntry, upstreamModel); cfg != "" {
 						out["OPENCODE_CONFIG_CONTENT"] = cfg
@@ -295,6 +304,7 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	}
 	run.exitCode = &code
 	run.pendingApprovalID = ""
+	run.failPendingSwitchesLocked("process exited before confirming model switch")
 	if run.status != proto.RunStatusAt(2) {
 		if code == 0 {
 			run.status = proto.RunStatusAt(1)

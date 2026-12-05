@@ -170,7 +170,7 @@ func TestNoPromptInteractiveStartupDeliversBoundModelToCodexAgyOpencode(t *testi
 			BackendBindings: map[string]json.RawMessage{
 				"codex":    json.RawMessage(`{"provider":"oz","model":"gpt-5.4","reasoningEffort":"high"}`),
 				"agy":      json.RawMessage(`{"provider":"gz","model":"gemini-2.5-pro","reasoningEffort":"medium"}`),
-				"opencode": json.RawMessage(`{"provider":"mycorp","model":"corp-sonnet-1"}`),
+				"opencode": json.RawMessage(`{"provider":"mycorp","model":"corp-sonnet-1","reasoningEffort":"high"}`),
 			},
 		},
 	}
@@ -195,7 +195,7 @@ func TestNoPromptInteractiveStartupDeliversBoundModelToCodexAgyOpencode(t *testi
 		return loopBase, "tok-inter"
 	})
 
-	runAndRead := func(runID string, backend proto.BackendName) (proto.AgentRunSummary, string) {
+	runAndRead := func(runID string, backend proto.BackendName) (proto.AgentRunSummary, string, []proto.AgentEvent) {
 		started, err := sup.Start(proto.AgentStartParams{
 			RunID:   runID,
 			EnvID:   "ws-inter",
@@ -219,24 +219,108 @@ func TestNoPromptInteractiveStartupDeliversBoundModelToCodexAgyOpencode(t *testi
 				}
 			}
 		}
-		return started, strings.Join(lines, "\n")
+		return started, strings.Join(lines, "\n"), att.Events
 	}
 
 	// 1. Codex interactive app-server receives -c model="gpt-5.4" -c model_reasoning_effort="high" + oz endpoint.
-	cSum, cOut := runAndRead("run-codex-np", proto.BackendCodex)
-	if cSum.Model != "oz/gpt-5.4" || !strings.Contains(cOut, `app-server -c model="gpt-5.4" -c model_reasoning_effort="high"`) || !strings.Contains(cOut, "OPENAI="+loopBase+"/_llm/oz") {
+	cSum, cOut, _ := runAndRead("run-codex-np", proto.BackendCodex)
+	if cSum.Model != "oz/gpt-5.4" || cSum.ReasoningEffort != "high" || !strings.Contains(cOut, `app-server -c model="gpt-5.4" -c model_reasoning_effort="high"`) || !strings.Contains(cOut, "OPENAI="+loopBase+"/_llm/oz") {
 		t.Fatalf("codex no-prompt start missed binding: sum=%+v out=\n%s", cSum, cOut)
 	}
 
 	// 2. Agy interactive stream-json receives --model gemini-2.5-pro --effort medium + gz endpoint.
-	aSum, aOut := runAndRead("run-agy-np", proto.BackendAgy)
-	if aSum.Model != "gz/gemini-2.5-pro" || !strings.Contains(aOut, "--input-format stream-json --model gemini-2.5-pro --effort medium") || !strings.Contains(aOut, "GEMINI="+loopBase+"/_llm/gz") {
+	aSum, aOut, _ := runAndRead("run-agy-np", proto.BackendAgy)
+	if aSum.Model != "gz/gemini-2.5-pro" || aSum.ReasoningEffort != "medium" || !strings.Contains(aOut, "--input-format stream-json --model gemini-2.5-pro --effort medium") || !strings.Contains(aOut, "GEMINI="+loopBase+"/_llm/gz") {
 		t.Fatalf("agy no-prompt start missed binding: sum=%+v out=\n%s", aSum, aOut)
 	}
 
-	// 3. OpenCode interactive acp receives OPENCODE_CONFIG_CONTENT with default model + custom provider catalog.
-	oSum, oOut := runAndRead("run-oc-np", proto.BackendOpencode)
-	if oSum.Model != "mycorp/corp-sonnet-1" || !strings.Contains(oOut, "ARGV=acp") || !strings.Contains(oOut, `"model":"mycorp/corp-sonnet-1"`) || !strings.Contains(oOut, `"npm":"@ai-sdk/anthropic"`) || !strings.Contains(oOut, `"corp-sonnet-1"`) {
-		t.Fatalf("opencode no-prompt start missed binding/custom provider: sum=%+v out=\n%s", oSum, oOut)
+	// 3. OpenCode interactive acp receives OPENCODE_CONFIG_CONTENT with default model + custom provider catalog,
+	//    and MUST NOT falsely claim reasoningEffort="high" when ACP startup did not apply it.
+	oSum, oOut, oEvents := runAndRead("run-oc-np", proto.BackendOpencode)
+	if oSum.Model != "mycorp/corp-sonnet-1" || oSum.ReasoningEffort != "" || !strings.Contains(oOut, "ARGV=acp") || !strings.Contains(oOut, `"model":"mycorp/corp-sonnet-1"`) || !strings.Contains(oOut, `"npm":"@ai-sdk/anthropic"`) || !strings.Contains(oOut, `"corp-sonnet-1"`) {
+		t.Fatalf("opencode no-prompt start missed binding/custom provider or falsely claimed effort: sum=%+v out=\n%s", oSum, oOut)
+	}
+	var sawUnapplied bool
+	for _, ev := range oEvents {
+		if ev.Kind == "started" && ev.Data["unapplied_reasoning_effort"] == "high" {
+			sawUnapplied = true
+		}
+	}
+	if !sawUnapplied {
+		t.Fatalf("expected started event to report unapplied_reasoning_effort=high, got events=%+v", oEvents)
+	}
+}
+
+func TestBareHostOpencodePreservesExplicitEndpointAndProjectsCustomModels(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	content := proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"mycorp": {
+					API:     "anthropic-messages",
+					BaseURL: "https://llm.mycorp.internal/v1",
+					Models:  []any{map[string]any{"id": "corp-sonnet-1", "name": "Corp Sonnet 1", "contextWindow": 200000}},
+				},
+			},
+			BackendBindings: map[string]json.RawMessage{
+				"opencode": json.RawMessage(`{"provider":"mycorp","model":"corp-sonnet-1"}`),
+			},
+		},
+	}
+	if _, _, err := syncer.New(managed).Sync("p-oc-ov", "d-oc-ov", content); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	sup := NewSupervisor().WithManagedDir(managed) // no hostGW needed when explicit endpoint is supplied
+	cmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		RunID:   "run-oc-ov",
+		EnvID:   "ws-ov",
+		Backend: proto.BackendOpencode,
+		Workdir: dir,
+		Env: map[string]string{
+			"ANTHROPIC_BASE_URL": "https://override.corp/v1",
+			"ANTHROPIC_API_KEY":  "explicit-override-key",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildCommand failed: %v", err)
+	}
+	envMap := make(map[string]string, len(cmd.Env))
+	for _, kv := range cmd.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["ANTHROPIC_BASE_URL"] != "https://override.corp/v1" || envMap["ANTHROPIC_API_KEY"] != "explicit-override-key" {
+		t.Fatalf("explicit endpoint must be preserved: base=%q key=%q", envMap["ANTHROPIC_BASE_URL"], envMap["ANTHROPIC_API_KEY"])
+	}
+	rawCfg := envMap["OPENCODE_CONFIG_CONTENT"]
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(rawCfg), &doc); err != nil {
+		t.Fatalf("expected valid OPENCODE_CONFIG_CONTENT alongside explicit endpoint, got err=%v raw=%q", err, rawCfg)
+	}
+	provs, _ := doc["provider"].(map[string]any)
+	mycorp, _ := provs["mycorp"].(map[string]any)
+	opts, _ := mycorp["options"].(map[string]any)
+	modelsMap, _ := mycorp["models"].(map[string]any)
+	if doc["model"] != "mycorp/corp-sonnet-1" || opts["baseURL"] != "https://override.corp/v1" || opts["apiKey"] != "explicit-override-key" || modelsMap["corp-sonnet-1"] == nil {
+		t.Fatalf("explicit endpoint OpenCode config mismatch: %s", rawCfg)
+	}
+	if home, herr := os.UserHomeDir(); herr == nil {
+		realBin := filepath.Join(home, ".opencode", "bin", "opencode")
+		if fi, serr := os.Stat(realBin); serr == nil && !fi.IsDir() {
+			clean := t.TempDir()
+			check := exec.Command(realBin, "models", "mycorp", "--pure")
+			check.Env = append(os.Environ(),
+				"XDG_CONFIG_HOME="+filepath.Join(clean, "cfg"),
+				"XDG_DATA_HOME="+filepath.Join(clean, "data"),
+				"XDG_CACHE_HOME="+filepath.Join(clean, "cache"),
+				"OPENCODE_CONFIG_CONTENT="+rawCfg,
+			)
+			out, runErr := check.CombinedOutput()
+			if runErr != nil || !strings.Contains(string(out), "mycorp/corp-sonnet-1") {
+				t.Fatalf("real opencode failed to resolve explicit-endpoint model: err=%v out=%s", runErr, string(out))
+			}
+		}
 	}
 }

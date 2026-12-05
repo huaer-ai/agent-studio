@@ -28,6 +28,7 @@ type ManagedProcess struct {
 	providerRoute     string
 	inContainer       bool
 	oneShot           bool
+	customArgv        bool
 	stdinClosed       bool
 	reasoningEffort   string
 	nativeSessionID   string
@@ -40,6 +41,8 @@ type ManagedProcess struct {
 	cmd               *exec.Cmd
 	cancel            context.CancelFunc
 	approvals         map[string]string // approval_id -> "pending" | "allow" | "deny"
+	pendingSwitches   map[string]chan switchAck
+	switchSeq         uint64
 }
 
 func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
@@ -61,11 +64,12 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu          sync.RWMutex
-	runs        map[string]*ManagedProcess
-	managedDir  string
-	hostGateway HostGatewayFunc
-	dockerHost  DockerHostFunc
+	mu            sync.RWMutex
+	runs          map[string]*ManagedProcess
+	managedDir    string
+	hostGateway   HostGatewayFunc
+	dockerHost    DockerHostFunc
+	switchTimeout time.Duration
 }
 
 // NewSupervisor creates a process supervisor.
@@ -172,6 +176,13 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	}
 
 	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
+	appliedEffort := effectiveEffort
+	var unappliedEffort string
+	if backend == proto.BackendOpencode && p.Prompt == "" && len(p.Argv) == 0 && effectiveEffort != "" {
+		// OpenCode ACP has no --variant CLI flag or session-creation variant confirmation yet; do not claim applied effort.
+		appliedEffort = ""
+		unappliedEffort = effectiveEffort
+	}
 	run := &ManagedProcess{
 		id:              p.RunID,
 		envID:           p.EnvID,
@@ -181,14 +192,16 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		providerRoute:   boundRoute,
 		inContainer:     inContainer,
 		oneShot:         promptInArgv,
+		customArgv:      len(p.Argv) > 0,
 		stdinClosed:     promptInArgv,
-		reasoningEffort: effectiveEffort,
+		reasoningEffort: appliedEffort,
 		nativeSessionID: p.NativeSessionID,
 		buf:             ringbuf.New(p.RunID, 2048),
 		stdin:           stdin,
 		cmd:             cmd,
 		cancel:          cancel,
 		approvals:       make(map[string]string),
+		pendingSwitches: make(map[string]chan switchAck),
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -200,11 +213,15 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	s.runs[p.RunID] = run
 	s.mu.Unlock()
 
-	run.buf.Append("started", map[string]any{
+	startedData := map[string]any{
 		"backend": string(backend),
 		"model":   effectiveModel,
 		"pid":     run.pid,
-	})
+	}
+	if unappliedEffort != "" {
+		startedData["unapplied_reasoning_effort"] = unappliedEffort
+	}
+	run.buf.Append("started", startedData)
 	if promptInArgv {
 		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.
 		_ = stdin.Close()
@@ -317,74 +334,6 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		ApprovalID: p.ApprovalID,
 		Decision:   p.Decision,
 		Applied:    true,
-	}, nil
-}
-
-// SwitchModel performs an intra-backend live model switch (T3 Code style) and records it on the seq stream.
-func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwitchModelResult, error) {
-	if strings.TrimSpace(p.Model) == "" {
-		return proto.AgentSwitchModelResult{}, errors.New("model is required")
-	}
-	s.mu.RLock()
-	run := s.runs[p.RunID]
-	s.mu.RUnlock()
-	if run == nil {
-		return proto.AgentSwitchModelResult{}, errors.New("run-not-found")
-	}
-	run.mu.Lock()
-	if run.status.IsTerminal() {
-		run.mu.Unlock()
-		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
-	}
-	prevModel := run.model
-	backend := run.backend
-	if run.oneShot || run.stdinClosed || run.stdin == nil {
-		run.mu.Unlock()
-		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-next-turn-only: active %s run is non-interactive (stdin closed); switch applies on next turn or fork", backend)
-	}
-	newRoute, upstreamModel, effectiveModel, _, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
-	if routeErr != nil {
-		run.mu.Unlock()
-		return proto.AgentSwitchModelResult{}, routeErr
-	}
-	// Active CLI processes with process-env pinned provider URLs cannot hot-switch endpoints across providers.
-	canHotSwitchProvider := backend == proto.BackendOpencode && run.inContainer
-	if !canHotSwitchProvider && newRoute != "" && newRoute != run.providerRoute {
-		run.mu.Unlock()
-		return proto.AgentSwitchModelResult{}, fmt.Errorf("provider-switch-requires-restart: active %s run is bound to provider %q and cannot hot-switch to %q; restart or fork session", backend, run.providerRoute, newRoute)
-	}
-	if effectiveModel == "" {
-		effectiveModel = p.Model
-	}
-	nextEffort := run.reasoningEffort
-	if p.ReasoningEffort != "" {
-		nextEffort = p.ReasoningEffort
-	}
-	ctrl := formatSwitchModelPayload(backend, upstreamModel, nextEffort)
-	if _, err := run.stdin.Write(append(ctrl, '\n')); err != nil {
-		run.stdinClosed = true
-		run.mu.Unlock()
-		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-write-failed: %w", err)
-	}
-	run.model = effectiveModel
-	run.reasoningEffort = nextEffort
-	if newRoute != "" {
-		run.providerRoute = newRoute
-	}
-	run.mu.Unlock()
-
-	ev := run.buf.Append("model_switched", map[string]any{
-		"backend":          string(backend),
-		"previous_model":   prevModel,
-		"model":            effectiveModel,
-		"reasoning_effort": nextEffort,
-	})
-	return proto.AgentSwitchModelResult{
-		RunID:           p.RunID,
-		Backend:         backend,
-		Model:           effectiveModel,
-		ReasoningEffort: nextEffort,
-		Seq:             ev.Seq,
 	}, nil
 }
 
