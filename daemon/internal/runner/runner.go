@@ -142,10 +142,6 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, routeErr
 	}
 	inContainer := p.ContainerID != ""
-	boundRoute := selectedRoute
-	if boundRoute == "" && inContainer {
-		boundRoute = defaultProtocolRoute(loadManagedModels(s.managedDir), backend)
-	}
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
@@ -163,7 +159,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, cmdErr := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
+	cmd, boundRoute, cmdErr := buildCommandWithRoute(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
 	if cmdErr != nil {
 		cancel()
 		s.mu.Unlock()

@@ -176,20 +176,26 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 }
 
 func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
+	cmd, _, err := buildCommandWithRoute(ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost)
+	return cmd, err
+}
+
+func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, string, error) {
 	inContainer := p.ContainerID != ""
 	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, upstreamModel, hostGW, p.Env)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for k, v := range p.Env {
 		merged[k] = v
 	}
+	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
 	if inContainer {
 		args := make([]string, 0, 12+len(argv))
 		if dockerHost != nil {
 			host, hostErr := dockerHost(ctx)
 			if hostErr != nil {
-				return nil, hostErr
+				return nil, "", hostErr
 			}
 			if host != "" {
 				args = append(args, "-H", host)
@@ -209,7 +215,7 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, argv...)
-		return exec.CommandContext(ctx, "docker", args...), nil
+		return exec.CommandContext(ctx, "docker", args...), boundRoute, nil
 	}
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	if p.Workdir != "" {
@@ -234,7 +240,7 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 		}
 		cmd.Env = env
 	}
-	return cmd, nil
+	return cmd, boundRoute, nil
 }
 
 func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {

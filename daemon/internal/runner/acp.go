@@ -53,7 +53,7 @@ func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) s
 	r.model = curModel
 	if managedDir != "" {
 		models := loadManagedModels(managedDir)
-		if r.providerRoute != "" {
+		if r.backend != proto.BackendOpencode && r.providerRoute != "" {
 			if entry, ok := models[r.providerRoute]; ok && modelEntryHasID(entry.Models, curModel) {
 				return r.model
 			}
@@ -214,7 +214,16 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		}
 		confirmed := r.extractACPModelFromAckLocked(modAck)
 		bareTarget := strings.TrimPrefix(targetModel, targetRoute+"/")
-		matchesTarget := confirmed == "" || confirmed == targetModel || confirmed == requestedModel || (targetRoute != "" && bareTarget != "" && confirmed == bareTarget)
+		confirmedNamesOtherProvider := false
+		if r.backend == proto.BackendOpencode && managedDir != "" {
+			if prefix, bare, hasSlash := strings.Cut(confirmed, "/"); hasSlash && prefix != "" && bare != "" && prefix != targetRoute {
+				if entry, ok := loadManagedModels(managedDir)[prefix]; ok && backendCompatibleAPI(r.backend, entry.API) {
+					confirmedNamesOtherProvider = true
+				}
+			}
+		}
+		matchesTarget := confirmed == "" || confirmed == targetModel || confirmed == requestedModel ||
+			(!confirmedNamesOtherProvider && targetRoute != "" && bareTarget != "" && confirmed == bareTarget)
 		if matchesTarget && targetRoute != "" {
 			r.providerRoute = targetRoute
 			if confirmed != "" {

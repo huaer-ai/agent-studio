@@ -210,6 +210,85 @@ func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel st
 	return confirmed, confirmedRoute, true
 }
 
+// resolveEffectiveBoundRoute derives a run's bound provider route strictly from the actual final env
+// built for the subprocess (single source of truth for both container and bare-host runs).
+func resolveEffectiveBoundRoute(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute string, merged map[string]string, hostGW HostGatewayFunc) string {
+	if managedDir == "" {
+		return selectedRoute
+	}
+	models := loadManagedModels(managedDir)
+	if len(models) == 0 {
+		return selectedRoute
+	}
+	if backend == proto.BackendOpencode && selectedRoute != "" {
+		if _, ok := models[selectedRoute]; ok {
+			return selectedRoute
+		}
+	}
+	effectiveEnv := func(key string) string {
+		if v, ok := merged[key]; ok {
+			return strings.TrimSpace(v)
+		}
+		if !inContainer {
+			return strings.TrimSpace(os.Getenv(key))
+		}
+		return ""
+	}
+	gwBase := ""
+	if !inContainer && hostGW != nil {
+		base, _ := hostGW()
+		gwBase = strings.TrimRight(strings.TrimSpace(base), "/")
+	}
+	urlKeyForAPI := func(api string) string {
+		switch api {
+		case "anthropic-messages":
+			return "ANTHROPIC_BASE_URL"
+		case "openai-responses", "openai-completions":
+			return "OPENAI_BASE_URL"
+		case "google-generative-ai":
+			return "GEMINI_API_BASE_URL"
+		default:
+			return ""
+		}
+	}
+	routeMatchesURL := func(route string, entry managedModelEntry, url string) bool {
+		if url == "" {
+			return false
+		}
+		norm := strings.TrimRight(url, "/")
+		if entry.BaseURL != "" && norm == strings.TrimRight(entry.BaseURL, "/") {
+			return true
+		}
+		return gwBase != "" && norm == gwBase+"/_llm/"+route
+	}
+	if selectedRoute != "" {
+		if entry, ok := models[selectedRoute]; ok && backendCompatibleAPI(backend, entry.API) {
+			if key := urlKeyForAPI(entry.API); key == "" || effectiveEnv(key) == "" || routeMatchesURL(selectedRoute, entry, effectiveEnv(key)) {
+				return selectedRoute
+			}
+		}
+	}
+	var matches []string
+	names := make([]string, 0, len(models))
+	for k := range models {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		entry := models[k]
+		if !backendCompatibleAPI(backend, entry.API) {
+			continue
+		}
+		if key := urlKeyForAPI(entry.API); key != "" && routeMatchesURL(k, entry, effectiveEnv(key)) {
+			matches = append(matches, k)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	return ""
+}
+
 func applyModelRouteEnv(out map[string]string, entry managedModelEntry, overwrite bool) {
 	key := entry.PlaceholderAPIKey
 	if key == "" {
