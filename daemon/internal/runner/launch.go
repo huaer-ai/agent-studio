@@ -69,11 +69,11 @@ func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string)
 }
 
 func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
-	argv, _ := resolveArgvForManaged(p, backend, "", nil)
+	argv, _ := resolveArgvForManaged(p, backend, "", "", nil)
 	return argv
 }
 
-func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir string, hostGW HostGatewayFunc) ([]string, error) {
+func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc) ([]string, error) {
 	if len(p.Argv) > 0 {
 		return p.Argv, nil
 	}
@@ -114,8 +114,10 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 
 	case proto.BackendCodex:
 		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server [-c model=...]`.
+		providerFlags := codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
 		if p.Prompt == "" {
 			args := []string{"codex", "app-server"}
+			args = append(args, providerFlags...)
 			if p.Model != "" {
 				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
 			}
@@ -126,16 +128,18 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		}
 		args := []string{"codex", "exec"}
 		if p.NativeSessionID != "" {
-			args = append(args, "resume", p.NativeSessionID)
-		} else {
-			args = append(args, "--skip-git-repo-check")
+			args = append(args, "resume")
 		}
-		args = append(args, "--json")
+		args = append(args, "--skip-git-repo-check", "--json")
+		args = append(args, providerFlags...)
 		if p.Model != "" {
 			args = append(args, "-m", p.Model)
 		}
 		if p.ReasoningEffort != "" {
 			args = append(args, "-c", "model_reasoning_effort="+p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, p.NativeSessionID)
 		}
 		args = append(args, p.Prompt)
 		return args, nil
@@ -195,13 +199,13 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 }
 
 func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
-	cmd, _, err := buildCommandWithRoute(ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, nil)
+	cmd, _, err := buildCommandWithRoute(ctx, ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, nil)
 	return cmd, err
 }
 
-func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc) (*exec.Cmd, string, error) {
+func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc) (*exec.Cmd, string, error) {
 	inContainer := p.ContainerID != ""
-	merged, err := managedEnvForBackendWithSetup(ctx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, p.Env)
+	merged, err := managedEnvForBackendWithSetup(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, p.Env)
 	if err != nil {
 		return nil, "", err
 	}
@@ -212,7 +216,7 @@ func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backen
 	if inContainer {
 		args := make([]string, 0, 12+len(argv))
 		if dockerHost != nil {
-			host, hostErr := dockerHost(ctx)
+			host, hostErr := dockerHost(setupCtx)
 			if hostErr != nil {
 				return nil, "", hostErr
 			}
@@ -234,9 +238,9 @@ func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backen
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, argv...)
-		return exec.CommandContext(ctx, "docker", args...), boundRoute, nil
+		return exec.CommandContext(runCtx, "docker", args...), boundRoute, nil
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
@@ -333,6 +337,11 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 		} else if backend == proto.BackendClaudeCode {
 			if settingsPath := managedClaudeSettingsPath(managedDir, false); settingsPath != "" {
 				out["CLAUDE_SETTINGS_PATH"] = settingsPath
+			}
+			if claudeNeedsHostMCPGateway(managedDir) && hostGW != nil {
+				if _, tok := hostGW(); tok != "" {
+					out[hostGatewayTokenEnv] = tok
+				}
 			}
 			appendLoopbackNoProxy(out, explicitEnv)
 		}

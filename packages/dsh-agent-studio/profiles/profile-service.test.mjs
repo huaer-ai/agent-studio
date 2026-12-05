@@ -314,4 +314,50 @@ describe('Profile schema plugin collision & source URL normalization (review #62
       fx.cleanup();
     }
   });
+
+  it('rejects codex bound to openai-completions and legacy sse MCP transport (review #6204583341)', () => {
+    const fx = makeFixture();
+    try {
+      assert.throws(() => fx.profiles.create(fx.store.principal, {
+        name: 'bad-codex-chat',
+        content: {
+          model_config: {
+            providers: { chat: { api: 'openai-completions', baseURL: 'https://api.example.com/v1', models: ['m1'] } },
+            backend_bindings: { codex: { provider: 'chat', model: 'm1' } },
+          },
+        },
+      }), err => err.code === 'incompatible-backend-protocol');
+
+      assert.throws(() => fx.profiles.create(fx.store.principal, {
+        name: 'bad-codex-sse',
+        content: {
+          mcp_servers: { legacy: { transport: 'sse', url: 'https://mcp.example.com/sse', backends: ['codex'] } },
+        },
+      }), err => err.code === 'incompatible-backend-protocol');
+
+      // Valid: sse scoped to claude-code alongside codex on openai-responses!
+      const ok = fx.profiles.create(fx.store.principal, {
+        name: 'valid-split-mcp',
+        content: {
+          model_config: {
+            providers: {
+              openai: { api: 'openai-responses', baseURL: 'https://models.example.com/openai', models: ['gpt-5-codex'] },
+              chat: { api: 'openai-completions', baseURL: 'https://models.example.com/chat', models: ['deepseek-chat'] },
+            },
+            backend_bindings: {
+              codex: { provider: 'openai', model: 'gpt-5-codex' },
+              opencode: { provider: 'chat', model: 'deepseek-chat' },
+            },
+          },
+          mcp_servers: {
+            legacy: { transport: 'sse', url: 'https://mcp.example.com/sse', backends: ['claude-code'] },
+            docs: { transport: 'http', url: 'https://mcp.example.com/docs', backends: ['codex'] },
+          },
+        },
+      });
+      assert.equal(ok.name, 'valid-split-mcp');
+    } finally {
+      fx.cleanup();
+    }
+  });
 });

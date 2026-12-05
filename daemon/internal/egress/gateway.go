@@ -232,7 +232,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	g.proxiedCount.Add(1)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	copyStreamingResponse(w, resp.Body)
 }
 
 func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {

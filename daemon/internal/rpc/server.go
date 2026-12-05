@@ -29,8 +29,9 @@ type Server struct {
 	Sandbox    *sandbox.Manager
 	Supervisor *runner.Supervisor
 	Exec       *hostexec.Manager
-	Uploads    *hostfs.UploadManager
-	initMu     sync.Mutex
+	Uploads       *hostfs.UploadManager
+	initMu        sync.Mutex
+	profileSyncMu sync.Mutex
 }
 
 // ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions & unfinished uploads without killing AgentRuns (I11).
@@ -127,6 +128,10 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
+		// Serialize disk commit and Gateway policy installation across all concurrent connections
+		// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
+		s.profileSyncMu.Lock()
+		defer s.profileSyncMu.Unlock()
 		pluginsSynced, warnings, err := s.Syncer.SyncWithSecrets(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
 			return p.ResolvedSecrets[ref]
 		})

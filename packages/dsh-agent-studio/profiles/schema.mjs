@@ -145,6 +145,9 @@ function normalizeMcpServers(servers) {
     } else {
       requireThat(typeof entry.url === 'string' && /^https?:\/\//.test(entry.url), 'invalid-profile', `mcp_servers.${name}.url must be http(s)`);
       checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
+      if (entry.transport === 'sse' && Array.isArray(entry.backends) && entry.backends.includes('codex')) {
+        throw new StudioError('incompatible-backend-protocol', `mcp_servers.${name}: codex does not support legacy sse MCP transport; use http or exclude codex from backends`);
+      }
     }
     if (entry.env !== undefined || entry.credentials !== undefined) {
       normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});

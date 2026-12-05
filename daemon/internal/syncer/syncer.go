@@ -70,11 +70,12 @@ type MaterializedModelRoute struct {
 
 // MaterializedMCPServer is the sanitized MCP descriptor visible to sandboxed agents.
 type MaterializedMCPServer struct {
-	Transport string   `json:"transport"`
-	URL       string   `json:"url,omitempty"`
-	Command   string   `json:"command,omitempty"`
-	Args      []string `json:"args,omitempty"`
-	Backends  []string `json:"backends,omitempty"`
+	Transport string            `json:"transport"`
+	URL       string            `json:"url,omitempty"`
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Backends  []string          `json:"backends,omitempty"`
 }
 
 // MaterializedPlugin records one synced execution-side agent plugin (GitHub, GitLab/self-hosted, git, npm, marketplace).
@@ -233,6 +234,13 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 			Command:   srv.Command,
 			Args:      srv.Args,
 			Backends:  srv.Backends,
+		}
+		if srv.Transport == "stdio" && len(srv.Env) > 0 {
+			envCopy := make(map[string]string, len(srv.Env))
+			for k, v := range srv.Env {
+				envCopy[k] = v
+			}
+			entry.Env = envCopy
 		}
 		if srv.Transport != "stdio" {
 			entry.URL = fmt.Sprintf("http://127.0.0.1:18080/_mcp/%s", name)

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -348,5 +349,84 @@ func TestGatewayStartEnforcesExplicitDirectoryAndSocketPermissions(t *testing.T)
 	}
 	if st, err := os.Stat(sock); err != nil || st.Mode().Perm() != wantSock {
 		t.Fatalf("expected egress socket mode %o, got %v (%v)", wantSock, st, err)
+	}
+}
+
+func TestLoopbackMCPSSEFlushesFirstEventWhileUpstreamRemainsOpen(t *testing.T) {
+	releaseUpstream := make(chan struct{})
+	defer close(releaseUpstream)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: endpoint\ndata: /messages?session=42\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// Keep SSE stream open until client proves it already received the first event!
+		select {
+		case <-releaseUpstream:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = gw.Close(shutCtx)
+	}()
+
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		MCPServers: map[string]proto.MCPServerSpec{
+			"sse-srv": {Transport: "sse", URL: upstream.URL + "/sse"},
+		},
+	}, nil))
+
+	baseURL, tok := gw.HostLoopback()
+	reqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/_mcp/sse-srv", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("SSE request through loopback gateway failed before upstream closed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for SSE stream, got %d", resp.StatusCode)
+	}
+
+	lineCh := make(chan string, 4)
+	go func() {
+		br := bufio.NewReader(resp.Body)
+		for i := 0; i < 2; i++ {
+			line, rErr := br.ReadString('\n')
+			if rErr != nil {
+				return
+			}
+			lineCh <- line
+		}
+	}()
+	var lines []string
+	deadline := time.After(1 * time.Second)
+	for len(lines) < 2 {
+		select {
+		case l := <-lineCh:
+			lines = append(lines, l)
+		case <-deadline:
+			t.Fatalf("timed out waiting for flushed SSE first event while upstream stayed open; got=%q", lines)
+		}
+	}
+	joined := strings.Join(lines, "")
+	if !strings.Contains(joined, "event: endpoint") || !strings.Contains(joined, "data: /messages?session=42") {
+		t.Fatalf("unexpected SSE first event: %q", joined)
 	}
 }

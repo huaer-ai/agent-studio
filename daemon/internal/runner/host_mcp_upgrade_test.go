@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,15 +21,31 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
+type fakeDockerRunner struct {
+	fn func(ctx context.Context, args []string) (string, string, error)
+}
+
+func (f *fakeDockerRunner) Run(ctx context.Context, _ string, args ...string) (string, string, error) {
+	return f.fn(ctx, args)
+}
+
 func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testing.T) {
 	tmp := t.TempDir()
 	managedDir := filepath.Join(tmp, "managed")
 	cleanHome := filepath.Join(tmp, "clean-home")
 	_ = os.MkdirAll(cleanHome, 0o700)
 
-	var sawAuth string
+	var authMu sync.Mutex
+	var sawAuths []string
 	upstreamMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sawAuth = r.Header.Get("Authorization")
+		authMu.Lock()
+		sawAuths = append(sawAuths, r.Header.Get("Authorization"))
+		authMu.Unlock()
+		if r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"docs","version":"1"}}}`))
+			return
+		}
 		_, _ = w.Write([]byte("MCP_UPSTREAM_OK"))
 	}))
 	defer upstreamMCP.Close()
@@ -91,7 +109,6 @@ func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testi
 		t.Fatalf("bare-host config.toml must not contain container port 18080 or raw gateway token:\n%s", string(hostCfgRaw))
 	}
 
-	// Verify with native codex CLI and exercise the EXACT projected URL against the live authenticated loopback gateway.
 	var mcpURL string
 	if codexBin, lookErr := exec.LookPath("codex"); lookErr == nil {
 		c := exec.Command(codexBin, "mcp", "get", "--json", "docs")
@@ -136,14 +153,27 @@ func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testi
 	}
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "MCP_UPSTREAM_OK" || sawAuth != "Bearer real-upstream-mcp-secret-99" {
-		t.Fatalf("expected 200 MCP_UPSTREAM_OK with injected upstream auth, got status=%d body=%q upstreamAuth=%q", resp.StatusCode, string(body), sawAuth)
+	authMu.Lock()
+	gotAuth := len(sawAuths) > 0 && sawAuths[len(sawAuths)-1] == "Bearer real-upstream-mcp-secret-99"
+	sawAuths = nil
+	authMu.Unlock()
+	if resp.StatusCode != http.StatusOK || string(body) != "MCP_UPSTREAM_OK" || !gotAuth {
+		t.Fatalf("expected 200 MCP_UPSTREAM_OK with injected upstream auth, got status=%d body=%q gotAuth=%v", resp.StatusCode, string(body), gotAuth)
 	}
 
-	// 3. Bare-host Claude Code remote MCP uses in-RAM --mcp-config JSON targeting the authenticated loopback URL (never :18080).
-	claudeCmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{Backend: proto.BackendClaudeCode, Prompt: "hi"})
+	// 3. Bare-host Claude Code remote MCP: argv MUST NOT contain raw gwTok; uses ${ENV_VAR} expansion from cmd.Env!
+	claudeCmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		Backend: proto.BackendClaudeCode,
+		Env:     map[string]string{"HOME": cleanHome, "ANTHROPIC_API_KEY": "dummy"},
+	})
 	if err != nil {
 		t.Fatalf("bare-host claude BuildCommand failed: %v", err)
+	}
+	if strings.Contains(strings.Join(claudeCmd.Args, " "), gwTok) {
+		t.Fatalf("host gateway bearer token MUST NEVER appear in Claude process argv: %v", claudeCmd.Args)
+	}
+	if envValue(claudeCmd.Env, hostGatewayTokenEnv) != gwTok {
+		t.Fatalf("expected %s in Claude process env", hostGatewayTokenEnv)
 	}
 	var mcpArg string
 	for i := 0; i < len(claudeCmd.Args)-1; i++ {
@@ -152,8 +182,52 @@ func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testi
 			break
 		}
 	}
-	if !strings.Contains(mcpArg, mcpURL) || !strings.Contains(mcpArg, "Bearer "+gwTok) {
-		t.Fatalf("expected bare-host claude --mcp-config JSON to point at authenticated %s, got %q", mcpURL, mcpArg)
+	if !strings.Contains(mcpArg, mcpURL) || !strings.Contains(mcpArg, "${"+hostGatewayTokenEnv+"}") {
+		t.Fatalf("expected bare-host claude --mcp-config to reference %s and ${%s}, got %q", mcpURL, hostGatewayTokenEnv, mcpArg)
+	}
+
+	// Real Claude 2.1.337 expands ${AGENT_STUDIO_HOST_GATEWAY_TOKEN}, authenticates to loopback gateway, and hits upstream MCP with injected real secret!
+	if claudeBin, lookErr := exec.LookPath("claude"); lookErr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cCmd, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+			Backend: proto.BackendClaudeCode,
+			Env:     map[string]string{"HOME": cleanHome, "ANTHROPIC_API_KEY": "dummy", "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cCmd.Path = claudeBin
+		inPipe, _ := cCmd.StdinPipe()
+		if err := cCmd.Start(); err != nil {
+			t.Fatalf("start real claude failed: %v", err)
+		}
+		defer func() {
+			_ = inPipe.Close()
+			if cCmd.Process != nil {
+				_ = cCmd.Process.Kill()
+			}
+			_ = cCmd.Wait()
+		}()
+		_, _ = inPipe.Write([]byte(`{"type":"control_request","request_id":"r1","request":{"subtype":"mcp_status"}}` + "\n"))
+		deadline := time.Now().Add(6 * time.Second)
+		var sawUpstream bool
+		for time.Now().Before(deadline) {
+			authMu.Lock()
+			for _, a := range sawAuths {
+				if a == "Bearer real-upstream-mcp-secret-99" {
+					sawUpstream = true
+				}
+			}
+			authMu.Unlock()
+			if sawUpstream {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !sawUpstream {
+			t.Fatalf("real claude did not authenticate to loopback MCP gateway via ${%s}; sawAuths=%v", hostGatewayTokenEnv, sawAuths)
+		}
 	}
 }
 
@@ -180,7 +254,28 @@ func TestUpgradedSandboxMigratesCodexConfigWithoutLosingSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sbMgr := sandbox.NewManager(managedDir, filepath.Join(tmp, "egress"), stateRoot, nil)
+	// 1. When Docker engine is unreachable, EnsureCodexConfig fails closed with docker-unavailable instead of guessing rootful mode!
+	downRunner := &fakeDockerRunner{fn: func(_ context.Context, _ []string) (string, string, error) {
+		return "", "Cannot connect to Docker daemon", errors.New("exit 1")
+	}}
+	sbDown := sandbox.NewManager(managedDir, filepath.Join(tmp, "egress"), stateRoot, downRunner)
+	if err := sbDown.EnsureCodexConfig(context.Background(), "ws-upgraded"); err == nil || !strings.Contains(err.Error(), "docker-unavailable") {
+		t.Fatalf("expected docker-unavailable when Docker probe fails, got: %v", err)
+	}
+
+	// 2. When Docker engine is available, EnsureCodexConfig migrates .codex/config.toml without touching existing sessions.
+	okRunner := &fakeDockerRunner{fn: func(_ context.Context, args []string) (string, string, error) {
+		for _, a := range args {
+			if a == "context" {
+				return "unix:///run/user/1000/docker.sock\n", "", nil
+			}
+			if a == "info" {
+				return "29.4.3|[name=rootless]\n", "", nil
+			}
+		}
+		return "", "", errors.New("unexpected docker subcmd")
+	}}
+	sbMgr := sandbox.NewManager(managedDir, filepath.Join(tmp, "egress"), stateRoot, okRunner)
 	sup := NewSupervisor().WithManagedDir(managedDir).WithSandboxCodexSetup(sbMgr.EnsureCodexConfig)
 	cmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
 		EnvID:       "ws-upgraded",

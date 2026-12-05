@@ -63,7 +63,11 @@ func mcpForBackend(all map[string]MaterializedMCPServer, backend string) map[str
 			if args == nil {
 				args = []string{}
 			}
-			out[name] = map[string]any{"command": srv.Command, "args": args}
+			entry := map[string]any{"command": srv.Command, "args": args}
+			if len(srv.Env) > 0 {
+				entry["env"] = srv.Env
+			}
+			out[name] = entry
 		} else {
 			out[name] = map[string]any{"type": srv.Transport, "url": srv.URL}
 		}
@@ -92,15 +96,15 @@ func claudePluginKey(pl MaterializedPlugin) string {
 }
 
 func (s *Syncer) stageClaudeConfig(path string, m Manifest) (stagedFile, error) {
-	env := make(map[string]string, len(m.Env)+2)
+	// Never duplicate runner-selected ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY in shared settings.json,
+	// because Claude Code applies --settings env ON TOP OF process cmd.Env and would clobber bare-host
+	// loopback routes or explicit caller endpoint overrides.
+	env := make(map[string]string, len(m.Env))
 	for k, v := range m.Env {
-		env[k] = v
-	}
-	if countRoutesByAPI(m.Models, "anthropic-messages") == 1 {
-		if route := pickRouteByAPI(m.Models, "anthropic-messages"); route != nil {
-			env["ANTHROPIC_BASE_URL"] = route.BaseURL
-			env["ANTHROPIC_API_KEY"] = placeholderKey
+		if k == "ANTHROPIC_BASE_URL" || k == "ANTHROPIC_API_KEY" || k == "ANTHROPIC_AUTH_TOKEN" {
+			continue
 		}
+		env[k] = v
 	}
 	// Claude Code settings contract requires enabledPlugins to be an object mapping plugin ID -> bool.
 	enabled := make(map[string]bool)
@@ -183,7 +187,15 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "codex") {
 			continue
 		}
-		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", FormatTOMLKey(name))
+		if srv.Transport == "sse" {
+			// Real codex-cli 0.173+ interprets url= exclusively as streamable_http, NOT legacy GET SSE handshake.
+			if slices.Contains(srv.Backends, "codex") {
+				return stagedFile{}, fmt.Errorf("incompatible-mcp-transport: codex does not support legacy sse MCP transport for server %q (use http or restrict backends)", name)
+			}
+			continue
+		}
+		key := FormatTOMLKey(name)
+		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", key)
 		if srv.Transport == "stdio" {
 			fmt.Fprintf(&b, "command = %s\n", QuoteTOMLString(srv.Command))
 			if len(srv.Args) > 0 {
@@ -192,6 +204,12 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 					quoted[i] = QuoteTOMLString(a)
 				}
 				fmt.Fprintf(&b, "args = [%s]\n", strings.Join(quoted, ", "))
+			}
+			if len(srv.Env) > 0 {
+				fmt.Fprintf(&b, "\n[mcp_servers.%s.env]\n", key)
+				for _, ek := range sortedKeys(srv.Env) {
+					fmt.Fprintf(&b, "%s = %s\n", FormatTOMLKey(ek), QuoteTOMLString(srv.Env[ek]))
+				}
 			}
 		} else {
 			fmt.Fprintf(&b, "url = %s\n", QuoteTOMLString(srv.URL))
@@ -305,7 +323,11 @@ func mcpForOpencode(all map[string]MaterializedMCPServer) map[string]any {
 				cmd = append(cmd, srv.Command)
 			}
 			cmd = append(cmd, srv.Args...)
-			out[name] = map[string]any{"type": "local", "command": cmd}
+			entry := map[string]any{"type": "local", "command": cmd}
+			if len(srv.Env) > 0 {
+				entry["environment"] = srv.Env
+			}
+			out[name] = entry
 		} else {
 			out[name] = map[string]any{"type": "remote", "url": srv.URL}
 		}
@@ -398,26 +420,6 @@ func (s *Syncer) stageGitConfig(path string, content proto.ProfileContent) (stag
 		fmt.Fprintf(&b, "[url \"http://127.0.0.1:18080/_git/%s/\"]\n\tinsteadOf = https://%s/\n", h, h)
 	}
 	return stageFileAtomic(path, []byte(b.String()))
-}
-
-func countRoutesByAPI(models map[string]MaterializedModelRoute, api string) int {
-	n := 0
-	for _, r := range models {
-		if r.API == api {
-			n++
-		}
-	}
-	return n
-}
-
-func pickRouteByAPI(models map[string]MaterializedModelRoute, api string) *MaterializedModelRoute {
-	for _, k := range sortedKeys(models) {
-		r := models[k]
-		if r.API == api {
-			return &r
-		}
-	}
-	return nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

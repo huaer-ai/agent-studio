@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,5 +173,141 @@ func TestProfileSyncTightensGatewayOnRevocationCleanupFailureAndKeepsV1OnPreComm
 	}
 	if code := probeOldRoute(); code != http.StatusForbidden {
 		t.Fatalf("expected Gateway to keep rejecting v1-only (403) after retry, got %d", code)
+	}
+}
+
+type blockingFetcher struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (f *blockingFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHeader string) error {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(destDir, "ok.txt"), []byte("ok\n"), 0o644); err != nil {
+		return err
+	}
+	f.once.Do(func() { close(f.entered) })
+	select {
+	case <-f.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) {
+	tmp := t.TempDir()
+	upstreamA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("A")) }))
+	defer upstreamA.Close()
+	upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("B")) }))
+	defer upstreamB.Close()
+
+	gw := egress.NewGateway(filepath.Join(tmp, "egress.sock"))
+	if err := gw.Start(); err != nil {
+		t.Fatalf("start gateway: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = gw.Close(shutCtx)
+	}()
+
+	bf := &blockingFetcher{entered: make(chan struct{}), release: make(chan struct{})}
+	managedDir := filepath.Join(tmp, "managed")
+	sy := syncer.New(managedDir).WithCacheDir(filepath.Join(tmp, "cache")).WithFetcher(bf)
+	srv := &Server{Gateway: gw, Syncer: sy}
+
+	runConn := func(p proto.ProfileSyncParams) *proto.RPCError {
+		reqRaw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "profile.sync", "params": p})
+		var out bytes.Buffer
+		if err := srv.ServeConn(context.Background(), bytes.NewReader(append(reqRaw, '\n')), &out); err != nil {
+			t.Errorf("ServeConn failed: %v", err)
+			return nil
+		}
+		var resp proto.Response
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+			t.Errorf("unmarshal RPC response: %v", err)
+			return nil
+		}
+		return resp.Error
+	}
+
+	pA := proto.ProfileSyncParams{
+		ProfileID: "p-race",
+		Digest:    "digest-A",
+		Content: proto.ProfileContent{
+			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			ModelConfig: &proto.ModelConfig{
+				Providers: map[string]proto.ModelProviderSpec{
+					"route-a": {API: "openai-responses", BaseURL: upstreamA.URL},
+				},
+			},
+			Plugins: []proto.PluginSpec{
+				{Name: "plug-a", Backend: "opencode", SourceKind: "git", Source: "file:///tmp/fake-plug-a", Ref: "main"},
+			},
+		},
+	}
+	pB := proto.ProfileSyncParams{
+		ProfileID: "p-race",
+		Digest:    "digest-B",
+		Content: proto.ProfileContent{
+			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			ModelConfig: &proto.ModelConfig{
+				Providers: map[string]proto.ModelProviderSpec{
+					"route-b": {API: "openai-responses", BaseURL: upstreamB.URL},
+				},
+			},
+		},
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if err := runConn(pA); err != nil {
+			t.Errorf("conn A failed: %+v", err)
+		}
+	}()
+	<-bf.entered // Connection A is now holding profileSyncMu mid-sync.
+	go func() {
+		defer wg.Done()
+		if err := runConn(pB); err != nil {
+			t.Errorf("conn B failed: %+v", err)
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(bf.release)
+	wg.Wait()
+
+	// Disk manifest AND live Egress Gateway MUST agree on the exact same winning Profile!
+	rawManifest, err := os.ReadFile(filepath.Join(managedDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	probeRoute := func(route string) int {
+		baseURL, tok := gw.HostLoopback()
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/_llm/"+route+"/ping", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, rErr := (&http.Client{Transport: &http.Transport{Proxy: nil}}).Do(req)
+		if rErr != nil {
+			t.Fatalf("probe %s failed: %v", route, rErr)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	codeA, codeB := probeRoute("route-a"), probeRoute("route-b")
+	if strings.Contains(string(rawManifest), `"digest-B"`) {
+		if codeA != http.StatusForbidden || codeB != http.StatusOK {
+			t.Fatalf("disk=digest-B but Gateway diverged: route-a=%d route-b=%d", codeA, codeB)
+		}
+	} else if strings.Contains(string(rawManifest), `"digest-A"`) {
+		if codeA != http.StatusOK || codeB != http.StatusForbidden {
+			t.Fatalf("disk=digest-A but Gateway diverged: route-a=%d route-b=%d", codeA, codeB)
+		}
+	} else {
+		t.Fatalf("unexpected manifest content: %s", string(rawManifest))
 	}
 }

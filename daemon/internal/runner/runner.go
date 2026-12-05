@@ -78,6 +78,7 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 type Supervisor struct {
 	mu                sync.RWMutex
 	runs              map[string]*ManagedProcess
+	starting          map[string]struct{}
 	managedDir        string
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
@@ -88,7 +89,7 @@ type Supervisor struct {
 
 // NewSupervisor creates a process supervisor.
 func NewSupervisor() *Supervisor {
-	return &Supervisor{runs: make(map[string]*ManagedProcess)}
+	return &Supervisor{runs: make(map[string]*ManagedProcess), starting: make(map[string]struct{})}
 }
 
 // WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
@@ -128,14 +129,14 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
-	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, s.hostGateway)
+	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway)
 	if argvErr != nil {
 		return nil, argvErr
 	}
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
-	cmd, _, err := buildCommandWithRoute(ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	cmd, _, err := buildCommandWithRoute(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
 	return cmd, err
 }
 
@@ -158,44 +159,56 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	launchParams.ReasoningEffort = effectiveEffort
 
 	s.mu.Lock()
+	if s.starting == nil {
+		s.starting = make(map[string]struct{})
+	}
 	if _, exists := s.runs[p.RunID]; exists {
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
-	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, s.hostGateway)
-	if argvErr != nil {
+	if _, pending := s.starting[p.RunID]; pending {
 		s.mu.Unlock()
+		return proto.AgentRunSummary{}, errors.New("run-already-exists")
+	}
+	s.starting[p.RunID] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.starting, p.RunID)
+		s.mu.Unlock()
+	}()
+
+	// Perform potentially slow setup (Docker probe, host config generation) OUTSIDE s.mu with a bounded timeout
+	// so a slow Docker engine never blocks Cancel/List/Attach or unrelated bare-host runs.
+	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway)
+	if argvErr != nil {
 		return proto.AgentRunSummary{}, argvErr
 	}
 	if len(argv) == 0 {
-		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("empty command argv")
 	}
-
-	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer setupCancel()
+	// Process context belongs to the daemon, NEVER to the transient RPC connection or setup timeout (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, boundRoute, cmdErr := buildCommandWithRoute(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	cmd, boundRoute, cmdErr := buildCommandWithRoute(setupCtx, runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
 	if cmdErr != nil {
 		cancel()
-		s.mu.Unlock()
 		return proto.AgentRunSummary{}, cmdErr
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
-		s.mu.Unlock()
 		return proto.AgentRunSummary{}, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
-		s.mu.Unlock()
 		return proto.AgentRunSummary{}, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		cancel()
-		s.mu.Unlock()
 		return proto.AgentRunSummary{}, err
 	}
 
@@ -204,33 +217,19 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 	appliedEffort := effectiveEffort
 	initialNativeSession := p.NativeSessionID
 	if protocol == protocolACP {
-		// ACP startup applies effort & nativeSessionID ONLY after mandatory handshake confirms them.
 		appliedEffort = ""
 		initialNativeSession = ""
 	}
 	run := &ManagedProcess{
-		id:                p.RunID,
-		envID:             p.EnvID,
-		backend:           backend,
-		protocol:          protocol,
-		status:            proto.RunStatusAt(0),
-		model:             effectiveModel,
-		providerRoute:     boundRoute,
-		inContainer:       inContainer,
-		oneShot:           promptInArgv,
-		stdinClosed:       promptInArgv,
-		reasoningEffort:   appliedEffort,
-		nativeSessionID:   initialNativeSession,
-		acpModelConfigID:  "model",
-		acpEffortConfigID: "effort",
-		buf:               ringbuf.New(p.RunID, 2048),
-		stdin:             stdin,
-		cmd:               cmd,
-		cancel:            cancel,
-		approvals:         make(map[string]string),
-		pendingSwitches:   make(map[string]*pendingSwitch),
+		id: p.RunID, envID: p.EnvID, backend: backend, protocol: protocol, status: proto.RunStatusAt(0),
+		model: effectiveModel, providerRoute: boundRoute, inContainer: inContainer,
+		oneShot: promptInArgv, stdinClosed: promptInArgv, reasoningEffort: appliedEffort,
+		nativeSessionID: initialNativeSession, acpModelConfigID: "model", acpEffortConfigID: "effort",
+		buf: ringbuf.New(p.RunID, 2048), stdin: stdin, cmd: cmd, cancel: cancel,
+		approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
 	}
 
+	s.mu.Lock()
 	if err := cmd.Start(); err != nil {
 		cancel()
 		s.mu.Unlock()

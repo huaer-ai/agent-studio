@@ -236,9 +236,9 @@ done
 		return started, strings.Join(lines, "\n"), att.Events
 	}
 
-	// 1. Codex interactive app-server receives -c model="gpt-5.4" -c model_reasoning_effort="high" + oz endpoint.
+	// 1. Codex interactive app-server receives -c model_provider="agent_studio_oz" -c model="gpt-5.4" -c model_reasoning_effort="high" + oz endpoint.
 	cSum, cOut, _ := runAndRead("run-codex-np", proto.BackendCodex)
-	if cSum.Model != "oz/gpt-5.4" || cSum.ReasoningEffort != "high" || !strings.Contains(cOut, `app-server -c model="gpt-5.4" -c model_reasoning_effort="high"`) || !strings.Contains(cOut, "OPENAI="+loopBase+"/_llm/oz") {
+	if cSum.Model != "oz/gpt-5.4" || cSum.ReasoningEffort != "high" || !strings.Contains(cOut, `app-server -c model_provider="agent_studio_oz" -c model="gpt-5.4" -c model_reasoning_effort="high"`) || !strings.Contains(cOut, "OPENAI="+loopBase+"/_llm/oz") {
 		t.Fatalf("codex no-prompt start missed binding: sum=%+v out=\n%s", cSum, cOut)
 	}
 

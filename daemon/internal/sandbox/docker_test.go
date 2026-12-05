@@ -195,7 +195,13 @@ func TestEnsureCodexConfigRefusesSymlinkAttackInsideWritableStateDir(t *testing.
 		t.Fatal(err)
 	}
 
-	mgr := NewManager(filepath.Join(tmp, "managed"), filepath.Join(tmp, "egress"), stateRoot, nil)
+	okDocker := &fakeRunner{fn: func(args []string) (string, string, error) {
+		if _, _, sub := parseGlobalFlags(args); sub == "info" {
+			return `{"ServerVersion":"27.0.0","SecurityOptions":["name=rootless"]}`, "", nil
+		}
+		return "", "unexpected", errors.New("unexpected")
+	}}
+	mgr := NewManager(filepath.Join(tmp, "managed"), filepath.Join(tmp, "egress"), stateRoot, okDocker)
 	if err := mgr.EnsureCodexConfig(context.Background(), "ws-evil"); err == nil || !strings.Contains(err.Error(), "unsafe-sandbox-codex-dir") {
 		t.Fatalf("expected EnsureCodexConfig to refuse symlinked .codex dir, got: %v", err)
 	}
@@ -213,6 +219,21 @@ func TestEnsureCodexConfigRefusesSymlinkAttackInsideWritableStateDir(t *testing.
 	}
 	if err := mgr.EnsureCodexConfig(context.Background(), "ws-evil2"); err == nil || !strings.Contains(err.Error(), "unsafe-sandbox-codex-config") {
 		t.Fatalf("expected EnsureCodexConfig to fail closed on non-symlink config.toml, got: %v", err)
+	}
+
+	// Failed Docker probe MUST fail closed without assuming rootful mode or chmodding agent-state.
+	downMgr := NewManager(filepath.Join(tmp, "managed"), filepath.Join(tmp, "egress"), stateRoot, &fakeRunner{
+		fn: func([]string) (string, string, error) { return "", "daemon down", errors.New("exit 1") },
+	})
+	downState := filepath.Join(stateRoot, "sandboxes", "ws-down", "agent-state")
+	if err := os.MkdirAll(downState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := downMgr.EnsureCodexConfig(context.Background(), "ws-down"); err == nil || !strings.Contains(err.Error(), "docker-unavailable") {
+		t.Fatalf("expected docker-unavailable when probe fails, got: %v", err)
+	}
+	if fi, err := os.Stat(downState); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("failed probe must not chmod agent-state to 0777: mode=%v err=%v", fi.Mode().Perm(), err)
 	}
 }
 

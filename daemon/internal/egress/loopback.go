@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -92,4 +93,28 @@ func matchLoopbackToken(r *http.Request, want string) bool {
 		}
 	}
 	return false
+}
+
+// copyStreamingResponse flushes response headers immediately and flushes each body chunk as it
+// arrives so long-lived SSE MCP connections and streaming LLM responses never stall waiting to fill a buffer.
+func copyStreamingResponse(w http.ResponseWriter, body io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }

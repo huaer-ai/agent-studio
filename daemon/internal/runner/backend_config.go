@@ -72,6 +72,76 @@ func sortedMapKeys[V any](m map[string]V) []string {
 	return keys
 }
 
+func validateCodexMCPTransports(mf syncer.Manifest, hasMF bool) error {
+	if !hasMF {
+		return nil
+	}
+	for _, name := range sortedMapKeys(mf.MCPServers) {
+		srv := mf.MCPServers[name]
+		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "codex") {
+			continue
+		}
+		if srv.Transport == "sse" {
+			return fmt.Errorf("incompatible-mcp-transport: codex does not support legacy sse MCP transport for server %q (use http or restrict backends)", name)
+		}
+	}
+	return nil
+}
+
+// codexProviderFlags selects the mapped Profile provider per-run via `-c model_provider=...`
+// (without mutating shared CODEX_HOME defaults) and honors explicit OPENAI_BASE_URL overrides.
+func codexProviderFlags(managedDir, selectedRoute string, inContainer bool, hostGW HostGatewayFunc, explicitEnv map[string]string) []string {
+	if explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, "openai-responses"); explicitURL != "" {
+		flags := []string{
+			"-c", `model_provider="agent_studio_override"`,
+			"-c", `model_providers.agent_studio_override.name="override"`,
+			"-c", "model_providers.agent_studio_override.base_url=" + syncer.QuoteTOMLString(explicitURL),
+			"-c", `model_providers.agent_studio_override.wire_api="responses"`,
+		}
+		hasKey := explicitKey != ""
+		if !hasKey {
+			if _, explicitlyCleared := explicitEnv["OPENAI_API_KEY"]; !explicitlyCleared {
+				if inContainer {
+					hasKey = len(loadManagedModels(managedDir)) > 0
+				} else {
+					hasKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
+				}
+			}
+		}
+		if hasKey {
+			flags = append(flags, "-c", `model_providers.agent_studio_override.env_key="OPENAI_API_KEY"`)
+		}
+		return flags
+	}
+	if managedDir == "" {
+		return nil
+	}
+	if _, customHome := explicitEnv["CODEX_HOME"]; customHome {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(managedDir, "backends", "codex", "config.toml")); err != nil {
+		return nil
+	}
+	if !inContainer {
+		if hostGW == nil {
+			return nil
+		}
+		if baseURL, _ := hostGW(); strings.TrimSpace(baseURL) == "" {
+			return nil
+		}
+	}
+	models := loadManagedModels(managedDir)
+	route := selectedRoute
+	if route == "" {
+		route = defaultProtocolRoute(models, proto.BackendCodex)
+	}
+	entry, ok := models[route]
+	if route == "" || !ok || entry.API != "openai-responses" {
+		return nil
+	}
+	return []string{"-c", "model_provider=" + syncer.QuoteTOMLString(syncer.CodexProviderID(route))}
+}
+
 // prepareManagedCodexHome configures a writable CODEX_HOME for Codex without mutating ~/.codex.
 //   - Container mode: verifies/migrates /var/lib/agent-studio/state/.codex/config.toml symlink via sandboxSetup.
 //   - Bare-host mode: renders <parent>/runtime/codex-home/config.toml targeting the authenticated host
@@ -87,6 +157,10 @@ func prepareManagedCodexHome(
 	if managedDir == "" {
 		return "", "", nil
 	}
+	mf, hasMF := loadFullManagedManifest(managedDir)
+	if err := validateCodexMCPTransports(mf, hasMF); err != nil {
+		return "", "", err
+	}
 	hostCfg := filepath.Join(managedDir, "backends", "codex", "config.toml")
 	if _, statErr := os.Stat(hostCfg); statErr != nil {
 		return "", "", nil
@@ -100,7 +174,6 @@ func prepareManagedCodexHome(
 		return containerCodexHome, "", nil
 	}
 
-	mf, hasMF := loadFullManagedManifest(managedDir)
 	var baseURL, token string
 	if hostGW != nil {
 		baseURL, token = hostGW()
@@ -130,17 +203,18 @@ func prepareManagedCodexHome(
 			if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "codex") {
 				continue
 			}
+			key := syncer.FormatTOMLKey(name)
 			if srv.Transport != "stdio" {
 				if baseURL == "" || token == "" {
 					return "", "", fmt.Errorf("host-mcp-route-unavailable: bare-host codex cannot reach remote MCP server %q without an active host loopback gateway", name)
 				}
 				usedLoopback = true
-				fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", syncer.FormatTOMLKey(name))
+				fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", key)
 				fmt.Fprintf(&b, "url = %s\n", syncer.QuoteTOMLString(baseURL+"/_mcp/"+name))
 				fmt.Fprintf(&b, "bearer_token_env_var = %s\n", syncer.QuoteTOMLString(hostGatewayTokenEnv))
 				continue
 			}
-			fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", syncer.FormatTOMLKey(name))
+			fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", key)
 			fmt.Fprintf(&b, "command = %s\n", syncer.QuoteTOMLString(srv.Command))
 			if len(srv.Args) > 0 {
 				quoted := make([]string, len(srv.Args))
@@ -148,6 +222,12 @@ func prepareManagedCodexHome(
 					quoted[i] = syncer.QuoteTOMLString(a)
 				}
 				fmt.Fprintf(&b, "args = [%s]\n", strings.Join(quoted, ", "))
+			}
+			if len(srv.Env) > 0 {
+				fmt.Fprintf(&b, "\n[mcp_servers.%s.env]\n", key)
+				for _, ek := range sortedMapKeys(srv.Env) {
+					fmt.Fprintf(&b, "%s = %s\n", syncer.FormatTOMLKey(ek), syncer.QuoteTOMLString(srv.Env[ek]))
+				}
 			}
 		}
 	}
@@ -182,6 +262,22 @@ func managedClaudeSettingsPath(managedDir string, inContainer bool) string {
 	return hostPath
 }
 
+func claudeNeedsHostMCPGateway(managedDir string) bool {
+	mf, hasMF := loadFullManagedManifest(managedDir)
+	if !hasMF {
+		return false
+	}
+	for _, srv := range mf.MCPServers {
+		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "claude-code") {
+			continue
+		}
+		if srv.Transport != "stdio" {
+			return true
+		}
+	}
+	return false
+}
+
 func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGatewayFunc, mf syncer.Manifest, hasMF bool) (string, bool, error) {
 	if !hasMF {
 		return "", false, nil
@@ -203,7 +299,11 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 			if args == nil {
 				args = []string{}
 			}
-			servers[name] = map[string]any{"command": srv.Command, "args": args}
+			entry := map[string]any{"command": srv.Command, "args": args}
+			if len(srv.Env) > 0 {
+				entry["env"] = srv.Env
+			}
+			servers[name] = entry
 			continue
 		}
 		hasRemote = true
@@ -214,10 +314,11 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 		if baseURL == "" || token == "" {
 			return "", false, fmt.Errorf("host-mcp-route-unavailable: bare-host claude-code cannot reach remote MCP server %q without an active host loopback gateway", name)
 		}
+		// Use ${ENV_VAR} expansion so the host gateway bearer token NEVER appears in process argv (cmd.Args).
 		servers[name] = map[string]any{
 			"type":    srv.Transport,
 			"url":     baseURL + "/_mcp/" + name,
-			"headers": map[string]string{"Authorization": "Bearer " + token},
+			"headers": map[string]string{"Authorization": "Bearer ${" + hostGatewayTokenEnv + "}"},
 		}
 	}
 	if len(servers) == 0 {

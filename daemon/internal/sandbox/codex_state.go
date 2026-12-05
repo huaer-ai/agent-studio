@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -99,12 +100,25 @@ func ensureCodexConfigNoFollow(agentStateDir string, stateMode os.FileMode) erro
 
 // EnsureCodexConfig safely migrates or verifies <stateRoot>/sandboxes/<envID>/agent-state/.codex/config.toml
 // for both newly created and pre-existing upgraded sandboxes without rebuilding the container or losing sessions.
+// Enforces a bounded Docker probe timeout and fails closed when Docker identity mode cannot be determined.
 func (m *Manager) EnsureCodexConfig(ctx context.Context, envID string) error {
 	cleanID := strings.TrimSpace(envID)
 	if cleanID == "" || cleanID == "." || cleanID == ".." || strings.ContainsAny(cleanID, "/\\") {
 		return fmt.Errorf("invalid sandbox env_id %q", envID)
 	}
-	info := m.Probe(ctx)
+	probeCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		probeCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	info := m.Probe(probeCtx)
+	if probeCtx.Err() != nil {
+		return fmt.Errorf("docker-unavailable: probe timed out before preparing sandbox codex config: %w", probeCtx.Err())
+	}
+	if !info.Available {
+		return errors.New("docker-unavailable: cannot determine sandbox identity mode while Docker engine is unreachable")
+	}
 	_, stateMode, _ := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", cleanID, "agent-state")
 	return ensureCodexConfigNoFollow(agentStateDir, stateMode)
