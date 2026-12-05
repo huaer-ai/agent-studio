@@ -53,6 +53,11 @@ func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) s
 	r.model = curModel
 	if managedDir != "" {
 		models := loadManagedModels(managedDir)
+		if r.providerRoute != "" {
+			if entry, ok := models[r.providerRoute]; ok && modelEntryHasID(entry.Models, curModel) {
+				return r.model
+			}
+		}
 		if prefix, bare, hasSlash := strings.Cut(curModel, "/"); hasSlash && prefix != "" && bare != "" {
 			if entry, ok := models[prefix]; ok && backendCompatibleAPI(r.backend, entry.API) {
 				r.providerRoute = prefix
@@ -76,14 +81,20 @@ func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) s
 	return r.model
 }
 
-func (r *ManagedProcess) applyACPModelFromAckLocked(managedDir string, ack switchAck) string {
-	curModel := ack.currentModel
-	if curModel == "" && ack.hasConfigOpts {
+func (r *ManagedProcess) extractACPModelFromAckLocked(ack switchAck) string {
+	if ack.currentModel != "" {
+		return ack.currentModel
+	}
+	if ack.hasConfigOpts {
 		if opt, ok := findACPConfigOption(ack.configOptions, r.acpModelConfigID, "model"); ok && opt.CurrentValue != "" {
-			curModel = opt.CurrentValue
+			return opt.CurrentValue
 		}
 	}
-	return r.applyACPModelValueLocked(managedDir, curModel)
+	return ""
+}
+
+func (r *ManagedProcess) applyACPModelFromAckLocked(managedDir string, ack switchAck) string {
+	return r.applyACPModelValueLocked(managedDir, r.extractACPModelFromAckLocked(ack))
 }
 
 // sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request to an ACP process and waits for
@@ -134,7 +145,7 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 
 // handshakeACP drives the mandatory ACP JSON-RPC 2.0 session establishment sequence:
 // initialize -> session/load|session/new -> optional model override -> optional effort override.
-func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, requestedModel, upstreamModel, requestedEffort, profileEffort string, timeout time.Duration) error {
+func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, requestedModel, targetRoute, upstreamModel, requestedEffort, profileEffort string, timeout time.Duration) error {
 	if workdir == "" {
 		workdir = "."
 	}
@@ -201,10 +212,20 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		if modAck.hasConfigOpts {
 			r.updateACPConfigOptionsLocked(modAck.configOptions)
 		}
-		if modAck.currentModel == "" && (!modAck.hasConfigOpts || func() bool { _, ok := findACPConfigOption(modAck.configOptions, r.acpModelConfigID, "model"); return !ok }()) {
+		confirmed := r.extractACPModelFromAckLocked(modAck)
+		bareTarget := strings.TrimPrefix(targetModel, targetRoute+"/")
+		matchesTarget := confirmed == "" || confirmed == targetModel || confirmed == requestedModel || (targetRoute != "" && bareTarget != "" && confirmed == bareTarget)
+		if matchesTarget && targetRoute != "" {
+			r.providerRoute = targetRoute
+			if confirmed != "" {
+				r.model = confirmed
+			} else {
+				r.model = targetModel
+			}
+		} else if confirmed == "" {
 			r.applyACPModelValueLocked(managedDir, targetModel)
 		} else {
-			r.applyACPModelFromAckLocked(managedDir, modAck)
+			r.applyACPModelValueLocked(managedDir, confirmed)
 		}
 		effortConfigID = r.acpEffortConfigID
 		curEffort = resolvePostModelACPEffort(modAck, effortConfigID, curEffort, true)
@@ -235,32 +256,6 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 	}
 	r.mu.Unlock()
 	return nil
-}
-
-// resolveConfirmedACPModel compares confirmed against effectiveModel, upstreamModel, and route+"/"+upstreamModel.
-// On match, preserves selected route (never misparsing "/" inside upstream IDs like "org/third" as a provider).
-func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel string) (string, string, bool) {
-	if confirmed == "" {
-		return "", "", false
-	}
-	qualified := ""
-	if route != "" && upstreamModel != "" {
-		qualified = route + "/" + upstreamModel
-		if strings.HasPrefix(upstreamModel, route+"/") {
-			qualified = upstreamModel
-		}
-	}
-	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) || (qualified != "" && confirmed == qualified) {
-		if effectiveModel != "" {
-			return effectiveModel, route, false
-		}
-		return confirmed, route, false
-	}
-	confirmedRoute := ""
-	if idx := strings.IndexByte(confirmed, '/'); idx > 0 {
-		confirmedRoute = confirmed[:idx]
-	}
-	return confirmed, confirmedRoute, true
 }
 
 func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string, modelChanged bool) string {

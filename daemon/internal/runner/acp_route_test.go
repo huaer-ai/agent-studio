@@ -271,3 +271,114 @@ done`
 		}
 	}
 }
+
+// TestBareHostClaudeUnlistedModelPreservesHostEndpointAndRefusesCrossRouteSwitch covers review #6202405463 Finding 1:
+// Bare-host Claude launched with an unlisted bare model inherits host ANTHROPIC_BASE_URL (/_llm/aaa), so providerRoute
+// MUST NOT be fabricated from profile backend_bindings (oaic); hot-switching to oaic/next MUST reject with provider-switch-requires-restart.
+func TestBareHostClaudeUnlistedModelPreservesHostEndpointAndRefusesCrossRouteSwitch(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	content := proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"aaa":  {API: "anthropic-messages", BaseURL: "https://aaa.example/v1", Models: []any{map[string]any{"id": "next", "name": "Next A"}}},
+				"oaic": {API: "anthropic-messages", BaseURL: "https://oaic.example/v1", Models: []any{map[string]any{"id": "shared", "name": "Shared O"}, map[string]any{"id": "next", "name": "Next O"}}},
+			},
+			BackendBindings: map[string]json.RawMessage{
+				"claude-code": json.RawMessage(`{"provider":"oaic","model":"shared"}`),
+			},
+		},
+	}
+	if _, _, err := syncer.New(managed).Sync("p-cl", "d-cl", content); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	envLog := filepath.Join(dir, "claude-endpoint.txt")
+	claudeShim := `#!/bin/sh
+printf '%s\n' "$ANTHROPIC_BASE_URL" > ` + envLog + `
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"set_model"'*)
+      tmp=${line#*'"request_id":"'}; rid=${tmp%%'"'*}
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeShim), 0o755); err != nil {
+		t.Fatalf("write claude shim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:29998/_llm/aaa")
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:29998", "tok-cl" })
+	sup.switchTimeout = 300 * time.Millisecond
+
+	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-cl-unlisted", EnvID: "ws-cl", Backend: proto.BackendClaudeCode, Workdir: dir, Model: "native-unlisted"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-cl-unlisted", Force: true}) }()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(envLog); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	gotEndpoint, err := os.ReadFile(envLog)
+	if err != nil || strings.TrimSpace(string(gotEndpoint)) != "http://127.0.0.1:29998/_llm/aaa" {
+		t.Fatalf("child Claude subprocess must inherit /_llm/aaa endpoint, got %q (err=%v)", strings.TrimSpace(string(gotEndpoint)), err)
+	}
+	if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-cl-unlisted", Model: "oaic/next"}); err == nil || !strings.Contains(err.Error(), "provider-switch-requires-restart") {
+		t.Fatalf("SwitchModel(oaic/next) on unlisted-model run bound to host /_llm/aaa must refuse with provider-switch-requires-restart, got sw=%+v err=%v", sw, err)
+	}
+}
+
+// TestOpenCodeResumeExplicitModelOverrideBareAckUpdatesProviderRoute covers review #6202405463 Finding 2:
+// Resumed bare-host OpenCode loads "aaa/shared", then explicit handshake override "oaic/old" succeeds returning bare "old"
+// (which exists only under "oaic"). Subsequent SwitchModel("oaic/next") MUST succeed without staying pinned to "aaa".
+func TestOpenCodeResumeExplicitModelOverrideBareAckUpdatesProviderRoute(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	content := proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"aaa":  {API: "openai-completions", BaseURL: "https://aaa.example/v1", Models: []any{map[string]any{"id": "shared", "name": "Shared A"}}},
+				"oaic": {API: "openai-completions", BaseURL: "https://oaic.example/v1", Models: []any{map[string]any{"id": "old", "name": "Old O"}, map[string]any{"id": "next", "name": "Next O"}}},
+			},
+		},
+	}
+	if _, _, err := syncer.New(managed).Sync("p-res", "d-res", content); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	ocShim := `#!/bin/sh
+while IFS= read -r line; do
+  tmp=${line#*'"id":"'}; rid=${tmp%%'"'*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_old","configOptions":[{"id":"model","category":"model","currentValue":"aaa/shared"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"oaic/old"'*|*'"value":"oaic/old"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"old"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"oaic/next"'*|*'"value":"oaic/next"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/next"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(ocShim), 0o755); err != nil {
+		t.Fatalf("write ocShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:29999", "tok-res" })
+	sup.switchTimeout = 300 * time.Millisecond
+
+	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-res-ovr", EnvID: "ws-res", Backend: proto.BackendOpencode, Workdir: dir, NativeSessionID: "ses_old", Model: "oaic/old"}); err != nil {
+		t.Fatalf("Start resume with oaic/old failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-res-ovr", Force: true}) }()
+	if sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-res-ovr", Model: "oaic/next"}); err != nil || sw.Model != "oaic/next" {
+		t.Fatalf("SwitchModel(oaic/next) after resumed explicit override to oaic/old (bare ACK old) must succeed, got sw=%+v err=%v", sw, err)
+	}
+}

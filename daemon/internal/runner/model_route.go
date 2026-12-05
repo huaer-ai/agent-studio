@@ -74,27 +74,6 @@ func bindingForBackend(bindings map[string]managedBackendBinding, backend proto.
 	return managedBackendBinding{}, false
 }
 
-func resolveBoundProviderRoute(managedDir string, backend proto.BackendName, selectedRoute string, inContainer bool) string {
-	if selectedRoute != "" || managedDir == "" {
-		return selectedRoute
-	}
-	models := loadManagedModels(managedDir)
-	mf := loadManagedManifest(managedDir)
-	b, ok := mf.BackendBindings[string(backend)]
-	if !ok && backend == proto.BackendClaudeCode {
-		b, ok = mf.BackendBindings["claude"]
-	}
-	if ok && b.Provider != "" {
-		if entry, exists := models[b.Provider]; exists && backendCompatibleAPI(backend, entry.API) {
-			return b.Provider
-		}
-	}
-	if inContainer {
-		return defaultProtocolRoute(models, backend)
-	}
-	return ""
-}
-
 func defaultProtocolRoute(models map[string]managedModelEntry, backend proto.BackendName) string {
 	names := make([]string, 0, len(models))
 	for k := range models {
@@ -203,6 +182,32 @@ func selectModelRoute(managedDir string, backend proto.BackendName, rawModel, ra
 		return "", "", "", "", fmt.Errorf("unknown model provider route %q", route)
 	}
 	return "", rawModel, rawModel, effectiveEffort, nil
+}
+
+// resolveConfirmedACPModel compares confirmed against effectiveModel, upstreamModel, and route+"/"+upstreamModel.
+// On match, preserves selected route (never misparsing "/" inside upstream IDs like "org/third" as a provider).
+func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel string) (string, string, bool) {
+	if confirmed == "" {
+		return "", "", false
+	}
+	qualified := ""
+	if route != "" && upstreamModel != "" {
+		qualified = route + "/" + upstreamModel
+		if strings.HasPrefix(upstreamModel, route+"/") {
+			qualified = upstreamModel
+		}
+	}
+	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) || (qualified != "" && confirmed == qualified) {
+		if effectiveModel != "" {
+			return effectiveModel, route, false
+		}
+		return confirmed, route, false
+	}
+	confirmedRoute := ""
+	if idx := strings.IndexByte(confirmed, '/'); idx > 0 {
+		confirmedRoute = confirmed[:idx]
+	}
+	return confirmed, confirmedRoute, true
 }
 
 func applyModelRouteEnv(out map[string]string, entry managedModelEntry, overwrite bool) {
