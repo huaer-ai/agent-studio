@@ -365,4 +365,65 @@ describe('DshLlmBridgeAdapter next-turn effort fidelity & out-of-order live seq 
     assert.equal(afterRep.model, 'oaic/c', 'attach-only replay confirmation must reconcile next-turn startAgent to C');
     assert.equal(afterRep.reasoning_effort, undefined, 'cleared effort on replay must not refill old low effort');
   });
+
+  it('reconciles attach replay after live exited and blocks stale switched/next_turn RPCs from overwriting configured C (review #6202001292 Findings 1 & 2)', async () => {
+    const listeners = new Set();
+    const dispatches = [];
+    let switchHandler = async () => { throw new Error('model-switch-result-unknown: timeout'); };
+    const attachEventsByRun = new Map();
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent(params) {
+        dispatches.push(params);
+        return { run_id: params.run_id, backend: params.backend, model: params.model || 'oaic/a', reasoning_effort: params.reasoning_effort || '', last_seq: 1 };
+      },
+      async attachAgent(run_id) { return { run_id, events: attachEventsByRun.get(run_id) ?? [] }; },
+      async switchModel(args) { return switchHandler(args); },
+    };
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }) });
+    const sessionDefaults = new Map();
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner-1', sessionDefaults, resolveSessionEnv: () => ({ environment_id: 'ws-1' }) });
+    const nextTurn = async (sessionId, fallback = 'oaic/a') => {
+      const idx = dispatches.length;
+      const done = (async () => { for await (const _c of bridge.stream({ provider: 'studio:opencode', sessionId, model: fallback, messages: [{ role: 'user', content: 'go' }] })) { /* drain */ } })();
+      while (dispatches.length <= idx) await new Promise(r => setTimeout(r, 5));
+      const d = dispatches[idx];
+      for (const fn of listeners) fn({ run_id: d.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      await done;
+      return d;
+    };
+
+    // 1. Live exited(4) arrives FIRST (missed model_switched(3) while offline), then attach replays [3, 4] -> next turn MUST start C!
+    await switchSessionModel('owner-1', { session_id: 'sess-ex-rep', backend: AgentBackend.opencode, model: 'oaic/a' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    const rEx = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-ex-1', environment_id: 'ws-1', session_id: 'sess-ex-rep', backend: AgentBackend.opencode, model: 'oaic/a' });
+    assert.equal((await switchSessionModel('owner-1', { session_id: 'sess-ex-rep', backend: AgentBackend.opencode, model: 'oaic/c' }, { coordinator, store: { audit() {} }, sessionDefaults })).mode, 'unknown');
+    for (const fn of listeners) fn({ run_id: rEx.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    attachEventsByRun.set(rEx.run_id, [
+      { seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: '' } },
+      { seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+    ]);
+    const att = await coordinator.controlAgentRun('owner-1', { op_id: 'op-ex-att', run_id: rEx.run_id, command: 'attach', last_seq: 1 });
+    assert.equal(att.run.model, 'oaic/c');
+    assert.equal((await nextTurn('sess-ex-rep')).model, 'oaic/c', 'attach replay after live exited must still reconcile next turn to C');
+
+    // 2a & 2b. Old run's hanging switch RPC settles as switched OR next_turn AFTER run exits & user configured C -> next turn stays C!
+    for (const [sid, lateMode] of [['sess-late-ok', 'ok'], ['sess-late-nt', 'next_turn']]) {
+      let releaseOld, enteredOld;
+      const oldEntered = new Promise(r => { enteredOld = r; });
+      const oldGate = new Promise((res, rej) => { releaseOld = { res, rej }; });
+      const rOld = await coordinator.dispatchAgentRun('owner-1', { op_id: `op-${sid}`, environment_id: 'ws-1', session_id: sid, backend: AgentBackend.opencode, model: 'oaic/a' });
+      switchHandler = () => { enteredOld(); return oldGate; };
+      const oldPromise = switchSessionModel('owner-1', { session_id: sid, backend: AgentBackend.opencode, model: 'oaic/b' }, { coordinator, store: { audit() {} }, sessionDefaults });
+      await oldEntered;
+      for (const fn of listeners) fn({ run_id: rOld.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      const cfg = await switchSessionModel('owner-1', { session_id: sid, backend: AgentBackend.opencode, model: 'oaic/c' }, { coordinator, store: { audit() {} }, sessionDefaults });
+      assert.equal(cfg.mode, 'configured');
+      assert.equal(sessionDefaults.get(sid)?.model, 'oaic/c');
+      if (lateMode === 'ok') releaseOld.res({ run_id: rOld.run_id, backend: 'opencode', model: 'oaic/b', reasoning_effort: '', seq: 3 });
+      else releaseOld.rej(new Error('model-switch-next-turn-only: non-interactive'));
+      await oldPromise;
+      assert.equal(sessionDefaults.get(sid)?.model, 'oaic/c', `late ${lateMode} from old run must NOT overwrite configured C`);
+      assert.equal((await nextTurn(sid)).model, 'oaic/c', `next turn after late ${lateMode} must still dispatch C`);
+    }
+  });
 });

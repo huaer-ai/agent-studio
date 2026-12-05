@@ -80,6 +80,17 @@ export function recordExplicitSessionDefault(sessionDefaults, sessionId, { backe
 }
 
 /**
+ * Record an explicit switch/next_turn default ONLY if the originating (runId, expectedEpoch)
+ * still owns the session — prevents a late-settling RPC from an old run from clobbering a newer `configured` choice.
+ */
+export function recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch, payload) {
+  if (!sessionDefaults) return false;
+  if (!isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, expectedEpoch)) return false;
+  recordExplicitSessionDefault(sessionDefaults, sessionId, payload);
+  return true;
+}
+
+/**
  * Reconcile a pending `unknown` model switch against the coordinator's current run snapshot
  * (updated by either live events or `controlAgentRun('attach')` replay).
  */
@@ -127,8 +138,8 @@ export function reconcileSessionDefault(sessionDefaults, coordinator, principal,
       pending.preEffort = runView.reasoning_effort || undefined;
     }
   }
+  // Stop live subscription once terminal, but keep `pending` intact for subsequent attach replay until epoch bumps or a newer run starts.
   if (runView.state && runView.state !== RunState.running) {
-    tracker.pending = null;
     if (tracker.watcher?.runId === pending.runId) clearOwnedWatcher(tracker, tracker.watcher.unsub);
   }
 }
@@ -161,7 +172,7 @@ export function watchUnknownModelSwitch(sessionDefaults, coordinator, principal,
       return;
     }
     if (ev?.kind === 'exited') {
-      if (tracker.pending === pending) tracker.pending = null;
+      // Unsubscribe live watcher on exit, but retain `pending` so later attach replay can still fill missed model_switched events.
       clearOwnedWatcher(tracker, selfUnsub);
       return;
     }

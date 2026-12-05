@@ -79,8 +79,8 @@ func (r *ManagedProcess) tryCommitModelLocked(reqID, prevModel, effectiveModel, 
 }
 
 // tryCommitEffortLocked is the single authoritative effort-only commit check shared by normal ACKs and late ACKs.
-// If the backend explicitly confirmed a different active model in configOptions, it updates model & providerRoute too.
-func (r *ManagedProcess) tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
+// When the ACK explicitly confirmed a model/route in configOptions, it commits both model and providerRoute together.
+func (r *ManagedProcess) tryCommitEffortLocked(reqID, confirmedModel, confirmedRoute, nextEffort, unapplied string, modelGen, effortGen uint64, late bool) (string, map[string]any, bool, string) {
 	if effortGen <= r.committedEffortGen || modelGen < r.committedModelGen {
 		return "model_switch_superseded", map[string]any{
 			"request_id":       reqID,
@@ -94,6 +94,10 @@ func (r *ManagedProcess) tryCommitEffortLocked(reqID, confirmedModel, nextEffort
 	prevModel := r.model
 	if confirmedModel != "" && confirmedModel != r.model {
 		r.model = confirmedModel
+	}
+	if confirmedRoute != "" {
+		r.providerRoute = confirmedRoute
+	} else if confirmedModel != "" {
 		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
 			r.providerRoute = confirmedModel[:idx]
 		}
@@ -144,12 +148,10 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
-				if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel); resolved != "" {
+				if resolved, confirmedRoute, _ := resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel); resolved != "" {
 					actualModel = resolved
-					if mismatch {
-						if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
-							actualRoute = actualModel[:idx]
-						}
+					if confirmedRoute != "" {
+						actualRoute = confirmedRoute
 					}
 				}
 				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
@@ -163,7 +165,7 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 			ringbuf.Notify(ev, cbs)
 			return true
 		case "effort":
-			nextEffort, confirmedModel, unapplied := p.nextEffort, "", ""
+			nextEffort, confirmedModel, confirmedRoute, unapplied := p.nextEffort, "", "", ""
 			if p.opGen > r.committedEffortGen && p.modelGen >= r.committedModelGen && p.isACP {
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
@@ -172,9 +174,9 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 						unapplied = p.requestedEffort
 					}
 				}
-				confirmedModel, _ = resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel)
+				confirmedModel, confirmedRoute, _ = resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel)
 			}
-			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied, p.modelGen, p.opGen, true)
+			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, confirmedRoute, nextEffort, unapplied, p.modelGen, p.opGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)
 			r.mu.Unlock()
 			ringbuf.Notify(ev, cbs)
@@ -416,7 +418,7 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 	if commitModel {
 		evKind, evData, committed, activeVal = run.tryCommitModelLocked(reqID, prevModel, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen, false)
 	} else {
-		evKind, evData, committed, activeVal = run.tryCommitEffortLocked(reqID, effectiveModel, appliedEffort, unappliedEffort, modelGen, effortGen, false)
+		evKind, evData, committed, activeVal = run.tryCommitEffortLocked(reqID, effectiveModel, newRoute, appliedEffort, unappliedEffort, modelGen, effortGen, false)
 	}
 	curModel := run.model
 	curEffort := run.reasoningEffort

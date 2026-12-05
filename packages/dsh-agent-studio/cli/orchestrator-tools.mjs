@@ -2,7 +2,7 @@
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
-import { reconcileSessionDefault, recordExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
+import { reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
@@ -167,7 +167,9 @@ export async function switchSessionModel(principal, { session_id, backend, model
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
         const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
-        recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, expectedEpoch, {
+          backend: normBackend, model, reasoning_effort: reasoning_effort || undefined,
+        });
         store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
         return { mode: 'next_turn', reason, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
       }
@@ -198,7 +200,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     const appliedEffort = hasRunSnapshot ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
     const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
     const rawModelSeq = coordinator.runs instanceof Map ? (coordinator.runs.get(active.id)?.model_seq ?? 0) : 0;
-    recordExplicitSessionDefault(sessionDefaults, session_id, {
+    recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, expectedEpoch, {
       backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort,
       run_id: active.id, seq: Math.max(switched.seq ?? 0, rawModelSeq),
     });

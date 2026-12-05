@@ -244,21 +244,29 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 }
 
 // resolveConfirmedACPModel compares confirmed against catalog/effective ID, upstream ID, and selected route+"/"+upstream.
-func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel string) (string, bool) {
+// Returns (resolvedModel, confirmedRoute, mismatch). When confirmed is empty, returns ("", "", false) to preserve current state.
+func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel string) (string, string, bool) {
 	if confirmed == "" {
-		return "", false
+		return "", "", false
+	}
+	confirmedRoute := ""
+	if idx := strings.IndexByte(confirmed, '/'); idx > 0 {
+		confirmedRoute = confirmed[:idx]
 	}
 	qualified := ""
 	if route != "" && upstreamModel != "" && !strings.Contains(upstreamModel, "/") {
 		qualified = route + "/" + upstreamModel
 	}
 	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) || (qualified != "" && confirmed == qualified) {
-		if effectiveModel != "" {
-			return effectiveModel, false
+		if confirmedRoute == "" {
+			confirmedRoute = route
 		}
-		return confirmed, false
+		if effectiveModel != "" {
+			return effectiveModel, confirmedRoute, false
+		}
+		return confirmed, confirmedRoute, false
 	}
-	return confirmed, true
+	return confirmed, confirmedRoute, true
 }
 
 func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string, modelChanged bool) string {
@@ -275,14 +283,10 @@ func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string,
 }
 
 func (s *Supervisor) switchModelACP(
-	run *ManagedProcess,
-	p proto.AgentSwitchModelParams,
-	reqID, sessionID, modelConfigID string,
-	modelAdvertised bool,
+	run *ManagedProcess, p proto.AgentSwitchModelParams,
+	reqID, sessionID, modelConfigID string, modelAdvertised bool,
 	effortConfigID, prevModel, prevEffort, newRoute, upstreamModel, effectiveModel string,
-	modelChanged, effortUnknown bool,
-	modelGen, effortGen uint64,
-	wait time.Duration,
+	modelChanged, effortUnknown bool, modelGen, effortGen uint64, wait time.Duration,
 ) (proto.AgentSwitchModelResult, error) {
 	backend := run.backend
 	actualModel := effectiveModel
@@ -328,12 +332,12 @@ func (s *Supervisor) switchModelACP(
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
 		modelMismatch := false
-		if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, newRoute, upstreamModel, effectiveModel); mismatch {
+		if resolved, confirmedRoute, mismatch := resolveConfirmedACPModel(ack.currentModel, newRoute, upstreamModel, effectiveModel); resolved != "" {
 			actualModel = resolved
-			modelMismatch = true
-			if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
-				actualRoute = actualModel[:idx]
+			if confirmedRoute != "" {
+				actualRoute = confirmedRoute
 			}
+			modelMismatch = mismatch
 		}
 		if ack.hasConfigOpts {
 			run.mu.Lock()
@@ -426,12 +430,8 @@ func (s *Supervisor) switchModelACP(
 			unappliedEffort = p.ReasoningEffort
 		}
 	}
-	confirmedModel, p2Mismatch := resolveConfirmedACPModel(effAck.currentModel, actualRoute, upstreamModel, actualModel)
+	confirmedModel, confirmedRoute, p2Mismatch := resolveConfirmedACPModel(effAck.currentModel, actualRoute, upstreamModel, actualModel)
 	if p2Mismatch {
-		confirmedRoute := ""
-		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
-			confirmedRoute = confirmedModel[:idx]
-		}
 		run.mu.Lock()
 		run.modelSwitchGen++
 		nextMGen := run.modelSwitchGen
@@ -439,11 +439,11 @@ func (s *Supervisor) switchModelACP(
 		_, _ = commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, true, false, nextMGen, effGen)
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend confirmed active model %q instead of requested %q", confirmedModel, actualModel)
 	}
-	res, err := commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, "", appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
+	res, err := commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
 	if err != nil {
 		return proto.AgentSwitchModelResult{}, err
 	}
-	if _, activeMismatch := resolveConfirmedACPModel(res.Model, newRoute, upstreamModel, effectiveModel); activeMismatch {
+	if _, _, activeMismatch := resolveConfirmedACPModel(res.Model, newRoute, upstreamModel, effectiveModel); activeMismatch {
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend active model is %q instead of requested %q", res.Model, effectiveModel)
 	}
 	return res, nil
