@@ -184,7 +184,7 @@ func TestOmittedModelUsesBackendBindingsInContainer(t *testing.T) {
 	}
 	p := proto.AgentStartParams{ContainerID: "cid-bind", Workdir: "/workspace", Model: upstream, ReasoningEffort: effort, Prompt: "hi"}
 	argv := resolveArgv(p, proto.BackendClaudeCode)
-	cmd, err := buildCommand(context.Background(), p, proto.BackendClaudeCode, argv, managed, route, nil)
+	cmd, err := buildCommand(context.Background(), p, proto.BackendClaudeCode, argv, managed, route, upstream, nil, nil)
 	if err != nil {
 		t.Fatalf("buildCommand failed: %v", err)
 	}

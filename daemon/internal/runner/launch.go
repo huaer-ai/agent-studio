@@ -3,7 +3,6 @@ package runner
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,9 +42,16 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 		return args
 
 	case proto.BackendCodex:
-		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server`.
+		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server [-c model=...]`.
 		if p.Prompt == "" {
-			return []string{"codex", "app-server"}
+			args := []string{"codex", "app-server"}
+			if p.Model != "" {
+				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", p.ReasoningEffort))
+			}
+			return args
 		}
 		args := []string{"codex", "exec"}
 		if p.NativeSessionID != "" {
@@ -64,9 +70,22 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 		return args
 
 	case proto.BackendAgy:
-		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
 		if p.Prompt == "" {
-			return []string{"agy", "acp"}
+			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" {
+				return []string{"agy", "acp"}
+			}
+			args := []string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}
+			if p.Model != "" {
+				args = append(args, "--model", p.Model)
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "--effort", p.ReasoningEffort)
+			}
+			if p.NativeSessionID != "" {
+				args = append(args, "--conversation", p.NativeSessionID)
+			}
+			return args
 		}
 		args := []string{"agy", "--print", "--output-format", "stream-json"}
 		if p.Model != "" {
@@ -104,9 +123,9 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	}
 }
 
-func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute string, hostGW HostGatewayFunc) (*exec.Cmd, error) {
+func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
 	inContainer := p.ContainerID != ""
-	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, hostGW, p.Env)
+	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, upstreamModel, hostGW, p.Env)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +133,17 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 		merged[k] = v
 	}
 	if inContainer {
-		args := []string{"exec", "-i"}
+		args := make([]string, 0, 12+len(argv))
+		if dockerHost != nil {
+			host, hostErr := dockerHost(ctx)
+			if hostErr != nil {
+				return nil, hostErr
+			}
+			if host != "" {
+				args = append(args, "-H", host)
+			}
+		}
+		args = append(args, "exec", "-i")
 		if p.Workdir != "" {
 			args = append(args, "-w", p.Workdir)
 		}
@@ -156,7 +185,7 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 	return cmd, nil
 }
 
-func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
+func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
 	out := make(map[string]string)
 	if managedDir == "" {
 		return out, nil
@@ -188,15 +217,8 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 				}
 				applyModelRouteEnv(out, hostEntry, true)
 				if backend == proto.BackendOpencode {
-					if cfg, err := json.Marshal(map[string]any{
-						"provider": map[string]any{
-							selectedRoute: map[string]any{
-								"api":     hostEntry.API,
-								"options": map[string]any{"baseURL": hostEntry.BaseURL, "apiKey": hostEntry.PlaceholderAPIKey},
-							},
-						},
-					}); err == nil {
-						out["OPENCODE_CONFIG_CONTENT"] = string(cfg)
+					if cfg := buildOpencodeConfigJSON(selectedRoute, hostEntry, upstreamModel); cfg != "" {
+						out["OPENCODE_CONFIG_CONTENT"] = cfg
 					}
 				}
 			}
@@ -224,6 +246,13 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 	switch backend {
 	case proto.BackendOpencode:
 		out["OPENCODE_CONFIG"] = root + "/backends/opencode/opencode.json"
+		if selectedRoute != "" {
+			if entry, ok := models[selectedRoute]; ok {
+				if cfg := buildOpencodeConfigJSON(selectedRoute, entry, upstreamModel); cfg != "" {
+					out["OPENCODE_CONFIG_CONTENT"] = cfg
+				}
+			}
+		}
 	case proto.BackendClaudeCode:
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
 	}

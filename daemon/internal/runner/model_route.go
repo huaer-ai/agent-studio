@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,9 @@ import (
 
 // HostGatewayFunc returns a reachable daemon-private loopback base URL and auth token for bare-host runs.
 type HostGatewayFunc func() (baseURL, token string)
+
+// DockerHostFunc returns the pinned Docker engine endpoint shared with sandbox.Manager.
+type DockerHostFunc func(context.Context) (string, error)
 
 type managedBackendBinding struct {
 	Provider        string `json:"provider"`
@@ -202,4 +206,84 @@ func applyModelRouteEnv(out map[string]string, entry managedModelEntry, overwrit
 			out["GEMINI_API_KEY"] = key
 		}
 	}
+}
+
+func opencodeNPMAdapter(api string) string {
+	switch api {
+	case "anthropic-messages":
+		return "@ai-sdk/anthropic"
+	case "openai-responses":
+		return "@ai-sdk/openai"
+	case "google-generative-ai":
+		return "@ai-sdk/google"
+	default:
+		return "@ai-sdk/openai-compatible"
+	}
+}
+
+// buildOpencodeConfigJSON builds a self-contained OpenCode custom-provider config (npm adapter + options + models catalog + default model)
+// so both `opencode run` and no-prompt `opencode acp` resolve Profile-defined custom aliases without pre-installed host config.
+func buildOpencodeConfigJSON(route string, entry managedModelEntry, upstreamModel string) string {
+	key := entry.PlaceholderAPIKey
+	if key == "" {
+		key = "agent-studio-egress-managed"
+	}
+	modelsMap := make(map[string]any, len(entry.Models)+1)
+	for _, item := range entry.Models {
+		switch v := item.(type) {
+		case string:
+			if v != "" {
+				modelsMap[v] = map[string]any{"name": v}
+			}
+		case map[string]any:
+			id, _ := v["id"].(string)
+			if id == "" {
+				continue
+			}
+			name, _ := v["name"].(string)
+			if name == "" {
+				name = id
+			}
+			mObj := map[string]any{"name": name}
+			if cw, ok := v["contextWindow"]; ok {
+				outLim := v["maxTokens"]
+				if outLim == nil {
+					outLim = 8192
+				}
+				mObj["limit"] = map[string]any{"context": cw, "output": outLim}
+			}
+			modelsMap[id] = mObj
+		}
+	}
+	bare := strings.TrimPrefix(upstreamModel, route+"/")
+	if bare != "" && bare != upstreamModel {
+		if _, exists := modelsMap[bare]; !exists {
+			modelsMap[bare] = map[string]any{"name": bare}
+		}
+	} else if bare != "" && !strings.Contains(bare, "/") {
+		if _, exists := modelsMap[bare]; !exists {
+			modelsMap[bare] = map[string]any{"name": bare}
+		}
+	}
+	prov := map[string]any{
+		"npm":  opencodeNPMAdapter(entry.API),
+		"name": route,
+		"options": map[string]any{
+			"baseURL": entry.BaseURL,
+			"apiKey":  key,
+		},
+		"models": modelsMap,
+	}
+	doc := map[string]any{
+		"$schema":  "https://opencode.ai/config.json",
+		"provider": map[string]any{route: prov},
+	}
+	if bare != "" {
+		doc["model"] = route + "/" + bare
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }

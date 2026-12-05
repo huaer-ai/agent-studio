@@ -148,7 +148,28 @@ export async function switchSessionModel(principal, { session_id, backend, model
     try {
       switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
     } catch (err) {
-      if (String(err?.message ?? '').includes('provider-switch-requires-restart')) {
+      const msg = String(err?.message ?? '');
+      if (msg.includes('model-switch-next-turn-only')) {
+        sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        store.audit(principal, 'session.switch_model', session_id, 'next_turn', {
+          run_id: active.id,
+          reason: 'non_interactive_run',
+          backend: normBackend,
+          model,
+          reasoning_effort: reasoning_effort || undefined,
+        });
+        return {
+          mode: 'next_turn',
+          reason: 'non_interactive_run',
+          session_id,
+          run_id: active.id,
+          previous_model: active.model,
+          backend: normBackend,
+          model,
+          reasoning_effort: reasoning_effort || undefined,
+        };
+      }
+      if (msg.includes('provider-switch-requires-restart')) {
         store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
           run_id: active.id,
           reason: 'provider_changed',

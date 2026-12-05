@@ -44,12 +44,19 @@ type procEntry struct {
 
 // Manager tracks active short-lived host data-plane processes (Git, rg, tools).
 type Manager struct {
-	mu    sync.Mutex
-	procs map[string]*procEntry
+	mu         sync.Mutex
+	procs      map[string]*procEntry
+	dockerHost func(context.Context) (string, error)
 }
 
 func NewManager() *Manager {
 	return &Manager{procs: make(map[string]*procEntry)}
+}
+
+// WithDockerHost pins `docker exec` to the same Docker engine endpoint resolved by sandbox.Manager.
+func (m *Manager) WithDockerHost(fn func(context.Context) (string, error)) *Manager {
+	m.dockerHost = fn
+	return m
 }
 
 // Which resolves an executable on the host PATH (or explicit override PATH in env).
@@ -98,14 +105,23 @@ func buildEnv(overrides map[string]*string) []string {
 	return out
 }
 
-// Start spawns a process and streams stdout/stderr/exit notifications via emit.
-func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
+// BuildCommand builds the exec.Cmd for a host or sandbox container process (exported for cross-package engine tests).
+func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
 	if p.ID == "" || len(p.Argv) == 0 {
-		return 0, errors.New("id and argv are required")
+		return nil, errors.New("id and argv are required")
 	}
-	var cmd *exec.Cmd
 	if p.ContainerID != "" {
-		args := []string{"exec", "-i"}
+		args := make([]string, 0, 8+len(p.Argv))
+		if m.dockerHost != nil {
+			host, err := m.dockerHost(context.Background())
+			if err != nil {
+				return nil, err
+			}
+			if host != "" {
+				args = append(args, "-H", host)
+			}
+		}
+		args = append(args, "exec", "-i")
 		if p.Cwd != "" {
 			args = append(args, "-w", p.Cwd)
 		}
@@ -116,15 +132,23 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 		}
 		args = append(args, p.ContainerID)
 		args = append(args, p.Argv...)
-		cmd = exec.Command("docker", args...)
-	} else {
-		cmd = exec.Command(p.Argv[0], p.Argv[1:]...)
-		if p.Cwd != "" {
-			cmd.Dir = p.Cwd
-		}
-		if p.Env != nil {
-			cmd.Env = buildEnv(p.Env)
-		}
+		return exec.Command("docker", args...), nil
+	}
+	cmd := exec.Command(p.Argv[0], p.Argv[1:]...)
+	if p.Cwd != "" {
+		cmd.Dir = p.Cwd
+	}
+	if p.Env != nil {
+		cmd.Env = buildEnv(p.Env)
+	}
+	return cmd, nil
+}
+
+// Start spawns a process and streams stdout/stderr/exit notifications via emit.
+func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
+	cmd, err := m.BuildCommand(p)
+	if err != nil {
+		return 0, err
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

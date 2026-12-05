@@ -128,16 +128,65 @@ func (s *Syncer) writeCodexConfig(path string, m Manifest) error {
 	return writeFileAtomic(path, []byte(b.String()))
 }
 
+func opencodeNPMAdapter(api string) string {
+	switch api {
+	case "anthropic-messages":
+		return "@ai-sdk/anthropic"
+	case "openai-responses":
+		return "@ai-sdk/openai"
+	case "google-generative-ai":
+		return "@ai-sdk/google"
+	default:
+		return "@ai-sdk/openai-compatible"
+	}
+}
+
+func opencodeModelsCatalog(models []any) map[string]any {
+	out := make(map[string]any, len(models))
+	for _, item := range models {
+		switch v := item.(type) {
+		case string:
+			if v != "" {
+				out[v] = map[string]any{"name": v}
+			}
+		case map[string]any:
+			id, _ := v["id"].(string)
+			if id == "" {
+				continue
+			}
+			name, _ := v["name"].(string)
+			if name == "" {
+				name = id
+			}
+			entry := map[string]any{"name": name}
+			if cw, ok := v["contextWindow"]; ok {
+				outLim := v["maxTokens"]
+				if outLim == nil {
+					outLim = 8192
+				}
+				entry["limit"] = map[string]any{"context": cw, "output": outLim}
+			}
+			out[id] = entry
+		}
+	}
+	return out
+}
+
 func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 	providers := make(map[string]any, len(m.Models))
 	for name, route := range m.Models {
-		providers[name] = map[string]any{
-			"api": route.API,
+		prov := map[string]any{
+			"npm":  opencodeNPMAdapter(route.API),
+			"name": name,
 			"options": map[string]any{
 				"baseURL": route.BaseURL,
 				"apiKey":  placeholderKey,
 			},
 		}
+		if catalog := opencodeModelsCatalog(route.Models); len(catalog) > 0 {
+			prov["models"] = catalog
+		}
+		providers[name] = prov
 	}
 	plugins := make([]string, 0)
 	for _, pl := range pluginsForBackend(m.Plugins, "opencode") {
@@ -152,6 +201,13 @@ func (s *Syncer) writeOpencodeConfig(path string, m Manifest) error {
 		"provider": providers,
 		"mcp":      mcpForBackend(m.MCPServers, "opencode"),
 		"plugin":   plugins,
+	}
+	if b, ok := m.BackendBindings["opencode"]; ok && b.Provider != "" && b.Model != "" {
+		if strings.HasPrefix(b.Model, b.Provider+"/") {
+			doc["model"] = b.Model
+		} else {
+			doc["model"] = b.Provider + "/" + b.Model
+		}
 	}
 	return writeJSONAtomic(path, doc)
 }

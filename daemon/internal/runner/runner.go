@@ -27,6 +27,8 @@ type ManagedProcess struct {
 	model             string
 	providerRoute     string
 	inContainer       bool
+	oneShot           bool
+	stdinClosed       bool
 	reasoningEffort   string
 	nativeSessionID   string
 	pendingApprovalID string
@@ -63,6 +65,7 @@ type Supervisor struct {
 	runs        map[string]*ManagedProcess
 	managedDir  string
 	hostGateway HostGatewayFunc
+	dockerHost  DockerHostFunc
 }
 
 // NewSupervisor creates a process supervisor.
@@ -80,6 +83,32 @@ func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
 func (s *Supervisor) WithHostGateway(fn HostGatewayFunc) *Supervisor {
 	s.hostGateway = fn
 	return s
+}
+
+// WithDockerHost pins container `docker exec` runs to the same Docker engine endpoint as sandbox.Manager.
+func (s *Supervisor) WithDockerHost(fn DockerHostFunc) *Supervisor {
+	s.dockerHost = fn
+	return s
+}
+
+// BuildCommand constructs the exact exec.Cmd that Start will execute (shared for cross-package engine tests).
+func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams) (*exec.Cmd, error) {
+	if !proto.ValidBackend(p.Backend) {
+		return nil, fmt.Errorf("unsupported backend: %s", p.Backend)
+	}
+	backend := proto.NormalizeBackend(p.Backend)
+	selectedRoute, upstreamModel, _, effectiveEffort, err := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
+	if err != nil {
+		return nil, err
+	}
+	launchParams := p
+	launchParams.Model = upstreamModel
+	launchParams.ReasoningEffort = effectiveEffort
+	argv := resolveArgv(launchParams, backend)
+	if len(argv) == 0 {
+		return nil, errors.New("empty command argv")
+	}
+	return buildCommand(ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
 }
 
 // Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
@@ -117,7 +146,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, cmdErr := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, s.hostGateway)
+	cmd, cmdErr := buildCommand(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
 	if cmdErr != nil {
 		cancel()
 		s.mu.Unlock()
@@ -142,6 +171,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		return proto.AgentRunSummary{}, err
 	}
 
+	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
 	run := &ManagedProcess{
 		id:              p.RunID,
 		envID:           p.EnvID,
@@ -150,6 +180,8 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		model:           effectiveModel,
 		providerRoute:   boundRoute,
 		inContainer:     inContainer,
+		oneShot:         promptInArgv,
+		stdinClosed:     promptInArgv,
 		reasoningEffort: effectiveEffort,
 		nativeSessionID: p.NativeSessionID,
 		buf:             ringbuf.New(p.RunID, 2048),
@@ -173,7 +205,6 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		"model":   effectiveModel,
 		"pid":     run.pid,
 	})
-	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && backend != proto.BackendDsh
 	if promptInArgv {
 		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.
 		_ = stdin.Close()
@@ -228,13 +259,18 @@ func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult
 	if run.status.IsTerminal() {
 		return proto.AgentInputResult{}, errors.New("run-already-exited")
 	}
+	if run.stdinClosed || run.stdin == nil {
+		return proto.AgentInputResult{}, errors.New("stdin-closed")
+	}
 	if p.Text != "" {
 		if _, err := io.WriteString(run.stdin, p.Text); err != nil {
+			run.stdinClosed = true
 			return proto.AgentInputResult{}, err
 		}
 	}
 	if p.EOF {
 		_ = run.stdin.Close()
+		run.stdinClosed = true
 	}
 	return proto.AgentInputResult{RunID: p.RunID, Accepted: true}, nil
 }
@@ -302,6 +338,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	}
 	prevModel := run.model
 	backend := run.backend
+	if run.oneShot || run.stdinClosed || run.stdin == nil {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-next-turn-only: active %s run is non-interactive (stdin closed); switch applies on next turn or fork", backend)
+	}
 	newRoute, upstreamModel, effectiveModel, _, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if routeErr != nil {
 		run.mu.Unlock()
@@ -316,26 +356,34 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if effectiveModel == "" {
 		effectiveModel = p.Model
 	}
-	run.model = effectiveModel
+	nextEffort := run.reasoningEffort
 	if p.ReasoningEffort != "" {
-		run.reasoningEffort = p.ReasoningEffort
+		nextEffort = p.ReasoningEffort
 	}
-	effort := run.reasoningEffort
-	ctrl := formatSwitchModelPayload(backend, upstreamModel, effort)
-	_, _ = run.stdin.Write(append(ctrl, '\n'))
+	ctrl := formatSwitchModelPayload(backend, upstreamModel, nextEffort)
+	if _, err := run.stdin.Write(append(ctrl, '\n')); err != nil {
+		run.stdinClosed = true
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-write-failed: %w", err)
+	}
+	run.model = effectiveModel
+	run.reasoningEffort = nextEffort
+	if newRoute != "" {
+		run.providerRoute = newRoute
+	}
 	run.mu.Unlock()
 
 	ev := run.buf.Append("model_switched", map[string]any{
 		"backend":          string(backend),
 		"previous_model":   prevModel,
 		"model":            effectiveModel,
-		"reasoning_effort": effort,
+		"reasoning_effort": nextEffort,
 	})
 	return proto.AgentSwitchModelResult{
 		RunID:           p.RunID,
 		Backend:         backend,
 		Model:           effectiveModel,
-		ReasoningEffort: effort,
+		ReasoningEffort: nextEffort,
 		Seq:             ev.Seq,
 	}, nil
 }

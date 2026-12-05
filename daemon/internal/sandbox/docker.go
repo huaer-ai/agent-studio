@@ -96,6 +96,12 @@ func (m *Manager) resolveDockerHost(ctx context.Context) (string, error) {
 	return ep, nil
 }
 
+// DockerHost returns the pinned Docker engine endpoint shared across sandbox lifecycle,
+// runner `docker exec`, and hostexec `docker exec` so mid-lifetime context switches cannot split engines.
+func (m *Manager) DockerHost(ctx context.Context) (string, error) {
+	return m.resolveDockerHost(ctx)
+}
+
 func (m *Manager) dockerArgs(host, cfgDir string, subcmd ...string) []string {
 	prefix := make([]string, 0, 4+len(subcmd))
 	if host != "" {
@@ -265,8 +271,7 @@ func writeEphemeralDockerConfig(auth *proto.RegistryAuth) (string, func(), error
 	auths := map[string]map[string]string{
 		server: {"auth": encoded},
 	}
-	lower := strings.ToLower(server)
-	if lower == "registry-1.docker.io" || lower == "docker.io" || lower == "index.docker.io" {
+	if server == "registry-1.docker.io" || server == "docker.io" || server == "index.docker.io" {
 		auths["https://index.docker.io/v1/"] = map[string]string{"auth": encoded}
 	}
 	raw, err := json.Marshal(map[string]any{"auths": auths})

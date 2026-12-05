@@ -112,6 +112,35 @@ describe('ProfileService.resolveRegistryAuth registry host binding', () => {
     }
   });
 
+  it('preserves mixed-case explicit Hub domain (Docker.IO) as exact Docker CLI authKey while matching Hub origin', async () => {
+    const fx = makeFixture({ AGENT_STUDIO_HUB: 'hubuser:hubpass' });
+    try {
+      const prof = fx.profiles.create(fx.store.principal, {
+        name: 'hub-profile',
+        content: {
+          sandbox_spec: {
+            image: 'docker.io/team/base:v1',
+            registry_credential_ref: 'AGENT_STUDIO_HUB',
+          },
+        },
+      });
+      await fx.profiles.assign(fx.store.principal, fx.hostId, prof.profile_id);
+
+      // Exact lowercase docker.io -> Hub default key registry-1.docker.io.
+      const lower = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'docker.io/team/private:v1');
+      assert.deepEqual(lower, { server: 'registry-1.docker.io', username: 'hubuser', password: 'hubpass' });
+
+      // Mixed-case explicit Hub domains pass same-origin check AND keep verbatim lookup key per Docker CLI.
+      const mixed = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'Docker.IO/team/private:v1');
+      assert.deepEqual(mixed, { server: 'Docker.IO', username: 'hubuser', password: 'hubpass' });
+
+      const upperIndex = await fx.profiles.resolveRegistryAuth(fx.store.principal, fx.hostId, 'INDEX.DOCKER.IO/team/private:v1');
+      assert.deepEqual(upperIndex, { server: 'INDEX.DOCKER.IO', username: 'hubuser', password: 'hubpass' });
+    } finally {
+      fx.cleanup();
+    }
+  });
+
   it('honors explicit registry_server port binding and rejects unbound registry_credential_ref', async () => {
     const fx = makeFixture({ AGENT_STUDIO_REG_PORT: 'ci:port-pass' });
     try {

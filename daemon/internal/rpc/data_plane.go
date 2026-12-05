@@ -25,7 +25,11 @@ func (s *Server) execManager() *hostexec.Manager {
 	s.initMu.Lock()
 	defer s.initMu.Unlock()
 	if s.Exec == nil {
-		s.Exec = hostexec.NewManager()
+		mgr := hostexec.NewManager()
+		if s.Sandbox != nil {
+			mgr.WithDockerHost(s.Sandbox.DockerHost)
+		}
+		s.Exec = mgr
 	}
 	return s.Exec
 }

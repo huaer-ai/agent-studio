@@ -19,11 +19,13 @@ function makeFixture() {
   store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,docker_ready,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,1,?,?)`).run(hostId, store.principal, 'box-ws', 'ssh', 'box-ws', '[]', HostState.ready, 1, at, at);
 
+  let openEnvCalls = 0;
   const hosts = {
     environments: new Map(),
     onEvent: () => () => {},
     get: () => ({ host_id: hostId, state: HostState.ready, generation: 1, docker_ready: true }),
     async openEnvironment(_principal, { root, key }) {
+      openEnvCalls += 1;
       const env = {
         key,
         generation: 1,
@@ -42,7 +44,10 @@ function makeFixture() {
   };
 
   let createdCount = 0;
+  let createErrorAfterSpawn = null;
+  let listError = null;
   let removeError = null;
+  let removeHook = null;
   const removedContainers = [];
   const liveContainers = new Map();
   const daemonClient = {
@@ -50,6 +55,7 @@ function makeFixture() {
       createdCount += 1;
       const cid = `cid-${createdCount}`;
       liveContainers.set(params.env_id, { env_id: params.env_id, container_id: cid, running: true });
+      if (createErrorAfterSpawn) throw createErrorAfterSpawn;
       return { container_id: cid };
     },
     async inspectSandbox(cid) {
@@ -57,10 +63,12 @@ function makeFixture() {
       return { exists, running: exists };
     },
     async listSandboxes() {
+      if (listError) throw listError;
       return { containers: [...liveContainers.values()] };
     },
     async attachActiveRuns() {},
     async removeSandbox(cid) {
+      if (removeHook) return removeHook(cid);
       if (removeError) throw removeError;
       removedContainers.push(cid);
       for (const [envId, entry] of liveContainers) {
@@ -85,29 +93,39 @@ function makeFixture() {
     },
   };
 
+  const anchorsRoot = join(dir, 'anchors');
   const workspaces = new WorkspaceProvider({
     store,
     hosts,
     router,
     registry,
-    anchorsRoot: join(dir, 'anchors'),
+    anchorsRoot,
     profiles,
     daemons,
   });
 
   return {
+    dir,
+    anchorsRoot,
     store,
+    hosts,
     router,
     profiles,
+    registry,
+    daemons,
     workspaces,
     hostId,
     liveContainers,
     removedContainers,
     deletedRegistryIds,
+    getOpenEnvCalls: () => openEnvCalls,
     getCreatedCount: () => createdCount,
     getRegistryCreateCount: () => registryCreateCount,
     setFailDelete: v => { failDelete = v; },
+    setCreateErrorAfterSpawn: err => { createErrorAfterSpawn = err; },
+    setListError: err => { listError = err; },
     setRemoveError: err => { removeError = err; },
+    setRemoveHook: fn => { removeHook = fn; },
     async cleanup() {
       await workspaces.dispose();
       store.close();
@@ -154,16 +172,19 @@ describe('WorkspaceProvider regression guards', () => {
       assert.equal(ws.state, EnvironmentState.ready);
       assert.equal(ws.container_id, 'cid-1');
 
-      // Simulate dsh registry failure: removeSandbox MUST NOT be called, workspace remains ready and retryable.
+      // Simulate dsh registry failure: removeSandbox MUST NOT be called, pending-removal intent + dsh_workspace_id stay persisted & retryable.
       fx.setFailDelete(true);
       await assert.rejects(
         () => fx.workspaces.remove(fx.store.principal, ws.workspace_id),
         /dsh registry persistence failed/,
       );
       assert.deepEqual(fx.removedContainers, []);
-      const stillReady = fx.workspaces.get(fx.store.principal, ws.workspace_id);
-      assert.equal(stillReady.state, EnvironmentState.ready);
-      assert.equal(stillReady.dsh_workspace_id, ws.dsh_workspace_id);
+      const pending = fx.store.db.prepare('SELECT state, error_code, dsh_workspace_id, tombstone FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+      assert.equal(pending.state, EnvironmentState.unknown);
+      assert.equal(pending.error_code, 'remove-result-unknown');
+      assert.equal(pending.dsh_workspace_id, ws.dsh_workspace_id);
+      assert.equal(pending.tombstone, 0);
+      assert.equal(fx.router.workspaces.get(ws.anchor_path)?.unavailable, 'remove-result-unknown');
 
       // Once registry recovers, retry removes registry entry then destroys container and writes tombstone.
       fx.setFailDelete(false);
@@ -263,6 +284,105 @@ describe('WorkspaceProvider regression guards', () => {
       row = fx.store.db.prepare('SELECT state, tombstone FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
       assert.equal(row.state, EnvironmentState.removed);
       assert.equal(row.tombstone, 1);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('discovers and removes orphan container by env_id label when unknown sandbox has container_id=NULL (E8/F4/E12)', async () => {
+    const fx = makeFixture();
+    try {
+      // Simulate lost createSandbox response: container cid-1 exists on host, central DB has unknown + container_id=NULL.
+      fx.setCreateErrorAfterSpawn(new StudioError('daemon-timeout', 'create response lost'));
+      await assert.rejects(
+        () => fx.workspaces.create(fx.store.principal, {
+          host_id: fx.hostId,
+          root: '/srv/repo-lost-cid',
+          name: 'lost-cid',
+          kind: EnvironmentKind.sandbox,
+        }),
+        err => err.code === 'daemon-timeout',
+      );
+      const created = fx.store.db.prepare('SELECT workspace_id, state, container_id FROM workspaces WHERE name=?').get('lost-cid');
+      assert.equal(created.state, EnvironmentState.unknown);
+      assert.equal(created.container_id, null);
+      assert.equal(fx.liveContainers.size, 1);
+
+      // 1. If host is unreachable during remove(), MUST stay pending (never tombstone while container may exist).
+      fx.setListError(new StudioError('daemon-unreachable', 'host offline'));
+      await assert.rejects(
+        () => fx.workspaces.remove(fx.store.principal, created.workspace_id),
+        err => err.code === 'environment-result-unknown',
+      );
+      let row = fx.store.db.prepare('SELECT state, tombstone, error_code FROM workspaces WHERE workspace_id=?').get(created.workspace_id);
+      assert.equal(row.state, EnvironmentState.unknown);
+      assert.equal(row.error_code, 'remove-result-unknown');
+      assert.equal(row.tombstone, 0);
+      assert.equal(fx.liveContainers.size, 1);
+
+      // 2. Once host is reachable, remove() discovers cid-1 via env_id label, calls removeSandbox('cid-1'), THEN tombstones.
+      fx.setListError(null);
+      await fx.workspaces.remove(fx.store.principal, created.workspace_id);
+      assert.deepEqual(fx.removedContainers, ['cid-1']);
+      assert.equal(fx.liveContainers.size, 0);
+      row = fx.store.db.prepare('SELECT state, tombstone, container_id FROM workspaces WHERE workspace_id=?').get(created.workspace_id);
+      assert.equal(row.state, EnvironmentState.removed);
+      assert.equal(row.tombstone, 1);
+      assert.equal(row.container_id, 'cid-1');
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('persists deletion intent before removeSandbox returns so a mid-RPC central restart never reconnects or revives (E8/F4)', async () => {
+    const fx = makeFixture();
+    try {
+      const ws = await fx.workspaces.create(fx.store.principal, {
+        host_id: fx.hostId,
+        root: '/srv/repo-hang',
+        name: 'mid-rpc-restart',
+        kind: EnvironmentKind.sandbox,
+      });
+      const openCallsBefore = fx.getOpenEnvCalls();
+      const regCreatesBefore = fx.getRegistryCreateCount();
+
+      // Hang removeSandbox forever (simulating central crash/restart before catch block ever executes).
+      let removeStarted;
+      const startedPromise = new Promise(resolve => { removeStarted = resolve; });
+      fx.setRemoveHook(() => {
+        removeStarted();
+        return new Promise(() => {});
+      });
+      // Kick off remove without awaiting (the in-flight promise simulates a process killed mid-RPC).
+      void fx.workspaces.remove(fx.store.principal, ws.workspace_id);
+      await startedPromise;
+
+      // Simulate central process restart: brand-new WorkspaceProvider + fresh SessionRouter over the SAME SQLite store.
+      const restartedRouter = new SessionRouter();
+      const restartedWP = new WorkspaceProvider({
+        store: fx.store,
+        hosts: fx.hosts,
+        router: restartedRouter,
+        registry: fx.registry,
+        anchorsRoot: fx.anchorsRoot,
+        profiles: fx.profiles,
+        daemons: fx.daemons,
+      });
+      try {
+        const rec = await restartedWP.reconcile();
+        await rec.settled;
+        assert.equal(rec.workspaces, 0, 'deleting workspace must NOT be queued for reconnect after restart');
+        assert.equal(fx.getOpenEnvCalls(), openCallsBefore, 'must NOT openEnvironment on deleting workspace');
+        assert.equal(fx.getRegistryCreateCount(), regCreatesBefore, 'must NOT re-register deleting workspace');
+        const row = fx.store.db.prepare('SELECT state, error_code, tombstone, dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(ws.workspace_id);
+        assert.equal(row.state, EnvironmentState.unknown);
+        assert.equal(row.error_code, 'remove-result-unknown');
+        assert.equal(row.tombstone, 0);
+        assert.equal(row.dsh_workspace_id, null);
+        assert.equal(restartedRouter.workspaces.get(ws.anchor_path)?.unavailable, 'remove-result-unknown');
+      } finally {
+        await restartedWP.dispose();
+      }
     } finally {
       await fx.cleanup();
     }

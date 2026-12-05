@@ -32,7 +32,7 @@ export function parseRegistryServer(rawServer) {
   const host = noScheme.split('/')[0] ?? '';
   if (!host || !validDomain(host)) return null;
   const canonical = normalizeCanonicalHost(host);
-  const authKey = HUB_DOMAINS.has(host.toLowerCase()) ? 'registry-1.docker.io' : host;
+  const authKey = HUB_DOMAINS.has(host) ? 'registry-1.docker.io' : host;
   return { canonical, authKey };
 }
 
@@ -75,6 +75,8 @@ export function parseImageRegistry(imageRef) {
   }
   if (!validDomain(first)) return null;
   const canonical = normalizeCanonicalHost(first);
-  const authKey = HUB_DOMAINS.has(first.toLowerCase()) ? 'registry-1.docker.io' : first;
+  // Docker CLI maps exact lowercase docker.io/index.docker.io/registry-1.docker.io to the Hub auth key,
+  // while mixed-case explicit Hub spellings (e.g. Docker.IO) are looked up verbatim by raw domain.
+  const authKey = HUB_DOMAINS.has(first) ? 'registry-1.docker.io' : first;
   return { canonical, authKey };
 }

@@ -161,4 +161,35 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(sessionDefaults.size, 0);
     assert.equal(audits[0]?.outcome, 'fork_required');
   });
+
+  it('switchSessionModel returns next_turn (never fake switched) when daemon reports one-shot closed stdin', async () => {
+    const audits = [];
+    const sessionDefaults = new Map();
+    const res = await switchSessionModel(
+      'owner-1',
+      { session_id: 'sess-oneshot', backend: AgentBackend.claudeCode, model: 'a/claude-sonnet-4-6' },
+      {
+        coordinator: {
+          activeForSession: () => ({ id: 'run-os', backend: AgentBackend.claudeCode, model: 'a/claude-haiku-4-5' }),
+          applyModelSwitch: async () => {
+            throw new Error('model-switch-next-turn-only: active claude-code run is non-interactive (stdin closed)');
+          },
+        },
+        store: { audit: (_p, _a, _r, outcome, details) => audits.push({ outcome, details }) },
+        profileForSession: () => ({
+          model_config: {
+            providers: {
+              a: { api: 'anthropic-messages', baseURL: 'https://a.example/v1', models: ['claude-haiku-4-5', 'claude-sonnet-4-6'] },
+            },
+          },
+        }),
+        sessionDefaults,
+      },
+    );
+    assert.equal(res.mode, 'next_turn');
+    assert.equal(res.reason, 'non_interactive_run');
+    assert.equal(res.previous_model, 'a/claude-haiku-4-5');
+    assert.equal(sessionDefaults.get('sess-oneshot')?.model, 'a/claude-sonnet-4-6');
+    assert.equal(audits[0]?.outcome, 'next_turn');
+  });
 });

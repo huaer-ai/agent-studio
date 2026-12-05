@@ -175,7 +175,7 @@ func TestRunnerParsesRealClaudeCodexOpencodeStreamJSONAndManagedEnv(t *testing.T
 	_ = os.WriteFile(filepath.Join(managed, "gitconfig"), []byte("[url \"http://127.0.0.1:18080/_git/github.com/\"]\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(managed, "models.json"), []byte(`{"anthropic":{"api":"anthropic-messages","baseURL":"http://127.0.0.1:18080/_llm/anthropic","placeholderApiKey":"agent-studio-egress-managed"}}`), 0o644)
 
-	env, err := managedEnvForBackend(managed, proto.BackendClaudeCode, true, "", nil, nil)
+	env, err := managedEnvForBackend(managed, proto.BackendClaudeCode, true, "", "", nil, nil)
 	if err != nil || env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:18080/_llm/anthropic" || env["GIT_CONFIG_GLOBAL"] != "/etc/agent-studio/managed/gitconfig" {
 		t.Fatalf("unexpected container managed env: %+v err=%v", env, err)
 	}
@@ -255,7 +255,7 @@ func TestRunnerRoutesSelectedProviderAndStripsRoutePrefix(t *testing.T) {
 	}
 	p := proto.AgentStartParams{ContainerID: "cid-1", Workdir: "/workspace", Model: upstream, Prompt: "hello"}
 	argv := resolveArgv(p, proto.BackendClaudeCode)
-	cmd, err := buildCommand(context.Background(), p, proto.BackendClaudeCode, argv, managed, route, nil)
+	cmd, err := buildCommand(context.Background(), p, proto.BackendClaudeCode, argv, managed, route, upstream, nil, nil)
 	if err != nil {
 		t.Fatalf("buildCommand failed: %v", err)
 	}
@@ -272,7 +272,7 @@ func TestRunnerRoutesSelectedProviderAndStripsRoutePrefix(t *testing.T) {
 	if err != nil || oRoute != "oz" || oUpstream != "gpt-5.4" {
 		t.Fatalf("expected route=oz upstream=gpt-5.4, got route=%q upstream=%q err=%v", oRoute, oUpstream, err)
 	}
-	oEnv, err := managedEnvForBackend(managed, proto.BackendCodex, true, oRoute, nil, nil)
+	oEnv, err := managedEnvForBackend(managed, proto.BackendCodex, true, oRoute, oUpstream, nil, nil)
 	if err != nil || oEnv["OPENAI_BASE_URL"] != "http://127.0.0.1:18080/_llm/oz" || oEnv["OPENAI_API_KEY"] != "key-oz" {
 		t.Fatalf("expected codex to route to oz, got: %+v err=%v", oEnv, err)
 	}
