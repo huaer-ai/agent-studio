@@ -395,6 +395,26 @@ describe('F5 remove/dispatch mutual exclusion & I11 SSH daemon persistence/read-
         // 2c. STOPPED (stale socket connection refused) still rejects probeOnly with daemon-not-running!
         writeFileSync(modeFile, 'refused', 'utf8');
         await assert.rejects(() => connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { probeOnly: true }), err => err.code === 'daemon-not-running');
+
+        // 2d. Finding 3 (review #6201788569): read-only connect succeeds even with stateDir=0300 (non-listable) OR pidfile=000 (unreadable), while stateDir=000 still fails closed!
+        writeFileSync(modeFile, 'alive', 'utf8');
+        const pidFile = join(stateDir, 'daemon.pid');
+        writeFileSync(pidFile, `${process.pid}\n`, 'utf8');
+        try {
+          chmodSync(stateDir, 0o300);
+          const c300 = await connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { probeOnly: true });
+          c300.close();
+          chmodSync(stateDir, 0o700);
+          chmodSync(pidFile, 0o000);
+          const cPid0 = await connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { probeOnly: true });
+          cPid0.close();
+          chmodSync(pidFile, 0o600);
+          chmodSync(stateDir, 0o000);
+          await assert.rejects(() => connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { allowUpgrade: false }), err => err.code === 'daemon-state-unknown');
+        } finally {
+          chmodSync(stateDir, 0o700);
+          chmodSync(pidFile, 0o600);
+        }
       } finally {
         sockSrv.close();
       }

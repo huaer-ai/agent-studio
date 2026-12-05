@@ -273,4 +273,96 @@ describe('DshLlmBridgeAdapter next-turn effort fidelity & out-of-order live seq 
     assert.deepEqual(texts, ['first', '-mid-', 'end'], 'merged live+truncated replay must emit seq=2,3,2049 in strict order before finish');
     assert.equal(chunks.at(-1)?.type, 'finish');
   });
+
+  it('scopes seq monotonicity per run_id, preserves newer run watcher on overlapping unknown RPCs, and reconciles attach-only replay (review #6201788569 Findings 1 & 2)', async () => {
+    const listeners = new Set();
+    const dispatches = [];
+    let switchHandler = async () => { throw new Error('model-switch-result-unknown: timeout'); };
+    let attachEventsByRun = new Map();
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent(params) {
+        dispatches.push(params);
+        return { run_id: params.run_id, backend: params.backend, model: params.model || 'oaic/a', reasoning_effort: params.reasoning_effort || '', last_seq: 1 };
+      },
+      async attachAgent(run_id) {
+        const events = attachEventsByRun.get(run_id) ?? [];
+        return { run_id, events };
+      },
+      async switchModel(args) { return switchHandler(args); },
+    };
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }) });
+    const sessionDefaults = new Map();
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner-1', sessionDefaults, resolveSessionEnv: () => ({ environment_id: 'ws-1' }) });
+    const runNextTurn = async (sessionId, fallbackModel = 'oaic/a') => {
+      const idx = dispatches.length;
+      const done = (async () => {
+        for await (const _c of bridge.stream({ provider: 'studio:opencode', sessionId, model: fallbackModel, messages: [{ role: 'user', content: 'next' }] })) { /* drain */ }
+      })();
+      while (dispatches.length <= idx) await new Promise(r => setTimeout(r, 5));
+      const d = dispatches[idx];
+      for (const fn of listeners) fn({ run_id: d.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+      await done;
+      return d;
+    };
+
+    // 1a. Run 1 switches to B at seq=40 and exits; Run 2 gets unknown for C, then confirms C at seq=3 (< 40!) -> Turn 3 MUST dispatch C!
+    const r1 = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-cr-1', environment_id: 'ws-1', session_id: 'sess-cr', backend: AgentBackend.opencode, model: 'oaic/a' });
+    switchHandler = async ({ run_id, model }) => ({ run_id, backend: 'opencode', model, reasoning_effort: 'low', seq: 40 });
+    await switchSessionModel('owner-1', { session_id: 'sess-cr', backend: AgentBackend.opencode, model: 'oaic/b', reasoning_effort: 'low' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    for (const fn of listeners) fn({ run_id: r1.run_id, seq: 41, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+
+    const r2 = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-cr-2', environment_id: 'ws-1', session_id: 'sess-cr', backend: AgentBackend.opencode, model: 'oaic/b' });
+    switchHandler = async () => { throw new Error('model-switch-result-unknown: timeout'); };
+    const sw2 = await switchSessionModel('owner-1', { session_id: 'sess-cr', backend: AgentBackend.opencode, model: 'oaic/c', reasoning_effort: 'high' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(sw2.mode, 'unknown');
+    for (const fn of listeners) {
+      fn({ run_id: r2.run_id, seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: 'high' } });
+      fn({ run_id: r2.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    }
+    const afterCr = await runNextTurn('sess-cr', 'oaic/b');
+    assert.equal(afterCr.model, 'oaic/c', 'run 2 seq=3 must NOT be dropped by run 1 seq=40');
+    assert.equal(afterCr.reasoning_effort, 'high');
+
+    // 1b. Overlapping unknown RPCs across runs: old run's unknown returns AFTER new run's unknown -> MUST NOT evict new run's watcher!
+    let rejectOldSwitch;
+    const oldSwitchGate = new Promise((_res, rej) => { rejectOldSwitch = rej; });
+    const rOld = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-ov-1', environment_id: 'ws-1', session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/a' });
+    switchHandler = async ({ run_id }) => {
+      if (run_id === rOld.run_id) return oldSwitchGate;
+      throw new Error('model-switch-result-unknown: new run timeout');
+    };
+    const oldSwitchPromise = switchSessionModel('owner-1', { session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/x' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    const rNew = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-ov-2', environment_id: 'ws-1', session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/a' });
+    const newSw = await switchSessionModel('owner-1', { session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/c', reasoning_effort: 'medium' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(newSw.mode, 'unknown');
+    // Now old run's unknown settles AFTER new run already installed its watcher!
+    rejectOldSwitch(new Error('model-switch-result-unknown: old run late timeout'));
+    assert.equal((await oldSwitchPromise).mode, 'unknown');
+    for (const fn of listeners) {
+      fn({ run_id: rNew.run_id, seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: 'medium' } });
+      fn({ run_id: rNew.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    }
+    const afterOv = await runNextTurn('sess-ov', 'oaic/a');
+    assert.equal(afterOv.model, 'oaic/c', 'late unknown from older run must NOT cancel newer run watcher');
+    assert.equal(afterOv.reasoning_effort, 'medium');
+
+    // 2. Replay-only confirmation via real coordinator.controlAgentRun('attach') (ZERO live events) -> next turn dispatches C!
+    await switchSessionModel('owner-1', { session_id: 'sess-rep', backend: AgentBackend.opencode, model: 'oaic/a', reasoning_effort: 'low' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    const rRep = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-rep-1', environment_id: 'ws-1', session_id: 'sess-rep', backend: AgentBackend.opencode, model: 'oaic/a', reasoning_effort: 'low' });
+    switchHandler = async () => { throw new Error('model-switch-result-unknown: disconnected'); };
+    const swRep = await switchSessionModel('owner-1', { session_id: 'sess-rep', backend: AgentBackend.opencode, model: 'oaic/c' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(swRep.mode, 'unknown');
+    // Reconnect replay delivers model_switched(C) + exited via controlAgentRun('attach') WITHOUT pushing live events!
+    attachEventsByRun.set(rRep.run_id, [
+      { seq: 3, kind: 'model_switched', data: { model: 'oaic/c', reasoning_effort: '' } },
+      { seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+    ]);
+    await coordinator.controlAgentRun('owner-1', { op_id: 'op-rep-att', run_id: rRep.run_id, command: 'attach', last_seq: 0 });
+    assert.equal(coordinator.get('owner-1', rRep.run_id).model, 'oaic/c');
+    assert.equal(coordinator.get('owner-1', rRep.run_id).state, RunState.completed);
+    const afterRep = await runNextTurn('sess-rep', 'oaic/a');
+    assert.equal(afterRep.model, 'oaic/c', 'attach-only replay confirmation must reconcile next-turn startAgent to C');
+    assert.equal(afterRep.reasoning_effort, undefined, 'cleared effort on replay must not refill old low effort');
+  });
 });

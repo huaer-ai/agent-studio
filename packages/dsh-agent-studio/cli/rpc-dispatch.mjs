@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
+import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -252,9 +253,14 @@ export function createRpcDispatcher({
       case 'agent.dispatch':
         fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
         return coordinator.dispatchAgentRun(principal, input);
-      case 'agent.control':
+      case 'agent.control': {
         fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
-        return coordinator.controlAgentRun(principal, input);
+        const res = await coordinator.controlAgentRun(principal, input);
+        if (input.command === 'attach' && res?.run?.session_id) {
+          reconcileSessionDefault(sessionDefaults, coordinator, principal, res.run.session_id);
+        }
+        return res;
+      }
       case 'agent.list':
         fields(input, ['environment_id', 'session_id']);
         return { runs: coordinator.list(principal, input) };

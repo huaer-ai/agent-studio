@@ -225,6 +225,10 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_agy","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"model"'*'"value":"second"'*|*'"value":"second"'*'"configId":"model"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"third"'*|*'"value":"third"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"corp-r1"'*|*'"value":"corp-r1"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"other/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
     *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"second"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid" ;;
   esac
@@ -288,5 +292,14 @@ done`
 	}
 	if got := findRun(sup, "ws-f1", "run-agy-cat"); got.Model != "oaic/second" || got.ReasoningEffort != "high" {
 		t.Fatalf("Agy List must preserve catalog ID oaic/second + high, got: %+v", got)
+	}
+	// 4. Reverse Agy baseline boundary: bare input "third" (selected route "oaic") matches qualified ACK "oaic/third",
+	//    while wrong-route ACK "other/corp-r1" for bare "corp-r1" still rejects as mismatch!
+	swBare, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-agy-cat", Model: "third"})
+	if err != nil || swBare.Model != "third" {
+		t.Fatalf("Agy bare third matching selected-route ACK oaic/third must succeed, got sw=%+v err=%v", swBare, err)
+	}
+	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-agy-cat", Model: "corp-r1"}); err == nil || !strings.Contains(err.Error(), "model-switch-rejected") || !strings.Contains(err.Error(), "other/corp-r1") {
+		t.Fatalf("Agy bare corp-r1 with wrong-route ACK other/corp-r1 must reject as mismatch, got err=%v", err)
 	}
 }

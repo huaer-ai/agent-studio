@@ -144,7 +144,7 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
-				if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, p.upstreamModel, p.effectiveModel); resolved != "" {
+				if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel); resolved != "" {
 					actualModel = resolved
 					if mismatch {
 						if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
@@ -172,7 +172,7 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 						unapplied = p.requestedEffort
 					}
 				}
-				confirmedModel, _ = resolveConfirmedACPModel(ack.currentModel, p.upstreamModel, p.effectiveModel)
+				confirmedModel, _ = resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel)
 			}
 			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied, p.modelGen, p.opGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)

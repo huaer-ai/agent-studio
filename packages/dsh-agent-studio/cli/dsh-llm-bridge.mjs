@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
+import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const PROVIDER_TO_BACKEND = Object.freeze({
   'studio:claude-code': AgentBackend.claudeCode,
@@ -186,6 +187,7 @@ export class DshLlmBridgeAdapter {
     const sessionKey = `${sessionId}:${backend}`;
     const savedNativeId = envTarget.native_session_id ?? this.nativeSessions.get(sessionKey);
 
+    reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
     const effectiveModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
     const effectiveEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
