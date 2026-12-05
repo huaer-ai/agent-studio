@@ -152,9 +152,12 @@ export class WorkspaceProvider {
       if (row.kind === EnvironmentKind.sandbox && row.container_id && this.daemons) {
         daemonClient = this.daemons.getClient(row.host_id) ?? await this.daemons.ensureConnected(row.host_id);
         const insp = await daemonClient.inspectSandbox(row.container_id);
-        if (!insp?.exists) {
+        if (insp && insp.exists === false) {
           this.#markContainerDestroyed(row);
           throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
+        }
+        if (insp && insp.exists === true && insp.running === false) {
+          throw new StudioError('container-stopped', `sandbox container ${row.container_id} is stopped on host`);
         }
       }
       environment = await this.hosts.openEnvironment(row.principal_id, {
@@ -293,14 +296,23 @@ export class WorkspaceProvider {
       // F3: verify sandbox container liveness independently even when daemon & handle remain open; preserve live connections untouched.
       if (cur?.state === ChannelState.connected && (!this.hosts.environments || this.hosts.environments.has(openKey))) {
         if (row.kind === EnvironmentKind.sandbox && row.container_id && this.daemons) {
-          const insp = await inspectConnectedSandbox({ daemons: this.daemons, row });
-          if (insp && insp.exists === false && !this.removingIds.has(id) && this.state.get(id)?.state === ChannelState.connected) {
+          const check = await inspectConnectedSandbox({ daemons: this.daemons, row });
+          const stillLive = !this.removingIds.has(id) && this.state.get(id)?.state === ChannelState.connected;
+          if (!check.ok && stillLive) {
+            this.router.suspendWorkspace(row.anchor_path, check.code);
+            this.setConnection(id, ChannelState.suspended, check.code);
+            await this.close(id); this.schedule(id);
+          } else if (check.ok && check.info?.exists === false && stillLive) {
             const fresh = this.store.db.prepare('SELECT state,generation,tombstone,container_id FROM workspaces WHERE workspace_id=?').get(id);
             if (fresh?.state === EnvironmentState.ready && fresh.tombstone === 0 && fresh.container_id === row.container_id && fresh.generation === row.generation && this.#markContainerDestroyed(row, fresh.generation)) {
               this.router.suspendWorkspace(row.anchor_path, 'container-destroyed-externally');
               this.setConnection(id, ChannelState.suspended, 'container-destroyed-externally');
               await this.close(id); reconciled += 1;
             }
+          } else if (check.ok && check.info?.exists === true && check.info.running === false && stillLive) {
+            this.router.suspendWorkspace(row.anchor_path, 'container-stopped');
+            this.setConnection(id, ChannelState.suspended, 'container-stopped');
+            await this.close(id); this.schedule(id); reconciled += 1;
           }
         }
         continue;

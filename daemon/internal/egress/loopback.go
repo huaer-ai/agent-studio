@@ -62,9 +62,9 @@ func (g *Gateway) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized host gateway request", http.StatusUnauthorized)
 		return
 	}
-	if !strings.HasPrefix(r.URL.Path, "/_llm/") {
+	if !strings.HasPrefix(r.URL.Path, "/_llm/") && !strings.HasPrefix(r.URL.Path, "/_mcp/") {
 		g.deniedCount.Add(1)
-		http.Error(w, "loopback gateway serves /_llm/ routes only", http.StatusForbidden)
+		http.Error(w, "loopback gateway serves /_llm/ and /_mcp/ routes only", http.StatusForbidden)
 		return
 	}
 	// Strip loopback query key if present before forwarding upstream.

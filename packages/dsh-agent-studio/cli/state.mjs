@@ -141,7 +141,7 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   let previous;
   const existing=[
     ...['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
-    ...(manifest.daemon_tokens_sha256?[join(state,DAEMON_TOKENS)]:[]),
+    join(state,DAEMON_TOKENS),
   ].filter(path=>existsSync(path));
   if(existing.length>0) {
     previous=join(state,`previous-${stamp}`);

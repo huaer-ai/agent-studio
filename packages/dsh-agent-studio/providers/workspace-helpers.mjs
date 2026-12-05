@@ -131,11 +131,11 @@ export async function listHostSandboxes({ daemons, store, host_id, principal_id,
 export async function inspectConnectedSandbox({ daemons, row }) {
   try {
     const daemon = daemons.getClient?.(row.host_id) ?? await daemons.ensureConnected?.(row.host_id);
-    if (!daemon || typeof daemon.inspectSandbox !== 'function') return null;
-    return await daemon.inspectSandbox(row.container_id);
+    if (!daemon) return { ok: false, code: 'daemon-unavailable' };
+    if (typeof daemon.inspectSandbox !== 'function') return { ok: true, info: null };
+    return { ok: true, info: await daemon.inspectSandbox(row.container_id) };
   } catch (err) {
-    void err;
-    return null;
+    return { ok: false, code: (typeof err?.code === 'string' && err.code) || 'docker-unavailable' };
   }
 }
 

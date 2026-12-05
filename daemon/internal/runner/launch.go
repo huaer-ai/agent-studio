@@ -69,35 +69,48 @@ func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string)
 }
 
 func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
-	return resolveArgvForManaged(p, backend, "")
+	argv, _ := resolveArgvForManaged(p, backend, "", nil)
+	return argv
 }
 
-func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir string) []string {
+func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir string, hostGW HostGatewayFunc) ([]string, error) {
 	if len(p.Argv) > 0 {
-		return p.Argv
+		return p.Argv, nil
 	}
 	switch backend {
 	case proto.BackendClaudeCode:
 		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose,
-		// and managed settings/local Git plugins must be passed explicitly via --settings and --plugin-dir.
+		// and managed MCP/settings/local Git plugins must be passed explicitly via --mcp-config, --settings, and --plugin-dir.
 		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
-		args = append(args, claudeManagedFlags(managedDir, p.ContainerID != "")...)
+		managedFlags, hasMCP, hasTrailingFlag, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, managedFlags...)
+		needDashDash := hasMCP && !hasTrailingFlag
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
+			needDashDash = false
 		}
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
+			needDashDash = false
 		}
 		if p.ReasoningEffort != "" {
 			args = append(args, "--effort", p.ReasoningEffort)
+			needDashDash = false
 		}
 		if p.NativeSessionID != "" {
 			args = append(args, "--resume", p.NativeSessionID)
+			needDashDash = false
 		}
 		if p.Prompt != "" {
+			if needDashDash {
+				args = append(args, "--")
+			}
 			args = append(args, p.Prompt)
 		}
-		return args
+		return args, nil
 
 	case proto.BackendCodex:
 		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server [-c model=...]`.
@@ -109,7 +122,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			if p.ReasoningEffort != "" {
 				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", p.ReasoningEffort))
 			}
-			return args
+			return args, nil
 		}
 		args := []string{"codex", "exec"}
 		if p.NativeSessionID != "" {
@@ -125,13 +138,13 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			args = append(args, "-c", "model_reasoning_effort="+p.ReasoningEffort)
 		}
 		args = append(args, p.Prompt)
-		return args
+		return args, nil
 
 	case proto.BackendAgy:
 		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
 		if p.Prompt == "" {
 			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" {
-				return []string{"agy", "acp"}
+				return []string{"agy", "acp"}, nil
 			}
 			args := []string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}
 			if p.Model != "" {
@@ -143,7 +156,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			if p.NativeSessionID != "" {
 				args = append(args, "--conversation", p.NativeSessionID)
 			}
-			return args
+			return args, nil
 		}
 		args := []string{"agy", "--print", "--output-format", "stream-json"}
 		if p.Model != "" {
@@ -156,12 +169,12 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			args = append(args, "--conversation", p.NativeSessionID)
 		}
 		args = append(args, p.Prompt)
-		return args
+		return args, nil
 
 	case proto.BackendOpencode:
 		// Verified against real opencode 1.18.x / 2.0: non-interactive uses `opencode run --format json [-m] [--variant] [-s]`, stdio ACP uses `opencode acp`.
 		if p.Prompt == "" {
-			return []string{"opencode", "acp"}
+			return []string{"opencode", "acp"}, nil
 		}
 		args := []string{"opencode", "run", "--format", "json"}
 		if p.Model != "" {
@@ -174,21 +187,21 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			args = append(args, "-s", p.NativeSessionID)
 		}
 		args = append(args, p.Prompt)
-		return args
+		return args, nil
 
 	default:
-		return []string{"dsh"}
+		return []string{"dsh"}, nil
 	}
 }
 
 func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
-	cmd, _, err := buildCommandWithRoute(ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost)
+	cmd, _, err := buildCommandWithRoute(ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, nil)
 	return cmd, err
 }
 
-func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, string, error) {
+func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc) (*exec.Cmd, string, error) {
 	inContainer := p.ContainerID != ""
-	merged, err := managedEnvForBackend(managedDir, backend, inContainer, selectedRoute, upstreamModel, hostGW, p.Env)
+	merged, err := managedEnvForBackendWithSetup(ctx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, p.Env)
 	if err != nil {
 		return nil, "", err
 	}
@@ -250,6 +263,10 @@ func buildCommandWithRoute(ctx context.Context, p proto.AgentStartParams, backen
 }
 
 func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
+	return managedEnvForBackendWithSetup(context.Background(), managedDir, backend, inContainer, "", selectedRoute, upstreamModel, hostGW, nil, explicitEnv)
+}
+
+func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backend proto.BackendName, inContainer bool, envID, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, sandboxCodexSetup SandboxCodexSetupFunc, explicitEnv map[string]string) (map[string]string, error) {
 	out := make(map[string]string)
 	if managedDir == "" {
 		return out, nil
@@ -301,18 +318,23 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 		}
 		if backend == proto.BackendCodex {
 			if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
-				codexHome, err := ensureManagedCodexHome(managedDir, false)
+				codexHome, gwTok, err := prepareManagedCodexHome(ctx, managedDir, false, envID, hostGW, sandboxCodexSetup)
 				if err != nil {
 					return nil, err
 				}
 				if codexHome != "" {
 					out["CODEX_HOME"] = codexHome
 				}
+				if gwTok != "" {
+					out[hostGatewayTokenEnv] = gwTok
+					appendLoopbackNoProxy(out, explicitEnv)
+				}
 			}
 		} else if backend == proto.BackendClaudeCode {
 			if settingsPath := managedClaudeSettingsPath(managedDir, false); settingsPath != "" {
 				out["CLAUDE_SETTINGS_PATH"] = settingsPath
 			}
+			appendLoopbackNoProxy(out, explicitEnv)
 		}
 		return out, nil
 	}
@@ -348,7 +370,11 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
 	case proto.BackendCodex:
 		if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
-			if codexHome, err := ensureManagedCodexHome(managedDir, true); err == nil && codexHome != "" {
+			codexHome, _, err := prepareManagedCodexHome(ctx, managedDir, true, envID, hostGW, sandboxCodexSetup)
+			if err != nil {
+				return nil, err
+			}
+			if codexHome != "" {
 				out["CODEX_HOME"] = codexHome
 			}
 		}

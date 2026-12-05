@@ -93,7 +93,7 @@ func main() {
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
 		Sandbox:    sb,
-		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost),
+		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
 		Uploads:    hostfs.NewUploadManager(),
 	}

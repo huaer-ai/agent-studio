@@ -158,6 +158,62 @@ func TestSandboxInspectDetectsExternallyDestroyedContainer(t *testing.T) {
 	if insp.Exists || insp.Running || insp.Status != "missing" {
 		t.Fatalf("expected missing container, got: %+v", insp)
 	}
+
+	// Transient Docker errors (daemon restart, socket unavailable, timeout) MUST return error (never false missing!).
+	for _, tc := range []struct{ name, stderr string }{
+		{"daemon-down", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"},
+		{"timeout", "context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errRunner := &fakeRunner{fn: func(args []string) (string, string, error) { return "", tc.stderr, errors.New("exit 1") }}
+			m := NewManager("/tmp/m", "/tmp/e", "/tmp/s", errRunner)
+			if _, err := m.Inspect(context.Background(), "live-cid"); err == nil || !strings.Contains(err.Error(), "docker-inspect-failed") {
+				t.Fatalf("expected docker-inspect-failed error for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestEnsureCodexConfigRefusesSymlinkAttackInsideWritableStateDir(t *testing.T) {
+	tmp := t.TempDir()
+	victimDir := filepath.Join(tmp, "host-victim")
+	if err := os.MkdirAll(victimDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victimFile := filepath.Join(victimDir, "config.toml")
+	if err := os.WriteFile(victimFile, []byte("HOST_VICTIM_UNTOUCHED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stateRoot := filepath.Join(tmp, "state")
+	agentStateDir := filepath.Join(stateRoot, "sandboxes", "ws-evil", "agent-state")
+	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Malicious container process replaces .codex with a symlink to an arbitrary host directory!
+	if err := os.Symlink(victimDir, filepath.Join(agentStateDir, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(filepath.Join(tmp, "managed"), filepath.Join(tmp, "egress"), stateRoot, nil)
+	if err := mgr.EnsureCodexConfig(context.Background(), "ws-evil"); err == nil || !strings.Contains(err.Error(), "unsafe-sandbox-codex-dir") {
+		t.Fatalf("expected EnsureCodexConfig to refuse symlinked .codex dir, got: %v", err)
+	}
+	if got, _ := os.ReadFile(victimFile); string(got) != "HOST_VICTIM_UNTOUCHED\n" {
+		t.Fatalf("host victim file was modified through symlink: %q", string(got))
+	}
+
+	// Hostile regular file at .codex/config.toml must also fail closed without clobbering.
+	agentStateDir2 := filepath.Join(stateRoot, "sandboxes", "ws-evil2", "agent-state")
+	if err := os.MkdirAll(filepath.Join(agentStateDir2, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agentStateDir2, ".codex", "config.toml"), []byte("user-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsureCodexConfig(context.Background(), "ws-evil2"); err == nil || !strings.Contains(err.Error(), "unsafe-sandbox-codex-config") {
+		t.Fatalf("expected EnsureCodexConfig to fail closed on non-symlink config.toml, got: %v", err)
+	}
 }
 
 func TestSandboxListParsesManagedContainerLabels(t *testing.T) {

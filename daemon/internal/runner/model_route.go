@@ -109,7 +109,8 @@ func backendCompatibleAPI(backend proto.BackendName, api string) bool {
 	case proto.BackendClaudeCode:
 		return api == "anthropic-messages"
 	case proto.BackendCodex:
-		return api == "openai-responses" || api == "openai-completions"
+		// Real codex-cli 0.173+ dropped wire_api="chat" and only supports openai-responses.
+		return api == "openai-responses"
 	default:
 		return true
 	}

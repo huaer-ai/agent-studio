@@ -28,7 +28,7 @@ export const BACKEND_PROTOCOLS = Object.freeze({
   dsh: MODEL_PROTOCOLS,
   claude: ['anthropic-messages'],
   'claude-code': ['anthropic-messages'],
-  codex: ['openai-responses', 'openai-completions'],
+  codex: ['openai-responses'],
   agy: MODEL_PROTOCOLS,
   opencode: MODEL_PROTOCOLS,
 });

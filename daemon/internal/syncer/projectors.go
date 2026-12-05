@@ -34,6 +34,7 @@ func (s *Syncer) stageBackendProjections(dirMode os.FileMode, m Manifest, conten
 	}
 	steps := []func() (stagedFile, error){
 		func() (stagedFile, error) { return s.stageClaudeConfig(filepath.Join(backendsRoot, "claude-code", "settings.json"), m) },
+		func() (stagedFile, error) { return s.stageClaudeMCPConfig(filepath.Join(backendsRoot, "claude-code", "mcp-servers.json"), m) },
 		func() (stagedFile, error) { return s.stageCodexConfig(filepath.Join(backendsRoot, "codex", "config.toml"), m) },
 		func() (stagedFile, error) { return s.stageOpencodeConfig(filepath.Join(backendsRoot, "opencode", "opencode.json"), m) },
 		func() (stagedFile, error) { return s.stageAgyConfig(filepath.Join(backendsRoot, "agy", "config.json"), m) },
@@ -58,7 +59,11 @@ func mcpForBackend(all map[string]MaterializedMCPServer, backend string) map[str
 			continue
 		}
 		if srv.Transport == "stdio" {
-			out[name] = map[string]any{"command": srv.Command, "args": srv.Args}
+			args := srv.Args
+			if args == nil {
+				args = []string{}
+			}
+			out[name] = map[string]any{"command": srv.Command, "args": args}
 		} else {
 			out[name] = map[string]any{"type": srv.Transport, "url": srv.URL}
 		}
@@ -110,7 +115,21 @@ func (s *Syncer) stageClaudeConfig(path string, m Manifest) (stagedFile, error) 
 	return stageJSONAtomic(path, doc)
 }
 
-func quoteTOMLString(s string) string {
+func (s *Syncer) stageClaudeMCPConfig(path string, m Manifest) (stagedFile, error) {
+	doc := map[string]any{
+		"mcpServers": mcpForBackend(m.MCPServers, "claude-code"),
+	}
+	return stageJSONAtomic(path, doc)
+}
+
+// CodexProviderID maps a Profile provider route name onto a non-reserved Codex [model_providers.*] ID
+// so Profile names like "openai" or "ollama" never collide with Codex's built-in reserved provider IDs.
+func CodexProviderID(route string) string {
+	return "agent_studio_" + route
+}
+
+// QuoteTOMLString encodes a string as an RFC TOML basic string literal.
+func QuoteTOMLString(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
 	b.WriteByte('"')
@@ -148,18 +167,15 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 	names := sortedKeys(m.Models)
 	for _, name := range names {
 		route := m.Models[name]
-		if route.API != "openai-responses" && route.API != "openai-completions" {
+		// Real codex-cli 0.173+ rejects wire_api = "chat"; only project supported openai-responses providers.
+		if route.API != "openai-responses" {
 			continue
 		}
-		fmt.Fprintf(&b, "\n[model_providers.%s]\n", formatTOMLKey(name))
-		fmt.Fprintf(&b, "name = %s\n", quoteTOMLString(name))
-		fmt.Fprintf(&b, "base_url = %s\n", quoteTOMLString(route.BaseURL))
+		fmt.Fprintf(&b, "\n[model_providers.%s]\n", FormatTOMLKey(CodexProviderID(name)))
+		fmt.Fprintf(&b, "name = %s\n", QuoteTOMLString(name))
+		fmt.Fprintf(&b, "base_url = %s\n", QuoteTOMLString(route.BaseURL))
 		b.WriteString("env_key = \"OPENAI_API_KEY\"\n")
-		if route.API == "openai-responses" {
-			b.WriteString("wire_api = \"responses\"\n")
-		} else {
-			b.WriteString("wire_api = \"chat\"\n")
-		}
+		b.WriteString("wire_api = \"responses\"\n")
 	}
 	mcpNames := sortedKeys(m.MCPServers)
 	for _, name := range mcpNames {
@@ -167,18 +183,18 @@ func (s *Syncer) stageCodexConfig(path string, m Manifest) (stagedFile, error) {
 		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "codex") {
 			continue
 		}
-		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", formatTOMLKey(name))
+		fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", FormatTOMLKey(name))
 		if srv.Transport == "stdio" {
-			fmt.Fprintf(&b, "command = %s\n", quoteTOMLString(srv.Command))
+			fmt.Fprintf(&b, "command = %s\n", QuoteTOMLString(srv.Command))
 			if len(srv.Args) > 0 {
 				quoted := make([]string, len(srv.Args))
 				for i, a := range srv.Args {
-					quoted[i] = quoteTOMLString(a)
+					quoted[i] = QuoteTOMLString(a)
 				}
 				fmt.Fprintf(&b, "args = [%s]\n", strings.Join(quoted, ", "))
 			}
 		} else {
-			fmt.Fprintf(&b, "url = %s\n", quoteTOMLString(srv.URL))
+			fmt.Fprintf(&b, "url = %s\n", QuoteTOMLString(srv.URL))
 		}
 	}
 	return stageFileAtomic(path, []byte(b.String()))
@@ -413,15 +429,15 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// formatTOMLKey emits a lossless TOML table key: bare when valid [A-Za-z0-9_-]+, quoted otherwise
+// FormatTOMLKey emits a lossless TOML table key: bare when valid [A-Za-z0-9_-]+, quoted otherwise
 // so distinct Profile names such as "a.b" and "a_b" never collide into duplicate TOML tables.
-func formatTOMLKey(s string) string {
+func FormatTOMLKey(s string) string {
 	if s == "" {
-		return quoteTOMLString("")
+		return QuoteTOMLString("")
 	}
 	for _, r := range s {
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
-			return quoteTOMLString(s)
+			return QuoteTOMLString(s)
 		}
 	}
 	return s

@@ -318,3 +318,59 @@ func TestCodexMCPProjectionQuotesSpecialKeysWithoutCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexProjectionFiltersCompletionsAndAvoidsReservedBuiltInProviderIDs(t *testing.T) {
+	tmp := t.TempDir()
+	managedDir := filepath.Join(tmp, "managed")
+	// Matches Web UI profiles-tab.mjs enterprise example ("openai" route) PLUS an openai-completions route for other backends.
+	_, warnings, err := New(managedDir).Sync("p-enterprise", "d-ent", proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"anthropic":     {API: "anthropic-messages", BaseURL: "https://models.example.com/anthropic", APIKeyRef: "AGENT_STUDIO_CLAUDE_TOKEN", Models: []any{"claude-sonnet-4-6"}},
+				"openai":        {API: "openai-responses", BaseURL: "https://models.example.com/openai", APIKeyRef: "AGENT_STUDIO_CODEX_KEY", Models: []any{"gpt-5-codex"}},
+				"deepseek-chat": {API: "openai-completions", BaseURL: "https://api.deepseek.com/v1", APIKeyRef: "AGENT_STUDIO_DS_KEY", Models: []any{"deepseek-chat"}},
+			},
+		},
+		MCPServers: map[string]proto.MCPServerSpec{
+			"docs": {Transport: "http", URL: "https://mcp.example.com/docs"},
+		},
+	})
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("Sync failed: warnings=%v err=%v", warnings, err)
+	}
+
+	codexHome := filepath.Join(managedDir, "backends/codex")
+	rawToml, err := os.ReadFile(filepath.Join(codexHome, "config.toml"))
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	txt := string(rawToml)
+	if strings.Contains(txt, `[model_providers.openai]`) {
+		t.Fatalf("Codex projection must NOT emit reserved built-in provider ID [model_providers.openai]:\n%s", txt)
+	}
+	if strings.Contains(txt, `wire_api = "chat"`) || strings.Contains(txt, "deepseek-chat") {
+		t.Fatalf("Codex projection must filter out unsupported openai-completions routes:\n%s", txt)
+	}
+	if !strings.Contains(txt, `[model_providers.agent_studio_openai]`) {
+		t.Fatalf("expected mapped provider table [model_providers.agent_studio_openai], got:\n%s", txt)
+	}
+
+	if codexBin, lookErr := exec.LookPath("codex"); lookErr == nil {
+		cleanHome := filepath.Join(tmp, "clean-home")
+		_ = os.MkdirAll(cleanHome, 0o700)
+		listCmd := exec.Command(codexBin, "mcp", "list")
+		listCmd.Env = append(os.Environ(), "HOME="+cleanHome, "CODEX_HOME="+codexHome)
+		if out, runErr := listCmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("native codex mcp list rejected projected enterprise config:\n%s\noutput=%s (%v)", txt, string(out), runErr)
+		}
+		getCmd := exec.Command(codexBin, "mcp", "get", "--json", "docs")
+		getCmd.Env = append(os.Environ(), "HOME="+cleanHome, "CODEX_HOME="+codexHome)
+		out, runErr := getCmd.Output()
+		if runErr != nil {
+			t.Fatalf("native codex mcp get --json docs failed: %v", runErr)
+		}
+		if !strings.Contains(string(out), `"http://127.0.0.1:18080/_mcp/docs"`) {
+			t.Fatalf("unexpected codex mcp get docs output: %s", string(out))
+		}
+	}
+}

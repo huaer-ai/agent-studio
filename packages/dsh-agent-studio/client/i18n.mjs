@@ -73,6 +73,7 @@ export const TEXT = {
       'git-unsafe-config': 'This repository\'s Git configuration could run programs (filters, includes, merge drivers), so Agent Studio will not operate on it.',
       'invalid-git-ref': 'That is not a valid branch name.', 'channel-disconnected': 'The connection to the host dropped. Reconnect the workspace.',
       'docker-unavailable': 'Docker is not ready on this host. Start Docker or choose Host directory mode.',
+      'container-stopped': 'The Docker sandbox container is stopped. Start the container and Reconnect to resume.',
       'container-destroyed-externally': 'The Docker sandbox container was removed outside Agent Studio. Remove and recreate it.',
       'incompatible-backend-protocol': 'That model provider protocol is incompatible with the selected agent backend.',
       'credential-missing': 'A required credential is missing in central dsh; set it in Profiles.',
@@ -99,6 +100,7 @@ export const TEXT = {
     hint: {
       suspended: 'Closed: sessions in it fail instead of touching any other machine. Press Reconnect once the host can be reached again.',
       'host-identity-changed': 'The machine behind this alias changed. Check it is the right host, then Reconnect to accept it.',
+      'container-stopped': 'The sandbox container is stopped. Start it on the host and Reconnect to resume without losing state.',
       'container-destroyed-externally': 'The sandbox container disappeared externally. Remove this workspace and open a fresh sandbox.',
     },
   },
@@ -175,6 +177,7 @@ export const TEXT = {
       'git-unsafe-config': '这个仓库的 Git 配置可能运行程序（过滤器、include、合并驱动），所以 Agent Studio 不会操作它。',
       'invalid-git-ref': '这不是有效的分支名。', 'channel-disconnected': '与主机的连接断开了，请重新连接这个工作区。',
       'docker-unavailable': '该主机尚未就绪 Docker 引擎。请启动 Docker 或改用主机裸目录模式。',
+      'container-stopped': 'Docker 沙箱容器已停止。请在主机启动该容器后重新连接恢复。',
       'container-destroyed-externally': 'Docker 沙箱容器在外部被销毁。请移除后重建沙箱。',
       'incompatible-backend-protocol': '所选模型的 Provider 协议与目标 Agent 后端不兼容。',
       'credential-missing': '中央 dsh 凭据库缺少必需密钥，请在“档案”页签配置。',
@@ -201,6 +204,7 @@ export const TEXT = {
     hint: {
       suspended: '已关闭：其中的会话会直接失败，不会碰到任何其他机器。主机恢复可达后点“重新连接”。',
       'host-identity-changed': '这个别名背后的机器变了。确认是正确的主机后点“重新连接”接受。',
+      'container-stopped': '沙箱容器已停止运行。在主机启动同一个容器后点击“重新连接”即可无损恢复。',
       'container-destroyed-externally': '沙箱容器在外部被删除。请移除此工作区并新建沙箱。',
     },
   },

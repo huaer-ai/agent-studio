@@ -131,6 +131,12 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			return p.ResolvedSecrets[ref]
 		})
 		if err != nil {
+			// If the new Profile already committed to disk and only post-commit plugin revocation cleanup
+			// failed, immediately tighten the Egress Gateway policy so disk and gateway never drift on v1/v2.
+			if errors.Is(err, syncer.ErrRevocationIncomplete) {
+				pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
+				s.Gateway.UpdatePolicy(pol)
+			}
 			return nil, internalErr(err)
 		}
 		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)

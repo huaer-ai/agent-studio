@@ -252,25 +252,8 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := os.Chmod(agentStateDir, stateMode); err != nil {
+	if err := ensureCodexConfigNoFollow(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
-	}
-	// Pre-wire a writable Codex home inside the sandbox's persistent agent-state mount whose config.toml
-	// symlinks to the read-only managed Codex projection so Codex reads managed MCP/providers and writes session state freely.
-	codexStateDir := filepath.Join(agentStateDir, ".codex")
-	if err := os.MkdirAll(codexStateDir, stateMode); err != nil {
-		return proto.SandboxCreateResult{}, err
-	}
-	if err := os.Chmod(codexStateDir, stateMode); err != nil {
-		return proto.SandboxCreateResult{}, err
-	}
-	codexCfgLink := filepath.Join(codexStateDir, "config.toml")
-	const managedCodexCfg = "/etc/agent-studio/managed/backends/codex/config.toml"
-	if cur, rErr := os.Readlink(codexCfgLink); rErr != nil || cur != managedCodexCfg {
-		_ = os.Remove(codexCfgLink)
-		if err := os.Symlink(managedCodexCfg, codexCfgLink); err != nil {
-			return proto.SandboxCreateResult{}, err
-		}
 	}
 	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
@@ -313,20 +296,31 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}, nil
 }
 
+func isDockerNotFoundError(stderr string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stderr))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "error: no such")
+}
+
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
+// Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
 func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
 	if strings.TrimSpace(containerID) == "" {
 		return proto.SandboxInspectResult{}, errors.New("container_id required")
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	out, _, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
 	if err != nil {
-		return proto.SandboxInspectResult{
-			Exists:      false,
-			Running:     false,
-			Status:      "missing",
-			ContainerID: containerID,
-		}, nil
+		if isDockerNotFoundError(stderr) {
+			return proto.SandboxInspectResult{
+				Exists:      false,
+				Running:     false,
+				Status:      "missing",
+				ContainerID: containerID,
+			}, nil
+		}
+		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
 	running := len(parts) > 0 && parts[0] == "true"

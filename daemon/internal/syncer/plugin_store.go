@@ -11,6 +11,10 @@ import (
 	"strings"
 )
 
+// ErrRevocationIncomplete is returned when a new Profile committed to disk cleanly,
+// but pruning/revoking one or more removed/disabled plugin directories failed and must be retried.
+var ErrRevocationIncomplete = errors.New("plugin-revocation-incomplete")
+
 type pluginCacheMeta struct {
 	Name       string `json:"name"`
 	SourceKind string `json:"source_kind"`
@@ -426,7 +430,7 @@ func (s *Syncer) postCommitPruneAndRevoke(activeGens map[string]string, staged [
 		revokeErrs = append(revokeErrs, fmt.Errorf("clean legacy managed .tmp: %w", rmErr))
 	}
 	if len(revokeErrs) > 0 {
-		return fmt.Errorf("plugin-revocation-incomplete: %w", errors.Join(revokeErrs...))
+		return fmt.Errorf("%w: %w", ErrRevocationIncomplete, errors.Join(revokeErrs...))
 	}
 	return nil
 }

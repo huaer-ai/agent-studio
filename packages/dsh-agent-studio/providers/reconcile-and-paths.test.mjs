@@ -25,6 +25,7 @@ function makeReconcileFixture() {
   const filesByHost = new Map(); // hostId -> Map<absHostPath, string>
   const inspectCalls = [];
   const execCalls = [];
+  const inspectErrorByHost = new Map();
 
   const makeFakeDaemon = hostId => {
     const closeListeners = [];
@@ -33,6 +34,8 @@ function makeReconcileFixture() {
       hostId,
       async inspectSandbox(cid) {
         inspectCalls.push({ hostId, cid });
+        const forcedErr = inspectErrorByHost.get(hostId);
+        if (forcedErr) throw forcedErr;
         const map = liveContainers.get(hostId) ?? new Map();
         for (const c of map.values()) if (c.container_id === cid) return { exists: true, running: c.running };
         return { exists: false, running: false };
@@ -128,7 +131,7 @@ function makeReconcileFixture() {
   };
 
   return {
-    root, store, router, hosts, workspaces, liveContainers, fakeDaemons, openedDirs, filesByHost, inspectCalls, execCalls, addHost,
+    root, store, router, hosts, workspaces, liveContainers, fakeDaemons, openedDirs, filesByHost, inspectCalls, execCalls, inspectErrorByHost, addHost,
     cleanup: async () => { await workspaces.dispose(); store.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -197,6 +200,56 @@ describe('Workspace reconcile healthy preservation, host filter & external conta
       assert.equal(fx.hosts.environments.get(`ws:${h1Healthy.workspace_id}`), h1EnvBefore);
       assert.equal(fx.hosts.environments.get(`ws:${h2Healthy.workspace_id}`), h2EnvBefore);
       assert.equal(fx.workspaces.get(fx.store.principal, h1Doomed.workspace_id).generation, 2);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it('distinguishes transient Docker outage and stopped containers from external destruction, recovering the same container without generation bump', async () => {
+    const fx = makeReconcileFixture();
+    try {
+      fx.addHost('host-1', ['/srv/transient', '/srv/stopped']);
+      const wsTransient = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/transient', name: 'trans', kind: EnvironmentKind.sandbox });
+      const wsStopped = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/stopped', name: 'stopd', kind: EnvironmentKind.sandbox });
+      assert.equal(wsTransient.generation, 1);
+      assert.equal(wsStopped.generation, 1);
+
+      // 1. Transient Docker daemon outage: MUST NOT declare container-destroyed-externally or bump generation!
+      fx.inspectErrorByHost.set('host-1', Object.assign(new Error('docker-inspect-failed: Cannot connect to the Docker daemon'), { code: 'docker-unavailable' }));
+      const recOutage = await fx.workspaces.reconcile({ host_id: 'host-1' });
+      await recOutage.settled;
+      const transDown = fx.workspaces.get(fx.store.principal, wsTransient.workspace_id);
+      assert.equal(transDown.generation, 1, 'transient Docker outage must NOT bump generation');
+      assert.equal(transDown.connection.state, ChannelState.suspended);
+      assert.equal(transDown.connection.code, 'docker-unavailable');
+      assert.notEqual(transDown.connection.code, 'container-destroyed-externally');
+      assert.throws(() => fx.router.serving(wsTransient.anchor_path), err => err.code === 'docker-unavailable');
+
+      // Docker recovers -> exact same container returns to connected with generation still 1!
+      fx.inspectErrorByHost.delete('host-1');
+      const recRecover = await fx.workspaces.reconcile({ host_id: 'host-1' });
+      await recRecover.settled;
+      const transUp = fx.workspaces.get(fx.store.principal, wsTransient.workspace_id);
+      assert.equal(transUp.generation, 1);
+      assert.equal(transUp.connection.state, ChannelState.connected);
+
+      // 2. Stopped container (`docker stop`, exists:true, running:false): suspends with container-stopped, generation stays 1!
+      fx.liveContainers.get('host-1').get(wsStopped.workspace_id).running = false;
+      const recStop = await fx.workspaces.reconcile({ host_id: 'host-1' });
+      await recStop.settled;
+      const stopView = fx.workspaces.get(fx.store.principal, wsStopped.workspace_id);
+      assert.equal(stopView.generation, 1, 'stopped container must NOT increment destruction generation');
+      assert.equal(stopView.connection.state, ChannelState.suspended);
+      assert.equal(stopView.connection.code, 'container-stopped');
+      assert.throws(() => fx.router.serving(wsStopped.anchor_path), err => err.code === 'container-stopped');
+
+      // Container started again (`docker start`, running:true) -> recovers to connected with generation still 1!
+      fx.liveContainers.get('host-1').get(wsStopped.workspace_id).running = true;
+      const recStart = await fx.workspaces.reconcile({ host_id: 'host-1' });
+      await recStart.settled;
+      const startedView = fx.workspaces.get(fx.store.principal, wsStopped.workspace_id);
+      assert.equal(startedView.generation, 1);
+      assert.equal(startedView.connection.state, ChannelState.connected);
     } finally {
       await fx.cleanup();
     }

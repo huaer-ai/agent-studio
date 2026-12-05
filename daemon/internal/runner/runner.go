@@ -76,13 +76,14 @@ func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
 type Supervisor struct {
-	mu             sync.RWMutex
-	runs           map[string]*ManagedProcess
-	managedDir     string
-	hostGateway    HostGatewayFunc
-	dockerHost     DockerHostFunc
-	switchTimeout  time.Duration
-	acpInitTimeout time.Duration
+	mu                sync.RWMutex
+	runs              map[string]*ManagedProcess
+	managedDir        string
+	hostGateway       HostGatewayFunc
+	dockerHost        DockerHostFunc
+	sandboxCodexSetup SandboxCodexSetupFunc
+	switchTimeout     time.Duration
+	acpInitTimeout    time.Duration
 }
 
 // NewSupervisor creates a process supervisor.
@@ -108,6 +109,12 @@ func (s *Supervisor) WithDockerHost(fn DockerHostFunc) *Supervisor {
 	return s
 }
 
+// WithSandboxCodexSetup configures symlink-safe verification/migration of <agentStateDir>/.codex/config.toml on container Codex launches.
+func (s *Supervisor) WithSandboxCodexSetup(fn SandboxCodexSetupFunc) *Supervisor {
+	s.sandboxCodexSetup = fn
+	return s
+}
+
 // BuildCommand constructs the exact exec.Cmd that Start will execute (shared for cross-package engine tests).
 func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams) (*exec.Cmd, error) {
 	if !proto.ValidBackend(p.Backend) {
@@ -121,11 +128,15 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
-	argv := resolveArgvForManaged(launchParams, backend, s.managedDir)
+	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, s.hostGateway)
+	if argvErr != nil {
+		return nil, argvErr
+	}
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
-	return buildCommand(ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
+	cmd, _, err := buildCommandWithRoute(ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	return cmd, err
 }
 
 // Start launches a managed AgentRun decoupled from the caller's RPC connection context (I11).
@@ -151,7 +162,11 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("run-already-exists")
 	}
-	argv := resolveArgvForManaged(launchParams, backend, s.managedDir)
+	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, s.hostGateway)
+	if argvErr != nil {
+		s.mu.Unlock()
+		return proto.AgentRunSummary{}, argvErr
+	}
 	if len(argv) == 0 {
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("empty command argv")
@@ -159,7 +174,7 @@ func (s *Supervisor) Start(p proto.AgentStartParams) (proto.AgentRunSummary, err
 
 	// Process context belongs to the daemon, NEVER to the transient RPC connection (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, boundRoute, cmdErr := buildCommandWithRoute(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost)
+	cmd, boundRoute, cmdErr := buildCommandWithRoute(runCtx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
 	if cmdErr != nil {
 		cancel()
 		s.mu.Unlock()

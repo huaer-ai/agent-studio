@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"os"
@@ -75,6 +76,12 @@ func TestCodexDefaultLaunchReadsManagedMCPWithWritableStateAndUntouchedUserHome(
 	}
 
 	if _, warnings, err := syncer.New(managedDir).Sync("p-codex", "d-1", proto.ProfileContent{
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"openai":      {API: "openai-responses", BaseURL: "https://models.example.com/openai", Models: []any{"gpt-5-codex"}},
+				"legacy-chat": {API: "openai-completions", BaseURL: "https://models.example.com/chat", Models: []any{"gpt-4o"}},
+			},
+		},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"review": {Transport: "stdio", Command: "node", Args: []string{"server.mjs", "--stdio"}, Backends: []string{"codex"}},
 			"a.b":    {Transport: "stdio", Command: "node", Args: []string{"ab.mjs"}, Backends: []string{"codex"}},
@@ -85,6 +92,14 @@ func TestCodexDefaultLaunchReadsManagedMCPWithWritableStateAndUntouchedUserHome(
 	}
 
 	sup := NewSupervisor().WithManagedDir(managedDir)
+	// Explicit selection of incompatible openai-completions route must be cleanly rejected for Codex.
+	if _, badErr := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		Backend: proto.BackendCodex,
+		Model:   "legacy-chat/gpt-4o",
+		Prompt:  "verify reject",
+	}); badErr == nil || !strings.Contains(badErr.Error(), "incompatible") {
+		t.Fatalf("expected Codex to reject openai-completions route explicitly, got: %v", badErr)
+	}
 	cmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
 		Backend: proto.BackendCodex,
 		Prompt:  "verify mcp",
@@ -174,6 +189,9 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 
 	s := syncer.New(managedDir).WithCacheDir(cacheDir).WithFetcher(syncer.GitFetcher{Timeout: 10 * time.Second})
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-claude", "d-1", proto.ProfileContent{
+		MCPServers: map[string]proto.MCPServerSpec{
+			"review": {Transport: "stdio", Command: "/bin/sh", Args: []string{"-c", "sleep 5"}, Backends: []string{"claude-code"}},
+		},
 		Plugins: []proto.PluginSpec{
 			{Name: "preinstalled-demo", Backend: "claude-code", SourceKind: "marketplace", Marketplace: "corp-market"},
 			{Name: "check-demo", Backend: "claude-code", SourceKind: "git", Source: "file://" + claudeRepo, Ref: "main"},
@@ -194,11 +212,15 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 	flags := extractClaudeGlobalFlags(cmd.Args)
 	wantSettings := filepath.Join(managedDir, "backends", "claude-code", "settings.json")
 	wantPluginDir := filepath.Join(managedDir, "plugins", "check-demo")
+	wantMCPCfg := filepath.Join(managedDir, "backends", "claude-code", "mcp-servers.json")
 	if !slices.Equal(flags, []string{"--settings", wantSettings, "--plugin-dir", wantPluginDir}) {
-		t.Fatalf("unexpected production Claude flags: got %v (full args=%v)", flags, cmd.Args)
+		t.Fatalf("unexpected production Claude settings/plugin flags: got %v (full args=%v)", flags, cmd.Args)
+	}
+	if !slices.Contains(cmd.Args, "--mcp-config") || !slices.Contains(cmd.Args, wantMCPCfg) {
+		t.Fatalf("expected production Claude argv to include --mcp-config %s, got %v", wantMCPCfg, cmd.Args)
 	}
 
-	// Container mode maps both --settings and --plugin-dir into /etc/agent-studio/managed/... and excludes opencode-only plugins.
+	// Container mode maps --mcp-config, --settings, and --plugin-dir into /etc/agent-studio/managed/... and excludes opencode-only plugins.
 	ctrCmd, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
 		Backend:     proto.BackendClaudeCode,
 		ContainerID: "cid-claude-1",
@@ -211,8 +233,8 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 	if !slices.Equal(ctrFlags, []string{
 		"--settings", containerManagedRoot + "/backends/claude-code/settings.json",
 		"--plugin-dir", containerManagedRoot + "/plugins/check-demo",
-	}) {
-		t.Fatalf("unexpected container Claude flags: %v", ctrFlags)
+	}) || !slices.Contains(ctrCmd.Args, containerManagedRoot+"/backends/claude-code/mcp-servers.json") {
+		t.Fatalf("unexpected container Claude args: %v", ctrCmd.Args)
 	}
 
 	if claudeBin, lookErr := exec.LookPath("claude"); lookErr == nil {
@@ -275,6 +297,68 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 		cleanList := runPluginList(cleanHome, flags)
 		if p, ok := findPlug(cleanList, "check-demo@inline"); !ok || !p.Enabled {
 			t.Fatalf("clean HOME with production --plugin-dir must discover check-demo@inline enabled=true, got %+v", cleanList)
+		}
+
+		// 3. Real Claude control channel (`mcp_status`) using exact production interactive argv MUST register Profile MCP server ("review", scope="dynamic").
+		interactiveCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		streamCmd, err := sup.BuildCommand(interactiveCtx, proto.AgentStartParams{
+			Backend: proto.BackendClaudeCode,
+			Env:     map[string]string{"HOME": cleanHome, "ANTHROPIC_API_KEY": "dummy"},
+		})
+		if err != nil {
+			t.Fatalf("BuildCommand(claude interactive) failed: %v", err)
+		}
+		streamCmd.Path = claudeBin
+		stdinPipe, err := streamCmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdoutPipe, err := streamCmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := streamCmd.Start(); err != nil {
+			t.Fatalf("start real claude stream-json failed: %v", err)
+		}
+		defer func() {
+			_ = stdinPipe.Close()
+			if streamCmd.Process != nil {
+				_ = streamCmd.Process.Kill()
+			}
+			_ = streamCmd.Wait()
+		}()
+		if _, err := stdinPipe.Write([]byte(`{"type":"control_request","request_id":"req-mcp-1","request":{"subtype":"mcp_status"}}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
+		sc := bufio.NewScanner(stdoutPipe)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		var sawReview bool
+		for sc.Scan() {
+			line := sc.Text()
+			var resp struct {
+				Type     string `json:"type"`
+				Response struct {
+					RequestID string `json:"request_id"`
+					Response  struct {
+						MCPServers []struct {
+							Name  string `json:"name"`
+							Scope string `json:"scope"`
+						} `json:"mcpServers"`
+					} `json:"response"`
+				} `json:"response"`
+			}
+			if json.Unmarshal([]byte(line), &resp) == nil && resp.Type == "control_response" && resp.Response.RequestID == "req-mcp-1" {
+				for _, srv := range resp.Response.Response.MCPServers {
+					if srv.Name == "review" && srv.Scope == "dynamic" {
+						sawReview = true
+					}
+				}
+				break
+			}
+		}
+		if !sawReview {
+			t.Fatalf("real claude mcp_status control channel did not report Profile MCP server 'review' (scope=dynamic); argv=%v", streamCmd.Args)
 		}
 	}
 }

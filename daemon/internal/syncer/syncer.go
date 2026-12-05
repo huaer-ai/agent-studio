@@ -43,6 +43,12 @@ func (s *Syncer) WithFetcher(f Fetcher) *Syncer {
 	return s
 }
 
+// WithRemoveAll overrides recursive path removal (used in cross-package tests to inject revocation faults).
+func (s *Syncer) WithRemoveAll(fn func(path string) error) *Syncer {
+	s.removeAllFn = fn
+	return s
+}
+
 func (s *Syncer) effectiveDirMode() os.FileMode {
 	if s.euidFn != nil {
 		return managedDirModeForUID(s.euidFn())
