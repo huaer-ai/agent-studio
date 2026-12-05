@@ -2,7 +2,8 @@
 // and 2 (SSH bare-host daemon_managed persistence + read-only probeOccupancyClient without upgrade/restart).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EnvironmentKind, EnvironmentState, HostArch, HostState, Store, now } from '../store.mjs';
@@ -341,22 +342,62 @@ describe('F5 remove/dispatch mutual exclusion & I11 SSH daemon persistence/read-
       const converged = fx.store.db.prepare('SELECT state, container_id FROM workspaces WHERE workspace_id=?').get(wsUnkId);
       assert.deepEqual({ state: converged.state, container_id: converged.container_id }, { state: EnvironmentState.ready, container_id: 'cid-recovered' });
 
-      // 2. I11 boundary: createSshDaemonConnector with allowUpgrade=false (default) attaches directly to already-running socket WITHOUT sha256sum/upload/kill!
+      // 2. I11 + Finding 6: createSshDaemonConnector with allowUpgrade=false attaches to running socket WITHOUT sha256sum/upload/kill AND preserves hosts.daemon_sha256!
       const sshLog = join(fx.dir, 'ssh-existing.log');
       const fakeSsh = join(fx.dir, 'fake-ssh-existing');
-      writeFileSync(
-        fakeSsh,
-        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}\ncase "$*" in\n  *"connect-uds --socket"*'printf'*) printf '/opt/d/agent-studio-daemon\\n/opt/s/daemon.sock\\n' ;;\n  *"connect-uds --socket"*) cat >/dev/null ;;\nesac\n`,
-        'utf8',
-      );
+      const remoteDir = join(fx.dir, 'remote-bin');
+      const stateDir = join(fx.dir, 'remote-state');
+      mkdirSync(remoteDir, { recursive: true });
+      mkdirSync(stateDir, { recursive: true });
+      const remoteBin = join(remoteDir, 'agent-studio-daemon');
+      const remoteSock = join(stateDir, 'daemon.sock');
+      // Local distDir holds a DIFFERENT binary than the pre-recorded remote daemon SHA (Finding 6).
+      writeFileSync(join(fx.dir, 'agent-studio-daemon-linux-amd64'), 'LOCAL-DIFFERENT-BINARY-V2', 'utf8');
+      const oldRemoteSha = 'a'.repeat(64);
+      fx.store.db.prepare('UPDATE hosts SET daemon_sha256=? WHERE host_id=?').run(oldRemoteSha, fx.hostId);
+      // Real listening Unix socket + shim executable so the REAL POSIX shell probe script runs end-to-end!
+      const sockSrv = createServer(c => c.end()).listen(remoteSock);
+      const modeFile = join(fx.dir, 'probe-mode');
+      writeFileSync(modeFile, 'alive', 'utf8');
+      writeFileSync(remoteBin, `#!/bin/sh\nmode=$(cat ${JSON.stringify(modeFile)})\nif [ "$mode" = "eacces" ]; then echo "connect-uds: dial failed: connect: permission denied" >&2; exit 1; fi\nif [ "$mode" = "refused" ]; then echo "connect-uds: dial failed: connect: connection refused" >&2; exit 1; fi\nwhile IFS= read -r line; do [ -n "$line" ] && printf '{"jsonrpc":"2.0","id":1,"result":{"arch":"linux/amd64","docker":{"available":true,"rootless":false},"managed_config_dir":"/m"}}\\n'; done\n`, 'utf8');
+      chmodSync(remoteBin, 0o755);
+      writeFileSync(fakeSsh, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sshLog)}\nfor arg in "$@"; do cmd="$arg"; done\nexec /bin/sh -c "$cmd"\n`, 'utf8');
       chmodSync(fakeSsh, 0o755);
-      const connector = createSshDaemonConnector({ distDir: fx.dir, sshBin: fakeSsh });
-      const attachedClient = await connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { allowUpgrade: false });
-      attachedClient.close();
-      const logText = await import('node:fs').then(m => m.readFileSync(sshLog, 'utf8'));
-      assert.equal(logText.includes('sha256sum'), false, 'ordinary reconnect to running daemon must NOT upgrade binary');
-      assert.equal(logText.includes('kill'), false, 'ordinary reconnect to running daemon must NOT kill running daemon');
-      assert.equal(logText.includes('nohup'), false, 'ordinary reconnect to running daemon must NOT restart daemon');
+      const connector = createSshDaemonConnector({ distDir: fx.dir, sshBin: fakeSsh, remoteDir, stateDir });
+      try {
+        // 2a. ALIVE attach via DaemonDeployer.ensureConnected: zero upgrade/restart AND preserves oldRemoteSha!
+        const liveDeployer = new DaemonDeployer({ store: fx.store, profiles: fx.profiles, distDir: fx.dir, connectFn: connector });
+        await liveDeployer.ensureConnected(fx.hostId, { allowUpgrade: false });
+        liveDeployer.dispose();
+        const afterAttach = fx.store.db.prepare('SELECT daemon_sha256 FROM hosts WHERE host_id=?').get(fx.hostId);
+        assert.equal(afterAttach.daemon_sha256, oldRemoteSha, 'pure attach must NOT overwrite hosts.daemon_sha256 with local artifact digest (Finding 6)');
+        const logAlive = readFileSync(sshLog, 'utf8');
+        assert.equal(logAlive.includes('sha256sum'), false, 'ordinary reconnect to running daemon must NOT upgrade binary');
+        assert.equal(logAlive.includes('kill'), false, 'ordinary reconnect to running daemon must NOT kill running daemon');
+        assert.equal(logAlive.includes('nohup'), false, 'ordinary reconnect to running daemon must NOT restart daemon');
+
+        // 2b. Finding 2 (EACCES / INDETERMINATE): inaccessible existing socket MUST fail closed with daemon-state-unknown (ZERO upload/kill/restart)!
+        writeFileSync(sshLog, '', 'utf8');
+        writeFileSync(modeFile, 'eacces', 'utf8');
+        const wsEaccesId = 'ws-unk-eacces';
+        fx.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,container_id,anchor_path,generation,state,error_code,tombstone,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,1,?,?,0,?,?)`).run(wsEaccesId, fx.store.principal, 'unk-ea', fx.hostId, EnvironmentKind.sandbox, '/workspace-eacces', null, join(fx.dir, 'anchors', wsEaccesId, 'unk-ea'), EnvironmentState.unknown, 'daemon-disconnected', at, at);
+        await assert.rejects(() => connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { allowUpgrade: false }), err => err.code === 'daemon-state-unknown');
+        const eaDeployer = new DaemonDeployer({ store: fx.store, profiles: fx.profiles, distDir: fx.dir, connectFn: connector });
+        const eaRec = await fx.makeWorkspaceProvider(eaDeployer).reconcile();
+        await eaRec.settled;
+        assert.equal(fx.store.db.prepare('SELECT state FROM workspaces WHERE workspace_id=?').get(wsEaccesId).state, EnvironmentState.unknown, 'EACCES indeterminate host must leave unknown sandbox untouched');
+        const logEa = readFileSync(sshLog, 'utf8');
+        assert.equal(logEa.includes('sha256sum'), false, 'INDETERMINATE probe must NEVER upload/upgrade binary');
+        assert.equal(logEa.includes('kill'), false, 'INDETERMINATE probe must NEVER kill existing daemon');
+        assert.equal(logEa.includes('nohup'), false, 'INDETERMINATE probe must NEVER restart daemon');
+
+        // 2c. STOPPED (stale socket connection refused) still rejects probeOnly with daemon-not-running!
+        writeFileSync(modeFile, 'refused', 'utf8');
+        await assert.rejects(() => connector({ alias: 'ssh-box', arch: HostArch.amd64 }, undefined, { probeOnly: true }), err => err.code === 'daemon-not-running');
+      } finally {
+        sockSrv.close();
+      }
     } finally {
       await fx.cleanup();
     }

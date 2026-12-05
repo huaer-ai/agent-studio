@@ -29,12 +29,14 @@ type pendingSwitch struct {
 	opGen          uint64
 	modelGen       uint64
 	effortGen      uint64
-	prevModel      string
-	effectiveModel string
-	newRoute       string
-	prevEffort     string
-	nextEffort     string
-	unapplied      string
+	prevModel       string
+	upstreamModel   string
+	effectiveModel  string
+	newRoute        string
+	prevEffort      string
+	requestedEffort string
+	nextEffort      string
+	unapplied       string
 }
 
 const defaultSwitchAckTimeout = 2 * time.Second
@@ -142,10 +144,12 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
-				if ack.currentModel != "" {
-					actualModel = ack.currentModel
-					if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
-						actualRoute = actualModel[:idx]
+				if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, p.upstreamModel, p.effectiveModel); resolved != "" {
+					actualModel = resolved
+					if mismatch {
+						if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
+							actualRoute = actualModel[:idx]
+						}
 					}
 				}
 				appliedEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.prevEffort, p.modelChanged)
@@ -164,11 +168,11 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 					nextEffort = resolvePostModelACPEffort(ack, r.acpEffortConfigID, p.nextEffort, false)
-					if p.nextEffort != "" && nextEffort != normalizeACPEffortValue(p.nextEffort) {
-						unapplied = p.nextEffort
+					if p.requestedEffort != "" && nextEffort != p.nextEffort {
+						unapplied = p.requestedEffort
 					}
 				}
-				confirmedModel = ack.currentModel
+				confirmedModel, _ = resolveConfirmedACPModel(ack.currentModel, p.upstreamModel, p.effectiveModel)
 			}
 			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, nextEffort, unapplied, p.modelGen, p.opGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)

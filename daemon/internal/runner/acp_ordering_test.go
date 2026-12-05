@@ -33,6 +33,7 @@ func setupOrderingProfile(t *testing.T) (string, string) {
 			},
 			BackendBindings: map[string]json.RawMessage{
 				"opencode": json.RawMessage(`{"provider":"oaic","model":"corp-r1","reasoningEffort":"high"}`),
+				"agy":      json.RawMessage(`{"provider":"oaic"}`),
 			},
 		},
 	}

@@ -82,6 +82,15 @@ function resolveModelRoute(profileContent, backend, model) {
   return '';
 }
 
+const pendingDefaultWatchers = new WeakMap();
+function setPendingDefaultWatcher(sessionDefaults, sessionId, unsub) {
+  let map = pendingDefaultWatchers.get(sessionDefaults);
+  if (!map) { map = new Map(); pendingDefaultWatchers.set(sessionDefaults, map); }
+  const prev = map.get(sessionId);
+  if (prev) prev();
+  if (unsub) map.set(sessionId, unsub); else map.delete(sessionId);
+}
+
 /**
  * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
  * - Same backend & same provider route -> hot-switch model/reasoning_effort on Go Host Daemon live.
@@ -144,18 +153,56 @@ export async function switchSessionModel(principal, { session_id, backend, model
         reasoning_effort: reasoning_effort || undefined,
       };
     }
+    const expectedEpoch = sessionDefaults?.get(session_id)?.epoch ?? 0;
+    let lateDuringCall = null;
+    let exitedDuringCall = false;
+    const preUnsub = (sessionDefaults && typeof coordinator.subscribe === 'function')
+      ? coordinator.subscribe(active.id, (ev, runView) => {
+          if (ev?.kind === 'model_switched') lateDuringCall = { ev, runView };
+          if (ev?.kind === 'exited') exitedDuringCall = true;
+        })
+      : () => {};
     let switched;
     try {
       switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+      preUnsub();
     } catch (err) {
+      preUnsub();
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
         const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
-        sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        const nextEpoch = (sessionDefaults?.get(session_id)?.epoch ?? 0) + 1;
+        if (sessionDefaults) setPendingDefaultWatcher(sessionDefaults, session_id, null);
+        sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, epoch: nextEpoch });
         store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
         return { mode: 'next_turn', reason, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
       }
       if (msg.includes('model-switch-result-unknown')) {
+        // Finding 4: leave defaults untouched on timeout, but reconcile when an authoritative late model_switched arrives for this exact run & epoch.
+        if (sessionDefaults && typeof coordinator.subscribe === 'function') {
+          const watchedRunId = active.id;
+          const applyLate = (ev, runView) => {
+            if (ev?.kind === 'exited') { setPendingDefaultWatcher(sessionDefaults, session_id, null); return; }
+            if (ev?.kind !== 'model_switched') return;
+            const cur = sessionDefaults.get(session_id);
+            const runs = typeof coordinator.list === 'function' ? coordinator.list(principal, { session_id }) : [];
+            const activeNow = typeof coordinator.activeForSession === 'function' ? coordinator.activeForSession(principal, session_id) : undefined;
+            if ((cur?.epoch ?? 0) !== expectedEpoch || (runs.length > 0 && runs.at(-1).run_id !== watchedRunId) || (activeNow && activeNow.id !== watchedRunId)) {
+              setPendingDefaultWatcher(sessionDefaults, session_id, null); return;
+            }
+            const evSeq = typeof ev.seq === 'number' ? ev.seq : 0;
+            if (cur?.seq && evSeq > 0 && evSeq < cur.seq) return;
+            sessionDefaults.set(session_id, {
+              backend: normBackend,
+              model: runView?.model || ev.data?.model || model,
+              reasoning_effort: (runView ? runView.reasoning_effort : ev.data?.reasoning_effort) || undefined,
+              epoch: expectedEpoch,
+              seq: Math.max(evSeq, runView?.last_seq ?? 0),
+            });
+          };
+          if (!exitedDuringCall) setPendingDefaultWatcher(sessionDefaults, session_id, coordinator.subscribe(watchedRunId, applyLate));
+          if (lateDuringCall) applyLate(lateDuringCall.ev, lateDuringCall.runView);
+        }
         store.audit(principal, 'session.switch_model', session_id, 'unknown', { run_id: active.id, reason: 'confirmation_timeout', backend: normBackend, model, message: msg });
         return { mode: 'unknown', reason: 'confirmation_timeout', session_id, run_id: active.id, current_model: active.model, requested_model: model, backend: normBackend, reasoning_effort: active.reasoning_effort || undefined };
       }
@@ -177,13 +224,17 @@ export async function switchSessionModel(principal, { session_id, backend, model
     const appliedModel = hasRunSnapshot && switched.run.model ? switched.run.model : model;
     const appliedEffort = hasRunSnapshot ? (switched.run.reasoning_effort || undefined) : (reasoning_effort || undefined);
     const unappliedEffort = switched?.unapplied_reasoning_effort ?? switched?.run?.unapplied_reasoning_effort;
+    const nextEpoch = (sessionDefaults?.get(session_id)?.epoch ?? 0) + 1;
+    if (sessionDefaults) setPendingDefaultWatcher(sessionDefaults, session_id, null);
     // Finding 3: when an authoritative run snapshot exists, preserve empty/default effort (never refill stale/unapplied caller effort).
-    sessionDefaults?.set(session_id, { backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort });
+    sessionDefaults?.set(session_id, { backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, epoch: nextEpoch, seq: switched.seq ?? 0 });
     store.audit(principal, 'session.switch_model', session_id, 'switched', { run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}) });
     return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }
 
-  sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+  const nextEpoch = (sessionDefaults?.get(session_id)?.epoch ?? 0) + 1;
+  if (sessionDefaults) setPendingDefaultWatcher(sessionDefaults, session_id, null);
+  sessionDefaults?.set(session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, epoch: nextEpoch });
   store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
   return {
     mode: 'configured',

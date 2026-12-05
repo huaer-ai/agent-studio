@@ -184,3 +184,109 @@ done`
 		t.Fatalf("late model ACK confirming high must clear unapplied_reasoning_effort, got: %+v", cur2)
 	}
 }
+
+func TestEffortOnlyAckPreservesInterveningModelAndCatalogUpstreamMatchAndDefaultUnapplied(t *testing.T) {
+	dir, managed := setupOrderingProfile(t)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	// OpenCode shim for Finding 1 + default-effort boundary:
+	// - effort=high delays 120ms (past 60ms timeout) and confirms model=oaic/third + high
+	// - effort=medium delays 180ms (arrives AFTER late high ACK!) and replies effort=medium ONLY (no model option!)
+	// - effort=default replies immediately with effort=low (unapplied default!)
+	ocShim := `#!/bin/sh
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_f1","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
+      (sleep 0.12; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid") & ;;
+    *'"configId":"effort"'*'"value":"medium"'*|*'"value":"medium"'*'"configId":"effort"'*)
+      (sleep 0.14; printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"effort","category":"thought_level","currentValue":"medium"}]}}\n' "$rid") & ;;
+    *'"configId":"effort"'*'"value":"default"'*|*'"value":"default"'*'"configId":"effort"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/third"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(ocShim), 0o755); err != nil {
+		t.Fatalf("write ocShim: %v", err)
+	}
+	// Agy ACP shim (Finding 3): receives upstream wire ID "second" (stripped of "oaic/") and returns "second" in BOTH Phase 1 & Phase 2!
+	agyShim := `#!/bin/sh
+while IFS= read -r line; do
+  rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_agy","configOptions":[{"id":"model","category":"model","currentValue":"oaic/corp-r1"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"model"'*'"value":"second"'*|*'"value":"second"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"second"},{"id":"effort","category":"thought_level","currentValue":"low"}]}}\n' "$rid" ;;
+    *'"configId":"effort"'*'"value":"high"'*|*'"value":"high"'*'"configId":"effort"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"second"},{"id":"effort","category":"thought_level","currentValue":"high"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agyShim), 0o755); err != nil {
+		t.Fatalf("write agyShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) {
+		return "http://127.0.0.1:29992", "tok-f1"
+	})
+	sup.switchTimeout = 60 * time.Millisecond
+
+	// 1. Finding 1: A/high times out -> retry A/medium (longer timeout so it waits past late high ACK) ->
+	//    late high ACK confirms C/high -> then effort-only medium ACK must keep C (NEVER rewrite back to A)!
+	if _, err := sup.Start(proto.AgentStartParams{RunID: "run-f1", EnvID: "ws-f1", Backend: proto.BackendOpencode, Workdir: dir, ReasoningEffort: "low"}); err != nil {
+		t.Fatalf("Start run-f1 failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-f1", Force: true}) }()
+	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-f1", Model: "oaic/corp-r1", ReasoningEffort: "high"}); err == nil || !strings.Contains(err.Error(), "model-switch-result-unknown") {
+		t.Fatalf("expected timeout on high, got: %v", err)
+	}
+	sup.switchTimeout = 500 * time.Millisecond
+	if _, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-f1", Model: "oaic/corp-r1", ReasoningEffort: "medium"}); err == nil || !strings.Contains(err.Error(), "model-switch-rejected") || !strings.Contains(err.Error(), "oaic/third") {
+		t.Fatalf("expected mismatch error naming active model oaic/third instead of returning A, got: %v", err)
+	}
+	cur := findRun(sup, "ws-f1", "run-f1")
+	if cur.Model != "oaic/third" || cur.ReasoningEffort != "medium" {
+		t.Fatalf("List must preserve intervening C + medium, got: %+v", cur)
+	}
+	att, unsub, _ := sup.Attach("run-f1", 0, nil)
+	if unsub != nil {
+		unsub()
+	}
+	var seqEvents []string
+	for _, ev := range att.Events {
+		if ev.Kind == "model_switched" {
+			seqEvents = append(seqEvents, ev.Data["model"].(string)+":"+ev.Data["reasoning_effort"].(string))
+		}
+	}
+	if len(seqEvents) != 2 || seqEvents[0] != "oaic/third:high" || seqEvents[1] != "oaic/third:medium" {
+		t.Fatalf("replay must be [oaic/third:high oaic/third:medium] (never reverting to A), got: %v", seqEvents)
+	}
+
+	// 2. Supplementary boundary: explicit effort="default" while backend confirms "low" -> surfaces UnappliedReasoningEffort="default"!
+	swDef, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-f1", Model: "oaic/third", ReasoningEffort: "default"})
+	if err != nil || swDef.ReasoningEffort != "low" || swDef.UnappliedReasoningEffort != "default" {
+		t.Fatalf("explicit default effort not applied by backend must report unapplied=default, got sw=%+v err=%v", swDef, err)
+	}
+
+	// 3. Finding 3: Agy ACP (`agy acp`, protocolACP) catalog "oaic/second" vs wire "second" -> BOTH Phase 1 & Phase 2 succeed and preserve "oaic/second"!
+	if _, err := sup.Start(proto.AgentStartParams{
+		RunID: "run-agy-cat", EnvID: "ws-f1", Backend: proto.BackendAgy, Workdir: dir,
+	}); err != nil {
+		t.Fatalf("Start agy ACP failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-agy-cat", Force: true}) }()
+	swAgy, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-agy-cat", Model: "oaic/second", ReasoningEffort: "high"})
+	if err != nil || swAgy.Model != "oaic/second" || swAgy.ReasoningEffort != "high" {
+		t.Fatalf("Agy catalog oaic/second matching wire second must succeed preserving catalog ID, got sw=%+v err=%v", swAgy, err)
+	}
+	if got := findRun(sup, "ws-f1", "run-agy-cat"); got.Model != "oaic/second" || got.ReasoningEffort != "high" {
+		t.Fatalf("Agy List must preserve catalog ID oaic/second + high, got: %+v", got)
+	}
+}

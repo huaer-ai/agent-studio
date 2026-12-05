@@ -243,6 +243,22 @@ func (r *ManagedProcess) handshakeACP(workdir, requestedSessionID, requestedMode
 	return nil
 }
 
+// resolveConfirmedACPModel compares the backend's confirmed model ID against the catalog/effective ID
+// (e.g. "oaic/second") and wire/upstream ID (e.g. "second"): preserves catalog ID on match, returns ("", false)
+// when ACK omits model (so caller preserves current run.model), or (confirmed, true) on genuine mismatch.
+func resolveConfirmedACPModel(confirmed, upstreamModel, effectiveModel string) (string, bool) {
+	if confirmed == "" {
+		return "", false
+	}
+	if confirmed == effectiveModel || (upstreamModel != "" && confirmed == upstreamModel) {
+		if effectiveModel != "" {
+			return effectiveModel, false
+		}
+		return confirmed, false
+	}
+	return confirmed, true
+}
+
 func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string, modelChanged bool) string {
 	if ack.hasConfigOpts {
 		if opt, ok := findACPConfigOption(ack.configOptions, effortConfigID, "thought_level"); ok {
@@ -277,7 +293,8 @@ func (s *Supervisor) switchModelACP(
 			return &pendingSwitch{
 				ch: make(chan switchAck, 1), kind: "model", isACP: true, modelChanged: modelChanged,
 				opGen: modelGen, modelGen: modelGen, effortGen: effortGen, prevModel: prevModel,
-				effectiveModel: effectiveModel, newRoute: newRoute, prevEffort: prevEffort, unapplied: p.ReasoningEffort,
+				upstreamModel: upstreamModel, effectiveModel: effectiveModel, newRoute: newRoute,
+				prevEffort: prevEffort, requestedEffort: p.ReasoningEffort, unapplied: p.ReasoningEffort,
 			}
 		}
 		ctrl := formatACPSetConfigOptionPayload(reqID, sessionID, modelConfigID, upstreamModel)
@@ -308,10 +325,10 @@ func (s *Supervisor) switchModelACP(
 			}
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
-		// Finding 6: adopt backend's explicitly confirmed model from configOptions/currentModelId instead of blindly reporting requested model.
+		// Adopt backend's explicitly confirmed model via unified catalog/upstream ID comparison.
 		modelMismatch := false
-		if ack.currentModel != "" && ack.currentModel != upstreamModel && ack.currentModel != effectiveModel {
-			actualModel = ack.currentModel
+		if resolved, mismatch := resolveConfirmedACPModel(ack.currentModel, upstreamModel, effectiveModel); mismatch {
+			actualModel = resolved
 			modelMismatch = true
 			if idx := strings.IndexByte(actualModel, '/'); idx > 0 {
 				actualRoute = actualModel[:idx]
@@ -356,15 +373,9 @@ func (s *Supervisor) switchModelACP(
 
 	effCtrl := formatACPSetConfigOptionPayload(effReqID, sessionID, effortConfigID, p.ReasoningEffort)
 	effMeta := &pendingSwitch{
-		ch:             make(chan switchAck, 1),
-		kind:           "effort",
-		isACP:          true,
-		opGen:          effGen,
-		modelGen:       curModelGen,
-		prevModel:      actualModel,
-		effectiveModel: actualModel,
-		prevEffort:     postModelEffort,
-		nextEffort:     desiredEffort,
+		ch: make(chan switchAck, 1), kind: "effort", isACP: true, opGen: effGen, modelGen: curModelGen,
+		prevModel: actualModel, upstreamModel: upstreamModel, effectiveModel: actualModel,
+		prevEffort: postModelEffort, requestedEffort: p.ReasoningEffort, nextEffort: desiredEffort,
 	}
 	effAck, effTimedOut, effErr := run.sendSwitchAndWait(effReqID, effCtrl, effMeta, wait)
 	if effErr != nil {
@@ -403,20 +414,20 @@ func (s *Supervisor) switchModelACP(
 			ReasoningEffort: postModelEffort, UnappliedReasoningEffort: p.ReasoningEffort, Seq: ev.Seq,
 		}, nil
 	}
-	appliedEffort, unappliedEffort, confirmedModel := desiredEffort, "", actualModel
+	appliedEffort, unappliedEffort := desiredEffort, ""
 	if effAck.hasConfigOpts {
 		run.mu.Lock()
 		run.updateACPConfigOptionsLocked(effAck.configOptions)
 		effortConfigID = run.acpEffortConfigID
 		run.mu.Unlock()
 		appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
-		if desiredEffort != "" && appliedEffort != desiredEffort {
+		if p.ReasoningEffort != "" && appliedEffort != desiredEffort {
 			unappliedEffort = p.ReasoningEffort
 		}
 	}
-	// Finding 2: if Phase 2 ACK explicitly confirms a different active model C, adopt C in state/replay AND reject requested B!
-	if effAck.currentModel != "" && effAck.currentModel != actualModel {
-		confirmedModel = effAck.currentModel
+	// Only pass confirmedModel when ACK explicitly reported one; otherwise preserve current run.model under r.mu.
+	confirmedModel, p2Mismatch := resolveConfirmedACPModel(effAck.currentModel, upstreamModel, actualModel)
+	if p2Mismatch {
 		confirmedRoute := ""
 		if idx := strings.IndexByte(confirmedModel, '/'); idx > 0 {
 			confirmedRoute = confirmedModel[:idx]
@@ -428,5 +439,12 @@ func (s *Supervisor) switchModelACP(
 		_, _ = commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, confirmedRoute, appliedEffort, unappliedEffort, true, false, nextMGen, effGen)
 		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend confirmed active model %q instead of requested %q", confirmedModel, actualModel)
 	}
-	return commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, "", appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
+	res, err := commitModelSwitch(run, p.RunID, effReqID, backend, actualModel, confirmedModel, "", appliedEffort, unappliedEffort, false, true, curModelGen, effGen)
+	if err != nil {
+		return proto.AgentSwitchModelResult{}, err
+	}
+	if _, activeMismatch := resolveConfirmedACPModel(res.Model, upstreamModel, effectiveModel); activeMismatch {
+		return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: backend active model is %q instead of requested %q", res.Model, effectiveModel)
+	}
+	return res, nil
 }

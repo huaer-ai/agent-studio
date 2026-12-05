@@ -306,10 +306,26 @@ export class DshLlmBridgeAdapter {
         last_seq: 0,
       });
       if (replayed.run.native_session_id) this.nativeSessions.set(sessionKey, replayed.run.native_session_id);
-      for (const ev of replayed.events) ingestEvent(ev);
-      replayedDone = true;
-      for (const ev of liveBuffer) ingestEvent(ev);
+      // Finding 5: merge replay + liveBuffer, dedupe and sort by seq BEFORE handling terminal events, and advance watermark on truncation!
+      const merged = [];
+      const seenInit = new Set();
+      let minInitSeq = Infinity;
+      for (const ev of [...(replayed.events ?? []), ...liveBuffer]) {
+        if (!ev) continue;
+        if (typeof ev.seq === 'number') {
+          if (seenInit.has(ev.seq)) continue;
+          seenInit.add(ev.seq);
+          if (ev.seq < minInitSeq) minInitSeq = ev.seq;
+        }
+        merged.push(ev);
+      }
       liveBuffer.length = 0;
+      merged.sort((a, b) => (typeof a.seq === 'number' ? a.seq : 0) - (typeof b.seq === 'number' ? b.seq : 0));
+      if (replayed.truncated && Number.isFinite(minInitSeq) && minInitSeq > 1) {
+        contiguousSeq = minInitSeq - 1;
+      }
+      replayedDone = true;
+      for (const ev of merged) ingestEvent(ev);
 
       if (!finished && replayed.run.state !== RunState.running) {
         finished = true;

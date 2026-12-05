@@ -144,4 +144,133 @@ describe('DshLlmBridgeAdapter next-turn effort fidelity & out-of-order live seq 
     assert.deepEqual(texts, ['hello world'], 'out-of-order live assistant_delta(1) after seq=2 must be delivered once and never dropped');
     assert.equal(chunks.at(-1)?.type, 'finish');
   });
+
+  it('reconciles sessionDefaults on late model_switched after unknown timeout while rejecting stale/superseded events (Finding 4)', async () => {
+    const listeners = new Set();
+    const dispatches = [];
+    let switchBehavior = 'timeout';
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent(params) {
+        dispatches.push(params);
+        return { run_id: params.run_id, backend: params.backend, model: params.model || 'oaic/a', reasoning_effort: params.reasoning_effort || '', last_seq: 1 };
+      },
+      async attachAgent(run_id) { return { run_id, events: [] }; },
+      async switchModel({ run_id, model, reasoning_effort }) {
+        if (switchBehavior === 'timeout') throw new Error('model-switch-result-unknown: timed out waiting for backend confirmation');
+        if (switchBehavior === 'race-timeout') {
+          for (const fn of listeners) fn({ run_id, seq: 4, kind: 'model_switched', data: { model, reasoning_effort } });
+          throw new Error('model-switch-result-unknown: timed out right as late ACK arrived');
+        }
+        return { run_id, backend: 'opencode', model, reasoning_effort: reasoning_effort || '', seq: 6 };
+      },
+    };
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }) });
+    const sessionDefaults = new Map();
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner-1', sessionDefaults, resolveSessionEnv: () => ({ environment_id: 'ws-1' }) });
+
+    // 4a. Configure A/low -> timeout requesting B/high -> defaults stay A/low -> late model_switched(B/high) arrives -> Turn 2 dispatches B/high!
+    await switchSessionModel('owner-1', { session_id: 'sess-f4', backend: AgentBackend.opencode, model: 'oaic/a', reasoning_effort: 'low' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    const r1 = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-f4-1', environment_id: 'ws-1', session_id: 'sess-f4', backend: AgentBackend.opencode, model: 'oaic/a', reasoning_effort: 'low' });
+    const swUnk = await switchSessionModel('owner-1', { session_id: 'sess-f4', backend: AgentBackend.opencode, model: 'oaic/b', reasoning_effort: 'high' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(swUnk.mode, 'unknown');
+    assert.equal(sessionDefaults.get('sess-f4')?.model, 'oaic/a', 'timeout must NOT eagerly overwrite defaults before late confirmation');
+    for (const fn of listeners) fn({ run_id: r1.run_id, seq: 4, kind: 'model_switched', data: { model: 'oaic/b', reasoning_effort: 'high' } });
+    assert.equal(sessionDefaults.get('sess-f4')?.model, 'oaic/b');
+    assert.equal(sessionDefaults.get('sess-f4')?.reasoning_effort, 'high');
+    for (const fn of listeners) fn({ run_id: r1.run_id, seq: 5, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+
+    const beforeT2 = dispatches.length;
+    const t2Done = (async () => {
+      for await (const _c of bridge.stream({ provider: 'studio:opencode', sessionId: 'sess-f4', model: 'oaic/a', messages: [{ role: 'user', content: 'turn 2' }] })) { /* drain */ }
+    })();
+    while (dispatches.length <= beforeT2) await new Promise(r => setTimeout(r, 5));
+    assert.equal(dispatches[beforeT2].model, 'oaic/b', 'next turn after late confirmation must dispatch B');
+    assert.equal(dispatches[beforeT2].reasoning_effort, 'high', 'next turn after late confirmation must dispatch high');
+    for (const fn of listeners) fn({ run_id: dispatches[beforeT2].run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    await t2Done;
+
+    // 4b. Race window: late model_switched fires right BEFORE timeout rejection returns to caller -> still reconciled!
+    switchBehavior = 'race-timeout';
+    const rRace = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-f4-race', environment_id: 'ws-1', session_id: 'sess-race', backend: AgentBackend.opencode, model: 'oaic/a' });
+    const swRace = await switchSessionModel('owner-1', { session_id: 'sess-race', backend: AgentBackend.opencode, model: 'oaic/b', reasoning_effort: 'medium' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    assert.equal(swRace.mode, 'unknown');
+    assert.equal(sessionDefaults.get('sess-race')?.model, 'oaic/b');
+    assert.equal(sessionDefaults.get('sess-race')?.reasoning_effort, 'medium');
+    for (const fn of listeners) fn({ run_id: rRace.run_id, seq: 9, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+
+    // 4c. Explicit subsequent switch (C/low) cancels watcher & bumps epoch -> stale late B/high MUST NOT overwrite C/low!
+    switchBehavior = 'timeout';
+    const r2 = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-f4-2', environment_id: 'ws-1', session_id: 'sess-sup', backend: AgentBackend.opencode, model: 'oaic/a' });
+    await switchSessionModel('owner-1', { session_id: 'sess-sup', backend: AgentBackend.opencode, model: 'oaic/b', reasoning_effort: 'high' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    switchBehavior = 'ok';
+    await switchSessionModel('owner-1', { session_id: 'sess-sup', backend: AgentBackend.opencode, model: 'oaic/c', reasoning_effort: 'low' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    for (const fn of listeners) fn({ run_id: r2.run_id, seq: 5, kind: 'model_switched', data: { model: 'oaic/b', reasoning_effort: 'high' } });
+    assert.equal(sessionDefaults.get('sess-sup')?.model, 'oaic/c', 'stale late event after explicit C switch must NOT overwrite C');
+    assert.equal(sessionDefaults.get('sess-sup')?.reasoning_effort, 'low');
+
+    // 4d. Newer run started on same session -> stale late event from older run MUST NOT overwrite defaults!
+    switchBehavior = 'timeout';
+    const rOld = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-f4-old', environment_id: 'ws-1', session_id: 'sess-newer', backend: AgentBackend.opencode, model: 'oaic/a' });
+    await switchSessionModel('owner-1', { session_id: 'sess-newer', backend: AgentBackend.opencode, model: 'oaic/b', reasoning_effort: 'high' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-f4-new', environment_id: 'ws-1', session_id: 'sess-newer', backend: AgentBackend.opencode, model: 'oaic/a' });
+    for (const fn of listeners) fn({ run_id: rOld.run_id, seq: 5, kind: 'model_switched', data: { model: 'oaic/b', reasoning_effort: 'high' } });
+    assert.equal(sessionDefaults.get('sess-newer'), undefined, 'late event from older run after newer run started must be ignored');
+  });
+
+  it('merges & sorts liveBuffer with truncated attach replay so earlier live text is emitted before finish (Finding 5)', async () => {
+    const listeners = new Set();
+    let releaseAttach;
+    const attachGate = new Promise(resolve => { releaseAttach = resolve; });
+    let startedRunId = '';
+    let attachCalls = 0;
+    let bridgeAttachEntered;
+    const bridgeAttachReady = new Promise(resolve => { bridgeAttachEntered = resolve; });
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); },
+      async startAgent(params) {
+        startedRunId = params.run_id;
+        return { run_id: params.run_id, backend: params.backend, model: 'oaic/a', last_seq: 0 };
+      },
+      async attachAgent(run_id) {
+        attachCalls += 1;
+        if (attachCalls === 1) return { run_id, events: [] }; // dispatchAgentRun's initial attach
+        bridgeAttachEntered();
+        await attachGate;
+        // Ring buffer evicted seq=1..2; replay contains [3, 2049, 2050(exited)] with truncated=true!
+        return {
+          run_id,
+          truncated: true,
+          events: [
+            { seq: 3, kind: 'assistant_delta', data: { delta: '-mid-' } },
+            { seq: 2049, kind: 'assistant_delta', data: { delta: 'end' } },
+            { seq: 2050, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    };
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon, workdir: '/tmp/ws' }) });
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner-1', resolveSessionEnv: () => ({ environment_id: 'ws-1' }) });
+
+    const texts = [];
+    const chunks = [];
+    const streamDone = (async () => {
+      for await (const chunk of bridge.stream({ provider: 'studio:opencode', sessionId: 'sess-trunc', messages: [{ role: 'user', content: 'go' }] })) {
+        chunks.push(chunk);
+        if (chunk.type === 'text-delta') texts.push(chunk.text);
+      }
+    })();
+
+    await bridgeAttachReady;
+    // Live listener is subscribed & bridge's attach is in flight: catch seq=2 BEFORE ring buffer evicted it, plus seq=2049 & seq=2050!
+    for (const fn of listeners) {
+      fn({ run_id: startedRunId, seq: 2, kind: 'assistant_delta', data: { delta: 'first' } });
+      fn({ run_id: startedRunId, seq: 2049, kind: 'assistant_delta', data: { delta: 'end' } });
+      fn({ run_id: startedRunId, seq: 2050, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    }
+    releaseAttach();
+    await streamDone;
+    assert.deepEqual(texts, ['first', '-mid-', 'end'], 'merged live+truncated replay must emit seq=2,3,2049 in strict order before finish');
+    assert.equal(chunks.at(-1)?.type, 'finish');
+  });
 });

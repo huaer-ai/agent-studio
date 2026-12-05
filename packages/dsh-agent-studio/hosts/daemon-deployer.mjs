@@ -65,21 +65,39 @@ export function createSshDaemonConnector({
   remoteDir = '$HOME/.agent-studio/daemon',
   stateDir = '$HOME/.agent-studio/daemon-state',
 } = {}) {
-  const attachExisting = async (alias, { requireRunning = true } = {}) => {
-    const resolved = await sshExec(
-      alias,
-      `dir="${remoteDir}"; st="${stateDir}"; if [ -x "$dir/agent-studio-daemon" ] && [ -S "$st/daemon.sock" ] && "$dir/agent-studio-daemon" connect-uds --socket "$st/daemon.sock" </dev/null >/dev/null 2>&1; then printf '%s\\n%s\\n' "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; fi`,
-      { sshBin },
-    );
-    const [remoteBin, remoteSock] = resolved.split('\n').map(s => s.trim());
-    if (!remoteBin || !remoteSock) {
-      if (requireRunning) requireThat(false, 'daemon-not-running', `existing host daemon socket unavailable on ${alias}`);
-      return null;
-    }
+  const probeRemoteState = async alias => {
+    const cmd = [
+      `dir="${remoteDir}"; st="${stateDir}"`,
+      'if [ -e "$st" ] && { [ ! -d "$st" ] || [ ! -r "$st" ] || [ ! -x "$st" ]; }; then printf "INDETERMINATE\\tstate-dir-inaccessible\\n"; exit 0; fi',
+      'if [ -e "$dir" ] && { [ ! -d "$dir" ] || [ ! -r "$dir" ] || [ ! -x "$dir" ]; }; then printf "INDETERMINATE\\tbin-dir-inaccessible\\n"; exit 0; fi',
+      'BIN="$dir/agent-studio-daemon"; SOCK="$st/daemon.sock"; PIDFILE="$st/daemon.pid"',
+      'if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
+      'PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
+      'if [ -x "$BIN" ] && [ -S "$SOCK" ]; then',
+      '  ERR=$("$BIN" connect-uds --socket "$SOCK" </dev/null 2>&1 >/dev/null)',
+      '  if [ "$?" -eq 0 ]; then printf "ALIVE\\t%s\\t%s\\n" "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; exit 0; fi',
+      '  if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-socket-error\\n"; exit 0; fi',
+      '  case "$ERR" in *"connection refused"*) printf "STOPPED\\tstale-socket\\n" ;; *) printf "INDETERMINATE\\tsocket-inaccessible\\n" ;; esac',
+      '  exit 0',
+      'fi',
+      'if [ -S "$SOCK" ]; then printf "INDETERMINATE\\tsocket-present-binary-unusable\\n"; exit 0; fi',
+      'if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-no-socket\\n"; exit 0; fi',
+      'printf "STOPPED\\tnot-running\\n"',
+    ].join('\n');
+    const out = await sshExec(alias, cmd, { sshBin });
+    const [status, field1, field2] = out.split('\t').map(s => s.trim());
+    if (status === 'ALIVE' && field1 && field2) return { status: 'ALIVE', remoteBin: field1, remoteSock: field2 };
+    if (status === 'STOPPED') return { status: 'STOPPED', reason: field1 || 'not-running' };
+    return { status: 'INDETERMINATE', reason: field1 || out || 'unknown-probe-output' };
+  };
+
+  const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
     const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const client = DaemonClient.fromStdio(child);
+    client._attachedExisting = attachedExisting;
+    client._verifiedDaemonSha = verifiedSha;
     const origClose = client.close.bind(client);
     client.close = () => {
       origClose();
@@ -90,11 +108,17 @@ export function createSshDaemonConnector({
 
   return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false, allowUpgrade = false } = {}) {
     const alias = hostRow.alias;
-    if (probeOnly) return attachExisting(alias, { requireRunning: true });
-    // I11: prefer attaching to an already-running host daemon without replacing/restarting it during ordinary reconnects.
-    if (!allowUpgrade) {
-      const live = await attachExisting(alias, { requireRunning: false });
-      if (live) return live;
+    if (probeOnly || !allowUpgrade) {
+      const probed = await probeRemoteState(alias);
+      if (probed.status === 'ALIVE') {
+        return spawnUdsClient(alias, probed.remoteBin, probed.remoteSock, { attachedExisting: true, verifiedSha: null });
+      }
+      if (probed.status === 'INDETERMINATE') {
+        throw new StudioError('daemon-state-unknown', `cannot determine host daemon state on ${alias} (${probed.reason}); refusing to deploy or restart`);
+      }
+      if (probeOnly) {
+        throw new StudioError('daemon-not-running', `existing host daemon is stopped on ${alias} (${probed.reason})`);
+      }
     }
     let arch = hostRow.arch;
     if (!arch) {
@@ -135,16 +159,7 @@ export function createSshDaemonConnector({
     ].filter(Boolean).join('\n');
     await sshExec(alias, ensureCmd, { sshBin });
 
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const client = DaemonClient.fromStdio(child);
-    const origClose = client.close.bind(client);
-    client.close = () => {
-      origClose();
-      child.kill('SIGTERM');
-    };
-    return client;
+    return spawnUdsClient(alias, remoteBin, remoteSock, { attachedExisting: false, verifiedSha: expectedSha });
   };
 }
 
@@ -228,7 +243,11 @@ export class DaemonDeployer {
     try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
     toolsObj.docker_rootless = Boolean(info.docker?.rootless);
     toolsObj.daemon_managed = true;
-    const resolvedSha = artifact?.sha256 ?? row.daemon_sha256 ?? (detectedArch && this.hasBinaryFor(detectedArch) ? this.artifactForArch(detectedArch).sha256 : null);
+    // Finding 6: never overwrite remote hosts.daemon_sha256 with unverified local artifact digest on pure attach.
+    const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
+    const resolvedSha = typeof client._verifiedDaemonSha === 'string'
+      ? client._verifiedDaemonSha
+      : (reportedSha ?? row.daemon_sha256 ?? null);
     this.store.db.prepare(
       `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
     ).run(
