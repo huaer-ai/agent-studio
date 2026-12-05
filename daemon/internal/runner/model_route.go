@@ -220,10 +220,14 @@ func resolveEffectiveBoundRoute(managedDir string, backend proto.BackendName, in
 	if len(models) == 0 {
 		return selectedRoute
 	}
-	if backend == proto.BackendOpencode && selectedRoute != "" {
-		if _, ok := models[selectedRoute]; ok {
-			return selectedRoute
+	if backend == proto.BackendOpencode {
+		if selectedRoute != "" {
+			if _, ok := models[selectedRoute]; ok {
+				return selectedRoute
+			}
 		}
+		// Unbound OpenCode selects its provider from workspace config & ACP handshake, never generic protocol env vars.
+		return ""
 	}
 	effectiveEnv := func(key string) string {
 		if v, ok := merged[key]; ok {
@@ -256,14 +260,14 @@ func resolveEffectiveBoundRoute(managedDir string, backend proto.BackendName, in
 			return false
 		}
 		norm := strings.TrimRight(url, "/")
-		if entry.BaseURL != "" && norm == strings.TrimRight(entry.BaseURL, "/") {
-			return true
+		if inContainer {
+			return entry.BaseURL != "" && norm == strings.TrimRight(entry.BaseURL, "/")
 		}
 		return gwBase != "" && norm == gwBase+"/_llm/"+route
 	}
 	if selectedRoute != "" {
 		if entry, ok := models[selectedRoute]; ok && backendCompatibleAPI(backend, entry.API) {
-			if key := urlKeyForAPI(entry.API); key == "" || effectiveEnv(key) == "" || routeMatchesURL(selectedRoute, entry, effectiveEnv(key)) {
+			if key := urlKeyForAPI(entry.API); key == "" || routeMatchesURL(selectedRoute, entry, effectiveEnv(key)) {
 				return selectedRoute
 			}
 		}

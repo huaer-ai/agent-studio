@@ -148,3 +148,149 @@ done`
 		}
 	}
 }
+
+// TestBareHostClaudeRejectsContainerOnlyEndpointAndClearedEnv covers review #6202642310 Item 1 & bonus boundary:
+// (A) Bare-host Claude with container-only Profile ANTHROPIC_BASE_URL (:18080/_llm/oaic) while host gateway listens on :37535
+//     must NOT bind "oaic" and must refuse SwitchModel("oaic/next").
+// (B) Bare-host Claude pointing at the ACTIVE host gateway (:37535/_llm/oaic) binds "oaic" and allows SwitchModel("oaic/next").
+// (C) Explicit Start("oaic/shared") with agent.start.env clearing ANTHROPIC_BASE_URL="" must NOT bind "oaic" and must refuse SwitchModel("oaic/next").
+func TestBareHostClaudeRejectsContainerOnlyEndpointAndClearedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		profileURL string
+		startModel string
+		startEnv   map[string]string
+		wantAllow  bool
+	}{
+		{"container-only-18080-on-bare-host", "http://127.0.0.1:18080/_llm/oaic", "native-unlisted", nil, false},
+		{"active-host-gateway-on-bare-host", "http://127.0.0.1:37535/_llm/oaic", "native-unlisted", nil, true},
+		{"explicit-start-with-cleared-base-url", "", "oaic/shared", map[string]string{"ANTHROPIC_BASE_URL": ""}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			managed := filepath.Join(dir, "managed")
+			envMap := map[string]string{}
+			if tc.profileURL != "" {
+				envMap["ANTHROPIC_BASE_URL"] = tc.profileURL
+			}
+			content := proto.ProfileContent{
+				Env: envMap,
+				ModelConfig: &proto.ModelConfig{
+					Providers: map[string]proto.ModelProviderSpec{
+						"oaic": {API: "anthropic-messages", BaseURL: "https://oaic.example/v1", Models: []any{map[string]any{"id": "shared"}, map[string]any{"id": "next"}}},
+					},
+				},
+			}
+			if _, _, err := syncer.New(managed).Sync("p-bhc", "d-bhc", content); err != nil {
+				t.Fatalf("Sync failed: %v", err)
+			}
+			binDir := filepath.Join(dir, "bin")
+			if err := os.MkdirAll(binDir, 0o755); err != nil {
+				t.Fatalf("mkdir bin: %v", err)
+			}
+			envLog := filepath.Join(dir, "endpoint.txt")
+			shim := `#!/bin/sh
+printf '%s\n' "$ANTHROPIC_BASE_URL" > ` + envLog + `
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"set_model"'*)
+      tmp=${line#*'"request_id":"'}; rid=${tmp%%'"'*}
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid" ;;
+  esac
+done`
+			if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(shim), 0o755); err != nil {
+				t.Fatalf("write claude shim: %v", err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("ANTHROPIC_BASE_URL", "")
+			sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:37535", "tok-bhc" })
+			sup.switchTimeout = 300 * time.Millisecond
+
+			if _, err := sup.Start(proto.AgentStartParams{
+				RunID: "run-bhc", EnvID: "ws-bhc", Backend: proto.BackendClaudeCode, Workdir: dir, Model: tc.startModel, Env: tc.startEnv,
+			}); err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-bhc", Force: true}) }()
+			sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: "run-bhc", Model: "oaic/next"})
+			if tc.wantAllow {
+				if err != nil || sw.Model != "oaic/next" {
+					t.Fatalf("expected SwitchModel(oaic/next) to succeed, got sw=%+v err=%v", sw, err)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), "provider-switch-requires-restart") {
+					t.Fatalf("expected provider-switch-requires-restart, got sw=%+v err=%v", sw, err)
+				}
+			}
+		})
+	}
+}
+
+// TestBareHostOpenCodeIgnoresGenericEnvWhenACPReportsUnmanagedProvider covers review #6202642310 Item 2:
+// Bare-host OpenCode with OPENAI_BASE_URL pointing to active host gateway /_llm/oaic and NO OpenCode default binding:
+// - When ACP reports unmanaged "local-native/third", SwitchModel("oaic/next") MUST refuse with provider-switch-requires-restart.
+// - When ACP reports "oaic/old", SwitchModel("oaic/next") MUST succeed.
+func TestBareHostOpenCodeIgnoresGenericEnvWhenACPReportsUnmanagedProvider(t *testing.T) {
+	dir := t.TempDir()
+	managed := filepath.Join(dir, "managed")
+	content := proto.ProfileContent{
+		Env: map[string]string{
+			"OPENAI_BASE_URL": "http://127.0.0.1:37536/_llm/oaic",
+		},
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"oaic": {API: "openai-completions", BaseURL: "https://oaic.example/v1", Models: []any{map[string]any{"id": "old"}, map[string]any{"id": "next"}}},
+			},
+		},
+	}
+	if _, _, err := syncer.New(managed).Sync("p-ocenv", "d-ocenv", content); err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	initFile := filepath.Join(dir, "init-model")
+	ocShim := `#!/bin/sh
+while IFS= read -r line; do
+  tmp=${line#*'"id":"'}; rid=${tmp%%'"'*}
+  initm=$(cat ` + initFile + `)
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"ses_ocenv","configOptions":[{"id":"model","category":"model","currentValue":"%s"}]}}\n' "$rid" "$initm" ;;
+    *'"configId":"model"'*'"value":"oaic/next"'*|*'"value":"oaic/next"'*'"configId":"model"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"configOptions":[{"id":"model","category":"model","currentValue":"oaic/next"}]}}\n' "$rid" ;;
+  esac
+done`
+	if err := os.WriteFile(filepath.Join(binDir, "opencode"), []byte(ocShim), 0o755); err != nil {
+		t.Fatalf("write ocShim: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sup := NewSupervisor().WithManagedDir(managed).WithHostGateway(func() (string, string) { return "http://127.0.0.1:37536", "tok-ocenv" })
+	sup.switchTimeout = 300 * time.Millisecond
+
+	for _, tc := range []struct {
+		runID     string
+		initModel string
+		wantAllow bool
+	}{
+		{"run-oc-unmanaged", "local-native/third", false},
+		{"run-oc-managed", "oaic/old", true},
+	} {
+		_ = os.WriteFile(initFile, []byte(tc.initModel), 0o600)
+		if _, err := sup.Start(proto.AgentStartParams{RunID: tc.runID, EnvID: "ws-ocenv", Backend: proto.BackendOpencode, Workdir: dir}); err != nil {
+			t.Fatalf("%s Start failed: %v", tc.runID, err)
+		}
+		defer func(id string) { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: id, Force: true}) }(tc.runID)
+		sw, err := sup.SwitchModel(proto.AgentSwitchModelParams{RunID: tc.runID, Model: "oaic/next"})
+		if tc.wantAllow {
+			if err != nil || sw.Model != "oaic/next" {
+				t.Fatalf("%s expected oaic/next to succeed, got sw=%+v err=%v", tc.runID, sw, err)
+			}
+		} else {
+			if err == nil || !strings.Contains(err.Error(), "provider-switch-requires-restart") {
+				t.Fatalf("%s expected provider-switch-requires-restart for unmanaged %s despite OPENAI_BASE_URL, got sw=%+v err=%v", tc.runID, tc.initModel, sw, err)
+			}
+		}
+	}
+}

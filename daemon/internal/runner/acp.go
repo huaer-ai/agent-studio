@@ -63,6 +63,12 @@ func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) s
 				r.providerRoute = prefix
 				return r.model
 			}
+			// OpenCode qualifies every model with "<provider>/": an unknown provider prefix (e.g. "local-native/third")
+			// means the session is on an unmanaged external provider, NOT the profile's default managed route.
+			if r.backend == proto.BackendOpencode {
+				r.providerRoute = ""
+				return r.model
+			}
 		}
 		if r.providerRoute != "" {
 			return r.model
@@ -97,15 +103,9 @@ func (r *ManagedProcess) applyACPModelFromAckLocked(managedDir string, ack switc
 	return r.applyACPModelValueLocked(managedDir, r.extractACPModelFromAckLocked(ack))
 }
 
-// sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request to an ACP process and waits for
-// its response, process exit, or timeout. Used by the ACP startup handshake (initialize / session / effort).
+// sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request during ACP startup handshake.
 func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[string]any, timeout time.Duration) (switchAck, bool) {
-	payload, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"method":  method,
-		"params":  params,
-	})
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": reqID, "method": method, "params": params})
 	if err != nil {
 		return switchAck{ok: false, errMsg: err.Error()}, false
 	}
