@@ -1,29 +1,18 @@
 // Control-plane AgentRun runtime proxy, RunState machine, and unified dispatch/control coordinator
 // (anchors kernel.yaml object.AgentRun, machine.RunState, action.dispatchAgentRun, action.controlAgentRun).
 import { randomUUID } from 'node:crypto';
-import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { StudioError, requireThat } from '../store.mjs';
+import {
+  applyStartedMeta, applySwitchMeta, controlFingerprint, deleteRunBinding, dispatchFingerprint,
+  isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError, isValidBackend,
+  loadVerifiedRunBinding, mergeSnapshotSummary, normalizeBackend, saveRunBinding, sortEventsBySeq,
+} from './agent-run-bindings.mjs';
 
 /** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
 export const RunState = Object.freeze({ running: 'running', completed: 'completed', interrupted: 'interrupted', failed: 'failed' });
 
 const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
-const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const CONTROL_COMMANDS = new Set(['attach', 'input', 'approve', 'interrupt']);
-const UNCERTAIN_START_CODES = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-closed', 'daemon-unreachable', 'cancelled']);
-
-const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
-const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
-const isUncertainPostSendError = err => UNCERTAIN_START_CODES.has(err?.code) && err?.unsent !== true;
-const sortEventsBySeq = events => [...(events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
-const controlFingerprint = ({ run_id, command, text, eof, approval_id, decision, reason, force }) => JSON.stringify({
-  run_id, command, ...(command === 'input' ? { text, eof: eof === true } : {}),
-  ...(command === 'approve' ? { approval_id, decision, reason: reason ?? '' } : {}),
-  ...(command === 'interrupt' ? { force: force === true } : {}),
-});
-const dispatchFingerprint = ({ environment_id, session_id, backend, model, reasoning_effort, prompt, argv, native_session_id, env }) => JSON.stringify({
-  environment_id, session_id, backend, model, reasoning_effort, prompt: prompt ?? '', argv: argv ?? null,
-  native_session_id: native_session_id ?? '', env: env ? Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) : null,
-});
 
 /** Control-plane representation of one Go Host Daemon supervised AgentRun (I11). */
 export class AgentRun {
@@ -151,28 +140,12 @@ export class AgentRunCoordinator {
     daemon.onEvent(ev => this.#deliverEvent(ev));
   }
 
-  #mergeSnapshotSummary(run, snap, isTruncated = false) {
-    if (!snap || typeof snap !== 'object') return;
-    const snapSeq = typeof snap.last_seq === 'number' ? snap.last_seq : 0;
-    if (typeof snap.native_session_id === 'string' && snap.native_session_id && (snapSeq > 0 ? snapSeq > run.native_session_seq : run.native_session_seq === 0)) {
-      run.native_session_id = snap.native_session_id;
-      if (snapSeq > run.native_session_seq) run.native_session_seq = snapSeq;
-    }
-    if (isTruncated && typeof snap.model === 'string' && snap.model && (snapSeq > 0 ? snapSeq > run.model_seq : run.model_seq === 0)) {
-      run.model = snap.model;
-      run.reasoning_effort = typeof snap.reasoning_effort === 'string' ? snap.reasoning_effort : '';
-      run.unapplied_reasoning_effort = typeof snap.unapplied_reasoning_effort === 'string' ? snap.unapplied_reasoning_effort : '';
-      if (snapSeq > run.model_seq) run.model_seq = snapSeq;
-    }
-    if (typeof snap.exit_code === 'number' && run.exit_code === null) run.exit_code = snap.exit_code;
-    if (typeof snap.error === 'string' && snap.error && !run.error) run.error = snap.error;
-  }
   #applyAttachMeta(run, attached) {
     run.startUncertain = false;
     if (run.state === RunState.running) run.error = null;
     const trunc = attached?.truncated === true;
-    this.#mergeSnapshotSummary(run, attached?.summary, trunc);
-    this.#mergeSnapshotSummary(run, attached, trunc);
+    mergeSnapshotSummary(run, attached?.summary, trunc);
+    mergeSnapshotSummary(run, attached, trunc);
     const snapSeq = typeof attached?.last_seq === 'number' ? attached.last_seq : 0;
     const snapApproval = typeof attached?.pending_approval_id === 'string' && attached.pending_approval_id ? attached.pending_approval_id : null;
     const authoritative = snapSeq > 0 ? (snapSeq > run.approval_seq || (snapSeq === run.approval_seq && snapApproval !== null)) : (run.approval_seq === 0 && snapApproval !== null);
@@ -181,6 +154,36 @@ export class AgentRunCoordinator {
       if (snapSeq > run.approval_seq) run.approval_seq = snapSeq;
     }
     if (TERMINAL_RUN_STATES.has(attached?.state) && !TERMINAL_RUN_STATES.has(run.state)) run.transition(attached.state);
+  }
+  #snapshotView(run, attached) {
+    const snap = new AgentRun({
+      id: run.id, environment_id: run.environment_id, session_id: run.session_id, backend: run.backend,
+      model: run.model, reasoning_effort: run.reasoning_effort,
+      unapplied_reasoning_effort: run.unapplied_reasoning_effort, native_session_id: run.native_session_id,
+    });
+    if (run.state !== RunState.running) snap.transition(run.state);
+    snap.last_seq = run.last_seq; snap.model_seq = run.model_seq;
+    snap.approval_seq = run.approval_seq; snap.native_session_seq = run.native_session_seq;
+    snap.pending_approval_id = run.pending_approval_id; snap.exit_code = run.exit_code; snap.error = run.error;
+    snap.created_at = run.created_at; snap.updated_at = run.updated_at;
+    for (const ev of sortEventsBySeq(attached?.events)) snap.applyEvent(ev);
+    this.#applyAttachMeta(snap, attached);
+    if (typeof attached?.last_seq === 'number' && attached.last_seq > snap.last_seq) snap.last_seq = attached.last_seq;
+    return snap.view();
+  }
+  #rehydrateRun(run_id, environment_id, summary) {
+    if (typeof summary?.env_id === 'string' && summary.env_id && summary.env_id !== environment_id) return null;
+    const existing = this.runs.get(run_id);
+    if (existing) return existing.environment_id === environment_id ? existing : null;
+    const binding = loadVerifiedRunBinding(this.store, run_id, environment_id);
+    if (!binding) return null;
+    const run = new AgentRun({
+      id: run_id, environment_id, session_id: binding.session_id, backend: binding.backend,
+      model: binding.model ?? '', reasoning_effort: binding.reasoning_effort ?? '', native_session_id: binding.native_session_id ?? '',
+    });
+    if (binding.created_at) run.created_at = binding.created_at;
+    this.runs.set(run_id, run); this.owners.set(run_id, binding.principal_id);
+    return run;
   }
 
   #consumeAttached(run, attached) {
@@ -204,7 +207,7 @@ export class AgentRunCoordinator {
     if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.failed);
   }
 
-  /** Hook a newly connected DaemonClient and replay missed events / reconcile uncertain starts for an environment (I11). */
+  /** Hook a newly connected DaemonClient, rehydrate verified surviving runs after central restart, and replay missed events (I11). */
   async reconcileEnvironment(environment_id, daemon) {
     if (!daemon) return [];
     this.#hookDaemon(daemon);
@@ -213,11 +216,22 @@ export class AgentRunCoordinator {
       if (run.environment_id !== environment_id) continue;
       envRuns.push(run); fromSeqByRun.set(run.id, run.contiguous_seq);
     }
+    const onDiscovered = summary => {
+      const r = summary?.run_id ? this.#rehydrateRun(summary.run_id, environment_id, summary) : null;
+      if (!r) return false;
+      if (!fromSeqByRun.has(r.id)) fromSeqByRun.set(r.id, r.contiguous_seq);
+      return true;
+    };
     const onAttached = (runId, att, ord) => this.runs.get(runId)?.resetContiguousBaseline(att, ord?.length ? ord : att?.events);
     const onFlushed = (runId, att) => { const r = this.runs.get(runId); if (r) this.#applyAttachMeta(r, att); };
-    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun, onAttached, onFlushed });
+    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun, onDiscovered, onAttached, onFlushed });
     const replayed = Array.isArray(rawReplayed) ? [...rawReplayed] : [];
     const attachedById = new Map(replayed.filter(a => a?.run_id).map(a => [a.run_id, a]));
+    for (const att of replayed) {
+      if (!att?.run_id || this.runs.has(att.run_id)) continue;
+      const rehydrated = this.#rehydrateRun(att.run_id, environment_id, att.summary ?? att);
+      if (rehydrated) this.#consumeAttached(rehydrated, att);
+    }
     for (const run of envRuns) {
       const found = attachedById.get(run.id);
       if (found) {
@@ -266,7 +280,7 @@ export class AgentRunCoordinator {
   }) {
     requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
     const normBackend = normalizeBackend(backend);
-    requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+    requireThat(isValidBackend(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
     requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
     requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
     const fp = dispatchFingerprint({ environment_id, session_id, backend: normBackend, model, reasoning_effort, prompt, argv, native_session_id, env });
@@ -308,6 +322,7 @@ export class AgentRunCoordinator {
         run_id = `run-${randomUUID()}`;
         run = new AgentRun({ id: run_id, environment_id, session_id, backend: normBackend, model, reasoning_effort, native_session_id: native_session_id ?? '' });
         this.runs.set(run_id, run); this.owners.set(run_id, principal); this.dispatchOps.set(opKey, { fp, run_id });
+        saveRunBinding(this.store, principal, run);
         notifyReg(run_id);
       } finally { finishRegistration(); }
 
@@ -324,37 +339,23 @@ export class AgentRunCoordinator {
         const msg = error?.message ?? String(error);
         if (isUncertainPostSendError(error)) {
           run.startUncertain = true; run.error = msg;
-          this.store.audit(principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, backend: normBackend, code: error.code });
+          this.store.audit(principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, session_id, backend: normBackend, model, code: error.code });
           const outErr = new StudioError('dispatch-result-unknown', msg); outErr.cause = error; outErr.run_id = run_id;
           throw outErr;
         }
-        if (error?.unsent === true) this.dispatchOps.delete(opKey);
+        if (error?.unsent === true) { this.dispatchOps.delete(opKey); deleteRunBinding(this.store, run_id); }
         const canceled = error?.code === 'run-canceled-during-startup' || msg.includes('run-canceled-during-startup');
         const targetState = canceled ? RunState.interrupted : RunState.failed;
         const errCode = canceled ? 'run-canceled-during-startup' : (error?.code ?? 'dispatch-failed');
         run.error = msg;
         if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
-        this.store.audit(principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, backend: normBackend, code: errCode });
+        this.store.audit(principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, session_id, backend: normBackend, code: errCode });
         const outErr = canceled ? new StudioError('run-canceled-during-startup', msg) : (error instanceof StudioError ? error : new StudioError(errCode, msg));
         if (canceled && error instanceof Error) outErr.cause = error;
         throw outErr;
       }
 
-      if (started && typeof started === 'object') {
-        const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
-        if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
-          if (typeof started.model === 'string' && started.model) run.model = started.model;
-          if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
-          else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
-          if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
-          if (startSeq > run.model_seq) run.model_seq = startSeq;
-        }
-        if (typeof started.native_session_id === 'string' && started.native_session_id && (startSeq > 0 ? startSeq >= run.native_session_seq : run.native_session_seq === 0)) {
-          run.native_session_id = started.native_session_id;
-          if (startSeq > run.native_session_seq) run.native_session_seq = startSeq;
-        }
-      }
-      if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
+      applyStartedMeta(run, started);
       try { await this.#attachAndConsume(resolved.daemon, run, 0); }
       catch (attachErr) { console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr); }
       this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, { environment_id, session_id, backend: normBackend, model });
@@ -378,7 +379,11 @@ export class AgentRunCoordinator {
       try { attached = await this.#attachAndConsume(resolved.daemon, run, wireFromSeq); }
       catch (err) { if (isRunNotFoundRpcError(err)) this.#markRunNotFound(run); throw err; }
       const reqEvents = (attached.events ?? []).filter(e => typeof e?.seq !== 'number' || e.seq > reqFromSeq);
-      return { run: run.view(), truncated: attached.truncated === true, events: reqEvents };
+      return {
+        run: this.#snapshotView(run, attached),
+        truncated: isRangeTruncated(attached, reqFromSeq, wireFromSeq),
+        events: reqEvents,
+      };
     }
 
     if (command === 'input') requireThat(typeof text === 'string', 'invalid-input', 'text is required for input');
@@ -431,18 +436,7 @@ export class AgentRunCoordinator {
     const run = this.#requireRun(principal, run_id);
     const resolved = await this.#resolveDaemon(principal, run.environment_id);
     const sw = await resolved.daemon.switchModel({ run_id, model, ...(reasoning_effort ? { reasoning_effort } : {}) });
-    const swSeq = typeof sw?.seq === 'number' ? sw.seq : 0;
-    if (swSeq > 0 ? swSeq >= run.model_seq : run.model_seq === 0) {
-      run.model = typeof sw?.model === 'string' && sw.model ? sw.model : model;
-      if (typeof sw?.reasoning_effort === 'string') run.reasoning_effort = sw.reasoning_effort;
-      else if (typeof sw?.unapplied_reasoning_effort === 'string' && sw.unapplied_reasoning_effort) {
-        // Backend confirmed model only; keep prior applied reasoning_effort unchanged.
-      } else if (typeof sw?.backend === 'string') run.reasoning_effort = '';
-      else if (reasoning_effort) run.reasoning_effort = reasoning_effort;
-      run.unapplied_reasoning_effort = typeof sw?.unapplied_reasoning_effort === 'string' ? sw.unapplied_reasoning_effort : '';
-      if (swSeq > run.model_seq) run.model_seq = swSeq;
-    }
-    if (swSeq > run.last_seq) run.last_seq = swSeq;
+    const swSeq = applySwitchMeta(run, sw, model, reasoning_effort);
     return { run: run.view(), seq: Math.max(swSeq, run.last_seq), ...(run.unapplied_reasoning_effort ? { unapplied_reasoning_effort: run.unapplied_reasoning_effort } : {}) };
   }
 }
