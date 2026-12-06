@@ -1,6 +1,6 @@
 // Durable run-ownership bindings, atomic claim-scoped dispatch/control idempotency, and keyed HMAC-SHA256 migration.
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { EnvironmentState, StudioError, requireThat } from '../store.mjs';
+import { EnvironmentState, StudioError, migrateLegacyOpFingerprintsDb, requireThat } from '../store.mjs';
 import { compareRunOrder, isValidBackend, makeReceiptPersistError, normalizeBackend } from './agent-run-helpers.mjs';
 
 const RUN_BINDING_PREFIX = 'agent_run_binding:';
@@ -9,7 +9,6 @@ const CONTROL_OP_PREFIX = 'agent_control_op:';
 const DISPATCH_SEQ_KEY = 'agent_run_dispatch_seq';
 const FP_HMAC_KEY = 'agent_fp_hmac_key';
 const HMAC_PREFIX = 'hmac-sha256:';
-const OP_KEYS_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
 const FALLBACK_STATE = new WeakMap();
 
 const fallbackFor = store => {
@@ -18,7 +17,8 @@ const fallbackFor = store => {
   if (!st) { st = { bindings: new Map(), dispatchOps: new Map(), controlOps: new Map(), nextDispatchSeq: 0, hmacKey: null }; FALLBACK_STATE.set(store, st); }
   return st;
 };
-const hasDb = store => typeof store?.db?.prepare === 'function';
+export const hasDurableStore = store => typeof store?.db?.prepare === 'function';
+const hasDb = hasDurableStore;
 const runInTx = (store, fn) => typeof store?.transaction === 'function' ? store.transaction(fn) : fn();
 const getDep = (store, key) => store.db.prepare('SELECT value FROM deployment WHERE key=?').get(key)?.value ?? null;
 const putDep = (store, key, val) => store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(key, val);
@@ -53,25 +53,9 @@ export function fingerprintMatches(store, storedFp, canonicalJson) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** One-shot transactional migration: rewrite all legacy plaintext JSON fp values (including unretried history) to keyed HMAC-SHA256 digests. */
+/** One-shot transactional migration: rewrite legacy plaintext fp values to HMAC-SHA256 digests and backfill legacy binding.op_id. */
 export function migrateLegacyOpFingerprints(store) {
-  if (hasDb(store)) {
-    if (!store.db.prepare(OP_KEYS_SQL).all().some(r => isLegacyFp(parseJson(r.value, r.key)))) return 0;
-    return runInTx(store, () => {
-      const rows = store.db.prepare(OP_KEYS_SQL).all();
-      const key = ensureHmacKey(store);
-      const update = store.db.prepare('UPDATE deployment SET value=? WHERE key=?');
-      let migrated = 0;
-      for (const row of rows) {
-        const rec = parseJson(row.value, row.key);
-        if (!isLegacyFp(rec)) continue;
-        rec.fp = hmacHex(key, rec.fp);
-        update.run(JSON.stringify(rec), row.key);
-        migrated += 1;
-      }
-      return migrated;
-    });
-  }
+  if (hasDb(store)) return migrateLegacyOpFingerprintsDb(store.db);
   const st = fallbackFor(store);
   if (!st) return 0;
   let migrated = 0;
@@ -180,49 +164,78 @@ export function loadDispatchOp(store, principal, op_id) {
   if (hasDb(store)) return parseJson(getDep(store, `${DISPATCH_OP_PREFIX}${principal}:${op_id}`), 'agent_dispatch_op');
   return fallbackFor(store)?.dispatchOps.get(`${principal}:${op_id}`) ?? null;
 }
-/** Look up persisted dispatch op status ('pending'|'completed'|'failed'|'uncertain'|'unsent'|null) for a run binding. */
-export function loadDispatchOpStatusForBinding(store, binding) {
-  if (!binding?.run_id || !binding?.principal_id) return null;
-  if (typeof binding.op_id === 'string' && binding.op_id) {
-    const op = loadDispatchOp(store, binding.principal_id, binding.op_id);
-    if (op && op.run_id === binding.run_id) return op.status ?? null;
-  }
-  if (hasDb(store)) {
-    for (const row of store.db.prepare('SELECT value FROM deployment WHERE key LIKE ?').all(`${DISPATCH_OP_PREFIX}${binding.principal_id}:%`)) {
-      const rec = parseJson(row.value, 'agent_dispatch_op');
-      if (rec?.run_id === binding.run_id) return rec.status ?? null;
+/** Build an O(N) run_id -> dispatch status index for a batch of bindings (O(1) per binding with op_id; at most one scan per principal for legacy bindings). */
+export function loadDispatchOpStatusIndex(store, bindings) {
+  const statusByRunId = new Map();
+  const legacyPrincipals = new Set();
+  for (const b of bindings ?? []) {
+    if (!b?.run_id || !b?.principal_id) continue;
+    if (typeof b.op_id === 'string' && b.op_id) {
+      const op = loadDispatchOp(store, b.principal_id, b.op_id);
+      if (op && op.run_id === b.run_id) { statusByRunId.set(b.run_id, op.status ?? null); continue; }
     }
-    return null;
+    legacyPrincipals.add(b.principal_id);
   }
-  const map = fallbackFor(store)?.dispatchOps;
-  if (map) { for (const [k, rec] of map) { if (k.startsWith(`${binding.principal_id}:`) && rec?.run_id === binding.run_id) return rec.status ?? null; } }
-  return null;
+  for (const principal of legacyPrincipals) {
+    if (hasDb(store)) {
+      const sql = "SELECT value FROM deployment WHERE key LIKE ? ESCAPE '\\'";
+      const esc = `${DISPATCH_OP_PREFIX}${principal}:`.replace(/[\\%_]/g, '\\$&');
+      for (const row of store.db.prepare(sql).all(`${esc}%`)) {
+        const rec = parseJson(row.value, 'agent_dispatch_op');
+        if (rec?.run_id && !statusByRunId.has(rec.run_id)) statusByRunId.set(rec.run_id, rec.status ?? null);
+      }
+    } else {
+      const map = fallbackFor(store)?.dispatchOps;
+      if (map) {
+        for (const [k, rec] of map) {
+          if (k.startsWith(`${principal}:`) && rec?.run_id && !statusByRunId.has(rec.run_id)) statusByRunId.set(rec.run_id, rec.status ?? null);
+        }
+      }
+    }
+  }
+  return statusByRunId;
 }
 
-/** Atomically claim a control op via conditional INSERT; returns { claimed: true, fp, claim_id } or { claimed: false, existing }. */
+/** Atomically claim a control op via conditional INSERT; supports exact same-payload re-claim of 'retryable' interrupts with everSent=true. */
 export function claimControlOp(store, principal, op_id, { run_id, command, rawFp }) {
   const claim_id = randomUUID();
+  const canTakeRetryable = existing => existing?.status === 'retryable' && existing.command === 'interrupt' && command === 'interrupt' && fingerprintMatches(store, existing.fp, rawFp);
   if (hasDb(store)) {
     return runInTx(store, () => {
       const fp = digestFingerprint(store, rawFp);
       const key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
       const existing = parseJson(getDep(store, key), key);
+      let everSent = false;
       if (existing) {
-        if (existing.status === 'unsent') delDep(store, key);
-        else return { claimed: false, existing };
+        if (existing.status === 'unsent') {
+          delDep(store, key);
+        } else if (canTakeRetryable(existing)) {
+          everSent = true;
+          const record = { op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true };
+          putDep(store, key, JSON.stringify(record));
+          return { claimed: true, fp: existing.fp, claim_id, everSent: true };
+        } else {
+          return { claimed: false, existing };
+        }
       }
-      const record = { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending' };
+      const record = { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending', ...(everSent ? { ever_sent: true } : {}) };
       const ins = store.db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run(key, JSON.stringify(record));
       if (ins.changes === 0) return { claimed: false, existing: parseJson(getDep(store, key), key) };
-      return { claimed: true, fp, claim_id };
+      return { claimed: true, fp, claim_id, everSent };
     });
   }
   const st = fallbackFor(store), fp = digestFingerprint(store, rawFp);
-  if (!st) return { claimed: true, fp, claim_id };
+  if (!st) return { claimed: true, fp, claim_id, everSent: false };
   const existing = st.controlOps.get(`${principal}:${op_id}`);
-  if (existing && existing.status !== 'unsent') return { claimed: false, existing };
+  if (existing && existing.status !== 'unsent') {
+    if (canTakeRetryable(existing)) {
+      st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true });
+      return { claimed: true, fp: existing.fp, claim_id, everSent: true };
+    }
+    return { claimed: false, existing };
+  }
   st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending' });
-  return { claimed: true, fp, claim_id };
+  return { claimed: true, fp, claim_id, everSent: false };
 }
 export function saveControlOp(store, principal, op_id, record, expectedClaimId) {
   const payload = expectedClaimId ? { ...record, claim_id: expectedClaimId } : record;
@@ -263,24 +276,31 @@ export function loadControlOp(store, principal, op_id) {
   return fallbackFor(store)?.controlOps.get(`${principal}:${op_id}`) ?? null;
 }
 
-/** Resolve an existing control op (pre-reconcile or post-claim-loss): verify fp, replay completed, block pending/uncertain for ALL commands. */
+/** Resolve an existing control op: verify fp FIRST (even for retryable interrupts), replay completed, block pending/uncertain for ALL commands. */
 export function resolveExistingControlOp({ store, principal, op_id, run_id, command, rawFp, persisted, liveRunView, controlOps, uncertainControls }) {
   if (!persisted || persisted.status === 'unsent') return null;
   requireThat(fingerprintMatches(store, persisted.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${persisted.status || 'persisted'} control request`);
+  if (persisted.status === 'retryable' && persisted.command === 'interrupt' && command === 'interrupt') return null;
   const opKey = `${principal}:${op_id}`;
   if (persisted.status === 'completed' && persisted.result) {
     const res = liveRunView ? { ...persisted.result, run: liveRunView } : { ...persisted.result };
     controlOps.set(opKey, { fp: persisted.fp, result: res });
     return res;
   }
-  if (persisted.status === 'uncertain' || persisted.status === 'pending') {
+  if (persisted.status === 'uncertain' || persisted.status === 'pending' || persisted.status === 'retryable') {
     const outErr = new StudioError('control-result-unknown', persisted.error_message || `prior control ${command} result ${persisted.status}`);
     outErr.run_id = run_id;
-    // Cache permanently only for terminal 'uncertain'; 'pending' may still be committed by the winning coordinator!
     if (persisted.status === 'uncertain') uncertainControls.set(opKey, { fp: persisted.fp, error: outErr });
     throw outErr;
   }
   return null;
+}
+export function markInterruptRetryable({ store, principal, op_id, run_id, fp, claim_id, err }) {
+  try {
+    saveControlOp(store, principal, op_id, {
+      op_id, claim_id, principal_id: principal, run_id, command: 'interrupt', fp, status: 'retryable', ever_sent: true, error_message: err?.message ?? String(err),
+    }, claim_id);
+  } catch (pErr) { console.warn('markInterruptRetryable failed', pErr); }
 }
 export function recordUncertainControlError({ store, principal, op_id, run_id, command, fp, claim_id, err, uncertainControls }) {
   const outErr = new StudioError('control-result-unknown', err?.message ?? String(err));

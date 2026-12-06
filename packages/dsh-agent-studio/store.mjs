@@ -78,6 +78,97 @@ CREATE TABLE audit_events(
   resource_id TEXT NOT NULL, outcome TEXT NOT NULL, details_json TEXT NOT NULL, created_at TEXT NOT NULL);
 `;
 
+const OP_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
+const BINDING_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_run\\_binding:%' ESCAPE '\\'";
+const parseMigrationJson = (raw, key) => {
+  try { return JSON.parse(raw); }
+  catch (err) { console.warn('corrupt deployment record skipped during migration', key, err); return null; }
+};
+const needsFpMigration = rec => Boolean(rec && typeof rec.fp === 'string' && rec.fp && !rec.fp.startsWith('hmac-sha256:'));
+const extractDispatchOpId = (key, rec) => {
+  if (typeof rec?.op_id === 'string' && rec.op_id) return rec.op_id;
+  if (!key.startsWith('agent_dispatch_op:')) return null;
+  const rest = key.slice('agent_dispatch_op:'.length);
+  const sep = rest.indexOf(':');
+  return sep > 0 && sep + 1 < rest.length ? rest.slice(sep + 1) : null;
+};
+
+/**
+ * Shared atomic transactional upgrade migration (used by Store, AgentRunCoordinator, and offline backupState snapshots):
+ * 1) Rewrites all legacy plaintext JSON fp values across dispatch/control ops to keyed HMAC-SHA256 digests.
+ * 2) Backfills missing op_id onto legacy agent_run_binding records for O(1) reconcile status lookup.
+ * Separates JSON parse errors (skipped) from SQLite write errors (propagated & rolled back atomically).
+ */
+export function migrateLegacyOpFingerprintsDb(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment'").get()) return 0;
+  const preOps = db.prepare(OP_MIGRATION_SQL).all();
+  if (preOps.length === 0) return 0;
+  let needFp = false;
+  const preRunToOp = new Map();
+  for (const row of preOps) {
+    const rec = parseMigrationJson(row.value, row.key);
+    if (!rec) continue;
+    if (needsFpMigration(rec)) needFp = true;
+    if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
+      const opId = extractDispatchOpId(row.key, rec);
+      if (opId) preRunToOp.set(rec.run_id, opId);
+    }
+  }
+  let needBind = false;
+  if (!needFp && preRunToOp.size > 0) {
+    for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
+      const rec = parseMigrationJson(row.value, row.key);
+      if (rec && (!rec.op_id || typeof rec.op_id !== 'string') && preRunToOp.has(rec.run_id)) { needBind = true; break; }
+    }
+  }
+  if (!needFp && !needBind) return 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const opRows = db.prepare(OP_MIGRATION_SQL).all();
+    const fpTargets = [];
+    const runToOp = new Map();
+    for (const row of opRows) {
+      const rec = parseMigrationJson(row.value, row.key);
+      if (!rec) continue;
+      if (needsFpMigration(rec)) fpTargets.push({ key: row.key, rec });
+      if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
+        const opId = extractDispatchOpId(row.key, rec);
+        if (opId) runToOp.set(rec.run_id, opId);
+      }
+    }
+    const update = db.prepare('UPDATE deployment SET value=? WHERE key=?');
+    let migrated = 0;
+    if (fpTargets.length > 0) {
+      let hmacKey = db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      if (!hmacKey) {
+        db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run('agent_fp_hmac_key', randomBytes(32).toString('hex'));
+        hmacKey = db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      }
+      for (const { key, rec } of fpTargets) {
+        rec.fp = `hmac-sha256:${createHmac('sha256', hmacKey).update(rec.fp).digest('hex')}`;
+        update.run(JSON.stringify(rec), key);
+        migrated += 1;
+      }
+    }
+    if (runToOp.size > 0) {
+      for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
+        const rec = parseMigrationJson(row.value, row.key);
+        if (!rec || (typeof rec.op_id === 'string' && rec.op_id)) continue;
+        const opId = runToOp.get(rec.run_id);
+        if (!opId) continue;
+        rec.op_id = opId;
+        update.run(JSON.stringify(rec), row.key);
+        migrated += 1;
+      }
+    }
+    db.exec('COMMIT');
+    return migrated;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export class Store {
   constructor(root) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -219,34 +310,7 @@ export class Store {
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
-    this.#migrateLegacyOpFingerprints();
-  }
-
-  #migrateLegacyOpFingerprints() {
-    const sql = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
-    const needs = val => {
-      try { const r = JSON.parse(val); return Boolean(r && typeof r.fp === 'string' && r.fp && !r.fp.startsWith('hmac-sha256:')); }
-      catch (err) { console.warn('corrupt op record skipped during fp check', err); return false; }
-    };
-    if (!this.db.prepare(sql).all().some(row => needs(row.value))) return;
-    this.transaction(() => {
-      const rows = this.db.prepare(sql).all();
-      let hmacKey = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
-      if (!hmacKey) {
-        this.db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run('agent_fp_hmac_key', randomBytes(32).toString('hex'));
-        hmacKey = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
-      }
-      const update = this.db.prepare('UPDATE deployment SET value=? WHERE key=?');
-      for (const row of rows) {
-        try {
-          const rec = JSON.parse(row.value);
-          if (rec && typeof rec.fp === 'string' && rec.fp && !rec.fp.startsWith('hmac-sha256:')) {
-            rec.fp = `hmac-sha256:${createHmac('sha256', hmacKey).update(rec.fp).digest('hex')}`;
-            update.run(JSON.stringify(rec), row.key);
-          }
-        } catch (err) { console.warn('corrupt op record skipped during fp migration', row.key, err); }
-      }
-    });
+    migrateLegacyOpFingerprintsDb(this.db);
   }
 
   close() { this.db.close(); }

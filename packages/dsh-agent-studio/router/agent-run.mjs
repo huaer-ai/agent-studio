@@ -4,10 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
-  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, listVerifiedRunBindingsForEnv,
-  loadControlOp, loadDispatchOp, loadDispatchOpStatusForBinding, loadVerifiedRunBinding,
-  markRunBindingEvicted, migrateLegacyOpFingerprints, persistCompletedControlReceipt,
-  recordUncertainControlError, resolveExistingControlOp, updateDispatchOp,
+  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, hasDurableStore,
+  listVerifiedRunBindingsForEnv, loadControlOp, loadDispatchOp, loadDispatchOpStatusIndex,
+  loadVerifiedRunBinding, markInterruptRetryable, markRunBindingEvicted,
+  migrateLegacyOpFingerprints, persistCompletedControlReceipt, recordUncertainControlError,
+  resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import {
   applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta,
@@ -93,7 +94,7 @@ export class AgentRunCoordinator {
     this.pendingUnsentControlCleanups = new Map();
     this.listeners = new Map(); this.daemonHooked = new WeakSet();
     this.pendingDispatches = new Map(); this.inFlightProbes = new Map();
-    try { migrateLegacyOpFingerprints(store); } catch (err) { console.warn('migrateLegacyOpFingerprints failed', err); }
+    migrateLegacyOpFingerprints(store);
   }
 
   async drainPendingDispatches(environment_id) {
@@ -223,9 +224,10 @@ export class AgentRunCoordinator {
       }
     }
     if (canAttach) {
-      for (const binding of listVerifiedRunBindingsForEnv(this.store, environment_id)) {
-        if (attachedById.has(binding.run_id) || this.runs.has(binding.run_id)) continue;
-        const status = loadDispatchOpStatusForBinding(this.store, binding);
+      const unattached = listVerifiedRunBindingsForEnv(this.store, environment_id).filter(b => !attachedById.has(b.run_id) && !this.runs.has(b.run_id));
+      const statusByRunId = unattached.length > 0 ? loadDispatchOpStatusIndex(this.store, unattached) : null;
+      for (const binding of unattached) {
+        const status = statusByRunId.get(binding.run_id) ?? null;
         const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
         const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted });
         if (recovered) replayed.push(recovered);
@@ -299,17 +301,11 @@ export class AgentRunCoordinator {
       if (existingId) notifyReg(existingId);
       return entry.promise;
     }
-    if (this.pendingUnsentCleanups.has(opKey)) {
-      const pending = this.pendingUnsentCleanups.get(opKey);
-      deleteDispatchRegistration(this.store, principal, op_id, pending.run_id, pending.claim_id);
-      this.pendingUnsentCleanups.delete(opKey);
-    }
-    const prior = loadDispatchOp(this.store, principal, op_id) ?? this.dispatchOps.get(opKey);
-    if (prior?.status === 'unsent') {
-      this.dispatchOps.delete(opKey);
-    } else if (prior) {
-      return trackInFlightOp(this.inFlightDispatches, opKey, rawFp, this.#resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg));
-    }
+    if (this.pendingUnsentCleanups.has(opKey)) { const p = this.pendingUnsentCleanups.get(opKey); deleteDispatchRegistration(this.store, principal, op_id, p.run_id, p.claim_id); this.pendingUnsentCleanups.delete(opKey); }
+    const dbPrior = loadDispatchOp(this.store, principal, op_id);
+    const prior = hasDurableStore(this.store) ? dbPrior : (dbPrior ?? this.dispatchOps.get(opKey));
+    if (!prior || prior.status === 'unsent') this.dispatchOps.delete(opKey);
+    else return trackInFlightOp(this.inFlightDispatches, opKey, rawFp, this.#resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg));
 
     const inFlight = (async () => {
       const finishRegistration = enterPendingDispatchGate(this.pendingDispatches, environment_id);
@@ -387,10 +383,7 @@ export class AgentRunCoordinator {
     const opKey = `${principal}:${op_id}`;
     const rawFp = controlFingerprint({ run_id, command, text, eof, approval_id, decision, reason, force });
     const checkFp = (entry, label) => requireThat(fingerprintMatches(this.store, entry.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${label} control request`);
-    if (this.pendingUnsentControlCleanups.has(opKey)) {
-      deleteControlOp(this.store, principal, op_id, this.pendingUnsentControlCleanups.get(opKey));
-      this.pendingUnsentControlCleanups.delete(opKey);
-    }
+    if (this.pendingUnsentControlCleanups.has(opKey)) { deleteControlOp(this.store, principal, op_id, this.pendingUnsentControlCleanups.get(opKey)); this.pendingUnsentControlCleanups.delete(opKey); }
     if (this.controlOps.has(opKey)) { const c = this.controlOps.get(opKey); checkFp(c, 'completed'); return c.result; }
     if (this.uncertainControls.has(opKey)) { const u = this.uncertainControls.get(opKey); checkFp(u, 'uncertain'); throw u.error; }
     if (this.inFlightControls.has(opKey)) { const f = this.inFlightControls.get(opKey); requireThat(f.rawFp === rawFp, 'idempotency-key-conflict', `op_id ${op_id} conflicts with in-flight control request`); return f.promise; }
@@ -427,7 +420,9 @@ export class AgentRunCoordinator {
         if ((command === 'input' || command === 'approve') && isUncertainPostSendError(err)) {
           throw recordUncertainControlError({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, err, uncertainControls: this.uncertainControls });
         }
-        if (err?.unsent === true || command === 'interrupt' || !isUncertainPostSendError(err)) {
+        if (command === 'interrupt' && (isUncertainPostSendError(err) || claim.everSent)) {
+          markInterruptRetryable({ store: this.store, principal, op_id, run_id, fp: storedFp, claim_id: claim.claim_id, err });
+        } else if (err?.unsent === true || !isUncertainPostSendError(err)) {
           compensateUnsentControl({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, pendingUnsentControlCleanups: this.pendingUnsentControlCleanups });
         }
         throw err;

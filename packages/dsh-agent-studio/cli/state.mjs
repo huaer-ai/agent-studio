@@ -14,7 +14,7 @@ import {chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,ren
 import {createHash} from 'node:crypto';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {CURRENT_SCHEMA_VERSION} from '../store.mjs';
+import {CURRENT_SCHEMA_VERSION,migrateLegacyOpFingerprintsDb} from '../store.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -70,6 +70,16 @@ export function backupState({state,out,clock=()=>new Date()}) {
     fail('backup-failed',`could not snapshot the database: ${error.message}`);
   } finally {source.close();}
   chmodSync(target,0o600);
+  const snapRw=open(target);
+  let migrateErr=null;
+  try {
+    if(migrateLegacyOpFingerprintsDb(snapRw)>0) snapRw.exec('VACUUM');
+  } catch(error) { migrateErr=error; }
+  finally { snapRw.close(); }
+  if(migrateErr) {
+    rmSync(out,{recursive:true,force:true});
+    fail('backup-failed',`could not migrate snapshot fingerprints: ${migrateErr.message}`);
+  }
   const snapshot=open(target,{readOnly:true});
   try {
     let integrity;
