@@ -111,7 +111,7 @@ export class AgentRunCoordinator {
   #deliverEvent(ev) {
     const run = this.runs.get(ev?.run_id);
     if (!run || !run.markSeen(ev?.seq)) return;
-    if (run.startUncertain) { run.startUncertain = false; run.error = null; } if (isExecutionEvidenceEvent(ev)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps });
+    if (run.startUncertain) { run.startUncertain = false; run.error = null; } if (isExecutionEvidenceEvent(ev)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps, allowPending: !this.startingRuns.has(run.id) });
     run.applyEvent(ev);
     const subs = this.listeners.get(ev.run_id);
     if (!subs) return;
@@ -124,7 +124,7 @@ export class AgentRunCoordinator {
   }
 
   #applyAttachMeta(run, attached) {
-    run.startUncertain = false; run.replayPending = false; if (this.runs.get(run.id) === run && isExecutionEvidenceAttach(attached)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps });
+    run.startUncertain = false; run.replayPending = false; if (this.runs.get(run.id) === run && isExecutionEvidenceAttach(attached)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps, allowPending: !this.startingRuns.has(run.id) });
     if (run.state === RunState.running) run.error = null;
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
     mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state) || terminal !== null);
@@ -326,7 +326,7 @@ export class AgentRunCoordinator {
           if (isUncertainPostSendError(error)) {
             if (run.executionObserved) {
               try { persistCompletedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingDispatchTransitions: this.pendingDispatchTransitions }); run.dispatchOpConfirmed = true; if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), status: 'completed', error_code: null, error_message: null }); }
-              catch (pErr) { console.warn('dispatch completed-after-ack-loss persist failed', pErr); }
+              catch (pErr) { safeAudit(this.store, principal, 'agent.dispatch', run_id, 'receipt_persist_failed', { environment_id, session_id, backend: normBackend, model, code: error.code }); throw pErr; }
             } else {
               run.startUncertain = true; run.error = msg; const patch = { status: 'uncertain', error_code: 'dispatch-result-unknown', error_message: msg };
               updateDispatchOp(this.store, principal, op_id, patch, claim.claim_id); if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), ...patch });

@@ -50,7 +50,7 @@ export class DshLlmBridgeAdapter {
     this.sessionDefaults = sessionDefaults;
     this.nativeSessions = new Map();
     this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
-    this.lastBackendBySession = new Map();
+    this.runOrderByRunId = new Map();
     this.pendingTurns = new Map();
     this.localOrderSeq = 0;
   }
@@ -105,8 +105,7 @@ export class DshLlmBridgeAdapter {
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
 
-    const sessionKey = `${sessionId}:${backend}`;
-    const continuationNativeId = this.cursors.readContinuation(sessionKey, envTarget);
+    const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
@@ -199,11 +198,14 @@ export class DshLlmBridgeAdapter {
       }
       thisRunId = run.run_id;
       pendingEntry.run_id = run.run_id;
-      const prevBackend = this.lastBackendBySession.get(sessionId);
-      if (prevBackend && prevBackend !== backend) this.cursors.clearBackend(sessionId, prevBackend);
-      this.lastBackendBySession.set(sessionId, backend);
-      const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, pendingEntry.localOrderSeq);
-      const recordNative = nativeId => this.cursors.record(sessionKey, nativeId, runOrderSeq, run.run_id, envTarget.environment_id);
+      const fallbackOrder = this.runOrderByRunId.get(run.run_id) ?? pendingEntry.localOrderSeq;
+      const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, fallbackOrder);
+      if (!this.runOrderByRunId.has(run.run_id)) {
+        if (this.runOrderByRunId.size >= 2048) this.runOrderByRunId.delete(this.runOrderByRunId.keys().next().value);
+        this.runOrderByRunId.set(run.run_id, runOrderSeq);
+      }
+      this.cursors.advanceActiveBackend(sessionId, backend, runOrderSeq, run.run_id);
+      const recordNative = nativeId => this.cursors.record(sessionId, backend, nativeId, runOrderSeq, run.run_id, envTarget.environment_id);
       if (run.native_session_id) recordNative(run.native_session_id);
 
       const tryRepairPendingReceipt = async () => {
@@ -285,19 +287,27 @@ export class DshLlmBridgeAdapter {
         finishStream(buildReplayIncompleteFinish(run.run_id, detail || `missing event sequence(s) after seq ${lastContiguous}`, lastContiguous));
       };
 
-      const finalizeBatch = ({ truncated, fromSeq, runState, runExitCode, runLastSeq, fallbackState, fallbackExitCode, allowLiveBaselineAdvance = false }) => {
-        if (finished) return;
-        const batchGap = hasAttachGap({ truncated, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq });
-        if (batchGap) lockIncompleteAt(deliveredSeq, `truncated replay missing event(s) after seq ${deliveredSeq}`);
+      const finalizeBatch = ({ truncated, fromSeq, runState, runExitCode, runLastSeq, fallbackState, fallbackExitCode, isInitialAttach = false }) => {
+        if (finished) return null;
         const bufferedExit = [...bufferedEvents.values()].find(e => e.kind === 'exited');
+        if (isInitialAttach && !truncated && runState === RunState.running && bufferedExit && bufferedEvents.size > 0) {
+          const st = bufferedExit.data?.state, ec = bufferedExit.data?.exit_code;
+          if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); return null; }
+          return { replayTail: { finalState: st, finalExitCode: ec } };
+        }
         const effState = bufferedExit?.data?.state ?? (runState && runState !== RunState.running ? runState : fallbackState);
         const effExit = bufferedExit?.data?.exit_code ?? (runExitCode ?? fallbackExitCode);
-        if (effState && effState !== RunState.running) {
-          if (isNormalCompletion(effState, effExit) && (gapDetected || batchGap)) finishWithIncompleteGap(gapDetail);
-          else { flushBufferedNonExit(); finishStream(finishChunk(effState, effExit)); }
-          return;
+        const isTerminal = Boolean(effState && effState !== RunState.running);
+        const batchGap = hasAttachGap({ truncated, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq });
+        if ((truncated || isTerminal) && batchGap) {
+          lockIncompleteAt(deliveredSeq, `truncated replay missing event(s) after seq ${deliveredSeq}`);
         }
-        if (allowLiveBaselineAdvance && truncated && batchGap) {
+        if (isTerminal) {
+          if (isNormalCompletion(effState, effExit) && gapDetected) finishWithIncompleteGap(gapDetail);
+          else { flushBufferedNonExit(); finishStream(finishChunk(effState, effExit)); }
+          return null;
+        }
+        if (isInitialAttach && truncated && gapDetected) {
           if (bufferedEvents.size > 0) {
             const minSeq = Math.min(...bufferedEvents.keys());
             if (minSeq - 1 > deliveredSeq) deliveredSeq = minSeq - 1;
@@ -305,6 +315,7 @@ export class DshLlmBridgeAdapter {
           } else if (runLastSeq > deliveredSeq) deliveredSeq = runLastSeq;
           wakeConsumer();
         }
+        return null;
       };
 
       const replayCompletedTail = async ({ finalState, finalExitCode } = {}) => {
@@ -377,12 +388,14 @@ export class DshLlmBridgeAdapter {
         const initLastSeq = typeof replayed.run?.last_seq === 'number' ? replayed.run.last_seq : 0;
         if (replayed.truncated !== true && merged.length === 0 && initLastSeq > deliveredSeq) deliveredSeq = initLastSeq;
         for (const ev of merged) ingestEvent(ev, { deferGap: true });
-        finalizeBatch({
+        const initOutcome = finalizeBatch({
           truncated: replayed.truncated === true, fromSeq: 0, runState: replayed.run.state,
-          runExitCode: replayed.run.exit_code, runLastSeq: initLastSeq, allowLiveBaselineAdvance: true,
+          runExitCode: replayed.run.exit_code, runLastSeq: initLastSeq, isInitialAttach: true,
         });
         replayedDone = true;
-        if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
+        if (!finished && initOutcome?.replayTail) {
+          await replayCompletedTail(initOutcome.replayTail);
+        } else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
           await replayCompletedTail();
         }
 

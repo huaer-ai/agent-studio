@@ -5,6 +5,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
+import { normalizeContent } from '../profiles/schema.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 const BINARY_BY_ARCH = Object.freeze({
@@ -296,7 +297,12 @@ export class DaemonDeployer {
     }
     const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) return { synced: false, reason: 'profile-not-found' };
-    const content = JSON.parse(row.content_json);
+    let content;
+    try { content = normalizeContent(JSON.parse(row.content_json)); }
+    catch (err) {
+      const msg = `${row.name}: ${err?.message ?? String(err)}. Migrate this profile via profile.apply or profile.update before activating it on a host.`;
+      throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
+    }
     const resolved_secrets = await this.profiles.resolveAllSecrets(content);
     const res = await client.syncProfile({
       profile_id: row.profile_id,

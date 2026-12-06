@@ -1,5 +1,5 @@
-// Durable monotonic native-session continuation cursor, retry binding & interrupt helpers for DshLlmBridgeAdapter.
-import { StudioError } from '../store.mjs';
+// Durable monotonic native-session continuation cursor, active-backend epoch, retry binding & interrupt helpers.
+import { AgentBackend, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { hasDurableStore, loadDispatchOp, loadVerifiedRunBinding } from '../router/agent-run-bindings.mjs';
 import {
@@ -7,8 +7,12 @@ import {
 } from './dsh-llm-bridge-format.mjs';
 
 const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
+const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
+const ALL_BACKENDS = Object.values(AgentBackend);
 
 const cursorKey = (principal, sessionKey) => `${NATIVE_CURSOR_PREFIX}${principal}:${sessionKey}`;
+const activeBackendKey = (principal, sessionId) => `${ACTIVE_BACKEND_PREFIX}${principal}:${sessionId}`;
+const escapeLike = prefix => prefix.replace(/[\\%_]/g, '\\$&');
 
 function parseCursor(raw) {
   if (typeof raw !== 'string' || !raw) return null;
@@ -27,6 +31,25 @@ function parseCursor(raw) {
   }
 }
 
+function parseActiveBackend(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const rec = JSON.parse(raw);
+    if (!rec || typeof rec !== 'object' || typeof rec.backend !== 'string' || !rec.backend) return null;
+    const order_seq = typeof rec.order_seq === 'number' && Number.isFinite(rec.order_seq) ? rec.order_seq : 0;
+    const backend_since_seq = typeof rec.backend_since_seq === 'number' && Number.isFinite(rec.backend_since_seq) ? rec.backend_since_seq : order_seq;
+    return { backend: rec.backend, order_seq, backend_since_seq, run_id: typeof rec.run_id === 'string' ? rec.run_id : '' };
+  } catch (err) {
+    console.warn('dsh-llm-bridge corrupt active backend ignored', err);
+    return null;
+  }
+}
+
+const isSupersededByActive = (active, backend, orderSeq) => Boolean(
+  active && ((active.backend !== backend && active.order_seq > orderSeq)
+    || (active.backend === backend && active.backend_since_seq > orderSeq)),
+);
+
 export function loadPersistedNativeCursor(store, principal, sessionKey) {
   if (!hasDurableStore(store)) return null;
   try {
@@ -38,26 +61,120 @@ export function loadPersistedNativeCursor(store, principal, sessionKey) {
   }
 }
 
+export function loadPersistedActiveBackend(store, principal, sessionId) {
+  if (!hasDurableStore(store)) return null;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(activeBackendKey(principal, sessionId));
+    return parseActiveBackend(row?.value);
+  } catch (err) {
+    console.warn('dsh-llm-bridge load active backend failed', err);
+    return null;
+  }
+}
+
+function findLatestCursorBackendDb(db, principal, sessionId) {
+  let bestBackend = null;
+  let bestSeq = -1;
+  for (const b of ALL_BACKENDS) {
+    const base = cursorKey(principal, `${sessionId}:${b}`);
+    const esc = escapeLike(`${base}:`);
+    const rows = db.prepare("SELECT value FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").all(base, `${esc}%`);
+    for (const row of rows) {
+      const rec = parseCursor(row?.value);
+      if (rec && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
+    }
+  }
+  return bestBackend ? { backend: bestBackend, order_seq: bestSeq } : null;
+}
+
+function deleteOtherBackendCursorsDb(db, principal, sessionId, activeBackend) {
+  for (const other of ALL_BACKENDS) {
+    if (other === activeBackend) continue;
+    const base = cursorKey(principal, `${sessionId}:${other}`);
+    const esc = escapeLike(`${base}:`);
+    db.prepare("DELETE FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").run(base, `${esc}%`);
+  }
+}
+
 /**
- * Atomically persist the session continuation cursor only when `next.order_seq` is not older than
- * any already-committed cursor from a different run (prevents older replay from regressing newer turns).
+ * Atomically advance the session's persisted active backend only for newer dispatches (never old replays)
+ * and invalidate prior backends' persisted cursors inside the same SQLite transaction (#4817094529, #4817094531).
  */
-export function savePersistedNativeCursor(store, principal, sessionKey, next) {
-  if (!hasDurableStore(store) || !next?.native_session_id) return false;
-  const key = cursorKey(principal, sessionKey);
+export function advancePersistedActiveBackend(store, principal, sessionId, backend, orderSeq, runId) {
+  if (!hasDurableStore(store)) return null;
+  const actKey = activeBackendKey(principal, sessionId);
   const runTx = typeof store.transaction === 'function' ? fn => store.transaction(fn) : fn => fn();
   try {
     return runTx(() => {
-      const existing = parseCursor(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(key)?.value);
-      if (existing && existing.run_id && existing.run_id !== next.run_id && existing.order_seq > next.order_seq) {
-        return false;
+      const cur = parseActiveBackend(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(actKey)?.value);
+      if (cur && cur.order_seq > orderSeq) return { switched: false, active: cur };
+      if (!cur) {
+        const latest = findLatestCursorBackendDb(store.db, principal, sessionId);
+        if (latest && latest.order_seq > orderSeq) {
+          if (latest.backend !== backend) return { switched: false, active: null };
+          const seeded = { backend, order_seq: latest.order_seq, backend_since_seq: 0, run_id: '' };
+          store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(seeded));
+          return { switched: false, active: seeded };
+        }
+        const switched = Boolean(latest && latest.backend !== backend);
+        const next = { backend, order_seq: orderSeq, backend_since_seq: switched ? orderSeq : 0, run_id: runId };
+        store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(next));
+        if (switched) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
+        return { switched, active: next };
       }
-      store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(key, JSON.stringify(next));
-      return true;
+      const switched = cur.backend !== backend;
+      const next = {
+        backend,
+        order_seq: Math.max(cur.order_seq, orderSeq),
+        backend_since_seq: switched ? orderSeq : cur.backend_since_seq,
+        run_id: runId,
+      };
+      store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(next));
+      if (switched) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
+      return { switched, active: next };
+    });
+  } catch (err) {
+    console.warn('dsh-llm-bridge advance active backend failed', err);
+    return null;
+  }
+}
+
+/**
+ * Atomically persist the env-scoped continuation cursor while comparing against (and migrating) any matching
+ * legacy unscoped cursor for the same environment and enforcing active-backend epoch bounds (#4817094534).
+ */
+export function savePersistedNativeCursor(store, principal, sessionId, backend, envId, next) {
+  if (!hasDurableStore(store) || !next?.native_session_id) return { saved: false, current: null, superseded: false };
+  const sessionKey = `${sessionId}:${backend}`;
+  const scopedKey = cursorKey(principal, `${sessionKey}:${envId}`);
+  const legacyKey = cursorKey(principal, sessionKey);
+  const actKey = activeBackendKey(principal, sessionId);
+  const runTx = typeof store.transaction === 'function' ? fn => store.transaction(fn) : fn => fn();
+  try {
+    return runTx(() => {
+      const active = parseActiveBackend(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(actKey)?.value);
+      if (isSupersededByActive(active, backend, next.order_seq)) return { saved: false, current: null, superseded: true };
+      const existingScoped = parseCursor(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(scopedKey)?.value);
+      const existingLegacy = parseCursor(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(legacyKey)?.value);
+      const legacyMatchesEnv = Boolean(existingLegacy && (!existingLegacy.environment_id || existingLegacy.environment_id === envId));
+      let baseline = existingScoped;
+      if (legacyMatchesEnv && (!baseline || existingLegacy.order_seq > baseline.order_seq)) baseline = existingLegacy;
+      if (baseline && baseline.run_id && baseline.run_id !== next.run_id && baseline.order_seq > next.order_seq) {
+        if (!existingScoped && legacyMatchesEnv) {
+          const migrated = { ...existingLegacy, environment_id: existingLegacy.environment_id || envId };
+          store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(scopedKey, JSON.stringify(migrated));
+          if (existingLegacy.environment_id === envId) store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
+          return { saved: false, current: migrated, superseded: false };
+        }
+        return { saved: false, current: baseline, superseded: false };
+      }
+      store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(scopedKey, JSON.stringify(next));
+      if (legacyMatchesEnv && existingLegacy.environment_id === envId) store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
+      return { saved: true, current: next, superseded: false };
     });
   } catch (err) {
     console.warn('dsh-llm-bridge persist native cursor failed', err);
-    return false;
+    return { saved: false, current: null, superseded: false };
   }
 }
 
@@ -65,7 +182,7 @@ export function deletePersistedNativeCursor(store, principal, sessionKey) {
   if (!hasDurableStore(store)) return;
   try {
     const base = cursorKey(principal, sessionKey);
-    const esc = `${base}:`.replace(/[\\%_]/g, '\\$&');
+    const esc = escapeLike(`${base}:`);
     store.db.prepare("DELETE FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").run(base, `${esc}%`);
   } catch (err) {
     console.warn('dsh-llm-bridge delete native cursor failed', err);
@@ -163,50 +280,136 @@ export function createInterruptController({ coordinator, principal }) {
 }
 
 /**
- * Per-(session, backend, environment) monotonic native-session continuation cursor tracker
+ * Per-(session, backend, environment) monotonic native-session continuation cursor & active-backend tracker
  * backed by SQLite `deployment` while keeping `nativeSessions` mirror in sync for inspection.
  */
 export function createNativeCursorTracker({ coordinator, principal, nativeSessions }) {
   const cursors = new Map();
   const envs = new Map();
-  const load = cursorScopeKey => {
-    const mem = cursors.get(cursorScopeKey) ?? null;
-    const persisted = loadPersistedNativeCursor(coordinator?.store, principal, cursorScopeKey);
-    if (persisted && (!mem || persisted.order_seq > mem.order_seq)) {
-      cursors.set(cursorScopeKey, persisted);
-      return persisted;
-    }
-    return mem;
-  };
-  const readContinuation = (sessionKey, envTarget) => {
-    if (envTarget.native_session_id) return envTarget.native_session_id;
-    const envId = envTarget.environment_id;
-    const scoped = load(`${sessionKey}:${envId}`);
-    if (scoped) return scoped.native_session_id;
-    const legacy = loadPersistedNativeCursor(coordinator?.store, principal, sessionKey);
-    if (legacy) return (!legacy.environment_id || legacy.environment_id === envId) ? legacy.native_session_id : undefined;
-    if (envs.has(sessionKey) && envs.get(sessionKey) !== envId) return undefined;
-    return nativeSessions.get(sessionKey);
-  };
-  const record = (sessionKey, nativeId, orderSeq, runId, envId) => {
-    if (typeof nativeId !== 'string' || !nativeId) return;
-    const cursorScopeKey = `${sessionKey}:${envId}`;
-    const cur = load(cursorScopeKey);
-    if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
-    const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
-    cursors.set(cursorScopeKey, next);
-    nativeSessions.set(sessionKey, nativeId);
-    envs.set(sessionKey, envId);
-    savePersistedNativeCursor(coordinator?.store, principal, cursorScopeKey, next);
-  };
-  const clearBackend = (sessionId, prevBackend) => {
+  const activeBackends = new Map();
+  const clearBackendMem = (sessionId, prevBackend) => {
     const prevKey = `${sessionId}:${prevBackend}`;
     nativeSessions.delete(prevKey);
     envs.delete(prevKey);
     for (const k of [...cursors.keys()]) {
       if (k === prevKey || k.startsWith(`${prevKey}:`)) cursors.delete(k);
     }
-    deletePersistedNativeCursor(coordinator?.store, principal, prevKey);
   };
-  return { readContinuation, record, clearBackend };
+  const clearOtherBackendsMem = (sessionId, keepBackend) => {
+    for (const other of ALL_BACKENDS) {
+      if (other !== keepBackend) clearBackendMem(sessionId, other);
+    }
+  };
+  const loadActive = sessionId => {
+    const persisted = loadPersistedActiveBackend(coordinator?.store, principal, sessionId);
+    const mem = activeBackends.get(sessionId) ?? null;
+    if (persisted && (!mem || persisted.order_seq >= mem.order_seq)) {
+      activeBackends.set(sessionId, persisted);
+      return persisted;
+    }
+    return mem;
+  };
+  const loadCursor = (sessionKey, envId) => {
+    const scopeKey = `${sessionKey}:${envId}`;
+    let best = cursors.get(scopeKey) ?? null;
+    const persistedScoped = loadPersistedNativeCursor(coordinator?.store, principal, scopeKey);
+    if (persistedScoped && (!best || persistedScoped.order_seq > best.order_seq)) best = persistedScoped;
+    const persistedLegacy = loadPersistedNativeCursor(coordinator?.store, principal, sessionKey);
+    if (persistedLegacy && (!persistedLegacy.environment_id || persistedLegacy.environment_id === envId)
+      && (!best || persistedLegacy.order_seq > best.order_seq)) {
+      best = persistedLegacy;
+    }
+    if (best) cursors.set(scopeKey, best);
+    return best;
+  };
+  const advanceActiveBackend = (sessionId, backend, orderSeq, runId) => {
+    if (hasDurableStore(coordinator?.store)) {
+      const res = advancePersistedActiveBackend(coordinator.store, principal, sessionId, backend, orderSeq, runId);
+      if (res) {
+        if (res.active) activeBackends.set(sessionId, res.active);
+        if (res.switched) clearOtherBackendsMem(sessionId, backend);
+        return res;
+      }
+    }
+    const cur = activeBackends.get(sessionId) ?? null;
+    if (cur && cur.order_seq > orderSeq) return { switched: false, active: cur };
+    if (!cur) {
+      let bestBackend = null;
+      let bestSeq = -1;
+      for (const b of ALL_BACKENDS) {
+        const prefix = `${sessionId}:${b}:`;
+        for (const [k, rec] of cursors) {
+          if ((k === `${sessionId}:${b}` || k.startsWith(prefix)) && rec.order_seq > bestSeq) {
+            bestSeq = rec.order_seq; bestBackend = b;
+          }
+        }
+      }
+      if (bestBackend && bestSeq > orderSeq) {
+        if (bestBackend !== backend) return { switched: false, active: null };
+        const seeded = { backend, order_seq: bestSeq, backend_since_seq: 0, run_id: '' };
+        activeBackends.set(sessionId, seeded);
+        return { switched: false, active: seeded };
+      }
+      const switched = Boolean(bestBackend && bestBackend !== backend);
+      const next = { backend, order_seq: orderSeq, backend_since_seq: switched ? orderSeq : 0, run_id: runId };
+      activeBackends.set(sessionId, next);
+      if (switched) clearOtherBackendsMem(sessionId, backend);
+      return { switched, active: next };
+    }
+    const switched = cur.backend !== backend;
+    const next = {
+      backend,
+      order_seq: Math.max(cur.order_seq, orderSeq),
+      backend_since_seq: switched ? orderSeq : cur.backend_since_seq,
+      run_id: runId,
+    };
+    activeBackends.set(sessionId, next);
+    if (switched) clearOtherBackendsMem(sessionId, backend);
+    return { switched, active: next };
+  };
+  const readContinuation = (sessionId, backend, envTarget) => {
+    if (envTarget.native_session_id) return envTarget.native_session_id;
+    const sessionKey = `${sessionId}:${backend}`;
+    const envId = envTarget.environment_id;
+    const active = loadActive(sessionId);
+    const cursor = loadCursor(sessionKey, envId);
+    if (cursor) {
+      if (isSupersededByActive(active, backend, cursor.order_seq)) return undefined;
+      return cursor.native_session_id;
+    }
+    if (active && active.backend !== backend) return undefined;
+    if (envs.has(sessionKey) && envs.get(sessionKey) !== envId) return undefined;
+    return nativeSessions.get(sessionKey);
+  };
+  const record = (sessionId, backend, nativeId, orderSeq, runId, envId) => {
+    if (typeof nativeId !== 'string' || !nativeId) return;
+    const sessionKey = `${sessionId}:${backend}`;
+    const scopeKey = `${sessionKey}:${envId}`;
+    const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
+    if (hasDurableStore(coordinator?.store)) {
+      const res = savePersistedNativeCursor(coordinator.store, principal, sessionId, backend, envId, next);
+      if (res.superseded) return;
+      if (res.saved) {
+        cursors.set(scopeKey, next);
+        nativeSessions.set(sessionKey, nativeId);
+        envs.set(sessionKey, envId);
+      } else if (res.current) {
+        cursors.set(scopeKey, res.current);
+        nativeSessions.set(sessionKey, res.current.native_session_id);
+        envs.set(sessionKey, envId);
+      }
+      return;
+    }
+    if (isSupersededByActive(activeBackends.get(sessionId), backend, orderSeq)) return;
+    const cur = cursors.get(scopeKey);
+    if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
+    cursors.set(scopeKey, next);
+    nativeSessions.set(sessionKey, nativeId);
+    envs.set(sessionKey, envId);
+  };
+  const clearBackend = (sessionId, prevBackend) => {
+    clearBackendMem(sessionId, prevBackend);
+    deletePersistedNativeCursor(coordinator?.store, principal, `${sessionId}:${prevBackend}`);
+  };
+  return { advanceActiveBackend, readContinuation, record, clearBackend };
 }

@@ -16,7 +16,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
-import {canonical,digestOf,normalizeContent} from '../profiles/schema.mjs';
+import {BACKENDS,canonical,digestOf,normalizeContent} from '../profiles/schema.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -54,33 +54,68 @@ function running(state) {
 
 const MIN_STUDIO_SCHEMA_VERSION=10;
 const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
+const PROFILE_TOP_KEYS=new Set(['backends','git','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec']);
+const VALID_PROFILE_BACKENDS=new Set(BACKENDS);
+const PROFILE_MIGRATION_HINT='Update this profile via `profile.apply` or `profile.update` to migrate it to the current runtime schema before activating it on a host.';
+const isPlainObj=v=>v!==null && typeof v==='object' && !Array.isArray(v);
 
-function validateProfileRowContent(raw,digest,descriptor) {
+function validateStoredProfileShape(parsed,descriptor) {
+  for(const key of Object.keys(parsed)) {
+    if(!PROFILE_TOP_KEYS.has(key)) fail('backup-corrupt',`${descriptor} has unknown field "${key}"`);
+  }
+  if(parsed.backends!==undefined) {
+    if(!isPlainObj(parsed.backends)) fail('backup-corrupt',`${descriptor} backends must be an object`);
+    for(const [name,entry] of Object.entries(parsed.backends)) {
+      if(!VALID_PROFILE_BACKENDS.has(name)) fail('backup-corrupt',`${descriptor} has unknown backend "${name}"`);
+      if(!isPlainObj(entry)) fail('backup-corrupt',`${descriptor} backends.${name} must be an object`);
+      if(entry.env!==undefined && !isPlainObj(entry.env)) fail('backup-corrupt',`${descriptor} backends.${name}.env must be an object`);
+      if(entry.credentials!==undefined && !isPlainObj(entry.credentials)) fail('backup-corrupt',`${descriptor} backends.${name}.credentials must be an object`);
+    }
+  }
+  if(parsed.git!==undefined && !isPlainObj(parsed.git)) fail('backup-corrupt',`${descriptor} git must be an object`);
+  if(parsed.env!==undefined && !isPlainObj(parsed.env)) fail('backup-corrupt',`${descriptor} env must be an object`);
+  if(parsed.secrets!==undefined && (!Array.isArray(parsed.secrets) || parsed.secrets.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} secrets must be an array of strings`);
+  if(parsed.egress_rules!==undefined && (!Array.isArray(parsed.egress_rules) || parsed.egress_rules.some(r=>!isPlainObj(r)))) fail('backup-corrupt',`${descriptor} egress_rules must be an array of objects`);
+  if(parsed.model_config!==undefined) {
+    if(!isPlainObj(parsed.model_config)) fail('backup-corrupt',`${descriptor} model_config must be an object`);
+    if(parsed.model_config.providers!==undefined && !isPlainObj(parsed.model_config.providers)) fail('backup-corrupt',`${descriptor} model_config.providers must be an object`);
+    if(parsed.model_config.bindings!==undefined && !isPlainObj(parsed.model_config.bindings)) fail('backup-corrupt',`${descriptor} model_config.bindings must be an object`);
+  }
+  if(parsed.skills!==undefined && (!Array.isArray(parsed.skills) || parsed.skills.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} skills must be an array of strings`);
+  if(parsed.mcp_servers!==undefined && (!isPlainObj(parsed.mcp_servers) || Object.values(parsed.mcp_servers).some(v=>!isPlainObj(v)))) fail('backup-corrupt',`${descriptor} mcp_servers must be an object of objects`);
+  if(parsed.plugins!==undefined && (!Array.isArray(parsed.plugins) || parsed.plugins.some(p=>!isPlainObj(p)))) fail('backup-corrupt',`${descriptor} plugins must be an array of objects`);
+  if(parsed.sandbox_spec!==undefined && !isPlainObj(parsed.sandbox_spec)) fail('backup-corrupt',`${descriptor} sandbox_spec must be an object`);
+}
+
+function validateProfileRowContent(raw,digest,descriptor,profileId) {
   if(typeof raw!=='string' || raw.trim().length===0) fail('backup-corrupt',`${descriptor} has empty content_json`);
   let parsed;
   try {parsed=JSON.parse(raw);}
   catch(error) {fail('backup-corrupt',`${descriptor} has invalid content_json: ${error.message}`);}
-  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
-    fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
-  }
-  // 1) Integrity check against writer's canonicalized stored content (compatible with origin/main & schema-13 rows
-  //    whose stored content predates derived fields like plugin host/repo, while still catching any tampering).
+  if(!isPlainObj(parsed)) fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
+  // 1) Integrity check against writer's canonicalized stored content (catches any tampering).
   const storedDigest=digestOf(canonical(parsed));
   if(typeof digest!=='string' || digest!==storedDigest) {
     fail('backup-corrupt',`${descriptor} digest does not match stored content (expected ${storedDigest.slice(0,12)}, got ${String(digest ?? '').slice(0,12)})`);
   }
-  // 2) Current ProfileService structural & semantic validation (rejects invalid field types such as egress_rules:{}).
-  try {return normalizeContent(parsed);}
-  catch(error) {fail('backup-corrupt',`${descriptor} has invalid profile content: ${error.message}`);}
+  // 2) Structural shape check (rejects corrupt field types such as egress_rules:{}, backends:[]).
+  validateStoredProfileShape(parsed,descriptor);
+  // 3) Current runtime compatibility check: never misreport intact legacy profiles as corrupt;
+  //    report explicit incompatibility + migration hint so rollback backups remain usable.
+  try {normalizeContent(parsed);return null;}
+  catch(error) {
+    return {profile_id:profileId,code:error?.code ?? 'incompatible-profile',message:error?.message ?? String(error),migration:PROFILE_MIGRATION_HINT};
+  }
 }
 
-/** Validate profile content_json & digest against ProfileService rules across schema 13, schema >=14, and migrated DBs. */
+/** Validate profile content_json & digest integrity and collect any current-runtime compatibility warnings. */
 function validateProfileContents(db,version,present,label='the snapshot') {
-  if(!present.has('environment_profiles')) return;
+  if(!present.has('environment_profiles')) return [];
   const hasProfileVersions=present.has('environment_profile_versions');
   if(version===13 && !hasProfileVersions) {
     fail('backup-corrupt',`${label} schema-13 database is missing environment_profile_versions`);
   }
+  const incompatible=[];
   if(hasProfileVersions) {
     const activeProfiles=db.prepare(`
       SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json, v.digest
@@ -93,9 +128,10 @@ function validateProfileContents(db,version,present,label='the snapshot') {
       if(!row.version_present) {
         fail('backup-corrupt',`${label} profile ${row.profile_id} points to missing version ${row.version}`);
       }
-      validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}@v${row.version}`);
+      const warn=validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}@v${row.version}`,row.profile_id);
+      if(warn) incompatible.push(warn);
     }
-    return;
+    return incompatible;
   }
   if(version>=14) {
     const cols=new Set(db.prepare('PRAGMA table_info(environment_profiles)').all().map(col=>col.name));
@@ -104,9 +140,11 @@ function validateProfileContents(db,version,present,label='the snapshot') {
     }
     const activeProfiles=db.prepare("SELECT profile_id, content_json, digest FROM environment_profiles WHERE state != 'removed'").all();
     for(const row of activeProfiles) {
-      validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}`);
+      const warn=validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}`,row.profile_id);
+      if(warn) incompatible.push(warn);
     }
   }
+  return incompatible;
 }
 
 /** Verify an existing snapshot is a genuine Agent Studio database before Store initialization/migration runs. */
@@ -127,7 +165,7 @@ function validateStudioSnapshotSchema(db,version) {
   if(typeof principal!=='string' || principal.trim().length===0) {
     fail('backup-corrupt','the snapshot is missing a valid Agent Studio principal_id');
   }
-  validateProfileContents(db,version,present,'the snapshot');
+  return validateProfileContents(db,version,present,'the snapshot');
 }
 
 /** Verify PRAGMA foreign_key_check finds zero dangling foreign-key references. */
@@ -212,7 +250,7 @@ export function backupState({state,out,clock=()=>new Date()}) {
     try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;version=snapshot.prepare('PRAGMA user_version').get().user_version;}
     catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
-    validateStudioSnapshotSchema(snapshot,version);
+    const incompatible=validateStudioSnapshotSchema(snapshot,version);
     checkForeignKeys(snapshot);
     let daemonTokensSha;
     let tokenMap=null;
@@ -227,6 +265,7 @@ export function backupState({state,out,clock=()=>new Date()}) {
     validateReverseHostTokens(snapshot,tokenMap);
     manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:version,
       database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
+      ...(incompatible.length>0?{incompatible_profiles:incompatible}:{}),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
   } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
   finally {snapshot.close();}
@@ -246,10 +285,10 @@ function probeStoreOpenable(snapshot) {
     probe=new Store(probeDir);
     checkForeignKeys(probe.db,'the migrated snapshot');
     const migratedTables=new Set(probe.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
-    validateProfileContents(probe.db,CURRENT_SCHEMA_VERSION,migratedTables,'the migrated snapshot');
+    const incompatible_profiles=validateProfileContents(probe.db,CURRENT_SCHEMA_VERSION,migratedTables,'the migrated snapshot');
     const rows=counts(probe.db);
     const workspaces=probe.db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
-    return {rows,workspaces};
+    return {rows,workspaces,incompatible_profiles};
   } catch(error) {
     if(error instanceof StateError) throw error;
     const err=new StateError('backup-corrupt',`the snapshot cannot be opened or migrated: ${error.message}`);
@@ -293,8 +332,8 @@ export function verifyBackup(from) {
     checkForeignKeys(db);
     validateReverseHostTokens(db,tokenMap);
   } finally {db.close();}
-  const {rows,workspaces}=probeStoreOpenable(snapshot);
-  return {manifest,rows,workspaces};
+  const {rows,workspaces,incompatible_profiles}=probeStoreOpenable(snapshot);
+  return {manifest,rows,workspaces,incompatible_profiles};
 }
 
 /**
@@ -306,7 +345,7 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   state=resolve(state);
   const pid=running(state);
   if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
-  const {manifest,workspaces}=verifyBackup(from);
+  const {manifest,workspaces,incompatible_profiles}=verifyBackup(from);
   // Workspaces are recorded with absolute anchor paths that dsh's own registry repeats: the state must come back where it was.
   const anchors_root=`${join(state,'anchors')}/`;
   const moved=workspaces.filter(anchor=>!anchor.startsWith(anchors_root));
@@ -335,5 +374,5 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   for(const anchor of workspaces) {
     if(!existsSync(anchor)) {mkdirSync(anchor,{recursive:true,mode:0o700});chmodSync(anchor,0o700);anchors.push(anchor);}
   }
-  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length};
+  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length,...(incompatible_profiles.length>0?{incompatible_profiles}:{})};
 }

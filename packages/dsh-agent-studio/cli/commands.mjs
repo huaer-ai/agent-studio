@@ -159,7 +159,7 @@ export const COMMANDS={
   'state backup':{usage:'state backup --out DIRECTORY   (a consistent snapshot of the database with a manifest; safe while dsh runs)',spec:{values:['out']},
     run:(args,io)=>{exact(args,0,'state backup --out DIRECTORY');if(!args.options.out) throw new UsageError('--out DIRECTORY is required');return stateOf(io,()=>backupState({state:requireState(io),out:args.options.out}));}},
   'state verify':{usage:'state verify DIRECTORY   (checks a backup: manifest, checksum, integrity, schema version; changes nothing)',
-    run:(args,io)=>{exact(args,1,'state verify DIRECTORY');return stateOf(io,()=>{const {manifest,rows}=verifyBackup(args.positional[0]);return {ok:true,schema_version:manifest.schema_version,created_at:manifest.created_at,plugin_version:manifest.plugin_version,rows};});}},
+    run:(args,io)=>{exact(args,1,'state verify DIRECTORY');return stateOf(io,()=>{const {manifest,rows,incompatible_profiles}=verifyBackup(args.positional[0]);return {ok:true,schema_version:manifest.schema_version,created_at:manifest.created_at,plugin_version:manifest.plugin_version,rows,...(incompatible_profiles?.length?{incompatible_profiles}:{})};});}},
   'state restore':{usage:'state restore --from DIRECTORY --yes   (replaces the state; the old one is moved aside, never deleted; dsh must be stopped)',spec:{values:['from'],flags:['yes']},
     run:(args,io)=>{exact(args,0,'state restore --from DIRECTORY --yes');if(!args.options.from) throw new UsageError('--from DIRECTORY is required');if(args.options.yes!==true) throw new UsageError('restoring replaces the current state (it is moved aside, not deleted): repeat the command with --yes');return stateOf(io,()=>restoreState({from:args.options.from,state:requireState(io)}));}},
 

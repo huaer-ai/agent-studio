@@ -34,6 +34,15 @@ export {
   normalizeContent,
 };
 
+const MIGRATION_HINT = 'Migrate this profile via profile.apply or profile.update before activating it on a host.';
+function assertCompatibleProfile(row, content) {
+  try { return normalizeContent(content); }
+  catch (err) {
+    const msg = `${row.name}: ${err?.message ?? String(err)}. ${MIGRATION_HINT}`;
+    throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
+  }
+}
+
 function view(row, hosts = []) {
   return {
     profile_id: row.profile_id,
@@ -265,7 +274,8 @@ export class ProfileService {
     if (profile_id === null) {
       this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
     } else {
-      this.#row(principal, profile_id);
+      const row = this.#row(principal, profile_id);
+      assertCompatibleProfile(row, JSON.parse(row.content_json));
       this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
     }
     this.store.audit(principal, 'host.profile', host_id, profile_id === null ? 'cleared' : 'assigned', { profile_id });
@@ -277,6 +287,11 @@ export class ProfileService {
   async check(principal, profile_id) {
     const row = this.#row(principal, profile_id);
     const content = JSON.parse(row.content_json);
+    let compatibility_error = null;
+    try { normalizeContent(content); }
+    catch (err) {
+      compatibility_error = { code: err?.code ?? 'incompatible-profile', message: err?.message ?? String(err), migration: MIGRATION_HINT };
+    }
     const provider = this.credentials();
     const credentials = [];
     for (const item of collectCredentialRefs(content)) {
@@ -286,7 +301,11 @@ export class ProfileService {
       }
       credentials.push({ ...item, configured });
     }
-    return { profile_id, provider_available: provider !== undefined, credentials, ready: credentials.every(entry => entry.configured) };
+    return {
+      profile_id, provider_available: provider !== undefined, credentials,
+      ...(compatibility_error ? { compatible: false, compatibility_error } : {}),
+      ready: !compatibility_error && credentials.every(entry => entry.configured),
+    };
   }
 
   async refresh(host_id) {
@@ -296,7 +315,14 @@ export class ProfileService {
     if (!assignment) { this.snapshots.delete(host_id); return; }
     const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) { this.snapshots.delete(host_id); return; }
-    const content = JSON.parse(row.content_json);
+    const rawContent = JSON.parse(row.content_json);
+    let content;
+    try { content = assertCompatibleProfile(row, rawContent); }
+    catch (err) {
+      if (this.refreshSeq.get(host_id) !== seq) return;
+      this.snapshots.set(host_id, { digest: row.digest, backends: {}, secrets: {}, missing: [], incompatible: { code: err.code, message: err.message } });
+      return;
+    }
     const provider = this.credentials();
     const snapshot = { digest: row.digest, backends: {}, secrets: {}, missing: [] };
 
@@ -343,6 +369,7 @@ export class ProfileService {
       requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
       return [];
     }
+    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
     const missing = snapshot.missing.filter(entry => entry.backend === 'git');
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
     return snapshot.git ? snapshot.git.hosts.map(host => ({ host, username: snapshot.git.username, token: snapshot.git.token })) : [];
@@ -358,6 +385,7 @@ export class ProfileService {
       requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
       return [];
     }
+    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
     const missing = snapshot.missing.filter(entry => entry.backend === 'git');
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
     return snapshot.git ? [...snapshot.git.hosts] : [];
@@ -407,6 +435,7 @@ export class ProfileService {
       requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
       return {};
     }
+    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
     const missing = snapshot.missing.filter(entry => entry.backend === backend);
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${[...new Set(missing.map(entry => entry.ref))].join(', ')}, which is not set`);
     return snapshot.backends[backend] ?? {};

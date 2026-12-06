@@ -183,14 +183,14 @@ export function loadDispatchOp(store, principal, op_id) {
   return fallbackFor(store)?.dispatchOps.get(`${principal}:${op_id}`) ?? null;
 }
 /** Promote an `uncertain` dispatch op to `completed` once daemon execution is conclusively observed (#4816889643). */
-export function confirmUncertainDispatchOp({ store, principal, run, dispatchOps }) {
+export function confirmUncertainDispatchOp({ store, principal, run, dispatchOps, allowPending = false }) {
   if (!run) return false; run.executionObserved = true;
   if (!principal || run.dispatchOpConfirmed) return false;
   const binding = loadVerifiedRunBinding(store, run.id, run.environment_id);
   if (!binding?.op_id) { run.dispatchOpConfirmed = true; return false; }
   const prior = loadDispatchOp(store, principal, binding.op_id);
   if (!prior || prior.run_id !== run.id || prior.status === 'completed' || prior.status === 'failed') { run.dispatchOpConfirmed = true; return false; }
-  if (prior.status !== 'uncertain') return false;
+  if (prior.status !== 'uncertain' && !(allowPending && prior.status === 'pending')) return false;
   const ok = updateDispatchOp(store, principal, binding.op_id, { status: 'completed', error_code: null, error_message: null }, prior.claim_id);
   if (ok) { run.dispatchOpConfirmed = true; const opKey = `${principal}:${binding.op_id}`; if (dispatchOps?.has(opKey)) dispatchOps.set(opKey, { ...dispatchOps.get(opKey), status: 'completed', error_code: null, error_message: null }); }
   return ok;
