@@ -64,7 +64,9 @@ export function savePersistedNativeCursor(store, principal, sessionKey, next) {
 export function deletePersistedNativeCursor(store, principal, sessionKey) {
   if (!hasDurableStore(store)) return;
   try {
-    store.db.prepare('DELETE FROM deployment WHERE key=?').run(cursorKey(principal, sessionKey));
+    const base = cursorKey(principal, sessionKey);
+    const esc = `${base}:`.replace(/[\\%_]/g, '\\$&');
+    store.db.prepare("DELETE FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").run(base, `${esc}%`);
   } catch (err) {
     console.warn('dsh-llm-bridge delete native cursor failed', err);
   }
@@ -158,4 +160,53 @@ export function createInterruptController({ coordinator, principal }) {
   };
   const triggerBg = runId => { confirm(runId).catch(err => console.warn('dsh-llm-bridge mid-dispatch abort pending retry', err)); };
   return { state, confirm, resolveTerminalFinish, triggerBg, decorateFinish };
+}
+
+/**
+ * Per-(session, backend, environment) monotonic native-session continuation cursor tracker
+ * backed by SQLite `deployment` while keeping `nativeSessions` mirror in sync for inspection.
+ */
+export function createNativeCursorTracker({ coordinator, principal, nativeSessions }) {
+  const cursors = new Map();
+  const envs = new Map();
+  const load = cursorScopeKey => {
+    const mem = cursors.get(cursorScopeKey) ?? null;
+    const persisted = loadPersistedNativeCursor(coordinator?.store, principal, cursorScopeKey);
+    if (persisted && (!mem || persisted.order_seq > mem.order_seq)) {
+      cursors.set(cursorScopeKey, persisted);
+      return persisted;
+    }
+    return mem;
+  };
+  const readContinuation = (sessionKey, envTarget) => {
+    if (envTarget.native_session_id) return envTarget.native_session_id;
+    const envId = envTarget.environment_id;
+    const scoped = load(`${sessionKey}:${envId}`);
+    if (scoped) return scoped.native_session_id;
+    const legacy = loadPersistedNativeCursor(coordinator?.store, principal, sessionKey);
+    if (legacy) return (!legacy.environment_id || legacy.environment_id === envId) ? legacy.native_session_id : undefined;
+    if (envs.has(sessionKey) && envs.get(sessionKey) !== envId) return undefined;
+    return nativeSessions.get(sessionKey);
+  };
+  const record = (sessionKey, nativeId, orderSeq, runId, envId) => {
+    if (typeof nativeId !== 'string' || !nativeId) return;
+    const cursorScopeKey = `${sessionKey}:${envId}`;
+    const cur = load(cursorScopeKey);
+    if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
+    const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
+    cursors.set(cursorScopeKey, next);
+    nativeSessions.set(sessionKey, nativeId);
+    envs.set(sessionKey, envId);
+    savePersistedNativeCursor(coordinator?.store, principal, cursorScopeKey, next);
+  };
+  const clearBackend = (sessionId, prevBackend) => {
+    const prevKey = `${sessionId}:${prevBackend}`;
+    nativeSessions.delete(prevKey);
+    envs.delete(prevKey);
+    for (const k of [...cursors.keys()]) {
+      if (k === prevKey || k.startsWith(`${prevKey}:`)) cursors.delete(k);
+    }
+    deletePersistedNativeCursor(coordinator?.store, principal, prevKey);
+  };
+  return { readContinuation, record, clearBackend };
 }

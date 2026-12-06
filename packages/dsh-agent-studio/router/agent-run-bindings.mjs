@@ -184,7 +184,8 @@ export function loadDispatchOp(store, principal, op_id) {
 }
 /** Promote an `uncertain` dispatch op to `completed` once daemon execution is conclusively observed (#4816889643). */
 export function confirmUncertainDispatchOp({ store, principal, run, dispatchOps }) {
-  if (!principal || !run || run.dispatchOpConfirmed) return false;
+  if (!run) return false; run.executionObserved = true;
+  if (!principal || run.dispatchOpConfirmed) return false;
   const binding = loadVerifiedRunBinding(store, run.id, run.environment_id);
   if (!binding?.op_id) { run.dispatchOpConfirmed = true; return false; }
   const prior = loadDispatchOp(store, principal, binding.op_id);

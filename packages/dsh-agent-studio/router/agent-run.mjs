@@ -269,17 +269,15 @@ export class AgentRunCoordinator {
         existing = this.runs.get(prior.run_id);
       } catch (recErr) { console.warn('dispatch replay lookup failed', recErr); }
     }
-    const ambiguousTerminal = existing && prior.status !== 'completed' && (existing.state === RunState.failed || existing.state === RunState.interrupted);
+    const curPrior = loadDispatchOp(this.store, principal, op_id) ?? this.dispatchOps.get(`${principal}:${op_id}`) ?? prior; this.dispatchOps.set(`${principal}:${op_id}`, curPrior);
+    const ambiguousTerminal = existing && curPrior.status !== 'completed' && (existing.state === RunState.failed || existing.state === RunState.interrupted);
     if (existing && !ambiguousTerminal) { notifyReg(prior.run_id); return existing.view(); }
-    const err = new StudioError('dispatch-result-unknown', prior.error_message || `prior dispatch ${prior.run_id} ${ambiguousTerminal ? `ended in ${existing.state} without completed receipt` : 'state unknown after restart'}`);
+    const err = new StudioError('dispatch-result-unknown', curPrior.error_message || `prior dispatch ${prior.run_id} ${ambiguousTerminal ? `ended in ${existing.state} without completed receipt` : 'state unknown after restart'}`);
     err.run_id = prior.run_id; throw err;
   }
 
   /** Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun). */
-  async dispatchAgentRun(principal, {
-    op_id, environment_id, session_id, backend, model = '', reasoning_effort = '',
-    prompt, argv, native_session_id, env, onRunRegistered,
-  }) {
+  async dispatchAgentRun(principal, { op_id, environment_id, session_id, backend, model = '', reasoning_effort = '', prompt, argv, native_session_id, env, onRunRegistered }) {
     const normBackend = validateDispatchInput({ op_id, environment_id, session_id, backend });
     const rawFp = dispatchFingerprint({ environment_id, session_id, backend: normBackend, model, reasoning_effort, prompt, argv, native_session_id, env });
     const notifyReg = id => { try { onRunRegistered?.(id); } catch (cbErr) { console.warn('onRunRegistered error', cbErr); } };
@@ -322,17 +320,19 @@ export class AgentRunCoordinator {
       let started;
       try {
         try {
-          started = await resolved.daemon.startAgent(buildStartPayload({
-            run_id, environment_id, backend: normBackend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env,
-          }));
+          started = await resolved.daemon.startAgent(buildStartPayload({ run_id, environment_id, backend: normBackend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env }));
         } catch (error) {
           const msg = error?.message ?? String(error);
           if (isUncertainPostSendError(error)) {
-            run.startUncertain = true; run.error = msg;
-            updateDispatchOp(this.store, principal, op_id, { status: 'uncertain', error_code: 'dispatch-result-unknown', error_message: msg }, claim.claim_id);
-            safeAudit(this.store, principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, session_id, backend: normBackend, model, code: error.code });
-            const outErr = new StudioError('dispatch-result-unknown', msg); outErr.cause = error; outErr.run_id = run_id;
-            throw outErr;
+            if (run.executionObserved) {
+              try { persistCompletedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingDispatchTransitions: this.pendingDispatchTransitions }); run.dispatchOpConfirmed = true; if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), status: 'completed', error_code: null, error_message: null }); }
+              catch (pErr) { console.warn('dispatch completed-after-ack-loss persist failed', pErr); }
+            } else {
+              run.startUncertain = true; run.error = msg; const patch = { status: 'uncertain', error_code: 'dispatch-result-unknown', error_message: msg };
+              updateDispatchOp(this.store, principal, op_id, patch, claim.claim_id); if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), ...patch });
+            }
+            safeAudit(this.store, principal, 'agent.dispatch', run_id, run.executionObserved ? 'completed' : 'uncertain', { environment_id, session_id, backend: normBackend, model, code: error.code });
+            const outErr = new StudioError('dispatch-result-unknown', msg); outErr.cause = error; outErr.run_id = run_id; throw outErr;
           }
           const { canceled, errCode, outErr } = formatDispatchFailure(error, msg, run_id);
           const targetState = canceled ? RunState.interrupted : RunState.failed;

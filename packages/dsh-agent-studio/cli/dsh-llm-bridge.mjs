@@ -12,8 +12,8 @@ import {
   normalizeModelMetadata, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
 import {
-  createInterruptController, deletePersistedNativeCursor, loadPersistedNativeCursor,
-  resolveInitialNativeId, resolveRunOrderSeq, savePersistedNativeCursor,
+  createInterruptController, createNativeCursorTracker,
+  resolveInitialNativeId, resolveRunOrderSeq,
 } from './dsh-llm-bridge-state.mjs';
 
 const MAX_PENDING_TURNS = 512;
@@ -49,7 +49,7 @@ export class DshLlmBridgeAdapter {
     this.resolveSessionEnv = resolveSessionEnv;
     this.sessionDefaults = sessionDefaults;
     this.nativeSessions = new Map();
-    this.nativeSessionCursors = new Map();
+    this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
     this.lastBackendBySession = new Map();
     this.pendingTurns = new Map();
     this.localOrderSeq = 0;
@@ -96,34 +96,6 @@ export class DshLlmBridgeAdapter {
     }
   }
 
-  #loadNativeCursor(sessionKey) {
-    const mem = this.nativeSessionCursors.get(sessionKey) ?? null;
-    const persisted = loadPersistedNativeCursor(this.coordinator?.store, this.principal, sessionKey);
-    if (persisted && (!mem || persisted.order_seq > mem.order_seq)) {
-      this.nativeSessionCursors.set(sessionKey, persisted);
-      this.nativeSessions.set(sessionKey, persisted.native_session_id);
-      return persisted;
-    }
-    return mem;
-  }
-
-  #readContinuationNativeId(sessionKey, envTarget) {
-    if (envTarget.native_session_id) return envTarget.native_session_id;
-    const cur = this.#loadNativeCursor(sessionKey);
-    if (cur && (!cur.environment_id || cur.environment_id === envTarget.environment_id)) return cur.native_session_id;
-    return this.nativeSessions.get(sessionKey);
-  }
-
-  #recordNativeSession(sessionKey, nativeId, orderSeq, runId, envId) {
-    if (typeof nativeId !== 'string' || !nativeId) return;
-    const cur = this.#loadNativeCursor(sessionKey);
-    if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
-    const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
-    this.nativeSessionCursors.set(sessionKey, next);
-    this.nativeSessions.set(sessionKey, nativeId);
-    savePersistedNativeCursor(this.coordinator?.store, this.principal, sessionKey, next);
-  }
-
   async *stream(options) {
     const backend = PROVIDER_TO_BACKEND[options.provider];
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
@@ -133,16 +105,8 @@ export class DshLlmBridgeAdapter {
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
 
-    const prevBackend = this.lastBackendBySession.get(sessionId);
-    if (prevBackend && prevBackend !== backend) {
-      const prevKey = `${sessionId}:${prevBackend}`;
-      this.nativeSessions.delete(prevKey);
-      this.nativeSessionCursors.delete(prevKey);
-      deletePersistedNativeCursor(this.coordinator?.store, this.principal, prevKey);
-    }
-    this.lastBackendBySession.set(sessionId, backend);
     const sessionKey = `${sessionId}:${backend}`;
-    const continuationNativeId = this.#readContinuationNativeId(sessionKey, envTarget);
+    const continuationNativeId = this.cursors.readContinuation(sessionKey, envTarget);
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
@@ -235,8 +199,11 @@ export class DshLlmBridgeAdapter {
       }
       thisRunId = run.run_id;
       pendingEntry.run_id = run.run_id;
+      const prevBackend = this.lastBackendBySession.get(sessionId);
+      if (prevBackend && prevBackend !== backend) this.cursors.clearBackend(sessionId, prevBackend);
+      this.lastBackendBySession.set(sessionId, backend);
       const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, pendingEntry.localOrderSeq);
-      const recordNative = nativeId => this.#recordNativeSession(sessionKey, nativeId, runOrderSeq, run.run_id, envTarget.environment_id);
+      const recordNative = nativeId => this.cursors.record(sessionKey, nativeId, runOrderSeq, run.run_id, envTarget.environment_id);
       if (run.native_session_id) recordNative(run.native_session_id);
 
       const tryRepairPendingReceipt = async () => {
@@ -256,13 +223,14 @@ export class DshLlmBridgeAdapter {
       }
 
       const queue = [];
-      let wake = null, finished = false, replayedDone = false, deliveredSeq = 0;
-      let gapDetected = false, gapDetail = '', initialTruncated = false, tailReplayRunning = false;
+      let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
+      let gapDetected = false, gapDetail = '', tailReplayRunning = false;
       const bufferedEvents = new Map();
       let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
       const observedTools = new Map();
       const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
       const finishStream = chunk => { if (!finished) { finished = true; queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
+      const lockIncompleteAt = (seq, detail) => { if (incompleteAtSeq === null) incompleteAtSeq = seq; gapDetected = true; if (detail && !gapDetail) gapDetail = detail; };
 
       const emitText = text => {
         if (!text) return;
@@ -284,16 +252,24 @@ export class DshLlmBridgeAdapter {
         if (ev.kind === 'exited') {
           const st = ev.data?.state, ec = ev.data?.exit_code;
           if (isNormalCompletion(st, ec) && gapDetected) {
-            finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${deliveredSeq}`, deliveredSeq));
-          } else {
-            finishStream(finishChunk(st, ec));
-          }
+            const at = incompleteAtSeq ?? deliveredSeq;
+            finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${at}`, at));
+          } else finishStream(finishChunk(st, ec));
           return;
         }
         const obs = formatEventObservation(ev, observedTools);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
         if (obs.text) emitText(obs.text);
+      };
+
+      const drainContiguous = () => {
+        while (!finished && bufferedEvents.has(deliveredSeq + 1)) {
+          const nextEv = bufferedEvents.get(deliveredSeq + 1);
+          bufferedEvents.delete(deliveredSeq + 1);
+          deliveredSeq += 1;
+          deliverInOrderEvent(nextEv);
+        }
       };
 
       const flushBufferedNonExit = () => {
@@ -304,9 +280,31 @@ export class DshLlmBridgeAdapter {
 
       const finishWithIncompleteGap = detail => {
         if (finished) return;
-        const lastContiguous = deliveredSeq;
+        const lastContiguous = incompleteAtSeq ?? deliveredSeq;
         flushBufferedNonExit();
         finishStream(buildReplayIncompleteFinish(run.run_id, detail || `missing event sequence(s) after seq ${lastContiguous}`, lastContiguous));
+      };
+
+      const finalizeBatch = ({ truncated, fromSeq, runState, runExitCode, runLastSeq, fallbackState, fallbackExitCode, allowLiveBaselineAdvance = false }) => {
+        if (finished) return;
+        const batchGap = hasAttachGap({ truncated, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq });
+        if (batchGap) lockIncompleteAt(deliveredSeq, `truncated replay missing event(s) after seq ${deliveredSeq}`);
+        const bufferedExit = [...bufferedEvents.values()].find(e => e.kind === 'exited');
+        const effState = bufferedExit?.data?.state ?? (runState && runState !== RunState.running ? runState : fallbackState);
+        const effExit = bufferedExit?.data?.exit_code ?? (runExitCode ?? fallbackExitCode);
+        if (effState && effState !== RunState.running) {
+          if (isNormalCompletion(effState, effExit) && (gapDetected || batchGap)) finishWithIncompleteGap(gapDetail);
+          else { flushBufferedNonExit(); finishStream(finishChunk(effState, effExit)); }
+          return;
+        }
+        if (allowLiveBaselineAdvance && truncated && batchGap) {
+          if (bufferedEvents.size > 0) {
+            const minSeq = Math.min(...bufferedEvents.keys());
+            if (minSeq - 1 > deliveredSeq) deliveredSeq = minSeq - 1;
+            drainContiguous();
+          } else if (runLastSeq > deliveredSeq) deliveredSeq = runLastSeq;
+          wakeConsumer();
+        }
       };
 
       const replayCompletedTail = async ({ finalState, finalExitCode } = {}) => {
@@ -319,18 +317,11 @@ export class DshLlmBridgeAdapter {
           });
           if (finished) return;
           if (tail?.run?.native_session_id) recordNative(tail.run.native_session_id);
-          for (const ev of mergeAndSortEvents(tail?.events ?? [])) ingestEvent(ev, { fromAttach: true });
-          const tailLastSeq = typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0;
-          const tailGap = hasAttachGap({ truncated: tail?.truncated === true, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq: tailLastSeq });
-          if (tailGap) { gapDetected = true; gapDetail = gapDetail || `truncated tail replay missing event(s) after seq ${deliveredSeq}`; }
-          if (!finished) {
-            const st = tail?.run?.state && tail.run.state !== RunState.running ? tail.run.state : finalState;
-            const ec = tail?.run?.exit_code ?? finalExitCode;
-            if (st && st !== RunState.running) {
-              if (isNormalCompletion(st, ec) && (gapDetected || tailGap)) finishWithIncompleteGap(gapDetail);
-              else { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
-            }
-          }
+          for (const ev of mergeAndSortEvents(tail?.events ?? [])) ingestEvent(ev, { deferGap: true });
+          finalizeBatch({
+            truncated: tail?.truncated === true, fromSeq, runState: tail?.run?.state, runExitCode: tail?.run?.exit_code,
+            runLastSeq: typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0, fallbackState: finalState, fallbackExitCode: finalExitCode,
+          });
         } catch (replayErr) {
           console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
           finishWithIncompleteGap(replayErr);
@@ -339,30 +330,18 @@ export class DshLlmBridgeAdapter {
         }
       };
 
-      const ingestEvent = (ev, { fromAttach = false } = {}) => {
+      const ingestEvent = (ev, { deferGap = false } = {}) => {
         if (!ev || finished) return;
         if (typeof ev.seq !== 'number') { deliverInOrderEvent(ev); wakeConsumer(); return; }
         if (ev.seq <= deliveredSeq || bufferedEvents.has(ev.seq)) return;
         bufferedEvents.set(ev.seq, ev);
-        while (!finished && bufferedEvents.has(deliveredSeq + 1)) {
-          const nextEv = bufferedEvents.get(deliveredSeq + 1);
-          bufferedEvents.delete(deliveredSeq + 1);
-          deliveredSeq += 1;
-          deliverInOrderEvent(nextEv);
-        }
-        if (!finished && bufferedEvents.size > 0) {
+        drainContiguous();
+        if (!finished && !deferGap && !tailReplayRunning && bufferedEvents.size > 0) {
           const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
           if (exitEv) {
             const st = exitEv.data?.state, ec = exitEv.data?.exit_code;
-            if (isNormalCompletion(st, ec)) {
-              if (gapDetected || fromAttach || initialTruncated || tailReplayRunning) finishWithIncompleteGap(gapDetail);
-              else void replayCompletedTail({ finalState: st, finalExitCode: ec });
-            } else if (st === RunState.interrupted || fromAttach || initialTruncated || tailReplayRunning) {
-              flushBufferedNonExit();
-              finishStream(finishChunk(st, ec));
-            } else {
-              void replayCompletedTail({ finalState: st, finalExitCode: ec });
-            }
+            if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
+            else void replayCompletedTail({ finalState: st, finalExitCode: ec });
           }
         }
         wakeConsumer();
@@ -397,16 +376,13 @@ export class DshLlmBridgeAdapter {
         liveBuffer.length = 0;
         const initLastSeq = typeof replayed.run?.last_seq === 'number' ? replayed.run.last_seq : 0;
         if (replayed.truncated !== true && merged.length === 0 && initLastSeq > deliveredSeq) deliveredSeq = initLastSeq;
+        for (const ev of merged) ingestEvent(ev, { deferGap: true });
+        finalizeBatch({
+          truncated: replayed.truncated === true, fromSeq: 0, runState: replayed.run.state,
+          runExitCode: replayed.run.exit_code, runLastSeq: initLastSeq, allowLiveBaselineAdvance: true,
+        });
         replayedDone = true;
-        for (const ev of merged) ingestEvent(ev, { fromAttach: true });
-        if (hasAttachGap({ truncated: replayed.truncated === true, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq: 0, runLastSeq: initLastSeq })) {
-          initialTruncated = true; gapDetected = true;
-          gapDetail = `initial replay missing event(s) after seq ${deliveredSeq}`;
-        }
-        if (!finished && replayed.run.state !== RunState.running) {
-          if (isNormalCompletion(replayed.run.state, replayed.run.exit_code) && gapDetected) finishWithIncompleteGap(gapDetail);
-          else { flushBufferedNonExit(); finishStream(finishChunk(replayed.run.state, replayed.run.exit_code)); }
-        } else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
+        if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
           await replayCompletedTail();
         }
 

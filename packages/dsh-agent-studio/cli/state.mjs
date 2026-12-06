@@ -16,7 +16,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
-import {digestOf,normalizeContent} from '../profiles/schema.mjs';
+import {canonical,digestOf,normalizeContent} from '../profiles/schema.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -63,14 +63,15 @@ function validateProfileRowContent(raw,digest,descriptor) {
   if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
     fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
   }
-  let normal;
-  try {normal=normalizeContent(parsed);}
-  catch(error) {fail('backup-corrupt',`${descriptor} has invalid profile content: ${error.message}`);}
-  const expected=digestOf(normal);
-  if(typeof digest!=='string' || digest!==expected) {
-    fail('backup-corrupt',`${descriptor} digest does not match normalized content (expected ${expected.slice(0,12)}, got ${String(digest ?? '').slice(0,12)})`);
+  // 1) Integrity check against writer's canonicalized stored content (compatible with origin/main & schema-13 rows
+  //    whose stored content predates derived fields like plugin host/repo, while still catching any tampering).
+  const storedDigest=digestOf(canonical(parsed));
+  if(typeof digest!=='string' || digest!==storedDigest) {
+    fail('backup-corrupt',`${descriptor} digest does not match stored content (expected ${storedDigest.slice(0,12)}, got ${String(digest ?? '').slice(0,12)})`);
   }
-  return normal;
+  // 2) Current ProfileService structural & semantic validation (rejects invalid field types such as egress_rules:{}).
+  try {return normalizeContent(parsed);}
+  catch(error) {fail('backup-corrupt',`${descriptor} has invalid profile content: ${error.message}`);}
 }
 
 /** Validate profile content_json & digest against ProfileService rules across schema 13, schema >=14, and migrated DBs. */

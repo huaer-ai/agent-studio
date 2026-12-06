@@ -21,7 +21,8 @@ export const isExecutionEvidenceEvent = ev => Boolean(ev && (EXECUTION_EVENT_KIN
   || (ev.kind === 'exited' && (ev.data?.state === 'completed' || (ev.data?.state !== 'failed' && ev.data?.state !== 'interrupted' && ev.data?.exit_code === 0)))));
 export const isExecutionEvidenceAttach = attached => {
   const st = attached?.state ?? attached?.summary?.state;
-  return st === 'running' || st === 'completed' || (attached?.events ?? []).some(isExecutionEvidenceEvent);
+  const lastSeq = typeof attached?.last_seq === 'number' ? attached.last_seq : (typeof attached?.summary?.last_seq === 'number' ? attached.summary.last_seq : 0);
+  return st === 'completed' || (attached?.events ?? []).some(isExecutionEvidenceEvent) || (attached?.truncated === true && lastSeq > 0);
 };
 export const sortEventsBySeq = events => [...(events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
 
