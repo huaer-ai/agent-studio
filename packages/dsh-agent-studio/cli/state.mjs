@@ -16,6 +16,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
+import {digestOf,normalizeContent} from '../profiles/schema.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -54,7 +55,7 @@ function running(state) {
 const MIN_STUDIO_SCHEMA_VERSION=10;
 const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
 
-function parseProfileContentJson(raw,descriptor) {
+function validateProfileRowContent(raw,digest,descriptor) {
   if(typeof raw!=='string' || raw.trim().length===0) fail('backup-corrupt',`${descriptor} has empty content_json`);
   let parsed;
   try {parsed=JSON.parse(raw);}
@@ -62,10 +63,17 @@ function parseProfileContentJson(raw,descriptor) {
   if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
     fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
   }
-  return parsed;
+  let normal;
+  try {normal=normalizeContent(parsed);}
+  catch(error) {fail('backup-corrupt',`${descriptor} has invalid profile content: ${error.message}`);}
+  const expected=digestOf(normal);
+  if(typeof digest!=='string' || digest!==expected) {
+    fail('backup-corrupt',`${descriptor} digest does not match normalized content (expected ${expected.slice(0,12)}, got ${String(digest ?? '').slice(0,12)})`);
+  }
+  return normal;
 }
 
-/** Validate profile content_json actually read by ProfileService across both schema 13 and schema >=14 / migrated DBs. */
+/** Validate profile content_json & digest against ProfileService rules across schema 13, schema >=14, and migrated DBs. */
 function validateProfileContents(db,version,present,label='the snapshot') {
   if(!present.has('environment_profiles')) return;
   const hasProfileVersions=present.has('environment_profile_versions');
@@ -74,7 +82,7 @@ function validateProfileContents(db,version,present,label='the snapshot') {
   }
   if(hasProfileVersions) {
     const activeProfiles=db.prepare(`
-      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json
+      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json, v.digest
       FROM environment_profiles p
       LEFT JOIN environment_profile_versions v
         ON v.profile_id = p.profile_id AND v.version = p.version
@@ -84,16 +92,18 @@ function validateProfileContents(db,version,present,label='the snapshot') {
       if(!row.version_present) {
         fail('backup-corrupt',`${label} profile ${row.profile_id} points to missing version ${row.version}`);
       }
-      parseProfileContentJson(row.content_json,`${label} profile ${row.profile_id}@v${row.version}`);
+      validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}@v${row.version}`);
     }
     return;
   }
   if(version>=14) {
     const cols=new Set(db.prepare('PRAGMA table_info(environment_profiles)').all().map(col=>col.name));
-    if(!cols.has('content_json')) fail('backup-corrupt',`${label} environment_profiles table is missing content_json`);
-    const activeProfiles=db.prepare("SELECT profile_id, content_json FROM environment_profiles WHERE state != 'removed'").all();
+    if(!cols.has('content_json') || !cols.has('digest')) {
+      fail('backup-corrupt',`${label} environment_profiles table is missing content_json or digest`);
+    }
+    const activeProfiles=db.prepare("SELECT profile_id, content_json, digest FROM environment_profiles WHERE state != 'removed'").all();
     for(const row of activeProfiles) {
-      parseProfileContentJson(row.content_json,`${label} profile ${row.profile_id}`);
+      validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}`);
     }
   }
 }

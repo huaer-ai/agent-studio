@@ -48,24 +48,28 @@ export function latestPromptText(messages = []) {
 
 /**
  * Resolve a durable turn identity + deterministic `op_id` BEFORE dispatch.
- * - Prefers explicit `options.op_id`, then stable turn/message IDs (`options.turnId`/`requestId`/`messageId`
- *   or `userMessage.id`/`messageId`/`uuid`) scoped ONLY by `(sessionId, backend, id)` so updating preceding
- *   system prompts never forks a duplicate remote run.
- * - Falls back to a history digest (`stable: false`) only when no stable ID is provided.
+ * - Uses a strict single-priority durable identifier (never joint-hashing optional/secondary fields
+ *   and never incorporating per-attempt `options.requestId`):
+ *     `options.op_id` > `options.turnId` > `options.messageId` > `userMessage.id` > `userMessage.messageId` > `userMessage.uuid`.
+ * - Falls back to a history digest (`stable: false`) only when no durable ID is provided.
  */
 export function resolveTurnIdentity({
   options, sessionId = '', backend, messages = [], userIndex, userMessage,
   environment_id, model, reasoning_effort,
 }) {
   const explicitOpId = nonEmptyStr(options?.op_id);
-  const explicitTurnId = stableIdValue(options?.turnId) ?? stableIdValue(options?.requestId) ?? stableIdValue(options?.messageId);
-  const msgId = stableIdValue(userMessage?.id) ?? stableIdValue(userMessage?.messageId) ?? stableIdValue(userMessage?.uuid);
   if (explicitOpId) {
     const turnKey = createHash('sha256').update(JSON.stringify({ kind: 'op', sessionId, backend, op_id: explicitOpId })).digest('hex');
     return { turnKey, opId: explicitOpId, stable: true };
   }
-  if (explicitTurnId || msgId) {
-    const turnKey = createHash('sha256').update(JSON.stringify({ kind: 'id', sessionId, backend, explicitTurnId, msgId })).digest('hex');
+  const stableId =
+    stableIdValue(options?.turnId)
+    ?? stableIdValue(options?.messageId)
+    ?? stableIdValue(userMessage?.id)
+    ?? stableIdValue(userMessage?.messageId)
+    ?? stableIdValue(userMessage?.uuid);
+  if (stableId) {
+    const turnKey = createHash('sha256').update(JSON.stringify({ kind: 'id', sessionId, backend, id: stableId })).digest('hex');
     return { turnKey, opId: `turn:${turnKey.slice(0, 40)}`, stable: true };
   }
   const turnKey = createHash('sha256').update(JSON.stringify({
@@ -140,6 +144,28 @@ export const buildProviderErrorFinish = message => ({
   type: 'finish',
   reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message } },
 });
+
+/** Attach receipt persistence warning metadata onto an already daemon-confirmed terminal finish chunk. */
+export function withControlReceiptWarning(chunk, err, runId) {
+  if (!err || !chunk || chunk.type !== 'finish') return chunk;
+  const prevResp = chunk.replayState?.response ?? {};
+  return {
+    ...chunk,
+    replayState: {
+      ...(chunk.replayState ?? {}),
+      response: {
+        ...prevResp,
+        ...(runId && !prevResp.run_id ? { run_id: runId } : {}),
+        daemon_confirmed: true,
+        receipt_persisted: false,
+        receipt_persist_error: {
+          code: err.code ?? 'control-receipt-persist-failed',
+          message: err.message ?? String(err),
+        },
+      },
+    },
+  };
+}
 
 export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, aborted, confirmedCancelState, lastInterruptError }) {
   if (state === RunState.interrupted) return buildAbortedFinish();

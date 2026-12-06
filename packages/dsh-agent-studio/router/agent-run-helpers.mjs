@@ -6,6 +6,7 @@ import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const UNCERTAIN_START_CODES = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-closed', 'daemon-unreachable', 'cancelled']);
+const EXECUTION_EVENT_KINDS = new Set(['started', 'assistant_delta', 'stdout', 'stderr', 'tool_call', 'tool_result', 'approval_request', 'approval_resolved', 'model_switched', 'native_session']);
 export const DEFAULT_INTERRUPT_LEASE_MS = 5_000;
 export const CURRENT_HOST_BOOT = (() => {
   try { return `${hostname()}:${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}`; }
@@ -16,6 +17,12 @@ export const normalizeBackend = value => value === 'claude' ? AgentBackend.claud
 export const isValidBackend = value => VALID_BACKENDS.has(normalizeBackend(value));
 export const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
 export const isUncertainPostSendError = err => UNCERTAIN_START_CODES.has(err?.code) && err?.unsent !== true;
+export const isExecutionEvidenceEvent = ev => Boolean(ev && (EXECUTION_EVENT_KINDS.has(ev.kind)
+  || (ev.kind === 'exited' && (ev.data?.state === 'completed' || (ev.data?.state !== 'failed' && ev.data?.state !== 'interrupted' && ev.data?.exit_code === 0)))));
+export const isExecutionEvidenceAttach = attached => {
+  const st = attached?.state ?? attached?.summary?.state;
+  return st === 'running' || st === 'completed' || (attached?.events ?? []).some(isExecutionEvidenceEvent);
+};
 export const sortEventsBySeq = events => [...(events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
 
 export function isPidDefinitelyDead(pid) {

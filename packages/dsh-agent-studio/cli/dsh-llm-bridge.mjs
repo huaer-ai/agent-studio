@@ -3,7 +3,6 @@
 import { randomUUID } from 'node:crypto';
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
-import { loadDispatchOp, loadVerifiedRunBinding } from '../router/agent-run-bindings.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import {
@@ -12,6 +11,10 @@ import {
   hasAttachGap, isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
   normalizeModelMetadata, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
+import {
+  createInterruptController, deletePersistedNativeCursor, loadPersistedNativeCursor,
+  resolveInitialNativeId, resolveRunOrderSeq, savePersistedNativeCursor,
+} from './dsh-llm-bridge-state.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
@@ -46,8 +49,10 @@ export class DshLlmBridgeAdapter {
     this.resolveSessionEnv = resolveSessionEnv;
     this.sessionDefaults = sessionDefaults;
     this.nativeSessions = new Map();
+    this.nativeSessionCursors = new Map();
     this.lastBackendBySession = new Map();
     this.pendingTurns = new Map();
+    this.localOrderSeq = 0;
   }
 
   providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
@@ -91,16 +96,32 @@ export class DshLlmBridgeAdapter {
     }
   }
 
-  #resolveInitialNativeId(prevPending, turnIdentity, envId, fallbackNativeId) {
-    if (prevPending) return prevPending.dispatchParams.native_session_id;
-    if (turnIdentity.stable && turnIdentity.opId && this.coordinator?.store) {
-      const priorOp = loadDispatchOp(this.coordinator.store, this.principal, turnIdentity.opId);
-      if (priorOp && priorOp.status !== 'unsent' && priorOp.run_id) {
-        const binding = loadVerifiedRunBinding(this.coordinator.store, priorOp.run_id, envId);
-        if (binding) return binding.native_session_id || undefined;
-      }
+  #loadNativeCursor(sessionKey) {
+    const mem = this.nativeSessionCursors.get(sessionKey) ?? null;
+    const persisted = loadPersistedNativeCursor(this.coordinator?.store, this.principal, sessionKey);
+    if (persisted && (!mem || persisted.order_seq > mem.order_seq)) {
+      this.nativeSessionCursors.set(sessionKey, persisted);
+      this.nativeSessions.set(sessionKey, persisted.native_session_id);
+      return persisted;
     }
-    return fallbackNativeId;
+    return mem;
+  }
+
+  #readContinuationNativeId(sessionKey, envTarget) {
+    if (envTarget.native_session_id) return envTarget.native_session_id;
+    const cur = this.#loadNativeCursor(sessionKey);
+    if (cur && (!cur.environment_id || cur.environment_id === envTarget.environment_id)) return cur.native_session_id;
+    return this.nativeSessions.get(sessionKey);
+  }
+
+  #recordNativeSession(sessionKey, nativeId, orderSeq, runId, envId) {
+    if (typeof nativeId !== 'string' || !nativeId) return;
+    const cur = this.#loadNativeCursor(sessionKey);
+    if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
+    const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
+    this.nativeSessionCursors.set(sessionKey, next);
+    this.nativeSessions.set(sessionKey, nativeId);
+    savePersistedNativeCursor(this.coordinator?.store, this.principal, sessionKey, next);
   }
 
   async *stream(options) {
@@ -113,10 +134,15 @@ export class DshLlmBridgeAdapter {
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
 
     const prevBackend = this.lastBackendBySession.get(sessionId);
-    if (prevBackend && prevBackend !== backend) this.nativeSessions.delete(`${sessionId}:${prevBackend}`);
+    if (prevBackend && prevBackend !== backend) {
+      const prevKey = `${sessionId}:${prevBackend}`;
+      this.nativeSessions.delete(prevKey);
+      this.nativeSessionCursors.delete(prevKey);
+      deletePersistedNativeCursor(this.coordinator?.store, this.principal, prevKey);
+    }
     this.lastBackendBySession.set(sessionId, backend);
     const sessionKey = `${sessionId}:${backend}`;
-    const savedNativeId = envTarget.native_session_id ?? this.nativeSessions.get(sessionKey);
+    const continuationNativeId = this.#readContinuationNativeId(sessionKey, envTarget);
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
@@ -132,16 +158,14 @@ export class DshLlmBridgeAdapter {
     });
     const { turnKey } = turnIdentity;
     const prevPending = this.pendingTurns.get(turnKey);
-    const effectiveNativeId = this.#resolveInitialNativeId(prevPending, turnIdentity, envTarget.environment_id, savedNativeId);
+    const effectiveNativeId = resolveInitialNativeId({
+      store: this.coordinator?.store, principal: this.principal, prevPending,
+      turnIdentity, envId: envTarget.environment_id, continuationNativeId,
+    });
     const opId = prevPending?.dispatchParams?.op_id ?? turnIdentity.opId ?? `turn:${sessionId}:${randomUUID()}`;
     const currentDispatchParams = {
-      op_id: opId,
-      environment_id: envTarget.environment_id,
-      session_id: sessionId,
-      backend,
-      model: effectiveModel,
-      reasoning_effort: effectiveEffort,
-      prompt,
+      op_id: opId, environment_id: envTarget.environment_id, session_id: sessionId, backend,
+      model: effectiveModel, reasoning_effort: effectiveEffort, prompt,
       ...(effectiveNativeId ? { native_session_id: effectiveNativeId } : {}),
       ...(envTarget.argv ? { argv: envTarget.argv } : {}),
     };
@@ -152,54 +176,16 @@ export class DshLlmBridgeAdapter {
         `turn ${opId} conflicts with prior dispatch parameters`,
       );
     }
-    // Register per-turn recovery entry synchronously BEFORE dispatch so concurrent calls & early aborts share op_id.
     const pendingEntry = prevPending ?? {
       turnKey, dispatchParams: currentDispatchParams, run_id: null, receiptRepaired: true,
-      unknownState: false, confirmedTerminal: false, activeStreams: 0,
+      unknownState: false, confirmedTerminal: false, activeStreams: 0, localOrderSeq: ++this.localOrderSeq,
     };
     if (!prevPending) this.#putPendingTurn(turnKey, pendingEntry);
     const baseDispatchParams = pendingEntry.dispatchParams;
 
     let thisRunId = pendingEntry.run_id;
-    let interruptConfirmed = false, confirmedCancelState = null, confirmedCancelError = '';
-    let interruptInFlight = null, lastInterruptError = null;
-    const confirmInterrupt = async runId => {
-      if (!runId) throw new StudioError('abort-unconfirmed', 'remote run_id unavailable');
-      if (interruptConfirmed) return;
-      if (interruptInFlight) {
-        try { await interruptInFlight; if (interruptConfirmed) return; } catch (prevErr) { lastInterruptError = prevErr; }
-      }
-      const attempt = this.coordinator.controlAgentRun(this.principal, {
-        op_id: `abort:${runId}`, run_id: runId, command: 'interrupt',
-      }).then(
-        res => {
-          interruptConfirmed = true; lastInterruptError = null;
-          const rpcState = res?.run?.state ?? res?.state;
-          confirmedCancelState = res?.interrupted === false
-            ? (rpcState ?? RunState.failed)
-            : (rpcState === RunState.completed || rpcState === RunState.failed ? rpcState : RunState.interrupted);
-          confirmedCancelError = res?.run?.error ?? '';
-          return res;
-        },
-        err => { lastInterruptError = err; throw err; },
-      ).finally(() => { if (interruptInFlight === attempt) interruptInFlight = null; });
-      interruptInFlight = attempt;
-      await attempt;
-    };
-    const resolveAbortedTerminalFinish = async runId => {
-      try {
-        await confirmInterrupt(runId);
-        if (confirmedCancelState === RunState.completed) return null;
-        if (confirmedCancelState === RunState.failed) return buildProviderErrorFinish(confirmedCancelError || 'agent exited (failed)');
-        return buildAbortedFinish();
-      } catch (err) {
-        return buildAbortUnconfirmedFinish(err, runId);
-      }
-    };
-    const triggerInterruptBg = runId => {
-      confirmInterrupt(runId).catch(err => console.warn('dsh-llm-bridge mid-dispatch abort pending retry', err));
-    };
-    const onAbortDuringDispatch = () => { if (thisRunId) triggerInterruptBg(thisRunId); };
+    const interrupt = createInterruptController({ coordinator: this.coordinator, principal: this.principal });
+    const onAbortDuringDispatch = () => { if (thisRunId) interrupt.triggerBg(thisRunId); };
 
     const recordFinishOutcome = chunk => {
       if (isConfirmedTerminalFinish(chunk)) { pendingEntry.confirmedTerminal = true; pendingEntry.unknownState = false; }
@@ -214,13 +200,13 @@ export class DshLlmBridgeAdapter {
       try {
         run = await this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
-          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (options.signal?.aborted) triggerInterruptBg(id); },
+          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
       } catch (err) {
         if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
-          interruptConfirmed = true;
-          if (interruptInFlight) await interruptInFlight.catch(e => console.warn('dsh-llm-bridge startup cancel ack ignored', e));
-          const fin = buildAbortedFinish();
+          interrupt.state.confirmed = true;
+          if (interrupt.state.inFlight) await interrupt.state.inFlight.catch(e => console.warn('dsh-llm-bridge startup cancel ack ignored', e));
+          const fin = interrupt.decorateFinish(buildAbortedFinish(), thisRunId);
           recordFinishOutcome(fin);
           yield fin;
           return;
@@ -232,7 +218,7 @@ export class DshLlmBridgeAdapter {
         } else if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
           const targetId = thisRunId ?? err.run_id ?? pendingEntry.run_id;
           if (targetId) pendingEntry.run_id = targetId;
-          const term = await resolveAbortedTerminalFinish(targetId);
+          const term = await interrupt.resolveTerminalFinish(targetId);
           if (term) { recordFinishOutcome(term); yield term; return; }
           run = { run_id: targetId };
         } else if (err?.code === 'dispatch-result-unknown' || err?.code === 'dispatch-state-persist-failed') {
@@ -249,6 +235,9 @@ export class DshLlmBridgeAdapter {
       }
       thisRunId = run.run_id;
       pendingEntry.run_id = run.run_id;
+      const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, pendingEntry.localOrderSeq);
+      const recordNative = nativeId => this.#recordNativeSession(sessionKey, nativeId, runOrderSeq, run.run_id, envTarget.environment_id);
+      if (run.native_session_id) recordNative(run.native_session_id);
 
       const tryRepairPendingReceipt = async () => {
         const cur = this.pendingTurns.get(turnKey);
@@ -261,69 +250,90 @@ export class DshLlmBridgeAdapter {
         }
       };
 
-      if (options.signal?.aborted && confirmedCancelState !== RunState.completed) {
-        const term = await resolveAbortedTerminalFinish(run.run_id);
-        if (term) {
-          await tryRepairPendingReceipt();
-          recordFinishOutcome(term);
-          yield term;
-          return;
-        }
+      if (options.signal?.aborted && interrupt.state.cancelState !== RunState.completed) {
+        const term = await interrupt.resolveTerminalFinish(run.run_id);
+        if (term) { await tryRepairPendingReceipt(); recordFinishOutcome(term); yield term; return; }
       }
 
       const queue = [];
-      let wake = null, finished = false, replayedDone = false, contiguousSeq = 0;
+      let wake = null, finished = false, replayedDone = false, deliveredSeq = 0;
       let gapDetected = false, gapDetail = '', initialTruncated = false, tailReplayRunning = false;
-      const seenSeqs = new Set();
+      const bufferedEvents = new Map();
       let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
       const observedTools = new Map();
       const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
-      const finishStream = chunk => { if (!finished) { finished = true; queue.push(chunk); wakeConsumer(); } };
+      const finishStream = chunk => { if (!finished) { finished = true; queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
 
       const emitText = text => {
         if (!text) return;
-        if (openTextIndex === null) {
-          openTextIndex = nextBlockIndex++;
-          queue.push({ type: 'block-start', index: openTextIndex, blockType: 'text' });
-        }
+        if (openTextIndex === null) { openTextIndex = nextBlockIndex++; queue.push({ type: 'block-start', index: openTextIndex, blockType: 'text' }); }
         queue.push({ type: 'text-delta', index: openTextIndex, text });
       };
 
       const finishChunk = (state, exitCode) => {
         const nativeId = this.coordinator.get(this.principal, run.run_id)?.native_session_id;
-        if (nativeId) this.nativeSessions.set(sessionKey, nativeId);
+        if (nativeId) recordNative(nativeId);
         return buildTerminalFinishChunk({
           runId: run.run_id, nativeId, state, exitCode, lastErrorMessage,
-          aborted: Boolean(options.signal?.aborted), confirmedCancelState, lastInterruptError,
+          aborted: Boolean(options.signal?.aborted), confirmedCancelState: interrupt.state.cancelState, lastInterruptError: interrupt.state.lastError,
         });
+      };
+
+      const deliverInOrderEvent = ev => {
+        if (!ev || finished) return;
+        if (ev.kind === 'exited') {
+          const st = ev.data?.state, ec = ev.data?.exit_code;
+          if (isNormalCompletion(st, ec) && gapDetected) {
+            finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${deliveredSeq}`, deliveredSeq));
+          } else {
+            finishStream(finishChunk(st, ec));
+          }
+          return;
+        }
+        const obs = formatEventObservation(ev, observedTools);
+        if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
+        if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
+        if (obs.text) emitText(obs.text);
+      };
+
+      const flushBufferedNonExit = () => {
+        const ordered = [...bufferedEvents.entries()].sort((a, b) => a[0] - b[0]).map(([, e]) => e);
+        bufferedEvents.clear();
+        for (const ev of ordered) { if (ev.kind !== 'exited') deliverInOrderEvent(ev); }
+      };
+
+      const finishWithIncompleteGap = detail => {
+        if (finished) return;
+        const lastContiguous = deliveredSeq;
+        flushBufferedNonExit();
+        finishStream(buildReplayIncompleteFinish(run.run_id, detail || `missing event sequence(s) after seq ${lastContiguous}`, lastContiguous));
       };
 
       const replayCompletedTail = async ({ finalState, finalExitCode } = {}) => {
         if (finished || !replayedDone || tailReplayRunning) return;
         tailReplayRunning = true;
-        const fromSeq = contiguousSeq;
+        const fromSeq = deliveredSeq;
         try {
           const tail = await this.coordinator.controlAgentRun(this.principal, {
             op_id: `attach-completed:${run.run_id}:${fromSeq}`, run_id: run.run_id, command: 'attach', last_seq: fromSeq,
           });
           if (finished) return;
-          if (tail?.run?.native_session_id) this.nativeSessions.set(sessionKey, tail.run.native_session_id);
+          if (tail?.run?.native_session_id) recordNative(tail.run.native_session_id);
           for (const ev of mergeAndSortEvents(tail?.events ?? [])) ingestEvent(ev, { fromAttach: true });
           const tailLastSeq = typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0;
-          const tailGap = hasAttachGap({ truncated: tail?.truncated === true, seenSeqsSize: seenSeqs.size, contiguousSeq, fromSeq, runLastSeq: tailLastSeq });
-          if (tailGap) { gapDetected = true; gapDetail = gapDetail || `truncated tail replay missing event(s) after seq ${contiguousSeq}`; }
+          const tailGap = hasAttachGap({ truncated: tail?.truncated === true, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq, runLastSeq: tailLastSeq });
+          if (tailGap) { gapDetected = true; gapDetail = gapDetail || `truncated tail replay missing event(s) after seq ${deliveredSeq}`; }
           if (!finished) {
             const st = tail?.run?.state && tail.run.state !== RunState.running ? tail.run.state : finalState;
             const ec = tail?.run?.exit_code ?? finalExitCode;
             if (st && st !== RunState.running) {
-              finishStream(isNormalCompletion(st, ec) && (gapDetected || tailGap)
-                ? buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event(s) after seq ${contiguousSeq}`, contiguousSeq)
-                : finishChunk(st, ec));
+              if (isNormalCompletion(st, ec) && (gapDetected || tailGap)) finishWithIncompleteGap(gapDetail);
+              else { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
             }
           }
         } catch (replayErr) {
           console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
-          finishStream(buildReplayIncompleteFinish(run.run_id, replayErr, contiguousSeq));
+          finishWithIncompleteGap(replayErr);
         } finally {
           tailReplayRunning = false;
         }
@@ -331,39 +341,39 @@ export class DshLlmBridgeAdapter {
 
       const ingestEvent = (ev, { fromAttach = false } = {}) => {
         if (!ev || finished) return;
-        if (typeof ev.seq === 'number') {
-          if (ev.seq <= contiguousSeq || seenSeqs.has(ev.seq)) return;
-          seenSeqs.add(ev.seq);
-          while (seenSeqs.has(contiguousSeq + 1)) { contiguousSeq += 1; seenSeqs.delete(contiguousSeq); }
+        if (typeof ev.seq !== 'number') { deliverInOrderEvent(ev); wakeConsumer(); return; }
+        if (ev.seq <= deliveredSeq || bufferedEvents.has(ev.seq)) return;
+        bufferedEvents.set(ev.seq, ev);
+        while (!finished && bufferedEvents.has(deliveredSeq + 1)) {
+          const nextEv = bufferedEvents.get(deliveredSeq + 1);
+          bufferedEvents.delete(deliveredSeq + 1);
+          deliveredSeq += 1;
+          deliverInOrderEvent(nextEv);
         }
-        if (ev.kind === 'exited') {
-          const st = ev.data?.state, ec = ev.data?.exit_code;
-          if (isNormalCompletion(st, ec)) {
-            if (gapDetected || (seenSeqs.size > 0 && (fromAttach || initialTruncated || tailReplayRunning))) {
-              finishStream(buildReplayIncompleteFinish(run.run_id, gapDetail || `missing event sequence(s) after seq ${contiguousSeq}`, contiguousSeq));
-            } else if (seenSeqs.size > 0) {
-              void replayCompletedTail({ finalState: st, finalExitCode: ec });
-            } else {
+        if (!finished && bufferedEvents.size > 0) {
+          const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
+          if (exitEv) {
+            const st = exitEv.data?.state, ec = exitEv.data?.exit_code;
+            if (isNormalCompletion(st, ec)) {
+              if (gapDetected || fromAttach || initialTruncated || tailReplayRunning) finishWithIncompleteGap(gapDetail);
+              else void replayCompletedTail({ finalState: st, finalExitCode: ec });
+            } else if (st === RunState.interrupted || fromAttach || initialTruncated || tailReplayRunning) {
+              flushBufferedNonExit();
               finishStream(finishChunk(st, ec));
+            } else {
+              void replayCompletedTail({ finalState: st, finalExitCode: ec });
             }
-          } else {
-            finishStream(finishChunk(st, ec));
           }
-        } else {
-          const obs = formatEventObservation(ev, observedTools);
-          if (obs.nativeSessionId) this.nativeSessions.set(sessionKey, obs.nativeSessionId);
-          if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
-          if (obs.text) emitText(obs.text);
         }
         wakeConsumer();
       };
 
       const onAbort = () => {
-        confirmInterrupt(run.run_id).then(
+        interrupt.confirm(run.run_id).then(
           () => {
-            if (confirmedCancelState === RunState.completed) { void replayCompletedTail(); return; }
-            finishStream(confirmedCancelState === RunState.failed
-              ? buildProviderErrorFinish(confirmedCancelError || 'agent exited (failed)')
+            if (interrupt.state.cancelState === RunState.completed) { void replayCompletedTail(); return; }
+            finishStream(interrupt.state.cancelState === RunState.failed
+              ? buildProviderErrorFinish(interrupt.state.cancelError || 'agent exited (failed)')
               : buildAbortedFinish());
           },
           err => finishStream(buildAbortUnconfirmedFinish(err, run.run_id)),
@@ -382,34 +392,28 @@ export class DshLlmBridgeAdapter {
           op_id: `attach:${run.run_id}`, run_id: run.run_id, command: 'attach', last_seq: 0,
         });
         await tryRepairPendingReceipt();
-        if (replayed.run.native_session_id) this.nativeSessions.set(sessionKey, replayed.run.native_session_id);
+        if (replayed.run.native_session_id) recordNative(replayed.run.native_session_id);
         const merged = mergeAndSortEvents(replayed.events ?? [], liveBuffer);
         liveBuffer.length = 0;
         const initLastSeq = typeof replayed.run?.last_seq === 'number' ? replayed.run.last_seq : 0;
-        if (replayed.truncated !== true && merged.length === 0 && initLastSeq > contiguousSeq) contiguousSeq = initLastSeq;
+        if (replayed.truncated !== true && merged.length === 0 && initLastSeq > deliveredSeq) deliveredSeq = initLastSeq;
         replayedDone = true;
         for (const ev of merged) ingestEvent(ev, { fromAttach: true });
-        if (hasAttachGap({ truncated: replayed.truncated === true, seenSeqsSize: seenSeqs.size, contiguousSeq, fromSeq: 0, runLastSeq: initLastSeq })) {
+        if (hasAttachGap({ truncated: replayed.truncated === true, seenSeqsSize: bufferedEvents.size, contiguousSeq: deliveredSeq, fromSeq: 0, runLastSeq: initLastSeq })) {
           initialTruncated = true; gapDetected = true;
-          gapDetail = `initial replay missing event(s) after seq ${contiguousSeq}`;
+          gapDetail = `initial replay missing event(s) after seq ${deliveredSeq}`;
         }
         if (!finished && replayed.run.state !== RunState.running) {
-          finishStream(isNormalCompletion(replayed.run.state, replayed.run.exit_code) && gapDetected
-            ? buildReplayIncompleteFinish(run.run_id, gapDetail, contiguousSeq)
-            : finishChunk(replayed.run.state, replayed.run.exit_code));
-        } else if (!finished && interruptConfirmed && confirmedCancelState === RunState.completed) {
+          if (isNormalCompletion(replayed.run.state, replayed.run.exit_code) && gapDetected) finishWithIncompleteGap(gapDetail);
+          else { flushBufferedNonExit(); finishStream(finishChunk(replayed.run.state, replayed.run.exit_code)); }
+        } else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
           await replayCompletedTail();
         }
 
         while (true) {
           while (queue.length > 0) {
             const chunk = queue.shift();
-            if (chunk.type === 'finish') {
-              await tryRepairPendingReceipt();
-              recordFinishOutcome(chunk);
-              yield chunk;
-              return;
-            }
+            if (chunk.type === 'finish') { await tryRepairPendingReceipt(); recordFinishOutcome(chunk); yield chunk; return; }
             yield chunk;
           }
           if (finished) return;
@@ -433,15 +437,7 @@ export class DshLlmBridgeAdapter {
 /** Register the real dsh-llm compliant remote adapter on ctx.llm (zero core fork, N4). */
 export function installDshLlmBridge(ctx, deps) {
   const adapter = new DshLlmBridgeAdapter(deps);
-  if (!ctx?.llm?.registerAdapter) {
-    throw new StudioError('dsh-llm-unavailable', 'ctx.llm.registerAdapter is not mounted');
-  }
+  if (!ctx?.llm?.registerAdapter) throw new StudioError('dsh-llm-unavailable', 'ctx.llm.registerAdapter is not mounted');
   const handle = ctx.llm.registerAdapter([...REMOTE_PROVIDERS], adapter);
-  return {
-    adapter,
-    dispose: () => {
-      if (typeof handle === 'function') handle();
-      else handle?.dispose?.();
-    },
-  };
+  return { adapter, dispose: () => { if (typeof handle === 'function') handle(); else handle?.dispose?.(); } };
 }

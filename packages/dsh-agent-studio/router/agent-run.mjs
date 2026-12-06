@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
-  claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
+  claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch, confirmUncertainDispatchOp,
   deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingDispatchTransition,
   flushPendingRetryableTransition, hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp,
   loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable,
@@ -16,7 +16,7 @@ import {
   applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta, buildAgentRunView,
   buildAttachSnapshotView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
   controlFingerprint, createDiscoveryStager, dispatchFingerprint, enterPendingDispatchGate,
-  formatDispatchFailure, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
+  formatDispatchFailure, isExecutionEvidenceAttach, isExecutionEvidenceEvent, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
   makeRunTargetMismatchError, mergeAttachMetadata, normalizeBackend, probeCandidateAttach,
   reconcilePersistedBindings, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
   startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
@@ -111,7 +111,7 @@ export class AgentRunCoordinator {
   #deliverEvent(ev) {
     const run = this.runs.get(ev?.run_id);
     if (!run || !run.markSeen(ev?.seq)) return;
-    if (run.startUncertain) { run.startUncertain = false; run.error = null; }
+    if (run.startUncertain) { run.startUncertain = false; run.error = null; } if (isExecutionEvidenceEvent(ev)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps });
     run.applyEvent(ev);
     const subs = this.listeners.get(ev.run_id);
     if (!subs) return;
@@ -124,7 +124,7 @@ export class AgentRunCoordinator {
   }
 
   #applyAttachMeta(run, attached) {
-    run.startUncertain = false; run.replayPending = false;
+    run.startUncertain = false; run.replayPending = false; if (this.runs.get(run.id) === run && isExecutionEvidenceAttach(attached)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps });
     if (run.state === RunState.running) run.error = null;
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
     mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state) || terminal !== null);
