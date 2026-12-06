@@ -32,8 +32,9 @@ export function validateBackendModel(profileContent, backend, model) {
     }
   }
 
-  if (typeof model !== 'string' || model.trim().length === 0) return;
-  const rawModel = model.trim();
+  if (typeof model !== 'string' || model.length === 0) return;
+  requireThat(model.trim().length > 0 && model === model.trim(), 'invalid-model', 'model must not have leading or trailing whitespace');
+  const rawModel = model;
   const slash = rawModel.indexOf('/');
   const hasRoutePrefix = slash > 0;
   const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
@@ -43,6 +44,7 @@ export function validateBackendModel(profileContent, backend, model) {
   // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
   if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
     requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
+    requireThat(bareModel === bareModel.trim(), 'invalid-model', `malformed whitespace in model id for provider route "${routePrefix}"`);
     const prov = providers[routePrefix];
     requireThat(allowedProtocols.includes(prov.api), 'incompatible-backend-protocol', `backend ${norm} cannot use provider ${routePrefix} (${prov.api})`);
     return;
@@ -107,15 +109,17 @@ function assertExpectedRun(principal, session_id, expected_run_id, active, { sto
  * - Different backend OR different provider route (for CLIs whose endpoint is env-pinned at launch)
  *   -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
  */
-export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort, expected_run_id }, {
+export async function switchSessionModel(principal, { session_id, backend, model: rawModel, reasoning_effort: rawEffort, expected_run_id }, {
   coordinator,
   store,
   profileForSession = () => undefined,
   sessionDefaults,
 }) {
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
-  requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
+  requireThat(typeof rawModel === 'string' && rawModel.trim().length > 0, 'invalid-input', 'model is required');
   requireThat(expected_run_id === undefined || (typeof expected_run_id === 'string' && expected_run_id.trim().length > 0), 'invalid-input', 'expected_run_id must be a non-empty string');
+  const model = rawModel.trim();
+  const reasoning_effort = typeof rawEffort === 'string' ? (rawEffort.trim() || undefined) : undefined;
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
 

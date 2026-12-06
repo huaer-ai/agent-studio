@@ -72,6 +72,31 @@ function validateStudioSnapshotSchema(db,version) {
   if(typeof principal!=='string' || principal.trim().length===0) {
     fail('backup-corrupt','the snapshot is missing a valid Agent Studio principal_id');
   }
+  const hasProfileVersions=present.has('environment_profile_versions');
+  if(version===13 && !hasProfileVersions) {
+    fail('backup-corrupt','the schema-13 snapshot is missing environment_profile_versions');
+  }
+  if(hasProfileVersions && present.has('environment_profiles')) {
+    const activeProfiles=db.prepare(`
+      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json
+      FROM environment_profiles p
+      LEFT JOIN environment_profile_versions v
+        ON v.profile_id = p.profile_id AND v.version = p.version
+      WHERE p.state != 'removed'
+    `).all();
+    for(const row of activeProfiles) {
+      if(!row.version_present || typeof row.content_json!=='string' || row.content_json.trim().length===0) {
+        fail('backup-corrupt',`the snapshot profile ${row.profile_id} points to missing version ${row.version}`);
+      }
+      try {
+        const parsed=JSON.parse(row.content_json);
+        if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) fail('backup-corrupt',`profile ${row.profile_id}@v${row.version} content_json must be a JSON object`);
+      } catch(error) {
+        if(error instanceof StateError) throw error;
+        fail('backup-corrupt',`profile ${row.profile_id}@v${row.version} has invalid content_json: ${error.message}`);
+      }
+    }
+  }
 }
 
 /** Verify PRAGMA foreign_key_check finds zero dangling foreign-key references. */

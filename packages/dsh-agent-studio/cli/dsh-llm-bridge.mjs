@@ -5,7 +5,7 @@ import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
-import { extractToolResultText, latestPromptText, normalizeModelMetadata, summarizePayload, toolResultStatus } from './dsh-llm-bridge-format.mjs';
+import { computeTurnKey, extractLatestUserTurn, extractToolResultText, normalizeModelMetadata, summarizePayload, toolResultStatus } from './dsh-llm-bridge-format.mjs';
 
 const PROVIDER_TO_BACKEND = Object.freeze({
   'studio:claude-code': AgentBackend.claudeCode,
@@ -39,7 +39,7 @@ export class DshLlmBridgeAdapter {
     this.sessionDefaults = sessionDefaults;
     this.nativeSessions = new Map();
     this.lastBackendBySession = new Map();
-    this.pendingReceiptOps = new Map();
+    this.pendingTurns = new Map();
   }
 
   providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
@@ -105,9 +105,11 @@ export class DshLlmBridgeAdapter {
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
-    const effectiveModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
-    const effectiveEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
-    const prompt = latestPromptText(options.messages);
+    const rawModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
+    const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+    const rawEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
+    const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
+    const { prompt, userIndex, userMessage } = extractLatestUserTurn(options.messages);
 
     let thisRunId = null;
     let interruptConfirmed = false;
@@ -156,29 +158,33 @@ export class DshLlmBridgeAdapter {
     const onAbortDuringDispatch = () => { if (thisRunId) triggerInterruptBg(thisRunId); };
     options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
 
-    const prevPending = this.pendingReceiptOps.get(sessionKey);
-    const reusePending = prevPending
-      && prevPending.environment_id === envTarget.environment_id
-      && prevPending.prompt === prompt
-      && prevPending.model === effectiveModel
-      && prevPending.reasoning_effort === effectiveEffort;
-    const dispatchOpId = options.op_id ?? (reusePending ? prevPending.op_id : `turn:${sessionId}:${randomUUID()}`);
+    const turnKey = computeTurnKey({
+      options, messages: options.messages, userIndex, userMessage,
+      environment_id: envTarget.environment_id, backend, model: effectiveModel, reasoning_effort: effectiveEffort,
+    });
+    const prevPending = this.pendingTurns.get(sessionKey);
+    const reusePending = prevPending && prevPending.turnKey === turnKey;
+    const baseDispatchParams = reusePending
+      ? prevPending.dispatchParams
+      : {
+          op_id: options.op_id ?? `turn:${sessionId}:${randomUUID()}`,
+          environment_id: envTarget.environment_id,
+          session_id: sessionId,
+          backend,
+          model: effectiveModel,
+          reasoning_effort: effectiveEffort,
+          prompt,
+          ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
+          ...(envTarget.argv ? { argv: envTarget.argv } : {}),
+        };
 
     let run;
+    let receiptRepaired = true;
     try {
       run = await this.coordinator.dispatchAgentRun(this.principal, {
-        op_id: dispatchOpId,
-        environment_id: envTarget.environment_id,
-        session_id: sessionId,
-        backend,
-        model: effectiveModel,
-        reasoning_effort: effectiveEffort,
-        prompt,
+        ...baseDispatchParams,
         onRunRegistered: id => { thisRunId = id; if (options.signal?.aborted) triggerInterruptBg(id); },
-        ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
-        ...(envTarget.argv ? { argv: envTarget.argv } : {}),
       });
-      if (this.pendingReceiptOps.get(sessionKey)?.op_id === dispatchOpId) this.pendingReceiptOps.delete(sessionKey);
     } catch (err) {
       if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
         interruptConfirmed = true;
@@ -187,12 +193,8 @@ export class DshLlmBridgeAdapter {
         return;
       }
       if (err?.code === 'dispatch-receipt-persist-failed' && err.remote_started === true && (err.run_id || thisRunId)) {
-        const targetId = err.run_id ?? thisRunId;
-        this.pendingReceiptOps.set(sessionKey, {
-          op_id: dispatchOpId, run_id: targetId, environment_id: envTarget.environment_id,
-          prompt, model: effectiveModel, reasoning_effort: effectiveEffort,
-        });
-        run = { run_id: targetId };
+        receiptRepaired = false;
+        run = { run_id: err.run_id ?? thisRunId };
       } else if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
         const targetId = thisRunId ?? err.run_id;
         const term = await resolveAbortedTerminalFinish(targetId);
@@ -205,23 +207,50 @@ export class DshLlmBridgeAdapter {
       options.signal?.removeEventListener('abort', onAbortDuringDispatch);
     }
     thisRunId = run.run_id;
+    const pendingEntry = { turnKey, dispatchParams: baseDispatchParams, run_id: run.run_id, receiptRepaired };
+    this.pendingTurns.set(sessionKey, pendingEntry);
+
+    const tryRepairPendingReceipt = async () => {
+      const cur = this.pendingTurns.get(sessionKey);
+      if (!cur || cur.run_id !== run.run_id || cur.receiptRepaired) return;
+      try {
+        await this.coordinator.dispatchAgentRun(this.principal, cur.dispatchParams);
+        cur.receiptRepaired = true;
+      } catch (repairErr) {
+        console.warn('dsh-llm-bridge pending receipt repair deferred', repairErr);
+      }
+    };
 
     if (options.signal?.aborted && confirmedCancelState !== RunState.completed) {
       const term = await resolveAbortedTerminalFinish(run.run_id);
       if (term) {
-        if (this.pendingReceiptOps.get(sessionKey)?.run_id === run.run_id) this.pendingReceiptOps.delete(sessionKey);
+        await tryRepairPendingReceipt();
+        if (this.pendingTurns.get(sessionKey)?.run_id === run.run_id) this.pendingTurns.delete(sessionKey);
         yield term;
         return;
       }
     }
 
     const queue = [];
-    let wake = null, finished = false, replayedDone = false, contiguousSeq = 0;
+    let wake = null, finished = false, deliveredTerminal = false, replayedDone = false, contiguousSeq = 0;
     const seenSeqs = new Set();
     let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
     const observedTools = new Map();
     const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
     const finishStream = chunk => { if (!finished) { finished = true; queue.push(chunk); wakeConsumer(); } };
+    const replayIncompleteFinish = (err, lastSeq) => ({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: {
+          code: 'REPLAY_INCOMPLETE',
+          message: `remote run ${run.run_id} completed but final output replay failed at seq ${lastSeq}: ${err?.message ?? String(err ?? 'unknown error')}`,
+          run_id: run.run_id,
+          last_seq: lastSeq,
+        },
+      },
+      replayState: { response: { run_id: run.run_id, last_seq: lastSeq, incomplete: true } },
+    });
 
     const emitText = text => {
       if (!text) return;
@@ -296,12 +325,13 @@ export class DshLlmBridgeAdapter {
 
     const replayCompletedAfterAbort = async () => {
       if (finished || !replayedDone) return;
+      const fromSeq = contiguousSeq;
       try {
         const tail = await this.coordinator.controlAgentRun(this.principal, {
-          op_id: `attach-completed:${run.run_id}:${contiguousSeq}`,
+          op_id: `attach-completed:${run.run_id}:${fromSeq}`,
           run_id: run.run_id,
           command: 'attach',
-          last_seq: contiguousSeq,
+          last_seq: fromSeq,
         });
         if (finished) return;
         if (tail?.run?.native_session_id) this.nativeSessions.set(sessionKey, tail.run.native_session_id);
@@ -312,7 +342,7 @@ export class DshLlmBridgeAdapter {
         }
       } catch (replayErr) {
         console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
-        finishStream(finishChunk(RunState.completed, 0));
+        finishStream(replayIncompleteFinish(replayErr, contiguousSeq));
       }
     };
     const onAbort = () => {
@@ -341,8 +371,8 @@ export class DshLlmBridgeAdapter {
         command: 'attach',
         last_seq: 0,
       });
+      await tryRepairPendingReceipt();
       if (replayed.run.native_session_id) this.nativeSessions.set(sessionKey, replayed.run.native_session_id);
-      // Finding 5: merge replay + liveBuffer, dedupe and sort by seq BEFORE handling terminal events, and advance watermark on truncation!
       const merged = [];
       const seenInit = new Set();
       let minInitSeq = Infinity;
@@ -372,8 +402,13 @@ export class DshLlmBridgeAdapter {
       while (true) {
         while (queue.length > 0) {
           const chunk = queue.shift();
+          if (chunk.type === 'finish') {
+            await tryRepairPendingReceipt();
+            if (chunk.reason?.failure?.code !== 'REPLAY_INCOMPLETE') deliveredTerminal = true;
+            yield chunk;
+            return;
+          }
           yield chunk;
-          if (chunk.type === 'finish') return;
         }
         if (finished) return;
         await new Promise(resolve => { wake = resolve; });
@@ -381,8 +416,8 @@ export class DshLlmBridgeAdapter {
     } finally {
       unsub();
       options.signal?.removeEventListener('abort', onAbort);
-      if (finished && this.pendingReceiptOps.get(sessionKey)?.run_id === run.run_id) {
-        this.pendingReceiptOps.delete(sessionKey);
+      if (deliveredTerminal && this.pendingTurns.get(sessionKey)?.run_id === run.run_id) {
+        this.pendingTurns.delete(sessionKey);
       }
     }
   }

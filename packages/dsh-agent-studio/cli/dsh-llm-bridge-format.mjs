@@ -1,16 +1,56 @@
-// Pure message/metadata/tool-result formatting helpers for DshLlmBridgeAdapter.
+// Pure message/metadata/tool-result formatting and turn-identity helpers for DshLlmBridgeAdapter.
+import { createHash } from 'node:crypto';
+import { StudioError } from '../store.mjs';
 
-export function latestPromptText(messages = []) {
+/**
+ * Inspect ONLY the latest user message in `messages` (never falling back to an earlier user turn).
+ * Rejects non-text-only user messages (e.g. image-only blocks) with explicit `unsupported-input`.
+ */
+export function extractLatestUserTurn(messages = []) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg?.role !== 'user') continue;
-    if (typeof msg.content === 'string') return msg.content;
+    if (typeof msg.content === 'string') return { prompt: msg.content, userIndex: i, userMessage: msg };
     if (Array.isArray(msg.content)) {
       const parts = msg.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text);
-      if (parts.length > 0) return parts.join('\n');
+      const hasNonText = msg.content.some(b => b && b.type !== 'text');
+      if (parts.length > 0) return { prompt: parts.join('\n'), userIndex: i, userMessage: msg };
+      if (hasNonText) {
+        throw new StudioError(
+          'unsupported-input',
+          'remote code agent backends only support text prompts; latest user message contains only non-text content',
+        );
+      }
+      return { prompt: '', userIndex: i, userMessage: msg };
     }
+    if (msg.content === null || msg.content === undefined) return { prompt: '', userIndex: i, userMessage: msg };
+    throw new StudioError('unsupported-input', 'latest user message content is not representable as text');
   }
-  return '';
+  return { prompt: '', userIndex: -1, userMessage: null };
+}
+
+export function latestPromptText(messages = []) {
+  return extractLatestUserTurn(messages).prompt;
+}
+
+/**
+ * Derive a stable turn identity distinguishing retries of the same user message from distinct new turns
+ * that happen to have identical text (e.g. id=turn1 "继续" vs id=turn2 "继续").
+ */
+export function computeTurnKey({ options, messages = [], userIndex, userMessage, environment_id, backend, model, reasoning_effort }) {
+  const explicitTurnId = options?.op_id ?? options?.turnId ?? options?.requestId ?? options?.messageId ?? null;
+  const msgId = userMessage?.id ?? userMessage?.messageId ?? userMessage?.uuid ?? null;
+  const payload = JSON.stringify({
+    explicitTurnId,
+    msgId,
+    userIndex,
+    messages,
+    environment_id,
+    backend,
+    model,
+    reasoning_effort,
+  });
+  return createHash('sha256').update(payload).digest('hex');
 }
 
 export function normalizeModelMetadata(provider, item) {
