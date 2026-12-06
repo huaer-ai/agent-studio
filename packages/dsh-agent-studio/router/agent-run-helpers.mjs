@@ -219,11 +219,11 @@ export function buildAgentRunView(run) {
   };
 }
 
-export function applySessionOrApprovalEvent(run, kind, data, evSeq) {
+export function applySessionOrApprovalEvent(run, kind, data, evSeq, isTerminal = false) {
   if (kind === 'native_session' && typeof data.session_id === 'string' && data.session_id) {
     if (evSeq === 0 || evSeq >= run.native_session_seq) { run.native_session_id = data.session_id; if (evSeq > run.native_session_seq) run.native_session_seq = evSeq; }
   } else if (kind === 'approval_request' && typeof data.approval_id === 'string' && data.approval_id) {
-    if (evSeq === 0 || evSeq >= run.approval_seq) { run.pending_approval_id = data.approval_id; if (evSeq > run.approval_seq) run.approval_seq = evSeq; }
+    if (!isTerminal && (evSeq === 0 || evSeq >= run.approval_seq)) { run.pending_approval_id = data.approval_id; if (evSeq > run.approval_seq) run.approval_seq = evSeq; }
   } else if (kind === 'approval_resolved') {
     if (evSeq === 0 || evSeq >= run.approval_seq) {
       if (!run.pending_approval_id || data.approval_id === run.pending_approval_id) run.pending_approval_id = null;
@@ -236,10 +236,11 @@ export function mergeAttachMetadata(run, attached, isTerminal) {
   const trunc = attached?.truncated === true;
   mergeSnapshotSummary(run, attached?.summary, trunc);
   mergeSnapshotSummary(run, attached, trunc);
+  if (isTerminal) { run.pending_approval_id = null; return; }
   const snapSeq = typeof attached?.last_seq === 'number' ? attached.last_seq : 0;
   const snapApproval = typeof attached?.pending_approval_id === 'string' && attached.pending_approval_id ? attached.pending_approval_id : null;
   const authoritative = snapSeq > 0 ? (snapSeq > run.approval_seq || (snapSeq === run.approval_seq && snapApproval !== null)) : (run.approval_seq === 0 && snapApproval !== null);
-  if (!isTerminal && authoritative) {
+  if (authoritative) {
     run.pending_approval_id = snapApproval;
     if (snapSeq > run.approval_seq) run.approval_seq = snapSeq;
   }

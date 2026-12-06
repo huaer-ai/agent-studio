@@ -73,13 +73,13 @@ export class AgentRun {
     const data = ev?.data ?? {}, evSeq = typeof ev?.seq === 'number' ? ev.seq : 0;
     if (ev?.kind === 'started' || ev?.kind === 'model_switched') applyEventModelFields(this, ev.kind, data, evSeq);
     else if (ev?.kind === 'exited') {
-      this.replayPending = false;
+      this.replayPending = false; this.pending_approval_id = null;
       this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
       if (typeof data.error === 'string' && data.error) this.error = data.error;
       if (evSeq > this.approval_seq) this.approval_seq = evSeq;
       const target = data.state === RunState.interrupted ? RunState.interrupted : this.exit_code === 0 ? RunState.completed : RunState.failed;
       if (!TERMINAL_RUN_STATES.has(this.state)) this.transition(target);
-    } else applySessionOrApprovalEvent(this, ev?.kind, data, evSeq);
+    } else applySessionOrApprovalEvent(this, ev?.kind, data, evSeq, TERMINAL_RUN_STATES.has(this.state));
     this.updated_at = new Date().toISOString();
   }
   view() { return buildAgentRunView(this); }
@@ -126,8 +126,8 @@ export class AgentRunCoordinator {
   #applyAttachMeta(run, attached) {
     run.startUncertain = false; run.replayPending = false;
     if (run.state === RunState.running) run.error = null;
-    mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state));
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
+    mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state) || terminal !== null);
     if (terminal && !TERMINAL_RUN_STATES.has(run.state)) run.transition(terminal);
   }
   #snapshotView(run, attached) { return buildAttachSnapshotView(AgentRun, run, attached, (r, a) => this.#applyAttachMeta(r, a)); }
@@ -251,11 +251,7 @@ export class AgentRunCoordinator {
     return latest;
   }
   list(principal, { environment_id, session_id } = {}) {
-    const matched = [];
-    for (const [id, run] of this.runs) {
-      if (this.owners.get(id) !== principal || (environment_id && run.environment_id !== environment_id) || (session_id && run.session_id !== session_id)) continue;
-      matched.push(run);
-    }
+    const matched = [...this.runs.entries()].filter(([id, r]) => this.owners.get(id) === principal && (!environment_id || r.environment_id === environment_id) && (!session_id || r.session_id === session_id)).map(([, r]) => r);
     return matched.sort(compareRunOrder).map(r => r.view());
   }
 
@@ -273,8 +269,10 @@ export class AgentRunCoordinator {
         existing = this.runs.get(prior.run_id);
       } catch (recErr) { console.warn('dispatch replay lookup failed', recErr); }
     }
-    if (existing) { notifyReg(prior.run_id); return existing.view(); }
-    const err = new StudioError('dispatch-result-unknown', prior.error_message || `prior dispatch ${prior.run_id} state unknown after restart`); err.run_id = prior.run_id; throw err;
+    const ambiguousTerminal = existing && prior.status !== 'completed' && (existing.state === RunState.failed || existing.state === RunState.interrupted);
+    if (existing && !ambiguousTerminal) { notifyReg(prior.run_id); return existing.view(); }
+    const err = new StudioError('dispatch-result-unknown', prior.error_message || `prior dispatch ${prior.run_id} ${ambiguousTerminal ? `ended in ${existing.state} without completed receipt` : 'state unknown after restart'}`);
+    err.run_id = prior.run_id; throw err;
   }
 
   /** Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun). */
@@ -349,6 +347,7 @@ export class AgentRunCoordinator {
         }
         applyStartedMeta(run, started);
         updateDispatchOp(this.store, principal, op_id, { status: 'completed' }, claim.claim_id);
+        if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), status: 'completed' });
       } finally { this.startingRuns.delete(run_id); }
 
       try { await this.#attachAndConsume(resolved.daemon, run, 0); }

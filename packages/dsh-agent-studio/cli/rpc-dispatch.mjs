@@ -37,11 +37,10 @@ export function createRpcDispatcher({
     }
   }
 
-  async function profileForSession(principal, session_id) {
-    const active = coordinator.activeForSession(principal, session_id);
+  async function profileForSession(principal, session_id, targetRun = coordinator.activeForSession(principal, session_id)) {
     let ws;
-    if (active) {
-      ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === active.environment_id);
+    if (targetRun) {
+      ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === targetRun.environment_id);
     } else if (ctx?.sessions && router) {
       const live = ctx.sessions.get(session_id);
       const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;

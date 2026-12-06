@@ -325,14 +325,16 @@ describe('DshLlmBridgeAdapter next-turn effort fidelity & out-of-order live seq 
     assert.equal(afterCr.reasoning_effort, 'high');
 
     // 1b. Overlapping unknown RPCs across runs: old run's unknown returns AFTER new run's unknown -> MUST NOT evict new run's watcher!
-    let rejectOldSwitch;
+    let rejectOldSwitch, enteredOldSwitch;
+    const oldSwitchEntered = new Promise(r => { enteredOldSwitch = r; });
     const oldSwitchGate = new Promise((_res, rej) => { rejectOldSwitch = rej; });
     const rOld = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-ov-1', environment_id: 'ws-1', session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/a' });
     switchHandler = async ({ run_id }) => {
-      if (run_id === rOld.run_id) return oldSwitchGate;
+      if (run_id === rOld.run_id) { enteredOldSwitch(); return oldSwitchGate; }
       throw new Error('model-switch-result-unknown: new run timeout');
     };
     const oldSwitchPromise = switchSessionModel('owner-1', { session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/x' }, { coordinator, store: { audit() {} }, sessionDefaults });
+    await oldSwitchEntered;
     const rNew = await coordinator.dispatchAgentRun('owner-1', { op_id: 'op-ov-2', environment_id: 'ws-1', session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/a' });
     const newSw = await switchSessionModel('owner-1', { session_id: 'sess-ov', backend: AgentBackend.opencode, model: 'oaic/c', reasoning_effort: 'medium' }, { coordinator, store: { audit() {} }, sessionDefaults });
     assert.equal(newSw.mode, 'unknown');

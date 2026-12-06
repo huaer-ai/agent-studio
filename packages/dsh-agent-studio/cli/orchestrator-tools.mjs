@@ -110,12 +110,19 @@ export async function switchSessionModel(principal, { session_id, backend, model
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
 
-  if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, coordinator.activeForSession(principal, session_id), { store, backend: normBackend, model });
+  let active = coordinator.activeForSession(principal, session_id);
+  if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });
   const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
-  const profileContent = await profileForSession(principal, session_id);
+  let profileContent;
+  for (let attempt = 0; ; attempt += 1) {
+    const queriedId = active?.id ?? null;
+    profileContent = await profileForSession(principal, session_id, active);
+    active = coordinator.activeForSession(principal, session_id);
+    if (expected_run_id !== undefined) { assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model }); break; }
+    if ((active?.id ?? null) === queriedId) break;
+    if (attempt >= 2) assertExpectedRun(principal, session_id, queriedId ?? 'none', active, { store, backend: normBackend, model });
+  }
   validateBackendModel(profileContent, normBackend, model);
-  const active = coordinator.activeForSession(principal, session_id);
-  assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });
   reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
   if (active && active.backend !== normBackend) {
     store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
@@ -169,15 +176,16 @@ export async function switchSessionModel(principal, { session_id, backend, model
           if (ev?.kind === 'exited') exitedDuringCall = true;
         })
       : () => {};
+    const targetRunId = expected_run_id ?? active.id;
     let switched;
     try {
-      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort, expected_run_id });
+      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort, expected_run_id: targetRunId });
       preUnsub();
     } catch (err) {
       preUnsub();
       if (err?.code === 'run-target-mismatch') {
         store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', {
-          expected_run_id: err.expected_run_id ?? expected_run_id, active_run_id: err.active_run_id ?? null, backend: normBackend, model,
+          expected_run_id: err.expected_run_id ?? targetRunId, active_run_id: err.active_run_id ?? null, backend: normBackend, model,
         });
         throw err;
       }

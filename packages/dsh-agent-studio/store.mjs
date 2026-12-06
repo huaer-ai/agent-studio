@@ -203,6 +203,15 @@ export class Store {
     chmodSync(root, 0o700);
     this.path = join(root, 'bindings.sqlite');
     this.db = new DatabaseSync(this.path);
+    try {
+      this.#init();
+    } catch (error) {
+      try { this.db.close(); } catch (closeErr) { void closeErr; }
+      throw error;
+    }
+  }
+
+  #init() {
     chmodSync(this.path, 0o600);
     this.db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
