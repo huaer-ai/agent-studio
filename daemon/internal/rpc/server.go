@@ -54,21 +54,37 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 
 	var subMu sync.Mutex
-	unsubs := make([]func(), 0)
+	runUnsubs := make(map[string]func())
 	defer func() {
 		subMu.Lock()
-		for _, fn := range unsubs {
+		for _, fn := range runUnsubs {
 			fn()
 		}
+		runUnsubs = nil
 		subMu.Unlock()
 	}()
-	addUnsub := func(fn func()) {
+	hasRunSub := func(runID string) bool {
+		subMu.Lock()
+		defer subMu.Unlock()
+		_, ok := runUnsubs[runID]
+		return ok
+	}
+	setRunSub := func(runID string, fn func()) {
 		if fn == nil {
 			return
 		}
 		subMu.Lock()
-		unsubs = append(unsubs, fn)
+		if runUnsubs == nil {
+			subMu.Unlock()
+			fn()
+			return
+		}
+		prev := runUnsubs[runID]
+		runUnsubs[runID] = fn
 		subMu.Unlock()
+		if prev != nil {
+			prev()
+		}
 	}
 
 	sendResp := func(id json.RawMessage, result any, rpcErr *proto.RPCError) {
@@ -93,7 +109,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
 	}
 	handleReq := func(req proto.Request) {
-		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, addUnsub)
+		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub)
 		sendResp(req.ID, result, rpcErr)
 	}
 
@@ -200,7 +216,7 @@ func isAsyncRPCMethod(method string) bool {
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {
+func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func())) (any, *proto.RPCError) {
 	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec); handled {
 		return res, rpcErr
 	}
@@ -312,11 +328,15 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, emit)
+		subFn := emit
+		if hasRunSub(p.RunID) {
+			subFn = nil
+		}
+		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, subFn)
 		if err != nil {
 			return nil, internalErr(err)
 		}
-		addUnsub(unsub)
+		setRunSub(p.RunID, unsub)
 		return res, nil
 
 	case "agent.input":

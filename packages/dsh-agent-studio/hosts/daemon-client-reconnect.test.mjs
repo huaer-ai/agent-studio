@@ -139,4 +139,29 @@ describe('DaemonClient attachActiveRuns reconnect replay forwarding (review #620
     assert.deepEqual(delivered.map(e => [e.seq, e.kind]), [[2, 'assistant_delta'], [3, 'exited']]);
     clientRecover.client.close();
   });
+
+  it('distinguishes pre-send unsent errors on closed client from post-send disconnects (#4814999944)', async () => {
+    let framesSent = 0;
+    const closedClient = new DaemonClient({
+      onLine() {},
+      sendLine() { framesSent += 1; },
+    });
+    closedClient.close();
+    await assert.rejects(
+      () => closedClient.sendInput({ run_id: 'r1', text: 'hi' }),
+      err => err.code === 'daemon-disconnected' && err.unsent === true && err.sent !== true,
+    );
+    assert.equal(framesSent, 0);
+
+    let openFrames = 0;
+    const postDropClient = new DaemonClient({
+      onLine() {},
+      sendLine() { openFrames += 1; queueMicrotask(() => postDropClient.close()); },
+    });
+    await assert.rejects(
+      () => postDropClient.sendInput({ run_id: 'r1', text: 'hi' }),
+      err => err.code === 'daemon-disconnected' && err.sent === true && err.unsent !== true,
+    );
+    assert.equal(openFrames, 1);
+  });
 });

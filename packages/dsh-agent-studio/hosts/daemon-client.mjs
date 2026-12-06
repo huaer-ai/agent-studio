@@ -100,8 +100,16 @@ export class DaemonClient {
   }
 
   call(method, params, { timeoutMs = 30000, signal } = {}) {
-    if (this.closed) return Promise.reject(new StudioError('daemon-disconnected', 'daemon connection closed'));
-    if (signal?.aborted) return Promise.reject(new StudioError('cancelled', 'request aborted'));
+    if (this.closed) {
+      const err = new StudioError('daemon-disconnected', 'daemon connection closed');
+      err.unsent = true;
+      return Promise.reject(err);
+    }
+    if (signal?.aborted) {
+      const err = new StudioError('cancelled', 'request aborted');
+      err.unsent = true;
+      return Promise.reject(err);
+    }
     const id = this.nextId++;
     const frame = params === undefined
       ? { jsonrpc: '2.0', id, method }
@@ -114,12 +122,16 @@ export class DaemonClient {
       const onAbort = () => {
         if (!this.pending.delete(id)) return;
         cleanup();
-        reject(new StudioError('cancelled', `daemon_rpc ${method} aborted`));
+        const err = new StudioError('cancelled', `daemon_rpc ${method} aborted`);
+        err.sent = true;
+        reject(err);
       };
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         cleanup();
-        reject(new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`));
+        const err = new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`);
+        err.sent = true;
+        reject(err);
       }, timeoutMs);
       timer.unref?.();
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -131,7 +143,9 @@ export class DaemonClient {
       } catch (err) {
         if (this.pending.delete(id)) {
           cleanup();
-          reject(new StudioError('daemon-disconnected', err?.message ?? 'write failed'));
+          const out = new StudioError('daemon-disconnected', err?.message ?? 'write failed');
+          out.unsent = true;
+          reject(out);
         }
       }
     });
@@ -202,14 +216,19 @@ export class DaemonClient {
 
   /** Attach a run while buffering concurrent live notifications, then emit merged replay+live in ascending seq order (I11). */
   async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached } = {}) {
-    const existing = this.reattachBuffers.get(run_id);
-    const liveBuf = existing ?? [];
-    if (!existing) this.reattachBuffers.set(run_id, liveBuf);
+    let bufs = this.reattachBuffers.get(run_id);
+    if (!bufs) { bufs = new Set(); this.reattachBuffers.set(run_id, bufs); }
+    const liveBuf = [];
+    bufs.add(liveBuf);
+    const releaseBuf = () => {
+      bufs.delete(liveBuf);
+      if (bufs.size === 0 && this.reattachBuffers.get(run_id) === bufs) this.reattachBuffers.delete(run_id);
+    };
     let attached;
     try {
       attached = await this.attachAgent(run_id, fromSeq);
     } catch (err) {
-      if (!existing) this.reattachBuffers.delete(run_id);
+      releaseBuf();
       throw err;
     }
     const bySeq = new Map();
@@ -226,7 +245,7 @@ export class DaemonClient {
     };
     for (const ev of attached?.events ?? []) collect(ev);
     for (const ev of liveBuf) collect(ev);
-    if (!existing) this.reattachBuffers.delete(run_id);
+    releaseBuf();
     const ordered = [...[...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, ev]) => ev), ...noSeq];
     onAttached?.(attached, ordered);
     for (const ev of ordered) this.#emitAgentEvent(ev);
@@ -263,8 +282,8 @@ export class DaemonClient {
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'agent.event' && msg.params) {
-        const buf = typeof msg.params.run_id === 'string' ? this.reattachBuffers.get(msg.params.run_id) : undefined;
-        if (buf) buf.push(msg.params);
+        const bufs = typeof msg.params.run_id === 'string' ? this.reattachBuffers.get(msg.params.run_id) : undefined;
+        if (bufs && bufs.size > 0) { for (const buf of bufs) buf.push(msg.params); }
         else this.#emitAgentEvent(msg.params);
       }
       const handlers = this.notificationListeners.get(msg.method);
@@ -308,7 +327,9 @@ export class DaemonClient {
   #rejectAll(reason) {
     for (const [, entry] of this.pending) {
       entry.cleanup();
-      entry.reject(new StudioError('daemon-disconnected', reason));
+      const err = new StudioError('daemon-disconnected', reason);
+      err.sent = true;
+      entry.reject(err);
     }
     this.pending.clear();
   }
