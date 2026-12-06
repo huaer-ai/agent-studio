@@ -208,28 +208,65 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
   };
 }
 
+/** Merge an agent.control(attach) response into UI log state, preserving truncation flag and monotonic seq cursor (#4817352396). */
+export function mergeAttachLogState(prev, res, append = false) {
+  const incoming = Array.isArray(res?.events) ? res.events : [];
+  const resTruncated = res?.truncated === true;
+  const runLastSeq = typeof res?.run?.last_seq === 'number' ? res.run.last_seq : 0;
+  const base = append && prev ? prev.events : [];
+  const seen = new Set(base.map(e => e?.seq).filter(s => typeof s === 'number'));
+  const merged = [...base];
+  for (const ev of incoming) {
+    if (typeof ev?.seq === 'number') {
+      if (seen.has(ev.seq)) continue;
+      seen.add(ev.seq);
+    }
+    merged.push(ev);
+  }
+  merged.sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
+  const maxEvSeq = merged.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), 0);
+  return {
+    events: merged,
+    truncated: (append && prev ? prev.truncated : false) || resTruncated,
+    lastSeq: Math.max(append && prev ? prev.lastSeq : 0, runLastSeq, maxEvSeq),
+  };
+}
+
 export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
   function RunRow({ t, entry, sessionTargetId, run, busy, onDone }) {
-    const [logs, setLogs] = useState(null);
+    const [logState, setLogState] = useState(null);
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
+    const lastAutoSeq = useRef(-1);
+    const logsOpenRef = useRef(false);
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
     const act = (tag, payload) => run(`${tag}:${entry.run_id}`, async () => {
       await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, ...payload });
       await onDone();
     });
+    const fetchLogs = (fromSeq, append) => run(`attach:${entry.run_id}`, async () => {
+      const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
+      if (!logsOpenRef.current) return;
+      setLogState(prev => (append && prev === null ? null : mergeAttachLogState(prev, res, append)));
+    });
     const toggleLogs = () => {
-      if (logs !== null) { setLogs(null); return; }
-      run(`attach:${entry.run_id}`, async () => {
-        const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: 0 });
-        setLogs(res.events ?? []);
-      });
+      if (logState !== null) { logsOpenRef.current = false; setLogState(null); lastAutoSeq.current = -1; return; }
+      logsOpenRef.current = true;
+      lastAutoSeq.current = typeof entry.last_seq === 'number' ? entry.last_seq : 0;
+      fetchLogs(0, false);
     };
+    useEffect(() => {
+      if (logState === null || typeof entry.last_seq !== 'number') return;
+      if (entry.last_seq > logState.lastSeq && entry.last_seq > lastAutoSeq.current && busy !== `attach:${entry.run_id}`) {
+        lastAutoSeq.current = entry.last_seq;
+        fetchLogs(logState.lastSeq, true);
+      }
+    }, [entry.last_seq, logState, busy]);
     const doSwitch = () => {
       if (!model.trim()) return;
       run(`switch:${entry.run_id}`, async () => {
@@ -250,7 +287,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h('span', { className: 'as-chip' }, t.seqLabel(entry.last_seq ?? 0)),
         h('span', { className: 'as-sub as-grow as-mono' }, `${entry.environment_id} / ${entry.session_id}`),
         h('div', { className: 'as-actions' },
-          h(Button, { label: logs !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
+          h(Button, { label: logState !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
           active ? h(Button, { label: t.runInterrupt, small: true, disabled: busy === `interrupt:${entry.run_id}`, onClick: () => act('interrupt', { command: 'interrupt' }), testId: 'run-interrupt' }) : null)),
       entry.pending_approval_id ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'run-approval' },
         h('div', null, t.pendingApproval(entry.pending_approval_id)),
@@ -264,27 +301,39 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         : active && sessionTargetId ? h('div', { className: 'as-muted', 'data-testid': 'run-switch-superseded' }, t.runOlderInSession(sessionTargetId)) : null,
       switchResult ? h('div', { className: 'as-note', 'data-tone': switchTone, 'data-testid': 'run-switch-result', 'data-mode': switchResult.mode ?? '' },
         t.switchOutcome ? t.switchOutcome(switchResult) : `${switchResult.mode}: ${switchResult.model ?? ''}`) : null,
-      logs !== null ? h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
-        logs.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—') : null);
+      logState !== null ? h('div', { className: 'as-section', style: { gap: '6px' }, 'data-testid': 'run-log-panel' },
+        logState.truncated ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'run-log-truncated' }, t.runLogsTruncated) : null,
+        h('div', { className: 'as-actions' },
+          h('span', { className: 'as-muted as-grow', 'data-testid': 'run-log-cursor' }, t.runLogsCursor(logState.lastSeq)),
+          h(Button, { label: t.runLogsRefresh(logState.lastSeq), small: true, disabled: busy === `attach:${entry.run_id}`, onClick: () => fetchLogs(logState.lastSeq, true), testId: 'run-log-refresh' })),
+        h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
+          logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—')) : null);
   }
 
   return function RunsTab({ t, data, hostName, run, busy, load }) {
     const runs = data.runs ?? [];
     const gateways = Object.entries(data.egress ?? {});
+    const staleRuns = data.stale?.runs === true;
+    const staleEgress = data.stale?.egress ?? {};
     const targetBySession = new Map();
     for (const entry of runs) if (entry.state === 'running' && entry.session_id) targetBySession.set(entry.session_id, entry.run_id);
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
-      gateways.length === 0 ? h('div', { className: 'as-muted' }, t.noEgress)
+      gateways.length === 0
+        ? (Object.keys(staleEgress).length > 0
+          ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'egress-stale' }, t.staleEgress)
+          : h('div', { className: 'as-muted' }, t.noEgress))
         : gateways.map(([hostId, st]) => h('div', { key: hostId, className: 'as-card', 'data-testid': 'egress-card' },
           h('div', { className: 'as-head' },
             h('span', { className: 'as-title' }, hostName(hostId) ?? hostId),
             h(Badge, { state: st.listening ? 'connected' : 'suspended', label: st.listening ? t.state.connected : t.state.disconnected }),
+            staleEgress[hostId] ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'egress-stale' }, t.staleEgress) : null,
             h('span', { className: 'as-chip' }, t.egressRules(st.rules_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
             h('span', { className: 'as-sub as-grow as-mono' }, st.socket_path ?? '')))),
       h(SectionHead, { title: t.runs, count: runs.length }),
+      staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
       runs.length === 0 ? h(Empty, { text: t.noRuns })
         : runs.map(entry => h(RunRow, { key: entry.run_id, t, entry, sessionTargetId: targetBySession.get(entry.session_id) ?? null, run, busy, onDone: load })));
   };

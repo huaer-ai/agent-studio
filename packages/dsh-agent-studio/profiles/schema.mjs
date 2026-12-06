@@ -16,6 +16,7 @@ const SECRET_NAME = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|
 const SECRET_VALUE = /^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
 const OWN_CONFIGURATION = /^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
 const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+export const PROVIDER_ROUTE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const GIT_DEFAULT_USERNAME = 'x-access-token';
 
 export const MODEL_PROTOCOLS = Object.freeze([
@@ -108,10 +109,15 @@ function normalizeModelConfig(modelConfig) {
   requireThat(providers !== null && typeof providers === 'object' && !Array.isArray(providers), 'invalid-profile', 'model_config.providers must be an object');
   const normalizedProviders = {};
   for (const [route, spec] of Object.entries(providers)) {
+    requireThat(PROVIDER_ROUTE.test(route), 'invalid-profile', `model_config.providers route "${route}" must match ${PROVIDER_ROUTE.source} (no slashes or spaces)`);
     fields(spec, ['api', 'baseURL', 'apiKeyRef', 'displayName', 'headers', 'models', 'compat', 'reasoningEfforts', 'defaultContextWindow', 'defaultMaxTokens'], ['api', 'baseURL']);
     requireThat(MODEL_PROTOCOLS.includes(spec.api), 'invalid-profile', `model_config.providers.${route}.api unsupported: ${String(spec.api)}`);
     checkPlainString(spec.baseURL, `model_config.providers.${route}.baseURL`, 512);
     if (spec.apiKeyRef !== undefined) credentialRef(spec.apiKeyRef);
+    if (spec.displayName !== undefined) checkPlainString(spec.displayName, `model_config.providers.${route}.displayName`, 256);
+    if (spec.compat !== undefined) requireThat(spec.compat !== null && typeof spec.compat === 'object' && !Array.isArray(spec.compat), 'invalid-profile', `model_config.providers.${route}.compat must be an object`);
+    if (spec.defaultContextWindow !== undefined) requireThat(Number.isInteger(spec.defaultContextWindow) && spec.defaultContextWindow > 0, 'invalid-profile', `model_config.providers.${route}.defaultContextWindow must be a positive integer`);
+    if (spec.defaultMaxTokens !== undefined) requireThat(Number.isInteger(spec.defaultMaxTokens) && spec.defaultMaxTokens > 0, 'invalid-profile', `model_config.providers.${route}.defaultMaxTokens must be a positive integer`);
     if (spec.headers !== undefined) {
       requireThat(spec.headers !== null && typeof spec.headers === 'object' && !Array.isArray(spec.headers), 'invalid-profile', `model_config.providers.${route}.headers must be an object`);
       for (const [k, v] of Object.entries(spec.headers)) {
@@ -146,6 +152,11 @@ function normalizeModelConfig(modelConfig) {
   for (const [backend, binding] of Object.entries(bindings)) {
     requireThat(BACKENDS.includes(backend), 'invalid-profile', `unknown backend in model_config.backend_bindings: ${backend}`);
     fields(binding, ['provider', 'model', 'reasoningEffort', 'params'], ['provider', 'model']);
+    checkPlainString(binding.provider, `model_config.backend_bindings.${backend}.provider`, 128);
+    checkPlainString(binding.model, `model_config.backend_bindings.${backend}.model`, 256);
+    requireThat(binding.model.trim().length > 0, 'invalid-profile', `model_config.backend_bindings.${backend}.model cannot be empty`);
+    if (binding.reasoningEffort !== undefined) checkPlainString(binding.reasoningEffort, `model_config.backend_bindings.${backend}.reasoningEffort`, 64);
+    if (binding.params !== undefined) requireThat(binding.params !== null && typeof binding.params === 'object' && !Array.isArray(binding.params), 'invalid-profile', `model_config.backend_bindings.${backend}.params must be an object`);
     const provider = normalizedProviders[binding.provider];
     requireThat(provider !== undefined, 'invalid-profile', `model_config.backend_bindings.${backend} references unknown provider "${binding.provider}"`);
     requireThat(BACKEND_PROTOCOLS[backend].includes(provider.api), 'incompatible-backend-protocol', `${backend} does not support protocol ${provider.api}`);
@@ -162,9 +173,12 @@ function normalizeMcpServers(servers) {
     requireThat(MCP_TRANSPORTS.includes(entry.transport), 'invalid-profile', `mcp_servers.${name}.transport invalid`);
     if (entry.transport === 'stdio') {
       requireThat(typeof entry.command === 'string' && entry.command.trim().length > 0, 'invalid-profile', `mcp_servers.${name}.command required for stdio`);
+      checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);
+      if (entry.url !== undefined) checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
     } else {
       requireThat(typeof entry.url === 'string' && /^https?:\/\//.test(entry.url), 'invalid-profile', `mcp_servers.${name}.url must be http(s)`);
       checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
+      if (entry.command !== undefined) checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);
       if (entry.transport === 'sse' && Array.isArray(entry.backends) && entry.backends.includes('codex')) {
         throw new StudioError('incompatible-backend-protocol', `mcp_servers.${name}: codex does not support legacy sse MCP transport; use http or exclude codex from backends`);
       }
@@ -270,6 +284,8 @@ function normalizePlugins(plugins) {
     if (item.ref !== undefined) checkPlainString(item.ref, `plugins[${idx}].ref`, 200);
     if (item.source !== undefined) checkPlainString(item.source, `plugins[${idx}].source`, 512);
     if (item.marketplace !== undefined) checkPlainString(item.marketplace, `plugins[${idx}].marketplace`, 512);
+    if (item.enabled !== undefined) requireThat(typeof item.enabled === 'boolean', 'invalid-profile', `plugins[${idx}].enabled must be a boolean`);
+    if (item.config !== undefined) requireThat(item.config !== null && typeof item.config === 'object' && !Array.isArray(item.config), 'invalid-profile', `plugins[${idx}].config must be a JSON object`);
     if (item.credential_ref !== undefined) credentialRef(item.credential_ref);
     const out = { ...item };
     if (item.source_kind !== undefined) {

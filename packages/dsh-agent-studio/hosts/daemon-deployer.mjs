@@ -189,6 +189,7 @@ export class DaemonDeployer {
     this.distDir = distDir;
     this.connectFn = connectFn;
     this.clients = new Map();
+    this.syncChains = new Map();
   }
 
   /** Check whether a compiled static Go binary exists locally for the given HostArch (or any arch if omitted). */
@@ -284,17 +285,22 @@ export class DaemonDeployer {
   /**
    * Push the host's currently bound single-version Profile + in-memory resolved credentials
    * to the Go Host Daemon (syncs non-secret managed_config_dir and hot-reloads Egress Gateway).
+   * Serialized per host from DB read through remote commit so stale syncs or unbinds never overwrite newer ones (#4817352374).
    * Secrets are NEVER persisted to SQLite or host disk (I10, Q1=C).
    */
-  async syncHostProfile(host_id) {
-    const client = this.getClient(host_id);
-    if (!client) return { synced: false, reason: 'daemon-not-connected' };
+  syncHostProfile(host_id) {
+    const prev = this.syncChains.get(host_id) ?? Promise.resolve();
+    const run = () => this.#syncHostProfileSerialized(host_id);
+    const next = prev.then(run, run);
+    this.syncChains.set(host_id, next);
+    const cleanup = () => { if (this.syncChains.get(host_id) === next) this.syncChains.delete(host_id); };
+    next.then(cleanup, cleanup);
+    return next;
+  }
+
+  #readHostSyncTarget(host_id) {
     const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) {
-      // Unbound host -> push empty default-deny policy so stale credentials/rules are purged immediately.
-      const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
-      return { synced: true, ...res };
-    }
+    if (!assignment) return { unbound: true, profile_id: '', digest: 'empty', content: {} };
     const execProfile = this.profiles?.hostProfileForExecution
       ? this.profiles.hostProfileForExecution(host_id)
       : (() => {
@@ -306,16 +312,38 @@ export class DaemonDeployer {
           throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
         }
       })();
-    if (!execProfile) return { synced: false, reason: 'profile-not-found' };
-    const { content } = execProfile;
-    const resolved_secrets = await this.profiles.resolveAllSecrets(content);
-    const res = await client.syncProfile({
-      profile_id: execProfile.profile_id,
-      digest: execProfile.digest,
-      content,
-      resolved_secrets,
-    });
-    return { synced: true, ...res };
+    if (!execProfile) return { missing: true };
+    return { unbound: false, ...execProfile };
+  }
+
+  async #syncHostProfileSerialized(host_id) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const client = this.getClient(host_id);
+      if (!client) return { synced: false, reason: 'daemon-not-connected' };
+      const target = this.#readHostSyncTarget(host_id);
+      if (target.missing) return { synced: false, reason: 'profile-not-found' };
+      if (target.unbound) {
+        const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
+        return { synced: true, ...res };
+      }
+      const resolved_secrets = await this.profiles.resolveAllSecrets(target.content);
+      // Re-check SQLite after async credential resolution so an update/unbind that landed mid-resolve is pushed instead of stale state.
+      const latest = this.#readHostSyncTarget(host_id);
+      if (Boolean(latest.missing) !== Boolean(target.missing) || latest.unbound !== target.unbound
+        || latest.profile_id !== target.profile_id || latest.digest !== target.digest) {
+        continue;
+      }
+      const activeClient = this.getClient(host_id);
+      if (!activeClient) return { synced: false, reason: 'daemon-not-connected' };
+      const res = await activeClient.syncProfile({
+        profile_id: target.profile_id,
+        digest: target.digest,
+        content: target.content,
+        resolved_secrets,
+      });
+      return { synced: true, ...res };
+    }
+    return { synced: false, reason: 'sync-contention' };
   }
 
   dispose() {

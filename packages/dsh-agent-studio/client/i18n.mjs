@@ -18,6 +18,9 @@ export const TEXT = {
     egressTitle: 'Egress Gateways', noEgress: 'No online Go Host Daemon reporting Egress Gateway status yet.',
     egressRules: n => `${n} rules`, egressProxied: n => `${n} proxied`, egressDenied: n => `${n} denied`,
     runApprove: 'Allow', runDeny: 'Deny', runInterrupt: 'Interrupt', runAttach: 'Logs', runHideLogs: 'Hide logs',
+    staleRuns: 'Showing last known runs (refresh failed; retrying).', staleEgress: 'stale (refresh failed)',
+    runLogsTruncated: 'Earlier output was evicted from the daemon ring buffer; showing available tail only.',
+    runLogsRefresh: seq => `Refresh (from #${seq})`, runLogsCursor: seq => `loaded up to #${seq}`,
     switchModel: 'Switch model', modelPlaceholder: 'e.g. claude-opus-4-6', effortPlaceholder: 'effort (optional)',
     runSessionTarget: 'Session target', runOlderInSession: targetId => `Older active run in session; model switching applies to latest active run ${targetId}.`,
     switchOutcome: res => res.mode === 'fork_required'
@@ -142,6 +145,9 @@ export const TEXT = {
     egressTitle: '出网分流网关（Egress Gateway）', noEgress: '暂无在线 Go Host Daemon 上报网关状态。',
     egressRules: n => `${n} 条规则`, egressProxied: n => `放行 ${n}`, egressDenied: n => `阻断 ${n}`,
     runApprove: '批准', runDeny: '拒绝', runInterrupt: '打断', runAttach: '查看输出', runHideLogs: '收起输出',
+    staleRuns: '显示上次成功获取的运行列表（刷新失败，正在重试）。', staleEgress: '数据过期（拉取失败）',
+    runLogsTruncated: '更早的输出已被主机事件环覆盖，当前仅显示剩余尾部（历史不完整）。',
+    runLogsRefresh: seq => `按游标续拉（自 #${seq}）`, runLogsCursor: seq => `已加载至 #${seq}`,
     switchModel: '切换模型', modelPlaceholder: '例如 claude-opus-4-6', effortPlaceholder: '推理档位（可选）',
     runSessionTarget: '会话当前目标', runOlderInSession: targetId => `该会话已有更新的活动运行；模型切换仅对最新活动运行 ${targetId} 生效。`,
     switchOutcome: res => res.mode === 'fork_required'

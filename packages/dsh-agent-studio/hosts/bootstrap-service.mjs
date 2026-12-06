@@ -88,6 +88,10 @@ export class BootstrapService {
   issueToken(principal, { name, alias, tags = [], profile_id, origin } = {}) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     if (alias !== undefined && alias !== '') requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
+    if (profile_id && this.profiles) {
+      if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(principal, profile_id);
+      else this.profiles.get(principal, profile_id);
+    }
     const cleanTags = normalizeTags(tags);
     const digests = this.#digests();
     requireThat(Object.keys(digests).length > 0, 'daemon-binary-missing', 'no static Go Host Daemon binaries found in daemon/dist (run: make -C daemon verify-static)');
@@ -297,13 +301,16 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
       ? { [key]: rawTools[key].slice(0, 1024) }
       : {});
     const tools = {
-      ...absTool('rg'),
-      ...absTool('git'),
-      ...absTool('claude'),
-      ...absTool('codex'),
-      ...absTool('agy'),
-      ...absTool('opencode'),
+      ...absTool('rg'), ...absTool('git'), ...absTool('claude'),
+      ...absTool('codex'), ...absTool('agy'), ...absTool('opencode'),
     };
+
+    // Pre-validate requested profile BEFORE registering the host so missing/incompatible profiles never leave a tokenless ready host (#4817352390).
+    if (entry.profile_id && this.profiles) {
+      if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(entry.principal, entry.profile_id);
+      else this.profiles.get(entry.principal, entry.profile_id);
+    }
+    const existedBefore = Boolean(this.hosts.list?.(entry.principal)?.some(h => h.name === entry.name));
 
     const host = await this.hosts.registerBootstrapped(entry.principal, {
       name: entry.name,
@@ -322,12 +329,20 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
       tools,
     });
 
-    if (entry.profile_id && this.profiles) {
-      await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
+    try {
+      if (entry.profile_id && this.profiles) {
+        await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
+      }
+      const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
+      const ws_url = wsUrlFromOrigin(entry.origin);
+      return { ...host, host_token, ws_url };
+    } catch (err) {
+      if (!existedBefore) {
+        try { this.profiles?.dropHost?.(host.host_id); } catch (dropErr) { console.warn('bootstrap rollback dropHost failed', dropErr); }
+        try { await this.hosts.remove?.(entry.principal, host.host_id); } catch (rmErr) { console.warn('bootstrap rollback host.remove failed', rmErr); }
+      }
+      throw err;
     }
-    const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
-    const ws_url = wsUrlFromOrigin(entry.origin);
-    return { ...host, host_token, ws_url };
   }
 }
 

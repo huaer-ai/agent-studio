@@ -89,7 +89,7 @@ function loadModules() {
 function Panel() {
   const [mods,setMods]=useState(null);
   const [modError,setModError]=useState(null);
-  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},loaded:false});
+  const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
   const [error,setError]=useState(null);
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
@@ -105,26 +105,48 @@ function Panel() {
 
   const load=useCallback(async()=>{
     try {
-      const [hosts,workspaces,profiles,runsRes]=await Promise.all([
+      const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
         call(`host.list`),
         call(`workspace.list`,{include_failed:true}),
         call(`profile.list`),
-        call(`agent.list`,{}).catch(()=>({runs:[]})),
+        call(`agent.list`,{}).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
       const onlineHosts=hosts.filter(host=>host.daemon_online);
-      const [checked,egressPairs]=await Promise.all([
-        Promise.all(used.map(id=>call(`profile.check`,{profile_id:id}).then(result=>[id,result],()=>null))),
-        Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id}).then(result=>[host.host_id,result],()=>null))),
+      const [checkOutcomes,egressOutcomes]=await Promise.all([
+        Promise.all(used.map(id=>call(`profile.check`,{profile_id:id}).then(value=>({ok:true,id,value}),err=>({ok:false,id,error:err})))),
+        Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id}).then(value=>({ok:true,id:host.host_id,value}),err=>({ok:false,id:host.host_id,error:err})))),
       ]);
+      let partialError=runsOutcome.ok?null:runsOutcome.error;
+      for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
+      for(const item of checkOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       if(alive.current) {
-        setData({
-          hosts,workspaces,profiles,runs:runsRes?.runs??[],
-          egress:Object.fromEntries(egressPairs.filter(Boolean)),
-          checks:Object.fromEntries(checked.filter(Boolean)),
-          loaded:true,
+        setData(prev=>{
+          const nextEgress={},staleEgress={};
+          for(const item of egressOutcomes) {
+            if(item.ok) nextEgress[item.id]=item.value;
+            else {
+              if(Object.hasOwn(prev.egress??{},item.id)) nextEgress[item.id]=prev.egress[item.id];
+              staleEgress[item.id]=item.error?.message??item.error?.code??`error`;
+            }
+          }
+          const nextChecks={},staleChecks={};
+          for(const item of checkOutcomes) {
+            if(item.ok) nextChecks[item.id]=item.value;
+            else {
+              if(Object.hasOwn(prev.checks??{},item.id)) nextChecks[item.id]=prev.checks[item.id];
+              staleChecks[item.id]=item.error?.message??item.error?.code??`error`;
+            }
+          }
+          return {
+            hosts,workspaces,profiles,
+            runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
+            egress:nextEgress,checks:nextChecks,
+            stale:{runs:!runsOutcome.ok,egress:staleEgress,checks:staleChecks},
+            loaded:true,
+          };
         });
-        setLoadError(null);
+        setLoadError(partialError);
       }
     } catch(failure) {
       if(alive.current) setLoadError(failure);
