@@ -9,6 +9,7 @@ import { AgentBackend, ChannelState, EnvironmentKind, HostState, Store, now } fr
 import { SessionRouter } from '../router/session-router.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DaemonClient } from '../hosts/daemon-client.mjs';
+import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { WorkspaceProvider } from './workspace-provider.mjs';
 
 function makeWiredDaemonClient(handlers) {
@@ -211,5 +212,101 @@ describe('WorkspaceProvider + AgentRunCoordinator reconnect replay across two Da
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('delivers offline assistant_delta(seq=2) BEFORE live exited(seq=3) across two DaemonClient connections, coordinator, and DshLlmBridgeAdapter (#4814861605)', async () => {
+    let capturedRunId = null;
+    const makeClient = handlers => {
+      let deliver = null;
+      const client = new DaemonClient({
+        onLine(fn) { deliver = fn; },
+        sendLine(raw) {
+          const req = JSON.parse(raw);
+          queueMicrotask(async () => {
+            const res = await handlers[req.method](req.params, ev => deliver(JSON.stringify({ jsonrpc: '2.0', method: 'agent.event', params: ev })));
+            deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: res }));
+          });
+        },
+      });
+      return client;
+    };
+
+    let initialBridgeAttached;
+    const bridgeAttachedReady = new Promise(resolve => { initialBridgeAttached = resolve; });
+    let attachCountOn1 = 0;
+    const client1 = makeClient({
+      'agent.start': async params => {
+        capturedRunId = params.run_id;
+        return { run_id: params.run_id, state: RunState.running, last_seq: 1 };
+      },
+      'agent.attach': async params => {
+        attachCountOn1 += 1;
+        if (attachCountOn1 >= 2) initialBridgeAttached();
+        return {
+          run_id: params.run_id,
+          state: RunState.running,
+          last_seq: 1,
+          truncated: false,
+          events: [{ run_id: params.run_id, seq: 1, kind: 'started', data: { backend: 'codex', model: 'm' } }],
+        };
+      },
+    });
+
+    let activeClient = client1;
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      resolveEnv: async () => ({ daemon: activeClient, workdir: '/tmp/ws' }),
+    });
+    const bridge = new DshLlmBridgeAdapter({
+      coordinator,
+      principal: 'owner',
+      resolveSessionEnv: async () => ({ environment_id: 'env-bridge-ord' }),
+    });
+
+    const chunks = [];
+    const streamDone = (async () => {
+      for await (const chunk of bridge.stream({
+        provider: 'studio:codex',
+        model: 'm',
+        sessionId: 'sess-bridge-ord',
+        messages: [{ role: 'user', content: 'emit final delta during reconnect' }],
+      })) {
+        chunks.push(chunk);
+      }
+    })();
+
+    await bridgeAttachedReady;
+    await new Promise(r => setImmediate(r));
+    client1.close();
+
+    // Fresh client2 reconnects: while agent.attach is in flight, live exited(seq=3) arrives FIRST,
+    // followed by attach response carrying offline assistant_delta(seq=2)!
+    const client2 = makeClient({
+      'agent.list': async () => ({ runs: [{ run_id: capturedRunId, env_id: 'env-bridge-ord', state: RunState.running, last_seq: 2 }] }),
+      'agent.attach': async (params, pushEvent) => {
+        assert.equal(params.last_seq, 1, 'reconnect must resume from confirmed contiguous_seq=1');
+        pushEvent({ run_id: capturedRunId, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+        return {
+          run_id: capturedRunId,
+          state: RunState.running,
+          last_seq: 2,
+          truncated: false,
+          events: [{ run_id: capturedRunId, seq: 2, kind: 'assistant_delta', data: { delta: 'final-before-exit' } }],
+        };
+      },
+    });
+    activeClient = client2;
+    await coordinator.reconcileEnvironment('env-bridge-ord', client2);
+    await streamDone;
+
+    const texts = chunks.filter(c => c.type === 'text-delta').map(c => c.text);
+    assert.deepEqual(texts, ['final-before-exit'], 'last delta MUST arrive before finish and never be dropped');
+    assert.equal(chunks[0].type, 'block-start', 'first chunk must be text block-start, NOT finish');
+    assert.equal(chunks.at(-1)?.type, 'finish');
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+    const tracked = coordinator.runs.get(capturedRunId);
+    assert.equal(tracked.contiguous_seq, 3);
+    assert.equal(tracked.seen_seqs.size, 0);
+    client2.close();
   });
 });

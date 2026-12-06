@@ -18,10 +18,11 @@ const UNCERTAIN_START_CODES = new Set(['daemon-disconnected', 'daemon-timeout', 
 
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
 const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
+const sortEventsBySeq = events => [...(events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
 
 /**
  * Control-plane representation of one Go Host Daemon supervised AgentRun (I11).
- * Persisted=false: runtime state is reconciled from Go Host Daemon via last_seq on reconnect.
+ * Persisted=false: runtime state is reconciled from Go Host Daemon via contiguous_seq on reconnect.
  */
 export class AgentRun {
   constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', unapplied_reasoning_effort = '', native_session_id = '' }) {
@@ -43,6 +44,16 @@ export class AgentRun {
     this.seen_seqs.add(seq);
     while (this.seen_seqs.has(this.contiguous_seq + 1)) { this.contiguous_seq += 1; this.seen_seqs.delete(this.contiguous_seq); }
     return true;
+  }
+
+  resetContiguousBaseline(attached, events = attached?.events) {
+    if (!attached?.truncated) return;
+    const seqs = (events ?? []).map(e => e?.seq).filter(s => typeof s === 'number' && s > 0);
+    const base = seqs.length > 0 ? Math.min(...seqs) - 1 : (typeof attached.last_seq === 'number' ? attached.last_seq : 0);
+    if (base <= this.contiguous_seq) return;
+    this.contiguous_seq = base;
+    for (const s of this.seen_seqs) { if (s <= this.contiguous_seq) this.seen_seqs.delete(s); }
+    while (this.seen_seqs.has(this.contiguous_seq + 1)) { this.contiguous_seq += 1; this.seen_seqs.delete(this.contiguous_seq); }
   }
 
   transition(next) {
@@ -108,11 +119,6 @@ export class AgentRun {
  * over Go Host Daemon RPC with op_id idempotency and monotonic seq tracking.
  */
 export class AgentRunCoordinator {
-  /**
-   * @param options.store      Agent Studio Store (audit trail)
-   * @param options.resolveEnv (principal, environment_id) => { workspace, host, daemon, workdir, container_id?, profileContent? }
-   * @param options.checkModel (profileContent, backend, model) => void (throws incompatible-backend-protocol on mismatch)
-   */
   constructor({ store, resolveEnv, checkModel = () => {} }) {
     this.store = store; this.resolveEnv = resolveEnv; this.checkModel = checkModel;
     this.runs = new Map(); this.owners = new Map();
@@ -133,12 +139,7 @@ export class AgentRunCoordinator {
   subscribe(run_id, listener) {
     if (!this.listeners.has(run_id)) this.listeners.set(run_id, new Set());
     this.listeners.get(run_id).add(listener);
-    return () => {
-      const set = this.listeners.get(run_id);
-      if (!set) return;
-      set.delete(listener);
-      if (set.size === 0) this.listeners.delete(run_id);
-    };
+    return () => { const s = this.listeners.get(run_id); if (s) { s.delete(listener); if (s.size === 0) this.listeners.delete(run_id); } };
   }
 
   #deliverEvent(ev) {
@@ -148,9 +149,7 @@ export class AgentRunCoordinator {
     run.applyEvent(ev);
     const subs = this.listeners.get(ev.run_id);
     if (!subs) return;
-    for (const fn of subs) {
-      try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); }
-    }
+    for (const fn of subs) { try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); } }
   }
 
   #hookDaemon(daemon) {
@@ -163,10 +162,15 @@ export class AgentRunCoordinator {
     run.startUncertain = false;
     if (run.state === RunState.running) run.error = null;
     if (attached?.pending_approval_id) run.pending_approval_id = attached.pending_approval_id;
-    if (attached?.truncated && attached.events?.length && typeof attached.events[0]?.seq === 'number') {
-      run.contiguous_seq = Math.max(run.contiguous_seq, attached.events[0].seq - 1);
-    }
     if (TERMINAL_RUN_STATES.has(attached?.state) && !TERMINAL_RUN_STATES.has(run.state)) run.transition(attached.state);
+  }
+
+  #consumeAttached(run, attached) {
+    run.resetContiguousBaseline(attached);
+    for (const ev of sortEventsBySeq(attached?.events)) {
+      if (run.markSeen(ev?.seq)) run.applyEvent(ev);
+    }
+    this.#applyAttachMeta(run, attached);
   }
 
   #markRunNotFound(run) {
@@ -184,19 +188,27 @@ export class AgentRunCoordinator {
     for (const run of this.runs.values()) {
       if (run.environment_id !== environment_id) continue;
       envRuns.push(run);
-      fromSeqByRun.set(run.id, run.last_seq);
+      fromSeqByRun.set(run.id, run.contiguous_seq);
     }
-    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun });
+    const onAttached = (runId, att, ordered) => {
+      this.runs.get(runId)?.resetContiguousBaseline(att, ordered?.length ? ordered : att?.events);
+    };
+    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun, onAttached });
     const replayed = Array.isArray(rawReplayed) ? [...rawReplayed] : [];
     const attachedById = new Map(replayed.filter(a => a?.run_id).map(a => [a.run_id, a]));
     for (const run of envRuns) {
       const found = attachedById.get(run.id);
       if (found) {
         this.#applyAttachMeta(run, found);
-      } else if (!TERMINAL_RUN_STATES.has(run.state) && typeof daemon.attachAgent === 'function') {
+      } else if (!TERMINAL_RUN_STATES.has(run.state) && (typeof daemon.attachAndReplay === 'function' || typeof daemon.attachAgent === 'function')) {
         try {
-          const att = await daemon.attachAgent(run.id, run.last_seq);
-          for (const ev of att?.events ?? []) this.#deliverEvent(ev?.run_id ? ev : { ...ev, run_id: run.id });
+          const att = typeof daemon.attachAndReplay === 'function'
+            ? await daemon.attachAndReplay(run.id, run.contiguous_seq, { onAttached: (a, ord) => run.resetContiguousBaseline(a, ord?.length ? ord : a?.events) })
+            : await daemon.attachAgent(run.id, run.contiguous_seq);
+          if (typeof daemon.attachAndReplay !== 'function') {
+            run.resetContiguousBaseline(att);
+            for (const ev of sortEventsBySeq(att?.events)) this.#deliverEvent(ev?.run_id ? ev : { ...ev, run_id: run.id });
+          }
           this.#applyAttachMeta(run, att);
           replayed.push(att);
         } catch (err) {
@@ -236,10 +248,7 @@ export class AgentRunCoordinator {
     return out;
   }
 
-  /**
-   * Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun).
-   * Idempotent by op_id: retrying the same op_id returns the existing AgentRun without re-spawning.
-   */
+  /** Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun). */
   async dispatchAgentRun(principal, {
     op_id, environment_id, session_id, backend, model = '', reasoning_effort = '',
     prompt, argv, native_session_id, env, onRunRegistered,
@@ -308,8 +317,7 @@ export class AgentRunCoordinator {
       } catch (error) {
         const msg = error?.message ?? String(error);
         if (UNCERTAIN_START_CODES.has(error?.code)) {
-          run.startUncertain = true;
-          run.error = msg;
+          run.startUncertain = true; run.error = msg;
           this.store.audit(principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, backend: normBackend, code: error.code });
           const outErr = new StudioError('dispatch-result-unknown', msg);
           outErr.cause = error; outErr.run_id = run_id;
@@ -343,7 +351,7 @@ export class AgentRunCoordinator {
       if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
       try {
         const attached = await resolved.daemon.attachAgent(run_id, 0);
-        for (const ev of attached?.events ?? []) run.applyEvent(ev);
+        this.#consumeAttached(run, attached);
       } catch (attachErr) {
         console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr);
       }
@@ -351,17 +359,10 @@ export class AgentRunCoordinator {
       return run.view();
     })();
     this.inFlightDispatches.set(opKey, inFlight);
-    try {
-      return await inFlight;
-    } finally {
-      if (this.inFlightDispatches.get(opKey) === inFlight) this.inFlightDispatches.delete(opKey);
-    }
+    try { return await inFlight; } finally { if (this.inFlightDispatches.get(opKey) === inFlight) this.inFlightDispatches.delete(opKey); }
   }
 
-  /**
-   * Real-time control of a managed AgentRun: attach (last_seq replay), input, approve, interrupt
-   * (kernel action.controlAgentRun, idempotent by op_id).
-   */
+  /** Real-time control of a managed AgentRun: attach, input, approve, interrupt (kernel action.controlAgentRun). */
   async controlAgentRun(principal, {
     op_id, run_id, command, last_seq, text, eof, approval_id, decision, reason, force,
   }) {
@@ -378,7 +379,7 @@ export class AgentRunCoordinator {
 
     let result;
     if (command === 'attach') {
-      const fromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.last_seq;
+      const fromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.contiguous_seq;
       let attached;
       try {
         attached = await resolved.daemon.attachAgent(run_id, fromSeq);
@@ -386,8 +387,7 @@ export class AgentRunCoordinator {
         if (isRunNotFoundRpcError(err)) this.#markRunNotFound(run);
         throw err;
       }
-      for (const ev of attached.events ?? []) run.applyEvent(ev);
-      this.#applyAttachMeta(run, attached);
+      this.#consumeAttached(run, attached);
       result = { run: run.view(), truncated: attached.truncated === true, events: attached.events ?? [] };
     } else if (command === 'input') {
       requireThat(typeof text === 'string', 'invalid-input', 'text is required for input');
@@ -400,10 +400,11 @@ export class AgentRunCoordinator {
       if (run.pending_approval_id === approval_id) run.pending_approval_id = null;
       result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
     } else {
-      await resolved.daemon.cancelAgent(run_id, force === true);
+      const canceled = await resolved.daemon.cancelAgent(run_id, force === true);
       run.startUncertain = false;
-      if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.interrupted);
-      result = { run: run.view(), interrupted: true };
+      const targetState = TERMINAL_RUN_STATES.has(canceled?.state) ? canceled.state : RunState.interrupted;
+      if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
+      result = { run: run.view(), state: run.state, interrupted: run.state === RunState.interrupted };
     }
 
     if (command !== 'attach') {
@@ -423,15 +424,11 @@ export class AgentRunCoordinator {
     const swSeq = typeof sw?.seq === 'number' ? sw.seq : 0;
     if (swSeq > 0 ? swSeq >= run.model_seq : run.model_seq === 0) {
       run.model = typeof sw?.model === 'string' && sw.model ? sw.model : model;
-      if (typeof sw?.reasoning_effort === 'string') {
-        run.reasoning_effort = sw.reasoning_effort;
-      } else if (typeof sw?.unapplied_reasoning_effort === 'string' && sw.unapplied_reasoning_effort) {
+      if (typeof sw?.reasoning_effort === 'string') run.reasoning_effort = sw.reasoning_effort;
+      else if (typeof sw?.unapplied_reasoning_effort === 'string' && sw.unapplied_reasoning_effort) {
         // Backend confirmed model only; keep prior applied reasoning_effort unchanged.
-      } else if (typeof sw?.backend === 'string') {
-        run.reasoning_effort = '';
-      } else if (reasoning_effort) {
-        run.reasoning_effort = reasoning_effort;
-      }
+      } else if (typeof sw?.backend === 'string') run.reasoning_effort = '';
+      else if (reasoning_effort) run.reasoning_effort = reasoning_effort;
       run.unapplied_reasoning_effort = typeof sw?.unapplied_reasoning_effort === 'string' ? sw.unapplied_reasoning_effort : '';
       if (swSeq > run.model_seq) run.model_seq = swSeq;
     }
