@@ -2,6 +2,7 @@
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { makeRunTargetMismatchError } from '../router/agent-run-helpers.mjs';
 import { allocateSwitchRequestSeq, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
@@ -83,6 +84,14 @@ function resolveModelRoute(profileContent, backend, model) {
   return '';
 }
 
+function assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend, model }) {
+  if (expected_run_id === undefined) return;
+  const activeId = active?.id ?? null;
+  if (activeId === expected_run_id) return;
+  store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', { expected_run_id, active_run_id: activeId, backend, model });
+  throw makeRunTargetMismatchError(session_id, expected_run_id, activeId);
+}
+
 /**
  * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
  * - Same backend & same provider route -> hot-switch model/reasoning_effort on Go Host Daemon live.
@@ -101,30 +110,13 @@ export async function switchSessionModel(principal, { session_id, backend, model
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
 
-  const active = coordinator.activeForSession(principal, session_id);
-  if (expected_run_id !== undefined) {
-    const activeId = active?.id ?? null;
-    if (activeId !== expected_run_id) {
-      store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', {
-        expected_run_id,
-        active_run_id: activeId,
-        backend: normBackend,
-        model,
-      });
-      const err = new StudioError('run-target-mismatch', activeId
-        ? `session ${session_id} active run is ${activeId}, not ${expected_run_id}`
-        : `expected run ${expected_run_id} is no longer the active run for session ${session_id}`);
-      err.expected_run_id = expected_run_id;
-      err.active_run_id = activeId;
-      throw err;
-    }
-  }
-
+  if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, coordinator.activeForSession(principal, session_id), { store, backend: normBackend, model });
   const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
-  reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
-
   const profileContent = await profileForSession(principal, session_id);
   validateBackendModel(profileContent, normBackend, model);
+  const active = coordinator.activeForSession(principal, session_id);
+  assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });
+  reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
   if (active && active.backend !== normBackend) {
     store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
       previous_backend: active.backend,
@@ -179,10 +171,16 @@ export async function switchSessionModel(principal, { session_id, backend, model
       : () => {};
     let switched;
     try {
-      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort });
+      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort, expected_run_id });
       preUnsub();
     } catch (err) {
       preUnsub();
+      if (err?.code === 'run-target-mismatch') {
+        store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', {
+          expected_run_id: err.expected_run_id ?? expected_run_id, active_run_id: err.active_run_id ?? null, backend: normBackend, model,
+        });
+        throw err;
+      }
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
         const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
@@ -415,7 +413,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     description: 'Switch model or reasoning effort within the same backend live (T3 Code style), or report fork_required for cross-backend switch.',
     parameters: {
       required: ['session_id', 'backend', 'model'],
-      properties: { session_id: { type: 'string' }, backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' } },
+      properties: { session_id: { type: 'string' }, backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' }, expected_run_id: { type: 'string' } },
     },
     method: 'session.switch_model',
   },

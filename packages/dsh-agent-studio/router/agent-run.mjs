@@ -4,20 +4,22 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
-  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingRetryableTransition,
-  hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp, loadDispatchOp,
-  loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable, markRunBindingEvicted,
-  markRunBindingsEvicted, migrateLegacyOpFingerprints, persistCompletedControlReceipt,
-  recordUncertainControlError, renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
+  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingFailedDispatch,
+  flushPendingRetryableTransition, hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp,
+  loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable,
+  markRunBindingEvicted, markRunBindingsEvicted, migrateLegacyOpFingerprints,
+  persistCompletedControlReceipt, persistFailedDispatchOp, recordUncertainControlError,
+  renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import {
-  DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta,
-  applySwitchMeta, buildAgentRunView, buildAttachSnapshotView, buildRunPropsFromBinding,
-  buildStartPayload, compareRunOrder, controlFingerprint, createDiscoveryStager,
-  dispatchFingerprint, enterPendingDispatchGate, formatDispatchFailure, isRangeTruncated,
-  isRunNotFoundRpcError, isUncertainPostSendError, mergeAttachMetadata, normalizeBackend,
-  probeCandidateAttach, resolveEffectiveAttachState, safeAudit, sortEventsBySeq, startLeaseTimer,
-  trackInFlightOp, validateControlInput, validateDispatchInput,
+  DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applyExistingDiscoverySummary,
+  applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta, buildAgentRunView,
+  buildAttachSnapshotView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
+  controlFingerprint, createDiscoveryStager, dispatchFingerprint, enterPendingDispatchGate,
+  formatDispatchFailure, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
+  makeRunTargetMismatchError, mergeAttachMetadata, normalizeBackend, probeCandidateAttach,
+  reconcilePersistedBindings, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
+  startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
 } from './agent-run-helpers.mjs';
 
 /** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
@@ -37,7 +39,7 @@ export class AgentRun {
     this.state = RunState.running;
     this.last_seq = 0; this.model_seq = 0; this.approval_seq = 0; this.native_session_seq = 0;
     this.contiguous_seq = 0; this.seen_seqs = new Set();
-    this.startUncertain = false; this.pending_approval_id = null;
+    this.startUncertain = false; this.replayPending = false; this.pending_approval_id = null;
     this.exit_code = null; this.error = null;
     this.created_at = new Date().toISOString(); this.updated_at = this.created_at;
   }
@@ -71,6 +73,7 @@ export class AgentRun {
     const data = ev?.data ?? {}, evSeq = typeof ev?.seq === 'number' ? ev.seq : 0;
     if (ev?.kind === 'started' || ev?.kind === 'model_switched') applyEventModelFields(this, ev.kind, data, evSeq);
     else if (ev?.kind === 'exited') {
+      this.replayPending = false;
       this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
       if (typeof data.error === 'string' && data.error) this.error = data.error;
       if (evSeq > this.approval_seq) this.approval_seq = evSeq;
@@ -88,7 +91,8 @@ export class AgentRunCoordinator {
     this.store = store; this.resolveEnv = resolveEnv; this.checkModel = checkModel;
     this.ownerId = randomUUID(); this.interruptLeaseMs = interruptLeaseMs; this.clock = clock; this.startedAt = clock();
     this.runs = new Map(); this.owners = new Map(); this.startingRuns = new Set();
-    this.dispatchOps = new Map(); this.inFlightDispatches = new Map(); this.pendingUnsentCleanups = new Map();
+    this.dispatchOps = new Map(); this.inFlightDispatches = new Map();
+    this.pendingUnsentCleanups = new Map(); this.pendingDispatchFailedTransitions = new Map();
     this.controlOps = new Map(); this.inFlightControls = new Map(); this.uncertainControls = new Map();
     this.pendingUnsentControlCleanups = new Map(); this.pendingRetryableTransitions = new Map();
     this.listeners = new Map(); this.daemonHooked = new WeakSet();
@@ -120,7 +124,7 @@ export class AgentRunCoordinator {
   }
 
   #applyAttachMeta(run, attached) {
-    run.startUncertain = false;
+    run.startUncertain = false; run.replayPending = false;
     if (run.state === RunState.running) run.error = null;
     mergeAttachMetadata(run, attached, TERMINAL_RUN_STATES.has(run.state));
     const terminal = resolveEffectiveAttachState(attached, TERMINAL_RUN_STATES);
@@ -132,10 +136,7 @@ export class AgentRunCoordinator {
     if (binding.created_at) run.created_at = binding.created_at;
     return run;
   }
-  #publishRun(principal, run) {
-    if (!this.runs.has(run.id)) { this.runs.set(run.id, run); this.owners.set(run.id, principal); }
-    return this.runs.get(run.id);
-  }
+  #publishRun(principal, run) { if (!this.runs.has(run.id)) { this.runs.set(run.id, run); this.owners.set(run.id, principal); } return this.runs.get(run.id); }
   #rehydrateRun(run_id, environment_id, summary) {
     if (typeof summary?.env_id === 'string' && summary.env_id && summary.env_id !== environment_id) return null;
     const existing = this.runs.get(run_id);
@@ -149,35 +150,33 @@ export class AgentRunCoordinator {
     this.#applyAttachMeta(run, attached);
   }
   async #attachAndConsume(daemon, run, fromSeq) {
-    if (typeof daemon.attachAndReplay === 'function') {
-      return daemon.attachAndReplay(run.id, fromSeq, {
-        onAttached: (a, ord) => run.resetContiguousBaseline(a, ord?.length ? ord : a?.events),
-        onFlushed: a => this.#applyAttachMeta(run, a),
-      });
-    }
+    if (typeof daemon.attachAndReplay === 'function') return daemon.attachAndReplay(run.id, fromSeq, {
+      onAttached: (a, ord) => run.resetContiguousBaseline(a, ord?.length ? ord : a?.events),
+      onFlushed: a => this.#applyAttachMeta(run, a),
+    });
     const att = await daemon.attachAgent(run.id, fromSeq);
     this.#consumeAttached(run, att);
     return att;
   }
   #markRunNotFound(run) {
-    run.startUncertain = false; run.error = run.error || 'run-not-found';
-    if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.failed);
+    run.startUncertain = false; run.replayPending = false;
+    if (!TERMINAL_RUN_STATES.has(run.state)) { run.error = run.error || 'run-not-found'; run.transition(RunState.failed); }
   }
-  #dispatchStatusForRun(run) {
+  #isStartPending(run) {
+    if (TERMINAL_RUN_STATES.has(run.state) || run.startUncertain) return false;
+    if (this.startingRuns.has(run.id)) return true;
     const binding = loadVerifiedRunBinding(this.store, run.id, run.environment_id);
-    return binding ? (loadDispatchOpStatusIndex(this.store, [binding]).get(run.id) ?? null) : null;
+    const st = binding ? (loadDispatchOpStatusIndex(this.store, [binding]).get(run.id) ?? null) : null;
+    return st === 'pending' || st === 'unsent';
   }
   async #probePersistedBinding(daemon, binding, environment_id, { markEvicted = true, onEvicted } = {}) {
     if (this.inFlightProbes.has(binding.run_id)) return this.inFlightProbes.get(binding.run_id);
-    const probe = (async () => {
-      if (this.runs.has(binding.run_id)) return null;
-      return probeCandidateAttach({
-        daemon, binding, candidate: this.#buildRunFromBinding(binding, environment_id),
-        publishRun: (p, r) => this.#publishRun(p, r), consumeAttached: (r, a) => this.#consumeAttached(r, a),
-        applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), markEvicted,
-        onEvicted: onEvicted ?? (() => markRunBindingEvicted(this.store, binding.run_id)),
-      });
-    })();
+    const probe = (async () => this.runs.has(binding.run_id) ? null : probeCandidateAttach({
+      daemon, binding, candidate: this.#buildRunFromBinding(binding, environment_id),
+      publishRun: (p, r) => this.#publishRun(p, r), consumeAttached: (r, a) => this.#consumeAttached(r, a),
+      applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), markEvicted,
+      onEvicted: onEvicted ?? (() => markRunBindingEvicted(this.store, binding.run_id)),
+    }))();
     this.inFlightProbes.set(binding.run_id, probe);
     try { return await probe; } finally { if (this.inFlightProbes.get(binding.run_id) === probe) this.inFlightProbes.delete(binding.run_id); }
   }
@@ -196,6 +195,7 @@ export class AgentRunCoordinator {
       loadBinding: id => loadVerifiedRunBinding(this.store, id, environment_id),
       buildRun: b => this.#buildRunFromBinding(b, environment_id),
       publishRun: (p, r) => this.#publishRun(p, r),
+      onExistingSummary: (existing, summary) => applyExistingDiscoverySummary(existing, summary, TERMINAL_RUN_STATES),
     });
     const onAttached = (runId, att, ord) => ensurePublished(runId)?.resetContiguousBaseline(att, ord?.length ? ord : att?.events);
     const onFlushed = (runId, att) => { const r = ensurePublished(runId); if (r) this.#applyAttachMeta(r, att); };
@@ -210,30 +210,22 @@ export class AgentRunCoordinator {
     const canAttach = typeof daemon.attachAndReplay === 'function' || typeof daemon.attachAgent === 'function';
     for (const run of envRuns) {
       const found = attachedById.get(run.id);
-      if (found) {
-        if (typeof daemon.attachAndReplay !== 'function') this.#applyAttachMeta(run, found);
-      } else if (!TERMINAL_RUN_STATES.has(run.state) && canAttach && !this.startingRuns.has(run.id)) {
+      if (found) { if (typeof daemon.attachAndReplay !== 'function') this.#applyAttachMeta(run, found); }
+      else if ((!TERMINAL_RUN_STATES.has(run.state) || run.replayPending) && canAttach && !this.startingRuns.has(run.id)) {
         try { replayed.push(await this.#attachAndConsume(daemon, run, run.contiguous_seq)); }
         catch (err) {
-          if (isRunNotFoundRpcError(err)) {
-            const st = this.#dispatchStatusForRun(run);
-            if (!this.startingRuns.has(run.id) && st !== 'pending' && st !== 'unsent') this.#markRunNotFound(run);
-          } else console.warn('agent.reconcile attach failed; keeping run reconnectable', err);
+          if (isRunNotFoundRpcError(err)) { if (!this.#isStartPending(run)) this.#markRunNotFound(run); }
+          else console.warn('agent.reconcile attach failed; keeping run reconnectable', err);
         }
       }
     }
     if (canAttach) {
       const unattached = listVerifiedRunBindingsForEnv(this.store, environment_id).filter(b => !attachedById.has(b.run_id) && !this.runs.has(b.run_id));
-      const statusByRunId = unattached.length > 0 ? loadDispatchOpStatusIndex(this.store, unattached) : null;
-      const evictedIds = [];
-      try {
-        for (const binding of unattached) {
-          const status = statusByRunId.get(binding.run_id) ?? null;
-          const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
-          const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted, onEvicted: () => evictedIds.push(binding.run_id) });
-          if (recovered) replayed.push(recovered);
-        }
-      } finally { if (evictedIds.length > 0) markRunBindingsEvicted(this.store, evictedIds); }
+      if (unattached.length > 0) await reconcilePersistedBindings({
+        unattached, statusByRunId: loadDispatchOpStatusIndex(this.store, unattached), replayed,
+        probe: (b, opts) => this.#probePersistedBinding(daemon, b, environment_id, opts),
+        markEvictedBatch: ids => markRunBindingsEvicted(this.store, ids),
+      });
     }
     return replayed;
   }
@@ -302,6 +294,7 @@ export class AgentRunCoordinator {
       return entry.promise;
     }
     if (this.pendingUnsentCleanups.has(opKey)) { const p = this.pendingUnsentCleanups.get(opKey); deleteDispatchRegistration(this.store, principal, op_id, p.run_id, p.claim_id); this.pendingUnsentCleanups.delete(opKey); }
+    flushPendingFailedDispatch({ store: this.store, principal, op_id, pendingDispatchFailedTransitions: this.pendingDispatchFailedTransitions });
     const dbPrior = loadDispatchOp(this.store, principal, op_id);
     const prior = hasDurableStore(this.store) ? dbPrior : (dbPrior ?? this.dispatchOps.get(opKey));
     if (!prior || prior.status === 'unsent') this.dispatchOps.delete(opKey);
@@ -350,7 +343,7 @@ export class AgentRunCoordinator {
           if (error?.unsent === true) {
             this.runs.delete(run_id); this.owners.delete(run_id); this.dispatchOps.delete(opKey);
             compensateUnsentDispatch({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingUnsentCleanups: this.pendingUnsentCleanups });
-          } else updateDispatchOp(this.store, principal, op_id, { status: 'failed', error_code: errCode, error_message: msg }, claim.claim_id);
+          } else persistFailedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, error_code: errCode, error_message: msg, err: outErr, pendingDispatchFailedTransitions: this.pendingDispatchFailedTransitions });
           safeAudit(this.store, principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, session_id, backend: normBackend, code: errCode });
           throw outErr;
         }
@@ -370,13 +363,18 @@ export class AgentRunCoordinator {
   async controlAgentRun(principal, { op_id, run_id, command, last_seq, text, eof, approval_id, decision, reason, force }) {
     validateControlInput({ op_id, command, text, approval_id, decision }, CONTROL_COMMANDS);
     if (command === 'attach') {
-      const run = this.#requireRun(principal, run_id);
-      const resolved = await this.#resolveDaemon(principal, run.environment_id);
+      const run = this.#requireRun(principal, run_id), resolved = await this.#resolveDaemon(principal, run.environment_id);
       const reqFromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.contiguous_seq;
       const wireFromSeq = Math.min(reqFromSeq, run.contiguous_seq);
       let attached;
       try { attached = await this.#attachAndConsume(resolved.daemon, run, wireFromSeq); }
-      catch (err) { if (isRunNotFoundRpcError(err)) this.#markRunNotFound(run); throw err; }
+      catch (err) {
+        if (isRunNotFoundRpcError(err)) {
+          if (this.#isStartPending(run)) { const e = new StudioError('run-starting', 'run is still starting on host daemon'); e.cause = err; throw e; }
+          this.#markRunNotFound(run);
+        }
+        throw err;
+      }
       const reqEvents = (attached.events ?? []).filter(e => typeof e?.seq !== 'number' || e.seq > reqFromSeq);
       return { run: this.#snapshotView(run, attached), truncated: isRangeTruncated(attached, reqFromSeq, wireFromSeq), events: reqEvents };
     }
@@ -435,9 +433,13 @@ export class AgentRunCoordinator {
     return trackInFlightOp(this.inFlightControls, opKey, rawFp, exec);
   }
   /** Apply an intra-backend model switch on the underlying Go Host Daemon run (used by switchSessionModel). */
-  async applyModelSwitch(principal, run_id, { model, reasoning_effort }) {
+  async applyModelSwitch(principal, run_id, { model, reasoning_effort, expected_run_id }) {
     const run = this.#requireRun(principal, run_id);
     const resolved = await this.#resolveDaemon(principal, run.environment_id);
+    if (expected_run_id !== undefined) {
+      const activeId = this.activeForSession(principal, run.session_id)?.id ?? null;
+      if (activeId !== expected_run_id) throw makeRunTargetMismatchError(run.session_id, expected_run_id, activeId);
+    }
     const sw = await resolved.daemon.switchModel({ run_id, model, ...(reasoning_effort ? { reasoning_effort } : {}) });
     const swSeq = applySwitchMeta(run, sw, model, reasoning_effort);
     return { run: run.view(), seq: Math.max(swSeq, run.last_seq), ...(run.unapplied_reasoning_effort ? { unapplied_reasoning_effort: run.unapplied_reasoning_effort } : {}) };

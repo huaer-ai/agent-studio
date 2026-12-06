@@ -39,6 +39,19 @@ export function makeStatePersistError(cause, transportErr, run_id) {
   outErr.cause = cause; outErr.transport_error = transportErr; outErr.run_id = run_id; outErr.state_persisted = false;
   return outErr;
 }
+export function makeDispatchStatePersistError(cause, dispatchErr, run_id) {
+  const errMsg = dispatchErr?.message ?? String(dispatchErr);
+  const outErr = new StudioError('dispatch-state-persist-failed', `dispatch failed (${errMsg}) and failure receipt could not be persisted: ${cause?.message ?? String(cause)}`);
+  outErr.cause = cause; outErr.dispatch_error = dispatchErr; outErr.run_id = run_id; outErr.state_persisted = false;
+  return outErr;
+}
+export function makeRunTargetMismatchError(session_id, expected_run_id, active_run_id) {
+  const err = new StudioError('run-target-mismatch', active_run_id
+    ? `session ${session_id} active run is ${active_run_id}, not ${expected_run_id}`
+    : `expected run ${expected_run_id} is no longer the active run for session ${session_id}`);
+  err.expected_run_id = expected_run_id; err.active_run_id = active_run_id;
+  return err;
+}
 export function startLeaseTimer(leaseMs, onRenew) {
   if (!(leaseMs > 0)) return () => {};
   const timer = setInterval(() => {
@@ -297,7 +310,7 @@ export function buildAttachSnapshotView(AgentRunCtor, run, attached, applyAttach
   return snap.view();
 }
 
-export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, loadBinding, buildRun, publishRun }) {
+export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, loadBinding, buildRun, publishRun, onExistingSummary }) {
   const staged = new Map();
   const ensurePublished = runId => {
     const s = staged.get(runId);
@@ -311,6 +324,7 @@ export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, load
     if (existing) {
       if (existing.environment_id !== environment_id) return false;
       if (!fromSeqByRun.has(id)) fromSeqByRun.set(id, existing.contiguous_seq);
+      onExistingSummary?.(existing, summary);
       return true;
     }
     const binding = loadBinding(id);
@@ -320,4 +334,26 @@ export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, load
     return true;
   };
   return { ensurePublished, onDiscovered };
+}
+
+export function applyExistingDiscoverySummary(existing, summary, terminalStates) {
+  if (existing.startUncertain) { existing.startUncertain = false; existing.error = null; }
+  const terminal = resolveEffectiveAttachState(summary, terminalStates);
+  if (!terminal || terminalStates.has(existing.state)) return;
+  if (typeof summary.exit_code === 'number' && existing.exit_code === null) existing.exit_code = summary.exit_code;
+  if (typeof summary.error === 'string' && summary.error && !existing.error) existing.error = summary.error;
+  existing.replayPending = true;
+  existing.transition(terminal);
+}
+
+export async function reconcilePersistedBindings({ unattached, statusByRunId, probe, markEvictedBatch, replayed }) {
+  const evictedIds = [];
+  try {
+    for (const binding of unattached) {
+      const status = statusByRunId.get(binding.run_id) ?? null;
+      const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
+      const recovered = await probe(binding, { markEvicted, onEvicted: () => evictedIds.push(binding.run_id) });
+      if (recovered) replayed.push(recovered);
+    }
+  } finally { if (evictedIds.length > 0) markEvictedBatch(evictedIds); }
 }

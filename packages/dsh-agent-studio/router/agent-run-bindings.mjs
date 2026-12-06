@@ -3,7 +3,8 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { EnvironmentState, StudioError, migrateLegacyOpFingerprintsDb, requireThat } from '../store.mjs';
 import {
   CURRENT_HOST_BOOT, DEFAULT_INTERRUPT_LEASE_MS, compareRunOrder, isStaleInterruptPending,
-  isValidBackend, makeReceiptPersistError, makeStatePersistError, normalizeBackend,
+  isValidBackend, makeDispatchStatePersistError, makeReceiptPersistError, makeStatePersistError,
+  normalizeBackend,
 } from './agent-run-helpers.mjs';
 
 const RUN_BINDING_PREFIX = 'agent_run_binding:';
@@ -46,7 +47,6 @@ function ensureHmacKey(store) {
   return st.hmacKey;
 }
 export function digestFingerprint(store, canonicalJson) { return hmacHex(ensureHmacKey(store), canonicalJson); }
-/** Verify a stored fingerprint (keyed HMAC-SHA256 digest or legacy plaintext JSON) against the current canonical request. */
 export function fingerprintMatches(store, storedFp, canonicalJson) {
   if (typeof storedFp !== 'string' || !storedFp) return false;
   if (!storedFp.startsWith(HMAC_PREFIX)) return storedFp === canonicalJson;
@@ -56,7 +56,6 @@ export function fingerprintMatches(store, storedFp, canonicalJson) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** One-shot transactional migration: rewrite legacy plaintext fp values to HMAC-SHA256 digests and backfill legacy binding.op_id. */
 export function migrateLegacyOpFingerprints(store) {
   if (hasDb(store)) return migrateLegacyOpFingerprintsDb(store.db);
   const st = fallbackFor(store);
@@ -68,7 +67,6 @@ export function migrateLegacyOpFingerprints(store) {
   return migrated;
 }
 
-/** Atomically claim (principal, op_id) inside a single SQLite BEGIN IMMEDIATE transaction. */
 export function claimDispatchRegistration(store, principal, op_id, rawFp, run) {
   const claim_id = randomUUID();
   const makeBinding = seq => ({
@@ -106,24 +104,44 @@ export function claimDispatchRegistration(store, principal, op_id, rawFp, run) {
   return { claimed: true, dispatchSeq: st.nextDispatchSeq, fp, claim_id };
 }
 
-export function updateDispatchOp(store, principal, op_id, patch, expectedClaimId) {
+function writeDispatchOpClaim(store, principal, op_id, patch, expectedClaimId) {
   const key = `${DISPATCH_OP_PREFIX}${principal}:${op_id}`;
   if (hasDb(store)) {
-    try {
-      return runInTx(store, () => {
-        const cur = parseJson(getDep(store, key), key);
-        if (!cur || (expectedClaimId && cur.claim_id !== expectedClaimId)) return false;
-        putDep(store, key, JSON.stringify({ ...cur, ...patch }));
-        return true;
-      });
-    } catch (err) { console.warn('updateDispatchOp failed', err); return false; }
+    return runInTx(store, () => {
+      const cur = parseJson(getDep(store, key), key);
+      if (!cur || (expectedClaimId && cur.claim_id !== expectedClaimId)) return false;
+      putDep(store, key, JSON.stringify({ ...cur, ...patch }));
+      return true;
+    });
   }
   const st = fallbackFor(store), prev = st?.dispatchOps.get(`${principal}:${op_id}`);
   if (!prev || (expectedClaimId && prev.claim_id !== expectedClaimId)) return false;
   st.dispatchOps.set(`${principal}:${op_id}`, { ...prev, ...patch });
   return true;
 }
-/** Conditionally delete a dispatch claim only if (claim_id, run_id) matches; successor claims are preserved intact. */
+export function updateDispatchOp(store, principal, op_id, patch, expectedClaimId) {
+  try { return writeDispatchOpClaim(store, principal, op_id, patch, expectedClaimId); }
+  catch (err) { console.warn('updateDispatchOp failed', err); return false; }
+}
+/** Persist definite startup rejection; if SQLite fails, queue claim-scoped repair and throw dispatch-state-persist-failed. */
+export function persistFailedDispatchOp({ store, principal, op_id, run_id, claim_id, error_code, error_message, err, pendingDispatchFailedTransitions }) {
+  try { writeDispatchOpClaim(store, principal, op_id, { status: 'failed', error_code, error_message }, claim_id); }
+  catch (pErr) {
+    pendingDispatchFailedTransitions.set(`${principal}:${op_id}`, { run_id, claim_id, error_code, error_message, dispatch_error: err });
+    throw makeDispatchStatePersistError(pErr, err, run_id);
+  }
+}
+/** Flush any queued claim-scoped dispatch failure write before replaying or reclaiming an op_id. */
+export function flushPendingFailedDispatch({ store, principal, op_id, pendingDispatchFailedTransitions }) {
+  const opKey = `${principal}:${op_id}`, pend = pendingDispatchFailedTransitions.get(opKey);
+  if (!pend) return;
+  try {
+    writeDispatchOpClaim(store, principal, op_id, { status: 'failed', error_code: pend.error_code, error_message: pend.error_message }, pend.claim_id);
+    pendingDispatchFailedTransitions.delete(opKey);
+  } catch (pErr) {
+    throw makeDispatchStatePersistError(pErr, pend.dispatch_error, pend.run_id);
+  }
+}
 export function deleteDispatchRegistration(store, principal, op_id, run_id, expectedClaimId) {
   const opKey = `${DISPATCH_OP_PREFIX}${principal}:${op_id}`;
   if (hasDb(store)) {
@@ -155,7 +173,6 @@ export function loadDispatchOp(store, principal, op_id) {
   if (hasDb(store)) return parseJson(getDep(store, `${DISPATCH_OP_PREFIX}${principal}:${op_id}`), 'agent_dispatch_op');
   return fallbackFor(store)?.dispatchOps.get(`${principal}:${op_id}`) ?? null;
 }
-/** Build an O(N) run_id -> dispatch status index (O(1) per binding with op_id; at most one scan per principal for legacy bindings). */
 export function loadDispatchOpStatusIndex(store, bindings) {
   const statusByRunId = new Map(), legacyPrincipals = new Set();
   for (const b of bindings ?? []) {
@@ -181,7 +198,6 @@ export function loadDispatchOpStatusIndex(store, bindings) {
   return statusByRunId;
 }
 
-/** Atomically claim a control op; supports exact same-payload re-claim of 'retryable' or stale/legacy-expired 'pending' interrupts. */
 export function claimControlOp(store, principal, op_id, { run_id, command, rawFp, owner_id = '', nowMs = Date.now(), leaseMs = DEFAULT_INTERRUPT_LEASE_MS, fallbackExpiry = null }) {
   const claim_id = randomUUID();
   const leaseMeta = command === 'interrupt'
@@ -221,7 +237,6 @@ export function claimControlOp(store, principal, op_id, { run_id, command, rawFp
   st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending', ...leaseMeta });
   return { claimed: true, fp, claim_id, everSent: false };
 }
-/** Claim-scoped lease heartbeat for an in-flight pending interrupt; returns false once superseded or completed. */
 export function renewInterruptLease(store, principal, op_id, claim_id, leaseExpiresAt) {
   const key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
   if (hasDb(store)) {
@@ -275,7 +290,6 @@ export function loadControlOp(store, principal, op_id) {
   return fallbackFor(store)?.controlOps.get(`${principal}:${op_id}`) ?? null;
 }
 
-/** Resolve an existing control op: verify fp FIRST, replay completed, allow retryable/expired interrupt re-claim, block live pending/uncertain. */
 export function resolveExistingControlOp({ store, principal, op_id, run_id, command, rawFp, persisted, liveRunView, controlOps, uncertainControls, nowMs = Date.now(), fallbackExpiry = null }) {
   if (!persisted || persisted.status === 'unsent') return null;
   requireThat(fingerprintMatches(store, persisted.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${persisted.status || 'persisted'} control request`);
@@ -329,7 +343,6 @@ export function recordUncertainControlError({ store, principal, op_id, run_id, c
   catch (pErr) { console.warn('saveControlOp uncertain failed', pErr); }
   return outErr;
 }
-/** Persist completed control receipt BEFORE promising success; on claim-superseded defer to current durable receipt without poisoning uncertainControls. */
 export function persistCompletedControlReceipt({ store, principal, op_id, run_id, command, fp, claim_id, result, controlOps, uncertainControls }) {
   const opKey = `${principal}:${op_id}`;
   try { saveControlOp(store, principal, op_id, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'completed', result }, claim_id); }
@@ -385,14 +398,12 @@ export function markRunBindingsEvicted(store, runIds) {
     return;
   }
   const bindings = fallbackFor(store)?.bindings;
-  if (!bindings) return;
-  for (const run_id of runIds) { const prev = bindings.get(run_id); if (prev) bindings.set(run_id, { ...prev, evicted: true }); }
+  if (bindings) for (const run_id of runIds) { const prev = bindings.get(run_id); if (prev) bindings.set(run_id, { ...prev, evicted: true }); }
 }
 
 function verifyBindingRecord(store, record, run_id, environment_id) {
   if (!record || typeof record !== 'object' || (record.run_id && record.run_id !== run_id)) return null;
-  if (typeof record.principal_id !== 'string' || !record.principal_id || record.environment_id !== environment_id) return null;
-  if (typeof record.session_id !== 'string' || !record.session_id) return null;
+  if (typeof record.principal_id !== 'string' || !record.principal_id || record.environment_id !== environment_id || typeof record.session_id !== 'string' || !record.session_id) return null;
   const backend = normalizeBackend(record.backend);
   if (!isValidBackend(backend)) return null;
   if (hasDb(store)) {
@@ -406,22 +417,13 @@ export function loadVerifiedRunBinding(store, run_id, environment_id) {
   let record = null;
   if (hasDb(store)) {
     const raw = getDep(store, `${RUN_BINDING_PREFIX}${run_id}`);
-    if (raw) {
-      record = parseJson(raw, 'agent_run_binding');
-    } else {
+    if (raw) record = parseJson(raw, 'agent_run_binding');
+    else {
       const aud = store.db.prepare("SELECT principal_id, details_json, created_at FROM audit_events WHERE action='agent.dispatch' AND resource_id=? ORDER BY rowid DESC LIMIT 1").get(run_id);
       const d = aud ? parseJson(aud.details_json ?? '{}', 'agent.dispatch audit') : null;
-      if (aud && d) {
-        record = {
-          run_id, principal_id: aud.principal_id, environment_id: d.environment_id, session_id: d.session_id,
-          backend: d.backend, model: d.model ?? '', reasoning_effort: d.reasoning_effort ?? '',
-          native_session_id: d.native_session_id ?? '', dispatch_seq: 0, created_at: aud.created_at, evicted: false,
-        };
-      }
+      if (aud && d) record = { run_id, principal_id: aud.principal_id, environment_id: d.environment_id, session_id: d.session_id, backend: d.backend, model: d.model ?? '', reasoning_effort: d.reasoning_effort ?? '', native_session_id: d.native_session_id ?? '', dispatch_seq: 0, created_at: aud.created_at, evicted: false };
     }
-  } else {
-    record = fallbackFor(store)?.bindings.get(run_id) ?? null;
-  }
+  } else record = fallbackFor(store)?.bindings.get(run_id) ?? null;
   return verifyBindingRecord(store, record, run_id, environment_id);
 }
 export function listVerifiedRunBindingsForEnv(store, environment_id) {

@@ -10,11 +10,12 @@
 // running, WAL notwithstanding), and `manifest.json` with the schema version, a checksum, row counts and the
 // plugin version. A restore checks all of that first, refuses while dsh is running, refuses a backup made by a
 // newer version than this one understands, and never deletes anything: the state it replaces is moved aside.
-import {chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {CURRENT_SCHEMA_VERSION,migrateLegacyOpFingerprintsDb} from '../store.mjs';
+import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -103,6 +104,25 @@ export function backupState({state,out,clock=()=>new Date()}) {
   return manifest;
 }
 
+/** Validate that the current Store can open and migrate a backup snapshot on a private temp copy without mutating the backup. */
+function probeStoreOpenable(snapshot) {
+  const probeDir=mkdtempSync(join(tmpdir(),'agent-studio-verify-'));
+  try {
+    chmodSync(probeDir,0o700);
+    const probeDb=join(probeDir,DATABASE);
+    copyFileSync(snapshot,probeDb);
+    chmodSync(probeDb,0o600);
+    const probe=new Store(probeDir);
+    probe.close();
+  } catch(error) {
+    const err=new StateError('backup-corrupt',`the snapshot cannot be opened or migrated: ${error.message}`);
+    err.cause=error;
+    throw err;
+  } finally {
+    rmSync(probeDir,{recursive:true,force:true});
+  }
+}
+
 /** Everything a restore would check, without changing anything. */
 export function verifyBackup(from) {
   from=resolve(from);
@@ -120,6 +140,7 @@ export function verifyBackup(from) {
     if(sha256(tokenSnap)!==manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} does not match the checksum in the manifest`);
   }
   const db=open(snapshot,{readOnly:true});
+  let rows,workspaces;
   try {
     let integrity,version;
     // The file opens lazily: a file that is not a database only says so at the first statement.
@@ -128,8 +149,13 @@ export function verifyBackup(from) {
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
     if(version!==manifest.schema_version) fail('backup-tampered','the schema version in the manifest does not match the snapshot');
     if(version>CURRENT_SCHEMA_VERSION) fail('newer-database',`this backup has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}: restore it with the version that made it, or a newer one`);
-    return {manifest,rows:counts(db),workspaces:db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path)};
+    try {
+      rows=counts(db);
+      workspaces=db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
+    } catch(error) {fail('backup-corrupt',`the snapshot schema is invalid: ${error.message}`);}
   } finally {db.close();}
+  probeStoreOpenable(snapshot);
+  return {manifest,rows,workspaces};
 }
 
 /**
