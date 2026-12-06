@@ -300,24 +300,9 @@ export class ProfileService {
     };
   }
 
-  async refresh(host_id) {
-    const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
-    this.refreshSeq.set(host_id, seq);
-    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) { this.snapshots.delete(host_id); return; }
-    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
-    if (!row) { this.snapshots.delete(host_id); return; }
-    const rawContent = JSON.parse(row.content_json);
-    let content;
-    try { content = assertCompatibleProfile(row, rawContent); }
-    catch (err) {
-      if (this.refreshSeq.get(host_id) !== seq) return;
-      this.snapshots.set(host_id, { digest: row.digest, backends: {}, secrets: {}, missing: [], incompatible: { code: err.code, message: err.message } });
-      return;
-    }
+  async #buildSnapshot(row, content) {
     const provider = this.credentials();
     const snapshot = { digest: row.digest, backends: {}, secrets: {}, missing: [] };
-
     for (const [backend, entry] of Object.entries(content.backends ?? {})) {
       const env = { ...(content.env ?? {}), ...(entry.env ?? {}) };
       for (const [variable, ref] of Object.entries(entry.credentials ?? {})) {
@@ -338,7 +323,45 @@ export class ProfileService {
       if (provider) { try { resolved = await provider.resolve(ref); } catch { resolved = undefined; } }
       if (resolved?.value) snapshot.secrets[ref] = resolved.value; else snapshot.missing.push({ backend: 'secret', ref });
     }
+    return snapshot;
+  }
 
+  /** Validate profile & resolve credentials off-DB before an atomic bootstrap commit (#4817540788). */
+  async prepareAssignment(principal, profile_id) {
+    const row = this.#row(principal, profile_id);
+    const content = assertCompatibleProfile(row, JSON.parse(row.content_json));
+    return { profile_id, digest: row.digest, snapshot: await this.#buildSnapshot(row, content) };
+  }
+
+  /** Synchronously validate & write host_profiles inside the caller's SQLite transaction. */
+  writeAssignmentInTx(principal, host_id, profile_id) {
+    const row = this.#row(principal, profile_id);
+    assertCompatibleProfile(row, JSON.parse(row.content_json));
+    this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
+    this.store.audit(principal, 'host.profile', host_id, 'assigned', { profile_id });
+    return row.digest;
+  }
+
+  installPreparedSnapshot(host_id, prepared) {
+    this.refreshSeq.set(host_id, (this.refreshSeq.get(host_id) ?? 0) + 1);
+    this.snapshots.set(host_id, prepared.snapshot);
+  }
+
+  async refresh(host_id) {
+    const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
+    this.refreshSeq.set(host_id, seq);
+    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if (!assignment) { this.snapshots.delete(host_id); return; }
+    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
+    if (!row) { this.snapshots.delete(host_id); return; }
+    let content;
+    try { content = assertCompatibleProfile(row, JSON.parse(row.content_json)); }
+    catch (err) {
+      if (this.refreshSeq.get(host_id) !== seq) return;
+      this.snapshots.set(host_id, { digest: row.digest, backends: {}, secrets: {}, missing: [], incompatible: { code: err.code, message: err.message } });
+      return;
+    }
+    const snapshot = await this.#buildSnapshot(row, content);
     // Fence: drop stale async resolution if a newer refresh/dropHost ran while we awaited credentials.
     if (this.refreshSeq.get(host_id) !== seq) return;
     this.snapshots.set(host_id, snapshot);
@@ -355,29 +378,28 @@ export class ProfileService {
     this.snapshots.delete(host_id);
   }
 
-  gitCredentials(host_id) {
+  #requireSnapshot(host_id) {
     const snapshot = this.snapshots.get(host_id);
     if (snapshot === undefined) {
       requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
-      return [];
+      return null;
     }
     if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
+    return snapshot;
+  }
+
+  gitCredentials(host_id) {
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return [];
     const missing = snapshot.missing.filter(entry => entry.backend === 'git');
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
     return snapshot.git ? snapshot.git.hosts.map(host => ({ host, username: snapshot.git.username, token: snapshot.git.token })) : [];
   }
 
-  /**
-   * Return configured Git hosts for sandbox Egress Gateway routing (I10: validates token exists fail-closed
-   * WITHOUT returning plaintext tokens that could leak into a sandbox container).
-   */
+  /** Return configured Git hosts for sandbox Egress Gateway routing (I10: fail-closed, never leaks plaintext tokens). */
   gitHosts(host_id) {
-    const snapshot = this.snapshots.get(host_id);
-    if (snapshot === undefined) {
-      requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
-      return [];
-    }
-    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return [];
     const missing = snapshot.missing.filter(entry => entry.backend === 'git');
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
     return snapshot.git ? [...snapshot.git.hosts] : [];
@@ -390,12 +412,8 @@ export class ProfileService {
     const refs = new Set(collectCredentialRefs(content).map(item => item.ref));
     const out = {};
     for (const ref of refs) {
-      try {
-        const hit = await provider.resolve(ref);
-        if (hit?.value) out[ref] = hit.value;
-      } catch (err) {
-        console.warn(`credential resolve failed for ${ref}:`, err?.message ?? err);
-      }
+      try { const hit = await provider.resolve(ref); if (hit?.value) out[ref] = hit.value; }
+      catch (err) { console.warn(`credential resolve failed for ${ref}:`, err?.message ?? err); }
     }
     return out;
   }
@@ -422,12 +440,8 @@ export class ProfileService {
   }
 
   backendEnv(host_id, backend) {
-    const snapshot = this.snapshots.get(host_id);
-    if (snapshot === undefined) {
-      requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
-      return {};
-    }
-    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return {};
     const missing = snapshot.missing.filter(entry => entry.backend === backend);
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${[...new Set(missing.map(entry => entry.ref))].join(', ')}, which is not set`);
     return snapshot.backends[backend] ?? {};

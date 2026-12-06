@@ -97,6 +97,8 @@ function Panel() {
   const [intent,setIntent]=useState(null);
   const alive=useRef(true);
   const loadSeq=useRef(0);
+  const appliedSeq=useRef(0);
+  const inFlight=useRef(0);
 
   useEffect(()=>{
     let active=true;
@@ -106,6 +108,7 @@ function Panel() {
 
   const load=useCallback(async()=>{
     const seq=++loadSeq.current;
+    inFlight.current+=1;
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
         call(`host.list`),
@@ -113,7 +116,7 @@ function Panel() {
         call(`profile.list`),
         call(`agent.list`,{}).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
-      if(!alive.current||seq!==loadSeq.current) return;
+      if(!alive.current||seq<=appliedSeq.current) return;
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
       const onlineHosts=hosts.filter(host=>host.daemon_online);
       const [checkOutcomes,egressOutcomes]=await Promise.all([
@@ -123,7 +126,8 @@ function Panel() {
       let partialError=runsOutcome.ok?null:runsOutcome.error;
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       for(const item of checkOutcomes) if(!item.ok&&!partialError) partialError=item.error;
-      if(alive.current&&seq===loadSeq.current) {
+      if(alive.current&&seq>appliedSeq.current) {
+        appliedSeq.current=seq;
         setData(prev=>{
           const nextEgress={},staleEgress={};
           for(const item of egressOutcomes) {
@@ -152,12 +156,14 @@ function Panel() {
         setLoadError(partialError);
       }
     } catch(failure) {
-      if(alive.current&&seq===loadSeq.current) setLoadError(failure);
+      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; setLoadError(failure); }
+    } finally {
+      inFlight.current=Math.max(0,inFlight.current-1);
     }
   },[]);
   useEffect(()=>{
     alive.current=true;load();
-    const timer=setInterval(load,POLL_MS);
+    const timer=setInterval(()=>{if(inFlight.current===0) load();},POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);};
   },[load]);
 

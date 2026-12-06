@@ -293,52 +293,52 @@ export class DaemonHub {
     }
   }
 
-  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; rolls back in-memory state if persistence fails (#4817453269). */
-  issueHostToken(host_id) {
+  /** Stage & persist a new host token without kicking live sessions yet; caller invokes commit() or rollback() (#4817453269, #4817540788). */
+  stageHostToken(host_id) {
     const token = randomBytes(32).toString('hex');
     const hadPrev = this.tokenHashes.has(host_id);
     const prevHash = this.tokenHashes.get(host_id);
     this.tokenHashes.set(host_id, sha256Hex(token));
-    try {
-      this.#saveTokens();
-    } catch (err) {
+    try { this.#saveTokens(); } catch (err) {
       if (hadPrev) this.tokenHashes.set(host_id, prevHash);
       else this.tokenHashes.delete(host_id);
       throw err;
     }
-    const prev = this.live.get(host_id);
-    if (prev) {
-      this.live.delete(host_id);
-      this.daemons.disconnectHost(host_id);
-      prev.close();
-    }
-    return token;
+    let done = false;
+    return {
+      token,
+      commit: () => {
+        if (done) return;
+        done = true;
+        const prev = this.live.get(host_id);
+        if (prev) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); prev.close(); }
+      },
+      rollback: () => {
+        if (done) return;
+        done = true;
+        if (hadPrev) this.tokenHashes.set(host_id, prevHash);
+        else this.tokenHashes.delete(host_id);
+        try { this.#saveTokens(); } catch (err) { console.warn('daemon-hub token rollback save failed:', err?.message ?? err); }
+      },
+    };
   }
+
+  issueHostToken(host_id) { const staged = this.stageHostToken(host_id); staged.commit(); return staged.token; }
 
   verifyToken(host_id, rawToken) {
     if (typeof host_id !== 'string' || typeof rawToken !== 'string' || rawToken.length < 32) return false;
     const expected = this.tokenHashes.get(host_id);
-    if (!expected) return false;
-    return safeEqualHex(expected, sha256Hex(rawToken));
+    return Boolean(expected && safeEqualHex(expected, sha256Hex(rawToken)));
   }
 
   revokeHostToken(host_id) {
     if (this.tokenHashes.has(host_id)) {
       const prevHash = this.tokenHashes.get(host_id);
       this.tokenHashes.delete(host_id);
-      try {
-        this.#saveTokens();
-      } catch (err) {
-        this.tokenHashes.set(host_id, prevHash);
-        throw err;
-      }
+      try { this.#saveTokens(); } catch (err) { this.tokenHashes.set(host_id, prevHash); throw err; }
     }
     const cur = this.live.get(host_id);
-    if (cur) {
-      this.live.delete(host_id);
-      this.daemons.disconnectHost(host_id);
-      cur.close();
-    }
+    if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
   }
 
   isOnline(host_id) {

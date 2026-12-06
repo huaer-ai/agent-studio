@@ -243,7 +243,7 @@ export class HostProvider {
    * Register or update a host initialized via one-liner bootstrap script (`curl ... | bash`)
    * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
    */
-  /** Capture pre-bootstrap host + profile binding snapshot for atomic re-bootstrap rollback (#4817453269). */
+  /** Capture pre-bootstrap host + profile binding snapshot for atomic re-bootstrap rollback (#4817453269, #4817540788). */
   captureBootstrapSnapshot(principal, name) {
     const host = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
@@ -252,38 +252,38 @@ export class HostProvider {
     return { host: { ...host }, profile: profile ? { ...profile } : null };
   }
 
-  /** Restore a prior host + profile binding snapshot (or remove an uncommitted newly created host) when bootstrap fails. */
-  async restoreBootstrapSnapshot(principal, host_id, snapshot) {
-    if (!snapshot) {
-      await this.remove(principal, host_id);
-      return;
-    }
+  /** Restore a prior host + profile snapshot while preserving concurrent host.tags / profile.assign updates (#4817540788). */
+  async restoreBootstrapSnapshot(principal, host_id, snapshot, written = null) {
+    if (!snapshot) { await this.remove(principal, host_id); return; }
     const prev = snapshot.host;
     this.store.transaction(() => {
+      const cur = this.store.db.prepare('SELECT tags_json FROM hosts WHERE host_id=?').get(prev.host_id);
+      const tagsToWrite = written && cur && cur.tags_json !== written.tags_json ? cur.tags_json : prev.tags_json;
       this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
         daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=?,updated_at=? WHERE host_id=?`)
-        .run(prev.alias, prev.tags_json, prev.state, prev.generation, prev.identity, prev.hostname, prev.platform, prev.arch,
+        .run(prev.alias, tagsToWrite, prev.state, prev.generation, prev.identity, prev.hostname, prev.platform, prev.arch,
           prev.daemon_sha256, prev.docker_ready, prev.managed_config_dir, prev.node_path, prev.node_version, prev.tools_json,
           prev.error_code, prev.updated_at, prev.host_id);
-      if (snapshot.profile) {
-        this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at')
-          .run(prev.host_id, snapshot.profile.profile_id, snapshot.profile.assigned_at);
-      } else {
-        this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(prev.host_id);
+      const curProf = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(prev.host_id);
+      const restoreProf = !written || written.profile_id === undefined || curProf?.profile_id === written.profile_id;
+      if (restoreProf) {
+        if (snapshot.profile) {
+          this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at')
+            .run(prev.host_id, snapshot.profile.profile_id, snapshot.profile.assigned_at);
+        } else {
+          this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(prev.host_id);
+        }
       }
       this.store.audit(principal, 'host.bootstrap_rollback', prev.host_id, prev.state, { generation: prev.generation });
     });
   }
 
-  async finalizeIdentityChange(host_id, generation) {
-    await this.closeHost(host_id);
-    this.emit({ type: 'generation', host_id, generation });
-  }
+  async finalizeIdentityChange(host_id, generation) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation }); }
 
   async registerBootstrapped(principal, {
-    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256,
+    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256, hostId,
     docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
-    deferSideEffects = false,
+    deferSideEffects = false, onTransaction,
   }) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
@@ -293,9 +293,7 @@ export class HostProvider {
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
     const at = now();
-    let host_id;
-    let changed = false;
-    let nextGen = 1;
+    let host_id, changed = false, nextGen = 1;
     this.store.transaction(() => {
       if (existing) {
         host_id = existing.host_id;
@@ -307,7 +305,7 @@ export class HostProvider {
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, host_id);
         this.store.audit(principal, 'host.bootstrap', host_id, changed ? 'identity-changed' : HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       } else {
-        host_id = `host-${randomUUID()}`;
+        host_id = hostId || `host-${randomUUID()}`;
         this.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,identity,hostname,platform,arch,
           daemon_sha256,docker_ready,managed_config_dir,node_path,node_version,tools_json,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -315,10 +313,9 @@ export class HostProvider {
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, at);
         this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       }
+      if (typeof onTransaction === 'function') onTransaction(host_id);
     });
-    if (changed && !deferSideEffects) {
-      await this.finalizeIdentityChange(host_id, nextGen);
-    }
+    if (changed && !deferSideEffects) await this.finalizeIdentityChange(host_id, nextGen);
     return this.get(principal, host_id);
   }
 
