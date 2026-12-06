@@ -80,9 +80,21 @@ CREATE TABLE audit_events(
 
 const OP_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
 const BINDING_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_run\\_binding:%' ESCAPE '\\'";
-const parseMigrationJson = (raw, key) => {
+const parseOpMigrationJson = (raw, key) => {
+  let rec;
+  try { rec = JSON.parse(raw); }
+  catch (err) {
+    // Never include raw record text or parser snippets in errors/logs so plaintext markers cannot leak.
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: malformed JSON (${err?.name ?? 'SyntaxError'})`);
+  }
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: expected JSON object`);
+  }
+  return rec;
+};
+const parseBindingMigrationJson = (raw, key) => {
   try { return JSON.parse(raw); }
-  catch (err) { console.warn('corrupt deployment record skipped during migration', key, err); return null; }
+  catch (err) { console.warn(`corrupt binding record skipped during migration: ${key} (${err?.name ?? 'Error'})`); return null; }
 };
 const needsFpMigration = rec => Boolean(rec && typeof rec.fp === 'string' && rec.fp && !rec.fp.startsWith('hmac-sha256:'));
 const extractDispatchOpId = (key, rec) => {
@@ -106,8 +118,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
   let needFp = false;
   const preRunToOp = new Map();
   for (const row of preOps) {
-    const rec = parseMigrationJson(row.value, row.key);
-    if (!rec) continue;
+    const rec = parseOpMigrationJson(row.value, row.key);
     if (needsFpMigration(rec)) needFp = true;
     if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
       const opId = extractDispatchOpId(row.key, rec);
@@ -117,7 +128,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
   let needBind = false;
   if (!needFp && preRunToOp.size > 0) {
     for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
-      const rec = parseMigrationJson(row.value, row.key);
+      const rec = parseBindingMigrationJson(row.value, row.key);
       if (rec && (!rec.op_id || typeof rec.op_id !== 'string') && preRunToOp.has(rec.run_id)) { needBind = true; break; }
     }
   }
@@ -128,8 +139,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
     const fpTargets = [];
     const runToOp = new Map();
     for (const row of opRows) {
-      const rec = parseMigrationJson(row.value, row.key);
-      if (!rec) continue;
+      const rec = parseOpMigrationJson(row.value, row.key);
       if (needsFpMigration(rec)) fpTargets.push({ key: row.key, rec });
       if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
         const opId = extractDispatchOpId(row.key, rec);
@@ -152,7 +162,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
     }
     if (runToOp.size > 0) {
       for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
-        const rec = parseMigrationJson(row.value, row.key);
+        const rec = parseBindingMigrationJson(row.value, row.key);
         if (!rec || (typeof rec.op_id === 'string' && rec.op_id)) continue;
         const opId = runToOp.get(rec.run_id);
         if (!opId) continue;

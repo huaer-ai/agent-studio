@@ -342,17 +342,26 @@ describe('AgentRun retryable interrupt fp, durable dispatch lookup, offline back
         }
       });
 
-      // 1. Reconcile directly while bindings lack op_id -> O(N) index lookup must stay fast!
+      // 1. Reconcile directly while bindings lack op_id -> assert deterministic O(N) scan count (1 scan/principal) & 1 batched eviction tx!
       assert.equal(JSON.parse(store1.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_run_binding:run-leg-0').value).op_id, undefined);
+      let dispatchOpScans = 0, txCount = 0;
+      const origPrepare1 = store1.db.prepare.bind(store1.db);
+      store1.db.prepare = sql => {
+        if (String(sql).includes('FROM deployment WHERE key LIKE ? ESCAPE')) dispatchOpScans += 1;
+        return origPrepare1(sql);
+      };
+      const origTx1 = store1.transaction.bind(store1);
+      store1.transaction = fn => { txCount += 1; return origTx1(fn); };
       const stubDaemon = {
         onEvent() {},
         async attachActiveRuns() { return []; },
         async attachAgent() { const e = new StudioError('daemon-rpc-error', 'run-not-found'); throw e; },
       };
-      const t0 = performance.now();
       await coord1.reconcileEnvironment('ws-perf', stubDaemon);
-      const elapsedMs = performance.now() - t0;
-      assert.ok(elapsedMs < 1000, `expected O(N) reconcile for ${N} legacy bindings (<1000ms), got ${elapsedMs.toFixed(1)}ms`);
+      store1.db.prepare = origPrepare1;
+      store1.transaction = origTx1;
+      assert.equal(dispatchOpScans, 1, `expected exactly 1 dispatch_op table scan per principal across ${N} legacy bindings (O(N)), got ${dispatchOpScans}`);
+      assert.equal(txCount, 1, 'expected 1 batched SQLite transaction for all evicted bindings');
 
       const bPending = JSON.parse(store1.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_run_binding:run-leg-0').value);
       const bFailed = JSON.parse(store1.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_run_binding:run-leg-1').value);
@@ -360,10 +369,20 @@ describe('AgentRun retryable interrupt fp, durable dispatch lookup, offline back
       assert.equal(bFailed.evicted, true, 'failed legacy binding should be evicted on run-not-found');
       store1.close();
 
-      // 2. Reopening Store backfills op_id onto all legacy bindings in one transaction!
+      // 2. Reopening Store backfills op_id onto all legacy bindings -> subsequent reconcile performs 0 LIKE scans!
       const store2 = new Store(stateDir);
       const backfilled = JSON.parse(store2.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_run_binding:run-leg-0').value);
       assert.equal(backfilled.op_id, 'op-leg-0', 'upgrade migration must backfill missing op_id on legacy bindings');
+      const coord2 = new AgentRunCoordinator({ store: store2, resolveEnv: async () => ({}) });
+      let postBackfillScans = 0;
+      const origPrepare2 = store2.db.prepare.bind(store2.db);
+      store2.db.prepare = sql => {
+        if (String(sql).includes('FROM deployment WHERE key LIKE ? ESCAPE')) postBackfillScans += 1;
+        return origPrepare2(sql);
+      };
+      await coord2.reconcileEnvironment('ws-perf', stubDaemon);
+      store2.db.prepare = origPrepare2;
+      assert.equal(postBackfillScans, 0, 'backfilled bindings must resolve dispatch status by keyed op_id with 0 table scans');
       store2.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

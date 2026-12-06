@@ -1,15 +1,51 @@
-// Pure stateless helpers (input validation, request canonicalization, metadata merges, gates, receipt errors)
+// Pure stateless helpers (input validation, request canonicalization, metadata merges, gates, lease & receipt errors)
 // shared by AgentRunCoordinator and agent-run-bindings.mjs (zero SQLite, zero RunState writes).
+import { readFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const UNCERTAIN_START_CODES = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-closed', 'daemon-unreachable', 'cancelled']);
+export const DEFAULT_INTERRUPT_LEASE_MS = 5_000;
+export const CURRENT_HOST_BOOT = (() => {
+  try { return `${hostname()}:${readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()}`; }
+  catch (err) { return `${hostname()}:${err?.code ?? 'nobootid'}`; }
+})();
 
 export const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
 export const isValidBackend = value => VALID_BACKENDS.has(normalizeBackend(value));
 export const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
 export const isUncertainPostSendError = err => UNCERTAIN_START_CODES.has(err?.code) && err?.unsent !== true;
 export const sortEventsBySeq = events => [...(events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
+
+export function isPidDefinitelyDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (err) { return err?.code === 'ESRCH'; }
+}
+export function isStaleInterruptPending(rec, nowMs = Date.now()) {
+  if (!rec || rec.status !== 'pending' || rec.command !== 'interrupt') return false;
+  if (typeof rec.lease_expires_at === 'number' && nowMs >= rec.lease_expires_at) return true;
+  if (rec.owner_host_boot && rec.owner_host_boot === CURRENT_HOST_BOOT && Number.isInteger(rec.owner_pid) && rec.owner_pid > 0 && rec.owner_pid !== process.pid && isPidDefinitelyDead(rec.owner_pid)) return true;
+  return false;
+}
+export function makeStatePersistError(cause, transportErr, run_id) {
+  const errMsg = transportErr?.message ?? String(transportErr);
+  const outErr = new StudioError('control-state-persist-failed', `interrupt transport failed (${errMsg}) and retryable state could not be persisted: ${cause?.message ?? String(cause)}`);
+  outErr.cause = cause;
+  outErr.transport_error = transportErr;
+  outErr.run_id = run_id;
+  outErr.state_persisted = false;
+  return outErr;
+}
+export function startLeaseTimer(leaseMs, onRenew) {
+  if (!(leaseMs > 0)) return () => {};
+  const timer = setInterval(() => {
+    try { if (!onRenew()) clearInterval(timer); } catch (err) { console.warn('interrupt lease renew failed', err); }
+  }, Math.max(20, Math.floor(leaseMs / 3)));
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
 
 /** Deterministic oldest-to-newest total order across restarts (dispatch_seq, then created_at, then run_id tie-breaker). */
 export function compareRunOrder(a, b) {

@@ -4,19 +4,19 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
-  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, hasDurableStore,
-  listVerifiedRunBindingsForEnv, loadControlOp, loadDispatchOp, loadDispatchOpStatusIndex,
-  loadVerifiedRunBinding, markInterruptRetryable, markRunBindingEvicted,
-  migrateLegacyOpFingerprints, persistCompletedControlReceipt, recordUncertainControlError,
-  resolveExistingControlOp, updateDispatchOp,
+  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingRetryableTransition,
+  hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp, loadDispatchOp,
+  loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable, markRunBindingEvicted,
+  markRunBindingsEvicted, migrateLegacyOpFingerprints, persistCompletedControlReceipt,
+  recordUncertainControlError, renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import {
-  applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta,
-  buildAgentRunView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
+  DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta,
+  applySwitchMeta, buildAgentRunView, buildRunPropsFromBinding, buildStartPayload, compareRunOrder,
   controlFingerprint, copyRunSnapshotFields, dispatchFingerprint, enterPendingDispatchGate,
   formatDispatchFailure, isRangeTruncated, isRunNotFoundRpcError, isUncertainPostSendError,
   mergeAttachMetadata, normalizeBackend, probeCandidateAttach, safeAudit, sortEventsBySeq,
-  trackInFlightOp, validateControlInput, validateDispatchInput,
+  startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
 } from './agent-run-helpers.mjs';
 
 /** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
@@ -86,12 +86,13 @@ export class AgentRun {
 
 /** Coordinates Layer 1 direct-session remote runs & Layer 2 orchestrator multi-sandbox dispatches over Go Host Daemon RPC. */
 export class AgentRunCoordinator {
-  constructor({ store, resolveEnv, checkModel = () => {} }) {
+  constructor({ store, resolveEnv, checkModel = () => {}, interruptLeaseMs = DEFAULT_INTERRUPT_LEASE_MS, clock = () => Date.now() }) {
     this.store = store; this.resolveEnv = resolveEnv; this.checkModel = checkModel;
+    this.ownerId = randomUUID(); this.interruptLeaseMs = interruptLeaseMs; this.clock = clock;
     this.runs = new Map(); this.owners = new Map();
     this.dispatchOps = new Map(); this.inFlightDispatches = new Map(); this.pendingUnsentCleanups = new Map();
     this.controlOps = new Map(); this.inFlightControls = new Map(); this.uncertainControls = new Map();
-    this.pendingUnsentControlCleanups = new Map();
+    this.pendingUnsentControlCleanups = new Map(); this.pendingRetryableTransitions = new Map();
     this.listeners = new Map(); this.daemonHooked = new WeakSet();
     this.pendingDispatches = new Map(); this.inFlightProbes = new Map();
     migrateLegacyOpFingerprints(store);
@@ -171,14 +172,15 @@ export class AgentRunCoordinator {
     run.startUncertain = false; run.error = run.error || 'run-not-found';
     if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.failed);
   }
-  async #probePersistedBinding(daemon, binding, environment_id, { markEvicted = true } = {}) {
+  async #probePersistedBinding(daemon, binding, environment_id, { markEvicted = true, onEvicted } = {}) {
     if (this.inFlightProbes.has(binding.run_id)) return this.inFlightProbes.get(binding.run_id);
     const probe = (async () => {
       if (this.runs.has(binding.run_id)) return null;
       return probeCandidateAttach({
         daemon, binding, candidate: this.#buildRunFromBinding(binding, environment_id),
         publishRun: (p, r) => this.#publishRun(p, r), consumeAttached: (r, a) => this.#consumeAttached(r, a),
-        applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), markEvicted, onEvicted: () => markRunBindingEvicted(this.store, binding.run_id),
+        applyAttachMeta: (r, a) => this.#applyAttachMeta(r, a), markEvicted,
+        onEvicted: onEvicted ?? (() => markRunBindingEvicted(this.store, binding.run_id)),
       });
     })();
     this.inFlightProbes.set(binding.run_id, probe);
@@ -226,12 +228,15 @@ export class AgentRunCoordinator {
     if (canAttach) {
       const unattached = listVerifiedRunBindingsForEnv(this.store, environment_id).filter(b => !attachedById.has(b.run_id) && !this.runs.has(b.run_id));
       const statusByRunId = unattached.length > 0 ? loadDispatchOpStatusIndex(this.store, unattached) : null;
-      for (const binding of unattached) {
-        const status = statusByRunId.get(binding.run_id) ?? null;
-        const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
-        const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted });
-        if (recovered) replayed.push(recovered);
-      }
+      const evictedIds = [];
+      try {
+        for (const binding of unattached) {
+          const status = statusByRunId.get(binding.run_id) ?? null;
+          const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
+          const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted, onEvicted: () => evictedIds.push(binding.run_id) });
+          if (recovered) replayed.push(recovered);
+        }
+      } finally { if (evictedIds.length > 0) markRunBindingsEvicted(this.store, evictedIds); }
     }
     return replayed;
   }
@@ -348,9 +353,7 @@ export class AgentRunCoordinator {
         if (error?.unsent === true) {
           this.runs.delete(run_id); this.owners.delete(run_id); this.dispatchOps.delete(opKey);
           compensateUnsentDispatch({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingUnsentCleanups: this.pendingUnsentCleanups });
-        } else {
-          updateDispatchOp(this.store, principal, op_id, { status: 'failed', error_code: errCode, error_message: msg }, claim.claim_id);
-        }
+        } else updateDispatchOp(this.store, principal, op_id, { status: 'failed', error_code: errCode, error_message: msg }, claim.claim_id);
         safeAudit(this.store, principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, session_id, backend: normBackend, code: errCode });
         throw outErr;
       }
@@ -384,50 +387,49 @@ export class AgentRunCoordinator {
     const rawFp = controlFingerprint({ run_id, command, text, eof, approval_id, decision, reason, force });
     const checkFp = (entry, label) => requireThat(fingerprintMatches(this.store, entry.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${label} control request`);
     if (this.pendingUnsentControlCleanups.has(opKey)) { deleteControlOp(this.store, principal, op_id, this.pendingUnsentControlCleanups.get(opKey)); this.pendingUnsentControlCleanups.delete(opKey); }
+    flushPendingRetryableTransition({ store: this.store, principal, op_id, pendingRetryableTransitions: this.pendingRetryableTransitions });
     if (this.controlOps.has(opKey)) { const c = this.controlOps.get(opKey); checkFp(c, 'completed'); return c.result; }
     if (this.uncertainControls.has(opKey)) { const u = this.uncertainControls.get(opKey); checkFp(u, 'uncertain'); throw u.error; }
     if (this.inFlightControls.has(opKey)) { const f = this.inFlightControls.get(opKey); requireThat(f.rawFp === rawFp, 'idempotency-key-conflict', `op_id ${op_id} conflicts with in-flight control request`); return f.promise; }
     const liveRun = this.owners.get(run_id) === principal ? this.runs.get(run_id) : undefined;
-    const persistedRes = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: loadControlOp(this.store, principal, op_id), liveRunView: liveRun?.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+    const persistedRes = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: loadControlOp(this.store, principal, op_id), liveRunView: liveRun?.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls, nowMs: this.clock() });
     if (persistedRes) return persistedRes;
     const run = this.#requireRun(principal, run_id);
     const exec = (async () => {
       const resolved = await this.#resolveDaemon(principal, run.environment_id);
-      const claim = claimControlOp(this.store, principal, op_id, { run_id, command, rawFp });
+      const claim = claimControlOp(this.store, principal, op_id, { run_id, command, rawFp, owner_id: this.ownerId, nowMs: this.clock(), leaseMs: this.interruptLeaseMs });
       if (!claim.claimed) {
-        const res = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: claim.existing, liveRunView: run.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+        const res = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: claim.existing, liveRunView: run.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls, nowMs: this.clock() });
         if (res) return res;
         throw new StudioError('control-result-unknown', `op_id ${op_id} claim held by another coordinator`);
       }
       const storedFp = claim.fp;
+      const stopLease = command === 'interrupt' ? startLeaseTimer(this.interruptLeaseMs, () => renewInterruptLease(this.store, principal, op_id, claim.claim_id, this.clock() + this.interruptLeaseMs)) : () => {};
       let result;
       try {
-        if (command === 'input') {
-          const sent = await resolved.daemon.sendInput({ run_id, text, eof: eof === true });
-          result = { run: run.view(), accepted: sent.accepted === true };
-        } else if (command === 'approve') {
-          const ap = await resolved.daemon.approve({ run_id, approval_id, decision, ...(reason ? { reason } : {}) });
-          if (run.pending_approval_id === approval_id) run.pending_approval_id = null;
-          result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
-        } else {
-          const canceled = await resolved.daemon.cancelAgent(run_id, force === true);
-          run.startUncertain = false;
-          const targetState = TERMINAL_RUN_STATES.has(canceled?.state) ? canceled.state : RunState.interrupted;
-          if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
-          result = { run: run.view(), state: run.state, interrupted: run.state === RunState.interrupted };
+        try {
+          if (command === 'input') {
+            const sent = await resolved.daemon.sendInput({ run_id, text, eof: eof === true });
+            result = { run: run.view(), accepted: sent.accepted === true };
+          } else if (command === 'approve') {
+            const ap = await resolved.daemon.approve({ run_id, approval_id, decision, ...(reason ? { reason } : {}) });
+            if (run.pending_approval_id === approval_id) run.pending_approval_id = null;
+            result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
+          } else {
+            const canceled = await resolved.daemon.cancelAgent(run_id, force === true);
+            run.startUncertain = false;
+            const targetState = TERMINAL_RUN_STATES.has(canceled?.state) ? canceled.state : RunState.interrupted;
+            if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
+            result = { run: run.view(), state: run.state, interrupted: run.state === RunState.interrupted };
+          }
+        } catch (err) {
+          if ((command === 'input' || command === 'approve') && isUncertainPostSendError(err)) throw recordUncertainControlError({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, err, uncertainControls: this.uncertainControls });
+          if (command === 'interrupt' && (isUncertainPostSendError(err) || claim.everSent)) markInterruptRetryable({ store: this.store, principal, op_id, run_id, fp: storedFp, claim_id: claim.claim_id, err, pendingRetryableTransitions: this.pendingRetryableTransitions });
+          else if (err?.unsent === true || !isUncertainPostSendError(err)) compensateUnsentControl({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, pendingUnsentControlCleanups: this.pendingUnsentControlCleanups });
+          throw err;
         }
-      } catch (err) {
-        if ((command === 'input' || command === 'approve') && isUncertainPostSendError(err)) {
-          throw recordUncertainControlError({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, err, uncertainControls: this.uncertainControls });
-        }
-        if (command === 'interrupt' && (isUncertainPostSendError(err) || claim.everSent)) {
-          markInterruptRetryable({ store: this.store, principal, op_id, run_id, fp: storedFp, claim_id: claim.claim_id, err });
-        } else if (err?.unsent === true || !isUncertainPostSendError(err)) {
-          compensateUnsentControl({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, pendingUnsentControlCleanups: this.pendingUnsentControlCleanups });
-        }
-        throw err;
-      }
-      persistCompletedControlReceipt({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, result, controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+        persistCompletedControlReceipt({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, result, controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+      } finally { stopLease(); }
       safeAudit(this.store, principal, 'agent.control', run_id, command, { environment_id: run.environment_id, approval_id, decision });
       return result;
     })();
