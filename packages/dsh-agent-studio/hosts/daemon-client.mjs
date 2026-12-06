@@ -22,6 +22,7 @@ export class DaemonClient {
     this.notificationListeners = new Map();
     this.closeListeners = new Set();
     this.lastSeqByRun = new Map();
+    this.reattachBuffers = new Map();
     this.closed = false;
 
     if (typeof onLine === 'function') {
@@ -199,26 +200,51 @@ export class DaemonClient {
     }
   }
 
-  /** Reattach every surviving run for an environment after reconnect, replaying seq > last_seq to listeners (I11). */
-  async attachActiveRuns(env_id, { fromSeqByRun } = {}) {
+  /** Attach a run while buffering concurrent live notifications, then emit merged replay+live in ascending seq order (I11). */
+  async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached } = {}) {
+    const existing = this.reattachBuffers.get(run_id);
+    const liveBuf = existing ?? [];
+    if (!existing) this.reattachBuffers.set(run_id, liveBuf);
+    let attached;
+    try {
+      attached = await this.attachAgent(run_id, fromSeq);
+    } catch (err) {
+      if (!existing) {
+        this.reattachBuffers.delete(run_id);
+        for (const ev of liveBuf) this.#emitAgentEvent(ev);
+      }
+      throw err;
+    }
+    const bySeq = new Map();
+    const noSeq = [];
+    const collect = raw => {
+      if (!raw || typeof raw !== 'object') return;
+      const ev = raw.run_id ? raw : { ...raw, run_id };
+      if (typeof ev.seq === 'number') {
+        if (ev.seq <= fromSeq) return;
+        if (!bySeq.has(ev.seq)) bySeq.set(ev.seq, ev);
+      } else {
+        noSeq.push(ev);
+      }
+    };
+    for (const ev of attached?.events ?? []) collect(ev);
+    for (const ev of liveBuf) collect(ev);
+    if (!existing) this.reattachBuffers.delete(run_id);
+    const ordered = [...[...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, ev]) => ev), ...noSeq];
+    onAttached?.(attached, ordered);
+    for (const ev of ordered) this.#emitAgentEvent(ev);
+    return attached;
+  }
+
+  /** Reattach every surviving run for an environment after reconnect, replaying seq > fromSeq in monotonic order (I11). */
+  async attachActiveRuns(env_id, { fromSeqByRun, onAttached } = {}) {
     const { runs = [] } = await this.listAgents(env_id);
     const replayed = [];
     for (const run of runs) {
       const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
-      const seenLive = new Set();
-      const unsubLive = this.onEvent(ev => {
-        if (ev?.run_id === run.run_id && typeof ev.seq === 'number') seenLive.add(ev.seq);
+      const attached = await this.attachAndReplay(run.run_id, fromSeq, {
+        onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered) : undefined,
       });
-      let attached;
-      try {
-        attached = await this.attachAgent(run.run_id, fromSeq);
-      } finally {
-        unsubLive();
-      }
-      for (const ev of attached?.events ?? []) {
-        if (typeof ev?.seq === 'number' && (ev.seq <= fromSeq || seenLive.has(ev.seq))) continue;
-        this.#emitAgentEvent(ev.run_id ? ev : { ...ev, run_id: run.run_id });
-      }
       replayed.push(attached);
     }
     return replayed;
@@ -240,7 +266,9 @@ export class DaemonClient {
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'agent.event' && msg.params) {
-        this.#emitAgentEvent(msg.params);
+        const buf = typeof msg.params.run_id === 'string' ? this.reattachBuffers.get(msg.params.run_id) : undefined;
+        if (buf) buf.push(msg.params);
+        else this.#emitAgentEvent(msg.params);
       }
       const handlers = this.notificationListeners.get(msg.method);
       if (handlers) {

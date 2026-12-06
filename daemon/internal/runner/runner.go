@@ -38,6 +38,10 @@ type ManagedProcess struct {
 	exitCode                 *int
 	errMsg                   string
 	exitedEmitted            bool
+	handshakePending         bool
+	processExited            bool
+	processExitCode          int
+	processExitErr           string
 	buf                      *ringbuf.Buffer
 	stdin                    io.WriteCloser
 	cmd                      *exec.Cmd
@@ -244,7 +248,8 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		id: p.RunID, envID: p.EnvID, backend: res.backend, protocol: protocol, status: proto.RunStatusAt(0),
 		model: res.effectiveModel, providerRoute: boundRoute, inContainer: res.inContainer,
 		oneShot: promptInArgv, stdinClosed: promptInArgv, reasoningEffort: appliedEffort,
-		nativeSessionID: initialNativeSession, acpModelConfigID: "model", acpEffortConfigID: "effort",
+		nativeSessionID: initialNativeSession, handshakePending: protocol == protocolACP,
+		acpModelConfigID: "model", acpEffortConfigID: "effort",
 		buf: sr.buf, stdin: stdin, cmd: cmd, cancel: cancel,
 		approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
 	}
@@ -272,29 +277,26 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 			return proto.AgentRunSummary{}, hsErr
 		}
 		run.mu.Lock()
-		startedData := map[string]any{
-			"backend":          string(res.backend),
-			"model":            run.model,
-			"reasoning_effort": run.reasoningEffort,
-			"pid":              run.pid,
-		}
+		run.handshakePending = false
+		startedData := map[string]any{"backend": string(res.backend), "model": run.model, "reasoning_effort": run.reasoningEffort, "pid": run.pid}
 		if run.unappliedReasoningEffort != "" {
 			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
 		}
 		ev, cbs := run.buf.AppendOnly("started", startedData)
+		var notifyExit func()
+		if run.processExited && !run.exitedEmitted {
+			notifyExit = s.finishProcessLocked(run, run.processExitCode, run.processExitErr)
+		}
 		summary = run.summaryLocked()
 		run.mu.Unlock()
 		ringbuf.Notify(ev, cbs)
-		summary.LastSeq = ev.Seq
+		if notifyExit != nil {
+			notifyExit()
+		}
 		return summary, nil
 	}
 
-	startedData := map[string]any{
-		"backend":          string(res.backend),
-		"model":            res.effectiveModel,
-		"reasoning_effort": appliedEffort,
-		"pid":              run.pid,
-	}
+	startedData := map[string]any{"backend": string(res.backend), "model": res.effectiveModel, "reasoning_effort": appliedEffort, "pid": run.pid}
 	run.buf.Append("started", startedData)
 	if promptInArgv {
 		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.

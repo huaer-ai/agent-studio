@@ -197,32 +197,48 @@ export class DshLlmBridgeAdapter {
 
     let thisRunId = null;
     let interruptConfirmed = false;
+    let confirmedCancelState = null;
+    let confirmedCancelError = '';
     let interruptInFlight = null;
     let lastInterruptError = null;
     const confirmInterrupt = async runId => {
       if (!runId) throw new StudioError('abort-unconfirmed', 'remote run_id unavailable');
       if (interruptConfirmed) return;
       if (interruptInFlight) {
-        try {
-          await interruptInFlight;
-          if (interruptConfirmed) return;
-        } catch (prevErr) {
-          lastInterruptError = prevErr;
-        }
+        try { await interruptInFlight; if (interruptConfirmed) return; } catch (prevErr) { lastInterruptError = prevErr; }
       }
       const attempt = this.coordinator.controlAgentRun(this.principal, {
-        op_id: `abort:${runId}`,
-        run_id: runId,
-        command: 'interrupt',
+        op_id: `abort:${runId}`, run_id: runId, command: 'interrupt',
       }).then(
-        res => { interruptConfirmed = true; lastInterruptError = null; return res; },
+        res => {
+          interruptConfirmed = true; lastInterruptError = null;
+          const rpcState = res?.run?.state ?? res?.state;
+          confirmedCancelState = res?.interrupted === false
+            ? (rpcState ?? RunState.failed)
+            : (rpcState === RunState.completed || rpcState === RunState.failed ? rpcState : RunState.interrupted);
+          confirmedCancelError = res?.run?.error ?? '';
+          return res;
+        },
         err => { lastInterruptError = err; throw err; },
       ).finally(() => { if (interruptInFlight === attempt) interruptInFlight = null; });
       interruptInFlight = attempt;
       await attempt;
     };
     const confirmOrErrorFinish = async runId => {
-      try { await confirmInterrupt(runId); return abortedFinish(); } catch (err) { return abortUnconfirmedFinish(err); }
+      try {
+        await confirmInterrupt(runId);
+        if (confirmedCancelState === RunState.completed) {
+          const nativeId = this.coordinator.get?.(this.principal, runId)?.native_session_id;
+          if (nativeId) this.nativeSessions.set(sessionKey, nativeId);
+          return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: runId, native_session_id: nativeId } } };
+        }
+        if (confirmedCancelState === RunState.failed) {
+          return { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: confirmedCancelError || 'agent exited (failed)' } } };
+        }
+        return abortedFinish();
+      } catch (err) {
+        return abortUnconfirmedFinish(err);
+      }
     };
     const triggerInterruptBg = runId => {
       confirmInterrupt(runId).catch(err => console.warn('dsh-llm-bridge mid-dispatch abort pending retry', err));
@@ -298,16 +314,15 @@ export class DshLlmBridgeAdapter {
     const finishChunk = (state, exitCode) => {
       const nativeId = this.coordinator.get(this.principal, run.run_id).native_session_id;
       if (nativeId) this.nativeSessions.set(sessionKey, nativeId);
-      if (state === RunState.interrupted || (options.signal?.aborted && interruptConfirmed)) {
-        return abortedFinish();
-      }
-      if (options.signal?.aborted && lastInterruptError) {
-        return abortUnconfirmedFinish(lastInterruptError);
-      }
-      const ok = state === RunState.completed || exitCode === 0;
-      if (ok) {
+      if (state === RunState.interrupted) return abortedFinish();
+      if (state === RunState.completed || (state !== RunState.failed && exitCode === 0)) {
         return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: run.run_id, native_session_id: nativeId } } };
       }
+      if (state === RunState.failed) {
+        return { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: lastErrorMessage || `agent exited (${exitCode ?? state})` } } };
+      }
+      if (options.signal?.aborted && confirmedCancelState === RunState.interrupted) return abortedFinish();
+      if (options.signal?.aborted && lastInterruptError) return abortUnconfirmedFinish(lastInterruptError);
       return {
         type: 'finish',
         reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: lastErrorMessage || `agent exited (${exitCode ?? state})` } },

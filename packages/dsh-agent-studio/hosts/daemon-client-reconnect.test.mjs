@@ -64,11 +64,36 @@ describe('DaemonClient attachActiveRuns reconnect replay forwarding (review #620
     assert.equal(replayed.length, 1);
     assert.equal(second.client.lastSeqOf('run-r1'), 4);
 
-    // Listener must receive seq=3 (live), seq=2 (replayed missed), and seq=4 (replayed exited) — NEVER seq=1 and NEVER duplicate seq=3!
+    // Listener must receive [2, 3, 4] in STRICT ascending seq order (replay BEFORE concurrent live seq=3), never [3, 2, 4]!
     const seqs = seenOnClient2.map(e => e.seq);
-    assert.deepEqual([...seqs].sort((a, b) => a - b), [2, 3, 4], `expected exact-once replay of [2,3,4], got ${JSON.stringify(seqs)}`);
+    assert.deepEqual(seqs, [2, 3, 4], `expected strict monotonic replay+live order [2,3,4], got ${JSON.stringify(seqs)}`);
     assert.equal(seenOnClient2.filter(e => e.seq === 3).length, 1, 'live-overlap seq=3 must not be duplicated');
     assert.equal(seenOnClient2.find(e => e.kind === 'exited')?.data?.exit_code, 0);
     second.client.close();
+  });
+
+  it('buffers live exited(seq=3) arriving before attach response carrying assistant_delta(seq=2) and emits [2, 3] in order (#4814861605)', async () => {
+    const delivered = [];
+    const client = makeMockDaemonClient({
+      'agent.list': async () => ({ runs: [{ run_id: 'run-ord', env_id: 'env-ord', state: RunState.running, last_seq: 2 }] }),
+      'agent.attach': async (params, push) => {
+        // Live exited(seq=3) arrives on wire BEFORE attach response carries offline assistant_delta(seq=2)!
+        push({ jsonrpc: '2.0', method: 'agent.event', params: { run_id: 'run-ord', seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } } });
+        return {
+          run_id: params.run_id,
+          state: RunState.running,
+          last_seq: 2,
+          truncated: false,
+          events: [
+            { run_id: 'run-ord', seq: 2, kind: 'assistant_delta', data: { delta: 'final-text' } },
+          ],
+        };
+      },
+    });
+    client.client.onEvent(ev => delivered.push(ev));
+    await client.client.attachActiveRuns('env-ord', { fromSeqByRun: new Map([['run-ord', 1]]) });
+
+    assert.deepEqual(delivered.map(e => [e.seq, e.kind]), [[2, 'assistant_delta'], [3, 'exited']]);
+    client.client.close();
   });
 });

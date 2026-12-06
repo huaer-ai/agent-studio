@@ -131,6 +131,29 @@ func (s *Supervisor) storeAbortedLocked(runID string, run *ManagedProcess) {
 	s.abortedRuns[runID] = run
 }
 
+func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg string) func() {
+	if run.exitedEmitted {
+		return nil
+	}
+	run.exitedEmitted = true
+	if errMsg != "" {
+		run.errMsg = errMsg
+	}
+	run.exitCode = &code
+	run.pendingApprovalID = ""
+	run.failPendingSwitchesLocked("process exited before confirming model switch")
+	if run.status != proto.RunStatusAt(2) {
+		if code == 0 {
+			run.status = proto.RunStatusAt(1)
+		} else {
+			run.status = proto.RunStatusAt(3)
+		}
+	}
+	finalStatus := run.status
+	ev, subs := run.buf.AppendOnly("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
+	return func() { ringbuf.Notify(ev, subs) }
+}
+
 func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason error) {
 	errMsg := ""
 	if reason != nil {
@@ -138,6 +161,7 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	}
 	code := -1
 	run.mu.Lock()
+	run.handshakePending = false
 	if run.stdin != nil {
 		_ = run.stdin.Close()
 		run.stdinClosed = true

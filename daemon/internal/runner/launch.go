@@ -419,8 +419,8 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 		run.mu.Unlock()
 		return
 	}
-	run.exitedEmitted = true
 	code := 0
+	exitErrMsg := ""
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -428,20 +428,20 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 		} else {
 			code = -1
 		}
-		run.errMsg = err.Error()
+		exitErrMsg = err.Error()
 	}
-	run.exitCode = &code
-	run.pendingApprovalID = ""
-	run.failPendingSwitchesLocked("process exited before confirming model switch")
-	if run.status != proto.RunStatusAt(2) {
-		if code == 0 {
-			run.status = proto.RunStatusAt(1)
-		} else {
-			run.status = proto.RunStatusAt(3)
-		}
+	if run.handshakePending {
+		// Handshake/startup path owns terminal state & failure reason until handshake succeeds.
+		run.processExited = true
+		run.processExitCode = code
+		run.processExitErr = exitErrMsg
+		run.failPendingSwitchesLocked("process exited before completing ACP handshake")
+		run.mu.Unlock()
+		return
 	}
-	finalStatus := run.status
+	notifyExit := s.finishProcessLocked(run, code, exitErrMsg)
 	run.mu.Unlock()
-
-	run.buf.Append("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
+	if notifyExit != nil {
+		notifyExit()
+	}
 }

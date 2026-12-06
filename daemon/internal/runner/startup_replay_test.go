@@ -143,7 +143,9 @@ while IFS= read -r line; do
   rid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      if [ "$FAIL_MODE" = "init" ]; then
+      if [ "$FAIL_MODE" = "exit0" ]; then
+        exit 0
+      elif [ "$FAIL_MODE" = "init" ]; then
         printf '{"jsonrpc":"2.0","id":"%s","error":{"code":-32602,"message":"bad init"}}\n' "$rid"
       else
         printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\n' "$rid"
@@ -168,6 +170,7 @@ done`
 		wantSub   string
 	}{
 		{name: "initialize-fail", runID: "run-acp-rep-init", mode: "init", wantSub: "acp-initialize-failed"},
+		{name: "initialize-exit0", runID: "run-acp-rep-exit0", mode: "exit0", wantSub: "acp-initialize-failed"},
 		{name: "session-load-fail", runID: "run-acp-rep-resume", mode: "resume", resumeID: "stale-ses", wantSub: "acp-session-resume-failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,6 +209,9 @@ done`
 			}
 			if lastExited.Data["state"] != string(proto.RunStatusAt(3)) || !strings.Contains(lastExited.Data["error"].(string), tc.wantSub) {
 				t.Fatalf("expected exited with state=failed and %s, got %+v", tc.wantSub, lastExited)
+			}
+			if lastExited.Data["exit_code"] == 0 || lastExited.Data["exit_code"] == float64(0) {
+				t.Fatalf("failed ACP handshake must NEVER publish exit_code=0, got %+v", lastExited)
 			}
 			cancelRes, err := sup.Cancel(proto.AgentCancelParams{RunID: tc.runID})
 			if err != nil || cancelRes.State != proto.RunStatusAt(3) {

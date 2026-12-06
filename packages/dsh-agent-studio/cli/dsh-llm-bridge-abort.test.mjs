@@ -356,4 +356,36 @@ describe('DshLlmBridgeAdapter abort before/during/after dispatch (review #620522
     assert.equal(chunks3.at(-1)?.reason.kind, 'error');
     assert.equal(chunks3.at(-1)?.reason.failure.code, 'ABORT_UNCONFIRMED');
   });
+
+  it('honors authoritative completed/failed state from idempotent interrupt RPC instead of falsely reporting aborted (#4814861614)', async () => {
+    for (const tc of [
+      { state: RunState.completed, wantKind: 'stop' },
+      { state: RunState.failed, wantKind: 'error', wantCode: 'PROVIDER_ERROR' },
+    ]) {
+      const gate = makeDeferred();
+      const adapter = new DshLlmBridgeAdapter({
+        principal: 'owner',
+        coordinator: {
+          async dispatchAgentRun(_p, params) { params.onRunRegistered?.(`run-auth-${tc.state}`); return gate.promise; },
+          async controlAgentRun(_p, params) {
+            return { run: { run_id: params.run_id, state: tc.state, error: tc.state === RunState.failed ? 'boom' : null }, state: tc.state, interrupted: false };
+          },
+          subscribe() { return () => {}; },
+          get(_p, run_id) { return { run_id, state: tc.state }; },
+        },
+        resolveSessionEnv: async () => ({ environment_id: 'env-1' }),
+      });
+
+      const ac = new AbortController();
+      const iter = adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: `s-auth-${tc.state}`, messages: [{ role: 'user', content: 'hi' }], signal: ac.signal });
+      const nextP = iter.next();
+      await new Promise(r => setImmediate(r));
+      ac.abort();
+      gate.resolve({ run_id: `run-auth-${tc.state}`, state: RunState.running });
+      const fin = await nextP;
+      assert.equal(fin.value.type, 'finish');
+      assert.equal(fin.value.reason.kind, tc.wantKind);
+      if (tc.wantCode) assert.equal(fin.value.reason.failure.code, tc.wantCode);
+    }
+  });
 });
