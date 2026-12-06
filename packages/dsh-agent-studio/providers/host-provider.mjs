@@ -294,11 +294,14 @@ export class HostProvider {
       .get(principal, name, HostState.removed);
     let prevTokenHash;
     if (tokenHash === undefined && existing?.tools_json) {
-      try { prevTokenHash = JSON.parse(existing.tools_json)?.daemon_token_hash; } catch { prevTokenHash = undefined; }
+      try {
+        const parsed = JSON.parse(existing.tools_json);
+        if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'daemon_token_hash')) prevTokenHash = parsed.daemon_token_hash;
+      } catch { prevTokenHash = undefined; }
     }
     const storedTools = {
       ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true,
-      ...(typeof (tokenHash ?? prevTokenHash) === 'string' ? { daemon_token_hash: tokenHash ?? prevTokenHash } : {}),
+      ...(tokenHash !== undefined ? { daemon_token_hash: tokenHash } : prevTokenHash !== undefined ? { daemon_token_hash: prevTokenHash } : {}),
     };
     const at = now();
     let host_id, changed = false, nextGen = 1;

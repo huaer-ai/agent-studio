@@ -219,21 +219,30 @@ function validateDaemonTokensFile(tokenPath) {
   return map;
 }
 
-/** Verify every non-removed reverse-WS host has a valid token entry in daemon-tokens.json; pure SSH hosts do not require one. */
+/**
+ * Verify every non-removed reverse-WS host has a valid token hash in authoritative SQLite
+ * (`hosts.tools_json.daemon_token_hash`) or legacy `daemon-tokens.json` (#4817645095).
+ */
 function validateReverseHostTokens(db,tokenMap) {
   const hasHosts=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosts'").get();
   if(!hasHosts) return;
-  const required=[];
+  const missing=[];
   for(const row of db.prepare("SELECT host_id, transport, tools_json FROM hosts WHERE state != 'removed'").all()) {
     let tools={};
     try {tools=JSON.parse(row.tools_json ?? '{}') ?? {};}
     catch(error) {fail('backup-corrupt',`host ${row.host_id} has invalid tools_json: ${error.message}`);}
-    if(row.transport==='daemon' || tools.reverse_ws===true) required.push(row.host_id);
+    if(row.transport!=='daemon' && tools.reverse_ws!==true) continue;
+    if(Object.hasOwn(tools,'daemon_token_hash')) {
+      if(typeof tools.daemon_token_hash==='string' && TOKEN_HASH_RE.test(tools.daemon_token_hash)) continue;
+      if(tools.daemon_token_hash===null) fail('backup-corrupt',`reverse-ws host ${row.host_id} has a revoked token in tools_json`);
+      fail('backup-corrupt',`host ${row.host_id} has an invalid daemon_token_hash in tools_json`);
+    }
+    if(!tokenMap || !tokenMap.has(row.host_id)) missing.push(row.host_id);
   }
-  if(required.length===0) return;
-  if(!tokenMap) fail('backup-corrupt',`${DAEMON_TOKENS} is missing but reverse-ws host(s) require daemon tokens: ${required.join(', ')}`);
-  const missing=required.filter(id=>!tokenMap.has(id));
-  if(missing.length>0) fail('backup-corrupt',`${DAEMON_TOKENS} is missing token mapping(s) for reverse-ws host(s): ${missing.join(', ')}`);
+  if(missing.length>0) {
+    if(!tokenMap) fail('backup-corrupt',`${DAEMON_TOKENS} is missing but reverse-ws host(s) require daemon tokens: ${missing.join(', ')}`);
+    fail('backup-corrupt',`${DAEMON_TOKENS} is missing token mapping(s) for reverse-ws host(s): ${missing.join(', ')}`);
+  }
 }
 
 /**

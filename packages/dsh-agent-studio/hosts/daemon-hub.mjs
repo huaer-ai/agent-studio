@@ -278,27 +278,29 @@ export class DaemonHub {
         }
       } catch (err) { this.logger?.warn?.('agent-studio: failed reading daemon-tokens.json: %s', err?.message ?? String(err)); }
     }
-    // Reconcile against SQLite hosts.tools_json.daemon_token_hash (shared atomic commit point with hosts/host_profiles, #4817595153).
+    // Reconcile against SQLite hosts.tools_json.daemon_token_hash (authoritative commit point with hosts/host_profiles, #4817595153, #4817645089).
     if (this.store?.db) {
       try {
         for (const row of this.store.db.prepare('SELECT host_id, tools_json FROM hosts WHERE state!=?').all(HostState.removed)) {
-          const h = JSON.parse(row.tools_json ?? '{}')?.daemon_token_hash;
-          if (typeof h === 'string' && /^[a-f0-9]{64}$/.test(h)) map.set(row.host_id, h);
+          const tools = JSON.parse(row.tools_json ?? '{}');
+          if (!tools || typeof tools !== 'object' || !Object.hasOwn(tools, 'daemon_token_hash')) continue;
+          if (typeof tools.daemon_token_hash === 'string' && /^[a-f0-9]{64}$/.test(tools.daemon_token_hash)) map.set(row.host_id, tools.daemon_token_hash);
+          else if (tools.daemon_token_hash === null) map.delete(row.host_id);
         }
       } catch (err) { this.logger?.warn?.('agent-studio: failed reconciling daemon tokens from store: %s', err?.message ?? String(err)); }
     }
     return map;
   }
 
+  /** Synchronously persist daemon_token_hash (or null when revoked) in authoritative SQLite; throws on DB failure (#4817645089). */
   #syncStoreTokenHash(host_id, hash) {
-    if (!this.store?.db) return;
-    try {
-      const row = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
-      if (!row) return;
-      const tools = JSON.parse(row.tools_json ?? '{}') ?? {};
-      if (hash) tools.daemon_token_hash = hash; else delete tools.daemon_token_hash;
-      this.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), host_id);
-    } catch (err) { this.logger?.warn?.('daemon-hub: store token hash sync failed: %s', err?.message ?? String(err)); }
+    if (!this.store?.db) return undefined;
+    const row = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    if (!row) return undefined;
+    const tools = JSON.parse(row.tools_json ?? '{}') ?? {};
+    tools.daemon_token_hash = hash ?? null;
+    this.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), host_id);
+    return row.tools_json;
   }
 
   #saveTokens() {
@@ -338,18 +340,11 @@ export class DaemonHub {
   }
 
   issueHostToken(host_id) {
-    const token = randomBytes(32).toString('hex');
-    const hash = sha256Hex(token);
-    const hadPrev = this.tokenHashes.has(host_id), prevHash = this.tokenHashes.get(host_id);
-    this.tokenHashes.set(host_id, hash);
-    try { this.#saveTokens(); } catch (err) {
-      if (hadPrev) this.tokenHashes.set(host_id, prevHash); else this.tokenHashes.delete(host_id);
-      throw err;
-    }
-    this.#syncStoreTokenHash(host_id, hash);
-    const prev = this.live.get(host_id);
-    if (prev) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); prev.close(); }
-    return token;
+    const staged = this.stageHostToken(host_id);
+    try { this.#syncStoreTokenHash(host_id, staged.hash); }
+    catch (err) { staged.rollback(); throw err; }
+    staged.commit();
+    return staged.token;
   }
 
   verifyToken(host_id, rawToken) {
@@ -359,12 +354,19 @@ export class DaemonHub {
   }
 
   revokeHostToken(host_id) {
+    const prevStoreTools = this.#syncStoreTokenHash(host_id, null);
     if (this.tokenHashes.has(host_id)) {
       const prevHash = this.tokenHashes.get(host_id);
       this.tokenHashes.delete(host_id);
-      try { this.#saveTokens(); } catch (err) { this.tokenHashes.set(host_id, prevHash); throw err; }
+      try { this.#saveTokens(); } catch (err) {
+        this.tokenHashes.set(host_id, prevHash);
+        if (prevStoreTools !== undefined) {
+          try { this.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(prevStoreTools, host_id); }
+          catch (rbErr) { this.logger?.warn?.('daemon-hub: revoke store rollback failed: %s', rbErr?.message ?? String(rbErr)); }
+        }
+        throw err;
+      }
     }
-    this.#syncStoreTokenHash(host_id, null);
     const cur = this.live.get(host_id);
     if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
   }
