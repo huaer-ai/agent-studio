@@ -267,8 +267,9 @@ export class AgentRunCoordinator {
         finishRegistration();
       }
 
+      let started;
       try {
-        const started = await resolved.daemon.startAgent({
+        started = await resolved.daemon.startAgent({
           run_id,
           env_id: environment_id,
           backend: normBackend,
@@ -281,24 +282,6 @@ export class AgentRunCoordinator {
           ...(native_session_id ? { native_session_id } : {}),
           ...(env ? { env } : {}),
         });
-        if (started && typeof started === 'object') {
-          const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
-          if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
-            if (typeof started.model === 'string' && started.model) run.model = started.model;
-            if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
-            else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
-            if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
-            if (startSeq > run.model_seq) run.model_seq = startSeq;
-          }
-          if (typeof started.native_session_id === 'string' && started.native_session_id) run.native_session_id = started.native_session_id;
-        }
-        if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
-        const attached = await resolved.daemon.attachAgent(run_id, 0);
-        for (const ev of attached?.events ?? []) run.applyEvent(ev);
-        this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
-          environment_id, session_id, backend: normBackend, model,
-        });
-        return run.view();
       } catch (error) {
         const msg = error?.message ?? String(error);
         const canceled = error?.code === 'run-canceled-during-startup' || msg.includes('run-canceled-during-startup');
@@ -310,8 +293,35 @@ export class AgentRunCoordinator {
         this.store.audit(principal, 'agent.dispatch', run_id, auditState, {
           environment_id, backend: normBackend, code: errCode,
         });
-        throw error instanceof StudioError ? error : new StudioError(errCode, msg);
+        const outErr = canceled
+          ? new StudioError('run-canceled-during-startup', msg)
+          : (error instanceof StudioError ? error : new StudioError(errCode, msg));
+        if (canceled && error instanceof Error) outErr.cause = error;
+        throw outErr;
       }
+
+      if (started && typeof started === 'object') {
+        const startSeq = typeof started.last_seq === 'number' ? started.last_seq : 0;
+        if (startSeq > 0 ? startSeq >= run.model_seq : run.model_seq === 0) {
+          if (typeof started.model === 'string' && started.model) run.model = started.model;
+          if (typeof started.reasoning_effort === 'string') run.reasoning_effort = started.reasoning_effort;
+          else if ((typeof started.unapplied_reasoning_effort === 'string' && started.unapplied_reasoning_effort) || typeof started.backend === 'string') run.reasoning_effort = '';
+          if (typeof started.unapplied_reasoning_effort === 'string') run.unapplied_reasoning_effort = started.unapplied_reasoning_effort;
+          if (startSeq > run.model_seq) run.model_seq = startSeq;
+        }
+        if (typeof started.native_session_id === 'string' && started.native_session_id) run.native_session_id = started.native_session_id;
+      }
+      if (typeof started?.last_seq === 'number') run.last_seq = Math.max(run.last_seq, started.last_seq);
+      try {
+        const attached = await resolved.daemon.attachAgent(run_id, 0);
+        for (const ev of attached?.events ?? []) run.applyEvent(ev);
+      } catch (attachErr) {
+        console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr);
+      }
+      this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
+        environment_id, session_id, backend: normBackend, model,
+      });
+      return run.view();
     })();
     this.inFlightDispatches.set(opKey, inFlight);
     try {

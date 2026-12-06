@@ -3,6 +3,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
+import { DaemonClient } from '../hosts/daemon-client.mjs';
 import { AgentBackend, StudioError } from '../store.mjs';
 
 function makeDeferred() {
@@ -163,4 +164,86 @@ describe('AgentRunCoordinator concurrent op_id dedupe & startup cancel fidelity 
       assert.equal(controlAudit.outcome, 'interrupt');
     });
   }
+
+  it('keeps started run reconnectable when initial attachAgent disconnects and accepts subsequent exited(0) as completed (#4812719521)', async () => {
+    let eventHandler = null;
+    const daemon = {
+      onEvent(fn) { eventHandler = fn; },
+      async startAgent(params) {
+        return { run_id: params.run_id, state: RunState.running, last_seq: 1 };
+      },
+      async attachAgent() {
+        throw new StudioError('daemon-disconnected', 'link dropped during initial attach');
+      },
+    };
+    const audits = [];
+    const coordinator = new AgentRunCoordinator({
+      store: { audit(principal, action, target, outcome, meta) { audits.push({ principal, action, target, outcome, meta }); } },
+      async resolveEnv() { return { daemon, workdir: '/tmp/ws' }; },
+    });
+
+    const view = await coordinator.dispatchAgentRun('owner', {
+      op_id: 'op-attach-drop-1',
+      environment_id: 'env-drop',
+      session_id: 'sess-drop',
+      backend: AgentBackend.codex,
+      prompt: 'long task',
+    });
+
+    // Run started cleanly on daemon; initial attach disconnect must NOT force irreversible failed state!
+    assert.equal(view.state, RunState.running);
+    assert.equal(coordinator.get('owner', view.run_id).state, RunState.running);
+    assert.equal(audits.find(a => a.action === 'agent.dispatch')?.outcome, RunState.running);
+
+    // Subsequent daemon replay / live event with exit_code: 0 transitions cleanly to completed!
+    eventHandler({ run_id: view.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    const afterExit = coordinator.get('owner', view.run_id);
+    assert.equal(afterExit.state, RunState.completed);
+    assert.equal(afterExit.exit_code, 0);
+  });
+
+  it('normalizes real DaemonClient JSON-RPC startup cancellation error to run-canceled-during-startup while preserving cause (#4812719533)', async () => {
+    let deliverLine = null;
+    const client = new DaemonClient({
+      onLine(fn) { deliverLine = fn; },
+      sendLine(line) {
+        const req = JSON.parse(line);
+        if (req.method === 'agent.start') {
+          queueMicrotask(() => deliverLine(JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            error: { code: -32000, message: 'run-canceled-during-startup' },
+          })));
+        }
+      },
+    });
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      async resolveEnv() { return { daemon: client, workdir: '/tmp/ws' }; },
+    });
+
+    let caught = null;
+    try {
+      await coordinator.dispatchAgentRun('owner', {
+        op_id: 'op-real-rpc-cancel',
+        environment_id: 'env-rpc',
+        session_id: 'sess-rpc',
+        backend: AgentBackend.codex,
+        prompt: 'cancel me',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    assert.ok(caught instanceof StudioError, 'must throw StudioError');
+    assert.equal(caught.code, 'run-canceled-during-startup');
+    assert.match(caught.message, /run-canceled-during-startup/);
+    assert.ok(caught.cause instanceof StudioError, 'must preserve underlying DaemonClient StudioError as cause');
+    assert.equal(caught.cause.code, 'daemon-rpc-error');
+
+    const runs = coordinator.list('owner', { environment_id: 'env-rpc' });
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].state, RunState.interrupted);
+    client.close();
+  });
 });
