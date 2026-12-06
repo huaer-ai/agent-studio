@@ -54,6 +54,50 @@ function running(state) {
 const MIN_STUDIO_SCHEMA_VERSION=10;
 const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
 
+function parseProfileContentJson(raw,descriptor) {
+  if(typeof raw!=='string' || raw.trim().length===0) fail('backup-corrupt',`${descriptor} has empty content_json`);
+  let parsed;
+  try {parsed=JSON.parse(raw);}
+  catch(error) {fail('backup-corrupt',`${descriptor} has invalid content_json: ${error.message}`);}
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
+    fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
+  }
+  return parsed;
+}
+
+/** Validate profile content_json actually read by ProfileService across both schema 13 and schema >=14 / migrated DBs. */
+function validateProfileContents(db,version,present,label='the snapshot') {
+  if(!present.has('environment_profiles')) return;
+  const hasProfileVersions=present.has('environment_profile_versions');
+  if(version===13 && !hasProfileVersions) {
+    fail('backup-corrupt',`${label} schema-13 database is missing environment_profile_versions`);
+  }
+  if(hasProfileVersions) {
+    const activeProfiles=db.prepare(`
+      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json
+      FROM environment_profiles p
+      LEFT JOIN environment_profile_versions v
+        ON v.profile_id = p.profile_id AND v.version = p.version
+      WHERE p.state != 'removed'
+    `).all();
+    for(const row of activeProfiles) {
+      if(!row.version_present) {
+        fail('backup-corrupt',`${label} profile ${row.profile_id} points to missing version ${row.version}`);
+      }
+      parseProfileContentJson(row.content_json,`${label} profile ${row.profile_id}@v${row.version}`);
+    }
+    return;
+  }
+  if(version>=14) {
+    const cols=new Set(db.prepare('PRAGMA table_info(environment_profiles)').all().map(col=>col.name));
+    if(!cols.has('content_json')) fail('backup-corrupt',`${label} environment_profiles table is missing content_json`);
+    const activeProfiles=db.prepare("SELECT profile_id, content_json FROM environment_profiles WHERE state != 'removed'").all();
+    for(const row of activeProfiles) {
+      parseProfileContentJson(row.content_json,`${label} profile ${row.profile_id}`);
+    }
+  }
+}
+
 /** Verify an existing snapshot is a genuine Agent Studio database before Store initialization/migration runs. */
 function validateStudioSnapshotSchema(db,version) {
   if(!Number.isInteger(version) || version<MIN_STUDIO_SCHEMA_VERSION) {
@@ -72,31 +116,7 @@ function validateStudioSnapshotSchema(db,version) {
   if(typeof principal!=='string' || principal.trim().length===0) {
     fail('backup-corrupt','the snapshot is missing a valid Agent Studio principal_id');
   }
-  const hasProfileVersions=present.has('environment_profile_versions');
-  if(version===13 && !hasProfileVersions) {
-    fail('backup-corrupt','the schema-13 snapshot is missing environment_profile_versions');
-  }
-  if(hasProfileVersions && present.has('environment_profiles')) {
-    const activeProfiles=db.prepare(`
-      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json
-      FROM environment_profiles p
-      LEFT JOIN environment_profile_versions v
-        ON v.profile_id = p.profile_id AND v.version = p.version
-      WHERE p.state != 'removed'
-    `).all();
-    for(const row of activeProfiles) {
-      if(!row.version_present || typeof row.content_json!=='string' || row.content_json.trim().length===0) {
-        fail('backup-corrupt',`the snapshot profile ${row.profile_id} points to missing version ${row.version}`);
-      }
-      try {
-        const parsed=JSON.parse(row.content_json);
-        if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) fail('backup-corrupt',`profile ${row.profile_id}@v${row.version} content_json must be a JSON object`);
-      } catch(error) {
-        if(error instanceof StateError) throw error;
-        fail('backup-corrupt',`profile ${row.profile_id}@v${row.version} has invalid content_json: ${error.message}`);
-      }
-    }
-  }
+  validateProfileContents(db,version,present,'the snapshot');
 }
 
 /** Verify PRAGMA foreign_key_check finds zero dangling foreign-key references. */
@@ -214,6 +234,8 @@ function probeStoreOpenable(snapshot) {
     chmodSync(probeDb,0o600);
     probe=new Store(probeDir);
     checkForeignKeys(probe.db,'the migrated snapshot');
+    const migratedTables=new Set(probe.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+    validateProfileContents(probe.db,CURRENT_SCHEMA_VERSION,migratedTables,'the migrated snapshot');
     const rows=counts(probe.db);
     const workspaces=probe.db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
     return {rows,workspaces};
