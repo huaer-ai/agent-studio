@@ -74,7 +74,18 @@ function validateStudioSnapshotSchema(db,version) {
   }
 }
 
-/** Validate daemon-tokens.json against DaemonHub's host_id -> 64-hex SHA-256 mapping format. */
+/** Verify PRAGMA foreign_key_check finds zero dangling foreign-key references. */
+function checkForeignKeys(db,label='the snapshot') {
+  let violations;
+  try {violations=db.prepare('PRAGMA foreign_key_check').all();}
+  catch(error) {fail('backup-corrupt',`${label} failed foreign key check: ${error.message}`);}
+  if(violations.length>0) {
+    const tables=[...new Set(violations.map(v=>v.table))].join(', ');
+    fail('backup-corrupt',`${label} has ${violations.length} foreign key violation(s) in: ${tables}`);
+  }
+}
+
+/** Validate daemon-tokens.json against DaemonHub's host_id -> 64-hex SHA-256 mapping format and return the map. */
 function validateDaemonTokensFile(tokenPath) {
   let parsed;
   try {parsed=JSON.parse(readFileSync(tokenPath,'utf8'));}
@@ -82,11 +93,31 @@ function validateDaemonTokensFile(tokenPath) {
   if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
     fail('backup-corrupt',`${DAEMON_TOKENS} must be a JSON object mapping host_id to a 64-char SHA-256 hex digest`);
   }
+  const map=new Map();
   for(const [hostId,hash] of Object.entries(parsed)) {
     if(typeof hostId!=='string' || hostId.length===0 || typeof hash!=='string' || !TOKEN_HASH_RE.test(hash)) {
       fail('backup-corrupt',`${DAEMON_TOKENS} contains an invalid entry for host "${hostId}"`);
     }
+    map.set(hostId,hash);
   }
+  return map;
+}
+
+/** Verify every non-removed reverse-WS host has a valid token entry in daemon-tokens.json; pure SSH hosts do not require one. */
+function validateReverseHostTokens(db,tokenMap) {
+  const hasHosts=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosts'").get();
+  if(!hasHosts) return;
+  const required=[];
+  for(const row of db.prepare("SELECT host_id, transport, tools_json FROM hosts WHERE state != 'removed'").all()) {
+    let tools={};
+    try {tools=JSON.parse(row.tools_json ?? '{}') ?? {};}
+    catch(error) {fail('backup-corrupt',`host ${row.host_id} has invalid tools_json: ${error.message}`);}
+    if(row.transport==='daemon' || tools.reverse_ws===true) required.push(row.host_id);
+  }
+  if(required.length===0) return;
+  if(!tokenMap) fail('backup-corrupt',`${DAEMON_TOKENS} is missing but reverse-ws host(s) require daemon tokens: ${required.join(', ')}`);
+  const missing=required.filter(id=>!tokenMap.has(id));
+  if(missing.length>0) fail('backup-corrupt',`${DAEMON_TOKENS} is missing token mapping(s) for reverse-ws host(s): ${missing.join(', ')}`);
 }
 
 /**
@@ -126,15 +157,18 @@ export function backupState({state,out,clock=()=>new Date()}) {
     catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
     validateStudioSnapshotSchema(snapshot,version);
+    checkForeignKeys(snapshot);
     let daemonTokensSha;
+    let tokenMap=null;
     const srcTokens=join(state,DAEMON_TOKENS);
     if(existsSync(srcTokens)) {
       const dstTokens=join(out,DAEMON_TOKENS);
       copyFileSync(srcTokens,dstTokens);
       chmodSync(dstTokens,0o600);
-      validateDaemonTokensFile(dstTokens);
+      tokenMap=validateDaemonTokensFile(dstTokens);
       daemonTokensSha=sha256(dstTokens);
     }
+    validateReverseHostTokens(snapshot,tokenMap);
     manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:version,
       database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
@@ -154,10 +188,12 @@ function probeStoreOpenable(snapshot) {
     copyFileSync(snapshot,probeDb);
     chmodSync(probeDb,0o600);
     probe=new Store(probeDir);
+    checkForeignKeys(probe.db,'the migrated snapshot');
     const rows=counts(probe.db);
     const workspaces=probe.db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
     return {rows,workspaces};
   } catch(error) {
+    if(error instanceof StateError) throw error;
     const err=new StateError('backup-corrupt',`the snapshot cannot be opened or migrated: ${error.message}`);
     err.cause=error;
     throw err;
@@ -179,11 +215,12 @@ export function verifyBackup(from) {
   if(!existsSync(snapshot)) fail('no-snapshot',`${DATABASE} is missing from the backup`);
   if(sha256(snapshot)!==manifest.sha256) fail('backup-tampered',`${DATABASE} does not match the checksum in the manifest`);
   if(manifest.daemon_tokens && !manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} is missing its checksum in the manifest`);
+  let tokenMap=null;
   if(manifest.daemon_tokens_sha256) {
     const tokenSnap=join(from,DAEMON_TOKENS);
     if(!existsSync(tokenSnap)) fail('no-snapshot',`${DAEMON_TOKENS} is missing from the backup`);
     if(sha256(tokenSnap)!==manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} does not match the checksum in the manifest`);
-    validateDaemonTokensFile(tokenSnap);
+    tokenMap=validateDaemonTokensFile(tokenSnap);
   }
   const db=open(snapshot,{readOnly:true});
   try {
@@ -195,6 +232,8 @@ export function verifyBackup(from) {
     if(version!==manifest.schema_version) fail('backup-tampered','the schema version in the manifest does not match the snapshot');
     if(version>CURRENT_SCHEMA_VERSION) fail('newer-database',`this backup has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}: restore it with the version that made it, or a newer one`);
     validateStudioSnapshotSchema(db,version);
+    checkForeignKeys(db);
+    validateReverseHostTokens(db,tokenMap);
   } finally {db.close();}
   const {rows,workspaces}=probeStoreOpenable(snapshot);
   return {manifest,rows,workspaces};

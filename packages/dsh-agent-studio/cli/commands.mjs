@@ -207,13 +207,13 @@ export const COMMANDS={
         text:o.text,eof:o.eof===true?true:undefined,approval_id:o['approval-id'],decision:o.decision,reason:o.reason,force:o.force===true?true:undefined,
       }));
     }},
-  'session switch-model':{usage:'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT]',
-    spec:{values:['backend','model','effort']},
+  'session switch-model':{usage:'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT] [--expected-run-id RUN_ID]',
+    spec:{values:['backend','model','effort','expected-run-id']},
     run:(args,io)=>{
-      exact(args,1,'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT]');
+      exact(args,1,'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT] [--expected-run-id RUN_ID]');
       const o=args.options;
       if(!o.backend || !o.model) throw new UsageError('--backend and --model are required');
-      return io.call('session.switch_model',present({session_id:args.positional[0],backend:o.backend,model:o.model,reasoning_effort:o.effort}));
+      return io.call('session.switch_model',present({session_id:args.positional[0],backend:o.backend,model:o.model,reasoning_effort:o.effort,expected_run_id:o['expected-run-id']}));
     }},
 
   // Any method of the RPC, for what has no command of its own.

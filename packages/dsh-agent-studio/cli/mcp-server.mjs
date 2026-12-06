@@ -72,7 +72,7 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
   {name:'agent_get',mode:'orchestrator',method:'agent.get',description:'Get one managed AgentRun summary.',
     schema:object({run_id:id},['run_id'])},
   {name:'session_switch_model',mode:'orchestrator',method:'session.switch_model',description:'Switch model or reasoning effort within the same backend live, or report fork_required for cross-backend switch.',
-    schema:object({session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64}},['session_id','backend','model'])},
+    schema:object({session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},expected_run_id:id},['session_id','backend','model'])},
 ]);
 
 const ANNOTATIONS={

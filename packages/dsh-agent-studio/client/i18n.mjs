@@ -28,9 +28,13 @@ export const TEXT = {
           ? `Switch confirmation timed out (${res.requested_model}); current model still reported as ${res.current_model || 'unknown'}.`
           : res.mode === 'configured'
             ? `Saved default model for next turn: ${res.model}.`
-            : res.unapplied_reasoning_effort
-              ? `Switched model to ${res.model}; reasoning effort "${res.unapplied_reasoning_effort}" was not applied.`
-              : `Switched live to ${res.model}${res.reasoning_effort ? ` (${res.reasoning_effort})` : ''}.`,
+            : res.mode === 'superseded'
+              ? `Switch superseded (${res.reason ?? 'newer_request'}): ${res.model} was neither applied nor saved.`
+              : res.mode === 'switched'
+                ? (res.unapplied_reasoning_effort
+                  ? `Switched model to ${res.model}; reasoning effort "${res.unapplied_reasoning_effort}" was not applied.`
+                  : `Switched live to ${res.model}${res.reasoning_effort ? ` (${res.reasoning_effort})` : ''}.`)
+                : `Model switch returned status "${res.mode || 'unknown'}" for ${res.model || 'model'} (not applied live).`,
     pendingApproval: id => `Waiting approval: ${id}`, seqLabel: n => `seq #${n}`,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
@@ -91,6 +95,9 @@ export const TEXT = {
       'credential-missing': 'A required credential is missing in central dsh; set it in Profiles.',
       'environment-result-unknown': 'Daemon disconnected mid-operation; run Reconcile once the host reconnects.',
       'run-target-mismatch': 'Another newer active run now owns this session; refresh and switch the current session target instead.',
+      'model-switch-superseded': 'A newer model switch request superseded this one; no change was applied.',
+      'invalid-model': 'That model identifier is invalid for the selected provider route.',
+      'unknown-model-provider': 'That model provider route is not configured in the host profile.',
     },
     sumHosts: (ready, total) => `${ready} of ${total} hosts ready`, sumWorkspaces: (connected, total) => `${connected} of ${total} workspaces connected`,
     sumAttention: count => `${count} need${count === 1 ? 's' : ''} attention`,
@@ -145,9 +152,13 @@ export const TEXT = {
           ? `模型切换确认超时（目标 ${res.requested_model}）；当前仍显示 ${res.current_model || '未知'}。`
           : res.mode === 'configured'
             ? `已保存下一轮默认模型：${res.model}。`
-            : res.unapplied_reasoning_effort
-              ? `已切换模型为 ${res.model}，但推理档位“${res.unapplied_reasoning_effort}”未被后端应用。`
-              : `已实时切换至 ${res.model}${res.reasoning_effort ? `（${res.reasoning_effort}）` : ''}。`,
+            : res.mode === 'superseded'
+              ? `切换已被更新请求覆盖（${res.reason ?? 'newer_request'}）：未应用也未保存 ${res.model}。`
+              : res.mode === 'switched'
+                ? (res.unapplied_reasoning_effort
+                  ? `已切换模型为 ${res.model}，但推理档位“${res.unapplied_reasoning_effort}”未被后端应用。`
+                  : `已实时切换至 ${res.model}${res.reasoning_effort ? `（${res.reasoning_effort}）` : ''}。`)
+                : `模型 ${res.model || ''} 切换状态“${res.mode || 'unknown'}”（未确认实时切换）。`,
     pendingApproval: id => `等待审批：${id}`, seqLabel: n => `序号 #${n}`,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
@@ -208,6 +219,9 @@ export const TEXT = {
       'credential-missing': '中央 dsh 凭据库缺少必需密钥，请在“档案”页签配置。',
       'environment-result-unknown': '操作途中与守护进程断连，请在主机恢复后点击“对账恢复”。',
       'run-target-mismatch': '该会话已由更新的活动运行接管，请刷新后在当前目标运行卡片上切换模型。',
+      'model-switch-superseded': '该切模请求已被更新的请求覆盖，未做任何更改。',
+      'invalid-model': '所选 Provider 路由下的模型标识无效。',
+      'unknown-model-provider': '主机档案中未配置该模型 Provider 路由。',
     },
     sumHosts: (ready, total) => `${total} 台主机，${ready} 台就绪`, sumWorkspaces: (connected, total) => `${total} 个工作区，${connected} 个已连接`,
     sumAttention: count => `${count} 项需要处理`,

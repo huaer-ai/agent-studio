@@ -32,29 +32,38 @@ export function validateBackendModel(profileContent, backend, model) {
     }
   }
 
-  // If the caller names a model as "provider/model" or matches a provider's declared models list, verify protocol compatibility.
-  if (typeof model === 'string' && model.includes('/')) {
-    const [route] = model.split('/', 1);
-    const prov = providers[route];
-    if (prov) {
-      requireThat(
-        allowedProtocols.includes(prov.api),
-        'incompatible-backend-protocol',
-        `backend ${norm} cannot use provider ${route} (${prov.api})`,
-      );
-    }
+  if (typeof model !== 'string' || model.trim().length === 0) return;
+  const rawModel = model.trim();
+  const slash = rawModel.indexOf('/');
+  const hasRoutePrefix = slash > 0;
+  const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
+  const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
+
+  // Mirror Go runner/model_route.go selectModelRoute:
+  // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
+  if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
+    requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
+    const prov = providers[routePrefix];
+    requireThat(allowedProtocols.includes(prov.api), 'incompatible-backend-protocol', `backend ${norm} cannot use provider ${routePrefix} (${prov.api})`);
+    return;
   }
-  for (const [route, prov] of Object.entries(providers)) {
-    const listed = Array.isArray(prov.models)
-      ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
-      : [];
-    if (listed.includes(model)) {
-      requireThat(
-        allowedProtocols.includes(prov.api),
-        'incompatible-backend-protocol',
-        `model ${model} belongs to provider ${route} (${prov.api}), incompatible with ${norm}`,
-      );
-    }
+
+  // 2) Declared model IDs (including upstream IDs containing "/", e.g. "org/model-v2").
+  let matchedIncompatible = null;
+  for (const route of Object.keys(providers).sort()) {
+    const prov = providers[route];
+    const listed = Array.isArray(prov.models) ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean) : [];
+    if (!listed.includes(rawModel)) continue;
+    if (allowedProtocols.includes(prov.api)) return;
+    if (!matchedIncompatible) matchedIncompatible = { route, api: prov.api };
+  }
+  if (matchedIncompatible) {
+    requireThat(false, 'incompatible-backend-protocol', `model ${rawModel} belongs to provider ${matchedIncompatible.route} (${matchedIncompatible.api}), incompatible with ${norm}`);
+  }
+
+  // 3) Unknown "route/..." prefix that is not a declared upstream model ID.
+  if (hasRoutePrefix) {
+    requireThat(false, 'unknown-model-provider', `unknown model provider route "${routePrefix}"`);
   }
 }
 

@@ -5,6 +5,7 @@ import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
+import { extractToolResultText, latestPromptText, normalizeModelMetadata, summarizePayload, toolResultStatus } from './dsh-llm-bridge-format.mjs';
 
 const PROVIDER_TO_BACKEND = Object.freeze({
   'studio:claude-code': AgentBackend.claudeCode,
@@ -19,94 +20,6 @@ const PROVIDER_LABELS = Object.freeze({
   'studio:agy': 'Agy (Remote Sandbox)',
   'studio:opencode': 'OpenCode 2.0 (Remote Sandbox)',
 });
-
-function latestPromptText(messages = []) {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg?.role !== 'user') continue;
-    if (typeof msg.content === 'string') return msg.content;
-    if (Array.isArray(msg.content)) {
-      const parts = msg.content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text);
-      if (parts.length > 0) return parts.join('\n');
-    }
-  }
-  return '';
-}
-
-function normalizeModelMetadata(provider, item) {
-  const out = { provider, id: item.id, name: item.name || item.id };
-  if (Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
-    out.context = { contextWindow: item.contextWindow };
-  }
-  if (Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.length > 0) {
-    const seen = new Set();
-    const efforts = [];
-    for (const raw of item.reasoningEfforts) {
-      const id = typeof raw === 'string' ? raw : raw?.id;
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      efforts.push({ id, name: typeof raw === 'object' && raw?.name ? raw.name : id });
-    }
-    if (efforts.length > 0) out.reasoning = { efforts };
-  }
-  return out;
-}
-
-function summarizePayload(value, maxLen = 400) {
-  let text;
-  if (typeof value === 'string') {
-    text = value;
-  } else {
-    try {
-      text = JSON.stringify(value ?? {});
-    } catch (err) {
-      text = `[unserializable: ${err?.message ?? 'error'}]`;
-    }
-  }
-  const compact = String(text ?? '').replace(/\s+/g, ' ').trim();
-  return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
-}
-
-const FAILED_TOOL_STATUSES = new Set(['failed', 'error', 'denied', 'cancelled', 'canceled', 'aborted', 'timed_out', 'timeout']);
-
-function toolResultStatus(data) {
-  if (!data || typeof data !== 'object') return 'ok';
-  if (data.is_error === true) return 'error';
-  if (typeof data.status === 'string') {
-    const norm = data.status.trim().toLowerCase();
-    if (FAILED_TOOL_STATUSES.has(norm)) return norm;
-  }
-  if (data.error) return 'error';
-  if (typeof data.exit_code === 'number' && data.exit_code !== 0) return `exit=${data.exit_code}`;
-  return 'ok';
-}
-
-function extractToolResultText(data) {
-  if (!data || typeof data !== 'object') return summarizePayload(data);
-  if (data.error) {
-    if (typeof data.error === 'string') return summarizePayload(data.error);
-    if (typeof data.error === 'object') {
-      const msg = data.error.message ?? data.error.error;
-      if (typeof msg === 'string' && msg) return summarizePayload(msg);
-      return summarizePayload(data.error);
-    }
-  }
-  const contentBlocks = Array.isArray(data.content)
-    ? data.content
-    : (Array.isArray(data.result?.content) ? data.result.content : null);
-  if (contentBlocks) {
-    const parts = contentBlocks
-      .map(part => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : summarizePayload(part, 200))))
-      .filter(Boolean);
-    if (parts.length > 0) return summarizePayload(parts.join(' '));
-  }
-  for (const key of ['content', 'aggregated_output', 'output', 'result', 'text']) {
-    if (data[key] !== undefined && data[key] !== null && data[key] !== '') {
-      return summarizePayload(data[key]);
-    }
-  }
-  return summarizePayload(data);
-}
 
 /**
  * Full @deepseek-ai/dsh-llm LlmAdapter implementation:
@@ -126,6 +39,7 @@ export class DshLlmBridgeAdapter {
     this.sessionDefaults = sessionDefaults;
     this.nativeSessions = new Map();
     this.lastBackendBySession = new Map();
+    this.pendingReceiptOps = new Map();
   }
 
   providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
@@ -242,10 +156,18 @@ export class DshLlmBridgeAdapter {
     const onAbortDuringDispatch = () => { if (thisRunId) triggerInterruptBg(thisRunId); };
     options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
 
+    const prevPending = this.pendingReceiptOps.get(sessionKey);
+    const reusePending = prevPending
+      && prevPending.environment_id === envTarget.environment_id
+      && prevPending.prompt === prompt
+      && prevPending.model === effectiveModel
+      && prevPending.reasoning_effort === effectiveEffort;
+    const dispatchOpId = options.op_id ?? (reusePending ? prevPending.op_id : `turn:${sessionId}:${randomUUID()}`);
+
     let run;
     try {
       run = await this.coordinator.dispatchAgentRun(this.principal, {
-        op_id: `turn:${sessionId}:${randomUUID()}`,
+        op_id: dispatchOpId,
         environment_id: envTarget.environment_id,
         session_id: sessionId,
         backend,
@@ -256,6 +178,7 @@ export class DshLlmBridgeAdapter {
         ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
         ...(envTarget.argv ? { argv: envTarget.argv } : {}),
       });
+      if (this.pendingReceiptOps.get(sessionKey)?.op_id === dispatchOpId) this.pendingReceiptOps.delete(sessionKey);
     } catch (err) {
       if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
         interruptConfirmed = true;
@@ -263,7 +186,14 @@ export class DshLlmBridgeAdapter {
         yield abortedFinish();
         return;
       }
-      if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
+      if (err?.code === 'dispatch-receipt-persist-failed' && err.remote_started === true && (err.run_id || thisRunId)) {
+        const targetId = err.run_id ?? thisRunId;
+        this.pendingReceiptOps.set(sessionKey, {
+          op_id: dispatchOpId, run_id: targetId, environment_id: envTarget.environment_id,
+          prompt, model: effectiveModel, reasoning_effort: effectiveEffort,
+        });
+        run = { run_id: targetId };
+      } else if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
         const targetId = thisRunId ?? err.run_id;
         const term = await resolveAbortedTerminalFinish(targetId);
         if (term) { yield term; return; }
@@ -278,31 +208,20 @@ export class DshLlmBridgeAdapter {
 
     if (options.signal?.aborted && confirmedCancelState !== RunState.completed) {
       const term = await resolveAbortedTerminalFinish(run.run_id);
-      if (term) { yield term; return; }
+      if (term) {
+        if (this.pendingReceiptOps.get(sessionKey)?.run_id === run.run_id) this.pendingReceiptOps.delete(sessionKey);
+        yield term;
+        return;
+      }
     }
 
     const queue = [];
-    let wake = null, finished = false;
+    let wake = null, finished = false, replayedDone = false, contiguousSeq = 0;
+    const seenSeqs = new Set();
+    let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
+    const observedTools = new Map();
     const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
     const finishStream = chunk => { if (!finished) { finished = true; queue.push(chunk); wakeConsumer(); } };
-    const onAbort = () => {
-      confirmInterrupt(run.run_id).then(
-        () => {
-          if (confirmedCancelState === RunState.completed) return;
-          finishStream(confirmedCancelState === RunState.failed
-            ? { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: confirmedCancelError || 'agent exited (failed)' } } }
-            : abortedFinish());
-        },
-        err => finishStream(abortUnconfirmedFinish(err)),
-      );
-    };
-    if (!options.signal?.aborted) options.signal?.addEventListener('abort', onAbort, { once: true });
-    let contiguousSeq = 0;
-    const seenSeqs = new Set();
-    let nextBlockIndex = 0;
-    let openTextIndex = null;
-    let lastErrorMessage = '';
-    const observedTools = new Map();
 
     const emitText = text => {
       if (!text) return;
@@ -372,11 +291,44 @@ export class DshLlmBridgeAdapter {
         finished = true;
         queue.push(finishChunk(ev.data?.state, ev.data?.exit_code));
       }
-      if (wake) { const resolve = wake; wake = null; resolve(); }
+      wakeConsumer();
     };
 
+    const replayCompletedAfterAbort = async () => {
+      if (finished || !replayedDone) return;
+      try {
+        const tail = await this.coordinator.controlAgentRun(this.principal, {
+          op_id: `attach-completed:${run.run_id}:${contiguousSeq}`,
+          run_id: run.run_id,
+          command: 'attach',
+          last_seq: contiguousSeq,
+        });
+        if (finished) return;
+        if (tail?.run?.native_session_id) this.nativeSessions.set(sessionKey, tail.run.native_session_id);
+        const ordered = [...(tail?.events ?? [])].sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
+        for (const ev of ordered) ingestEvent(ev);
+        if (!finished && tail?.run?.state && tail.run.state !== RunState.running) {
+          finishStream(finishChunk(tail.run.state, tail.run.exit_code));
+        }
+      } catch (replayErr) {
+        console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
+        finishStream(finishChunk(RunState.completed, 0));
+      }
+    };
+    const onAbort = () => {
+      confirmInterrupt(run.run_id).then(
+        () => {
+          if (confirmedCancelState === RunState.completed) { void replayCompletedAfterAbort(); return; }
+          finishStream(confirmedCancelState === RunState.failed
+            ? { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: confirmedCancelError || 'agent exited (failed)' } } }
+            : abortedFinish());
+        },
+        err => finishStream(abortUnconfirmedFinish(err)),
+      );
+    };
+    if (!options.signal?.aborted) options.signal?.addEventListener('abort', onAbort, { once: true });
+
     const liveBuffer = [];
-    let replayedDone = false;
     const unsub = this.coordinator.subscribe(run.run_id, ev => {
       if (!replayedDone) liveBuffer.push(ev);
       else ingestEvent(ev);
@@ -412,8 +364,9 @@ export class DshLlmBridgeAdapter {
       for (const ev of merged) ingestEvent(ev);
 
       if (!finished && replayed.run.state !== RunState.running) {
-        finished = true;
-        queue.push(finishChunk(replayed.run.state, replayed.run.exit_code));
+        finishStream(finishChunk(replayed.run.state, replayed.run.exit_code));
+      } else if (!finished && interruptConfirmed && confirmedCancelState === RunState.completed) {
+        await replayCompletedAfterAbort();
       }
 
       while (true) {
@@ -428,6 +381,9 @@ export class DshLlmBridgeAdapter {
     } finally {
       unsub();
       options.signal?.removeEventListener('abort', onAbort);
+      if (finished && this.pendingReceiptOps.get(sessionKey)?.run_id === run.run_id) {
+        this.pendingReceiptOps.delete(sessionKey);
+      }
     }
   }
 }
