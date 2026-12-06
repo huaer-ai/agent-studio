@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
 
 func (r *ManagedProcess) ingestLine(stream, line string) {
@@ -57,14 +58,23 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 	return sid, changed
 }
 
-func (r *ManagedProcess) recordPendingApproval(aid string) {
+// emitApprovalRequest records a newly discovered approval_id and appends approval_request once;
+// duplicate announcements for already-pending or already-decided IDs never reset state or reopen UI cards.
+func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any) {
 	if aid == "" {
+		r.buf.Append("approval_request", payload)
 		return
 	}
 	r.mu.Lock()
+	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" {
+		r.mu.Unlock()
+		return
+	}
 	r.approvals[aid] = "pending"
 	r.pendingApprovalID = aid
+	ev, subs := r.buf.AppendOnly("approval_request", payload)
 	r.mu.Unlock()
+	ringbuf.Notify(ev, subs)
 }
 
 func (r *ManagedProcess) ingestStructured(obj map[string]any) {
@@ -81,9 +91,9 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	// 1. Explicit studio envelope protocol (used by shims, fixtures, and custom wrappers).
 	if kind, ok := obj["event"].(string); ok && kind != "" {
 		if kind == "approval_request" {
-			if aid, ok := obj["approval_id"].(string); ok {
-				r.recordPendingApproval(aid)
-			}
+			aid, _ := obj["approval_id"].(string)
+			r.emitApprovalRequest(aid, obj)
+			return
 		}
 		r.buf.Append(kind, obj)
 		return
@@ -104,12 +114,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		if aid == "" {
 			aid, _ = obj["approval_id"].(string)
 		}
-		r.recordPendingApproval(aid)
-		r.buf.Append("approval_request", map[string]any{
-			"approval_id": aid,
-			"request":     obj["request"],
-			"raw":         obj,
-		})
+		r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "request": obj["request"], "raw": obj})
 		return
 
 	case "content_block_delta":
@@ -211,8 +216,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			}
 		case "approval_request":
 			aid, _ := item["id"].(string)
-			r.recordPendingApproval(aid)
-			r.buf.Append("approval_request", map[string]any{"approval_id": aid, "item": item})
+			r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "item": item})
 		}
 		return
 
@@ -246,8 +250,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		if aid == "" {
 			aid, _ = obj["id"].(string)
 		}
-		r.recordPendingApproval(aid)
-		r.buf.Append("approval_request", map[string]any{"approval_id": aid, "raw": obj})
+		r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "raw": obj})
 		return
 	}
 

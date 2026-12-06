@@ -242,4 +242,76 @@ describe('DaemonClient attachActiveRuns reconnect replay forwarding (review #620
     assert.deepEqual(delivered, [[1, 'started'], [2, 'assistant_delta'], [3, 'exited']]);
     client.client.close();
   });
+
+  it('preserves contiguous cursor across attach timeout on an open connection: holds live exited(3) until gap seq=2 is replayed (#4815239966)', async () => {
+    const delivered = [];
+    let attempt = 0;
+    const client = makeMockDaemonClient({
+      'agent.attach': async (params, push) => {
+        attempt += 1;
+        if (attempt === 1) {
+          // Live delta(2) arrives during attach #1, then attach #1 stalls until client-side timeout (connection stays OPEN!).
+          push({ jsonrpc: '2.0', method: 'agent.event', params: { run_id: params.run_id, seq: 2, kind: 'assistant_delta', data: { delta: 'buffered-text' } } });
+          return new Promise(() => {});
+        }
+        assert.equal(params.last_seq, 1, 'retry attach must still start from contiguous cursor 1');
+        return {
+          run_id: params.run_id, state: RunState.completed, last_seq: 3, truncated: false,
+          events: [
+            { run_id: params.run_id, seq: 2, kind: 'assistant_delta', data: { delta: 'buffered-text' } },
+            { run_id: params.run_id, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    });
+    client.client.onEvent(ev => delivered.push([ev.seq, ev.kind]));
+    client.pushNotification('agent.event', { run_id: 'run-to', seq: 1, kind: 'started', data: { model: 'm' } });
+    assert.deepEqual(delivered, [[1, 'started']]);
+
+    await assert.rejects(
+      () => client.client.attachAndReplay('run-to', 1, { timeoutMs: 25 }),
+      err => err.code === 'daemon-timeout',
+    );
+    assert.equal(client.client.closed, false, 'connection remains open after attach timeout');
+    assert.deepEqual(delivered, [[1, 'started']]);
+
+    // Live exited(3) arrives on the open connection while seq=2 has not been delivered -> MUST be held, NOT delivered!
+    client.pushNotification('agent.event', { run_id: 'run-to', seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+    assert.deepEqual(delivered, [[1, 'started']], 'must NOT deliver exited(3) across missing gap seq=2');
+    assert.equal(client.client.lastSeqOf('run-to'), 1, 'must NOT advance cursor past missing gap seq=2');
+
+    // Second attach succeeds from cursor=1 -> delivers [2, 3] in exact order!
+    await client.client.attachAndReplay('run-to', 1);
+    assert.deepEqual(delivered, [[1, 'started'], [2, 'assistant_delta'], [3, 'exited']]);
+    assert.equal(client.client.lastSeqOf('run-to'), 3);
+    client.client.close();
+  });
+
+  it('computes caller truncated independently from widened shared replay cursor (#4815239974)', async () => {
+    const delivered = [];
+    const ringTail = Array.from({ length: 2048 }, (_, i) => ({
+      run_id: 'run-trunc-caller', seq: i + 3, kind: 'stdout', data: { text: `l-${i + 3}` },
+    }));
+    const client = makeMockDaemonClient({
+      'agent.attach': async params => {
+        const filtered = ringTail.filter(e => e.seq > params.last_seq);
+        return {
+          run_id: params.run_id, state: RunState.running, last_seq: 2050,
+          truncated: params.last_seq < 2,
+          events: filtered,
+        };
+      },
+    });
+    client.client.onEvent(ev => delivered.push(ev.seq));
+    client.pushNotification('agent.event', { run_id: 'run-trunc-caller', seq: 1, kind: 'started', data: {} });
+
+    // Shared cursor=1, caller requests >2049 while ring holds [3..2050]:
+    // wire widens to 1 (truncated=true for shared replay), but caller receives complete [2050] with truncated=false!
+    const res = await client.client.attachAndReplay('run-trunc-caller', 2049);
+    assert.deepEqual(res.events.map(e => e.seq), [2050]);
+    assert.equal(res.truncated, false, 'caller requesting >2049 missed zero seqs and must NOT see truncated=true');
+    assert.equal(delivered.at(-1), 2050);
+    assert.equal(delivered[1], 3);
+    client.client.close();
+  });
 });
