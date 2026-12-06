@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
+import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -18,8 +19,8 @@ function cliPaths(value) {
 }
 
 export function createRpcDispatcher({
-  ctx, store, hosts, workspaces, profiles, git, transfers,
-  daemons, daemonHub, bootstrap, coordinator, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  ctx, store, hosts, workspaces, router, profiles, git, transfers,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
   const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
@@ -36,13 +37,18 @@ export function createRpcDispatcher({
     }
   }
 
-  async function profileForSession(principal, session_id) {
-    const active = coordinator.activeForSession(principal, session_id);
-    if (!active) return undefined;
-    const ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === active.environment_id);
+  async function profileForSession(principal, session_id, targetRun = coordinator.activeForSession(principal, session_id)) {
+    let ws;
+    if (targetRun) {
+      ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === targetRun.environment_id);
+    } else if (ctx?.sessions && router) {
+      const live = ctx.sessions.get(session_id);
+      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+      const hit = cwd ? router.locate(cwd) : undefined;
+      if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
+    }
     if (!ws) return undefined;
-    const pid = profiles.assigned(ws.host_id);
-    return pid ? profiles.get(principal, pid).content : undefined;
+    return profiles.assignedForExecution(principal, ws.host_id)?.content;
   }
 
   return async function dispatch(method, input, signal, principal) {
@@ -96,13 +102,18 @@ export function createRpcDispatcher({
         return res;
       }
       case 'host.refresh': {
-        fields(input, ['host_id', 'node', 'install_root', 'source', 'executables'], ['host_id']);
+        fields(input, ['host_id', 'node', 'install_root', 'source', 'executables', 'profile_id'], ['host_id']);
         const hostId = text(input.host_id, 'host_id');
         // A Reverse-WS host dials in by itself: keep its live link; only SSH-transport hosts are re-dialed.
         if (hosts.get(principal, hostId).transport !== 'daemon') daemons?.disconnectHost(hostId);
         const refreshed = await hosts.refresh(principal, hostId, { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
         await autoStartHostDaemon(principal, refreshed);
-        if (profiles.assigned(hostId)) await syncBoundHosts([hostId], { reconnect: false });
+        if (input.profile_id !== undefined) {
+          await profiles.assign(principal, hostId, input.profile_id === null ? null : text(input.profile_id, 'profile_id'));
+          await syncBoundHosts([hostId], { reconnect: true });
+        } else if (profiles.assigned(hostId)) {
+          await syncBoundHosts([hostId], { reconnect: false });
+        }
         return withProfile(hosts.get(principal, hostId));
       }
       case 'host.browse':
@@ -181,8 +192,8 @@ export function createRpcDispatcher({
           ...(input.image !== undefined ? { image: text(input.image, 'image', 500) } : {}),
         });
       case 'workspace.reconcile': {
-        fields(input, []);
-        const rec = await workspaces.reconcile();
+        fields(input, ['host_id']);
+        const rec = await workspaces.reconcile(input.host_id !== undefined ? { host_id: text(input.host_id, 'host_id') } : {});
         await rec.settled;
         return { workspaces: rec.workspaces, tombstones: rec.tombstones, reconciled: rec.reconciled };
       }
@@ -240,9 +251,14 @@ export function createRpcDispatcher({
       case 'agent.dispatch':
         fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
         return coordinator.dispatchAgentRun(principal, input);
-      case 'agent.control':
+      case 'agent.control': {
         fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
-        return coordinator.controlAgentRun(principal, input);
+        const res = await coordinator.controlAgentRun(principal, input);
+        if (input.command === 'attach' && res?.run?.session_id) {
+          reconcileSessionDefault(sessionDefaults, coordinator, principal, res.run.session_id);
+        }
+        return res;
+      }
       case 'agent.list':
         fields(input, ['environment_id', 'session_id']);
         return { runs: coordinator.list(principal, input) };
@@ -250,8 +266,8 @@ export function createRpcDispatcher({
         fields(input, ['run_id'], ['run_id']);
         return coordinator.get(principal, text(input.run_id, 'run_id'));
       case 'session.switch_model':
-        fields(input, ['session_id', 'backend', 'model', 'reasoning_effort'], ['session_id', 'backend', 'model']);
-        return switchSessionModel(principal, input, { coordinator, store, profileForSession });
+        fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
+        return switchSessionModel(principal, input, { coordinator, store, profileForSession, sessionDefaults });
 
       // ---- Git & File Data Plane
       case 'git.status': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).status(signal);

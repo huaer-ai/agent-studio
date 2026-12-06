@@ -3,6 +3,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -29,8 +30,9 @@ type Server struct {
 	Sandbox    *sandbox.Manager
 	Supervisor *runner.Supervisor
 	Exec       *hostexec.Manager
-	Uploads    *hostfs.UploadManager
-	initMu     sync.Mutex
+	Uploads       *hostfs.UploadManager
+	initMu        sync.Mutex
+	profileSyncMu sync.Mutex
 }
 
 // ServeConn serves one NDJSON RPC stream; closing the stream cleans up event subscriptions & unfinished uploads without killing AgentRuns (I11).
@@ -52,27 +54,82 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	}
 
 	var subMu sync.Mutex
-	unsubs := make([]func(), 0)
+	runUnsubs := make(map[string]func())
 	defer func() {
 		subMu.Lock()
-		for _, fn := range unsubs {
+		for _, fn := range runUnsubs {
 			fn()
 		}
+		runUnsubs = nil
 		subMu.Unlock()
 	}()
-	addUnsub := func(fn func()) {
+	hasRunSub := func(runID string) bool {
+		subMu.Lock()
+		defer subMu.Unlock()
+		_, ok := runUnsubs[runID]
+		return ok
+	}
+	setRunSub := func(runID string, fn func()) {
 		if fn == nil {
 			return
 		}
 		subMu.Lock()
-		unsubs = append(unsubs, fn)
+		if runUnsubs == nil {
+			subMu.Unlock()
+			fn()
+			return
+		}
+		prev := runUnsubs[runID]
+		runUnsubs[runID] = fn
 		subMu.Unlock()
+		if prev != nil {
+			prev()
+		}
 	}
+
+	sendResp := func(id json.RawMessage, result any, rpcErr *proto.RPCError) {
+		if len(id) == 0 {
+			return
+		}
+		resp := proto.Response{JSONRPC: "2.0", ID: id}
+		if rpcErr != nil {
+			resp.Error = rpcErr
+		} else {
+			resp.Result = result
+		}
+		send(resp)
+	}
+	sendBusy := func(id json.RawMessage, method string) {
+		sendResp(id, nil, &proto.RPCError{Code: -32001, Message: "daemon-busy: too many concurrent " + method + " requests"})
+	}
+	emitAgent := func(ev proto.AgentEvent) {
+		send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
+	}
+	emitExec := func(ev hostexec.Event) {
+		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
+	}
+	handleReq := func(req proto.Request) {
+		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub)
+		sendResp(req.ID, result, rpcErr)
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	asyncSem := make(chan struct{}, 32)
+	profileSyncCh := make(chan proto.Request, 16)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for r := range profileSyncCh {
+			handleReq(r)
+		}
+	}()
+	defer close(profileSyncCh)
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for sc.Scan() {
-		line := sc.Bytes()
+		line := bytes.Clone(sc.Bytes())
 		if len(line) == 0 {
 			continue
 		}
@@ -81,26 +138,85 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			send(proto.Response{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &proto.RPCError{Code: -32700, Message: "parse error"}})
 			continue
 		}
-		result, rpcErr := s.dispatch(ctx, connID, req, func(ev proto.AgentEvent) {
-			send(proto.Notification{JSONRPC: "2.0", Method: "agent.event", Params: ev})
-		}, func(ev hostexec.Event) {
-			send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
-		}, addUnsub)
-		if len(req.ID) == 0 {
+		if req.Method == "profile.sync" {
+			select {
+			case profileSyncCh <- req:
+			default:
+				sendBusy(req.ID, req.Method)
+			}
 			continue
 		}
-		resp := proto.Response{JSONRPC: "2.0", ID: req.ID}
-		if rpcErr != nil {
-			resp.Error = rpcErr
-		} else {
-			resp.Result = result
+		if req.Method == "agent.start" {
+			var p proto.AgentStartParams
+			if err := decodeParams(req.Params, &p); err != nil {
+				sendResp(req.ID, nil, invalidParams(err))
+				continue
+			}
+			select {
+			case asyncSem <- struct{}{}:
+			default:
+				sendBusy(req.ID, req.Method)
+				continue
+			}
+			// Claim run_id synchronously BEFORE reading the next frame so a back-to-back
+			// agent.cancel / agent.list / agent.attach NEVER races ahead of startup registration!
+			res, err := s.Supervisor.ReserveStart(p)
+			if err != nil {
+				<-asyncSem
+				sendResp(req.ID, nil, internalErr(err))
+				continue
+			}
+			wg.Add(1)
+			go func(id json.RawMessage, r *runner.StartReservation) {
+				defer func() {
+					<-asyncSem
+					wg.Done()
+				}()
+				out, runErr := s.Supervisor.RunReserved(r)
+				if runErr != nil {
+					sendResp(id, nil, internalErr(runErr))
+					return
+				}
+				sendResp(id, out, nil)
+			}(req.ID, res)
+			continue
 		}
-		send(resp)
+		if isAsyncRPCMethod(req.Method) {
+			select {
+			case asyncSem <- struct{}{}:
+			default:
+				sendBusy(req.ID, req.Method)
+				continue
+			}
+			wg.Add(1)
+			go func(r proto.Request) {
+				defer func() {
+					<-asyncSem
+					wg.Done()
+				}()
+				handleReq(r)
+			}(req)
+			continue
+		}
+		handleReq(req)
 	}
 	return sc.Err()
 }
 
-func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), addUnsub func(func())) (any, *proto.RPCError) {
+// isAsyncRPCMethod identifies slow/external-I/O control RPCs (excluding agent.start and profile.sync,
+// which have dedicated non-blocking reservation/FIFO paths above) that must not block fast queries/cancels.
+func isAsyncRPCMethod(method string) bool {
+	switch method {
+	case "agent.switch_model",
+		"sandbox.create", "sandbox.inspect", "sandbox.list", "sandbox.remove",
+		"daemon.info":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func())) (any, *proto.RPCError) {
 	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec); handled {
 		return res, rpcErr
 	}
@@ -127,8 +243,20 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		pluginsSynced, warnings, err := s.Syncer.Sync(p.ProfileID, p.Digest, p.Content)
+		// Serialize disk commit and Gateway policy installation across all concurrent connections
+		// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
+		s.profileSyncMu.Lock()
+		defer s.profileSyncMu.Unlock()
+		pluginsSynced, warnings, err := s.Syncer.SyncWithSecrets(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+			return p.ResolvedSecrets[ref]
+		})
 		if err != nil {
+			// If the new Profile already committed to disk and only post-commit plugin revocation cleanup
+			// failed, immediately tighten the Egress Gateway policy so disk and gateway never drift on v1/v2.
+			if errors.Is(err, syncer.ErrRevocationIncomplete) {
+				pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
+				s.Gateway.UpdatePolicy(pol)
+			}
 			return nil, internalErr(err)
 		}
 		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
@@ -200,11 +328,15 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, emit)
+		subFn := emit
+		if hasRunSub(p.RunID) {
+			subFn = nil
+		}
+		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, subFn)
 		if err != nil {
 			return nil, internalErr(err)
 		}
-		addUnsub(unsub)
+		setRunSub(p.RunID, unsub)
 		return res, nil
 
 	case "agent.input":

@@ -2,7 +2,7 @@
 // Accepts outbound connections from static Go Host Daemons with per-host 256-bit Bearer tokens
 // (stored hashed via SHA-256 in mode-0600 daemon-tokens.json), eliminating inbound SSH and NAT requirements.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, HostState, now } from '../store.mjs';
 import { DaemonClient } from './daemon-client.mjs';
@@ -25,30 +25,15 @@ function safeEqualHex(a, b) {
 function encodeServerFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
   let hdr;
-  if (len < 126) {
-    hdr = Buffer.allocUnsafe(2);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = len;
-  } else if (len < 65536) {
-    hdr = Buffer.allocUnsafe(4);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = 126;
-    hdr.writeUInt16BE(len, 2);
-  } else {
-    hdr = Buffer.allocUnsafe(10);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = 127;
-    hdr.writeBigUInt64BE(BigInt(len), 2);
-  }
+  if (len < 126) { hdr = Buffer.allocUnsafe(2); hdr[0] = 0x80 | opcode; hdr[1] = len; }
+  else if (len < 65536) { hdr = Buffer.allocUnsafe(4); hdr[0] = 0x80 | opcode; hdr[1] = 126; hdr.writeUInt16BE(len, 2); }
+  else { hdr = Buffer.allocUnsafe(10); hdr[0] = 0x80 | opcode; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2); }
   return Buffer.concat([hdr, payloadBuf]);
 }
 
 function rejectUpgrade(socket, status, reason) {
-  try {
-    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  } catch (err) {
-    console.warn('daemon-hub: reject write failed:', err?.message ?? err);
-  }
+  try { socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); }
+  catch (err) { console.warn('daemon-hub: reject write failed:', err?.message ?? err); }
   socket.destroy();
 }
 
@@ -269,96 +254,138 @@ export class DaemonHub {
   }
 
   #loadTokens() {
-    if (!existsSync(this.tokenFile)) return new Map();
-    try {
-      const parsed = JSON.parse(readFileSync(this.tokenFile, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return new Map(Object.entries(parsed).filter(([, v]) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)));
-      }
-    } catch (err) {
-      this.logger?.warn?.('agent-studio: failed reading daemon-tokens.json: %s', err?.message ?? String(err));
+    const jsonMap = new Map();
+    if (existsSync(this.tokenFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.tokenFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) jsonMap.set(k, v);
+        }
+      } catch (err) { this.logger?.warn?.('agent-studio: failed reading daemon-tokens.json: %s', err?.message ?? String(err)); }
     }
-    return new Map();
+    if (!this.store?.db) return jsonMap;
+    // 4-state authoritative SQLite load (#4817595153, #4817645089, #4817705860):
+    // unreadable DB -> fail-closed empty map; per-row corrupt tools_json / invalid daemon_token_hash -> reject that host only;
+    // explicit null -> revoked; valid 64-hex -> authoritative hash; valid tools object omitting key -> legacy jsonMap fallback.
+    let rows;
+    try { rows = this.store.db.prepare('SELECT host_id, tools_json FROM hosts WHERE state!=?').all(HostState.removed); }
+    catch (err) { this.logger?.warn?.('agent-studio: failed querying authoritative host tokens (fail-closed): %s', err?.message ?? String(err)); return new Map(); }
+    const map = new Map();
+    for (const row of rows) {
+      let tools;
+      try { tools = JSON.parse(row.tools_json ?? '{}'); }
+      catch (err) { this.logger?.warn?.('agent-studio: ignoring host %s with corrupt tools_json: %s', row.host_id, err?.message ?? String(err)); continue; }
+      if (!tools || typeof tools !== 'object' || Array.isArray(tools)) continue;
+      if (Object.hasOwn(tools, 'daemon_token_hash')) {
+        if (typeof tools.daemon_token_hash === 'string' && /^[a-f0-9]{64}$/.test(tools.daemon_token_hash)) map.set(row.host_id, tools.daemon_token_hash);
+        else if (tools.daemon_token_hash !== null) this.logger?.warn?.('agent-studio: ignoring host %s with invalid daemon_token_hash', row.host_id);
+        continue;
+      }
+      if (jsonMap.has(row.host_id)) map.set(row.host_id, jsonMap.get(row.host_id));
+    }
+    return map;
+  }
+
+  /** Synchronously persist daemon_token_hash (or null when revoked) in authoritative SQLite; throws on DB failure (#4817645089). */
+  #syncStoreTokenHash(host_id, hash) {
+    if (!this.store?.db) return undefined;
+    const row = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    if (!row) return undefined;
+    const tools = JSON.parse(row.tools_json ?? '{}') ?? {};
+    tools.daemon_token_hash = hash ?? null;
+    this.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), host_id);
+    return row.tools_json;
   }
 
   #saveTokens() {
-    const tmp = `${this.tokenFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.tokenHashes), null, 2), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, this.tokenFile);
+    const tmp = `${this.tokenFile}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.tokenHashes), null, 2), { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, this.tokenFile);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch (cleanErr) { void cleanErr; }
+      throw err;
+    }
   }
 
-  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; kicks any existing session immediately. */
-  issueHostToken(host_id) {
+  /** Pre-flight stage a host token without mutating daemon-tokens.json or this.tokenHashes until SQLite commits (#4817595153). */
+  stageHostToken(host_id) {
+    if (existsSync(this.tokenFile) && lstatSync(this.tokenFile).isDirectory()) throw new Error(`token path is a directory: ${this.tokenFile}`);
     const token = randomBytes(32).toString('hex');
-    this.tokenHashes.set(host_id, sha256Hex(token));
-    this.#saveTokens();
-    const prev = this.live.get(host_id);
-    if (prev) {
-      this.live.delete(host_id);
-      this.daemons.disconnectHost(host_id);
-      prev.close();
-    }
-    return token;
+    const hash = sha256Hex(token);
+    const probe = `${this.tokenFile}.stage.${process.pid}.${randomBytes(4).toString('hex')}`;
+    writeFileSync(probe, '', { mode: 0o600 });
+    try { chmodSync(probe, 0o600); } catch (err) { try { unlinkSync(probe); } catch (e) { void e; } throw err; }
+    let done = false;
+    const cleanProbe = () => { try { unlinkSync(probe); } catch (e) { void e; } };
+    return {
+      token, hash,
+      commit: () => {
+        if (done) return;
+        done = true; cleanProbe();
+        this.tokenHashes.set(host_id, hash);
+        try { this.#saveTokens(); } catch (err) { this.logger?.warn?.('daemon-hub: post-commit token file sync failed: %s', err?.message ?? err); }
+        const prev = this.live.get(host_id);
+        if (prev) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); prev.close(); }
+      },
+      rollback: () => { if (done) return; done = true; cleanProbe(); },
+    };
+  }
+
+  issueHostToken(host_id) {
+    const staged = this.stageHostToken(host_id);
+    try { this.#syncStoreTokenHash(host_id, staged.hash); }
+    catch (err) { staged.rollback(); throw err; }
+    staged.commit();
+    return staged.token;
   }
 
   verifyToken(host_id, rawToken) {
     if (typeof host_id !== 'string' || typeof rawToken !== 'string' || rawToken.length < 32) return false;
     const expected = this.tokenHashes.get(host_id);
-    if (!expected) return false;
-    return safeEqualHex(expected, sha256Hex(rawToken));
+    return Boolean(expected && safeEqualHex(expected, sha256Hex(rawToken)));
   }
 
   revokeHostToken(host_id) {
-    if (this.tokenHashes.delete(host_id)) this.#saveTokens();
-    const cur = this.live.get(host_id);
-    if (cur) {
-      this.live.delete(host_id);
-      this.daemons.disconnectHost(host_id);
-      cur.close();
+    const prevStoreTools = this.#syncStoreTokenHash(host_id, null);
+    if (this.tokenHashes.has(host_id)) {
+      const prevHash = this.tokenHashes.get(host_id);
+      this.tokenHashes.delete(host_id);
+      try { this.#saveTokens(); } catch (err) {
+        this.tokenHashes.set(host_id, prevHash);
+        if (prevStoreTools !== undefined) {
+          try { this.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(prevStoreTools, host_id); }
+          catch (rbErr) { this.logger?.warn?.('daemon-hub: revoke store rollback failed: %s', rbErr?.message ?? String(rbErr)); }
+        }
+        throw err;
+      }
     }
+    const cur = this.live.get(host_id);
+    if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
   }
 
-  isOnline(host_id) {
-    const client = this.live.get(host_id);
-    return Boolean(client && !client.closed);
-  }
+  isOnline(host_id) { const c = this.live.get(host_id); return Boolean(c && !c.closed); }
 
   /** Register `/agent-studio/daemon-ws` on dsh's official `webServer.registerUpgrade` API (N4). */
-  mount(webServer) {
-    return webServer.registerUpgrade({
-      path: DAEMON_WS_PATH,
-      handler: (req, socket, head) => this.#handleUpgrade(req, socket, head),
-    });
-  }
+  mount(webServer) { return webServer.registerUpgrade({ path: DAEMON_WS_PATH, handler: (req, socket, head) => this.#handleUpgrade(req, socket, head) }); }
 
   #handleUpgrade(req, socket, head) {
-    const auth = String(req.headers.authorization ?? '');
-    const match = /^Bearer\s+([A-Za-z0-9._~+/-]{32,256})$/i.exec(auth);
+    const match = /^Bearer\s+([A-Za-z0-9._~+/-]{32,256})$/i.exec(String(req.headers.authorization ?? ''));
     const host_id = String(req.headers['x-agent-studio-host-id'] ?? '').trim();
-    if (!match || !host_id || !this.verifyToken(host_id, match[1])) {
-      rejectUpgrade(socket, 401, 'Unauthorized');
-      return;
-    }
+    if (!match || !host_id || !this.verifyToken(host_id, match[1])) { rejectUpgrade(socket, 401, 'Unauthorized'); return; }
     const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
       .get(host_id, HostState.removed);
-    if (!row) {
-      rejectUpgrade(socket, 403, 'Forbidden');
-      return;
-    }
-
+    if (!row) { rejectUpgrade(socket, 403, 'Forbidden'); return; }
     const transport = acceptWebSocket(req, socket, head);
     if (!transport) return;
     const client = DaemonClient.fromTransport(transport);
-
     const prev = this.live.get(host_id);
     this.live.set(host_id, client);
     this.daemons.registerClient(host_id, client);
     if (prev && prev !== client) prev.close();
-
     const hdrArch = String(req.headers['x-agent-studio-arch'] ?? '').trim();
     const hdrSha = String(req.headers['x-agent-studio-daemon-sha'] ?? '').trim();
-
     client.onClose(() => {
       if (this.live.get(host_id) === client) {
         this.live.delete(host_id);
@@ -366,7 +393,6 @@ export class DaemonHub {
         this.onHostOffline(host_id, client);
       }
     });
-
     void this.#initializeHost(host_id, row, client, hdrArch, hdrSha);
   }
 
@@ -376,13 +402,8 @@ export class DaemonHub {
       // I4 / F2: verify reconnecting machine's stable identity; refuse & suspend if machine was swapped.
       if (row.identity && typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) && info.identity !== row.identity) {
         const nextGen = (row.generation ?? 1) + 1;
-        this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
-          .run(nextGen, 'host-identity-changed', now(), host_id);
-        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', {
-          expected: row.identity.slice(0, 12),
-          found: info.identity.slice(0, 12),
-          transport: 'daemon',
-        });
+        this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?').run(nextGen, 'host-identity-changed', now(), host_id);
+        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: info.identity.slice(0, 12), transport: 'daemon' });
         this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
         if (this.live.get(host_id) === client) this.live.delete(host_id);
         if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
@@ -390,12 +411,10 @@ export class DaemonHub {
         await this.onIdentityMismatch(host_id, nextGen);
         return;
       }
-
-      const arch = Object.values(HostArch).includes(info.arch)
-        ? info.arch
-        : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
+      const arch = Object.values(HostArch).includes(info.arch) ? info.arch : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
-      const mergedTools = mergeHostTools(row.tools_json, info.tools);
+      const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
+      const mergedTools = mergeHostTools(freshTools, info.tools, info.docker?.rootless === true);
       this.store.db.prepare(
         'UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,updated_at=? WHERE host_id=?',
       ).run(arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
@@ -407,21 +426,16 @@ export class DaemonHub {
     }
   }
 
-  dispose() {
-    for (const client of this.live.values()) client.close();
-    this.live.clear();
-  }
+  dispose() { for (const client of this.live.values()) client.close(); this.live.clear(); }
 }
 
-function mergeHostTools(existingJson, probed) {
+function mergeHostTools(existingJson, probed, dockerRootless = false) {
   let base = {};
-  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch { base = {}; }
-  const out = { ...base, reverse_ws: true };
+  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeHostTools parse error:', err?.message ?? err); base = {}; }
+  const out = { ...base, reverse_ws: true, daemon_managed: true, docker_rootless: dockerRootless === true };
   if (probed && typeof probed === 'object') {
     for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
-      if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {
-        out[key] = probed[key].slice(0, 1024);
-      }
+      if (typeof probed[key] === 'string' && probed[key].startsWith('/')) out[key] = probed[key].slice(0, 1024);
     }
   }
   return out;

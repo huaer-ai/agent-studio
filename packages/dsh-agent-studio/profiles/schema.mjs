@@ -16,6 +16,7 @@ const SECRET_NAME = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|
 const SECRET_VALUE = /^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
 const OWN_CONFIGURATION = /^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
 const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
+export const PROVIDER_ROUTE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const GIT_DEFAULT_USERNAME = 'x-access-token';
 
 export const MODEL_PROTOCOLS = Object.freeze([
@@ -28,7 +29,7 @@ export const BACKEND_PROTOCOLS = Object.freeze({
   dsh: MODEL_PROTOCOLS,
   claude: ['anthropic-messages'],
   'claude-code': ['anthropic-messages'],
-  codex: ['openai-responses', 'openai-completions'],
+  codex: ['openai-responses'],
   agy: MODEL_PROTOCOLS,
   opencode: MODEL_PROTOCOLS,
 });
@@ -108,16 +109,41 @@ function normalizeModelConfig(modelConfig) {
   requireThat(providers !== null && typeof providers === 'object' && !Array.isArray(providers), 'invalid-profile', 'model_config.providers must be an object');
   const normalizedProviders = {};
   for (const [route, spec] of Object.entries(providers)) {
+    requireThat(PROVIDER_ROUTE.test(route), 'invalid-profile', `model_config.providers route "${route}" must match ${PROVIDER_ROUTE.source} (no slashes or spaces)`);
     fields(spec, ['api', 'baseURL', 'apiKeyRef', 'displayName', 'headers', 'models', 'compat', 'reasoningEfforts', 'defaultContextWindow', 'defaultMaxTokens'], ['api', 'baseURL']);
     requireThat(MODEL_PROTOCOLS.includes(spec.api), 'invalid-profile', `model_config.providers.${route}.api unsupported: ${String(spec.api)}`);
     checkPlainString(spec.baseURL, `model_config.providers.${route}.baseURL`, 512);
     if (spec.apiKeyRef !== undefined) credentialRef(spec.apiKeyRef);
+    if (spec.displayName !== undefined) checkPlainString(spec.displayName, `model_config.providers.${route}.displayName`, 256);
+    if (spec.compat !== undefined) requireThat(spec.compat !== null && typeof spec.compat === 'object' && !Array.isArray(spec.compat), 'invalid-profile', `model_config.providers.${route}.compat must be an object`);
+    if (spec.defaultContextWindow !== undefined) requireThat(Number.isInteger(spec.defaultContextWindow) && spec.defaultContextWindow > 0, 'invalid-profile', `model_config.providers.${route}.defaultContextWindow must be a positive integer`);
+    if (spec.defaultMaxTokens !== undefined) requireThat(Number.isInteger(spec.defaultMaxTokens) && spec.defaultMaxTokens > 0, 'invalid-profile', `model_config.providers.${route}.defaultMaxTokens must be a positive integer`);
     if (spec.headers !== undefined) {
       requireThat(spec.headers !== null && typeof spec.headers === 'object' && !Array.isArray(spec.headers), 'invalid-profile', `model_config.providers.${route}.headers must be an object`);
       for (const [k, v] of Object.entries(spec.headers)) {
         requireThat(!SECRET_NAME.test(k), 'secret-in-plain-value', `model_config.providers.${route}.headers.${k} looks like a secret`);
         checkPlainString(v, `model_config.providers.${route}.headers.${k}`);
       }
+    }
+    if (spec.models !== undefined) {
+      requireThat(Array.isArray(spec.models), 'invalid-profile', `model_config.providers.${route}.models must be an array`);
+      for (const [idx, m] of spec.models.entries()) {
+        if (typeof m === 'string') {
+          checkPlainString(m, `model_config.providers.${route}.models[${idx}]`, 256);
+          requireThat(m.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}] cannot be empty`);
+        } else {
+          requireThat(m !== null && typeof m === 'object' && !Array.isArray(m), 'invalid-profile', `model_config.providers.${route}.models[${idx}] must be a string or object`);
+          checkPlainString(m.id, `model_config.providers.${route}.models[${idx}].id`, 256);
+          requireThat(m.id.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].id cannot be empty`);
+          if (m.name !== undefined) checkPlainString(m.name, `model_config.providers.${route}.models[${idx}].name`, 256);
+          if (m.contextWindow !== undefined) requireThat(Number.isInteger(m.contextWindow) && m.contextWindow > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].contextWindow must be a positive integer`);
+          if (m.maxTokens !== undefined) requireThat(Number.isInteger(m.maxTokens) && m.maxTokens > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].maxTokens must be a positive integer`);
+          if (m.reasoningEfforts !== undefined) requireThat(Array.isArray(m.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.models[${idx}].reasoningEfforts must be an array`);
+        }
+      }
+    }
+    if (spec.reasoningEfforts !== undefined) {
+      requireThat(Array.isArray(spec.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.reasoningEfforts must be an array`);
     }
     normalizedProviders[route] = spec;
   }
@@ -126,6 +152,11 @@ function normalizeModelConfig(modelConfig) {
   for (const [backend, binding] of Object.entries(bindings)) {
     requireThat(BACKENDS.includes(backend), 'invalid-profile', `unknown backend in model_config.backend_bindings: ${backend}`);
     fields(binding, ['provider', 'model', 'reasoningEffort', 'params'], ['provider', 'model']);
+    checkPlainString(binding.provider, `model_config.backend_bindings.${backend}.provider`, 128);
+    checkPlainString(binding.model, `model_config.backend_bindings.${backend}.model`, 256);
+    requireThat(binding.model.trim().length > 0, 'invalid-profile', `model_config.backend_bindings.${backend}.model cannot be empty`);
+    if (binding.reasoningEffort !== undefined) checkPlainString(binding.reasoningEffort, `model_config.backend_bindings.${backend}.reasoningEffort`, 64);
+    if (binding.params !== undefined) requireThat(binding.params !== null && typeof binding.params === 'object' && !Array.isArray(binding.params), 'invalid-profile', `model_config.backend_bindings.${backend}.params must be an object`);
     const provider = normalizedProviders[binding.provider];
     requireThat(provider !== undefined, 'invalid-profile', `model_config.backend_bindings.${backend} references unknown provider "${binding.provider}"`);
     requireThat(BACKEND_PROTOCOLS[backend].includes(provider.api), 'incompatible-backend-protocol', `${backend} does not support protocol ${provider.api}`);
@@ -142,14 +173,28 @@ function normalizeMcpServers(servers) {
     requireThat(MCP_TRANSPORTS.includes(entry.transport), 'invalid-profile', `mcp_servers.${name}.transport invalid`);
     if (entry.transport === 'stdio') {
       requireThat(typeof entry.command === 'string' && entry.command.trim().length > 0, 'invalid-profile', `mcp_servers.${name}.command required for stdio`);
+      checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);
+      if (entry.url !== undefined) checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
     } else {
       requireThat(typeof entry.url === 'string' && /^https?:\/\//.test(entry.url), 'invalid-profile', `mcp_servers.${name}.url must be http(s)`);
       checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
+      if (entry.command !== undefined) checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);
+      if (entry.transport === 'sse' && Array.isArray(entry.backends) && entry.backends.includes('codex')) {
+        throw new StudioError('incompatible-backend-protocol', `mcp_servers.${name}: codex does not support legacy sse MCP transport; use http or exclude codex from backends`);
+      }
     }
     if (entry.env !== undefined || entry.credentials !== undefined) {
       normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});
     }
+    if (entry.args !== undefined) {
+      requireThat(Array.isArray(entry.args), 'invalid-profile', `mcp_servers.${name}.args must be an array`);
+      for (const [idx, arg] of entry.args.entries()) checkPlainString(arg, `mcp_servers.${name}.args[${idx}]`, 512);
+    }
+    if (entry.backends !== undefined) {
+      requireThat(Array.isArray(entry.backends) && entry.backends.every(b => typeof b === 'string' && BACKENDS.includes(b)), 'invalid-profile', `mcp_servers.${name}.backends must be an array of known backends`);
+    }
     if (entry.headers !== undefined) {
+      requireThat(entry.headers !== null && typeof entry.headers === 'object' && !Array.isArray(entry.headers), 'invalid-profile', `mcp_servers.${name}.headers must be an object`);
       for (const [k, v] of Object.entries(entry.headers)) {
         requireThat(!SECRET_NAME.test(k), 'secret-in-plain-value', `mcp_servers.${name}.headers.${k} looks like a secret`);
         checkPlainString(v, `mcp_servers.${name}.headers.${k}`);
@@ -160,37 +205,138 @@ function normalizeMcpServers(servers) {
   return out;
 }
 
+const GIT_PLUGIN_SOURCES = new Set(['github', 'gitlab', 'git']);
+
+/**
+ * Deterministic ASCII-only asset directory name (matches Go syncer.safeAssetName identically
+ * across all Unicode code points, avoiding locale/case-folding drift such as U+0130 "İ").
+ */
+export function pluginAssetName(raw) {
+  let out = '';
+  for (const ch of String(raw ?? '')) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x41 && cp <= 0x5a) out += String.fromCharCode(cp + 32);
+    else if ((cp >= 0x61 && cp <= 0x7a) || (cp >= 0x30 && cp <= 0x39) || cp === 0x2d || cp === 0x5f || cp === 0x2e) out += ch;
+    else out += '_';
+  }
+  const trimmed = out.replace(/^[._]+|[._]+$/g, '');
+  return trimmed || 'asset';
+}
+
+function canonicalHttpsHost(raw, label = 'host') {
+  const lower = String(raw ?? '').trim().toLowerCase();
+  const colon = lower.lastIndexOf(':');
+  if (colon === -1) return lower;
+  const hostPart = lower.slice(0, colon);
+  const portNum = Number(lower.slice(colon + 1));
+  requireThat(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid-profile', `${label} has invalid port in "${raw}"`);
+  return portNum === 443 ? hostPart : `${hostPart}:${portNum}`;
+}
+
+function normalizeGitRepoPath(raw, label, sourceKind = '') {
+  requireThat(typeof raw === 'string', 'invalid-profile', `${label} must be a string`);
+  const cleaned = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+  const parts = cleaned.split('/');
+  requireThat(
+    parts.length >= 2 && parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !/[\s?#:\\@%]/.test(seg)),
+    'invalid-profile',
+    `${label} must be a valid owner/repo path`,
+  );
+  if (sourceKind === 'github') {
+    requireThat(parts.length === 2, 'invalid-profile', `${label} must be an owner/repo path for github`);
+  } else if (sourceKind === 'gitlab') {
+    requireThat(!parts.includes('-'), 'invalid-profile', `${label} must be a repository path, not a GitLab web UI URL`);
+  }
+  return parts.join('/');
+}
+
+function parseGitHubOrGitLabSourceURL(raw, label, sourceKind) {
+  requireThat(typeof raw === 'string' && /^https:\/\//i.test(raw.trim()), 'invalid-profile', `${label} must be an https://<host>/<owner>/<repo>[.git] URL`);
+  const trimmed = raw.trim();
+  const pathStart = trimmed.indexOf('/', 8);
+  requireThat(pathStart > 8, 'invalid-profile', `${label} must include /<owner>/<repo> path`);
+  requireThat(!/(?:^|\/)\.\.?(?:\/|$)/.test(trimmed.slice(pathStart)), 'invalid-profile', `${label} must not contain dot path segments`);
+  let u;
+  try { u = new URL(trimmed); } catch {
+    requireThat(false, 'invalid-profile', `${label} is not a valid https URL`);
+  }
+  requireThat(u.protocol === 'https:', 'invalid-profile', `${label} must use https://`);
+  requireThat(!u.username && !u.password, 'secret-in-plain-value', `${label} must not embed credentials; use credential_ref`);
+  requireThat(!u.search && !u.hash, 'invalid-profile', `${label} must not include query string or fragment`);
+  const host = canonicalHttpsHost(u.host);
+  requireThat(GIT_HOST.test(host), 'invalid-profile', `${label} host "${host}" is not a valid git host`);
+  const repo = normalizeGitRepoPath(u.pathname, label, sourceKind);
+  return { host, repo };
+}
+
 function normalizePlugins(plugins) {
   requireThat(Array.isArray(plugins) && plugins.length <= LIMITS.plugins, 'invalid-profile', `plugins must be an array of at most ${LIMITS.plugins}`);
+  const seenGitAssets = new Map();
   return plugins.map((item, idx) => {
     fields(item, ['name', 'backend', 'source_kind', 'source', 'host', 'repo', 'ref', 'marketplace', 'enabled', 'credential_ref', 'config'], ['name']);
     checkPlainString(item.name, `plugins[${idx}].name`, 200);
+    requireThat(item.name.trim().length > 0, 'invalid-profile', `plugins[${idx}].name cannot be empty`);
     if (item.backend !== undefined) requireThat(BACKENDS.includes(item.backend), 'invalid-profile', `plugins[${idx}].backend unknown`);
-    if (item.source_kind !== undefined) {
-      requireThat(PLUGIN_SOURCES.includes(item.source_kind), 'invalid-profile', `plugins[${idx}].source_kind must be one of ${PLUGIN_SOURCES.join(', ')}`);
-      if (item.source_kind === 'github' || item.source_kind === 'gitlab') {
-        requireThat(typeof item.repo === 'string' && item.repo.includes('/') || typeof item.source === 'string' && item.source.length > 0, 'invalid-profile', `plugins[${idx}]: github/gitlab plugin requires repo (owner/name) or source`);
-      }
-    }
     if (item.host !== undefined) {
       requireThat(typeof item.host === 'string' && GIT_HOST.test(item.host), 'invalid-profile', `plugins[${idx}].host must be a valid host name (e.g. github.com, gitlab.com or self-hosted gitlab)`);
     }
-    if (item.repo !== undefined) checkPlainString(item.repo, `plugins[${idx}].repo`, 300);
+    if (item.repo !== undefined) checkPlainString(item.repo, `plugins[${idx}].repo`, 512);
     if (item.ref !== undefined) checkPlainString(item.ref, `plugins[${idx}].ref`, 200);
     if (item.source !== undefined) checkPlainString(item.source, `plugins[${idx}].source`, 512);
     if (item.marketplace !== undefined) checkPlainString(item.marketplace, `plugins[${idx}].marketplace`, 512);
+    if (item.enabled !== undefined) requireThat(typeof item.enabled === 'boolean', 'invalid-profile', `plugins[${idx}].enabled must be a boolean`);
+    if (item.config !== undefined) requireThat(item.config !== null && typeof item.config === 'object' && !Array.isArray(item.config), 'invalid-profile', `plugins[${idx}].config must be a JSON object`);
     if (item.credential_ref !== undefined) credentialRef(item.credential_ref);
-    return item;
+    const out = { ...item };
+    if (item.source_kind !== undefined) {
+      requireThat(PLUGIN_SOURCES.includes(item.source_kind), 'invalid-profile', `plugins[${idx}].source_kind must be one of ${PLUGIN_SOURCES.join(', ')}`);
+      if (GIT_PLUGIN_SOURCES.has(item.source_kind)) {
+        // Only Git-backed plugins materialize host checkout directories under managedDir/plugins/.
+        const asset = pluginAssetName(item.name);
+        if (seenGitAssets.has(asset)) {
+          const prev = seenGitAssets.get(asset);
+          requireThat(false, 'invalid-profile', `plugins[${idx}]: name "${item.name}" collides with "${prev}" on managed directory "${asset}"`);
+        }
+        seenGitAssets.set(asset, item.name);
+      }
+      if (item.source_kind === 'github' || item.source_kind === 'gitlab') {
+        const hasRepo = typeof item.repo === 'string' && item.repo.trim().length > 0;
+        const hasSource = typeof item.source === 'string' && item.source.trim().length > 0;
+        requireThat(hasRepo || hasSource, 'invalid-profile', `plugins[${idx}]: github/gitlab plugin requires repo (owner/name) or https source URL`);
+        let resolvedHost = item.host ? canonicalHttpsHost(item.host) : '';
+        let resolvedRepo = hasRepo ? normalizeGitRepoPath(item.repo, `plugins[${idx}].repo`, item.source_kind) : '';
+        if (hasSource) {
+          const parsed = parseGitHubOrGitLabSourceURL(item.source, `plugins[${idx}].source`, item.source_kind);
+          if (resolvedHost) requireThat(resolvedHost === parsed.host, 'invalid-profile', `plugins[${idx}].host "${resolvedHost}" conflicts with source host "${parsed.host}"`);
+          if (resolvedRepo) requireThat(resolvedRepo === parsed.repo, 'invalid-profile', `plugins[${idx}].repo "${resolvedRepo}" conflicts with source repo "${parsed.repo}"`);
+          resolvedHost = parsed.host;
+          resolvedRepo = parsed.repo;
+        }
+        checkPlainString(resolvedRepo, `plugins[${idx}].repo`, 512);
+        if (resolvedHost) out.host = resolvedHost;
+        out.repo = resolvedRepo;
+      } else if (item.source_kind === 'git') {
+        requireThat(typeof item.source === 'string' && item.source.trim().length > 0, 'invalid-profile', `plugins[${idx}]: git plugin requires non-empty source`);
+      }
+    }
+    return out;
   });
 }
 
 function normalizeSandboxSpec(spec) {
-  fields(spec, ['image', 'cpus', 'memory_mb', 'pids_limit', 'workspace_volume', 'registry_credential_ref'], []);
+  fields(spec, ['image', 'cpus', 'memory_mb', 'pids_limit', 'workspace_volume', 'registry_credential_ref', 'registry_server'], []);
   if (spec.image !== undefined) checkPlainString(spec.image, 'sandbox_spec.image', 300);
+  if (spec.registry_server !== undefined) {
+    checkPlainString(spec.registry_server, 'sandbox_spec.registry_server', 256);
+    requireThat(spec.registry_server.trim().length > 0 && !/\s/.test(spec.registry_server), 'invalid-profile', 'sandbox_spec.registry_server must be a registry host');
+  }
   if (spec.cpus !== undefined) requireThat(typeof spec.cpus === 'number' && spec.cpus > 0 && spec.cpus <= 128, 'invalid-profile', 'sandbox_spec.cpus out of range');
   if (spec.memory_mb !== undefined) requireThat(Number.isInteger(spec.memory_mb) && spec.memory_mb >= 256, 'invalid-profile', 'sandbox_spec.memory_mb must be >= 256');
   if (spec.pids_limit !== undefined) requireThat(Number.isInteger(spec.pids_limit) && spec.pids_limit >= 32, 'invalid-profile', 'sandbox_spec.pids_limit must be >= 32');
-  if (spec.registry_credential_ref !== undefined) credentialRef(spec.registry_credential_ref);
+  if (spec.registry_credential_ref !== undefined) {
+    credentialRef(spec.registry_credential_ref);
+    requireThat(Boolean(spec.registry_server || spec.image), 'invalid-profile', 'sandbox_spec.registry_credential_ref must be bound to sandbox_spec.registry_server or sandbox_spec.image');
+  }
   return spec;
 }
 

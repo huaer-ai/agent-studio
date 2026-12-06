@@ -1,0 +1,310 @@
+// Pure message/metadata/tool-result formatting and turn-identity helpers for DshLlmBridgeAdapter.
+import { createHash } from 'node:crypto';
+import { StudioError } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
+
+const NON_TERMINAL_FINISH_CODES = new Set(['REPLAY_INCOMPLETE', 'ABORT_UNCONFIRMED']);
+const nonEmptyStr = value => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null);
+const stableIdValue = value => nonEmptyStr(value) ?? (typeof value === 'number' && Number.isFinite(value) ? String(value) : null);
+
+/**
+ * Inspect ONLY the latest user message in `messages` (never falling back to an earlier user turn).
+ * Rejects any non-text content block (image-only OR mixed text+image/file) and message-level attachments
+ * with explicit `unsupported-input` before any remote run starts.
+ */
+export function extractLatestUserTurn(messages = []) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role !== 'user') continue;
+    if ((Array.isArray(msg.attachments) && msg.attachments.length > 0) || (Array.isArray(msg.images) && msg.images.length > 0)) {
+      throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts; attachments/images are not supported');
+    }
+    if (typeof msg.content === 'string') return { prompt: msg.content, userIndex: i, userMessage: msg };
+    if (Array.isArray(msg.content)) {
+      const parts = [];
+      for (const block of msg.content) {
+        if (block === null || block === undefined) continue;
+        if (typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+          parts.push(block.text);
+          continue;
+        }
+        const kind = typeof block === 'object' && typeof block.type === 'string' ? block.type : typeof block;
+        throw new StudioError(
+          'unsupported-input',
+          `remote code agent backends only support text prompts; unsupported content block "${kind}" in latest user message`,
+        );
+      }
+      return { prompt: parts.join('\n'), userIndex: i, userMessage: msg };
+    }
+    if (msg.content === null || msg.content === undefined) return { prompt: '', userIndex: i, userMessage: msg };
+    throw new StudioError('unsupported-input', 'latest user message content is not representable as text');
+  }
+  return { prompt: '', userIndex: -1, userMessage: null };
+}
+
+export function latestPromptText(messages = []) {
+  return extractLatestUserTurn(messages).prompt;
+}
+
+/**
+ * Resolve a durable turn identity + deterministic `op_id` BEFORE dispatch.
+ * - Uses a strict single-priority durable identifier (never joint-hashing optional/secondary fields
+ *   and never incorporating per-attempt `options.requestId`):
+ *     `options.op_id` > `options.turnId` > `options.messageId` > `userMessage.id` > `userMessage.messageId` > `userMessage.uuid`.
+ * - Falls back to a history digest (`stable: false`) only when no durable ID is provided.
+ */
+export function resolveTurnIdentity({
+  options, sessionId = '', backend, messages = [], userIndex, userMessage,
+  environment_id, model, reasoning_effort,
+}) {
+  const explicitOpId = nonEmptyStr(options?.op_id);
+  if (explicitOpId) {
+    const turnKey = createHash('sha256').update(JSON.stringify({ kind: 'op', sessionId, backend, op_id: explicitOpId })).digest('hex');
+    return { turnKey, opId: explicitOpId, stable: true };
+  }
+  const stableId =
+    stableIdValue(options?.turnId)
+    ?? stableIdValue(options?.messageId)
+    ?? stableIdValue(userMessage?.id)
+    ?? stableIdValue(userMessage?.messageId)
+    ?? stableIdValue(userMessage?.uuid);
+  if (stableId) {
+    const turnKey = createHash('sha256').update(JSON.stringify({ kind: 'id', sessionId, backend, id: stableId })).digest('hex');
+    return { turnKey, opId: `turn:${turnKey.slice(0, 40)}`, stable: true };
+  }
+  const turnKey = createHash('sha256').update(JSON.stringify({
+    kind: 'anon', sessionId, backend, userIndex, messages, environment_id, model, reasoning_effort,
+  })).digest('hex');
+  return { turnKey, opId: null, stable: false };
+}
+
+export function computeTurnKey(args) {
+  return resolveTurnIdentity(args).turnKey;
+}
+
+/** Compare effective user/routing dispatch parameters (excluding learned native_session_id drift) to detect same-ID conflicts. */
+export function dispatchParamsMatch(a, b) {
+  if (!a || !b) return false;
+  return a.environment_id === b.environment_id
+    && a.session_id === b.session_id
+    && a.backend === b.backend
+    && (a.model ?? '') === (b.model ?? '')
+    && (a.reasoning_effort ?? '') === (b.reasoning_effort ?? '')
+    && (a.prompt ?? '') === (b.prompt ?? '')
+    && JSON.stringify(a.argv ?? null) === JSON.stringify(b.argv ?? null);
+}
+
+export const isNormalCompletion = (state, exitCode) =>
+  state === RunState.completed || (state !== RunState.failed && state !== RunState.interrupted && exitCode === 0);
+
+export function hasAttachGap({ truncated, seenSeqsSize, contiguousSeq, fromSeq, runLastSeq }) {
+  if (seenSeqsSize > 0) return true;
+  if (truncated && (runLastSeq > contiguousSeq || contiguousSeq <= fromSeq)) return true;
+  return false;
+}
+
+export function buildReplayIncompleteFinish(runId, errOrMsg, lastSeq) {
+  const detail = typeof errOrMsg === 'string' ? errOrMsg : (errOrMsg?.message ?? String(errOrMsg ?? 'unknown error'));
+  return {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: 'REPLAY_INCOMPLETE',
+        message: `remote run ${runId} completed but output replay is incomplete at seq ${lastSeq}: ${detail}`,
+        run_id: runId,
+        last_seq: lastSeq,
+      },
+    },
+    replayState: { response: { run_id: runId, last_seq: lastSeq, incomplete: true } },
+  };
+}
+
+export function buildAbortUnconfirmedFinish(err, runId = null) {
+  return {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: 'ABORT_UNCONFIRMED',
+        message: `remote interrupt unconfirmed: ${err?.message ?? String(err ?? 'unknown error')}`,
+        ...(runId ? { run_id: runId } : {}),
+      },
+    },
+    ...(runId ? { replayState: { response: { run_id: runId, unconfirmed_abort: true } } } : {}),
+  };
+}
+
+export const buildAbortedFinish = () => ({
+  type: 'finish',
+  reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } },
+});
+
+export const buildProviderErrorFinish = message => ({
+  type: 'finish',
+  reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message } },
+});
+
+/** Attach receipt persistence warning metadata onto an already daemon-confirmed terminal finish chunk. */
+export function withControlReceiptWarning(chunk, err, runId) {
+  if (!err || !chunk || chunk.type !== 'finish') return chunk;
+  const prevResp = chunk.replayState?.response ?? {};
+  return {
+    ...chunk,
+    replayState: {
+      ...(chunk.replayState ?? {}),
+      response: {
+        ...prevResp,
+        ...(runId && !prevResp.run_id ? { run_id: runId } : {}),
+        daemon_confirmed: true,
+        receipt_persisted: false,
+        receipt_persist_error: {
+          code: err.code ?? 'control-receipt-persist-failed',
+          message: err.message ?? String(err),
+        },
+      },
+    },
+  };
+}
+
+export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, aborted, confirmedCancelState, lastInterruptError }) {
+  if (state === RunState.interrupted) return buildAbortedFinish();
+  if (isNormalCompletion(state, exitCode)) {
+    return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: runId, native_session_id: nativeId } } };
+  }
+  if (state === RunState.failed) return buildProviderErrorFinish(lastErrorMessage || `agent exited (${exitCode ?? state})`);
+  if (aborted && confirmedCancelState === RunState.interrupted) return buildAbortedFinish();
+  if (aborted && lastInterruptError) return buildAbortUnconfirmedFinish(lastInterruptError, runId);
+  return buildProviderErrorFinish(lastErrorMessage || `agent exited (${exitCode ?? state})`);
+}
+
+export function isConfirmedTerminalFinish(chunk) {
+  if (chunk?.type !== 'finish') return false;
+  const code = chunk.reason?.failure?.code;
+  return !code || !NON_TERMINAL_FINISH_CODES.has(code);
+}
+
+/** Merge & deduplicate replayed + buffered live events sorted by monotonic seq. */
+export function mergeAndSortEvents(replayedEvents = [], liveEvents = []) {
+  const merged = [];
+  const seen = new Set();
+  for (const ev of [...replayedEvents, ...liveEvents]) {
+    if (!ev) continue;
+    if (typeof ev.seq === 'number') {
+      if (seen.has(ev.seq)) continue;
+      seen.add(ev.seq);
+    }
+    merged.push(ev);
+  }
+  merged.sort((a, b) => (typeof a.seq === 'number' ? a.seq : 0) - (typeof b.seq === 'number' ? b.seq : 0));
+  return merged;
+}
+
+/** Format a non-terminal daemon event into observational text / metadata updates (never local tool-call blocks). */
+export function formatEventObservation(ev, observedTools) {
+  if (ev.kind === 'native_session' && typeof ev.data?.session_id === 'string' && ev.data.session_id) {
+    return { nativeSessionId: ev.data.session_id };
+  }
+  if (ev.kind === 'stdout' || ev.kind === 'assistant_delta') {
+    const text = ev.data?.text ?? ev.data?.delta ?? '';
+    return text ? { text: ev.kind === 'stdout' ? `${text}\n` : text } : {};
+  }
+  if (ev.kind === 'stderr') {
+    const text = ev.data?.text ?? '';
+    return text ? { text: `[stderr] ${text}\n` } : {};
+  }
+  if (ev.kind === 'approval_request') {
+    return { text: `\n[approval required: ${ev.data?.approval_id ?? ev.data?.id ?? `seq-${ev.seq}`}]\n` };
+  }
+  if (ev.kind === 'error') {
+    const errorMessage = String(ev.data?.message ?? ev.data?.error ?? 'agent error');
+    return { errorMessage, text: `\n[error] ${errorMessage}\n` };
+  }
+  if (ev.kind === 'tool_call') {
+    const id = String(ev.data?.id ?? ev.data?.tool_use_id ?? `tc-${ev.seq}`);
+    const name = String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
+    observedTools.set(id, name);
+    return { text: `\n[remote tool call: ${name} (${id})] ${summarizePayload(ev.data?.input ?? ev.data?.args ?? {})}\n` };
+  }
+  if (ev.kind === 'tool_result') {
+    const id = String(ev.data?.tool_use_id ?? ev.data?.tool_call_id ?? ev.data?.id ?? `tr-${ev.seq}`);
+    const name = observedTools.get(id) ?? String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
+    return { text: `\n[remote tool result: ${name} (${id}) (${toolResultStatus(ev.data)})] ${extractToolResultText(ev.data)}\n` };
+  }
+  return {};
+}
+
+export function normalizeModelMetadata(provider, item) {
+  const out = { provider, id: item.id, name: item.name || item.id };
+  if (Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
+    out.context = { contextWindow: item.contextWindow };
+  }
+  if (Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.length > 0) {
+    const seen = new Set();
+    const efforts = [];
+    for (const raw of item.reasoningEfforts) {
+      const id = typeof raw === 'string' ? raw : raw?.id;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      efforts.push({ id, name: typeof raw === 'object' && raw?.name ? raw.name : id });
+    }
+    if (efforts.length > 0) out.reasoning = { efforts };
+  }
+  return out;
+}
+
+export function summarizePayload(value, maxLen = 400) {
+  let text;
+  if (typeof value === 'string') {
+    text = value;
+  } else {
+    try {
+      text = JSON.stringify(value ?? {});
+    } catch (err) {
+      text = `[unserializable: ${err?.message ?? 'error'}]`;
+    }
+  }
+  const compact = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return compact.length > maxLen ? `${compact.slice(0, maxLen)}…` : compact;
+}
+
+const FAILED_TOOL_STATUSES = new Set(['failed', 'error', 'denied', 'cancelled', 'canceled', 'aborted', 'timed_out', 'timeout']);
+
+export function toolResultStatus(data) {
+  if (!data || typeof data !== 'object') return 'ok';
+  if (data.is_error === true) return 'error';
+  if (typeof data.status === 'string') {
+    const norm = data.status.trim().toLowerCase();
+    if (FAILED_TOOL_STATUSES.has(norm)) return norm;
+  }
+  if (data.error) return 'error';
+  if (typeof data.exit_code === 'number' && data.exit_code !== 0) return `exit=${data.exit_code}`;
+  return 'ok';
+}
+
+export function extractToolResultText(data) {
+  if (!data || typeof data !== 'object') return summarizePayload(data);
+  if (data.error) {
+    if (typeof data.error === 'string') return summarizePayload(data.error);
+    if (typeof data.error === 'object') {
+      const msg = data.error.message ?? data.error.error;
+      if (typeof msg === 'string' && msg) return summarizePayload(msg);
+      return summarizePayload(data.error);
+    }
+  }
+  const contentBlocks = Array.isArray(data.content)
+    ? data.content
+    : (Array.isArray(data.result?.content) ? data.result.content : null);
+  if (contentBlocks) {
+    const parts = contentBlocks
+      .map(part => (typeof part === 'string' ? part : (typeof part?.text === 'string' ? part.text : summarizePayload(part, 200))))
+      .filter(Boolean);
+    if (parts.length > 0) return summarizePayload(parts.join(' '));
+  }
+  for (const key of ['content', 'aggregated_output', 'output', 'result', 'text']) {
+    if (data[key] !== undefined && data[key] !== null && data[key] !== '') {
+      return summarizePayload(data[key]);
+    }
+  }
+  return summarizePayload(data);
+}

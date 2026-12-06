@@ -8,6 +8,38 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+type subscriber struct {
+	mu     sync.Mutex // serializes callback invocation per subscriber
+	qmu    sync.Mutex // leaf lock protecting queue and closed
+	queue  []proto.AgentEvent
+	closed bool
+	fn     func(proto.AgentEvent)
+}
+
+func (s *subscriber) enqueue(ev proto.AgentEvent) {
+	s.qmu.Lock()
+	if !s.closed {
+		s.queue = append(s.queue, ev)
+	}
+	s.qmu.Unlock()
+}
+
+func (s *subscriber) drain() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		s.qmu.Lock()
+		if s.closed || len(s.queue) == 0 {
+			s.qmu.Unlock()
+			return
+		}
+		ev := s.queue[0]
+		s.queue = s.queue[1:]
+		s.qmu.Unlock()
+		s.fn(ev)
+	}
+}
+
 // Buffer stores up to capacity recent events with strictly monotonic seq numbers starting at 1.
 type Buffer struct {
 	mu       sync.RWMutex
@@ -15,7 +47,7 @@ type Buffer struct {
 	capacity int
 	items    []proto.AgentEvent
 	nextSeq  uint64
-	subs     map[uint64]func(proto.AgentEvent)
+	subs     map[uint64]*subscriber
 	nextSub  uint64
 }
 
@@ -29,12 +61,13 @@ func New(runID string, capacity int) *Buffer {
 		capacity: capacity,
 		items:    make([]proto.AgentEvent, 0, min(capacity, 64)),
 		nextSeq:  1,
-		subs:     make(map[uint64]func(proto.AgentEvent)),
+		subs:     make(map[uint64]*subscriber),
 	}
 }
 
-// Append records one event, assigns the next monotonic seq, and notifies subscribers.
-func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
+// AppendOnly records one event, assigns the next monotonic seq, and enqueues it in seq order for each
+// subscriber without invoking callbacks. Call Notify outside any outer mutex to drain subscribers in strict seq order.
+func (b *Buffer) AppendOnly(kind string, data map[string]any) (proto.AgentEvent, []*subscriber) {
 	b.mu.Lock()
 	ev := proto.AgentEvent{
 		RunID:     b.runID,
@@ -50,15 +83,26 @@ func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
 	} else {
 		b.items = append(b.items, ev)
 	}
-	callbacks := make([]func(proto.AgentEvent), 0, len(b.subs))
-	for _, fn := range b.subs {
-		callbacks = append(callbacks, fn)
+	subs := make([]*subscriber, 0, len(b.subs))
+	for _, sub := range b.subs {
+		sub.enqueue(ev)
+		subs = append(subs, sub)
 	}
 	b.mu.Unlock()
+	return ev, subs
+}
 
-	for _, fn := range callbacks {
-		fn(ev)
+// Notify drains pending queued events for each subscriber in strict monotonic seq order.
+func Notify(_ proto.AgentEvent, subs []*subscriber) {
+	for _, sub := range subs {
+		sub.drain()
 	}
+}
+
+// Append records one event, assigns the next monotonic seq, and notifies subscribers in strict seq order.
+func (b *Buffer) Append(kind string, data map[string]any) proto.AgentEvent {
+	ev, subs := b.AppendOnly(kind, data)
+	Notify(ev, subs)
 	return ev
 }
 
@@ -92,16 +136,21 @@ func (b *Buffer) Replay(lastSeq uint64) (events []proto.AgentEvent, currentLast 
 	return out, currentLast, truncated
 }
 
-// Subscribe registers a callback for future events and returns an unsubscribe function.
+// Subscribe registers a callback for future events (delivered in strict seq order) and returns an unsubscribe function.
 func (b *Buffer) Subscribe(fn func(proto.AgentEvent)) func() {
+	sub := &subscriber{fn: fn}
 	b.mu.Lock()
 	b.nextSub++
 	id := b.nextSub
-	b.subs[id] = fn
+	b.subs[id] = sub
 	b.mu.Unlock()
 	return func() {
 		b.mu.Lock()
 		delete(b.subs, id)
 		b.mu.Unlock()
+		sub.qmu.Lock()
+		sub.closed = true
+		sub.queue = nil
+		sub.qmu.Unlock()
 	}
 }

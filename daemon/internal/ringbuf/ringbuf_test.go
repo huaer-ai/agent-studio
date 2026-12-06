@@ -46,3 +46,20 @@ func TestBufferSubscribeAndUnsubscribe(t *testing.T) {
 		t.Fatalf("unexpected subscriber sequence: %v", seen)
 	}
 }
+
+func TestBufferConcurrentAppendOnlyDeliversStrictlyInSeqOrder(t *testing.T) {
+	b := New("run-ord", 16)
+	var seen []uint64
+	unsub := b.Subscribe(func(ev proto.AgentEvent) { seen = append(seen, ev.Seq) })
+	defer unsub()
+
+	// Simulates goroutine 1 recording seq=1 and pausing BEFORE Notify while goroutine 2 records & notifies seq=2.
+	ev1, subs1 := b.AppendOnly("assistant_delta", map[string]any{"delta": "hello"})
+	ev2, subs2 := b.AppendOnly("model_switched", map[string]any{"model": "c"})
+	Notify(ev2, subs2)
+	Notify(ev1, subs1)
+
+	if len(seen) != 2 || seen[0] != 1 || seen[1] != 2 {
+		t.Fatalf("subscriber must receive strictly ordered [1 2] even when Notify(2) runs before Notify(1), got: %v", seen)
+	}
+}

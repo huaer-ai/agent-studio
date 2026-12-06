@@ -177,7 +177,7 @@ test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendA
     const script = [
       'echo \'{"event":"native_session","session_id":"claude-native-s3"}\'',
       'echo \'{"event":"approval_request","approval_id":"ap-s3","tool":"bash"}\'',
-      'while IFS= read -r line; do echo "echo:$line"; case "$line" in *BYE*) exit 0;; esac; done',
+      'while IFS= read -r line; do echo "echo:$line"; case "$line" in *"set_model"*) rid=$(printf "%s" "$line" | sed -n \'s/.*"request_id":"\\([^"]*\\)".*/\\1/p\'); printf \'{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\\n\' "$rid";; *BYE*) exit 0;; esac; done',
     ].join('\n');
     const run1 = await coordinator.dispatchAgentRun(f.principal, {
       op_id: 'op-dispatch-1',
@@ -205,8 +205,15 @@ test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendA
 
     const ap = await coordinator.controlAgentRun(f.principal, { op_id: 'ctl-ap-1', run_id: run1.run_id, command: 'approve', approval_id: 'ap-s3', decision: 'allow' });
     assert.equal(ap.applied, true);
-    const apDup = await coordinator.controlAgentRun(f.principal, { op_id: 'ctl-ap-1', run_id: run1.run_id, command: 'approve', approval_id: 'ap-s3', decision: 'deny' });
-    assert.equal(apDup.decision, 'allow', 'controlAgentRun op_id is idempotent');
+    const apRetry = await coordinator.controlAgentRun(f.principal, { op_id: 'ctl-ap-1', run_id: run1.run_id, command: 'approve', approval_id: 'ap-s3', decision: 'allow' });
+    assert.equal(apRetry.decision, 'allow', 'same op_id + same payload is idempotent');
+    await assert.rejects(
+      coordinator.controlAgentRun(f.principal, { op_id: 'ctl-ap-1', run_id: run1.run_id, command: 'approve', approval_id: 'ap-s3', decision: 'deny' }),
+      code('idempotency-key-conflict'),
+    );
+    const apDup = await coordinator.controlAgentRun(f.principal, { op_id: 'ctl-ap-2', run_id: run1.run_id, command: 'approve', approval_id: 'ap-s3', decision: 'deny' });
+    assert.equal(apDup.decision, 'allow', 'daemon keeps first decision idempotently across distinct op_id');
+    assert.equal(apDup.applied, false);
 
     // 4. switchSessionModel: intra-backend live switch updates model; incompatible protocol rejected; cross-backend returns fork_required.
     const sw = await switchSessionModel(f.principal, {
@@ -216,7 +223,11 @@ test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendA
       reasoning_effort: 'high',
     }, { coordinator, store: f.store, profileForSession: () => multiProtocolProfile });
     assert.equal(sw.mode, 'switched');
+    assert.equal(sw.reasoning_effort, undefined);
+    assert.equal(sw.unapplied_reasoning_effort, 'high');
     assert.equal(coordinator.get(f.principal, run1.run_id).model, 'claude-opus-4-6');
+    assert.equal(coordinator.get(f.principal, run1.run_id).reasoning_effort, undefined);
+    assert.equal(coordinator.get(f.principal, run1.run_id).unapplied_reasoning_effort, 'high');
 
     await assert.rejects(
       switchSessionModel(f.principal, {

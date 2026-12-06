@@ -1,0 +1,267 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
+)
+
+type startingRun struct {
+	id          string
+	envID       string
+	backend     proto.BackendName
+	model       string
+	effort      string
+	buf         *ringbuf.Buffer
+	setupCancel context.CancelFunc
+	canceled    bool
+}
+
+func (sr *startingRun) summary() proto.AgentRunSummary {
+	return proto.AgentRunSummary{
+		RunID:           sr.id,
+		EnvID:           sr.envID,
+		Backend:         sr.backend,
+		State:           proto.RunStatusAt(0),
+		Model:           sr.model,
+		ReasoningEffort: sr.effort,
+	}
+}
+
+// StartReservation holds a synchronously claimed run_id in Supervisor.starting so
+// subsequent agent.cancel / agent.list / agent.attach frames observe it immediately.
+type StartReservation struct {
+	params          proto.AgentStartParams
+	launchParams    proto.AgentStartParams
+	backend         proto.BackendName
+	selectedRoute   string
+	upstreamModel   string
+	effectiveModel  string
+	effectiveEffort string
+	inContainer     bool
+	setupCtx        context.Context
+	sr              *startingRun
+}
+
+// ReserveStart validates params and synchronously registers the run in Supervisor.starting
+// before any slow setup (Docker probe, process launch) executes on a worker goroutine.
+func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, error) {
+	if strings.TrimSpace(p.RunID) == "" {
+		return nil, errors.New("run_id is required")
+	}
+	if !proto.ValidBackend(p.Backend) {
+		return nil, fmt.Errorf("unsupported backend: %s", p.Backend)
+	}
+	backend := proto.NormalizeBackend(p.Backend)
+	selectedRoute, upstreamModel, effectiveModel, effectiveEffort, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
+	if routeErr != nil {
+		return nil, routeErr
+	}
+	launchParams := p
+	launchParams.Model = upstreamModel
+	launchParams.ReasoningEffort = effectiveEffort
+
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	sr := &startingRun{
+		id: p.RunID, envID: p.EnvID, backend: backend,
+		model: effectiveModel, effort: effectiveEffort,
+		buf: ringbuf.New(p.RunID, 2048), setupCancel: setupCancel,
+	}
+	s.mu.Lock()
+	if s.starting == nil {
+		s.starting = make(map[string]*startingRun)
+	}
+	if _, exists := s.runs[p.RunID]; exists {
+		s.mu.Unlock()
+		setupCancel()
+		return nil, errors.New("run-already-exists")
+	}
+	if _, pending := s.starting[p.RunID]; pending {
+		s.mu.Unlock()
+		setupCancel()
+		return nil, errors.New("run-already-exists")
+	}
+	if _, aborted := s.abortedRuns[p.RunID]; aborted {
+		s.mu.Unlock()
+		setupCancel()
+		return nil, errors.New("run-already-exists")
+	}
+	s.starting[p.RunID] = sr
+	s.mu.Unlock()
+	return &StartReservation{
+		params:          p,
+		launchParams:    launchParams,
+		backend:         backend,
+		selectedRoute:   selectedRoute,
+		upstreamModel:   upstreamModel,
+		effectiveModel:  effectiveModel,
+		effectiveEffort: effectiveEffort,
+		inContainer:     p.ContainerID != "",
+		setupCtx:        setupCtx,
+		sr:              sr,
+	}, nil
+}
+
+func (s *Supervisor) isStartingCanceled(sr *startingRun) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return sr.canceled
+}
+
+const maxAbortedReplayHistory = 256
+
+func (s *Supervisor) storeAbortedLocked(runID string, run *ManagedProcess) {
+	if s.abortedRuns == nil {
+		s.abortedRuns = make(map[string]*ManagedProcess)
+	}
+	if _, exists := s.abortedRuns[runID]; !exists {
+		if len(s.abortedOrder) >= maxAbortedReplayHistory {
+			evict := s.abortedOrder[0]
+			s.abortedOrder = s.abortedOrder[1:]
+			delete(s.abortedRuns, evict)
+		}
+		s.abortedOrder = append(s.abortedOrder, runID)
+	}
+	s.abortedRuns[runID] = run
+}
+
+func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg string) func() {
+	if run.exitedEmitted {
+		return nil
+	}
+	run.exitedEmitted = true
+	if errMsg != "" {
+		run.errMsg = errMsg
+	}
+	run.exitCode = &code
+	run.pendingApprovalID = ""
+	run.failPendingSwitchesLocked("process exited before confirming model switch")
+	if run.status != proto.RunStatusAt(2) {
+		if code == 0 {
+			run.status = proto.RunStatusAt(1)
+		} else {
+			run.status = proto.RunStatusAt(3)
+		}
+	}
+	finalStatus := run.status
+	ev, subs := run.buf.AppendOnly("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
+	return func() { ringbuf.Notify(ev, subs) }
+}
+
+func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason error) {
+	errMsg := ""
+	if reason != nil {
+		errMsg = reason.Error()
+	}
+	code := -1
+	run.mu.Lock()
+	run.handshakePending = false
+	if run.stdin != nil {
+		_ = run.stdin.Close()
+		run.stdinClosed = true
+	}
+	if run.cmd != nil && run.cmd.Process != nil {
+		_ = run.cmd.Process.Kill()
+	}
+	run.cancel()
+	var notify func()
+	if !run.exitedEmitted {
+		run.exitedEmitted = true
+		finalStatus := proto.RunStatusAt(3)
+		if run.status == proto.RunStatusAt(2) {
+			finalStatus = proto.RunStatusAt(2)
+		}
+		run.status = finalStatus
+		run.exitCode = &code
+		run.errMsg = errMsg
+		ev, subs := run.buf.AppendOnly("exited", map[string]any{
+			"exit_code": code,
+			"state":     string(finalStatus),
+			"error":     errMsg,
+		})
+		notify = func() { ringbuf.Notify(ev, subs) }
+	} else if run.errMsg == "" {
+		run.errMsg = errMsg
+	}
+	run.mu.Unlock()
+
+	// Atomically move from active runs to replay-only abortedRuns under s.mu so List stays clean
+	// while disconnected clients can still Attach and replay the terminal failure (I11).
+	s.mu.Lock()
+	s.storeAbortedLocked(runID, run)
+	if s.runs[runID] == run {
+		delete(s.runs, runID)
+	}
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
+// Cancel stops a running or still-starting process cleanly without spawning canceled startups.
+func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
+	s.mu.Lock()
+	run := s.runs[p.RunID]
+	if run == nil {
+		run = s.abortedRuns[p.RunID]
+	}
+	if run == nil {
+		if sr := s.starting[p.RunID]; sr != nil {
+			sr.canceled = true
+			setupCancel := sr.setupCancel
+			s.mu.Unlock()
+			if setupCancel != nil {
+				setupCancel()
+			}
+			return proto.AgentCancelResult{RunID: p.RunID, State: proto.RunStatusAt(2)}, nil
+		}
+		s.mu.Unlock()
+		return proto.AgentCancelResult{}, errors.New("run-not-found")
+	}
+	s.mu.Unlock()
+	run.mu.Lock()
+	if !run.status.IsTerminal() {
+		run.status = proto.RunStatusAt(2)
+		run.pendingApprovalID = ""
+		if run.cmd.Process != nil {
+			if p.Force {
+				_ = run.cmd.Process.Kill()
+			} else {
+				_ = run.cmd.Process.Signal(syscall.SIGTERM)
+			}
+		}
+		go func(cancel context.CancelFunc) {
+			time.Sleep(2 * time.Second)
+			cancel()
+		}(run.cancel)
+	}
+	status := run.status
+	run.mu.Unlock()
+	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
+}
+
+// List returns summaries of managed AgentRuns (including accepted runs currently preparing), optionally filtered by envID.
+func (s *Supervisor) List(envID string) proto.AgentListResult {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]proto.AgentRunSummary, 0, len(s.runs)+len(s.starting))
+	for _, run := range s.runs {
+		run.mu.Lock()
+		if envID == "" || run.envID == envID {
+			out = append(out, run.summaryLocked())
+		}
+		run.mu.Unlock()
+	}
+	for _, sr := range s.starting {
+		if !sr.canceled && (envID == "" || sr.envID == envID) {
+			out = append(out, sr.summary())
+		}
+	}
+	return proto.AgentListResult{Runs: out}
+}

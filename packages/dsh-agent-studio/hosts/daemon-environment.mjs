@@ -5,6 +5,9 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { StudioError } from '../store.mjs';
+import { applyHunksFallback, hostToContainerPath, mapSandboxPath, translateContainerCwd } from './daemon-paths.mjs';
+
+export { applyHunksFallback, hostToContainerPath, mapSandboxPath, translateContainerCwd };
 
 function makeFsError(err, signal, explicitCode) {
   if (signal?.aborted) {
@@ -18,51 +21,6 @@ function makeFsError(err, signal, explicitCode) {
   e.name = 'FsError';
   e.code = code;
   return e;
-}
-
-/** Map a host workspace cwd into the Docker sandbox's /workspace mount (P0 #1). */
-export function translateContainerCwd(hostRoot, cwd) {
-  if (!cwd) return '/workspace';
-  const cleanRoot = posix.normalize(hostRoot || '/');
-  const cleanCwd = posix.normalize(cwd);
-  if (cleanCwd === '/workspace' || cleanCwd.startsWith('/workspace/')) return cleanCwd;
-  const rel = posix.relative(cleanRoot, cleanCwd);
-  if (rel === '') return '/workspace';
-  if (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel)) return posix.join('/workspace', rel);
-  return '/workspace';
-}
-
-/** Built-in PatchHunk applier fallback when @deepseek-ai/dsh-fs-patch is not injected (unit tests). */
-export function applyHunksFallback(before, hunks) {
-  const lines = before.replace(/\r\n/g, '\n').split('\n');
-  let cursor = 0;
-  for (const hunk of hunks ?? []) {
-    const oldLines = hunk.oldLines ?? [];
-    const newLines = hunk.newLines ?? [];
-    let searchStart = cursor;
-    if (hunk.context) {
-      const idx = lines.findIndex((l, i) => i >= cursor && l.includes(hunk.context));
-      if (idx < 0) return { ok: false, failure: { hunkLineNumber: hunk.lineNumber ?? 0, stage: 'context' } };
-      searchStart = idx;
-    }
-    let matchAt = -1;
-    if (oldLines.length === 0) {
-      matchAt = hunk.isEndOfFile ? lines.length : searchStart;
-    } else {
-      const start = hunk.isEndOfFile ? Math.max(0, lines.length - oldLines.length) : searchStart;
-      for (let i = start; i <= lines.length - oldLines.length; i++) {
-        let ok = true;
-        for (let j = 0; j < oldLines.length; j++) {
-          if (lines[i + j] !== oldLines[j]) { ok = false; break; }
-        }
-        if (ok) { matchAt = i; break; }
-      }
-    }
-    if (matchAt < 0) return { ok: false, failure: { hunkLineNumber: hunk.lineNumber ?? 0, stage: 'oldLines' } };
-    lines.splice(matchAt, oldLines.length, ...newLines);
-    cursor = matchAt + newLines.length;
-  }
-  return { ok: true, after: lines.join('\n') };
 }
 
 class BoundedCollector {
@@ -103,12 +61,26 @@ class BoundedCollector {
 }
 
 class DaemonFileSystem {
-  constructor(daemon, { sandboxMode = 'off', applyPatchHunks = applyHunksFallback } = {}) {
+  constructor(daemon, { sandboxMode = 'off', hostRoot = null, applyPatchHunks = applyHunksFallback } = {}) {
     this.daemon = daemon;
     this.sandboxMode = sandboxMode;
+    this.hostRoot = hostRoot ? posix.normalize(hostRoot) : null;
     this.applyPatchHunks = applyPatchHunks;
   }
-  processPath(target) { return String(target.targetKey); }
+  #mapSandboxPath(raw) {
+    return mapSandboxPath(this.hostRoot, raw);
+  }
+  #assertConfined(resolvedPath, signal) {
+    if (this.sandboxMode !== 'workspace-write' || !this.hostRoot) return;
+    const rel = posix.relative(this.hostRoot, posix.normalize(String(resolvedPath)));
+    if (rel === '..' || rel.startsWith('../') || posix.isAbsolute(rel)) {
+      throw makeFsError(new Error(`path escapes sandbox root: ${resolvedPath}`), signal, 'FS_PERMISSION_DENIED');
+    }
+  }
+  processPath(target) {
+    const hostPath = String(target.targetKey);
+    return this.sandboxMode === 'workspace-write' && this.hostRoot ? hostToContainerPath(this.hostRoot, hostPath) : hostPath;
+  }
   fileUrl(target) { return pathToFileURL(this.processPath(target)).href; }
   contains(parent, child) {
     const rel = posix.relative(this.processPath(parent), this.processPath(child));
@@ -118,16 +90,29 @@ class DaemonFileSystem {
     try { return await fn(); }
     catch (err) { throw makeFsError(err, signal); }
   }
-  resolve(path, opts) {
-    return this.#call(() => this.daemon.fsResolve(path, opts?.cwd ?? '/', { signal: opts?.signal }), opts?.signal);
+  async resolve(path, opts) {
+    const defaultCwd = this.sandboxMode === 'workspace-write' && this.hostRoot ? '/workspace' : (this.hostRoot ?? '/');
+    const mappedPath = this.#mapSandboxPath(path);
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? defaultCwd);
+    const target = await this.#call(() => this.daemon.fsResolve(mappedPath, mappedCwd, { signal: opts?.signal }), opts?.signal);
+    this.#assertConfined(target.targetKey, opts?.signal);
+    return target;
   }
   async stat(target, signal) {
+    this.#assertConfined(target?.targetKey ?? '', signal);
     const res = await this.#call(() => this.daemon.fsStat(target, { signal }), signal);
     return res?.info ?? undefined;
   }
   async lstat(path, opts, signal) {
     const sig = signal ?? opts?.signal;
-    const res = await this.#call(() => this.daemon.fsLstat(path, opts?.cwd ?? '/', { signal: sig }), sig);
+    const defaultCwd = this.sandboxMode === 'workspace-write' && this.hostRoot ? '/workspace' : (this.hostRoot ?? '/');
+    const mappedPath = this.#mapSandboxPath(path);
+    const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? defaultCwd);
+    if (this.sandboxMode === 'workspace-write' && this.hostRoot) {
+      const candidate = posix.isAbsolute(mappedPath) ? posix.normalize(mappedPath) : posix.resolve(mappedCwd, mappedPath);
+      this.#assertConfined(candidate, sig);
+    }
+    const res = await this.#call(() => this.daemon.fsLstat(mappedPath, mappedCwd, { signal: sig }), sig);
     return res?.info ?? undefined;
   }
   async readText(target, signal) {
@@ -401,7 +386,7 @@ class DaemonSandbox {
 
 /** Open a zero-SSH, zero-Node dsh environment on a host with a live Go Host Daemon connection. */
 export function openDaemonEnvironment({ daemon, host_id, root, key, generation, container_id, applyPatchHunks }) {
-  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', applyPatchHunks });
+  const fs = new DaemonFileSystem(daemon, { sandboxMode: container_id ? 'workspace-write' : 'off', hostRoot: container_id ? root : null, applyPatchHunks });
   const subprocess = new DaemonSubprocess(daemon, { container_id, root });
   const sandbox = new DaemonSandbox({ container_id });
   const lost = Promise.withResolvers();

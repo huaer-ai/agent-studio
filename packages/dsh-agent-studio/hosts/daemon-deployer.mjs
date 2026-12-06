@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { HostArch, HostState, StudioError, now, requireThat } from '../store.mjs';
+import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
+import { normalizeContent } from '../profiles/schema.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 const BINARY_BY_ARCH = Object.freeze({
@@ -19,9 +20,11 @@ const UNAME_TO_ARCH = Object.freeze({
   arm64: HostArch.arm64,
 });
 
+const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
+
 function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(sshBin, ['-T', '-o', 'BatchMode=yes', alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(sshBin, [...SSH_HARDENED_ARGS, alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
       else resolve(stdout.trim());
     });
@@ -32,7 +35,7 @@ function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' 
   return new Promise((resolve, reject) => {
     const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
     const cmd = `mkdir -p ${JSON.stringify(dir)} && cat > ${JSON.stringify(remoteTmp)} && chmod 0755 ${JSON.stringify(remoteTmp)} && mv -f ${JSON.stringify(remoteTmp)} ${JSON.stringify(remoteBin)}`;
-    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = createReadStream(localPath);
     let stderr = '';
     child.stderr.on('data', chunk => { stderr += chunk; });
@@ -63,8 +66,63 @@ export function createSshDaemonConnector({
   remoteDir = '$HOME/.agent-studio/daemon',
   stateDir = '$HOME/.agent-studio/daemon-state',
 } = {}) {
-  return async function connectOverSsh(hostRow, preselectedArtifact) {
+  const probeRemoteState = async alias => {
+    const cmd = [
+      `dir="${remoteDir}"; st="${stateDir}"`,
+      'BIN="$dir/agent-studio-daemon"; SOCK="$st/daemon.sock"; PIDFILE="$st/daemon.pid"',
+      'if [ -x "$BIN" ] && [ -S "$SOCK" ]; then',
+      '  ERR=$("$BIN" connect-uds --socket "$SOCK" </dev/null 2>&1 >/dev/null)',
+      '  if [ "$?" -eq 0 ]; then printf "ALIVE\\t%s\\t%s\\n" "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; exit 0; fi',
+      '  if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
+      '  PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
+      '  if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-socket-error\\n"; exit 0; fi',
+      '  case "$ERR" in *"connection refused"*) printf "STOPPED\\tstale-socket\\n" ;; *) printf "INDETERMINATE\\tsocket-inaccessible\\n" ;; esac',
+      '  exit 0',
+      'fi',
+      'if [ -e "$st" ] && { [ ! -d "$st" ] || [ ! -x "$st" ]; }; then printf "INDETERMINATE\\tstate-dir-inaccessible\\n"; exit 0; fi',
+      'if [ -e "$dir" ] && { [ ! -d "$dir" ] || [ ! -x "$dir" ]; }; then printf "INDETERMINATE\\tbin-dir-inaccessible\\n"; exit 0; fi',
+      'if [ -S "$SOCK" ]; then printf "INDETERMINATE\\tsocket-present-binary-unusable\\n"; exit 0; fi',
+      'if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
+      'PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
+      'if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-no-socket\\n"; exit 0; fi',
+      'printf "STOPPED\\tnot-running\\n"',
+    ].join('\n');
+    const out = await sshExec(alias, cmd, { sshBin });
+    const [status, field1, field2] = out.split('\t').map(s => s.trim());
+    if (status === 'ALIVE' && field1 && field2) return { status: 'ALIVE', remoteBin: field1, remoteSock: field2 };
+    if (status === 'STOPPED') return { status: 'STOPPED', reason: field1 || 'not-running' };
+    return { status: 'INDETERMINATE', reason: field1 || out || 'unknown-probe-output' };
+  };
+
+  const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = DaemonClient.fromStdio(child);
+    client._attachedExisting = attachedExisting;
+    client._verifiedDaemonSha = verifiedSha;
+    const origClose = client.close.bind(client);
+    client.close = () => {
+      origClose();
+      child.kill('SIGTERM');
+    };
+    return client;
+  };
+
+  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false, allowUpgrade = false } = {}) {
     const alias = hostRow.alias;
+    if (probeOnly || !allowUpgrade) {
+      const probed = await probeRemoteState(alias);
+      if (probed.status === 'ALIVE') {
+        return spawnUdsClient(alias, probed.remoteBin, probed.remoteSock, { attachedExisting: true, verifiedSha: null });
+      }
+      if (probed.status === 'INDETERMINATE') {
+        throw new StudioError('daemon-state-unknown', `cannot determine host daemon state on ${alias} (${probed.reason}); refusing to deploy or restart`);
+      }
+      if (probeOnly) {
+        throw new StudioError('daemon-not-running', `existing host daemon is stopped on ${alias} (${probed.reason})`);
+      }
+    }
     let arch = hostRow.arch;
     if (!arch) {
       const uname = (await sshExec(alias, 'uname -m', { sshBin })).toLowerCase();
@@ -104,16 +162,7 @@ export function createSshDaemonConnector({
     ].filter(Boolean).join('\n');
     await sshExec(alias, ensureCmd, { sshBin });
 
-    const child = spawn(sshBin, ['-T', '-o', 'BatchMode=yes', alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const client = DaemonClient.fromStdio(child);
-    const origClose = client.close.bind(client);
-    client.close = () => {
-      origClose();
-      child.kill('SIGTERM');
-    };
-    return client;
+    return spawnUdsClient(alias, remoteBin, remoteSock, { attachedExisting: false, verifiedSha: expectedSha });
   };
 }
 
@@ -140,6 +189,7 @@ export class DaemonDeployer {
     this.distDir = distDir;
     this.connectFn = connectFn;
     this.clients = new Map();
+    this.syncChains = new Map();
   }
 
   /** Check whether a compiled static Go binary exists locally for the given HostArch (or any arch if omitted). */
@@ -182,24 +232,34 @@ export class DaemonDeployer {
   }
 
   /** Ensure a host has an active verified Go Host Daemon connection and persist its probed facts. */
-  async ensureConnected(host_id) {
+  async ensureConnected(host_id, { allowUpgrade = false } = {}) {
     const existing = this.getClient(host_id);
     if (existing) return existing;
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
     requireThat(row !== undefined, 'host-not-found');
     requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
     requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
-    const artifact = row.arch ? this.artifactForArch(row.arch) : undefined;
-    const client = await this.connectFn(row, artifact);
+    const artifact = (row.arch && this.hasBinaryFor(row.arch)) ? this.artifactForArch(row.arch) : undefined;
+    const client = await this.connectFn(row, artifact, { allowUpgrade });
     const info = await client.info();
     const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
+    let toolsObj = {};
+    try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
+    toolsObj.docker_rootless = Boolean(info.docker?.rootless);
+    toolsObj.daemon_managed = true;
+    // Finding 6: never overwrite remote hosts.daemon_sha256 with unverified local artifact digest on pure attach.
+    const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
+    const resolvedSha = typeof client._verifiedDaemonSha === 'string'
+      ? client._verifiedDaemonSha
+      : (reportedSha ?? row.daemon_sha256 ?? null);
     this.store.db.prepare(
-      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,updated_at=? WHERE host_id=?`,
+      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
     ).run(
       detectedArch ?? null,
-      artifact?.sha256 ?? row.daemon_sha256 ?? null,
+      resolvedSha,
       info.docker?.available ? 1 : 0,
       info.managed_config_dir ?? null,
+      JSON.stringify(toolsObj),
       now(),
       host_id,
     );
@@ -208,65 +268,82 @@ export class DaemonDeployer {
   }
 
   /**
-   * Push the host's currently bound single-version Profile + in-memory resolved credentials
-   * to the Go Host Daemon (syncs non-secret managed_config_dir and hot-reloads Egress Gateway).
-   * Secrets are NEVER persisted to SQLite or host disk (I10, Q1=C).
+   * Obtain a read-only DaemonClient to query surviving runs without deploying, upgrading, or restarting
+   * any host daemon process (F5/I11). Fails closed if the existing daemon socket cannot be reached.
    */
-  async syncHostProfile(host_id) {
-    const client = this.getClient(host_id);
-    if (!client) return { synced: false, reason: 'daemon-not-connected' };
-    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) {
-      // Unbound host -> push empty default-deny policy so stale credentials/rules are purged immediately.
-      const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
-      return { synced: true, ...res };
-    }
-    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, 'ready');
-    if (!row) return { synced: false, reason: 'profile-not-found' };
-    const content = JSON.parse(row.content_json);
-    const resolved_secrets = await this.#resolveProfileSecrets(content);
-    const res = await client.syncProfile({
-      profile_id: row.profile_id,
-      digest: row.digest,
-      content,
-      resolved_secrets,
-    });
-    return { synced: true, ...res };
+  async probeOccupancyClient(host_id) {
+    const existing = this.getClient(host_id);
+    if (existing) return { client: existing, ephemeral: false };
+    const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    requireThat(row !== undefined, 'host-not-found');
+    requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+    requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
+    const client = await this.connectFn(row, undefined, { probeOnly: true });
+    return { client, ephemeral: true };
   }
 
-  async #resolveProfileSecrets(content) {
-    const provider = this.profiles?.credentials?.();
-    if (!provider) return {};
-    const refs = new Set();
-    for (const entry of Object.values(content.backends ?? {})) {
-      for (const ref of Object.values(entry.credentials ?? {})) refs.add(ref);
-    }
-    if (content.git?.credentials?.token) refs.add(content.git.credentials.token);
-    for (const spec of Object.values(content.model_config?.providers ?? {})) {
-      if (spec.apiKeyRef) refs.add(spec.apiKeyRef);
-    }
-    for (const srv of Object.values(content.mcp_servers ?? {})) {
-      for (const ref of Object.values(srv.credentials ?? {})) refs.add(ref);
-    }
-    for (const rule of content.egress_rules ?? []) {
-      if (rule.credential_ref) refs.add(rule.credential_ref);
-    }
-    for (const pl of content.plugins ?? []) {
-      if (pl.credential_ref) refs.add(pl.credential_ref);
-    }
-    if (content.sandbox_spec?.registry_credential_ref) refs.add(content.sandbox_spec.registry_credential_ref);
-    for (const ref of content.secrets ?? []) refs.add(ref);
+  /**
+   * Push the host's currently bound single-version Profile + in-memory resolved credentials
+   * to the Go Host Daemon (syncs non-secret managed_config_dir and hot-reloads Egress Gateway).
+   * Serialized per host from DB read through remote commit so stale syncs or unbinds never overwrite newer ones (#4817352374).
+   * Secrets are NEVER persisted to SQLite or host disk (I10, Q1=C).
+   */
+  syncHostProfile(host_id) {
+    const prev = this.syncChains.get(host_id) ?? Promise.resolve();
+    const run = () => this.#syncHostProfileSerialized(host_id);
+    const next = prev.then(run, run);
+    this.syncChains.set(host_id, next);
+    const cleanup = () => { if (this.syncChains.get(host_id) === next) this.syncChains.delete(host_id); };
+    next.then(cleanup, cleanup);
+    return next;
+  }
 
-    const out = {};
-    for (const ref of refs) {
-      try {
-        const hit = await provider.resolve(ref);
-        if (hit?.value) out[ref] = hit.value;
-      } catch (err) {
-        console.warn(`credential resolve failed for ${ref}`, err?.message ?? err);
+  #readHostSyncTarget(host_id) {
+    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if (!assignment) return { unbound: true, profile_id: '', digest: 'empty', content: {} };
+    const execProfile = this.profiles?.hostProfileForExecution
+      ? this.profiles.hostProfileForExecution(host_id)
+      : (() => {
+        const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
+        if (!row) return null;
+        try { return { profile_id: row.profile_id, name: row.name, digest: row.digest, content: normalizeContent(JSON.parse(row.content_json)) }; }
+        catch (err) {
+          const msg = `${row.name}: ${err?.message ?? String(err)}. Migrate this profile via profile.apply or profile.update before activating it on a host.`;
+          throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
+        }
+      })();
+    if (!execProfile) return { missing: true };
+    return { unbound: false, ...execProfile };
+  }
+
+  async #syncHostProfileSerialized(host_id) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const client = this.getClient(host_id);
+      if (!client) return { synced: false, reason: 'daemon-not-connected' };
+      const target = this.#readHostSyncTarget(host_id);
+      if (target.missing) return { synced: false, reason: 'profile-not-found' };
+      if (target.unbound) {
+        const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
+        return { synced: true, ...res };
       }
+      const resolved_secrets = await this.profiles.resolveAllSecrets(target.content);
+      // Re-check SQLite after async credential resolution so an update/unbind that landed mid-resolve is pushed instead of stale state.
+      const latest = this.#readHostSyncTarget(host_id);
+      if (Boolean(latest.missing) !== Boolean(target.missing) || latest.unbound !== target.unbound
+        || latest.profile_id !== target.profile_id || latest.digest !== target.digest) {
+        continue;
+      }
+      const activeClient = this.getClient(host_id);
+      if (!activeClient) return { synced: false, reason: 'daemon-not-connected' };
+      const res = await activeClient.syncProfile({
+        profile_id: target.profile_id,
+        digest: target.digest,
+        content: target.content,
+        resolved_secrets,
+      });
+      return { synced: true, ...res };
     }
-    return out;
+    return { synced: false, reason: 'sync-contention' };
   }
 
   dispose() {

@@ -86,12 +86,16 @@
         "required": ["env_id", "workspace_root", "image"],
         "properties": {
           "env_id": { "type": "string" },
+          "owner": { "type": "string" },
+          "generation": { "type": "integer" },
           "name": { "type": "string" },
           "workspace_root": { "type": "string" },
+          "workspace_volume": { "type": "string" },
           "image": { "type": "string" },
           "cpus": { "type": "number" },
           "memory_mb": { "type": "integer" },
-          "pids_limit": { "type": "integer" }
+          "pids_limit": { "type": "integer" },
+          "registry_auth": { "type": "object" }
         }
       },
       "result": {

@@ -25,11 +25,11 @@ export function isReverseWs(row) {
   catch { return false; }
 }
 
-/** Merge newly probed daemon CLI paths while keeping the internal reverse_ws marker intact. */
-export function mergeDaemonTools(existingJson, probed) {
+/** Merge newly probed daemon CLI paths while keeping internal markers intact. */
+export function mergeDaemonTools(existingJson, probed, dockerRootless = false) {
   let base = {};
-  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch { base = {}; }
-  const out = { ...base, reverse_ws: true };
+  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeDaemonTools parse error:', err?.message ?? err); base = {}; }
+  const out = { ...base, reverse_ws: true, docker_rootless: dockerRootless === true };
   if (probed && typeof probed === 'object') {
     for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
       if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {
@@ -40,11 +40,11 @@ export function mergeDaemonTools(existingJson, probed) {
   return out;
 }
 
-/** Project a DB host row into its public API view, stripping the internal reverse_ws storage marker from `tools`. */
+/** Project a DB host row into its public API view, stripping internal storage markers from `tools`. */
 export function hostView(row) {
   if (!row) return row;
   const rawTools = JSON.parse(row.tools_json);
-  const { reverse_ws, ...publicTools } = rawTools && typeof rawTools === 'object' ? rawTools : {};
+  const { reverse_ws, docker_rootless, daemon_token_hash: _tokHash, ...publicTools } = rawTools && typeof rawTools === 'object' ? rawTools : {};
   return {
     host_id: row.host_id,
     name: row.name,
@@ -59,6 +59,7 @@ export function hostView(row) {
     arch: row.arch ?? null,
     daemon_sha256: row.daemon_sha256 ?? null,
     docker_ready: row.docker_ready === 1,
+    docker_rootless: docker_rootless === true,
     managed_config_dir: row.managed_config_dir ?? null,
     helper: { version: row.helper_version, path: row.helper_path, sha256: row.helper_sha256 },
     node: { path: row.node_path, version: row.node_version },

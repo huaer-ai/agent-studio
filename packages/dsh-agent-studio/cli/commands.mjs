@@ -9,6 +9,7 @@
 //   note(text)               a line for the person at the terminal (standard error); optional
 //   state                    the Agent Studio state directory (for the `state` commands, which work on files and need no dsh)
 import {basename} from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {UsageError,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
@@ -57,7 +58,7 @@ async function upload(io,workspace_id,file,{to,name,overwrite}) {
     const done=await io.call('file.upload.commit',{upload_id:begun.upload_id});
     return {name:name ?? basename(file),path:to ?? '',size:done.size};
   } catch(error) {
-    await io.call('file.upload.abort',{upload_id:begun.upload_id}).catch(()=>{});
+    await io.call('file.upload.abort',{upload_id:begun.upload_id}).catch(abortErr=>{io.note?.(`upload abort warning: ${abortErr?.message ?? abortErr}`);});
     throw error;
   }
 }
@@ -112,7 +113,7 @@ export const COMMANDS={
       }
       return io.call('workspace.create',present({host_id,root:o.root,name:o.name,kind:o.kind,image:o.image}));
     }},
-  'workspace reconcile':{usage:'workspace reconcile',run:(args,io)=>{exact(args,0,'workspace reconcile');return io.call('workspace.reconcile',{});}},
+  'workspace reconcile':{usage:'workspace reconcile [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>{exact(args,0,'workspace reconcile [--host HOST_ID]');return io.call('workspace.reconcile',present({host_id:args.options.host}));}},
   'workspace reconnect':{usage:'workspace reconnect WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace reconnect WORKSPACE_ID');return io.call('workspace.reconnect',{workspace_id:args.positional[0]});}},
   'workspace remove':{usage:'workspace remove WORKSPACE_ID --yes',spec:{flags:['yes']},run:(args,io)=>{exact(args,1,'workspace remove WORKSPACE_ID --yes');destructive(args,'Removing a workspace');return io.call('workspace.remove',{workspace_id:args.positional[0]});}},
 
@@ -158,7 +159,7 @@ export const COMMANDS={
   'state backup':{usage:'state backup --out DIRECTORY   (a consistent snapshot of the database with a manifest; safe while dsh runs)',spec:{values:['out']},
     run:(args,io)=>{exact(args,0,'state backup --out DIRECTORY');if(!args.options.out) throw new UsageError('--out DIRECTORY is required');return stateOf(io,()=>backupState({state:requireState(io),out:args.options.out}));}},
   'state verify':{usage:'state verify DIRECTORY   (checks a backup: manifest, checksum, integrity, schema version; changes nothing)',
-    run:(args,io)=>{exact(args,1,'state verify DIRECTORY');return stateOf(io,()=>{const {manifest,rows}=verifyBackup(args.positional[0]);return {ok:true,schema_version:manifest.schema_version,created_at:manifest.created_at,plugin_version:manifest.plugin_version,rows};});}},
+    run:(args,io)=>{exact(args,1,'state verify DIRECTORY');return stateOf(io,()=>{const {manifest,rows,incompatible_profiles}=verifyBackup(args.positional[0]);return {ok:true,schema_version:manifest.schema_version,created_at:manifest.created_at,plugin_version:manifest.plugin_version,rows,...(incompatible_profiles?.length?{incompatible_profiles}:{})};});}},
   'state restore':{usage:'state restore --from DIRECTORY --yes   (replaces the state; the old one is moved aside, never deleted; dsh must be stopped)',spec:{values:['from'],flags:['yes']},
     run:(args,io)=>{exact(args,0,'state restore --from DIRECTORY --yes');if(!args.options.from) throw new UsageError('--from DIRECTORY is required');if(args.options.yes!==true) throw new UsageError('restoring replaces the current state (it is moved aside, not deleted): repeat the command with --yes');return stateOf(io,()=>restoreState({from:args.options.from,state:requireState(io)}));}},
 
@@ -174,6 +175,46 @@ export const COMMANDS={
     run:(args,io)=>{exact(args,2,'files download WORKSPACE_ID PATH [--out FILE]');return download(io,args.positional[0],args.positional[1],args.options.out);}},
   'files upload':{usage:'files upload WORKSPACE_ID FILE [--to DIRECTORY] [--name NAME] [--overwrite]',spec:{values:['to','name'],flags:['overwrite']},
     run:(args,io)=>{exact(args,2,'files upload WORKSPACE_ID FILE [--to DIRECTORY] [--name NAME] [--overwrite]');return upload(io,args.positional[0],args.positional[1],args.options);}},
+
+  'daemon info':{usage:'daemon info HOST_ID',run:(args,io)=>{exact(args,1,'daemon info HOST_ID');return io.call('daemon.info',{host_id:args.positional[0]});}},
+  'daemon sync':{usage:'daemon sync HOST_ID',run:(args,io)=>{exact(args,1,'daemon sync HOST_ID');return io.call('daemon.sync_profile',{host_id:args.positional[0]});}},
+  'egress status':{usage:'egress status HOST_ID',run:(args,io)=>{exact(args,1,'egress status HOST_ID');return io.call('egress.status',{host_id:args.positional[0]});}},
+  'sandbox list':{usage:'sandbox list HOST_ID',run:(args,io)=>{exact(args,1,'sandbox list HOST_ID');return io.call('sandbox.list',{host_id:args.positional[0]});}},
+  'sandbox inspect':{usage:'sandbox inspect HOST_ID CONTAINER_ID',run:(args,io)=>{exact(args,2,'sandbox inspect HOST_ID CONTAINER_ID');return io.call('sandbox.inspect',{host_id:args.positional[0],container_id:args.positional[1]});}},
+
+  'agent list':{usage:'agent list [--env ENVIRONMENT_ID] [--session SESSION_ID]',spec:{values:['env','session']},
+    run:(args,io)=>io.call('agent.list',present({environment_id:args.options.env,session_id:args.options.session}))},
+  'agent get':{usage:'agent get RUN_ID',run:(args,io)=>{exact(args,1,'agent get RUN_ID');return io.call('agent.get',{run_id:args.positional[0]});}},
+  'agent dispatch':{usage:'agent dispatch --env ENVIRONMENT_ID --session SESSION_ID --backend BACKEND [--model MODEL] [--effort EFFORT] [--prompt TEXT] [--op-id ID]',
+    spec:{values:['env','session','backend','model','effort','prompt','op-id','native-session']},
+    run:(args,io)=>{
+      const o=args.options;
+      if(!o.env || !o.session || !o.backend) throw new UsageError('usage: agent-studio agent dispatch --env ENVIRONMENT_ID --session SESSION_ID --backend BACKEND [options]');
+      return io.call('agent.dispatch',present({
+        op_id:o['op-id'] ?? `cli-${randomUUID()}`,environment_id:o.env,session_id:o.session,backend:o.backend,
+        model:o.model,reasoning_effort:o.effort,prompt:o.prompt,native_session_id:o['native-session'],
+      }));
+    }},
+  'agent control':{usage:'agent control RUN_ID --command attach|input|approve|interrupt [--last-seq N] [--text TEXT] [--approval-id ID] [--decision allow|deny] [--reason TEXT] [--force]',
+    spec:{values:['command','last-seq','text','approval-id','decision','reason','op-id'],flags:['eof','force']},
+    run:(args,io)=>{
+      exact(args,1,'agent control RUN_ID --command attach|input|approve|interrupt [options]');
+      const o=args.options;
+      if(!o.command) throw new UsageError('--command is required');
+      return io.call('agent.control',present({
+        op_id:o['op-id'] ?? `cli-${randomUUID()}`,run_id:args.positional[0],command:o.command,
+        last_seq:o['last-seq']===undefined?undefined:Number(o['last-seq']),
+        text:o.text,eof:o.eof===true?true:undefined,approval_id:o['approval-id'],decision:o.decision,reason:o.reason,force:o.force===true?true:undefined,
+      }));
+    }},
+  'session switch-model':{usage:'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT] [--expected-run-id RUN_ID]',
+    spec:{values:['backend','model','effort','expected-run-id']},
+    run:(args,io)=>{
+      exact(args,1,'session switch-model SESSION_ID --backend BACKEND --model MODEL [--effort EFFORT] [--expected-run-id RUN_ID]');
+      const o=args.options;
+      if(!o.backend || !o.model) throw new UsageError('--backend and --model are required');
+      return io.call('session.switch_model',present({session_id:args.positional[0],backend:o.backend,model:o.model,reasoning_effort:o.effort,expected_run_id:o['expected-run-id']}));
+    }},
 
   // Any method of the RPC, for what has no command of its own.
   'rpc':{usage:'rpc METHOD [JSON|-]',
@@ -197,7 +238,7 @@ usage: agent-studio [--state DIR] <command> [arguments]
 
 commands (output is JSON; destructive commands need --yes):
 ${Object.values(COMMANDS).map(command=>`  ${command.usage}`).join('\n')}
-  mcp [--allow-write] [--allow-destructive]   run an MCP server on standard input and output
+  mcp [--allow-write] [--allow-destructive] [--allow-orchestrator]   run an MCP server on standard input and output
 
 exit status: 0 done, 1 refused or failed (the reason goes to standard error), 2 wrong usage, 3 dsh could not be reached.`;
 

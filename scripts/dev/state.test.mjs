@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CURRENT_SCHEMA_VERSION,Store} from '../../packages/dsh-agent-studio/store.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from '../../packages/dsh-agent-studio/cli/state.mjs';
+import {digestOf,normalizeContent} from '../../packages/dsh-agent-studio/profiles/schema.mjs';
 import {ClientError} from '../../packages/dsh-agent-studio/cli/client.mjs';
 import {UsageError} from '../../packages/dsh-agent-studio/cli/args.mjs';
 import {execute} from '../../packages/dsh-agent-studio/cli/commands.mjs';
@@ -31,7 +32,8 @@ function makeState(name='state') {
   };
   host('host-a','alpha');
   const anchor=workspace('ws-1','host-a');
-  store.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p1',?,'team','{\"backends\":{}}','d','ready','t','t')").run(principal);
+  const p0=normalizeContent({backends:{}});
+  store.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p1',?,'team',?,?,'ready','t','t')").run(principal,JSON.stringify(p0),digestOf(p0));
   return {base,state,store,principal,host,workspace,anchor,clean:()=>{try {store.close();} catch { /* closed */ }rmSync(base,{recursive:true,force:true});}};
 }
 const read=(path,sql)=>{const db=new DatabaseSync(path,{readOnly:true});try {return db.prepare(sql).all();} finally {db.close();}};
@@ -165,6 +167,9 @@ test('upgrade and rollback, data side: a backup of the previous release survives
   const s=makeState();
   try {
     // The previous release's state: v13 schema with multi-version environment_profile_versions.
+    const v1=normalizeContent({backends:{claude:{env:{ANTHROPIC_MODEL:'old'}}}});
+    const v2=normalizeContent({backends:{claude:{env:{ANTHROPIC_MODEL:'latest'}}}});
+    const d1=digestOf(v1),d2=digestOf(v2);
     s.store.db.exec(`
       DROP TABLE host_profiles;
       DROP TABLE environment_profiles;
@@ -191,8 +196,8 @@ test('upgrade and rollback, data side: a backup of the previous release survives
         assigned_at TEXT NOT NULL
       );
       INSERT INTO environment_profiles VALUES('p1','${s.principal}','team',2,'ready','t','t');
-      INSERT INTO environment_profile_versions VALUES('p1',1,'{"backends":{"claude":{"env":{"ANTHROPIC_MODEL":"old"}}}}','d1','t');
-      INSERT INTO environment_profile_versions VALUES('p1',2,'{"backends":{"claude":{"env":{"ANTHROPIC_MODEL":"latest"}}}}','d2','t');
+      INSERT INTO environment_profile_versions VALUES('p1',1,'${JSON.stringify(v1)}','${d1}','t');
+      INSERT INTO environment_profile_versions VALUES('p1',2,'${JSON.stringify(v2)}','${d2}','t');
       INSERT INTO host_profiles VALUES('host-a','p1','t');
       DELETE FROM schema_migrations WHERE version>=14;
       PRAGMA user_version=13;
@@ -208,9 +213,10 @@ test('upgrade and rollback, data side: a backup of the previous release survives
     assert.equal(upgraded.db.prepare('SELECT remote_root FROM workspaces').get().remote_root,'/srv/ws-1');
     const migratedProfile=upgraded.db.prepare('SELECT content_json,digest FROM environment_profiles WHERE profile_id=?').get('p1');
     assert.equal(JSON.parse(migratedProfile.content_json).backends.claude.env.ANTHROPIC_MODEL,'latest');
-    assert.equal(migratedProfile.digest,'d2');
+    assert.equal(migratedProfile.digest,d2);
     assert.equal(upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='environment_profile_versions'").get(),undefined,'legacy versions table dropped');
-    upgraded.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p9',?,'after','{\"backends\":{}}','d9','ready','t','t')").run(upgraded.principal);
+    const p9=normalizeContent({backends:{}});
+    upgraded.db.prepare("INSERT INTO environment_profiles(profile_id,principal_id,name,content_json,digest,state,created_at,updated_at) VALUES('p9',?,'after',?,?,'ready','t','t')").run(upgraded.principal,JSON.stringify(p9),digestOf(p9));
     upgraded.close();
     // Rollback of the data: put the pre-upgrade backup back. It is the previous schema again, and nothing is lost for good.
     const result=restoreState({from:before,state:s.state});

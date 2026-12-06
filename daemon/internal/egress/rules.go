@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"net"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -13,18 +14,22 @@ import (
 
 // CompiledRule is a pre-parsed egress rule with resolved host-side credentials (memory-only).
 type CompiledRule struct {
-	Raw          proto.EgressRule
-	MatchLower   string
-	CIDR         *net.IPNet
-	UpstreamURL  *url.URL
-	ProxyAuthHdr string
+	Raw               proto.EgressRule
+	MatchLower        string
+	CIDR              *net.IPNet
+	AllowPrivate      bool
+	UpstreamURL       *url.URL
+	ProxyAuthHdr      string
+	MissingCredential string
 }
 
 // GatewayRoute maps a named reverse-proxy slot (_llm/<name>, _mcp/<name>, _git/<host>)
 // to its real upstream base URL and host-side injected headers (never exposed inside container).
 type GatewayRoute struct {
-	TargetBase *url.URL
-	Headers    map[string]string
+	TargetBase        *url.URL
+	Headers           map[string]string
+	MissingCredential string
+	Transport         string
 }
 
 // Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
@@ -51,6 +56,9 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 		}
 		if _, ipNet, err := net.ParseCIDR(cr.MatchLower); err == nil {
 			cr.CIDR = ipNet
+			cr.AllowPrivate = true
+		} else if net.ParseIP(cr.MatchLower) != nil {
+			cr.AllowPrivate = true
 		}
 		if rule.Upstream != "" {
 			if u, err := url.Parse(rule.Upstream); err == nil && u.Host != "" {
@@ -60,6 +68,8 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 		if rule.CredentialRef != "" {
 			if val := secrets[rule.CredentialRef]; val != "" {
 				cr.ProxyAuthHdr = "Basic " + base64.StdEncoding.EncodeToString([]byte(val))
+			} else {
+				cr.MissingCredential = rule.CredentialRef
 			}
 		}
 		p.Rules = append(p.Rules, cr)
@@ -75,16 +85,22 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			for k, v := range spec.Headers {
 				hdrs[k] = v
 			}
+			var missing string
 			if spec.APIKeyRef != "" {
 				if key := secrets[spec.APIKeyRef]; key != "" {
-					if spec.API == "anthropic-messages" {
+					switch spec.API {
+					case "anthropic-messages":
 						hdrs["x-api-key"] = key
-					} else {
+					case "google-generative-ai":
+						hdrs["x-goog-api-key"] = key
+					default:
 						hdrs["Authorization"] = "Bearer " + key
 					}
+				} else {
+					missing = spec.APIKeyRef
 				}
 			}
-			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs}
+			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
 		}
 	}
 
@@ -100,21 +116,37 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 		for k, v := range srv.Headers {
 			hdrs[k] = v
 		}
-		for k, ref := range srv.Credentials {
+		var missing string
+		credKeys := make([]string, 0, len(srv.Credentials))
+		for k := range srv.Credentials {
+			credKeys = append(credKeys, k)
+		}
+		sort.Strings(credKeys)
+		for _, k := range credKeys {
+			ref := srv.Credentials[k]
+			if ref == "" {
+				continue
+			}
 			if val := secrets[ref]; val != "" {
 				if strings.EqualFold(k, "AUTHORIZATION") {
 					hdrs["Authorization"] = val
 				} else {
 					hdrs[k] = val
 				}
+			} else if missing == "" {
+				missing = ref
 			}
 		}
-		p.MCPRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs}
+		p.MCPRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing, Transport: srv.Transport}
 	}
 
 	if content.Git != nil {
 		tokenRef := content.Git.Credentials["token"]
 		token := secrets[tokenRef]
+		var missing string
+		if tokenRef != "" && token == "" {
+			missing = tokenRef
+		}
 		user := content.Git.Username
 		if user == "" {
 			user = "x-access-token"
@@ -128,7 +160,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			if token != "" {
 				hdrs["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+token))
 			}
-			p.GitRoutes[strings.ToLower(host)] = GatewayRoute{TargetBase: u, Headers: hdrs}
+			p.GitRoutes[strings.ToLower(host)] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
 		}
 	}
 	return p

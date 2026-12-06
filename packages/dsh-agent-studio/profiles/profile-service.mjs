@@ -4,77 +4,59 @@
 // never live in SQLite or host plaintext config: profiles hold AGENT_STUDIO_* refs,
 // resolved into memory / external Egress Gateway only.
 import { HostState, ProfileState, StudioError, fields, id, now, requireThat, text } from '../store.mjs';
+import { parseImageRegistry, parseRegistryServer } from './registry.mjs';
 import {
-  BACKENDS,
-  BACKEND_PROTOCOLS,
-  CREDENTIAL_REF,
-  DOCUMENT_FORMAT,
-  GIT_DEFAULT_USERNAME,
-  LIMITS,
-  MODEL_PROTOCOLS,
-  PLUGIN_SOURCES,
-  credentialRef,
-  credentialValue,
-  digestOf,
-  normalizeContent,
+  BACKENDS, BACKEND_PROTOCOLS, CREDENTIAL_REF, DOCUMENT_FORMAT, GIT_DEFAULT_USERNAME,
+  LIMITS, MODEL_PROTOCOLS, PLUGIN_SOURCES, credentialRef, credentialValue, digestOf, normalizeContent,
 } from './schema.mjs';
 
 export {
-  BACKENDS,
-  BACKEND_PROTOCOLS,
-  CREDENTIAL_REF,
-  DOCUMENT_FORMAT,
-  GIT_DEFAULT_USERNAME,
-  LIMITS,
-  MODEL_PROTOCOLS,
-  PLUGIN_SOURCES,
-  credentialRef,
-  credentialValue,
-  normalizeContent,
+  BACKENDS, BACKEND_PROTOCOLS, CREDENTIAL_REF, DOCUMENT_FORMAT, GIT_DEFAULT_USERNAME,
+  LIMITS, MODEL_PROTOCOLS, PLUGIN_SOURCES, credentialRef, credentialValue, normalizeContent,
 };
 
-function view(row, hosts = []) {
-  return {
-    profile_id: row.profile_id,
-    name: row.name,
-    digest: row.digest,
-    content: JSON.parse(row.content_json),
-    hosts,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
+const MIGRATION_HINT = 'Migrate this profile via profile.apply or profile.update before activating it on a host.';
+const isPlainObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+function assertCompatibleProfile(row, content) {
+  try { return normalizeContent(content); }
+  catch (err) {
+    const msg = `${row.name}: ${err?.message ?? String(err)}. ${MIGRATION_HINT}`;
+    throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
+  }
 }
+
+const view = (row, hosts = []) => ({
+  profile_id: row.profile_id, name: row.name, digest: row.digest, content: JSON.parse(row.content_json),
+  hosts, created_at: row.created_at, updated_at: row.updated_at,
+});
 
 function collectCredentialRefs(content) {
   const entries = [];
-  for (const [backend, entry] of Object.entries(content.backends ?? {})) {
-    for (const [variable, ref] of Object.entries(entry.credentials ?? {})) {
-      entries.push({ backend, variable, ref });
+  if (!isPlainObj(content)) return entries;
+  const pushRef = (backend, variable, ref) => { if (typeof ref === 'string' && ref) entries.push({ backend, variable, ref }); };
+  const pushCredMap = (prefix, map) => {
+    if (!isPlainObj(map)) return;
+    for (const [name, item] of Object.entries(map)) {
+      if (!isPlainObj(item) || !isPlainObj(item.credentials)) continue;
+      for (const [v, ref] of Object.entries(item.credentials)) pushRef(prefix ? `${prefix}${name}` : name, v, ref);
+    }
+  };
+  pushCredMap('', content.backends);
+  if (isPlainObj(content.git) && isPlainObj(content.git.credentials)) pushRef('git', 'token', content.git.credentials.token);
+  if (isPlainObj(content.model_config) && isPlainObj(content.model_config.providers)) {
+    for (const [route, provider] of Object.entries(content.model_config.providers)) {
+      if (isPlainObj(provider)) pushRef(`model:${route}`, 'apiKeyRef', provider.apiKeyRef);
     }
   }
-  if (content.git?.credentials?.token) {
-    entries.push({ backend: 'git', variable: 'token', ref: content.git.credentials.token });
+  pushCredMap('mcp:', content.mcp_servers);
+  if (Array.isArray(content.egress_rules)) {
+    for (const [i, rule] of content.egress_rules.entries()) if (isPlainObj(rule)) pushRef(`egress:${i}`, 'credential_ref', rule.credential_ref);
   }
-  for (const [route, provider] of Object.entries(content.model_config?.providers ?? {})) {
-    if (provider.apiKeyRef) entries.push({ backend: `model:${route}`, variable: 'apiKeyRef', ref: provider.apiKeyRef });
+  if (Array.isArray(content.plugins)) {
+    for (const plugin of content.plugins) if (isPlainObj(plugin)) pushRef(`plugin:${plugin.name ?? 'unnamed'}`, 'credential_ref', plugin.credential_ref);
   }
-  for (const [name, server] of Object.entries(content.mcp_servers ?? {})) {
-    for (const [variable, ref] of Object.entries(server.credentials ?? {})) {
-      entries.push({ backend: `mcp:${name}`, variable, ref });
-    }
-  }
-  for (const [index, rule] of (content.egress_rules ?? []).entries()) {
-    if (rule.credential_ref) entries.push({ backend: `egress:${index}`, variable: 'credential_ref', ref: rule.credential_ref });
-  }
-  for (const plugin of content.plugins ?? []) {
-    if (plugin.credential_ref) entries.push({ backend: `plugin:${plugin.name}`, variable: 'credential_ref', ref: plugin.credential_ref });
-  }
-  if (content.sandbox_spec?.registry_credential_ref) {
-    entries.push({ backend: 'sandbox', variable: 'registry_credential_ref', ref: content.sandbox_spec.registry_credential_ref });
-  }
-  for (const ref of content.secrets ?? []) {
-    entries.push({ backend: 'secret', variable: ref, ref });
-  }
+  if (isPlainObj(content.sandbox_spec)) pushRef('sandbox', 'registry_credential_ref', content.sandbox_spec.registry_credential_ref);
+  if (Array.isArray(content.secrets)) for (const ref of content.secrets) pushRef('secret', ref, ref);
   return entries;
 }
 
@@ -113,6 +95,26 @@ export class ProfileService {
   get(principal, profile_id) {
     const row = this.#row(principal, profile_id);
     return view(row, this.#hostsOf(profile_id));
+  }
+
+  /** Read a profile strictly for runtime execution/activation (rejects legacy-incompatible profiles; use get/export to inspect & migrate). */
+  getForExecution(principal, profile_id) {
+    const row = this.#row(principal, profile_id);
+    const content = assertCompatibleProfile(row, JSON.parse(row.content_json));
+    return { ...view(row, this.#hostsOf(profile_id)), content };
+  }
+
+  assignedForExecution(principal, host_id) {
+    const pid = this.assigned(host_id);
+    return pid ? this.getForExecution(principal, pid) : null;
+  }
+
+  hostProfileForExecution(host_id) {
+    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if (!assignment) return null;
+    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
+    if (!row) return null;
+    return { profile_id: row.profile_id, name: row.name, digest: row.digest, content: assertCompatibleProfile(row, JSON.parse(row.content_json)) };
   }
 
   assigned(host_id) {
@@ -264,7 +266,8 @@ export class ProfileService {
     if (profile_id === null) {
       this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
     } else {
-      this.#row(principal, profile_id);
+      const row = this.#row(principal, profile_id);
+      assertCompatibleProfile(row, JSON.parse(row.content_json));
       this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
     }
     this.store.audit(principal, 'host.profile', host_id, profile_id === null ? 'cleared' : 'assigned', { profile_id });
@@ -276,6 +279,11 @@ export class ProfileService {
   async check(principal, profile_id) {
     const row = this.#row(principal, profile_id);
     const content = JSON.parse(row.content_json);
+    let compatibility_error = null;
+    try { normalizeContent(content); }
+    catch (err) {
+      compatibility_error = { code: err?.code ?? 'incompatible-profile', message: err?.message ?? String(err), migration: MIGRATION_HINT };
+    }
     const provider = this.credentials();
     const credentials = [];
     for (const item of collectCredentialRefs(content)) {
@@ -285,20 +293,16 @@ export class ProfileService {
       }
       credentials.push({ ...item, configured });
     }
-    return { profile_id, provider_available: provider !== undefined, credentials, ready: credentials.every(entry => entry.configured) };
+    return {
+      profile_id, provider_available: provider !== undefined, credentials,
+      ...(compatibility_error ? { compatible: false, compatibility_error } : {}),
+      ready: !compatibility_error && credentials.every(entry => entry.configured),
+    };
   }
 
-  async refresh(host_id) {
-    const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
-    this.refreshSeq.set(host_id, seq);
-    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) { this.snapshots.delete(host_id); return; }
-    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
-    if (!row) { this.snapshots.delete(host_id); return; }
-    const content = JSON.parse(row.content_json);
+  async #buildSnapshot(row, content) {
     const provider = this.credentials();
     const snapshot = { digest: row.digest, backends: {}, secrets: {}, missing: [] };
-
     for (const [backend, entry] of Object.entries(content.backends ?? {})) {
       const env = { ...(content.env ?? {}), ...(entry.env ?? {}) };
       for (const [variable, ref] of Object.entries(entry.credentials ?? {})) {
@@ -319,7 +323,40 @@ export class ProfileService {
       if (provider) { try { resolved = await provider.resolve(ref); } catch { resolved = undefined; } }
       if (resolved?.value) snapshot.secrets[ref] = resolved.value; else snapshot.missing.push({ backend: 'secret', ref });
     }
+    return snapshot;
+  }
 
+  /** Validate profile & resolve credentials off-DB before an atomic bootstrap commit (#4817540788). */
+  async prepareAssignment(principal, profile_id) {
+    const row = this.#row(principal, profile_id);
+    const content = assertCompatibleProfile(row, JSON.parse(row.content_json));
+    return { profile_id, digest: row.digest, snapshot: await this.#buildSnapshot(row, content) };
+  }
+
+  /** Synchronously validate & write host_profiles inside the caller's SQLite transaction. */
+  writeAssignmentInTx(principal, host_id, profile_id) {
+    const row = this.#row(principal, profile_id);
+    assertCompatibleProfile(row, JSON.parse(row.content_json));
+    this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
+    this.store.audit(principal, 'host.profile', host_id, 'assigned', { profile_id });
+    return row.digest;
+  }
+
+  async refresh(host_id) {
+    const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
+    this.refreshSeq.set(host_id, seq);
+    const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
+    if (!assignment) { this.snapshots.delete(host_id); return; }
+    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
+    if (!row) { this.snapshots.delete(host_id); return; }
+    let content;
+    try { content = assertCompatibleProfile(row, JSON.parse(row.content_json)); }
+    catch (err) {
+      if (this.refreshSeq.get(host_id) !== seq) return;
+      this.snapshots.set(host_id, { digest: row.digest, backends: {}, secrets: {}, missing: [], incompatible: { code: err.code, message: err.message } });
+      return;
+    }
+    const snapshot = await this.#buildSnapshot(row, content);
     // Fence: drop stale async resolution if a newer refresh/dropHost ran while we awaited credentials.
     if (this.refreshSeq.get(host_id) !== seq) return;
     this.snapshots.set(host_id, snapshot);
@@ -336,23 +373,70 @@ export class ProfileService {
     this.snapshots.delete(host_id);
   }
 
-  gitCredentials(host_id) {
+  #requireSnapshot(host_id) {
     const snapshot = this.snapshots.get(host_id);
     if (snapshot === undefined) {
       requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
-      return [];
+      return null;
     }
+    if (snapshot.incompatible) throw new StudioError(snapshot.incompatible.code, snapshot.incompatible.message);
+    return snapshot;
+  }
+
+  gitCredentials(host_id) {
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return [];
     const missing = snapshot.missing.filter(entry => entry.backend === 'git');
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
     return snapshot.git ? snapshot.git.hosts.map(host => ({ host, username: snapshot.git.username, token: snapshot.git.token })) : [];
   }
 
-  backendEnv(host_id, backend) {
-    const snapshot = this.snapshots.get(host_id);
-    if (snapshot === undefined) {
-      requireThat(this.assigned(host_id) === null, 'profile-not-ready', 'the host\'s profile has not been loaded yet; try again');
-      return {};
+  /** Return configured Git hosts for sandbox Egress Gateway routing (I10: fail-closed, never leaks plaintext tokens). */
+  gitHosts(host_id) {
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return [];
+    const missing = snapshot.missing.filter(entry => entry.backend === 'git');
+    if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${missing[0].ref} for git, which is not set`);
+    return snapshot.git ? [...snapshot.git.hosts] : [];
+  }
+
+  /** Resolve every declared AGENT_STUDIO_* ref in a Profile into memory only (shared by DaemonDeployer & sandbox registry login). */
+  async resolveAllSecrets(content) {
+    const provider = this.credentials?.();
+    if (!provider || !content) return {};
+    const refs = new Set(collectCredentialRefs(content).map(item => item.ref));
+    const out = {};
+    for (const ref of refs) {
+      try { const hit = await provider.resolve(ref); if (hit?.value) out[ref] = hit.value; }
+      catch (err) { console.warn(`credential resolve failed for ${ref}:`, err?.message ?? err); }
     }
+    return out;
+  }
+
+  /** Resolve optional private registry credentials strictly for the Profile's bound registry host (never sent to an overridden registry). */
+  async resolveRegistryAuth(principal, host_id, image) {
+    const execProfile = this.assignedForExecution(principal, host_id);
+    if (!execProfile) return undefined;
+    const spec = execProfile.content?.sandbox_spec;
+    const ref = spec?.registry_credential_ref;
+    if (!ref) return undefined;
+    const bound = spec.registry_server ? parseRegistryServer(spec.registry_server) : parseImageRegistry(spec.image);
+    const target = parseImageRegistry(image || spec.image);
+    if (!bound || !target || target.canonical !== bound.canonical) return undefined;
+    const provider = this.credentials?.();
+    requireThat(provider !== undefined, 'credentials-unavailable', 'credential provider required for private registry');
+    const hit = await provider.resolve(ref);
+    requireThat(Boolean(hit?.value), 'credential-not-configured', `registry credential ${ref} is not set`);
+    const raw = String(hit.value);
+    const sep = raw.indexOf(':');
+    const username = sep > 0 ? raw.slice(0, sep) : 'token';
+    const password = sep > 0 ? raw.slice(sep + 1) : raw;
+    return { server: target.authKey, username, password };
+  }
+
+  backendEnv(host_id, backend) {
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return {};
     const missing = snapshot.missing.filter(entry => entry.backend === backend);
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${[...new Set(missing.map(entry => entry.ref))].join(', ')}, which is not set`);
     return snapshot.backends[backend] ?? {};

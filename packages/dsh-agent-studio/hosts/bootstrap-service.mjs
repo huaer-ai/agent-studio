@@ -2,7 +2,7 @@
 // issues short-lived single-use tokens, serves the matching static Go Host Daemon binary (amd64/arm64),
 // registers the host back into dsh to mint a persistent per-host Bearer token, and starts the persistent
 // Go Host Daemon connecting outbound via Reverse WebSocket (/agent-studio/daemon-ws) — zero SSH, zero Node.js!
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, StudioError, requireThat } from '../store.mjs';
@@ -50,14 +50,19 @@ function normalizeTags(tags) {
 
 export class BootstrapService {
   constructor({ hosts, profiles, daemons, daemonHub, distDir, getOrigin, syncBoundHosts = async () => {} }) {
-    this.hosts = hosts;
-    this.profiles = profiles;
-    this.daemons = daemons;
-    this.daemonHub = daemonHub;
-    this.distDir = distDir;
-    this.getOrigin = getOrigin;
-    this.syncBoundHosts = syncBoundHosts;
+    Object.assign(this, { hosts, profiles, daemons, daemonHub, distDir, getOrigin, syncBoundHosts });
     this.tokens = new Map();
+    this.registerChains = new Map();
+  }
+
+  #serializeHost(principal, name, fn) {
+    const key = `${principal}\0${name}`;
+    const prev = this.registerChains.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.registerChains.set(key, next);
+    const cleanup = () => { if (this.registerChains.get(key) === next) this.registerChains.delete(key); };
+    next.then(cleanup, cleanup);
+    return next;
   }
 
   #prune() {
@@ -88,6 +93,10 @@ export class BootstrapService {
   issueToken(principal, { name, alias, tags = [], profile_id, origin } = {}) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     if (alias !== undefined && alias !== '') requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
+    if (profile_id && this.profiles) {
+      if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(principal, profile_id);
+      else this.profiles.get(principal, profile_id);
+    }
     const cleanTags = normalizeTags(tags);
     const digests = this.#digests();
     requireThat(Object.keys(digests).length > 0, 'daemon-binary-missing', 'no static Go Host Daemon binaries found in daemon/dist (run: make -C daemon verify-static)');
@@ -100,25 +109,11 @@ export class BootstrapService {
     }
     const token = randomBytes(32).toString('hex');
     const expiresAt = Date.now() + TOKEN_TTL_MS;
-    this.tokens.set(token, {
-      principal,
-      name,
-      alias: alias || null,
-      tags: cleanTags,
-      profile_id: profile_id || null,
-      origin: resolvedOrigin,
-      digests,
-      expiresAt,
-    });
+    this.tokens.set(token, { principal, name, alias: alias || null, tags: cleanTags, profile_id: profile_id || null, origin: resolvedOrigin, digests, expiresAt });
     const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh?token=${token}`;
     return {
-      token,
-      expires_at: new Date(expiresAt).toISOString(),
-      origin: resolvedOrigin,
-      ws_url: wsUrlFromOrigin(resolvedOrigin),
-      script_url,
-      command: `curl -fsSL "${script_url}" | bash`,
-      available_arches: Object.keys(digests),
+      token, expires_at: new Date(expiresAt).toISOString(), origin: resolvedOrigin, ws_url: wsUrlFromOrigin(resolvedOrigin),
+      script_url, command: `curl -fsSL "${script_url}" | bash`, available_arches: Object.keys(digests),
     };
   }
 
@@ -278,7 +273,6 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
     requireThat(payload !== null && typeof payload === 'object' && !Array.isArray(payload), 'invalid-input');
     const hit = this.#findToken(payload.token);
     requireThat(hit !== undefined, 'unauthorized', 'bootstrap token invalid, expired, or already used');
-    // Consume token immediately so it can NEVER be replayed.
     this.tokens.delete(hit.key);
     const { entry } = hit;
 
@@ -286,6 +280,7 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
     const expectedSha = entry.digests[arch];
     requireThat(expectedSha !== undefined, 'unsupported-host-arch', `unsupported arch: ${String(arch)}`);
     requireThat(payload.daemon_sha256 === expectedSha, 'daemon-digest-mismatch', 'reported daemon sha256 does not match central release');
+    const ws_url = wsUrlFromOrigin(entry.origin);
 
     const cleanRemoteIp = String(remoteAddress ?? '').replace(/^::ffff:/, '').replace(/[^a-zA-Z0-9._-]/g, '');
     const sshUser = typeof payload.ssh_user === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(payload.ssh_user) ? payload.ssh_user : '';
@@ -294,53 +289,93 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
 
     const rawTools = payload.tools && typeof payload.tools === 'object' ? payload.tools : {};
     const absTool = key => (typeof rawTools[key] === 'string' && rawTools[key].startsWith('/') && !/[\0\r\n]/.test(rawTools[key])
-      ? { [key]: rawTools[key].slice(0, 1024) }
-      : {});
-    const tools = {
-      ...absTool('rg'),
-      ...absTool('git'),
-      ...absTool('claude'),
-      ...absTool('codex'),
-      ...absTool('agy'),
-      ...absTool('opencode'),
-    };
+      ? { [key]: rawTools[key].slice(0, 1024) } : {});
+    const tools = { ...absTool('rg'), ...absTool('git'), ...absTool('claude'), ...absTool('codex'), ...absTool('agy'), ...absTool('opencode') };
 
-    const host = await this.hosts.registerBootstrapped(entry.principal, {
-      name: entry.name,
-      alias,
-      tags: entry.tags,
-      identity: payload.identity,
-      hostname: typeof payload.hostname === 'string' ? payload.hostname.slice(0, 255) : null,
-      platform: typeof payload.platform === 'string' ? payload.platform.slice(0, 128) : null,
-      arch,
-      daemon_sha256: expectedSha,
-      docker_ready: payload.docker_ready === true,
-      managed_config_dir: typeof payload.managed_config_dir === 'string' ? payload.managed_config_dir.slice(0, 1024) : null,
-      node_path: typeof payload.node_path === 'string' && payload.node_path ? payload.node_path.slice(0, 1024) : null,
-      node_version: typeof payload.node_version === 'string' && payload.node_version ? payload.node_version.slice(0, 64) : null,
-      tools,
+    // Serialize same-(principal, name) callbacks & defer all durable commits until credentials + token staging succeed (#4817352390, #4817453269, #4817540788).
+    return this.#serializeHost(entry.principal, entry.name, async () => {
+      const validateProfile = () => {
+        if (!entry.profile_id || !this.profiles) return;
+        if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(entry.principal, entry.profile_id);
+        else this.profiles.get(entry.principal, entry.profile_id);
+      };
+      validateProfile();
+      const hasCustomAssign = Boolean(this.profiles && Object.hasOwn(this.profiles, 'assign'));
+      const hasCustomIssue = Boolean(this.daemonHub && Object.hasOwn(this.daemonHub, 'issueHostToken'));
+      const canAtomic = !hasCustomAssign && !hasCustomIssue
+        && (!entry.profile_id || !this.profiles || (typeof this.profiles.prepareAssignment === 'function' && typeof this.profiles.writeAssignmentInTx === 'function'))
+        && (!this.daemonHub || typeof this.daemonHub.stageHostToken === 'function');
+      const regPayload = {
+        name: entry.name, alias, tags: entry.tags, identity: payload.identity,
+        hostname: typeof payload.hostname === 'string' ? payload.hostname.slice(0, 255) : null,
+        platform: typeof payload.platform === 'string' ? payload.platform.slice(0, 128) : null,
+        arch, daemon_sha256: expectedSha, docker_ready: payload.docker_ready === true, docker_rootless: payload.rootless === true,
+        managed_config_dir: typeof payload.managed_config_dir === 'string' ? payload.managed_config_dir.slice(0, 1024) : null,
+        node_path: typeof payload.node_path === 'string' && payload.node_path ? payload.node_path.slice(0, 1024) : null,
+        node_version: typeof payload.node_version === 'string' && payload.node_version ? payload.node_version.slice(0, 64) : null,
+        tools, deferSideEffects: true,
+      };
+      if (canAtomic) {
+        // Phase 1: async credential pre-check off-DB so concurrent host.tags / profile.assign are never overwritten if bootstrap fails.
+        if (entry.profile_id && this.profiles) await this.profiles.prepareAssignment(entry.principal, entry.profile_id);
+        validateProfile();
+        // Phase 2: synchronous atomic commit (pre-flight stage -> single SQLite tx committing hosts + host_profiles + tokenHash -> commit).
+        const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
+        const targetHostId = prevSnapshot?.host?.host_id ?? `host-${randomUUID()}`;
+        const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);
+        const nextGen = prevSnapshot ? prevSnapshot.host.generation + (changed ? 1 : 0) : 1;
+        const staged = this.daemonHub ? this.daemonHub.stageHostToken(targetHostId) : null;
+        let host;
+        try {
+          host = await this.hosts.registerBootstrapped(entry.principal, {
+            ...regPayload, hostId: targetHostId, tokenHash: staged?.hash,
+            onTransaction: entry.profile_id && this.profiles
+              ? hid => { this.profiles.writeAssignmentInTx(entry.principal, hid, entry.profile_id); }
+              : undefined,
+          });
+        } catch (err) { staged?.rollback(); throw err; }
+        staged?.commit();
+        // Always refresh post-commit under refreshSeq generation fence so rotated/revoked credentials are never overwritten by stale prepared values (#4817595158).
+        if (entry.profile_id && this.profiles) await this.profiles.refresh(host.host_id);
+        if (changed) { try { await this.hosts.finalizeIdentityChange?.(host.host_id, nextGen); } catch (finErr) { console.warn('bootstrap identity finalize failed', finErr); } }
+        if (entry.profile_id && this.profiles) { try { await this.profiles.onChange?.([host.host_id]); } catch (chErr) { console.warn('bootstrap profile onChange failed', chErr); } }
+        return { ...host, host_token: staged?.token ?? null, ws_url };
+      }
+      const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
+      const host = await this.hosts.registerBootstrapped(entry.principal, regPayload);
+      const written = { tags_json: JSON.stringify(entry.tags), profile_id: entry.profile_id ?? undefined };
+      const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);
+      const nextGen = prevSnapshot ? prevSnapshot.host.generation + (changed ? 1 : 0) : 1;
+      let host_token = null;
+      try {
+        if (entry.profile_id && this.profiles) await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
+        host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
+      } catch (err) {
+        try {
+          if (typeof this.hosts.restoreBootstrapSnapshot === 'function') await this.hosts.restoreBootstrapSnapshot(entry.principal, host.host_id, prevSnapshot, written);
+          else if (!prevSnapshot) await this.hosts.remove?.(entry.principal, host.host_id);
+        } catch (rbErr) { console.warn('bootstrap rollback host restore failed', rbErr); }
+        try {
+          if (!prevSnapshot) this.profiles?.dropHost?.(host.host_id);
+          else {
+            await this.profiles?.refresh?.(host.host_id);
+            if (entry.profile_id && prevSnapshot.profile?.profile_id !== entry.profile_id) await this.profiles?.onChange?.([host.host_id]);
+          }
+        } catch (profErr) { console.warn('bootstrap rollback profile restore failed', profErr); }
+        throw err;
+      }
+      if (changed) { try { await this.hosts.finalizeIdentityChange?.(host.host_id, nextGen); } catch (finErr) { console.warn('bootstrap identity finalize failed', finErr); } }
+      return { ...host, host_token, ws_url };
     });
-
-    if (entry.profile_id && this.profiles) {
-      await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
-    }
-    const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
-    const ws_url = wsUrlFromOrigin(entry.origin);
-    return { ...host, host_token, ws_url };
   }
 }
 
 function readJsonBody(req, limit = MAX_CALLBACK_BYTES) {
   return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
+    let size = 0; const chunks = [];
     req.on('data', chunk => {
       size += chunk.length;
-      if (size > limit) {
-        req.destroy();
-        reject(new StudioError('payload-too-large', `body exceeds ${limit} bytes`));
-        return;
-      }
+      if (size > limit) { req.destroy(); reject(new StudioError('payload-too-large', `body exceeds ${limit} bytes`)); return; }
       chunks.push(chunk);
     });
     req.on('error', err => reject(new StudioError('bad-request', err.message)));
@@ -360,37 +395,26 @@ function respondError(res, err) {
 
 export function installBootstrapRoutes({ webServer, bootstrap }) {
   const disposers = [];
-
   disposers.push(webServer.register({
-    kind: 'exact',
-    path: '/agent-studio/bootstrap.sh',
+    kind: 'exact', path: '/agent-studio/bootstrap.sh',
     handler: (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {
-        const url = new URL(req.url ?? '/', 'http://localhost');
-        const script = bootstrap.renderScript(url.searchParams.get('token'));
-        res.statusCode = 200;
-        res.setHeader('content-type', 'text/x-shellscript; charset=utf-8');
-        res.setHeader('cache-control', 'no-store');
+        const script = bootstrap.renderScript(new URL(req.url ?? '/', 'http://localhost').searchParams.get('token'));
+        res.statusCode = 200; res.setHeader('content-type', 'text/x-shellscript; charset=utf-8'); res.setHeader('cache-control', 'no-store');
         res.end(req.method === 'HEAD' ? undefined : script);
       } catch (err) { respondError(res, err); }
     },
   }));
-
   for (const [arch, file] of Object.entries(BIN_BY_ARCH)) {
     disposers.push(webServer.register({
-      kind: 'exact',
-      path: `/agent-studio/bin/${file}`,
+      kind: 'exact', path: `/agent-studio/bin/${file}`,
       handler: (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
         try {
-          const url = new URL(req.url ?? '/', 'http://localhost');
-          const { fullPath } = bootstrap.binaryForToken(url.searchParams.get('token'), arch);
+          const { fullPath } = bootstrap.binaryForToken(new URL(req.url ?? '/', 'http://localhost').searchParams.get('token'), arch);
           const stat = statSync(fullPath);
-          res.statusCode = 200;
-          res.setHeader('content-type', 'application/octet-stream');
-          res.setHeader('content-length', String(stat.size));
-          res.setHeader('cache-control', 'no-store');
+          res.statusCode = 200; res.setHeader('content-type', 'application/octet-stream'); res.setHeader('content-length', String(stat.size)); res.setHeader('cache-control', 'no-store');
           if (req.method === 'HEAD') { res.end(); return; }
           const stream = createReadStream(fullPath);
           stream.on('error', err => { if (!res.headersSent) respondError(res, err); else res.destroy(err); });
@@ -399,32 +423,19 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
       },
     }));
   }
-
   disposers.push(webServer.register({
-    kind: 'exact',
-    path: '/agent-studio/register-callback',
+    kind: 'exact', path: '/agent-studio/register-callback',
     handler: async (req, res) => {
       if (req.method !== 'POST') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {
-        const payload = await readJsonBody(req);
-        const result = await bootstrap.completeCallback(payload, req.socket?.remoteAddress);
-        res.statusCode = 200;
-        res.setHeader('content-type', 'application/json; charset=utf-8');
-        res.setHeader('cache-control', 'no-store');
+        const result = await bootstrap.completeCallback(await readJsonBody(req), req.socket?.remoteAddress);
+        res.statusCode = 200; res.setHeader('content-type', 'application/json; charset=utf-8'); res.setHeader('cache-control', 'no-store');
         res.end(JSON.stringify({
-          ok: true,
-          host_id: result.host_id,
-          name: result.name,
-          state: result.state,
-          transport: result.transport,
-          arch: result.arch,
-          docker_ready: result.docker_ready,
-          host_token: result.host_token,
-          ws_url: result.ws_url,
+          ok: true, host_id: result.host_id, name: result.name, state: result.state, transport: result.transport,
+          arch: result.arch, docker_ready: result.docker_ready, host_token: result.host_token, ws_url: result.ws_url,
         }));
       } catch (err) { respondError(res, err); }
     },
   }));
-
   return () => { for (const dispose of disposers) dispose(); };
 }

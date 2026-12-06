@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -78,12 +78,140 @@ CREATE TABLE audit_events(
   resource_id TEXT NOT NULL, outcome TEXT NOT NULL, details_json TEXT NOT NULL, created_at TEXT NOT NULL);
 `;
 
+const OP_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
+const BINDING_MIGRATION_SQL = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_run\\_binding:%' ESCAPE '\\'";
+const parseOpMigrationJson = (raw, key) => {
+  let rec;
+  try { rec = JSON.parse(raw); }
+  catch (err) {
+    // Never include raw record text or parser snippets in errors/logs so plaintext markers cannot leak.
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: malformed JSON (${err?.name ?? 'SyntaxError'})`);
+  }
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: expected JSON object`);
+  }
+  return rec;
+};
+const parseBindingMigrationJson = (raw, key) => {
+  try { return JSON.parse(raw); }
+  catch (err) { console.warn(`corrupt binding record skipped during migration: ${key} (${err?.name ?? 'Error'})`); return null; }
+};
+const VALID_HMAC_FP = /^hmac-sha256:[0-9a-f]{64}$/;
+const classifyOpFingerprint = (rec, key) => {
+  if (typeof rec.fp !== 'string' || !rec.fp) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: invalid fp field`);
+  }
+  if (VALID_HMAC_FP.test(rec.fp)) return 'hmac';
+  if (rec.fp.startsWith('hmac-sha256:')) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: malformed hmac fp`);
+  }
+  let parsed;
+  try { parsed = JSON.parse(rec.fp); }
+  catch (err) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: unrecognized legacy fp (${err?.name ?? 'SyntaxError'})`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: unrecognized legacy fp shape`);
+  }
+  return 'legacy';
+};
+const extractDispatchOpId = (key, rec) => {
+  if (typeof rec?.op_id === 'string' && rec.op_id) return rec.op_id;
+  if (!key.startsWith('agent_dispatch_op:')) return null;
+  const rest = key.slice('agent_dispatch_op:'.length);
+  const sep = rest.indexOf(':');
+  return sep > 0 && sep + 1 < rest.length ? rest.slice(sep + 1) : null;
+};
+
+/**
+ * Shared atomic transactional upgrade migration (used by Store, AgentRunCoordinator, and offline backupState snapshots):
+ * 1) Rewrites all legacy plaintext JSON fp values across dispatch/control ops to keyed HMAC-SHA256 digests.
+ * 2) Backfills missing op_id onto legacy agent_run_binding records for O(1) reconcile status lookup.
+ * Separates JSON parse errors (skipped) from SQLite write errors (propagated & rolled back atomically).
+ */
+export function migrateLegacyOpFingerprintsDb(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deployment'").get()) return 0;
+  const preOps = db.prepare(OP_MIGRATION_SQL).all();
+  if (preOps.length === 0) return 0;
+  let needFp = false;
+  const preRunToOp = new Map();
+  for (const row of preOps) {
+    const rec = parseOpMigrationJson(row.value, row.key);
+    if (classifyOpFingerprint(rec, row.key) === 'legacy') needFp = true;
+    if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
+      const opId = extractDispatchOpId(row.key, rec);
+      if (opId) preRunToOp.set(rec.run_id, opId);
+    }
+  }
+  let needBind = false;
+  if (!needFp && preRunToOp.size > 0) {
+    for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
+      const rec = parseBindingMigrationJson(row.value, row.key);
+      if (rec && (!rec.op_id || typeof rec.op_id !== 'string') && preRunToOp.has(rec.run_id)) { needBind = true; break; }
+    }
+  }
+  if (!needFp && !needBind) return 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const opRows = db.prepare(OP_MIGRATION_SQL).all();
+    const fpTargets = [];
+    const runToOp = new Map();
+    for (const row of opRows) {
+      const rec = parseOpMigrationJson(row.value, row.key);
+      if (classifyOpFingerprint(rec, row.key) === 'legacy') fpTargets.push({ key: row.key, rec });
+      if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
+        const opId = extractDispatchOpId(row.key, rec);
+        if (opId) runToOp.set(rec.run_id, opId);
+      }
+    }
+    const update = db.prepare('UPDATE deployment SET value=? WHERE key=?');
+    let migrated = 0;
+    if (fpTargets.length > 0) {
+      let hmacKey = db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      if (!hmacKey) {
+        db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run('agent_fp_hmac_key', randomBytes(32).toString('hex'));
+        hmacKey = db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      }
+      for (const { key, rec } of fpTargets) {
+        rec.fp = `hmac-sha256:${createHmac('sha256', hmacKey).update(rec.fp).digest('hex')}`;
+        update.run(JSON.stringify(rec), key);
+        migrated += 1;
+      }
+    }
+    if (runToOp.size > 0) {
+      for (const row of db.prepare(BINDING_MIGRATION_SQL).all()) {
+        const rec = parseBindingMigrationJson(row.value, row.key);
+        if (!rec || (typeof rec.op_id === 'string' && rec.op_id)) continue;
+        const opId = runToOp.get(rec.run_id);
+        if (!opId) continue;
+        rec.op_id = opId;
+        update.run(JSON.stringify(rec), row.key);
+        migrated += 1;
+      }
+    }
+    db.exec('COMMIT');
+    return migrated;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 export class Store {
   constructor(root) {
     mkdirSync(root, { recursive: true, mode: 0o700 });
     chmodSync(root, 0o700);
     this.path = join(root, 'bindings.sqlite');
     this.db = new DatabaseSync(this.path);
+    try {
+      this.#init();
+    } catch (error) {
+      try { this.db.close(); } catch (closeErr) { void closeErr; }
+      throw error;
+    }
+  }
+
+  #init() {
     chmodSync(this.path, 0o600);
     this.db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
     const version = this.db.prepare('PRAGMA user_version').get().user_version;
@@ -219,6 +347,7 @@ export class Store {
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
+    migrateLegacyOpFingerprintsDb(this.db);
   }
 
   close() { this.db.close(); }

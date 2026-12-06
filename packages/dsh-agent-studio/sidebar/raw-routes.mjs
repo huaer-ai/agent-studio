@@ -203,7 +203,9 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
       catch(failure) {if(failure.code!=='fs-conflict') throw failure;}
       at=at===''?part:`${at}/${part}`;
     }
-    const target=await transfer.openUpload({path:at,name,size,overwrite:false},signal);
+    const overwriteFlag=params.get('overwrite');
+    const overwrite=overwriteFlag==='1' || overwriteFlag==='true';
+    const target=await transfer.openUpload({path:at,name,size,overwrite},signal);
     try {
       let offset=0;
       for await (const chunk of req) {

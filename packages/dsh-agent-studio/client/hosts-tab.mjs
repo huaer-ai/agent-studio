@@ -6,8 +6,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
   const h = React.createElement;
   const { useState, useEffect } = React;
 
-  function RegisterHost({ t, onDone, onClose, run, busy }) {
-    const empty = { name: '', alias: '', tags: '', node: '', installRoot: '', claude: '', codex: '', origin: globalThis.location?.origin ?? '' };
+  function RegisterHost({ t, profiles = [], onDone, onClose, run, busy }) {
+    const empty = { name: '', alias: '', tags: '', node: '', installRoot: '', claude: '', codex: '', origin: globalThis.location?.origin ?? '', profile_id: '' };
     const [mode, setMode] = useState('ssh');
     const [form, setForm] = useState(empty);
     const [boot, setBoot] = useState(null);
@@ -26,6 +26,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             name,
             ...(alias ? { alias } : {}),
             tags: parseTags(form.tags),
+            ...(form.profile_id ? { profile_id: form.profile_id } : {}),
             ...(form.origin.trim() ? { origin: form.origin.trim() } : {}),
           });
           setBoot(res);
@@ -64,6 +65,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
           h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
           h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'ubuntu@10.147.18.30' : 'my-server' })),
           h(Field, { label: t.tags, help: t.tagsHelp }, h(TextInput, { value: form.tags, onChange: set('tags'), testId: 'host-tags', placeholder: 'linux, gpu' })),
+          mode === 'bash' ? h(Field, { label: t.profileOf }, h('select', { className: 'as-input', value: form.profile_id, onChange: event => set('profile_id')(event.target.value), 'data-testid': 'bootstrap-profile' },
+            h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name)))) : null,
           mode === 'bash' ? h(Field, { label: t.bootstrapOrigin, wide: true }, h(TextInput, { value: form.origin, onChange: set('origin'), testId: 'bootstrap-origin', placeholder: 'http://10.147.18.30:8787' })) : null),
         mode === 'ssh' ? h('details', null, h('summary', { className: 'as-muted', style: { cursor: 'pointer' } }, t.advanced),
           h('div', { className: 'as-form', style: { marginTop: '10px' } },
@@ -127,7 +130,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             host.tools?.git ? h('span', { className: 'as-muted' }, 'git') : null,
             host.daemon_sha256 ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-daemon' }, t.daemonReady) : null,
             host.transport === 'daemon' ? h('span', { className: 'as-chip', 'data-tone': host.daemon_online ? 'ok' : 'warn', 'data-testid': 'host-ws' }, host.daemon_online ? t.daemonOnline : t.daemonOffline) : null,
-            host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-docker' }, 'Docker') : null,
+            host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn', 'data-testid': 'host-docker' }, host.docker_rootless ? t.dockerRootless : t.dockerRootful) : null,
             host.state === 'ready' ? h(Button, { label: t.openHere, small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
             h('span', { className: 'as-grow' }),
             h('label', { className: 'as-actions' }, h('span', { className: 'as-muted' }, t.profileOf),
@@ -145,7 +148,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     const empty = data.loaded && data.hosts.length === 0;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),
-      adding ? h(RegisterHost, { t, run, busy, onDone: load, onClose: () => setAdding(false) }) : null,
+      adding ? h(RegisterHost, { t, profiles: data.profiles, run, busy, onDone: load, onClose: () => setAdding(false) }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
         : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })));

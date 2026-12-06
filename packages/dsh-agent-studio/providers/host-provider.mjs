@@ -61,7 +61,10 @@ export class HostProvider {
 
   onEvent(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   emit(event) { for (const listener of this.listeners) { try { listener(event); } catch (err) { console.warn('host event listener error', err?.message ?? err); } } }
-  localDigest() { return this.digest ??= localHelperDigest(this.modules); }
+  localDigest() {
+    requireThat(typeof this.modules === 'string' && this.modules.startsWith('/'), 'ssh-modules-required', 'set config.modules or AGENT_STUDIO_SSH_MODULES to use SSH fallback transport');
+    return this.digest ??= localHelperDigest(this.modules);
+  }
 
   row(principal, host_id) {
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
@@ -202,9 +205,10 @@ export class HostProvider {
       const liveId = typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : row.identity;
       const changed = row.identity !== null && liveId !== null && row.identity !== liveId;
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-      const mergedTools = mergeDaemonTools(row.tools_json, info.tools);
       const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
       this.store.transaction(() => {
+        const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
+        const mergedTools = mergeDaemonTools(freshTools, info.tools, info.docker?.rootless === true);
         this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
           docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(HostState.ready, changed ? 1 : 0, liveId, nextHost, arch ?? null,
@@ -240,21 +244,67 @@ export class HostProvider {
    * Register or update a host initialized via one-liner bootstrap script (`curl ... | bash`)
    * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
    */
+  /** Capture pre-bootstrap host + profile binding snapshot for atomic re-bootstrap rollback (#4817453269, #4817540788). */
+  captureBootstrapSnapshot(principal, name) {
+    const host = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
+      .get(principal, name, HostState.removed);
+    if (!host) return null;
+    const profile = this.store.db.prepare('SELECT profile_id, assigned_at FROM host_profiles WHERE host_id=?').get(host.host_id);
+    return { host: { ...host }, profile: profile ? { ...profile } : null };
+  }
+
+  /** Restore a prior host + profile snapshot while preserving concurrent host.tags / profile.assign updates (#4817540788). */
+  async restoreBootstrapSnapshot(principal, host_id, snapshot, written = null) {
+    if (!snapshot) { await this.remove(principal, host_id); return; }
+    const prev = snapshot.host;
+    this.store.transaction(() => {
+      const cur = this.store.db.prepare('SELECT tags_json FROM hosts WHERE host_id=?').get(prev.host_id);
+      const tagsToWrite = written && cur && cur.tags_json !== written.tags_json ? cur.tags_json : prev.tags_json;
+      this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
+        daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=?,updated_at=? WHERE host_id=?`)
+        .run(prev.alias, tagsToWrite, prev.state, prev.generation, prev.identity, prev.hostname, prev.platform, prev.arch,
+          prev.daemon_sha256, prev.docker_ready, prev.managed_config_dir, prev.node_path, prev.node_version, prev.tools_json,
+          prev.error_code, prev.updated_at, prev.host_id);
+      const curProf = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(prev.host_id);
+      const restoreProf = !written || written.profile_id === undefined || curProf?.profile_id === written.profile_id;
+      if (restoreProf) {
+        if (snapshot.profile) {
+          this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at')
+            .run(prev.host_id, snapshot.profile.profile_id, snapshot.profile.assigned_at);
+        } else {
+          this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(prev.host_id);
+        }
+      }
+      this.store.audit(principal, 'host.bootstrap_rollback', prev.host_id, prev.state, { generation: prev.generation });
+    });
+  }
+
+  async finalizeIdentityChange(host_id, generation) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation }); }
+
   async registerBootstrapped(principal, {
-    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256,
-    docker_ready = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
+    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256, hostId, tokenHash,
+    docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
+    deferSideEffects = false, onTransaction,
   }) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
     const normalized = normalizeTags(tags);
-    const storedTools = { ...tools, reverse_ws: true };
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
+    let prevTokenHash;
+    if (tokenHash === undefined && existing?.tools_json) {
+      try {
+        const parsed = JSON.parse(existing.tools_json);
+        if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'daemon_token_hash')) prevTokenHash = parsed.daemon_token_hash;
+      } catch { prevTokenHash = undefined; }
+    }
+    const storedTools = {
+      ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true,
+      ...(tokenHash !== undefined ? { daemon_token_hash: tokenHash } : prevTokenHash !== undefined ? { daemon_token_hash: prevTokenHash } : {}),
+    };
     const at = now();
-    let host_id;
-    let changed = false;
-    let nextGen = 1;
+    let host_id, changed = false, nextGen = 1;
     this.store.transaction(() => {
       if (existing) {
         host_id = existing.host_id;
@@ -266,7 +316,7 @@ export class HostProvider {
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, host_id);
         this.store.audit(principal, 'host.bootstrap', host_id, changed ? 'identity-changed' : HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       } else {
-        host_id = `host-${randomUUID()}`;
+        host_id = hostId || `host-${randomUUID()}`;
         this.store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,identity,hostname,platform,arch,
           daemon_sha256,docker_ready,managed_config_dir,node_path,node_version,tools_json,created_at,updated_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -274,11 +324,9 @@ export class HostProvider {
             daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, at);
         this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       }
+      if (typeof onTransaction === 'function') onTransaction(host_id);
     });
-    if (changed) {
-      await this.closeHost(host_id);
-      this.emit({ type: 'generation', host_id, generation: nextGen });
-    }
+    if (changed && !deferSideEffects) await this.finalizeIdentityChange(host_id, nextGen);
     return this.get(principal, host_id);
   }
 
@@ -297,8 +345,11 @@ export class HostProvider {
       .get(principal, host_id, EnvironmentState.removed);
     requireThat(!live, 'host-has-workspaces', 'remove or move its workspaces first');
     await this.closeHost(host_id);
-    this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
-    this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
+    this.store.transaction(() => {
+      this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+      this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
+      this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
+    });
   }
 
   async browse(principal, host_id, { path, hidden = false } = {}) {
@@ -321,7 +372,7 @@ export class HostProvider {
     requireThat(!this.environments.has(key) && !this.opening.has(key), 'environment-already-open');
     const work = (async () => {
       const daemon = this.getDaemon(host_id);
-      if (isReverseWs(row)) {
+      if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
         const opened = openDaemonEnvironment({
           daemon, host_id, root, key, generation: row.generation, container_id,
@@ -356,19 +407,12 @@ export class HostProvider {
         helper: { helper: row.helper_path, sha256: row.helper_sha256, node: row.node_path },
       });
       const search = this.residentSearch && row.node_path
-        ? new ResidentSearch({
-            subprocess: opened.subprocess,
-            node: row.node_path,
-            cwd: root,
-            onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }),
-          })
+        ? new ResidentSearch({ subprocess: opened.subprocess, node: row.node_path, cwd: root, onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }) })
         : undefined;
       const environment = {
         key, host_id, generation: row.generation, root, isolation: 'none',
-        fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search,
-        node: row.node_path ?? undefined,
-        executables: executablesFromTools(JSON.parse(row.tools_json)),
-        connection: opened.connection, lost: opened.lost,
+        fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search, node: row.node_path ?? undefined,
+        executables: executablesFromTools(JSON.parse(row.tools_json)), connection: opened.connection, lost: opened.lost,
         close: async () => { this.environments.delete(key); search?.close(); await opened.close(); },
       };
       this.environments.set(key, environment);
@@ -386,22 +430,15 @@ export class HostProvider {
 
   attach(router, sessionId, environment, { anchor, env } = {}) {
     router.bind(sessionId, {
-      key: `${environment.key}#${environment.generation}`,
-      root: environment.root, anchor, env,
-      fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
-      search: environment.search, executables: environment.executables,
+      key: `${environment.key}#${environment.generation}`, root: environment.root, anchor, env,
+      fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox, search: environment.search, executables: environment.executables,
     });
     environment.search?.warm();
     environment.lost.then(error => router.suspend(sessionId, error.code));
   }
 
-  async closeHost(host_id) {
-    for (const environment of [...this.environments.values()]) if (environment.host_id === host_id) await environment.close();
-  }
-
-  async dispose() {
-    for (const environment of [...this.environments.values()]) await environment.close();
-  }
+  async closeHost(host_id) { for (const environment of [...this.environments.values()]) if (environment.host_id === host_id) await environment.close(); }
+  async dispose() { for (const environment of [...this.environments.values()]) await environment.close(); }
 }
 
 export { StudioError };

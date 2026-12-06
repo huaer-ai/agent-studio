@@ -10,11 +10,13 @@
 // running, WAL notwithstanding), and `manifest.json` with the schema version, a checksum, row counts and the
 // plugin version. A restore checks all of that first, refuses while dsh is running, refuses a backup made by a
 // newer version than this one understands, and never deletes anything: the state it replaces is moved aside.
-import {chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
 import {createHash} from 'node:crypto';
+import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {CURRENT_SCHEMA_VERSION} from '../store.mjs';
+import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
+import {BACKENDS,canonical,digestOf,normalizeContent} from '../profiles/schema.mjs';
 
 export class StateError extends Error {
   constructor(code,message) {super(message);this.code=code;}
@@ -23,6 +25,7 @@ const fail=(code,message)=>{throw new StateError(code,message);};
 
 export const MANIFEST_FORMAT=1;
 const DATABASE='bindings.sqlite';
+const DAEMON_TOKENS='daemon-tokens.json';
 // Tables worth counting in the manifest, so a person can see what a backup holds without opening it.
 const COUNTED=['hosts','workspaces','environment_profiles','host_profiles','audit_events'];
 
@@ -49,6 +52,202 @@ function running(state) {
   }
 }
 
+const MIN_STUDIO_SCHEMA_VERSION=10;
+const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
+const PROFILE_TOP_KEYS=new Set(['backends','git','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec']);
+const VALID_PROFILE_BACKENDS=new Set(BACKENDS);
+const PROFILE_MIGRATION_HINT='Update this profile via `profile.apply` or `profile.update` to migrate it to the current runtime schema before activating it on a host.';
+const isPlainObj=v=>v!==null && typeof v==='object' && !Array.isArray(v);
+
+function validateStoredProfileShape(parsed,descriptor) {
+  for(const key of Object.keys(parsed)) {
+    if(!PROFILE_TOP_KEYS.has(key)) fail('backup-corrupt',`${descriptor} has unknown field "${key}"`);
+  }
+  if(parsed.backends!==undefined) {
+    if(!isPlainObj(parsed.backends)) fail('backup-corrupt',`${descriptor} backends must be an object`);
+    for(const [name,entry] of Object.entries(parsed.backends)) {
+      if(!VALID_PROFILE_BACKENDS.has(name)) fail('backup-corrupt',`${descriptor} has unknown backend "${name}"`);
+      if(!isPlainObj(entry)) fail('backup-corrupt',`${descriptor} backends.${name} must be an object`);
+      if(entry.env!==undefined && !isPlainObj(entry.env)) fail('backup-corrupt',`${descriptor} backends.${name}.env must be an object`);
+      if(entry.credentials!==undefined && !isPlainObj(entry.credentials)) fail('backup-corrupt',`${descriptor} backends.${name}.credentials must be an object`);
+    }
+  }
+  if(parsed.git!==undefined) {
+    if(!isPlainObj(parsed.git)) fail('backup-corrupt',`${descriptor} git must be an object`);
+    if(parsed.git.hosts!==undefined && (!Array.isArray(parsed.git.hosts) || parsed.git.hosts.some(h=>typeof h!=='string'))) fail('backup-corrupt',`${descriptor} git.hosts must be an array of strings`);
+    if(parsed.git.credentials!==undefined && !isPlainObj(parsed.git.credentials)) fail('backup-corrupt',`${descriptor} git.credentials must be an object`);
+  }
+  if(parsed.env!==undefined && !isPlainObj(parsed.env)) fail('backup-corrupt',`${descriptor} env must be an object`);
+  if(parsed.secrets!==undefined && (!Array.isArray(parsed.secrets) || parsed.secrets.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} secrets must be an array of strings`);
+  if(parsed.egress_rules!==undefined && (!Array.isArray(parsed.egress_rules) || parsed.egress_rules.some(r=>!isPlainObj(r)))) fail('backup-corrupt',`${descriptor} egress_rules must be an array of objects`);
+  if(parsed.model_config!==undefined) {
+    if(!isPlainObj(parsed.model_config)) fail('backup-corrupt',`${descriptor} model_config must be an object`);
+    for(const key of Object.keys(parsed.model_config)) {
+      if(key!=='providers' && key!=='backend_bindings') fail('backup-corrupt',`${descriptor} model_config has unknown field "${key}"`);
+    }
+    if(parsed.model_config.providers!==undefined && (!isPlainObj(parsed.model_config.providers) || Object.values(parsed.model_config.providers).some(p=>!isPlainObj(p) || (p.headers!==undefined && !isPlainObj(p.headers))))) {
+      fail('backup-corrupt',`${descriptor} model_config.providers must be an object of objects`);
+    }
+    if(parsed.model_config.backend_bindings!==undefined) {
+      if(!isPlainObj(parsed.model_config.backend_bindings)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings must be an object`);
+      for(const [bk,binding] of Object.entries(parsed.model_config.backend_bindings)) {
+        if(!VALID_PROFILE_BACKENDS.has(bk)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings has unknown backend "${bk}"`);
+        if(!isPlainObj(binding)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings.${bk} must be an object`);
+      }
+    }
+  }
+  if(parsed.skills!==undefined && (!Array.isArray(parsed.skills) || parsed.skills.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} skills must be an array of strings`);
+  if(parsed.mcp_servers!==undefined) {
+    if(!isPlainObj(parsed.mcp_servers)) fail('backup-corrupt',`${descriptor} mcp_servers must be an object of objects`);
+    for(const [name,srv] of Object.entries(parsed.mcp_servers)) {
+      if(!isPlainObj(srv)) fail('backup-corrupt',`${descriptor} mcp_servers.${name} must be an object`);
+      if(srv.env!==undefined && !isPlainObj(srv.env)) fail('backup-corrupt',`${descriptor} mcp_servers.${name}.env must be an object`);
+      if(srv.credentials!==undefined && !isPlainObj(srv.credentials)) fail('backup-corrupt',`${descriptor} mcp_servers.${name}.credentials must be an object`);
+    }
+  }
+  if(parsed.plugins!==undefined && (!Array.isArray(parsed.plugins) || parsed.plugins.some(p=>!isPlainObj(p)))) fail('backup-corrupt',`${descriptor} plugins must be an array of objects`);
+  if(parsed.sandbox_spec!==undefined && !isPlainObj(parsed.sandbox_spec)) fail('backup-corrupt',`${descriptor} sandbox_spec must be an object`);
+}
+
+function validateProfileRowContent(raw,digest,descriptor,profileId) {
+  if(typeof raw!=='string' || raw.trim().length===0) fail('backup-corrupt',`${descriptor} has empty content_json`);
+  let parsed;
+  try {parsed=JSON.parse(raw);}
+  catch(error) {fail('backup-corrupt',`${descriptor} has invalid content_json: ${error.message}`);}
+  if(!isPlainObj(parsed)) fail('backup-corrupt',`${descriptor} content_json must be a JSON object`);
+  // 1) Integrity check against writer's canonicalized stored content (catches any tampering).
+  const storedDigest=digestOf(canonical(parsed));
+  if(typeof digest!=='string' || digest!==storedDigest) {
+    fail('backup-corrupt',`${descriptor} digest does not match stored content (expected ${storedDigest.slice(0,12)}, got ${String(digest ?? '').slice(0,12)})`);
+  }
+  // 2) Structural shape check (rejects corrupt field types such as egress_rules:{}, backends:[]).
+  validateStoredProfileShape(parsed,descriptor);
+  // 3) Current runtime compatibility check: never misreport intact legacy profiles as corrupt;
+  //    report explicit incompatibility + migration hint so rollback backups remain usable.
+  try {normalizeContent(parsed);return null;}
+  catch(error) {
+    return {profile_id:profileId,code:error?.code ?? 'incompatible-profile',message:error?.message ?? String(error),migration:PROFILE_MIGRATION_HINT};
+  }
+}
+
+/** Validate profile content_json & digest integrity and collect any current-runtime compatibility warnings. */
+function validateProfileContents(db,version,present,label='the snapshot') {
+  if(!present.has('environment_profiles')) return [];
+  const hasProfileVersions=present.has('environment_profile_versions');
+  if(version===13 && !hasProfileVersions) {
+    fail('backup-corrupt',`${label} schema-13 database is missing environment_profile_versions`);
+  }
+  const incompatible=[];
+  if(hasProfileVersions) {
+    const activeProfiles=db.prepare(`
+      SELECT p.profile_id, p.version, v.profile_id AS version_present, v.content_json, v.digest
+      FROM environment_profiles p
+      LEFT JOIN environment_profile_versions v
+        ON v.profile_id = p.profile_id AND v.version = p.version
+      WHERE p.state != 'removed'
+    `).all();
+    for(const row of activeProfiles) {
+      if(!row.version_present) {
+        fail('backup-corrupt',`${label} profile ${row.profile_id} points to missing version ${row.version}`);
+      }
+      const warn=validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}@v${row.version}`,row.profile_id);
+      if(warn) incompatible.push(warn);
+    }
+    return incompatible;
+  }
+  if(version>=14) {
+    const cols=new Set(db.prepare('PRAGMA table_info(environment_profiles)').all().map(col=>col.name));
+    if(!cols.has('content_json') || !cols.has('digest')) {
+      fail('backup-corrupt',`${label} environment_profiles table is missing content_json or digest`);
+    }
+    const activeProfiles=db.prepare("SELECT profile_id, content_json, digest FROM environment_profiles WHERE state != 'removed'").all();
+    for(const row of activeProfiles) {
+      const warn=validateProfileRowContent(row.content_json,row.digest,`${label} profile ${row.profile_id}`,row.profile_id);
+      if(warn) incompatible.push(warn);
+    }
+  }
+  return incompatible;
+}
+
+/** Verify an existing snapshot is a genuine Agent Studio database before Store initialization/migration runs. */
+function validateStudioSnapshotSchema(db,version) {
+  if(!Number.isInteger(version) || version<MIN_STUDIO_SCHEMA_VERSION) {
+    fail('backup-corrupt',`the snapshot is not an Agent Studio database (schema version ${version})`);
+  }
+  const present=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+  const required=['schema_migrations','deployment','audit_events'];
+  if(version>=11) required.push('hosts');
+  if(version>=12) required.push('workspaces');
+  if(version>=13) required.push('environment_profiles','host_profiles');
+  const missing=required.filter(name=>!present.has(name));
+  if(missing.length>0) fail('backup-corrupt',`the snapshot is missing required Agent Studio tables: ${missing.join(', ')}`);
+  let principal;
+  try {principal=db.prepare("SELECT value FROM deployment WHERE key='principal_id'").get()?.value;}
+  catch(error) {fail('backup-corrupt',`the snapshot deployment table cannot be read: ${error.message}`);}
+  if(typeof principal!=='string' || principal.trim().length===0) {
+    fail('backup-corrupt','the snapshot is missing a valid Agent Studio principal_id');
+  }
+  return validateProfileContents(db,version,present,'the snapshot');
+}
+
+/** Verify PRAGMA foreign_key_check finds zero dangling foreign-key references. */
+function checkForeignKeys(db,label='the snapshot') {
+  let violations;
+  try {violations=db.prepare('PRAGMA foreign_key_check').all();}
+  catch(error) {fail('backup-corrupt',`${label} failed foreign key check: ${error.message}`);}
+  if(violations.length>0) {
+    const tables=[...new Set(violations.map(v=>v.table))].join(', ');
+    fail('backup-corrupt',`${label} has ${violations.length} foreign key violation(s) in: ${tables}`);
+  }
+}
+
+/** Validate daemon-tokens.json against DaemonHub's host_id -> 64-hex SHA-256 mapping format and return the map. */
+function validateDaemonTokensFile(tokenPath) {
+  let parsed;
+  try {parsed=JSON.parse(readFileSync(tokenPath,'utf8'));}
+  catch(error) {fail('backup-corrupt',`${DAEMON_TOKENS} is not valid JSON: ${error.message}`);}
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
+    fail('backup-corrupt',`${DAEMON_TOKENS} must be a JSON object mapping host_id to a 64-char SHA-256 hex digest`);
+  }
+  const map=new Map();
+  for(const [hostId,hash] of Object.entries(parsed)) {
+    if(typeof hostId!=='string' || hostId.length===0 || typeof hash!=='string' || !TOKEN_HASH_RE.test(hash)) {
+      fail('backup-corrupt',`${DAEMON_TOKENS} contains an invalid entry for host "${hostId}"`);
+    }
+    map.set(hostId,hash);
+  }
+  return map;
+}
+
+/**
+ * Verify every non-removed reverse-WS host matches the 4-state token contract (#4817645095, #4817705862):
+ * 1) valid 64-hex tools.daemon_token_hash -> valid
+ * 2) explicit tools.daemon_token_hash === null (revoked) -> valid (persisted revoked state; restore keeps old token invalid)
+ * 3) valid tools object omitting daemon_token_hash (legacy) -> requires valid entry in daemon-tokens.json
+ * 4) corrupt/non-object tools_json or invalid non-null daemon_token_hash -> backup-corrupt
+ */
+function validateReverseHostTokens(db,tokenMap) {
+  const hasHosts=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosts'").get();
+  if(!hasHosts) return;
+  const missing=[];
+  for(const row of db.prepare("SELECT host_id, transport, tools_json FROM hosts WHERE state != 'removed'").all()) {
+    let tools;
+    try {tools=JSON.parse(row.tools_json ?? '{}');}
+    catch(error) {fail('backup-corrupt',`host ${row.host_id} has invalid tools_json: ${error.message}`);}
+    if(!tools || typeof tools!=='object' || Array.isArray(tools)) fail('backup-corrupt',`host ${row.host_id} has non-object tools_json`);
+    if(row.transport!=='daemon' && tools.reverse_ws!==true) continue;
+    if(Object.hasOwn(tools,'daemon_token_hash')) {
+      if(tools.daemon_token_hash===null || (typeof tools.daemon_token_hash==='string' && TOKEN_HASH_RE.test(tools.daemon_token_hash))) continue;
+      fail('backup-corrupt',`host ${row.host_id} has an invalid daemon_token_hash in tools_json`);
+    }
+    if(!tokenMap || !tokenMap.has(row.host_id)) missing.push(row.host_id);
+  }
+  if(missing.length>0) {
+    if(!tokenMap) fail('backup-corrupt',`${DAEMON_TOKENS} is missing but reverse-ws host(s) require daemon tokens: ${missing.join(', ')}`);
+    fail('backup-corrupt',`${DAEMON_TOKENS} is missing token mapping(s) for reverse-ws host(s): ${missing.join(', ')}`);
+  }
+}
+
 /**
  * Snapshot the state into a new directory. Safe while dsh runs. The directory must not exist or be empty.
  * @returns the manifest
@@ -69,19 +268,70 @@ export function backupState({state,out,clock=()=>new Date()}) {
     fail('backup-failed',`could not snapshot the database: ${error.message}`);
   } finally {source.close();}
   chmodSync(target,0o600);
+  const snapRw=open(target);
+  let migrateErr=null;
+  try {
+    if(migrateLegacyOpFingerprintsDb(snapRw)>0) snapRw.exec('VACUUM');
+  } catch(error) { migrateErr=error; }
+  finally { snapRw.close(); }
+  if(migrateErr) {
+    rmSync(out,{recursive:true,force:true});
+    fail('backup-failed',`could not migrate snapshot fingerprints: ${migrateErr.message}`);
+  }
   const snapshot=open(target,{readOnly:true});
   try {
-    let integrity;
-    try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;}
+    let integrity,version;
+    try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;version=snapshot.prepare('PRAGMA user_version').get().user_version;}
     catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
-    manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:snapshot.prepare('PRAGMA user_version').get().user_version,
-      database:DATABASE,sha256:sha256(target),rows:counts(snapshot),
+    const incompatible=validateStudioSnapshotSchema(snapshot,version);
+    checkForeignKeys(snapshot);
+    let daemonTokensSha;
+    let tokenMap=null;
+    const srcTokens=join(state,DAEMON_TOKENS);
+    if(existsSync(srcTokens)) {
+      const dstTokens=join(out,DAEMON_TOKENS);
+      copyFileSync(srcTokens,dstTokens);
+      chmodSync(dstTokens,0o600);
+      tokenMap=validateDaemonTokensFile(dstTokens);
+      daemonTokensSha=sha256(dstTokens);
+    }
+    validateReverseHostTokens(snapshot,tokenMap);
+    manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:version,
+      database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
+      ...(incompatible.length>0?{incompatible_profiles:incompatible}:{}),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
   } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
   finally {snapshot.close();}
   writeFileSync(join(out,'manifest.json'),`${JSON.stringify(manifest,null,2)}\n`,{mode:0o600});
   return manifest;
+}
+
+/** Validate that the current Store can open and migrate a backup snapshot on a private temp copy without mutating the backup. */
+function probeStoreOpenable(snapshot) {
+  const probeDir=mkdtempSync(join(tmpdir(),'agent-studio-verify-'));
+  let probe;
+  try {
+    chmodSync(probeDir,0o700);
+    const probeDb=join(probeDir,DATABASE);
+    copyFileSync(snapshot,probeDb);
+    chmodSync(probeDb,0o600);
+    probe=new Store(probeDir);
+    checkForeignKeys(probe.db,'the migrated snapshot');
+    const migratedTables=new Set(probe.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+    const incompatible_profiles=validateProfileContents(probe.db,CURRENT_SCHEMA_VERSION,migratedTables,'the migrated snapshot');
+    const rows=counts(probe.db);
+    const workspaces=probe.db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
+    return {rows,workspaces,incompatible_profiles};
+  } catch(error) {
+    if(error instanceof StateError) throw error;
+    const err=new StateError('backup-corrupt',`the snapshot cannot be opened or migrated: ${error.message}`);
+    err.cause=error;
+    throw err;
+  } finally {
+    try { probe?.close(); } catch (closeErr) { void closeErr; }
+    rmSync(probeDir,{recursive:true,force:true});
+  }
 }
 
 /** Everything a restore would check, without changing anything. */
@@ -95,6 +345,14 @@ export function verifyBackup(from) {
   const snapshot=join(from,DATABASE);
   if(!existsSync(snapshot)) fail('no-snapshot',`${DATABASE} is missing from the backup`);
   if(sha256(snapshot)!==manifest.sha256) fail('backup-tampered',`${DATABASE} does not match the checksum in the manifest`);
+  if(manifest.daemon_tokens && !manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} is missing its checksum in the manifest`);
+  let tokenMap=null;
+  if(manifest.daemon_tokens_sha256) {
+    const tokenSnap=join(from,DAEMON_TOKENS);
+    if(!existsSync(tokenSnap)) fail('no-snapshot',`${DAEMON_TOKENS} is missing from the backup`);
+    if(sha256(tokenSnap)!==manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} does not match the checksum in the manifest`);
+    tokenMap=validateDaemonTokensFile(tokenSnap);
+  }
   const db=open(snapshot,{readOnly:true});
   try {
     let integrity,version;
@@ -104,8 +362,12 @@ export function verifyBackup(from) {
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
     if(version!==manifest.schema_version) fail('backup-tampered','the schema version in the manifest does not match the snapshot');
     if(version>CURRENT_SCHEMA_VERSION) fail('newer-database',`this backup has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}: restore it with the version that made it, or a newer one`);
-    return {manifest,rows:counts(db),workspaces:db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path)};
+    validateStudioSnapshotSchema(db,version);
+    checkForeignKeys(db);
+    validateReverseHostTokens(db,tokenMap);
   } finally {db.close();}
+  const {rows,workspaces,incompatible_profiles}=probeStoreOpenable(snapshot);
+  return {manifest,rows,workspaces,incompatible_profiles};
 }
 
 /**
@@ -117,7 +379,7 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   state=resolve(state);
   const pid=running(state);
   if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
-  const {manifest,workspaces}=verifyBackup(from);
+  const {manifest,workspaces,incompatible_profiles}=verifyBackup(from);
   // Workspaces are recorded with absolute anchor paths that dsh's own registry repeats: the state must come back where it was.
   const anchors_root=`${join(state,'anchors')}/`;
   const moved=workspaces.filter(anchor=>!anchor.startsWith(anchors_root));
@@ -125,7 +387,10 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
   const stamp=clock().toISOString().replace(/[:.]/g,'-');
   let previous;
-  const existing=['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)).filter(path=>existsSync(path));
+  const existing=[
+    ...['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
+    join(state,DAEMON_TOKENS),
+  ].filter(path=>existsSync(path));
   if(existing.length>0) {
     previous=join(state,`previous-${stamp}`);
     mkdirSync(previous,{mode:0o700});
@@ -134,9 +399,14 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   const target=join(state,DATABASE);
   copyFileSync(join(resolve(from),DATABASE),target);
   chmodSync(target,0o600);
+  if(manifest.daemon_tokens_sha256) {
+    const tokenDst=join(state,DAEMON_TOKENS);
+    copyFileSync(join(resolve(from),DAEMON_TOKENS),tokenDst);
+    chmodSync(tokenDst,0o600);
+  }
   const anchors=[];
   for(const anchor of workspaces) {
     if(!existsSync(anchor)) {mkdirSync(anchor,{recursive:true,mode:0o700});chmodSync(anchor,0o700);anchors.push(anchor);}
   }
-  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length};
+  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length,...(incompatible_profiles.length>0?{incompatible_profiles}:{})};
 }

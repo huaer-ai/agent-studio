@@ -21,13 +21,13 @@ import { StudioError, requireThat } from '../store.mjs';
 import {
   BASE_CONFIG, BASE_ENV, BRANCH, GRAPH_MAX_BRANCHES, GRAPH_MAX_OFFSET, GRAPH_MAX_TAGS, GUARD_TTL_MS,
   HISTORY_BYTES, IDENTITY_UNKNOWN, LIMITS, LOG_FORMAT, NETWORK_ENV, NETWORK_TIMEOUT_MS, OID, SHORT_OID,
-  credentialConfig, decodeCursor, encodeCursor, graphFailure, literalPath, literalPaths,
+  credentialConfig, decodeCursor, encodeCursor, gatewayGitConfig, graphFailure, literalPath, literalPaths,
   parseConfigList, parseGraphRecords, parseLog, parseNumstat, parseStatus, redact, unsafeConfigKeys,
 } from './git-parse.mjs';
 
 export {
   LIMITS, NETWORK_TIMEOUT_MS, literalPath, parseNumstat, parseStatus, parseLog,
-  parseConfigList, unsafeConfigKeys, credentialConfig,
+  parseConfigList, unsafeConfigKeys, credentialConfig, gatewayGitConfig,
 };
 
 export class GitService {
@@ -35,12 +35,13 @@ export class GitService {
    * @param options.run async (argv, {cwd, env, maxBytes, signal}) => {exitCode, stdout, stderr, truncated}
    * @param options.root the workspace root on the machine git runs on
    * @param options.git the git executable there (default `git`)
+   * @param options.sandbox true for Docker --network none sandboxes (forces zero-secret Egress Gateway routing, I10)
    */
-  constructor({run,root,git='git',credentialScheme='https',protocols}) {
+  constructor({run,root,git='git',credentialScheme='https',protocols,sandbox=false}) {
     requireThat(typeof run==='function' && typeof root==='string' && root.startsWith('/'),'invalid-git-service');
     this.run=run;this.root=root;this.git=git;this.queue=Promise.resolve();this.checkedAt=0;
     // Only the tests of the credential mechanism change these (a local http server instead of https).
-    this.credentialScheme=credentialScheme;this.protocols=protocols;
+    this.credentialScheme=credentialScheme;this.protocols=protocols;this.sandbox=sandbox===true;
   }
 
   async #git(args,{ok=[0],env={},maxBytes=LIMITS.output,signal,readOnly=false,timeoutMs,secrets=[]}={}) {
@@ -331,15 +332,19 @@ export class GitService {
    * Push the current branch to its upstream (`git push`); a branch without one fails with git's own message, as in a terminal.
    * `credentials` ([{host, username, token}], from the host's profile) are offered to https remotes on those hosts only.
    */
-  async push({credentials=[]}={},signal) {return this.#network(['push','--no-recurse-submodules'],credentials,signal);}
+  async push({credentials=[],gatewayHosts}={},signal) {return this.#network(['push','--no-recurse-submodules'],credentials,gatewayHosts,signal);}
   /** Bring the upstream's changes in by fast-forward only (`git pull --ff-only`): a diverged branch fails, it is never merged here. */
-  async pull({credentials=[]}={},signal) {return this.#network(['pull','--ff-only','--no-recurse-submodules'],credentials,signal);}
+  async pull({credentials=[],gatewayHosts}={},signal) {return this.#network(['pull','--ff-only','--no-recurse-submodules'],credentials,gatewayHosts,signal);}
 
-  async #network(args,credentials,signal) {
-    const {config,env,secrets}=credentialConfig(credentials,this.credentialScheme);
+  async #network(args,credentials,gatewayHosts,signal) {
+    const useGateway=this.sandbox || Array.isArray(gatewayHosts);
+    const {config,env,secrets}=useGateway
+      ?gatewayGitConfig(gatewayHosts ?? credentials,{scheme:this.credentialScheme})
+      :credentialConfig(credentials,this.credentialScheme);
+    const allowProtocol=this.protocols ?? (useGateway?'http:https':NETWORK_ENV.GIT_ALLOW_PROTOCOL);
     return this.#write(async()=>{
       const result=await this.#git([...config,...args],{signal,secrets,timeoutMs:NETWORK_TIMEOUT_MS,
-        env:{...NETWORK_ENV,...(this.protocols?{GIT_ALLOW_PROTOCOL:this.protocols}:{}),...env}});
+        env:{...NETWORK_ENV,GIT_ALLOW_PROTOCOL:allowProtocol,...env}});
       return {output:redact(String(result.stderr||result.stdout).trim().slice(-2000),secrets)};
     },{network:true});
   }

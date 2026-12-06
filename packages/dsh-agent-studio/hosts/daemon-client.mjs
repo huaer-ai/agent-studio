@@ -6,6 +6,14 @@ import { StudioError } from '../store.mjs';
 
 export const DAEMON_RPC_PROTOCOL = '1.0.0';
 
+function isRangeTruncated(attached, reqFromSeq, wireFromSeq) {
+  if (attached?.truncated !== true) return false;
+  if (reqFromSeq <= wireFromSeq) return true;
+  const seqs = (attached.events ?? []).map(e => e?.seq).filter(s => typeof s === 'number' && s > 0);
+  if (seqs.length > 0) return Math.min(...seqs) > reqFromSeq + 1;
+  return typeof attached.last_seq === 'number' ? reqFromSeq < attached.last_seq : true;
+}
+
 /**
  * Stateful JSON-RPC 2.0 client tracking per-run monotonic last_seq so reconnects
  * call agent.attach(last_seq) seamlessly without losing events (I11).
@@ -22,6 +30,7 @@ export class DaemonClient {
     this.notificationListeners = new Map();
     this.closeListeners = new Set();
     this.lastSeqByRun = new Map();
+    this.subState = new Map();
     this.closed = false;
 
     if (typeof onLine === 'function') {
@@ -74,33 +83,28 @@ export class DaemonClient {
 
   onNotification(method, listener) {
     let set = this.notificationListeners.get(method);
-    if (!set) {
-      set = new Set();
-      this.notificationListeners.set(method, set);
-    }
+    if (!set) { set = new Set(); this.notificationListeners.set(method, set); }
     set.add(listener);
-    return () => {
-      set.delete(listener);
-      if (set.size === 0) this.notificationListeners.delete(method);
-    };
+    return () => { set.delete(listener); if (set.size === 0) this.notificationListeners.delete(method); };
   }
-
   onClose(listener) {
-    if (this.closed) {
-      queueMicrotask(() => listener('daemon-disconnected'));
-      return () => {};
-    }
+    if (this.closed) { queueMicrotask(() => listener('daemon-disconnected')); return () => {}; }
     this.closeListeners.add(listener);
     return () => this.closeListeners.delete(listener);
   }
-
-  lastSeqOf(runId) {
-    return this.lastSeqByRun.get(runId) ?? 0;
-  }
+  lastSeqOf(runId) { return this.lastSeqByRun.get(runId) ?? 0; }
 
   call(method, params, { timeoutMs = 30000, signal } = {}) {
-    if (this.closed) return Promise.reject(new StudioError('daemon-disconnected', 'daemon connection closed'));
-    if (signal?.aborted) return Promise.reject(new StudioError('cancelled', 'request aborted'));
+    if (this.closed) {
+      const err = new StudioError('daemon-disconnected', 'daemon connection closed');
+      err.unsent = true;
+      return Promise.reject(err);
+    }
+    if (signal?.aborted) {
+      const err = new StudioError('cancelled', 'request aborted');
+      err.unsent = true;
+      return Promise.reject(err);
+    }
     const id = this.nextId++;
     const frame = params === undefined
       ? { jsonrpc: '2.0', id, method }
@@ -113,12 +117,16 @@ export class DaemonClient {
       const onAbort = () => {
         if (!this.pending.delete(id)) return;
         cleanup();
-        reject(new StudioError('cancelled', `daemon_rpc ${method} aborted`));
+        const err = new StudioError('cancelled', `daemon_rpc ${method} aborted`);
+        err.sent = true;
+        reject(err);
       };
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         cleanup();
-        reject(new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`));
+        const err = new StudioError('daemon-timeout', `daemon_rpc ${method} timed out`);
+        err.sent = true;
+        reject(err);
       }, timeoutMs);
       timer.unref?.();
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -130,7 +138,9 @@ export class DaemonClient {
       } catch (err) {
         if (this.pending.delete(id)) {
           cleanup();
-          reject(new StudioError('daemon-disconnected', err?.message ?? 'write failed'));
+          const out = new StudioError('daemon-disconnected', err?.message ?? 'write failed');
+          out.unsent = true;
+          reject(out);
         }
       }
     });
@@ -183,18 +193,184 @@ export class DaemonClient {
 
   async attachAgent(run_id, last_seq = this.lastSeqOf(run_id)) {
     const res = await this.call('agent.attach', { run_id, last_seq });
-    if (typeof res?.last_seq === 'number' && res.last_seq > this.lastSeqOf(run_id)) {
-      this.lastSeqByRun.set(run_id, res.last_seq);
+    if (typeof res?.last_seq === 'number') {
+      if (res.last_seq > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, res.last_seq);
+      const sub = this.#sub(run_id);
+      if (sub.active === 0) {
+        sub.initialized = true;
+        if (res.last_seq > sub.cursor) sub.cursor = res.last_seq;
+        for (const s of [...sub.holdback.keys()]) { if (s <= sub.cursor) sub.holdback.delete(s); }
+        this.#drainHoldback(sub);
+      }
     }
     return res;
   }
 
-  /** Reattach every surviving run for an environment after reconnect, replaying seq > last_seq (I11). */
-  async attachActiveRuns(env_id) {
+  #sub(run_id) {
+    let sub = this.subState.get(run_id);
+    if (!sub) {
+      sub = {
+        initialized: false, cursor: 0, holdback: new Map(),
+        active: 0, minFromSeq: Infinity, succeededFromSeq: Infinity, maxLastSeq: 0,
+        truncated: false, hasBatchSeqs: false, batchBySeq: new Map(), noSeq: [], onAttachedHooks: [], onFlushedHooks: [],
+      };
+      this.subState.set(run_id, sub);
+    }
+    return sub;
+  }
+
+  #resetBatch(sub) {
+    sub.minFromSeq = Infinity; sub.succeededFromSeq = Infinity; sub.maxLastSeq = 0;
+    sub.truncated = false; sub.hasBatchSeqs = false;
+    sub.batchBySeq.clear(); sub.noSeq = []; sub.onAttachedHooks = []; sub.onFlushedHooks = [];
+  }
+
+  #emitAgentEvent(ev, sub) {
+    if (!ev || typeof ev !== 'object') return;
+    if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
+      if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
+      if (sub && ev.seq > sub.cursor) sub.cursor = ev.seq;
+    }
+    for (const listener of this.listeners) {
+      try { listener(ev); } catch (err) { console.warn('daemon event listener error', err); }
+    }
+  }
+
+  #drainHoldback(sub) {
+    while (sub.holdback.has(sub.cursor + 1)) {
+      const next = sub.holdback.get(sub.cursor + 1);
+      sub.holdback.delete(sub.cursor + 1);
+      this.#emitAgentEvent(next, sub);
+    }
+  }
+
+  #onAgentEvent(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (typeof ev.run_id !== 'string' || typeof ev.seq !== 'number' || ev.seq <= 0) {
+      this.#emitAgentEvent(ev);
+      return;
+    }
+    const sub = this.#sub(ev.run_id);
+    if (sub.active > 0) {
+      if (!sub.holdback.has(ev.seq)) sub.holdback.set(ev.seq, ev);
+      return;
+    }
+    if (!sub.initialized) {
+      if (ev.seq === 1) {
+        sub.initialized = true;
+        this.#emitAgentEvent(ev, sub);
+        this.#drainHoldback(sub);
+      } else if (!sub.holdback.has(ev.seq)) {
+        sub.holdback.set(ev.seq, ev);
+      }
+      return;
+    }
+    if (ev.seq <= sub.cursor) return;
+    if (ev.seq === sub.cursor + 1) {
+      this.#emitAgentEvent(ev, sub);
+      this.#drainHoldback(sub);
+    } else if (!sub.holdback.has(ev.seq)) {
+      // Gap detected (ev.seq > sub.cursor + 1): hold until missing seqs are filled without advancing cursor.
+      sub.holdback.set(ev.seq, ev);
+    }
+  }
+
+  /** Attach a run while keeping each caller's history slice separate from the run's contiguous shared-subscriber stream (I11). */
+  async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached, onFlushed, timeoutMs, signal } = {}) {
+    const sub = this.#sub(run_id);
+    const wireFromSeq = sub.initialized ? Math.min(fromSeq, sub.cursor) : fromSeq;
+    sub.active += 1;
+    if (wireFromSeq < sub.minFromSeq) sub.minFromSeq = wireFromSeq;
+    let attached;
+    try {
+      const rpcOpts = timeoutMs !== undefined || signal !== undefined ? { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(signal !== undefined ? { signal } : {}) } : undefined;
+      attached = await this.call('agent.attach', { run_id, last_seq: wireFromSeq }, rpcOpts);
+    } catch (err) {
+      sub.active -= 1;
+      if (sub.active === 0) this.#finishReattach(run_id, sub);
+      throw err;
+    }
+    if (attached?.truncated === true) sub.truncated = true;
+    if (typeof attached?.last_seq === 'number' && attached.last_seq > sub.maxLastSeq) sub.maxLastSeq = attached.last_seq;
+    for (const raw of attached?.events ?? []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ev = raw.run_id ? raw : { ...raw, run_id };
+      if (typeof ev.seq === 'number') {
+        sub.hasBatchSeqs = true;
+        if (!sub.batchBySeq.has(ev.seq)) sub.batchBySeq.set(ev.seq, ev);
+      } else {
+        sub.noSeq.push(ev);
+      }
+    }
+    if (wireFromSeq < sub.succeededFromSeq) sub.succeededFromSeq = wireFromSeq;
+    if (onAttached) sub.onAttachedHooks.push(ordered => onAttached(attached, ordered));
+    if (onFlushed) sub.onFlushedHooks.push(() => onFlushed(attached));
+    sub.active -= 1;
+    if (sub.active === 0) this.#finishReattach(run_id, sub);
+    if (wireFromSeq < fromSeq && Array.isArray(attached?.events)) {
+      return {
+        ...attached,
+        truncated: isRangeTruncated(attached, fromSeq, wireFromSeq),
+        events: attached.events.filter(e => typeof e?.seq !== 'number' || e.seq > fromSeq),
+      };
+    }
+    return attached;
+  }
+
+  #finishReattach(run_id, sub) {
+    const requiredFromSeq = sub.initialized ? sub.cursor : sub.minFromSeq;
+    const canCommit = Number.isFinite(sub.succeededFromSeq) && (sub.succeededFromSeq <= requiredFromSeq || sub.truncated);
+    if (!canCommit) {
+      this.#resetBatch(sub);
+      return;
+    }
+    let maxKnown = sub.maxLastSeq;
+    for (const [seq, ev] of sub.batchBySeq) {
+      if (seq > maxKnown) maxKnown = seq;
+      if (!sub.holdback.has(seq)) sub.holdback.set(seq, ev);
+    }
+    if (!sub.initialized) {
+      sub.initialized = true;
+      sub.cursor = maxKnown > 0 ? Math.min(sub.succeededFromSeq, maxKnown) : 0;
+    }
+    if (sub.truncated) {
+      const batchSeqs = [...sub.batchBySeq.keys()].filter(s => s > 0);
+      let base = batchSeqs.length > 0 ? Math.min(...batchSeqs) - 1 : sub.maxLastSeq;
+      while (base > sub.cursor && sub.holdback.has(base)) base -= 1;
+      if (base > sub.cursor) sub.cursor = base;
+    } else if (!sub.hasBatchSeqs && sub.maxLastSeq > sub.cursor) {
+      sub.cursor = sub.maxLastSeq;
+    }
+    for (const s of [...sub.holdback.keys()]) { if (s <= sub.cursor) sub.holdback.delete(s); }
+    const ordered = [];
+    let probe = sub.cursor + 1;
+    while (sub.holdback.has(probe)) {
+      ordered.push(sub.holdback.get(probe));
+      sub.holdback.delete(probe);
+      probe += 1;
+    }
+    ordered.push(...sub.noSeq);
+    if (sub.cursor > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, sub.cursor);
+    const onAttachedHooks = sub.onAttachedHooks;
+    const onFlushedHooks = sub.onFlushedHooks;
+    this.#resetBatch(sub);
+    for (const hook of onAttachedHooks) hook(ordered);
+    for (const ev of ordered) this.#emitAgentEvent(ev, sub);
+    for (const hook of onFlushedHooks) hook();
+  }
+
+  /** Reattach surviving runs for an environment after reconnect, gating discovery via optional onDiscovered (I11). */
+  async attachActiveRuns(env_id, { fromSeqByRun, onDiscovered, onAttached, onFlushed } = {}) {
     const { runs = [] } = await this.listAgents(env_id);
     const replayed = [];
     for (const run of runs) {
-      replayed.push(await this.attachAgent(run.run_id, this.lastSeqOf(run.run_id)));
+      if (onDiscovered && onDiscovered(run) === false) continue;
+      const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
+      const attached = await this.attachAndReplay(run.run_id, fromSeq, {
+        onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
+        onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
+      });
+      replayed.push({ ...attached, summary: run });
     }
     return replayed;
   }
@@ -215,13 +391,7 @@ export class DaemonClient {
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'agent.event' && msg.params) {
-        const ev = msg.params;
-        if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
-          if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
-        }
-        for (const listener of this.listeners) {
-          try { listener(ev); } catch (err) { console.warn('daemon event listener error', err); }
-        }
+        this.#onAgentEvent(msg.params);
       }
       const handlers = this.notificationListeners.get(msg.method);
       if (handlers) {
@@ -264,7 +434,9 @@ export class DaemonClient {
   #rejectAll(reason) {
     for (const [, entry] of this.pending) {
       entry.cleanup();
-      entry.reject(new StudioError('daemon-disconnected', reason));
+      const err = new StudioError('daemon-disconnected', reason);
+      err.sent = true;
+      entry.reject(err);
     }
     this.pending.clear();
   }
