@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DaemonClient } from '../hosts/daemon-client.mjs';
 import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
-import { AgentBackend } from '../store.mjs';
+import { AgentBackend, StudioError } from '../store.mjs';
 
 function makeWiredClient(handlers) {
   let deliver = null;
@@ -256,5 +256,159 @@ describe('AgentRun end-to-end seq cursor, seen_seqs compaction, and authoritativ
       conn.client.close();
       bridgeConn.client.close();
     }
+  });
+
+  it('notifies existing subscribers on manual attach replay while preserving history for requester and deduping late live echo (#4814950145)', async () => {
+    let attachCalls = 0;
+    const conn = makeWiredClient({
+      'agent.start': async params => ({ run_id: params.run_id, state: RunState.running, last_seq: 0 }),
+      'agent.attach': async params => {
+        attachCalls += 1;
+        if (attachCalls === 1) return { run_id: params.run_id, state: RunState.running, last_seq: 0, truncated: false, events: [] };
+        return {
+          run_id: params.run_id, state: RunState.running, last_seq: 1, truncated: false,
+          events: [{ run_id: params.run_id, seq: 1, kind: 'assistant_delta', data: { delta: 'from-manual-attach' } }],
+        };
+      },
+    });
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon: conn.client, workdir: '/tmp/ws' }) });
+    const dispatched = await coordinator.dispatchAgentRun('owner', {
+      op_id: 'op-man-att', environment_id: 'env-man', session_id: 'sess-man', backend: AgentBackend.codex, prompt: 'hi',
+    });
+
+    const subSeen = [];
+    coordinator.subscribe(dispatched.run_id, ev => subSeen.push(ev));
+
+    // UI opens logs via manual attach -> existing subscriber MUST receive unseen seq=1 AND requester gets full history!
+    const manual = await coordinator.controlAgentRun('owner', { op_id: 'op-ui-open', run_id: dispatched.run_id, command: 'attach', last_seq: 0 });
+    assert.deepEqual(manual.events.map(e => e.seq), [1]);
+    assert.deepEqual(subSeen.map(e => e.seq), [1], 'existing subscriber must receive seq=1 replayed by manual attach');
+
+    // Late live echo of seq=1 is deduplicated cleanly; subscriber still has exactly 1 delivery!
+    conn.pushEvent({ run_id: dispatched.run_id, seq: 1, kind: 'assistant_delta', data: { delta: 'from-manual-attach' } });
+    assert.deepEqual(subSeen.map(e => e.seq), [1]);
+    assert.equal(coordinator.runs.get(dispatched.run_id).contiguous_seq, 1);
+    assert.equal(coordinator.runs.get(dispatched.run_id).seen_seqs.size, 0);
+    conn.client.close();
+  });
+
+  it('deduplicates concurrent in-flight input op_id and blocks blind retry on uncertain transport failure (#4814950146)', async () => {
+    let sendInputCalls = 0;
+    let resolveGate;
+    const gate = new Promise(resolve => { resolveGate = resolve; });
+    let gateEnabled = false;
+    let dropOnInput = false;
+    const conn = makeWiredClient({
+      'agent.start': async params => ({ run_id: params.run_id, state: RunState.running, last_seq: 1 }),
+      'agent.attach': async params => ({ run_id: params.run_id, state: RunState.running, last_seq: 1, truncated: false, events: [] }),
+      'agent.input': async () => {
+        sendInputCalls += 1;
+        if (dropOnInput) { queueMicrotask(() => conn.client.close()); return undefined; }
+        return { accepted: true };
+      },
+    });
+    let resolveCalls = 0;
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      resolveEnv: async () => {
+        resolveCalls += 1;
+        if (gateEnabled) await gate;
+        return { daemon: conn.client, workdir: '/tmp/ws' };
+      },
+    });
+    const dispatched = await coordinator.dispatchAgentRun('owner', {
+      op_id: 'op-inp-run', environment_id: 'env-inp', session_id: 'sess-inp', backend: AgentBackend.codex, prompt: 'go',
+    });
+
+    // 1. Concurrent identical input op_id before first await shares ONE execution!
+    resolveCalls = 0;
+    gateEnabled = true;
+    const p1 = coordinator.controlAgentRun('owner', { op_id: 'op-same-in', run_id: dispatched.run_id, command: 'input', text: 'yes\n' });
+    const p2 = coordinator.controlAgentRun('owner', { op_id: 'op-same-in', run_id: dispatched.run_id, command: 'input', text: 'yes\n' });
+    resolveGate();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.accepted, true);
+    assert.equal(r2.accepted, true);
+    assert.equal(resolveCalls, 1, 'concurrent same op_id must share single resolveEnv');
+    assert.equal(sendInputCalls, 1, 'concurrent same op_id must invoke daemon.sendInput ONLY ONCE');
+
+    // 2. Uncertain disconnect during sendInput -> throws control-result-unknown & retrying same op_id NEVER double-writes!
+    gateEnabled = false;
+    dropOnInput = true;
+    await assert.rejects(
+      () => coordinator.controlAgentRun('owner', { op_id: 'op-unc-in', run_id: dispatched.run_id, command: 'input', text: 'once-only\n' }),
+      err => err instanceof StudioError && err.code === 'control-result-unknown' && err.cause?.code === 'daemon-disconnected',
+    );
+    assert.equal(sendInputCalls, 2);
+    await assert.rejects(
+      () => coordinator.controlAgentRun('owner', { op_id: 'op-unc-in', run_id: dispatched.run_id, command: 'input', text: 'once-only\n' }),
+      err => err instanceof StudioError && err.code === 'control-result-unknown',
+    );
+    assert.equal(sendInputCalls, 2, 'retrying uncertain input op_id must NEVER re-call daemon.sendInput');
+  });
+
+  it('does NOT let stale attach snapshot (last_seq=2, pending=A) resurrect approval resolved at seq=3 (#4814950149)', async () => {
+    const conn1 = makeWiredClient({
+      'agent.start': async params => ({ run_id: params.run_id, state: RunState.running, last_seq: 1 }),
+      'agent.attach': async params => ({ run_id: params.run_id, state: RunState.running, last_seq: 1, truncated: false, events: [{ run_id: params.run_id, seq: 1, kind: 'started', data: { backend: 'codex' } }] }),
+    });
+    let activeDaemon = conn1.client;
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon: activeDaemon, workdir: '/tmp/ws' }) });
+    const dispatched = await coordinator.dispatchAgentRun('owner', {
+      op_id: 'op-ap-snap', environment_id: 'env-ap', session_id: 'sess-ap', backend: AgentBackend.codex, prompt: 'need approval',
+    });
+    conn1.client.close();
+
+    // Reconnect snapshot taken at seq=2 has pending_approval_id='ap-A', while buffered live event carries seq=3 approval_resolved('ap-A')!
+    const conn2 = makeWiredClient({
+      'agent.list': async () => ({ runs: [{ run_id: dispatched.run_id, env_id: 'env-ap', state: RunState.running, last_seq: 2 }] }),
+      'agent.attach': async (params, pushEvent) => {
+        pushEvent({ run_id: params.run_id, seq: 3, kind: 'approval_resolved', data: { approval_id: 'ap-A', decision: 'allow' } });
+        return {
+          run_id: params.run_id, state: RunState.running, last_seq: 2, pending_approval_id: 'ap-A', truncated: false,
+          events: [{ run_id: params.run_id, seq: 2, kind: 'approval_request', data: { approval_id: 'ap-A' } }],
+        };
+      },
+    });
+    activeDaemon = conn2.client;
+    await coordinator.reconcileEnvironment('env-ap', conn2.client);
+
+    const view = coordinator.get('owner', dispatched.run_id);
+    assert.equal(coordinator.runs.get(dispatched.run_id).contiguous_seq, 3);
+    assert.equal(view.pending_approval_id, null, 'stale seq=2 snapshot must NOT resurrect approval resolved at seq=3');
+    conn2.client.close();
+  });
+
+  it('replays full completed response body via real coordinator+bridge when aborted before dispatch returns (#4814950154)', async () => {
+    let releaseStart;
+    const startGate = new Promise(resolve => { releaseStart = resolve; });
+    const conn = makeWiredClient({
+      'agent.start': async params => { await startGate; return { run_id: params.run_id, state: RunState.running, last_seq: 2 }; },
+      'agent.cancel': async params => ({ run_id: params.run_id, state: RunState.completed }),
+      'agent.attach': async params => ({
+        run_id: params.run_id, state: RunState.completed, last_seq: 2, truncated: false,
+        events: [
+          { run_id: params.run_id, seq: 1, kind: 'assistant_delta', data: { delta: 'completed-before-cancel' } },
+          { run_id: params.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+        ],
+      }),
+    });
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon: conn.client, workdir: '/tmp/ws' }) });
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner', resolveSessionEnv: async () => ({ environment_id: 'env-done-cancel' }) });
+
+    const ac = new AbortController();
+    const chunks = [];
+    const done = (async () => {
+      for await (const c of bridge.stream({ provider: 'studio:codex', model: 'm', sessionId: 'sess-done-c', messages: [{ role: 'user', content: 'fast' }], signal: ac.signal })) chunks.push(c);
+    })();
+    await new Promise(r => setImmediate(r));
+    ac.abort();
+    releaseStart();
+    await done;
+
+    assert.deepEqual(chunks.filter(c => c.type === 'text-delta').map(c => c.text), ['completed-before-cancel']);
+    assert.equal(chunks.at(-1)?.type, 'finish');
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+    conn.client.close();
   });
 });

@@ -309,4 +309,85 @@ describe('WorkspaceProvider + AgentRunCoordinator reconnect replay across two Da
     assert.equal(tracked.seen_seqs.size, 0);
     client2.close();
   });
+
+  it('keeps DshLlmBridgeAdapter alive when reconnect drops after live exited(3) before seq=2 arrives, then delivers full text on next reconnect (#4814950141)', async () => {
+    let capturedRunId = null;
+    const makeClient = handlers => {
+      let deliver = null;
+      return new DaemonClient({
+        onLine(fn) { deliver = fn; },
+        sendLine(raw) {
+          const req = JSON.parse(raw);
+          queueMicrotask(async () => {
+            const res = await handlers[req.method](req.params, ev => deliver(JSON.stringify({ jsonrpc: '2.0', method: 'agent.event', params: ev })));
+            if (res !== undefined) deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: res }));
+          });
+        },
+      });
+    };
+
+    let bridgeAttached;
+    const bridgeReady = new Promise(resolve => { bridgeAttached = resolve; });
+    let attachOn1 = 0;
+    const client1 = makeClient({
+      'agent.start': async params => { capturedRunId = params.run_id; return { run_id: params.run_id, state: RunState.running, last_seq: 1 }; },
+      'agent.attach': async params => {
+        attachOn1 += 1;
+        if (attachOn1 >= 2) bridgeAttached();
+        return { run_id: params.run_id, state: RunState.running, last_seq: 1, truncated: false, events: [{ run_id: params.run_id, seq: 1, kind: 'started', data: { backend: 'codex', model: 'm' } }] };
+      },
+    });
+    let activeClient = client1;
+    const coordinator = new AgentRunCoordinator({ store: { audit() {} }, resolveEnv: async () => ({ daemon: activeClient, workdir: '/tmp/ws' }) });
+    const bridge = new DshLlmBridgeAdapter({ coordinator, principal: 'owner', resolveSessionEnv: async () => ({ environment_id: 'env-dbl-drop' }) });
+
+    const chunks = [];
+    let streamFinished = false;
+    const streamDone = (async () => {
+      for await (const c of bridge.stream({ provider: 'studio:codex', model: 'm', sessionId: 'sess-dbl-drop', messages: [{ role: 'user', content: 'go' }] })) chunks.push(c);
+      streamFinished = true;
+    })();
+    await bridgeReady;
+    await new Promise(r => setImmediate(r));
+    client1.close();
+
+    // First reconnect (client2) receives live exited(3), then drops BEFORE attach response with seq=2 arrives!
+    const client2 = makeClient({
+      'agent.list': async () => ({ runs: [{ run_id: capturedRunId, env_id: 'env-dbl-drop', state: RunState.running, last_seq: 2 }] }),
+      'agent.attach': async (_params, push) => {
+        push({ run_id: capturedRunId, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } });
+        queueMicrotask(() => client2.close());
+        return undefined;
+      },
+    });
+    activeClient = client2;
+    await assert.rejects(() => coordinator.reconcileEnvironment('env-dbl-drop', client2), err => err.code === 'daemon-disconnected');
+    await new Promise(r => setImmediate(r));
+    assert.equal(streamFinished, false, 'stream must NOT end prematurely on unmerged live exited(3)');
+    assert.equal(chunks.length, 0);
+    assert.equal(coordinator.runs.get(capturedRunId).contiguous_seq, 1);
+    assert.equal(coordinator.get('owner', capturedRunId).state, RunState.running);
+
+    // Second reconnect (client3) succeeds from seq=1 and delivers [assistant_delta(2), exited(3)]!
+    const client3 = makeClient({
+      'agent.list': async () => ({ runs: [{ run_id: capturedRunId, env_id: 'env-dbl-drop', state: RunState.completed, last_seq: 3 }] }),
+      'agent.attach': async params => {
+        assert.equal(params.last_seq, 1);
+        return {
+          run_id: capturedRunId, state: RunState.completed, last_seq: 3, truncated: false,
+          events: [
+            { run_id: capturedRunId, seq: 2, kind: 'assistant_delta', data: { delta: 'survived-double-drop' } },
+            { run_id: capturedRunId, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    });
+    activeClient = client3;
+    await coordinator.reconcileEnvironment('env-dbl-drop', client3);
+    await streamDone;
+
+    assert.deepEqual(chunks.filter(c => c.type === 'text-delta').map(c => c.text), ['survived-double-drop']);
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+    client3.close();
+  });
 });
