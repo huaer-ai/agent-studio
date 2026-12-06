@@ -316,29 +316,27 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
         tools, deferSideEffects: true,
       };
       if (canAtomic) {
-        // Phase 1: async credential resolution off-DB so concurrent host.tags / profile.assign are never overwritten if bootstrap fails.
-        const prepared = entry.profile_id && this.profiles ? await this.profiles.prepareAssignment(entry.principal, entry.profile_id) : null;
+        // Phase 1: async credential pre-check off-DB so concurrent host.tags / profile.assign are never overwritten if bootstrap fails.
+        if (entry.profile_id && this.profiles) await this.profiles.prepareAssignment(entry.principal, entry.profile_id);
         validateProfile();
-        // Phase 2: synchronous atomic commit (stage token -> single SQLite tx for hosts + host_profiles -> commit token).
+        // Phase 2: synchronous atomic commit (pre-flight stage -> single SQLite tx committing hosts + host_profiles + tokenHash -> commit).
         const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
         const targetHostId = prevSnapshot?.host?.host_id ?? `host-${randomUUID()}`;
         const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);
         const nextGen = prevSnapshot ? prevSnapshot.host.generation + (changed ? 1 : 0) : 1;
         const staged = this.daemonHub ? this.daemonHub.stageHostToken(targetHostId) : null;
-        let host, writtenDigest = null;
+        let host;
         try {
           host = await this.hosts.registerBootstrapped(entry.principal, {
-            ...regPayload, hostId: targetHostId,
+            ...regPayload, hostId: targetHostId, tokenHash: staged?.hash,
             onTransaction: entry.profile_id && this.profiles
-              ? hid => { writtenDigest = this.profiles.writeAssignmentInTx(entry.principal, hid, entry.profile_id); }
+              ? hid => { this.profiles.writeAssignmentInTx(entry.principal, hid, entry.profile_id); }
               : undefined,
           });
         } catch (err) { staged?.rollback(); throw err; }
         staged?.commit();
-        if (prepared) {
-          this.profiles.installPreparedSnapshot(host.host_id, prepared);
-          if (writtenDigest && writtenDigest !== prepared.digest) await this.profiles.refresh(host.host_id);
-        }
+        // Always refresh post-commit under refreshSeq generation fence so rotated/revoked credentials are never overwritten by stale prepared values (#4817595158).
+        if (entry.profile_id && this.profiles) await this.profiles.refresh(host.host_id);
         if (changed) { try { await this.hosts.finalizeIdentityChange?.(host.host_id, nextGen); } catch (finErr) { console.warn('bootstrap identity finalize failed', finErr); } }
         if (entry.profile_id && this.profiles) { try { await this.profiles.onChange?.([host.host_id]); } catch (chErr) { console.warn('bootstrap profile onChange failed', chErr); } }
         return { ...host, host_token: staged?.token ?? null, ws_url };

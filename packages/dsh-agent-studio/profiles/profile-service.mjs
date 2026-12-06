@@ -342,11 +342,6 @@ export class ProfileService {
     return row.digest;
   }
 
-  installPreparedSnapshot(host_id, prepared) {
-    this.refreshSeq.set(host_id, (this.refreshSeq.get(host_id) ?? 0) + 1);
-    this.snapshots.set(host_id, prepared.snapshot);
-  }
-
   async refresh(host_id) {
     const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
     this.refreshSeq.set(host_id, seq);

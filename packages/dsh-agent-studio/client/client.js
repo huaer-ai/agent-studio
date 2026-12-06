@@ -8,17 +8,41 @@ const h=React.createElement,{useState,useEffect,useCallback,useRef}=React;
 
 const PANEL_ID=`agent-studio-hosts`;
 const POLL_MS=3000;
+const READ_TIMEOUT_MS=5000;
 const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-async function call(method,payload={}) {
-  const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},
-    body:JSON.stringify({type:`client-request`,rpcId:globalThis.crypto.randomUUID(),method,payload})}).catch(()=>{throw Object.assign(new Error(`the dsh server did not answer`),{code:`network`});});
-  if(!reply.ok) throw Object.assign(new Error(`HTTP ${reply.status}`),{code:`http-${reply.status}`});
-  const envelope=await reply.json();
-  if(!envelope.result?.ok) throw Object.assign(new Error(envelope.result?.error?.message??`request failed`),{code:String(envelope.result?.error?.code??`error`).replace(/^agent-studio\//,``)});
-  return envelope.result.value;
+async function call(method,payload={},opts={}) {
+  const ms=opts.timeoutMs??0;
+  const outer=opts.signal??null;
+  const ctrl=(ms>0||outer)&&typeof AbortController===`function`?new AbortController():null;
+  let timer=null;
+  const work=(async()=>{
+    const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},...(ctrl?{signal:ctrl.signal}:{}),
+      body:JSON.stringify({type:`client-request`,rpcId:globalThis.crypto.randomUUID(),method,payload})}).catch(err=>{
+        if(err?.name===`AbortError`) throw Object.assign(new Error(`request timed out`),{code:`timeout`});
+        throw Object.assign(new Error(`the dsh server did not answer`),{code:`network`});
+      });
+    if(!reply.ok) throw Object.assign(new Error(`HTTP ${reply.status}`),{code:`http-${reply.status}`});
+    const envelope=await reply.json();
+    if(!envelope.result?.ok) throw Object.assign(new Error(envelope.result?.error?.message??`request failed`),{code:String(envelope.result?.error?.code??`error`).replace(/^agent-studio\//,``)});
+    return envelope.result.value;
+  })();
+  if(!(ms>0)&&!outer) return work;
+  let canceled=false,onOuter=null;
+  work.catch(err=>{if(!canceled) console.warn(err);});
+  const guard=new Promise((_,reject)=>{
+    const abortWith=(code,msg)=>{canceled=true;ctrl?.abort();reject(Object.assign(new Error(msg),{code}));};
+    if(outer?.aborted) { abortWith(`aborted`,`request aborted`); return; }
+    if(outer) { onOuter=()=>abortWith(`aborted`,`request aborted`); outer.addEventListener(`abort`,onOuter,{once:true}); }
+    if(ms>0) timer=setTimeout(()=>abortWith(`timeout`,`request timed out`),ms);
+  });
+  try { return await Promise.race([work,guard]); }
+  finally {
+    if(timer!==null) clearTimeout(timer);
+    if(outer&&onOuter) outer.removeEventListener(`abort`,onOuter);
+  }
 }
 const parseTags=text=>text.split(`,`).map(tag=>tag.trim().toLowerCase()).filter(Boolean);
 
@@ -99,6 +123,7 @@ function Panel() {
   const loadSeq=useRef(0);
   const appliedSeq=useRef(0);
   const inFlight=useRef(0);
+  const unmountCtrl=useRef(null);
 
   useEffect(()=>{
     let active=true;
@@ -109,19 +134,20 @@ function Panel() {
   const load=useCallback(async()=>{
     const seq=++loadSeq.current;
     inFlight.current+=1;
+    const readOpts={timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null};
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
-        call(`host.list`),
-        call(`workspace.list`,{include_failed:true}),
-        call(`profile.list`),
-        call(`agent.list`,{}).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
+        call(`host.list`,{},readOpts),
+        call(`workspace.list`,{include_failed:true},readOpts),
+        call(`profile.list`,{},readOpts),
+        call(`agent.list`,{},readOpts).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
       if(!alive.current||seq<=appliedSeq.current) return;
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
       const onlineHosts=hosts.filter(host=>host.daemon_online);
       const [checkOutcomes,egressOutcomes]=await Promise.all([
-        Promise.all(used.map(id=>call(`profile.check`,{profile_id:id}).then(value=>({ok:true,id,value}),err=>({ok:false,id,error:err})))),
-        Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id}).then(value=>({ok:true,id:host.host_id,value}),err=>({ok:false,id:host.host_id,error:err})))),
+        Promise.all(used.map(id=>call(`profile.check`,{profile_id:id},readOpts).then(value=>({ok:true,id,value}),err=>({ok:false,id,error:err})))),
+        Promise.all(onlineHosts.map(host=>call(`egress.status`,{host_id:host.host_id},readOpts).then(value=>({ok:true,id:host.host_id,value}),err=>({ok:false,id:host.host_id,error:err})))),
       ]);
       let partialError=runsOutcome.ok?null:runsOutcome.error;
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
@@ -162,9 +188,11 @@ function Panel() {
     }
   },[]);
   useEffect(()=>{
-    alive.current=true;load();
+    alive.current=true;
+    unmountCtrl.current=typeof AbortController===`function`?new AbortController():null;
+    load();
     const timer=setInterval(()=>{if(inFlight.current===0) load();},POLL_MS);
-    return ()=>{alive.current=false;clearInterval(timer);};
+    return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
   },[load]);
 
   const go=(name,next)=>{setIntent(next??null);setTab(name);remembered.set(name);};

@@ -205,9 +205,10 @@ export class HostProvider {
       const liveId = typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : row.identity;
       const changed = row.identity !== null && liveId !== null && row.identity !== liveId;
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-      const mergedTools = mergeDaemonTools(row.tools_json, info.tools, info.docker?.rootless === true);
       const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
       this.store.transaction(() => {
+        const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
+        const mergedTools = mergeDaemonTools(freshTools, info.tools, info.docker?.rootless === true);
         this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
           docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(HostState.ready, changed ? 1 : 0, liveId, nextHost, arch ?? null,
@@ -281,7 +282,7 @@ export class HostProvider {
   async finalizeIdentityChange(host_id, generation) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation }); }
 
   async registerBootstrapped(principal, {
-    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256, hostId,
+    name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256, hostId, tokenHash,
     docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
     deferSideEffects = false, onTransaction,
   }) {
@@ -289,9 +290,16 @@ export class HostProvider {
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     requireThat(typeof identity === 'string' && /^[a-f0-9]{64}$/.test(identity), 'invalid-host-identity');
     const normalized = normalizeTags(tags);
-    const storedTools = { ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true };
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
+    let prevTokenHash;
+    if (tokenHash === undefined && existing?.tools_json) {
+      try { prevTokenHash = JSON.parse(existing.tools_json)?.daemon_token_hash; } catch { prevTokenHash = undefined; }
+    }
+    const storedTools = {
+      ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true,
+      ...(typeof (tokenHash ?? prevTokenHash) === 'string' ? { daemon_token_hash: tokenHash ?? prevTokenHash } : {}),
+    };
     const at = now();
     let host_id, changed = false, nextGen = 1;
     this.store.transaction(() => {
@@ -396,19 +404,12 @@ export class HostProvider {
         helper: { helper: row.helper_path, sha256: row.helper_sha256, node: row.node_path },
       });
       const search = this.residentSearch && row.node_path
-        ? new ResidentSearch({
-            subprocess: opened.subprocess,
-            node: row.node_path,
-            cwd: root,
-            onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }),
-          })
+        ? new ResidentSearch({ subprocess: opened.subprocess, node: row.node_path, cwd: root, onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }) })
         : undefined;
       const environment = {
         key, host_id, generation: row.generation, root, isolation: 'none',
-        fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search,
-        node: row.node_path ?? undefined,
-        executables: executablesFromTools(JSON.parse(row.tools_json)),
-        connection: opened.connection, lost: opened.lost,
+        fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search, node: row.node_path ?? undefined,
+        executables: executablesFromTools(JSON.parse(row.tools_json)), connection: opened.connection, lost: opened.lost,
         close: async () => { this.environments.delete(key); search?.close(); await opened.close(); },
       };
       this.environments.set(key, environment);
@@ -426,22 +427,15 @@ export class HostProvider {
 
   attach(router, sessionId, environment, { anchor, env } = {}) {
     router.bind(sessionId, {
-      key: `${environment.key}#${environment.generation}`,
-      root: environment.root, anchor, env,
-      fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
-      search: environment.search, executables: environment.executables,
+      key: `${environment.key}#${environment.generation}`, root: environment.root, anchor, env,
+      fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox, search: environment.search, executables: environment.executables,
     });
     environment.search?.warm();
     environment.lost.then(error => router.suspend(sessionId, error.code));
   }
 
-  async closeHost(host_id) {
-    for (const environment of [...this.environments.values()]) if (environment.host_id === host_id) await environment.close();
-  }
-
-  async dispose() {
-    for (const environment of [...this.environments.values()]) await environment.close();
-  }
+  async closeHost(host_id) { for (const environment of [...this.environments.values()]) if (environment.host_id === host_id) await environment.close(); }
+  async dispose() { for (const environment of [...this.environments.values()]) await environment.close(); }
 }
 
 export { StudioError };
