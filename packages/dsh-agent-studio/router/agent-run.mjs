@@ -5,8 +5,9 @@ import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
   deleteControlOp, deleteDispatchRegistration, fingerprintMatches, listVerifiedRunBindingsForEnv,
-  loadControlOp, loadDispatchOp, loadVerifiedRunBinding, markRunBindingEvicted,
-  persistCompletedControlReceipt, recordUncertainInputError, resolveExistingControlOp, updateDispatchOp,
+  loadControlOp, loadDispatchOp, loadDispatchOpStatusForBinding, loadVerifiedRunBinding,
+  markRunBindingEvicted, migrateLegacyOpFingerprints, persistCompletedControlReceipt,
+  recordUncertainControlError, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import {
   applyEventModelFields, applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta,
@@ -89,9 +90,10 @@ export class AgentRunCoordinator {
     this.runs = new Map(); this.owners = new Map();
     this.dispatchOps = new Map(); this.inFlightDispatches = new Map(); this.pendingUnsentCleanups = new Map();
     this.controlOps = new Map(); this.inFlightControls = new Map(); this.uncertainControls = new Map();
-    this.pendingUnsentControlCleanups = new Set();
+    this.pendingUnsentControlCleanups = new Map();
     this.listeners = new Map(); this.daemonHooked = new WeakSet();
     this.pendingDispatches = new Map(); this.inFlightProbes = new Map();
+    try { migrateLegacyOpFingerprints(store); } catch (err) { console.warn('migrateLegacyOpFingerprints failed', err); }
   }
 
   async drainPendingDispatches(environment_id) {
@@ -223,7 +225,9 @@ export class AgentRunCoordinator {
     if (canAttach) {
       for (const binding of listVerifiedRunBindingsForEnv(this.store, environment_id)) {
         if (attachedById.has(binding.run_id) || this.runs.has(binding.run_id)) continue;
-        const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted: true });
+        const status = loadDispatchOpStatusForBinding(this.store, binding);
+        const markEvicted = status !== 'pending' && status !== 'unsent' && status !== 'uncertain';
+        const recovered = await this.#probePersistedBinding(daemon, binding, environment_id, { markEvicted });
         if (recovered) replayed.push(recovered);
       }
     }
@@ -267,7 +271,8 @@ export class AgentRunCoordinator {
       try {
         const resolved = await this.#resolveDaemon(principal, prior.environment_id);
         const binding = loadVerifiedRunBinding(this.store, prior.run_id, prior.environment_id);
-        if (binding) await this.#probePersistedBinding(resolved.daemon, binding, prior.environment_id, { markEvicted: prior.status !== 'pending' });
+        const markEvicted = prior.status !== 'pending' && prior.status !== 'unsent' && prior.status !== 'uncertain';
+        if (binding) await this.#probePersistedBinding(resolved.daemon, binding, prior.environment_id, { markEvicted });
         existing = this.runs.get(prior.run_id);
       } catch (recErr) { console.warn('dispatch replay lookup failed', recErr); }
     }
@@ -295,12 +300,12 @@ export class AgentRunCoordinator {
       return entry.promise;
     }
     if (this.pendingUnsentCleanups.has(opKey)) {
-      deleteDispatchRegistration(this.store, principal, op_id, this.pendingUnsentCleanups.get(opKey).run_id);
+      const pending = this.pendingUnsentCleanups.get(opKey);
+      deleteDispatchRegistration(this.store, principal, op_id, pending.run_id, pending.claim_id);
       this.pendingUnsentCleanups.delete(opKey);
     }
     const prior = loadDispatchOp(this.store, principal, op_id) ?? this.dispatchOps.get(opKey);
     if (prior?.status === 'unsent') {
-      deleteDispatchRegistration(this.store, principal, op_id, prior.run_id);
       this.dispatchOps.delete(opKey);
     } else if (prior) {
       return trackInFlightOp(this.inFlightDispatches, opKey, rawFp, this.#resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg));
@@ -320,7 +325,7 @@ export class AgentRunCoordinator {
         if (claim.claimed) {
           run.dispatch_seq = claim.dispatchSeq;
           this.runs.set(run_id, run); this.owners.set(run_id, principal);
-          this.dispatchOps.set(opKey, { fp: claim.fp, run_id, environment_id, status: 'pending' });
+          this.dispatchOps.set(opKey, { fp: claim.fp, claim_id: claim.claim_id, run_id, environment_id, status: 'pending' });
           notifyReg(run_id);
         }
       } finally { finishRegistration(); }
@@ -335,7 +340,7 @@ export class AgentRunCoordinator {
         const msg = error?.message ?? String(error);
         if (isUncertainPostSendError(error)) {
           run.startUncertain = true; run.error = msg;
-          updateDispatchOp(this.store, principal, op_id, { status: 'uncertain', error_code: 'dispatch-result-unknown', error_message: msg });
+          updateDispatchOp(this.store, principal, op_id, { status: 'uncertain', error_code: 'dispatch-result-unknown', error_message: msg }, claim.claim_id);
           safeAudit(this.store, principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, session_id, backend: normBackend, model, code: error.code });
           const outErr = new StudioError('dispatch-result-unknown', msg); outErr.cause = error; outErr.run_id = run_id;
           throw outErr;
@@ -346,16 +351,16 @@ export class AgentRunCoordinator {
         if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
         if (error?.unsent === true) {
           this.runs.delete(run_id); this.owners.delete(run_id); this.dispatchOps.delete(opKey);
-          compensateUnsentDispatch({ store: this.store, principal, op_id, run_id, pendingUnsentCleanups: this.pendingUnsentCleanups });
+          compensateUnsentDispatch({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingUnsentCleanups: this.pendingUnsentCleanups });
         } else {
-          updateDispatchOp(this.store, principal, op_id, { status: 'failed', error_code: errCode, error_message: msg });
+          updateDispatchOp(this.store, principal, op_id, { status: 'failed', error_code: errCode, error_message: msg }, claim.claim_id);
         }
         safeAudit(this.store, principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, session_id, backend: normBackend, code: errCode });
         throw outErr;
       }
 
       applyStartedMeta(run, started);
-      updateDispatchOp(this.store, principal, op_id, { status: 'completed' });
+      updateDispatchOp(this.store, principal, op_id, { status: 'completed' }, claim.claim_id);
       try { await this.#attachAndConsume(resolved.daemon, run, 0); }
       catch (attachErr) { console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr); }
       safeAudit(this.store, principal, 'agent.dispatch', run_id, RunState.running, { environment_id, session_id, backend: normBackend, model });
@@ -382,7 +387,10 @@ export class AgentRunCoordinator {
     const opKey = `${principal}:${op_id}`;
     const rawFp = controlFingerprint({ run_id, command, text, eof, approval_id, decision, reason, force });
     const checkFp = (entry, label) => requireThat(fingerprintMatches(this.store, entry.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${label} control request`);
-    if (this.pendingUnsentControlCleanups.has(opKey)) { deleteControlOp(this.store, principal, op_id); this.pendingUnsentControlCleanups.delete(opKey); }
+    if (this.pendingUnsentControlCleanups.has(opKey)) {
+      deleteControlOp(this.store, principal, op_id, this.pendingUnsentControlCleanups.get(opKey));
+      this.pendingUnsentControlCleanups.delete(opKey);
+    }
     if (this.controlOps.has(opKey)) { const c = this.controlOps.get(opKey); checkFp(c, 'completed'); return c.result; }
     if (this.uncertainControls.has(opKey)) { const u = this.uncertainControls.get(opKey); checkFp(u, 'uncertain'); throw u.error; }
     if (this.inFlightControls.has(opKey)) { const f = this.inFlightControls.get(opKey); requireThat(f.rawFp === rawFp, 'idempotency-key-conflict', `op_id ${op_id} conflicts with in-flight control request`); return f.promise; }
@@ -396,8 +404,9 @@ export class AgentRunCoordinator {
       if (!claim.claimed) {
         const res = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: claim.existing, liveRunView: run.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls });
         if (res) return res;
+        throw new StudioError('control-result-unknown', `op_id ${op_id} claim held by another coordinator`);
       }
-      const storedFp = claim.claimed ? claim.fp : claim.existing?.fp;
+      const storedFp = claim.fp;
       let result;
       try {
         if (command === 'input') {
@@ -415,15 +424,15 @@ export class AgentRunCoordinator {
           result = { run: run.view(), state: run.state, interrupted: run.state === RunState.interrupted };
         }
       } catch (err) {
-        if (command === 'input' && isUncertainPostSendError(err)) {
-          throw recordUncertainInputError({ store: this.store, principal, op_id, run_id, fp: storedFp, err, uncertainControls: this.uncertainControls });
+        if ((command === 'input' || command === 'approve') && isUncertainPostSendError(err)) {
+          throw recordUncertainControlError({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, err, uncertainControls: this.uncertainControls });
         }
-        if (err?.unsent === true || !isUncertainPostSendError(err)) {
-          compensateUnsentControl({ store: this.store, principal, op_id, run_id, command, fp: storedFp, pendingUnsentControlCleanups: this.pendingUnsentControlCleanups });
+        if (err?.unsent === true || command === 'interrupt' || !isUncertainPostSendError(err)) {
+          compensateUnsentControl({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, pendingUnsentControlCleanups: this.pendingUnsentControlCleanups });
         }
         throw err;
       }
-      persistCompletedControlReceipt({ store: this.store, principal, op_id, run_id, command, fp: storedFp, result, controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+      persistCompletedControlReceipt({ store: this.store, principal, op_id, run_id, command, fp: storedFp, claim_id: claim.claim_id, result, controlOps: this.controlOps, uncertainControls: this.uncertainControls });
       safeAudit(this.store, principal, 'agent.control', run_id, command, { environment_id: run.environment_id, approval_id, decision });
       return result;
     })();

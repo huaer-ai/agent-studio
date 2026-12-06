@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -219,6 +219,34 @@ export class Store {
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
+    this.#migrateLegacyOpFingerprints();
+  }
+
+  #migrateLegacyOpFingerprints() {
+    const sql = "SELECT key, value FROM deployment WHERE key LIKE 'agent\\_dispatch\\_op:%' ESCAPE '\\' OR key LIKE 'agent\\_control\\_op:%' ESCAPE '\\'";
+    const needs = val => {
+      try { const r = JSON.parse(val); return Boolean(r && typeof r.fp === 'string' && r.fp && !r.fp.startsWith('hmac-sha256:')); }
+      catch (err) { console.warn('corrupt op record skipped during fp check', err); return false; }
+    };
+    if (!this.db.prepare(sql).all().some(row => needs(row.value))) return;
+    this.transaction(() => {
+      const rows = this.db.prepare(sql).all();
+      let hmacKey = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      if (!hmacKey) {
+        this.db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run('agent_fp_hmac_key', randomBytes(32).toString('hex'));
+        hmacKey = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('agent_fp_hmac_key')?.value;
+      }
+      const update = this.db.prepare('UPDATE deployment SET value=? WHERE key=?');
+      for (const row of rows) {
+        try {
+          const rec = JSON.parse(row.value);
+          if (rec && typeof rec.fp === 'string' && rec.fp && !rec.fp.startsWith('hmac-sha256:')) {
+            rec.fp = `hmac-sha256:${createHmac('sha256', hmacKey).update(rec.fp).digest('hex')}`;
+            update.run(JSON.stringify(rec), row.key);
+          }
+        } catch (err) { console.warn('corrupt op record skipped during fp migration', row.key, err); }
+      }
+    });
   }
 
   close() { this.db.close(); }
