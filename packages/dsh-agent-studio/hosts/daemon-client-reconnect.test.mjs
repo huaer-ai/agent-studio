@@ -96,4 +96,47 @@ describe('DaemonClient attachActiveRuns reconnect replay forwarding (review #620
     assert.deepEqual(delivered.map(e => [e.seq, e.kind]), [[2, 'assistant_delta'], [3, 'exited']]);
     client.client.close();
   });
+
+  it('does NOT flush unmerged live exited(seq=3) when reconnect attach drops before returning seq=2; next reconnect replays [2, 3] (#4814950141)', async () => {
+    const delivered = [];
+    const clientDrop = makeMockDaemonClient({
+      'agent.list': async () => ({ runs: [{ run_id: 'run-gap', env_id: 'env-gap', state: RunState.running, last_seq: 2 }] }),
+      'agent.attach': async (_params, push) => {
+        // Live exited(seq=3) arrives while attach is in flight, then connection drops before attach returns seq=2!
+        push({ jsonrpc: '2.0', method: 'agent.event', params: { run_id: 'run-gap', seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } } });
+        queueMicrotask(() => clientDrop.client.close());
+        return new Promise(() => {});
+      },
+    });
+    clientDrop.client.onEvent(ev => delivered.push(ev));
+
+    await assert.rejects(
+      () => clientDrop.client.attachActiveRuns('env-gap', { fromSeqByRun: new Map([['run-gap', 1]]) }),
+      err => err.code === 'daemon-disconnected',
+    );
+    assert.deepEqual(delivered, [], 'must NOT deliver unmerged live exited(3) when attach failed before gap seq=2 arrived');
+    assert.equal(clientDrop.client.lastSeqOf('run-gap'), 0, 'failed reconnect must not advance lastSeqByRun past missing gap');
+
+    // Subsequent reconnect succeeds from seq=1 and delivers [2 (assistant_delta), 3 (exited)] in strict order!
+    const clientRecover = makeMockDaemonClient({
+      'agent.list': async () => ({ runs: [{ run_id: 'run-gap', env_id: 'env-gap', state: RunState.completed, last_seq: 3 }] }),
+      'agent.attach': async params => {
+        assert.equal(params.last_seq, 1);
+        return {
+          run_id: params.run_id,
+          state: RunState.completed,
+          last_seq: 3,
+          truncated: false,
+          events: [
+            { run_id: 'run-gap', seq: 2, kind: 'assistant_delta', data: { delta: 'recovered-text' } },
+            { run_id: 'run-gap', seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    });
+    clientRecover.client.onEvent(ev => delivered.push(ev));
+    await clientRecover.client.attachActiveRuns('env-gap', { fromSeqByRun: new Map([['run-gap', 1]]) });
+    assert.deepEqual(delivered.map(e => [e.seq, e.kind]), [[2, 'assistant_delta'], [3, 'exited']]);
+    clientRecover.client.close();
+  });
 });

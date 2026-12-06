@@ -209,10 +209,7 @@ export class DaemonClient {
     try {
       attached = await this.attachAgent(run_id, fromSeq);
     } catch (err) {
-      if (!existing) {
-        this.reattachBuffers.delete(run_id);
-        for (const ev of liveBuf) this.#emitAgentEvent(ev);
-      }
+      if (!existing) this.reattachBuffers.delete(run_id);
       throw err;
     }
     const bySeq = new Map();

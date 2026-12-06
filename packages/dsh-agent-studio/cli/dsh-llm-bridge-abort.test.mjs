@@ -357,17 +357,29 @@ describe('DshLlmBridgeAdapter abort before/during/after dispatch (review #620522
     assert.equal(chunks3.at(-1)?.reason.failure.code, 'ABORT_UNCONFIRMED');
   });
 
-  it('honors authoritative completed/failed state from idempotent interrupt RPC instead of falsely reporting aborted (#4814861614)', async () => {
+  it('honors authoritative completed/failed state from idempotent interrupt RPC and replays full text on completed (#4814861614, #4814950154)', async () => {
     for (const tc of [
-      { state: RunState.completed, wantKind: 'stop' },
+      { state: RunState.completed, wantKind: 'stop', wantText: 'completed-answer-body' },
       { state: RunState.failed, wantKind: 'error', wantCode: 'PROVIDER_ERROR' },
     ]) {
       const gate = makeDeferred();
+      const commands = [];
       const adapter = new DshLlmBridgeAdapter({
         principal: 'owner',
         coordinator: {
           async dispatchAgentRun(_p, params) { params.onRunRegistered?.(`run-auth-${tc.state}`); return gate.promise; },
           async controlAgentRun(_p, params) {
+            commands.push(params.command);
+            if (params.command === 'attach') {
+              return {
+                run: { run_id: params.run_id, state: RunState.completed, exit_code: 0 },
+                events: [
+                  { seq: 1, kind: 'assistant_delta', data: { delta: 'completed-answer-body' } },
+                  { seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+                ],
+                truncated: false,
+              };
+            }
             return { run: { run_id: params.run_id, state: tc.state, error: tc.state === RunState.failed ? 'boom' : null }, state: tc.state, interrupted: false };
           },
           subscribe() { return () => {}; },
@@ -377,15 +389,24 @@ describe('DshLlmBridgeAdapter abort before/during/after dispatch (review #620522
       });
 
       const ac = new AbortController();
-      const iter = adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: `s-auth-${tc.state}`, messages: [{ role: 'user', content: 'hi' }], signal: ac.signal });
-      const nextP = iter.next();
+      const chunks = [];
+      const done = (async () => {
+        for await (const c of adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: `s-auth-${tc.state}`, messages: [{ role: 'user', content: 'hi' }], signal: ac.signal })) {
+          chunks.push(c);
+        }
+      })();
       await new Promise(r => setImmediate(r));
       ac.abort();
       gate.resolve({ run_id: `run-auth-${tc.state}`, state: RunState.running });
-      const fin = await nextP;
-      assert.equal(fin.value.type, 'finish');
-      assert.equal(fin.value.reason.kind, tc.wantKind);
-      if (tc.wantCode) assert.equal(fin.value.reason.failure.code, tc.wantCode);
+      await done;
+
+      assert.equal(chunks.at(-1)?.type, 'finish');
+      assert.equal(chunks.at(-1)?.reason.kind, tc.wantKind);
+      if (tc.wantText) {
+        assert.ok(commands.includes('attach'), 'completed run must replay body via attach instead of yielding empty finish');
+        assert.deepEqual(chunks.filter(c => c.type === 'text-delta').map(c => c.text), [tc.wantText]);
+      }
+      if (tc.wantCode) assert.equal(chunks.at(-1)?.reason.failure.code, tc.wantCode);
     }
   });
 });

@@ -224,14 +224,10 @@ export class DshLlmBridgeAdapter {
       interruptInFlight = attempt;
       await attempt;
     };
-    const confirmOrErrorFinish = async runId => {
+    const resolveAbortedTerminalFinish = async runId => {
       try {
         await confirmInterrupt(runId);
-        if (confirmedCancelState === RunState.completed) {
-          const nativeId = this.coordinator.get?.(this.principal, runId)?.native_session_id;
-          if (nativeId) this.nativeSessions.set(sessionKey, nativeId);
-          return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: runId, native_session_id: nativeId } } };
-        }
+        if (confirmedCancelState === RunState.completed) return null;
         if (confirmedCancelState === RunState.failed) {
           return { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: confirmedCancelError || 'agent exited (failed)' } } };
         }
@@ -268,18 +264,21 @@ export class DshLlmBridgeAdapter {
         return;
       }
       if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
-        yield await confirmOrErrorFinish(thisRunId ?? err.run_id);
-        return;
+        const targetId = thisRunId ?? err.run_id;
+        const term = await resolveAbortedTerminalFinish(targetId);
+        if (term) { yield term; return; }
+        run = { run_id: targetId };
+      } else {
+        throw err;
       }
-      throw err;
     } finally {
       options.signal?.removeEventListener('abort', onAbortDuringDispatch);
     }
     thisRunId = run.run_id;
 
-    if (options.signal?.aborted) {
-      yield await confirmOrErrorFinish(run.run_id);
-      return;
+    if (options.signal?.aborted && confirmedCancelState !== RunState.completed) {
+      const term = await resolveAbortedTerminalFinish(run.run_id);
+      if (term) { yield term; return; }
     }
 
     const queue = [];
@@ -294,7 +293,7 @@ export class DshLlmBridgeAdapter {
         }
       });
     };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (!options.signal?.aborted) options.signal?.addEventListener('abort', onAbort, { once: true });
     let contiguousSeq = 0;
     const seenSeqs = new Set();
     let nextBlockIndex = 0;
