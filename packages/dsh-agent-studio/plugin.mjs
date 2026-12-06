@@ -118,6 +118,7 @@ export async function apply(ctx, config = {}) {
   let coordinator;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
+    getCoordinator: () => coordinator,
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
     inUse: createWorkspaceInUseCheck({
       sessions: ctx.sessions,

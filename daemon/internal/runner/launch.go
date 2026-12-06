@@ -415,6 +415,11 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	err := run.cmd.Wait()
 
 	run.mu.Lock()
+	if run.exitedEmitted {
+		run.mu.Unlock()
+		return
+	}
+	run.exitedEmitted = true
 	code := 0
 	if err != nil {
 		var exitErr *exec.ExitError

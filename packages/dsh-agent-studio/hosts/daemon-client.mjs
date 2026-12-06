@@ -189,12 +189,37 @@ export class DaemonClient {
     return res;
   }
 
-  /** Reattach every surviving run for an environment after reconnect, replaying seq > last_seq (I11). */
-  async attachActiveRuns(env_id) {
+  #emitAgentEvent(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
+      if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
+    }
+    for (const listener of this.listeners) {
+      try { listener(ev); } catch (err) { console.warn('daemon event listener error', err); }
+    }
+  }
+
+  /** Reattach every surviving run for an environment after reconnect, replaying seq > last_seq to listeners (I11). */
+  async attachActiveRuns(env_id, { fromSeqByRun } = {}) {
     const { runs = [] } = await this.listAgents(env_id);
     const replayed = [];
     for (const run of runs) {
-      replayed.push(await this.attachAgent(run.run_id, this.lastSeqOf(run.run_id)));
+      const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
+      const seenLive = new Set();
+      const unsubLive = this.onEvent(ev => {
+        if (ev?.run_id === run.run_id && typeof ev.seq === 'number') seenLive.add(ev.seq);
+      });
+      let attached;
+      try {
+        attached = await this.attachAgent(run.run_id, fromSeq);
+      } finally {
+        unsubLive();
+      }
+      for (const ev of attached?.events ?? []) {
+        if (typeof ev?.seq === 'number' && (ev.seq <= fromSeq || seenLive.has(ev.seq))) continue;
+        this.#emitAgentEvent(ev.run_id ? ev : { ...ev, run_id: run.run_id });
+      }
+      replayed.push(attached);
     }
     return replayed;
   }
@@ -215,13 +240,7 @@ export class DaemonClient {
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'agent.event' && msg.params) {
-        const ev = msg.params;
-        if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
-          if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
-        }
-        for (const listener of this.listeners) {
-          try { listener(ev); } catch (err) { console.warn('daemon event listener error', err); }
-        }
+        this.#emitAgentEvent(msg.params);
       }
       const handlers = this.notificationListeners.get(msg.method);
       if (handlers) {

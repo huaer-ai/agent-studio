@@ -128,21 +128,10 @@ export class DshLlmBridgeAdapter {
     this.lastBackendBySession = new Map();
   }
 
-  providerInfo(provider) {
-    return { id: provider, name: PROVIDER_LABELS[provider] ?? provider };
-  }
-
-  providerRetryPolicy() {
-    return undefined;
-  }
-
-  imageRequestPricing() {
-    return undefined;
-  }
-
-  imageRequestTarget() {
-    return undefined;
-  }
+  providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
+  providerRetryPolicy() { return undefined; }
+  imageRequestPricing() { return undefined; }
+  imageRequestTarget() { return undefined; }
 
   async listModels(provider) {
     const backend = PROVIDER_TO_BACKEND[provider];
@@ -176,6 +165,10 @@ export class DshLlmBridgeAdapter {
     const backend = PROVIDER_TO_BACKEND[options.provider];
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
     const abortedFinish = () => ({ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } });
+    const abortUnconfirmedFinish = err => ({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'ABORT_UNCONFIRMED', message: `remote interrupt unconfirmed: ${err?.message ?? String(err ?? 'unknown error')}` } },
+    });
     if (options.signal?.aborted) {
       yield abortedFinish();
       return;
@@ -202,24 +195,39 @@ export class DshLlmBridgeAdapter {
     const effectiveEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
     const prompt = latestPromptText(options.messages);
 
-    let interruptSent = false;
-    let interruptPromise = null;
-    const sendInterruptOnce = runId => {
-      if (!runId || interruptSent) return interruptPromise ?? Promise.resolve();
-      interruptSent = true;
-      interruptPromise = this.coordinator.controlAgentRun(this.principal, {
-        op_id: `abort:${runId}:${randomUUID()}`,
+    let thisRunId = null;
+    let interruptConfirmed = false;
+    let interruptInFlight = null;
+    let lastInterruptError = null;
+    const confirmInterrupt = async runId => {
+      if (!runId) throw new StudioError('abort-unconfirmed', 'remote run_id unavailable');
+      if (interruptConfirmed) return;
+      if (interruptInFlight) {
+        try {
+          await interruptInFlight;
+          if (interruptConfirmed) return;
+        } catch (prevErr) {
+          lastInterruptError = prevErr;
+        }
+      }
+      const attempt = this.coordinator.controlAgentRun(this.principal, {
+        op_id: `abort:${runId}`,
         run_id: runId,
         command: 'interrupt',
-      }).catch(err => console.warn('dsh-llm-bridge abort failed', err));
-      return interruptPromise;
+      }).then(
+        res => { interruptConfirmed = true; lastInterruptError = null; return res; },
+        err => { lastInterruptError = err; throw err; },
+      ).finally(() => { if (interruptInFlight === attempt) interruptInFlight = null; });
+      interruptInFlight = attempt;
+      await attempt;
     };
-
-    const priorActiveId = this.coordinator.activeForSession?.(this.principal, sessionId)?.id ?? null;
-    const onAbortDuringDispatch = () => {
-      const live = this.coordinator.activeForSession?.(this.principal, sessionId);
-      if (live?.id && live.id !== priorActiveId) void sendInterruptOnce(live.id);
+    const confirmOrErrorFinish = async runId => {
+      try { await confirmInterrupt(runId); return abortedFinish(); } catch (err) { return abortUnconfirmedFinish(err); }
     };
+    const triggerInterruptBg = runId => {
+      confirmInterrupt(runId).catch(err => console.warn('dsh-llm-bridge mid-dispatch abort pending retry', err));
+    };
+    const onAbortDuringDispatch = () => { if (thisRunId) triggerInterruptBg(thisRunId); };
     options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
 
     let run;
@@ -232,31 +240,45 @@ export class DshLlmBridgeAdapter {
         model: effectiveModel,
         reasoning_effort: effectiveEffort,
         prompt,
+        onRunRegistered: id => { thisRunId = id; if (options.signal?.aborted) triggerInterruptBg(id); },
         ...(savedNativeId ? { native_session_id: savedNativeId } : {}),
         ...(envTarget.argv ? { argv: envTarget.argv } : {}),
       });
     } catch (err) {
       if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
-        if (interruptPromise) await interruptPromise;
+        interruptConfirmed = true;
+        if (interruptInFlight) await interruptInFlight.catch(e => console.warn('dsh-llm-bridge startup cancel ack ignored', e));
         yield abortedFinish();
+        return;
+      }
+      if (options.signal?.aborted && err?.code === 'dispatch-result-unknown') {
+        yield await confirmOrErrorFinish(thisRunId ?? err.run_id);
         return;
       }
       throw err;
     } finally {
       options.signal?.removeEventListener('abort', onAbortDuringDispatch);
     }
+    thisRunId = run.run_id;
 
     if (options.signal?.aborted) {
-      await sendInterruptOnce(run.run_id);
-      yield abortedFinish();
+      yield await confirmOrErrorFinish(run.run_id);
       return;
     }
-    const onAbort = () => { void sendInterruptOnce(run.run_id); };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const queue = [];
     let wake = null;
     let finished = false;
+    const onAbort = () => {
+      confirmInterrupt(run.run_id).catch(err => {
+        if (!finished) {
+          finished = true;
+          queue.push(abortUnconfirmedFinish(err));
+          if (wake) { const resolve = wake; wake = null; resolve(); }
+        }
+      });
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
     let contiguousSeq = 0;
     const seenSeqs = new Set();
     let nextBlockIndex = 0;
@@ -276,8 +298,11 @@ export class DshLlmBridgeAdapter {
     const finishChunk = (state, exitCode) => {
       const nativeId = this.coordinator.get(this.principal, run.run_id).native_session_id;
       if (nativeId) this.nativeSessions.set(sessionKey, nativeId);
-      if (options.signal?.aborted || state === RunState.interrupted) {
-        return { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted' } } };
+      if (state === RunState.interrupted || (options.signal?.aborted && interruptConfirmed)) {
+        return abortedFinish();
+      }
+      if (options.signal?.aborted && lastInterruptError) {
+        return abortUnconfirmedFinish(lastInterruptError);
       }
       const ok = state === RunState.completed || exitCode === 0;
       if (ok) {
@@ -290,7 +315,7 @@ export class DshLlmBridgeAdapter {
     };
 
     const ingestEvent = ev => {
-      if (!ev) return;
+      if (!ev || finished) return;
       if (typeof ev.seq === 'number') {
         if (ev.seq <= contiguousSeq || seenSeqs.has(ev.seq)) return;
         seenSeqs.add(ev.seq);

@@ -14,8 +14,8 @@ import {
 export { WORKSPACE_NAME, folderName };
 
 export class WorkspaceProvider {
-  constructor({ store, hosts, router, registry, anchorsRoot, retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, inUse, timers = { set: setTimeout, clear: clearTimeout } }) {
-    Object.assign(this, { store, hosts, router, registry, anchorsRoot, retry, watch, profiles, daemons, inUse, timers });
+  constructor({ store, hosts, router, registry, anchorsRoot, retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, inUse, getCoordinator, timers = { set: setTimeout, clear: clearTimeout } }) {
+    Object.assign(this, { store, hosts, router, registry, anchorsRoot, retry, watch, profiles, daemons, inUse, getCoordinator, timers });
     this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
     this.disposed = false;
@@ -172,8 +172,8 @@ export class WorkspaceProvider {
       const activeDaemon = environment.daemon ?? daemonClient ?? this.daemons?.getClient(row.host_id);
       this.router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment, row, watch: this.watch, activeDaemon, profiles: this.profiles }));
       environment.search?.warm();
-      // I11: if a Go Host Daemon client is bound to this environment, seamlessly reattach surviving runs with last_seq.
-      if (activeDaemon) await activeDaemon.attachActiveRuns(workspace_id);
+      // I11: if a Go Host Daemon client is bound to this environment, hook & reattach surviving runs with last_seq.
+      if (activeDaemon) await (this.getCoordinator?.()?.reconcileEnvironment?.(workspace_id, activeDaemon) ?? activeDaemon.attachActiveRuns(workspace_id));
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
       environment.lost.then(error => this.onLost(workspace_id, environment, error));

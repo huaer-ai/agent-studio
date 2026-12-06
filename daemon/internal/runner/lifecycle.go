@@ -87,6 +87,11 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 		setupCancel()
 		return nil, errors.New("run-already-exists")
 	}
+	if _, aborted := s.abortedRuns[p.RunID]; aborted {
+		s.mu.Unlock()
+		setupCancel()
+		return nil, errors.New("run-already-exists")
+	}
 	s.starting[p.RunID] = sr
 	s.mu.Unlock()
 	return &StartReservation{
@@ -109,14 +114,30 @@ func (s *Supervisor) isStartingCanceled(sr *startingRun) bool {
 	return sr.canceled
 }
 
-func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string) {
-	s.mu.Lock()
-	if s.runs[runID] == run {
-		delete(s.runs, runID)
+const maxAbortedReplayHistory = 256
+
+func (s *Supervisor) storeAbortedLocked(runID string, run *ManagedProcess) {
+	if s.abortedRuns == nil {
+		s.abortedRuns = make(map[string]*ManagedProcess)
 	}
-	s.mu.Unlock()
+	if _, exists := s.abortedRuns[runID]; !exists {
+		if len(s.abortedOrder) >= maxAbortedReplayHistory {
+			evict := s.abortedOrder[0]
+			s.abortedOrder = s.abortedOrder[1:]
+			delete(s.abortedRuns, evict)
+		}
+		s.abortedOrder = append(s.abortedOrder, runID)
+	}
+	s.abortedRuns[runID] = run
+}
+
+func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason error) {
+	errMsg := ""
+	if reason != nil {
+		errMsg = reason.Error()
+	}
+	code := -1
 	run.mu.Lock()
-	run.status = proto.RunStatusAt(3)
 	if run.stdin != nil {
 		_ = run.stdin.Close()
 		run.stdinClosed = true
@@ -125,13 +146,47 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string) {
 		_ = run.cmd.Process.Kill()
 	}
 	run.cancel()
+	var notify func()
+	if !run.exitedEmitted {
+		run.exitedEmitted = true
+		finalStatus := proto.RunStatusAt(3)
+		if run.status == proto.RunStatusAt(2) {
+			finalStatus = proto.RunStatusAt(2)
+		}
+		run.status = finalStatus
+		run.exitCode = &code
+		run.errMsg = errMsg
+		ev, subs := run.buf.AppendOnly("exited", map[string]any{
+			"exit_code": code,
+			"state":     string(finalStatus),
+			"error":     errMsg,
+		})
+		notify = func() { ringbuf.Notify(ev, subs) }
+	} else if run.errMsg == "" {
+		run.errMsg = errMsg
+	}
 	run.mu.Unlock()
+
+	// Atomically move from active runs to replay-only abortedRuns under s.mu so List stays clean
+	// while disconnected clients can still Attach and replay the terminal failure (I11).
+	s.mu.Lock()
+	s.storeAbortedLocked(runID, run)
+	if s.runs[runID] == run {
+		delete(s.runs, runID)
+	}
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
 }
 
 // Cancel stops a running or still-starting process cleanly without spawning canceled startups.
 func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
 	s.mu.Lock()
 	run := s.runs[p.RunID]
+	if run == nil {
+		run = s.abortedRuns[p.RunID]
+	}
 	if run == nil {
 		if sr := s.starting[p.RunID]; sr != nil {
 			sr.canceled = true

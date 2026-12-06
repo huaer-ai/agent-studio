@@ -37,6 +37,7 @@ type ManagedProcess struct {
 	pid                      int
 	exitCode                 *int
 	errMsg                   string
+	exitedEmitted            bool
 	buf                      *ringbuf.Buffer
 	stdin                    io.WriteCloser
 	cmd                      *exec.Cmd
@@ -78,6 +79,8 @@ type Supervisor struct {
 	mu                sync.RWMutex
 	runs              map[string]*ManagedProcess
 	starting          map[string]*startingRun
+	abortedRuns       map[string]*ManagedProcess
+	abortedOrder      []string
 	managedDir        string
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
@@ -88,7 +91,11 @@ type Supervisor struct {
 
 // NewSupervisor creates a process supervisor.
 func NewSupervisor() *Supervisor {
-	return &Supervisor{runs: make(map[string]*ManagedProcess), starting: make(map[string]*startingRun)}
+	return &Supervisor{
+		runs:        make(map[string]*ManagedProcess),
+		starting:    make(map[string]*startingRun),
+		abortedRuns: make(map[string]*ManagedProcess),
+	}
 }
 
 // WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
@@ -170,20 +177,20 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 			errMsg = retErr.Error()
 		}
 		code := -1
-		// Enqueue exited into sr.buf and atomically transfer starting -> terminal ManagedProcess
-		// inside s.mu so there is ZERO visibility gap and disconnected subscribers can Attach & replay (I11).
+		// Enqueue exited into sr.buf and atomically transfer starting -> replay-only abortedRuns
+		// inside s.mu so there is ZERO visibility gap, List stays active-only, and Attach replays terminal state (I11).
 		ev, subs := sr.buf.AppendOnly("exited", map[string]any{
 			"exit_code": code,
 			"state":     string(termState),
 			"error":     errMsg,
 		})
-		s.runs[p.RunID] = &ManagedProcess{
+		s.storeAbortedLocked(p.RunID, &ManagedProcess{
 			id: p.RunID, envID: p.EnvID, backend: res.backend, status: termState,
 			model: res.effectiveModel, reasoningEffort: res.effectiveEffort,
 			inContainer: res.inContainer, stdinClosed: true, exitCode: &code, errMsg: errMsg,
-			buf: sr.buf, cancel: func() {},
+			exitedEmitted: true, buf: sr.buf, cancel: func() {},
 			approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
-		}
+		})
 		delete(s.starting, p.RunID)
 		s.mu.Unlock()
 		ringbuf.Notify(ev, subs)
@@ -261,7 +268,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	if protocol == protocolACP {
 		go s.monitor(run, stdout, stderr)
 		if hsErr := run.handshakeACP(s.managedDir, p.Workdir, p.NativeSessionID, strings.TrimSpace(p.Model), res.selectedRoute, res.upstreamModel, strings.TrimSpace(p.ReasoningEffort), res.effectiveEffort, s.acpInitTimeout); hsErr != nil {
-			s.abortFailedStart(run, p.RunID)
+			s.abortFailedStart(run, p.RunID, hsErr)
 			return proto.AgentRunSummary{}, hsErr
 		}
 		run.mu.Lock()
@@ -304,10 +311,15 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 }
 
 // Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
-// Also supports attaching to accepted runs currently in startup preparation so reconnects never fail with run-not-found.
+// Also supports attaching to accepted runs currently in startup preparation and aborted startup/handshake records.
 func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
 	s.mu.RLock()
 	run := s.runs[runID]
+	fromAborted := false
+	if run == nil {
+		run = s.abortedRuns[runID]
+		fromAborted = run != nil
+	}
 	var sr *startingRun
 	var srCanceled bool
 	if run == nil {
@@ -339,7 +351,7 @@ func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.Agent
 		}, unsub, nil
 	}
 	var unsub func()
-	if subFn != nil {
+	if subFn != nil && !fromAborted {
 		unsub = run.buf.Subscribe(subFn)
 	}
 	events, currentLast, truncated := run.buf.Replay(lastSeq)
