@@ -82,11 +82,18 @@ function validateStoredProfileShape(parsed,descriptor) {
   if(parsed.egress_rules!==undefined && (!Array.isArray(parsed.egress_rules) || parsed.egress_rules.some(r=>!isPlainObj(r)))) fail('backup-corrupt',`${descriptor} egress_rules must be an array of objects`);
   if(parsed.model_config!==undefined) {
     if(!isPlainObj(parsed.model_config)) fail('backup-corrupt',`${descriptor} model_config must be an object`);
-    if(parsed.model_config.providers!==undefined && (!isPlainObj(parsed.model_config.providers) || Object.values(parsed.model_config.providers).some(p=>!isPlainObj(p)))) {
+    for(const key of Object.keys(parsed.model_config)) {
+      if(key!=='providers' && key!=='backend_bindings') fail('backup-corrupt',`${descriptor} model_config has unknown field "${key}"`);
+    }
+    if(parsed.model_config.providers!==undefined && (!isPlainObj(parsed.model_config.providers) || Object.values(parsed.model_config.providers).some(p=>!isPlainObj(p) || (p.headers!==undefined && !isPlainObj(p.headers))))) {
       fail('backup-corrupt',`${descriptor} model_config.providers must be an object of objects`);
     }
-    if(parsed.model_config.bindings!==undefined && (!isPlainObj(parsed.model_config.bindings) || Object.values(parsed.model_config.bindings).some(b=>!isPlainObj(b)))) {
-      fail('backup-corrupt',`${descriptor} model_config.bindings must be an object of objects`);
+    if(parsed.model_config.backend_bindings!==undefined) {
+      if(!isPlainObj(parsed.model_config.backend_bindings)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings must be an object`);
+      for(const [bk,binding] of Object.entries(parsed.model_config.backend_bindings)) {
+        if(!VALID_PROFILE_BACKENDS.has(bk)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings has unknown backend "${bk}"`);
+        if(!isPlainObj(binding)) fail('backup-corrupt',`${descriptor} model_config.backend_bindings.${bk} must be an object`);
+      }
     }
   }
   if(parsed.skills!==undefined && (!Array.isArray(parsed.skills) || parsed.skills.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} skills must be an array of strings`);

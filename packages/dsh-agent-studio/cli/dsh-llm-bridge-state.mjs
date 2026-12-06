@@ -99,7 +99,7 @@ function deleteOtherBackendCursorsDb(db, principal, sessionId, activeBackend) {
  * Atomically advance the session's persisted active backend only for newer dispatches (never old replays)
  * and invalidate prior backends' persisted cursors inside the same SQLite transaction (#4817094529, #4817094531).
  */
-export function advancePersistedActiveBackend(store, principal, sessionId, backend, orderSeq, runId) {
+export function advancePersistedActiveBackend(store, principal, sessionId, backend, orderSeq, runId, minBackendSinceSeq = 0) {
   if (!hasDurableStore(store)) return null;
   const actKey = activeBackendKey(principal, sessionId);
   const runTx = typeof store.transaction === 'function' ? fn => store.transaction(fn) : fn => fn();
@@ -111,26 +111,28 @@ export function advancePersistedActiveBackend(store, principal, sessionId, backe
         const latest = findLatestCursorBackendDb(store.db, principal, sessionId);
         if (latest && latest.order_seq > orderSeq) {
           if (latest.backend !== backend) return { switched: false, active: null };
-          const seeded = { backend, order_seq: latest.order_seq, backend_since_seq: 0, run_id: '' };
+          const seeded = { backend, order_seq: latest.order_seq, backend_since_seq: minBackendSinceSeq, run_id: '' };
           store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(seeded));
           return { switched: false, active: seeded };
         }
         const switched = Boolean(latest && latest.backend !== backend);
-        const next = { backend, order_seq: orderSeq, backend_since_seq: switched ? orderSeq : 0, run_id: runId };
+        const since = switched ? Math.max(orderSeq, minBackendSinceSeq) : minBackendSinceSeq;
+        const next = { backend, order_seq: orderSeq, backend_since_seq: since, run_id: runId };
         store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(next));
-        if (switched) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
-        return { switched, active: next };
+        if (switched || minBackendSinceSeq > 0) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
+        return { switched: switched || minBackendSinceSeq > 0, active: next };
       }
       const switched = cur.backend !== backend;
+      const epochAdvanced = minBackendSinceSeq > cur.backend_since_seq;
       const next = {
         backend,
         order_seq: Math.max(cur.order_seq, orderSeq),
-        backend_since_seq: switched ? orderSeq : cur.backend_since_seq,
+        backend_since_seq: switched ? Math.max(orderSeq, minBackendSinceSeq) : Math.max(cur.backend_since_seq, minBackendSinceSeq),
         run_id: runId,
       };
       store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(actKey, JSON.stringify(next));
-      if (switched) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
-      return { switched, active: next };
+      if (switched || epochAdvanced) deleteOtherBackendCursorsDb(store.db, principal, sessionId, backend);
+      return { switched: switched || epochAdvanced, active: next };
     });
   } catch (err) {
     console.warn('dsh-llm-bridge advance active backend failed', err);
@@ -302,7 +304,7 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
   const flushPending = () => {
     if (!hasDurableStore(coordinator?.store)) return;
     for (const [sid, p] of [...pendingActiveWrites]) {
-      const res = advancePersistedActiveBackend(coordinator.store, principal, sid, p.backend, p.orderSeq, p.runId);
+      const res = advancePersistedActiveBackend(coordinator.store, principal, sid, p.backend, p.orderSeq, p.runId, p.backendSinceSeq ?? 0);
       if (res) {
         pendingActiveWrites.delete(sid);
         if (res.active) activeBackends.set(sid, res.active);
@@ -319,7 +321,7 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
   const loadActive = sessionId => {
     const persisted = loadPersistedActiveBackend(coordinator?.store, principal, sessionId);
     const mem = activeBackends.get(sessionId) ?? null;
-    if (persisted && (!mem || persisted.order_seq >= mem.order_seq)) { activeBackends.set(sessionId, persisted); return persisted; }
+    if (persisted && (!mem || persisted.order_seq > mem.order_seq)) { activeBackends.set(sessionId, persisted); return persisted; }
     return mem;
   };
   const loadCursor = (sessionKey, envId) => {
@@ -334,19 +336,23 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
   };
   const advanceActiveBackend = (sessionId, backend, orderSeq, runId) => {
     flushPending();
+    const memCur = activeBackends.get(sessionId) ?? null;
+    const queued = pendingActiveWrites.get(sessionId) ?? null;
+    if ((memCur && memCur.order_seq > orderSeq) || (queued && queued.orderSeq > orderSeq)) {
+      return { switched: false, active: memCur };
+    }
     if (hasDurableStore(coordinator?.store)) {
-      const res = advancePersistedActiveBackend(coordinator.store, principal, sessionId, backend, orderSeq, runId);
+      const minSince = queued ? (queued.backendSinceSeq ?? 0) : 0;
+      const res = advancePersistedActiveBackend(coordinator.store, principal, sessionId, backend, orderSeq, runId, minSince);
       if (res) {
         pendingActiveWrites.delete(sessionId);
         if (res.active) activeBackends.set(sessionId, res.active);
         if (res.switched) clearOtherBackendsMem(sessionId, backend);
         return res;
       }
-      pendingActiveWrites.set(sessionId, { backend, orderSeq, runId });
     }
-    const cur = activeBackends.get(sessionId) ?? null;
-    if (cur && cur.order_seq > orderSeq) return { switched: false, active: cur };
-    if (!cur) {
+    let switched, next;
+    if (!memCur) {
       let bestBackend = null;
       let bestSeq = -1;
       for (const b of ALL_BACKENDS) {
@@ -357,20 +363,21 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
       }
       if (bestBackend && bestSeq > orderSeq) {
         if (bestBackend !== backend) return { switched: false, active: null };
-        const seeded = { backend, order_seq: bestSeq, backend_since_seq: 0, run_id: '' };
-        activeBackends.set(sessionId, seeded);
-        return { switched: false, active: seeded };
+        next = { backend, order_seq: bestSeq, backend_since_seq: 0, run_id: '' };
+        activeBackends.set(sessionId, next);
+        return { switched: false, active: next };
       }
-      const switched = Boolean(bestBackend && bestBackend !== backend);
-      const next = { backend, order_seq: orderSeq, backend_since_seq: switched ? orderSeq : 0, run_id: runId };
-      activeBackends.set(sessionId, next);
-      if (switched) clearOtherBackendsMem(sessionId, backend);
-      return { switched, active: next };
+      switched = Boolean(bestBackend && bestBackend !== backend);
+      next = { backend, order_seq: orderSeq, backend_since_seq: switched ? orderSeq : 0, run_id: runId };
+    } else {
+      switched = memCur.backend !== backend;
+      next = { backend, order_seq: Math.max(memCur.order_seq, orderSeq), backend_since_seq: switched ? orderSeq : memCur.backend_since_seq, run_id: runId };
     }
-    const switched = cur.backend !== backend;
-    const next = { backend, order_seq: Math.max(cur.order_seq, orderSeq), backend_since_seq: switched ? orderSeq : cur.backend_since_seq, run_id: runId };
     activeBackends.set(sessionId, next);
     if (switched) clearOtherBackendsMem(sessionId, backend);
+    if (hasDurableStore(coordinator?.store) && (!queued || next.order_seq >= queued.orderSeq)) {
+      pendingActiveWrites.set(sessionId, { backend: next.backend, orderSeq: next.order_seq, backendSinceSeq: next.backend_since_seq, runId: next.run_id });
+    }
     return { switched, active: next };
   };
   const readContinuation = (sessionId, backend, envTarget) => {
@@ -388,6 +395,7 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
   const record = (sessionId, backend, nativeId, orderSeq, runId, envId) => {
     if (typeof nativeId !== 'string' || !nativeId) return;
     flushPending();
+    if (isSupersededByActive(activeBackends.get(sessionId), backend, orderSeq)) return;
     const sessionKey = `${sessionId}:${backend}`;
     const scopeKey = `${sessionKey}:${envId}`;
     const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
@@ -400,12 +408,13 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
         if (isSupersededByActive(loadActive(sessionId), backend, orderSeq)) return;
         const cur = loadCursor(sessionKey, envId);
         if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
+        const q = pendingCursorWrites.get(scopeKey);
+        if (q && q.next.run_id && q.next.run_id !== runId && q.next.order_seq > orderSeq) return;
         setMemCursor(sessionKey, scopeKey, next, envId);
         pendingCursorWrites.set(scopeKey, { sessionId, backend, envId, next });
       }
       return;
     }
-    if (isSupersededByActive(activeBackends.get(sessionId), backend, orderSeq)) return;
     const cur = cursors.get(scopeKey);
     if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
     setMemCursor(sessionKey, scopeKey, next, envId);

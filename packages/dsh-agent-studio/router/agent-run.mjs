@@ -231,7 +231,7 @@ export class AgentRunCoordinator {
   }
 
   async #resolveDaemon(principal, environment_id) {
-    const resolved = await this.resolveEnv(principal, environment_id);
+    const resolved = await this.resolveEnv(principal, environment_id, { purpose: 'control' });
     requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
     this.#hookDaemon(resolved.daemon);
     return resolved;
@@ -300,7 +300,7 @@ export class AgentRunCoordinator {
       const finishRegistration = enterPendingDispatchGate(this.pendingDispatches, environment_id);
       let resolved, run_id, run, claim;
       try {
-        resolved = await this.resolveEnv(principal, environment_id);
+        resolved = await this.resolveEnv(principal, environment_id, { purpose: 'dispatch' });
         requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
         if (model) this.checkModel(resolved.profileContent, normBackend, model);
         this.#hookDaemon(resolved.daemon);

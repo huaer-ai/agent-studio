@@ -148,7 +148,7 @@ describe('Execution profile guard, safe check, cursor persist retry & binary pre
       // 2. Every verify-allowed legacy-incompatible profile class passes verifyBackup AND runs ProfileService.check safely!
       const legacyCases = [
         ['p-sse', { backends: {}, mcp_servers: { s: { transport: 'sse', url: 'https://mcp.example/sse', backends: ['codex'] } } }],
-        ['p-codex-comp', { backends: {}, model_config: { providers: { p1: { api: 'openai-completions', baseURL: 'https://api.example/v1', apiKeyRef: 'AGENT_STUDIO_KEY', models: [{ id: 'm1' }] } }, bindings: { codex: { provider: 'p1', model: 'm1' } } } }],
+        ['p-codex-comp', { backends: {}, model_config: { providers: { p1: { api: 'openai-completions', baseURL: 'https://api.example/v1', apiKeyRef: 'AGENT_STUDIO_KEY', models: [{ id: 'm1' }] } }, backend_bindings: { codex: { provider: 'p1', model: 'm1' } } } }],
         ['p-reg-unbound', { backends: {}, sandbox_spec: { registry_credential_ref: 'AGENT_STUDIO_REG' } }],
         ['p-plugin-col', { backends: {}, plugins: [{ name: 'a/1', source_kind: 'github', repo: 'org/a' }, { name: 'a 1', source_kind: 'github', repo: 'org/b' }] }],
       ];

@@ -20,9 +20,10 @@ import { WorkspaceGit } from './git/host-git.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
 import { installSidebarBridge, SIDEBAR_API } from './sidebar/bridge.mjs';
 import { installClientAssets } from './client/assets.mjs';
-import { ProfileService, BACKEND_PROTOCOLS } from './profiles/profile-service.mjs';
+import { ProfileService } from './profiles/profile-service.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
+import { createCoordinatorEnvResolver, listCatalogModelsForBackend } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 
@@ -137,19 +138,7 @@ export async function apply(ctx, config = {}) {
   coordinator = new AgentRunCoordinator({
     store,
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
-    resolveEnv: async (principal, environment_id) => {
-      const ws = workspaces.get(principal, environment_id);
-      const daemon = daemons.getClient(ws.host_id) ?? await daemons.ensureConnected(ws.host_id);
-      const fresh = workspaces.get(principal, environment_id);
-      const execProfile = profiles.assignedForExecution(principal, fresh.host_id);
-      return {
-        workspace: fresh,
-        daemon,
-        workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
-        container_id: fresh.container_id ?? undefined,
-        profileContent: execProfile?.content,
-      };
-    },
+    resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles }),
   });
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, router);
@@ -181,25 +170,7 @@ export async function apply(ctx, config = {}) {
       coordinator,
       principal: store.principal,
       sessionDefaults,
-      modelsForBackend: backend => {
-        const allowed = BACKEND_PROTOCOLS[backend] ?? [];
-        const items = [];
-        for (const prof of profiles.list(store.principal)) {
-          for (const [route, spec] of Object.entries(prof.content?.model_config?.providers ?? {})) {
-            if (!allowed.includes(spec.api)) continue;
-            for (const m of spec.models ?? []) {
-              const id = typeof m === 'string' ? m : m?.id;
-              if (id) items.push({
-                id: `${route}/${id}`,
-                name: `${route}/${id}`,
-                ...(typeof m === 'object' && m?.contextWindow ? { contextWindow: m.contextWindow } : {}),
-                ...(typeof m === 'object' && m?.reasoningEfforts ? { reasoningEfforts: m.reasoningEfforts } : {}),
-              });
-            }
-          }
-        }
-        return items;
-      },
+      modelsForBackend: backend => listCatalogModelsForBackend(profiles, store.principal, backend),
       resolveSessionEnv: sessionId => {
         const live = ctx.sessions.get(sessionId);
         const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;

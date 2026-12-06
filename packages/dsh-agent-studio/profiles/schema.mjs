@@ -119,6 +119,26 @@ function normalizeModelConfig(modelConfig) {
         checkPlainString(v, `model_config.providers.${route}.headers.${k}`);
       }
     }
+    if (spec.models !== undefined) {
+      requireThat(Array.isArray(spec.models), 'invalid-profile', `model_config.providers.${route}.models must be an array`);
+      for (const [idx, m] of spec.models.entries()) {
+        if (typeof m === 'string') {
+          checkPlainString(m, `model_config.providers.${route}.models[${idx}]`, 256);
+          requireThat(m.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}] cannot be empty`);
+        } else {
+          requireThat(m !== null && typeof m === 'object' && !Array.isArray(m), 'invalid-profile', `model_config.providers.${route}.models[${idx}] must be a string or object`);
+          checkPlainString(m.id, `model_config.providers.${route}.models[${idx}].id`, 256);
+          requireThat(m.id.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].id cannot be empty`);
+          if (m.name !== undefined) checkPlainString(m.name, `model_config.providers.${route}.models[${idx}].name`, 256);
+          if (m.contextWindow !== undefined) requireThat(Number.isInteger(m.contextWindow) && m.contextWindow > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].contextWindow must be a positive integer`);
+          if (m.maxTokens !== undefined) requireThat(Number.isInteger(m.maxTokens) && m.maxTokens > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].maxTokens must be a positive integer`);
+          if (m.reasoningEfforts !== undefined) requireThat(Array.isArray(m.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.models[${idx}].reasoningEfforts must be an array`);
+        }
+      }
+    }
+    if (spec.reasoningEfforts !== undefined) {
+      requireThat(Array.isArray(spec.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.reasoningEfforts must be an array`);
+    }
     normalizedProviders[route] = spec;
   }
   const bindings = modelConfig.backend_bindings ?? {};
@@ -152,7 +172,15 @@ function normalizeMcpServers(servers) {
     if (entry.env !== undefined || entry.credentials !== undefined) {
       normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});
     }
+    if (entry.args !== undefined) {
+      requireThat(Array.isArray(entry.args), 'invalid-profile', `mcp_servers.${name}.args must be an array`);
+      for (const [idx, arg] of entry.args.entries()) checkPlainString(arg, `mcp_servers.${name}.args[${idx}]`, 512);
+    }
+    if (entry.backends !== undefined) {
+      requireThat(Array.isArray(entry.backends) && entry.backends.every(b => typeof b === 'string' && BACKENDS.includes(b)), 'invalid-profile', `mcp_servers.${name}.backends must be an array of known backends`);
+    }
     if (entry.headers !== undefined) {
+      requireThat(entry.headers !== null && typeof entry.headers === 'object' && !Array.isArray(entry.headers), 'invalid-profile', `mcp_servers.${name}.headers must be an object`);
       for (const [k, v] of Object.entries(entry.headers)) {
         requireThat(!SECRET_NAME.test(k), 'secret-in-plain-value', `mcp_servers.${name}.headers.${k} looks like a secret`);
         checkPlainString(v, `mcp_servers.${name}.headers.${k}`);
