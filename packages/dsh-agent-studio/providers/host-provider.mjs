@@ -39,12 +39,14 @@ export class HostProvider {
     resources = readHostResources,
     getDaemon = () => undefined,
     applyPatchHunks,
+    sandboxUnavailable,
     residentSearch = true,
     clock = () => new Date(),
   }) {
     this.resourcesImpl = resources;
     this.getDaemon = getDaemon;
     this.applyPatchHunks = applyPatchHunks;
+    this.sandboxUnavailable = sandboxUnavailable;
     this.clock = clock;
     this.store = store;
     this.modules = modules;
@@ -405,6 +407,7 @@ export class HostProvider {
         workspace: root,
         modules: this.modules,
         helper: { helper: row.helper_path, sha256: row.helper_sha256, node: row.node_path },
+        sandboxUnavailable: this.sandboxUnavailable,
       });
       const search = this.residentSearch && row.node_path
         ? new ResidentSearch({ subprocess: opened.subprocess, node: row.node_path, cwd: root, onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }) })
