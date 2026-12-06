@@ -51,6 +51,44 @@ function running(state) {
   }
 }
 
+const MIN_STUDIO_SCHEMA_VERSION=10;
+const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
+
+/** Verify an existing snapshot is a genuine Agent Studio database before Store initialization/migration runs. */
+function validateStudioSnapshotSchema(db,version) {
+  if(!Number.isInteger(version) || version<MIN_STUDIO_SCHEMA_VERSION) {
+    fail('backup-corrupt',`the snapshot is not an Agent Studio database (schema version ${version})`);
+  }
+  const present=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
+  const required=['schema_migrations','deployment','audit_events'];
+  if(version>=11) required.push('hosts');
+  if(version>=12) required.push('workspaces');
+  if(version>=13) required.push('environment_profiles','host_profiles');
+  const missing=required.filter(name=>!present.has(name));
+  if(missing.length>0) fail('backup-corrupt',`the snapshot is missing required Agent Studio tables: ${missing.join(', ')}`);
+  let principal;
+  try {principal=db.prepare("SELECT value FROM deployment WHERE key='principal_id'").get()?.value;}
+  catch(error) {fail('backup-corrupt',`the snapshot deployment table cannot be read: ${error.message}`);}
+  if(typeof principal!=='string' || principal.trim().length===0) {
+    fail('backup-corrupt','the snapshot is missing a valid Agent Studio principal_id');
+  }
+}
+
+/** Validate daemon-tokens.json against DaemonHub's host_id -> 64-hex SHA-256 mapping format. */
+function validateDaemonTokensFile(tokenPath) {
+  let parsed;
+  try {parsed=JSON.parse(readFileSync(tokenPath,'utf8'));}
+  catch(error) {fail('backup-corrupt',`${DAEMON_TOKENS} is not valid JSON: ${error.message}`);}
+  if(!parsed || typeof parsed!=='object' || Array.isArray(parsed)) {
+    fail('backup-corrupt',`${DAEMON_TOKENS} must be a JSON object mapping host_id to a 64-char SHA-256 hex digest`);
+  }
+  for(const [hostId,hash] of Object.entries(parsed)) {
+    if(typeof hostId!=='string' || hostId.length===0 || typeof hash!=='string' || !TOKEN_HASH_RE.test(hash)) {
+      fail('backup-corrupt',`${DAEMON_TOKENS} contains an invalid entry for host "${hostId}"`);
+    }
+  }
+}
+
 /**
  * Snapshot the state into a new directory. Safe while dsh runs. The directory must not exist or be empty.
  * @returns the manifest
@@ -83,19 +121,21 @@ export function backupState({state,out,clock=()=>new Date()}) {
   }
   const snapshot=open(target,{readOnly:true});
   try {
-    let integrity;
-    try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;}
+    let integrity,version;
+    try {integrity=snapshot.prepare('PRAGMA integrity_check').get().integrity_check;version=snapshot.prepare('PRAGMA user_version').get().user_version;}
     catch(error) {fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`);}
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
+    validateStudioSnapshotSchema(snapshot,version);
     let daemonTokensSha;
     const srcTokens=join(state,DAEMON_TOKENS);
     if(existsSync(srcTokens)) {
       const dstTokens=join(out,DAEMON_TOKENS);
       copyFileSync(srcTokens,dstTokens);
       chmodSync(dstTokens,0o600);
+      validateDaemonTokensFile(dstTokens);
       daemonTokensSha=sha256(dstTokens);
     }
-    manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:snapshot.prepare('PRAGMA user_version').get().user_version,
+    manifest={format:MANIFEST_FORMAT,created_at:clock().toISOString(),plugin_version:pluginVersion(),schema_version:version,
       database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
   } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
@@ -138,10 +178,12 @@ export function verifyBackup(from) {
   const snapshot=join(from,DATABASE);
   if(!existsSync(snapshot)) fail('no-snapshot',`${DATABASE} is missing from the backup`);
   if(sha256(snapshot)!==manifest.sha256) fail('backup-tampered',`${DATABASE} does not match the checksum in the manifest`);
+  if(manifest.daemon_tokens && !manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} is missing its checksum in the manifest`);
   if(manifest.daemon_tokens_sha256) {
     const tokenSnap=join(from,DAEMON_TOKENS);
     if(!existsSync(tokenSnap)) fail('no-snapshot',`${DAEMON_TOKENS} is missing from the backup`);
     if(sha256(tokenSnap)!==manifest.daemon_tokens_sha256) fail('backup-tampered',`${DAEMON_TOKENS} does not match the checksum in the manifest`);
+    validateDaemonTokensFile(tokenSnap);
   }
   const db=open(snapshot,{readOnly:true});
   try {
@@ -152,6 +194,7 @@ export function verifyBackup(from) {
     if(integrity!=='ok') fail('backup-corrupt',`the snapshot failed its integrity check: ${integrity}`);
     if(version!==manifest.schema_version) fail('backup-tampered','the schema version in the manifest does not match the snapshot');
     if(version>CURRENT_SCHEMA_VERSION) fail('newer-database',`this backup has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}: restore it with the version that made it, or a newer one`);
+    validateStudioSnapshotSchema(db,version);
   } finally {db.close();}
   const {rows,workspaces}=probeStoreOpenable(snapshot);
   return {manifest,rows,workspaces};

@@ -23,7 +23,8 @@ describe('state restore daemon-tokens.json archive semantics', () => {
 
       // 2. Later, daemon-tokens.json is added in the active state directory; take a second backup with tokens.
       const tokenPath = join(stateDir, 'daemon-tokens.json');
-      writeFileSync(tokenPath, JSON.stringify({ h1: { hash: 'new-token-hash' } }), { mode: 0o600 });
+      const tokenHash = 'a'.repeat(64);
+      writeFileSync(tokenPath, JSON.stringify({ h1: tokenHash }), { mode: 0o600 });
       const mfWithTok = backupState({ state: stateDir, out: snapWithTokens, clock: () => new Date('2026-12-05T10:05:00Z') });
       assert.ok(mfWithTok.daemon_tokens_sha256);
 
@@ -33,12 +34,12 @@ describe('state restore daemon-tokens.json archive semantics', () => {
       assert.ok(res1.previous_state, 'previous_state directory must be recorded');
       const archived = join(res1.previous_state, 'daemon-tokens.json');
       assert.equal(existsSync(archived), true, 'prior active daemon-tokens.json must be moved into previous-*');
-      assert.equal(JSON.parse(readFileSync(archived, 'utf8')).h1.hash, 'new-token-hash');
+      assert.equal(JSON.parse(readFileSync(archived, 'utf8')).h1, tokenHash);
 
       // 4. Restore the snapshot that DOES include daemon-tokens.json -> restored cleanly into active dir!
       restoreState({ from: snapWithTokens, state: stateDir, clock: () => new Date('2026-12-05T10:15:00Z') });
       assert.equal(existsSync(tokenPath), true);
-      assert.equal(JSON.parse(readFileSync(tokenPath, 'utf8')).h1.hash, 'new-token-hash');
+      assert.equal(JSON.parse(readFileSync(tokenPath, 'utf8')).h1, tokenHash);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

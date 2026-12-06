@@ -3,8 +3,8 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { EnvironmentState, StudioError, migrateLegacyOpFingerprintsDb, requireThat } from '../store.mjs';
 import {
   CURRENT_HOST_BOOT, DEFAULT_INTERRUPT_LEASE_MS, compareRunOrder, isStaleInterruptPending,
-  isValidBackend, makeDispatchStatePersistError, makeReceiptPersistError, makeStatePersistError,
-  normalizeBackend,
+  isValidBackend, makeDispatchReceiptPersistError, makeDispatchStatePersistError,
+  makeReceiptPersistError, makeStatePersistError, normalizeBackend,
 } from './agent-run-helpers.mjs';
 
 const RUN_BINDING_PREFIX = 'agent_run_binding:';
@@ -123,24 +123,33 @@ export function updateDispatchOp(store, principal, op_id, patch, expectedClaimId
   try { return writeDispatchOpClaim(store, principal, op_id, patch, expectedClaimId); }
   catch (err) { console.warn('updateDispatchOp failed', err); return false; }
 }
-/** Persist definite startup rejection; if SQLite fails, queue claim-scoped repair and throw dispatch-state-persist-failed. */
-export function persistFailedDispatchOp({ store, principal, op_id, run_id, claim_id, error_code, error_message, err, pendingDispatchFailedTransitions }) {
-  try { writeDispatchOpClaim(store, principal, op_id, { status: 'failed', error_code, error_message }, claim_id); }
+export function persistFailedDispatchOp({ store, principal, op_id, run_id, claim_id, error_code, error_message, err, pendingDispatchTransitions }) {
+  const patch = { status: 'failed', error_code, error_message };
+  try { writeDispatchOpClaim(store, principal, op_id, patch, claim_id); }
   catch (pErr) {
-    pendingDispatchFailedTransitions.set(`${principal}:${op_id}`, { run_id, claim_id, error_code, error_message, dispatch_error: err });
+    pendingDispatchTransitions.set(`${principal}:${op_id}`, { run_id, claim_id, patch, makeError: e => makeDispatchStatePersistError(e, err, run_id) });
     throw makeDispatchStatePersistError(pErr, err, run_id);
   }
 }
-/** Flush any queued claim-scoped dispatch failure write before replaying or reclaiming an op_id. */
-export function flushPendingFailedDispatch({ store, principal, op_id, pendingDispatchFailedTransitions }) {
-  const opKey = `${principal}:${op_id}`, pend = pendingDispatchFailedTransitions.get(opKey);
-  if (!pend) return;
+export function persistCompletedDispatchOp({ store, principal, op_id, run_id, claim_id, pendingDispatchTransitions }) {
+  const patch = { status: 'completed' };
   try {
-    writeDispatchOpClaim(store, principal, op_id, { status: 'failed', error_code: pend.error_code, error_message: pend.error_message }, pend.claim_id);
-    pendingDispatchFailedTransitions.delete(opKey);
+    const ok = writeDispatchOpClaim(store, principal, op_id, patch, claim_id);
+    if (!ok && hasDb(store)) {
+      const cur = loadDispatchOp(store, principal, op_id);
+      if (!(cur?.status === 'completed' && cur.run_id === run_id)) throw makeDispatchReceiptPersistError(new StudioError('dispatch-claim-superseded', `op_id ${op_id} claim superseded`), run_id);
+    }
   } catch (pErr) {
-    throw makeDispatchStatePersistError(pErr, pend.dispatch_error, pend.run_id);
+    if (pErr?.code === 'dispatch-receipt-persist-failed') throw pErr;
+    pendingDispatchTransitions.set(`${principal}:${op_id}`, { run_id, claim_id, patch, makeError: e => makeDispatchReceiptPersistError(e, run_id) });
+    throw makeDispatchReceiptPersistError(pErr, run_id);
   }
+}
+export function flushPendingDispatchTransition({ store, principal, op_id, pendingDispatchTransitions }) {
+  const opKey = `${principal}:${op_id}`, pend = pendingDispatchTransitions.get(opKey);
+  if (!pend) return;
+  try { writeDispatchOpClaim(store, principal, op_id, pend.patch, pend.claim_id); pendingDispatchTransitions.delete(opKey); }
+  catch (pErr) { throw pend.makeError(pErr); }
 }
 export function deleteDispatchRegistration(store, principal, op_id, run_id, expectedClaimId) {
   const opKey = `${DISPATCH_OP_PREFIX}${principal}:${op_id}`;
@@ -367,11 +376,7 @@ export function persistCompletedControlReceipt({ store, principal, op_id, run_id
 }
 export function compensateUnsentDispatch({ store, principal, op_id, run_id, claim_id, pendingUnsentCleanups }) {
   try { deleteDispatchRegistration(store, principal, op_id, run_id, claim_id); }
-  catch (delErr) {
-    pendingUnsentCleanups.set(`${principal}:${op_id}`, { run_id, claim_id });
-    updateDispatchOp(store, principal, op_id, { status: 'unsent' }, claim_id);
-    throw delErr;
-  }
+  catch (delErr) { pendingUnsentCleanups.set(`${principal}:${op_id}`, { run_id, claim_id }); updateDispatchOp(store, principal, op_id, { status: 'unsent' }, claim_id); throw delErr; }
 }
 export function compensateUnsentControl({ store, principal, op_id, run_id, command, fp, claim_id, pendingUnsentControlCleanups }) {
   try { deleteControlOp(store, principal, op_id, claim_id); }
@@ -387,14 +392,8 @@ export function markRunBindingEvicted(store, run_id) { markRunBindingsEvicted(st
 export function markRunBindingsEvicted(store, runIds) {
   if (!Array.isArray(runIds) || runIds.length === 0) return;
   if (hasDb(store)) {
-    try {
-      runInTx(store, () => {
-        for (const run_id of runIds) {
-          const key = `${RUN_BINDING_PREFIX}${run_id}`, cur = parseJson(getDep(store, key), key);
-          if (cur && cur.evicted !== true) putDep(store, key, JSON.stringify({ ...cur, evicted: true }));
-        }
-      });
-    } catch (err) { console.warn('markRunBindingsEvicted failed', err); }
+    try { runInTx(store, () => { for (const id of runIds) { const k = `${RUN_BINDING_PREFIX}${id}`, c = parseJson(getDep(store, k), k); if (c && c.evicted !== true) putDep(store, k, JSON.stringify({ ...c, evicted: true })); } }); }
+    catch (err) { console.warn('markRunBindingsEvicted failed', err); }
     return;
   }
   const bindings = fallbackFor(store)?.bindings;
@@ -428,21 +427,8 @@ export function loadVerifiedRunBinding(store, run_id, environment_id) {
 }
 export function listVerifiedRunBindingsForEnv(store, environment_id) {
   if (typeof environment_id !== 'string' || !environment_id) return [];
-  const raw = [];
-  if (hasDb(store)) {
-    for (const row of store.db.prepare('SELECT key, value FROM deployment WHERE key LIKE ?').all(`${RUN_BINDING_PREFIX}%`)) {
-      const rec = parseJson(row.value, 'agent_run_binding');
-      if (rec) raw.push({ id: row.key.slice(RUN_BINDING_PREFIX.length), rec });
-    }
-  } else {
-    const map = fallbackFor(store)?.bindings;
-    if (map) for (const [id, rec] of map) raw.push({ id, rec });
-  }
-  const verified = [];
-  for (const { id, rec } of raw) {
-    if (rec?.evicted === true) continue;
-    const ok = verifyBindingRecord(store, rec, id, environment_id);
-    if (ok) verified.push(ok);
-  }
-  return verified.sort(compareRunOrder);
+  const raw = hasDb(store)
+    ? store.db.prepare('SELECT key, value FROM deployment WHERE key LIKE ?').all(`${RUN_BINDING_PREFIX}%`).map(r => ({ id: r.key.slice(RUN_BINDING_PREFIX.length), rec: parseJson(r.value, 'agent_run_binding') })).filter(x => x.rec)
+    : [...(fallbackFor(store)?.bindings ?? [])].map(([id, rec]) => ({ id, rec }));
+  return raw.filter(x => x.rec?.evicted !== true).map(x => verifyBindingRecord(store, x.rec, x.id, environment_id)).filter(Boolean).sort(compareRunOrder);
 }

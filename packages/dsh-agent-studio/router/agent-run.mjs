@@ -4,12 +4,12 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch,
-  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingFailedDispatch,
+  deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingDispatchTransition,
   flushPendingRetryableTransition, hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp,
   loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable,
   markRunBindingEvicted, markRunBindingsEvicted, migrateLegacyOpFingerprints,
-  persistCompletedControlReceipt, persistFailedDispatchOp, recordUncertainControlError,
-  renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
+  persistCompletedControlReceipt, persistCompletedDispatchOp, persistFailedDispatchOp,
+  recordUncertainControlError, renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
 import {
   DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applyExistingDiscoverySummary,
@@ -92,7 +92,7 @@ export class AgentRunCoordinator {
     this.ownerId = randomUUID(); this.interruptLeaseMs = interruptLeaseMs; this.clock = clock; this.startedAt = clock();
     this.runs = new Map(); this.owners = new Map(); this.startingRuns = new Set();
     this.dispatchOps = new Map(); this.inFlightDispatches = new Map();
-    this.pendingUnsentCleanups = new Map(); this.pendingDispatchFailedTransitions = new Map();
+    this.pendingUnsentCleanups = new Map(); this.pendingDispatchTransitions = new Map();
     this.controlOps = new Map(); this.inFlightControls = new Map(); this.uncertainControls = new Map();
     this.pendingUnsentControlCleanups = new Map(); this.pendingRetryableTransitions = new Map();
     this.listeners = new Map(); this.daemonHooked = new WeakSet();
@@ -292,7 +292,7 @@ export class AgentRunCoordinator {
       return entry.promise;
     }
     if (this.pendingUnsentCleanups.has(opKey)) { const p = this.pendingUnsentCleanups.get(opKey); deleteDispatchRegistration(this.store, principal, op_id, p.run_id, p.claim_id); this.pendingUnsentCleanups.delete(opKey); }
-    flushPendingFailedDispatch({ store: this.store, principal, op_id, pendingDispatchFailedTransitions: this.pendingDispatchFailedTransitions });
+    flushPendingDispatchTransition({ store: this.store, principal, op_id, pendingDispatchTransitions: this.pendingDispatchTransitions });
     const dbPrior = loadDispatchOp(this.store, principal, op_id);
     const prior = hasDurableStore(this.store) ? dbPrior : (dbPrior ?? this.dispatchOps.get(opKey));
     if (!prior || prior.status === 'unsent') this.dispatchOps.delete(opKey);
@@ -341,17 +341,21 @@ export class AgentRunCoordinator {
           if (error?.unsent === true) {
             this.runs.delete(run_id); this.owners.delete(run_id); this.dispatchOps.delete(opKey);
             compensateUnsentDispatch({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingUnsentCleanups: this.pendingUnsentCleanups });
-          } else persistFailedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, error_code: errCode, error_message: msg, err: outErr, pendingDispatchFailedTransitions: this.pendingDispatchFailedTransitions });
+          } else persistFailedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, error_code: errCode, error_message: msg, err: outErr, pendingDispatchTransitions: this.pendingDispatchTransitions });
           safeAudit(this.store, principal, 'agent.dispatch', run_id, run.state === RunState.interrupted ? RunState.interrupted : targetState, { environment_id, session_id, backend: normBackend, code: errCode });
           throw outErr;
         }
         applyStartedMeta(run, started);
-        updateDispatchOp(this.store, principal, op_id, { status: 'completed' }, claim.claim_id);
-        if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), status: 'completed' });
       } finally { this.startingRuns.delete(run_id); }
 
+      let persistErr = null;
+      try {
+        persistCompletedDispatchOp({ store: this.store, principal, op_id, run_id, claim_id: claim.claim_id, pendingDispatchTransitions: this.pendingDispatchTransitions });
+        if (this.dispatchOps.has(opKey)) this.dispatchOps.set(opKey, { ...this.dispatchOps.get(opKey), status: 'completed' });
+      } catch (err) { persistErr = err; }
       try { await this.#attachAndConsume(resolved.daemon, run, 0); }
       catch (attachErr) { console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr); }
+      if (persistErr) { safeAudit(this.store, principal, 'agent.dispatch', run_id, 'receipt_persist_failed', { environment_id, session_id, backend: normBackend, model }); throw persistErr; }
       safeAudit(this.store, principal, 'agent.dispatch', run_id, RunState.running, { environment_id, session_id, backend: normBackend, model });
       return run.view();
     })();
@@ -432,13 +436,13 @@ export class AgentRunCoordinator {
     return trackInFlightOp(this.inFlightControls, opKey, rawFp, exec);
   }
   /** Apply an intra-backend model switch on the underlying Go Host Daemon run (used by switchSessionModel). */
-  async applyModelSwitch(principal, run_id, { model, reasoning_effort, expected_run_id }) {
-    const run = this.#requireRun(principal, run_id);
-    const resolved = await this.#resolveDaemon(principal, run.environment_id);
+  async applyModelSwitch(principal, run_id, { model, reasoning_effort, expected_run_id, beforeRpc }) {
+    const run = this.#requireRun(principal, run_id), resolved = await this.#resolveDaemon(principal, run.environment_id);
     if (expected_run_id !== undefined) {
       const activeId = this.activeForSession(principal, run.session_id)?.id ?? null;
       if (activeId !== expected_run_id) throw makeRunTargetMismatchError(run.session_id, expected_run_id, activeId);
     }
+    beforeRpc?.();
     const sw = await resolved.daemon.switchModel({ run_id, model, ...(reasoning_effort ? { reasoning_effort } : {}) });
     const swSeq = applySwitchMeta(run, sw, model, reasoning_effort);
     return { run: run.view(), seq: Math.max(swSeq, run.last_seq), ...(run.unapplied_reasoning_effort ? { unapplied_reasoning_effort: run.unapplied_reasoning_effort } : {}) };

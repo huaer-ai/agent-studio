@@ -282,16 +282,19 @@ export class DshLlmBridgeAdapter {
     }
 
     const queue = [];
-    let wake = null;
-    let finished = false;
+    let wake = null, finished = false;
+    const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
+    const finishStream = chunk => { if (!finished) { finished = true; queue.push(chunk); wakeConsumer(); } };
     const onAbort = () => {
-      confirmInterrupt(run.run_id).catch(err => {
-        if (!finished) {
-          finished = true;
-          queue.push(abortUnconfirmedFinish(err));
-          if (wake) { const resolve = wake; wake = null; resolve(); }
-        }
-      });
+      confirmInterrupt(run.run_id).then(
+        () => {
+          if (confirmedCancelState === RunState.completed) return;
+          finishStream(confirmedCancelState === RunState.failed
+            ? { type: 'finish', reason: { kind: 'error', failure: { code: 'PROVIDER_ERROR', message: confirmedCancelError || 'agent exited (failed)' } } }
+            : abortedFinish());
+        },
+        err => finishStream(abortUnconfirmedFinish(err)),
+      );
     };
     if (!options.signal?.aborted) options.signal?.addEventListener('abort', onAbort, { once: true });
     let contiguousSeq = 0;

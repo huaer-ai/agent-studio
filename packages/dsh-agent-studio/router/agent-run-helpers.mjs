@@ -45,6 +45,11 @@ export function makeDispatchStatePersistError(cause, dispatchErr, run_id) {
   outErr.cause = cause; outErr.dispatch_error = dispatchErr; outErr.run_id = run_id; outErr.state_persisted = false;
   return outErr;
 }
+export function makeDispatchReceiptPersistError(cause, run_id) {
+  const outErr = new StudioError('dispatch-receipt-persist-failed', `remote run ${run_id} started but completed receipt could not be persisted: ${cause?.message ?? String(cause)}`);
+  outErr.cause = cause; outErr.run_id = run_id; outErr.remote_started = true; outErr.receipt_persisted = false;
+  return outErr;
+}
 export function makeRunTargetMismatchError(session_id, expected_run_id, active_run_id) {
   const err = new StudioError('run-target-mismatch', active_run_id
     ? `session ${session_id} active run is ${active_run_id}, not ${expected_run_id}`

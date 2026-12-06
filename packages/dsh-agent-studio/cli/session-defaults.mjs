@@ -26,6 +26,13 @@ export function allocateSwitchRequestSeq(sessionDefaults, sessionId) {
   return tracker.nextReqSeq;
 }
 
+/** Return true when a newer switchSessionModel call has already claimed a higher requestSeq for this session. */
+export function isSwitchRequestSuperseded(trackerOwner, sessionId, requestSeq) {
+  if (!trackerOwner || !sessionId || !(requestSeq > 0)) return false;
+  const tracker = trackerByDefaults.get(trackerOwner)?.get(sessionId);
+  return Boolean(tracker && requestSeq < tracker.nextReqSeq);
+}
+
 function clearOwnedWatcher(tracker, unsub) {
   if (!unsub) return;
   if (tracker.watcher?.unsub === unsub) tracker.watcher = null;
@@ -35,13 +42,13 @@ function clearOwnedWatcher(tracker, unsub) {
 function isCurrentRunOwner(sessionDefaults, coordinator, principal, sessionId, runId, requestSeq) {
   const tracker = trackerByDefaults.get(sessionDefaults)?.get(sessionId);
   if (tracker && requestSeq < tracker.lastAppliedReqSeq) return false;
+  if (typeof coordinator?.activeForSession === 'function') {
+    const activeNow = coordinator.activeForSession(principal, sessionId);
+    if (activeNow) return activeNow.id === runId;
+  }
   if (typeof coordinator?.list === 'function') {
     const runs = coordinator.list(principal, { session_id: sessionId });
     if (runs.length > 0 && runs.at(-1).run_id !== runId) return false;
-  }
-  if (typeof coordinator?.activeForSession === 'function') {
-    const activeNow = coordinator.activeForSession(principal, sessionId);
-    if (activeNow && activeNow.id !== runId) return false;
   }
   return true;
 }

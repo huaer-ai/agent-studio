@@ -3,7 +3,7 @@
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
 import { makeRunTargetMismatchError } from '../router/agent-run-helpers.mjs';
-import { allocateSwitchRequestSeq, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
+import { allocateSwitchRequestSeq, isSwitchRequestSuperseded, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
@@ -112,7 +112,12 @@ export async function switchSessionModel(principal, { session_id, backend, model
 
   let active = coordinator.activeForSession(principal, session_id);
   if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });
-  const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
+  const trackerOwner = sessionDefaults ?? coordinator;
+  const requestSeq = allocateSwitchRequestSeq(trackerOwner, session_id);
+  const checkFresh = () => {
+    if (!isSwitchRequestSuperseded(trackerOwner, session_id, requestSeq)) return;
+    throw new StudioError('model-switch-superseded', `model-switch-superseded: switch request ${requestSeq} for session ${session_id} superseded by newer request`);
+  };
   let profileContent;
   for (let attempt = 0; ; attempt += 1) {
     const queriedId = active?.id ?? null;
@@ -123,22 +128,15 @@ export async function switchSessionModel(principal, { session_id, backend, model
     if (attempt >= 2) assertExpectedRun(principal, session_id, queriedId ?? 'none', active, { store, backend: normBackend, model });
   }
   validateBackendModel(profileContent, normBackend, model);
+  if (isSwitchRequestSuperseded(trackerOwner, session_id, requestSeq)) {
+    const err = new StudioError('model-switch-superseded', `model-switch-superseded: switch request ${requestSeq} for session ${session_id} superseded by newer request`);
+    store.audit(principal, 'session.switch_model', session_id, 'superseded', { ...(active ? { run_id: active.id } : {}), backend: normBackend, model, message: err.message });
+    throw err;
+  }
   reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
   if (active && active.backend !== normBackend) {
-    store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
-      previous_backend: active.backend,
-      next_backend: normBackend,
-      model,
-    });
-    return {
-      mode: 'fork_required',
-      session_id,
-      previous_backend: active.backend,
-      previous_model: active.model,
-      backend: normBackend,
-      model,
-      reasoning_effort: reasoning_effort || undefined,
-    };
+    store.audit(principal, 'session.switch_model', session_id, 'fork_required', { previous_backend: active.backend, next_backend: normBackend, model });
+    return { mode: 'fork_required', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
   }
 
   if (active) {
@@ -146,30 +144,12 @@ export async function switchSessionModel(principal, { session_id, backend, model
     const nextRoute = resolveModelRoute(profileContent, normBackend, model);
     const providerChanged = normBackend !== AgentBackend.opencode && nextRoute !== '' && prevRoute !== '' && nextRoute !== prevRoute;
     if (providerChanged) {
-      store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
-        run_id: active.id,
-        reason: 'provider_changed',
-        previous_provider: prevRoute,
-        next_provider: nextRoute,
-        backend: normBackend,
-        model,
-      });
-      return {
-        mode: 'fork_required',
-        reason: 'provider_changed',
-        session_id,
-        previous_backend: active.backend,
-        previous_model: active.model,
-        backend: normBackend,
-        model,
-        reasoning_effort: reasoning_effort || undefined,
-      };
+      store.audit(principal, 'session.switch_model', session_id, 'fork_required', { run_id: active.id, reason: 'provider_changed', previous_provider: prevRoute, next_provider: nextRoute, backend: normBackend, model });
+      return { mode: 'fork_required', reason: 'provider_changed', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
     }
-    const preModel = active.model;
-    const preEffort = active.reasoning_effort || undefined;
+    const preModel = active.model, preEffort = active.reasoning_effort || undefined;
     const preModelSeq = typeof active.model_seq === 'number' ? active.model_seq : 0;
-    let lateDuringCall = null;
-    let exitedDuringCall = false;
+    let lateDuringCall = null, exitedDuringCall = false;
     const preUnsub = (sessionDefaults && typeof coordinator.subscribe === 'function')
       ? coordinator.subscribe(active.id, (ev, runView) => {
           if (ev?.kind === 'model_switched') lateDuringCall = { ev, runView };
@@ -179,7 +159,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     const targetRunId = expected_run_id ?? active.id;
     let switched;
     try {
-      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort, expected_run_id: targetRunId });
+      switched = await coordinator.applyModelSwitch(principal, active.id, { model, reasoning_effort, expected_run_id: targetRunId, beforeRpc: checkFresh });
       preUnsub();
     } catch (err) {
       preUnsub();
@@ -192,11 +172,12 @@ export async function switchSessionModel(principal, { session_id, backend, model
       const msg = String(err?.message ?? '');
       if (msg.includes('model-switch-next-turn-only')) {
         const reason = msg.includes('non-interactive') ? 'non_interactive_run' : 'live_switch_unsupported';
-        recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, {
-          backend: normBackend, model, reasoning_effort: reasoning_effort || undefined,
-        });
-        store.audit(principal, 'session.switch_model', session_id, 'next_turn', { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
-        return { mode: 'next_turn', reason, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+        const saved = sessionDefaults
+          ? recordOwnedExplicitSessionDefault(sessionDefaults, coordinator, principal, session_id, active.id, requestSeq, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined })
+          : true;
+        const outcome = saved ? 'next_turn' : 'superseded';
+        store.audit(principal, 'session.switch_model', session_id, outcome, { run_id: active.id, reason, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined });
+        return { mode: outcome, reason, saved, session_id, run_id: active.id, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
       }
       if (msg.includes('model-switch-result-unknown')) {
         watchUnknownModelSwitch(sessionDefaults, coordinator, principal, session_id, {
@@ -233,15 +214,12 @@ export async function switchSessionModel(principal, { session_id, backend, model
     return { mode: 'switched', session_id, run_id: active.id, backend: normBackend, model: appliedModel, reasoning_effort: appliedEffort, ...(unappliedEffort ? { unapplied_reasoning_effort: unappliedEffort } : {}), seq: switched.seq };
   }
 
-  recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, requestSeq });
-  store.audit(principal, 'session.switch_model', session_id, 'configured', { backend: normBackend, model });
-  return {
-    mode: 'configured',
-    session_id,
-    backend: normBackend,
-    model,
-    reasoning_effort: reasoning_effort || undefined,
-  };
+  const saved = sessionDefaults
+    ? recordExplicitSessionDefault(sessionDefaults, session_id, { backend: normBackend, model, reasoning_effort: reasoning_effort || undefined, requestSeq })
+    : true;
+  const outcome = saved ? 'configured' : 'superseded';
+  store.audit(principal, 'session.switch_model', session_id, outcome, { backend: normBackend, model });
+  return { mode: outcome, saved, session_id, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
 }
 
 const jsonOutput = {
