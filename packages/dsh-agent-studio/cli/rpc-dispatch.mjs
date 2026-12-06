@@ -48,8 +48,7 @@ export function createRpcDispatcher({
       if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
     }
     if (!ws) return undefined;
-    const pid = profiles.assigned(ws.host_id);
-    return pid ? profiles.get(principal, pid).content : undefined;
+    return profiles.assignedForExecution(principal, ws.host_id)?.content;
   }
 
   return async function dispatch(method, input, signal, principal) {

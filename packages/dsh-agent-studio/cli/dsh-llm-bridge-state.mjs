@@ -12,7 +12,8 @@ const ALL_BACKENDS = Object.values(AgentBackend);
 
 const cursorKey = (principal, sessionKey) => `${NATIVE_CURSOR_PREFIX}${principal}:${sessionKey}`;
 const activeBackendKey = (principal, sessionId) => `${ACTIVE_BACKEND_PREFIX}${principal}:${sessionId}`;
-const escapeLike = prefix => prefix.replace(/[\\%_]/g, '\\$&');
+// Exact binary (ASCII case-sensitive, wildcard-free) range bounds for `key = base` OR `key` starts with `base:` (':'=0x3a, ';'=0x3b).
+const prefixBounds = base => [base, `${base}:`, `${base};`];
 
 function parseCursor(raw) {
   if (typeof raw !== 'string' || !raw) return null;
@@ -76,9 +77,8 @@ function findLatestCursorBackendDb(db, principal, sessionId) {
   let bestBackend = null;
   let bestSeq = -1;
   for (const b of ALL_BACKENDS) {
-    const base = cursorKey(principal, `${sessionId}:${b}`);
-    const esc = escapeLike(`${base}:`);
-    const rows = db.prepare("SELECT value FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").all(base, `${esc}%`);
+    const [base, lo, hi] = prefixBounds(cursorKey(principal, `${sessionId}:${b}`));
+    const rows = db.prepare('SELECT value FROM deployment WHERE key=? OR (key>=? AND key<?)').all(base, lo, hi);
     for (const row of rows) {
       const rec = parseCursor(row?.value);
       if (rec && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
@@ -90,9 +90,8 @@ function findLatestCursorBackendDb(db, principal, sessionId) {
 function deleteOtherBackendCursorsDb(db, principal, sessionId, activeBackend) {
   for (const other of ALL_BACKENDS) {
     if (other === activeBackend) continue;
-    const base = cursorKey(principal, `${sessionId}:${other}`);
-    const esc = escapeLike(`${base}:`);
-    db.prepare("DELETE FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").run(base, `${esc}%`);
+    const [base, lo, hi] = prefixBounds(cursorKey(principal, `${sessionId}:${other}`));
+    db.prepare('DELETE FROM deployment WHERE key=? OR (key>=? AND key<?)').run(base, lo, hi);
   }
 }
 
@@ -144,7 +143,7 @@ export function advancePersistedActiveBackend(store, principal, sessionId, backe
  * legacy unscoped cursor for the same environment and enforcing active-backend epoch bounds (#4817094534).
  */
 export function savePersistedNativeCursor(store, principal, sessionId, backend, envId, next) {
-  if (!hasDurableStore(store) || !next?.native_session_id) return { saved: false, current: null, superseded: false };
+  if (!hasDurableStore(store) || !next?.native_session_id) return { saved: false, current: null, superseded: false, persistError: null };
   const sessionKey = `${sessionId}:${backend}`;
   const scopedKey = cursorKey(principal, `${sessionKey}:${envId}`);
   const legacyKey = cursorKey(principal, sessionKey);
@@ -153,7 +152,7 @@ export function savePersistedNativeCursor(store, principal, sessionId, backend, 
   try {
     return runTx(() => {
       const active = parseActiveBackend(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(actKey)?.value);
-      if (isSupersededByActive(active, backend, next.order_seq)) return { saved: false, current: null, superseded: true };
+      if (isSupersededByActive(active, backend, next.order_seq)) return { saved: false, current: null, superseded: true, persistError: null };
       const existingScoped = parseCursor(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(scopedKey)?.value);
       const existingLegacy = parseCursor(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(legacyKey)?.value);
       const legacyMatchesEnv = Boolean(existingLegacy && (!existingLegacy.environment_id || existingLegacy.environment_id === envId));
@@ -164,26 +163,25 @@ export function savePersistedNativeCursor(store, principal, sessionId, backend, 
           const migrated = { ...existingLegacy, environment_id: existingLegacy.environment_id || envId };
           store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(scopedKey, JSON.stringify(migrated));
           if (existingLegacy.environment_id === envId) store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
-          return { saved: false, current: migrated, superseded: false };
+          return { saved: false, current: migrated, superseded: false, persistError: null };
         }
-        return { saved: false, current: baseline, superseded: false };
+        return { saved: false, current: baseline, superseded: false, persistError: null };
       }
       store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(scopedKey, JSON.stringify(next));
       if (legacyMatchesEnv && existingLegacy.environment_id === envId) store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
-      return { saved: true, current: next, superseded: false };
+      return { saved: true, current: next, superseded: false, persistError: null };
     });
   } catch (err) {
     console.warn('dsh-llm-bridge persist native cursor failed', err);
-    return { saved: false, current: null, superseded: false };
+    return { saved: false, current: null, superseded: false, persistError: err };
   }
 }
 
 export function deletePersistedNativeCursor(store, principal, sessionKey) {
   if (!hasDurableStore(store)) return;
   try {
-    const base = cursorKey(principal, sessionKey);
-    const esc = escapeLike(`${base}:`);
-    store.db.prepare("DELETE FROM deployment WHERE key=? OR key LIKE ? ESCAPE '\\'").run(base, `${esc}%`);
+    const [base, lo, hi] = prefixBounds(cursorKey(principal, sessionKey));
+    store.db.prepare('DELETE FROM deployment WHERE key=? OR (key>=? AND key<?)').run(base, lo, hi);
   } catch (err) {
     console.warn('dsh-llm-bridge delete native cursor failed', err);
   }
@@ -287,26 +285,41 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
   const cursors = new Map();
   const envs = new Map();
   const activeBackends = new Map();
+  const pendingActiveWrites = new Map();
+  const pendingCursorWrites = new Map();
+  const setMemCursor = (sessionKey, scopeKey, rec, envId) => {
+    cursors.set(scopeKey, rec); nativeSessions.set(sessionKey, rec.native_session_id); envs.set(sessionKey, envId);
+  };
   const clearBackendMem = (sessionId, prevBackend) => {
     const prevKey = `${sessionId}:${prevBackend}`;
-    nativeSessions.delete(prevKey);
-    envs.delete(prevKey);
-    for (const k of [...cursors.keys()]) {
-      if (k === prevKey || k.startsWith(`${prevKey}:`)) cursors.delete(k);
-    }
+    nativeSessions.delete(prevKey); envs.delete(prevKey);
+    for (const k of [...cursors.keys()]) { if (k === prevKey || k.startsWith(`${prevKey}:`)) cursors.delete(k); }
+    for (const k of [...pendingCursorWrites.keys()]) { if (k === prevKey || k.startsWith(`${prevKey}:`)) pendingCursorWrites.delete(k); }
   };
   const clearOtherBackendsMem = (sessionId, keepBackend) => {
-    for (const other of ALL_BACKENDS) {
-      if (other !== keepBackend) clearBackendMem(sessionId, other);
+    for (const other of ALL_BACKENDS) { if (other !== keepBackend) clearBackendMem(sessionId, other); }
+  };
+  const flushPending = () => {
+    if (!hasDurableStore(coordinator?.store)) return;
+    for (const [sid, p] of [...pendingActiveWrites]) {
+      const res = advancePersistedActiveBackend(coordinator.store, principal, sid, p.backend, p.orderSeq, p.runId);
+      if (res) {
+        pendingActiveWrites.delete(sid);
+        if (res.active) activeBackends.set(sid, res.active);
+        if (res.switched) clearOtherBackendsMem(sid, p.backend);
+      }
+    }
+    for (const [scopeKey, p] of [...pendingCursorWrites]) {
+      const res = savePersistedNativeCursor(coordinator.store, principal, p.sessionId, p.backend, p.envId, p.next);
+      if (res.persistError) continue;
+      pendingCursorWrites.delete(scopeKey);
+      if (res.current) setMemCursor(`${p.sessionId}:${p.backend}`, scopeKey, res.current, p.envId);
     }
   };
   const loadActive = sessionId => {
     const persisted = loadPersistedActiveBackend(coordinator?.store, principal, sessionId);
     const mem = activeBackends.get(sessionId) ?? null;
-    if (persisted && (!mem || persisted.order_seq >= mem.order_seq)) {
-      activeBackends.set(sessionId, persisted);
-      return persisted;
-    }
+    if (persisted && (!mem || persisted.order_seq >= mem.order_seq)) { activeBackends.set(sessionId, persisted); return persisted; }
     return mem;
   };
   const loadCursor = (sessionKey, envId) => {
@@ -315,21 +328,21 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
     const persistedScoped = loadPersistedNativeCursor(coordinator?.store, principal, scopeKey);
     if (persistedScoped && (!best || persistedScoped.order_seq > best.order_seq)) best = persistedScoped;
     const persistedLegacy = loadPersistedNativeCursor(coordinator?.store, principal, sessionKey);
-    if (persistedLegacy && (!persistedLegacy.environment_id || persistedLegacy.environment_id === envId)
-      && (!best || persistedLegacy.order_seq > best.order_seq)) {
-      best = persistedLegacy;
-    }
+    if (persistedLegacy && (!persistedLegacy.environment_id || persistedLegacy.environment_id === envId) && (!best || persistedLegacy.order_seq > best.order_seq)) best = persistedLegacy;
     if (best) cursors.set(scopeKey, best);
     return best;
   };
   const advanceActiveBackend = (sessionId, backend, orderSeq, runId) => {
+    flushPending();
     if (hasDurableStore(coordinator?.store)) {
       const res = advancePersistedActiveBackend(coordinator.store, principal, sessionId, backend, orderSeq, runId);
       if (res) {
+        pendingActiveWrites.delete(sessionId);
         if (res.active) activeBackends.set(sessionId, res.active);
         if (res.switched) clearOtherBackendsMem(sessionId, backend);
         return res;
       }
+      pendingActiveWrites.set(sessionId, { backend, orderSeq, runId });
     }
     const cur = activeBackends.get(sessionId) ?? null;
     if (cur && cur.order_seq > orderSeq) return { switched: false, active: cur };
@@ -339,9 +352,7 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
       for (const b of ALL_BACKENDS) {
         const prefix = `${sessionId}:${b}:`;
         for (const [k, rec] of cursors) {
-          if ((k === `${sessionId}:${b}` || k.startsWith(prefix)) && rec.order_seq > bestSeq) {
-            bestSeq = rec.order_seq; bestBackend = b;
-          }
+          if ((k === `${sessionId}:${b}` || k.startsWith(prefix)) && rec.order_seq > bestSeq) { bestSeq = rec.order_seq; bestBackend = b; }
         }
       }
       if (bestBackend && bestSeq > orderSeq) {
@@ -357,55 +368,47 @@ export function createNativeCursorTracker({ coordinator, principal, nativeSessio
       return { switched, active: next };
     }
     const switched = cur.backend !== backend;
-    const next = {
-      backend,
-      order_seq: Math.max(cur.order_seq, orderSeq),
-      backend_since_seq: switched ? orderSeq : cur.backend_since_seq,
-      run_id: runId,
-    };
+    const next = { backend, order_seq: Math.max(cur.order_seq, orderSeq), backend_since_seq: switched ? orderSeq : cur.backend_since_seq, run_id: runId };
     activeBackends.set(sessionId, next);
     if (switched) clearOtherBackendsMem(sessionId, backend);
     return { switched, active: next };
   };
   const readContinuation = (sessionId, backend, envTarget) => {
+    flushPending();
     if (envTarget.native_session_id) return envTarget.native_session_id;
     const sessionKey = `${sessionId}:${backend}`;
     const envId = envTarget.environment_id;
     const active = loadActive(sessionId);
     const cursor = loadCursor(sessionKey, envId);
-    if (cursor) {
-      if (isSupersededByActive(active, backend, cursor.order_seq)) return undefined;
-      return cursor.native_session_id;
-    }
+    if (cursor) return isSupersededByActive(active, backend, cursor.order_seq) ? undefined : cursor.native_session_id;
     if (active && active.backend !== backend) return undefined;
     if (envs.has(sessionKey) && envs.get(sessionKey) !== envId) return undefined;
     return nativeSessions.get(sessionKey);
   };
   const record = (sessionId, backend, nativeId, orderSeq, runId, envId) => {
     if (typeof nativeId !== 'string' || !nativeId) return;
+    flushPending();
     const sessionKey = `${sessionId}:${backend}`;
     const scopeKey = `${sessionKey}:${envId}`;
     const next = { native_session_id: nativeId, order_seq: orderSeq, run_id: runId, environment_id: envId };
     if (hasDurableStore(coordinator?.store)) {
       const res = savePersistedNativeCursor(coordinator.store, principal, sessionId, backend, envId, next);
       if (res.superseded) return;
-      if (res.saved) {
-        cursors.set(scopeKey, next);
-        nativeSessions.set(sessionKey, nativeId);
-        envs.set(sessionKey, envId);
-      } else if (res.current) {
-        cursors.set(scopeKey, res.current);
-        nativeSessions.set(sessionKey, res.current.native_session_id);
-        envs.set(sessionKey, envId);
+      if (res.saved) { pendingCursorWrites.delete(scopeKey); setMemCursor(sessionKey, scopeKey, next, envId); return; }
+      if (res.current) { pendingCursorWrites.delete(scopeKey); setMemCursor(sessionKey, scopeKey, res.current, envId); return; }
+      if (res.persistError) {
+        if (isSupersededByActive(loadActive(sessionId), backend, orderSeq)) return;
+        const cur = loadCursor(sessionKey, envId);
+        if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
+        setMemCursor(sessionKey, scopeKey, next, envId);
+        pendingCursorWrites.set(scopeKey, { sessionId, backend, envId, next });
       }
       return;
     }
     if (isSupersededByActive(activeBackends.get(sessionId), backend, orderSeq)) return;
     const cur = cursors.get(scopeKey);
     if (cur && cur.run_id && cur.run_id !== runId && cur.order_seq > orderSeq) return;
-    cursors.set(scopeKey, next);
-    nativeSessions.set(sessionKey, nativeId);
-    envs.set(sessionKey, envId);
+    setMemCursor(sessionKey, scopeKey, next, envId);
   };
   const clearBackend = (sessionId, prevBackend) => {
     clearBackendMem(sessionId, prevBackend);

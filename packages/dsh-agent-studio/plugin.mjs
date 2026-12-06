@@ -141,13 +141,13 @@ export async function apply(ctx, config = {}) {
       const ws = workspaces.get(principal, environment_id);
       const daemon = daemons.getClient(ws.host_id) ?? await daemons.ensureConnected(ws.host_id);
       const fresh = workspaces.get(principal, environment_id);
-      const pid = profiles.assigned(fresh.host_id);
+      const execProfile = profiles.assignedForExecution(principal, fresh.host_id);
       return {
         workspace: fresh,
         daemon,
         workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
         container_id: fresh.container_id ?? undefined,
-        profileContent: pid ? profiles.get(principal, pid).content : undefined,
+        profileContent: execProfile?.content,
       };
     },
   });

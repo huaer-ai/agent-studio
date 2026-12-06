@@ -72,17 +72,32 @@ function validateStoredProfileShape(parsed,descriptor) {
       if(entry.credentials!==undefined && !isPlainObj(entry.credentials)) fail('backup-corrupt',`${descriptor} backends.${name}.credentials must be an object`);
     }
   }
-  if(parsed.git!==undefined && !isPlainObj(parsed.git)) fail('backup-corrupt',`${descriptor} git must be an object`);
+  if(parsed.git!==undefined) {
+    if(!isPlainObj(parsed.git)) fail('backup-corrupt',`${descriptor} git must be an object`);
+    if(parsed.git.hosts!==undefined && (!Array.isArray(parsed.git.hosts) || parsed.git.hosts.some(h=>typeof h!=='string'))) fail('backup-corrupt',`${descriptor} git.hosts must be an array of strings`);
+    if(parsed.git.credentials!==undefined && !isPlainObj(parsed.git.credentials)) fail('backup-corrupt',`${descriptor} git.credentials must be an object`);
+  }
   if(parsed.env!==undefined && !isPlainObj(parsed.env)) fail('backup-corrupt',`${descriptor} env must be an object`);
   if(parsed.secrets!==undefined && (!Array.isArray(parsed.secrets) || parsed.secrets.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} secrets must be an array of strings`);
   if(parsed.egress_rules!==undefined && (!Array.isArray(parsed.egress_rules) || parsed.egress_rules.some(r=>!isPlainObj(r)))) fail('backup-corrupt',`${descriptor} egress_rules must be an array of objects`);
   if(parsed.model_config!==undefined) {
     if(!isPlainObj(parsed.model_config)) fail('backup-corrupt',`${descriptor} model_config must be an object`);
-    if(parsed.model_config.providers!==undefined && !isPlainObj(parsed.model_config.providers)) fail('backup-corrupt',`${descriptor} model_config.providers must be an object`);
-    if(parsed.model_config.bindings!==undefined && !isPlainObj(parsed.model_config.bindings)) fail('backup-corrupt',`${descriptor} model_config.bindings must be an object`);
+    if(parsed.model_config.providers!==undefined && (!isPlainObj(parsed.model_config.providers) || Object.values(parsed.model_config.providers).some(p=>!isPlainObj(p)))) {
+      fail('backup-corrupt',`${descriptor} model_config.providers must be an object of objects`);
+    }
+    if(parsed.model_config.bindings!==undefined && (!isPlainObj(parsed.model_config.bindings) || Object.values(parsed.model_config.bindings).some(b=>!isPlainObj(b)))) {
+      fail('backup-corrupt',`${descriptor} model_config.bindings must be an object of objects`);
+    }
   }
   if(parsed.skills!==undefined && (!Array.isArray(parsed.skills) || parsed.skills.some(s=>typeof s!=='string'))) fail('backup-corrupt',`${descriptor} skills must be an array of strings`);
-  if(parsed.mcp_servers!==undefined && (!isPlainObj(parsed.mcp_servers) || Object.values(parsed.mcp_servers).some(v=>!isPlainObj(v)))) fail('backup-corrupt',`${descriptor} mcp_servers must be an object of objects`);
+  if(parsed.mcp_servers!==undefined) {
+    if(!isPlainObj(parsed.mcp_servers)) fail('backup-corrupt',`${descriptor} mcp_servers must be an object of objects`);
+    for(const [name,srv] of Object.entries(parsed.mcp_servers)) {
+      if(!isPlainObj(srv)) fail('backup-corrupt',`${descriptor} mcp_servers.${name} must be an object`);
+      if(srv.env!==undefined && !isPlainObj(srv.env)) fail('backup-corrupt',`${descriptor} mcp_servers.${name}.env must be an object`);
+      if(srv.credentials!==undefined && !isPlainObj(srv.credentials)) fail('backup-corrupt',`${descriptor} mcp_servers.${name}.credentials must be an object`);
+    }
+  }
   if(parsed.plugins!==undefined && (!Array.isArray(parsed.plugins) || parsed.plugins.some(p=>!isPlainObj(p)))) fail('backup-corrupt',`${descriptor} plugins must be an array of objects`);
   if(parsed.sandbox_spec!==undefined && !isPlainObj(parsed.sandbox_spec)) fail('backup-corrupt',`${descriptor} sandbox_spec must be an object`);
 }

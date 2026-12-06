@@ -295,18 +295,23 @@ export class DaemonDeployer {
       const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
       return { synced: true, ...res };
     }
-    const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
-    if (!row) return { synced: false, reason: 'profile-not-found' };
-    let content;
-    try { content = normalizeContent(JSON.parse(row.content_json)); }
-    catch (err) {
-      const msg = `${row.name}: ${err?.message ?? String(err)}. Migrate this profile via profile.apply or profile.update before activating it on a host.`;
-      throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
-    }
+    const execProfile = this.profiles?.hostProfileForExecution
+      ? this.profiles.hostProfileForExecution(host_id)
+      : (() => {
+        const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
+        if (!row) return null;
+        try { return { profile_id: row.profile_id, name: row.name, digest: row.digest, content: normalizeContent(JSON.parse(row.content_json)) }; }
+        catch (err) {
+          const msg = `${row.name}: ${err?.message ?? String(err)}. Migrate this profile via profile.apply or profile.update before activating it on a host.`;
+          throw err instanceof StudioError ? new StudioError(err.code, msg) : new StudioError('incompatible-profile', msg);
+        }
+      })();
+    if (!execProfile) return { synced: false, reason: 'profile-not-found' };
+    const { content } = execProfile;
     const resolved_secrets = await this.profiles.resolveAllSecrets(content);
     const res = await client.syncProfile({
-      profile_id: row.profile_id,
-      digest: row.digest,
+      profile_id: execProfile.profile_id,
+      digest: execProfile.digest,
       content,
       resolved_secrets,
     });

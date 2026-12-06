@@ -86,11 +86,13 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
   const host = hosts.get(principal, host_id);
   requireThat(host.state === HostState.ready, 'host-not-ready');
+  const execProfile = profiles?.assignedForExecution
+    ? profiles.assignedForExecution(principal, host_id)
+    : (() => { const pid = profiles?.assigned?.(host_id); return pid ? profiles.get(principal, pid) : null; })();
   let sandboxSpec;
   if (kind === EnvironmentKind.sandbox) {
     requireThat(host.docker_ready === true, 'docker-unavailable');
-    const pid = profiles?.assigned(host_id);
-    sandboxSpec = pid ? profiles.get(principal, pid).content?.sandbox_spec : undefined;
+    sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
   }
   return { host, sandboxSpec };
