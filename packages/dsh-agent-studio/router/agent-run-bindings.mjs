@@ -63,9 +63,7 @@ export function migrateLegacyOpFingerprints(store) {
   if (!st) return 0;
   let migrated = 0;
   for (const map of [st.dispatchOps, st.controlOps]) {
-    for (const [k, rec] of map) {
-      if (isLegacyFp(rec)) { map.set(k, { ...rec, fp: digestFingerprint(store, rec.fp) }); migrated += 1; }
-    }
+    for (const [k, rec] of map) if (isLegacyFp(rec)) { map.set(k, { ...rec, fp: digestFingerprint(store, rec.fp) }); migrated += 1; }
   }
   return migrated;
 }
@@ -183,30 +181,26 @@ export function loadDispatchOpStatusIndex(store, bindings) {
   return statusByRunId;
 }
 
-/** Atomically claim a control op; supports exact same-payload re-claim of 'retryable' or lease-expired/dead-holder 'pending' interrupts. */
-export function claimControlOp(store, principal, op_id, { run_id, command, rawFp, owner_id = '', nowMs = Date.now(), leaseMs = DEFAULT_INTERRUPT_LEASE_MS }) {
+/** Atomically claim a control op; supports exact same-payload re-claim of 'retryable' or stale/legacy-expired 'pending' interrupts. */
+export function claimControlOp(store, principal, op_id, { run_id, command, rawFp, owner_id = '', nowMs = Date.now(), leaseMs = DEFAULT_INTERRUPT_LEASE_MS, fallbackExpiry = null }) {
   const claim_id = randomUUID();
   const leaseMeta = command === 'interrupt'
     ? { owner_id, owner_pid: process.pid, owner_host_boot: CURRENT_HOST_BOOT, lease_expires_at: nowMs + leaseMs }
     : {};
   const canReclaimInterrupt = existing =>
     existing?.command === 'interrupt' && command === 'interrupt'
-    && (existing.status === 'retryable' || isStaleInterruptPending(existing, nowMs))
+    && (existing.status === 'retryable' || isStaleInterruptPending(existing, nowMs, fallbackExpiry))
     && fingerprintMatches(store, existing.fp, rawFp);
   if (hasDb(store)) {
     return runInTx(store, () => {
       const fp = digestFingerprint(store, rawFp), key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
       const existing = parseJson(getDep(store, key), key);
       if (existing) {
-        if (existing.status === 'unsent') {
-          delDep(store, key);
-        } else if (canReclaimInterrupt(existing)) {
-          const record = { op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true, ...leaseMeta };
-          putDep(store, key, JSON.stringify(record));
+        if (existing.status === 'unsent') delDep(store, key);
+        else if (canReclaimInterrupt(existing)) {
+          putDep(store, key, JSON.stringify({ op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true, ...leaseMeta }));
           return { claimed: true, fp: existing.fp, claim_id, everSent: true };
-        } else {
-          return { claimed: false, existing };
-        }
+        } else return { claimed: false, existing };
       }
       const record = { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending', ...leaseMeta };
       const ins = store.db.prepare('INSERT OR IGNORE INTO deployment(key,value) VALUES(?,?)').run(key, JSON.stringify(record));
@@ -261,7 +255,6 @@ export function saveControlOp(store, principal, op_id, record, expectedClaimId) 
   if (expectedClaimId && cur?.claim_id && cur.claim_id !== expectedClaimId) throw new StudioError('control-claim-superseded', `op_id ${op_id} claim superseded`);
   st.controlOps.set(k, payload);
 }
-/** Conditionally delete a control op claim only if claim_id matches (or status==='unsent' when unscoped). */
 export function deleteControlOp(store, principal, op_id, expectedClaimId) {
   const key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
   if (hasDb(store)) {
@@ -283,10 +276,10 @@ export function loadControlOp(store, principal, op_id) {
 }
 
 /** Resolve an existing control op: verify fp FIRST, replay completed, allow retryable/expired interrupt re-claim, block live pending/uncertain. */
-export function resolveExistingControlOp({ store, principal, op_id, run_id, command, rawFp, persisted, liveRunView, controlOps, uncertainControls, nowMs = Date.now() }) {
+export function resolveExistingControlOp({ store, principal, op_id, run_id, command, rawFp, persisted, liveRunView, controlOps, uncertainControls, nowMs = Date.now(), fallbackExpiry = null }) {
   if (!persisted || persisted.status === 'unsent') return null;
   requireThat(fingerprintMatches(store, persisted.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${persisted.status || 'persisted'} control request`);
-  if ((persisted.status === 'retryable' || isStaleInterruptPending(persisted, nowMs)) && persisted.command === 'interrupt' && command === 'interrupt') return null;
+  if ((persisted.status === 'retryable' || isStaleInterruptPending(persisted, nowMs, fallbackExpiry)) && persisted.command === 'interrupt' && command === 'interrupt') return null;
   const opKey = `${principal}:${op_id}`;
   if (persisted.status === 'completed' && persisted.result) {
     const res = liveRunView ? { ...persisted.result, run: liveRunView } : { ...persisted.result };
@@ -296,13 +289,13 @@ export function resolveExistingControlOp({ store, principal, op_id, run_id, comm
   if (persisted.status === 'uncertain' || persisted.status === 'pending' || persisted.status === 'retryable') {
     const outErr = new StudioError('control-result-unknown', persisted.error_message || `prior control ${command} result ${persisted.status}`);
     outErr.run_id = run_id;
-    if (typeof persisted.lease_expires_at === 'number') outErr.lease_expires_at = persisted.lease_expires_at;
+    const expiry = typeof persisted.lease_expires_at === 'number' ? persisted.lease_expires_at : (persisted.command === 'interrupt' ? fallbackExpiry : null);
+    if (typeof expiry === 'number') outErr.lease_expires_at = expiry;
     if (persisted.status === 'uncertain') uncertainControls.set(opKey, { fp: persisted.fp, error: outErr });
     throw outErr;
   }
   return null;
 }
-/** Persist retryable interrupt state; if SQLite fails, queue claim-scoped retry and throw control-state-persist-failed (never swallow). */
 export function markInterruptRetryable({ store, principal, op_id, run_id, fp, claim_id, err, pendingRetryableTransitions }) {
   const errMsg = err?.message ?? String(err);
   try {
@@ -314,7 +307,6 @@ export function markInterruptRetryable({ store, principal, op_id, run_id, fp, cl
     throw makeStatePersistError(pErr, err, run_id);
   }
 }
-/** Retry any queued claim-scoped pending -> retryable transition before handling a subsequent call; drops stale entries if superseded. */
 export function flushPendingRetryableTransition({ store, principal, op_id, pendingRetryableTransitions }) {
   const opKey = `${principal}:${op_id}`, pend = pendingRetryableTransitions.get(opKey);
   if (!pend) return;
@@ -337,16 +329,28 @@ export function recordUncertainControlError({ store, principal, op_id, run_id, c
   catch (pErr) { console.warn('saveControlOp uncertain failed', pErr); }
   return outErr;
 }
-/** Persist completed control receipt BEFORE promising replayable success; claim-scoped to never overwrite a successor claim. */
+/** Persist completed control receipt BEFORE promising success; on claim-superseded defer to current durable receipt without poisoning uncertainControls. */
 export function persistCompletedControlReceipt({ store, principal, op_id, run_id, command, fp, claim_id, result, controlOps, uncertainControls }) {
   const opKey = `${principal}:${op_id}`;
   try { saveControlOp(store, principal, op_id, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'completed', result }, claim_id); }
   catch (pErr) {
+    if (pErr?.code === 'control-claim-superseded') {
+      const current = loadControlOp(store, principal, op_id);
+      if (current?.status === 'completed' && current.result) {
+        const res = result?.run ? { ...current.result, run: result.run } : { ...current.result };
+        controlOps.set(opKey, { fp: current.fp, result: res });
+        return res;
+      }
+      const outErr = new StudioError('control-result-unknown', current?.error_message || `op_id ${op_id} claim superseded`);
+      outErr.cause = pErr; outErr.run_id = run_id;
+      throw outErr;
+    }
     const outErr = makeReceiptPersistError(pErr, run_id);
     uncertainControls.set(opKey, { fp, error: outErr });
     throw outErr;
   }
   controlOps.set(opKey, { fp, result });
+  return result;
 }
 export function compensateUnsentDispatch({ store, principal, op_id, run_id, claim_id, pendingUnsentCleanups }) {
   try { deleteDispatchRegistration(store, principal, op_id, run_id, claim_id); }
@@ -367,7 +371,6 @@ export function compensateUnsentControl({ store, principal, op_id, run_id, comma
 }
 
 export function markRunBindingEvicted(store, run_id) { markRunBindingsEvicted(store, [run_id]); }
-/** Batch-mark evicted run bindings in a single SQLite transaction to avoid per-row fsync stalls during reconcile. */
 export function markRunBindingsEvicted(store, runIds) {
   if (!Array.isArray(runIds) || runIds.length === 0) return;
   if (hasDb(store)) {

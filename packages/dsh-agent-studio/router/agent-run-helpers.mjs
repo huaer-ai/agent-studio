@@ -23,19 +23,20 @@ export function isPidDefinitelyDead(pid) {
   try { process.kill(pid, 0); return false; }
   catch (err) { return err?.code === 'ESRCH'; }
 }
-export function isStaleInterruptPending(rec, nowMs = Date.now()) {
+export function isStaleInterruptPending(rec, nowMs = Date.now(), fallbackExpiry = null) {
   if (!rec || rec.status !== 'pending' || rec.command !== 'interrupt') return false;
-  if (typeof rec.lease_expires_at === 'number' && nowMs >= rec.lease_expires_at) return true;
+  if (typeof rec.lease_expires_at === 'number') {
+    if (nowMs >= rec.lease_expires_at) return true;
+  } else if (typeof fallbackExpiry === 'number' && nowMs >= fallbackExpiry) {
+    return true;
+  }
   if (rec.owner_host_boot && rec.owner_host_boot === CURRENT_HOST_BOOT && Number.isInteger(rec.owner_pid) && rec.owner_pid > 0 && rec.owner_pid !== process.pid && isPidDefinitelyDead(rec.owner_pid)) return true;
   return false;
 }
 export function makeStatePersistError(cause, transportErr, run_id) {
   const errMsg = transportErr?.message ?? String(transportErr);
   const outErr = new StudioError('control-state-persist-failed', `interrupt transport failed (${errMsg}) and retryable state could not be persisted: ${cause?.message ?? String(cause)}`);
-  outErr.cause = cause;
-  outErr.transport_error = transportErr;
-  outErr.run_id = run_id;
-  outErr.state_persisted = false;
+  outErr.cause = cause; outErr.transport_error = transportErr; outErr.run_id = run_id; outErr.state_persisted = false;
   return outErr;
 }
 export function startLeaseTimer(leaseMs, onRenew) {
@@ -189,10 +190,7 @@ export function applySwitchMeta(run, sw, model, reasoning_effort) {
 
 export function makeReceiptPersistError(cause, run_id) {
   const outErr = new StudioError('control-receipt-persist-failed', cause?.message ?? String(cause));
-  outErr.cause = cause;
-  outErr.run_id = run_id;
-  outErr.daemon_confirmed = true;
-  outErr.receipt_persisted = false;
+  outErr.cause = cause; outErr.run_id = run_id; outErr.daemon_confirmed = true; outErr.receipt_persisted = false;
   return outErr;
 }
 
@@ -239,11 +237,12 @@ export function safeAudit(store, principal, action, resource, outcome, details) 
   catch (err) { console.warn(`${action} audit failed`, err); }
 }
 
-export function formatDispatchFailure(error, msg) {
+export function formatDispatchFailure(error, msg, run_id) {
   const canceled = error?.code === 'run-canceled-during-startup' || msg.includes('run-canceled-during-startup');
   const errCode = canceled ? 'run-canceled-during-startup' : (error?.code ?? 'dispatch-failed');
   const outErr = canceled ? new StudioError('run-canceled-during-startup', msg) : (error instanceof StudioError ? error : new StudioError(errCode, msg));
   if (canceled && error instanceof Error) outErr.cause = error;
+  if (run_id && !outErr.run_id) outErr.run_id = run_id;
   return { canceled, errCode, outErr };
 }
 
@@ -276,4 +275,49 @@ export async function probeCandidateAttach({ daemon, binding, candidate, publish
     else if (!isRunNotFoundRpcError(err)) console.warn('agent.reconcile persisted binding attach failed; keeping retryable', err);
     return null;
   }
+}
+
+export function resolveEffectiveAttachState(attached, terminalStates) {
+  if (terminalStates.has(attached?.state)) return attached.state;
+  if (terminalStates.has(attached?.summary?.state)) return attached.summary.state;
+  return null;
+}
+
+export function buildAttachSnapshotView(AgentRunCtor, run, attached, applyAttachMeta) {
+  const snap = new AgentRunCtor({
+    id: run.id, environment_id: run.environment_id, session_id: run.session_id, backend: run.backend,
+    model: run.model, reasoning_effort: run.reasoning_effort, unapplied_reasoning_effort: run.unapplied_reasoning_effort,
+    native_session_id: run.native_session_id, dispatch_seq: run.dispatch_seq,
+  });
+  if (run.state !== snap.state) snap.transition(run.state);
+  copyRunSnapshotFields(run, snap);
+  for (const ev of sortEventsBySeq(attached?.events)) snap.applyEvent(ev);
+  applyAttachMeta(snap, attached);
+  if (typeof attached?.last_seq === 'number' && attached.last_seq > snap.last_seq) snap.last_seq = attached.last_seq;
+  return snap.view();
+}
+
+export function createDiscoveryStager({ environment_id, runs, fromSeqByRun, loadBinding, buildRun, publishRun }) {
+  const staged = new Map();
+  const ensurePublished = runId => {
+    const s = staged.get(runId);
+    if (s) { staged.delete(runId); return publishRun(s.principal_id, s.candidate); }
+    return runs.get(runId);
+  };
+  const onDiscovered = summary => {
+    const id = summary?.run_id;
+    if (!id || (typeof summary?.env_id === 'string' && summary.env_id && summary.env_id !== environment_id)) return false;
+    const existing = runs.get(id);
+    if (existing) {
+      if (existing.environment_id !== environment_id) return false;
+      if (!fromSeqByRun.has(id)) fromSeqByRun.set(id, existing.contiguous_seq);
+      return true;
+    }
+    const binding = loadBinding(id);
+    if (!binding) return false;
+    staged.set(id, { principal_id: binding.principal_id, candidate: buildRun(binding) });
+    if (!fromSeqByRun.has(id)) fromSeqByRun.set(id, 0);
+    return true;
+  };
+  return { ensurePublished, onDiscovered };
 }

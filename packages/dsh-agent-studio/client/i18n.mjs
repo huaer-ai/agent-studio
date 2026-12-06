@@ -19,6 +19,18 @@ export const TEXT = {
     egressRules: n => `${n} rules`, egressProxied: n => `${n} proxied`, egressDenied: n => `${n} denied`,
     runApprove: 'Allow', runDeny: 'Deny', runInterrupt: 'Interrupt', runAttach: 'Logs', runHideLogs: 'Hide logs',
     switchModel: 'Switch model', modelPlaceholder: 'e.g. claude-opus-4-6', effortPlaceholder: 'effort (optional)',
+    runSessionTarget: 'Session target', runOlderInSession: targetId => `Older active run in session; model switching applies to latest active run ${targetId}.`,
+    switchOutcome: res => res.mode === 'fork_required'
+      ? `New session required (${res.reason ?? 'backend_changed'}): cannot hot-switch ${res.previous_model || res.previous_backend} → ${res.model}.`
+      : res.mode === 'next_turn'
+        ? `Saved for next turn (${res.reason ?? 'live_switch_unsupported'}): ${res.model} did not hot-switch this run.`
+        : res.mode === 'unknown'
+          ? `Switch confirmation timed out (${res.requested_model}); current model still reported as ${res.current_model || 'unknown'}.`
+          : res.mode === 'configured'
+            ? `Saved default model for next turn: ${res.model}.`
+            : res.unapplied_reasoning_effort
+              ? `Switched model to ${res.model}; reasoning effort "${res.unapplied_reasoning_effort}" was not applied.`
+              : `Switched live to ${res.model}${res.reasoning_effort ? ` (${res.reasoning_effort})` : ''}.`,
     pendingApproval: id => `Waiting approval: ${id}`, seqLabel: n => `seq #${n}`,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
@@ -78,6 +90,7 @@ export const TEXT = {
       'incompatible-backend-protocol': 'That model provider protocol is incompatible with the selected agent backend.',
       'credential-missing': 'A required credential is missing in central dsh; set it in Profiles.',
       'environment-result-unknown': 'Daemon disconnected mid-operation; run Reconcile once the host reconnects.',
+      'run-target-mismatch': 'Another newer active run now owns this session; refresh and switch the current session target instead.',
     },
     sumHosts: (ready, total) => `${ready} of ${total} hosts ready`, sumWorkspaces: (connected, total) => `${connected} of ${total} workspaces connected`,
     sumAttention: count => `${count} need${count === 1 ? 's' : ''} attention`,
@@ -123,6 +136,18 @@ export const TEXT = {
     egressRules: n => `${n} 条规则`, egressProxied: n => `放行 ${n}`, egressDenied: n => `阻断 ${n}`,
     runApprove: '批准', runDeny: '拒绝', runInterrupt: '打断', runAttach: '查看输出', runHideLogs: '收起输出',
     switchModel: '切换模型', modelPlaceholder: '例如 claude-opus-4-6', effortPlaceholder: '推理档位（可选）',
+    runSessionTarget: '会话当前目标', runOlderInSession: targetId => `该会话已有更新的活动运行；模型切换仅对最新活动运行 ${targetId} 生效。`,
+    switchOutcome: res => res.mode === 'fork_required'
+      ? `需要新建会话（${res.reason ?? 'backend_changed'}）：无法原地热切换 ${res.previous_model || res.previous_backend} → ${res.model}。`
+      : res.mode === 'next_turn'
+        ? `已保存至下一轮生效（${res.reason ?? 'live_switch_unsupported'}）：当前运行未实时热切换为 ${res.model}。`
+        : res.mode === 'unknown'
+          ? `模型切换确认超时（目标 ${res.requested_model}）；当前仍显示 ${res.current_model || '未知'}。`
+          : res.mode === 'configured'
+            ? `已保存下一轮默认模型：${res.model}。`
+            : res.unapplied_reasoning_effort
+              ? `已切换模型为 ${res.model}，但推理档位“${res.unapplied_reasoning_effort}”未被后端应用。`
+              : `已实时切换至 ${res.model}${res.reasoning_effort ? `（${res.reasoning_effort}）` : ''}。`,
     pendingApproval: id => `等待审批：${id}`, seqLabel: n => `序号 #${n}`,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
@@ -182,6 +207,7 @@ export const TEXT = {
       'incompatible-backend-protocol': '所选模型的 Provider 协议与目标 Agent 后端不兼容。',
       'credential-missing': '中央 dsh 凭据库缺少必需密钥，请在“档案”页签配置。',
       'environment-result-unknown': '操作途中与守护进程断连，请在主机恢复后点击“对账恢复”。',
+      'run-target-mismatch': '该会话已由更新的活动运行接管，请刷新后在当前目标运行卡片上切换模型。',
     },
     sumHosts: (ready, total) => `${total} 台主机，${ready} 台就绪`, sumWorkspaces: (connected, total) => `${total} 个工作区，${connected} 个已连接`,
     sumAttention: count => `${count} 项需要处理`,

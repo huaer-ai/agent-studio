@@ -268,7 +268,7 @@ export function createRpcDispatcher({
         fields(input, ['run_id'], ['run_id']);
         return coordinator.get(principal, text(input.run_id, 'run_id'));
       case 'session.switch_model':
-        fields(input, ['session_id', 'backend', 'model', 'reasoning_effort'], ['session_id', 'backend', 'model']);
+        fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, sessionDefaults });
 
       // ---- Git & File Data Plane

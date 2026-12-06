@@ -212,11 +212,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const h = React.createElement;
   const { useState } = React;
 
-  function RunRow({ t, entry, run, busy, onDone }) {
+  function RunRow({ t, entry, sessionTargetId, run, busy, onDone }) {
     const [logs, setLogs] = useState(null);
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
+    const [switchResult, setSwitchResult] = useState(null);
     const active = entry.state === 'running';
+    const isSessionTarget = active && sessionTargetId === entry.run_id;
     const act = (tag, payload) => run(`${tag}:${entry.run_id}`, async () => {
       await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, ...payload });
       await onDone();
@@ -231,17 +233,20 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const doSwitch = () => {
       if (!model.trim()) return;
       run(`switch:${entry.run_id}`, async () => {
-        await call('session.switch_model', {
-          session_id: entry.session_id, backend: entry.backend, model: model.trim(),
+        const res = await call('session.switch_model', {
+          session_id: entry.session_id, expected_run_id: entry.run_id, backend: entry.backend, model: model.trim(),
           ...(effort.trim() ? { reasoning_effort: effort.trim() } : {}),
         });
+        setSwitchResult(res ?? null);
         await onDone();
       });
     };
+    const switchTone = switchResult && (switchResult.mode !== 'switched' || switchResult.unapplied_reasoning_effort) && switchResult.mode !== 'configured' ? 'warn' : 'ok';
     return h('div', { className: 'as-card', 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, `${entry.backend} · ${entry.model || 'default'}`),
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
+        isSessionTarget ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'run-session-target' }, t.runSessionTarget) : null,
         h('span', { className: 'as-chip' }, t.seqLabel(entry.last_seq ?? 0)),
         h('span', { className: 'as-sub as-grow as-mono' }, `${entry.environment_id} / ${entry.session_id}`),
         h('div', { className: 'as-actions' },
@@ -252,10 +257,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h('div', { className: 'as-actions', style: { marginTop: '6px' } },
           h(Button, { label: t.runApprove, small: true, variant: 'primary', onClick: () => act('approve', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'allow' }), testId: 'run-approve' }),
           h(Button, { label: t.runDeny, small: true, onClick: () => act('deny', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'deny' }), testId: 'run-deny' }))) : null,
-      active ? h('div', { className: 'as-actions' },
+      isSessionTarget ? h('div', { className: 'as-actions' },
         h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, testId: 'run-model-input' })),
         h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, testId: 'run-effort-input' })),
-        h(Button, { label: t.switchModel, small: true, disabled: !model.trim() || busy === `switch:${entry.run_id}`, onClick: doSwitch, testId: 'run-switch-model' })) : null,
+        h(Button, { label: t.switchModel, small: true, disabled: !model.trim() || busy === `switch:${entry.run_id}`, onClick: doSwitch, testId: 'run-switch-model' }))
+        : active && sessionTargetId ? h('div', { className: 'as-muted', 'data-testid': 'run-switch-superseded' }, t.runOlderInSession(sessionTargetId)) : null,
+      switchResult ? h('div', { className: 'as-note', 'data-tone': switchTone, 'data-testid': 'run-switch-result', 'data-mode': switchResult.mode ?? '' },
+        t.switchOutcome ? t.switchOutcome(switchResult) : `${switchResult.mode}: ${switchResult.model ?? ''}`) : null,
       logs !== null ? h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
         logs.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—') : null);
   }
@@ -263,6 +271,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   return function RunsTab({ t, data, hostName, run, busy, load }) {
     const runs = data.runs ?? [];
     const gateways = Object.entries(data.egress ?? {});
+    const targetBySession = new Map();
+    for (const entry of runs) if (entry.state === 'running' && entry.session_id) targetBySession.set(entry.session_id, entry.run_id);
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0 ? h('div', { className: 'as-muted' }, t.noEgress)
@@ -276,6 +286,6 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             h('span', { className: 'as-sub as-grow as-mono' }, st.socket_path ?? '')))),
       h(SectionHead, { title: t.runs, count: runs.length }),
       runs.length === 0 ? h(Empty, { text: t.noRuns })
-        : runs.map(entry => h(RunRow, { key: entry.run_id, t, entry, run, busy, onDone: load })));
+        : runs.map(entry => h(RunRow, { key: entry.run_id, t, entry, sessionTargetId: targetBySession.get(entry.session_id) ?? null, run, busy, onDone: load })));
   };
 }

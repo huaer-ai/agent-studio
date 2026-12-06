@@ -89,7 +89,7 @@ function resolveModelRoute(profileContent, backend, model) {
  * - Different backend OR different provider route (for CLIs whose endpoint is env-pinned at launch)
  *   -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
  */
-export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort }, {
+export async function switchSessionModel(principal, { session_id, backend, model, reasoning_effort, expected_run_id }, {
   coordinator,
   store,
   profileForSession = () => undefined,
@@ -97,15 +97,34 @@ export async function switchSessionModel(principal, { session_id, backend, model
 }) {
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
   requireThat(typeof model === 'string' && model.trim().length > 0, 'invalid-input', 'model is required');
+  requireThat(expected_run_id === undefined || (typeof expected_run_id === 'string' && expected_run_id.trim().length > 0), 'invalid-input', 'expected_run_id must be a non-empty string');
   const normBackend = normalizeBackend(backend);
   requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+
+  const active = coordinator.activeForSession(principal, session_id);
+  if (expected_run_id !== undefined) {
+    const activeId = active?.id ?? null;
+    if (activeId !== expected_run_id) {
+      store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', {
+        expected_run_id,
+        active_run_id: activeId,
+        backend: normBackend,
+        model,
+      });
+      const err = new StudioError('run-target-mismatch', activeId
+        ? `session ${session_id} active run is ${activeId}, not ${expected_run_id}`
+        : `expected run ${expected_run_id} is no longer the active run for session ${session_id}`);
+      err.expected_run_id = expected_run_id;
+      err.active_run_id = activeId;
+      throw err;
+    }
+  }
+
   const requestSeq = allocateSwitchRequestSeq(sessionDefaults, session_id);
   reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
 
   const profileContent = await profileForSession(principal, session_id);
   validateBackendModel(profileContent, normBackend, model);
-
-  const active = coordinator.activeForSession(principal, session_id);
   if (active && active.backend !== normBackend) {
     store.audit(principal, 'session.switch_model', session_id, 'fork_required', {
       previous_backend: active.backend,

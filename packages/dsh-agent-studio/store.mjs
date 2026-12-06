@@ -96,7 +96,25 @@ const parseBindingMigrationJson = (raw, key) => {
   try { return JSON.parse(raw); }
   catch (err) { console.warn(`corrupt binding record skipped during migration: ${key} (${err?.name ?? 'Error'})`); return null; }
 };
-const needsFpMigration = rec => Boolean(rec && typeof rec.fp === 'string' && rec.fp && !rec.fp.startsWith('hmac-sha256:'));
+const VALID_HMAC_FP = /^hmac-sha256:[0-9a-f]{64}$/;
+const classifyOpFingerprint = (rec, key) => {
+  if (typeof rec.fp !== 'string' || !rec.fp) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: invalid fp field`);
+  }
+  if (VALID_HMAC_FP.test(rec.fp)) return 'hmac';
+  if (rec.fp.startsWith('hmac-sha256:')) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: malformed hmac fp`);
+  }
+  let parsed;
+  try { parsed = JSON.parse(rec.fp); }
+  catch (err) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: unrecognized legacy fp (${err?.name ?? 'SyntaxError'})`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new StudioError('corrupt-op-record', `cannot inspect or migrate op record ${key}: unrecognized legacy fp shape`);
+  }
+  return 'legacy';
+};
 const extractDispatchOpId = (key, rec) => {
   if (typeof rec?.op_id === 'string' && rec.op_id) return rec.op_id;
   if (!key.startsWith('agent_dispatch_op:')) return null;
@@ -119,7 +137,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
   const preRunToOp = new Map();
   for (const row of preOps) {
     const rec = parseOpMigrationJson(row.value, row.key);
-    if (needsFpMigration(rec)) needFp = true;
+    if (classifyOpFingerprint(rec, row.key) === 'legacy') needFp = true;
     if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
       const opId = extractDispatchOpId(row.key, rec);
       if (opId) preRunToOp.set(rec.run_id, opId);
@@ -140,7 +158,7 @@ export function migrateLegacyOpFingerprintsDb(db) {
     const runToOp = new Map();
     for (const row of opRows) {
       const rec = parseOpMigrationJson(row.value, row.key);
-      if (needsFpMigration(rec)) fpTargets.push({ key: row.key, rec });
+      if (classifyOpFingerprint(rec, row.key) === 'legacy') fpTargets.push({ key: row.key, rec });
       if (row.key.startsWith('agent_dispatch_op:') && typeof rec.run_id === 'string' && rec.run_id) {
         const opId = extractDispatchOpId(row.key, rec);
         if (opId) runToOp.set(rec.run_id, opId);
