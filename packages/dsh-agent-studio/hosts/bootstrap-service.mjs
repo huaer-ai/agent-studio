@@ -50,14 +50,19 @@ function normalizeTags(tags) {
 
 export class BootstrapService {
   constructor({ hosts, profiles, daemons, daemonHub, distDir, getOrigin, syncBoundHosts = async () => {} }) {
-    this.hosts = hosts;
-    this.profiles = profiles;
-    this.daemons = daemons;
-    this.daemonHub = daemonHub;
-    this.distDir = distDir;
-    this.getOrigin = getOrigin;
-    this.syncBoundHosts = syncBoundHosts;
+    Object.assign(this, { hosts, profiles, daemons, daemonHub, distDir, getOrigin, syncBoundHosts });
     this.tokens = new Map();
+    this.registerChains = new Map();
+  }
+
+  #serializeHost(principal, name, fn) {
+    const key = `${principal}\0${name}`;
+    const prev = this.registerChains.get(key) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.registerChains.set(key, next);
+    const cleanup = () => { if (this.registerChains.get(key) === next) this.registerChains.delete(key); };
+    next.then(cleanup, cleanup);
+    return next;
   }
 
   #prune() {
@@ -282,7 +287,6 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
     requireThat(payload !== null && typeof payload === 'object' && !Array.isArray(payload), 'invalid-input');
     const hit = this.#findToken(payload.token);
     requireThat(hit !== undefined, 'unauthorized', 'bootstrap token invalid, expired, or already used');
-    // Consume token immediately so it can NEVER be replayed.
     this.tokens.delete(hit.key);
     const { entry } = hit;
 
@@ -290,6 +294,7 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
     const expectedSha = entry.digests[arch];
     requireThat(expectedSha !== undefined, 'unsupported-host-arch', `unsupported arch: ${String(arch)}`);
     requireThat(payload.daemon_sha256 === expectedSha, 'daemon-digest-mismatch', 'reported daemon sha256 does not match central release');
+    const ws_url = wsUrlFromOrigin(entry.origin);
 
     const cleanRemoteIp = String(remoteAddress ?? '').replace(/^::ffff:/, '').replace(/[^a-zA-Z0-9._-]/g, '');
     const sshUser = typeof payload.ssh_user === 'string' && /^[a-zA-Z0-9._-]{1,64}$/.test(payload.ssh_user) ? payload.ssh_user : '';
@@ -298,51 +303,52 @@ echo "==> Done! Host $HOST_NAME ($HOST_ID) started; dialing zero-SSH Reverse Web
 
     const rawTools = payload.tools && typeof payload.tools === 'object' ? payload.tools : {};
     const absTool = key => (typeof rawTools[key] === 'string' && rawTools[key].startsWith('/') && !/[\0\r\n]/.test(rawTools[key])
-      ? { [key]: rawTools[key].slice(0, 1024) }
-      : {});
-    const tools = {
-      ...absTool('rg'), ...absTool('git'), ...absTool('claude'),
-      ...absTool('codex'), ...absTool('agy'), ...absTool('opencode'),
-    };
+      ? { [key]: rawTools[key].slice(0, 1024) } : {});
+    const tools = { ...absTool('rg'), ...absTool('git'), ...absTool('claude'), ...absTool('codex'), ...absTool('agy'), ...absTool('opencode') };
 
-    // Pre-validate requested profile BEFORE registering the host so missing/incompatible profiles never leave a tokenless ready host (#4817352390).
-    if (entry.profile_id && this.profiles) {
-      if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(entry.principal, entry.profile_id);
-      else this.profiles.get(entry.principal, entry.profile_id);
-    }
-    const existedBefore = Boolean(this.hosts.list?.(entry.principal)?.some(h => h.name === entry.name));
-
-    const host = await this.hosts.registerBootstrapped(entry.principal, {
-      name: entry.name,
-      alias,
-      tags: entry.tags,
-      identity: payload.identity,
-      hostname: typeof payload.hostname === 'string' ? payload.hostname.slice(0, 255) : null,
-      platform: typeof payload.platform === 'string' ? payload.platform.slice(0, 128) : null,
-      arch,
-      daemon_sha256: expectedSha,
-      docker_ready: payload.docker_ready === true,
-      docker_rootless: payload.rootless === true,
-      managed_config_dir: typeof payload.managed_config_dir === 'string' ? payload.managed_config_dir.slice(0, 1024) : null,
-      node_path: typeof payload.node_path === 'string' && payload.node_path ? payload.node_path.slice(0, 1024) : null,
-      node_version: typeof payload.node_version === 'string' && payload.node_version ? payload.node_version.slice(0, 64) : null,
-      tools,
-    });
-
-    try {
+    // Serialize same-(principal, name) callbacks & publish host record + profile binding + token atomically (#4817352390, #4817453269).
+    return this.#serializeHost(entry.principal, entry.name, async () => {
       if (entry.profile_id && this.profiles) {
-        await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
+        if (typeof this.profiles.getForExecution === 'function') this.profiles.getForExecution(entry.principal, entry.profile_id);
+        else this.profiles.get(entry.principal, entry.profile_id);
       }
-      const host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
-      const ws_url = wsUrlFromOrigin(entry.origin);
+      const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
+      const host = await this.hosts.registerBootstrapped(entry.principal, {
+        name: entry.name, alias, tags: entry.tags, identity: payload.identity,
+        hostname: typeof payload.hostname === 'string' ? payload.hostname.slice(0, 255) : null,
+        platform: typeof payload.platform === 'string' ? payload.platform.slice(0, 128) : null,
+        arch, daemon_sha256: expectedSha, docker_ready: payload.docker_ready === true, docker_rootless: payload.rootless === true,
+        managed_config_dir: typeof payload.managed_config_dir === 'string' ? payload.managed_config_dir.slice(0, 1024) : null,
+        node_path: typeof payload.node_path === 'string' && payload.node_path ? payload.node_path.slice(0, 1024) : null,
+        node_version: typeof payload.node_version === 'string' && payload.node_version ? payload.node_version.slice(0, 64) : null,
+        tools, deferSideEffects: true,
+      });
+      const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);
+      const nextGen = prevSnapshot ? prevSnapshot.host.generation + (changed ? 1 : 0) : 1;
+      let host_token = null;
+      try {
+        if (entry.profile_id && this.profiles) await this.profiles.assign(entry.principal, host.host_id, entry.profile_id);
+        host_token = this.daemonHub ? this.daemonHub.issueHostToken(host.host_id) : null;
+      } catch (err) {
+        try {
+          if (typeof this.hosts.restoreBootstrapSnapshot === 'function') await this.hosts.restoreBootstrapSnapshot(entry.principal, host.host_id, prevSnapshot);
+          else if (!prevSnapshot) await this.hosts.remove?.(entry.principal, host.host_id);
+        } catch (rbErr) { console.warn('bootstrap rollback host restore failed', rbErr); }
+        try {
+          if (!prevSnapshot) this.profiles?.dropHost?.(host.host_id);
+          else {
+            await this.profiles?.refresh?.(host.host_id);
+            if (entry.profile_id && prevSnapshot.profile?.profile_id !== entry.profile_id) await this.profiles?.onChange?.([host.host_id]);
+          }
+        } catch (profErr) { console.warn('bootstrap rollback profile restore failed', profErr); }
+        throw err;
+      }
+      if (changed) {
+        try { await this.hosts.finalizeIdentityChange?.(host.host_id, nextGen); }
+        catch (finErr) { console.warn('bootstrap identity finalize failed', finErr); }
+      }
       return { ...host, host_token, ws_url };
-    } catch (err) {
-      if (!existedBefore) {
-        try { this.profiles?.dropHost?.(host.host_id); } catch (dropErr) { console.warn('bootstrap rollback dropHost failed', dropErr); }
-        try { await this.hosts.remove?.(entry.principal, host.host_id); } catch (rmErr) { console.warn('bootstrap rollback host.remove failed', rmErr); }
-      }
-      throw err;
-    }
+    });
   }
 }
 
@@ -428,15 +434,8 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
         res.setHeader('content-type', 'application/json; charset=utf-8');
         res.setHeader('cache-control', 'no-store');
         res.end(JSON.stringify({
-          ok: true,
-          host_id: result.host_id,
-          name: result.name,
-          state: result.state,
-          transport: result.transport,
-          arch: result.arch,
-          docker_ready: result.docker_ready,
-          host_token: result.host_token,
-          ws_url: result.ws_url,
+          ok: true, host_id: result.host_id, name: result.name, state: result.state, transport: result.transport,
+          arch: result.arch, docker_ready: result.docker_ready, host_token: result.host_token, ws_url: result.ws_url,
         }));
       } catch (err) { respondError(res, err); }
     },

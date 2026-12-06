@@ -96,6 +96,7 @@ function Panel() {
   const [tab,setTab]=useState(()=>{const saved=remembered.get();return TABS.includes(saved)?saved:`workspaces`;});
   const [intent,setIntent]=useState(null);
   const alive=useRef(true);
+  const loadSeq=useRef(0);
 
   useEffect(()=>{
     let active=true;
@@ -104,6 +105,7 @@ function Panel() {
   },[]);
 
   const load=useCallback(async()=>{
+    const seq=++loadSeq.current;
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
         call(`host.list`),
@@ -111,6 +113,7 @@ function Panel() {
         call(`profile.list`),
         call(`agent.list`,{}).then(value=>({ok:true,value}),err=>({ok:false,error:err})),
       ]);
+      if(!alive.current||seq!==loadSeq.current) return;
       const used=[...new Set(hosts.map(host=>host.profile_id).filter(Boolean))];
       const onlineHosts=hosts.filter(host=>host.daemon_online);
       const [checkOutcomes,egressOutcomes]=await Promise.all([
@@ -120,7 +123,7 @@ function Panel() {
       let partialError=runsOutcome.ok?null:runsOutcome.error;
       for(const item of egressOutcomes) if(!item.ok&&!partialError) partialError=item.error;
       for(const item of checkOutcomes) if(!item.ok&&!partialError) partialError=item.error;
-      if(alive.current) {
+      if(alive.current&&seq===loadSeq.current) {
         setData(prev=>{
           const nextEgress={},staleEgress={};
           for(const item of egressOutcomes) {
@@ -149,7 +152,7 @@ function Panel() {
         setLoadError(partialError);
       }
     } catch(failure) {
-      if(alive.current) setLoadError(failure);
+      if(alive.current&&seq===loadSeq.current) setLoadError(failure);
     }
   },[]);
   useEffect(()=>{

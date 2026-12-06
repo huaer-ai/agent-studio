@@ -243,9 +243,47 @@ export class HostProvider {
    * Register or update a host initialized via one-liner bootstrap script (`curl ... | bash`)
    * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
    */
+  /** Capture pre-bootstrap host + profile binding snapshot for atomic re-bootstrap rollback (#4817453269). */
+  captureBootstrapSnapshot(principal, name) {
+    const host = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
+      .get(principal, name, HostState.removed);
+    if (!host) return null;
+    const profile = this.store.db.prepare('SELECT profile_id, assigned_at FROM host_profiles WHERE host_id=?').get(host.host_id);
+    return { host: { ...host }, profile: profile ? { ...profile } : null };
+  }
+
+  /** Restore a prior host + profile binding snapshot (or remove an uncommitted newly created host) when bootstrap fails. */
+  async restoreBootstrapSnapshot(principal, host_id, snapshot) {
+    if (!snapshot) {
+      await this.remove(principal, host_id);
+      return;
+    }
+    const prev = snapshot.host;
+    this.store.transaction(() => {
+      this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
+        daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=?,updated_at=? WHERE host_id=?`)
+        .run(prev.alias, prev.tags_json, prev.state, prev.generation, prev.identity, prev.hostname, prev.platform, prev.arch,
+          prev.daemon_sha256, prev.docker_ready, prev.managed_config_dir, prev.node_path, prev.node_version, prev.tools_json,
+          prev.error_code, prev.updated_at, prev.host_id);
+      if (snapshot.profile) {
+        this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at')
+          .run(prev.host_id, snapshot.profile.profile_id, snapshot.profile.assigned_at);
+      } else {
+        this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(prev.host_id);
+      }
+      this.store.audit(principal, 'host.bootstrap_rollback', prev.host_id, prev.state, { generation: prev.generation });
+    });
+  }
+
+  async finalizeIdentityChange(host_id, generation) {
+    await this.closeHost(host_id);
+    this.emit({ type: 'generation', host_id, generation });
+  }
+
   async registerBootstrapped(principal, {
     name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256,
     docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
+    deferSideEffects = false,
   }) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
@@ -278,9 +316,8 @@ export class HostProvider {
         this.store.audit(principal, 'host.bootstrap', host_id, HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       }
     });
-    if (changed) {
-      await this.closeHost(host_id);
-      this.emit({ type: 'generation', host_id, generation: nextGen });
+    if (changed && !deferSideEffects) {
+      await this.finalizeIdentityChange(host_id, nextGen);
     }
     return this.get(principal, host_id);
   }

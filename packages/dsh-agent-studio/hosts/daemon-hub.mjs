@@ -2,7 +2,7 @@
 // Accepts outbound connections from static Go Host Daemons with per-host 256-bit Bearer tokens
 // (stored hashed via SHA-256 in mode-0600 daemon-tokens.json), eliminating inbound SSH and NAT requirements.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, HostState, now } from '../store.mjs';
 import { DaemonClient } from './daemon-client.mjs';
@@ -282,17 +282,30 @@ export class DaemonHub {
   }
 
   #saveTokens() {
-    const tmp = `${this.tokenFile}.tmp.${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.tokenHashes), null, 2), { mode: 0o600 });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, this.tokenFile);
+    const tmp = `${this.tokenFile}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(Object.fromEntries(this.tokenHashes), null, 2), { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, this.tokenFile);
+    } catch (err) {
+      try { unlinkSync(tmp); } catch (cleanErr) { void cleanErr; }
+      throw err;
+    }
   }
 
-  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; kicks any existing session immediately. */
+  /** Mint and persist a hashed 256-bit persistent Bearer token for a host; rolls back in-memory state if persistence fails (#4817453269). */
   issueHostToken(host_id) {
     const token = randomBytes(32).toString('hex');
+    const hadPrev = this.tokenHashes.has(host_id);
+    const prevHash = this.tokenHashes.get(host_id);
     this.tokenHashes.set(host_id, sha256Hex(token));
-    this.#saveTokens();
+    try {
+      this.#saveTokens();
+    } catch (err) {
+      if (hadPrev) this.tokenHashes.set(host_id, prevHash);
+      else this.tokenHashes.delete(host_id);
+      throw err;
+    }
     const prev = this.live.get(host_id);
     if (prev) {
       this.live.delete(host_id);
@@ -310,7 +323,16 @@ export class DaemonHub {
   }
 
   revokeHostToken(host_id) {
-    if (this.tokenHashes.delete(host_id)) this.#saveTokens();
+    if (this.tokenHashes.has(host_id)) {
+      const prevHash = this.tokenHashes.get(host_id);
+      this.tokenHashes.delete(host_id);
+      try {
+        this.#saveTokens();
+      } catch (err) {
+        this.tokenHashes.set(host_id, prevHash);
+        throw err;
+      }
+    }
     const cur = this.live.get(host_id);
     if (cur) {
       this.live.delete(host_id);

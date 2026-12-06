@@ -208,7 +208,12 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
   };
 }
 
-/** Merge an agent.control(attach) response into UI log state, preserving truncation flag and monotonic seq cursor (#4817352396). */
+/**
+ * Merge an agent.control(attach) response into UI log state (#4817352396, #4817453279):
+ * - `lastSeq` is the replay cursor of events ACTUALLY received (never bumped by a newer live `run.last_seq`),
+ *   so events that arrived after the replay batch are never skipped on follow-up/manual attach.
+ * - `knownLastSeq` tracks the highest observed `run.last_seq` so `RunRow` knows when more events exist to tail.
+ */
 export function mergeAttachLogState(prev, res, append = false) {
   const incoming = Array.isArray(res?.events) ? res.events : [];
   const resTruncated = res?.truncated === true;
@@ -225,10 +230,13 @@ export function mergeAttachLogState(prev, res, append = false) {
   }
   merged.sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
   const maxEvSeq = merged.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), 0);
+  const prevCursor = append && prev ? prev.lastSeq : 0;
+  const prevKnown = append && prev ? (prev.knownLastSeq ?? 0) : 0;
   return {
     events: merged,
     truncated: (append && prev ? prev.truncated : false) || resTruncated,
-    lastSeq: Math.max(append && prev ? prev.lastSeq : 0, runLastSeq, maxEvSeq),
+    lastSeq: Math.max(prevCursor, maxEvSeq),
+    knownLastSeq: Math.max(prevKnown, runLastSeq, maxEvSeq),
   };
 }
 
@@ -241,29 +249,34 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
-    const lastAutoSeq = useRef(-1);
-    const logsOpenRef = useRef(false);
+    const lastAutoKey = useRef('');
+    const openGenRef = useRef(0);
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
     const act = (tag, payload) => run(`${tag}:${entry.run_id}`, async () => {
       await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, ...payload });
       await onDone();
     });
-    const fetchLogs = (fromSeq, append) => run(`attach:${entry.run_id}`, async () => {
-      const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
-      if (!logsOpenRef.current) return;
-      setLogState(prev => (append && prev === null ? null : mergeAttachLogState(prev, res, append)));
-    });
+    const fetchLogs = (fromSeq, append) => {
+      const gen = openGenRef.current;
+      return run(`attach:${entry.run_id}`, async () => {
+        const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
+        if (openGenRef.current !== gen) return;
+        setLogState(prev => (append && prev === null ? null : mergeAttachLogState(prev, res, append)));
+      });
+    };
     const toggleLogs = () => {
-      if (logState !== null) { logsOpenRef.current = false; setLogState(null); lastAutoSeq.current = -1; return; }
-      logsOpenRef.current = true;
-      lastAutoSeq.current = typeof entry.last_seq === 'number' ? entry.last_seq : 0;
+      openGenRef.current += 1;
+      lastAutoKey.current = '';
+      if (logState !== null) { setLogState(null); return; }
       fetchLogs(0, false);
     };
     useEffect(() => {
-      if (logState === null || typeof entry.last_seq !== 'number') return;
-      if (entry.last_seq > logState.lastSeq && entry.last_seq > lastAutoSeq.current && busy !== `attach:${entry.run_id}`) {
-        lastAutoSeq.current = entry.last_seq;
+      if (logState === null) return;
+      const targetSeq = Math.max(typeof entry.last_seq === 'number' ? entry.last_seq : 0, logState.knownLastSeq ?? 0);
+      const key = `${logState.lastSeq}:${targetSeq}`;
+      if (targetSeq > logState.lastSeq && lastAutoKey.current !== key && busy !== `attach:${entry.run_id}`) {
+        lastAutoKey.current = key;
         fetchLogs(logState.lastSeq, true);
       }
     }, [entry.last_seq, logState, busy]);
