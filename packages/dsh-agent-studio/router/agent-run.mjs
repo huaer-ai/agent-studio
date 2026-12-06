@@ -14,8 +14,10 @@ export const RunState = Object.freeze({
 const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const VALID_BACKENDS = new Set(Object.values(AgentBackend));
 const CONTROL_COMMANDS = new Set(['attach', 'input', 'approve', 'interrupt']);
+const UNCERTAIN_START_CODES = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-closed', 'daemon-unreachable', 'cancelled']);
 
 const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
+const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
 
 /**
  * Control-plane representation of one Go Host Daemon supervised AgentRun (I11).
@@ -23,22 +25,24 @@ const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode :
  */
 export class AgentRun {
   constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', unapplied_reasoning_effort = '', native_session_id = '' }) {
-    this.id = id;
-    this.environment_id = environment_id;
-    this.session_id = session_id;
+    this.id = id; this.environment_id = environment_id; this.session_id = session_id;
     this.backend = normalizeBackend(backend);
-    this.model = model;
-    this.reasoning_effort = reasoning_effort;
-    this.unapplied_reasoning_effort = unapplied_reasoning_effort;
-    this.native_session_id = native_session_id;
+    this.model = model; this.reasoning_effort = reasoning_effort;
+    this.unapplied_reasoning_effort = unapplied_reasoning_effort; this.native_session_id = native_session_id;
     this.state = RunState.running;
-    this.last_seq = 0;
-    this.model_seq = 0;
-    this.pending_approval_id = null;
-    this.exit_code = null;
-    this.error = null;
-    this.created_at = new Date().toISOString();
-    this.updated_at = this.created_at;
+    this.last_seq = 0; this.model_seq = 0;
+    this.contiguous_seq = 0; this.seen_seqs = new Set();
+    this.startUncertain = false; this.pending_approval_id = null;
+    this.exit_code = null; this.error = null;
+    this.created_at = new Date().toISOString(); this.updated_at = this.created_at;
+  }
+
+  markSeen(seq) {
+    if (typeof seq !== 'number' || seq <= 0) return true;
+    if (seq <= this.contiguous_seq || this.seen_seqs.has(seq)) return false;
+    this.seen_seqs.add(seq);
+    while (this.seen_seqs.has(this.contiguous_seq + 1)) { this.contiguous_seq += 1; this.seen_seqs.delete(this.contiguous_seq); }
+    return true;
   }
 
   transition(next) {
@@ -78,6 +82,7 @@ export class AgentRun {
       }
     } else if (ev?.kind === 'exited') {
       this.exit_code = typeof data.exit_code === 'number' ? data.exit_code : null;
+      if (typeof data.error === 'string' && data.error) this.error = data.error;
       const target = data.state === RunState.interrupted ? RunState.interrupted
         : this.exit_code === 0 ? RunState.completed : RunState.failed;
       if (!TERMINAL_RUN_STATES.has(this.state)) this.transition(target);
@@ -87,21 +92,13 @@ export class AgentRun {
 
   view() {
     return {
-      run_id: this.id,
-      environment_id: this.environment_id,
-      session_id: this.session_id,
-      backend: this.backend,
-      model: this.model,
-      reasoning_effort: this.reasoning_effort || undefined,
+      run_id: this.id, environment_id: this.environment_id, session_id: this.session_id, backend: this.backend,
+      model: this.model, reasoning_effort: this.reasoning_effort || undefined,
       ...(this.unapplied_reasoning_effort ? { unapplied_reasoning_effort: this.unapplied_reasoning_effort } : {}),
-      native_session_id: this.native_session_id || undefined,
-      state: this.state,
-      last_seq: this.last_seq,
-      pending_approval_id: this.pending_approval_id,
-      exit_code: this.exit_code,
-      error: this.error,
-      created_at: this.created_at,
-      updated_at: this.updated_at,
+      ...(this.startUncertain ? { start_uncertain: true } : {}),
+      native_session_id: this.native_session_id || undefined, state: this.state, last_seq: this.last_seq,
+      pending_approval_id: this.pending_approval_id, exit_code: this.exit_code, error: this.error,
+      created_at: this.created_at, updated_at: this.updated_at,
     };
   }
 }
@@ -117,17 +114,11 @@ export class AgentRunCoordinator {
    * @param options.checkModel (profileContent, backend, model) => void (throws incompatible-backend-protocol on mismatch)
    */
   constructor({ store, resolveEnv, checkModel = () => {} }) {
-    this.store = store;
-    this.resolveEnv = resolveEnv;
-    this.checkModel = checkModel;
-    this.runs = new Map();
-    this.owners = new Map();
-    this.dispatchOps = new Map();
-    this.inFlightDispatches = new Map();
-    this.controlOps = new Map();
-    this.listeners = new Map();
-    this.daemonHooked = new WeakSet();
-    this.pendingDispatches = new Map();
+    this.store = store; this.resolveEnv = resolveEnv; this.checkModel = checkModel;
+    this.runs = new Map(); this.owners = new Map();
+    this.dispatchOps = new Map(); this.inFlightDispatches = new Map();
+    this.controlOps = new Map(); this.listeners = new Map();
+    this.daemonHooked = new WeakSet(); this.pendingDispatches = new Map();
   }
 
   /** Wait for any in-flight dispatchAgentRun on this environment to finish registering in this.runs or fail (F5). */
@@ -150,19 +141,71 @@ export class AgentRunCoordinator {
     };
   }
 
+  #deliverEvent(ev) {
+    const run = this.runs.get(ev?.run_id);
+    if (!run || !run.markSeen(ev?.seq)) return;
+    if (run.startUncertain) { run.startUncertain = false; run.error = null; }
+    run.applyEvent(ev);
+    const subs = this.listeners.get(ev.run_id);
+    if (!subs) return;
+    for (const fn of subs) {
+      try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); }
+    }
+  }
+
   #hookDaemon(daemon) {
-    if (!daemon || this.daemonHooked.has(daemon)) return;
+    if (!daemon || typeof daemon.onEvent !== 'function' || this.daemonHooked.has(daemon)) return;
     this.daemonHooked.add(daemon);
-    daemon.onEvent(ev => {
-      const run = this.runs.get(ev.run_id);
-      if (!run) return;
-      run.applyEvent(ev);
-      const subs = this.listeners.get(ev.run_id);
-      if (!subs) return;
-      for (const fn of subs) {
-        try { fn(ev, run.view()); } catch (err) { console.warn('agent run listener error', err); }
+    daemon.onEvent(ev => this.#deliverEvent(ev));
+  }
+
+  #applyAttachMeta(run, attached) {
+    run.startUncertain = false;
+    if (run.state === RunState.running) run.error = null;
+    if (attached?.pending_approval_id) run.pending_approval_id = attached.pending_approval_id;
+    if (attached?.truncated && attached.events?.length && typeof attached.events[0]?.seq === 'number') {
+      run.contiguous_seq = Math.max(run.contiguous_seq, attached.events[0].seq - 1);
+    }
+    if (TERMINAL_RUN_STATES.has(attached?.state) && !TERMINAL_RUN_STATES.has(run.state)) run.transition(attached.state);
+  }
+
+  #markRunNotFound(run) {
+    run.startUncertain = false;
+    run.error = run.error || 'run-not-found';
+    if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.failed);
+  }
+
+  /** Hook a newly connected DaemonClient and replay missed events / reconcile uncertain starts for an environment (I11). */
+  async reconcileEnvironment(environment_id, daemon) {
+    if (!daemon) return [];
+    this.#hookDaemon(daemon);
+    const fromSeqByRun = new Map();
+    const envRuns = [];
+    for (const run of this.runs.values()) {
+      if (run.environment_id !== environment_id) continue;
+      envRuns.push(run);
+      fromSeqByRun.set(run.id, run.last_seq);
+    }
+    const rawReplayed = await daemon.attachActiveRuns(environment_id, { fromSeqByRun });
+    const replayed = Array.isArray(rawReplayed) ? [...rawReplayed] : [];
+    const attachedById = new Map(replayed.filter(a => a?.run_id).map(a => [a.run_id, a]));
+    for (const run of envRuns) {
+      const found = attachedById.get(run.id);
+      if (found) {
+        this.#applyAttachMeta(run, found);
+      } else if (!TERMINAL_RUN_STATES.has(run.state) && typeof daemon.attachAgent === 'function') {
+        try {
+          const att = await daemon.attachAgent(run.id, run.last_seq);
+          for (const ev of att?.events ?? []) this.#deliverEvent(ev?.run_id ? ev : { ...ev, run_id: run.id });
+          this.#applyAttachMeta(run, att);
+          replayed.push(att);
+        } catch (err) {
+          if (isRunNotFoundRpcError(err)) this.#markRunNotFound(run);
+          else console.warn('agent.reconcile attach failed; keeping run reconnectable', err);
+        }
       }
-    });
+    }
+    return replayed;
   }
 
   #requireRun(principal, run_id) {
@@ -171,17 +214,13 @@ export class AgentRunCoordinator {
     return run;
   }
 
-  get(principal, run_id) {
-    return this.#requireRun(principal, run_id).view();
-  }
+  get(principal, run_id) { return this.#requireRun(principal, run_id).view(); }
 
   /** Find the latest active (running) run bound to a central dsh session_id. */
   activeForSession(principal, session_id) {
     let latest;
     for (const [id, run] of this.runs) {
-      if (this.owners.get(id) === principal && run.session_id === session_id && run.state === RunState.running) {
-        latest = run;
-      }
+      if (this.owners.get(id) === principal && run.session_id === session_id && run.state === RunState.running) latest = run;
     }
     return latest;
   }
@@ -202,26 +241,21 @@ export class AgentRunCoordinator {
    * Idempotent by op_id: retrying the same op_id returns the existing AgentRun without re-spawning.
    */
   async dispatchAgentRun(principal, {
-    op_id,
-    environment_id,
-    session_id,
-    backend,
-    model = '',
-    reasoning_effort = '',
-    prompt,
-    argv,
-    native_session_id,
-    env,
+    op_id, environment_id, session_id, backend, model = '', reasoning_effort = '',
+    prompt, argv, native_session_id, env, onRunRegistered,
   }) {
     requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
+    const notifyReg = id => { try { onRunRegistered?.(id); } catch (cbErr) { console.warn('onRunRegistered error', cbErr); } };
     const opKey = `${principal}:${op_id}`;
     if (this.inFlightDispatches.has(opKey)) {
+      const existingId = this.dispatchOps.get(opKey);
+      if (existingId) notifyReg(existingId);
       return this.inFlightDispatches.get(opKey);
     }
     if (this.dispatchOps.has(opKey)) {
       const existingId = this.dispatchOps.get(opKey);
       const existing = this.runs.get(existingId);
-      if (existing) return existing.view();
+      if (existing) { notifyReg(existingId); return existing.view(); }
     }
 
     const normBackend = normalizeBackend(backend);
@@ -237,8 +271,7 @@ export class AgentRunCoordinator {
       envPending.add(dispatchGate);
       const finishRegistration = () => {
         if (!releaseDispatch) return;
-        const done = releaseDispatch;
-        releaseDispatch = null;
+        const done = releaseDispatch; releaseDispatch = null;
         envPending.delete(dispatchGate);
         if (envPending.size === 0) this.pendingDispatches.delete(environment_id);
         done();
@@ -252,17 +285,13 @@ export class AgentRunCoordinator {
 
         run_id = `run-${randomUUID()}`;
         run = new AgentRun({
-          id: run_id,
-          environment_id,
-          session_id,
-          backend: normBackend,
-          model,
-          reasoning_effort,
-          native_session_id: native_session_id ?? '',
+          id: run_id, environment_id, session_id, backend: normBackend,
+          model, reasoning_effort, native_session_id: native_session_id ?? '',
         });
         this.runs.set(run_id, run);
         this.owners.set(run_id, principal);
         this.dispatchOps.set(opKey, run_id);
+        notifyReg(run_id);
       } finally {
         finishRegistration();
       }
@@ -270,29 +299,29 @@ export class AgentRunCoordinator {
       let started;
       try {
         started = await resolved.daemon.startAgent({
-          run_id,
-          env_id: environment_id,
-          backend: normBackend,
-          workdir: resolved.workdir,
+          run_id, env_id: environment_id, backend: normBackend, workdir: resolved.workdir,
           ...(resolved.container_id ? { container_id: resolved.container_id } : {}),
-          ...(argv ? { argv } : {}),
-          ...(prompt ? { prompt } : {}),
-          ...(model ? { model } : {}),
-          ...(reasoning_effort ? { reasoning_effort } : {}),
-          ...(native_session_id ? { native_session_id } : {}),
-          ...(env ? { env } : {}),
+          ...(argv ? { argv } : {}), ...(prompt ? { prompt } : {}),
+          ...(model ? { model } : {}), ...(reasoning_effort ? { reasoning_effort } : {}),
+          ...(native_session_id ? { native_session_id } : {}), ...(env ? { env } : {}),
         });
       } catch (error) {
         const msg = error?.message ?? String(error);
+        if (UNCERTAIN_START_CODES.has(error?.code)) {
+          run.startUncertain = true;
+          run.error = msg;
+          this.store.audit(principal, 'agent.dispatch', run_id, 'uncertain', { environment_id, backend: normBackend, code: error.code });
+          const outErr = new StudioError('dispatch-result-unknown', msg);
+          outErr.cause = error; outErr.run_id = run_id;
+          throw outErr;
+        }
         const canceled = error?.code === 'run-canceled-during-startup' || msg.includes('run-canceled-during-startup');
         const targetState = canceled ? RunState.interrupted : RunState.failed;
         const errCode = canceled ? 'run-canceled-during-startup' : (error?.code ?? 'dispatch-failed');
         run.error = msg;
         if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(targetState);
         const auditState = run.state === RunState.interrupted ? RunState.interrupted : targetState;
-        this.store.audit(principal, 'agent.dispatch', run_id, auditState, {
-          environment_id, backend: normBackend, code: errCode,
-        });
+        this.store.audit(principal, 'agent.dispatch', run_id, auditState, { environment_id, backend: normBackend, code: errCode });
         const outErr = canceled
           ? new StudioError('run-canceled-during-startup', msg)
           : (error instanceof StudioError ? error : new StudioError(errCode, msg));
@@ -318,9 +347,7 @@ export class AgentRunCoordinator {
       } catch (attachErr) {
         console.warn('agent.dispatch initial attach failed; keeping run reconnectable', attachErr);
       }
-      this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, {
-        environment_id, session_id, backend: normBackend, model,
-      });
+      this.store.audit(principal, 'agent.dispatch', run_id, RunState.running, { environment_id, session_id, backend: normBackend, model });
       return run.view();
     })();
     this.inFlightDispatches.set(opKey, inFlight);
@@ -336,25 +363,14 @@ export class AgentRunCoordinator {
    * (kernel action.controlAgentRun, idempotent by op_id).
    */
   async controlAgentRun(principal, {
-    op_id,
-    run_id,
-    command,
-    last_seq,
-    text,
-    eof,
-    approval_id,
-    decision,
-    reason,
-    force,
+    op_id, run_id, command, last_seq, text, eof, approval_id, decision, reason, force,
   }) {
     requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
     requireThat(CONTROL_COMMANDS.has(command), 'invalid-input', `command must be one of ${[...CONTROL_COMMANDS].join(', ')}`);
     const run = this.#requireRun(principal, run_id);
 
     const opKey = `${principal}:${op_id}`;
-    if (command !== 'attach' && this.controlOps.has(opKey)) {
-      return this.controlOps.get(opKey);
-    }
+    if (command !== 'attach' && this.controlOps.has(opKey)) return this.controlOps.get(opKey);
 
     const resolved = await this.resolveEnv(principal, run.environment_id);
     requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${run.environment_id}`);
@@ -363,9 +379,15 @@ export class AgentRunCoordinator {
     let result;
     if (command === 'attach') {
       const fromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.last_seq;
-      const attached = await resolved.daemon.attachAgent(run_id, fromSeq);
+      let attached;
+      try {
+        attached = await resolved.daemon.attachAgent(run_id, fromSeq);
+      } catch (err) {
+        if (isRunNotFoundRpcError(err)) this.#markRunNotFound(run);
+        throw err;
+      }
       for (const ev of attached.events ?? []) run.applyEvent(ev);
-      if (attached.pending_approval_id) run.pending_approval_id = attached.pending_approval_id;
+      this.#applyAttachMeta(run, attached);
       result = { run: run.view(), truncated: attached.truncated === true, events: attached.events ?? [] };
     } else if (command === 'input') {
       requireThat(typeof text === 'string', 'invalid-input', 'text is required for input');
@@ -379,15 +401,14 @@ export class AgentRunCoordinator {
       result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
     } else {
       await resolved.daemon.cancelAgent(run_id, force === true);
+      run.startUncertain = false;
       if (!TERMINAL_RUN_STATES.has(run.state)) run.transition(RunState.interrupted);
       result = { run: run.view(), interrupted: true };
     }
 
     if (command !== 'attach') {
       this.controlOps.set(opKey, result);
-      this.store.audit(principal, 'agent.control', run_id, command, {
-        environment_id: run.environment_id, approval_id, decision,
-      });
+      this.store.audit(principal, 'agent.control', run_id, command, { environment_id: run.environment_id, approval_id, decision });
     }
     return result;
   }
@@ -398,11 +419,7 @@ export class AgentRunCoordinator {
     const resolved = await this.resolveEnv(principal, run.environment_id);
     requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${run.environment_id}`);
     this.#hookDaemon(resolved.daemon);
-    const sw = await resolved.daemon.switchModel({
-      run_id,
-      model,
-      ...(reasoning_effort ? { reasoning_effort } : {}),
-    });
+    const sw = await resolved.daemon.switchModel({ run_id, model, ...(reasoning_effort ? { reasoning_effort } : {}) });
     const swSeq = typeof sw?.seq === 'number' ? sw.seq : 0;
     if (swSeq > 0 ? swSeq >= run.model_seq : run.model_seq === 0) {
       run.model = typeof sw?.model === 'string' && sw.model ? sw.model : model;
@@ -420,8 +437,7 @@ export class AgentRunCoordinator {
     }
     if (swSeq > run.last_seq) run.last_seq = swSeq;
     return {
-      run: run.view(),
-      seq: Math.max(swSeq, run.last_seq),
+      run: run.view(), seq: Math.max(swSeq, run.last_seq),
       ...(run.unapplied_reasoning_effort ? { unapplied_reasoning_effort: run.unapplied_reasoning_effort } : {}),
     };
   }

@@ -1,0 +1,215 @@
+// End-to-end production reconnect regression test across WorkspaceProvider.openAndBind ->
+// AgentRunCoordinator.reconcileEnvironment using TWO distinct DaemonClient instances (PR #3 review #6207873308 Finding 4).
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AgentBackend, ChannelState, EnvironmentKind, HostState, Store, now } from '../store.mjs';
+import { SessionRouter } from '../router/session-router.mjs';
+import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
+import { DaemonClient } from '../hosts/daemon-client.mjs';
+import { WorkspaceProvider } from './workspace-provider.mjs';
+
+function makeWiredDaemonClient(handlers) {
+  let deliver = null;
+  const client = new DaemonClient({
+    onLine(fn) { deliver = fn; },
+    sendLine(raw) {
+      const req = JSON.parse(raw);
+      queueMicrotask(async () => {
+        try {
+          const result = await handlers[req.method](req.params);
+          deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }));
+        } catch (err) {
+          deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: err.message } }));
+        }
+      });
+    },
+  });
+  return {
+    client,
+    pushEvent: ev => deliver(JSON.stringify({ jsonrpc: '2.0', method: 'agent.event', params: ev })),
+  };
+}
+
+describe('WorkspaceProvider + AgentRunCoordinator reconnect replay across two DaemonClient instances (#4814732294)', () => {
+  it('hooks reconnected DaemonClient, replays offline events/exited to coordinator subscribers, and delivers new live events', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'as-ws-recon-'));
+    try {
+      const store = new Store(dir);
+      const router = new SessionRouter();
+      const hostId = 'host-recon-1';
+      const at = now();
+      store.db.prepare(`INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,docker_ready,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,0,?,?)`).run(hostId, store.principal, 'box-recon', 'ssh', 'box-recon', '[]', HostState.ready, 1, at, at);
+
+      // Shared simulated daemon state surviving across client1 disconnect -> client2 reconnect!
+      const daemonRuns = new Map();
+      const makeHandlers = () => ({
+        'agent.start': async params => {
+          const rec = {
+            run_id: params.run_id,
+            env_id: params.env_id,
+            state: RunState.running,
+            events: [{ run_id: params.run_id, seq: 1, kind: 'started', data: { backend: params.backend, model: params.model ?? '' } }],
+          };
+          daemonRuns.set(params.run_id, rec);
+          return { run_id: params.run_id, state: RunState.running, last_seq: 1 };
+        },
+        'agent.list': async params => ({
+          runs: [...daemonRuns.values()]
+            .filter(r => !params?.env_id || r.env_id === params.env_id)
+            .map(r => ({ run_id: r.run_id, env_id: r.env_id, state: r.state, last_seq: r.events.at(-1)?.seq ?? 0 })),
+        }),
+        'agent.attach': async params => {
+          const rec = daemonRuns.get(params.run_id);
+          if (!rec) throw new Error('run-not-found');
+          const fromSeq = params.last_seq ?? 0;
+          return {
+            run_id: rec.run_id,
+            state: rec.state,
+            last_seq: rec.events.at(-1)?.seq ?? 0,
+            truncated: false,
+            events: rec.events.filter(e => e.seq > fromSeq),
+          };
+        },
+      });
+
+      const conn1 = makeWiredDaemonClient(makeHandlers());
+      const conn2 = makeWiredDaemonClient(makeHandlers());
+      assert.notEqual(conn1.client, conn2.client, 'must use two distinct DaemonClient instances');
+
+      let activeClient = conn1.client;
+      let loseCurrentEnv = null;
+      const hosts = {
+        environments: new Map(),
+        onEvent: () => () => {},
+        get: () => ({ host_id: hostId, state: HostState.ready, generation: 1, docker_ready: false }),
+        async openEnvironment(_principal, { root, key }) {
+          const daemon = activeClient;
+          let triggerLost;
+          const lost = new Promise(resolve => { triggerLost = resolve; });
+          loseCurrentEnv = triggerLost;
+          const env = {
+            key,
+            generation: 1,
+            isolation: 'host-bare',
+            daemon,
+            fs: {
+              async resolve(rel) { return rel === '.' ? root : join(root, rel); },
+              async stat() { return { type: 'directory' }; },
+            },
+            subprocess: { spawn() {} },
+            lost,
+            async close() { hosts.environments.delete(key); },
+          };
+          hosts.environments.set(key, env);
+          return env;
+        },
+      };
+
+      const registry = {
+        async create() { return { id: 'dsh-ws-recon-1' }; },
+        async delete() {},
+      };
+      const daemons = {
+        getClient: () => activeClient,
+        ensureConnected: async () => activeClient,
+      };
+
+      let coordinator;
+      const workspaces = new WorkspaceProvider({
+        store,
+        hosts,
+        router,
+        registry,
+        anchorsRoot: join(dir, 'anchors'),
+        daemons,
+        getCoordinator: () => coordinator,
+      });
+      coordinator = new AgentRunCoordinator({
+        store,
+        resolveEnv: async (_principal, envId) => {
+          const row = store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(envId);
+          return { daemon: activeClient, workdir: row.remote_root };
+        },
+      });
+
+      // 1. Create workspace on client1 and dispatch two runs: runDone (exits offline) and runLive (stays alive).
+      const ws = await workspaces.create(store.principal, {
+        host_id: hostId,
+        kind: EnvironmentKind.host,
+        name: 'ws-recon',
+        root: '/srv/app',
+      });
+      const rDone = await coordinator.dispatchAgentRun(store.principal, {
+        op_id: 'op-done-1',
+        environment_id: ws.workspace_id,
+        session_id: 'sess-done',
+        backend: AgentBackend.codex,
+        prompt: 'finish offline',
+      });
+      const rLive = await coordinator.dispatchAgentRun(store.principal, {
+        op_id: 'op-live-1',
+        environment_id: ws.workspace_id,
+        session_id: 'sess-live',
+        backend: AgentBackend.codex,
+        prompt: 'stay alive',
+      });
+
+      const doneEvents = [];
+      const liveEvents = [];
+      coordinator.subscribe(rDone.run_id, ev => doneEvents.push(ev));
+      coordinator.subscribe(rLive.run_id, ev => liveEvents.push(ev));
+
+      // Live seq=2 delivered over client1 before disconnect.
+      const evDone2 = { run_id: rDone.run_id, seq: 2, kind: 'stdout', data: { text: 'before-drop' } };
+      daemonRuns.get(rDone.run_id).events.push(evDone2);
+      conn1.pushEvent(evDone2);
+      assert.equal(doneEvents.length, 1);
+      assert.equal(coordinator.get(store.principal, rDone.run_id).last_seq, 2);
+
+      // 2. Drop client1 & suspend workspace!
+      conn1.client.close();
+      loseCurrentEnv(new Error('channel-disconnected'));
+      await new Promise(r => setImmediate(r));
+      assert.equal(workspaces.state.get(ws.workspace_id)?.state, ChannelState.suspended);
+
+      // 3. While disconnected, daemon buffers seq=3,4(exited) for rDone and seq=2 for rLive.
+      daemonRuns.get(rDone.run_id).events.push(
+        { run_id: rDone.run_id, seq: 3, kind: 'stdout', data: { text: 'missed-offline' } },
+        { run_id: rDone.run_id, seq: 4, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+      );
+      daemonRuns.get(rDone.run_id).state = RunState.completed;
+      daemonRuns.get(rLive.run_id).events.push(
+        { run_id: rLive.run_id, seq: 2, kind: 'stdout', data: { text: 'live-missed-offline' } },
+      );
+
+      // 4. Reconnect via real WorkspaceProvider.openAndBind with fresh client2!
+      activeClient = conn2.client;
+      await workspaces.openAndBind(ws.workspace_id);
+      assert.equal(workspaces.state.get(ws.workspace_id)?.state, ChannelState.connected);
+
+      // Verify rDone replayed seq=3,4 to subscriber and transitioned cleanly to completed!
+      const doneFinal = coordinator.get(store.principal, rDone.run_id);
+      assert.equal(doneFinal.state, RunState.completed);
+      assert.equal(doneFinal.exit_code, 0);
+      assert.equal(doneFinal.last_seq, 4);
+      assert.deepEqual(doneEvents.map(e => e.seq), [2, 3, 4], 'must replay offline seq=3,4 without duplicating seq=2');
+
+      // Verify rLive replayed seq=2 AND continues receiving brand-new live seq=3 pushed on client2!
+      assert.deepEqual(liveEvents.map(e => e.seq), [2]);
+      const evLive3 = { run_id: rLive.run_id, seq: 3, kind: 'stdout', data: { text: 'after-reconnect-live' } };
+      daemonRuns.get(rLive.run_id).events.push(evLive3);
+      conn2.pushEvent(evLive3);
+      assert.deepEqual(liveEvents.map(e => e.seq), [2, 3], 'new client2 must be hooked for subsequent live events');
+      assert.equal(coordinator.get(store.principal, rLive.run_id).last_seq, 3);
+
+      conn2.client.close();
+      await workspaces.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

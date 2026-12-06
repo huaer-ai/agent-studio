@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DaemonClient } from '../hosts/daemon-client.mjs';
+import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { AgentBackend, StudioError } from '../store.mjs';
 
 function makeDeferred() {
@@ -245,5 +246,190 @@ describe('AgentRunCoordinator concurrent op_id dedupe & startup cancel fidelity 
     assert.equal(runs.length, 1);
     assert.equal(runs[0].state, RunState.interrupted);
     client.close();
+  });
+
+  it('aborts ONLY turn A during concurrent turns A & B on the same sessionId through real DshLlmBridgeAdapter + AgentRunCoordinator (#4814732287)', async () => {
+    const gateA = makeDeferred();
+    const gateB = makeDeferred();
+    const startedByPrompt = new Map();
+    const canceledIds = [];
+    const daemon = {
+      onEvent() {},
+      async startAgent(params) {
+        startedByPrompt.set(params.prompt, params.run_id);
+        const gate = params.prompt === 'turn-A' ? gateA : gateB;
+        await gate.promise;
+        return { run_id: params.run_id, state: RunState.running, last_seq: 1 };
+      },
+      async cancelAgent(run_id) {
+        canceledIds.push(run_id);
+        if (run_id === startedByPrompt.get('turn-A')) {
+          gateA.reject(new StudioError('daemon-rpc-error', 'agent.start: run-canceled-during-startup'));
+        }
+        return { run_id, state: RunState.interrupted };
+      },
+      async attachAgent(run_id) {
+        return {
+          run_id,
+          state: RunState.completed,
+          last_seq: 2,
+          truncated: false,
+          events: [
+            { run_id, seq: 1, kind: 'assistant_delta', data: { delta: 'from-B' } },
+            { run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    };
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      async resolveEnv() { return { daemon, workdir: '/tmp/ws' }; },
+    });
+    const adapter = new DshLlmBridgeAdapter({
+      coordinator,
+      principal: 'owner',
+      resolveSessionEnv: async () => ({ environment_id: 'env-conc' }),
+    });
+
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const streamA = (async () => {
+      const out = [];
+      for await (const c of adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: 'sess-conc', messages: [{ role: 'user', content: 'turn-A' }], signal: acA.signal })) out.push(c);
+      return out;
+    })();
+    const streamB = (async () => {
+      const out = [];
+      for await (const c of adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: 'sess-conc', messages: [{ role: 'user', content: 'turn-B' }], signal: acB.signal })) out.push(c);
+      return out;
+    })();
+
+    while (startedByPrompt.size < 2) await new Promise(r => setImmediate(r));
+    const runA = startedByPrompt.get('turn-A');
+    const runB = startedByPrompt.get('turn-B');
+    assert.equal(coordinator.activeForSession('owner', 'sess-conc')?.id, runB);
+
+    acA.abort();
+    const chunksA = await streamA;
+    assert.equal(chunksA.at(-1)?.reason?.kind, 'aborted');
+
+    gateB.resolve();
+    const chunksB = await streamB;
+    assert.equal(chunksB.at(-1)?.reason?.kind, 'stop');
+    assert.ok(chunksB.some(c => c.type === 'text-delta' && c.text === 'from-B'));
+
+    assert.deepEqual(canceledIds, [runA], 'must cancel ONLY runA even though activeForSession points to runB');
+    assert.equal(coordinator.get('owner', runA).state, RunState.interrupted);
+    assert.equal(coordinator.get('owner', runB).state, RunState.completed);
+  });
+
+  it('keeps uncertain startAgent transport failures running/reconcilable across two DaemonClient instances (#4814732292)', async () => {
+    const makeClient = handlers => {
+      let deliver = null;
+      const client = new DaemonClient({
+        onLine(fn) { deliver = fn; },
+        sendLine(raw) {
+          const req = JSON.parse(raw);
+          queueMicrotask(async () => {
+            try {
+              const res = await handlers[req.method](req.params);
+              if (res !== undefined) deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: res }));
+            } catch (err) {
+              deliver(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: err.message } }));
+            }
+          });
+        },
+      });
+      return client;
+    };
+
+    // Case 1: client1 drops mid-startAgent, daemon actually ran and exited(0) -> client2 reconciles to completed!
+    let startCalls = 0;
+    let capturedRunId = null;
+    const client1 = makeClient({
+      'agent.start': async params => {
+        startCalls += 1;
+        capturedRunId = params.run_id;
+        queueMicrotask(() => client1.close());
+        return undefined; // never replies before disconnect
+      },
+    });
+    let activeDaemon = client1;
+    const coordinator = new AgentRunCoordinator({
+      store: { audit() {} },
+      async resolveEnv() { return { daemon: activeDaemon, workdir: '/tmp/ws' }; },
+    });
+
+    let caught = null;
+    try {
+      await coordinator.dispatchAgentRun('owner', {
+        op_id: 'op-uncertain-1', environment_id: 'env-unc', session_id: 'sess-unc',
+        backend: AgentBackend.codex, prompt: 'uncertain run',
+      });
+    } catch (err) { caught = err; }
+    assert.ok(caught instanceof StudioError && caught.code === 'dispatch-result-unknown');
+    assert.equal(caught.run_id, capturedRunId);
+    assert.equal(caught.cause?.code, 'daemon-disconnected');
+
+    const duringDrop = coordinator.get('owner', capturedRunId);
+    assert.equal(duringDrop.state, RunState.running, 'uncertain transport drop must NOT permanently mark run failed');
+    assert.equal(duringDrop.start_uncertain, true);
+
+    // Retrying same op_id returns existing run without spawning a duplicate!
+    const retryView = await coordinator.dispatchAgentRun('owner', {
+      op_id: 'op-uncertain-1', environment_id: 'env-unc', session_id: 'sess-unc',
+      backend: AgentBackend.codex, prompt: 'uncertain run',
+    });
+    assert.equal(retryView.run_id, capturedRunId);
+    assert.equal(startCalls, 1);
+
+    const subEvents = [];
+    coordinator.subscribe(capturedRunId, ev => subEvents.push(ev));
+
+    // Reconnect with fresh client2 where daemon actually finished capturedRunId with exit_code=0!
+    const client2 = makeClient({
+      'agent.list': async () => ({ runs: [{ run_id: capturedRunId, env_id: 'env-unc', state: RunState.completed, last_seq: 2 }] }),
+      'agent.attach': async params => ({
+        run_id: params.run_id, state: RunState.completed, last_seq: 2, truncated: false,
+        events: [
+          { run_id: params.run_id, seq: 1, kind: 'stdout', data: { text: 'survived-drop' } },
+          { run_id: params.run_id, seq: 2, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+        ],
+      }),
+    });
+    activeDaemon = client2;
+    await coordinator.reconcileEnvironment('env-unc', client2);
+
+    const reconciled = coordinator.get('owner', capturedRunId);
+    assert.equal(reconciled.state, RunState.completed);
+    assert.equal(reconciled.exit_code, 0);
+    assert.equal(reconciled.start_uncertain, undefined);
+    assert.deepEqual(subEvents.map(e => e.seq), [1, 2]);
+    client2.close();
+
+    // Case 2: uncertain start where daemon NEVER received start -> client3 reconnect returns run-not-found -> failed!
+    let droppedId = null;
+    const clientDrop = makeClient({
+      'agent.start': async params => { droppedId = params.run_id; queueMicrotask(() => clientDrop.close()); return undefined; },
+    });
+    activeDaemon = clientDrop;
+    await assert.rejects(
+      () => coordinator.dispatchAgentRun('owner', {
+        op_id: 'op-uncertain-missing', environment_id: 'env-unc', session_id: 'sess-unc',
+        backend: AgentBackend.codex, prompt: 'never reached daemon',
+      }),
+      err => err instanceof StudioError && err.code === 'dispatch-result-unknown',
+    );
+    assert.equal(coordinator.get('owner', droppedId).state, RunState.running);
+
+    const client3 = makeClient({
+      'agent.list': async () => ({ runs: [] }),
+      'agent.attach': async () => { throw new Error('run-not-found'); },
+    });
+    activeDaemon = client3;
+    await coordinator.reconcileEnvironment('env-unc', client3);
+    assert.equal(coordinator.get('owner', droppedId).state, RunState.failed);
+    assert.equal(coordinator.get('owner', droppedId).start_uncertain, undefined);
+    client3.close();
   });
 });
