@@ -314,12 +314,18 @@ type AgentAttachParams struct {
 	LastSeq uint64 `json:"last_seq"`
 }
 type AgentAttachResult struct {
-	RunID             string        `json:"run_id"`
-	State             WireRunStatus `json:"state"`
-	PendingApprovalID string        `json:"pending_approval_id,omitempty"`
-	LastSeq           uint64        `json:"last_seq"`
-	Truncated         bool          `json:"truncated"`
-	Events            []AgentEvent  `json:"events"`
+	RunID                    string        `json:"run_id"`
+	State                    WireRunStatus `json:"state"`
+	Model                    string        `json:"model,omitempty"`
+	ReasoningEffort          string        `json:"reasoning_effort,omitempty"`
+	UnappliedReasoningEffort string        `json:"unapplied_reasoning_effort,omitempty"`
+	NativeSessionID          string        `json:"native_session_id,omitempty"`
+	PendingApprovalID        string        `json:"pending_approval_id,omitempty"`
+	ExitCode                 *int          `json:"exit_code,omitempty"`
+	Error                    string        `json:"error,omitempty"`
+	LastSeq                  uint64        `json:"last_seq"`
+	Truncated                bool          `json:"truncated"`
+	Events                   []AgentEvent  `json:"events"`
 }
 
 // AgentInputParams delivers stdin input to a live managed run.

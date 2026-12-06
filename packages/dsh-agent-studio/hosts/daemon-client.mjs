@@ -22,7 +22,8 @@ export class DaemonClient {
     this.notificationListeners = new Map();
     this.closeListeners = new Set();
     this.lastSeqByRun = new Map();
-    this.reattachBuffers = new Map();
+    this.deliveredSeqByRun = new Map();
+    this.reattachState = new Map();
     this.closed = false;
 
     if (typeof onLine === 'function') {
@@ -208,60 +209,91 @@ export class DaemonClient {
     if (!ev || typeof ev !== 'object') return;
     if (typeof ev.run_id === 'string' && typeof ev.seq === 'number') {
       if (ev.seq > this.lastSeqOf(ev.run_id)) this.lastSeqByRun.set(ev.run_id, ev.seq);
+      const cur = this.deliveredSeqByRun.get(ev.run_id) ?? 0;
+      if (ev.seq > cur) this.deliveredSeqByRun.set(ev.run_id, ev.seq);
     }
     for (const listener of this.listeners) {
       try { listener(ev); } catch (err) { console.warn('daemon event listener error', err); }
     }
   }
 
-  /** Attach a run while buffering concurrent live notifications, then emit merged replay+live in ascending seq order (I11). */
-  async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached } = {}) {
-    let bufs = this.reattachBuffers.get(run_id);
-    if (!bufs) { bufs = new Set(); this.reattachBuffers.set(run_id, bufs); }
-    const liveBuf = [];
-    bufs.add(liveBuf);
-    const releaseBuf = () => {
-      bufs.delete(liveBuf);
-      if (bufs.size === 0 && this.reattachBuffers.get(run_id) === bufs) this.reattachBuffers.delete(run_id);
-    };
+  /** Attach a run while keeping each caller's history slice separate from the run's contiguous shared-subscriber stream (I11). */
+  async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached, onFlushed } = {}) {
+    const hasDelivered = this.deliveredSeqByRun.has(run_id);
+    const wireFromSeq = hasDelivered ? Math.min(fromSeq, this.deliveredSeqByRun.get(run_id)) : fromSeq;
+    let st = this.reattachState.get(run_id);
+    if (!st) {
+      st = {
+        active: 0, minFromSeq: wireFromSeq, succeededFromSeq: Infinity, maxLastSeq: 0,
+        truncated: false, bySeq: new Map(), noSeq: [], onAttachedHooks: [], onFlushedHooks: [],
+      };
+      this.reattachState.set(run_id, st);
+    }
+    st.active += 1;
+    if (wireFromSeq < st.minFromSeq) st.minFromSeq = wireFromSeq;
     let attached;
     try {
-      attached = await this.attachAgent(run_id, fromSeq);
+      attached = await this.call('agent.attach', { run_id, last_seq: wireFromSeq });
     } catch (err) {
-      releaseBuf();
+      st.active -= 1;
+      if (st.active === 0) this.#finishReattach(run_id, st);
       throw err;
     }
-    const bySeq = new Map();
-    const noSeq = [];
-    const collect = raw => {
-      if (!raw || typeof raw !== 'object') return;
+    if (attached?.truncated === true) st.truncated = true;
+    if (typeof attached?.last_seq === 'number' && attached.last_seq > st.maxLastSeq) st.maxLastSeq = attached.last_seq;
+    for (const raw of attached?.events ?? []) {
+      if (!raw || typeof raw !== 'object') continue;
       const ev = raw.run_id ? raw : { ...raw, run_id };
-      if (typeof ev.seq === 'number') {
-        if (ev.seq <= fromSeq) return;
-        if (!bySeq.has(ev.seq)) bySeq.set(ev.seq, ev);
-      } else {
-        noSeq.push(ev);
-      }
-    };
-    for (const ev of attached?.events ?? []) collect(ev);
-    for (const ev of liveBuf) collect(ev);
-    releaseBuf();
-    const ordered = [...[...bySeq.entries()].sort((a, b) => a[0] - b[0]).map(([, ev]) => ev), ...noSeq];
-    onAttached?.(attached, ordered);
-    for (const ev of ordered) this.#emitAgentEvent(ev);
+      if (typeof ev.seq === 'number') { if (!st.bySeq.has(ev.seq)) st.bySeq.set(ev.seq, ev); }
+      else st.noSeq.push(ev);
+    }
+    if (wireFromSeq < st.succeededFromSeq) st.succeededFromSeq = wireFromSeq;
+    if (onAttached) st.onAttachedHooks.push(ordered => onAttached(attached, ordered));
+    if (onFlushed) st.onFlushedHooks.push(() => onFlushed(attached));
+    st.active -= 1;
+    if (st.active === 0) this.#finishReattach(run_id, st);
+    if (wireFromSeq < fromSeq && Array.isArray(attached?.events)) {
+      return { ...attached, events: attached.events.filter(e => typeof e?.seq !== 'number' || e.seq > fromSeq) };
+    }
     return attached;
   }
 
-  /** Reattach every surviving run for an environment after reconnect, replaying seq > fromSeq in monotonic order (I11). */
-  async attachActiveRuns(env_id, { fromSeqByRun, onAttached } = {}) {
+  #finishReattach(run_id, st) {
+    if (this.reattachState.get(run_id) === st) this.reattachState.delete(run_id);
+    const hasDelivered = this.deliveredSeqByRun.has(run_id);
+    const requiredFromSeq = hasDelivered ? this.deliveredSeqByRun.get(run_id) : st.minFromSeq;
+    if (!Number.isFinite(st.succeededFromSeq) || (st.succeededFromSeq > requiredFromSeq && !st.truncated)) return;
+    let maxKnown = st.maxLastSeq;
+    for (const seq of st.bySeq.keys()) { if (seq > maxKnown) maxKnown = seq; }
+    const initCursor = maxKnown > 0 ? Math.min(st.succeededFromSeq, maxKnown) : 0;
+    const emitAfter = Math.max(hasDelivered ? this.deliveredSeqByRun.get(run_id) : 0, initCursor);
+    const ordered = [
+      ...[...st.bySeq.entries()].filter(([seq]) => seq > emitAfter).sort((a, b) => a[0] - b[0]).map(([, ev]) => ev),
+      ...st.noSeq,
+    ];
+    if (st.truncated) {
+      const seqs = ordered.map(e => e?.seq).filter(s => typeof s === 'number' && s > 0);
+      const base = seqs.length > 0 ? Math.min(...seqs) - 1 : st.maxLastSeq;
+      if (base > (this.deliveredSeqByRun.get(run_id) ?? 0)) this.deliveredSeqByRun.set(run_id, base);
+    }
+    if (maxKnown > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, maxKnown);
+    if (!this.deliveredSeqByRun.has(run_id)) this.deliveredSeqByRun.set(run_id, initCursor);
+    for (const hook of st.onAttachedHooks) hook(ordered);
+    for (const ev of ordered) this.#emitAgentEvent(ev);
+    for (const hook of st.onFlushedHooks) hook();
+  }
+
+  /** Reattach every surviving run for an environment after reconnect, preserving summary metadata & monotonic order (I11). */
+  async attachActiveRuns(env_id, { fromSeqByRun, onAttached, onFlushed } = {}) {
     const { runs = [] } = await this.listAgents(env_id);
     const replayed = [];
     for (const run of runs) {
       const fromSeq = fromSeqByRun?.get(run.run_id) ?? this.lastSeqOf(run.run_id);
       const attached = await this.attachAndReplay(run.run_id, fromSeq, {
-        onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered) : undefined,
+        onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
+        onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
       });
-      replayed.push(attached);
+      replayed.push({ ...attached, summary: run });
     }
     return replayed;
   }
@@ -282,9 +314,13 @@ export class DaemonClient {
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.method && msg.id === undefined) {
       if (msg.method === 'agent.event' && msg.params) {
-        const bufs = typeof msg.params.run_id === 'string' ? this.reattachBuffers.get(msg.params.run_id) : undefined;
-        if (bufs && bufs.size > 0) { for (const buf of bufs) buf.push(msg.params); }
-        else this.#emitAgentEvent(msg.params);
+        const st = typeof msg.params.run_id === 'string' ? this.reattachState.get(msg.params.run_id) : undefined;
+        if (st && st.active > 0) {
+          if (typeof msg.params.seq === 'number') { if (!st.bySeq.has(msg.params.seq)) st.bySeq.set(msg.params.seq, msg.params); }
+          else st.noSeq.push(msg.params);
+        } else if (typeof msg.params.run_id !== 'string' || typeof msg.params.seq !== 'number' || msg.params.seq > (this.deliveredSeqByRun.get(msg.params.run_id) ?? 0)) {
+          this.#emitAgentEvent(msg.params);
+        }
       }
       const handlers = this.notificationListeners.get(msg.method);
       if (handlers) {

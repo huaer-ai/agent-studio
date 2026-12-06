@@ -164,4 +164,82 @@ describe('DaemonClient attachActiveRuns reconnect replay forwarding (review #620
     );
     assert.equal(openFrames, 1);
   });
+
+  it('orders concurrent attachAndReplay(fromSeq=2) & attachAndReplay(fromSeq=1) so shared subscribers receive [delta(2), exited(3)] (#4815065861)', async () => {
+    const delivered = [];
+    let releaseFirst, releaseSecond;
+    const gateA = new Promise(resolve => { releaseFirst = resolve; });
+    const gateB = new Promise(resolve => { releaseSecond = resolve; });
+    const client = makeMockDaemonClient({
+      'agent.attach': async (params, push) => {
+        if (params.last_seq === 2) {
+          await gateA;
+          return {
+            run_id: params.run_id, state: RunState.completed, last_seq: 3, truncated: false,
+            events: [{ run_id: params.run_id, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } }],
+          };
+        }
+        push({ jsonrpc: '2.0', method: 'agent.event', params: { run_id: params.run_id, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } } });
+        await gateB;
+        return {
+          run_id: params.run_id, state: RunState.completed, last_seq: 3, truncated: false,
+          events: [
+            { run_id: params.run_id, seq: 2, kind: 'assistant_delta', data: { delta: 'must-come-before-exit' } },
+            { run_id: params.run_id, seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+          ],
+        };
+      },
+    });
+    client.client.onEvent(ev => delivered.push([ev.seq, ev.kind]));
+
+    // Start both concurrent attaches (seq=2 AND seq=1); let seq=2 finish FIRST while seq=1 is still in flight!
+    const pA = client.client.attachAndReplay('run-conc-att', 2);
+    const pB = client.client.attachAndReplay('run-conc-att', 1);
+    await new Promise(r => setImmediate(r));
+    releaseFirst();
+    const resA = await pA;
+    assert.deepEqual(resA.events.map(e => e.seq), [3], 'caller A receives its own replay slice immediately');
+    assert.deepEqual(delivered, [], 'shared subscribers MUST wait for overlapping lower-seq attach B before flushing exited(3)');
+
+    releaseSecond();
+    const resB = await pB;
+    assert.deepEqual(resB.events.map(e => e.seq), [2, 3]);
+    assert.deepEqual(delivered, [[2, 'assistant_delta'], [3, 'exited']], 'shared subscribers MUST receive [2, 3] in strict order');
+    client.client.close();
+  });
+
+  it('keeps shared-subscriber contiguous cursor separate from caller history slices (widens wire attach & avoids re-delivery) (#4815065861)', async () => {
+    const delivered = [];
+    const wireFromSeqs = [];
+    const allEvents = [
+      { run_id: 'run-cur', seq: 1, kind: 'started', data: { model: 'm1' } },
+      { run_id: 'run-cur', seq: 2, kind: 'assistant_delta', data: { delta: 'hi' } },
+      { run_id: 'run-cur', seq: 3, kind: 'exited', data: { exit_code: 0, state: RunState.completed } },
+    ];
+    const client = makeMockDaemonClient({
+      'agent.attach': async params => {
+        wireFromSeqs.push(params.last_seq);
+        return {
+          run_id: params.run_id, state: RunState.completed, last_seq: 3, truncated: false,
+          events: allEvents.filter(e => e.seq > params.last_seq),
+        };
+      },
+    });
+    client.client.onEvent(ev => delivered.push([ev.seq, ev.kind]));
+    client.pushNotification('agent.event', allEvents[0]);
+    assert.deepEqual(delivered, [[1, 'started']]);
+
+    // Caller asks for history after seq=2, while shared subscribers are only at seq=1:
+    // wire must widen to seq=1 so shared subscribers get [2, 3], while caller still gets only [3]!
+    const resHigh = await client.client.attachAndReplay('run-cur', 2);
+    assert.deepEqual(wireFromSeqs, [1]);
+    assert.deepEqual(resHigh.events.map(e => e.seq), [3]);
+    assert.deepEqual(delivered, [[1, 'started'], [2, 'assistant_delta'], [3, 'exited']]);
+
+    // Later caller asks for full history from seq=0: caller gets [1, 2, 3], shared subscribers get ZERO duplicates!
+    const resHist = await client.client.attachAndReplay('run-cur', 0);
+    assert.deepEqual(resHist.events.map(e => e.seq), [1, 2, 3]);
+    assert.deepEqual(delivered, [[1, 'started'], [2, 'assistant_delta'], [3, 'exited']]);
+    client.client.close();
+  });
 });

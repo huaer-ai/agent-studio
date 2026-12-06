@@ -305,3 +305,81 @@ func TestRunnerRoutesSelectedProviderAndStripsRoutePrefix(t *testing.T) {
 		t.Fatalf("expected unknown model provider route to fail closed")
 	}
 }
+
+func TestApproveFailsCleanlyWhenBackendClosedStdinAndTruncatedAttachPreservesNativeSessionID(t *testing.T) {
+	sup := NewSupervisor()
+
+	// 1. Finding 2 (#4815065863): backend emits approval_request, closes stdin, and stays alive.
+	// Approve MUST fail, keep pending_approval_id, NOT cache decision, and emit ZERO approval_resolved!
+	closedStdinScript := `exec 0<&-
+echo '{"type":"approval_request","approval_id":"appr-closed"}'
+sleep 10`
+	if _, err := sup.Start(proto.AgentStartParams{
+		RunID: "run-ap-fail", EnvID: "ws-ap-fail", Backend: proto.BackendClaudeCode,
+		Workdir: t.TempDir(), Argv: []string{"sh", "-c", closedStdinScript},
+	}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _, _ = sup.Cancel(proto.AgentCancelParams{RunID: "run-ap-fail", Force: true}) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		list := sup.List("ws-ap-fail")
+		if len(list.Runs) == 1 && list.Runs[0].PendingApprovalID == "appr-closed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := sup.Approve(proto.AgentApproveParams{RunID: "run-ap-fail", ApprovalID: "appr-closed", Decision: "deny"}); err == nil {
+		t.Fatal("expected Approve to fail when backend closed stdin")
+	}
+	if _, err := sup.Approve(proto.AgentApproveParams{RunID: "run-ap-fail", ApprovalID: "appr-closed", Decision: "deny"}); err == nil {
+		t.Fatal("expected second Approve attempt to also fail without caching failed write")
+	}
+	att, unsub, err := sup.Attach("run-ap-fail", 0, nil)
+	if err != nil {
+		t.Fatalf("Attach failed: %v", err)
+	}
+	if unsub != nil {
+		unsub()
+	}
+	if att.PendingApprovalID != "appr-closed" {
+		t.Fatalf("failed Approve must keep pending_approval_id=appr-closed, got %q", att.PendingApprovalID)
+	}
+	for _, ev := range att.Events {
+		if ev.Kind == "approval_resolved" {
+			t.Fatalf("failed Approve must NOT emit approval_resolved, got %+v", ev)
+		}
+	}
+
+	// 2. Finding 3 (#4815065870): native_session evicted by 2200 stdout lines -> truncated Attach preserves NativeSessionID!
+	truncScript := `echo '{"type":"system","session_id":"native-42"}'
+i=0
+while [ "$i" -lt 2200 ]; do
+  echo "line-$i"
+  i=$((i + 1))
+done`
+	if _, err := sup.Start(proto.AgentStartParams{
+		RunID: "run-trunc-ns", EnvID: "ws-trunc-ns", Backend: proto.BackendClaudeCode,
+		Workdir: t.TempDir(), Argv: []string{"sh", "-c", truncScript},
+	}); err != nil {
+		t.Fatalf("Start trunc run failed: %v", err)
+	}
+	done := waitForState(t, sup, "run-trunc-ns", proto.RunStatusAt(1))
+	if done.NativeSessionID != "native-42" {
+		t.Fatalf("expected List summary NativeSessionID=native-42, got %+v", done)
+	}
+	tAtt, tUnsub, err := sup.Attach("run-trunc-ns", 0, nil)
+	if err != nil {
+		t.Fatalf("Attach trunc run failed: %v", err)
+	}
+	if tUnsub != nil {
+		tUnsub()
+	}
+	if !tAtt.Truncated {
+		t.Fatalf("expected truncated=true after 2200 lines, got %+v", tAtt)
+	}
+	if tAtt.NativeSessionID != "native-42" {
+		t.Fatalf("truncated Attach must preserve NativeSessionID=native-42, got %+v", tAtt)
+	}
+}

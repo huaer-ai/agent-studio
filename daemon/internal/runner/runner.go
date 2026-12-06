@@ -356,18 +356,17 @@ func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.Agent
 	if subFn != nil && !fromAborted {
 		unsub = run.buf.Subscribe(subFn)
 	}
-	events, currentLast, truncated := run.buf.Replay(lastSeq)
 	run.mu.Lock()
-	status := run.status
-	pendingApproval := run.pendingApprovalID
+	events, currentLast, truncated := run.buf.Replay(lastSeq)
+	summary := run.summaryLocked()
 	run.mu.Unlock()
 	return proto.AgentAttachResult{
-		RunID:             runID,
-		State:             status,
-		PendingApprovalID: pendingApproval,
-		LastSeq:           currentLast,
-		Truncated:         truncated,
-		Events:            events,
+		RunID: runID, State: summary.State,
+		Model: summary.Model, ReasoningEffort: summary.ReasoningEffort,
+		UnappliedReasoningEffort: summary.UnappliedReasoningEffort,
+		NativeSessionID: summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
+		ExitCode: summary.ExitCode, Error: summary.Error,
+		LastSeq: currentLast, Truncated: truncated, Events: events,
 	}, unsub, nil
 }
 
@@ -412,35 +411,30 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		return proto.AgentApproveResult{}, errors.New("run-not-found")
 	}
 	run.mu.Lock()
-	prev := run.approvals[p.ApprovalID]
-	if prev == "allow" || prev == "deny" {
+	if prev := run.approvals[p.ApprovalID]; prev == "allow" || prev == "deny" {
 		run.mu.Unlock()
-		return proto.AgentApproveResult{
-			RunID:      p.RunID,
-			ApprovalID: p.ApprovalID,
-			Decision:   prev,
-			Applied:    false,
-		}, nil
+		return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: prev, Applied: false}, nil
+	}
+	if run.status.IsTerminal() {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, errors.New("run-already-exited")
+	}
+	if run.stdinClosed || run.stdin == nil {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, errors.New("stdin-closed")
+	}
+	payload := formatApprovalPayload(run.backend, p)
+	if _, err := run.stdin.Write(append(payload, '\n')); err != nil {
+		run.stdinClosed = true
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", err)
 	}
 	run.approvals[p.ApprovalID] = p.Decision
 	if run.pendingApprovalID == p.ApprovalID {
 		run.pendingApprovalID = ""
 	}
-	payload := formatApprovalPayload(run.backend, p)
-	if !run.status.IsTerminal() {
-		_, _ = run.stdin.Write(append(payload, '\n'))
-	}
+	ev, subs := run.buf.AppendOnly("approval_resolved", map[string]any{"approval_id": p.ApprovalID, "decision": p.Decision, "reason": p.Reason})
 	run.mu.Unlock()
-
-	run.buf.Append("approval_resolved", map[string]any{
-		"approval_id": p.ApprovalID,
-		"decision":    p.Decision,
-		"reason":      p.Reason,
-	})
-	return proto.AgentApproveResult{
-		RunID:      p.RunID,
-		ApprovalID: p.ApprovalID,
-		Decision:   p.Decision,
-		Applied:    true,
-	}, nil
+	ringbuf.Notify(ev, subs)
+	return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: p.Decision, Applied: true}, nil
 }
