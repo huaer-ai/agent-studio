@@ -220,21 +220,24 @@ function validateDaemonTokensFile(tokenPath) {
 }
 
 /**
- * Verify every non-removed reverse-WS host has a valid token hash in authoritative SQLite
- * (`hosts.tools_json.daemon_token_hash`) or legacy `daemon-tokens.json` (#4817645095).
+ * Verify every non-removed reverse-WS host matches the 4-state token contract (#4817645095, #4817705862):
+ * 1) valid 64-hex tools.daemon_token_hash -> valid
+ * 2) explicit tools.daemon_token_hash === null (revoked) -> valid (persisted revoked state; restore keeps old token invalid)
+ * 3) valid tools object omitting daemon_token_hash (legacy) -> requires valid entry in daemon-tokens.json
+ * 4) corrupt/non-object tools_json or invalid non-null daemon_token_hash -> backup-corrupt
  */
 function validateReverseHostTokens(db,tokenMap) {
   const hasHosts=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosts'").get();
   if(!hasHosts) return;
   const missing=[];
   for(const row of db.prepare("SELECT host_id, transport, tools_json FROM hosts WHERE state != 'removed'").all()) {
-    let tools={};
-    try {tools=JSON.parse(row.tools_json ?? '{}') ?? {};}
+    let tools;
+    try {tools=JSON.parse(row.tools_json ?? '{}');}
     catch(error) {fail('backup-corrupt',`host ${row.host_id} has invalid tools_json: ${error.message}`);}
+    if(!tools || typeof tools!=='object' || Array.isArray(tools)) fail('backup-corrupt',`host ${row.host_id} has non-object tools_json`);
     if(row.transport!=='daemon' && tools.reverse_ws!==true) continue;
     if(Object.hasOwn(tools,'daemon_token_hash')) {
-      if(typeof tools.daemon_token_hash==='string' && TOKEN_HASH_RE.test(tools.daemon_token_hash)) continue;
-      if(tools.daemon_token_hash===null) fail('backup-corrupt',`reverse-ws host ${row.host_id} has a revoked token in tools_json`);
+      if(tools.daemon_token_hash===null || (typeof tools.daemon_token_hash==='string' && TOKEN_HASH_RE.test(tools.daemon_token_hash))) continue;
       fail('backup-corrupt',`host ${row.host_id} has an invalid daemon_token_hash in tools_json`);
     }
     if(!tokenMap || !tokenMap.has(row.host_id)) missing.push(row.host_id);

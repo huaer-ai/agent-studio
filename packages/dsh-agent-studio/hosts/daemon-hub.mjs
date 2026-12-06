@@ -25,30 +25,15 @@ function safeEqualHex(a, b) {
 function encodeServerFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
   let hdr;
-  if (len < 126) {
-    hdr = Buffer.allocUnsafe(2);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = len;
-  } else if (len < 65536) {
-    hdr = Buffer.allocUnsafe(4);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = 126;
-    hdr.writeUInt16BE(len, 2);
-  } else {
-    hdr = Buffer.allocUnsafe(10);
-    hdr[0] = 0x80 | opcode;
-    hdr[1] = 127;
-    hdr.writeBigUInt64BE(BigInt(len), 2);
-  }
+  if (len < 126) { hdr = Buffer.allocUnsafe(2); hdr[0] = 0x80 | opcode; hdr[1] = len; }
+  else if (len < 65536) { hdr = Buffer.allocUnsafe(4); hdr[0] = 0x80 | opcode; hdr[1] = 126; hdr.writeUInt16BE(len, 2); }
+  else { hdr = Buffer.allocUnsafe(10); hdr[0] = 0x80 | opcode; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2); }
   return Buffer.concat([hdr, payloadBuf]);
 }
 
 function rejectUpgrade(socket, status, reason) {
-  try {
-    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  } catch (err) {
-    console.warn('daemon-hub: reject write failed:', err?.message ?? err);
-  }
+  try { socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); }
+  catch (err) { console.warn('daemon-hub: reject write failed:', err?.message ?? err); }
   socket.destroy();
 }
 
@@ -269,25 +254,34 @@ export class DaemonHub {
   }
 
   #loadTokens() {
-    const map = new Map();
+    const jsonMap = new Map();
     if (existsSync(this.tokenFile)) {
       try {
         const parsed = JSON.parse(readFileSync(this.tokenFile, 'utf8'));
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) map.set(k, v);
+          for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) jsonMap.set(k, v);
         }
       } catch (err) { this.logger?.warn?.('agent-studio: failed reading daemon-tokens.json: %s', err?.message ?? String(err)); }
     }
-    // Reconcile against SQLite hosts.tools_json.daemon_token_hash (authoritative commit point with hosts/host_profiles, #4817595153, #4817645089).
-    if (this.store?.db) {
-      try {
-        for (const row of this.store.db.prepare('SELECT host_id, tools_json FROM hosts WHERE state!=?').all(HostState.removed)) {
-          const tools = JSON.parse(row.tools_json ?? '{}');
-          if (!tools || typeof tools !== 'object' || !Object.hasOwn(tools, 'daemon_token_hash')) continue;
-          if (typeof tools.daemon_token_hash === 'string' && /^[a-f0-9]{64}$/.test(tools.daemon_token_hash)) map.set(row.host_id, tools.daemon_token_hash);
-          else if (tools.daemon_token_hash === null) map.delete(row.host_id);
-        }
-      } catch (err) { this.logger?.warn?.('agent-studio: failed reconciling daemon tokens from store: %s', err?.message ?? String(err)); }
+    if (!this.store?.db) return jsonMap;
+    // 4-state authoritative SQLite load (#4817595153, #4817645089, #4817705860):
+    // unreadable DB -> fail-closed empty map; per-row corrupt tools_json / invalid daemon_token_hash -> reject that host only;
+    // explicit null -> revoked; valid 64-hex -> authoritative hash; valid tools object omitting key -> legacy jsonMap fallback.
+    let rows;
+    try { rows = this.store.db.prepare('SELECT host_id, tools_json FROM hosts WHERE state!=?').all(HostState.removed); }
+    catch (err) { this.logger?.warn?.('agent-studio: failed querying authoritative host tokens (fail-closed): %s', err?.message ?? String(err)); return new Map(); }
+    const map = new Map();
+    for (const row of rows) {
+      let tools;
+      try { tools = JSON.parse(row.tools_json ?? '{}'); }
+      catch (err) { this.logger?.warn?.('agent-studio: ignoring host %s with corrupt tools_json: %s', row.host_id, err?.message ?? String(err)); continue; }
+      if (!tools || typeof tools !== 'object' || Array.isArray(tools)) continue;
+      if (Object.hasOwn(tools, 'daemon_token_hash')) {
+        if (typeof tools.daemon_token_hash === 'string' && /^[a-f0-9]{64}$/.test(tools.daemon_token_hash)) map.set(row.host_id, tools.daemon_token_hash);
+        else if (tools.daemon_token_hash !== null) this.logger?.warn?.('agent-studio: ignoring host %s with invalid daemon_token_hash', row.host_id);
+        continue;
+      }
+      if (jsonMap.has(row.host_id)) map.set(row.host_id, jsonMap.get(row.host_id));
     }
     return map;
   }
