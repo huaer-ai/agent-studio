@@ -14,9 +14,10 @@
 //    read (`fs-conflict`); the file's mode, its line ending style (CRLF) and its byte order mark are kept;
 //  - creating never replaces: a name that exists is `fs-conflict`.
 // It uses only node: built-ins and prints nothing but the one result line.
-import {closeSync,constants,fchmodSync,fsyncSync,lstatSync,mkdirSync,openSync,readdirSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
-import {dirname,join,posix,sep} from 'node:path';
+import {closeSync,constants,fchmodSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
+import {basename,dirname,join,posix,sep} from 'node:path';
 import {createHash,randomBytes} from 'node:crypto';
+import {createServer} from 'node:net';
 
 const spec=(()=>{try {return JSON.parse(process.argv[1]);} catch {return undefined;}})();
 
@@ -74,52 +75,134 @@ function versionOf(path) {
   return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
 }
 
-const LOCK_STALE_MS=30000,LOCK_DEAD_GRACE_MS=2000,LOCK_WAIT_MS=15000;
-const waitCell=new Int32Array(new SharedArrayBuffer(4));
-const sleepSync=ms=>{Atomics.wait(waitCell,0,0,ms);};
+const envMs=(name,fallback)=>{const n=Number(process.env[name]);return Number.isFinite(n) && n>0?n:fallback;};
+const LOCK_WAIT_MS=envMs('AGENT_STUDIO_FSOPS_LOCK_WAIT_MS',45000),CORRUPT_GRACE_MS=envMs('AGENT_STUDIO_FSOPS_CORRUPT_GRACE_MS',5000);
+const FORCE_FILE_LOCK=process.env.AGENT_STUDIO_FSOPS_LOCK_MODE==='file';
+const UDS_FALLBACK_CODES=new Set(['EPERM','EACCES','ENOTSUP','EAFNOSUPPORT','EINVAL']);
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const targetLockKey=realTarget=>{const s=statSync(dirname(realTarget),{bigint:true});return createHash('sha256').update(`${s.dev}:${s.ino}:${basename(realTarget)}`).digest('hex');};
 
-function lockFilePath(realTarget) {
-  const hash=createHash('sha256').update(realTarget).digest('hex').slice(0,24);
-  return join(dirname(realTarget),`.as-lock-${hash}.lock`);
-}
-
-function isLockStale(lockPath) {
-  let info;
-  try {info=lstatSync(lockPath);} catch(err) {void err;return false;}
-  const age=Date.now()-info.mtimeMs;
-  if(age>LOCK_STALE_MS) return true;
-  if(age<LOCK_DEAD_GRACE_MS) return false;
+function processStartInfo(pid) {
+  if(process.platform!=='linux') return null;
   try {
-    const pid=Number(readBytes(lockPath,0,64).toString('utf8').trim());
-    if(Number.isInteger(pid) && pid>1) {
-      try {process.kill(pid,0);return false;}
-      catch(err) {return err?.code==='ESRCH';}
-    }
-  } catch(err) {void err;}
-  return false;
+    const text=readFileSync(`/proc/${pid}/stat`,'utf8'),end=text.lastIndexOf(')');
+    if(end<0) return null;
+    const fields=text.slice(end+2).split(' ');
+    return {state:fields[0] ?? '',startTime:fields[19] ?? null};
+  } catch(err) {return err?.code==='ENOENT'?{missing:true}:null;}
 }
-
-function withTargetLock(realTarget,work) {
-  const lockPath=lockFilePath(realTarget);
-  const deadline=Date.now()+LOCK_WAIT_MS;
-  let acquired=false;
-  while(!acquired) {
-    let fd;
+function isHolderDead(meta) {
+  if(!meta || typeof meta!=='object' || !Number.isInteger(meta.pid) || meta.pid<=0) return false;
+  try {process.kill(meta.pid,0);} catch(err) {return err?.code==='ESRCH';}
+  const info=processStartInfo(meta.pid);
+  if(!info) return false;
+  if(info.missing) {try {process.kill(meta.pid,0);return false;} catch(err) {return err?.code==='ESRCH';}}
+  if(info.state==='Z' || info.state==='X') return true;
+  return typeof meta.startTime==='string' && meta.startTime!=='' && Boolean(info.startTime) && info.startTime!==meta.startTime;
+}
+function readLockFile(lockPath) {
+  let fd;
+  try {
+    fd=openSync(lockPath,constants.O_RDONLY|(constants.O_NOFOLLOW ?? 0));
+    const st=fstatSync(fd,{bigint:true}),buf=Buffer.alloc(512),n=readSync(fd,buf,0,buf.length,0),mtimeMs=Number(st.mtimeNs/1000000n);
     try {
-      fd=openSync(lockPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
-      writeSync(fd,`${process.pid}\n`);
-      closeSync(fd);fd=undefined;
-      acquired=true;
-    } catch(error) {
-      if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
-      if(error?.code!=='EEXIST') throw failed(error,'cannot lock the file');
-      if(isLockStale(lockPath)) {try {unlinkSync(lockPath);} catch(err) {void err;} continue;}
-      if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
-      sleepSync(5);
+      const meta=JSON.parse(buf.subarray(0,n).toString('utf8'));
+      if(meta && typeof meta==='object' && typeof meta.token==='string' && /^[0-9a-f]{16,64}$/.test(meta.token) && Number.isInteger(meta.pid) && meta.pid>0) return {ino:st.ino,mtimeMs,meta,corrupt:false};
+    } catch(err) {void err;}
+    return {ino:st.ino,mtimeMs,meta:null,corrupt:true};
+  } catch(err) {void err;return null;}
+  finally {if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}}
+}
+function createClaimFile(dir,prefix) {
+  const token=randomBytes(16).toString('hex'),start=processStartInfo(process.pid),claimPath=join(dir,`${prefix}.claim-${token}`);
+  const payload=JSON.stringify({token,pid:process.pid,startTime:start && !start.missing?start.startTime:null})+'\n';
+  let fd;
+  try {
+    fd=openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
+    writeSync(fd,payload);
+    const ino=fstatSync(fd,{bigint:true}).ino;
+    closeSync(fd);fd=undefined;
+    return {claimPath,token,ino};
+  } catch(error) {
+    if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
+    try {unlinkSync(claimPath);} catch(err) {void err;}
+    throw error;
+  }
+}
+function unlinkIfSameIno(path,expectedIno,expectedToken) {
+  const cur=readLockFile(path);
+  if(!cur || cur.ino!==expectedIno || (expectedToken!==undefined && cur.meta?.token!==expectedToken)) return false;
+  try {unlinkSync(path);return true;} catch(err) {void err;return false;}
+}
+const isReclaimable=obs=>Boolean(obs && (obs.corrupt?(Date.now()-obs.mtimeMs)>=CORRUPT_GRACE_MS:isHolderDead(obs.meta)));
+function tryReclaimLock(lockPath,obs,depth=0) {
+  if(!isReclaimable(obs) || depth>2) return false;
+  const guardPath=`${lockPath}.r-${obs.corrupt?`c-${obs.ino.toString(16)}`:obs.meta.token}`;
+  let claim,guardOwned=false;
+  try {claim=createClaimFile(dirname(lockPath),`.as-r${depth}`);} catch(err) {void err;return false;}
+  try {
+    try {linkSync(claim.claimPath,guardPath);guardOwned=true;}
+    catch(err) {
+      if(err?.code==='EEXIST') {const g=readLockFile(guardPath);if(isReclaimable(g)) tryReclaimLock(guardPath,g,depth+1);}
+      return false;
+    }
+    const cur=readLockFile(lockPath);
+    if(!cur || cur.ino!==obs.ino || (obs.corrupt?!cur.corrupt:cur.meta?.token!==obs.meta.token) || !isReclaimable(cur)) return false;
+    try {unlinkSync(lockPath);return true;} catch(err) {void err;return false;}
+  } finally {
+    try {unlinkSync(claim.claimPath);} catch(err) {void err;}
+    if(guardOwned) unlinkIfSameIno(guardPath,claim.ino,claim.token);
+  }
+}
+async function withFileLock(realTarget,key,deadline,work) {
+  const dir=dirname(realTarget),lockPath=join(dir,`.as-lock-${key.slice(0,24)}.lock`);
+  let claim,acquired=false;
+  try {claim=createClaimFile(dir,`.as-lock-${key.slice(0,12)}`);} catch(error) {throw failed(error,'cannot lock the file');}
+  try {
+    while(!acquired) {
+      try {linkSync(claim.claimPath,lockPath);acquired=true;}
+      catch(error) {
+        if(error?.code!=='EEXIST') throw failed(error,'cannot lock the file');
+        const obs=readLockFile(lockPath);
+        if(obs && tryReclaimLock(lockPath,obs,0)) continue;
+        if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
+        await sleep(5+Math.floor(Math.random()*5));
+      }
+    }
+  } finally {try {unlinkSync(claim.claimPath);} catch(err) {void err;}}
+  try {return work();} finally {unlinkIfSameIno(lockPath,claim.ino,claim.token);}
+}
+function tryListenUds(sockName) {
+  return new Promise((resolve,reject)=>{
+    const server=createServer(),onError=err=>{server.removeListener('listening',onListening);reject(err);};
+    const onListening=()=>{server.removeListener('error',onError);server.on('error',err=>{void err;});resolve(server);};
+    server.once('error',onError);server.once('listening',onListening);server.listen(sockName);
+  });
+}
+async function withUdsLock(key,deadline,work) {
+  const sockName=`\0agent-studio-fsops-lock:${key}`;
+  let server;
+  while(!server) {
+    try {server=await tryListenUds(sockName);}
+    catch(error) {
+      if(error?.code==='EADDRINUSE') {
+        if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
+        await sleep(5+Math.floor(Math.random()*5));continue;
+      }
+      if(UDS_FALLBACK_CODES.has(error?.code)) return {fallback:true};
+      throw failed(error,'cannot lock the file');
     }
   }
-  try {return work();}
-  finally {try {unlinkSync(lockPath);} catch(err) {void err;}}
+  try {return {fallback:false,value:work()};}
+  finally {await new Promise(resolve=>{try {server.close(()=>resolve());} catch(err) {void err;resolve();}});}
+}
+async function withTargetLock(realTarget,work) {
+  const key=targetLockKey(realTarget),deadline=Date.now()+LOCK_WAIT_MS;
+  if(process.platform==='linux' && !FORCE_FILE_LOCK) {
+    const res=await withUdsLock(key,deadline,work);
+    if(!res.fallback) return res.value;
+  }
+  return withFileLock(realTarget,key,deadline,work);
 }
 
 function resolveWriteTarget(found) {
@@ -280,11 +363,11 @@ const OPERATIONS={
   },
 
   /** Replace a file with the document on stdin (see the header), or create it. */
-  write() {
+  async write() {
     const found=entry(spec.path);
     for(let attempt=0;attempt<3;attempt++) {
       const initial=resolveWriteTarget(found);
-      const outcome=withTargetLock(initial.target,()=>{
+      const outcome=await withTargetLock(initial.target,()=>{
         const current=resolveWriteTarget(found);
         if(current.target!==initial.target) return {retry:true};
         return {retry:false,value:performLockedWrite(found,current)};
@@ -339,7 +422,7 @@ async function main() {
     }
     input=Buffer.concat(chunks);
   }
-  try {finish({ok:true,value:OPERATIONS[spec.op]()});}
+  try {finish({ok:true,value:await OPERATIONS[spec.op]()});}
   catch(error) {
     const refusal=error instanceof Refusal?error:failed(error,'the operation failed');
     finish({ok:false,code:refusal.code,message:refusal.message},1);
