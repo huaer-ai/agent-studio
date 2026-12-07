@@ -74,6 +74,7 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 		buf: ringbuf.New(p.RunID, 2048), setupCancel: setupCancel,
 	}
 	s.mu.Lock()
+	s.pruneTerminalLocked(time.Now())
 	if s.starting == nil {
 		s.starting = make(map[string]*startingRun)
 	}
@@ -87,11 +88,17 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 		setupCancel()
 		return nil, errors.New("run-already-exists")
 	}
+	if _, archived := s.terminalRuns[p.RunID]; archived {
+		s.mu.Unlock()
+		setupCancel()
+		return nil, errors.New("run-already-exists")
+	}
 	if _, aborted := s.abortedRuns[p.RunID]; aborted {
 		s.mu.Unlock()
 		setupCancel()
 		return nil, errors.New("run-already-exists")
 	}
+	delete(s.evictedRuns, p.RunID)
 	s.starting[p.RunID] = sr
 	s.mu.Unlock()
 	return &StartReservation{
@@ -125,6 +132,7 @@ func (s *Supervisor) storeAbortedLocked(runID string, run *ManagedProcess) {
 			evict := s.abortedOrder[0]
 			s.abortedOrder = s.abortedOrder[1:]
 			delete(s.abortedRuns, evict)
+			s.recordEvictedLocked(evict)
 		}
 		s.abortedOrder = append(s.abortedOrder, runID)
 	}
@@ -151,7 +159,10 @@ func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg s
 	}
 	finalStatus := run.status
 	ev, subs := run.buf.AppendOnly("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
-	return func() { ringbuf.Notify(ev, subs) }
+	return func() {
+		s.archiveTerminalRun(run)
+		ringbuf.Notify(ev, subs)
+	}
 }
 
 func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason error) {
@@ -207,11 +218,12 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 // Cancel stops a running or still-starting process cleanly without spawning canceled startups.
 func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
 	s.mu.Lock()
-	run := s.runs[p.RunID]
+	run, _, evicted := s.lookupRunLocked(p.RunID)
 	if run == nil {
-		run = s.abortedRuns[p.RunID]
-	}
-	if run == nil {
+		if evicted {
+			s.mu.Unlock()
+			return proto.AgentCancelResult{}, ErrRunReplayExpired
+		}
 		if sr := s.starting[p.RunID]; sr != nil {
 			sr.canceled = true
 			setupCancel := sr.setupCancel
@@ -246,11 +258,13 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
 }
 
-// List returns summaries of managed AgentRuns (including accepted runs currently preparing), optionally filtered by envID.
+// List returns summaries of active runs, preparing runs, and bounded recent terminal runs
+// (aborted startups remain replay-only and excluded from List).
 func (s *Supervisor) List(envID string) proto.AgentListResult {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]proto.AgentRunSummary, 0, len(s.runs)+len(s.starting))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneTerminalLocked(time.Now())
+	out := make([]proto.AgentRunSummary, 0, len(s.runs)+len(s.starting)+len(s.terminalRuns))
 	for _, run := range s.runs {
 		run.mu.Lock()
 		if envID == "" || run.envID == envID {
@@ -262,6 +276,17 @@ func (s *Supervisor) List(envID string) proto.AgentListResult {
 		if !sr.canceled && (envID == "" || sr.envID == envID) {
 			out = append(out, sr.summary())
 		}
+	}
+	for _, id := range s.terminalOrder {
+		entry := s.terminalRuns[id]
+		if entry == nil || entry.run == nil {
+			continue
+		}
+		entry.run.mu.Lock()
+		if envID == "" || entry.run.envID == envID {
+			out = append(out, entry.run.summaryLocked())
+		}
+		entry.run.mu.Unlock()
 	}
 	return proto.AgentListResult{Runs: out}
 }

@@ -228,7 +228,7 @@
     "fs.readRange": { "description": "Read a byte window [offset, offset+length) as base64." },
     "fs.list": { "description": "List direct entries of a directory Target." },
     "fs.write": { "description": "Atomically write text with optional CAS WriteIntent (createIfAbsent / replaceIfVersion)." },
-    "fs.writeBytes": { "description": "Atomically write base64 bytes with optional overwrite or expectedMtimeMs CAS check." },
+    "fs.writeBytes": { "description": "Atomically write base64 bytes under per-path serialization with optional overwrite, expectedVersion, or exact expectedMtimeMs CAS check." },
     "fs.edit": { "description": "Atomic string replacement edit with optional expectedVersion CAS." },
     "fs.delete": { "description": "Delete a file with optional expectedVersion CAS." },
     "fs.move": { "description": "Move a file with CAS guards on source and destination." },
@@ -242,9 +242,12 @@
     "fs.uploadAbort": { "description": "Abort and delete temp file of an active upload." },
     "host.browse": { "description": "List subdirectories of a host path for workspace browsing." },
     "host.resources": { "description": "Probe host CPU cores, 1m load, memory, and free disk space." },
-    "exec.start": { "description": "Spawn a host or sandbox subprocess streaming stdout/stderr/exit via exec.event." },
-    "exec.stdin": { "description": "Write base64 stdin (and optional EOF) to a running exec subprocess." },
+    "exec.start": { "description": "Spawn a host or sandbox subprocess (or real Linux PTY when pty=true) streaming stdout/stderr/exit via exec.event." },
+    "exec.stdin": { "description": "Write base64 stdin (and optional EOF) to a running exec subprocess or PTY." },
     "exec.kill": { "description": "Terminate a running exec process group (SIGTERM -> SIGKILL)." },
+    "exec.resize": { "description": "Resize a running PTY terminal window via TIOCSWINSZ (delivers SIGWINCH); returns capability error for non-PTY processes." },
+    "exec.signal": { "description": "Send a POSIX signal to a PTY's foreground process group via TIOCGPGRP; returns capability error when unsupported." },
+    "exec.foreground": { "description": "Inspect a PTY's current foreground process group PID and command name." },
     "exec.which": { "description": "Resolve an executable on the host PATH." }
   }
 }

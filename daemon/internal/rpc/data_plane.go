@@ -164,11 +164,12 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 			DataB64         string        `json:"data_b64"`
 			Overwrite       bool          `json:"overwrite"`
 			ExpectedMtimeMs *float64      `json:"expectedMtimeMs"`
+			ExpectedVersion string        `json:"expectedVersion"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		info, err := hostfs.WriteBytesBase64(p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs)
+		info, err := hostfs.WriteBytesBase64(p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs, p.ExpectedVersion)
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -352,59 +353,7 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 	case "host.resources":
 		return true, hostfs.Resources(), nil
 
-	case "exec.start":
-		var p hostexec.StartParams
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		pid, err := s.execManager().Start(p, emitExec)
-		if err != nil {
-			return true, nil, internalErr(err)
-		}
-		return true, map[string]any{"pid": pid}, nil
-
-	case "exec.stdin":
-		var p struct {
-			ID      string `json:"id"`
-			DataB64 string `json:"data_b64"`
-			EOF     bool   `json:"eof"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		if err := s.execManager().WriteStdin(p.ID, p.DataB64, p.EOF); err != nil {
-			return true, nil, internalErr(err)
-		}
-		return true, map[string]any{"ok": true}, nil
-
-	case "exec.kill":
-		var p struct {
-			ID      string `json:"id"`
-			GraceMs int    `json:"grace_ms"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		if err := s.execManager().Kill(p.ID, p.GraceMs); err != nil {
-			return true, nil, internalErr(err)
-		}
-		return true, map[string]any{"ok": true}, nil
-
-	case "exec.which":
-		var p struct {
-			Command string             `json:"command"`
-			Env     map[string]*string `json:"env"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		found, err := hostexec.Which(p.Command, p.Env)
-		if err != nil {
-			return true, map[string]any{"path": nil}, nil
-		}
-		return true, map[string]any{"path": found}, nil
-
 	default:
-		return false, nil, nil
+		return s.dispatchExecPlane(req, emitExec)
 	}
 }

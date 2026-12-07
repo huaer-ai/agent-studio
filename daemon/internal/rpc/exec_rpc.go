@@ -1,0 +1,106 @@
+package rpc
+
+import (
+	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+func (s *Server) dispatchExecPlane(req proto.Request, emitExec func(hostexec.Event)) (bool, any, *proto.RPCError) {
+	switch req.Method {
+	case "exec.start":
+		var p hostexec.StartParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		pid, err := s.execManager().Start(p, emitExec)
+		if err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, map[string]any{"pid": pid}, nil
+
+	case "exec.stdin":
+		var p struct {
+			ID      string `json:"id"`
+			DataB64 string `json:"data_b64"`
+			EOF     bool   `json:"eof"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		if err := s.execManager().WriteStdin(p.ID, p.DataB64, p.EOF); err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, map[string]any{"ok": true}, nil
+
+	case "exec.kill":
+		var p struct {
+			ID      string `json:"id"`
+			GraceMs int    `json:"grace_ms"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		if err := s.execManager().Kill(p.ID, p.GraceMs); err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, map[string]any{"ok": true}, nil
+
+	case "exec.resize":
+		var p struct {
+			ID   string `json:"id"`
+			Cols int    `json:"cols"`
+			Rows int    `json:"rows"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		if err := s.execManager().Resize(p.ID, p.Cols, p.Rows); err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, map[string]any{"ok": true, "cols": p.Cols, "rows": p.Rows}, nil
+
+	case "exec.signal":
+		var p struct {
+			ID     string `json:"id"`
+			Signal string `json:"signal"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		pgid, sig, err := s.execManager().SignalForeground(p.ID, p.Signal)
+		if err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, map[string]any{"ok": true, "pid": pgid, "signal": sig}, nil
+
+	case "exec.foreground":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		info, err := s.execManager().InspectForeground(p.ID)
+		if err != nil {
+			return true, nil, internalErr(err)
+		}
+		return true, info, nil
+
+	case "exec.which":
+		var p struct {
+			Command string             `json:"command"`
+			Env     map[string]*string `json:"env"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		found, err := hostexec.Which(p.Command, p.Env)
+		if err != nil {
+			return true, map[string]any{"path": nil}, nil
+		}
+		return true, map[string]any{"path": found}, nil
+
+	default:
+		return false, nil, nil
+	}
+}

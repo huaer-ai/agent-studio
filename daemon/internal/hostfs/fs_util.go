@@ -8,8 +8,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func versionOf(fi os.FileInfo) string {
@@ -87,6 +89,178 @@ func readBoundedText(path string, maxBytes int64) (string, error) {
 		return "", fsErr("FS_TOO_LARGE", fmt.Sprintf("file exceeds %d byte text RPC limit", maxBytes))
 	}
 	return string(data), nil
+}
+
+// atomicWriteFile replaces path via a same-directory temp file, fsync, and atomic rename.
+// Callers must hold lockPath(path). On coarse-tick Linux filesystems, back-to-back writes
+// within the same clock jiffy can receive an identical mtime; bump mtime by 1ms when needed
+// so both full version tokens and mtimeMs CAS advance strictly monotonically (#7).
+func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime time.Time) (os.FileInfo, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, mapOS(err)
+	}
+	tmp, err := os.CreateTemp(dir, ".as-write-*")
+	if err != nil {
+		return nil, mapOS(err)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, mapOS(err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return nil, mapOS(err)
+	}
+	ok = true
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, mapOS(err)
+	}
+	if !prevModTime.IsZero() && fi.ModTime().UnixNano() <= prevModTime.UnixNano() {
+		bumped := prevModTime.Add(time.Millisecond)
+		if cerr := os.Chtimes(path, bumped, bumped); cerr == nil {
+			if refreshed, serr := os.Stat(path); serr == nil {
+				fi = refreshed
+			}
+		}
+	}
+	return fi, nil
+}
+
+// afterMoveCreateDirHook is nil in production and used only by package tests to deterministically
+// exercise concurrent path-reuse after MoveFile creates a missing destination directory (#21).
+var afterMoveCreateDirHook func()
+
+// moveFileCreateDstDir handles MoveFile when the destination parent directory does not yet exist:
+//  1. Acquires the source lock and validates source existence, expectedSrcVersion, readability,
+//     and expectedDst != replaceIfVersion BEFORE creating any destination directory (#20).
+//  2. Creates the missing destination parent directory while still holding the source lock.
+//  3. Acquires the destination lock without releasing the source lock (ordered lock when srcKey < dstKey,
+//     or non-blocking TryLock otherwise, falling back to canonical two-path locking on contention).
+//  4. Never performs path-based directory rollback (os.Remove/Rmdir), eliminating Lstat->Rmdir TOCTOU
+//     so no file, symlink, or later-created empty directory at a reused path can ever be deleted (#21).
+func moveFileCreateDstDir(src, dst Target, dstCanon, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
+	srcKey, err := targetLockKey(canonicalLockKey(src.TargetKey))
+	if err != nil {
+		return MoveResult{}, err
+	}
+	unlockSrc, err := acquirePathKey(srcKey)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	sfi, err := os.Stat(src.TargetKey)
+	if err != nil {
+		unlockSrc()
+		return MoveResult{}, mapOS(err)
+	}
+	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+		unlockSrc()
+		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
+	}
+	if expectedDst != nil && expectedDst.Kind == "replaceIfVersion" {
+		unlockSrc()
+		return MoveResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
+	}
+	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
+	if err != nil {
+		unlockSrc()
+		return MoveResult{}, err
+	}
+	if mkErr := os.MkdirAll(filepath.Dir(dstCanon), 0o755); mkErr != nil {
+		unlockSrc()
+		return MoveResult{}, mapOS(mkErr)
+	}
+	if hook := afterMoveCreateDirHook; hook != nil {
+		hook()
+	}
+	dstCanon = canonicalLockKey(dst.TargetKey)
+	dstKey, err := targetLockKey(dstCanon)
+	if err != nil {
+		unlockSrc()
+		return MoveResult{}, err
+	}
+	var unlockDst func()
+	needRelock := false
+	switch {
+	case dstKey == srcKey:
+		unlockDst = func() {}
+	case srcKey < dstKey:
+		unlockDst, err = acquirePathKey(dstKey)
+		if err != nil {
+			unlockSrc()
+			return MoveResult{}, err
+		}
+	default:
+		var ok bool
+		unlockDst, ok, err = tryAcquirePathKey(dstKey)
+		if err != nil {
+			unlockSrc()
+			return MoveResult{}, err
+		}
+		if !ok {
+			needRelock = true
+		}
+	}
+	if needRelock {
+		unlockSrc()
+		return moveFileLockedTwo(src, dst, expectedSrcVersion, expectedDst)
+	}
+	defer unlockSrc()
+	defer unlockDst()
+	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	if err := os.Remove(src.TargetKey); err != nil {
+		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
+	}
+	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
+}
+
+func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
+	dstCanon := canonicalLockKey(dst.TargetKey)
+	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	defer unlock()
+	sfi, err := os.Stat(src.TargetKey)
+	if err != nil {
+		return MoveResult{}, mapOS(err)
+	}
+	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
+	}
+	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	if err := os.Remove(src.TargetKey); err != nil {
+		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
+	}
+	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
 }
 
 // MachineIdentity computes the stable host SHA-256 identity (machine-id + short hostname),

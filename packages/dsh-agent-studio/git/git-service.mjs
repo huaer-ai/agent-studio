@@ -73,11 +73,16 @@ export class GitService {
    */
   async guard(signal,{fresh=false,network=false}={}) {
     if(!fresh && this.checkedAt>0 && Date.now()-this.checkedAt<GUARD_TTL_MS) return;
-    const result=await this.run([this.git,...BASE_CONFIG,'config','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
-    // Anything but a listing (not a repository, an old git without --show-scope) is for the real command to report.
-    if(result.exitCode!==0) return;
-    const bad=unsafeConfigKeys(parseConfigList(result.stdout),{network});
     this.checkedAt=0;
+    const result=await this.run([this.git,...BASE_CONFIG,'config','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
+    if(result.exitCode!==0) {
+      const detail=String(result.stderr || result.stdout || '').trim().slice(0,500);
+      throw Object.assign(new StudioError('git-unsafe-config',detail ? `cannot verify repository git configuration: ${detail}` : `cannot verify repository git configuration (exit ${result.exitCode})`),{exitCode:result.exitCode,stderr:String(result.stderr ?? '')});
+    }
+    if(result.truncated===true) {
+      throw new StudioError('git-unsafe-config','cannot verify repository git configuration: config output was truncated');
+    }
+    const bad=unsafeConfigKeys(parseConfigList(result.stdout),{network});
     requireThat(bad.length===0,'git-unsafe-config',`the repository's own configuration (${bad.slice(0,5).join(', ')}) makes git run programs; review .git/config in a terminal before using it here`);
     this.checkedAt=Date.now();
   }
@@ -116,6 +121,7 @@ export class GitService {
   async log({limit=30,ref}={},signal) {
     requireThat(Number.isInteger(limit) && limit>=1 && limit<=LIMITS.log,'invalid-git-limit');
     if(ref!==undefined) requireThat(typeof ref==='string' && BRANCH.test(ref),'invalid-git-ref');
+    await this.guard(signal);
     const result=await this.#git(['log','-n',String(limit),'--no-color','--no-show-signature','--no-notes',`--format=${LOG_FORMAT}`,...(ref?[ref]:[]),'--'],{ok:[0,128],readOnly:true,signal});
     if(result.exitCode===0) return {commits:parseLog(String(result.stdout))};
     // A branch with no commits yet is an empty history; any other failure (an unknown ref) is an error.
@@ -124,6 +130,7 @@ export class GitService {
   }
 
   async branches(signal) {
+    await this.guard(signal);
     const result=await this.#git(['for-each-ref','--format=%(HEAD)%1f%(refname)%1f%(refname:short)%1f%(upstream:short)%1f%(objectname:short)%1f%(subject)','refs/heads','refs/remotes'],{readOnly:true,signal});
     const branches=String(result.stdout).split('\n').filter(Boolean).map(line=>{
       const [head,ref,name,upstream,commit,subject]=line.split('\x1f');
@@ -218,7 +225,7 @@ export class GitService {
     requireThat(typeof rev==='string' && (rev==='HEAD' || rev===':' || SHORT_OID.test(rev)),'invalid-git-ref');
     const target=literalPath(path);
     await this.guard(signal);
-    const result=await this.#git(['show',rev===':'?`:${target}`:`${rev}:${target}`],{ok:[0,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    const result=await this.#git(['show',rev===':'?`:./${target}`:`${rev}:./${target}`],{ok:[0,128],maxBytes:LIMITS.diff,readOnly:true,signal});
     return {content:result.exitCode===0?String(result.stdout):null};
   }
 
@@ -236,14 +243,16 @@ export class GitService {
   }
 
   /** The refs and HEAD, and a fingerprint of them: a page cursor from another state of the repository is refused as stale. */
-  async #snapshot({branch,toplevel},signal) {
-    const raw=String((await this.#git(['for-each-ref','--sort=refname','--format=%(refname)%00%(objectname)','refs/heads/','refs/remotes/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal})).stdout);
+  async #snapshot({branch,toplevel,enforceBranchLimit=true,kind='graph'},signal) {
+    const rawRes=await this.#git(['for-each-ref','--sort=refname','--format=%(refname)%00%(objectname)','refs/heads/','refs/remotes/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
+    if(rawRes.truncated===true) throw graphFailure('graph-limit','Git reference listing exceeded size limit');
+    const raw=String(rawRes.stdout);
     const branches=raw.trimEnd().split('\n').filter(Boolean).map(line=>{
       const [ref,hashFull]=line.split('\0');
       if(!ref || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git reference output');
       return {ref,name:ref.replace(/^refs\/(heads|remotes)\//,''),hashFull};
     });
-    if(branches.length>GRAPH_MAX_BRANCHES) throw graphFailure('graph-limit',`Too many branches for graph (limit ${GRAPH_MAX_BRANCHES})`);
+    if(enforceBranchLimit && branches.length>GRAPH_MAX_BRANCHES) throw graphFailure('graph-limit',`Too many branches for graph (limit ${GRAPH_MAX_BRANCHES})`);
     const head=String((await this.#git(['rev-parse','--verify','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
     const symbolic=String((await this.#git(['symbolic-ref','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
     if(head && !OID.test(head)) throw graphFailure('git-failed','Invalid HEAD');
@@ -256,13 +265,13 @@ export class GitService {
       if(!ref?.startsWith('refs/tags/') || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git tag output');
       return [{name:`tag: ${ref.slice('refs/tags/'.length)}`,hashFull}];
     });
-    const fingerprint=createHash('sha256').update(JSON.stringify({root:toplevel,branch,branches,tags:rawTags,head,symbolic})).digest('hex');
+    const fingerprint=createHash('sha256').update(JSON.stringify({kind,root:toplevel,branch,branches,tags:rawTags,head,symbolic})).digest('hex');
     const selected=branch===undefined?undefined:branches.find(item=>item.ref===branch);
     const tips=branch===undefined?[...new Set([...branches.map(item=>item.hashFull),...(head?[head]:[])])].sort():selected?[selected.hashFull]:[];
     const decorations=new Map();
     for(const item of [...branches,...tags]) decorations.set(item.hashFull,[...(decorations.get(item.hashFull) ?? []),item.name]);
     if(head) decorations.set(head,['HEAD',...(decorations.get(head) ?? [])]);
-    return {branches,fingerprint,tips,decorations,selected};
+    return {branches,fingerprint,tips,decorations,selected,head};
   }
 
   /** Commits of all branches (or one) in graph order with their parents, a page at a time; a cursor pins the state it was issued in. */
@@ -301,13 +310,14 @@ export class GitService {
       if(position) throw graphFailure('graph-stale','History repository changed; refresh');
       return {isRepo:false,entries:[],hasMore:false,snapshot:''};
     }
-    const before=await this.#snapshot({toplevel:where.toplevel},signal);
+    const before=await this.#snapshot({toplevel:where.toplevel,enforceBranchLimit:false,kind:'history'},signal);
     if(position && position.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','History changed; refresh');
     const offset=position?.offset ?? 0;
-    const result=await this.#git(['log','--branches','--remotes','HEAD','--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
-      '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00','--'],{ok:[0,128],readOnly:true,maxBytes:HISTORY_BYTES,signal});
-    const entries=result.exitCode===0?parseGraphRecords(result.stdout,before.decorations):[];
-    const after=await this.#snapshot({toplevel:where.toplevel},signal);
+    const revArgs=['--branches','--remotes',...(before.head?['HEAD']:[])];
+    const result=await this.#git(['log',...revArgs,'--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+      '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00','--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
+    const entries=parseGraphRecords(result.stdout,before.decorations);
+    const after=await this.#snapshot({toplevel:where.toplevel,enforceBranchLimit:false,kind:'history'},signal);
     if(after.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','History changed; refresh');
     const hasMore=entries.length>limit;
     if(hasMore && offset+limit>GRAPH_MAX_OFFSET) throw graphFailure('graph-limit',`History limit reached (${GRAPH_MAX_OFFSET})`);

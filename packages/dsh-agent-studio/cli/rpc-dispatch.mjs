@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
+import { createHostProfileSyncer, emptyHostSyncReport } from './plugin-helpers.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
@@ -20,8 +21,9 @@ function cliPaths(value) {
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts = async () => {}, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
+  const syncHosts = syncBoundHosts ?? createHostProfileSyncer({ profiles, daemons, workspaces, store, logger: ctx?.logger });
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
   const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
   const withProfile = host => ({ ...host, profile_id: profiles.assigned(host.host_id) });
@@ -61,11 +63,12 @@ export function createRpcDispatcher({
         fields(input, HOST_REGISTER, ['name', 'alias']);
         const registered = await hosts.register(principal, { name: input.name, alias: input.alias, tags: input.tags, node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
         await autoStartHostDaemon(principal, registered);
+        let host_sync;
         if (input.profile_id !== undefined && input.profile_id !== null) {
           await profiles.assign(principal, registered.host_id, text(input.profile_id, 'profile_id'));
-          await syncBoundHosts([registered.host_id], { reconnect: false });
+          host_sync = await syncHosts([registered.host_id], { reconnect: false, principal });
         }
-        return withProfile(hosts.get(principal, registered.host_id));
+        return { ...withProfile(hosts.get(principal, registered.host_id)), ...(host_sync ? { host_sync } : {}) };
       }
       case 'host.bootstrap_token': {
         fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin'], ['name']);
@@ -98,8 +101,8 @@ export function createRpcDispatcher({
         fields(input, ['host_id', 'profile_id'], ['host_id', 'profile_id']);
         const hostId = text(input.host_id, 'host_id');
         const res = await profiles.assign(principal, hostId, input.profile_id === null ? null : text(input.profile_id, 'profile_id'));
-        await syncBoundHosts([hostId], { reconnect: true });
-        return res;
+        const host_sync = await syncHosts([hostId], { reconnect: true, principal });
+        return { ...res, host_sync };
       }
       case 'host.refresh': {
         fields(input, ['host_id', 'node', 'install_root', 'source', 'executables', 'profile_id'], ['host_id']);
@@ -108,13 +111,14 @@ export function createRpcDispatcher({
         if (hosts.get(principal, hostId).transport !== 'daemon') daemons?.disconnectHost(hostId);
         const refreshed = await hosts.refresh(principal, hostId, { node: input.node, installRoot: input.install_root, source: input.source, executables: cliPaths(input.executables) });
         await autoStartHostDaemon(principal, refreshed);
+        let host_sync;
         if (input.profile_id !== undefined) {
           await profiles.assign(principal, hostId, input.profile_id === null ? null : text(input.profile_id, 'profile_id'));
-          await syncBoundHosts([hostId], { reconnect: true });
+          host_sync = await syncHosts([hostId], { reconnect: true, principal });
         } else if (profiles.assigned(hostId)) {
-          await syncBoundHosts([hostId], { reconnect: false });
+          host_sync = await syncHosts([hostId], { reconnect: false, principal });
         }
-        return withProfile(hosts.get(principal, hostId));
+        return { ...withProfile(hosts.get(principal, hostId)), ...(host_sync ? { host_sync } : {}) };
       }
       case 'host.browse':
         fields(input, ['host_id', 'path', 'hidden'], ['host_id']);
@@ -143,9 +147,10 @@ export function createRpcDispatcher({
         const result = method === 'profile.apply'
           ? profiles.apply(principal, { name: input.name, content: input.content })
           : profiles.update(principal, text(input.profile_id, 'profile_id'), { name: input.name, content: input.content });
-        if (result.hosts?.length > 0) await syncBoundHosts(result.hosts, { reconnect: true });
-        else await profiles.refreshAll();
-        return result;
+        let host_sync;
+        if (result.hosts?.length > 0) host_sync = await syncHosts(result.hosts, { reconnect: true, principal });
+        else { await profiles.refreshAll(); host_sync = emptyHostSyncReport(); }
+        return { ...result, host_sync };
       }
       case 'profile.export':
         fields(input, ['profile_ids']);
@@ -154,11 +159,17 @@ export function createRpcDispatcher({
       case 'profile.import': {
         fields(input, ['document', 'dry_run'], ['document']);
         const result = profiles.import(principal, input.document, { dryRun: input.dry_run === true });
-        if (!result.dry_run) {
-          const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
-          await syncBoundHosts(bound, { reconnect: true });
-        }
-        return result;
+        if (result.dry_run) return result;
+        const updatedIds = [...new Set(
+          (result.results ?? [])
+            .filter(item => item?.action === 'updated' && typeof item.profile_id === 'string' && item.profile_id.length > 0)
+            .map(item => item.profile_id),
+        )];
+        const bound = updatedIds.length === 0 ? [] : [...new Set(
+          updatedIds.flatMap(pid => store.db.prepare('SELECT host_id FROM host_profiles WHERE profile_id=?').all(pid).map(row => row.host_id)),
+        )];
+        const host_sync = bound.length > 0 ? await syncHosts(bound, { reconnect: true, principal }) : emptyHostSyncReport();
+        return { ...result, host_sync };
       }
       case 'profile.remove': fields(input, ['profile_id'], ['profile_id']); return profiles.remove(principal, text(input.profile_id, 'profile_id'));
 
@@ -178,8 +189,8 @@ export function createRpcDispatcher({
         if (method === 'credential.set') await provider.set(ref, credentialValue(input.value)); else await provider.unset(ref);
         store.audit(principal, method, ref, 'done', {});
         const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
-        await syncBoundHosts(bound, { reconnect: false });
-        return { ref, configured: method === 'credential.set' };
+        const host_sync = await syncHosts(bound, { reconnect: false, principal });
+        return { ref, configured: method === 'credential.set', ...(host_sync.all_synced ? {} : { host_sync }) };
       }
 
       case 'workspace.create':
@@ -216,9 +227,14 @@ export function createRpcDispatcher({
         const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
         return client.info();
       }
-      case 'daemon.sync_profile':
-        fields(input, ['host_id'], ['host_id']);
-        return daemons.syncHostProfile(text(input.host_id, 'host_id'));
+      case 'daemon.sync_profile': {
+        fields(input, ['host_id', 'reconnect'], ['host_id']);
+        const hostId = text(input.host_id, 'host_id');
+        hosts?.get?.(principal, hostId);
+        const host_sync = await syncHosts([hostId], { reconnect: input.reconnect === true, principal, requireDaemon: true });
+        const entry = host_sync.hosts[0] ?? { host_id: hostId, status: 'failed', reason: 'sync-empty' };
+        return { ...entry, synced: entry.status === 'synced', host_sync };
+      }
       case 'egress.status': {
         fields(input, ['host_id'], ['host_id']);
         const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));

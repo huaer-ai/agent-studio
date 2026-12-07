@@ -23,7 +23,7 @@ import { installClientAssets } from './client/assets.mjs';
 import { ProfileService } from './profiles/profile-service.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
-import { createCoordinatorEnvResolver, listCatalogModelsForBackend } from './cli/plugin-helpers.mjs';
+import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -65,18 +65,13 @@ export async function apply(ctx, config = {}) {
   let workspaces;
   let daemons;
 
-  async function syncBoundHosts(hostIds, { reconnect = false } = {}) {
-    await Promise.allSettled(hostIds.map(async host_id => {
-      await profiles.refresh(host_id);
-      await daemons?.syncHostProfile(host_id);
-      if (reconnect) await workspaces?.reconnectHost(host_id);
-    }));
-  }
-
   const profiles = new ProfileService({
     store,
     credentials: () => credentialProvider,
   });
+  const syncBoundHosts = (hostIds, opts) => createHostProfileSyncer({
+    profiles, daemons, workspaces, store, logger: ctx.logger,
+  })(hostIds, opts);
 
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({

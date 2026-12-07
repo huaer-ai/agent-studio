@@ -171,7 +171,9 @@ export class DaemonClient {
   fsList(target, opts) { return this.call('fs.list', { target }, opts); }
   fsWrite(target, content, expected, opts) { return this.call('fs.write', { target, content, expected }, opts); }
   fsWriteBytes(target, data_b64, overwrite = true, expectedMtimeMs, opts) {
-    return this.call('fs.writeBytes', { target, data_b64, overwrite, ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}) }, opts);
+    const ev = typeof opts?.expectedVersion === 'string' && opts.expectedVersion ? opts.expectedVersion : undefined;
+    const rpcOpts = opts ? { ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...(opts.signal !== undefined ? { signal: opts.signal } : {}) } : undefined;
+    return this.call('fs.writeBytes', { target, data_b64, overwrite, ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}), ...(ev ? { expectedVersion: ev } : {}) }, rpcOpts);
   }
   fsEdit(target, edit, expectedVersion, opts) { return this.call('fs.edit', { target, edit, expectedVersion }, opts); }
   fsDelete(target, expectedVersion, opts) { return this.call('fs.delete', { target, expectedVersion }, opts); }
@@ -189,6 +191,9 @@ export class DaemonClient {
   execStart(params, opts) { return this.call('exec.start', params, opts); }
   execStdin(params, opts) { return this.call('exec.stdin', params, opts); }
   execKill(id, grace_ms = 1500, opts) { return this.call('exec.kill', { id, grace_ms }, opts); }
+  execResize(id, cols, rows, opts) { return this.call('exec.resize', { id, cols, rows }, opts); }
+  execSignal(id, signal = 'SIGINT', opts) { return this.call('exec.signal', { id, signal }, opts); }
+  execForeground(id, opts) { return this.call('exec.foreground', { id }, opts); }
   execWhich(command, env, opts) { return this.call('exec.which', { command, env }, opts); }
 
   async attachAgent(run_id, last_seq = this.lastSeqOf(run_id)) {

@@ -142,7 +142,7 @@ export const HANDLERS=Object.freeze({
     }
     const found=await files.operate({op:'search',query,exclude:excludeSources(payload.exclude),maxMatches:SEARCH_MATCHES,maxVisited:SEARCH_VISITED},{signal});
     const absolute=path=>clientPath(session,path);
-    return {matches:found.matches.map(absolute),dirs:found.dirs.map(absolute),truncated:found.truncated};
+    return {matches:found.matches.map(absolute),dirs:found.dirs.map(absolute),truncated:found.truncated,...(found.incomplete?{incomplete:true,skippedDirs:found.skippedDirs}:{})};
   },
 
   'fs.rename':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'rename',path:requiredPath(session,payload),name:text(payload,'name')},{signal})).path)}),

@@ -261,9 +261,12 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 	if strings.TrimSpace(p.Model) == "" {
 		return proto.AgentSwitchModelResult{}, errors.New("model is required")
 	}
-	s.mu.RLock()
-	run := s.runs[p.RunID]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	run, replayOnly, evicted := s.lookupRunLocked(p.RunID)
+	s.mu.Unlock()
+	if evicted || (run != nil && replayOnly) {
+		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
+	}
 	if run == nil {
 		return proto.AgentSwitchModelResult{}, errors.New("run-not-found")
 	}

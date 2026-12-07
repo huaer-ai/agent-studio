@@ -71,7 +71,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal 
       const res = await daemon.fsStat(target, { signal });
       requireThat(res?.info != null, 'not-found');
       const info = res.info;
-      return { isFile: info.type === 'file', isDirectory: info.type === 'directory', size: info.size ?? 0, mtimeMs: info.mtimeMs ?? 0 };
+      return { isFile: info.type === 'file', isDirectory: info.type === 'directory', size: info.size ?? 0, mtimeMs: info.mtimeMs ?? 0, ...(info.version ? { version: info.version } : {}) };
     }
 
     if (op === 'read') {
@@ -81,22 +81,22 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal 
       const info = (await daemon.fsStat(target, { signal }))?.info;
       requireThat(info != null, 'not-found');
       if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
-      const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0;
+      const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0, ver = info.version ? { version: info.version } : {};
       const headLen = operation.head ?? 4096;
       if (size > (operation.maxEditable ?? 5 * 1024 * 1024)) {
         const headB64 = (await daemon.fsReadRange(target, 0, headLen, { signal })).data_b64;
-        return { kind: 'too-large', size, mtimeMs, head: headB64, reason: 'size' };
+        return { kind: 'too-large', size, mtimeMs, ...ver, head: headB64, reason: 'size' };
       }
       const bytes = Buffer.from((await daemon.fsReadBytes(target, size + 1, { signal })).data_b64, 'base64');
       const head = bytes.subarray(0, headLen).toString('base64');
-      if (bytes.subarray(0, 8000).includes(0)) return { kind: 'binary', size, mtimeMs, head };
+      if (bytes.subarray(0, 8000).includes(0)) return { kind: 'binary', size, mtimeMs, ...ver, head };
       let text = decodeUtf8Strict(bytes);
-      if (text === undefined) return { kind: 'binary', size, mtimeMs, head };
+      if (text === undefined) return { kind: 'binary', size, mtimeMs, ...ver, head };
       if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
       if (overlongLine(text, operation.lineProbe ?? 65536, operation.maxLine ?? 20000)) {
-        return { kind: 'too-large', size, mtimeMs, head, reason: 'line' };
+        return { kind: 'too-large', size, mtimeMs, ...ver, head, reason: 'line' };
       }
-      return { kind: 'text', content: text, size, mtimeMs };
+      return { kind: 'text', content: text, size, mtimeMs, ...ver };
     }
 
     if (op === 'readPage') {
@@ -144,8 +144,9 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal 
         outBuf = Buffer.concat([bom ? Buffer.from([0xEF, 0xBB, 0xBF]) : Buffer.alloc(0), Buffer.from(text, 'utf8')]);
       }
       const expectedMtimeMs = (operation.expectedMtimeMs !== undefined && operation.expectedMtimeMs !== null) ? operation.expectedMtimeMs : undefined;
-      const saved = await daemon.fsWriteBytes(target, outBuf.toString('base64'), true, expectedMtimeMs, { signal });
-      return { mtimeMs: saved.mtimeMs ?? Date.now(), size: outBuf.length };
+      const expectedVersion = typeof operation.expectedVersion === 'string' && operation.expectedVersion ? operation.expectedVersion : undefined;
+      const saved = await daemon.fsWriteBytes(target, outBuf.toString('base64'), true, expectedMtimeMs, { signal, ...(expectedVersion ? { expectedVersion } : {}) });
+      return { mtimeMs: saved.mtimeMs ?? Date.now(), ...(saved.version ? { version: saved.version } : {}), size: outBuf.length };
     }
 
     if (op === 'mkdir') {
@@ -209,7 +210,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal 
  * Streaming atomic upload session backed directly by Go Host Daemon `fs.upload*` RPCs (zero Node on host).
  */
 export class DaemonUpload {
-  #daemon; #id; #size; #written = 0; #closed = false; #limits;
+  #daemon; #id; #size; #written = 0; #closed = false; #aborted = false; #committed = false; #limits;
   constructor({ daemon, id, size, limits }) {
     this.#daemon = daemon;
     this.#id = id;
@@ -218,6 +219,13 @@ export class DaemonUpload {
   }
   get written() { return this.#written; }
   get closed() { return this.#closed; }
+
+  #sendAbortOnce() {
+    if (this.#aborted || this.#committed) return Promise.resolve();
+    this.#aborted = true;
+    this.#closed = true;
+    return Promise.resolve().then(() => this.#daemon.fsUploadAbort(this.#id)).catch(err => { void err; });
+  }
 
   async write(offset, bytes) {
     requireThat(!this.#closed, 'upload-closed');
@@ -232,7 +240,7 @@ export class DaemonUpload {
       });
       this.#written = res.written ?? (this.#written + bytes.length);
     } catch (err) {
-      this.#closed = true;
+      await this.#sendAbortOnce();
       throw mapDaemonFsError(err, 'upload-failed');
     }
   }
@@ -242,17 +250,17 @@ export class DaemonUpload {
     requireThat(this.#written === this.#size, 'size-mismatch', `${this.#written} of ${this.#size} bytes were sent`);
     try {
       const res = await this.#daemon.fsUploadCommit(this.#id);
+      this.#committed = true;
       this.#closed = true;
       return { size: res.size };
     } catch (err) {
-      this.abort();
+      await this.#sendAbortOnce();
       throw mapDaemonFsError(err, 'upload-failed');
     }
   }
 
   abort() {
-    if (this.#closed) return;
     this.#closed = true;
-    void this.#daemon.fsUploadAbort(this.#id).catch(err => { void err; });
+    void this.#sendAbortOnce();
   }
 }

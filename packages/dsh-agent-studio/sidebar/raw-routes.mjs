@@ -182,9 +182,10 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
     const params=queryOf(req);
     const path=clientRelative(current,required(params,'path'));
     const raw=params.get('expectedMtimeMs'),parsed=raw===null?Number.NaN:Number(raw);
+    const expectedVersion=params.get('expectedVersion');
     const body=await readBody(req,WRITE_BODY_MAX);
-    const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{})},{input:body,signal});
-    send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs}});
+    const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{}),...(expectedVersion?{expectedVersion}:{})},{input:body,signal});
+    send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs,...(result.version?{version:result.version}:{})}});
   });
 
   // Dropped or chosen files: streamed to a program on the host, which publishes the file only once every byte has arrived.

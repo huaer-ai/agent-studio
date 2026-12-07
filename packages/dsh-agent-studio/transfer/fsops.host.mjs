@@ -14,9 +14,10 @@
 //    read (`fs-conflict`); the file's mode, its line ending style (CRLF) and its byte order mark are kept;
 //  - creating never replaces: a name that exists is `fs-conflict`.
 // It uses only node: built-ins and prints nothing but the one result line.
-import {closeSync,constants,fchmodSync,fsyncSync,lstatSync,mkdirSync,openSync,readdirSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,writeSync} from 'node:fs';
-import {dirname,join,posix,sep} from 'node:path';
-import {randomBytes} from 'node:crypto';
+import {closeSync,constants,fchmodSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
+import {basename,dirname,join,posix,sep} from 'node:path';
+import {createHash,randomBytes} from 'node:crypto';
+import {createServer} from 'node:net';
 
 const spec=(()=>{try {return JSON.parse(process.argv[1]);} catch {return undefined;}})();
 
@@ -69,6 +70,192 @@ function file(relative) {
   return {...found,real,info:statSync(real)};
 }
 const joined=(dir,name)=>dir===''?name:`${dir}/${name}`;
+function versionOf(path) {
+  const st=statSync(path,{bigint:true});
+  return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+}
+
+const envMs=(name,fallback)=>{const n=Number(process.env[name]);return Number.isFinite(n) && n>0?n:fallback;};
+const LOCK_WAIT_MS=envMs('AGENT_STUDIO_FSOPS_LOCK_WAIT_MS',45000),CORRUPT_GRACE_MS=envMs('AGENT_STUDIO_FSOPS_CORRUPT_GRACE_MS',5000);
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const targetLockKey=realTarget=>{const s=statSync(dirname(realTarget),{bigint:true});return createHash('sha256').update(`${s.dev}:${s.ino}:${basename(realTarget)}`).digest('hex');};
+
+function processStartInfo(pid) {
+  if(process.platform!=='linux') return null;
+  try {
+    const text=readFileSync(`/proc/${pid}/stat`,'utf8'),end=text.lastIndexOf(')');
+    if(end<0) return null;
+    const fields=text.slice(end+2).split(' ');
+    return {state:fields[0] ?? '',startTime:fields[19] ?? null};
+  } catch(err) {return err?.code==='ENOENT'?{missing:true}:null;}
+}
+function isHolderDead(meta) {
+  if(!meta || typeof meta!=='object' || !Number.isInteger(meta.pid) || meta.pid<=0) return false;
+  try {process.kill(meta.pid,0);} catch(err) {return err?.code==='ESRCH';}
+  const info=processStartInfo(meta.pid);
+  if(!info) return false;
+  if(info.missing) {try {process.kill(meta.pid,0);return false;} catch(err) {return err?.code==='ESRCH';}}
+  if(info.state==='Z' || info.state==='X') return true;
+  return typeof meta.startTime==='string' && meta.startTime!=='' && Boolean(info.startTime) && info.startTime!==meta.startTime;
+}
+function readLockFile(lockPath) {
+  let fd;
+  try {
+    fd=openSync(lockPath,constants.O_RDONLY|(constants.O_NOFOLLOW ?? 0));
+    const st=fstatSync(fd,{bigint:true}),buf=Buffer.alloc(512),n=readSync(fd,buf,0,buf.length,0),mtimeMs=Number(st.mtimeNs/1000000n);
+    try {
+      const meta=JSON.parse(buf.subarray(0,n).toString('utf8'));
+      if(meta && typeof meta==='object' && typeof meta.token==='string' && /^[0-9a-f]{16,64}$/.test(meta.token) && Number.isInteger(meta.pid) && meta.pid>0) return {ino:st.ino,mtimeMs,meta,corrupt:false};
+    } catch(err) {void err;}
+    return {ino:st.ino,mtimeMs,meta:null,corrupt:true};
+  } catch(err) {void err;return null;}
+  finally {if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}}
+}
+function createClaimFile(dir,prefix) {
+  const token=randomBytes(16).toString('hex'),start=processStartInfo(process.pid),claimPath=join(dir,`${prefix}.claim-${token}`);
+  const payload=JSON.stringify({token,pid:process.pid,startTime:start && !start.missing?start.startTime:null})+'\n';
+  let fd;
+  try {
+    fd=openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
+    writeSync(fd,payload);
+    const ino=fstatSync(fd,{bigint:true}).ino;
+    closeSync(fd);fd=undefined;
+    return {claimPath,token,ino};
+  } catch(error) {
+    if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
+    try {unlinkSync(claimPath);} catch(err) {void err;}
+    throw error;
+  }
+}
+function unlinkIfSameIno(path,expectedIno,expectedToken) {
+  const cur=readLockFile(path);
+  if(!cur || cur.ino!==expectedIno || (expectedToken!==undefined && cur.meta?.token!==expectedToken)) return false;
+  try {unlinkSync(path);return true;} catch(err) {void err;return false;}
+}
+const isReclaimable=obs=>Boolean(obs && (obs.corrupt?(Date.now()-obs.mtimeMs)>=CORRUPT_GRACE_MS:isHolderDead(obs.meta)));
+function tryReclaimLock(lockPath,obs,depth=0) {
+  if(!isReclaimable(obs) || depth>2) return false;
+  const guardPath=`${lockPath}.r-${obs.corrupt?`c-${obs.ino.toString(16)}`:obs.meta.token}`;
+  let claim,guardOwned=false;
+  try {claim=createClaimFile(dirname(lockPath),`.as-r${depth}`);} catch(err) {void err;return false;}
+  try {
+    try {linkSync(claim.claimPath,guardPath);guardOwned=true;}
+    catch(err) {
+      if(err?.code==='EEXIST') {const g=readLockFile(guardPath);if(isReclaimable(g)) tryReclaimLock(guardPath,g,depth+1);}
+      return false;
+    }
+    const cur=readLockFile(lockPath);
+    if(!cur || cur.ino!==obs.ino || (obs.corrupt?!cur.corrupt:cur.meta?.token!==obs.meta.token) || !isReclaimable(cur)) return false;
+    try {unlinkSync(lockPath);return true;} catch(err) {void err;return false;}
+  } finally {
+    try {unlinkSync(claim.claimPath);} catch(err) {void err;}
+    if(guardOwned) unlinkIfSameIno(guardPath,claim.ino,claim.token);
+  }
+}
+async function withFileLock(realTarget,key,deadline,work) {
+  const dir=dirname(realTarget),lockPath=join(dir,`.as-lock-${key.slice(0,24)}.lock`);
+  let claim,acquired=false;
+  try {claim=createClaimFile(dir,`.as-lock-${key.slice(0,12)}`);} catch(error) {throw failed(error,'cannot lock the file');}
+  try {
+    while(!acquired) {
+      try {linkSync(claim.claimPath,lockPath);acquired=true;}
+      catch(error) {
+        if(error?.code!=='EEXIST') throw failed(error,'cannot lock the file');
+        const obs=readLockFile(lockPath);
+        if(obs && tryReclaimLock(lockPath,obs,0)) continue;
+        if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
+        await sleep(5+Math.floor(Math.random()*5));
+      }
+    }
+  } finally {try {unlinkSync(claim.claimPath);} catch(err) {void err;}}
+  try {return work();} finally {unlinkIfSameIno(lockPath,claim.ino,claim.token);}
+}
+function tryListenUds(sockName) {
+  return new Promise((resolve,reject)=>{
+    const server=createServer(),onError=err=>{server.removeListener('listening',onListening);reject(err);};
+    const onListening=()=>{server.removeListener('error',onError);server.on('error',err=>{void err;});resolve(server);};
+    server.once('error',onError);server.once('listening',onListening);server.listen(sockName);
+  });
+}
+async function withUdsLock(key,deadline,work) {
+  const sockName=`\0agent-studio-fsops-lock:${key}`;
+  let server;
+  while(!server) {
+    try {server=await tryListenUds(sockName);}
+    catch(error) {
+      if(error?.code==='EADDRINUSE') {
+        if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
+        await sleep(5+Math.floor(Math.random()*5));continue;
+      }
+      throw failed(error,'cannot lock the file');
+    }
+  }
+  try {return work();}
+  finally {await new Promise(resolve=>{try {server.close(()=>resolve());} catch(err) {void err;resolve();}});}
+}
+async function withTargetLock(realTarget,work) {
+  const key=targetLockKey(realTarget),deadline=Date.now()+LOCK_WAIT_MS;
+  if(process.platform==='linux') return withUdsLock(key,deadline,work);
+  return withFileLock(realTarget,key,deadline,work);
+}
+
+function resolveWriteTarget(found) {
+  let existing;
+  try {existing=lstatSync(found.target);} catch(error) {if(error.code!=='ENOENT') throw failed(error,'cannot inspect the file');}
+  let target=found.target,prevStatBig,prevInfo;
+  if(existing!==undefined) {
+    let real;
+    try {real=realpathSync(found.target);} catch(error) {throw failed(error,'cannot reach the file');}
+    if(!inside(real)) refuse('outside-workspace','the file resolves outside the workspace');
+    prevInfo=statSync(real);
+    if(!prevInfo.isFile()) refuse('not-a-file','that is not a regular file');
+    prevStatBig=statSync(real,{bigint:true});
+    target=real;
+  }
+  return {existing,target,prevInfo,prevStatBig};
+}
+
+function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
+  if(spec.expectedVersion!==undefined && spec.expectedVersion!==null && spec.expectedVersion!=='') {
+    if(typeof spec.expectedVersion!=='string') refuse('bad-request','expectedVersion must be a string');
+    const currentVersion=prevStatBig===undefined?undefined:`${prevStatBig.dev}:${prevStatBig.ino}:${prevStatBig.mtimeNs}:${prevStatBig.size}`;
+    if(currentVersion===undefined || currentVersion!==spec.expectedVersion) refuse('fs-conflict','the file changed on the host since it was opened');
+  }
+  if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
+    // A baseline can only come from reading a file that existed: a missing file means it was removed meanwhile.
+    const current=prevInfo===undefined?undefined:prevInfo.mtimeMs;
+    if(current===undefined || current!==spec.expectedMtimeMs) refuse('fs-conflict','the file changed on the host since it was opened');
+  }
+  let text=input.toString('utf8');
+  let bom=false;
+  if(existing!==undefined) {
+    const sample=readBytes(target,0,65536);
+    bom=sample.length>=3 && sample[0]===0xEF && sample[1]===0xBB && sample[2]===0xBF;
+    const crlf=(sample.toString('latin1').match(/\r\n/g) ?? []).length,lf=(sample.toString('latin1').match(/(?<!\r)\n/g) ?? []).length;
+    if(crlf>lf && !text.includes('\r')) text=text.replace(/\n/g,'\r\n');
+  }
+  const bytes=Buffer.concat([bom?Buffer.from([0xEF,0xBB,0xBF]):Buffer.alloc(0),Buffer.from(text,'utf8')]);
+  const directoryReal=dirname(target);
+  const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
+  let fd;
+  try {
+    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
+    writeSync(fd,bytes);
+    if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
+    fsyncSync(fd);closeSync(fd);fd=undefined;
+    renameSync(temporary,target);
+  } catch(error) {
+    if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
+    try {unlinkSync(temporary);} catch(err) {void err;}
+    throw failed(error,'cannot write the file');
+  }
+  let nextBig=statSync(target,{bigint:true});
+  if(prevStatBig!==undefined && nextBig.mtimeNs<=prevStatBig.mtimeNs) {
+    const bumpedMs=Number(prevStatBig.mtimeNs/1000000n)+1;
+    try {utimesSync(target,new Date(bumpedMs),new Date(bumpedMs));nextBig=statSync(target,{bigint:true});} catch(err) {void err;}
+  }
+  return {mtimeMs:statSync(target).mtimeMs,version:`${nextBig.dev}:${nextBig.ino}:${nextBig.mtimeNs}:${nextBig.size}`,size:bytes.length};
+}
 
 function readBytes(real,offset,length) {
   const fd=openSync(real,'r');
@@ -97,16 +284,16 @@ const OPERATIONS={
   read() {
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
-    const {size,mtimeMs}=found.info,head=bytes=>bytes.subarray(0,spec.head).toString('base64');
-    if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
+    const {size,mtimeMs}=found.info,version=versionOf(found.real),head=bytes=>bytes.subarray(0,spec.head).toString('base64');
+    if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,version,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
     const bytes=readBytes(found.real,0,size);
-    if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,head:head(bytes)};
+    if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     let text=utf8(bytes);
     // Text in another encoding is shown as a file, not edited: saving it as UTF-8 would damage it.
-    if(text===undefined) return {kind:'binary',size,mtimeMs,head:head(bytes)};
+    if(text===undefined) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     if(text.charCodeAt(0)===0xFEFF) text=text.slice(1);
-    if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,head:head(bytes),reason:'line'};
-    return {kind:'text',content:text,size,mtimeMs};
+    if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,version,head:head(bytes),reason:'line'};
+    return {kind:'text',content:text,size,mtimeMs,version};
   },
 
   /** A byte window of a large text file, ending at a line break where there is one. */
@@ -134,7 +321,7 @@ const OPERATIONS={
   /** The size and kind of one path (for serving it raw). */
   stat() {
     const found=file(spec.path);
-    return {isFile:found.info.isFile(),isDirectory:found.info.isDirectory(),size:found.info.size,mtimeMs:found.info.mtimeMs};
+    return {isFile:found.info.isFile(),isDirectory:found.info.isDirectory(),size:found.info.size,mtimeMs:found.info.mtimeMs,version:versionOf(found.real)};
   },
 
   rename() {
@@ -170,46 +357,18 @@ const OPERATIONS={
   },
 
   /** Replace a file with the document on stdin (see the header), or create it. */
-  write() {
+  async write() {
     const found=entry(spec.path);
-    let existing;
-    try {existing=lstatSync(found.target);} catch(error) {if(error.code!=='ENOENT') throw failed(error,'cannot inspect the file');}
-    let target=found.target,real;
-    if(existing!==undefined) {
-      try {real=realpathSync(found.target);} catch(error) {throw failed(error,'cannot reach the file');}
-      if(!inside(real)) refuse('outside-workspace','the file resolves outside the workspace');
-      if(!statSync(real).isFile()) refuse('not-a-file','that is not a regular file');
-      target=real;
+    for(let attempt=0;attempt<3;attempt++) {
+      const initial=resolveWriteTarget(found);
+      const outcome=await withTargetLock(initial.target,()=>{
+        const current=resolveWriteTarget(found);
+        if(current.target!==initial.target) return {retry:true};
+        return {retry:false,value:performLockedWrite(found,current)};
+      });
+      if(!outcome.retry) return outcome.value;
     }
-    if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
-      // A baseline can only come from reading a file that existed: a missing file means it was removed meanwhile.
-      const current=existing===undefined?undefined:statSync(target).mtimeMs;
-      if(current===undefined || Math.abs(current-spec.expectedMtimeMs)>=0.5) refuse('fs-conflict','the file changed on the host since it was opened');
-    }
-    let text=input.toString('utf8');
-    let bom=false;
-    if(existing!==undefined) {
-      const sample=readBytes(target,0,65536);
-      bom=sample.length>=3 && sample[0]===0xEF && sample[1]===0xBB && sample[2]===0xBF;
-      const crlf=(sample.toString('latin1').match(/\r\n/g) ?? []).length,lf=(sample.toString('latin1').match(/(?<!\r)\n/g) ?? []).length;
-      if(crlf>lf && !text.includes('\r')) text=text.replace(/\n/g,'\r\n');
-    }
-    const bytes=Buffer.concat([bom?Buffer.from([0xEF,0xBB,0xBF]):Buffer.alloc(0),Buffer.from(text,'utf8')]);
-    const directoryReal=dirname(target);
-    const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
-    let fd;
-    try {
-      fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
-      writeSync(fd,bytes);
-      if(existing!==undefined) fchmodSync(fd,statSync(target).mode & 0o7777);
-      fsyncSync(fd);closeSync(fd);fd=undefined;
-      renameSync(temporary,target);
-    } catch(error) {
-      if(fd!==undefined) {try {closeSync(fd);} catch { /* already closed */ }}
-      try {unlinkSync(temporary);} catch { /* never created */ }
-      throw failed(error,'cannot write the file');
-    }
-    return {mtimeMs:statSync(target).mtimeMs,size:bytes.length};
+    refuse('fs-conflict','the target path changed while waiting to write');
   },
 
   /** Names (or, for a query with a slash, paths) containing the query, walking the workspace within a budget. */
@@ -218,12 +377,15 @@ const OPERATIONS={
     if(query==='' || query.length>500) refuse('bad-request','the query is empty or too long');
     const names=(spec.exclude?.names ?? []).map(source=>new RegExp(source)),paths=(spec.exclude?.paths ?? []).map(source=>new RegExp(source));
     const byPath=query.includes('/'),matches=[],dirs=[];
-    let visited=0,truncated=false;
+    let visited=0,truncated=false,incomplete=false,skippedDirs=0;
     const queue=[''];
     walk: while(queue.length>0) {
       const dir=queue.shift();
       let entries;
-      try {entries=readdirSync(join(rootReal,dir),{withFileTypes:true});} catch { continue; }
+      try {entries=readdirSync(join(rootReal,dir),{withFileTypes:true});} catch(error) {
+        if(dir==='') throw failed(error,'cannot list the workspace root');
+        incomplete=true;skippedDirs++;continue;
+      }
       for(const item of entries) {
         if(++visited>spec.maxVisited) {truncated=true;break walk;}
         const relative=joined(dir,item.name);
@@ -236,7 +398,7 @@ const OPERATIONS={
         if(item.isDirectory()) queue.push(relative);
       }
     }
-    return {matches,dirs,truncated};
+    return {matches,dirs,truncated,...(incomplete?{incomplete:true,skippedDirs}:{})};
   },
 };
 
@@ -254,7 +416,7 @@ async function main() {
     }
     input=Buffer.concat(chunks);
   }
-  try {finish({ok:true,value:OPERATIONS[spec.op]()});}
+  try {finish({ok:true,value:await OPERATIONS[spec.op]()});}
   catch(error) {
     const refusal=error instanceof Refusal?error:failed(error,'the operation failed');
     finish({ok:false,code:refusal.code,message:refusal.message},1);
