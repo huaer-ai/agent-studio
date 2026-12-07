@@ -19,7 +19,13 @@ export function installClientAssets({webServer, admit}) {
       kind: 'exact',
       path: PREFIX + name,
       handler: (req, res) => {
-        if (!admit(req)) { res.statusCode = 403; res.end('forbidden'); return; }
+        const verdict = admit(req);
+        if (!verdict || (typeof verdict === 'object' && 'rejection' in verdict)) {
+          const status = typeof verdict === 'object' && typeof verdict?.rejection === 'number' ? verdict.rejection : 403;
+          res.statusCode = status;
+          res.end(status === 401 ? 'unauthorized' : 'forbidden');
+          return;
+        }
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
         res.setHeader('content-type', contentType);
         res.setHeader('cache-control', 'no-cache');

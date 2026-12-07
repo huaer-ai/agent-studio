@@ -192,3 +192,150 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
     };
   };
 }
+
+const ENDPOINT_SEGMENT = /^[A-Za-z0-9_$.-]+$/;
+const DEFAULT_MAX_RPC_BODY_BYTES = 16 * 1024 * 1024;
+
+function parseRpcEndpoint(channel, rawUrl) {
+  const raw = typeof rawUrl === 'string' ? rawUrl : '/';
+  if (!raw.startsWith('/')) return undefined;
+  const q = raw.indexOf('?');
+  const pathname = q >= 0 ? raw.slice(0, q) : raw;
+  if (!pathname.startsWith(`${channel}/`)) return undefined;
+  const endpoint = pathname.slice(channel.length + 1);
+  if (endpoint.split('/').some(seg => seg === '' || seg === '.' || seg === '..' || !ENDPOINT_SEGMENT.test(seg))) return undefined;
+  return endpoint;
+}
+
+function readJsonBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(value);
+    };
+    req.on('data', chunk => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        const err = new Error('request body too large');
+        err.statusCode = 413;
+        finish(err);
+        req.resume?.();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    req.on('error', err => finish(err));
+    req.on('aborted', () => {
+      const err = new Error('request aborted');
+      err.aborted = true;
+      finish(err);
+    });
+  });
+}
+
+function sendJson(res, payload) {
+  if (res.writableEnded) return;
+  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+/**
+ * Mount the authenticated owner RPC channel via `ctx.connection.rpc.handle`.
+ * Falls back to `ctx.webServer` gated by `ctx.connection.admit` if the active
+ * `dsh` profile's `connection` entry omits `webServer` from its `inject` list.
+ */
+export function mountOwnerRpc(ctx, channel, handler, { maxBodyBytes = DEFAULT_MAX_RPC_BODY_BYTES } = {}) {
+  try {
+    return ctx.connection.rpc.handle(channel, handler);
+  } catch (err) {
+    if (typeof err?.message !== 'string' || !err.message.includes('cannot get property "webServer" without inject')) {
+      throw err;
+    }
+    ctx.logger?.info?.('agent-studio: mounting %s directly on webServer (connection entry lacks webServer inject)', channel);
+    return ctx.webServer.register({
+      kind: 'prefix',
+      path: channel,
+      handler: async (req, res) => {
+        const admission = ctx.connection.admit(req);
+        if (!admission || typeof admission !== 'object' || 'rejection' in admission) {
+          const status = typeof admission?.rejection === 'number' ? admission.rejection : 403;
+          res.writeHead(status);
+          res.end(status === 401 ? 'unauthorized' : 'forbidden');
+          return;
+        }
+        const endpoint = parseRpcEndpoint(channel, req.url);
+        if (req.method !== 'POST' || endpoint === undefined) {
+          res.writeHead(404);
+          res.end('not found');
+          return;
+        }
+        const contentType = String(req.headers?.['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase();
+        if (contentType !== 'application/json') {
+          res.writeHead(415);
+          res.end('content type must be application/json');
+          return;
+        }
+        let raw;
+        try {
+          raw = await readJsonBody(req, maxBodyBytes);
+        } catch (readErr) {
+          if (readErr?.aborted || res.writableEnded) return;
+          const status = readErr?.statusCode === 413 ? 413 : 400;
+          res.writeHead(status);
+          res.end(status === 413 ? 'request body too large' : 'failed to read body');
+          return;
+        }
+        let body;
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          res.writeHead(400);
+          res.end('body is not JSON');
+          return;
+        }
+        if (body === null || typeof body !== 'object' || body.type !== 'client-request'
+          || typeof body.rpcId !== 'string' || body.rpcId.length === 0 || typeof body.method !== 'string') {
+          sendJson(res, {
+            type: 'server-response',
+            rpcId: typeof body?.rpcId === 'string' && body.rpcId.length > 0 ? body.rpcId : 'invalid-request',
+            result: { ok: false, error: { code: 'gateway/bad-request', message: 'invalid client-request message', details: { issues: [] } } },
+          });
+          return;
+        }
+        if (body.method !== endpoint) {
+          sendJson(res, {
+            type: 'server-response',
+            rpcId: body.rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'gateway/bad-request',
+                message: `method ${JSON.stringify(body.method)} does not match endpoint ${JSON.stringify(endpoint)}`,
+                details: { issues: [] },
+              },
+            },
+          });
+          return;
+        }
+        const abort = new AbortController();
+        res.on('close', () => { if (!res.writableEnded) abort.abort(); });
+        try {
+          const result = await handler(endpoint, body.payload, abort.signal, admission.peer);
+          sendJson(res, { type: 'server-response', rpcId: body.rpcId, result });
+        } catch (handlerErr) {
+          if (!res.writableEnded) {
+            res.writeHead(500);
+            res.end(`handler failure: ${String(handlerErr)}`);
+          }
+        }
+      },
+    });
+  }
+}

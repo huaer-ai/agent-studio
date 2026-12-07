@@ -1,0 +1,173 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mountOwnerRpc } from './plugin-helpers.mjs';
+import { installClientAssets } from '../client/assets.mjs';
+
+function makeReq({ method = 'POST', url = '/agent-studio-rpc/status', headers = { 'content-type': 'application/json' }, body = '' } = {}) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = headers;
+  req.resume = () => {};
+  queueMicrotask(() => {
+    if (body !== undefined && body !== null) req.emit('data', Buffer.from(body));
+    req.emit('end');
+  });
+  return req;
+}
+
+function makeRes() {
+  const res = new EventEmitter();
+  res.statusCode = 200;
+  res.headers = {};
+  res.writableEnded = false;
+  res.body = '';
+  res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; };
+  res.writeHead = (code, hdrs = {}) => {
+    res.statusCode = code;
+    for (const [k, v] of Object.entries(hdrs)) res.headers[k.toLowerCase()] = v;
+  };
+  res.end = chunk => {
+    if (chunk !== undefined) res.body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    res.writableEnded = true;
+  };
+  return res;
+}
+
+test('mountOwnerRpc uses ctx.connection.rpc.handle directly when available', () => {
+  const calls = [];
+  const dispose = () => { calls.push('disposed'); };
+  const ctx = {
+    connection: { rpc: { handle: (channel, fn) => { calls.push([channel, typeof fn]); return dispose; } } },
+    webServer: { register: () => { throw new Error('webServer should not be used'); } },
+  };
+  const out = mountOwnerRpc(ctx, '/agent-studio-rpc', async () => ({ ok: true }));
+  assert.equal(out, dispose);
+  assert.deepEqual(calls, [['/agent-studio-rpc', 'function']]);
+});
+
+test('mountOwnerRpc rethrows errors unrelated to missing webServer inject', () => {
+  const ctx = {
+    connection: { rpc: { handle: () => { throw new Error('duplicate channel'); } } },
+    webServer: { register: () => { throw new Error('webServer should not be used'); } },
+  };
+  assert.throws(() => mountOwnerRpc(ctx, '/agent-studio-rpc', async () => ({ ok: true })), /duplicate channel/);
+});
+
+test('mountOwnerRpc falls back to webServer gated by connection.admit when connection lacks webServer inject', async () => {
+  let registered = null;
+  let admission = { peer: { principal: { kind: 'owner' } } };
+  const seen = [];
+  const ctx = {
+    logger: { info: () => {} },
+    connection: {
+      rpc: { handle: () => { throw new Error('cannot get property "webServer" without inject'); } },
+      admit: () => admission,
+    },
+    webServer: {
+      register: route => {
+        registered = route;
+        return () => { registered = null; };
+      },
+    },
+  };
+
+  const dispose = mountOwnerRpc(ctx, '/agent-studio-rpc', async (method, payload, signal, peer) => {
+    seen.push({ method, payload, aborted: signal.aborted, peer });
+    return { ok: true, value: { echo: payload } };
+  }, { maxBodyBytes: 256 });
+
+  assert.equal(registered.kind, 'prefix');
+  assert.equal(registered.path, '/agent-studio-rpc');
+
+  // 1. Rejection 401 and 403 block without invoking handler
+  admission = { rejection: 401 };
+  let res = makeRes();
+  await registered.handler(makeReq({ body: '{}' }), res);
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body, 'unauthorized');
+  assert.equal(seen.length, 0);
+
+  admission = { rejection: 403 };
+  res = makeRes();
+  await registered.handler(makeReq({ body: '{}' }), res);
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body, 'forbidden');
+
+  // 2. Admitted requests validate method, endpoint, content-type, size, JSON, and envelope
+  admission = { peer: { principal: { kind: 'owner' } } };
+
+  res = makeRes();
+  await registered.handler(makeReq({ method: 'GET', url: '/agent-studio-rpc/status' }), res);
+  assert.equal(res.statusCode, 404);
+
+  res = makeRes();
+  await registered.handler(makeReq({ url: '/agent-studio-rpc/../escape' }), res);
+  assert.equal(res.statusCode, 404);
+
+  res = makeRes();
+  await registered.handler(makeReq({ headers: { 'content-type': 'text/plain' }, body: '{}' }), res);
+  assert.equal(res.statusCode, 415);
+
+  res = makeRes();
+  await registered.handler(makeReq({ body: 'x'.repeat(300) }), res);
+  assert.equal(res.statusCode, 413);
+
+  res = makeRes();
+  await registered.handler(makeReq({ body: '{bad-json' }), res);
+  assert.equal(res.statusCode, 400);
+
+  res = makeRes();
+  await registered.handler(makeReq({ body: JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'other', payload: {} }) }), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(JSON.parse(res.body).result.error.code, 'gateway/bad-request');
+
+  // 3. Valid RPC forwards peer, payload, and returns server-response envelope
+  res = makeRes();
+  await registered.handler(makeReq({
+    url: '/agent-studio-rpc/status',
+    body: JSON.stringify({ type: 'client-request', rpcId: 'r2', method: 'status', payload: { ping: 1 } }),
+  }), res);
+  assert.equal(res.statusCode, 200);
+  const reply = JSON.parse(res.body);
+  assert.deepEqual(reply, { type: 'server-response', rpcId: 'r2', result: { ok: true, value: { echo: { ping: 1 } } } });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].peer.principal.kind, 'owner');
+
+  dispose();
+  assert.equal(registered, null);
+});
+
+test('installClientAssets rejects both false and dsh Connection { rejection } verdicts', () => {
+  const routes = new Map();
+  const webServer = {
+    register: route => {
+      routes.set(route.path, route.handler);
+      return () => routes.delete(route.path);
+    },
+  };
+  let verdict = { rejection: 401 };
+  const dispose = installClientAssets({ webServer, admit: () => verdict });
+  const handler = routes.get('/agent-studio-assets/styles.css');
+  assert.ok(handler);
+
+  const invoke = (method = 'GET') => {
+    const res = makeRes();
+    handler({ method }, res);
+    return res;
+  };
+
+  assert.equal(invoke().statusCode, 401);
+  verdict = { rejection: 403 };
+  assert.equal(invoke().statusCode, 403);
+  verdict = false;
+  assert.equal(invoke().statusCode, 403);
+  verdict = { peer: { principal: { kind: 'owner' } } };
+  assert.equal(invoke().statusCode, 200);
+  verdict = true;
+  assert.equal(invoke().statusCode, 200);
+
+  dispose();
+  assert.equal(routes.size, 0);
+});

@@ -23,7 +23,7 @@ import { installClientAssets } from './client/assets.mjs';
 import { ProfileService } from './profiles/profile-service.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
-import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend } from './cli/plugin-helpers.mjs';
+import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -265,8 +265,17 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => installed.dispose());
   });
 
-  ctx.effect(() => ctx.connection.rpc.handle('/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
-  ctx.effect(() => installClientAssets({ webServer: ctx.webServer, admit: req => ctx.connection.admit(req) }), 'agent-studio: client assets');
+  ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
+  ctx.effect(() => installClientAssets({
+    webServer: ctx.webServer,
+    admit: req => {
+      if (typeof ctx.connection.requestRejection === 'function') {
+        const rejection = ctx.connection.requestRejection(req);
+        return rejection === undefined ? true : { rejection };
+      }
+      return ctx.connection.admit(req);
+    },
+  }), 'agent-studio: client assets');
   ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
   ctx.effect(() => daemonHub.mount(ctx.webServer), 'agent-studio: Reverse WebSocket daemon hub');
 

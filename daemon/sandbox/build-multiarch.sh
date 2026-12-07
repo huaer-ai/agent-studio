@@ -18,7 +18,7 @@ if [[ "${MODE}" == "--push" ]]; then
     "${DAEMON_DIR}"
 else
   # Local single-host validation build for current arch.
-  docker build \
+  DOCKER_BUILDKIT=1 docker build \
     -f "${SCRIPT_DIR}/Dockerfile" \
     -t "${IMAGE}" \
     "${DAEMON_DIR}"
