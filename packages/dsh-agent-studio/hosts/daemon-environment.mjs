@@ -296,18 +296,27 @@ class DaemonProcess {
       env: normalizeEnv(spec.env),
       ...(container_id ? { container_id } : {}),
       stdin_pipe: stdio.stdin === 'pipe',
+      ...(spec.pty ? { pty: true, cols: spec.cols ?? 80, rows: spec.rows ?? 24 } : {}),
     }, { signal: spec.signal }).then(res => {
-      this.pid = res?.pid;
+      if (!Number.isInteger(res?.pid) || res.pid <= 0) {
+        throw new StudioError('terminal-start-failed', 'daemon did not return a valid process PID');
+      }
+      this.pid = res.pid;
       this.startedReady = true;
       flushStdin();
-    }).catch(err => {
+      return res;
+    }, err => {
       if (!this.exited) {
         this.exited = true;
         cleanup();
         finishStreams();
         doneRes.reject(err);
       }
+      throw err;
     });
+    // Suppress unhandled rejection for plain spawn() callers that only await handle.done;
+    // spawnTerminal() awaits this.started directly and observes startup failure immediately (#13).
+    this.started.catch(err => { void err; });
   }
 
   terminate() {
@@ -344,11 +353,16 @@ class DaemonSubprocess {
     return handle;
   }
   async spawnTerminal(spec) {
+    const cols = Number.isInteger(spec.cols) && spec.cols > 0 ? spec.cols : 80;
+    const rows = Number.isInteger(spec.rows) && spec.rows > 0 ? spec.rows : 24;
     const proc = this.spawn({
       argv: spec.argv?.length ? spec.argv : ['/bin/bash', '-i'],
       cwd: spec.cwd ?? '/',
       env: { TERM: spec.terminalType ?? 'xterm-256color', ...(spec.env ?? {}) },
       stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+      pty: true,
+      cols,
+      rows,
       graceMs: spec.graceMs ?? 1500,
       signal: spec.signal,
     });
@@ -356,16 +370,31 @@ class DaemonSubprocess {
     proc.stdout?.pipe(output, { end: false });
     proc.stderr?.pipe(output, { end: false });
     void proc.streamsClosed.then(() => { if (!output.writableEnded) output.end(); });
-    await proc.started;
+    try {
+      await proc.started;
+    } catch (err) {
+      output.destroy();
+      throw err;
+    }
     return {
-      pid: proc.pid ?? 1,
+      pid: proc.pid,
       output,
       done: proc.done,
-      resize: async () => {},
+      resize: async (nextCols, nextRows) => {
+        if (proc.exited) throw new StudioError('terminal-exited', 'terminal process has already exited');
+        await this.daemon.execResize(proc.id, nextCols, nextRows);
+      },
       write: async data => { if (!proc.exited) proc.stdin?.write(data); },
-      inspectForeground: async () => undefined,
+      inspectForeground: async () => {
+        if (proc.exited) return undefined;
+        return this.daemon.execForeground(proc.id);
+      },
       inspectActivity: async () => ({ active: !proc.exited }),
-      signalForeground: async () => proc.pid ?? 1,
+      signalForeground: async (signal = 'SIGINT') => {
+        if (proc.exited) throw new StudioError('terminal-exited', 'terminal process has already exited');
+        const res = await this.daemon.execSignal(proc.id, signal);
+        return res.pid;
+      },
       terminate: async () => { proc.terminate(); await proc.waitForExit(); output.destroy(); },
     };
   }

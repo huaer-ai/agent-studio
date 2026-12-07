@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,8 +126,8 @@ func (u *UploadManager) Begin(owner, root, dir, name string, size, maxBytes int6
 		if !overwrite {
 			return "", fsErr("already-exists", "file already exists")
 		}
-		if fi.IsDir() {
-			return "", fsErr("is-directory", "destination is a directory")
+		if fi.IsDir() || !fi.Mode().IsRegular() {
+			return "", fsErr("not-a-file", "destination is not a regular file")
 		}
 	}
 	tmp, err := os.CreateTemp(parentReal, ".as-upload-*")
@@ -191,13 +192,24 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 		up.cleanupLocked()
 		return 0, fsErr("size-mismatch", "incomplete upload")
 	}
-	if !up.overwrite {
-		if _, err := os.Lstat(up.dstPath); err == nil {
+	unlockPath := lockPath(up.dstPath)
+	defer unlockPath()
+	mode := defaultNewFileMode()
+	if existingFi, lerr := os.Lstat(up.dstPath); lerr == nil {
+		if !up.overwrite {
 			up.cleanupLocked()
 			return 0, fsErr("already-exists", "file already exists")
 		}
+		if existingFi.IsDir() || !existingFi.Mode().IsRegular() {
+			up.cleanupLocked()
+			return 0, fsErr("not-a-file", "destination is not a regular file")
+		}
+		mode = existingFi.Mode().Perm()
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		up.cleanupLocked()
+		return 0, mapOS(lerr)
 	}
-	if err := up.file.Chmod(0o644); err != nil {
+	if err := up.file.Chmod(mode); err != nil {
 		up.cleanupLocked()
 		return 0, mapOS(err)
 	}

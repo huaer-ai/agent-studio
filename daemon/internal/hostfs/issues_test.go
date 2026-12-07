@@ -1,0 +1,226 @@
+package hostfs
+
+import (
+	"encoding/base64"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func TestIssue7ConcurrentSavesSameVersionOrMtimeOnlyOneSucceeds(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "doc.txt")
+	if err := os.WriteFile(filePath, []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := Resolve(filePath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent saves sharing the exact same old expectedVersion: exactly 1 wins, rest get FS_CONFLICT.
+	info, err := Stat(target)
+	if err != nil || info == nil {
+		t.Fatalf("Stat failed: info=%v err=%v", info, err)
+	}
+	const workers = 16
+	start := make(chan struct{})
+	var okCount, conflictCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			payload := base64.StdEncoding.EncodeToString([]byte("editor-" + string(rune('A'+idx))))
+			_, werr := WriteBytesBase64(target, payload, true, nil, info.Version)
+			if werr == nil {
+				okCount.Add(1)
+				return
+			}
+			var fe *FSError
+			if errors.As(werr, &fe) && fe.Code == "FS_CONFLICT" {
+				conflictCount.Add(1)
+			} else {
+				t.Errorf("unexpected error: %v", werr)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 1 || conflictCount.Load() != workers-1 {
+		t.Fatalf("expected 1 success and %d FS_CONFLICT, got ok=%d conflict=%d", workers-1, okCount.Load(), conflictCount.Load())
+	}
+
+	// 2. Concurrent saves sharing the exact same old expectedMtimeMs (even within <0.5ms): exactly 1 wins.
+	info2, err := Stat(target)
+	if err != nil || info2 == nil {
+		t.Fatalf("Stat 2 failed: %v", err)
+	}
+	start2 := make(chan struct{})
+	okCount.Store(0)
+	conflictCount.Store(0)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start2
+			mt := info2.MtimeMs
+			payload := base64.StdEncoding.EncodeToString([]byte("mtime-" + string(rune('A'+idx))))
+			_, werr := WriteBytesBase64(target, payload, true, &mt, "")
+			if werr == nil {
+				okCount.Add(1)
+				return
+			}
+			var fe *FSError
+			if errors.As(werr, &fe) && fe.Code == "FS_CONFLICT" {
+				conflictCount.Add(1)
+			} else {
+				t.Errorf("unexpected mtime error: %v", werr)
+			}
+		}(i)
+	}
+	close(start2)
+	wg.Wait()
+	if okCount.Load() != 1 || conflictCount.Load() != workers-1 {
+		t.Fatalf("mtime CAS: expected 1 success and %d FS_CONFLICT, got ok=%d conflict=%d", workers-1, okCount.Load(), conflictCount.Load())
+	}
+
+	// 3. Sub-0.5ms expectedMtimeMs mismatch (0.1ms off) must NOT be accepted.
+	info3, err := Stat(target)
+	if err != nil || info3 == nil {
+		t.Fatal(err)
+	}
+	skewed := info3.MtimeMs - 0.1
+	_, err = WriteBytesBase64(target, base64.StdEncoding.EncodeToString([]byte("skew")), true, &skewed, "")
+	var fe *FSError
+	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
+		t.Fatalf("expected FS_CONFLICT for 0.1ms skew (no 0.5ms slack), got %v", err)
+	}
+}
+
+func TestIssue10SearchRootFailureAndSubdirIncomplete(t *testing.T) {
+	dir := t.TempDir()
+	// Passing a regular file as search root fails os.ReadDir on root -> must return typed error, never empty success.
+	notADir := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(notADir, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SearchNames(notADir, "hi", nil, nil, 50, 1000); err == nil {
+		t.Fatal("expected typed error when search root cannot be listed")
+	}
+
+	if os.Geteuid() != 0 {
+		// Unreadable search root -> typed FS_PERMISSION_DENIED.
+		lockedRoot := filepath.Join(dir, "locked-root")
+		if err := os.Mkdir(lockedRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedRoot, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(lockedRoot, 0o755) }()
+
+		_, err := SearchNames(lockedRoot, "x", nil, nil, 50, 1000)
+		var fe *FSError
+		if !errors.As(err, &fe) || fe.Code != "FS_PERMISSION_DENIED" {
+			t.Fatalf("expected FS_PERMISSION_DENIED on unreadable root, got %v", err)
+		}
+
+		// Readable root with one readable dir and one unreadable subdir -> degrades with Incomplete=true, SkippedDirs=1.
+		ws := filepath.Join(dir, "ws")
+		goodSub := filepath.Join(ws, "good")
+		badSub := filepath.Join(ws, "secret")
+		if err := os.MkdirAll(goodSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(badSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(goodSub, "match.txt"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badSub, "match-hidden.txt"), []byte("no"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badSub, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(badSub, 0o755) }()
+
+		res, err := SearchNames(ws, "match", nil, nil, 50, 1000)
+		if err != nil {
+			t.Fatalf("degradable subdir error should not fail whole search: %v", err)
+		}
+		if len(res.Matches) != 1 || res.Matches[0] != "good/match.txt" {
+			t.Fatalf("expected good/match.txt, got %+v", res.Matches)
+		}
+		if !res.Incomplete || res.SkippedDirs != 1 {
+			t.Fatalf("expected Incomplete=true SkippedDirs=1, got %+v", res)
+		}
+	}
+}
+
+func TestIssue11UploadOverwritePreservesFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewUploadManager()
+
+	cases := []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"script.sh", 0o755},
+		{"private.key", 0o600},
+		{"group.cfg", 0o640},
+	}
+	for _, tc := range cases {
+		dst := filepath.Join(dir, tc.name)
+		if err := os.WriteFile(dst, []byte("old"), tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dst, tc.mode); err != nil {
+			t.Fatal(err)
+		}
+		payload := []byte("updated-content")
+		id, err := mgr.Begin("conn-1", dir, "", tc.name, int64(len(payload)), 1024*1024, true)
+		if err != nil {
+			t.Fatalf("Begin(%s) failed: %v", tc.name, err)
+		}
+		if _, err := mgr.WriteChunk(id, 0, base64.StdEncoding.EncodeToString(payload)); err != nil {
+			t.Fatalf("WriteChunk(%s) failed: %v", tc.name, err)
+		}
+		if _, err := mgr.Commit(id); err != nil {
+			t.Fatalf("Commit(%s) failed: %v", tc.name, err)
+		}
+		fi, err := os.Stat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != tc.mode {
+			t.Fatalf("%s: expected preserved mode %04o, got %04o", tc.name, tc.mode, got)
+		}
+	}
+
+	// New file obeys safe default mode masked by process umask (never world-writable).
+	newPayload := []byte("brand-new")
+	id, err := mgr.Begin("conn-1", dir, "", "fresh.txt", int64(len(newPayload)), 1024*1024, false)
+	if err != nil {
+		t.Fatalf("Begin(fresh) failed: %v", err)
+	}
+	if _, err := mgr.WriteChunk(id, 0, base64.StdEncoding.EncodeToString(newPayload)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Commit(id); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "fresh.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fi.Mode().Perm(), defaultNewFileMode(); got != want {
+		t.Fatalf("fresh.txt: expected mode %04o, got %04o", want, got)
+	}
+}

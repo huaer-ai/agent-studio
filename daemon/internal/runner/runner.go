@@ -85,6 +85,7 @@ type Supervisor struct {
 	starting          map[string]*startingRun
 	abortedRuns       map[string]*ManagedProcess
 	abortedOrder      []string
+	terminalReplayCache
 	managedDir        string
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
@@ -315,23 +316,21 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 // Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
 // Also supports attaching to accepted runs currently in startup preparation and aborted startup/handshake records.
 func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
-	s.mu.RLock()
-	run := s.runs[runID]
-	fromAborted := false
-	if run == nil {
-		run = s.abortedRuns[runID]
-		fromAborted = run != nil
-	}
+	s.mu.Lock()
+	run, replayOnly, evicted := s.lookupRunLocked(runID)
 	var sr *startingRun
 	var srCanceled bool
-	if run == nil {
+	if run == nil && !evicted {
 		sr = s.starting[runID]
 		if sr != nil {
 			srCanceled = sr.canceled
 		}
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 	if run == nil {
+		if evicted {
+			return proto.AgentAttachResult{}, nil, ErrRunReplayExpired
+		}
 		if sr == nil {
 			return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
 		}
@@ -353,7 +352,7 @@ func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.Agent
 		}, unsub, nil
 	}
 	var unsub func()
-	if subFn != nil && !fromAborted {
+	if subFn != nil && !replayOnly {
 		unsub = run.buf.Subscribe(subFn)
 	}
 	run.mu.Lock()
@@ -372,9 +371,12 @@ func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.Agent
 
 // SendInput writes text to the running process's stdin.
 func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult, error) {
-	s.mu.RLock()
-	run := s.runs[p.RunID]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	run, replayOnly, evicted := s.lookupRunLocked(p.RunID)
+	s.mu.Unlock()
+	if evicted || (run != nil && replayOnly) {
+		return proto.AgentInputResult{}, errors.New("run-already-exited")
+	}
 	if run == nil {
 		return proto.AgentInputResult{}, errors.New("run-not-found")
 	}
@@ -404,9 +406,12 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	if p.Decision != "allow" && p.Decision != "deny" {
 		return proto.AgentApproveResult{}, errors.New("invalid approval decision")
 	}
-	s.mu.RLock()
-	run := s.runs[p.RunID]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	run, replayOnly, evicted := s.lookupRunLocked(p.RunID)
+	s.mu.Unlock()
+	if evicted || (run != nil && replayOnly) {
+		return proto.AgentApproveResult{}, errors.New("run-already-exited")
+	}
 	if run == nil {
 		return proto.AgentApproveResult{}, errors.New("run-not-found")
 	}

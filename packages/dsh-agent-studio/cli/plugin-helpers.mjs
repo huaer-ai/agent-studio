@@ -76,3 +76,107 @@ export function listCatalogModelsForBackend(profiles, principal, backend) {
   }
   return items;
 }
+
+const PENDING_SYNC_REASONS = new Set(['daemon-not-connected', 'sync-contention']);
+
+export function emptyHostSyncReport() {
+  return { central_saved: true, all_synced: true, synced: [], pending: [], failed: [], hosts: [] };
+}
+
+/**
+ * Propagate committed central profile/credential changes to bound hosts without rolling back
+ * central state or other hosts, returning per-host synced/pending/failed status (#15).
+ */
+export function createHostProfileSyncer({ profiles, daemons, workspaces, store, logger } = {}) {
+  async function syncOneHost(host_id, { reconnect, principal }) {
+    try {
+      if (profiles?.refresh) await profiles.refresh(host_id);
+    } catch (err) {
+      return {
+        host_id,
+        status: 'failed',
+        phase: 'refresh',
+        code: typeof err?.code === 'string' ? err.code : 'profile-refresh-failed',
+        message: err?.message ?? String(err),
+        retryable: true,
+        retry_method: 'daemon.sync_profile',
+      };
+    }
+
+    let status = 'synced';
+    let digest;
+    let reason;
+    let phase;
+    let code;
+    let message;
+
+    if (daemons?.syncHostProfile) {
+      try {
+        const res = await daemons.syncHostProfile(host_id);
+        if (res?.synced === false) {
+          reason = typeof res.reason === 'string' && res.reason ? res.reason : 'daemon-sync-failed';
+          if (PENDING_SYNC_REASONS.has(reason)) {
+            status = 'pending';
+          } else {
+            status = 'failed';
+            phase = 'daemon_sync';
+            code = reason;
+            message = typeof res.message === 'string' && res.message ? res.message : `host profile sync did not complete (${reason})`;
+          }
+        } else if (res?.digest) {
+          digest = res.digest;
+        }
+      } catch (err) {
+        status = 'failed';
+        phase = 'daemon_sync';
+        code = typeof err?.code === 'string' ? err.code : 'daemon-sync-failed';
+        message = err?.message ?? String(err);
+      }
+    }
+
+    if (reconnect && status !== 'failed' && workspaces?.reconnectHost) {
+      try {
+        await workspaces.reconnectHost(host_id);
+      } catch (err) {
+        status = 'failed';
+        phase = 'reconnect';
+        code = typeof err?.code === 'string' ? err.code : 'workspace-reconnect-failed';
+        message = err?.message ?? String(err);
+      }
+    }
+
+    const entry = {
+      host_id,
+      status,
+      ...(digest ? { digest } : {}),
+      ...(reason ? { reason } : {}),
+      ...(phase ? { phase } : {}),
+      ...(code ? { code } : {}),
+      ...(message ? { message } : {}),
+      ...(status !== 'synced' ? { retryable: true, retry_method: 'daemon.sync_profile' } : {}),
+    };
+    if (status !== 'synced') {
+      logger?.warn?.('agent-studio: profile sync %s for host %s (%s)', status, host_id, code ?? reason ?? message ?? 'unknown');
+      store?.audit?.(principal ?? store.principal, 'host.profile_sync', host_id, status, {
+        ...(phase ? { phase } : {}),
+        ...(reason ? { reason } : {}),
+        ...(code ? { code } : {}),
+      });
+    }
+    return entry;
+  }
+
+  return async function syncBoundHosts(hostIds, { reconnect = false, principal } = {}) {
+    const unique = [...new Set((hostIds ?? []).filter(id => typeof id === 'string' && id.length > 0))];
+    if (unique.length === 0) return emptyHostSyncReport();
+    const hosts = await Promise.all(unique.map(host_id => syncOneHost(host_id, { reconnect, principal })));
+    return {
+      central_saved: true,
+      all_synced: hosts.every(h => h.status === 'synced'),
+      synced: hosts.filter(h => h.status === 'synced').map(h => h.host_id),
+      pending: hosts.filter(h => h.status === 'pending').map(h => h.host_id),
+      failed: hosts.filter(h => h.status === 'failed').map(h => h.host_id),
+      hosts,
+    };
+  };
+}

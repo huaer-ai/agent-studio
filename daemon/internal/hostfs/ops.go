@@ -29,11 +29,13 @@ type ResourcesResult struct {
 	DiskFreeKB        *int64   `json:"disk_free_kb"`
 }
 
-// SearchResult matches Sidebar fs.search output shape.
+// SearchResult matches Sidebar fs.search output shape, including incomplete/skippedDirs on partial errors (#10).
 type SearchResult struct {
-	Matches   []string `json:"matches"`
-	Dirs      []string `json:"dirs"`
-	Truncated bool     `json:"truncated"`
+	Matches     []string `json:"matches"`
+	Dirs        []string `json:"dirs"`
+	Truncated   bool     `json:"truncated"`
+	Incomplete  bool     `json:"incomplete,omitempty"`
+	SkippedDirs int      `json:"skippedDirs,omitempty"`
 }
 
 func Mkdir(path string, exclusive bool) error {
@@ -169,6 +171,8 @@ func SearchNames(root, query string, excludeNames, excludePaths []string, maxMat
 	dirs := make([]string, 0, 16)
 	visited := 0
 	truncated := false
+	incomplete := false
+	skippedDirs := 0
 	queue := []string{""}
 
 	for len(queue) > 0 {
@@ -180,13 +184,18 @@ func SearchNames(root, query string, excludeNames, excludePaths []string, maxMat
 		}
 		entries, rerr := os.ReadDir(fullDir)
 		if rerr != nil {
+			if dir == "" {
+				return SearchResult{}, mapOS(rerr)
+			}
+			incomplete = true
+			skippedDirs++
 			continue
 		}
 		for _, item := range entries {
 			visited++
 			if visited > maxVisited {
 				truncated = true
-				return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated}, nil
+				return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated, Incomplete: incomplete, SkippedDirs: skippedDirs}, nil
 			}
 			name := item.Name()
 			rel := name
@@ -207,7 +216,7 @@ func SearchNames(root, query string, excludeNames, excludePaths []string, maxMat
 				}
 				if len(matches) >= maxMatches {
 					truncated = true
-					return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated}, nil
+					return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated, Incomplete: incomplete, SkippedDirs: skippedDirs}, nil
 				}
 			}
 			if item.IsDir() {
@@ -215,7 +224,7 @@ func SearchNames(root, query string, excludeNames, excludePaths []string, maxMat
 			}
 		}
 	}
-	return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated}, nil
+	return SearchResult{Matches: matches, Dirs: dirs, Truncated: truncated, Incomplete: incomplete, SkippedDirs: skippedDirs}, nil
 }
 
 func compileRegexes(sources []string) []*regexp.Regexp {

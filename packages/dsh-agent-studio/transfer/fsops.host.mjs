@@ -218,12 +218,15 @@ const OPERATIONS={
     if(query==='' || query.length>500) refuse('bad-request','the query is empty or too long');
     const names=(spec.exclude?.names ?? []).map(source=>new RegExp(source)),paths=(spec.exclude?.paths ?? []).map(source=>new RegExp(source));
     const byPath=query.includes('/'),matches=[],dirs=[];
-    let visited=0,truncated=false;
+    let visited=0,truncated=false,incomplete=false,skippedDirs=0;
     const queue=[''];
     walk: while(queue.length>0) {
       const dir=queue.shift();
       let entries;
-      try {entries=readdirSync(join(rootReal,dir),{withFileTypes:true});} catch { continue; }
+      try {entries=readdirSync(join(rootReal,dir),{withFileTypes:true});} catch(error) {
+        if(dir==='') throw failed(error,'cannot list the workspace root');
+        incomplete=true;skippedDirs++;continue;
+      }
       for(const item of entries) {
         if(++visited>spec.maxVisited) {truncated=true;break walk;}
         const relative=joined(dir,item.name);
@@ -236,7 +239,7 @@ const OPERATIONS={
         if(item.isDirectory()) queue.push(relative);
       }
     }
-    return {matches,dirs,truncated};
+    return {matches,dirs,truncated,...(incomplete?{incomplete:true,skippedDirs}:{})};
   },
 };
 

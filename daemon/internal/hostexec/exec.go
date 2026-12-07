@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// StartParams starts one host (or sandbox container) subprocess.
+// StartParams starts one host (or sandbox container) subprocess or interactive PTY terminal.
 type StartParams struct {
 	ID          string             `json:"id"`
 	Argv        []string           `json:"argv"`
@@ -24,6 +24,9 @@ type StartParams struct {
 	ContainerID string             `json:"container_id,omitempty"`
 	StdinPipe   bool               `json:"stdin_pipe,omitempty"`
 	StdinData   string             `json:"stdin_data,omitempty"`
+	PTY         bool               `json:"pty,omitempty"`
+	Cols        int                `json:"cols,omitempty"`
+	Rows        int                `json:"rows,omitempty"`
 }
 
 // Event is pushed as an `exec.event` JSON-RPC notification.
@@ -36,10 +39,12 @@ type Event struct {
 }
 
 type procEntry struct {
-	mu     sync.Mutex
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	exited bool
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	ptyMaster   *os.File
+	inContainer bool
+	exited      bool
 }
 
 // Manager tracks active short-lived host data-plane processes (Git, rg, tools).
@@ -122,6 +127,9 @@ func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
 			}
 		}
 		args = append(args, "exec", "-i")
+		if p.PTY {
+			args = append(args, "-t")
+		}
 		if p.Cwd != "" {
 			args = append(args, "-w", p.Cwd)
 		}
@@ -144,11 +152,14 @@ func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// Start spawns a process and streams stdout/stderr/exit notifications via emit.
+// Start spawns a process (pipe or real Linux PTY when p.PTY=true) and streams stdout/stderr/exit notifications via emit.
 func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 	cmd, err := m.BuildCommand(p)
 	if err != nil {
 		return 0, err
+	}
+	if p.PTY {
+		return m.startPTY(cmd, p, emit)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -263,7 +274,7 @@ func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
 			return err
 		}
 	}
-	if eof {
+	if eof && entry.ptyMaster == nil {
 		_ = entry.stdin.Close()
 		entry.stdin = nil
 	}
@@ -279,6 +290,17 @@ func (m *Manager) Kill(id string, graceMs int) error {
 		return nil
 	}
 	pid := entry.cmd.Process.Pid
+	entry.mu.Lock()
+	var fgPgid int
+	if entry.ptyMaster != nil && !entry.inContainer {
+		if g, err := getPTYForegroundPgid(entry.ptyMaster); err == nil && g > 0 && g != pid {
+			fgPgid = g
+		}
+	}
+	entry.mu.Unlock()
+	if fgPgid > 0 {
+		_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
+	}
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	if graceMs <= 0 {
 		graceMs = 1500
@@ -291,6 +313,9 @@ func (m *Manager) Kill(id string, graceMs int) error {
 		done := entry.exited
 		entry.mu.Unlock()
 		if !done {
+			if fgPgid > 0 {
+				_ = syscall.Kill(-fgPgid, syscall.SIGKILL)
+			}
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		}
 	}()

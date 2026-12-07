@@ -8,8 +8,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func versionOf(fi os.FileInfo) string {
@@ -87,6 +89,60 @@ func readBoundedText(path string, maxBytes int64) (string, error) {
 		return "", fsErr("FS_TOO_LARGE", fmt.Sprintf("file exceeds %d byte text RPC limit", maxBytes))
 	}
 	return string(data), nil
+}
+
+// atomicWriteFile replaces path via a same-directory temp file, fsync, and atomic rename.
+// Callers must hold lockPath(path). On coarse-tick Linux filesystems, back-to-back writes
+// within the same clock jiffy can receive an identical mtime; bump mtime by 1ms when needed
+// so both full version tokens and mtimeMs CAS advance strictly monotonically (#7).
+func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime time.Time) (os.FileInfo, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, mapOS(err)
+	}
+	tmp, err := os.CreateTemp(dir, ".as-write-*")
+	if err != nil {
+		return nil, mapOS(err)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil, mapOS(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, mapOS(err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return nil, mapOS(err)
+	}
+	ok = true
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, mapOS(err)
+	}
+	if !prevModTime.IsZero() && fi.ModTime().UnixNano() <= prevModTime.UnixNano() {
+		bumped := prevModTime.Add(time.Millisecond)
+		if cerr := os.Chtimes(path, bumped, bumped); cerr == nil {
+			if refreshed, serr := os.Stat(path); serr == nil {
+				fi = refreshed
+			}
+		}
+	}
+	return fi, nil
 }
 
 // MachineIdentity computes the stable host SHA-256 identity (machine-id + short hostname),
