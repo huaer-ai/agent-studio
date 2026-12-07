@@ -414,6 +414,9 @@ func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteInte
 			removeEmptyDirs(createdDirs)
 		}
 	}()
+	if hook := afterMovePrepareHook; hook != nil {
+		hook()
+	}
 	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
 	if err != nil {
 		return MoveResult{}, err

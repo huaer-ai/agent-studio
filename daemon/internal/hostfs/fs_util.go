@@ -145,9 +145,20 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime tim
 	return fi, nil
 }
 
-// mkdirAllTracked creates dir and any missing parents, returning created paths shallow-to-deep
-// so removeEmptyDirs can roll them back deepest-first if a pre-commit check (such as CAS) fails (#20).
-func mkdirAllTracked(dir string) ([]string, error) {
+type createdDir struct {
+	path string
+	dev  uint64
+	ino  uint64
+}
+
+// afterMovePrepareHook is nil in production and used only by package tests to deterministically
+// exercise concurrent path-reuse between MoveFile destination directory creation and commit (#21).
+var afterMovePrepareHook func()
+
+// mkdirAllTracked creates dir and any missing parents, recording each newly created directory's
+// (dev, ino) shallow-to-deep so removeEmptyDirs can roll them back deepest-first without ever
+// deleting a regular file, symlink, or replaced directory (#20, #21).
+func mkdirAllTracked(dir string) ([]createdDir, error) {
 	clean := filepath.Clean(dir)
 	var missing []string
 	for cur := clean; ; {
@@ -163,7 +174,7 @@ func mkdirAllTracked(dir string) ([]string, error) {
 		}
 		cur = parent
 	}
-	var created []string
+	var created []createdDir
 	for i := len(missing) - 1; i >= 0; i-- {
 		if err := os.Mkdir(missing[i], 0o755); err != nil {
 			if errors.Is(err, os.ErrExist) {
@@ -172,14 +183,32 @@ func mkdirAllTracked(dir string) ([]string, error) {
 			removeEmptyDirs(created)
 			return nil, mapOS(err)
 		}
-		created = append(created, missing[i])
+		if fi, lerr := os.Lstat(missing[i]); lerr == nil && fi.IsDir() {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+				created = append(created, createdDir{path: missing[i], dev: uint64(st.Dev), ino: uint64(st.Ino)})
+			}
+		}
 	}
 	return created, nil
 }
 
-func removeEmptyDirs(dirs []string) {
+// removeEmptyDirs removes only empty directories created by this call, verifying (dev, ino)
+// via Lstat and invoking syscall.Rmdir (never os.Remove/unlink) so a regular file, symlink,
+// non-empty directory, or replaced directory at the same path can never be deleted (#21).
+func removeEmptyDirs(dirs []createdDir) {
 	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Remove(dirs[i])
+		d := dirs[i]
+		fi, err := os.Lstat(d.path)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st == nil || uint64(st.Dev) != d.dev || uint64(st.Ino) != d.ino {
+			continue
+		}
+		// syscall.Rmdir strictly refuses regular files/symlinks (ENOTDIR) and non-empty dirs (ENOTEMPTY)
+		// even if the entry is replaced between Lstat and the syscall.
+		_ = syscall.Rmdir(d.path)
 	}
 }
 
@@ -200,7 +229,7 @@ func precheckMoveSource(srcPath, expectedSrcVersion string) error {
 	return err
 }
 
-func prepareMoveDestination(srcPath, dstRawPath, expectedSrcVersion string, expectedDst *WriteIntent) (string, []string, error) {
+func prepareMoveDestination(srcPath, dstRawPath, expectedSrcVersion string, expectedDst *WriteIntent) (string, []createdDir, error) {
 	dstCanon := canonicalLockKey(dstRawPath)
 	if _, err := os.Stat(filepath.Dir(dstCanon)); !errors.Is(err, os.ErrNotExist) {
 		return dstCanon, nil, nil
