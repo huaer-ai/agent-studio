@@ -77,8 +77,6 @@ function versionOf(path) {
 
 const envMs=(name,fallback)=>{const n=Number(process.env[name]);return Number.isFinite(n) && n>0?n:fallback;};
 const LOCK_WAIT_MS=envMs('AGENT_STUDIO_FSOPS_LOCK_WAIT_MS',45000),CORRUPT_GRACE_MS=envMs('AGENT_STUDIO_FSOPS_CORRUPT_GRACE_MS',5000);
-const FORCE_FILE_LOCK=process.env.AGENT_STUDIO_FSOPS_LOCK_MODE==='file';
-const UDS_FALLBACK_CODES=new Set(['EPERM','EACCES','ENOTSUP','EAFNOSUPPORT','EINVAL']);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const targetLockKey=realTarget=>{const s=statSync(dirname(realTarget),{bigint:true});return createHash('sha256').update(`${s.dev}:${s.ino}:${basename(realTarget)}`).digest('hex');};
 
@@ -189,19 +187,15 @@ async function withUdsLock(key,deadline,work) {
         if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
         await sleep(5+Math.floor(Math.random()*5));continue;
       }
-      if(UDS_FALLBACK_CODES.has(error?.code)) return {fallback:true};
       throw failed(error,'cannot lock the file');
     }
   }
-  try {return {fallback:false,value:work()};}
+  try {return work();}
   finally {await new Promise(resolve=>{try {server.close(()=>resolve());} catch(err) {void err;resolve();}});}
 }
 async function withTargetLock(realTarget,work) {
   const key=targetLockKey(realTarget),deadline=Date.now()+LOCK_WAIT_MS;
-  if(process.platform==='linux' && !FORCE_FILE_LOCK) {
-    const res=await withUdsLock(key,deadline,work);
-    if(!res.fallback) return res.value;
-  }
+  if(process.platform==='linux') return withUdsLock(key,deadline,work);
   return withFileLock(realTarget,key,deadline,work);
 }
 
