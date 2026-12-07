@@ -100,6 +100,53 @@ func TestIssue7ConcurrentSavesSameVersionOrMtimeOnlyOneSucceeds(t *testing.T) {
 	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
 		t.Fatalf("expected FS_CONFLICT for 0.1ms skew (no 0.5ms slack), got %v", err)
 	}
+
+	// 4. Concurrent saves via canonical file AND symlink alias (even raw unresolved Target) with same expectedVersion:
+	// exactly 1 wins, the other gets FS_CONFLICT, symlink remains a symlink, and winner's content is preserved.
+	aliasPath := filepath.Join(dir, "alias.txt")
+	if err := os.Symlink(filePath, aliasPath); err != nil {
+		t.Fatal(err)
+	}
+	info4, err := Stat(target)
+	if err != nil || info4 == nil {
+		t.Fatal(err)
+	}
+	rawAliasTarget := Target{TargetKey: aliasPath, DisplayPath: aliasPath}
+	start3 := make(chan struct{})
+	okCount.Store(0)
+	conflictCount.Store(0)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(useAlias bool) {
+			defer wg.Done()
+			<-start3
+			tgt := target
+			body := "from-doc\n"
+			if useAlias {
+				tgt = rawAliasTarget
+				body = "from-alias\n"
+			}
+			_, werr := WriteBytesBase64(tgt, base64.StdEncoding.EncodeToString([]byte(body)), true, nil, info4.Version)
+			if werr == nil {
+				okCount.Add(1)
+				return
+			}
+			var ferr *FSError
+			if errors.As(werr, &ferr) && ferr.Code == "FS_CONFLICT" {
+				conflictCount.Add(1)
+			} else {
+				t.Errorf("unexpected symlink-alias error: %v", werr)
+			}
+		}(i == 1)
+	}
+	close(start3)
+	wg.Wait()
+	if okCount.Load() != 1 || conflictCount.Load() != 1 {
+		t.Fatalf("symlink-alias CAS: expected 1 success and 1 FS_CONFLICT, got ok=%d conflict=%d", okCount.Load(), conflictCount.Load())
+	}
+	if lfi, lerr := os.Lstat(aliasPath); lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("alias must remain a symlink after write, got fi=%v err=%v", lfi, lerr)
+	}
 }
 
 func TestIssue10SearchRootFailureAndSubdirIncomplete(t *testing.T) {

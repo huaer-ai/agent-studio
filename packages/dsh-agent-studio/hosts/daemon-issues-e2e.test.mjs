@@ -5,7 +5,7 @@
 // #14 (real Linux PTY TTY detection, window resize, foreground SIGINT keeps shell alive).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
@@ -85,6 +85,19 @@ test('#7: concurrent saves to the same file with the same old version/mtime allo
     ]);
     assert.equal([c, e].filter(r => r.status === 'fulfilled').length, 1);
     const conflict = [c, e].find(r => r.status === 'rejected');
+    assert.equal(conflict.reason.code, 'fs-conflict');
+
+    // Concurrent saves via doc.txt and symlink alias.txt on Go daemon with same expectedVersion -> exactly 1 winner.
+    symlinkSync(join(d.workDir, 'doc.txt'), join(d.workDir, 'alias.txt'));
+    const thirdRead = await operateViaDaemon(d.client, d.workDir, { op: 'read', path: 'doc.txt' });
+    const [da, db] = await Promise.allSettled([
+      operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'doc.txt', expectedVersion: thirdRead.version }, { input: Buffer.from('daemon-doc\n') }),
+      operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'alias.txt', expectedVersion: thirdRead.version }, { input: Buffer.from('daemon-alias\n') }),
+    ]);
+    assert.equal([da, db].filter(r => r.status === 'fulfilled').length, 1);
+    assert.equal([da, db].find(r => r.status === 'rejected').reason.code, 'fs-conflict');
+    assert.equal(lstatSync(join(d.workDir, 'alias.txt')).isSymbolicLink(), true);
+
     // #7 (SSH/Node fallback path): production fsops.host.mjs must enforce expectedVersion even without expectedMtimeMs,
     // keeping original file content untouched on conflict and serializing concurrent versioned saves.
     const sshDir = join(d.root, 'ssh-work');
@@ -117,20 +130,36 @@ test('#7: concurrent saves to the same file with the same old version/mtime allo
   }
 });
 
-test('#7 (Node/SSH path): concurrent FileTransfer.operate writes with same expectedVersion allow only one winner', { timeout: 15000 }, async () => {
+test('#7 (Node/SSH path): concurrent FileTransfer.operate writes via doc and symlink aliases with same expectedVersion allow only one winner', { timeout: 20000 }, async () => {
   const sshDir = mkdtempSync(join(tmpdir(), 'agent-studio-ssh-cas-'));
   try {
+    mkdirSync(join(sshDir, 'sub'), { recursive: true });
     writeFileSync(join(sshDir, 'doc.txt'), 'base\n');
+    symlinkSync(join(sshDir, 'doc.txt'), join(sshDir, 'alias.txt'));
+    symlinkSync('../doc.txt', join(sshDir, 'sub', 'nested-alias.txt'));
     const transfer = new FileTransfer({ fs: null, subprocess: localSubprocess(), root: sshDir, node: process.execPath, limits: LIMITS });
-    const r0 = await transfer.operate({ op: 'read', path: 'doc.txt', maxEditable: 1024 * 1024, head: 256, lineProbe: 4096, maxLine: 1000 });
-    const [w1, w2] = await Promise.allSettled([
-      transfer.operate({ op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version }, { input: Buffer.from('winner-A\n') }),
-      transfer.operate({ op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version }, { input: Buffer.from('winner-B\n') }),
-    ]);
-    assert.equal([w1, w2].filter(r => r.status === 'fulfilled').length, 1);
-    const rej = [w1, w2].find(r => r.status === 'rejected');
-    assert.equal(rej.reason.code, 'fs-conflict');
-    assert.ok(['winner-A\n', 'winner-B\n'].includes(readFileSync(join(sshDir, 'doc.txt'), 'utf8')));
+
+    // Run 4 rounds racing doc.txt, same-dir symlink alias.txt, and cross-dir symlink sub/nested-alias.txt against the same expectedVersion.
+    for (let round = 0; round < 4; round += 1) {
+      const r0 = await transfer.operate({ op: 'read', path: 'doc.txt', maxEditable: 1024 * 1024, head: 256, lineProbe: 4096, maxLine: 1000 });
+      const candidates = [
+        ['doc.txt', `winner-doc-${round}\n`],
+        ['alias.txt', `winner-alias-${round}\n`],
+        ['sub/nested-alias.txt', `winner-nested-${round}\n`],
+      ];
+      const settled = await Promise.allSettled(candidates.map(([path, text]) => (
+        transfer.operate({ op: 'write', path, maxBytes: 1024 * 1024, expectedVersion: r0.version }, { input: Buffer.from(text) })
+      )));
+      const winners = settled.map((r, i) => ({ r, text: candidates[i][1] })).filter(x => x.r.status === 'fulfilled');
+      const losers = settled.filter(r => r.status === 'rejected');
+      assert.equal(winners.length, 1, `round ${round}: exactly 1 concurrent writer may win across doc + symlink aliases`);
+      assert.equal(losers.length, 2, `round ${round}: the other 2 concurrent writers must fail with fs-conflict`);
+      for (const l of losers) assert.equal(l.reason.code, 'fs-conflict');
+      assert.equal(readFileSync(join(sshDir, 'doc.txt'), 'utf8'), winners[0].text, `round ${round}: winner content must not be clobbered`);
+      assert.equal(lstatSync(join(sshDir, 'alias.txt')).isSymbolicLink(), true);
+      assert.equal(lstatSync(join(sshDir, 'sub', 'nested-alias.txt')).isSymbolicLink(), true);
+      assert.deepEqual(readdirSync(sshDir).filter(n => n.startsWith('.as-lock-') || n.endsWith('.write')), [], 'no lock or temp files left behind');
+    }
   } finally {
     rmSync(sshDir, { recursive: true, force: true });
   }

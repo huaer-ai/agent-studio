@@ -16,7 +16,7 @@
 // It uses only node: built-ins and prints nothing but the one result line.
 import {closeSync,constants,fchmodSync,fsyncSync,lstatSync,mkdirSync,openSync,readdirSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
 import {dirname,join,posix,sep} from 'node:path';
-import {randomBytes} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 
 const spec=(()=>{try {return JSON.parse(process.argv[1]);} catch {return undefined;}})();
 
@@ -72,6 +72,112 @@ const joined=(dir,name)=>dir===''?name:`${dir}/${name}`;
 function versionOf(path) {
   const st=statSync(path,{bigint:true});
   return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+}
+
+const LOCK_STALE_MS=30000,LOCK_DEAD_GRACE_MS=2000,LOCK_WAIT_MS=15000;
+const waitCell=new Int32Array(new SharedArrayBuffer(4));
+const sleepSync=ms=>{Atomics.wait(waitCell,0,0,ms);};
+
+function lockFilePath(realTarget) {
+  const hash=createHash('sha256').update(realTarget).digest('hex').slice(0,24);
+  return join(dirname(realTarget),`.as-lock-${hash}.lock`);
+}
+
+function isLockStale(lockPath) {
+  let info;
+  try {info=lstatSync(lockPath);} catch(err) {void err;return false;}
+  const age=Date.now()-info.mtimeMs;
+  if(age>LOCK_STALE_MS) return true;
+  if(age<LOCK_DEAD_GRACE_MS) return false;
+  try {
+    const pid=Number(readBytes(lockPath,0,64).toString('utf8').trim());
+    if(Number.isInteger(pid) && pid>1) {
+      try {process.kill(pid,0);return false;}
+      catch(err) {return err?.code==='ESRCH';}
+    }
+  } catch(err) {void err;}
+  return false;
+}
+
+function withTargetLock(realTarget,work) {
+  const lockPath=lockFilePath(realTarget);
+  const deadline=Date.now()+LOCK_WAIT_MS;
+  let acquired=false;
+  while(!acquired) {
+    let fd;
+    try {
+      fd=openSync(lockPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
+      writeSync(fd,`${process.pid}\n`);
+      closeSync(fd);fd=undefined;
+      acquired=true;
+    } catch(error) {
+      if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
+      if(error?.code!=='EEXIST') throw failed(error,'cannot lock the file');
+      if(isLockStale(lockPath)) {try {unlinkSync(lockPath);} catch(err) {void err;} continue;}
+      if(Date.now()>=deadline) refuse('fs-conflict','timed out waiting for concurrent write lock');
+      sleepSync(5);
+    }
+  }
+  try {return work();}
+  finally {try {unlinkSync(lockPath);} catch(err) {void err;}}
+}
+
+function resolveWriteTarget(found) {
+  let existing;
+  try {existing=lstatSync(found.target);} catch(error) {if(error.code!=='ENOENT') throw failed(error,'cannot inspect the file');}
+  let target=found.target,prevStatBig,prevInfo;
+  if(existing!==undefined) {
+    let real;
+    try {real=realpathSync(found.target);} catch(error) {throw failed(error,'cannot reach the file');}
+    if(!inside(real)) refuse('outside-workspace','the file resolves outside the workspace');
+    prevInfo=statSync(real);
+    if(!prevInfo.isFile()) refuse('not-a-file','that is not a regular file');
+    prevStatBig=statSync(real,{bigint:true});
+    target=real;
+  }
+  return {existing,target,prevInfo,prevStatBig};
+}
+
+function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
+  if(spec.expectedVersion!==undefined && spec.expectedVersion!==null && spec.expectedVersion!=='') {
+    if(typeof spec.expectedVersion!=='string') refuse('bad-request','expectedVersion must be a string');
+    const currentVersion=prevStatBig===undefined?undefined:`${prevStatBig.dev}:${prevStatBig.ino}:${prevStatBig.mtimeNs}:${prevStatBig.size}`;
+    if(currentVersion===undefined || currentVersion!==spec.expectedVersion) refuse('fs-conflict','the file changed on the host since it was opened');
+  }
+  if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
+    // A baseline can only come from reading a file that existed: a missing file means it was removed meanwhile.
+    const current=prevInfo===undefined?undefined:prevInfo.mtimeMs;
+    if(current===undefined || current!==spec.expectedMtimeMs) refuse('fs-conflict','the file changed on the host since it was opened');
+  }
+  let text=input.toString('utf8');
+  let bom=false;
+  if(existing!==undefined) {
+    const sample=readBytes(target,0,65536);
+    bom=sample.length>=3 && sample[0]===0xEF && sample[1]===0xBB && sample[2]===0xBF;
+    const crlf=(sample.toString('latin1').match(/\r\n/g) ?? []).length,lf=(sample.toString('latin1').match(/(?<!\r)\n/g) ?? []).length;
+    if(crlf>lf && !text.includes('\r')) text=text.replace(/\n/g,'\r\n');
+  }
+  const bytes=Buffer.concat([bom?Buffer.from([0xEF,0xBB,0xBF]):Buffer.alloc(0),Buffer.from(text,'utf8')]);
+  const directoryReal=dirname(target);
+  const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
+  let fd;
+  try {
+    fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
+    writeSync(fd,bytes);
+    if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
+    fsyncSync(fd);closeSync(fd);fd=undefined;
+    renameSync(temporary,target);
+  } catch(error) {
+    if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}
+    try {unlinkSync(temporary);} catch(err) {void err;}
+    throw failed(error,'cannot write the file');
+  }
+  let nextBig=statSync(target,{bigint:true});
+  if(prevStatBig!==undefined && nextBig.mtimeNs<=prevStatBig.mtimeNs) {
+    const bumpedMs=Number(prevStatBig.mtimeNs/1000000n)+1;
+    try {utimesSync(target,new Date(bumpedMs),new Date(bumpedMs));nextBig=statSync(target,{bigint:true});} catch(err) {void err;}
+  }
+  return {mtimeMs:statSync(target).mtimeMs,version:`${nextBig.dev}:${nextBig.ino}:${nextBig.mtimeNs}:${nextBig.size}`,size:bytes.length};
 }
 
 function readBytes(real,offset,length) {
@@ -176,56 +282,16 @@ const OPERATIONS={
   /** Replace a file with the document on stdin (see the header), or create it. */
   write() {
     const found=entry(spec.path);
-    let existing;
-    try {existing=lstatSync(found.target);} catch(error) {if(error.code!=='ENOENT') throw failed(error,'cannot inspect the file');}
-    let target=found.target,real,prevStatBig,prevInfo;
-    if(existing!==undefined) {
-      try {real=realpathSync(found.target);} catch(error) {throw failed(error,'cannot reach the file');}
-      if(!inside(real)) refuse('outside-workspace','the file resolves outside the workspace');
-      prevInfo=statSync(real);
-      if(!prevInfo.isFile()) refuse('not-a-file','that is not a regular file');
-      prevStatBig=statSync(real,{bigint:true});
-      target=real;
+    for(let attempt=0;attempt<3;attempt++) {
+      const initial=resolveWriteTarget(found);
+      const outcome=withTargetLock(initial.target,()=>{
+        const current=resolveWriteTarget(found);
+        if(current.target!==initial.target) return {retry:true};
+        return {retry:false,value:performLockedWrite(found,current)};
+      });
+      if(!outcome.retry) return outcome.value;
     }
-    if(spec.expectedVersion!==undefined && spec.expectedVersion!==null && spec.expectedVersion!=='') {
-      if(typeof spec.expectedVersion!=='string') refuse('bad-request','expectedVersion must be a string');
-      const currentVersion=prevStatBig===undefined?undefined:`${prevStatBig.dev}:${prevStatBig.ino}:${prevStatBig.mtimeNs}:${prevStatBig.size}`;
-      if(currentVersion===undefined || currentVersion!==spec.expectedVersion) refuse('fs-conflict','the file changed on the host since it was opened');
-    }
-    if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
-      // A baseline can only come from reading a file that existed: a missing file means it was removed meanwhile.
-      const current=prevInfo===undefined?undefined:prevInfo.mtimeMs;
-      if(current===undefined || current!==spec.expectedMtimeMs) refuse('fs-conflict','the file changed on the host since it was opened');
-    }
-    let text=input.toString('utf8');
-    let bom=false;
-    if(existing!==undefined) {
-      const sample=readBytes(target,0,65536);
-      bom=sample.length>=3 && sample[0]===0xEF && sample[1]===0xBB && sample[2]===0xBF;
-      const crlf=(sample.toString('latin1').match(/\r\n/g) ?? []).length,lf=(sample.toString('latin1').match(/(?<!\r)\n/g) ?? []).length;
-      if(crlf>lf && !text.includes('\r')) text=text.replace(/\n/g,'\r\n');
-    }
-    const bytes=Buffer.concat([bom?Buffer.from([0xEF,0xBB,0xBF]):Buffer.alloc(0),Buffer.from(text,'utf8')]);
-    const directoryReal=dirname(target);
-    const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
-    let fd;
-    try {
-      fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
-      writeSync(fd,bytes);
-      if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
-      fsyncSync(fd);closeSync(fd);fd=undefined;
-      renameSync(temporary,target);
-    } catch(error) {
-      if(fd!==undefined) {try {closeSync(fd);} catch(err) { void err; }}
-      try {unlinkSync(temporary);} catch(err) { void err; }
-      throw failed(error,'cannot write the file');
-    }
-    let nextBig=statSync(target,{bigint:true});
-    if(prevStatBig!==undefined && nextBig.mtimeNs<=prevStatBig.mtimeNs) {
-      const bumpedMs=Number(prevStatBig.mtimeNs/1000000n)+1;
-      try {utimesSync(target,new Date(bumpedMs),new Date(bumpedMs));nextBig=statSync(target,{bigint:true});} catch(err) { void err; }
-    }
-    return {mtimeMs:statSync(target).mtimeMs,version:`${nextBig.dev}:${nextBig.ino}:${nextBig.mtimeNs}:${nextBig.size}`,size:bytes.length};
+    refuse('fs-conflict','the target path changed while waiting to write');
   },
 
   /** Names (or, for a query with a slash, paths) containing the query, walking the workspace within a budget. */

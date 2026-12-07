@@ -240,7 +240,8 @@ func writeTextLocked(target Target, content string, expected *WriteIntent) (Writ
 	if int64(len(content)) > MaxTextBytes {
 		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
 	}
-	fi, err := os.Stat(target.TargetKey)
+	writePath := canonicalLockKey(target.TargetKey)
+	fi, err := os.Stat(writePath)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return WriteResult{}, mapOS(err)
@@ -263,14 +264,14 @@ func writeTextLocked(target Target, content string, expected *WriteIntent) (Writ
 			}
 		}
 		if fi.Size() <= MaxTextBytes {
-			if s, rerr := readBoundedText(target.TargetKey, MaxTextBytes); rerr == nil {
+			if s, rerr := readBoundedText(writePath, MaxTextBytes); rerr == nil {
 				before = &s
 			}
 		}
 	} else if expected != nil && expected.Kind == "replaceIfVersion" {
 		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
 	}
-	nextFi, err := atomicWriteFile(target.TargetKey, []byte(content), perm, prevMod)
+	nextFi, err := atomicWriteFile(writePath, []byte(content), perm, prevMod)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -288,11 +289,12 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 	if err != nil {
 		return nil, fsErr("FS_INVALID_ARGUMENT", "invalid base64 payload")
 	}
-	unlock := lockPath(target.TargetKey)
+	writePath := canonicalLockKey(target.TargetKey)
+	unlock := lockPath(writePath)
 	defer unlock()
 	perm := defaultNewFileMode()
 	var prevMod time.Time
-	fi, statErr := os.Stat(target.TargetKey)
+	fi, statErr := os.Stat(writePath)
 	existed := statErr == nil
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return nil, mapOS(statErr)
@@ -317,7 +319,7 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
-	nextFi, err := atomicWriteFile(target.TargetKey, raw, perm, prevMod)
+	nextFi, err := atomicWriteFile(writePath, raw, perm, prevMod)
 	if err != nil {
 		return nil, err
 	}
@@ -325,16 +327,17 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 }
 
 func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult, error) {
-	unlock := lockPath(target.TargetKey)
+	writePath := canonicalLockKey(target.TargetKey)
+	unlock := lockPath(writePath)
 	defer unlock()
-	fi, err := os.Stat(target.TargetKey)
+	fi, err := os.Stat(writePath)
 	if err != nil {
 		return EditResult{}, mapOS(err)
 	}
 	if expectedVersion != "" && versionOf(fi) != expectedVersion {
 		return EditResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 	}
-	before, err := readBoundedText(target.TargetKey, MaxTextBytes)
+	before, err := readBoundedText(writePath, MaxTextBytes)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -353,7 +356,7 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 	if int64(len(after)) > MaxTextBytes {
 		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
 	}
-	nextFi, err := atomicWriteFile(target.TargetKey, []byte(after), fi.Mode().Perm(), fi.ModTime())
+	nextFi, err := atomicWriteFile(writePath, []byte(after), fi.Mode().Perm(), fi.ModTime())
 	if err != nil {
 		return EditResult{}, err
 	}
