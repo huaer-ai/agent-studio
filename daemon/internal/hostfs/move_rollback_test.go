@@ -2,13 +2,16 @@ package hostfs
 
 import (
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 )
 
-func TestIssue21MoveFileRollbackPreservesReusedRegularFile(t *testing.T) {
+func TestIssue21MoveFileConcurrentSrcConflictNeverCreatesDestinationDir(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "src.txt")
 	if err := os.WriteFile(srcPath, []byte("v1\n"), 0o644); err != nil {
@@ -22,38 +25,36 @@ func TestIssue21MoveFileRollbackPreservesReusedRegularFile(t *testing.T) {
 	if err != nil || infoV1 == nil {
 		t.Fatalf("Stat v1 failed: info=%v err=%v", infoV1, err)
 	}
-
-	parent := filepath.Join(dir, "reuse-parent")
-	sub := filepath.Join(parent, "sub")
-	aside := filepath.Join(dir, "moved-aside")
-	dstTarget, err := Resolve(filepath.Join(sub, "dst.txt"), dir)
+	neverDir := filepath.Join(dir, "never-created")
+	dstTarget, err := Resolve(filepath.Join(neverDir, "sub", "dst.txt"), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	afterMovePrepareHook = func() {
-		// 1. Concurrent writer advances src.txt so MoveFile fails post-creation with FS_CONFLICT.
-		if _, werr := WriteText(srcTarget, "v2\n", &WriteIntent{Kind: "replaceIfVersion", Version: infoV1.Version}); werr != nil {
-			t.Errorf("concurrent src update failed: %v", werr)
-		}
-		// 2. Concurrent task moves created dir aside and places a regular file at the exact same path.
-		if rerr := os.Rename(sub, aside); rerr != nil {
-			t.Errorf("rename sub aside failed: %v", rerr)
-		}
-		if werr := os.WriteFile(sub, []byte("later-writer-data\n"), 0o644); werr != nil {
-			t.Errorf("create replacement regular file failed: %v", werr)
-		}
+	// Hold src lock while MoveFile starts, update src to v2, then release:
+	// MoveFile must fail with FS_CONFLICT BEFORE calling MkdirAll.
+	unlockSrc, err := lockPath(srcPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { afterMovePrepareHook = nil })
+	done := make(chan error, 1)
+	go func() {
+		_, merr := MoveFile(srcTarget, dstTarget, infoV1.Version, nil)
+		done <- merr
+	}()
+	if _, err := writeTextLocked(srcPath, "v2\n", &WriteIntent{Kind: "replaceIfVersion", Version: infoV1.Version}); err != nil {
+		unlockSrc()
+		t.Fatal(err)
+	}
+	unlockSrc()
 
-	_, err = MoveFile(srcTarget, dstTarget, infoV1.Version, nil)
+	err = <-done
 	var fe *FSError
 	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
 		t.Fatalf("expected FS_CONFLICT after concurrent src update, got %v", err)
 	}
-	gotFile, err := os.ReadFile(sub)
-	if err != nil || string(gotFile) != "later-writer-data\n" {
-		t.Fatalf("rollback must preserve later regular file at %s, got %q err=%v", sub, string(gotFile), err)
+	if _, serr := os.Stat(neverDir); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("destination dir must not be created when src version fails under lock, stat err=%v", serr)
 	}
 	gotSrc, err := os.ReadFile(srcPath)
 	if err != nil || string(gotSrc) != "v2\n" {
@@ -61,116 +62,179 @@ func TestIssue21MoveFileRollbackPreservesReusedRegularFile(t *testing.T) {
 	}
 }
 
-func TestIssue21MoveFileRollbackPreservesSymlinkAndReplacedDirAndCleansOwnEmptyDirs(t *testing.T) {
+func TestIssue21MoveFileFailureAfterCreatePreservesReusedFileSymlinkAndEmptyDir(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "src.txt")
-	if err := os.WriteFile(srcPath, []byte("seed\n"), 0o644); err != nil {
+	if err := os.WriteFile(srcPath, []byte("v1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	srcTarget, err := Resolve(srcPath, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { afterMoveCreateDirHook = nil })
 
-	// Subcase A: Created dir moved aside and replaced with a symlink to another empty dir -> both preserved.
-	otherEmpty := filepath.Join(dir, "other-empty")
-	if err := os.Mkdir(otherEmpty, 0o755); err != nil {
+	// 1. After MkdirAll, concurrent task moves created dir aside and puts a regular file at the same path.
+	info1, err := Stat(srcTarget)
+	if err != nil || info1 == nil {
 		t.Fatal(err)
 	}
-	infoA, err := Stat(srcTarget)
-	if err != nil || infoA == nil {
-		t.Fatal(err)
-	}
-	symSub := filepath.Join(dir, "sym-parent", "sub")
-	dstA, err := Resolve(filepath.Join(symSub, "dst.txt"), dir)
+	fileSub := filepath.Join(dir, "reuse-file", "sub")
+	dstFile, err := Resolve(filepath.Join(fileSub, "dst.txt"), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	afterMovePrepareHook = func() {
-		if _, werr := WriteText(srcTarget, "after-A\n", &WriteIntent{Kind: "replaceIfVersion", Version: infoA.Version}); werr != nil {
-			t.Errorf("src update A failed: %v", werr)
+	afterMoveCreateDirHook = func() {
+		if rerr := os.Rename(fileSub, filepath.Join(dir, "file-aside")); rerr != nil {
+			t.Errorf("rename fileSub failed: %v", rerr)
 		}
+		if werr := os.WriteFile(fileSub, []byte("later-writer-data\n"), 0o644); werr != nil {
+			t.Errorf("write replacement file failed: %v", werr)
+		}
+	}
+	if _, err := MoveFile(srcTarget, dstFile, info1.Version, nil); err == nil {
+		t.Fatal("expected MoveFile to fail when destination dir was replaced by a regular file")
+	}
+	afterMoveCreateDirHook = nil
+	gotFile, err := os.ReadFile(fileSub)
+	if err != nil || string(gotFile) != "later-writer-data\n" {
+		t.Fatalf("replacement regular file must be preserved, got %q err=%v", string(gotFile), err)
+	}
+	if gotSrc, err := os.ReadFile(srcPath); err != nil || string(gotSrc) != "v1\n" {
+		t.Fatalf("source must remain intact after failed move, got %q err=%v", string(gotSrc), err)
+	}
+
+	// 2. After MkdirAll, concurrent task replaces created dir with a symlink to another dir containing
+	//    an existing dst.txt (triggering createIfAbsent failure) -> symlink & target preserved.
+	otherDir := filepath.Join(dir, "other-dir")
+	if err := os.Mkdir(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, "dst.txt"), []byte("existing-other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symSub := filepath.Join(dir, "reuse-sym", "sub")
+	dstSym, err := Resolve(filepath.Join(symSub, "dst.txt"), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterMoveCreateDirHook = func() {
 		if rerr := os.Rename(symSub, filepath.Join(dir, "sym-aside")); rerr != nil {
 			t.Errorf("rename symSub failed: %v", rerr)
 		}
-		if serr := os.Symlink(otherEmpty, symSub); serr != nil {
+		if serr := os.Symlink(otherDir, symSub); serr != nil {
 			t.Errorf("symlink symSub failed: %v", serr)
 		}
 	}
-	_, err = MoveFile(srcTarget, dstA, infoA.Version, nil)
-	afterMovePrepareHook = nil
+	_, err = MoveFile(srcTarget, dstSym, info1.Version, &WriteIntent{Kind: "createIfAbsent"})
+	afterMoveCreateDirHook = nil
 	var fe *FSError
-	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
-		t.Fatalf("subcase A: expected FS_CONFLICT, got %v", err)
+	if !errors.As(err, &fe) || fe.Code != "FS_ALREADY_EXISTS" {
+		t.Fatalf("expected FS_ALREADY_EXISTS on symlinked existing dst, got %v", err)
 	}
 	if lfi, lerr := os.Lstat(symSub); lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("subcase A: symlink must be preserved, got fi=%v err=%v", lfi, lerr)
+		t.Fatalf("replacement symlink must be preserved, fi=%v err=%v", lfi, lerr)
 	}
-	if fi, serr := os.Stat(otherEmpty); serr != nil || !fi.IsDir() {
-		t.Fatalf("subcase A: symlink target dir must be preserved, got fi=%v err=%v", fi, serr)
+	if gotOther, err := os.ReadFile(filepath.Join(otherDir, "dst.txt")); err != nil || string(gotOther) != "existing-other\n" {
+		t.Fatalf("symlink target content must be preserved, got %q err=%v", string(gotOther), err)
 	}
 
-	// Subcase B: Created dir moved aside and replaced with a brand-new empty directory D2 (different inode) -> D2 preserved.
-	infoB, err := Stat(srcTarget)
-	if err != nil || infoB == nil {
-		t.Fatal(err)
-	}
-	dirSub := filepath.Join(dir, "dir-parent", "sub")
-	dstB, err := Resolve(filepath.Join(dirSub, "dst.txt"), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var newIno uint64
-	afterMovePrepareHook = func() {
-		if _, werr := WriteText(srcTarget, "after-B\n", &WriteIntent{Kind: "replaceIfVersion", Version: infoB.Version}); werr != nil {
-			t.Errorf("src update B failed: %v", werr)
-		}
-		if rerr := os.Rename(dirSub, filepath.Join(dir, "dir-aside")); rerr != nil {
-			t.Errorf("rename dirSub failed: %v", rerr)
-		}
-		if merr := os.Mkdir(dirSub, 0o755); merr != nil {
-			t.Errorf("mkdir D2 failed: %v", merr)
-		}
-		if fi, lerr := os.Lstat(dirSub); lerr == nil {
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-				newIno = uint64(st.Ino)
+	// 3. After MkdirAll, concurrent task replaces created dir with a brand-new EMPTY directory D2 (new inode)
+	//    and an external process holds the UDS lock on D2/dst.txt so MoveFile fails with FS_CONFLICT -> D2 MUST be preserved!
+	if runtime.GOOS == "linux" {
+		dirSub := filepath.Join(dir, "reuse-empty-dir", "sub")
+		dstName := "dst.txt"
+		var newIno uint64
+		var extLn net.Listener
+		afterMoveCreateDirHook = func() {
+			if rerr := os.Rename(dirSub, filepath.Join(dir, "dir-aside")); rerr != nil {
+				t.Errorf("rename dirSub failed: %v", rerr)
+				return
+			}
+			if merr := os.Mkdir(dirSub, 0o755); merr != nil {
+				t.Errorf("mkdir D2 failed: %v", merr)
+				return
+			}
+			if fi, lerr := os.Lstat(dirSub); lerr == nil {
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+					newIno = uint64(st.Ino)
+				}
+			}
+			dk, kerr := targetLockKey(filepath.Join(dirSub, dstName))
+			if kerr != nil {
+				t.Errorf("targetLockKey on D2 failed: %v", kerr)
+				return
+			}
+			var lerr error
+			extLn, lerr = net.Listen("unix", "@agent-studio-fsops-lock:"+dk)
+			if lerr != nil {
+				t.Errorf("bind external UDS lock on D2 failed: %v", lerr)
 			}
 		}
-	}
-	_, err = MoveFile(srcTarget, dstB, infoB.Version, nil)
-	afterMovePrepareHook = nil
-	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
-		t.Fatalf("subcase B: expected FS_CONFLICT, got %v", err)
-	}
-	fiB, err := os.Lstat(dirSub)
-	if err != nil || !fiB.IsDir() {
-		t.Fatalf("subcase B: replacement empty dir D2 must be preserved, fi=%v err=%v", fiB, err)
-	}
-	if st, ok := fiB.Sys().(*syscall.Stat_t); !ok || st == nil || uint64(st.Ino) != newIno {
-		t.Fatalf("subcase B: replacement dir inode mismatch, want %d got %+v", newIno, fiB.Sys())
-	}
-
-	// Subcase C: Untouched empty directories ARE rolled back cleanly when concurrent src conflict aborts MoveFile.
-	infoC, err := Stat(srcTarget)
-	if err != nil || infoC == nil {
-		t.Fatal(err)
-	}
-	cleanParent := filepath.Join(dir, "clean-parent")
-	dstC, err := Resolve(filepath.Join(cleanParent, "sub", "dst.txt"), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterMovePrepareHook = func() {
-		if _, werr := WriteText(srcTarget, "after-C\n", &WriteIntent{Kind: "replaceIfVersion", Version: infoC.Version}); werr != nil {
-			t.Errorf("src update C failed: %v", werr)
+		t.Setenv("AGENT_STUDIO_FSOPS_LOCK_WAIT_MS", "120")
+		dstEmpty, err := Resolve(filepath.Join(dirSub, dstName), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = MoveFile(srcTarget, dstEmpty, info1.Version, nil)
+		afterMoveCreateDirHook = nil
+		if extLn != nil {
+			_ = extLn.Close()
+		}
+		if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
+			t.Fatalf("expected FS_CONFLICT when replacement empty dir target is locked, got %v", err)
+		}
+		fiD2, err := os.Lstat(dirSub)
+		if err != nil || !fiD2.IsDir() {
+			t.Fatalf("replacement empty directory D2 must be preserved, fi=%v err=%v", fiD2, err)
+		}
+		if st, ok := fiD2.Sys().(*syscall.Stat_t); !ok || st == nil || uint64(st.Ino) != newIno {
+			t.Fatalf("replacement empty directory D2 inode mismatch: want %d got %+v", newIno, fiD2.Sys())
 		}
 	}
-	_, err = MoveFile(srcTarget, dstC, infoC.Version, nil)
-	afterMovePrepareHook = nil
-	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
-		t.Fatalf("subcase C: expected FS_CONFLICT, got %v", err)
+
+	// 4. Valid MoveFile into brand-new nested directories exercises both srcKey < dstKey and dstKey < srcKey.
+	sawLess, sawGreater := false, false
+	for i := 0; i < 16 && !(sawLess && sawGreater); i++ {
+		sPath := filepath.Join(dir, fmt.Sprintf("valid-src-%d.txt", i))
+		if err := os.WriteFile(sPath, []byte(fmt.Sprintf("payload-%d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sKey, err := targetLockKey(canonicalLockKey(sPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := Resolve(sPath, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		si, err := Stat(st)
+		if err != nil || si == nil {
+			t.Fatal(err)
+		}
+		dPath := filepath.Join(dir, fmt.Sprintf("valid-dst-%d", i), "nested", fmt.Sprintf("out-%d.txt", i))
+		dt, err := Resolve(dPath, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := MoveFile(st, dt, si.Version, nil)
+		if err != nil {
+			t.Fatalf("round %d: valid MoveFile into new nested dir failed: %v", i, err)
+		}
+		if !res.SourceDeleted || res.Destination.After != fmt.Sprintf("payload-%d\n", i) {
+			t.Fatalf("round %d: unexpected MoveResult %+v", i, res)
+		}
+		dk, err := targetLockKey(canonicalLockKey(dPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dk < sKey {
+			sawLess = true
+		} else if dk > sKey {
+			sawGreater = true
+		}
 	}
-	if _, serr := os.Stat(cleanParent); !errors.Is(serr, os.ErrNotExist) {
-		t.Fatalf("subcase C: untouched empty dirs must be rolled back, stat err=%v", serr)
+	if !sawLess || !sawGreater {
+		t.Fatalf("expected both lock-key orderings to be exercised (sawLess=%v sawGreater=%v)", sawLess, sawGreater)
 	}
 }

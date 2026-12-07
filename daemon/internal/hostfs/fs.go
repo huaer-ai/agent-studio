@@ -404,42 +404,9 @@ func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
 }
 
 func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
-	dstCanon, createdDirs, err := prepareMoveDestination(src.TargetKey, dst.TargetKey, expectedSrcVersion, expectedDst)
-	if err != nil {
-		return MoveResult{}, err
+	dstCanon := canonicalLockKey(dst.TargetKey)
+	if _, err := os.Stat(filepath.Dir(dstCanon)); errors.Is(err, os.ErrNotExist) {
+		return moveFileCreateDstDir(src, dst, dstCanon, expectedSrcVersion, expectedDst)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			removeEmptyDirs(createdDirs)
-		}
-	}()
-	if hook := afterMovePrepareHook; hook != nil {
-		hook()
-	}
-	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	defer unlock()
-	sfi, err := os.Stat(src.TargetKey)
-	if err != nil {
-		return MoveResult{}, mapOS(err)
-	}
-	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
-		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
-	}
-	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	wr, err := writeTextLocked(dstCanon, s, expectedDst)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	committed = true
-	if err := os.Remove(src.TargetKey); err != nil {
-		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
-	}
-	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
+	return moveFileLockedTwo(src, dst, expectedSrcVersion, expectedDst)
 }

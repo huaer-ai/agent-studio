@@ -145,106 +145,122 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime tim
 	return fi, nil
 }
 
-type createdDir struct {
-	path string
-	dev  uint64
-	ino  uint64
-}
+// afterMoveCreateDirHook is nil in production and used only by package tests to deterministically
+// exercise concurrent path-reuse after MoveFile creates a missing destination directory (#21).
+var afterMoveCreateDirHook func()
 
-// afterMovePrepareHook is nil in production and used only by package tests to deterministically
-// exercise concurrent path-reuse between MoveFile destination directory creation and commit (#21).
-var afterMovePrepareHook func()
-
-// mkdirAllTracked creates dir and any missing parents, recording each newly created directory's
-// (dev, ino) shallow-to-deep so removeEmptyDirs can roll them back deepest-first without ever
-// deleting a regular file, symlink, or replaced directory (#20, #21).
-func mkdirAllTracked(dir string) ([]createdDir, error) {
-	clean := filepath.Clean(dir)
-	var missing []string
-	for cur := clean; ; {
-		if _, err := os.Stat(cur); err == nil {
-			break
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, mapOS(err)
-		}
-		missing = append(missing, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	var created []createdDir
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o755); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			removeEmptyDirs(created)
-			return nil, mapOS(err)
-		}
-		if fi, lerr := os.Lstat(missing[i]); lerr == nil && fi.IsDir() {
-			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
-				created = append(created, createdDir{path: missing[i], dev: uint64(st.Dev), ino: uint64(st.Ino)})
-			}
-		}
-	}
-	return created, nil
-}
-
-// removeEmptyDirs removes only empty directories created by this call, verifying (dev, ino)
-// via Lstat and invoking syscall.Rmdir (never os.Remove/unlink) so a regular file, symlink,
-// non-empty directory, or replaced directory at the same path can never be deleted (#21).
-func removeEmptyDirs(dirs []createdDir) {
-	for i := len(dirs) - 1; i >= 0; i-- {
-		d := dirs[i]
-		fi, err := os.Lstat(d.path)
-		if err != nil || !fi.IsDir() {
-			continue
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st == nil || uint64(st.Dev) != d.dev || uint64(st.Ino) != d.ino {
-			continue
-		}
-		// syscall.Rmdir strictly refuses regular files/symlinks (ENOTDIR) and non-empty dirs (ENOTEMPTY)
-		// even if the entry is replaced between Lstat and the syscall.
-		_ = syscall.Rmdir(d.path)
-	}
-}
-
-func precheckMoveSource(srcPath, expectedSrcVersion string) error {
-	unlockSrc, err := lockPath(srcPath)
+// moveFileCreateDstDir handles MoveFile when the destination parent directory does not yet exist:
+//  1. Acquires the source lock and validates source existence, expectedSrcVersion, readability,
+//     and expectedDst != replaceIfVersion BEFORE creating any destination directory (#20).
+//  2. Creates the missing destination parent directory while still holding the source lock.
+//  3. Acquires the destination lock without releasing the source lock (ordered lock when srcKey < dstKey,
+//     or non-blocking TryLock otherwise, falling back to canonical two-path locking on contention).
+//  4. Never performs path-based directory rollback (os.Remove/Rmdir), eliminating Lstat->Rmdir TOCTOU
+//     so no file, symlink, or later-created empty directory at a reused path can ever be deleted (#21).
+func moveFileCreateDstDir(src, dst Target, dstCanon, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
+	srcKey, err := targetLockKey(canonicalLockKey(src.TargetKey))
 	if err != nil {
-		return err
+		return MoveResult{}, err
 	}
-	defer unlockSrc()
-	sfi, err := os.Stat(srcPath)
+	unlockSrc, err := acquirePathKey(srcKey)
 	if err != nil {
-		return mapOS(err)
+		return MoveResult{}, err
+	}
+	sfi, err := os.Stat(src.TargetKey)
+	if err != nil {
+		unlockSrc()
+		return MoveResult{}, mapOS(err)
 	}
 	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
-		return fsErr("FS_CONFLICT", "source changed since last read")
-	}
-	_, err = readBoundedText(srcPath, MaxTextBytes)
-	return err
-}
-
-func prepareMoveDestination(srcPath, dstRawPath, expectedSrcVersion string, expectedDst *WriteIntent) (string, []createdDir, error) {
-	dstCanon := canonicalLockKey(dstRawPath)
-	if _, err := os.Stat(filepath.Dir(dstCanon)); !errors.Is(err, os.ErrNotExist) {
-		return dstCanon, nil, nil
-	}
-	if err := precheckMoveSource(srcPath, expectedSrcVersion); err != nil {
-		return "", nil, err
+		unlockSrc()
+		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
 	}
 	if expectedDst != nil && expectedDst.Kind == "replaceIfVersion" {
-		return "", nil, fsErr("FS_NOT_FOUND", "file no longer exists")
+		unlockSrc()
+		return MoveResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
 	}
-	createdDirs, err := mkdirAllTracked(filepath.Dir(dstCanon))
+	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
 	if err != nil {
-		return "", nil, err
+		unlockSrc()
+		return MoveResult{}, err
 	}
-	return canonicalLockKey(dstRawPath), createdDirs, nil
+	if mkErr := os.MkdirAll(filepath.Dir(dstCanon), 0o755); mkErr != nil {
+		unlockSrc()
+		return MoveResult{}, mapOS(mkErr)
+	}
+	if hook := afterMoveCreateDirHook; hook != nil {
+		hook()
+	}
+	dstCanon = canonicalLockKey(dst.TargetKey)
+	dstKey, err := targetLockKey(dstCanon)
+	if err != nil {
+		unlockSrc()
+		return MoveResult{}, err
+	}
+	var unlockDst func()
+	needRelock := false
+	switch {
+	case dstKey == srcKey:
+		unlockDst = func() {}
+	case srcKey < dstKey:
+		unlockDst, err = acquirePathKey(dstKey)
+		if err != nil {
+			unlockSrc()
+			return MoveResult{}, err
+		}
+	default:
+		var ok bool
+		unlockDst, ok, err = tryAcquirePathKey(dstKey)
+		if err != nil {
+			unlockSrc()
+			return MoveResult{}, err
+		}
+		if !ok {
+			needRelock = true
+		}
+	}
+	if needRelock {
+		unlockSrc()
+		return moveFileLockedTwo(src, dst, expectedSrcVersion, expectedDst)
+	}
+	defer unlockSrc()
+	defer unlockDst()
+	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	if err := os.Remove(src.TargetKey); err != nil {
+		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
+	}
+	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
+}
+
+func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
+	dstCanon := canonicalLockKey(dst.TargetKey)
+	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	defer unlock()
+	sfi, err := os.Stat(src.TargetKey)
+	if err != nil {
+		return MoveResult{}, mapOS(err)
+	}
+	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
+	}
+	s, err := readBoundedText(src.TargetKey, MaxTextBytes)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	if err != nil {
+		return MoveResult{}, err
+	}
+	if err := os.Remove(src.TargetKey); err != nil {
+		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
+	}
+	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
 }
 
 // MachineIdentity computes the stable host SHA-256 identity (machine-id + short hostname),

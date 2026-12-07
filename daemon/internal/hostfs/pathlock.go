@@ -67,6 +67,45 @@ func acquirePathKey(key string) (func(), error) {
 	}, nil
 }
 
+func tryAcquirePathKey(key string) (func(), bool, error) {
+	pathLocksMu.Lock()
+	entry := pathLocks[key]
+	if entry == nil {
+		entry = &pathLockEntry{}
+		pathLocks[key] = entry
+	}
+	entry.refs++
+	pathLocksMu.Unlock()
+
+	if !entry.mu.TryLock() {
+		pathLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && pathLocks[key] == entry {
+			delete(pathLocks, key)
+		}
+		pathLocksMu.Unlock()
+		return nil, false, nil
+	}
+	releaseLocal := func() {
+		entry.mu.Unlock()
+		pathLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && pathLocks[key] == entry {
+			delete(pathLocks, key)
+		}
+		pathLocksMu.Unlock()
+	}
+	releaseCross, ok, err := tryAcquireCrossProcessLock(key)
+	if err != nil || !ok {
+		releaseLocal()
+		return nil, false, err
+	}
+	return func() {
+		releaseCross()
+		releaseLocal()
+	}, true, nil
+}
+
 func lockPath(path string) (func(), error) {
 	key, err := targetLockKey(canonicalLockKey(path))
 	if err != nil {

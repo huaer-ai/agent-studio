@@ -42,28 +42,40 @@ func targetLockKey(canonicalPath string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// tryAcquireCrossProcessLock makes a single non-blocking attempt to bind the shared Linux
+// abstract Unix domain socket `\0agent-studio-fsops-lock:<lockKey>`.
+// Returns (unlock, true, nil) on success, (nil, false, nil) on EADDRINUSE, or (nil, false, err) on bind failure.
+func tryAcquireCrossProcessLock(lockKey string) (func(), bool, error) {
+	ln, err := net.Listen("unix", "@agent-studio-fsops-lock:"+lockKey)
+	if err == nil {
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		return func() { _ = ln.Close() }, true, nil
+	}
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return nil, false, nil
+	}
+	return nil, false, mapOS(err)
+}
+
 // acquireCrossProcessLock binds the shared Linux abstract Unix domain socket
 // `\0agent-studio-fsops-lock:<lockKey>` also used by Node `fsops.host.mjs`,
 // coordinating Go Host Daemon and SSH/Node transports with kernel auto-release on process exit (#7).
 // Fails closed on any non-EADDRINUSE bind error (never proceeds without the shared lock).
 func acquireCrossProcessLock(lockKey string) (func(), error) {
-	addr := "@agent-studio-fsops-lock:" + lockKey
 	deadline := time.Now().Add(lockWaitTimeout())
 	for {
-		ln, err := net.Listen("unix", addr)
-		if err == nil {
-			if ul, ok := ln.(*net.UnixListener); ok {
-				ul.SetUnlinkOnClose(false)
-			}
-			return func() { _ = ln.Close() }, nil
+		unlock, ok, err := tryAcquireCrossProcessLock(lockKey)
+		if err != nil {
+			return nil, err
 		}
-		if errors.Is(err, syscall.EADDRINUSE) {
-			if !time.Now().Before(deadline) {
-				return nil, fsErr("FS_CONFLICT", "timed out waiting for concurrent write lock")
-			}
-			time.Sleep(time.Duration(5+rand.Intn(5)) * time.Millisecond)
-			continue
+		if ok {
+			return unlock, nil
 		}
-		return nil, mapOS(err)
+		if !time.Now().Before(deadline) {
+			return nil, fsErr("FS_CONFLICT", "timed out waiting for concurrent write lock")
+		}
+		time.Sleep(time.Duration(5+rand.Intn(5)) * time.Millisecond)
 	}
 }

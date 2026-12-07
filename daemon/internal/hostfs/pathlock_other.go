@@ -17,6 +17,10 @@ func targetLockKey(canonicalPath string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+func tryAcquireCrossProcessLock(_ string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func acquireCrossProcessLock(_ string) (func(), error) {
 	return func() {}, nil
 }
