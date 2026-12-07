@@ -231,16 +231,19 @@ func ListDir(target Target) ([]DirEntry, error) {
 }
 
 func WriteText(target Target, content string, expected *WriteIntent) (WriteResult, error) {
-	unlock := lockPath(target.TargetKey)
+	createDir := expected == nil || expected.Kind != "replaceIfVersion"
+	writePath, unlock, err := lockCanonicalTarget(target.TargetKey, createDir)
+	if err != nil {
+		return WriteResult{}, err
+	}
 	defer unlock()
-	return writeTextLocked(target, content, expected)
+	return writeTextLocked(writePath, content, expected)
 }
 
-func writeTextLocked(target Target, content string, expected *WriteIntent) (WriteResult, error) {
+func writeTextLocked(writePath string, content string, expected *WriteIntent) (WriteResult, error) {
 	if int64(len(content)) > MaxTextBytes {
 		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
 	}
-	writePath := canonicalLockKey(target.TargetKey)
 	fi, err := os.Stat(writePath)
 	existed := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -282,15 +285,22 @@ func writeTextLocked(target Target, content string, expected *WriteIntent) (Writ
 	return WriteResult{Operation: op, Version: versionOf(nextFi), Before: before, After: content}, nil
 }
 
-// WriteBytesBase64 writes raw bytes atomically under the per-path write lock with full version
-// token (expectedVersion) and exact mtimeMs CAS checks — zero 0.5ms slack (#7, Q4=B).
+// WriteBytesBase64 writes raw bytes atomically under the shared cross-process write lock with full
+// version token (expectedVersion) and exact mtimeMs CAS checks — zero 0.5ms slack (#7, Q4=B).
 func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs *float64, expectedVersion string) (*Info, error) {
 	raw, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
 		return nil, fsErr("FS_INVALID_ARGUMENT", "invalid base64 payload")
 	}
-	writePath := canonicalLockKey(target.TargetKey)
-	unlock := lockPath(writePath)
+	hasExpected := expectedVersion != "" || expectedMtimeMs != nil
+	writePath, unlock, lockErr := lockCanonicalTarget(target.TargetKey, !hasExpected)
+	if lockErr != nil {
+		var fe *FSError
+		if hasExpected && errors.As(lockErr, &fe) && fe.Code == "FS_NOT_FOUND" {
+			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
+		}
+		return nil, lockErr
+	}
 	defer unlock()
 	perm := defaultNewFileMode()
 	var prevMod time.Time
@@ -327,8 +337,10 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 }
 
 func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult, error) {
-	writePath := canonicalLockKey(target.TargetKey)
-	unlock := lockPath(writePath)
+	writePath, unlock, err := lockCanonicalTarget(target.TargetKey, false)
+	if err != nil {
+		return EditResult{}, err
+	}
 	defer unlock()
 	fi, err := os.Stat(writePath)
 	if err != nil {
@@ -364,7 +376,10 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 }
 
 func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
-	unlock := lockPath(target.TargetKey)
+	unlock, err := lockPath(target.TargetKey)
+	if err != nil {
+		return DeleteResult{}, err
+	}
 	defer unlock()
 	fi, err := os.Stat(target.TargetKey)
 	if err != nil {
@@ -386,7 +401,22 @@ func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
 }
 
 func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
-	unlock := lockTwoPaths(src.TargetKey, dst.TargetKey)
+	if _, err := os.Stat(src.TargetKey); err != nil {
+		return MoveResult{}, mapOS(err)
+	}
+	dstCanon := canonicalLockKey(dst.TargetKey)
+	if expectedDst == nil || expectedDst.Kind != "replaceIfVersion" {
+		if _, err := os.Stat(filepath.Dir(dstCanon)); errors.Is(err, os.ErrNotExist) {
+			if mkErr := os.MkdirAll(filepath.Dir(dstCanon), 0o755); mkErr != nil {
+				return MoveResult{}, mapOS(mkErr)
+			}
+			dstCanon = canonicalLockKey(dst.TargetKey)
+		}
+	}
+	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
+	if err != nil {
+		return MoveResult{}, err
+	}
 	defer unlock()
 	sfi, err := os.Stat(src.TargetKey)
 	if err != nil {
@@ -399,7 +429,7 @@ func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteInte
 	if err != nil {
 		return MoveResult{}, err
 	}
-	wr, err := writeTextLocked(dst, s, expectedDst)
+	wr, err := writeTextLocked(dstCanon, s, expectedDst)
 	if err != nil {
 		return MoveResult{}, err
 	}

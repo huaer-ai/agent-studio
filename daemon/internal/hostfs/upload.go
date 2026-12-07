@@ -192,7 +192,11 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 		up.cleanupLocked()
 		return 0, fsErr("size-mismatch", "incomplete upload")
 	}
-	unlockPath := lockPath(up.dstPath)
+	unlockPath, lockErr := lockPath(up.dstPath)
+	if lockErr != nil {
+		up.cleanupLocked()
+		return 0, lockErr
+	}
 	defer unlockPath()
 	mode := defaultNewFileMode()
 	if existingFi, lerr := os.Lstat(up.dstPath); lerr == nil {

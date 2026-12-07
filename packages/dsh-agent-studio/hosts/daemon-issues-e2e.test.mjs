@@ -5,9 +5,11 @@
 // #14 (real Linux PTY TTY detection, window resize, foreground SIGINT keeps shell alive).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DaemonClient } from './daemon-client.mjs';
@@ -162,6 +164,73 @@ test('#7 (Node/SSH path): concurrent FileTransfer.operate writes via doc and sym
     }
   } finally {
     rmSync(sshDir, { recursive: true, force: true });
+  }
+});
+
+test('#7 (cross-transport): concurrent SSH/Node fsops.host.mjs and Go Host Daemon saves share one mutex (1 winner, 1 conflict)', { timeout: 30000 }, async () => {
+  const d = await startRealDaemon();
+  try {
+    const docPath = join(d.workDir, 'doc.txt');
+    writeFileSync(docPath, 'seed\n', 'utf8');
+    symlinkSync(docPath, join(d.workDir, 'alias.txt'));
+    const realDoc = realpathSync(docPath);
+    const sshTransfer = new FileTransfer({ fs: null, subprocess: localSubprocess(), root: d.workDir, node: process.execPath, limits: LIMITS });
+    const resolvedDoc = await d.client.fsResolve('doc.txt', d.workDir);
+
+    // 1. 12 concurrent rounds racing real SSH/Node fsops.host.mjs against real Go Host Daemon
+    //    (operateViaDaemon doc.txt, operateViaDaemon symlink alias.txt, and daemon fs.writeText) with same expectedVersion.
+    for (let round = 0; round < 12; round += 1) {
+      const r0 = await operateViaDaemon(d.client, d.workDir, { op: 'read', path: 'doc.txt' });
+      const nodeText = `node-winner-${round}\n`;
+      const goText = `go-winner-${round}\n`;
+      const goWrite = round < 6
+        ? operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'doc.txt', expectedVersion: r0.version }, { input: Buffer.from(goText) })
+        : round < 9
+          ? operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'alias.txt', expectedVersion: r0.version }, { input: Buffer.from(goText) })
+          : d.client.fsWrite(resolvedDoc, goText, { kind: 'replaceIfVersion', version: r0.version });
+      const nodeWrite = sshTransfer.operate(
+        { op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version },
+        { input: Buffer.from(nodeText) },
+      );
+      const [goRes, nodeRes] = await Promise.allSettled([goWrite, nodeWrite]);
+      const pair = [{ res: goRes, text: goText, who: 'go' }, { res: nodeRes, text: nodeText, who: 'node' }];
+      const winners = pair.filter(x => x.res.status === 'fulfilled');
+      const losers = pair.filter(x => x.res.status === 'rejected');
+      assert.equal(winners.length, 1, `round ${round}: expected 1 cross-transport winner, got ${JSON.stringify(pair.map(p => ({ who: p.who, status: p.res.status, err: p.res.reason?.code ?? p.res.reason?.fsCode ?? p.res.reason?.message })))}`);
+      assert.equal(losers.length, 1);
+      const errCode = losers[0].res.reason?.code ?? losers[0].res.reason?.fsCode;
+      const fsCode = losers[0].res.reason?.fsCode;
+      assert.ok(errCode === 'fs-conflict' || fsCode === 'FS_CONFLICT', `round ${round}: expected conflict, got ${JSON.stringify({ errCode, fsCode, msg: losers[0].res.reason?.message })}`);
+      assert.equal(readFileSync(realDoc, 'utf8'), winners[0].text, `round ${round}: winner (${winners[0].who}) content must not be overwritten`);
+    }
+
+    // 2. Deterministic overlap: Node holding the shared Linux abstract UDS lock blocks Go daemon until Node commits & releases.
+    if (process.platform === 'linux') {
+      const r1 = await operateViaDaemon(d.client, d.workDir, { op: 'read', path: 'doc.txt' });
+      const ds = statSync(dirname(realDoc), { bigint: true });
+      const lockKey = createHash('sha256').update(`${ds.dev}:${ds.ino}:${basename(realDoc)}`).digest('hex');
+      const holder = createServer();
+      await new Promise((resolve, reject) => { holder.once('error', reject); holder.listen(`\0agent-studio-fsops-lock:${lockKey}`, resolve); });
+      try {
+        let goSettled = false;
+        const goPromise = operateViaDaemon(d.client, d.workDir, { op: 'write', path: 'doc.txt', expectedVersion: r1.version }, { input: Buffer.from('go-late\n') })
+          .finally(() => { goSettled = true; });
+        await sleep(200);
+        assert.equal(goSettled, false, 'Go daemon must stay blocked while Node holds shared abstract UDS lock');
+        const prev = statSync(realDoc, { bigint: true });
+        writeFileSync(realDoc, 'node-locked-commit\n', 'utf8');
+        const next = statSync(realDoc, { bigint: true });
+        if (next.mtimeNs <= prev.mtimeNs) { const ms = Number(prev.mtimeNs / 1000000n) + 1; utimesSync(realDoc, new Date(ms), new Date(ms)); }
+        await new Promise(resolve => holder.close(resolve));
+        await assert.rejects(goPromise, { code: 'fs-conflict' });
+        assert.equal(readFileSync(realDoc, 'utf8'), 'node-locked-commit\n');
+      } finally {
+        try { holder.close(); } catch (err) { void err; }
+      }
+    }
+    assert.deepEqual(readdirSync(d.workDir).filter(n => n.startsWith('.as-lock-') || n.endsWith('.write')), []);
+  } finally {
+    await d.stop();
   }
 });
 

@@ -3,11 +3,14 @@ package hostfs
 import (
 	"encoding/base64"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIssue7ConcurrentSavesSameVersionOrMtimeOnlyOneSucceeds(t *testing.T) {
@@ -146,6 +149,85 @@ func TestIssue7ConcurrentSavesSameVersionOrMtimeOnlyOneSucceeds(t *testing.T) {
 	}
 	if lfi, lerr := os.Lstat(aliasPath); lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("alias must remain a symlink after write, got fi=%v err=%v", lfi, lerr)
+	}
+}
+
+func TestIssue7CrossProcessAbstractUDSLockCoordination(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "shared.txt")
+	if err := os.WriteFile(filePath, []byte("v0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target, err := Resolve(filePath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := Stat(target)
+	if err != nil || info == nil {
+		t.Fatalf("Stat failed: info=%v err=%v", info, err)
+	}
+	lockKey, err := targetLockKey(canonicalLockKey(target.TargetKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an external Node fsops.host.mjs holding the shared Linux abstract UDS lock.
+	ln, err := net.Listen("unix", "@agent-studio-fsops-lock:"+lockKey)
+	if err != nil {
+		t.Fatalf("failed to bind external abstract UDS lock: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, werr := WriteBytesBase64(target, base64.StdEncoding.EncodeToString([]byte("go-stale\n")), true, nil, info.Version)
+		done <- werr
+	}()
+
+	select {
+	case werr := <-done:
+		t.Fatalf("Go write must block while external UDS lock is held, returned early: %v", werr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// External holder commits its write (advancing mtime/version) and releases the UDS lock.
+	if err := os.WriteFile(filePath, []byte("node-winner\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bumped := time.Now().Add(10 * time.Millisecond)
+	_ = os.Chtimes(filePath, bumped, bumped)
+	_ = ln.Close()
+
+	werr := <-done
+	var fe *FSError
+	if !errors.As(werr, &fe) || fe.Code != "FS_CONFLICT" {
+		t.Fatalf("expected FS_CONFLICT after external holder committed, got %v", werr)
+	}
+	got, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "node-winner\n" {
+		t.Fatalf("external holder content must be preserved, got %q", string(got))
+	}
+
+	// Lock wait timeout returns FS_CONFLICT without bypassing the live lock.
+	t.Setenv("AGENT_STUDIO_FSOPS_LOCK_WAIT_MS", "120")
+	ln2, err := net.Listen("unix", "@agent-studio-fsops-lock:"+lockKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln2.Close() }()
+	info2, err := Stat(target)
+	if err != nil || info2 == nil {
+		t.Fatal(err)
+	}
+	_, werr = WriteText(target, "timeout-write\n", &WriteIntent{Kind: "replaceIfVersion", Version: info2.Version})
+	if !errors.As(werr, &fe) || fe.Code != "FS_CONFLICT" {
+		t.Fatalf("expected FS_CONFLICT on lock wait timeout, got %v", werr)
 	}
 }
 

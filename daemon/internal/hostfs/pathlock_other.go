@@ -1,0 +1,22 @@
+//go:build !linux
+
+package hostfs
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+)
+
+func targetLockKey(canonicalPath string) (string, error) {
+	if _, err := os.Stat(filepath.Dir(canonicalPath)); err != nil {
+		return "", mapOS(err)
+	}
+	sum := sha256.Sum256([]byte(canonicalPath))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func acquireCrossProcessLock(_ string) (func(), error) {
+	return func() {}, nil
+}

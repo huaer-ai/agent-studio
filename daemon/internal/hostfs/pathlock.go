@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -8,15 +9,10 @@ import (
 	"sync"
 )
 
-// pathLockEntry reference-counts a per-canonical-path mutex so all managed daemon
+// pathLockEntry reference-counts a per-target-key mutex so all managed daemon
 // mutations (WriteText, WriteBytesBase64, EditText, DeleteFile, MoveFile, UploadCommit)
-// serialize their version check and atomic rename without leaking map entries.
-//
-// External write boundary (Q4 / NF-08 / SC-12):
-// Managed writes through this daemon are strictly serialized per canonical path.
-// Out-of-band external processes writing directly to disk outside the daemon are
-// detected at CAS stat time via the full (dev, ino, mtime_ns, size) version token
-// while POSIX rename(2) guarantees atomic replacement at the filesystem boundary.
+// serialize their version check and atomic rename both across goroutines AND across
+// processes (including SSH/Node `fsops.host.mjs`) via the shared Linux abstract UDS mutex (#7).
 type pathLockEntry struct {
 	mu   sync.Mutex
 	refs int
@@ -39,7 +35,7 @@ func canonicalLockKey(path string) string {
 	return clean
 }
 
-func acquirePathKey(key string) func() {
+func acquirePathKey(key string) (func(), error) {
 	pathLocksMu.Lock()
 	entry := pathLocks[key]
 	if entry == nil {
@@ -50,7 +46,7 @@ func acquirePathKey(key string) func() {
 	pathLocksMu.Unlock()
 
 	entry.mu.Lock()
-	return func() {
+	releaseLocal := func() {
 		entry.mu.Unlock()
 		pathLocksMu.Lock()
 		entry.refs--
@@ -59,32 +55,80 @@ func acquirePathKey(key string) func() {
 		}
 		pathLocksMu.Unlock()
 	}
+
+	releaseCross, err := acquireCrossProcessLock(key)
+	if err != nil {
+		releaseLocal()
+		return nil, err
+	}
+	return func() {
+		releaseCross()
+		releaseLocal()
+	}, nil
 }
 
-func lockPath(path string) func() {
-	return acquirePathKey(canonicalLockKey(path))
+func lockPath(path string) (func(), error) {
+	key, err := targetLockKey(canonicalLockKey(path))
+	if err != nil {
+		return nil, err
+	}
+	return acquirePathKey(key)
 }
 
-func lockTwoPaths(a, b string) func() {
-	ka := canonicalLockKey(a)
-	kb := canonicalLockKey(b)
+func lockCanonicalTarget(rawPath string, createMissingDir bool) (string, func(), error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		initial := canonicalLockKey(rawPath)
+		if createMissingDir {
+			dir := filepath.Dir(initial)
+			if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+				if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+					return "", nil, mapOS(mkErr)
+				}
+				initial = canonicalLockKey(rawPath)
+			}
+		}
+		unlock, err := lockPath(initial)
+		if err != nil {
+			return "", nil, err
+		}
+		current := canonicalLockKey(rawPath)
+		if current == initial {
+			return current, unlock, nil
+		}
+		unlock()
+	}
+	return "", nil, fsErr("FS_CONFLICT", "the target path changed while waiting to write")
+}
+
+func lockTwoPaths(a, b string) (func(), error) {
+	ka, err := targetLockKey(canonicalLockKey(a))
+	if err != nil {
+		return nil, err
+	}
+	kb, err := targetLockKey(canonicalLockKey(b))
+	if err != nil {
+		return nil, err
+	}
 	if ka == kb {
 		return acquirePathKey(ka)
 	}
-	if ka < kb {
-		ua := acquirePathKey(ka)
-		ub := acquirePathKey(kb)
-		return func() {
-			ub()
-			ua()
-		}
+	first, second := ka, kb
+	if kb < ka {
+		first, second = kb, ka
 	}
-	ub := acquirePathKey(kb)
-	ua := acquirePathKey(ka)
+	u1, err := acquirePathKey(first)
+	if err != nil {
+		return nil, err
+	}
+	u2, err := acquirePathKey(second)
+	if err != nil {
+		u1()
+		return nil, err
+	}
 	return func() {
-		ua()
-		ub()
-	}
+		u2()
+		u1()
+	}, nil
 }
 
 // defaultNewFileMode returns a safe default permission mode for newly created files
