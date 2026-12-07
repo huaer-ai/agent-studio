@@ -26,6 +26,7 @@ import { installOrchestratorTools, validateBackendModel } from './cli/orchestrat
 import { createCoordinatorEnvResolver, listCatalogModelsForBackend } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
+import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
 
 export const name = 'agent-studio';
 export const inject = [
@@ -56,6 +57,8 @@ export async function apply(ctx, config = {}) {
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
     applyPatchHunks: applyHunks,
+    // The isolated SSH package tree's error is not an instance of the central SDK's HarnessError.
+    sandboxUnavailable: detail => new SandboxUnavailableError('workspace-write', detail),
   });
   const router = new SessionRouter();
   let credentialProvider;

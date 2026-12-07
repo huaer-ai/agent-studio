@@ -19,6 +19,7 @@ import {readFile} from 'node:fs/promises';
 import {basename,dirname,join,posix} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {StudioError,requireThat} from '../store.mjs';
+import {sshWorkspaceSandbox} from './ssh-workspace-sandbox.mjs';
 
 export const SSH_ALIAS=/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/;
 const VERSION=/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
@@ -315,10 +316,10 @@ async function loadPackages(modules) {
 /**
  * Open one environment root on a provisioned host.
  * @returns {fs, subprocess, sandbox, connection, lost, close} — `sandbox` confines
- *   argv on the host itself (the helper picks its own backend); `lost` resolves with the
- *   failure when the connection drops without a deliberate close.
+ *   argv on the host itself and limits workspace-write to the project; `lost` resolves
+ *   with the failure when the connection drops without a deliberate close.
  */
-export async function openSshEnvironment({alias,helper,node,workspace,modules,mode='workspace-write',readyTimeoutMs=30000,requestTimeoutMs,leaseMs}) {
+export async function openSshEnvironment({alias,helper,node,workspace,modules,mode='workspace-write',readyTimeoutMs=30000,requestTimeoutMs,leaseMs,sandboxUnavailable}) {
   requireThat(SSH_ALIAS.test(alias ?? ''),'invalid-ssh-alias');
   safePath(workspace,'invalid-workspace-root');safePath(helper.helper,'invalid-helper-path');safePath(node ?? helper.node,'invalid-node-path');
   const packages=await loadPackages(modules);
@@ -342,13 +343,14 @@ export async function openSshEnvironment({alias,helper,node,workspace,modules,mo
       ctx.inject(['ssh','fs','subprocess','sandbox'],scope=>{resolve({fs:scope.fs,subprocess:scope.subprocess,sandbox:scope.sandbox,connection:scope.ssh});});
     });
     clearTimeout(timer);
-    await services.connection.ready;
+    const remote=await services.connection.ready;
+    const sandbox=sshWorkspaceSandbox({...services,remote,unavailable:sandboxUnavailable});
     const lost=new Promise(resolve=>{
       services.connection.lifetime.signal.addEventListener('abort',()=>{
         if(!closing) resolve(new StudioError('channel-disconnected',services.connection.failure?.message ?? 'ssh connection lost'));
       },{once:true});
     });
-    return {...services,lost,close};
+    return {...services,sandbox,lost,close};
   } catch(error) {
     await close();
     throw error instanceof StudioError?error:new StudioError('ssh-environment-failed',error?.message ?? String(error));
