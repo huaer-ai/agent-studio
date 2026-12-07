@@ -13,7 +13,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DaemonClient } from './daemon-client.mjs';
 import { openDaemonEnvironment } from './daemon-environment.mjs';
 import { DaemonUpload, operateViaDaemon } from '../transfer/daemon-fsops.mjs';
-import { FileTransfer, LIMITS } from '../transfer/file-transfer.mjs';
+import { FileTransfer, LIMITS, OPERATIONS_SOURCE } from '../transfer/file-transfer.mjs';
+import { localSubprocess } from '../../../scripts/dev/local-subprocess.mjs';
 
 const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
 const DIST_BIN = new URL(`../../../daemon/dist/agent-studio-daemon-linux-${arch}`, import.meta.url).pathname;
@@ -84,9 +85,54 @@ test('#7: concurrent saves to the same file with the same old version/mtime allo
     ]);
     assert.equal([c, e].filter(r => r.status === 'fulfilled').length, 1);
     const conflict = [c, e].find(r => r.status === 'rejected');
-    assert.equal(conflict.reason.code, 'fs-conflict');
+    // #7 (SSH/Node fallback path): production fsops.host.mjs must enforce expectedVersion even without expectedMtimeMs,
+    // keeping original file content untouched on conflict and serializing concurrent versioned saves.
+    const sshDir = join(d.root, 'ssh-work');
+    mkdirSync(sshDir, { recursive: true });
+    writeFileSync(join(sshDir, 'note.txt'), 'v0\n');
+    const sshTransfer = new FileTransfer({ fs: null, subprocess: localSubprocess(), root: sshDir, node: process.execPath, limits: LIMITS });
+    const sshRead0 = await sshTransfer.operate({ op: 'read', path: 'note.txt', maxEditable: 1024 * 1024, head: 256, lineProbe: 4096, maxLine: 1000 });
+    assert.ok(sshRead0.version, 'fsops.host.mjs read returns full version token');
+    const sshSaved1 = await sshTransfer.operate({ op: 'write', path: 'note.txt', maxBytes: 1024 * 1024, expectedVersion: sshRead0.version }, { input: Buffer.from('v1\n') });
+    assert.ok(sshSaved1.version && sshSaved1.version !== sshRead0.version);
+    assert.equal(readFileSync(join(sshDir, 'note.txt'), 'utf8'), 'v1\n');
+
+    // Direct execution of production fsops.host.mjs with stale expectedVersion only (no expectedMtimeMs) -> fs-conflict, file unchanged.
+    const rawOut = execFileSync(process.execPath, [
+      '--input-type=module', '-e', OPERATIONS_SOURCE,
+      JSON.stringify({ op: 'write', root: sshDir, path: 'note.txt', maxBytes: 1024 * 1024, expectedVersion: sshRead0.version }),
+    ], { input: 'stale-overwrite\n', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    assert.fail(`expected non-zero exit from stale fsops.host.mjs write, got: ${rawOut}`);
+  } catch (err) {
+    if (err?.status === 1 && typeof err.stdout === 'string') {
+      const reply = JSON.parse(err.stdout.trim());
+      assert.equal(reply.ok, false);
+      assert.equal(reply.code, 'fs-conflict');
+      assert.equal(readFileSync(join(d.root, 'ssh-work', 'note.txt'), 'utf8'), 'v1\n', 'original content must remain untouched on version conflict');
+    } else {
+      throw err;
+    }
   } finally {
     await d.stop();
+  }
+});
+
+test('#7 (Node/SSH path): concurrent FileTransfer.operate writes with same expectedVersion allow only one winner', { timeout: 15000 }, async () => {
+  const sshDir = mkdtempSync(join(tmpdir(), 'agent-studio-ssh-cas-'));
+  try {
+    writeFileSync(join(sshDir, 'doc.txt'), 'base\n');
+    const transfer = new FileTransfer({ fs: null, subprocess: localSubprocess(), root: sshDir, node: process.execPath, limits: LIMITS });
+    const r0 = await transfer.operate({ op: 'read', path: 'doc.txt', maxEditable: 1024 * 1024, head: 256, lineProbe: 4096, maxLine: 1000 });
+    const [w1, w2] = await Promise.allSettled([
+      transfer.operate({ op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version }, { input: Buffer.from('winner-A\n') }),
+      transfer.operate({ op: 'write', path: 'doc.txt', maxBytes: 1024 * 1024, expectedVersion: r0.version }, { input: Buffer.from('winner-B\n') }),
+    ]);
+    assert.equal([w1, w2].filter(r => r.status === 'fulfilled').length, 1);
+    const rej = [w1, w2].find(r => r.status === 'rejected');
+    assert.equal(rej.reason.code, 'fs-conflict');
+    assert.ok(['winner-A\n', 'winner-B\n'].includes(readFileSync(join(sshDir, 'doc.txt'), 'utf8')));
+  } finally {
+    rmSync(sshDir, { recursive: true, force: true });
   }
 });
 
@@ -230,17 +276,30 @@ test('#13 & #14: spawnTerminal rejects directly on startup failure (no PID 1), p
     await term.write('echo "SIZE_NOW:$(stty size)"\n');
     await waitFor('SIZE_NOW:45 123');
 
+    const actBefore = await term.inspectActivity();
+    assert.deepEqual(Object.keys(actBefore).sort(), ['revision', 'state']);
+    assert.equal(actBefore.state, 'unknown', 'cannot prove idle without prompt observation');
+    assert.ok(Number.isInteger(actBefore.revision));
+
     await term.write('sleep 30; echo "JOB_ENDED:$?"\n');
     let fg;
     const fgDeadline = Date.now() + 5000;
     while (Date.now() < fgDeadline) {
       fg = await term.inspectForeground();
-      if (fg?.pid && fg.pid !== term.pid) break;
+      if (fg?.processGroupId && fg.processGroupId !== term.pid) break;
       await sleep(25);
     }
-    assert.ok(fg?.pid && fg.pid !== term.pid, `expected foreground job pid != shell pid (${term.pid}), got ${JSON.stringify(fg)}`);
+    assert.ok(fg && Number.isInteger(fg.processGroupId) && fg.processGroupId !== term.pid, `expected SubprocessTerminalForeground with processGroupId != ${term.pid}, got ${JSON.stringify(fg)}`);
+    assert.deepEqual(Object.keys(fg).sort(), ['inputWaiting', 'processGroupId'], 'inspectForeground must match dsh SubprocessTerminalForeground contract');
+    assert.equal(typeof fg.inputWaiting, 'boolean');
+
+    const actBusy = await term.inspectActivity();
+    assert.deepEqual(Object.keys(actBusy).sort(), ['revision', 'state']);
+    assert.equal(actBusy.state, 'busy', 'running foreground job must report busy');
+    assert.ok(actBusy.revision > actBefore.revision, 'activity revision must advance on activity/input change');
+
     const signaledPid = await term.signalForeground('SIGINT');
-    assert.equal(signaledPid, fg.pid);
+    assert.equal(signaledPid, fg.processGroupId);
     await waitFor('JOB_ENDED:');
 
     await term.write('echo "PARENT_SHELL_OK"\n');
@@ -249,8 +308,43 @@ test('#13 & #14: spawnTerminal rejects directly on startup failure (no PID 1), p
     await term.write('exit 0\n');
     const exit = await term.done;
     assert.equal(exit.exitCode, 0);
+    assert.equal(await term.inspectForeground(), undefined, 'exited terminal has no foreground group');
+    const actExited = await term.inspectActivity();
+    assert.equal(actExited.state, 'unknown');
     await env.close();
   } finally {
     await d.stop();
   }
+});
+
+test('#13 (invalid PID path): execStart returning {} rejects started & done, resolves streamsClosed, and releases all daemon listeners', async () => {
+  const notifListeners = new Set();
+  const closeListeners = new Set();
+  const fakeDaemon = {
+    onNotification(_method, fn) { notifListeners.add(fn); return () => notifListeners.delete(fn); },
+    onClose(fn) { closeListeners.add(fn); return () => closeListeners.delete(fn); },
+    async execStart() { return {}; },
+    async execKill() { return { ok: true }; },
+  };
+  const env = openDaemonEnvironment({ daemon: fakeDaemon, host_id: 'h-bad-pid', root: '/tmp', key: 'k-bad', generation: 1 });
+  const baseCloseCount = closeListeners.size; // openDaemonEnvironment holds 1 close listener for env.lost
+
+  // 1. spawnTerminal rejects cleanly and leaks zero exec/close listeners.
+  await assert.rejects(
+    env.subprocess.spawnTerminal({ argv: ['/bin/bash'], cwd: '/tmp', cols: 80, rows: 24 }),
+    { code: 'terminal-start-failed' },
+  );
+  assert.equal(notifListeners.size, 0, 'spawnTerminal invalid PID must release exec.event listener');
+  assert.equal(closeListeners.size, baseCloseCount, 'spawnTerminal invalid PID must release onClose listener');
+
+  // 2. Plain spawn() rejects done, resolves streamsClosed, removes from live set, and releases both listeners.
+  const proc = env.subprocess.spawn({ argv: ['/bin/bash'], cwd: '/tmp', stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' } });
+  await assert.rejects(proc.done, { code: 'terminal-start-failed' });
+  await proc.streamsClosed;
+  assert.equal(notifListeners.size, 0, 'plain spawn invalid PID must release exec.event listener');
+  assert.equal(closeListeners.size, baseCloseCount, 'plain spawn invalid PID must release onClose listener');
+  assert.equal(env.subprocess.live.size, 0, 'plain spawn invalid PID must clean up live set');
+
+  await env.close();
+  assert.equal(closeListeners.size, 0);
 });

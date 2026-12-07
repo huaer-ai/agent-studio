@@ -83,12 +83,24 @@ export function emptyHostSyncReport() {
   return { central_saved: true, all_synced: true, synced: [], pending: [], failed: [], hosts: [] };
 }
 
+function hostExpectsDaemon({ store, host_id, daemons, requireDaemon }) {
+  if (!daemons?.syncHostProfile) return false;
+  if (requireDaemon || typeof daemons.getClient !== 'function') return true;
+  if (daemons.getClient(host_id)) return true;
+  if (!store?.db) return true;
+  const row = store.db.prepare('SELECT daemon_sha256, tools_json FROM hosts WHERE host_id=?').get(host_id);
+  if (!row) return true;
+  if (row.daemon_sha256) return true;
+  try { return JSON.parse(row.tools_json ?? '{}')?.reverse_ws === true; }
+  catch (err) { void err; return false; }
+}
+
 /**
  * Propagate committed central profile/credential changes to bound hosts without rolling back
  * central state or other hosts, returning per-host synced/pending/failed status (#15).
  */
 export function createHostProfileSyncer({ profiles, daemons, workspaces, store, logger } = {}) {
-  async function syncOneHost(host_id, { reconnect, principal }) {
+  async function syncOneHost(host_id, { reconnect, principal, requireDaemon = false }) {
     try {
       if (profiles?.refresh) await profiles.refresh(host_id);
     } catch (err) {
@@ -110,7 +122,7 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
     let code;
     let message;
 
-    if (daemons?.syncHostProfile) {
+    if (hostExpectsDaemon({ store, host_id, daemons, requireDaemon })) {
       try {
         const res = await daemons.syncHostProfile(host_id);
         if (res?.synced === false) {
@@ -166,10 +178,10 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
     return entry;
   }
 
-  return async function syncBoundHosts(hostIds, { reconnect = false, principal } = {}) {
+  return async function syncBoundHosts(hostIds, { reconnect = false, principal, requireDaemon = false } = {}) {
     const unique = [...new Set((hostIds ?? []).filter(id => typeof id === 'string' && id.length > 0))];
     if (unique.length === 0) return emptyHostSyncReport();
-    const hosts = await Promise.all(unique.map(host_id => syncOneHost(host_id, { reconnect, principal })));
+    const hosts = await Promise.all(unique.map(host_id => syncOneHost(host_id, { reconnect, principal, requireDaemon })));
     return {
       central_saved: true,
       all_synced: hosts.every(h => h.status === 'synced'),

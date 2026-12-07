@@ -22,16 +22,18 @@ function makeHarness({ daemonBehavior = () => ({ synced: true, digest: 'd1' }) }
   const profiles = new ProfileService({ store, credentials: () => credentialProvider });
 
   const hostRows = new Map();
-  const insertHost = (id, name) => {
+  const insertHost = (id, name, { reverseWs = true, daemonSha = null } = {}) => {
     const ts = now();
+    const toolsJson = reverseWs ? JSON.stringify({ reverse_ws: true }) : '{}';
     store.db.prepare(
-      'INSERT INTO hosts(host_id,principal_id,name,alias,transport,tags_json,state,generation,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-    ).run(id, principal, name, name, 'ssh', '[]', HostState.ready, 1, ts, ts);
-    hostRows.set(id, { host_id: id, name, state: HostState.ready, transport: 'daemon' });
+      'INSERT INTO hosts(host_id,principal_id,name,alias,transport,tags_json,state,generation,daemon_sha256,tools_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+    ).run(id, principal, name, name, 'ssh', '[]', HostState.ready, 1, daemonSha, toolsJson, ts, ts);
+    hostRows.set(id, { host_id: id, name, state: HostState.ready, transport: reverseWs ? 'daemon' : 'ssh' });
   };
 
   const reconnectCalls = [];
   const syncCalls = [];
+  const connectedDaemons = new Set();
   const hosts = {
     get(_p, id) {
       const row = hostRows.get(id);
@@ -45,6 +47,7 @@ function makeHarness({ daemonBehavior = () => ({ synced: true, digest: 'd1' }) }
     list() { return []; },
   };
   const daemons = {
+    getClient(host_id) { return connectedDaemons.has(host_id) ? { host_id } : undefined; },
     async syncHostProfile(host_id) {
       syncCalls.push(host_id);
       return daemonBehavior(host_id);
@@ -61,7 +64,7 @@ function makeHarness({ daemonBehavior = () => ({ synced: true, digest: 'd1' }) }
   });
 
   return {
-    root, store, principal, profiles, insertHost, dispatch, reconnectCalls, syncCalls, creds,
+    root, store, principal, profiles, insertHost, dispatch, reconnectCalls, syncCalls, creds, connectedDaemons,
     cleanup() { store.close(); rmSync(root, { recursive: true, force: true }); },
   };
 }
@@ -208,6 +211,35 @@ test('#16: profile.import triggers zero reconnects for unchanged or newly create
     assert.deepEqual(h.reconnectCalls, ['h-a'], 'ONLY h-a (bound to updated prof-a) reconnects once; h-b untouched');
     assert.deepEqual(h.syncCalls, ['h-a']);
     assert.deepEqual(resUpdateA.host_sync.synced, ['h-a']);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('#15 (SSH-only host compatibility): pure SSH host without deployed daemon syncs via profiles.refresh and preserves credential.set shape', async () => {
+  const h = makeHarness({
+    daemonBehavior: async () => ({ synced: false, reason: 'daemon-not-connected' }),
+  });
+  try {
+    h.insertHost('h-ssh', 'ssh-only', { reverseWs: false, daemonSha: null });
+    const p1 = await h.dispatch('profile.create', {
+      name: 'ssh-prof',
+      content: { backends: { claude: { env: { ANTHROPIC_MODEL: 'm1' }, credentials: { ANTHROPIC_AUTH_TOKEN: 'AGENT_STUDIO_TOK' } } } },
+    }, undefined, h.principal);
+
+    const assigned = await h.dispatch('host.profile', { host_id: 'h-ssh', profile_id: p1.profile_id }, undefined, h.principal);
+    assert.equal(assigned.host_sync.all_synced, true);
+    assert.deepEqual(assigned.host_sync.synced, ['h-ssh']);
+    assert.deepEqual(h.syncCalls, [], 'SSH-only host with no daemon should not wait on daemon-not-connected');
+
+    const stored = await h.dispatch('credential.set', { ref: 'AGENT_STUDIO_TOK', value: 'sk-ssh-secret' }, undefined, h.principal);
+    assert.deepEqual(stored, { ref: 'AGENT_STUDIO_TOK', configured: true });
+
+    // Explicit daemon.sync_profile still probes daemon and reports pending when disconnected.
+    const explicit = await h.dispatch('daemon.sync_profile', { host_id: 'h-ssh' }, undefined, h.principal);
+    assert.equal(explicit.synced, false);
+    assert.equal(explicit.status, 'pending');
+    assert.equal(explicit.reason, 'daemon-not-connected');
   } finally {
     h.cleanup();
   }

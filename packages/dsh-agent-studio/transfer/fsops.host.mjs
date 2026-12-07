@@ -14,7 +14,7 @@
 //    read (`fs-conflict`); the file's mode, its line ending style (CRLF) and its byte order mark are kept;
 //  - creating never replaces: a name that exists is `fs-conflict`.
 // It uses only node: built-ins and prints nothing but the one result line.
-import {closeSync,constants,fchmodSync,fsyncSync,lstatSync,mkdirSync,openSync,readdirSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,writeSync} from 'node:fs';
+import {closeSync,constants,fchmodSync,fsyncSync,lstatSync,mkdirSync,openSync,readdirSync,readSync,realpathSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeSync} from 'node:fs';
 import {dirname,join,posix,sep} from 'node:path';
 import {randomBytes} from 'node:crypto';
 
@@ -69,6 +69,10 @@ function file(relative) {
   return {...found,real,info:statSync(real)};
 }
 const joined=(dir,name)=>dir===''?name:`${dir}/${name}`;
+function versionOf(path) {
+  const st=statSync(path,{bigint:true});
+  return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+}
 
 function readBytes(real,offset,length) {
   const fd=openSync(real,'r');
@@ -97,16 +101,16 @@ const OPERATIONS={
   read() {
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
-    const {size,mtimeMs}=found.info,head=bytes=>bytes.subarray(0,spec.head).toString('base64');
-    if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
+    const {size,mtimeMs}=found.info,version=versionOf(found.real),head=bytes=>bytes.subarray(0,spec.head).toString('base64');
+    if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,version,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
     const bytes=readBytes(found.real,0,size);
-    if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,head:head(bytes)};
+    if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     let text=utf8(bytes);
     // Text in another encoding is shown as a file, not edited: saving it as UTF-8 would damage it.
-    if(text===undefined) return {kind:'binary',size,mtimeMs,head:head(bytes)};
+    if(text===undefined) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     if(text.charCodeAt(0)===0xFEFF) text=text.slice(1);
-    if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,head:head(bytes),reason:'line'};
-    return {kind:'text',content:text,size,mtimeMs};
+    if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,version,head:head(bytes),reason:'line'};
+    return {kind:'text',content:text,size,mtimeMs,version};
   },
 
   /** A byte window of a large text file, ending at a line break where there is one. */
@@ -134,7 +138,7 @@ const OPERATIONS={
   /** The size and kind of one path (for serving it raw). */
   stat() {
     const found=file(spec.path);
-    return {isFile:found.info.isFile(),isDirectory:found.info.isDirectory(),size:found.info.size,mtimeMs:found.info.mtimeMs};
+    return {isFile:found.info.isFile(),isDirectory:found.info.isDirectory(),size:found.info.size,mtimeMs:found.info.mtimeMs,version:versionOf(found.real)};
   },
 
   rename() {
@@ -174,17 +178,24 @@ const OPERATIONS={
     const found=entry(spec.path);
     let existing;
     try {existing=lstatSync(found.target);} catch(error) {if(error.code!=='ENOENT') throw failed(error,'cannot inspect the file');}
-    let target=found.target,real;
+    let target=found.target,real,prevStatBig,prevInfo;
     if(existing!==undefined) {
       try {real=realpathSync(found.target);} catch(error) {throw failed(error,'cannot reach the file');}
       if(!inside(real)) refuse('outside-workspace','the file resolves outside the workspace');
-      if(!statSync(real).isFile()) refuse('not-a-file','that is not a regular file');
+      prevInfo=statSync(real);
+      if(!prevInfo.isFile()) refuse('not-a-file','that is not a regular file');
+      prevStatBig=statSync(real,{bigint:true});
       target=real;
+    }
+    if(spec.expectedVersion!==undefined && spec.expectedVersion!==null && spec.expectedVersion!=='') {
+      if(typeof spec.expectedVersion!=='string') refuse('bad-request','expectedVersion must be a string');
+      const currentVersion=prevStatBig===undefined?undefined:`${prevStatBig.dev}:${prevStatBig.ino}:${prevStatBig.mtimeNs}:${prevStatBig.size}`;
+      if(currentVersion===undefined || currentVersion!==spec.expectedVersion) refuse('fs-conflict','the file changed on the host since it was opened');
     }
     if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
       // A baseline can only come from reading a file that existed: a missing file means it was removed meanwhile.
-      const current=existing===undefined?undefined:statSync(target).mtimeMs;
-      if(current===undefined || Math.abs(current-spec.expectedMtimeMs)>=0.5) refuse('fs-conflict','the file changed on the host since it was opened');
+      const current=prevInfo===undefined?undefined:prevInfo.mtimeMs;
+      if(current===undefined || current!==spec.expectedMtimeMs) refuse('fs-conflict','the file changed on the host since it was opened');
     }
     let text=input.toString('utf8');
     let bom=false;
@@ -201,15 +212,20 @@ const OPERATIONS={
     try {
       fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
       writeSync(fd,bytes);
-      if(existing!==undefined) fchmodSync(fd,statSync(target).mode & 0o7777);
+      if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
       fsyncSync(fd);closeSync(fd);fd=undefined;
       renameSync(temporary,target);
     } catch(error) {
-      if(fd!==undefined) {try {closeSync(fd);} catch { /* already closed */ }}
-      try {unlinkSync(temporary);} catch { /* never created */ }
+      if(fd!==undefined) {try {closeSync(fd);} catch(err) { void err; }}
+      try {unlinkSync(temporary);} catch(err) { void err; }
       throw failed(error,'cannot write the file');
     }
-    return {mtimeMs:statSync(target).mtimeMs,size:bytes.length};
+    let nextBig=statSync(target,{bigint:true});
+    if(prevStatBig!==undefined && nextBig.mtimeNs<=prevStatBig.mtimeNs) {
+      const bumpedMs=Number(prevStatBig.mtimeNs/1000000n)+1;
+      try {utimesSync(target,new Date(bumpedMs),new Date(bumpedMs));nextBig=statSync(target,{bigint:true});} catch(err) { void err; }
+    }
+    return {mtimeMs:statSync(target).mtimeMs,version:`${nextBig.dev}:${nextBig.ino}:${nextBig.mtimeNs}:${nextBig.size}`,size:bytes.length};
   },
 
   /** Names (or, for a query with a slash, paths) containing the query, walking the workspace within a budget. */

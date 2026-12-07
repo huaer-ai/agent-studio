@@ -163,5 +163,5 @@ func (m *Manager) InspectForeground(id string) (*ForegroundInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ForegroundInfo{PID: pgid, Command: readProcessComm(pgid)}, nil
+	return &ForegroundInfo{PID: pgid, ProcessGroupID: pgid, InputWaiting: false, Command: readProcessComm(pgid)}, nil
 }

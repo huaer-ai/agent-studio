@@ -40,13 +40,28 @@ export function fileName(input) {
 
 /** The part of the environment this needs: file system, subprocess, root, optional Go Host Daemon, and optional host node. */
 export class FileTransfer {
-  constructor({fs,subprocess,root,hostRoot,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.hostRoot=hostRoot ?? root;this.node=node;this.daemon=daemon;this.limits=limits;}
+  constructor({fs,subprocess,root,hostRoot,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.hostRoot=hostRoot ?? root;this.node=node;this.daemon=daemon;this.limits=limits;this.writeChains=new Map();}
+
+  #serializeWrite(path,run) {
+    const key=typeof path==='string'?posix.normalize(path.replace(/\/+$/,'') || '.'):'';
+    const prev=this.writeChains.get(key) ?? Promise.resolve();
+    const next=prev.then(run,run);
+    this.writeChains.set(key,next);
+    const cleanup=()=>{if(this.writeChains.get(key)===next) this.writeChains.delete(key);};
+    next.then(cleanup,cleanup);
+    return next;
+  }
 
   /**
    * One file operation on the host: uses zero-Node Go Host Daemon when connected without Node (or daemon transport),
    * otherwise runs ./fsops.host.mjs over the environment subprocess.
    */
-  async operate(operation,{input,signal,timeoutMs=60000}={}) {
+  operate(operation,{input,signal,timeoutMs=60000}={}) {
+    if(operation?.op==='write') return this.#serializeWrite(operation.path,()=>this.#operateOnce(operation,{input,signal,timeoutMs}));
+    return this.#operateOnce(operation,{input,signal,timeoutMs});
+  }
+
+  async #operateOnce(operation,{input,signal,timeoutMs=60000}={}) {
     if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
       return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal});
     }

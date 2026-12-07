@@ -231,7 +231,7 @@ export function createRpcDispatcher({
         fields(input, ['host_id', 'reconnect'], ['host_id']);
         const hostId = text(input.host_id, 'host_id');
         hosts?.get?.(principal, hostId);
-        const host_sync = await syncHosts([hostId], { reconnect: input.reconnect === true, principal });
+        const host_sync = await syncHosts([hostId], { reconnect: input.reconnect === true, principal, requireDaemon: true });
         const entry = host_sync.hosts[0] ?? { host_id: hostId, status: 'failed', reason: 'sync-empty' };
         return { ...entry, synced: entry.status === 'synced', host_sync };
       }

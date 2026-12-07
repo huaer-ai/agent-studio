@@ -20,8 +20,10 @@ type ptyWinsize struct {
 
 // ForegroundInfo describes the current foreground process group of a PTY terminal.
 type ForegroundInfo struct {
-	PID     int    `json:"pid"`
-	Command string `json:"command,omitempty"`
+	PID            int    `json:"pid"`
+	ProcessGroupID int    `json:"process_group_id"`
+	InputWaiting   bool   `json:"input_waiting"`
+	Command        string `json:"command,omitempty"`
 }
 
 func openPTY(cols, rows int) (master *os.File, slave *os.File, err error) {
