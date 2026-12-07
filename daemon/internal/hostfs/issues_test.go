@@ -353,3 +353,69 @@ func TestIssue11UploadOverwritePreservesFilePermissions(t *testing.T) {
 		t.Fatalf("fresh.txt: expected mode %04o, got %04o", want, got)
 	}
 }
+
+func TestIssue20MoveFileStaleVersionDoesNotCreateDestinationDirs(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "src.txt")
+	if err := os.WriteFile(srcPath, []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcTarget, err := Resolve(srcPath, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleInfo, err := Stat(srcTarget)
+	if err != nil || staleInfo == nil {
+		t.Fatalf("Stat v1 failed: info=%v err=%v", staleInfo, err)
+	}
+	// Advance source file so staleInfo.Version is already expired.
+	w2, err := WriteText(srcTarget, "v2\n", &WriteIntent{Kind: "replaceIfVersion", Version: staleInfo.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Stale expectedSrcVersion moving into nonexistent nested destination -> FS_CONFLICT,
+	//    source content unchanged and destination directory tree must NOT be created.
+	newRoot := filepath.Join(dir, "never-created")
+	dstTarget, err := Resolve(filepath.Join(newRoot, "deep", "dst.txt"), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = MoveFile(srcTarget, dstTarget, staleInfo.Version, nil)
+	var fe *FSError
+	if !errors.As(err, &fe) || fe.Code != "FS_CONFLICT" {
+		t.Fatalf("expected FS_CONFLICT on stale expectedSrcVersion, got %v", err)
+	}
+	if _, serr := os.Stat(newRoot); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("destination parent dir must not be created on source conflict, stat err=%v", serr)
+	}
+	gotSrc, err := os.ReadFile(srcPath)
+	if err != nil || string(gotSrc) != "v2\n" {
+		t.Fatalf("source must remain untouched with v2, got %q err=%v", string(gotSrc), err)
+	}
+
+	// 2. replaceIfVersion targeting nonexistent nested destination -> FS_NOT_FOUND, zero dirs created.
+	_, err = MoveFile(srcTarget, dstTarget, w2.Version, &WriteIntent{Kind: "replaceIfVersion", Version: "fake"})
+	if !errors.As(err, &fe) || fe.Code != "FS_NOT_FOUND" {
+		t.Fatalf("expected FS_NOT_FOUND on missing replaceIfVersion destination, got %v", err)
+	}
+	if _, serr := os.Stat(newRoot); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("destination parent dir must not be created on replaceIfVersion miss, stat err=%v", serr)
+	}
+
+	// 3. Valid move with current expectedSrcVersion into brand-new nested directory succeeds.
+	moved, err := MoveFile(srcTarget, dstTarget, w2.Version, nil)
+	if err != nil {
+		t.Fatalf("valid MoveFile into new nested dir failed: %v", err)
+	}
+	if !moved.SourceDeleted || moved.Destination.Operation != "create" || moved.Destination.After != "v2\n" {
+		t.Fatalf("unexpected MoveResult: %+v", moved)
+	}
+	if _, serr := os.Stat(srcPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("source must be deleted after valid move, stat err=%v", serr)
+	}
+	gotDst, err := os.ReadFile(dstTarget.TargetKey)
+	if err != nil || string(gotDst) != "v2\n" {
+		t.Fatalf("destination content mismatch: %q err=%v", string(gotDst), err)
+	}
+}

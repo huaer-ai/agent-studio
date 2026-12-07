@@ -231,6 +231,9 @@ func ListDir(target Target) ([]DirEntry, error) {
 }
 
 func WriteText(target Target, content string, expected *WriteIntent) (WriteResult, error) {
+	if int64(len(content)) > MaxTextBytes {
+		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
+	}
 	createDir := expected == nil || expected.Kind != "replaceIfVersion"
 	writePath, unlock, err := lockCanonicalTarget(target.TargetKey, createDir)
 	if err != nil {
@@ -401,18 +404,16 @@ func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
 }
 
 func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
-	if _, err := os.Stat(src.TargetKey); err != nil {
-		return MoveResult{}, mapOS(err)
+	dstCanon, createdDirs, err := prepareMoveDestination(src.TargetKey, dst.TargetKey, expectedSrcVersion, expectedDst)
+	if err != nil {
+		return MoveResult{}, err
 	}
-	dstCanon := canonicalLockKey(dst.TargetKey)
-	if expectedDst == nil || expectedDst.Kind != "replaceIfVersion" {
-		if _, err := os.Stat(filepath.Dir(dstCanon)); errors.Is(err, os.ErrNotExist) {
-			if mkErr := os.MkdirAll(filepath.Dir(dstCanon), 0o755); mkErr != nil {
-				return MoveResult{}, mapOS(mkErr)
-			}
-			dstCanon = canonicalLockKey(dst.TargetKey)
+	committed := false
+	defer func() {
+		if !committed {
+			removeEmptyDirs(createdDirs)
 		}
-	}
+	}()
 	unlock, err := lockTwoPaths(src.TargetKey, dstCanon)
 	if err != nil {
 		return MoveResult{}, err
@@ -433,6 +434,7 @@ func MoveFile(src, dst Target, expectedSrcVersion string, expectedDst *WriteInte
 	if err != nil {
 		return MoveResult{}, err
 	}
+	committed = true
 	if err := os.Remove(src.TargetKey); err != nil {
 		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
 	}

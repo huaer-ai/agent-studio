@@ -145,6 +145,79 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime tim
 	return fi, nil
 }
 
+// mkdirAllTracked creates dir and any missing parents, returning created paths shallow-to-deep
+// so removeEmptyDirs can roll them back deepest-first if a pre-commit check (such as CAS) fails (#20).
+func mkdirAllTracked(dir string) ([]string, error) {
+	clean := filepath.Clean(dir)
+	var missing []string
+	for cur := clean; ; {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, mapOS(err)
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	var created []string
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o755); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			removeEmptyDirs(created)
+			return nil, mapOS(err)
+		}
+		created = append(created, missing[i])
+	}
+	return created, nil
+}
+
+func removeEmptyDirs(dirs []string) {
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
+	}
+}
+
+func precheckMoveSource(srcPath, expectedSrcVersion string) error {
+	unlockSrc, err := lockPath(srcPath)
+	if err != nil {
+		return err
+	}
+	defer unlockSrc()
+	sfi, err := os.Stat(srcPath)
+	if err != nil {
+		return mapOS(err)
+	}
+	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+		return fsErr("FS_CONFLICT", "source changed since last read")
+	}
+	_, err = readBoundedText(srcPath, MaxTextBytes)
+	return err
+}
+
+func prepareMoveDestination(srcPath, dstRawPath, expectedSrcVersion string, expectedDst *WriteIntent) (string, []string, error) {
+	dstCanon := canonicalLockKey(dstRawPath)
+	if _, err := os.Stat(filepath.Dir(dstCanon)); !errors.Is(err, os.ErrNotExist) {
+		return dstCanon, nil, nil
+	}
+	if err := precheckMoveSource(srcPath, expectedSrcVersion); err != nil {
+		return "", nil, err
+	}
+	if expectedDst != nil && expectedDst.Kind == "replaceIfVersion" {
+		return "", nil, fsErr("FS_NOT_FOUND", "file no longer exists")
+	}
+	createdDirs, err := mkdirAllTracked(filepath.Dir(dstCanon))
+	if err != nil {
+		return "", nil, err
+	}
+	return canonicalLockKey(dstRawPath), createdDirs, nil
+}
+
 // MachineIdentity computes the stable host SHA-256 identity (machine-id + short hostname),
 // matching bootstrap.sh and ssh-host.mjs so Reverse-WS reconnects enforce I4 / F2.
 func MachineIdentity() (identity string, shortHost string) {

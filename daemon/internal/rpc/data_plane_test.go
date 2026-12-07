@@ -92,6 +92,40 @@ func TestDataPlaneFSUploadAndExecStreaming(t *testing.T) {
 		t.Fatalf("expected FS_ALREADY_EXISTS, got: %+v", r3)
 	}
 
+	// 1b. fs.move with stale expectedSourceVersion must NOT create destination parent dirs (#20),
+	//     while a valid fs.move with current version succeeds into the brand-new nested directory.
+	currentVer := r2["result"].(map[string]any)["version"].(string)
+	moveDst := sendReq(11, "fs.resolve", map[string]any{"path": "new-move-tree/sub/moved.txt", "cwd": root})["result"].(map[string]any)
+	mvConflict := sendReq(12, "fs.move", map[string]any{
+		"source":                target,
+		"destination":           moveDst,
+		"expectedSourceVersion": "0:0:0:0",
+	})
+	mvErr, ok := mvConflict["error"].(map[string]any)
+	if !ok || mvErr["data"].(map[string]any)["fs_code"] != "FS_CONFLICT" {
+		t.Fatalf("expected FS_CONFLICT on stale fs.move, got: %+v", mvConflict)
+	}
+	if _, serr := os.Stat(filepath.Join(root, "new-move-tree")); !os.IsNotExist(serr) {
+		t.Fatalf("stale fs.move must not create destination tree, stat err=%v", serr)
+	}
+	if srcBytes, rerr := os.ReadFile(filepath.Join(root, "hello.txt")); rerr != nil || string(srcBytes) != "hello zero-ssh\n" {
+		t.Fatalf("source file must stay intact on stale fs.move: %q err=%v", string(srcBytes), rerr)
+	}
+	mvOk := sendReq(13, "fs.move", map[string]any{
+		"source":                target,
+		"destination":           moveDst,
+		"expectedSourceVersion": currentVer,
+	})
+	if mvOk["error"] != nil {
+		t.Fatalf("valid fs.move to new nested dir failed: %+v", mvOk["error"])
+	}
+	if movedBytes, rerr := os.ReadFile(filepath.Join(root, "new-move-tree", "sub", "moved.txt")); rerr != nil || string(movedBytes) != "hello zero-ssh\n" {
+		t.Fatalf("moved destination mismatch: %q err=%v", string(movedBytes), rerr)
+	}
+	if _, serr := os.Stat(filepath.Join(root, "hello.txt")); !os.IsNotExist(serr) {
+		t.Fatalf("source file must be removed after valid fs.move, stat err=%v", serr)
+	}
+
 	// 2. Streaming chunked upload with zero Node
 	payload := []byte("chunk-one|chunk-two")
 	up1 := sendReq(4, "fs.uploadBegin", map[string]any{"root": root, "dir": "", "name": "uploaded.bin", "size": len(payload), "maxBytes": 1024, "overwrite": false})
