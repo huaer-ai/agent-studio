@@ -92,13 +92,13 @@ export function interceptUpgrades(webServer,wrappers,log=()=>{}) {
 
 /**
  * The file tree's change feed for host directories: each watched directory is listed again every `intervalMs`, and a
- * change in what is in it (names, kinds, sizes) is pushed as `{dir}`; a directory that stops being readable is pushed once.
+ * change in what is in it (names, kinds, sizes or supplied file versions) is pushed as `{dir}`; a directory that stops being readable is pushed once.
  * `dir` is the path as the client named it, which is how its tree keys the level.
  */
 export function createPollingWatcher({list,push,intervalMs=2000,max=64,setTimer=setTimeout,clearTimer=clearTimeout}) {
   const watched=new Map();
   let timer,ticking=false,stopped=false;
-  const signature=result=>JSON.stringify(result.entries.map(entry=>[entry.name,entry.type,entry.size ?? null]));
+  const signature=result=>JSON.stringify(result.entries.map(entry=>[entry.name,entry.type,entry.size ?? null,entry.version ?? null]));
   async function check(dir,state) {
     try {
       const now=signature(await list(state.relative));

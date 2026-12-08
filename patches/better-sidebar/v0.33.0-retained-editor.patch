@@ -1,0 +1,650 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index dbadb21dfe61dcd5ada9b7e7a586e1af79d22044..0ee05942d31c5eb550446cec0d2a359e2ca08213 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,10 @@
+ 
+ > 本文档收录 dsh-better-sidebar 的完整发布历史（最新版摘要见 [README](README_ZH.md)；同步发布于 [GitHub Releases](https://github.com/omdsh-dev/DSH-better-sidebar/releases)）。
+ 
++### 未发布
++
++- 再次显示已打开的文本文件时核对磁盘版本。干净的编辑器自动显示新内容；有草稿时提示变更，保留草稿和原始保存版本。[Agent Studio #32](https://github.com/huaer-ai/agent-studio/issues/32)
++
+ ### v0.33.0
+ 
+ - 🧩 **DSH 0.2.3 上 `/sidebar/*` 恢复可用**（关联 [#1204](https://github.com/omdsh-dev/DSH-better-sidebar/issues/1204)）：0.2.3 把 `admit` 的凭据校验委托给嵌套服务 `connection.authentication`，cordis 只允许**显式注入**该服务的调用方读取它；插件此前只注入 `connection`，`admit` 一被调用就抛 `cannot get property "connection.authentication" without inject`，被宿主兜底成空 body 的 400——底部终端 chunk 加载、打开文件、侧边对话全部只剩 `HTTP 400`。现在准入改走 `ctx.inject(['connection.authentication'])` 子 fiber 里的 `admit`；rc.2–rc.5 没有该服务，子 fiber 不激活，继续走 `requestRejection` / 直接 `admit`，旧宿主行为不变。
+diff --git a/CHANGELOG_EN.md b/CHANGELOG_EN.md
+index 9c2d7e61dd7078b53ecd7c285e50bad9e6885d34..6feb6ea92aad50b1d4932b39c51aabc9a475f5b5 100644
+--- a/CHANGELOG_EN.md
++++ b/CHANGELOG_EN.md
+@@ -4,6 +4,10 @@
+ >
+ > 📝 The Chinese [CHANGELOG](./CHANGELOG.md) is the authoritative, item-by-item record; this file carries the English summaries and has historically lagged behind it. Where the two disagree, the Chinese one is current.
+ 
++### Unreleased
++
++- Recheck retained text editors when they become visible again. A clean editor displays the new file; an editor with a draft warns without discarding edits or changing the original save baseline. [Agent Studio #32](https://github.com/huaer-ai/agent-studio/issues/32)
++
+ ### v0.33.0
+ 
+ - 🧩 **`/sidebar/*` works again on DSH 0.2.3** (related: [#1204](https://github.com/omdsh-dev/DSH-better-sidebar/issues/1204)): 0.2.3 moved `admit`'s credential check into the nested `connection.authentication` service, and cordis only lets a caller read that service when it **declares the dependency**. The plugin injected `connection` alone, so `admit` threw `cannot get property "connection.authentication" without inject` on the first request and the host's last-resort guard turned it into an empty-body 400 — the bottom terminal chunk, opening a file and the side chat all showed `HTTP 400` only. Admission now runs `admit` inside a `ctx.inject(['connection.authentication'])` child fiber; rc.2–rc.5 have no such service, so the fiber never activates there and those hosts keep the `requestRejection` / direct `admit` paths unchanged.
+diff --git a/src/client/EditorHost.tsx b/src/client/EditorHost.tsx
+index 6cc0d7bd33335bd12bb162bfb8eba2059156aebc..e4e1dabd144ecff4828527912fcf5be15a9a667e 100644
+--- a/src/client/EditorHost.tsx
++++ b/src/client/EditorHost.tsx
+@@ -28,7 +28,8 @@ import clsx from 'clsx'
+ import { Button, IconCheckOutlineRegular, IconFolderOpenRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
+ import type { Context } from '../context-types.ts'
+ import type { EditLimitReason } from '../editor-limits.ts'
+-import { api, mediaUrl, SidebarApiError, type SessionScope } from './api.ts'
++import { flushSync } from 'react-dom'
++import { api, mediaUrl, SidebarApiError, type FsReadResult, type SessionScope } from './api.ts'
+ import { BinaryDownload } from './binary-download.tsx'
+ import { isDirectoryReadError, planFirstMatch, planFsReadOutcome, type EditorLoadAction } from './editor-load.ts'
+ import { isWindowsAbsolutePath, markdownPathRepairCandidates } from './markdown-path-repair.ts'
+@@ -178,6 +179,14 @@ export function EditorHost(props: {
+   // Manual refresh (issue #167): bumping the sequence re-runs the load effect
+   // with the same path/scope — the only reload entry besides open/close.
+   const [reloadSeq, setReloadSeq] = useState(0)
++  const prefetched = useRef<{ sessionId: string; cwd?: string; path: string; result: FsReadResult } | null>(null)
++  const { sessionId, cwd } = scope
++  const adoptCleanRead = useCallback((result: FsReadResult) => {
++    prefetched.current = { sessionId, cwd, path, result }
++    // Retire the clean editor synchronously: keystrokes after this decision
++    // must never land on a document queued for replacement.
++    flushSync(() => { setLoad({ status: 'loading' }); setReloadSeq(n => n + 1) })
++  }, [sessionId, cwd, path])
+ 
+   /**
+    * External header buttons (feature `tabActions`). The registry lives on the
+@@ -545,6 +554,8 @@ export function EditorHost(props: {
+     // The seeded home tab (no path) never loads a viewer — the empty-state
+     // hint renders until the user picks a file. A folder tab never loads a
+     // viewer either — its tree is rooted at the folder.
++    const cached = prefetched.current
++    prefetched.current = null
+     if (showEmpty || isDir) return
+     let cancelled = false
+     // Aborts the matched viewer's `load` when the editor tears down (tab
+@@ -579,8 +590,10 @@ export function EditorHost(props: {
+             setLoad({ status: 'error', message: error instanceof Error ? error.message : String(error) })
+           })
+           return
+-        case 'fetchFsRead':
+-          api.fsRead(scope, path).then((result) => {
++        case 'fetchFsRead': {
++          const read = cached?.sessionId === scope.sessionId && cached.cwd === scope.cwd && cached.path === path
++            ? Promise.resolve(cached.result) : api.fsRead(scope, path)
++          read.then((result) => {
+             if (cancelled) return
+             // The host answers one of three shapes; binary and too-large both
+             // carry the head bytes for the detect re-match (see editor-load.ts).
+@@ -676,6 +689,7 @@ export function EditorHost(props: {
+             setLoad({ status: 'error', message, fileNotFound: true, windowsAbsolutePath: true, repairStatus: 'done', repairMatches })
+           })
+           return
++        }
+       }
+     }
+     apply(planFirstMatch(ctx.get('betterSidebar')?.matchFileViewer(path), mediaUrlOf))
+@@ -991,6 +1005,7 @@ export function EditorHost(props: {
+             onToolbarState,
+             onToolbarControls,
+             onReload: refreshFile,
++            onCleanRead: adoptCleanRead,
+           })}
+         </div>
+         {treeOpen && (
+diff --git a/src/client/TextEditor.tsx b/src/client/TextEditor.tsx
+index 5a8649960bd1cac1ff53225f16c612d2a9dabde1..8016cc96b4e7704a9a3e4a6ae0099cbcfdbeb9bf 100644
+--- a/src/client/TextEditor.tsx
++++ b/src/client/TextEditor.tsx
+@@ -154,7 +154,14 @@ export function TextEditor(props: FileViewerProps) {
+   const [mode, setMode] = useState<ViewMode>('preview')
+   /** The editor's current text (null while clean); preview renders this. */
+   const [draft, setDraft] = useState<string | null>(null)
+-  const [dirty, setDirty] = useState(false)
++  const [dirty, publishDirty] = useState(false)
++  const dirtyRef = useRef(false)
++  const setDirty = (value: boolean): void => {
++    dirtyRef.current = value // CodeMirror transactions precede React's commit.
++    publishDirty(value)
++  }
++  const revealRead = useRef<AbortController | null>(null)
++  const [revealWarning, setRevealWarning] = useState<'changed' | 'error' | null>(null)
+   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle')
+   /** The save was refused because the file changed on disk (fs-conflict). */
+   const [conflict, setConflict] = useState(false)
+@@ -324,6 +331,7 @@ export function TextEditor(props: FileViewerProps) {
+     setDirty(false)
+     setSaveState('idle')
+     setConflict(false)
++    setRevealWarning(null)
+     // The freshly loaded bytes are the new save baseline.
+     mtimeRef.current = props.mtimeMs ?? null
+     savedTextRef.current = content ?? null
+@@ -344,6 +352,46 @@ export function TextEditor(props: FileViewerProps) {
+     mtimeRef.current = props.mtimeMs ?? null
+   }, [props.mtimeMs])
+ 
++  // Revalidate only on a hidden -> visible edge, never poll parked files.
++  // Listen to both the native seat and browser visibility; a reveal requires
++  // both. The viewer owns the live draft and save baseline (the host's last
++  // loaded content can lag behind a successful edit-mode save).
++  const seatVisible = props.visible !== false
++  const onCleanRead = props.onCleanRead
++  const { sessionId, cwd } = scope
++  const wasVisible = useRef(seatVisible && document.visibilityState !== 'hidden')
++  useLayoutEffect(() => {
++    const abort = (): void => { revealRead.current?.abort(); revealRead.current = null }
++    const check = (): void => {
++      const visible = seatVisible && document.visibilityState !== 'hidden'
++      const before = wasVisible.current
++      wasVisible.current = visible
++      if (!visible) { abort(); return }
++      if (before || !onCleanRead || content === undefined || savingRef.current) return
++      const controller = new AbortController()
++      revealRead.current = controller
++      const view = viewRef.current
++      void api.fsRead({ sessionId, cwd }, path, controller.signal).then(result => {
++        if (controller.signal.aborted || viewRef.current !== view) return
++        const sameBytes = result.kind === 'text' && result.content === savedTextRef.current
++        const sameVersion = (result.mtimeMs ?? null) === mtimeRef.current
++        if (dirtyRef.current) {
++          setRevealWarning(sameBytes && sameVersion ? null : 'changed')
++        } else if (!sameBytes) {
++          onCleanRead(result) // binary/limit/viewer transitions use the ordinary loader
++        } else {
++          mtimeRef.current = result.mtimeMs ?? null
++          setRevealWarning(null)
++        }
++      }).catch(() => {
++        if (!controller.signal.aborted && viewRef.current === view) setRevealWarning('error')
++      })
++    }
++    check()
++    document.addEventListener('visibilitychange', check)
++    return () => { abort(); document.removeEventListener('visibilitychange', check) }
++  }, [seatVisible, sessionId, cwd, path, content, onCleanRead])
++
+   // A different file switches the remembered preview scroll position to that
+   // file's own entry (first open: none, so the preview starts at the top).
+   useEffect(() => {
+@@ -818,6 +866,7 @@ export function TextEditor(props: FileViewerProps) {
+     // once the host accepts it (the draft may keep changing while in flight).
+     const sentDoc = view.state.doc
+     const text = sentDoc.toString()
++    revealRead.current?.abort() // even a write that finishes before the read wins
+     savingRef.current = true
+     setSaveState('saving')
+     // Optimistic concurrency: the draft was based on the bytes read at
+@@ -836,6 +885,7 @@ export function TextEditor(props: FileViewerProps) {
+       if (typeof result.mtimeMs === 'number') mtimeRef.current = result.mtimeMs
+       savedTextRef.current = text
+       setConflict(false)
++      setRevealWarning(null)
+       // Keystrokes during the write are NOT the bytes on disk: keep the tab
+       // dirty and its durable backup, or the next close/quit drops them.
+       // CM's `Text` is immutable: an unchanged doc is the same object, so
+@@ -900,8 +950,13 @@ export function TextEditor(props: FileViewerProps) {
+    * the host's explicit reload, its unsaved-edits guard included.
+    */
+   const reloadAfterConflict = (): void => {
++    if (savingRef.current) return
+     const baseline = savedTextRef.current
+-    api.fsRead(scope, path).then((result) => {
++    revealRead.current?.abort()
++    const controller = new AbortController()
++    revealRead.current = controller
++    void api.fsRead(scope, path, controller.signal).then((result) => {
++      if (controller.signal.aborted) return
+       if (result.kind !== 'text' || baseline === null || !sameDocument(result.content, baseline)) {
+         props.onReload?.()
+         return
+@@ -909,7 +964,9 @@ export function TextEditor(props: FileViewerProps) {
+       // Same bytes on disk as the last load/save: only the baseline moved.
+       mtimeRef.current = result.mtimeMs ?? null
+       setConflict(false)
++      setRevealWarning(null)
+     }).catch(() => {
++      if (controller.signal.aborted) return
+       // A failed probe must not swallow the user's explicit reload: the host
+       // owns the error surface (unreadable file, dead session).
+       props.onReload?.()
+@@ -1139,9 +1196,9 @@ export function TextEditor(props: FileViewerProps) {
+       )}
+       {editable && (
+         <>
+-          {conflict && (
+-            <div className={css.editorBanner}>
+-              {t('saveConflict')}
++          {(conflict || revealWarning !== null) && (
++            <div className={css.editorBanner} role="status">
++              {t(conflict ? 'saveConflict' : revealWarning === 'error' ? 'error' : 'externalFileChange')}
+               <button
+                 type="button"
+                 className={css.editorBannerAction}
+diff --git a/src/client/locales-ar.ts b/src/client/locales-ar.ts
+index fcd65dc116dc1171a6ab53a55cb4484ef0107f66..c4d133d223fe4dc14dcc19c52d97a3bf01fb3229 100644
+--- a/src/client/locales-ar.ts
++++ b/src/client/locales-ar.ts
+@@ -176,6 +176,7 @@ export const ar: Record<string, string> = {
+   unsaved: 'غير محفوظ',
+   saveFailed: 'فشل الحفظ',
+   saveConflict: 'تم تغيير الملف على القرص من مصدر آخر. تم إيقاف الحفظ، وتعديلاتك ما زالت في المحرر.',
++  externalFileChange: 'تغيّر الملف على القرص. لا تزال تعديلاتك غير المحفوظة في المحرر.',
+   saveConflictReload: 'إعادة التحميل من القرص',
+   previewOnlyNotice: 'الملف كبير جداً ({size}) — معاينة مقسّمة إلى صفحات فقط؛ التحرير متاح حتى {limit}',
+    previewLongLineNotice: 'يحتوي الملف على سطر طويل جداً ({size}) — معاينة مقسّمة إلى صفحات فقط',
+diff --git a/src/client/locales-de.ts b/src/client/locales-de.ts
+index 98d677e626001219f0f44428aaa54196f824e931..9cf76c6de3362828392dae08c2a08267fe9630ae 100644
+--- a/src/client/locales-de.ts
++++ b/src/client/locales-de.ts
+@@ -161,6 +161,7 @@ export const de: Record<string, string> = {
+   unsaved: 'Nicht gespeichert',
+   saveFailed: 'Speichern fehlgeschlagen',
+   saveConflict: 'Die Datei wurde auf der Platte von anderer Stelle geändert. Speichern abgebrochen; Ihre Änderungen bleiben im Editor.',
++  externalFileChange: 'Die Datei auf dem Datenträger wurde geändert. Ihre ungespeicherten Änderungen bleiben im Editor erhalten.',
+   saveConflictReload: 'Inhalt von der Platte neu laden',
+   previewOnlyNotice: 'Datei zu groß ({size}) – nur seitenweise Vorschau; bis {limit} bearbeitbar',
+    previewLongLineNotice: 'Datei enthält eine sehr lange Zeile ({size}) – nur seitenweise Vorschau',
+diff --git a/src/client/locales-fr.ts b/src/client/locales-fr.ts
+index 42980507ed3b0e9c1355603a67593e6f9e1e7201..d8db7065d0eddc004fa06b743eb653a9fda84d4f 100644
+--- a/src/client/locales-fr.ts
++++ b/src/client/locales-fr.ts
+@@ -168,6 +168,7 @@ export const fr: Record<string, string> = {
+   unsaved: 'Non enregistré',
+   saveFailed: 'Échec de l’enregistrement',
+   saveConflict: 'Le fichier a été modifié sur le disque par une autre source. Enregistrement interrompu ; vos modifications restent dans l\'éditeur.',
++  externalFileChange: 'Le fichier a été modifié sur le disque. Vos modifications non enregistrées sont toujours dans l’éditeur.',
+   saveConflictReload: 'Recharger depuis le disque',
+   previewOnlyNotice: 'Fichier trop volumineux ({size}) — aperçu paginé uniquement ; modifiable jusqu’à {limit}',
+    previewLongLineNotice: 'Le fichier contient une ligne très longue ({size}) — aperçu paginé uniquement',
+diff --git a/src/client/locales-hi.ts b/src/client/locales-hi.ts
+index 5079de3689a9bd2779e673e6f226a1ea94311941..637efbee5ac7c6815ab13916c5c9ff0c26edf8e4 100644
+--- a/src/client/locales-hi.ts
++++ b/src/client/locales-hi.ts
+@@ -175,6 +175,7 @@ export const hi: Record<string, string> = {
+   unsaved: 'असहेजित',
+   saveFailed: 'सहेजना विफल',
+   saveConflict: 'फ़ाइल डिस्क पर किसी अन्य स्रोत से बदल दी गई है। सहेजना रोक दिया गया; आपके संपादन एडिटर में बने हुए हैं।',
++  externalFileChange: 'डिस्क पर फ़ाइल बदल गई है। आपके जो बदलाव अभी सहेजे नहीं गए हैं, वे एडिटर में मौजूद हैं।',
+   saveConflictReload: 'डिस्क से फिर लोड करें',
+   previewOnlyNotice: 'फ़ाइल बहुत बड़ी है ({size}) — केवल पेजित पूर्वावलोकन; {limit} तक संपादन संभव',
+    previewLongLineNotice: 'फ़ाइल में एक बहुत लंबी पंक्ति है ({size}) — केवल पेजित पूर्वावलोकन',
+diff --git a/src/client/locales-id.ts b/src/client/locales-id.ts
+index 46d1fa7954c26f6b6e16cbf4957ee875d238e355..c1e8e8a776680b1cf859a8d824a62edee24cf690 100644
+--- a/src/client/locales-id.ts
++++ b/src/client/locales-id.ts
+@@ -173,6 +173,7 @@ export const id: Record<string, string> = {
+   unsaved: 'Belum disimpan',
+   saveFailed: 'Gagal menyimpan',
+   saveConflict: 'File diubah di disk oleh sumber lain. Penyimpanan dihentikan; edit Anda tetap ada di editor.',
++  externalFileChange: 'File di disk telah berubah. Perubahan Anda yang belum disimpan masih ada di editor.',
+   saveConflictReload: 'Muat ulang dari disk',
+   previewOnlyNotice: 'Berkas terlalu besar ({size}) — hanya pratinjau berhalaman; dapat diedit hingga {limit}',
+    previewLongLineNotice: 'Berkas memiliki baris yang sangat panjang ({size}) — hanya pratinjau berhalaman',
+diff --git a/src/client/locales-it.ts b/src/client/locales-it.ts
+index 0da7761fa38d0e6170b6df6d7cc5fa213e9897a1..2e1565deead85b71c32daaf3121c4ecb55e4b648 100644
+--- a/src/client/locales-it.ts
++++ b/src/client/locales-it.ts
+@@ -166,6 +166,7 @@ export const it: Record<string, string> = {
+   unsaved: 'Non salvato',
+   saveFailed: 'Salvataggio non riuscito',
+   saveConflict: 'Il file è stato modificato su disco da un\'altra origine. Salvataggio annullato; le modifiche restano nell\'editor.',
++  externalFileChange: 'Il file è stato modificato su disco. Le modifiche non salvate sono ancora nell’editor.',
+   saveConflictReload: 'Ricarica dal disco',
+   previewOnlyNotice: 'File troppo grande ({size}) — solo anteprima paginata; modificabile fino a {limit}',
+    previewLongLineNotice: 'Il file contiene una riga molto lunga ({size}) — solo anteprima paginata',
+diff --git a/src/client/locales-ja.ts b/src/client/locales-ja.ts
+index e1c786a35686b88cbdb348088d6714db452ccb8f..5ffb6667d9f459cfea453b22d83723c223e03053 100644
+--- a/src/client/locales-ja.ts
++++ b/src/client/locales-ja.ts
+@@ -175,6 +175,7 @@ export const ja: Record<string, string> = {
+   unsaved: '未保存',
+   saveFailed: '保存に失敗',
+   saveConflict: 'ファイルはディスク上で他によって変更されています。保存を中止しました。編集内容はそのまま残っています。',
++  externalFileChange: 'ディスク上のファイルが変更されました。未保存の編集内容はエディターに残っています。',
+   saveConflictReload: 'ディスクの内容を再読み込み',
+   previewOnlyNotice: 'ファイルが大きすぎます（{size}）— ページ分割プレビューのみ、{limit} 以内は編集可能',
+    previewLongLineNotice: 'ファイルに非常に長い行があります（{size}） — ページ分割プレビューのみ',
+diff --git a/src/client/locales-ko.ts b/src/client/locales-ko.ts
+index 33ee3abbba284bea487b0d6640485d32bb817265..975ca99eec6290bd4356fd03d57db96caa6f58cb 100644
+--- a/src/client/locales-ko.ts
++++ b/src/client/locales-ko.ts
+@@ -167,6 +167,7 @@ export const ko: Record<string, string> = {
+   unsaved: '저장 안 됨',
+   saveFailed: '저장 실패',
+   saveConflict: '파일이 디스크에서 다른 곳에 의해 변경되었습니다. 저장이 중단되었고 편집 내용은 그대로 남아 있습니다.',
++  externalFileChange: '디스크의 파일이 변경되었습니다. 저장하지 않은 편집 내용은 편집기에 그대로 남아 있습니다.',
+   saveConflictReload: '디스크에서 다시 불러오기',
+   previewOnlyNotice: '파일이 너무 큽니다({size}) — 페이지 단위 미리보기만 제공되며 {limit} 이내는 편집할 수 있습니다',
+    previewLongLineNotice: '파일에 매우 긴 줄이 있습니다({size}) — 페이지 단위 미리보기만 제공됩니다',
+diff --git a/src/client/locales-nl.ts b/src/client/locales-nl.ts
+index 1ff429f2ebcc24729c4fd56f93b3d78cb28ca4eb..9971fdee67d610ae69928c2c5f87daed9380172c 100644
+--- a/src/client/locales-nl.ts
++++ b/src/client/locales-nl.ts
+@@ -173,6 +173,7 @@ export const nl: Record<string, string> = {
+   unsaved: 'Niet opgeslagen',
+   saveFailed: 'Opslaan mislukt',
+   saveConflict: 'Het bestand is op schijf door iets anders gewijzigd. Opslaan afgebroken; je wijzigingen blijven in de editor.',
++  externalFileChange: 'Het bestand op schijf is gewijzigd. Je niet-opgeslagen wijzigingen staan nog in de editor.',
+   saveConflictReload: 'Opnieuw laden vanaf schijf',
+   previewOnlyNotice: 'Bestand te groot ({size}) — alleen gepagineerd voorbeeld; bewerkbaar tot {limit}',
+    previewLongLineNotice: 'Bestand bevat een zeer lange regel ({size}) — alleen gepagineerd voorbeeld',
+diff --git a/src/client/locales-pl.ts b/src/client/locales-pl.ts
+index e03f36e6e84473c672227d2aa3b160cc107a0956..26f8b9b0116773073980898d9d0181ee019be675 100644
+--- a/src/client/locales-pl.ts
++++ b/src/client/locales-pl.ts
+@@ -177,6 +177,7 @@ export const pl: Record<string, string> = {
+   unsaved: 'Niezapisane',
+   saveFailed: 'Zapis nie powiódł się',
+   saveConflict: 'Plik został zmieniony na dysku przez inne źródło. Zapis przerwany; zmiany pozostają w edytorze.',
++  externalFileChange: 'Plik na dysku został zmieniony. Niezapisane zmiany nadal są w edytorze.',
+   saveConflictReload: 'Wczytaj ponownie z dysku',
+   previewOnlyNotice: 'Plik jest zbyt duży ({size}) — tylko podgląd stronicowany; edycja do {limit}',
+    previewLongLineNotice: 'Plik zawiera bardzo długi wiersz ({size}) — tylko podgląd stronicowany',
+diff --git a/src/client/locales-pt.ts b/src/client/locales-pt.ts
+index 3d4e417c4fa5ada3b8e9968c429335fcd41a302c..0355af913eb57c0ca4bd7ae424398e464447ada6 100644
+--- a/src/client/locales-pt.ts
++++ b/src/client/locales-pt.ts
+@@ -158,6 +158,7 @@ export const pt: Record<string, string> = {
+   unsaved: 'Não salvo',
+   saveFailed: 'Falha ao salvar',
+   saveConflict: 'O arquivo foi alterado no disco por outra origem. Salvamento cancelado; suas edições permanecem no editor.',
++  externalFileChange: 'O arquivo foi alterado no disco. Suas alterações não salvas continuam no editor.',
+   saveConflictReload: 'Recarregar do disco',
+   previewOnlyNotice: 'Arquivo muito grande ({size}) — apenas pré-visualização paginada; editável até {limit}',
+    previewLongLineNotice: 'O arquivo contém uma linha muito longa ({size}) — apenas pré-visualização paginada',
+diff --git a/src/client/locales-ru.ts b/src/client/locales-ru.ts
+index cac54e582ac59ef5c94629053586b964df7486a6..2d4d04abbf2814d9e03fcdefdda372c610163eaa 100644
+--- a/src/client/locales-ru.ts
++++ b/src/client/locales-ru.ts
+@@ -171,6 +171,7 @@ export const ru: Record<string, string> = {
+   unsaved: 'Не сохранено',
+   saveFailed: 'Не удалось сохранить',
+   saveConflict: 'Файл был изменён на диске другим источником. Сохранение прервано; ваши правки остались в редакторе.',
++  externalFileChange: 'Файл на диске изменился. Ваши несохранённые изменения остались в редакторе.',
+   saveConflictReload: 'Перезагрузить с диска',
+   previewOnlyNotice: 'Файл слишком большой ({size}) — доступен только постраничный просмотр; редактирование до {limit}',
+    previewLongLineNotice: 'В файле есть очень длинная строка ({size}) — доступен только постраничный просмотр',
+diff --git a/src/client/locales-sv.ts b/src/client/locales-sv.ts
+index 3759e4d0ea135e29ae19dfe848cdf798c0cb2109..09f78df6afaa9de9661138b75d57e9dc9b1c876e 100644
+--- a/src/client/locales-sv.ts
++++ b/src/client/locales-sv.ts
+@@ -158,6 +158,7 @@ export const sv: Record<string, string> = {
+   unsaved: 'Osparad',
+   saveFailed: 'Kunde inte spara',
+   saveConflict: 'Filen ändrades på disken av någon annan. Sparandet avbröts; dina ändringar finns kvar i redigeraren.',
++  externalFileChange: 'Filen på disken har ändrats. Dina osparade ändringar finns kvar i redigeraren.',
+   saveConflictReload: 'Ladda om från disken',
+   previewOnlyNotice: 'Filen är för stor ({size}) — endast sidindelad förhandsvisning; redigerbar upp till {limit}',
+    previewLongLineNotice: 'Filen innehåller en mycket lång rad ({size}) — endast sidindelad förhandsvisning',
+diff --git a/src/client/locales-th.ts b/src/client/locales-th.ts
+index 45cf0d1ea858b6d53882efa81d4f2adec8034fde..ca011492cb3c25e3c2abc79b77882ab405e3fad3 100644
+--- a/src/client/locales-th.ts
++++ b/src/client/locales-th.ts
+@@ -175,6 +175,7 @@ export const th: Record<string, string> = {
+   unsaved: 'ยังไม่ได้บันทึก',
+   saveFailed: 'บันทึกล้มเหลว',
+   saveConflict: 'ไฟล์ถูกแก้ไขบนดิสก์จากแหล่งอื่น การบันทึกถูกยกเลิก การแก้ไขของคุณยังอยู่ในเอดิเตอร์',
++  externalFileChange: 'ไฟล์บนดิสก์ถูกแก้ไขแล้ว การแก้ไขของคุณที่ยังไม่ได้บันทึกยังอยู่ในเอดิเตอร์',
+   saveConflictReload: 'โหลดใหม่จากดิสก์',
+   previewOnlyNotice: 'ไฟล์ใหญ่เกินไป ({size}) — แสดงตัวอย่างแบบแบ่งหน้าเท่านั้น แก้ไขได้ไม่เกิน {limit}',
+    previewLongLineNotice: 'ไฟล์มีบรรทัดที่ยาวมาก ({size}) — แสดงตัวอย่างแบบแบ่งหน้าเท่านั้น',
+diff --git a/src/client/locales-tr.ts b/src/client/locales-tr.ts
+index fb8a148e62f3d66afa3a25b788715d39ae64379f..551d85263dbdaa9493fe8a399bc05849306daf35 100644
+--- a/src/client/locales-tr.ts
++++ b/src/client/locales-tr.ts
+@@ -175,6 +175,7 @@ export const tr: Record<string, string> = {
+   unsaved: 'Kaydedilmedi',
+   saveFailed: 'Kaydetme başarısız',
+   saveConflict: 'Dosya diskte başka bir kaynak tarafından değiştirildi. Kaydetme durduruldu; düzenlemeleriniz düzenleyicide kaldı.',
++  externalFileChange: 'Diskteki dosya değişti. Kaydedilmemiş değişiklikleriniz hâlâ düzenleyicide.',
+   saveConflictReload: 'Diskten yeniden yükle',
+   previewOnlyNotice: 'Dosya çok büyük ({size}) — yalnızca sayfalı önizleme; {limit} değerine kadar düzenlenebilir',
+    previewLongLineNotice: 'Dosyada çok uzun bir satır var ({size}) — yalnızca sayfalı önizleme',
+diff --git a/src/client/locales-vi.ts b/src/client/locales-vi.ts
+index a63b42793d55181b8f817c002a1f170c7176f439..441ed1eb5536020da3b69e3ca65bbc5092b1f231 100644
+--- a/src/client/locales-vi.ts
++++ b/src/client/locales-vi.ts
+@@ -175,6 +175,7 @@ export const vi: Record<string, string> = {
+   unsaved: 'Chưa lưu',
+   saveFailed: 'Lưu thất bại',
+   saveConflict: 'Tệp đã bị nguồn khác sửa trên đĩa. Đã hủy lưu; chỉnh sửa của bạn vẫn còn trong trình soạn thảo.',
++  externalFileChange: 'Tệp trên đĩa đã thay đổi. Các thay đổi chưa lưu của bạn vẫn còn trong trình soạn thảo.',
+   saveConflictReload: 'Tải lại từ đĩa',
+   previewOnlyNotice: 'Tệp quá lớn ({size}) — chỉ xem trước theo trang; có thể chỉnh sửa trong {limit}',
+    previewLongLineNotice: 'Tệp có một dòng rất dài ({size}) — chỉ xem trước theo trang',
+diff --git a/src/client/locales-zh-HK.ts b/src/client/locales-zh-HK.ts
+index 9bd63c988c54e226fc68c62af577e7de3af971a7..81b4db6e51cf903b42f00e0dabe0e429d3387df7 100644
+--- a/src/client/locales-zh-HK.ts
++++ b/src/client/locales-zh-HK.ts
+@@ -190,6 +190,7 @@ export const zhHK: Record<string, string> = {
+   unsaved: '未儲存',
+   saveFailed: '儲存失敗',
+   saveConflict: '檔案已在磁碟上被其他來源修改。儲存已中止，你的編輯仍在編輯器中。',
++  externalFileChange: '磁碟上的檔案已更改。你尚未儲存的修改仍在編輯器中。',
+   saveConflictReload: '重新載入磁碟內容',
+   previewOnlyNotice: '檔案過大（{size}），僅提供分頁預覽；{limit} 以內可編輯',
+    previewLongLineNotice: '檔案含超長單行（{size}），僅提供分頁預覽',
+diff --git a/src/client/locales-zh-MO.ts b/src/client/locales-zh-MO.ts
+index 1dd1faa13120ca89f7867a1354b90ae2adeb8489..db1356a0667225f8a4ef1dd731763e6f9e634c74 100644
+--- a/src/client/locales-zh-MO.ts
++++ b/src/client/locales-zh-MO.ts
+@@ -190,6 +190,7 @@ export const zhMO: Record<string, string> = {
+   unsaved: '未儲存',
+   saveFailed: '儲存失敗',
+   saveConflict: '檔案已在磁碟上被其他來源修改。儲存已中止，你的編輯仍在編輯器中。',
++  externalFileChange: '磁碟上的檔案已更改。你尚未儲存的修改仍在編輯器中。',
+   saveConflictReload: '重新載入磁碟內容',
+   previewOnlyNotice: '檔案過大（{size}），僅提供分頁預覽；{limit} 以內可編輯',
+    previewLongLineNotice: '檔案含超長單行（{size}），僅提供分頁預覽',
+diff --git a/src/client/locales-zh-TW.ts b/src/client/locales-zh-TW.ts
+index f5ea79ef975fc0af0e0d2b94a3256f8336b8d34c..efdb35b82893dc6b0feddfc7fa20840eb8b1231b 100644
+--- a/src/client/locales-zh-TW.ts
++++ b/src/client/locales-zh-TW.ts
+@@ -190,6 +190,7 @@ export const zhTW: Record<string, string> = {
+   unsaved: '未儲存',
+   saveFailed: '儲存失敗',
+   saveConflict: '檔案已在磁碟上被其他來源修改。儲存已中止，你的編輯仍在編輯器中。',
++  externalFileChange: '磁碟上的檔案已變更。你尚未儲存的修改仍在編輯器中。',
+   saveConflictReload: '重新載入磁碟內容',
+   previewOnlyNotice: '檔案過大（{size}），僅提供分頁預覽；{limit} 以內可編輯',
+    previewLongLineNotice: '檔案含超長單行（{size}），僅提供分頁預覽',
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index 2e57bd24d38cc6de044c5cfd1882c82f11d14fd6..592ffda878d7d0721cc31c07f15628977e178fcb 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -186,6 +186,7 @@ export const zh = {
+   unsaved: '未保存',
+   saveFailed: '保存失败',
+   saveConflict: '文件已在磁盘上被其他来源修改。保存已中止，你的修改仍在编辑器中。',
++  externalFileChange: '磁盘文件已更改；你的未保存编辑仍保留。',
+   saveConflictReload: '重新载入磁盘内容',
+   previewOnlyNotice: '文件过大（{size}），仅提供分页预览；{limit} 以内可编辑',
+   previewLongLineNotice: '文件含超长单行（{size}），仅提供分页预览',
+@@ -918,6 +919,7 @@ export const en: Record<keyof typeof zh, string> = {
+   unsaved: 'Unsaved',
+   saveFailed: 'Save failed',
+   saveConflict: 'The file changed on disk since it was loaded. The save was stopped; your edits are still in the editor.',
++  externalFileChange: 'The file changed on disk. Your unsaved edits are still in the editor.',
+   saveConflictReload: 'Reload from disk',
+   previewOnlyNotice: 'File is too large ({size}) — paged preview only; editable up to {limit}',
+   previewLongLineNotice: 'File has a very long line ({size}) — paged preview only',
+diff --git a/src/client/service.ts b/src/client/service.ts
+index 6583fc5e82a11cf2f5f3b133910a07cd4b888f72..39f97cecb9aece58bf8a774d42de4dd976f30c82 100644
+--- a/src/client/service.ts
++++ b/src/client/service.ts
+@@ -29,7 +29,7 @@ import {
+ import { baseName, extOf } from './paths.ts'
+ import { hostRouteUrl as resolveHostRoute } from './host-route-url.ts'
+ import { builtinFileIcon, builtinFolderIcon } from './file-icons.tsx'
+-import type { SessionScope } from './api.ts'
++import type { FsReadResult, SessionScope } from './api.ts'
+ import type { SidebarPrefs } from '../prefs-shared.ts'
+ import type { EditLimitReason } from '../editor-limits.ts'
+ import { bindSidechatSurfaces, type SidechatSurfaceAdapter } from './sidechat-surface.ts'
+@@ -390,6 +390,8 @@ export interface FileViewerProps {
+   onToolbarControls?: (controls: EditorToolbarControls | null) => void
+   /** Internal: reload the file from disk (the save-conflict banner's action). */
+   onReload?: () => void
++  /** Internal: adopt a clean retained editor's scoped read without fetching twice. */
++  onCleanRead?: (result: FsReadResult) => void
+ }
+ 
+ /** The toolbar state a text editor reports to the host's merged-mode header. */
+diff --git a/tests/editor-conflict-reload.spec.tsx b/tests/editor-conflict-reload.spec.tsx
+index 062d3bfe2a8613cd45ca8032fafd413c5aee199d..6ea198d6d2270c51658c474804cba6c009eda9d3 100644
+--- a/tests/editor-conflict-reload.spec.tsx
++++ b/tests/editor-conflict-reload.spec.tsx
+@@ -62,6 +62,7 @@ const readText = (content: string, mtimeMs: number): { kind: 'text'; content: st
+   ({ kind: 'text', content, size: content.length, mtimeMs })
+ 
+ interface Harness {
++  show: (visible: boolean, sessionId?: string) => void
+   container: HTMLDivElement
+   unmount: () => void
+ }
+@@ -91,17 +92,18 @@ function setup(viewer: ViewerSpec = CODE_VIEWER): { ctx: Context; store: ReturnT
+ 
+ function mount(viewer: ViewerSpec = CODE_VIEWER): Harness {
+   const { ctx, store, tab } = setup(viewer)
+-  const root = renderRoot(createElement(EditorHost, {
++  const element = (visible: boolean, sessionId = 's1') => createElement(EditorHost, {
+     ctx,
+     store: store as never,
+-    scope: { sessionId: 's1' },
+-    tab: tab(),
++    scope: { sessionId },
++    tab: tab(), visible,
+     expanded: [],
+     revealed: [],
+     onToggleDir: () => {},
+     onReferenceFile: () => {},
+-  }))
+-  return { container: root.container, unmount: root.unmount }
++  })
++  const root = renderRoot(element(true))
++  return { container: root.container, unmount: root.unmount, show: (v, id) => root.rerender(element(v, id)) }
+ }
+ 
+ /** The editor's live CodeMirror view (the real document, draft included). */
+@@ -175,6 +177,117 @@ afterEach(() => {
+   document.body.innerHTML = ''
+ })
+ 
++describe('re-entering a retained editor (agent-studio #32)', () => {
++  it('checks the file once on reveal, not on mount/hide; shows disk and saves against the new baseline', async () => {
++    const h = mount()
++    try {
++      await settle()
++      h.show(false)
++      expect(fsRead).toHaveBeenCalledTimes(1)
++      fsRead.mockResolvedValue(readText(CHANGED_CONTENT, 200))
++      h.show(true)
++      await settle()
++      expect(viewOf(h.container).state.doc.toString()).toBe(CHANGED_CONTENT)
++      expect(fsRead).toHaveBeenCalledTimes(2)
++      expect(fsWrite).not.toHaveBeenCalled()
++      typeDraft(h.container)
++      click(saveButton(h.container))
++      expect(fsWrite.mock.calls[0]?.slice(2)).toEqual([DRAFT_PREFIX + CHANGED_CONTENT, 200])
++    } finally { h.unmount() }
++  })
++
++  it.each(['before', 'during'])('preserves edits made %s a reveal read, warns before Save, keeps the original CAS', async (when) => {
++    const h = mount()
++    try {
++      await settle()
++      if (when === 'before') typeDraft(h.container)
++      h.show(false)
++      let finish!: (result: ReturnType<typeof readText>) => void
++      fsRead.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
++      h.show(true)
++      expect(fsRead).toHaveBeenCalledTimes(2)
++      if (when === 'during') typeDraft(h.container)
++      finish(readText(CHANGED_CONTENT, 200))
++      await settle()
++      expect(viewOf(h.container).state.doc.toString()).toBe(DRAFT_PREFIX + CONTENT)
++      expect(reloadButton(h.container)).toBeTruthy()
++      expect(fsWrite).not.toHaveBeenCalled()
++      fsWrite.mockRejectedValueOnce(new SidebarApiError('fs-conflict', 'changed on disk'))
++      click(saveButton(h.container))
++      await settle()
++      expect(fsWrite.mock.calls[0]?.slice(2)).toEqual([DRAFT_PREFIX + CONTENT, 100])
++      expect(viewOf(h.container).state.doc.toString()).toBe(DRAFT_PREFIX + CONTENT)
++    } finally { h.unmount(); localStorage.clear() }
++  })
++
++  it.each([false, true])('handles a touch-only change in place (dirty=%s)', async (dirty) => {
++    const h = mount()
++    try {
++      await settle()
++      const initialView = viewOf(h.container)
++      if (dirty) typeDraft(h.container)
++      h.show(false)
++      fsRead.mockResolvedValue(readText(CONTENT, 200))
++      h.show(true)
++      await settle()
++      expect(viewOf(h.container)).toBe(initialView)
++      expect(h.container.textContent?.includes('Reload from disk')).toBe(dirty)
++      if (!dirty) typeDraft(h.container)
++      click(saveButton(h.container))
++      expect(fsWrite.mock.calls[0]?.slice(2)).toEqual([DRAFT_PREFIX + CONTENT, dirty ? 100 : 200])
++    } finally { h.unmount(); localStorage.clear() }
++  })
++
++  it.each([false, true])('handles a file replaced by binary data (dirty=%s)', async (dirty) => {
++    const h = mount()
++    try {
++      await settle()
++      if (dirty) typeDraft(h.container)
++      h.show(false)
++      fsRead.mockResolvedValue({ kind: 'binary', size: 3, mtimeMs: 201, head: 'AAEC' })
++      h.show(true)
++      await settle()
++      expect(fsRead).toHaveBeenCalledTimes(2)
++      if (dirty) {
++        expect(viewOf(h.container).state.doc.toString()).toBe(DRAFT_PREFIX + CONTENT)
++        expect(reloadButton(h.container)).toBeTruthy()
++      } else {
++        expect(h.container.querySelector('.cm-editor')).toBeNull()
++        expect(h.container.textContent).toContain('Download to view')
++      }
++    } finally { h.unmount(); localStorage.clear() }
++  })
++
++  it.each(['save', 'session', 'unmount'])('ignores a superseded result after %s', async (event) => {
++    const h = mount()
++    let unmounted = false
++    try {
++      await settle()
++      h.show(false)
++      let finish!: (result: ReturnType<typeof readText>) => void
++      fsRead.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
++      h.show(true)
++      expect(fsRead).toHaveBeenCalledTimes(2)
++      if (event === 'session') {
++        fsRead.mockResolvedValueOnce(readText('another session', 500))
++        h.show(true, 's2')
++      } else if (event === 'unmount') { h.unmount(); unmounted = true } else {
++        // The existing preview-save refresh reads back the accepted write.
++        fsRead.mockResolvedValue(readText(DRAFT_PREFIX + CONTENT, 300))
++        typeDraft(h.container)
++        click(saveButton(h.container))
++      }
++      await settle()
++      finish(readText('obsolete', 200))
++      await settle()
++      if (!unmounted) {
++        expect(viewOf(h.container).state.doc.toString()).toBe(event === 'save' ? DRAFT_PREFIX + CONTENT : 'another session')
++        expect(h.container.textContent).not.toContain('Reload from disk')
++      }
++    } finally { if (!unmounted) h.unmount(); localStorage.clear() }
++  })
++})
++
+ describe('save-conflict banner: reload with a dirty draft (#1059)', () => {
+   it('adopts a touch-only reload in place: no confirm, draft kept, next save uses the new mtime', async () => {
+     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)

@@ -14,6 +14,28 @@ function mapDaemonFsError(err, fallback = 'fs-error') {
   return new StudioError(fallback, err?.message ?? 'the operation failed');
 }
 
+// A newer Studio may connect to an older daemon. Only JSON-RPC method-not-found
+// opts a live connection out of this extension. Never retry an I/O/policy failure.
+const missingMethods = new WeakMap();
+async function tryWorkspaceMethod(daemon, method, params, signal) {
+  if (typeof daemon[method] !== 'function' || missingMethods.get(daemon)?.has(method)) return undefined;
+  try {
+    const result = await daemon[method](params, { signal });
+    requireThat(result !== null && typeof result === 'object', 'fs-error', 'invalid workspace RPC result');
+    return result;
+  } catch (err) {
+    if (err?.rpcCode !== -32601) throw mapDaemonFsError(err);
+    let absent = missingMethods.get(daemon);
+    if (!absent) missingMethods.set(daemon, absent = new Set());
+    absent.add(method);
+    return undefined;
+  }
+}
+
+export function tryDaemonWorkspaceList(daemon, root, path, limit, strictRoot, signal) {
+  return tryWorkspaceMethod(daemon, 'fsWorkspaceList', { root, path, limit, strictRoot }, signal);
+}
+
 function normalRel(relative) {
   requireThat(typeof relative === 'string' && !relative.includes('\0') && !/[\n\r]/.test(relative) && relative.length <= 4096, 'invalid-path');
   const trimmed = relative.replace(/\/+$/, '') || '.';
@@ -50,8 +72,9 @@ function decodeUtf8Strict(bytes) {
   catch { return undefined; }
 }
 
-async function resolveInside(daemon, root, rel, signal) {
+async function resolveInside(daemon, root, rel, signal, strictRoot = false) {
   const rootTarget = await daemon.fsResolve('.', root, { signal });
+  if (strictRoot) requireThat(posix.relative(root, rootTarget.targetKey) === '', 'outside-workspace', 'the sandbox root is not canonical');
   const target = rel === '' ? rootTarget : await daemon.fsResolve(rel, root, { signal });
   requireThat(inside(rootTarget.targetKey, target.targetKey), 'outside-workspace', 'the path resolves outside the workspace');
   return { rootTarget, target };
@@ -61,7 +84,7 @@ async function resolveInside(daemon, root, rel, signal) {
  * Execute one Sidebar file operation (`read`, `readPage`, `stat`, `rename`, `mkdir`, `createFile`,
  * `remove`, `write` with strong CAS `expectedMtimeMs`, `search`) via Go Host Daemon with zero Node.js.
  */
-export async function operateViaDaemon(daemon, root, operation, { input, signal } = {}) {
+export async function operateViaDaemon(daemon, root, operation, { input, signal, strictRoot = false } = {}) {
   const op = operation.op;
   try {
     if (op === 'stat') {
@@ -77,17 +100,29 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal 
     if (op === 'read') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
-      const { target } = await resolveInside(daemon, root, rel, signal);
-      const info = (await daemon.fsStat(target, { signal }))?.info;
-      requireThat(info != null, 'not-found');
-      if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
+      const headLen = operation.head ?? 4096, maxEditable = operation.maxEditable ?? 5 * 1024 * 1024;
+      const combined = await tryWorkspaceMethod(daemon, 'fsWorkspaceRead', { root, path: rel, maxEditable, head: headLen, strictRoot }, signal);
+      let target, info;
+      if (combined === undefined) {
+        ({ target } = await resolveInside(daemon, root, rel, signal, strictRoot));
+        // On older daemons avoid a blocking byte read of a FIFO or other special file.
+        info = (await daemon.fsStat(target, { signal }))?.info;
+        requireThat(info != null, 'not-found');
+        if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
+        requireThat(info.type === 'file', 'not-a-file', 'expected a regular file');
+      } else {
+        info = combined.info;
+        requireThat(info?.type === 'file' && Number.isSafeInteger(info.size) && info.size >= 0 && typeof info.version === 'string' && typeof combined.data_b64 === 'string', 'fs-error', 'invalid workspace read result');
+      }
       const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0, ver = info.version ? { version: info.version } : {};
-      const headLen = operation.head ?? 4096;
-      if (size > (operation.maxEditable ?? 5 * 1024 * 1024)) {
-        const headB64 = (await daemon.fsReadRange(target, 0, headLen, { signal })).data_b64;
+      if (size > maxEditable) {
+        const headB64 = combined ? combined.data_b64 : (await daemon.fsReadRange(target, 0, headLen, { signal })).data_b64;
         return { kind: 'too-large', size, mtimeMs, ...ver, head: headB64, reason: 'size' };
       }
-      const bytes = Buffer.from((await daemon.fsReadBytes(target, size + 1, { signal })).data_b64, 'base64');
+      const encoded = combined ? combined.data_b64 : (await daemon.fsReadBytes(target, size + 1, { signal })).data_b64;
+      const bytes = Buffer.from(encoded, 'base64');
+      if (combined) requireThat(bytes.length === size, 'fs-error', 'incomplete workspace read');
+
       const head = bytes.subarray(0, headLen).toString('base64');
       if (bytes.subarray(0, 8000).includes(0)) return { kind: 'binary', size, mtimeMs, ...ver, head };
       let text = decodeUtf8Strict(bytes);

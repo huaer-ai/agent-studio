@@ -162,6 +162,8 @@ export class DaemonClient {
   listAgents(env_id, opts) { return this.call('agent.list', env_id ? { env_id } : {}, opts); }
 
   // ---- Zero-Node Data Plane RPCs (FS, Browse, Resources, Exec)
+  fsWorkspaceRead(params, opts) { return this.call('fs.workspaceRead', params, opts); }
+  fsWorkspaceList(params, opts) { return this.call('fs.workspaceList', params, opts); }
   fsResolve(path, cwd, opts) { return this.call('fs.resolve', { path, cwd }, opts); }
   fsStat(target, opts) { return this.call('fs.stat', { target }, opts); }
   fsLstat(path, cwd, opts) { return this.call('fs.lstat', { path, cwd }, opts); }

@@ -15,7 +15,7 @@ import {readFileSync} from 'node:fs';
 import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {StudioError,requireThat} from '../store.mjs';
-import {DaemonUpload,operateViaDaemon} from './daemon-fsops.mjs';
+import {DaemonUpload,operateViaDaemon,tryDaemonWorkspaceList} from './daemon-fsops.mjs';
 
 export const UPLOAD_SOURCE=readFileSync(new URL('./upload.host.mjs',import.meta.url),'utf8');
 export const OPERATIONS_SOURCE=readFileSync(new URL('./fsops.host.mjs',import.meta.url),'utf8');
@@ -48,7 +48,7 @@ export class FileTransfer {
    */
   async operate(operation,{input,signal,timeoutMs=60000}={}) {
     if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
-      return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal});
+      return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal,strictRoot:this.fs?.sandboxMode==='workspace-write'});
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
     const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
@@ -90,13 +90,25 @@ export class FileTransfer {
   /** The direct entries of a directory, directories first; anything resolving outside the workspace shows as `other`. */
   async list(path,signal) {
     const where=relativePath(path);
+    // Only bypass the generic adapter when this exact connection provides its FS.
+    if(this.daemon && !this.daemon.closed && this.fs.daemon===this.daemon) {
+      const value=await tryDaemonWorkspaceList(this.daemon,this.hostRoot,where,this.limits.entries,this.fs.sandboxMode==='workspace-write',signal);
+      if(value!==undefined) {
+        requireThat(Array.isArray(value.entries) && typeof value.truncated==='boolean','fs-error','invalid workspace list result');
+        return {path:where,entries:value.entries,truncated:value.truncated};
+      }
+    }
     const {rootTarget,target}=await this.#target(where,signal);
     const info=await this.fs.stat(target,signal);
     requireThat(info!==undefined,'not-found');
     requireThat(info.type==='directory','not-a-directory');
     const found=await this.fs.listDir(target,signal);
-    const entries=found.map(entry=>({name:entry.name,type:entry.type==='other' || !this.fs.contains(rootTarget,entry.target)?'other':entry.type,
-      ...(entry.type==='file' && Number.isFinite(entry.size)?{size:entry.size}:{})}));
+    const entries=found.map(entry=>{
+      const type=entry.type==='other' || !this.fs.contains(rootTarget,entry.target)?'other':entry.type;
+      return {name:entry.name,type,
+        ...(type==='file' && Number.isFinite(entry.size)?{size:entry.size}:{}),
+        ...(type==='file' && entry.version!==undefined?{version:entry.version}:{})};
+    });
     entries.sort((a,b)=>(a.type==='directory'?0:1)-(b.type==='directory'?0:1) || (a.name<b.name?-1:a.name>b.name?1:0));
     return {path:where,entries:entries.slice(0,this.limits.entries),truncated:entries.length>this.limits.entries};
   }

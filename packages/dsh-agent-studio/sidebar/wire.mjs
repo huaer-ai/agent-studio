@@ -5,10 +5,19 @@ export class WireError extends Error {
   constructor(code,message,status=400) {super(message);this.code=code;this.status=status;}
 }
 
+const jsonHeaders=()=>({'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
 export const send=(res,status,body)=>{
-  res.writeHead(status,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});
+  res.writeHead(status,jsonHeaders());
   res.end(JSON.stringify(body));
 };
+
+// The web server decides whether to compress at writeHead. Give it the actual size of a listing,
+// so a tiny tree does not need a gzip stream. Larger trees still use normal content negotiation.
+export function sendListing(res,value) {
+  const text=JSON.stringify({ok:true,value});
+  res.writeHead(200,{...jsonHeaders(),'content-length':Buffer.byteLength(text)});
+  res.end(text);
+}
 export const fail=(res,status,code,message)=>send(res,status,{ok:false,error:{code,message}});
 
 export async function readBody(req,limit=1<<20) {

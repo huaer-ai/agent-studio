@@ -17,7 +17,7 @@
 // Paths the client sees are in the namespace of the session's own working directory (the anchor), the same one it
 // sends back; the host's real path never reaches the page through this route.
 import {posix} from 'node:path';
-import {WireError,clientPath,clientRelative,describe,fail,readBody,relativeToWorkspace,replayable,send} from './wire.mjs';
+import {WireError,clientPath,clientRelative,describe,fail,readBody,relativeToWorkspace,replayable,send,sendListing} from './wire.mjs';
 import {installRawRoutes} from './raw-routes.mjs';
 import {relayWithHostPaths} from './relay.mjs';
 
@@ -250,7 +250,9 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       const handler=handlers[method];
       if(handler===undefined) return fail(res,503,'unavailable',`${method} is not available for host workspaces yet`);
       const value=await handler({payload,session:current,files:files(current.anchor),git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
-      if(!controller.signal.aborted) send(res,200,{ok:true,value});
+      if(controller.signal.aborted) return;
+      if(method==='fs.tree' || method==='fs.trees') sendListing(res,value);
+      else send(res,200,{ok:true,value});
     } catch(failure) {
       if(controller.signal.aborted) return;
       const {status,code,message}=describe(failure);

@@ -47,6 +47,36 @@ func (s *Server) uploadManager() *hostfs.UploadManager {
 // Returns (handled, result, rpcErr).
 func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec func(hostexec.Event)) (bool, any, *proto.RPCError) {
 	switch req.Method {
+	case "fs.workspaceRead":
+		var p struct {
+			Root, Path        string
+			MaxEditable, Head int64
+			StrictRoot        bool
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		result, err := hostfs.WorkspaceRead(p.Root, p.Path, p.MaxEditable, p.Head, p.StrictRoot)
+		if err != nil {
+			return true, nil, fsRPCError(err)
+		}
+		return true, result, nil
+
+	case "fs.workspaceList":
+		var p struct {
+			Root, Path string
+			Limit      int
+			StrictRoot bool
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		result, err := hostfs.WorkspaceList(p.Root, p.Path, p.Limit, p.StrictRoot)
+		if err != nil {
+			return true, nil, fsRPCError(err)
+		}
+		return true, result, nil
+
 	case "fs.resolve":
 		var p struct {
 			Path string `json:"path"`
