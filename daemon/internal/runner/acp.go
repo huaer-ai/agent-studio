@@ -119,11 +119,14 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 		r.pendingSwitches = make(map[string]*pendingSwitch)
 	}
 	r.pendingSwitches[reqID] = &pendingSwitch{ch: ch, kind: "rpc"}
-	if _, err := r.stdin.Write(append(payload, '\n')); err != nil {
+	r.stdinWriteMu.Lock()
+	_, werr := r.stdin.Write(append(payload, '\n'))
+	r.stdinWriteMu.Unlock()
+	if werr != nil {
 		delete(r.pendingSwitches, reqID)
 		r.stdinClosed = true
 		r.mu.Unlock()
-		return switchAck{ok: false, errMsg: err.Error()}, false
+		return switchAck{ok: false, errMsg: werr.Error()}, false
 	}
 	r.mu.Unlock()
 

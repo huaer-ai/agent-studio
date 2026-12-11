@@ -17,17 +17,31 @@ if [ ${#want[@]} -gt 0 ]; then
   npm install -g --prefix "$prefix" --no-audit --no-fund --loglevel=error "${want[@]}"
 fi
 
-# Official SSH backend packages share one dependency tree (one Cordis
-# instance), so they live in a plain project rather than the global layout.
+# Helper: prefer lockfile-verified `npm ci` when a committed lockfile exists in scripts/ci/locks/<name>/package-lock.json (#75).
+install_locked_dir() {
+  local name="$1" dir="$2" ignore_scripts="$3"
+  shift 3
+  mkdir -p "$dir"
+  [ -f "$dir/package.json" ] || echo "{\"name\":\"agent-studio-${name}-deps\",\"private\":true}" > "$dir/package.json"
+  local lock_dir="scripts/ci/locks/${name}"
+  if [ -f "${lock_dir}/package.json" ] && [ -f "${lock_dir}/package-lock.json" ]; then
+    cp "${lock_dir}/package.json" "${lock_dir}/package-lock.json" "$dir/"
+    (cd "$dir" && npm ci --no-audit --no-fund --loglevel=error ${ignore_scripts:+--ignore-scripts})
+  else
+    (cd "$dir" && npm install --no-audit --no-fund --loglevel=error ${ignore_scripts:+--ignore-scripts} "$@")
+  fi
+}
+
+# Official SSH backend packages share one dependency tree (one Cordis instance).
+# Note: @deepseek-ai/dsh-subprocess-local / node-pty rely on postinstall helpers, so --ignore-scripts
+# cannot be forced unconditionally until upstream removes install scripts (#75).
 ssh=$prefix/ssh
 if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_version" ]; then
   echo "Installing dsh SSH backend $sdk_version into .deps/ssh/"
-  mkdir -p "$ssh"
-  [ -f "$ssh/package.json" ] || echo '{"name":"agent-studio-ssh-deps","private":true,"type":"module"}' > "$ssh/package.json"
-  (cd "$ssh" && npm install --no-audit --no-fund --loglevel=error \
+  install_locked_dir ssh "$ssh" "" \
     "@deepseek-ai/dsh-ssh@$sdk_version" "@deepseek-ai/dsh-fs-ssh@$sdk_version" \
     "@deepseek-ai/dsh-subprocess-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-policy@$sdk_version" \
-    "@deepseek-ai/dsh-session-projection@$sdk_version")
+    "@deepseek-ai/dsh-session-projection@$sdk_version"
 fi
 
 # Session backends that run an agent CLI as a dsh model provider. Their peer dependencies must be the SDK's
@@ -37,11 +51,9 @@ codex_plugin_version=0.2.2
 plugins=$prefix/plugins
 if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin_version" ] || [ "$(installed "$plugins/node_modules/dsh-plugin-codex-app-server")" != "$codex_plugin_version" ]; then
   echo "Installing the Claude Code and Codex session plugins into .deps/plugins/"
-  mkdir -p "$plugins"
-  [ -f "$plugins/package.json" ] || echo '{"name":"agent-studio-backend-plugins","private":true}' > "$plugins/package.json"
   # Scripts stay off: nothing from these packages runs at install time.
-  (cd "$plugins" && npm install --no-audit --no-fund --loglevel=error --ignore-scripts --legacy-peer-deps \
-    "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version")
+  install_locked_dir plugins "$plugins" "1" --legacy-peer-deps \
+    "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version"
 fi
 sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
 [ -L "$plugins/node_modules/@deepseek-ai" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
@@ -53,8 +65,6 @@ sidebar_version=$(node -p "require('./$lock').sidebar.version")
 sidebar=$prefix/sidebar
 if [ "$(installed "$sidebar/node_modules/dsh-better-sidebar")" != "$sidebar_version" ]; then
   echo "Installing dsh-better-sidebar $sidebar_version into .deps/sidebar/"
-  mkdir -p "$sidebar"
-  [ -f "$sidebar/package.json" ] || echo '{"name":"agent-studio-sidebar","private":true}' > "$sidebar/package.json"
-  (cd "$sidebar" && npm install --no-audit --no-fund --loglevel=error --ignore-scripts --save-exact "dsh-better-sidebar@$sidebar_version") \
+  install_locked_dir sidebar "$sidebar" "1" --save-exact "dsh-better-sidebar@$sidebar_version" \
     || echo "warning: dsh-better-sidebar could not be installed; the Sidebar tests will be skipped" >&2
 fi

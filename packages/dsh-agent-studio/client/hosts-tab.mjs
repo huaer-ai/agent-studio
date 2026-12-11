@@ -193,7 +193,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       label: t.remove, danger: true, testId: 'host-remove', disabled: busy === key('remove'),
       onClick: () => { if (globalThis.confirm(t.confirmRemoveHost)) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
     }];
-    if (mine > 0 && availability !== 'ready' && t.retireOfflineHost) {
+    // B4: only offer offline retirement when the host daemon is genuinely offline (never for an online host with e.g. host-profile-sync-failed).
+    if (mine > 0 && host.daemon_online === false && t.retireOfflineHost) {
       menuItems.push({
         label: t.retireOfflineHost, danger: true, testId: 'host-retire-offline', disabled: busy === key('retire'),
         onClick: () => { if (globalThis.confirm(t.confirmRetireOfflineHost)) run(key('retire'), async () => { await call('host.remove', { host_id: host.host_id, retire_offline_host: true }); await onDone(); }); },

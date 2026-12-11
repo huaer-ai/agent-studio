@@ -50,6 +50,8 @@ type ManagedProcess struct {
 	processExitErr           string
 	buf                      *ringbuf.Buffer
 	stdin                    io.WriteCloser
+	stdinWriteMu             sync.Mutex
+	inputQ                   *agentInputQueue
 	cmd                      *exec.Cmd
 	cancel                   context.CancelFunc
 	approvals                map[string]string // approval_id -> "pending" | "allow" | "deny"
@@ -273,7 +275,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		oneShot: oneShot, stdinClosed: oneShot, reasoningEffort: appliedEffort,
 		nativeSessionID: initialNativeSession, handshakePending: protocol == protocolACP,
 		acpModelConfigID: "model", acpEffortConfigID: "effort",
-		buf: sr.buf, stdin: stdin, cmd: cmd, cancel: cancel,
+		buf: sr.buf, stdin: stdin, inputQ: newAgentInputQueue(), cmd: cmd, cancel: cancel,
 		approvals: make(map[string]string), approvalMeta: make(map[string]approvalMetaEntry),
 		pendingSwitches: make(map[string]*pendingSwitch),
 	}
@@ -307,6 +309,9 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		}
 		run.mu.Lock()
 		run.handshakePending = false
+		if !run.stdinClosed && !run.oneShot {
+			run.startInputWriter(run.stdin)
+		}
 		startedData := map[string]any{"backend": string(res.backend), "model": run.model, "reasoning_effort": run.reasoningEffort, "pid": run.pid}
 		if run.unappliedReasoningEffort != "" {
 			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
@@ -330,14 +335,19 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	if promptInArgv {
 		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.
 		_ = stdin.Close()
+		run.closeInputQueue()
 	} else if largePromptStdin {
 		// Oversized prompt (>64 KiB) is streamed asynchronously to avoid pipe-buffer deadlock while stdinClosed blocks concurrent callers (#39).
+		run.closeInputQueue()
 		go func(w io.WriteCloser, text string) {
 			_, _ = io.WriteString(w, text)
 			_ = w.Close()
 		}(stdin, p.Prompt)
-	} else if p.Prompt != "" {
-		_, _ = io.WriteString(stdin, p.Prompt+"\n")
+	} else {
+		if p.Prompt != "" {
+			_ = run.inputQ.enqueue(p.Prompt+"\n", false)
+		}
+		run.startInputWriter(stdin)
 	}
 	summary = run.summaryLocked()
 	run.mu.Unlock()
@@ -347,7 +357,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	return summary, nil
 }
 
-// SendInput writes text to the running process's stdin.
+// SendInput enqueues follow-up text (and optional EOF) in strict FIFO order without blocking the RPC read loop (B1, #65).
 func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult, error) {
 	s.mu.Lock()
 	run, replayOnly, evicted := s.lookupRunLocked(p.RunID)
@@ -366,17 +376,13 @@ func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult
 	if run.handshakePending {
 		return proto.AgentInputResult{}, errors.New("run-handshake-pending")
 	}
-	if run.stdinClosed || run.stdin == nil {
+	if run.stdinClosed || run.stdin == nil || run.inputQ == nil {
 		return proto.AgentInputResult{}, errors.New("stdin-closed")
 	}
-	if p.Text != "" {
-		if _, err := io.WriteString(run.stdin, p.Text); err != nil {
-			run.stdinClosed = true
-			return proto.AgentInputResult{}, err
-		}
+	if err := run.inputQ.enqueue(p.Text, p.EOF); err != nil {
+		return proto.AgentInputResult{}, err
 	}
 	if p.EOF {
-		_ = run.stdin.Close()
 		run.stdinClosed = true
 	}
 	return proto.AgentInputResult{RunID: p.RunID, Accepted: true}, nil
@@ -417,10 +423,14 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		return proto.AgentApproveResult{}, errors.New("stdin-closed")
 	}
 	payload := formatApprovalPayloadWithMeta(run.backend, run.protocol, p, run.approvalMeta[p.ApprovalID])
-	if _, err := run.stdin.Write(append(payload, '\n')); err != nil {
+	run.stdinWriteMu.Lock()
+	_, werr := run.stdin.Write(append(payload, '\n'))
+	run.stdinWriteMu.Unlock()
+	if werr != nil {
 		run.stdinClosed = true
+		run.closeInputQueue()
 		run.mu.Unlock()
-		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", err)
+		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", werr)
 	}
 	run.approvals[p.ApprovalID] = p.Decision
 	run.removePendingApprovalLocked(p.ApprovalID)

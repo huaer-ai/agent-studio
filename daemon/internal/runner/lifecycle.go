@@ -144,6 +144,7 @@ func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg s
 		return nil
 	}
 	run.exitedEmitted = true
+	run.closeInputQueue()
 	if errMsg != "" {
 		run.errMsg = errMsg
 	}
@@ -174,6 +175,7 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	code := -1
 	run.mu.Lock()
 	run.handshakePending = false
+	run.closeInputQueue()
 	if run.stdin != nil {
 		_ = run.stdin.Close()
 		run.stdinClosed = true

@@ -153,6 +153,7 @@ export class DaemonClient {
   egressStatus(opts) { return this.call('egress.status', undefined, opts); }
   createSandbox(params, opts) { return this.call('sandbox.create', params, opts); }
   inspectSandbox(container_id, opts) { return this.call('sandbox.inspect', { container_id }, opts); }
+  startSandbox(container_id, opts) { return this.call('sandbox.start', { container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
   removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
   startAgent(params, opts) { return this.call('agent.start', params, opts); }

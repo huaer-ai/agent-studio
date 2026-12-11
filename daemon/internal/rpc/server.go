@@ -191,6 +191,10 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			}(req.ID, res)
 			continue
 		}
+		if req.Method == "exec.start" {
+			s.startExecAsync(req, dataPlaneSem, &wg, emitExec, setExecSub, sendResp, sendBusy)
+			continue
+		}
 		if isAsyncRPCMethod(req.Method) {
 			select {
 			case asyncSem <- struct{}{}:
@@ -235,7 +239,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 func isAsyncRPCMethod(method string) bool {
 	switch method {
 	case "agent.switch_model",
-		"sandbox.create", "sandbox.inspect", "sandbox.list", "sandbox.remove",
+		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"daemon.info":
 		return true
 	default:
@@ -243,14 +247,14 @@ func isAsyncRPCMethod(method string) bool {
 	}
 }
 
-// isDataPlaneAsyncMethod isolates fs.*/host.*/exec.*/agent.input into a bounded worker pool so blocking
-// syscalls never freeze the single host connection or delay fast-lane cancels/kills/approvals (#65).
+// isDataPlaneAsyncMethod isolates blocking fs.*/host.*/exec.* RPCs into a bounded worker pool so blocking
+// syscalls never freeze the host connection (#65), while preserving strict wire order for non-blocking
+// FIFO-queued exec.stdin and agent.input as well as fast-lane exec.kill/exec.signal (B1, B2).
 func isDataPlaneAsyncMethod(method string) bool {
-	if method == "exec.kill" || method == "exec.signal" {
+	if method == "exec.kill" || method == "exec.signal" || method == "exec.stdin" || method == "exec.start" {
 		return false
 	}
-	return method == "agent.input" ||
-		strings.HasPrefix(method, "fs.") ||
+	return strings.HasPrefix(method, "fs.") ||
 		strings.HasPrefix(method, "host.") ||
 		strings.HasPrefix(method, "exec.")
 }
@@ -330,6 +334,17 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			return nil, invalidParams(err)
 		}
 		res, err := s.Sandbox.Inspect(ctx, p.ContainerID)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "sandbox.start":
+		var p proto.SandboxInspectParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Sandbox.Start(ctx, p.ContainerID)
 		if err != nil {
 			return nil, internalErr(err)
 		}

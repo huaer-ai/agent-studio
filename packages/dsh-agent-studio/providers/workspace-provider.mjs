@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
 import {
-  AMBIGUOUS_DAEMON_ERRORS, DEFAULT_SANDBOX_IMAGE, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
-  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, folderName, groupRowsByHost,
+  AMBIGUOUS_DAEMON_ERRORS, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
+  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, ensureSandboxRunning, folderName, groupRowsByHost,
   inspectConnectedSandbox, isDeterministicRemoveConflict, isMatchingReconcileContainer, listHostSandboxes,
   removeSandboxOnDaemon, runAuditedCleanup, validateWorkspaceCreate, viewWorkspace as view,
 } from './workspace-helpers.mjs';
@@ -71,7 +71,7 @@ export class WorkspaceProvider {
   }
 
   async create(principal, { host_id, root, name, kind = EnvironmentKind.host, image }) {
-    const { host, sandboxSpec } = validateWorkspaceCreate({ principal, host_id, root, name, kind, hosts: this.hosts, profiles: this.profiles });
+    const { host, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles });
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
@@ -89,7 +89,6 @@ export class WorkspaceProvider {
     try {
       if (kind === EnvironmentKind.sandbox) {
         requireThat(Boolean(this.daemons), 'daemon-unavailable', 'Go Host Daemon is required to create Docker sandboxes');
-        const resolvedImage = image ?? sandboxSpec?.image ?? DEFAULT_SANDBOX_IMAGE;
         const registryAuth = this.profiles?.resolveRegistryAuth ? await this.profiles.resolveRegistryAuth(principal, host_id, resolvedImage) : undefined;
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
         creatingContainer = true;
@@ -139,8 +138,8 @@ export class WorkspaceProvider {
     return view(this.anyLiveRow(principal, workspace_id), this.state.get(workspace_id));
   }
 
-  connect(workspace_id) {
-    if (!this.connecting.has(workspace_id)) this.connecting.set(workspace_id, this.openAndBind(workspace_id).finally(() => this.connecting.delete(workspace_id)));
+  connect(workspace_id, opts = {}) {
+    if (!this.connecting.has(workspace_id)) this.connecting.set(workspace_id, this.openAndBind(workspace_id, opts).finally(() => this.connecting.delete(workspace_id)));
     return this.connecting.get(workspace_id);
   }
 
@@ -152,26 +151,19 @@ export class WorkspaceProvider {
     return upd.changes === 1;
   }
 
-  async openAndBind(workspace_id) {
+  async openAndBind(workspace_id, { startStopped = false } = {}) {
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(workspace_id);
     requireThat(row && row.state !== EnvironmentState.removed && row.error_code !== REMOVE_PENDING_CODE, 'workspace-not-found');
     this.setConnection(workspace_id, ChannelState.connecting);
     this.router.suspendWorkspace(row.anchor_path, 'environment-connecting');
     let environment;
     try {
-      // E6 / F3 / I4: verify Docker sandbox container still exists before binding; increment generation & fail closed if removed externally.
-      let daemonClient;
-      if (row.kind === EnvironmentKind.sandbox && row.container_id && this.daemons) {
-        daemonClient = this.daemons.getClient(row.host_id) ?? await this.daemons.ensureConnected(row.host_id);
-        const insp = await daemonClient.inspectSandbox(row.container_id);
-        if (insp && insp.exists === false) {
-          this.#markContainerDestroyed(row);
-          throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
-        }
-        if (insp && insp.exists === true && insp.running === false) {
-          throw new StudioError('container-stopped', `sandbox container ${row.container_id} is stopped on host`);
-        }
-      }
+      const daemonClient = await ensureSandboxRunning({
+        daemons: this.daemons,
+        row,
+        startStopped,
+        onDestroyed: targetRow => this.#markContainerDestroyed(targetRow),
+      });
       environment = await this.hosts.openEnvironment(row.principal_id, {
         host_id: row.host_id, root: row.remote_root, key: `ws:${workspace_id}`, container_id: row.container_id ?? undefined,
       });
@@ -248,7 +240,7 @@ export class WorkspaceProvider {
     const row = this.row(principal, workspace_id);
     requireThat(row.state === EnvironmentState.ready, 'workspace-not-ready');
     await this.close(workspace_id, { preserveProcesses: true });
-    await this.connect(workspace_id);
+    await this.connect(workspace_id, { startStopped: true });
     this.store.audit(principal, 'workspace.reconnect', workspace_id, ChannelState.connected, {});
     return this.get(principal, workspace_id);
   }
@@ -269,13 +261,14 @@ export class WorkspaceProvider {
     }));
   }
 
-  /** Immediately reconnect any suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS. */
+  /** Immediately reconnect any suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a: restarts stopped containers on host reboot). */
   async reconnectSuspendedOnHost(host_id) {
     const rows = this.store.db.prepare('SELECT workspace_id FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
     await Promise.allSettled(rows.map(async row => {
       const cur = this.state.get(row.workspace_id);
-      if (cur?.state === ChannelState.connected || (cur?.code && PERMANENT_RETRY_STOP.has(cur.code))) return;
-      await this.connect(row.workspace_id).catch(() => this.schedule(row.workspace_id));
+      if (cur?.state === ChannelState.connected) return;
+      if (cur?.code && cur.code !== 'container-stopped' && PERMANENT_RETRY_STOP.has(cur.code)) return;
+      await this.connect(row.workspace_id, { startStopped: true }).catch(() => this.schedule(row.workspace_id));
     }));
   }
 

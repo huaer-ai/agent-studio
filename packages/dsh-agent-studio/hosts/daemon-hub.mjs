@@ -423,8 +423,9 @@ export class DaemonHub {
         client.close();
         if (!this.isOnline(host_id)) {
           const nextGen = (row.generation ?? 1) + 1;
-          this.store.db.prepare('UPDATE hosts SET state=?,generation=?,error_code=?,updated_at=? WHERE host_id=?')
-            .run(HostState.failed, nextGen, 'host-identity-changed', now(), host_id);
+          // K4 (B3): HostState is owned exclusively by providers/host-provider.mjs; hub only records generation & error_code.
+          this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
+            .run(nextGen, 'host-identity-changed', now(), host_id);
           await this.onIdentityMismatch(host_id, nextGen);
         }
         return;
@@ -432,9 +433,10 @@ export class DaemonHub {
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
       const mergedTools = mergeHostTools(row.tools_json, info.tools, info.docker?.rootless === true);
+      // K4 (B3): never mutate hosts.state or wipe unrelated error_code (e.g. host-profile-sync-failed) here.
       this.store.db.prepare(
-        'UPDATE hosts SET state=?,identity=COALESCE(identity,?),arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?',
-      ).run(HostState.ready, liveId, arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
+        'UPDATE hosts SET identity=COALESCE(identity,?),arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,updated_at=? WHERE host_id=?',
+      ).run(liveId, arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
         typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : null, JSON.stringify(mergedTools), now(), host_id);
       untrack();
       if (client.closed) return;

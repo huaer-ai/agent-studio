@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -229,4 +230,151 @@ func TestPTYSurvivesDisconnectAndReplaysViaExecAttach_57(t *testing.T) {
 		t.Fatalf("expected missed AFTER_DROP and exit 0 on exec.attach, got out=%q sawExit=%v", out.String(), sawExit)
 	}
 	_ = os.RemoveAll(root)
+}
+
+func startRawExecRPC(t *testing.T) (func(int, string, any), *bufio.Scanner, func()) {
+	t.Helper()
+	srv := &Server{Exec: hostexec.NewManager(), Supervisor: runner.NewSupervisor()}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, c := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = srv.ServeConn(ctx, inR, outW); _ = outW.Close(); close(done) }()
+	sc := bufio.NewScanner(outR)
+	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	return func(id int, method string, params any) {
+		raw, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+		_, _ = inW.Write(append(raw, '\n'))
+	}, sc, func() { c(); _ = inW.Close(); <-done }
+}
+
+// B1: 400 pipelined exec.stdin chunks + EOF for one process must arrive in exact order with zero drops.
+func TestReviewPipelinedStdinKeepsOrder_B1(t *testing.T) {
+	send, sc, cancel := startRawExecRPC(t)
+	defer cancel()
+	var out strings.Builder
+	exited := make(chan struct{})
+	started := make(chan struct{}, 1)
+	go func() {
+		for sc.Scan() {
+			var m map[string]any
+			if json.Unmarshal(sc.Bytes(), &m) != nil {
+				continue
+			}
+			if id, ok := m["id"].(float64); ok && id == 1 {
+				started <- struct{}{}
+			}
+			if m["method"] == "exec.event" {
+				p := m["params"].(map[string]any)
+				switch p["kind"] {
+				case "stdout":
+					b, _ := base64.StdEncoding.DecodeString(p["data_b64"].(string))
+					out.Write(b)
+				case "exit":
+					close(exited)
+				}
+			}
+		}
+	}()
+	send(1, "exec.start", map[string]any{"id": "cat1", "argv": []string{"cat"}, "cwd": "/", "stdin_pipe": true})
+	<-started
+	var want strings.Builder
+	for i := 0; i < 400; i++ {
+		line := fmt.Sprintf("%04d\n", i)
+		want.WriteString(line)
+		send(100+i, "exec.stdin", map[string]any{"id": "cat1", "data_b64": base64.StdEncoding.EncodeToString([]byte(line))})
+	}
+	send(500, "exec.stdin", map[string]any{"id": "cat1", "data_b64": "", "eof": true})
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("cat did not exit; got %d bytes", out.Len())
+	}
+	if got := out.String(); got != want.String() {
+		t.Fatalf("stdin reordered or lost: got %d bytes (want %d); head %q", len(got), want.Len(), got[:min(120, len(got))])
+	}
+}
+
+// B2: an exec.kill sent immediately after exec.start must stop the process and emit exit.
+func TestReviewKillRightAfterStartStopsProcess_B2(t *testing.T) {
+	send, sc, cancel := startRawExecRPC(t)
+	defer cancel()
+	exited := make(chan struct{})
+	go func() {
+		for sc.Scan() {
+			var m map[string]any
+			if json.Unmarshal(sc.Bytes(), &m) != nil {
+				continue
+			}
+			if m["method"] == "exec.event" {
+				if p := m["params"].(map[string]any); p["kind"] == "exit" {
+					close(exited)
+				}
+			}
+		}
+	}()
+	send(1, "exec.start", map[string]any{"id": "s1", "argv": []string{"sleep", "5"}, "cwd": "/"})
+	send(2, "exec.kill", map[string]any{"id": "s1", "grace_ms": 100})
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("process started by exec.start survived an exec.kill sent right after it")
+	}
+}
+
+// B1 (agent.input): 200 pipelined agent.input calls + EOF for one run must reach the agent in strict FIFO order.
+func TestReviewPipelinedAgentInputKeepsOrder_B1(t *testing.T) {
+	send, sc, cancel := startRawExecRPC(t)
+	defer cancel()
+	var out strings.Builder
+	exited := make(chan struct{})
+	started := make(chan struct{}, 1)
+	attached := make(chan struct{}, 1)
+	go func() {
+		for sc.Scan() {
+			var m map[string]any
+			if json.Unmarshal(sc.Bytes(), &m) != nil {
+				continue
+			}
+			if id, ok := m["id"].(float64); ok && id == 1 {
+				started <- struct{}{}
+			}
+			if id, ok := m["id"].(float64); ok && id == 2 {
+				attached <- struct{}{}
+			}
+			if m["method"] == "agent.event" {
+				p := m["params"].(map[string]any)
+				data, _ := p["data"].(map[string]any)
+				switch p["kind"] {
+				case "stdout":
+					if line, ok := data["text"].(string); ok {
+						out.WriteString(line + "\n")
+					}
+				case "exited":
+					close(exited)
+				}
+			}
+		}
+	}()
+	send(1, "agent.start", map[string]any{
+		"run_id": "run-fifo-1", "env_id": "env-1", "backend": "dsh", "workdir": "/", "argv": []string{"cat"},
+	})
+	<-started
+	send(2, "agent.attach", map[string]any{"run_id": "run-fifo-1", "last_seq": 0})
+	<-attached
+	var want strings.Builder
+	for i := 0; i < 200; i++ {
+		line := fmt.Sprintf("msg-%04d\n", i)
+		want.WriteString(line)
+		send(100+i, "agent.input", map[string]any{"run_id": "run-fifo-1", "text": line})
+	}
+	send(400, "agent.input", map[string]any{"run_id": "run-fifo-1", "text": "", "eof": true})
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("agent cat did not exit; got %d bytes", out.Len())
+	}
+	if got := out.String(); got != want.String() {
+		t.Fatalf("agent.input reordered or lost: got %d bytes (want %d); head %q", len(got), want.Len(), got[:min(120, len(got))])
+	}
 }

@@ -1,9 +1,58 @@
 package rpc
 
 import (
+	"encoding/json"
+	"sync"
+
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
+
+// startExecAsync synchronously reserves p.ID on the RPC read loop before spawning in dataPlaneSem
+// so a back-to-back exec.stdin or exec.kill NEVER races ahead of process registration (B1, B2).
+func (s *Server) startExecAsync(
+	req proto.Request,
+	dataPlaneSem chan struct{},
+	wg *sync.WaitGroup,
+	emitExec func(hostexec.Event),
+	setExecSub func(string, func()),
+	sendResp func(json.RawMessage, any, *proto.RPCError),
+	sendBusy func(json.RawMessage, string),
+) {
+	var p hostexec.StartParams
+	if err := decodeParams(req.Params, &p); err != nil {
+		sendResp(req.ID, nil, invalidParams(err))
+		return
+	}
+	select {
+	case dataPlaneSem <- struct{}{}:
+	default:
+		sendBusy(req.ID, req.Method)
+		return
+	}
+	res, err := s.execManager().ReserveStart(p)
+	if err != nil {
+		<-dataPlaneSem
+		sendResp(req.ID, nil, internalErr(err))
+		return
+	}
+	wg.Add(1)
+	go func(id json.RawMessage, r *hostexec.StartReservation, execID string) {
+		defer func() {
+			<-dataPlaneSem
+			wg.Done()
+		}()
+		pid, unsub, runErr := s.execManager().RunReserved(r, emitExec)
+		if runErr != nil {
+			sendResp(id, nil, internalErr(runErr))
+			return
+		}
+		if unsub != nil && setExecSub != nil {
+			setExecSub(execID, unsub)
+		}
+		sendResp(id, map[string]any{"pid": pid}, nil)
+	}(req.ID, res, p.ID)
+}
 
 func (s *Server) dispatchExecPlane(req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
 	switch req.Method {

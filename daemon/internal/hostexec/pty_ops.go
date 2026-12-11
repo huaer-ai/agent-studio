@@ -112,17 +112,18 @@ func (m *Manager) archivePTYLocked(id string, entry *procEntry) {
 	m.ptyArchive[id] = entry
 }
 
-func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, placeholder *procEntry, resolvedHost string, emit func(Event)) (int, func(), error) {
-	releasePlaceholder := func() {
+func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resolvedHost string, emit func(Event)) (int, func(), error) {
+	releaseEntry := func() {
+		entry.closeStdinQueue()
 		m.mu.Lock()
-		if m.procs[p.ID] == placeholder {
+		if m.procs[p.ID] == entry {
 			delete(m.procs, p.ID)
 		}
 		m.mu.Unlock()
 	}
 	master, slave, err := openPTY(p.Cols, p.Rows)
 	if err != nil {
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
 	cmd.Stdin = slave
@@ -132,32 +133,31 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, placeholder *procEntry,
 	if err := cmd.Start(); err != nil {
 		_ = slave.Close()
 		_ = master.Close()
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
 	// Close slave fd in parent immediately so master reads receive EIO/EOF once the child exits.
 	_ = slave.Close()
 
-	entry := &procEntry{
-		id:          p.ID,
-		cmd:         cmd,
-		pid:         cmd.Process.Pid,
-		ptyMaster:   master,
-		inContainer: p.ContainerID != "",
-		containerID: p.ContainerID,
-		dockerHost:  resolvedHost,
-		ptySubs:     make(map[uint64]func(Event)),
-	}
-	unsub := entry.addPTYSubscriber(emit)
-	entry.startStdinWriter(master, false)
-	if p.StdinData != "" {
-		_ = entry.enqueueStdin([]byte(p.StdinData), false)
-	}
-
 	m.mu.Lock()
-	m.procs[p.ID] = entry
+	entry.cmd = cmd
+	entry.pid = cmd.Process.Pid
+	entry.ptyMaster = master
+	entry.inContainer = p.ContainerID != ""
+	entry.containerID = p.ContainerID
+	entry.dockerHost = resolvedHost
+	entry.ptySubs = make(map[uint64]func(Event))
+	entry.starting = false
+	killNow := entry.killPending
+	graceMs := entry.killGraceMs
 	delete(m.ptyArchive, p.ID)
 	m.mu.Unlock()
+
+	unsub := entry.addPTYSubscriber(emit)
+	entry.startStdinWriter(master, false)
+	if killNow {
+		m.killEntry(entry, graceMs)
+	}
 
 	go func() {
 		buf := make([]byte, 32*1024)

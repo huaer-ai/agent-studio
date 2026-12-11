@@ -153,7 +153,7 @@
 ## 13. 安全边界
 
 - **入口**：dsh 入口必须认证；经 Tailscale 或 HTTPS 反向代理访问，不直接暴露公网；非回环执行端反向 WebSocket 引导与连回默认强制 HTTPS/WSS（仅可信私网显式启用 `allow_insecure` 时放行明文）。
-- **常驻保活**：Linux 执行主机优先经 `systemd`（系统级或用户级加 `loginctl enable-linger`）托管静态 Go Host Daemon，避免退出登录或主机重启后掉线。
+- **常驻保活与防 SSRF 边界**：Linux 执行主机优先经 `systemd`（系统级或用户级加 `loginctl enable-linger`）托管静态 Go Host Daemon，避免退出登录或主机重启后掉线；容器外 `Egress Gateway` 默认拦截全部回环/私网/链路本地 IP（防 SSRF），仅放行在 `egress_rules` 中由显式 IP/CIDR 规则允许的目标——因此自建私网模型或远程 MCP 端点须使用 IP 字面量并配对应 CIDR 放行规则（私网域名默认 fail-closed 拦截）。
 - **凭据**：
   - 主机 SSH 私钥只在中央，Agent 和环境内进程看不到；
   - 档案凭据按引用注入目标进程；

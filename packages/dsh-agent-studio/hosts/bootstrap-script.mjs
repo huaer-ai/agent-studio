@@ -27,17 +27,20 @@ export function wsUrlFromOrigin(origin) {
   return `${proto}//${parsed.host}${DAEMON_WS_PATH}`;
 }
 
+// POSIX single-quote escaping so `$`, backticks, and escapes are never expanded by bash (N-d).
+export const shellQuote = value => `'${String(value ?? '').replaceAll("'", "'\\''")}'`;
+
 export function renderBootstrapScript(entry, rawToken) {
   const shaAmd64 = entry.digests[HostArch.amd64] ?? '';
   const shaArm64 = entry.digests[HostArch.arm64] ?? '';
   const insecureFlag = entry.allow_insecure ? ' --allow-insecure' : '';
   return `#!/usr/bin/env bash
 set -euo pipefail
-ORIGIN=${JSON.stringify(entry.origin)}
-TOKEN=${JSON.stringify(rawToken)}
-HOST_NAME=${JSON.stringify(entry.name)}
-SHA_AMD64=${JSON.stringify(shaAmd64)}
-SHA_ARM64=${JSON.stringify(shaArm64)}
+ORIGIN=${shellQuote(entry.origin)}
+TOKEN=${shellQuote(rawToken)}
+HOST_NAME=${shellQuote(entry.name)}
+SHA_AMD64=${shellQuote(shaAmd64)}
+SHA_ARM64=${shellQuote(shaArm64)}
 
 echo "==> Agent Studio Zero-SSH Host Bootstrap (\${HOST_NAME})"
 ${entry.allow_insecure ? 'echo "WARNING: Using plaintext http:// / ws:// transport (--allow-insecure); host token and profile secrets are NOT encrypted in transit." >&2' : ''}

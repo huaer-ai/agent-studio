@@ -189,6 +189,7 @@ describe('WorkspaceProvider regression guards', () => {
         root: '/srv/repo',
         name: 'safe-remove',
         kind: EnvironmentKind.sandbox,
+        image: 'agent-studio-sandbox:test',
       });
       assert.equal(ws.state, EnvironmentState.ready);
       assert.equal(ws.container_id, 'cid-1');
@@ -229,6 +230,7 @@ describe('WorkspaceProvider regression guards', () => {
         root: '/srv/repo-timeout',
         name: 'timeout-reconcile',
         kind: EnvironmentKind.sandbox,
+        image: 'agent-studio-sandbox:test',
       });
       const createsBefore = fx.getRegistryCreateCount();
 
@@ -277,6 +279,7 @@ describe('WorkspaceProvider regression guards', () => {
         root: '/srv/repo-double-drop',
         name: 'double-disconnect',
         kind: EnvironmentKind.sandbox,
+        image: 'agent-studio-sandbox:test',
       });
 
       fx.setRemoveError(new StudioError('daemon-disconnected', 'link lost #1'));
@@ -321,6 +324,7 @@ describe('WorkspaceProvider regression guards', () => {
           root: '/srv/repo-lost-cid',
           name: 'lost-cid',
           kind: EnvironmentKind.sandbox,
+          image: 'agent-studio-sandbox:test',
         }),
         err => err.code === 'daemon-timeout',
       );
@@ -363,6 +367,7 @@ describe('WorkspaceProvider regression guards', () => {
         root: '/srv/repo-hang',
         name: 'mid-rpc-restart',
         kind: EnvironmentKind.sandbox,
+        image: 'agent-studio-sandbox:test',
       });
       const openCallsBefore = fx.getOpenEnvCalls();
       const regCreatesBefore = fx.getRegistryCreateCount();

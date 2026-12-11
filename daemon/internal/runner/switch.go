@@ -222,11 +222,14 @@ func (r *ManagedProcess) sendSwitchAndWait(reqID string, payload []byte, meta *p
 		r.pendingSwitches = make(map[string]*pendingSwitch)
 	}
 	r.pendingSwitches[reqID] = meta
-	if _, err := r.stdin.Write(append(payload, '\n')); err != nil {
+	r.stdinWriteMu.Lock()
+	_, werr := r.stdin.Write(append(payload, '\n'))
+	r.stdinWriteMu.Unlock()
+	if werr != nil {
 		delete(r.pendingSwitches, reqID)
 		r.stdinClosed = true
 		r.mu.Unlock()
-		return switchAck{}, false, fmt.Errorf("model-switch-write-failed: %w", err)
+		return switchAck{}, false, fmt.Errorf("model-switch-write-failed: %w", werr)
 	}
 	r.mu.Unlock()
 

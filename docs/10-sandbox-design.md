@@ -51,7 +51,9 @@ daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由
 ## 4. 统一单版本 `Profile` 与双层控制面
 
 - **单版本原地更新（`Q9=A`、`Q1=C`）**：废除多版本历史表，统一通过 8 段结构（`egress_rules`、`model_config`、`backends`、`skills`、`mcp_servers`、`plugins`、`git`、`sandbox_spec` + `secrets` 引用）在控制面或总控会话一次下发，变更立即同步至托管目录并热更新容器外 `Egress Gateway`。
-- **插件源与边界**：`Profile.plugins`（执行端 Code Agent 插件）原生支持 `github`、`gitlab`（含自建 GitLab 与多级子组）、`git`、`npm`、`marketplace`，与运行在中央的 DSH Plugin（`agent-studio-dsh`、`dsh-better-sidebar`、`ds-harness-remote`）完全分层。
+- **插件源与边界**：`Profile.plugins`（执行端 Code Agent 插件）原生支持 `github`、`gitlab`（含自建 GitLab 与多级子组）、`git`（仅允许 `https://` 协议，拒绝本地路径与私有/回环 IP）、`npm`、`marketplace`，与运行在中央的 DSH Plugin（`agent-studio-dsh`、`dsh-better-sidebar`、`ds-harness-remote`）完全分层。
+- **私网端点防 SSRF 与停止容器恢复（N-a / N-b）**：容器外 `Egress Gateway` 仅允许经显式 IP/CIDR 规则放行私网地址，私网域名（如 `http://ollama.lan:11434`）会被 SSRF 检查 fail-closed 拦截，请改用 IP 字面量加对应 CIDR 放行规则；主机重启后若沙箱容器处于停止态（`container-stopped`），主机重新上线或点击“重新连接”时由守护进程通过 `sandbox.start` 原地 `docker start` 同一容器（保留 `container_id` 与世代号）。
+- **显式沙箱镜像要求（#75）**：创建 Docker 沙箱必须通过表单或档案 `sandbox_spec.image` 显式提供镜像（不再隐式回退到未发布的可变 `:latest` 标签）。
 - **双层控制面**：
   - **层 1（单会话直驱）**：经 `ctx.llm.registerAdapter` 零 fork 注册 4 个外部后端（`studio:claude-code`、`studio:codex`、`studio:agy`、`studio:opencode`）+ 原生 `dsh`，支持 T3 Code 风格同后端实时切模型（`switchSessionModel`）及跨后端安全分叉。
   - **层 2（中央总控 Agent）**：经 `ctx.tools.register` 注册 `studio_*` 全局调度与统一配置下发工具集，与 `ds-harness-remote` 的 `remote_*` 零冲突共存。

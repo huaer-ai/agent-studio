@@ -250,7 +250,7 @@ usage: agent-studio [--state DIR] <command> [arguments]
 
 commands (output is JSON; destructive commands need --yes):
 ${Object.values(COMMANDS).map(command=>`  ${command.usage}`).join('\n')}
-  mcp [--allow-write] [--allow-destructive] [--allow-orchestrator]   run an MCP server on standard input and output
+  mcp [--allow-write] [--allow-destructive] [--allow-orchestrator] [--allow-approve]   run an MCP server on standard input and output
 
 exit status: 0 done, 1 refused or failed (the reason goes to standard error), 2 wrong usage, 3 dsh could not be reached.`;
 

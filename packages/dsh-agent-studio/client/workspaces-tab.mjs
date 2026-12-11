@@ -210,7 +210,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
           h('option', { value: 'sandbox', disabled: !hostReady || !selectedHost.docker_ready }, t.kindSandbox))),
         missingDocker ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-kind-warning' }, t.workspaceSandboxUnavailable) : null,
         rootfulDocker && t.sandboxRootfulWarn ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-rootful-warning' }, t.sandboxRootfulWarn) : null,
-        sandbox ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest' })) : null,
+        sandbox ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'agent-studio-sandbox:local' })) : null,
         h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, onUse: selectHost }),
         // #63: Do not wrap input + Browse button inside one <label>.
         h(Field, { label: t.root, wide: true, asDiv: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },

@@ -1,6 +1,6 @@
 // Zero-SSH, zero-Node SubprocessRuntime & Linux PTY handle backed by Go Host Daemon exec.* RPCs.
 import { randomUUID } from 'node:crypto';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { StudioError } from '../store.mjs';
 import { translateContainerCwd } from './daemon-paths.mjs';
@@ -66,18 +66,36 @@ class DaemonProcess {
     this.spec = spec;
     this.id = `exec-${randomUUID()}`;
     this.exited = false;
+    this.remoteExited = false;
+    this.terminating = false;
     this.startedReady = false;
-    this.stdinQueue = [];
-    this.stdinEnded = false;
+    this.stdinError = null;
 
     const stdio = spec.stdio ?? {};
     const outStream = new PassThrough();
     const errStream = new PassThrough();
-    const inStream = new PassThrough();
+    const inStream = new Writable({
+      write: (chunk, _enc, cb) => {
+        Promise.resolve(this.started)
+          .then(() => {
+            if (this.exited) throw new StudioError('stdin-closed', 'process already exited');
+            return daemon.execStdin({ id: this.id, data_b64: Buffer.from(chunk).toString('base64'), eof: false });
+          })
+          .then(() => cb(), err => { this.stdinError = err; cb(err); });
+      },
+      final: cb => {
+        Promise.resolve(this.started)
+          .then(() => {
+            if (this.exited) return;
+            return daemon.execStdin({ id: this.id, data_b64: '', eof: true });
+          })
+          .then(() => cb(), err => { this.stdinError = err; cb(err); });
+      },
+    });
     this.stdin = stdio.stdin === 'pipe' ? inStream : undefined;
     this.stdout = stdio.stdout === 'pipe' ? outStream : undefined;
     this.stderr = stdio.stderr === 'pipe' ? errStream : undefined;
-    for (const s of [inStream, outStream, errStream]) s.on('error', err => { void err; });
+    for (const s of [outStream, errStream]) s.on('error', err => { void err; });
 
     this.outCollector = (stdio.stdout && typeof stdio.stdout === 'object') ? new BoundedCollector(stdio.stdout.maxBytes) : undefined;
     this.errCollector = (stdio.stderr && typeof stdio.stderr === 'object') ? new BoundedCollector(stdio.stderr.maxBytes) : undefined;
@@ -112,6 +130,7 @@ class DaemonProcess {
         else if (stdio.stderr === 'inherit') process.stderr.write(chunk);
       } else if (ev.kind === 'exit') {
         this.exited = true;
+        this.remoteExited = true;
         cleanup();
         finishStreams();
         doneRes.resolve({ exitCode: ev.exit_code ?? null, signal: ev.signal ?? null });
@@ -121,6 +140,7 @@ class DaemonProcess {
     const unsubClose = daemon.onClose(reason => {
       if (this.exited) return;
       this.exited = true;
+      this.remoteExited = true;
       cleanup();
       finishStreams();
       doneRes.reject(new StudioError('channel-disconnected', reason));
@@ -129,27 +149,6 @@ class DaemonProcess {
     const onAbort = () => this.terminate();
     spec.signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => { unsubEvent(); unsubClose(); spec.signal?.removeEventListener('abort', onAbort); };
-
-    const flushStdin = () => {
-      if (!this.startedReady || this.exited) return;
-      while (this.stdinQueue.length > 0) {
-        const item = this.stdinQueue.shift();
-        void daemon.execStdin({ id: this.id, data_b64: item.b64, eof: item.eof }).catch(err => { void err; });
-      }
-    };
-
-    if (this.stdin) {
-      inStream.on('data', chunk => {
-        this.stdinQueue.push({ b64: Buffer.from(chunk).toString('base64'), eof: false });
-        flushStdin();
-      });
-      inStream.on('end', () => {
-        if (this.stdinEnded) return;
-        this.stdinEnded = true;
-        this.stdinQueue.push({ b64: '', eof: true });
-        flushStdin();
-      });
-    }
 
     const failStart = err => {
       if (!this.exited) {
@@ -176,7 +175,6 @@ class DaemonProcess {
       }
       this.pid = res.pid;
       this.startedReady = true;
-      flushStdin();
       return res;
     }).catch(failStart);
     // Suppress unhandled rejection for plain spawn() callers that only await handle.done;
@@ -185,8 +183,16 @@ class DaemonProcess {
   }
 
   terminate() {
-    if (this.exited) return;
-    void this.daemon.execKill(this.id, this.spec.graceMs ?? 1500).catch(err => { void err; });
+    if (this.remoteExited || this.terminating) return;
+    this.terminating = true;
+    // B2: wait for exec.start to settle before sending exec.kill so kill cannot race ahead of start on the wire.
+    void Promise.resolve(this.started)
+      .catch(err => { void err; })
+      .then(() => {
+        if (this.remoteExited) return;
+        return this.daemon.execKill(this.id, this.spec.graceMs ?? 1500);
+      })
+      .catch(err => { void err; });
   }
   closeStreams() { this.stdin?.destroy(); this.stdout?.destroy(); this.stderr?.destroy(); }
   async waitForExit() { try { await this.done; } catch (err) { void err; } return true; }
@@ -267,7 +273,7 @@ export class DaemonSubprocess {
       write: async data => {
         if (proc.exited) throw new StudioError('terminal-exited', 'terminal process has already exited');
         activityRevision += 1;
-        proc.stdin?.write(data);
+        await new Promise((resolve, reject) => proc.stdin.write(data, err => (err ? reject(err) : resolve())));
       },
       inspectForeground,
       inspectActivity: async () => {

@@ -28,7 +28,7 @@ TEMPLATES.enterprise = {
     { name: 'github-ops', backend: 'claude-code', source_kind: 'github', host: 'github.com', repo: 'org/claude-plugin', ref: 'main', credential_ref: 'AGENT_STUDIO_GITHUB_PLUGIN' },
     { name: 'gitlab-ops', backend: 'opencode', source_kind: 'gitlab', host: 'gitlab.com', repo: 'group/opencode-plugin', ref: 'main', credential_ref: 'AGENT_STUDIO_GITLAB_PLUGIN' },
   ],
-  sandbox_spec: { image: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest', cpus: 4, memory_mb: 4096, pids_limit: 512 },
+  sandbox_spec: { image: 'agent-studio-sandbox:local', cpus: 4, memory_mb: 4096, pids_limit: 512 },
 };
 const PROFILE_TEMPLATE = JSON.stringify(TEMPLATES.claude, null, 2);
 

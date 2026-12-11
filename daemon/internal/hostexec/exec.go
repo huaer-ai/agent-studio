@@ -73,9 +73,13 @@ type procEntry struct {
 	dockerHost        string
 	containerPGIDFile string
 
-	stdinMu     sync.Mutex
-	stdinCh     chan stdinMsg
-	stdinClosed bool
+	stdinAllowed bool
+	isPTY        bool
+	stdinQ       *stdinQueue
+
+	starting    bool // protected by Manager.mu
+	killPending bool // protected by Manager.mu (B2: kill arrived while exec.start was spawning)
+	killGraceMs int  // protected by Manager.mu
 
 	exited atomic.Bool
 	reaped atomic.Bool
@@ -166,63 +170,22 @@ func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cm
 }
 
 func (e *procEntry) startStdinWriter(w io.WriteCloser, closeOnEOF bool) {
-	ch := make(chan stdinMsg, 32)
-	e.stdinMu.Lock()
-	e.stdinCh = ch
-	e.stdinMu.Unlock()
-	go func() {
-		for msg := range ch {
-			if len(msg.data) > 0 {
-				if _, err := w.Write(msg.data); err != nil {
-					e.closeStdinQueue()
-					if closeOnEOF {
-						_ = w.Close()
-					}
-					return
-				}
-			}
-			if msg.eof {
-				e.closeStdinQueue()
-				if closeOnEOF {
-					_ = w.Close()
-				}
-				return
-			}
-		}
-		if closeOnEOF {
-			_ = w.Close()
-		}
-	}()
+	if e.stdinQ != nil {
+		e.stdinQ.startWriter(w, closeOnEOF)
+	}
 }
 
 func (e *procEntry) closeStdinQueue() {
-	e.stdinMu.Lock()
-	if !e.stdinClosed && e.stdinCh != nil {
-		e.stdinClosed = true
-		close(e.stdinCh)
+	if e.stdinQ != nil {
+		e.stdinQ.close()
 	}
-	e.stdinMu.Unlock()
 }
 
 func (e *procEntry) enqueueStdin(data []byte, eof bool) error {
-	e.stdinMu.Lock()
-	defer e.stdinMu.Unlock()
-	if e.stdinCh == nil {
+	if !e.stdinAllowed || e.stdinQ == nil {
 		return errors.New("stdin not piped")
 	}
-	if e.stdinClosed {
-		return errors.New("stdin-closed")
-	}
-	select {
-	case e.stdinCh <- stdinMsg{data: data, eof: eof}:
-		if eof {
-			e.stdinClosed = true
-			close(e.stdinCh)
-		}
-		return nil
-	default:
-		return errors.New("stdin-full: process is not reading stdin")
-	}
+	return e.stdinQ.enqueue(data, eof)
 }
 
 // Start spawns a process (pipe or real Linux PTY when p.PTY=true) and streams stdout/stderr/exit notifications via emit.
@@ -233,24 +196,38 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 
 // StartWithUnsub spawns a process and returns an optional unsubscribe hook for persistent PTY streams (#57.3).
 func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), error) {
-	if p.ID == "" || len(p.Argv) == 0 {
-		return 0, nil, errors.New("id and argv are required")
+	res, err := m.ReserveStart(p)
+	if err != nil {
+		return 0, nil, err
 	}
-	// Reserve p.ID up-front to reject duplicate active IDs atomically (#57.5).
-	placeholder := &procEntry{id: p.ID}
-	m.mu.Lock()
-	if _, exists := m.procs[p.ID]; exists {
-		m.mu.Unlock()
-		return 0, nil, errors.New("exec-already-exists")
-	}
-	m.procs[p.ID] = placeholder
-	m.mu.Unlock()
-	releasePlaceholder := func() {
+	return m.RunReserved(res, emit)
+}
+
+// RunReserved completes slow exec setup and launches a process previously claimed via ReserveStart (B1, B2).
+func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, func(), error) {
+	p := res.params
+	entry := res.entry
+	releaseEntry := func() {
+		entry.closeStdinQueue()
 		m.mu.Lock()
-		if m.procs[p.ID] == placeholder {
+		if m.procs[p.ID] == entry {
 			delete(m.procs, p.ID)
 		}
 		m.mu.Unlock()
+	}
+
+	m.mu.Lock()
+	killedEarly := entry.killPending
+	m.mu.Unlock()
+	if killedEarly {
+		releaseEntry()
+		entry.exited.Store(true)
+		entry.reaped.Store(true)
+		sig := "SIGTERM"
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
+		}
+		return 0, nil, errors.New("exec-killed-before-start")
 	}
 
 	pgidFile := ""
@@ -259,23 +236,23 @@ func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), 
 	}
 	cmd, resolvedHost, err := m.buildCommandInternal(p, pgidFile)
 	if err != nil {
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
 	if p.PTY {
-		return m.startPTY(cmd, p, placeholder, resolvedHost, emit)
+		return m.startPTY(cmd, p, entry, resolvedHost, emit)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
 	var stdin io.WriteCloser
@@ -284,37 +261,56 @@ func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), 
 		if err != nil {
 			_ = stdout.Close()
 			_ = stderr.Close()
-			releasePlaceholder()
+			releaseEntry()
 			return 0, nil, err
 		}
 	}
+
+	// Re-check killPending right before fork/exec so a kill that arrived during buildCommandInternal prevents spawning.
+	m.mu.Lock()
+	killedEarly = entry.killPending
+	m.mu.Unlock()
+	if killedEarly {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		releaseEntry()
+		entry.exited.Store(true)
+		entry.reaped.Store(true)
+		sig := "SIGTERM"
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
+		}
+		return 0, nil, errors.New("exec-killed-before-start")
+	}
+
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
 		if stdin != nil {
 			_ = stdin.Close()
 		}
-		releasePlaceholder()
+		releaseEntry()
 		return 0, nil, err
 	}
-	entry := &procEntry{
-		id:                p.ID,
-		cmd:               cmd,
-		pid:               cmd.Process.Pid,
-		inContainer:       p.ContainerID != "",
-		containerID:       p.ContainerID,
-		dockerHost:        resolvedHost,
-		containerPGIDFile: pgidFile,
-	}
+
+	m.mu.Lock()
+	entry.cmd = cmd
+	entry.pid = cmd.Process.Pid
+	entry.inContainer = p.ContainerID != ""
+	entry.containerID = p.ContainerID
+	entry.dockerHost = resolvedHost
+	entry.containerPGIDFile = pgidFile
+	entry.starting = false
+	killNow := entry.killPending
+	graceMs := entry.killGraceMs
+	m.mu.Unlock()
+
 	if stdin != nil {
 		entry.startStdinWriter(stdin, true)
-		if p.StdinData != "" {
-			_ = entry.enqueueStdin([]byte(p.StdinData), !p.StdinPipe)
-		}
 	}
-	m.mu.Lock()
-	m.procs[p.ID] = entry
-	m.mu.Unlock()
 
 	go func() {
 		var wg sync.WaitGroup
@@ -353,15 +349,18 @@ func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), 
 			emit(Event{ID: p.ID, Kind: "exit", ExitCode: exitPtr, Signal: sigStr})
 		}
 	}()
+	if killNow {
+		m.killEntry(entry, graceMs)
+	}
 	return entry.pid, nil, nil
 }
 
-// WriteStdin delivers base64 bytes (and optional EOF) non-blockingly via per-process writer queue (#65).
+// WriteStdin delivers base64 bytes (and optional EOF) non-blockingly in FIFO order via per-process writer queue (#65, B1).
 func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
 	m.mu.Lock()
 	entry := m.procs[id]
 	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil {
+	if entry == nil {
 		return errors.New("process not found")
 	}
 	var raw []byte
@@ -372,19 +371,34 @@ func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
 			return err
 		}
 	}
-	if entry.ptyMaster != nil {
+	if entry.isPTY {
 		eof = false
 	}
 	return entry.enqueueStdin(raw, eof)
 }
 
-// Kill terminates a running process group (SIGTERM -> SIGKILL) without acquiring stdin locks or signaling reaped PGIDs (#57, #65).
+// Kill terminates a running or still-starting process group (SIGTERM -> SIGKILL) without blocking or racing (#57, #65, B2).
 func (m *Manager) Kill(id string, graceMs int) error {
 	m.mu.Lock()
 	entry := m.procs[id]
-	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
+	if entry == nil {
+		m.mu.Unlock()
 		return nil
+	}
+	if entry.starting {
+		entry.killPending = true
+		entry.killGraceMs = graceMs
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+	m.killEntry(entry, graceMs)
+	return nil
+}
+
+func (m *Manager) killEntry(entry *procEntry, graceMs int) {
+	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
+		return
 	}
 	pid := entry.pid
 	var fgPgid int
@@ -425,5 +439,4 @@ func (m *Manager) Kill(id string, graceMs int) error {
 			}
 		}
 	}()
-	return nil
 }

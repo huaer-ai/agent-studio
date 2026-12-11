@@ -112,6 +112,16 @@
         "required": ["exists", "running", "status", "container_id"]
       }
     },
+    "sandbox.start": {
+      "description": "Restart an existing stopped managed Docker sandbox container in place, preserving container_id and generation.",
+      "params": {
+        "required": ["container_id"],
+        "properties": { "container_id": { "type": "string" } }
+      },
+      "result": {
+        "required": ["exists", "running", "status", "container_id"]
+      }
+    },
     "sandbox.list": {
       "description": "List all Docker containers labeled agent-studio.managed=true for startup & explicit reconcileEnvironments (Q3=B, E12).",
       "params": {},
