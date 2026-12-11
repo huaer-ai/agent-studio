@@ -50,10 +50,11 @@ func TestRPCServerInfoSyncAndSurvivingRunAcrossReconnect(t *testing.T) {
 	}
 
 	// Session 1: daemon.info + profile.sync + start long-lived agent, then DISCONNECT!
+	t.Cleanup(func() { _, _ = srv.Supervisor.Cancel(proto.AgentCancelParams{RunID: "r-survive", Force: true}) })
 	resps1 := call(
 		`{"jsonrpc":"2.0","id":1,"method":"daemon.info"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"profile.sync","params":{"profile_id":"p1","digest":"abc","content":{"egress_rules":[{"match":"github.com","action":"direct"}]}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"agent.start","params":{"run_id":"r-survive","env_id":"ws-1","backend":"opencode","workdir":"`+root+`","argv":["/bin/sh","-c","echo hello-world; sleep 5"]}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"agent.start","params":{"run_id":"r-survive","env_id":"ws-1","backend":"opencode","workdir":"`+root+`","argv":["/bin/sh","-c","echo hello-world; sleep 30"]}}`,
 	)
 	if len(resps1) != 3 {
 		t.Fatalf("expected 3 responses, got %d", len(resps1))

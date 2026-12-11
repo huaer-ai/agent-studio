@@ -1,43 +1,90 @@
 #!/usr/bin/env bash
-# Install the dsh SDK version pinned in scripts/ci/deps.lock.json into
-# .deps/ (npm global layout, matching a developer's `npm install -g`).
-# Skipped when AGENT_STUDIO_SDK already points at an install.
+# Install the dsh SDK and companion packages pinned in scripts/ci/deps.lock.json + scripts/ci/locks/*/package-lock.json
+# into .deps/ via lockfile-verified `npm ci` (#75). Pass --verify-only to verify lockfiles without installing.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 lock=scripts/ci/deps.lock.json
+
+# Verify all 4 committed lockfiles match deps.lock.json and have 100% SHA-512/SHA-256 registry integrity (#75).
+node - "$lock" <<'NODE'
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const depsLock = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const sdkVer = depsLock.sdk?.version;
+const sidebarVer = depsLock.sidebar?.version;
+if (!sdkVer || !sidebarVer) { console.error('deps.lock.json missing sdk/sidebar version'); process.exit(1); }
+const EXPECTED = {
+  sdk: { '@deepseek-ai/dsh': sdkVer },
+  ssh: {
+    '@deepseek-ai/dsh-ssh': sdkVer, '@deepseek-ai/dsh-fs-ssh': sdkVer,
+    '@deepseek-ai/dsh-subprocess-ssh': sdkVer, '@deepseek-ai/dsh-sandbox-ssh': sdkVer,
+    '@deepseek-ai/dsh-sandbox-policy': sdkVer, '@deepseek-ai/dsh-session-projection': sdkVer,
+  },
+  plugins: { 'dsh-plugin-claude': '0.1.0', 'dsh-plugin-codex-app-server': '0.2.2' },
+  sidebar: { 'dsh-better-sidebar': sidebarVer },
+};
+const INT_RE = /^sha(?:512|256)-[A-Za-z0-9+/]+=*$/;
+let count = 0;
+for (const [name, deps] of Object.entries(EXPECTED)) {
+  const dir = join('scripts/ci/locks', name);
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  const lf = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+  if ((lf.lockfileVersion ?? 0) < 3) { console.error(`${name}: lockfileVersion < 3`); process.exit(1); }
+  for (const [dep, want] of Object.entries(deps)) {
+    if (pkg.dependencies?.[dep] !== want || lf.packages?.[`node_modules/${dep}`]?.version !== want) {
+      console.error(`${name}: version mismatch for ${dep} (want ${want})`); process.exit(1);
+    }
+  }
+  for (const [k, v] of Object.entries(lf.packages ?? {})) {
+    if (!k || v.link === true) continue;
+    count += 1;
+    if (typeof v.integrity !== 'string' || !INT_RE.test(v.integrity)) { console.error(`${name}: missing integrity on ${k}`); process.exit(1); }
+    if (typeof v.resolved !== 'string' || !v.resolved.startsWith('https://registry.npmjs.org/')) { console.error(`${name}: unexpected resolved URL on ${k}`); process.exit(1); }
+  }
+}
+console.log(`PASS: verified 4 lockfiles (${count} packages, 100% integrity & registry pinned, sdk=${sdkVer}, sidebar=${sidebarVer})`);
+NODE
+if [ "${1:-}" = "--verify-only" ]; then
+  exit 0
+fi
+
 sdk_version=$(node -p "require('./$lock').sdk.version")
 prefix=$PWD/.deps
 installed() { node -p "try{require('$1/package.json').version}catch{''}" 2>/dev/null; }
-want=()
-if [ -z "${AGENT_STUDIO_SDK:-}" ] && [ "$(installed "$prefix/lib/node_modules/@deepseek-ai/dsh")" != "$sdk_version" ]; then
-  want+=("@deepseek-ai/dsh@$sdk_version")
-fi
-if [ ${#want[@]} -gt 0 ]; then
-  echo "Installing ${want[*]} into .deps/"
-  npm install -g --prefix "$prefix" --no-audit --no-fund --loglevel=error "${want[@]}"
-fi
 
-# Helper: prefer lockfile-verified `npm ci` when a committed lockfile exists in scripts/ci/locks/<name>/package-lock.json (#75).
+# Helper: enforce lockfile-verified `npm ci` whenever scripts/ci/locks/<name>/package-lock.json is present (#75).
 install_locked_dir() {
-  local name="$1" dir="$2" ignore_scripts="$3"
+  local name="$1" dir="$2" ci_flags="$3"
   shift 3
   mkdir -p "$dir"
-  [ -f "$dir/package.json" ] || echo "{\"name\":\"agent-studio-${name}-deps\",\"private\":true}" > "$dir/package.json"
   local lock_dir="scripts/ci/locks/${name}"
   if [ -f "${lock_dir}/package.json" ] && [ -f "${lock_dir}/package-lock.json" ]; then
     cp "${lock_dir}/package.json" "${lock_dir}/package-lock.json" "$dir/"
-    (cd "$dir" && npm ci --no-audit --no-fund --loglevel=error ${ignore_scripts:+--ignore-scripts})
+    # shellcheck disable=SC2086
+    (cd "$dir" && npm ci --no-audit --no-fund --loglevel=error ${ci_flags})
   else
-    (cd "$dir" && npm install --no-audit --no-fund --loglevel=error ${ignore_scripts:+--ignore-scripts} "$@")
+    [ -f "$dir/package.json" ] || echo "{\"name\":\"agent-studio-${name}-deps\",\"private\":true}" > "$dir/package.json"
+    # shellcheck disable=SC2086
+    (cd "$dir" && npm install --no-audit --no-fund --loglevel=error ${ci_flags} "$@")
   fi
 }
 
+# Note: @deepseek-ai/dsh and @deepseek-ai/dsh-*-ssh depend on @deepseek-ai/dsh-subprocess-local, koffi, and node-pty
+# whose postinstall hooks prepare native helpers, so --ignore-scripts stays off for sdk/ssh while npm ci enforces
+# exact lockfile integrity (#75).
+if [ -z "${AGENT_STUDIO_SDK:-}" ] && [ "$(installed "$prefix/lib/node_modules/@deepseek-ai/dsh")" != "$sdk_version" ]; then
+  echo "Installing @deepseek-ai/dsh@$sdk_version into .deps/lib/ via lockfile npm ci"
+  install_locked_dir sdk "$prefix/lib" "" "@deepseek-ai/dsh@$sdk_version"
+  if [ -x "$prefix/lib/node_modules/.bin/dsh" ]; then
+    mkdir -p "$prefix/bin"
+    ln -sf ../lib/node_modules/.bin/dsh "$prefix/bin/dsh"
+  fi
+fi
+
 # Official SSH backend packages share one dependency tree (one Cordis instance).
-# Note: @deepseek-ai/dsh-subprocess-local / node-pty rely on postinstall helpers, so --ignore-scripts
-# cannot be forced unconditionally until upstream removes install scripts (#75).
 ssh=$prefix/ssh
 if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_version" ]; then
-  echo "Installing dsh SSH backend $sdk_version into .deps/ssh/"
+  echo "Installing dsh SSH backend $sdk_version into .deps/ssh/ via lockfile npm ci"
   install_locked_dir ssh "$ssh" "" \
     "@deepseek-ai/dsh-ssh@$sdk_version" "@deepseek-ai/dsh-fs-ssh@$sdk_version" \
     "@deepseek-ai/dsh-subprocess-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-policy@$sdk_version" \
@@ -50,21 +97,20 @@ claude_plugin_version=0.1.0
 codex_plugin_version=0.2.2
 plugins=$prefix/plugins
 if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin_version" ] || [ "$(installed "$plugins/node_modules/dsh-plugin-codex-app-server")" != "$codex_plugin_version" ]; then
-  echo "Installing the Claude Code and Codex session plugins into .deps/plugins/"
+  echo "Installing the Claude Code and Codex session plugins into .deps/plugins/ via lockfile npm ci"
   # Scripts stay off: nothing from these packages runs at install time.
-  install_locked_dir plugins "$plugins" "1" --legacy-peer-deps \
+  install_locked_dir plugins "$plugins" "--ignore-scripts --legacy-peer-deps" \
     "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version"
 fi
 sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
 [ -L "$plugins/node_modules/@deepseek-ai" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
 
-
 # The community Sidebar (dsh-better-sidebar): optional, only the tests that run it against host workspaces use it.
-# Pinned in the lock file, installed with scripts off, and a failed install is a warning, not a failure.
+# Pinned in the lockfile, installed with scripts off, and a failed install is a warning, not a failure.
 sidebar_version=$(node -p "require('./$lock').sidebar.version")
 sidebar=$prefix/sidebar
 if [ "$(installed "$sidebar/node_modules/dsh-better-sidebar")" != "$sidebar_version" ]; then
-  echo "Installing dsh-better-sidebar $sidebar_version into .deps/sidebar/"
-  install_locked_dir sidebar "$sidebar" "1" --save-exact "dsh-better-sidebar@$sidebar_version" \
+  echo "Installing dsh-better-sidebar $sidebar_version into .deps/sidebar/ via lockfile npm ci"
+  install_locked_dir sidebar "$sidebar" "--ignore-scripts" "dsh-better-sidebar@$sidebar_version" \
     || echo "warning: dsh-better-sidebar could not be installed; the Sidebar tests will be skipped" >&2
 fi

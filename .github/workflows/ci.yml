@@ -22,7 +22,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .deps
-          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh') }}
+          key: deps-${{ runner.os }}-${{ hashFiles('scripts/ci/deps.lock.json', 'scripts/ci/setup-deps.sh', 'scripts/ci/locks/**/package-lock.json') }}
       - name: SSH host fixture
         run: |
           sudo apt-get update -qq

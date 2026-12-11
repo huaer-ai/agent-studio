@@ -132,7 +132,8 @@ INSTALLED_SHA="$(sha256sum "${HOME}/.agent-studio/daemon/agent-studio-daemon" | 
 [ "$LOCAL_SHA" = "$INSTALLED_SHA" ] || { echo "ERROR: daemon binary SHA-256 verification failed" >&2; exit 2; }
 echo "  Installed: ${HOME}/.agent-studio/daemon/agent-studio-daemon (sha256=${INSTALLED_SHA})"
 
-echo "== [3/6] Install pinned dsh SDK, SSH packages, backend plugins & dsh-better-sidebar"
+echo "== [3/6] Verify lockfile integrity and install pinned dsh SDK, SSH packages, backend plugins & dsh-better-sidebar"
+bash scripts/ci/setup-deps.sh --verify-only
 bash scripts/ci/setup-deps.sh
 export AGENT_STUDIO_SDK="${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}"
 
