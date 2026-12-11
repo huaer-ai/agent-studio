@@ -327,6 +327,7 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	models := loadManagedModels(managedDir)
 	if !inContainer {
 		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
+		var selectedHostEntry *managedModelEntry
 		if selectedRoute != "" {
 			if entry, ok := models[selectedRoute]; ok {
 				hostEntry := entry
@@ -351,14 +352,17 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 					}
 					applyModelRouteEnv(out, hostEntry, true)
 				}
-				if backend == proto.BackendOpencode {
-					if cfg := buildOpencodeConfigJSON(selectedRoute, hostEntry, upstreamModel); cfg != "" {
-						out["OPENCODE_CONFIG_CONTENT"] = cfg
-					}
-					appendLoopbackNoProxy(out, explicitEnv)
-				}
+				selectedHostEntry = &hostEntry
 			}
-		} else if backend == proto.BackendOpencode {
+		}
+		if backend == proto.BackendOpencode {
+			cfg, cfgErr := buildManagedOpencodeConfigJSON(managedDir, false, selectedRoute, selectedHostEntry, upstreamModel, hostGW)
+			if cfgErr != nil {
+				return nil, cfgErr
+			}
+			if cfg != "" {
+				out["OPENCODE_CONFIG_CONTENT"] = cfg
+			}
 			appendLoopbackNoProxy(out, explicitEnv)
 		}
 		if backend == proto.BackendCodex {
@@ -385,6 +389,16 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 				}
 			}
 			appendLoopbackNoProxy(out, explicitEnv)
+		} else if backend == proto.BackendAgy {
+			agyCfg := filepath.Join(managedDir, "backends", "agy", "config.json")
+			if _, stErr := os.Stat(agyCfg); stErr == nil {
+				out["AGENT_STUDIO_AGY_CONFIG"] = agyCfg
+			}
+		} else if backend == proto.BackendDsh {
+			dshCfg := filepath.Join(managedDir, "backends", "dsh", "config.json")
+			if _, stErr := os.Stat(dshCfg); stErr == nil {
+				out["AGENT_STUDIO_DSH_CONFIG"] = dshCfg
+			}
 		}
 		return out, nil
 	}
@@ -411,13 +425,25 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 		out["OPENCODE_CONFIG"] = root + "/backends/opencode/opencode.json"
 		if selectedRoute != "" {
 			if entry, ok := models[selectedRoute]; ok {
-				if cfg := buildOpencodeConfigJSON(selectedRoute, entry, upstreamModel); cfg != "" {
+				cfg, cfgErr := buildManagedOpencodeConfigJSON(managedDir, true, selectedRoute, &entry, upstreamModel, nil)
+				if cfgErr != nil {
+					return nil, cfgErr
+				}
+				if cfg != "" {
 					out["OPENCODE_CONFIG_CONTENT"] = cfg
 				}
 			}
 		}
 	case proto.BackendClaudeCode:
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
+	case proto.BackendAgy:
+		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "agy", "config.json")); stErr == nil {
+			out["AGENT_STUDIO_AGY_CONFIG"] = root + "/backends/agy/config.json"
+		}
+	case proto.BackendDsh:
+		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "dsh", "config.json")); stErr == nil {
+			out["AGENT_STUDIO_DSH_CONFIG"] = root + "/backends/dsh/config.json"
+		}
 	case proto.BackendCodex:
 		if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
 			codexHome, _, err := prepareManagedCodexHome(ctx, managedDir, true, envID, hostGW, sandboxCodexSetup)

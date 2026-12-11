@@ -10,8 +10,9 @@ export function createHostSyncFeedback({ React, call, Button }) {
       setReport(null);
       const result = await call(method, payload);
       const refresh = method === 'host.refresh';
-      // Refreshing an unbound host is not a profile operation and has no sync report.
-      if (!refresh || result?.host_sync) setReport({ hosts: result?.host_sync?.hosts, refresh });
+      const quietWhenAllSynced = refresh || method === 'credential.set' || method === 'credential.unset';
+      // Refreshing an unbound host or credential writes where all hosts synced omit host_sync.
+      if (!quietWhenAllSynced || result?.host_sync) setReport({ hosts: result?.host_sync?.hosts, refresh });
     }
 
     function retry(entry) {

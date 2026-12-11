@@ -195,14 +195,20 @@ export async function apply(ctx, config = {}) {
       principal: store.principal,
       sessionDefaults,
       modelsForBackend: backend => listCatalogModelsForBackend(profiles, store.principal, backend),
-      resolveSessionEnv: sessionId => {
+      resolveSessionEnv: async sessionId => {
         const live = ctx.sessions.get(sessionId);
-        const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+        let cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+        if (!cwd && sessionPersistence?.stat) {
+          try { cwd = (await sessionPersistence.stat(sessionId))?.cwd; }
+          catch (err) { ctx.logger?.debug?.('agent-studio: cold session stat unavailable for %s: %s', sessionId, err?.message ?? String(err)); }
+        }
         const hit = cwd ? router.locate(cwd) : undefined;
         if (!hit) return undefined;
         const ws = workspaces.byAnchor(store.principal, hit.anchor);
-        if (!ws) throw new StudioError('workspace-removed', 'workspace was removed');
-        if (ws.tombstone || ws.state === 'removed') throw new StudioError('workspace-removed', 'workspace was removed');
+        if (!ws || ws.tombstone || ws.state === 'removed') throw new StudioError('workspace-removed', 'workspace was removed');
+        if (ws.state !== 'ready') {
+          throw new StudioError(ws.error_code || 'workspace-unavailable', `workspace ${ws.workspace_id} is ${ws.state} (${ws.error_code || 'unavailable'})`);
+        }
         return { environment_id: ws.workspace_id };
       },
     });
@@ -268,6 +274,7 @@ export async function apply(ctx, config = {}) {
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
+    getSessionPersistence: () => sessionPersistence,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,
   });

@@ -1,4 +1,6 @@
-// Serves the modular browser panel assets under /agent-studio-assets/<name> with dsh's connection admission.
+// Serves the 5 browser panel assets under /agent-studio-assets/<name> with dsh's connection admission.
+// Local helper modules (host-sync-feedback, editor-warning, runs-tab) are inlined at load time so
+// source files stay modular while the HTTP surface preserves its exact 5-asset contract.
 import {readFileSync} from 'node:fs';
 
 const PREFIX = '/agent-studio-assets/';
@@ -10,9 +12,22 @@ const ASSETS = new Map([
   ['profiles-tab.mjs', 'text/javascript; charset=utf-8'],
 ]);
 
+const INLINE_RE = /^(?:import\s+\{[^}]+\}\s+from\s+'\.\/([a-z0-9-]+\.mjs)';\nexport\s+\{[^}]+\};|export\s+\{[^}]+\}\s+from\s+'\.\/([a-z0-9-]+\.mjs)';)$/gm;
+
+function loadAssetBody(name) {
+  const raw = readFileSync(new URL(`./${name}`, import.meta.url));
+  if (!name.endsWith('.mjs')) return raw;
+  const bundled = raw.toString('utf8').replace(INLINE_RE, (match, impFile, expFile) => {
+    const target = impFile ?? expFile;
+    if (!target || ASSETS.has(target)) return match;
+    return readFileSync(new URL(`./${target}`, import.meta.url), 'utf8').trimEnd();
+  });
+  return Buffer.from(bundled, 'utf8');
+}
+
 export function installClientAssets({webServer, admit}) {
   const bodies = new Map();
-  for (const [name] of ASSETS) bodies.set(name, readFileSync(new URL(`./${name}`, import.meta.url)));
+  for (const [name] of ASSETS) bodies.set(name, loadAssetBody(name));
   const disposers = [];
   for (const [name, contentType] of ASSETS) {
     disposers.push(webServer.register({

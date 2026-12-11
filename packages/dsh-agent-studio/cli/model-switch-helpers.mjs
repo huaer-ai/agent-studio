@@ -1,0 +1,143 @@
+// Model-validation, route-resolution, and F6 credential-check helpers shared by orchestrator-tools and dispatch.
+import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { makeRunTargetMismatchError } from '../router/agent-run-helpers.mjs';
+
+export const VALID_BACKENDS = new Set(Object.values(AgentBackend));
+export const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
+
+/**
+ * Validate that (backend, model) is protocol-compatible with the host's Profile.model_config.
+ * Throws explicit StudioError('incompatible-backend-protocol') when a provider protocol disagrees with the backend,
+ * including when no configured provider supports the target backend's allowed protocols (#59).
+ */
+export function validateBackendModel(profileContent, backend, model) {
+  const norm = normalizeBackend(backend);
+  requireThat(VALID_BACKENDS.has(norm), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  const providers = profileContent?.model_config?.providers;
+  if (!providers || Object.keys(providers).length === 0) return;
+
+  const allowedProtocols = BACKEND_PROTOCOLS[norm] ?? [];
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const explicitBinding = bindings[norm] ?? (norm === AgentBackend.claudeCode ? bindings.claude : undefined);
+  if (explicitBinding) {
+    const prov = providers[explicitBinding.provider];
+    if (prov) {
+      requireThat(
+        allowedProtocols.includes(prov.api),
+        'incompatible-backend-protocol',
+        `backend ${norm} does not support provider protocol ${prov.api}`,
+      );
+    }
+  }
+
+  const hasAnyCompatibleProvider = Object.values(providers).some(prov => prov && allowedProtocols.includes(prov.api));
+
+  if (typeof model !== 'string' || model.length === 0) {
+    requireThat(
+      hasAnyCompatibleProvider,
+      'incompatible-backend-protocol',
+      `profile has no provider compatible with backend ${norm} (allowed: ${allowedProtocols.join(', ')})`,
+    );
+    return;
+  }
+  requireThat(model.trim().length > 0 && model === model.trim(), 'invalid-model', 'model must not have leading or trailing whitespace');
+  const rawModel = model;
+  const slash = rawModel.indexOf('/');
+  const hasRoutePrefix = slash > 0;
+  const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
+  const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
+
+  // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
+  if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
+    requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
+    requireThat(bareModel === bareModel.trim(), 'invalid-model', `malformed whitespace in model id for provider route "${routePrefix}"`);
+    const prov = providers[routePrefix];
+    requireThat(allowedProtocols.includes(prov.api), 'incompatible-backend-protocol', `backend ${norm} cannot use provider ${routePrefix} (${prov.api})`);
+    return;
+  }
+
+  // 2) Declared model IDs (including upstream IDs containing "/", e.g. "org/model-v2").
+  let matchedIncompatible = null;
+  for (const route of Object.keys(providers).sort()) {
+    const prov = providers[route];
+    const listed = Array.isArray(prov.models) ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean) : [];
+    if (!listed.includes(rawModel)) continue;
+    if (allowedProtocols.includes(prov.api)) return;
+    if (!matchedIncompatible) matchedIncompatible = { route, api: prov.api };
+  }
+  if (matchedIncompatible) {
+    requireThat(false, 'incompatible-backend-protocol', `model ${rawModel} belongs to provider ${matchedIncompatible.route} (${matchedIncompatible.api}), incompatible with ${norm}`);
+  }
+
+  // 3) Unknown "route/..." prefix that is not a declared upstream model ID.
+  if (hasRoutePrefix) {
+    requireThat(false, 'unknown-model-provider', `unknown model provider route "${routePrefix}"`);
+  }
+
+  // 4) Bare model name when profile has providers, none of which support this backend's protocol (#59).
+  requireThat(
+    hasAnyCompatibleProvider,
+    'incompatible-backend-protocol',
+    `profile has no provider compatible with backend ${norm} for model ${rawModel}`,
+  );
+}
+
+export function resolveModelRoute(profileContent, backend, model) {
+  const providers = profileContent?.model_config?.providers ?? {};
+  const names = Object.keys(providers).sort();
+  if (names.length === 0) return '';
+  if (typeof model === 'string' && model.includes('/')) {
+    const slash = model.indexOf('/');
+    const route = model.slice(0, slash);
+    if (route && Object.hasOwn(providers, route)) return route;
+  }
+  const allowed = BACKEND_PROTOCOLS[backend] ?? [];
+  if (typeof model === 'string' && model.length > 0) {
+    for (const route of names) {
+      const prov = providers[route];
+      if (!allowed.includes(prov.api)) continue;
+      const listed = Array.isArray(prov.models)
+        ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
+        : [];
+      if (listed.includes(model)) return route;
+    }
+  }
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const bound = bindings[backend] ?? (backend === AgentBackend.claudeCode ? bindings.claude : undefined);
+  if ((!model || model.length === 0) && bound?.provider && Object.hasOwn(providers, bound.provider)) return bound.provider;
+  return '';
+}
+
+/** Verify F6 credential presence for the resolved model provider route before switching or saving defaults (#59). */
+export async function checkRouteCredential(profileContent, backend, model, checkCredentialConfigured) {
+  if (typeof checkCredentialConfigured !== 'function' || !profileContent?.model_config?.providers) return;
+  const providers = profileContent.model_config.providers;
+  let route = resolveModelRoute(profileContent, backend, model);
+  if (!route) {
+    const allowed = BACKEND_PROTOCOLS[backend] ?? [];
+    const compatible = Object.keys(providers).sort().filter(r => allowed.includes(providers[r]?.api));
+    if (compatible.length === 1) route = compatible[0];
+  }
+  const apiKeyRef = route ? providers[route]?.apiKeyRef : undefined;
+  if (!apiKeyRef) return;
+  const configured = await checkCredentialConfigured(apiKeyRef);
+  if (!configured) {
+    throw new StudioError('credential-not-configured', `provider "${route}" requires credential ${apiKeyRef}, which is not configured`);
+  }
+}
+
+export function assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend, model }) {
+  if (expected_run_id === undefined) return;
+  const activeId = active?.id ?? null;
+  if (activeId === expected_run_id) return;
+  store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', { expected_run_id, active_run_id: activeId, backend, model });
+  throw makeRunTargetMismatchError(session_id, expected_run_id, activeId);
+}
+
+/** Find the most recent historical run for a session so cross-backend switches between turns still return fork_required (#59). */
+export function latestHistoricalSessionRun(coordinator, principal, session_id) {
+  if (typeof coordinator?.list !== 'function') return undefined;
+  const runs = coordinator.list(principal, { session_id });
+  return Array.isArray(runs) && runs.length > 0 ? runs.at(-1) : undefined;
+}

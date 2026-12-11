@@ -69,7 +69,7 @@ export class DshLlmBridgeAdapter {
     for (const item of items) {
       if (!item?.id || seen.has(item.id)) continue;
       seen.add(item.id);
-      out.push({ provider, id: item.id, name: item.name || item.id });
+      out.push(normalizeModelMetadata(provider, item));
     }
     return out;
   }
@@ -227,12 +227,13 @@ export class DshLlmBridgeAdapter {
 
       const queue = [];
       let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
-      let gapDetected = false, gapDetail = '', tailReplayRunning = false;
+      let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null;
       const bufferedEvents = new Map();
       let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
       const observedTools = new Map();
+      const clearGapTimer = () => { if (gapReplayTimer !== null) { clearTimeout(gapReplayTimer); gapReplayTimer = null; } };
       const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
-      const finishStream = chunk => { if (!finished) { finished = true; queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
+      const finishStream = chunk => { if (!finished) { finished = true; clearGapTimer(); queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
       const lockIncompleteAt = (seq, detail) => { if (incompleteAtSeq === null) incompleteAtSeq = seq; gapDetected = true; if (detail && !gapDetail) gapDetail = detail; };
 
       const emitText = text => {
@@ -308,12 +309,20 @@ export class DshLlmBridgeAdapter {
           else { flushBufferedNonExit(); finishStream(finishChunk(effState, effExit)); }
           return null;
         }
-        if (isInitialAttach && truncated && gapDetected) {
+        if (truncated && gapDetected) {
+          // #59: Recover both initial-attach AND live-phase ringbuf truncation so subsequent output & approvals never deadlock.
+          const prevSeq = deliveredSeq;
           if (bufferedEvents.size > 0) {
             const minSeq = Math.min(...bufferedEvents.keys());
-            if (minSeq - 1 > deliveredSeq) deliveredSeq = minSeq - 1;
+            if (minSeq - 1 > deliveredSeq) {
+              if (!isInitialAttach) emitText(`\n[output truncated after seq ${prevSeq}; resuming from seq ${minSeq}]\n`);
+              deliveredSeq = minSeq - 1;
+            }
             drainContiguous();
-          } else if (runLastSeq > deliveredSeq) deliveredSeq = runLastSeq;
+          } else if (runLastSeq > deliveredSeq) {
+            if (!isInitialAttach) emitText(`\n[output truncated after seq ${prevSeq}; resuming after seq ${runLastSeq}]\n`);
+            deliveredSeq = runLastSeq;
+          }
           wakeConsumer();
         }
         return null;
@@ -321,6 +330,7 @@ export class DshLlmBridgeAdapter {
 
       const replayCompletedTail = async ({ finalState, finalExitCode } = {}) => {
         if (finished || !replayedDone || tailReplayRunning) return;
+        clearGapTimer();
         tailReplayRunning = true;
         const fromSeq = deliveredSeq;
         try {
@@ -348,12 +358,19 @@ export class DshLlmBridgeAdapter {
         if (ev.seq <= deliveredSeq || bufferedEvents.has(ev.seq)) return;
         bufferedEvents.set(ev.seq, ev);
         drainContiguous();
+        if (bufferedEvents.size === 0) clearGapTimer();
         if (!finished && !deferGap && !tailReplayRunning && bufferedEvents.size > 0) {
           const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
           if (exitEv) {
             const st = exitEv.data?.state, ec = exitEv.data?.exit_code;
             if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
             else void replayCompletedTail({ finalState: st, finalExitCode: ec });
+          } else if (replayedDone && gapReplayTimer === null) {
+            // #59: Live gap while running (e.g., reconnect after ring buffer eviction): trigger bounded attach replay.
+            gapReplayTimer = setTimeout(() => {
+              gapReplayTimer = null;
+              if (!finished && !tailReplayRunning && bufferedEvents.size > 0) void replayCompletedTail();
+            }, 25);
           }
         }
         wakeConsumer();
@@ -410,6 +427,7 @@ export class DshLlmBridgeAdapter {
           await new Promise(resolve => { wake = resolve; });
         }
       } finally {
+        clearGapTimer();
         unsub();
         options.signal?.removeEventListener('abort', onAbort);
       }

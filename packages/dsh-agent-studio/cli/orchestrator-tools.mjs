@@ -1,118 +1,25 @@
 // Layer 2 Central Orchestrator `studio_*` tools (zero collision with ds-harness-remote's `remote_*`)
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
-import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
-import { makeRunTargetMismatchError } from '../router/agent-run-helpers.mjs';
+import {
+  VALID_BACKENDS, assertExpectedRun, checkRouteCredential, latestHistoricalSessionRun,
+  normalizeBackend, resolveModelRoute, validateBackendModel,
+} from './model-switch-helpers.mjs';
 import { allocateSwitchRequestSeq, isSwitchRequestSuperseded, reconcileSessionDefault, recordExplicitSessionDefault, recordOwnedExplicitSessionDefault, watchUnknownModelSwitch } from './session-defaults.mjs';
 
-const VALID_BACKENDS = new Set(Object.values(AgentBackend));
-const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
-
-/**
- * Validate that (backend, model) is protocol-compatible with the host's Profile.model_config.
- * Throws explicit StudioError('incompatible-backend-protocol') when a provider protocol disagrees with the backend.
- */
-export function validateBackendModel(profileContent, backend, model) {
-  const norm = normalizeBackend(backend);
-  requireThat(VALID_BACKENDS.has(norm), 'invalid-backend', `unsupported backend: ${String(backend)}`);
-  const providers = profileContent?.model_config?.providers;
-  if (!providers || Object.keys(providers).length === 0) return;
-
-  const allowedProtocols = BACKEND_PROTOCOLS[norm] ?? [];
-  const bindings = profileContent?.model_config?.backend_bindings ?? {};
-  const explicitBinding = bindings[norm] ?? (norm === AgentBackend.claudeCode ? bindings.claude : undefined);
-  if (explicitBinding) {
-    const prov = providers[explicitBinding.provider];
-    if (prov) {
-      requireThat(
-        allowedProtocols.includes(prov.api),
-        'incompatible-backend-protocol',
-        `backend ${norm} does not support provider protocol ${prov.api}`,
-      );
-    }
-  }
-
-  if (typeof model !== 'string' || model.length === 0) return;
-  requireThat(model.trim().length > 0 && model === model.trim(), 'invalid-model', 'model must not have leading or trailing whitespace');
-  const rawModel = model;
-  const slash = rawModel.indexOf('/');
-  const hasRoutePrefix = slash > 0;
-  const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
-  const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
-
-  // Mirror Go runner/model_route.go selectModelRoute:
-  // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
-  if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
-    requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
-    requireThat(bareModel === bareModel.trim(), 'invalid-model', `malformed whitespace in model id for provider route "${routePrefix}"`);
-    const prov = providers[routePrefix];
-    requireThat(allowedProtocols.includes(prov.api), 'incompatible-backend-protocol', `backend ${norm} cannot use provider ${routePrefix} (${prov.api})`);
-    return;
-  }
-
-  // 2) Declared model IDs (including upstream IDs containing "/", e.g. "org/model-v2").
-  let matchedIncompatible = null;
-  for (const route of Object.keys(providers).sort()) {
-    const prov = providers[route];
-    const listed = Array.isArray(prov.models) ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean) : [];
-    if (!listed.includes(rawModel)) continue;
-    if (allowedProtocols.includes(prov.api)) return;
-    if (!matchedIncompatible) matchedIncompatible = { route, api: prov.api };
-  }
-  if (matchedIncompatible) {
-    requireThat(false, 'incompatible-backend-protocol', `model ${rawModel} belongs to provider ${matchedIncompatible.route} (${matchedIncompatible.api}), incompatible with ${norm}`);
-  }
-
-  // 3) Unknown "route/..." prefix that is not a declared upstream model ID.
-  if (hasRoutePrefix) {
-    requireThat(false, 'unknown-model-provider', `unknown model provider route "${routePrefix}"`);
-  }
-}
-
-function resolveModelRoute(profileContent, backend, model) {
-  const providers = profileContent?.model_config?.providers ?? {};
-  const names = Object.keys(providers).sort();
-  if (names.length === 0) return '';
-  if (typeof model === 'string' && model.includes('/')) {
-    const slash = model.indexOf('/');
-    const route = model.slice(0, slash);
-    if (route && Object.hasOwn(providers, route)) return route;
-  }
-  if (typeof model === 'string' && model.length > 0) {
-    const allowed = BACKEND_PROTOCOLS[backend] ?? [];
-    for (const route of names) {
-      const prov = providers[route];
-      if (!allowed.includes(prov.api)) continue;
-      const listed = Array.isArray(prov.models)
-        ? prov.models.map(item => (typeof item === 'string' ? item : item?.id)).filter(Boolean)
-        : [];
-      if (listed.includes(model)) return route;
-    }
-  }
-  const bindings = profileContent?.model_config?.backend_bindings ?? {};
-  const bound = bindings[backend] ?? (backend === AgentBackend.claudeCode ? bindings.claude : undefined);
-  if ((!model || model.length === 0) && bound?.provider && Object.hasOwn(providers, bound.provider)) return bound.provider;
-  return '';
-}
-
-function assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend, model }) {
-  if (expected_run_id === undefined) return;
-  const activeId = active?.id ?? null;
-  if (activeId === expected_run_id) return;
-  store.audit(principal, 'session.switch_model', session_id, 'target_mismatch', { expected_run_id, active_run_id: activeId, backend, model });
-  throw makeRunTargetMismatchError(session_id, expected_run_id, activeId);
-}
+export { validateBackendModel };
 
 /**
  * Single-session model/reasoning switch (kernel action.switchSessionModel, T3 Code experience):
  * - Same backend & same provider route -> hot-switch model/reasoning_effort on Go Host Daemon live.
- * - Different backend OR different provider route (for CLIs whose endpoint is env-pinned at launch)
- *   -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
+ * - Different backend (active OR between turns on a session with prior runs, #59) OR different provider route
+ *   (for CLIs whose endpoint is env-pinned at launch) -> refuse mutating state in place and return `{ mode: 'fork_required', ... }`.
  */
 export async function switchSessionModel(principal, { session_id, backend, model: rawModel, reasoning_effort: rawEffort, expected_run_id }, {
   coordinator,
   store,
   profileForSession = () => undefined,
+  checkCredentialConfigured,
   sessionDefaults,
 }) {
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
@@ -141,6 +48,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
     if (attempt >= 2) assertExpectedRun(principal, session_id, queriedId ?? 'none', active, { store, backend: normBackend, model });
   }
   validateBackendModel(profileContent, normBackend, model);
+  await checkRouteCredential(profileContent, normBackend, model, checkCredentialConfigured);
   if (isSwitchRequestSuperseded(trackerOwner, session_id, requestSeq)) {
     const err = new StudioError('model-switch-superseded', `model-switch-superseded: switch request ${requestSeq} for session ${session_id} superseded by newer request`);
     store.audit(principal, 'session.switch_model', session_id, 'superseded', { ...(active ? { run_id: active.id } : {}), backend: normBackend, model, message: err.message });
@@ -149,7 +57,15 @@ export async function switchSessionModel(principal, { session_id, backend, model
   reconcileSessionDefault(sessionDefaults, coordinator, principal, session_id);
   if (active && active.backend !== normBackend) {
     store.audit(principal, 'session.switch_model', session_id, 'fork_required', { previous_backend: active.backend, next_backend: normBackend, model });
-    return { mode: 'fork_required', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+    return { mode: 'fork_required', reason: 'backend_changed', session_id, previous_backend: active.backend, previous_model: active.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+  }
+  if (!active) {
+    const prior = latestHistoricalSessionRun(coordinator, principal, session_id);
+    const priorBackend = prior ? normalizeBackend(prior.backend) : null;
+    if (priorBackend && priorBackend !== normBackend) {
+      store.audit(principal, 'session.switch_model', session_id, 'fork_required', { previous_backend: priorBackend, next_backend: normBackend, model });
+      return { mode: 'fork_required', reason: 'backend_changed', session_id, previous_backend: priorBackend, previous_model: prior.model, backend: normBackend, model, reasoning_effort: reasoning_effort || undefined };
+    }
   }
 
   if (active) {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -229,11 +230,12 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 		Plugins:         make([]MaterializedPlugin, 0, len(content.Plugins)),
 	}
 
+	var warnings []string
 	if content.ModelConfig != nil {
 		for route, spec := range content.ModelConfig.Providers {
 			manifest.Models[route] = MaterializedModelRoute{
 				API:               spec.API,
-				BaseURL:           fmt.Sprintf("http://127.0.0.1:18080/_llm/%s", route),
+				BaseURL:           fmt.Sprintf("http://127.0.0.1:18080/_llm/%s", url.PathEscape(route)),
 				PlaceholderAPIKey: placeholderKey,
 				Models:            spec.Models,
 			}
@@ -261,13 +263,15 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 			}
 			entry.Env = envCopy
 		}
+		if srv.Transport == "stdio" && len(srv.Credentials) > 0 {
+			warnings = append(warnings, fmt.Sprintf("mcp_servers.%s: stdio credentials are not materialized to disk (I10); use HTTP MCP via Egress Gateway", name))
+		}
 		if srv.Transport != "stdio" {
-			entry.URL = fmt.Sprintf("http://127.0.0.1:18080/_mcp/%s", name)
+			entry.URL = fmt.Sprintf("http://127.0.0.1:18080/_mcp/%s", url.PathEscape(name))
 		}
 		manifest.MCPServers[name] = entry
 	}
 
-	var warnings []string
 	var pluginFailures []proto.PluginSyncFailure
 	var stagedPlugins []stagedPluginPublish
 	var reusedPlugins []stagedPluginPublish

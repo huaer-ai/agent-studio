@@ -1,4 +1,4 @@
-// Profiles tab components: templates, credential references, document export/import, and single-version editor.
+// Profiles tab components: templates, credential references (#60, #63), document export/import, and single-version optimistic-CAS editor (#34, #62).
 import { createHostSyncFeedback } from './hosts-tab.mjs';
 
 const anthropic = { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] };
@@ -47,49 +47,58 @@ const jsonProblem = text => { try { JSON.parse(text); return null; } catch (erro
 
 export function createProfilesTab({ React, call, Button, Field, TextInput, Menu, Empty, SectionHead }) {
   const h = React.createElement;
-  const { useState, useEffect, useCallback, useRef } = React;
+  const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
 
-  function CredentialRows({ t, profile, run, busy, onDone }) {
+  function CredentialRows({ t, profile, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
     const [check, setCheck] = useState(null);
+    const [checkError, setCheckError] = useState(null);
     const [values, setValues] = useState({});
     const alive = useRef(true);
-    const load = useCallback(async () => {
+    const loadCheck = useCallback(async () => {
       try {
         const result = await call('profile.check', { profile_id: profile.profile_id });
-        if (alive.current) setCheck(result);
+        if (alive.current) { setCheck(result); setCheckError(null); }
       } catch (failure) {
-        console.warn('profile.check failed', failure);
+        if (alive.current) setCheckError(failure);
       }
-    }, [profile.profile_id, profile.digest]);
-    useEffect(() => { alive.current = true; load(); return () => { alive.current = false; }; }, [load]);
+    }, [profile.profile_id, profile.digest, credVersion]);
+    useEffect(() => { alive.current = true; loadCheck(); return () => { alive.current = false; }; }, [loadCheck]);
     const refs = [...new Map((check?.credentials ?? []).map(entry => [entry.ref, entry])).values()];
-    if (check && refs.length === 0) return h('div', { className: 'as-muted' }, t.noCredentials);
-    const changed = async () => { await load(); await onDone?.(); };
+    const changed = async () => { onCredChanged?.(); await loadCheck(); await onDone?.(); };
+    const invokeCred = (method, payload) => callWithFeedback ? callWithFeedback(method, payload) : call(method, payload);
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-      ...refs.map(entry => h('div', { key: entry.ref, className: 'as-cred', 'data-testid': 'credential-row', 'data-ref': entry.ref },
-        h('code', { className: 'as-mono' }, entry.ref),
-        h('span', { className: 'as-chip', 'data-tone': entry.configured ? 'ok' : 'warn', 'data-testid': 'credential-state', 'data-configured': String(entry.configured) }, entry.configured ? t.isSet : t.notSet),
-        h('input', {
-          type: 'password', className: 'as-input as-cred-input', placeholder: t.credentialValue, autoComplete: 'new-password',
-          value: values[entry.ref] ?? '', 'data-testid': 'credential-input',
-          onChange: event => setValues(current => ({ ...current, [entry.ref]: event.target.value })),
-        }),
-        h(Button, {
-          label: t.setValue, small: true, disabled: busy !== null || !(values[entry.ref] ?? '').length, testId: 'credential-save',
-          onClick: () => run(`credential:${entry.ref}`, async () => {
-            await call('credential.set', { ref: entry.ref, value: values[entry.ref] });
-            setValues(current => ({ ...current, [entry.ref]: '' }));
-            await changed();
+      staleCheck && t.profileCheckStale ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'profile-check-stale' }, t.profileCheckStale) : null,
+      checkError ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'credential-check-error' }, `${checkError.code ? `${checkError.code}: ` : ''}${checkError.message ?? String(checkError)}`) : null,
+      check?.provider_available === false && t.profileProviderUnavailable ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'profile-provider-unavailable' }, t.profileProviderUnavailable) : null,
+      check?.compatibility_error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-compat-error' },
+        h('div', null, t.profileIncompatible ?? 'Incompatible profile:'),
+        h('div', { className: 'as-mono' }, `${check.compatibility_error.code ?? ''}: ${check.compatibility_error.message ?? ''}`)) : null,
+      check && refs.length === 0 ? h('div', { className: 'as-muted' }, t.noCredentials)
+        : refs.map(entry => h('div', { key: entry.ref, className: 'as-cred', 'data-testid': 'credential-row', 'data-ref': entry.ref },
+          h('code', { className: 'as-mono' }, entry.ref),
+          h('span', { className: 'as-chip', 'data-tone': entry.configured ? 'ok' : 'warn', 'data-testid': 'credential-state', 'data-configured': String(entry.configured) }, entry.configured ? t.isSet : t.notSet),
+          h('input', {
+            type: 'password', className: 'as-input as-cred-input', placeholder: t.credentialValue, autoComplete: 'new-password',
+            'aria-label': `${t.credentialValue} (${entry.ref})`,
+            value: values[entry.ref] ?? '', 'data-testid': 'credential-input',
+            onChange: event => setValues(current => ({ ...current, [entry.ref]: event.target.value })),
           }),
-        }),
-        entry.configured ? h(Button, {
-          label: t.clearValue, small: true, variant: 'danger', disabled: busy !== null, testId: 'credential-remove',
-          onClick: () => run(`credential:${entry.ref}`, async () => { await call('credential.unset', { ref: entry.ref }); await changed(); }),
-        }) : h('span', null))));
+          h(Button, {
+            label: t.setValue, small: true, disabled: busy !== null || !(values[entry.ref] ?? '').length, testId: 'credential-save',
+            onClick: () => run(`credential:${entry.ref}`, async () => {
+              await invokeCred('credential.set', { ref: entry.ref, value: values[entry.ref] });
+              setValues(current => ({ ...current, [entry.ref]: '' }));
+              await changed();
+            }),
+          }),
+          entry.configured ? h(Button, {
+            label: t.clearValue, small: true, variant: 'danger', disabled: busy !== null, testId: 'credential-remove',
+            onClick: () => run(`credential:${entry.ref}`, async () => { await invokeCred('credential.unset', { ref: entry.ref }); await changed(); }),
+          }) : h('span', null))));
   }
 
-  function ProfileDocuments({ t, run, busy, onDone }) {
+  function ProfileDocuments({ t, run, busy, onDone, callWithFeedback }) {
     const [plan, setPlan] = useState(null);
     const picker = useRef(null);
     const exportAll = () => run('profile-export', async () => {
@@ -122,76 +131,171 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
         h('div', { className: 'as-actions' },
           h(Button, {
             label: t.importApply, variant: 'primary', disabled: changes === 0 || busy === 'profile-import', testId: 'profile-import-apply',
-            onClick: () => run('profile-import', async () => { await call('profile.import', { document: plan.document }); setPlan(null); await onDone(); }),
+            onClick: () => run('profile-import', async () => {
+              await (callWithFeedback ? callWithFeedback('profile.import', { document: plan.document }) : call('profile.import', { document: plan.document }));
+              setPlan(null);
+              await onDone();
+            }),
           }),
           h(Button, { label: t.cancel, onClick: () => setPlan(null), testId: 'profile-import-cancel' }))) : null);
   }
 
-  function ProfileRow({ t, profile, hostNames, run, busy, onDone }) {
-    const [editing, setEditing] = useState(false);
-    const [text, setText] = useState('');
+  function ProfileRow({ t, profile, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
+    const [localDraft, setLocalDraft] = useState(null);
+    const activeDraft = draft !== undefined ? draft : localDraft;
+    const setActiveDraft = next => { if (setDraft) setDraft(next); else setLocalDraft(next); };
+    const editing = Boolean(activeDraft);
+    const text = activeDraft?.text ?? '';
+    const baseDigest = activeDraft?.baseDigest;
+    const keptDraft = activeDraft?.keptDraft ?? null;
+    const serverConflict = activeDraft?.conflict === true;
     const { callWithFeedback, feedback } = useHostSyncFeedback({ t, run, busy, onDone, hostName: hostNames });
     const key = name => `${name}:${profile.profile_id}`;
     const users = profile.hosts.map(id => hostNames(id)).filter(Boolean);
     const invalid = editing ? jsonProblem(text) : null;
+    // #34: Detect concurrent edit via digest mismatch after polling OR explicit server profile-conflict.
+    const digestChanged = Boolean(editing && baseDigest && profile.digest && profile.digest !== baseDigest);
+    const hasConflict = digestChanged || serverConflict;
+
+    const toggleEdit = () => {
+      if (editing) { setActiveDraft(null); return; }
+      setActiveDraft({ text: profileEditorText(profile.content), baseDigest: profile.digest, keptDraft: null, conflict: false });
+    };
+    const reloadLatestKeepingDraft = () => {
+      setActiveDraft({
+        text: profileEditorText(profile.content),
+        baseDigest: profile.digest,
+        keptDraft: text,
+        conflict: false,
+      });
+    };
+    const saveEdit = () => {
+      if (hasConflict || invalid !== null) return;
+      return run(key('save'), async () => {
+        try {
+          await callWithFeedback('profile.update', {
+            profile_id: profile.profile_id,
+            content: JSON.parse(text),
+            ...(baseDigest ? { expected_digest: baseDigest } : {}),
+          });
+          setActiveDraft(null);
+          await onDone();
+        } catch (err) {
+          if (err?.code === 'profile-conflict') {
+            setActiveDraft({ text, baseDigest, keptDraft, conflict: true });
+          }
+          throw err;
+        }
+      });
+    };
+
     return h('div', { className: 'as-card', 'data-testid': 'profile', 'data-profile': profile.name },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, profile.name),
         h('span', { className: 'as-chip as-mono', 'data-testid': 'profile-digest' }, profile.digest?.slice(0, 8) ?? ''),
         h('span', { className: 'as-muted as-grow' }, `${t.usedBy}: ${users.length ? users.join(', ') : t.noHostUses}`),
         h('div', { className: 'as-actions' },
-          h(Button, { label: editing ? t.cancel : t.edit, small: true, onClick: () => { if (!editing) setText(profileEditorText(profile.content)); setEditing(!editing); }, testId: 'profile-edit' }),
+          h(Button, { label: editing ? t.cancel : t.edit, small: true, onClick: toggleEdit, testId: 'profile-edit' }),
           h(Menu, {
             label: t.moreActions, testId: 'profile-menu', items: [{
               label: t.remove, danger: true, testId: 'profile-remove', disabled: busy === key('remove'),
-              onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile)) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); await onDone(); }); },
+              onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile)) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
             }],
           }))),
       editing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-        h('textarea', { className: 'as-input', style: { minHeight: '160px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'profile-content', onChange: event => setText(event.target.value) }),
+        hasConflict ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-conflict-banner' },
+          h('div', null, t.profileConflict),
+          h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+            h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
+        h('textarea', {
+          className: 'as-input', style: { minHeight: '160px', fontFamily: 'var(--as-mono)', fontSize: '12px' },
+          value: text, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
+          onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
+        }),
+        keptDraft !== null ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'profile-kept-draft' },
+          h('div', { className: 'as-muted' }, t.profileDraftRef),
+          h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '140px', margin: '4px 0 0', whiteSpace: 'pre-wrap' } }, keptDraft)) : null,
         invalid !== null ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) : null,
         h('div', { className: 'as-actions' }, h(Button, {
-          label: t.save, variant: 'primary', disabled: busy !== null || invalid !== null, testId: 'profile-save',
-          onClick: () => run(key('save'), async () => { await callWithFeedback('profile.update', { profile_id: profile.profile_id, content: JSON.parse(text) }); setEditing(false); await onDone(); }),
+          label: t.save, variant: 'primary', disabled: busy !== null || invalid !== null || hasConflict, testId: 'profile-save',
+          onClick: saveEdit,
         }))) : null,
       feedback,
-      h(CredentialRows, { t, profile, run, busy, onDone }));
+      h(CredentialRows, { t, profile, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }));
   }
 
-  function NewProfile({ t, run, busy, onDone, onClose }) {
-    const [name, setName] = useState('');
-    const [text, setText] = useState(PROFILE_TEMPLATE);
+  function NewProfile({ t, run, busy, onDone, onClose, draft, setDraft }) {
+    const [localState, setLocalState] = useState({ name: '', text: PROFILE_TEMPLATE });
+    const cur = draft ?? localState;
+    const setCur = next => { if (setDraft) setDraft(next); else setLocalState(next); };
+    const { name, text } = cur;
     const invalid = jsonProblem(text);
     const ready = busy !== 'profile-create' && name.trim() !== '' && invalid === null;
     const submit = () => {
       if (!ready) return;
-      run('profile-create', async () => { await call('profile.create', { name: name.trim(), content: JSON.parse(text) }); setName(''); setText(PROFILE_TEMPLATE); await onDone(); onClose(); });
+      run('profile-create', async () => {
+        await call('profile.create', { name: name.trim(), content: JSON.parse(text) });
+        setCur(null);
+        await onDone();
+        onClose();
+      });
     };
     const template = key => JSON.stringify(TEMPLATES[key], null, 2);
     return h('form', { className: 'as-card', 'data-testid': 'new-profile', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
       h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.newProfile), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'new-profile-close' })),
-      h(Field, { label: t.profileName }, h(TextInput, { value: name, onChange: setName, testId: 'profile-name', placeholder: 'team-endpoint', autoFocus: true })),
+      h(Field, { label: t.profileName }, h(TextInput, { value: name, onChange: val => setCur({ ...cur, name: val }), testId: 'profile-name', placeholder: 'team-endpoint', autoFocus: true })),
       h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.startFrom),
         ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
-          h(Button, { key, label, small: true, onClick: () => setText(template(key)), testId: `profile-template-${key}` }))),
+          h(Button, { key, label, small: true, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
       h(Field, { label: t.profileContent, help: t.profileContentHelp },
-        h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setText(event.target.value) })),
+        h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) })),
       invalid !== null ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) : null,
       h('div', { className: 'as-actions' }, h(Button, { label: t.save, variant: 'primary', submit: true, disabled: !ready, testId: 'profile-create' })));
   }
 
-  return function ProfilesTab({ t, data, hostName, run, busy, load }) {
-    const [adding, setAdding] = useState(false);
+  return function ProfilesTab({ t, data, hostName, run, busy, load, profileDrafts, setProfileDrafts }) {
+    const [addingLocal, setAddingLocal] = useState(false);
+    const [credVersion, setCredVersion] = useState(0);
+    const { callWithFeedback, feedback: importFeedback } = useHostSyncFeedback({ t, run, busy, onDone: load, hostName });
+    const newDraft = profileDrafts?.__new__;
+    const adding = Boolean(newDraft) || addingLocal;
+    const setAdding = next => {
+      setAddingLocal(next);
+      if (setProfileDrafts) {
+        setProfileDrafts(prev => {
+          const copy = { ...(prev ?? {}) };
+          if (next) copy.__new__ = copy.__new__ ?? { name: '', text: PROFILE_TEMPLATE };
+          else delete copy.__new__;
+          return copy;
+        });
+      }
+    };
+    const setDraftFor = id => next => {
+      if (!setProfileDrafts) return;
+      setProfileDrafts(prev => {
+        const copy = { ...(prev ?? {}) };
+        if (next === null || next === undefined) delete copy[id];
+        else copy[id] = next;
+        return copy;
+      });
+    };
     const open = h(Button, { label: t.newProfile, variant: 'primary', onClick: () => setAdding(true), testId: 'new-profile-open' });
     const empty = data.loaded && data.profiles.length === 0;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.profiles, count: data.profiles.length },
-        h('div', { className: 'as-actions' }, h(ProfileDocuments, { t, run, busy, onDone: load }), adding ? null : open)),
+        h('div', { className: 'as-actions' }, h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }), adding ? null : open)),
+      importFeedback,
       h('div', { className: 'as-muted' }, `${t.profilesHint} ${t.profilesApply}`),
       h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' }, t.tokenNote),
-      adding ? h(NewProfile, { t, run, busy, onDone: load, onClose: () => setAdding(false) }) : null,
+      adding ? h(NewProfile, { t, run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : undefined }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noProfiles }))
-        : data.profiles.map(profile => h(ProfileRow, { key: profile.profile_id, t, profile, hostNames: hostName, run, busy, onDone: load })));
+        : data.profiles.map(profile => h(ProfileRow, {
+          key: profile.profile_id, t, profile, hostNames: hostName, run, busy, onDone: load,
+          draft: setProfileDrafts ? (profileDrafts?.[profile.profile_id] ?? null) : undefined,
+          setDraft: setProfileDrafts ? setDraftFor(profile.profile_id) : undefined,
+          credVersion, onCredChanged: () => setCredVersion(n => n + 1),
+          staleCheck: Boolean(data.stale?.checks?.[profile.profile_id]),
+        })));
   };
 }

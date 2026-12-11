@@ -72,6 +72,9 @@ daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由
   docker run --rm --network=none --entrypoint /usr/local/bin/opencode agent-studio-sandbox:opencode-local --version
   ```
   `STUDIO_BASE` 是本机已有、与 daemon 匹配的 Studio 基础镜像（发布时固定摘要）；不要使用普通 Linux 镜像替代。正常创建工作区时**不覆盖入口点**。在“新建 Docker 工作区”的镜像栏填 `agent-studio-sandbox:opencode-local`，或将档案 `sandbox_spec.image` 指向它。改镜像不会升级既有容器。档案还需包含实际可达的 `model_config.providers` 及 OpenCode 后端绑定，并同步给所选主机；选得出模型、容器内 CLI 可启动、工具确实落盘是三项不同检查。
+- **零 SSH 反向 WebSocket 传输与持久化边界（#38 / #71）**：
+  - 一键引导脚本（`/agent-studio/bootstrap.sh`）与静态 Go Host Daemon（`agent-studio-daemon --connect`）默认要求非回环地址使用 **HTTPS / WSS（TLS）**，仅当运维在可信私网显式启用 `allow_insecure`（`--allow-insecure`）时才允许非回环明文 `http://` / `ws://`。
+  - 引导脚本在具备 `systemd` 的主机上优先安装系统级 unit（root）或用户级 `systemd --user` unit 并自动执行 `loginctl enable-linger` 以防止 SSH 退出登录或主机重启后守护进程掉线；若无 `systemd` 或无法启用 linger，会在引导日志及主机注册元数据中显式标注 `persistence_mode` 与告警。
 - **自动化验证覆盖**：
   - Go 单元测试（含 `-race`）：`daemon/internal/{egress,ringbuf,runner,sandbox,syncer,rpc}`（含 `sandbox.list` 标签枚举与双架构静态 ELF 验证）
   - 控制面与真实 Go Daemon 端到端：`scripts/dev/daemon-rpc.test.mjs`、`scripts/dev/step3-control-plane.test.mjs`（含真实 OpenSSH 静态二进制上传校验连接）

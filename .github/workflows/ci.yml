@@ -16,6 +16,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
       - uses: actions/cache@v4
         with:
           path: .deps
@@ -31,5 +34,7 @@ jobs:
           npm install --prefix .deps/browser --no-audit --no-fund --loglevel=error playwright@1.63.0
           .deps/browser/node_modules/.bin/playwright install --with-deps chromium
       - run: scripts/ci/run-offline.sh
+      - name: Zero-SSH Reverse WebSocket E2E (Q12)
+        run: node daemon/sandbox/verify-zero-ssh.mjs
       - name: Workspace latency benchmark (round-trip ceilings enforced)
         run: node scripts/bench/workspace-latency.mjs --rtt 0,100 --iterations 10 --check-round-trips --json bench.json

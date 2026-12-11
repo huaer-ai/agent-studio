@@ -223,7 +223,7 @@ export function formatEventObservation(ev, observedTools) {
     return { errorMessage, text: `\n[error] ${errorMessage}\n` };
   }
   if (ev.kind === 'tool_call') {
-    // OpenCode sends tool lifecycle snapshots, including sensitive input/output, inside `part`.
+    // #24: Render remote tool lifecycle strictly from metadata {name, id, status} — NEVER expand raw inputs/args/output/diffs.
     const part = ev.data?.part;
     if (ev.data?.type === 'tool_use' && part?.type === 'tool') {
       const id = nonEmptyStr(part.callID) ?? `tc-${ev.seq}`;
@@ -232,15 +232,16 @@ export function formatEventObservation(ev, observedTools) {
       observedTools.set(id, name);
       return { text: `\n[remote tool call: ${name} (${id}) (${status})]\n` };
     }
-    const id = String(ev.data?.id ?? ev.data?.tool_use_id ?? `tc-${ev.seq}`);
-    const name = String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
+    const id = nonEmptyStr(ev.data?.id ?? ev.data?.tool_use_id ?? ev.data?.call_id) ?? `tc-${ev.seq}`;
+    const name = nonEmptyStr(ev.data?.name ?? ev.data?.tool ?? ev.data?.type) ?? 'remote_tool';
+    const status = nonEmptyStr(ev.data?.status) ?? 'running';
     observedTools.set(id, name);
-    return { text: `\n[remote tool call: ${name} (${id})] ${summarizePayload(ev.data?.input ?? ev.data?.args ?? {})}\n` };
+    return { text: `\n[remote tool call: ${name} (${id}) (${status})]\n` };
   }
   if (ev.kind === 'tool_result') {
-    const id = String(ev.data?.tool_use_id ?? ev.data?.tool_call_id ?? ev.data?.id ?? `tr-${ev.seq}`);
-    const name = observedTools.get(id) ?? String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
-    return { text: `\n[remote tool result: ${name} (${id}) (${toolResultStatus(ev.data)})] ${extractToolResultText(ev.data)}\n` };
+    const id = nonEmptyStr(ev.data?.tool_use_id ?? ev.data?.tool_call_id ?? ev.data?.id) ?? `tr-${ev.seq}`;
+    const name = observedTools.get(id) ?? nonEmptyStr(ev.data?.name ?? ev.data?.tool ?? ev.data?.type) ?? 'remote_tool';
+    return { text: `\n[remote tool result: ${name} (${id}) (${toolResultStatus(ev.data)})]\n` };
   }
   return {};
 }

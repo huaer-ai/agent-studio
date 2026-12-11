@@ -21,7 +21,7 @@ function cliPaths(value) {
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const syncHosts = syncBoundHosts ?? createHostProfileSyncer({ profiles, daemons, workspaces, store, logger: ctx?.logger });
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
@@ -41,17 +41,24 @@ export function createRpcDispatcher({
 
   async function profileForSession(principal, session_id, targetRun = coordinator.activeForSession(principal, session_id)) {
     let ws;
-    if (targetRun) {
-      ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === targetRun.environment_id);
+    const refRun = targetRun ?? coordinator.list?.(principal, { session_id })?.at(-1);
+    if (refRun) {
+      ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === refRun.environment_id);
     } else if (ctx?.sessions && router) {
       const live = ctx.sessions.get(session_id);
-      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : (await getSessionPersistence?.()?.stat?.(session_id))?.cwd;
       const hit = cwd ? router.locate(cwd) : undefined;
       if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
     }
     if (!ws) return undefined;
     return profiles.assignedForExecution(principal, ws.host_id)?.content;
   }
+  const checkCredentialConfigured = async ref => {
+    const provider = getCredentialProvider?.();
+    if (!provider) return false;
+    try { return (await provider.describe(ref))?.configured === true; }
+    catch { return false; }
+  };
 
   return async function dispatch(method, input, signal, principal) {
     switch (method) {
@@ -160,10 +167,14 @@ export function createRpcDispatcher({
       case 'profile.create': fields(input, ['name', 'content'], ['name', 'content']); return profiles.create(principal, { name: input.name, content: input.content });
       case 'profile.update':
       case 'profile.apply': {
-        fields(input, ['profile_id', 'name', 'content'], method === 'profile.apply' ? ['name', 'content'] : ['profile_id', 'content']);
+        fields(input, ['profile_id', 'name', 'content', 'expected_digest'], method === 'profile.apply' ? ['name', 'content'] : ['profile_id', 'content']);
         const result = method === 'profile.apply'
           ? profiles.apply(principal, { name: input.name, content: input.content })
-          : profiles.update(principal, text(input.profile_id, 'profile_id'), { name: input.name, content: input.content });
+          : profiles.update(principal, text(input.profile_id, 'profile_id'), {
+              name: input.name,
+              content: input.content,
+              ...(input.expected_digest !== undefined ? { expectedDigest: input.expected_digest } : {}),
+            });
         let host_sync;
         if (result.hosts?.length > 0) host_sync = await syncHosts(result.hosts, { reconnect: true, principal });
         else { await profiles.refreshAll(); host_sync = emptyHostSyncReport(); }
@@ -206,7 +217,7 @@ export function createRpcDispatcher({
         if (method === 'credential.set') await provider.set(ref, credentialValue(input.value)); else await provider.unset(ref);
         store.audit(principal, method, ref, 'done', {});
         const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
-        const host_sync = await syncHosts(bound, { reconnect: false, principal });
+        const host_sync = await syncHosts(bound, { reconnect: true, principal });
         return { ref, configured: method === 'credential.set', ...(host_sync.all_synced ? {} : { host_sync }) };
       }
 
@@ -305,7 +316,7 @@ export function createRpcDispatcher({
         return coordinator.get(principal, text(input.run_id, 'run_id'));
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
-        return switchSessionModel(principal, input, { coordinator, store, profileForSession, sessionDefaults });
+        return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });
 
       // ---- Git & File Data Plane
       case 'git.status': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).status(signal);

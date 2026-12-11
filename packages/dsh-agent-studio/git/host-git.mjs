@@ -39,7 +39,9 @@ export class WorkspaceGit {
     const known=this.services.get(anchor);
     if(known?.key===entry.key && known.entry===entry) return known.service;
     const sandbox=entry.isolation==='docker-sandbox';
-    const service=new GitService({run:hostRunner(entry.subprocess),root:entry.root,git:entry.executables?.git ?? 'git',sandbox,protocols:sandbox?'http:https':'ssh:https'});
+    // Sandbox workspaces strictly restrict network git to http:https (via Egress Gateway);
+    // bare-host workspaces keep NETWORK_ENV (ssh:https:file) because scripts/dev/sidebar-bridge.test.mjs tests bare-host sync against a local bare remote.
+    const service=new GitService({run:hostRunner(entry.subprocess),root:entry.root,git:entry.executables?.git ?? 'git',sandbox,protocols:sandbox?'http:https':undefined});
     this.services.set(anchor,{key:entry.key,entry,service});
     return service;
   }

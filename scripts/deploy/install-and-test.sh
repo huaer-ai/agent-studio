@@ -59,8 +59,14 @@ cd "$REPO"
 # ---- Mode B: push clean git snapshot over SSH and invoke --local remotely ----
 if [ "$MODE" = "remote" ]; then
   echo "==> Pushing clean git snapshot of $(git rev-parse --short HEAD) to ${REMOTE_TARGET}:${REMOTE_DIR}"
-  ssh -o BatchMode=yes "$REMOTE_TARGET" "mkdir -p ${REMOTE_DIR}"
-  git archive --format=tar HEAD | ssh -o BatchMode=yes "$REMOTE_TARGET" "tar -xf - -C ${REMOTE_DIR}"
+  REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
+  if [ "$REMOTE_DIR" = '\$HOME/agent-studio' ]; then
+    REMOTE_DIR_EXPR='"$HOME/agent-studio"'
+  else
+    REMOTE_DIR_EXPR="$REMOTE_DIR_Q"
+  fi
+  ssh -o BatchMode=yes "$REMOTE_TARGET" "mkdir -p -- ${REMOTE_DIR_EXPR}"
+  git archive --format=tar HEAD | ssh -o BatchMode=yes "$REMOTE_TARGET" "tar -xf - -C ${REMOTE_DIR_EXPR}"
 
   remote_flags="--local --image $(printf '%q' "$SANDBOX_IMAGE")"
   [ "$INSTALL_DSH_PROFILE" -eq 1 ] && remote_flags+=" --install-dsh-profile"
@@ -69,7 +75,7 @@ if [ "$MODE" = "remote" ]; then
   [ -n "$SSH_ALIAS" ] && remote_flags+=" --ssh-alias $(printf '%q' "$SSH_ALIAS")"
 
   echo "==> Running remote deployment & verification on ${REMOTE_TARGET}"
-  exec ssh -t "$REMOTE_TARGET" "cd ${REMOTE_DIR} && bash scripts/deploy/install-and-test.sh ${remote_flags}"
+  exec ssh -t "$REMOTE_TARGET" "cd -- ${REMOTE_DIR_EXPR} && bash scripts/deploy/install-and-test.sh ${remote_flags}"
 fi
 
 # ---- Mode A: Local deployment & full verification ----
@@ -249,15 +255,16 @@ else
   else
     echo "  Skipping OpenSSH fallback fixture (sshd not installed; primary zero-SSH transport already verified in [4b])"
   fi
-  if [ "$SKIP_CI" -eq 0 ]; then
-    echo "== [6/6] Full offline & OpenSSH CI suite (scripts/ci/run-offline.sh)"
-    bash scripts/ci/run-offline.sh
-  else
-    echo "== [6/6] Skipped full CI (--skip-ci); running core daemon-rpc + step3 control-plane tests"
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-      NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
-      node --test --test-concurrency=1 scripts/dev/daemon-rpc.test.mjs scripts/dev/step3-control-plane.test.mjs
-  fi
+fi
+
+if [ "$SKIP_CI" -eq 0 ]; then
+  echo "== [6/6] Full offline & OpenSSH CI suite (scripts/ci/run-offline.sh)"
+  bash scripts/ci/run-offline.sh
+else
+  echo "== [6/6] Skipped full CI (--skip-ci); running core daemon-rpc + step3 control-plane tests"
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+    NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
+    node --test --test-concurrency=1 scripts/dev/daemon-rpc.test.mjs scripts/dev/step3-control-plane.test.mjs
 fi
 
 echo "========================================================================"

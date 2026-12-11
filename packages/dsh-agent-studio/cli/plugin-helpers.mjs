@@ -51,11 +51,16 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles }) 
   };
 }
 
-/** Enumerate protocol-compatible, routable models across profiles without letting bad/legacy profiles break the catalog (#4817254013, #4817352400). */
-export function listCatalogModelsForBackend(profiles, principal, backend) {
+/** Enumerate protocol-compatible, routable models across profiles (or scoped to a host's bound profile when hostId is set, #59). */
+export function listCatalogModelsForBackend(profiles, principal, backend, { hostId } = {}) {
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
   const items = [];
-  for (const prof of profiles.list(principal)) {
+  let sourceProfiles = profiles.list(principal);
+  if (hostId && typeof profiles.assigned === 'function') {
+    const pid = profiles.assigned(hostId);
+    sourceProfiles = pid ? sourceProfiles.filter(p => p.profile_id === pid) : [];
+  }
+  for (const prof of sourceProfiles) {
     const providers = prof.content?.model_config?.providers;
     if (!providers || typeof providers !== 'object' || Array.isArray(providers)) continue;
     for (const [route, spec] of Object.entries(providers)) {

@@ -62,8 +62,9 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(localToolExecutions, 0);
 
     const rendered = textParts.join('');
-    assert.match(rendered, /\[remote tool call: bash \(tc-42\)\]/);
-    assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\] ok/);
+    assert.match(rendered, /\[remote tool call: bash \(tc-42\) \(running\)\]/);
+    assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\]/);
+    assert.ok(!rendered.includes('rm -rf /tmp/demo'), '#24: raw tool input command must never leak into central observation text');
     assert.equal(chunks.at(-1)?.type, 'finish');
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
   });
@@ -137,9 +138,10 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
 
     assert.deepEqual(chunks.filter(c => c.type === 'tool-call-delta' || c.block?.type === 'tool-call'), []);
     const rendered = textParts.join('');
-    assert.match(rendered, /\[remote tool call: mcp_tool_call \(mcp-7\)\]/);
-    assert.match(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(failed\)\] 403 Forbidden: missing repo scope/);
+    assert.match(rendered, /\[remote tool call: mcp_tool_call \(mcp-7\) \(running\)\]/);
+    assert.match(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(failed\)\]/);
     assert.doesNotMatch(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(ok\)\]/);
+    assert.ok(!rendered.includes('403 Forbidden'), '#24: raw tool error payload must not leak into central observation text');
   });
 
   it('switchSessionModel returns fork_required instead of fake switched when switching providers on an active claude-code run', async () => {
