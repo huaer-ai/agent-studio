@@ -14,6 +14,8 @@ function isRangeTruncated(attached, reqFromSeq, wireFromSeq) {
   return typeof attached.last_seq === 'number' ? reqFromSeq < attached.last_seq : true;
 }
 
+const withRoot = (params, opts) => (typeof opts?.root === 'string' && opts.root ? { ...params, root: opts.root } : params);
+
 /**
  * Stateful JSON-RPC 2.0 client tracking per-run monotonic last_seq so reconnects
  * call agent.attach(last_seq) seamlessly without losing events (I11).
@@ -128,7 +130,6 @@ export class DaemonClient {
         err.sent = true;
         reject(err);
       }, timeoutMs);
-      timer.unref?.();
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, { resolve, reject, cleanup, method });
       const raw = JSON.stringify(frame);
@@ -164,25 +165,25 @@ export class DaemonClient {
   // ---- Zero-Node Data Plane RPCs (FS, Browse, Resources, Exec)
   fsWorkspaceRead(params, opts) { return this.call('fs.workspaceRead', params, opts); }
   fsWorkspaceList(params, opts) { return this.call('fs.workspaceList', params, opts); }
-  fsResolve(path, cwd, opts) { return this.call('fs.resolve', { path, cwd }, opts); }
-  fsStat(target, opts) { return this.call('fs.stat', { target }, opts); }
-  fsLstat(path, cwd, opts) { return this.call('fs.lstat', { path, cwd }, opts); }
-  fsReadText(target, opts) { return this.call('fs.readText', { target }, opts); }
-  fsReadBytes(target, maxBytes, opts) { return this.call('fs.readBytes', { target, maxBytes }, opts); }
-  fsReadRange(target, offset, length, opts) { return this.call('fs.readRange', { target, offset, length }, opts); }
-  fsList(target, opts) { return this.call('fs.list', { target }, opts); }
-  fsWrite(target, content, expected, opts) { return this.call('fs.write', { target, content, expected }, opts); }
+  fsResolve(path, cwd, opts) { return this.call('fs.resolve', withRoot({ path, cwd }, opts), opts); }
+  fsStat(target, opts) { return this.call('fs.stat', withRoot({ target }, opts), opts); }
+  fsLstat(path, cwd, opts) { return this.call('fs.lstat', withRoot({ path, cwd }, opts), opts); }
+  fsReadText(target, opts) { return this.call('fs.readText', withRoot({ target }, opts), opts); }
+  fsReadBytes(target, maxBytes, opts) { return this.call('fs.readBytes', withRoot({ target, maxBytes }, opts), opts); }
+  fsReadRange(target, offset, length, opts) { return this.call('fs.readRange', withRoot({ target, offset, length }, opts), opts); }
+  fsList(target, opts) { return this.call('fs.list', withRoot({ target }, opts), opts); }
+  fsWrite(target, content, expected, opts) { return this.call('fs.write', withRoot({ target, content, expected }, opts), opts); }
   fsWriteBytes(target, data_b64, overwrite = true, expectedMtimeMs, opts) {
     const ev = typeof opts?.expectedVersion === 'string' && opts.expectedVersion ? opts.expectedVersion : undefined;
     const rpcOpts = opts ? { ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}), ...(opts.signal !== undefined ? { signal: opts.signal } : {}) } : undefined;
-    return this.call('fs.writeBytes', { target, data_b64, overwrite, ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}), ...(ev ? { expectedVersion: ev } : {}) }, rpcOpts);
+    return this.call('fs.writeBytes', withRoot({ target, data_b64, overwrite, ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}), ...(ev ? { expectedVersion: ev } : {}) }, opts), rpcOpts);
   }
-  fsEdit(target, edit, expectedVersion, opts) { return this.call('fs.edit', { target, edit, expectedVersion }, opts); }
-  fsDelete(target, expectedVersion, opts) { return this.call('fs.delete', { target, expectedVersion }, opts); }
-  fsMove(params, opts) { return this.call('fs.move', params, opts); }
-  fsMkdir(path, exclusive = false, opts) { return this.call('fs.mkdir', { path, exclusive }, opts); }
-  fsRename(from, to, noClobber = false, opts) { return this.call('fs.rename', { from, to, noClobber }, opts); }
-  fsRemove(path, recursive = false, opts) { return this.call('fs.remove', { path, recursive }, opts); }
+  fsEdit(target, edit, expectedVersion, opts) { return this.call('fs.edit', withRoot({ target, edit, expectedVersion }, opts), opts); }
+  fsDelete(target, expectedVersion, opts) { return this.call('fs.delete', withRoot({ target, expectedVersion }, opts), opts); }
+  fsMove(params, opts) { return this.call('fs.move', withRoot(params, opts), opts); }
+  fsMkdir(path, exclusive = false, opts) { return this.call('fs.mkdir', withRoot({ path, exclusive }, opts), opts); }
+  fsRename(from, to, noClobber = false, opts) { return this.call('fs.rename', withRoot({ from, to, noClobber }, opts), opts); }
+  fsRemove(path, recursive = false, opts) { return this.call('fs.remove', withRoot({ path, recursive }, opts), opts); }
   fsSearch(params, opts) { return this.call('fs.search', params, opts); }
   fsUploadBegin(params, opts) { return this.call('fs.uploadBegin', params, opts); }
   fsUploadChunk(params, opts) { return this.call('fs.uploadChunk', params, opts); }

@@ -5,6 +5,7 @@ import { StudioError, requireThat } from '../store.mjs';
 export const LIMITS = Object.freeze({ output: 1 << 20, diff: 512 * 1024, log: 200, paths: 500, message: 10000 });
 export const BASE_CONFIG = [
   '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'core.editor=:',
+  '-c', 'core.alternateRefsCommand=', '-c', 'commit.gpgSign=false', '-c', 'protocol.ext.allow=never',
   '-c', 'credential.helper=', '-c', 'advice.detachedHead=false', '-c', 'color.ui=false',
   '-c', 'gpg.program=false', '-c', 'gpg.openpgp.program=false', '-c', 'gpg.x509.program=false',
   '-c', 'gpg.ssh.program=false', '-c', 'log.showSignature=false',
@@ -16,7 +17,17 @@ const LFS_FILTERS = new Set([
 ]);
 export const GUARD_TTL_MS = 1000;
 export const IDENTITY_UNKNOWN = /author identity unknown|empty ident name|unable to auto-detect email address|please tell me who you are/i;
-export const BASE_ENV = { LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GIT_LITERAL_PATHSPECS: '1', GIT_PAGER: 'cat', GIT_EDITOR: ':', GIT_ASKPASS: 'true' };
+export const BASE_ENV = {
+  LC_ALL: 'C',
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_LITERAL_PATHSPECS: '1',
+  GIT_PAGER: 'cat',
+  GIT_EDITOR: ':',
+  GIT_ASKPASS: '/bin/false',
+  GIT_SSH_COMMAND: '/bin/false',
+  GIT_PROXY_COMMAND: '/bin/false',
+  GIT_ALLOW_PROTOCOL: '',
+};
 export const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 export const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 export const SHORT_OID = /^[0-9a-f]{7,64}$/;
@@ -144,6 +155,7 @@ export function parseConfigList(text) {
   return entries;
 }
 
+const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$/;
 const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$/;
 
 export function unsafeConfigKeys(entries, { network = false } = {}) {
@@ -151,7 +163,7 @@ export function unsafeConfigKeys(entries, { network = false } = {}) {
   for (const { scope, key, value } of entries) {
     if (scope !== 'local' && scope !== 'worktree') continue;
     if (/^filter\..+\.(?:clean|smudge|process)$/.test(key)) { if (!LFS_FILTERS.has(value.trim())) bad.push(key); }
-    else if (/^include\.path$|^includeif\..+\.path$|^core\.worktree$|^merge\..+\.driver$/.test(key)) bad.push(key);
+    else if (ALWAYS_UNSAFE_KEYS.test(key)) bad.push(key);
     else if (network && NETWORK_KEYS.test(key)) bad.push(key);
   }
   return [...new Set(bad)];
@@ -188,7 +200,16 @@ export function gatewayGitConfig(hosts, { gatewayBase = 'http://127.0.0.1:18080/
   for (const raw of hosts) {
     const host = typeof raw === 'string' ? raw : raw?.host;
     requireThat(typeof host === 'string' && REMOTE_HOST.test(host), 'invalid-credentials', 'a git gateway host must look like github.com');
-    config.push('-c', `url.${gatewayBase}/${host.toLowerCase()}/.insteadOf=${scheme}://${host}/`);
+    const lower = host.toLowerCase();
+    const prefix = `url.${gatewayBase}/${lower}/.insteadOf=`;
+    config.push('-c', `${prefix}${scheme}://${host}/`);
+    config.push('-c', `${prefix}${scheme}://git@${host}/`);
+    config.push('-c', `${prefix}${scheme}://x-access-token@${host}/`);
+    config.push('-c', `${prefix}${scheme}://oauth2@${host}/`);
+    if (scheme === 'https') {
+      config.push('-c', `${prefix}git@${host}:`);
+      config.push('-c', `${prefix}ssh://git@${host}/`);
+    }
   }
   return { config, env: {}, secrets: [] };
 }

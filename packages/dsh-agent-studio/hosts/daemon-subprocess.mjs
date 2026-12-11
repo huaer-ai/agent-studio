@@ -1,9 +1,15 @@
 // Zero-SSH, zero-Node SubprocessRuntime & Linux PTY handle backed by Go Host Daemon exec.* RPCs.
 import { randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { StudioError } from '../store.mjs';
 import { translateContainerCwd } from './daemon-paths.mjs';
 
+/**
+ * Head-preserving bounded output collector (#54): retains bytes [0..maxBytes) matching SSH CollectedStream
+ * so structured Git headers (# branch.head, diff --git, OID records) stay intact when output exceeds maxBytes,
+ * and decodes UTF-8 across chunk boundaries with StringDecoder.
+ */
 class BoundedCollector {
   constructor(maxBytes) {
     this.maxBytes = Math.max(0, Number(maxBytes) || 0);
@@ -18,25 +24,31 @@ class BoundedCollector {
       if (buf.length > 0) this.lossy = true;
       return;
     }
+    const remaining = this.maxBytes - this.stored;
+    if (remaining <= 0) {
+      if (buf.length > 0) this.lossy = true;
+      return;
+    }
+    if (buf.length > remaining) {
+      this.chunks.push(buf.subarray(0, remaining));
+      this.stored += remaining;
+      this.lossy = true;
+      return;
+    }
     this.chunks.push(buf);
     this.stored += buf.length;
-    if (this.stored > this.maxBytes) {
-      this.lossy = true;
-      const full = Buffer.concat(this.chunks);
-      const tail = full.subarray(full.length - this.maxBytes);
-      this.chunks = [tail];
-      this.stored = tail.length;
-    }
   }
   readFrom(offset = 0) {
-    const base = this.total - this.stored;
-    const start = Math.max(0, offset - base);
+    const start = Math.max(0, offset);
     const full = this.chunks.length === 0 ? Buffer.alloc(0) : (this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks));
     const slice = start >= full.length ? Buffer.alloc(0) : full.subarray(start);
+    const dec = new StringDecoder('utf8');
+    // Trim incomplete trailing UTF-8 sequence when truncated mid-character so callers never see stray U+FFFD at cut boundary.
+    const text = this.lossy ? dec.write(slice) : (dec.write(slice) + dec.end());
     return {
-      text: slice.toString('utf8'),
-      nextOffset: this.total,
-      lossy: this.lossy || offset < base,
+      text,
+      nextOffset: this.stored,
+      lossy: this.lossy || offset > this.stored,
     };
   }
 }

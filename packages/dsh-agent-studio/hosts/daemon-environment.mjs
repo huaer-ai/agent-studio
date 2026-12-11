@@ -32,6 +32,9 @@ class DaemonFileSystem {
   #mapSandboxPath(raw) {
     return mapSandboxPath(this.hostRoot, raw);
   }
+  #rootOpt() {
+    return this.sandboxMode === 'workspace-write' && this.hostRoot ? { root: this.hostRoot } : {};
+  }
   #assertConfined(resolvedPath, signal) {
     if (this.sandboxMode !== 'workspace-write' || !this.hostRoot) return;
     const rel = posix.relative(this.hostRoot, posix.normalize(String(resolvedPath)));
@@ -56,13 +59,13 @@ class DaemonFileSystem {
     const defaultCwd = this.sandboxMode === 'workspace-write' && this.hostRoot ? '/workspace' : (this.hostRoot ?? '/');
     const mappedPath = this.#mapSandboxPath(path);
     const mappedCwd = this.#mapSandboxPath(opts?.cwd ?? defaultCwd);
-    const target = await this.#call(() => this.daemon.fsResolve(mappedPath, mappedCwd, { signal: opts?.signal }), opts?.signal);
+    const target = await this.#call(() => this.daemon.fsResolve(mappedPath, mappedCwd, { ...this.#rootOpt(), signal: opts?.signal }), opts?.signal);
     this.#assertConfined(target.targetKey, opts?.signal);
     return target;
   }
   async stat(target, signal) {
     this.#assertConfined(target?.targetKey ?? '', signal);
-    const res = await this.#call(() => this.daemon.fsStat(target, { signal }), signal);
+    const res = await this.#call(() => this.daemon.fsStat(target, { ...this.#rootOpt(), signal }), signal);
     return res?.info ?? undefined;
   }
   async lstat(path, opts, signal) {
@@ -74,11 +77,12 @@ class DaemonFileSystem {
       const candidate = posix.isAbsolute(mappedPath) ? posix.normalize(mappedPath) : posix.resolve(mappedCwd, mappedPath);
       this.#assertConfined(candidate, sig);
     }
-    const res = await this.#call(() => this.daemon.fsLstat(mappedPath, mappedCwd, { signal: sig }), sig);
+    const res = await this.#call(() => this.daemon.fsLstat(mappedPath, mappedCwd, { ...this.#rootOpt(), signal: sig }), sig);
     return res?.info ?? undefined;
   }
   async readText(target, signal) {
-    const res = await this.#call(() => this.daemon.fsReadText(target, { signal }), signal);
+    this.#assertConfined(target?.targetKey ?? '', signal);
+    const res = await this.#call(() => this.daemon.fsReadText(target, { ...this.#rootOpt(), signal }), signal);
     return res.text;
   }
   async streamText(target, signal) {
@@ -88,23 +92,28 @@ class DaemonFileSystem {
     })();
   }
   async readBytes(target, signal, maxBytes) {
-    const res = await this.#call(() => this.daemon.fsReadBytes(target, maxBytes ?? 10 * 1024 * 1024, { signal }), signal);
+    this.#assertConfined(target?.targetKey ?? '', signal);
+    const res = await this.#call(() => this.daemon.fsReadBytes(target, maxBytes ?? 10 * 1024 * 1024, { ...this.#rootOpt(), signal }), signal);
     return Buffer.from(res.data_b64, 'base64');
   }
   async readByteRange(target, range, signal) {
-    const res = await this.#call(() => this.daemon.fsReadRange(target, range.offset, range.length, { signal }), signal);
+    this.#assertConfined(target?.targetKey ?? '', signal);
+    const res = await this.#call(() => this.daemon.fsReadRange(target, range.offset, range.length, { ...this.#rootOpt(), signal }), signal);
     return Buffer.from(res.data_b64, 'base64');
   }
   async listDir(target, signal) {
-    const res = await this.#call(() => this.daemon.fsList(target, { signal }), signal);
+    this.#assertConfined(target?.targetKey ?? '', signal);
+    const res = await this.#call(() => this.daemon.fsList(target, { ...this.#rootOpt(), signal }), signal);
     return res.entries ?? [];
   }
   writeText(target, content, expected, signal) {
-    return this.#call(() => this.daemon.fsWrite(target, content, expected ?? null, { signal }), signal);
+    this.#assertConfined(target?.targetKey ?? '', signal);
+    return this.#call(() => this.daemon.fsWrite(target, content, expected ?? null, { ...this.#rootOpt(), signal }), signal);
   }
   editText(target, edit, expected, signal) {
+    this.#assertConfined(target?.targetKey ?? '', signal);
     const ver = typeof expected === 'string' ? expected : (expected?.version ?? '');
-    return this.#call(() => this.daemon.fsEdit(target, edit, ver, { signal }), signal);
+    return this.#call(() => this.daemon.fsEdit(target, edit, ver, { ...this.#rootOpt(), signal }), signal);
   }
   async patchText(target, hunks, expected, signal) {
     const info = await this.stat(target, signal);
@@ -121,10 +130,13 @@ class DaemonFileSystem {
     return { version: wr.version, before, after: patched.after };
   }
   deleteFile(target, expected, signal) {
+    this.#assertConfined(target?.targetKey ?? '', signal);
     const ver = typeof expected === 'string' ? expected : (expected?.version ?? '');
-    return this.#call(() => this.daemon.fsDelete(target, ver, { signal }), signal);
+    return this.#call(() => this.daemon.fsDelete(target, ver, { ...this.#rootOpt(), signal }), signal);
   }
   async moveFile(source, destination, options = {}, signal) {
+    this.#assertConfined(source?.targetKey ?? '', signal);
+    this.#assertConfined(destination?.targetKey ?? '', signal);
     if (source.targetKey === destination.targetKey) {
       throw makeFsError(new Error(`cannot move "${source.displayPath}" to itself`), signal, 'FS_SAME_TARGET');
     }
@@ -148,7 +160,7 @@ class DaemonFileSystem {
       destination,
       expectedSourceVersion: srcVer,
       expectedDestination: options?.expectedDestination ?? null,
-    }, { signal }), signal);
+    }, { ...this.#rootOpt(), signal }), signal);
   }
 }
 

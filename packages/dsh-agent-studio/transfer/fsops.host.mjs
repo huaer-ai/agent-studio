@@ -70,9 +70,31 @@ function file(relative) {
   return {...found,real,info:statSync(real)};
 }
 const joined=(dir,name)=>dir===''?name:`${dir}/${name}`;
-function versionOf(path) {
+const MAX_VERSION_HASH_BYTES=16n*1024n*1024n;
+function versionOf(path,knownBytes) {
   const st=statSync(path,{bigint:true});
-  return `${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  const base=`${st.dev}:${st.ino}:${st.mtimeNs}:${st.size}`;
+  if(!st.isFile() || st.size>MAX_VERSION_HASH_BYTES) return base;
+  if(Buffer.isBuffer(knownBytes)) {
+    return `${base}:${createHash('sha256').update(knownBytes).digest('hex').slice(0,16)}`;
+  }
+  let fd;
+  try {
+    fd=openSync(path,constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const fst=fstatSync(fd,{bigint:true});
+    if(!fst.isFile() || fst.size>MAX_VERSION_HASH_BYTES) return base;
+    const h=createHash('sha256');
+    const buf=Buffer.alloc(65536);
+    let pos=0;
+    while(true) {
+      const n=readSync(fd,buf,0,buf.length,pos);
+      if(n<=0) break;
+      h.update(buf.subarray(0,n));
+      pos+=n;
+    }
+    return `${base}:${h.digest('hex').slice(0,16)}`;
+  } catch(err) { void err; return base; }
+  finally { if(fd!==undefined) try { closeSync(fd); } catch(err) { void err; } }
 }
 
 const envMs=(name,fallback)=>{const n=Number(process.env[name]);return Number.isFinite(n) && n>0?n:fallback;};
@@ -218,7 +240,7 @@ function resolveWriteTarget(found) {
 function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
   if(spec.expectedVersion!==undefined && spec.expectedVersion!==null && spec.expectedVersion!=='') {
     if(typeof spec.expectedVersion!=='string') refuse('bad-request','expectedVersion must be a string');
-    const currentVersion=prevStatBig===undefined?undefined:`${prevStatBig.dev}:${prevStatBig.ino}:${prevStatBig.mtimeNs}:${prevStatBig.size}`;
+    const currentVersion=prevStatBig===undefined?undefined:versionOf(target);
     if(currentVersion===undefined || currentVersion!==spec.expectedVersion) refuse('fs-conflict','the file changed on the host since it was opened');
   }
   if(spec.expectedMtimeMs!==undefined && spec.expectedMtimeMs!==null) {
@@ -254,7 +276,7 @@ function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
     const bumpedMs=Number(prevStatBig.mtimeNs/1000000n)+1;
     try {utimesSync(target,new Date(bumpedMs),new Date(bumpedMs));nextBig=statSync(target,{bigint:true});} catch(err) {void err;}
   }
-  return {mtimeMs:statSync(target).mtimeMs,version:`${nextBig.dev}:${nextBig.ino}:${nextBig.mtimeNs}:${nextBig.size}`,size:bytes.length};
+  return {mtimeMs:statSync(target).mtimeMs,version:versionOf(target,bytes),size:bytes.length};
 }
 
 function readBytes(real,offset,length) {

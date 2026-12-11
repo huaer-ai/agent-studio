@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -141,7 +142,7 @@ func Stat(target Target) (*Info, error) {
 	if err != nil {
 		return nil, mapOS(err)
 	}
-	return infoOf(fi, true), nil
+	return infoOfPath(target.TargetKey, fi, true), nil
 }
 
 func Lstat(path, cwd string) (*Info, error) {
@@ -153,14 +154,15 @@ func Lstat(path, cwd string) (*Info, error) {
 	if !filepath.IsAbs(full) {
 		full = filepath.Join(base, full)
 	}
-	fi, err := os.Lstat(filepath.Clean(full))
+	clean := filepath.Clean(full)
+	fi, err := os.Lstat(clean)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, mapOS(err)
 	}
-	return infoOf(fi, false), nil
+	return infoOfPath(clean, fi, false), nil
 }
 
 func ReadText(target Target) (string, error) {
@@ -171,11 +173,21 @@ func ReadBytes(target Target, maxBytes int64) (string, error) {
 	if maxBytes <= 0 || maxBytes > MaxReadBytes {
 		maxBytes = MaxReadBytes
 	}
-	f, err := os.Open(target.TargetKey)
+	f, err := os.OpenFile(target.TargetKey, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", mapOS(err)
 	}
 	defer func() { _ = f.Close() }()
+	fi, serr := f.Stat()
+	if serr != nil {
+		return "", mapOS(serr)
+	}
+	if fi.IsDir() {
+		return "", fsErr("FS_IS_DIRECTORY", "target is a directory")
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fsErr("not-a-file", "expected a regular file")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return "", mapOS(err)
@@ -190,11 +202,21 @@ func ReadRange(target Target, offset, length int64) (string, error) {
 	if offset < 0 || length < 0 || length > MaxReadBytes {
 		return "", fsErr("FS_INVALID_ARGUMENT", "invalid byte range")
 	}
-	f, err := os.Open(target.TargetKey)
+	f, err := os.OpenFile(target.TargetKey, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", mapOS(err)
 	}
 	defer func() { _ = f.Close() }()
+	fi, serr := f.Stat()
+	if serr != nil {
+		return "", mapOS(serr)
+	}
+	if fi.IsDir() {
+		return "", fsErr("FS_IS_DIRECTORY", "target is a directory")
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fsErr("not-a-file", "expected a regular file")
+	}
 	buf := make([]byte, length)
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -265,7 +287,7 @@ func writeTextLocked(writePath string, content string, expected *WriteIntent) (W
 			if expected.Kind == "createIfAbsent" {
 				return WriteResult{}, fsErr("FS_ALREADY_EXISTS", "file already exists")
 			}
-			if expected.Kind == "replaceIfVersion" && versionOf(fi) != expected.Version {
+			if expected.Kind == "replaceIfVersion" && versionOfPath(writePath, fi) != expected.Version {
 				return WriteResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 			}
 		}
@@ -277,7 +299,8 @@ func writeTextLocked(writePath string, content string, expected *WriteIntent) (W
 	} else if expected != nil && expected.Kind == "replaceIfVersion" {
 		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
 	}
-	nextFi, err := atomicWriteFile(writePath, []byte(content), perm, prevMod)
+	rawBytes := []byte(content)
+	nextFi, err := atomicWriteFile(writePath, rawBytes, perm, prevMod)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -285,7 +308,7 @@ func writeTextLocked(writePath string, content string, expected *WriteIntent) (W
 	if existed {
 		op = "update"
 	}
-	return WriteResult{Operation: op, Version: versionOf(nextFi), Before: before, After: content}, nil
+	return WriteResult{Operation: op, Version: versionOfBytes(nextFi, rawBytes), Before: before, After: content}, nil
 }
 
 // WriteBytesBase64 writes raw bytes atomically under the shared cross-process write lock with full
@@ -305,6 +328,14 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 		return nil, lockErr
 	}
 	defer unlock()
+	// #46: When overwrite==false (createFile), check Lstat first so a dangling symlink is never followed.
+	if !overwrite {
+		if _, lerr := os.Lstat(writePath); lerr == nil {
+			return nil, fsErr("FS_ALREADY_EXISTS", "file already exists")
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, mapOS(lerr)
+		}
+	}
 	perm := defaultNewFileMode()
 	var prevMod time.Time
 	fi, statErr := os.Stat(writePath)
@@ -323,7 +354,7 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 		prevMod = fi.ModTime()
 	}
 	if expectedVersion != "" {
-		if !existed || versionOf(fi) != expectedVersion {
+		if !existed || versionOfPath(writePath, fi) != expectedVersion {
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
@@ -336,7 +367,7 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 	if err != nil {
 		return nil, err
 	}
-	return infoOf(nextFi, true), nil
+	return infoOfWithVersion(nextFi, true, versionOfBytes(nextFi, raw)), nil
 }
 
 func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult, error) {
@@ -349,7 +380,7 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 	if err != nil {
 		return EditResult{}, mapOS(err)
 	}
-	if expectedVersion != "" && versionOf(fi) != expectedVersion {
+	if expectedVersion != "" && versionOfPath(writePath, fi) != expectedVersion {
 		return EditResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 	}
 	before, err := readBoundedText(writePath, MaxTextBytes)
@@ -371,11 +402,12 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 	if int64(len(after)) > MaxTextBytes {
 		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
 	}
-	nextFi, err := atomicWriteFile(writePath, []byte(after), fi.Mode().Perm(), fi.ModTime())
+	afterBytes := []byte(after)
+	nextFi, err := atomicWriteFile(writePath, afterBytes, fi.Mode().Perm(), fi.ModTime())
 	if err != nil {
 		return EditResult{}, err
 	}
-	return EditResult{Version: versionOf(nextFi), Before: before, After: after}, nil
+	return EditResult{Version: versionOfBytes(nextFi, afterBytes), Before: before, After: after}, nil
 }
 
 func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
@@ -388,7 +420,7 @@ func DeleteFile(target Target, expectedVersion string) (DeleteResult, error) {
 	if err != nil {
 		return DeleteResult{}, mapOS(err)
 	}
-	if expectedVersion != "" && versionOf(fi) != expectedVersion {
+	if expectedVersion != "" && versionOfPath(target.TargetKey, fi) != expectedVersion {
 		return DeleteResult{}, fsErr("FS_CONFLICT", "file changed since last read")
 	}
 	var before *string
