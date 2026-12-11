@@ -261,13 +261,16 @@ export class WorkspaceProvider {
     }));
   }
 
-  /** Immediately reconnect any suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a: restarts stopped containers on host reboot). */
+  /** Immediately reconnect any suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a: restarts stopped containers on host reboot; #37/#60: recovers host-identity-changed once verified original host returns). */
   async reconnectSuspendedOnHost(host_id) {
+    const hostRow = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(host_id);
+    const identityVerified = hostRow?.state === HostState.ready && hostRow.error_code !== 'host-identity-changed';
     const rows = this.store.db.prepare('SELECT workspace_id FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
     await Promise.allSettled(rows.map(async row => {
       const cur = this.state.get(row.workspace_id);
       if (cur?.state === ChannelState.connected) return;
-      if (cur?.code && cur.code !== 'container-stopped' && PERMANENT_RETRY_STOP.has(cur.code)) return;
+      const recoverableIdentity = identityVerified && cur?.code === 'host-identity-changed';
+      if (cur?.code && cur.code !== 'container-stopped' && !recoverableIdentity && PERMANENT_RETRY_STOP.has(cur.code)) return;
       await this.connect(row.workspace_id, { startStopped: true }).catch(() => this.schedule(row.workspace_id));
     }));
   }

@@ -322,18 +322,19 @@ func isDockerNotFoundError(stderr string) bool {
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
 // Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
 func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
-	if strings.TrimSpace(containerID) == "" {
-		return proto.SandboxInspectResult{}, errors.New("container_id required")
+	id, err := validateContainerID(containerID)
+	if err != nil {
+		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
 			return proto.SandboxInspectResult{
 				Exists:      false,
 				Running:     false,
 				Status:      "missing",
-				ContainerID: containerID,
+				ContainerID: id,
 			}, nil
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -348,7 +349,7 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 		Exists:      true,
 		Running:     running,
 		Status:      status,
-		ContainerID: containerID,
+		ContainerID: id,
 	}, nil
 }
 
@@ -432,13 +433,14 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 
 // Remove stops and deletes a sandbox container and reclaims its host <stateRoot>/sandboxes/<env_id> dir (#58).
 func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (proto.SandboxRemoveResult, error) {
-	if strings.TrimSpace(containerID) == "" {
-		return proto.SandboxRemoveResult{}, errors.New("container_id required")
+	id, err := validateContainerID(containerID)
+	if err != nil {
+		return proto.SandboxRemoveResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
 	var envID string
 	if m.stateRoot != "" {
-		if labelOut, _, lerr := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.env_id"}}`, containerID)...); lerr == nil {
+		if labelOut, _, lerr := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.env_id"}}`, "--", id)...); lerr == nil {
 			envID = strings.TrimSpace(labelOut)
 		}
 	}
@@ -446,7 +448,7 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 	if force {
 		args = append(args, "-f")
 	}
-	args = append(args, containerID)
+	args = append(args, "--", id)
 	_, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
 	if err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -458,5 +460,5 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 			_ = os.RemoveAll(target)
 		}
 	}
-	return proto.SandboxRemoveResult{ContainerID: containerID, Removed: true}, nil
+	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
 }

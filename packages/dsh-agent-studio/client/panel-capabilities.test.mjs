@@ -24,11 +24,13 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   dsh = await startDsh({root, sdk, modules});
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const ctx = await browser.newContext({locale:'en-US'});
+  const ctx = await browser.newContext({locale:'en-US', viewport:{width:1280, height:800}});
   await ctx.addCookies(dsh.cookie.split('; ').map(pair => {
     const i = pair.indexOf('='); return {name:pair.slice(0,i), value:pair.slice(i+1), url:dsh.origin};
   }));
   const page = await ctx.newPage();
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
   await page.addInitScript(() => {
     Object.defineProperty(crypto, 'randomUUID', {value:undefined});
     Object.defineProperty(navigator, 'clipboard', {configurable:true, value:undefined});
@@ -46,9 +48,11 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   });
   await page.goto(dsh.origin, { waitUntil: 'networkidle' });
   const ui = id => page.getByTestId(id);
-  const continueBtn = page.getByRole('button', { name: 'Continue', exact: true });
-  if (await continueBtn.isVisible()) await continueBtn.click();
-  await page.getByRole('button', { name: 'Hosts', exact: true }).click();
+  // dsh mounts a one-time preview notice asynchronously; auto-wait to dismiss it so its backdrop mask never intercepts clicks (#28).
+  await page.getByRole('button', { name: 'Continue' }).click({ timeout: 15000 }).catch(err => {
+    if (err?.name !== 'TimeoutError') throw err;
+  });
+  await page.getByRole('button', { name: 'Hosts', exact: true }).click({ timeout: 15000 });
   await ui('summary').waitFor();
   assert.match(await ui('summary').innerText(), /0 of 1 hosts ready/);
   await ui('steps-hosts').waitFor(); await ui('summary-attention').click();
@@ -70,4 +74,5 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   await page.evaluate(() => Object.defineProperty(navigator,'clipboard',{value:{writeText:async () => { throw new DOMException('Denied','NotAllowedError'); }}}));
   await ui('bootstrap-copy').click(); await ui('bootstrap-copy-hint').waitFor();
   assert.equal(await ui('bootstrap-copy').innerText(), 'Copy command');
+  assert.deepEqual(pageErrors, [], `unexpected browser pageerror: ${pageErrors.join('; ')}`);
 });

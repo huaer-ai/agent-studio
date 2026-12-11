@@ -12,6 +12,7 @@ import { DaemonSubprocess } from '../hosts/daemon-subprocess.mjs';
 import { DaemonHub } from '../hosts/daemon-hub.mjs';
 import { renderBootstrapScript } from '../hosts/bootstrap-script.mjs';
 import { createRpcDispatcher } from '../cli/rpc-dispatch.mjs';
+import { listCatalogModelsForBackend } from '../cli/plugin-helpers.mjs';
 import { createServer as createMcpServer } from '../cli/mcp-server.mjs';
 import { createHostsTab } from '../client/hosts-tab.mjs';
 import { dictionary } from '../client/i18n.mjs';
@@ -156,6 +157,47 @@ describe('PR #73 Review Round-2 Fixes (B1, B2, B3, B4, N-a, N-d, #74, #75)', () 
     assert.equal(row.state, HostState.ready, 'hub must NEVER mutate hosts.state (K4)');
     assert.equal(row.generation, 2);
     assert.equal(row.error_code, 'host-identity-changed');
+
+    // 3. Round-2 Blocker 2 (#37/#60): legitimate original host (idA) reconnects -> clears ONLY host-identity-changed
+    // (still never mutating hosts.state) so Profile sync & WorkspaceProvider.reconnectSuspendedOnHost recover cleanly!
+    const anchor = join(dir, 'anchors', 'ws-k4', 'proj');
+    const at = now();
+    store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,anchor_path,generation,state,tombstone,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,0,?,?)`).run('ws-k4', store.principal, 'proj', 'host-k4', EnvironmentKind.host, '/srv/proj', anchor, 3, 'ready', at, at);
+    const router = new SessionRouter();
+    let opened = 0;
+    const wp = new WorkspaceProvider({
+      store,
+      router,
+      anchorsRoot: join(dir, 'anchors'),
+      registry: { create: async () => ({ id: 'dsh-k4' }), delete: async () => {} },
+      hosts: {
+        environments: new Map(),
+        onEvent: () => () => {},
+        openEnvironment: async () => {
+          opened += 1;
+          return {
+            key: 'ws:ws-k4', generation: 2,
+            fs: { resolve: async () => '/srv/proj', stat: async () => ({ type: 'directory' }) },
+            subprocess: {}, sandbox: {}, sandboxPolicy: {},
+            lost: new Promise(() => {}), close: async () => {},
+          };
+        },
+      },
+    });
+    wp.setConnection('ws-k4', ChannelState.suspended, 'host-identity-changed');
+    router.suspendWorkspace(anchor, 'host-identity-changed');
+
+    const recoveredSock = await dial(idA);
+    await new Promise(r => setTimeout(r, 30));
+    row = store.db.prepare('SELECT state, generation, error_code FROM hosts WHERE host_id=?').get('host-k4');
+    assert.equal(row.state, HostState.ready, 'hub must NEVER mutate hosts.state (K4)');
+    assert.equal(row.error_code, null, 'verified original host reconnect must clear host-identity-changed');
+    await wp.reconnectSuspendedOnHost('host-k4');
+    assert.equal(opened, 1, 'reconnectSuspendedOnHost must recover workspace once original host is verified online');
+    assert.equal(wp.get(store.principal, 'ws-k4').connection.state, ChannelState.connected);
+    recoveredSock.destroy();
+    await wp.dispose();
 
     const hubSrc = readFileSync(new URL('../hosts/daemon-hub.mjs', import.meta.url), 'utf8');
     assert.equal(/UPDATE\s+hosts\s+SET[^;]*\bstate\s*=/i.test(hubSrc), false, 'daemon-hub.mjs must NEVER write hosts.state (K4)');
@@ -383,5 +425,19 @@ describe('PR #73 Review Round-2 Fixes (B1, B2, B3, B4, N-a, N-d, #74, #75)', () 
     const okApprove = await orchApprove.handle({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'agent_control', arguments: { op_id: 'op4', run_id: 'r1', command: 'approve', approval_id: 'a1', decision: 'allow', confirm: true } } });
     assert.equal(okApprove.result.isError, false);
     assert.equal('confirm' in calls.at(-1)[1], false);
+  });
+
+  it('N1 (#59): listCatalogModelsForBackend scopes to active hostIds when supplied', () => {
+    const fakeProfiles = {
+      list: () => [
+        { profile_id: 'p-active', content: { model_config: { providers: { anthropic: { api: 'anthropic-messages', models: ['claude-sonnet-4'] } } } } },
+        { profile_id: 'p-unbound', content: { model_config: { providers: { ghost: { api: 'anthropic-messages', models: ['ghost-model'] } } } } },
+      ],
+      assigned: hostId => (hostId === 'host-1' ? 'p-active' : null),
+    };
+    const activeOnly = listCatalogModelsForBackend(fakeProfiles, 'owner', 'claude-code', { hostIds: ['host-1', 'host-2'] });
+    assert.deepEqual(activeOnly.map(m => m.id), ['anthropic/claude-sonnet-4']);
+    const noneBound = listCatalogModelsForBackend(fakeProfiles, 'owner', 'claude-code', { hostIds: ['host-2'] });
+    assert.deepEqual(noneBound, []);
   });
 });

@@ -126,6 +126,21 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 		releaseEntry()
 		return 0, nil, err
 	}
+	m.mu.Lock()
+	killedEarly := entry.killPending
+	m.mu.Unlock()
+	if killedEarly {
+		_ = slave.Close()
+		_ = master.Close()
+		releaseEntry()
+		entry.exited.Store(true)
+		entry.reaped.Store(true)
+		sig := "SIGTERM"
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
+		}
+		return 0, nil, errors.New("exec-killed-before-start")
+	}
 	cmd.Stdin = slave
 	cmd.Stdout = slave
 	cmd.Stderr = slave

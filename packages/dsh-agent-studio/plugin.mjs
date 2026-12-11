@@ -194,7 +194,13 @@ export async function apply(ctx, config = {}) {
       coordinator,
       principal: store.principal,
       sessionDefaults,
-      modelsForBackend: backend => listCatalogModelsForBackend(profiles, store.principal, backend),
+      // Upstream dsh-llm LlmAdapter.listModels(provider) takes no session/host context; scope catalog to profiles bound to non-removed hosts (#59).
+      modelsForBackend: backend => listCatalogModelsForBackend(
+        profiles,
+        store.principal,
+        backend,
+        { hostIds: hosts.list(store.principal).map(h => h.host_id) },
+      ),
       resolveSessionEnv: async sessionId => {
         const live = ctx.sessions.get(sessionId);
         let cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;

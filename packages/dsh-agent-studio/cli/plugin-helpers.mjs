@@ -51,14 +51,17 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles }) 
   };
 }
 
-/** Enumerate protocol-compatible, routable models across profiles (or scoped to a host's bound profile when hostId is set, #59). */
-export function listCatalogModelsForBackend(profiles, principal, backend, { hostId } = {}) {
+/** Enumerate protocol-compatible, routable models across profiles (scoped to hostId or active hostIds when supplied, #59). */
+export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds } = {}) {
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
   const items = [];
   let sourceProfiles = profiles.list(principal);
   if (hostId && typeof profiles.assigned === 'function') {
     const pid = profiles.assigned(hostId);
     sourceProfiles = pid ? sourceProfiles.filter(p => p.profile_id === pid) : [];
+  } else if (Array.isArray(hostIds) && typeof profiles.assigned === 'function') {
+    const boundIds = new Set(hostIds.map(id => profiles.assigned(id)).filter(Boolean));
+    sourceProfiles = sourceProfiles.filter(p => boundIds.has(p.profile_id));
   }
   for (const prof of sourceProfiles) {
     const providers = prof.content?.model_config?.providers;
