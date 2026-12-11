@@ -174,6 +174,9 @@ function validateStudioSnapshotSchema(db,version) {
   if(!Number.isInteger(version) || version<MIN_STUDIO_SCHEMA_VERSION) {
     fail('backup-corrupt',`the snapshot is not an Agent Studio database (schema version ${version})`);
   }
+  if(version>CURRENT_SCHEMA_VERSION) {
+    fail('newer-database',`this database has schema ${version}; this version understands up to ${CURRENT_SCHEMA_VERSION}`);
+  }
   const present=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
   const required=['schema_migrations','deployment','audit_events'];
   if(version>=11) required.push('hosts');
@@ -268,6 +271,16 @@ export function backupState({state,out,clock=()=>new Date()}) {
     fail('backup-failed',`could not snapshot the database: ${error.message}`);
   } finally {source.close();}
   chmodSync(target,0o600);
+  // I9 (#56): reject databases from a newer schema version BEFORE running any write/migration on the snapshot.
+  const preCheck=open(target,{readOnly:true});
+  let preVersion;
+  try { preVersion=preCheck.prepare('PRAGMA user_version').get().user_version; }
+  catch(error) { preCheck.close(); rmSync(out,{recursive:true,force:true}); fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`); }
+  preCheck.close();
+  if(Number.isInteger(preVersion) && preVersion>CURRENT_SCHEMA_VERSION) {
+    rmSync(out,{recursive:true,force:true});
+    fail('newer-database',`this database has schema ${preVersion}; this version understands up to ${CURRENT_SCHEMA_VERSION}`);
+  }
   const snapRw=open(target);
   let migrateErr=null;
   try {
@@ -322,7 +335,8 @@ function probeStoreOpenable(snapshot) {
     const incompatible_profiles=validateProfileContents(probe.db,CURRENT_SCHEMA_VERSION,migratedTables,'the migrated snapshot');
     const rows=counts(probe.db);
     const workspaces=probe.db.prepare("SELECT anchor_path FROM workspaces WHERE state='ready'").all().map(row=>row.anchor_path);
-    return {rows,workspaces,incompatible_profiles};
+    const allWorkspaces=probe.db.prepare('SELECT anchor_path FROM workspaces').all().map(row=>row.anchor_path);
+    return {rows,workspaces,allWorkspaces,incompatible_profiles};
   } catch(error) {
     if(error instanceof StateError) throw error;
     const err=new StateError('backup-corrupt',`the snapshot cannot be opened or migrated: ${error.message}`);
@@ -366,8 +380,8 @@ export function verifyBackup(from) {
     checkForeignKeys(db);
     validateReverseHostTokens(db,tokenMap);
   } finally {db.close();}
-  const {rows,workspaces,incompatible_profiles}=probeStoreOpenable(snapshot);
-  return {manifest,rows,workspaces,incompatible_profiles};
+  const {rows,workspaces,allWorkspaces,incompatible_profiles}=probeStoreOpenable(snapshot);
+  return {manifest,rows,workspaces,allWorkspaces,incompatible_profiles};
 }
 
 /**
@@ -379,10 +393,10 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   state=resolve(state);
   const pid=running(state);
   if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
-  const {manifest,workspaces,incompatible_profiles}=verifyBackup(from);
-  // Workspaces are recorded with absolute anchor paths that dsh's own registry repeats: the state must come back where it was.
+  const {manifest,workspaces,allWorkspaces,incompatible_profiles}=verifyBackup(from);
+  // Check ALL workspace rows (including failed/unknown/removed) so cleanup can NEVER rm outside state/anchors (#56).
   const anchors_root=`${join(state,'anchors')}/`;
-  const moved=workspaces.filter(anchor=>!anchor.startsWith(anchors_root));
+  const moved=(allWorkspaces ?? workspaces).filter(anchor=>!anchor.startsWith(anchors_root));
   if(moved.length>0) fail('state-moved',`the backup was made in another place (its workspaces' anchors are not under ${anchors_root}): restore into the same state directory, or move dsh's whole home together with it`);
   mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
   const stamp=clock().toISOString().replace(/[:.]/g,'-');

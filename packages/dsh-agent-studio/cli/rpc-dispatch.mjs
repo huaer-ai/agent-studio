@@ -71,7 +71,7 @@ export function createRpcDispatcher({
         return { ...withProfile(hosts.get(principal, registered.host_id)), ...(host_sync ? { host_sync } : {}) };
       }
       case 'host.bootstrap_token': {
-        fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin'], ['name']);
+        fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure'], ['name']);
         requireThat(bootstrap !== undefined, 'bootstrap-unavailable', 'bootstrap service is not mounted');
         return bootstrap.issueToken(principal, {
           name: text(input.name, 'name', 63),
@@ -79,6 +79,7 @@ export function createRpcDispatcher({
           ...(input.tags !== undefined ? { tags: input.tags } : {}),
           ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
           ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
+          ...(input.allow_insecure === true ? { allow_insecure: true } : {}),
         });
       }
       case 'host.list':
@@ -127,16 +128,30 @@ export function createRpcDispatcher({
         fields(input, ['host_id', 'tags'], ['host_id', 'tags']);
         return hosts.setTags(principal, text(input.host_id, 'host_id'), input.tags);
       case 'host.remove': {
-        fields(input, ['host_id'], ['host_id']);
+        fields(input, ['host_id', 'retire_offline_host'], ['host_id']);
         const host_id = text(input.host_id, 'host_id');
+        const retireOffline = input.retire_offline_host === true;
         const hostRow = hosts.get(principal, host_id);
-        requireThat(workspaces.list(principal, { host_id, include_failed: true }).length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
+        const hostWorkspaces = workspaces.list(principal, { host_id, include_failed: true });
+        if (retireOffline && hostWorkspaces.length > 0) {
+          // #56: revoke host token first so a retired offline host can never reconnect, then tombstone its workspaces.
+          daemonHub?.revokeHostToken(host_id);
+          daemons?.disconnectHost(host_id);
+          bootstrap?.revokeForHost?.(hostRow.name);
+          for (const ws of hostWorkspaces) {
+            await workspaces.remove(principal, ws.workspace_id, { retire_offline_host: true });
+            git.forget(ws.anchor_path);
+            transfers.forget(ws.anchor_path, ws.workspace_id);
+          }
+        } else {
+          requireThat(hostWorkspaces.length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
+        }
         await hosts.remove(principal, host_id);
         daemons?.disconnectHost(host_id);
         daemonHub?.revokeHostToken(host_id);
         bootstrap?.revokeForHost?.(hostRow.name);
         profiles.dropHost(host_id);
-        return { host_id, removed: true };
+        return { host_id, removed: true, ...(retireOffline ? { retired_workspaces: hostWorkspaces.length } : {}) };
       }
 
       case 'profile.list': fields(input, []); return profiles.list(principal);
@@ -217,10 +232,10 @@ export function createRpcDispatcher({
       case 'workspace.get': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
       case 'workspace.reconnect': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.reconnect(principal, text(input.workspace_id, 'workspace_id'));
       case 'workspace.remove': {
-        fields(input, ['workspace_id'], ['workspace_id']);
+        fields(input, ['workspace_id', 'retire_offline_host'], ['workspace_id']);
         const wsId = text(input.workspace_id, 'workspace_id');
         const anchor = workspaces.anyLiveRow(principal, wsId).anchor_path;
-        await workspaces.remove(principal, wsId);
+        await workspaces.remove(principal, wsId, { retire_offline_host: input.retire_offline_host === true });
         git.forget(anchor);
         transfers.forget(anchor, wsId);
         return { workspace_id: wsId, removed: true };

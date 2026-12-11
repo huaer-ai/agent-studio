@@ -126,9 +126,11 @@ export async function apply(ctx, config = {}) {
   });
 
   let coordinator;
+  let transfers;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
     getCoordinator: () => coordinator,
+    onSuspend: anchor => transfers?.forget?.(anchor),
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
     inUse: createWorkspaceInUseCheck({
       sessions: ctx.sessions,
@@ -218,7 +220,7 @@ export async function apply(ctx, config = {}) {
 
   const diagnosticSessions = new Map(), diagnosticWatches = new Map();
   const git = new WorkspaceGit(router);
-  const transfers = new WorkspaceTransfers(router);
+  transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
   const admitRequest = req => {

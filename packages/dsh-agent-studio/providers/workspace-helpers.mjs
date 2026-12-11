@@ -6,7 +6,7 @@ import { RunState } from '../router/agent-run.mjs';
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
 export const DEFAULT_SANDBOX_IMAGE = 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest';
 export const REMOVE_PENDING_CODE = 'remove-result-unknown';
-export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
+export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
 export const AMBIGUOUS_DAEMON_ERRORS = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-unreachable']);
 const DETERMINISTIC_REMOVE_CONFLICTS = new Set(['workspace-in-use', 'workspace-has-sessions', 'workspace-busy', 'conflict']);
 
@@ -47,7 +47,14 @@ export function isDeterministicRemoveConflict(error) {
   return /\bworkspace[-_ ]in[-_ ]use\b/i.test(String(error.message ?? ''));
 }
 
-export const anchorHomeOf = (anchorsRoot, anchor) => (posix.dirname(anchor) === anchorsRoot ? anchor : posix.dirname(anchor));
+export const anchorHomeOf = (anchorsRoot, anchor) => {
+  const rootNorm = posix.normalize(String(anchorsRoot ?? '')).replace(/\/+$/, '');
+  const ancNorm = posix.normalize(String(anchor ?? '')).replace(/\/+$/, '');
+  requireThat(rootNorm.startsWith('/') && ancNorm.startsWith(`${rootNorm}/`), 'invalid-anchor-path', 'anchor escapes anchorsRoot');
+  const candidate = posix.dirname(ancNorm) === rootNorm ? ancNorm : posix.dirname(ancNorm);
+  requireThat(candidate.startsWith(`${rootNorm}/`) && candidate !== rootNorm, 'invalid-anchor-path', 'anchor home escapes anchorsRoot');
+  return candidate;
+};
 
 export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth }) {
   return {
@@ -62,6 +69,14 @@ export function buildSandboxPayload({ workspace_id, principal, host, name, root,
     ...(sandboxSpec?.pids_limit !== undefined ? { pids_limit: sandboxSpec.pids_limit } : {}),
     ...(registryAuth ? { registry_auth: registryAuth } : {}),
   };
+}
+
+export function isMatchingReconcileContainer(row, match) {
+  if (!match || !match.container_id) return false;
+  if (match.running === false) return false;
+  if (match.owner && match.owner !== row.principal_id) return false;
+  if (typeof match.generation === 'number' && match.generation > 0 && match.generation !== (row.generation ?? 1)) return false;
+  return true;
 }
 
 export function groupRowsByHost(rows) {
@@ -151,7 +166,10 @@ export function buildRouterEntry({ environment, row, watch, activeDaemon, profil
     fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
     search: environment.search, executables: environment.executables, watch,
     raw: environment.fs, node: environment.node, daemon: activeDaemon,
-    backendEnv: profiles ? name => profiles.backendEnv(row.host_id, name) : undefined,
+    // I10 / #36: Docker sandboxes NEVER receive resolved backends.<name>.credentials via docker exec -e.
+    backendEnv: isSandbox
+      ? (typeof profiles?.sandboxBackendEnv === 'function' ? name => profiles.sandboxBackendEnv(row.host_id, name) : undefined)
+      : (profiles ? name => profiles.backendEnv(row.host_id, name) : undefined),
   };
 }
 
@@ -213,7 +231,8 @@ function hostHasDaemon(daemons, hostId, liveClient) {
  * coordinator Map starts empty while Go Host Daemon still supervises surviving AgentRuns).
  */
 export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator, daemons } = {}) {
-  return async (principal, row) => {
+  return async (principal, row, opts = {}) => {
+    const retireOfflineHost = opts?.retireOfflineHost === true;
     const coord = getCoordinator?.();
     // F5: wait for any in-flight dispatchAgentRun that passed workspaces.get() before remove gated new dispatches to finish registering.
     if (coord && typeof coord.drainPendingDispatches === 'function') {
@@ -258,7 +277,8 @@ export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, 
     const localBefore = await checkLocalOccupancy();
     if (localBefore) return localBefore;
     // I11: query authoritative Go Host Daemon for surviving runs using read-only socket probe (never deploys/restarts daemon).
-    const needDaemonCheck = daemons && (
+    // When explicitly retiring a permanently offline host (retire_offline_host: true, #56), local central occupancy was already checked above.
+    const needDaemonCheck = !retireOfflineHost && daemons && (
       row.state === EnvironmentState.ready
       || row.state === EnvironmentState.creating
       || (row.state === EnvironmentState.unknown && row.error_code !== REMOVE_PENDING_CODE && row.kind === EnvironmentKind.sandbox)

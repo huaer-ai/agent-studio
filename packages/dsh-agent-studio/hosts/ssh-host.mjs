@@ -70,12 +70,26 @@ export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
   });
 }
 
-/** The identity of a machine: a digest of its machine id and hostname, the same at registration and at every connect. */
-export const identityOf=({machine,hostname})=>createHash('sha256').update(`${machine ?? ''}\0${hostname ?? ''}`).digest('hex');
+/** The identity of a machine: canonical SHA-256 matching Go hostfs.MachineIdentity() and bootstrap.sh (#41). */
+export const identityOf=({machine,hostname})=>{
+  const rawHost=String(hostname ?? '').trim();
+  const dot=rawHost.indexOf('.');
+  const shortHost=dot>0?rawHost.slice(0,dot):rawHost;
+  const trimmedMid=String(machine ?? '').trim();
+  const mid=trimmedMid || shortHost;
+  return createHash('sha256').update(`${mid}\n${shortHost}\n`).digest('hex');
+};
+
+const READ_MACHINE_ID_SH=`MID=""
+for f in /etc/machine-id /var/lib/dbus/machine-id; do
+  if [ -r "$f" ]; then _v="$(tr -d ' \\t\\r\\n' < "$f" 2>/dev/null || true)"; if [ -n "$_v" ]; then MID="$_v"; break; fi; fi
+done
+printf 'machine=%s\\n' "$MID"
+printf 'hostname=%s\\n' "$(hostname -s 2>/dev/null || hostname)"`;
 
 /** Read a host's identity now (one SSH command), for comparison with the one recorded at registration. */
 export async function readHostIdentity(alias,{timeoutMs=30000,ssh}={}) {
-  const {stdout}=await sshScript(alias,`printf 'machine=%s\\n' "$(cat /etc/machine-id 2>/dev/null || true)"\nprintf 'hostname=%s\\n' "$(hostname)"\n`,{timeoutMs,ssh});
+  const {stdout}=await sshScript(alias,`${READ_MACHINE_ID_SH}\n`,{timeoutMs,ssh});
   return identityOf(parseFacts(stdout));
 }
 
@@ -201,7 +215,7 @@ export async function provisionHelper(alias,{version,expectedSha256,node,install
   if(installRoot!==undefined) safePath(installRoot,'invalid-install-root');
   if(npm!==undefined) safePath(npm,'invalid-npm-path');
   const pinned={};
-  for(const name of ['claude','codex']) if(executables[name]!==undefined) pinned[name]=safePath(executables[name],`invalid-${name}-path`);
+  for(const name of ['claude','codex','agy','opencode']) if(executables[name]!==undefined) pinned[name]=safePath(executables[name],`invalid-${name}-path`);
   const script=`set -eu
 node=${node===undefined?'"$(command -v node || true)"':quote(node)}
 npm=${npm===undefined?'"$(command -v npm || true)"':quote(npm)}
@@ -220,8 +234,7 @@ printf 'node=%s\\n' "$node"
 printf 'nodeVersion=%s\\n' "$("$node" --version)"
 printf 'entry=%s\\n' "$entry"
 printf 'sha256=%s\\n' "$(sha256sum "$entry" | cut -d' ' -f1)"
-printf 'machine=%s\\n' "$(cat /etc/machine-id 2>/dev/null || true)"
-printf 'hostname=%s\\n' "$(hostname)"
+${READ_MACHINE_ID_SH}
 printf 'uname=%s\\n' "$(uname -sm)"
 printf 'rg=%s\\n' "$(command -v rg || true)"
 printf 'git=%s\\n' "$(command -v git || true)"
@@ -229,9 +242,13 @@ printf 'git=%s\\n' "$(command -v git || true)"
 pinned_check() { [ -z "$2" ] || [ -x "$2" ] || { echo "$1-not-executable" >&2; exit 5; }; }
 pinned_check claude ${quote(pinned.claude ?? '')}
 pinned_check codex ${quote(pinned.codex ?? '')}
+pinned_check agy ${quote(pinned.agy ?? '')}
+pinned_check opencode ${quote(pinned.opencode ?? '')}
 cli() { if [ -n "$2" ]; then printf '%s' "$2"; else command -v "$1" || true; fi; }
 printf 'claude=%s\\n' "$(cli claude ${quote(pinned.claude ?? '')})"
 printf 'codex=%s\\n' "$(cli codex ${quote(pinned.codex ?? '')})"
+printf 'agy=%s\\n' "$(cli agy ${quote(pinned.agy ?? '')})"
+printf 'opencode=%s\\n' "$(cli opencode ${quote(pinned.opencode ?? '')})"
 `;
   const facts=parseFacts((await sshScript(alias,script,{timeoutMs,ssh})).stdout);
   requireThat(facts.sha256===expectedSha256,'helper-digest-mismatch');
@@ -240,7 +257,7 @@ printf 'codex=%s\\n' "$(cli codex ${quote(pinned.codex ?? '')})"
   requireThat(major>=22,'host-node-too-old');
   const identity=identityOf(facts);
   return {version,helper:facts.entry,sha256:facts.sha256,node:facts.node,nodeVersion:facts.nodeVersion,
-    identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null,claude:facts.claude||null,codex:facts.codex||null,pinned}};
+    identity,hostname:facts.hostname,platform:facts.uname,tools:{rg:facts.rg||null,git:facts.git||null,claude:facts.claude||null,codex:facts.codex||null,agy:facts.agy||null,opencode:facts.opencode||null,pinned}};
 }
 
 export const BROWSE_LIMIT=500;

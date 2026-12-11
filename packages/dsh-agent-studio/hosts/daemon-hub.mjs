@@ -251,6 +251,7 @@ export class DaemonHub {
     this.onHostOnline = onHostOnline; this.onHostOffline = onHostOffline; this.onIdentityMismatch = onIdentityMismatch;
     this.tokenHashes = this.#loadTokens();
     this.live = new Map();
+    this.pending = new Map();
   }
 
   #loadTokens() {
@@ -361,6 +362,8 @@ export class DaemonHub {
         throw err;
       }
     }
+    const pend = this.pending.get(host_id);
+    if (pend) { for (const c of [...pend]) c.close(); this.pending.delete(host_id); }
     const cur = this.live.get(host_id);
     if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
   }
@@ -369,6 +372,18 @@ export class DaemonHub {
 
   /** Register `/agent-studio/daemon-ws` on dsh's official `webServer.registerUpgrade` API (N4). */
   mount(webServer) { return webServer.registerUpgrade({ path: DAEMON_WS_PATH, handler: (req, socket, head) => this.#handleUpgrade(req, socket, head) }); }
+
+  #trackPending(host_id, client) {
+    let set = this.pending.get(host_id);
+    if (!set) { set = new Set(); this.pending.set(host_id, set); }
+    set.add(client);
+    return () => {
+      const cur = this.pending.get(host_id);
+      if (!cur) return;
+      cur.delete(client);
+      if (cur.size === 0) this.pending.delete(host_id);
+    };
+  }
 
   #handleUpgrade(req, socket, head) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/-]{32,256})$/i.exec(String(req.headers.authorization ?? ''));
@@ -380,53 +395,76 @@ export class DaemonHub {
     const transport = acceptWebSocket(req, socket, head);
     if (!transport) return;
     const client = DaemonClient.fromTransport(transport);
-    const prev = this.live.get(host_id);
-    this.live.set(host_id, client);
-    this.daemons.registerClient(host_id, client);
-    if (prev && prev !== client) prev.close();
+    const untrack = this.#trackPending(host_id, client);
+    client.onClose(() => untrack());
     const hdrArch = String(req.headers['x-agent-studio-arch'] ?? '').trim();
     const hdrSha = String(req.headers['x-agent-studio-daemon-sha'] ?? '').trim();
-    client.onClose(() => {
-      if (this.live.get(host_id) === client) {
-        this.live.delete(host_id);
-        if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
-        this.onHostOffline(host_id, client);
-      }
-    });
-    void this.#initializeHost(host_id, row, client, hdrArch, hdrSha);
+    void this.#initializeHost(host_id, client, hdrArch, hdrSha, untrack);
   }
 
-  async #initializeHost(host_id, row, client, hdrArch, hdrSha) {
+  async #initializeHost(host_id, client, hdrArch, hdrSha, untrack) {
     try {
       const info = await client.info({ timeoutMs: 15_000 });
-      // I4 / F2: verify reconnecting machine's stable identity; refuse & suspend if machine was swapped.
-      if (row.identity && typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) && info.identity !== row.identity) {
-        const nextGen = (row.generation ?? 1) + 1;
-        this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?').run(nextGen, 'host-identity-changed', now(), host_id);
-        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: info.identity.slice(0, 12), transport: 'daemon' });
-        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
-        if (this.live.get(host_id) === client) this.live.delete(host_id);
-        if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
+      const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+      if (!liveId) {
+        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to missing/invalid identity (I4)', host_id);
+        untrack();
         client.close();
-        await this.onIdentityMismatch(host_id, nextGen);
+        return;
+      }
+      const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
+        .get(host_id, HostState.removed);
+      if (!row || client.closed || !this.tokenHashes.has(host_id)) { untrack(); client.close(); return; }
+      // I4 / #37: verify identity BEFORE promoting to live/registerClient or closing existing verified connection.
+      if (row.identity && liveId !== row.identity) {
+        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: liveId.slice(0, 12), transport: 'daemon' });
+        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
+        untrack();
+        client.close();
+        if (!this.isOnline(host_id)) {
+          const nextGen = (row.generation ?? 1) + 1;
+          this.store.db.prepare('UPDATE hosts SET state=?,generation=?,error_code=?,updated_at=? WHERE host_id=?')
+            .run(HostState.failed, nextGen, 'host-identity-changed', now(), host_id);
+          await this.onIdentityMismatch(host_id, nextGen);
+        }
         return;
       }
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
-      const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
-      const mergedTools = mergeHostTools(freshTools, info.tools, info.docker?.rootless === true);
+      const mergedTools = mergeHostTools(row.tools_json, info.tools, info.docker?.rootless === true);
       this.store.db.prepare(
-        'UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,updated_at=? WHERE host_id=?',
-      ).run(arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
+        'UPDATE hosts SET state=?,identity=COALESCE(identity,?),arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?',
+      ).run(HostState.ready, liveId, arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
         typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : null, JSON.stringify(mergedTools), now(), host_id);
+      untrack();
+      if (client.closed) return;
+      client._verifiedIdentity = liveId;
+      const prev = this.live.get(host_id);
+      this.live.set(host_id, client);
+      this.daemons.registerClient(host_id, client);
+      if (prev && prev !== client) prev.close();
+      client.onClose(() => {
+        if (this.live.get(host_id) === client) {
+          this.live.delete(host_id);
+          if (this.daemons.clients?.get(host_id) === client) this.daemons.clients.delete(host_id);
+          this.onHostOffline(host_id, client);
+        }
+      });
       this.logger?.info?.('agent-studio: host %s online via Reverse WebSocket (%s, docker=%s)', host_id, arch ?? 'unknown', Boolean(info.docker?.available));
       await this.onHostOnline(host_id, client);
     } catch (err) {
+      untrack();
+      client.close();
       this.logger?.warn?.('agent-studio: host %s Reverse WebSocket init failed: %s', host_id, err?.message ?? String(err));
     }
   }
 
-  dispose() { for (const client of this.live.values()) client.close(); this.live.clear(); }
+  dispose() {
+    for (const set of this.pending.values()) for (const client of set) client.close();
+    this.pending.clear();
+    for (const client of this.live.values()) client.close();
+    this.live.clear();
+  }
 }
 
 function mergeHostTools(existingJson, probed, dockerRootless = false) {

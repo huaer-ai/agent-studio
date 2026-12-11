@@ -329,14 +329,19 @@ export class ProfileService {
 
   async #buildSnapshot(row, content) {
     const provider = this.credentials();
-    const snapshot = { digest: row.digest, backends: {}, secrets: {}, missing: [] };
+    const topEnv = Object.freeze({ ...(content.env ?? {}) });
+    const snapshot = { digest: row.digest, topEnv, backends: {}, backendsPlain: {}, backendCredRefs: {}, secrets: {}, missing: [] };
     for (const [backend, entry] of Object.entries(content.backends ?? {})) {
-      const env = { ...(content.env ?? {}), ...(entry.env ?? {}) };
+      const plain = { ...topEnv, ...(entry.env ?? {}) };
+      const env = { ...plain };
+      const credRefs = Object.values(entry.credentials ?? {});
+      if (credRefs.length > 0) snapshot.backendCredRefs[backend] = Object.freeze(credRefs);
       for (const [variable, ref] of Object.entries(entry.credentials ?? {})) {
         let resolved;
         if (provider) { try { resolved = await provider.resolve(ref); } catch { resolved = undefined; } }
         if (resolved?.value) env[variable] = resolved.value; else snapshot.missing.push({ backend, ref });
       }
+      snapshot.backendsPlain[backend] = Object.freeze(plain);
       snapshot.backends[backend] = Object.freeze(env);
     }
     if (content.git) {
@@ -466,6 +471,16 @@ export class ProfileService {
     if (!snapshot) return {};
     const missing = snapshot.missing.filter(entry => entry.backend === backend);
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${[...new Set(missing.map(entry => entry.ref))].join(', ')}, which is not set`);
-    return snapshot.backends[backend] ?? {};
+    return snapshot.backends[backend] ?? snapshot.topEnv ?? {};
+  }
+
+  /** Sandbox-safe env projection (I10 / #36): never injects resolved backends.<name>.credentials into Docker containers. */
+  sandboxBackendEnv(host_id, backend) {
+    const snapshot = this.#requireSnapshot(host_id);
+    if (!snapshot) return {};
+    const aliases = backend === 'claude' || backend === 'claude-code' ? ['claude', 'claude-code'] : [backend];
+    const forbidden = aliases.find(key => snapshot.backendCredRefs?.[key]?.length > 0);
+    if (forbidden) throw new StudioError('sandbox-backend-credentials-forbidden', `sandbox cannot inject backends.${forbidden}.credentials into container; use model_config + Egress Gateway (I10)`);
+    return snapshot.backendsPlain?.[backend] ?? snapshot.topEnv ?? {};
   }
 }

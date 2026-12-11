@@ -192,11 +192,11 @@ export function openDaemonEnvironment({ daemon, host_id, root, key, generation, 
     isolation: container_id ? 'docker-sandbox' : 'none',
     fs, subprocess, sandbox, daemon,
     lost: lost.promise,
-    close: async () => {
+    close: async ({ preserveProcesses = false } = {}) => {
       if (closed) return;
       closed = true;
       unsubClose();
-      subprocess.close();
+      if (!preserveProcesses) subprocess.close();
     },
   };
 }

@@ -204,8 +204,9 @@ export class HostProvider {
       const daemon = this.getDaemon(host_id);
       requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
       const info = await daemon.info();
-      const liveId = typeof info.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : row.identity;
-      const changed = row.identity !== null && liveId !== null && row.identity !== liveId;
+      const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+      requireThat(liveId !== null, 'invalid-host-identity', 'host daemon did not report a valid 64-hex machine identity');
+      const changed = row.identity !== null && row.identity !== liveId;
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
       const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
       this.store.transaction(() => {
@@ -340,7 +341,7 @@ export class HostProvider {
     return this.get(principal, host_id);
   }
 
-  /** Enforce I6 at the provider boundary: refuse removing any host that still has non-removed environments. */
+  /** Enforce I6 atomically at the provider boundary: refuse removing any host that still has non-removed environments (#56). */
   async remove(principal, host_id) {
     this.row(principal, host_id);
     const live = this.store.db.prepare('SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND state!=? LIMIT 1')
@@ -348,6 +349,9 @@ export class HostProvider {
     requireThat(!live, 'host-has-workspaces', 'remove or move its workspaces first');
     await this.closeHost(host_id);
     this.store.transaction(() => {
+      const stillLive = this.store.db.prepare('SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND state!=? LIMIT 1')
+        .get(principal, host_id, EnvironmentState.removed);
+      requireThat(!stillLive, 'host-has-workspaces', 'remove or move its workspaces first');
       this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
       this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
       this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
@@ -376,6 +380,18 @@ export class HostProvider {
       const daemon = this.getDaemon(host_id);
       if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
+        // I4 / #37 / #53: verify live daemon identity matches pinned row.identity before opening any environment.
+        if (row.identity && daemon._verifiedIdentity !== row.identity) {
+          if (typeof daemon.info === 'function') {
+            const info = await daemon.info();
+            const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+            if (!liveId || liveId !== row.identity) {
+              this.store.audit(principal, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: String(liveId ?? '').slice(0, 12), transport: 'daemon' });
+              throw new StudioError('host-identity-changed', `the machine behind ${row.name} does not match the registered identity; refresh the host to accept it`);
+            }
+            daemon._verifiedIdentity = liveId;
+          }
+        }
         const opened = openDaemonEnvironment({
           daemon, host_id, root, key, generation: row.generation, container_id,
           applyPatchHunks: this.applyPatchHunks,
@@ -384,7 +400,7 @@ export class HostProvider {
           ...opened,
           node: undefined,
           executables: executablesFromTools(JSON.parse(row.tools_json)),
-          close: async () => { this.environments.delete(key); await opened.close(); },
+          close: async opts => { this.environments.delete(key); await opened.close(opts); },
         };
         this.environments.set(key, environment);
         opened.lost.then(error => {
