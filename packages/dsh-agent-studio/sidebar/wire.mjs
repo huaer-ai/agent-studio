@@ -70,6 +70,10 @@ const FILE_CODES={'fs-conflict':[409,'fs-conflict'],'file-exists':[409,'fs-confl
   'too-large':[413,'too-large'],'file-too-large':[413,'too-large'],'file-changed':[409,'fs-conflict']};
 const PATH_CODES=new Set(['outside-workspace','invalid-path','invalid-name','invalid-size','invalid-range','invalid-chunk','size-mismatch']);
 
+const CONFLICT_LIFECYCLE=new Set(['container-destroyed-externally','host-identity-changed','environment-generation-changed']);
+const GONE_LIFECYCLE=new Set(['workspace-removed']);
+const UNAVAILABLE_LIFECYCLE=new Set(['container-stopped','remove-result-unknown','daemon-disconnected','daemon-timeout','daemon-offline','daemon-unavailable','fs-unavailable']);
+
 /** Why a request on a host workspace failed, in the Sidebar's error envelope. */
 export function describe(failure) {
   if(failure instanceof WireError) return {status:failure.status,code:failure.code,message:failure.message};
@@ -81,7 +85,17 @@ export function describe(failure) {
   if(FILE_CODES[code]) return {status:FILE_CODES[code][0],code:FILE_CODES[code][1],message};
   if(code==='credential-not-configured' || code==='profile-not-ready') return {status:400,code:'git-error',message};
   if(PATH_CODES.has(code) || code.startsWith('invalid-')) return {status:400,code:'bad-request',message};
+  if(CONFLICT_LIFECYCLE.has(code)) return {status:409,code,message};
+  if(GONE_LIFECYCLE.has(code)) return {status:410,code,message};
+  if(UNAVAILABLE_LIFECYCLE.has(code)) return {status:503,code,message:`The host workspace is not connected (${code}). Reconnect it in Hosts.`};
   const unavailable=code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
   return {status:unavailable?503:400,code:unavailable?'unavailable':code.startsWith('git')?'git-error':'fs-error',
     message:unavailable?`The host workspace is not connected (${code}). Reconnect it in Hosts.`:message};
+}
+
+/** True when a failure indicates the workspace/host channel itself is unavailable or changed (never swallow as empty tree). */
+export function isChannelFailure(failure) {
+  const code=String(failure?.code ?? '');
+  return CONFLICT_LIFECYCLE.has(code) || GONE_LIFECYCLE.has(code) || UNAVAILABLE_LIFECYCLE.has(code)
+    || code.startsWith('environment-') || code==='workspace-not-found' || code==='channel-disconnected' || code.startsWith('ssh-');
 }

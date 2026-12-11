@@ -92,7 +92,7 @@ function matchesRule(rule,value) {
     return true;
   }
   if(rule.type==='boolean') return typeof value==='boolean';
-  if(rule.type==='integer') return Number.isInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
+  if(rule.type==='integer') return Number.isSafeInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
   if(rule.type==='array') return Array.isArray(value) && value.length<=(rule.maxItems ?? Infinity) && value.every(item=>typeof item==='string' && item.length<=200 && !/[\u0000-\u001f]/.test(item));
   if(rule.type==='object') return value!==null && typeof value==='object' && !Array.isArray(value);
   return false;

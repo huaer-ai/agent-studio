@@ -242,12 +242,13 @@ const jsonOutput = {
   },
 };
 
-const wrapTool = ({ name, description, parameters, method, map = args => args }, invoke) => ({
+const wrapTool = ({ name, description, parameters, method, map = args => args }, invoke, assertAllowed) => ({
   name,
   description,
   parameters: { type: 'object', additionalProperties: false, ...parameters },
   output: jsonOutput,
   async execute(args, exec) {
+    assertAllowed?.(exec);
     const payload = map(args ?? {});
     const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
     return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
@@ -352,28 +353,10 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     method: 'profile.check',
   },
   {
-    name: 'studio_sandbox_create',
-    description: 'Create a hardened Docker --network none sandbox with container-external Egress Gateway UDS mount on a ready host.',
-    parameters: {
-      required: ['host_id', 'env_id', 'workspace_root', 'image'],
-      properties: {
-        host_id: { type: 'string' }, env_id: { type: 'string' }, workspace_root: { type: 'string' },
-        image: { type: 'string' }, cpus: { type: 'number' }, memory_mb: { type: 'integer' }, pids_limit: { type: 'integer' },
-      },
-    },
-    method: 'sandbox.create',
-  },
-  {
     name: 'studio_sandbox_inspect',
     description: 'Inspect live Docker sandbox container status on a host.',
     parameters: { required: ['host_id', 'container_id'], properties: { host_id: { type: 'string' }, container_id: { type: 'string' } } },
     method: 'sandbox.inspect',
-  },
-  {
-    name: 'studio_sandbox_remove',
-    description: 'Stop and remove a Docker sandbox container on a host.',
-    parameters: { required: ['host_id', 'container_id'], properties: { host_id: { type: 'string' }, container_id: { type: 'string' }, force: { type: 'boolean' } } },
-    method: 'sandbox.remove',
   },
   {
     name: 'studio_agent_dispatch',
@@ -395,11 +378,17 @@ const ORCHESTRATOR_SPECS = Object.freeze([
       required: ['op_id', 'run_id', 'command'],
       properties: {
         op_id: { type: 'string' }, run_id: { type: 'string' }, command: { type: 'string', enum: ['attach', 'input', 'approve', 'interrupt'] },
-        last_seq: { type: 'integer' }, text: { type: 'string' }, eof: { type: 'boolean' },
+        last_seq: { type: 'integer', minimum: 0 }, text: { type: 'string' }, eof: { type: 'boolean' },
         approval_id: { type: 'string' }, decision: { type: 'string', enum: ['allow', 'deny'] }, reason: { type: 'string' }, force: { type: 'boolean' },
       },
     },
     method: 'agent.control',
+    map(args) {
+      if (args.last_seq !== undefined) {
+        requireThat(typeof args.last_seq === 'number' && Number.isSafeInteger(args.last_seq) && args.last_seq >= 0, 'invalid-input', 'last_seq must be a non-negative safe integer');
+      }
+      return args;
+    },
   },
   {
     name: 'studio_agent_list',
@@ -419,16 +408,27 @@ const ORCHESTRATOR_SPECS = Object.freeze([
 ]);
 
 /** Build the array of dsh-tools compatible ToolDefinitions prefixed with `studio_`. */
-export function createOrchestratorTools({ invoke }) {
-  return ORCHESTRATOR_SPECS.map(spec => wrapTool(spec, invoke));
+export function createOrchestratorTools({ invoke, assertAllowed }) {
+  return ORCHESTRATOR_SPECS.map(spec => wrapTool(spec, invoke, assertAllowed));
 }
 
 /** Register all `studio_*` Layer 2 orchestrator tools on dsh's ctx.tools (zero core fork, N4). */
-export function installOrchestratorTools(ctx, { invoke }) {
+export function installOrchestratorTools(ctx, { invoke, router, acts, assertAllowed } = {}) {
   if (!ctx?.tools?.register) {
     throw new StudioError('dsh-tools-unavailable', 'ctx.tools.register is not mounted');
   }
-  const definitions = createOrchestratorTools({ invoke });
+  const guard = exec => {
+    assertAllowed?.(exec);
+    if (acts?.current?.() !== undefined) {
+      throw new StudioError('forbidden-in-workspace-session', 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
+    }
+    const agent = exec?.agent;
+    const cwd = agent ? (ctx.workingDirectory?.get?.(agent.session) ?? agent.session?.header?.cwd) : undefined;
+    if (typeof cwd === 'string' && router?.locate?.(cwd) !== undefined) {
+      throw new StudioError('forbidden-in-workspace-session', 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
+    }
+  };
+  const definitions = createOrchestratorTools({ invoke, assertAllowed: guard });
   const disposers = definitions.map(def => ctx.tools.register(def));
   return {
     names: definitions.map(def => def.name),

@@ -29,6 +29,7 @@ export function installClientAssets({webServer, admit}) {
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
         res.setHeader('content-type', contentType);
         res.setHeader('cache-control', 'no-cache');
+        res.setHeader('x-content-type-options', 'nosniff');
         res.statusCode = 200;
         res.end(req.method === 'HEAD' ? undefined : bodies.get(name));
       },

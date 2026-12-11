@@ -15,9 +15,11 @@ import {acceptWebSocket} from './ws.mjs';
 export const WRITE_BODY_MAX=8*1024*1024;
 const WINDOW=512*1024;
 
+const UPLOAD_BODY_MAX=100*1024*1024;
+const UPLOAD_MAX_DEPTH=32;
 const MEDIA_TYPES=Object.freeze({
   txt:'text/plain; charset=utf-8',md:'text/markdown; charset=utf-8',json:'application/json; charset=utf-8',js:'text/javascript; charset=utf-8',mjs:'text/javascript; charset=utf-8',
-  css:'text/css; charset=utf-8',html:'text/html; charset=utf-8',htm:'text/html; charset=utf-8',xml:'application/xml; charset=utf-8',csv:'text/csv; charset=utf-8',svg:'image/svg+xml',
+  css:'text/css; charset=utf-8',html:'text/html; charset=utf-8',htm:'text/html; charset=utf-8',csv:'text/csv; charset=utf-8',svg:'image/svg+xml',
   png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',avif:'image/avif',ico:'image/x-icon',bmp:'image/bmp',
   pdf:'application/pdf',zip:'application/zip',gz:'application/gzip',wasm:'application/wasm',
   mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',woff:'font/woff',woff2:'font/woff2',ttf:'font/ttf',
@@ -95,7 +97,9 @@ export function interceptUpgrades(webServer,wrappers,log=()=>{}) {
  * change in what is in it (names, kinds, sizes or supplied file versions) is pushed as `{dir}`; a directory that stops being readable is pushed once.
  * `dir` is the path as the client named it, which is how its tree keys the level.
  */
-export function createPollingWatcher({list,push,intervalMs=2000,max=64,setTimer=setTimeout,clearTimer=clearTimeout}) {
+const PERMANENT_WATCH_ERRORS=new Set(['workspace-removed','container-destroyed-externally','host-identity-changed','workspace-not-found']);
+
+export function createPollingWatcher({list,push,onFatal,intervalMs=2000,max=64,setTimer=setTimeout,clearTimer=clearTimeout}) {
   const watched=new Map();
   let timer,ticking=false,stopped=false;
   const signature=result=>JSON.stringify(result.entries.map(entry=>[entry.name,entry.type,entry.size ?? null,entry.version ?? null]));
@@ -105,8 +109,11 @@ export function createPollingWatcher({list,push,intervalMs=2000,max=64,setTimer=
       if(state.failed) {state.failed=false;state.signature=now;push(dir);}
       else if(state.signature===undefined) state.signature=now;
       else if(now!==state.signature) {state.signature=now;push(dir);}
-    } catch {
-      if(!state.failed) {state.failed=true;if(state.signature!==undefined) push(dir);}
+    } catch(failure) {
+      if(PERMANENT_WATCH_ERRORS.has(String(failure?.code ?? ''))) {
+        stopped=true;clearTimer(timer);watched.clear();onFatal?.(failure);return;
+      }
+      if(!state.failed) {state.failed=true;push(dir);}
     }
   }
   async function tick() {
@@ -144,18 +151,27 @@ export function decodeHtmlPath(pathname) {
   return {sessionId,path:`/${tail.join('/')}`};
 }
 
-export function installRawRoutes({webServer,admit,session,files,editorGuard,log=()=>{}}) {
+function pathUnderAnchors(anchorsRoot,raw) {
+  if(typeof anchorsRoot!=='string' || anchorsRoot==='' || typeof raw!=='string' || !raw.startsWith('/')) return false;
+  const norm=posix.normalize(raw),prefix=anchorsRoot.endsWith('/')?anchorsRoot:`${anchorsRoot}/`;
+  return norm===anchorsRoot || norm.startsWith(prefix);
+}
+
+export function installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,log=()=>{}}) {
   /** For a request whose query names a session in a host workspace: the session; otherwise undefined and the original answers. */
   const hostSession=req=>{
     const id=queryOf(req).get('sessionId');
     return id===null?undefined:session(id);
   };
-  /** Admit, require the method, then run `work`; whatever fails becomes the Sidebar's error envelope. */
+  const queryTouchesAnchor=req=>{
+    const params=queryOf(req);
+    return pathUnderAnchors(anchorsRoot,params.get('path')) || pathUnderAnchors(anchorsRoot,params.get('dir'));
+  };
+  /** Require the method, then run `work`; whatever fails becomes the Sidebar's error envelope. */
   const guarded=(method,work)=>async(req,res)=>{
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
     try {
-      if(!admit(req)) return fail(res,403,'forbidden','forbidden');
       if(req.method!==method) return fail(res,405,'method-error','method not allowed');
       await work(req,res,controller.signal);
     } catch(failure) {
@@ -166,9 +182,13 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
       fail(res,status,code,message);
     }
   };
-  const wrap=(method,work)=>original=>(req,res)=>{
-    const current=hostSession(req);
-    if(current===undefined) return original(req,res);
+  const wrap=(method,work)=>original=>async(req,res)=>{
+    if(!admit(req)) return fail(res,403,'forbidden','forbidden');
+    const current=await hostSession(req);
+    if(current===undefined) {
+      if(queryTouchesAnchor(req)) return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
+      return original(req,res);
+    }
     return guarded(method,(request,response,signal)=>work(request,response,signal,current))(req,res);
   };
   const required=(params,name)=>{
@@ -183,22 +203,26 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     const params=queryOf(req);
     const path=clientRelative(current,required(params,'path'));
     const raw=params.get('expectedMtimeMs'),parsed=raw===null?Number.NaN:Number(raw);
-    const expectedVersion=params.get('expectedVersion');
+    const explicitVersion=params.get('expectedVersion');
+    // #45: native Better Sidebar sends only expectedMtimeMs; pair with this session's read-time content version.
+    const expectedVersion=explicitVersion || (Number.isFinite(parsed)?editorGuard?.lookupVersion?.(current,path,parsed):undefined);
     const body=await readBody(req,WRITE_BODY_MAX);
     // Reconcile may have advanced the generation while the request streamed in.
-    if(current.workspace.kind==='sandbox') editorGuard?.checkWrite(current,session(current.sessionId));
+    if(current.workspace.kind==='sandbox') editorGuard?.checkWrite(current,await session(current.sessionId));
     const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{}),...(expectedVersion?{expectedVersion}:{})},{input:body,signal});
+    editorGuard?.rememberVersion?.(current,path,result.mtimeMs,result.version);
     send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs,...(result.version?{version:result.version}:{})}});
   });
 
-  // Dropped or chosen files: streamed to a program on the host, which publishes the file only once every byte has arrived.
+  // Dropped or chosen files: streamed through WorkspaceTransfers (N2) so caps, timeouts, and suspension gates apply.
   const upload=wrap('POST',async(req,res,signal,current)=>{
     const params=queryOf(req),transfer=files(current.anchor);
     const directory=clientRelative(current,required(params,'dir'));
     const parts=required(params,'relativePath').split('/').filter(part=>part!=='' && part!=='.');
-    if(parts.length===0 || parts.includes('..')) throw new WireError('bad-request','relativePath is not usable');
+    if(parts.length===0 || parts.includes('..') || parts.length>UPLOAD_MAX_DEPTH) throw new WireError('bad-request','relativePath is not usable');
     const size=Number(req.headers['content-length']);
     if(!Number.isSafeInteger(size) || size<0) throw new WireError('bad-request','a content-length is required');
+    if(size>UPLOAD_BODY_MAX) throw new WireError('too-large','upload exceeds size limit',413);
     const name=parts.pop();
     // Folders the file sits in are made as needed (an existing one is fine).
     let at=directory;
@@ -209,6 +233,27 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     }
     const overwriteFlag=params.get('overwrite');
     const overwrite=overwriteFlag==='1' || overwriteFlag==='true';
+    if(uploads && current.workspace?.workspace_id) {
+      const principal=current.workspace.principal_id ?? 'owner';
+      const begun=await uploads.begin(principal,current.workspace.workspace_id,current.anchor,{path:at,name,size,overwrite},signal);
+      try {
+        let offset=0;
+        for await (const chunk of req) {
+          const bytes=typeof chunk==='string'?Buffer.from(chunk):chunk;
+          for(let from=0;from<bytes.length;from+=WINDOW) {
+            const piece=bytes.subarray(from,from+WINDOW);
+            await uploads.chunk(principal,begun.upload_id,{offset,data:piece.toString('base64')});
+            offset+=piece.length;
+          }
+        }
+        const done=await uploads.commit(principal,begun.upload_id);
+        send(res,200,{ok:true,value:{path:clientPath(current,posix.join(at,name)),size:done.size}});
+      } catch(failure) {
+        uploads.abort(principal,begun.upload_id);
+        throw failure;
+      }
+      return;
+    }
     const target=await transfer.openUpload({path:at,name,size,overwrite},signal);
     try {
       let offset=0;
@@ -245,6 +290,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     res.end();
   }
   const SANDBOX="sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'";
+  const STRICT_SANDBOX="sandbox; object-src 'none'";
 
   // A file's bytes, with ranges, for images, media and downloads.
   const file=wrap('GET',async(req,res,signal,current)=>{
@@ -253,8 +299,12 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     const info=await transfer.operate({op:'stat',path:rel},{signal});
     if(!info.isFile) throw new WireError('fs-error','not a file');
     const type=mediaTypeOf(rel);
-    const headers={'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes','x-content-type-options':'nosniff','referrer-policy':'no-referrer'};
-    if(type==='text/html; charset=utf-8' || type==='image/svg+xml') headers['content-security-policy']=type==='image/svg+xml'?"sandbox; object-src 'none'":SANDBOX;
+    const headers={
+      'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes',
+      'x-content-type-options':'nosniff','referrer-policy':'no-referrer',
+      // #69: every /sidebar/file response carries sandbox CSP so XML/XHTML/SVG/HTML can never execute in dsh's origin.
+      'content-security-policy':type==='text/html; charset=utf-8'?SANDBOX:STRICT_SANDBOX,
+    };
     if(params.get('download')==='1') headers['content-disposition']=`attachment; filename*=UTF-8''${encodeURIComponent(posix.basename(rel))}`;
     const range=byteRange(req.headers.range,info.size);
     if(range==='unsatisfiable') {res.writeHead(416,{...headers,'content-range':`bytes */${info.size}`});res.end();return;}
@@ -269,26 +319,43 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     if(!info.isFile) throw new WireError('fs-error','not a file');
     await streamFile(res,signal,transfer,rel,info,{'content-type':mediaTypeOf(rel),'cache-control':'no-cache','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
   };
-  const htmlTarget=req=>{
+  const htmlTarget=async req=>{
     const target=decodeHtmlPath(new URL(req.url ?? '/','http://dsh.internal').pathname);
-    const current=target===undefined?undefined:session(target.sessionId);
-    return current===undefined?undefined:{session:current,path:target.path};
+    const current=target===undefined?undefined:await session(target.sessionId);
+    return current===undefined?{target,session:undefined}:{session:current,path:target.path};
   };
-  const wrapHtml=original=>(req,res)=>{
-    const target=htmlTarget(req);
-    if(target===undefined) return original(req,res);
-    return guarded('GET',(request,response,signal)=>html(request,response,signal,target))(req,res);
+  const wrapHtml=original=>async(req,res)=>{
+    if(!admit(req)) return fail(res,403,'forbidden','forbidden');
+    const resolved=await htmlTarget(req);
+    if(resolved.session===undefined) {
+      if(resolved.target && pathUnderAnchors(anchorsRoot,resolved.target.path)) return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
+      return original(req,res);
+    }
+    return guarded('GET',(request,response,signal)=>html(request,response,signal,resolved))(req,res);
   };
 
   // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.
-  const watch=original=>(req,socket,head)=>{
-    const current=hostSession(req);
+  const activeWatches=new Set();
+  const startWatch=(current,original,req,socket,head)=>{
     if(current===undefined) return original(req,socket,head);
-    if(!admit(req)) {socket.destroy();return;}
+    try {files(current.anchor);} catch(failure) {
+      const {status}=describe(failure);
+      socket.end(`HTTP/1.1 ${status} Unavailable\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      return;
+    }
     const connection=acceptWebSocket(req,socket,head);
     if(connection===undefined) return;
-    const watcher=createPollingWatcher({list:relative=>files(current.anchor).list(relative),push:dir=>connection.send(JSON.stringify({dir})),intervalMs:POLL_MS});
-    connection.onClose(()=>watcher.close());
+    let entry;
+    const watcher=createPollingWatcher({
+      list:relative=>files(current.anchor).list(relative),
+      push:dir=>connection.send(JSON.stringify({dir})),
+      onFatal:()=>connection.close(1011,'workspace unavailable'),
+      intervalMs:POLL_MS,
+    });
+    entry={connection,watcher};
+    activeWatches.add(entry);
+    connection.onClose(()=>{watcher.close();activeWatches.delete(entry);});
     connection.onMessage(text=>{
       let message;
       try {message=JSON.parse(text);} catch {return;}
@@ -304,6 +371,15 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
       }
     });
   };
+  const watch=original=>(req,socket,head)=>{
+    if(!admit(req)) {socket.destroy();return;}
+    const maybe=hostSession(req);
+    if(maybe && typeof maybe.then==='function') {
+      maybe.then(current=>startWatch(current,original,req,socket,head),()=>socket.destroy());
+      return;
+    }
+    return startWatch(maybe,original,req,socket,head);
+  };
 
   const releaseRoutes=interceptRoutes(webServer,new Map([
     ['/sidebar/write',write],
@@ -312,5 +388,9 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,log=
     ['/sidebar/html',wrapHtml],
   ]),log);
   const releaseUpgrades=interceptUpgrades(webServer,new Map([['/sidebar/ws/fs-watch',watch]]),log);
-  return ()=>{releaseUpgrades();releaseRoutes();};
+  return ()=>{
+    for(const {connection,watcher} of [...activeWatches]) {watcher.close();connection.close(1001,'shutdown');}
+    activeWatches.clear();
+    releaseUpgrades();releaseRoutes();
+  };
 }

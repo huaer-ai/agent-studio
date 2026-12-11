@@ -166,6 +166,18 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { terminal.dispose(); terminal = { dispose() {} }; });
   });
 
+  let sessionPersistence;
+  ctx.inject(['sessionPersistence'], scope => {
+    sessionPersistence = scope.sessionPersistence;
+    scope.effect(() => () => { sessionPersistence = undefined; });
+  });
+
+  let authConnection;
+  ctx.inject(['connection.authentication'], scope => {
+    authConnection = scope.connection;
+    scope.effect(() => () => { authConnection = undefined; });
+  });
+
   let skillPicker = { dispose() {} };
   ctx.inject(['sessionSkillCatalog', 'sessionPersistence'], scope => {
     skillPicker = routeSessionRequests(scope.sessionSkillCatalog, { agents: ctx.agents, persistence: scope.sessionPersistence }, acts, ['list']);
@@ -185,8 +197,11 @@ export async function apply(ctx, config = {}) {
         const live = ctx.sessions.get(sessionId);
         const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
         const hit = cwd ? router.locate(cwd) : undefined;
-        const ws = hit ? workspaces.list(store.principal).find(w => w.anchor_path === hit.anchor) : undefined;
-        return ws ? { environment_id: ws.workspace_id } : undefined;
+        if (!hit) return undefined;
+        const ws = workspaces.byAnchor(store.principal, hit.anchor);
+        if (!ws) throw new StudioError('workspace-removed', 'workspace was removed');
+        if (ws.tombstone || ws.state === 'removed') throw new StudioError('workspace-removed', 'workspace was removed');
+        return { environment_id: ws.workspace_id };
       },
     });
     scope.effect(() => () => reg.dispose());
@@ -206,18 +221,38 @@ export async function apply(ctx, config = {}) {
   const transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
+  const admitRequest = req => {
+    const conn = authConnection ?? ctx.connection;
+    if (!conn) return { rejection: 403 };
+    if (typeof conn.admit === 'function') {
+      const verdict = conn.admit(req);
+      if (verdict === null || typeof verdict !== 'object') return { rejection: 403 };
+      if ('rejection' in verdict) return verdict;
+      if (verdict.peer !== undefined && verdict.peer?.principal?.kind !== 'owner') return { rejection: 403 };
+      return verdict;
+    }
+    if (typeof conn.requestRejection === 'function') {
+      const rejection = conn.requestRejection(req);
+      return rejection === undefined ? { ok: true } : { rejection };
+    }
+    return { rejection: 403 };
+  };
+  const isOwnerAdmitted = req => {
+    const verdict = admitRequest(req);
+    return verdict !== null && typeof verdict === 'object' && !('rejection' in verdict);
+  };
+
   const editorGuard = createSandboxEditorGuard(store);
-  const sidebarSession = (principal, sessionId) => resolveSidebarSession({ctx, router, workspaces}, principal, sessionId);
+  const sidebarSession = (principal, sessionId) => resolveSidebarSession({
+    ctx, router, workspaces, sessionPersistence: () => sessionPersistence,
+  }, principal, sessionId);
   ctx.effect(() => installSidebarBridge({
     webServer: ctx.webServer,
-    admit: req => {
-      const connection = ctx.connection;
-      if (typeof connection.requestRejection === 'function') return connection.requestRejection(req) === undefined;
-      const verdict = connection.admit(req);
-      return !(verdict !== null && typeof verdict === 'object' && 'rejection' in verdict);
-    },
+    admit: isOwnerAdmitted,
     session: sessionId => sidebarSession(store.principal, sessionId),
     editorGuard,
+    uploads: transfers,
+    anchorsRoot,
     files: anchor => transfers.for(anchor),
     git: anchor => git.for(anchor),
     credentials: current => current.workspace.kind === EnvironmentKind.sandbox
@@ -228,7 +263,7 @@ export async function apply(ctx, config = {}) {
 
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
-    editorStatus: (principal, sessionId) => editorGuard.status(sidebarSession(principal, sessionId)),
+    editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
@@ -261,9 +296,11 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  // Layer 2 Central Orchestrator `studio_*` tools (only mounted when ctx.tools exists; zero collision with ds-harness-remote).
+  // Layer 2 Central Orchestrator `studio_*` tools (only mounted when ctx.tools exists; blocked inside workspace/sandbox sessions, #53).
   ctx.inject(['tools'], scope => {
     const installed = installOrchestratorTools(scope, {
+      router,
+      acts,
       invoke: async (method, payload, signal) => {
         const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
         if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
@@ -276,13 +313,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => installClientAssets({
     webServer: ctx.webServer,
-    admit: req => {
-      if (typeof ctx.connection.requestRejection === 'function') {
-        const rejection = ctx.connection.requestRejection(req);
-        return rejection === undefined ? true : { rejection };
-      }
-      return ctx.connection.admit(req);
-    },
+    admit: admitRequest,
   }), 'agent-studio: client assets');
   ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
   ctx.effect(() => daemonHub.mount(ctx.webServer), 'agent-studio: Reverse WebSocket daemon hub');

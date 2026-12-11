@@ -1,6 +1,6 @@
 // Unified owner RPC method dispatcher shared by Web panel, CLI, MCP server, and Layer 2 studio_* orchestrator tools.
 import { randomUUID } from 'node:crypto';
-import { StudioError, fields, requireThat, text } from '../store.mjs';
+import { EnvironmentKind, StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 import { createHostProfileSyncer, emptyHostSyncReport } from './plugin-helpers.mjs';
@@ -129,10 +129,12 @@ export function createRpcDispatcher({
       case 'host.remove': {
         fields(input, ['host_id'], ['host_id']);
         const host_id = text(input.host_id, 'host_id');
+        const hostRow = hosts.get(principal, host_id);
         requireThat(workspaces.list(principal, { host_id, include_failed: true }).length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
+        await hosts.remove(principal, host_id);
         daemons?.disconnectHost(host_id);
         daemonHub?.revokeHostToken(host_id);
-        await hosts.remove(principal, host_id);
+        bootstrap?.revokeForHost?.(hostRow.name);
         profiles.dropHost(host_id);
         return { host_id, removed: true };
       }
@@ -227,7 +229,9 @@ export function createRpcDispatcher({
       // ---- Step 2/3: Go Host Daemon, Docker --network none Sandbox, Managed AgentRuns & Model Switching
       case 'daemon.info': {
         fields(input, ['host_id'], ['host_id']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const hostId = text(input.host_id, 'host_id');
+        hosts.get(principal, hostId);
+        const client = await daemons.ensureConnected(hostId);
         return client.info();
       }
       case 'daemon.sync_profile': {
@@ -240,38 +244,38 @@ export function createRpcDispatcher({
       }
       case 'egress.status': {
         fields(input, ['host_id'], ['host_id']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const hostId = text(input.host_id, 'host_id');
+        hosts.get(principal, hostId);
+        // Read-only poll: never trigger SSH daemon deployment on a read-only egress status probe (#53).
+        const client = daemons.getClient?.(hostId);
+        requireThat(client && !client.closed, 'daemon-offline', 'host daemon is not connected');
         return client.egressStatus();
       }
-      case 'sandbox.create': {
-        fields(input, ['host_id', 'env_id', 'name', 'workspace_root', 'image', 'cpus', 'memory_mb', 'pids_limit'], ['host_id', 'env_id', 'workspace_root', 'image']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
-        const created = await client.createSandbox({ env_id: input.env_id, name: input.name, workspace_root: input.workspace_root, image: input.image, cpus: input.cpus, memory_mb: input.memory_mb, pids_limit: input.pids_limit });
-        store.audit(principal, 'sandbox.create', input.env_id, 'ready', { host_id: input.host_id, container_id: created.container_id, rootless: created.rootless });
-        return created;
-      }
+      case 'sandbox.create':
+      case 'sandbox.remove':
+        throw new StudioError('use-workspace-api', 'use workspace.create / workspace.remove to manage Docker sandboxes');
       case 'sandbox.inspect': {
         fields(input, ['host_id', 'container_id'], ['host_id', 'container_id']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const hostId = text(input.host_id, 'host_id');
+        hosts.get(principal, hostId);
+        const client = await daemons.ensureConnected(hostId);
         return client.inspectSandbox(text(input.container_id, 'container_id'));
       }
       case 'sandbox.list': {
         fields(input, ['host_id'], ['host_id']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
+        const hostId = text(input.host_id, 'host_id');
+        hosts.get(principal, hostId);
+        const client = await daemons.ensureConnected(hostId);
         return client.listSandboxes();
-      }
-      case 'sandbox.remove': {
-        fields(input, ['host_id', 'container_id', 'force'], ['host_id', 'container_id']);
-        const client = await daemons.ensureConnected(text(input.host_id, 'host_id'));
-        const res = await client.removeSandbox(text(input.container_id, 'container_id'), input.force !== false);
-        store.audit(principal, 'sandbox.remove', input.container_id, 'removed', { host_id: input.host_id });
-        return res;
       }
       case 'agent.dispatch':
         fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
         return coordinator.dispatchAgentRun(principal, input);
       case 'agent.control': {
         fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
+        if (input.last_seq !== undefined) {
+          requireThat(typeof input.last_seq === 'number' && Number.isSafeInteger(input.last_seq) && input.last_seq >= 0, 'invalid-input', 'last_seq must be a non-negative safe integer');
+        }
         const res = await coordinator.controlAgentRun(principal, input);
         if (input.command === 'attach' && res?.run?.session_id) {
           reconcileSessionDefault(sessionDefaults, coordinator, principal, res.run.session_id);
@@ -293,6 +297,17 @@ export function createRpcDispatcher({
       case 'git.diff': fields(input, ['workspace_id', 'path', 'staged', 'untracked'], ['workspace_id', 'path']); return gitOf(principal, input).diff({ path: input.path, staged: input.staged === true, untracked: input.untracked === true }, signal);
       case 'git.log': fields(input, ['workspace_id', 'limit', 'ref'], ['workspace_id']); return gitOf(principal, input).log({ limit: input.limit, ref: input.ref }, signal);
       case 'git.branches': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).branches(signal);
+      case 'git.push': case 'git.pull': {
+        fields(input, ['workspace_id'], ['workspace_id']);
+        const ws = workspaceOf(principal, input);
+        const service = git.for(ws.anchor_path);
+        const creds = ws.kind === EnvironmentKind.sandbox
+          ? profiles.gitHosts(ws.host_id).map(host => ({ host }))
+          : await profiles.gitCredentials(ws.host_id);
+        const result = method === 'git.push' ? await service.push({ credentials: creds }, signal) : await service.pull({ credentials: creds }, signal);
+        store.audit(principal, method, ws.workspace_id, 'done', {});
+        return result;
+      }
       case 'git.stage': case 'git.unstage': case 'git.discard': case 'git.commit': case 'git.switch': case 'git.init': {
         fields(input, ['workspace_id', 'paths', 'confirm', 'message', 'amend', 'identity', 'branch', 'create'], ['workspace_id']);
         const service = gitOf(principal, input), op = method.slice(4);
@@ -332,7 +347,7 @@ export function createRpcDispatcher({
       case 'diag.session.create': case 'diag.session.close': case 'diag.native': case 'diag.spawn': case 'diag.tool':
       case 'diag.terminal': case 'diag.prompt': case 'diag.preStep': case 'diag.watch.open': case 'diag.watch.frames':
       case 'diag.watch.close': case 'diag.search':
-        return dispatchDiagnostic({ ctx, hosts, workspaces, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches });
+        return dispatchDiagnostic({ ctx, hosts, workspaces, router, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches });
 
       default:
         throw new StudioError('unknown-method');
@@ -340,7 +355,7 @@ export function createRpcDispatcher({
   };
 }
 
-async function dispatchDiagnostic({ ctx, hosts, workspaces, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches }) {
+async function dispatchDiagnostic({ ctx, hosts, workspaces, router, method, input, signal, principal, loadPreStepModules, diagnosticSessions, diagnosticWatches }) {
   requireThat(process.env.AGENT_STUDIO_DIAGNOSTICS === '1', 'unknown-method');
   if (method === 'diag.session.create') {
     fields(input, ['workspace_id'], ['workspace_id']);
@@ -357,6 +372,8 @@ async function dispatchDiagnostic({ ctx, hosts, workspaces, method, input, signa
   }
   if (method === 'diag.spawn') {
     fields(input, ['cwd', 'argv', 'env'], ['cwd', 'argv']);
+    // #53: never allow diag.spawn to execute directly on the central dsh host outside a bound remote workspace anchor.
+    requireThat(typeof input.cwd === 'string' && router?.locate?.(input.cwd) !== undefined, 'outside-workspace', 'diag.spawn requires a cwd inside a bound remote workspace anchor');
     const handle = ctx.subprocess.spawn({ argv: input.argv, cwd: input.cwd, graceMs: 1000, env: input.env ?? {}, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } });
     let stdout = ''; for await (const chunk of handle.stdout) stdout += chunk;
     handle.stderr.resume();

@@ -63,6 +63,18 @@ async function upload(io,workspace_id,file,{to,name,overwrite}) {
   }
 }
 
+function parseLastSeqArg(raw) {
+  if(raw===undefined) return undefined;
+  if(typeof raw!=='string' || !/^[0-9]+$/.test(raw)) {
+    throw new UsageError('--last-seq must be a non-negative integer (0..9007199254740991)');
+  }
+  const n=Number(raw);
+  if(!Number.isSafeInteger(n) || n<0) {
+    throw new UsageError('--last-seq must be a non-negative integer (0..9007199254740991)');
+  }
+  return n;
+}
+
 /** command name → {usage, spec for the parser, run(args, io)} */
 export const COMMANDS={
   'status':{usage:'status',run:(args,io)=>io.call('status',{})},
@@ -203,7 +215,7 @@ export const COMMANDS={
       if(!o.command) throw new UsageError('--command is required');
       return io.call('agent.control',present({
         op_id:o['op-id'] ?? `cli-${randomUUID()}`,run_id:args.positional[0],command:o.command,
-        last_seq:o['last-seq']===undefined?undefined:Number(o['last-seq']),
+        last_seq:parseLastSeqArg(o['last-seq']),
         text:o.text,eof:o.eof===true?true:undefined,approval_id:o['approval-id'],decision:o.decision,reason:o.reason,force:o.force===true?true:undefined,
       }));
     }},

@@ -17,7 +17,7 @@
 // Paths the client sees are in the namespace of the session's own working directory (the anchor), the same one it
 // sends back; the host's real path never reaches the page through this route.
 import {posix} from 'node:path';
-import {WireError,clientPath,clientRelative,describe,fail,readBody,relativeToWorkspace,replayable,send,sendListing} from './wire.mjs';
+import {WireError,clientPath,clientRelative,describe,fail,isChannelFailure,readBody,relativeToWorkspace,replayable,send,sendListing} from './wire.mjs';
 import {installRawRoutes} from './raw-routes.mjs';
 import {relayWithHostPaths} from './relay.mjs';
 
@@ -113,13 +113,14 @@ export const HANDLERS=Object.freeze({
     if(paths.length===0) throw new WireError('bad-request','paths must be a non-empty array');
     if(paths.length>FS_TREES_MAX) throw new WireError('bad-request',`too many paths (max ${FS_TREES_MAX})`);
     const excluded=compileExclude(payload.exclude);
-    // One unreadable level is reported in place; the others still render.
+    // One unreadable level is reported in place; channel/environment outages must propagate fail-closed (I3).
     const levels=await Promise.all(paths.map(async raw=>{
       let relative;
       try {
         relative=clientRelative(session,raw);
         return listing(session,raw,relative,await files.list(relative,signal),excluded);
       } catch(failure) {
+        if(isChannelFailure(failure)) throw failure;
         return {path:raw,entries:[],truncated:false,error:String(failure.message ?? failure)};
       }
     }));
@@ -225,7 +226,20 @@ export const HANDLERS=Object.freeze({
  * @param options.original    () → the Sidebar's own `/sidebar/api` handler, or undefined
  * @returns a function that removes the routes
  */
-export function installSidebarBridge({webServer,admit,session,files,git,original,editorGuard,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
+function touchesAnchorRoot(anchorsRoot,payload) {
+  if(typeof anchorsRoot!=='string' || anchorsRoot==='') return false;
+  const prefix=anchorsRoot.endsWith('/')?anchorsRoot:`${anchorsRoot}/`;
+  const hits=raw=>{
+    if(typeof raw!=='string' || !raw.startsWith('/')) return false;
+    const norm=posix.normalize(raw);
+    return norm===anchorsRoot || norm.startsWith(prefix);
+  };
+  if(hits(payload.path) || hits(payload.dir) || hits(payload.cwd)) return true;
+  if(Array.isArray(payload.paths) && payload.paths.some(hits)) return true;
+  return false;
+}
+
+export function installSidebarBridge({webServer,admit,session,files,git,original,editorGuard,uploads,anchorsRoot,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
   async function serve(method,req,res) {
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
@@ -236,13 +250,17 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       let payload;
       try {payload=JSON.parse(body.length===0?'{}':body.toString('utf8'));} catch {throw new WireError('bad-request','invalid JSON body');}
       if(payload===null || typeof payload!=='object' || Array.isArray(payload)) throw new WireError('bad-request','the request body must be an object');
-      const current=typeof payload.sessionId==='string'?session(payload.sessionId):undefined;
+      const current=typeof payload.sessionId==='string'?await session(payload.sessionId):undefined;
       if(current===undefined) {
+        if(touchesAnchorRoot(anchorsRoot,payload)) return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
         const target=original();
         if(target===undefined) return fail(res,404,'not-found',`unknown sidebar API method "${method}"`);
         return await target(replayable(req,body),res);
       }
       if(RELAYED_METHODS.includes(method)) {
+        // I3: enforce fail-closed serving check before relaying changes.ops (never leak central anchor_path on removed/suspended workspace).
+        files(current.anchor);
+        if(typeof current.workspace?.remote_root!=='string') return fail(res,410,'workspace-removed','The workspace has been removed.');
         const target=original();
         if(target===undefined) return fail(res,404,'not-found',`unknown sidebar API method "${method}"`);
         return await relayWithHostPaths(target,replayable(req,body),res,current);
@@ -252,6 +270,9 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       const transfer=files(current.anchor);
       if(method==='fs.read' || method==='fs.readPage') editorGuard?.bindRead(current);
       const value=await handler({payload,session:current,files:transfer,git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
+      if(method==='fs.read' && typeof payload.path==='string' && value && typeof value==='object') {
+        editorGuard?.rememberVersion?.(current,clientRelative(current,payload.path),value.mtimeMs,value.version);
+      }
       if(controller.signal.aborted) return;
       if(method==='fs.tree' || method==='fs.trees') sendListing(res,value);
       else send(res,200,{ok:true,value});
@@ -263,7 +284,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
     }
   }
   const disposers=[...SESSION_METHODS,...RELAYED_METHODS].map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
-  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,editorGuard,log}));
+  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,log}));
   return ()=>{for(const dispose of disposers) dispose();};
 }
 
