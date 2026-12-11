@@ -2,11 +2,15 @@
 package ringbuf
 
 import (
+	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
+
+// DefaultAttachMaxBytes caps a single agent.attach JSON payload well below the 16 MiB transport frame limit (#67).
+const DefaultAttachMaxBytes = 4 * 1024 * 1024
 
 type subscriber struct {
 	mu     sync.Mutex // serializes callback invocation per subscriber
@@ -134,6 +138,68 @@ func (b *Buffer) Replay(lastSeq uint64) (events []proto.AgentEvent, currentLast 
 		}
 	}
 	return out, currentLast, truncated
+}
+
+// ReplayBounded returns events with seq > lastSeq up to maxBytes of JSON-encoded payload (#67).
+// When remaining events exceed maxBytes, hasMore is true and nextSeq points to the last event returned
+// so callers can page forward without tripping the 16 MiB WebSocket frame limit.
+func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.AgentEvent, currentLast uint64, truncated bool, hasMore bool, nextSeq uint64) {
+	if maxBytes <= 0 {
+		events, currentLast, truncated = b.Replay(lastSeq)
+		nextSeq = currentLast
+		return events, currentLast, truncated, false, nextSeq
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	currentLast = b.nextSeq - 1
+	if len(b.items) == 0 {
+		return []proto.AgentEvent{}, currentLast, false, false, currentLast
+	}
+	oldest := b.items[0].Seq
+	if lastSeq > 0 && lastSeq+1 < oldest {
+		truncated = true
+	} else if lastSeq == 0 && oldest > 1 {
+		truncated = true
+	}
+	out := make([]proto.AgentEvent, 0, min(len(b.items), 64))
+	used := 2 // JSON array brackets
+	for i, ev := range b.items {
+		if ev.Seq <= lastSeq {
+			continue
+		}
+		raw, err := json.Marshal(ev)
+		evBytes := len(raw) + 1
+		if err != nil {
+			evBytes = 256
+		}
+		if len(out) > 0 && used+evBytes > maxBytes {
+			return out, currentLast, truncated, true, out[len(out)-1].Seq
+		}
+		if len(out) == 0 && evBytes > maxBytes {
+			clipped := proto.AgentEvent{
+				RunID:     ev.RunID,
+				Seq:       ev.Seq,
+				Timestamp: ev.Timestamp,
+				Kind:      ev.Kind,
+				Data: map[string]any{
+					"truncated":      true,
+					"original_bytes": len(raw),
+					"limit":          maxBytes,
+				},
+			}
+			out = append(out, clipped)
+			more := i+1 < len(b.items)
+			return out, currentLast, truncated, more, ev.Seq
+		}
+		out = append(out, ev)
+		used += evBytes
+	}
+	if len(out) > 0 {
+		nextSeq = out[len(out)-1].Seq
+	} else {
+		nextSeq = currentLast
+	}
+	return out, currentLast, truncated, false, nextSeq
 }
 
 // Subscribe registers a callback for future events (delivered in strict seq order) and returns an unsubscribe function.

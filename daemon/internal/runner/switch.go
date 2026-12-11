@@ -279,6 +279,10 @@ func (s *Supervisor) SwitchModel(p proto.AgentSwitchModelParams) (proto.AgentSwi
 		run.mu.Unlock()
 		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
 	}
+	if run.handshakePending {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, errors.New("run-handshake-pending")
+	}
 	prevModel := run.model
 	prevEffort := run.reasoningEffort
 	backend := run.backend
@@ -401,6 +405,10 @@ func commitModelSwitch(run *ManagedProcess, runID, reqID string, backend proto.B
 	if run.status.IsTerminal() {
 		run.mu.Unlock()
 		return proto.AgentSwitchModelResult{}, errors.New("run-already-exited")
+	}
+	if run.handshakePending {
+		run.mu.Unlock()
+		return proto.AgentSwitchModelResult{}, errors.New("run-handshake-pending")
 	}
 	if !commitModel && !commitEffort {
 		res := proto.AgentSwitchModelResult{

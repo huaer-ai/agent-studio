@@ -5,18 +5,41 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
-func (s *Server) dispatchExecPlane(req proto.Request, emitExec func(hostexec.Event)) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchExecPlane(req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "exec.start":
 		var p hostexec.StartParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		pid, err := s.execManager().Start(p, emitExec)
+		pid, unsub, err := s.execManager().StartWithUnsub(p, emitExec)
 		if err != nil {
 			return true, nil, internalErr(err)
 		}
+		if unsub != nil && setExecSub != nil {
+			setExecSub(p.ID, unsub)
+		}
 		return true, map[string]any{"pid": pid}, nil
+
+	case "exec.attach":
+		var p struct {
+			ID      string `json:"id"`
+			LastSeq uint64 `json:"last_seq"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		res, unsub, err := s.execManager().AttachPTY(p.ID, p.LastSeq, emitExec)
+		if err != nil {
+			return true, nil, internalErr(err)
+		}
+		if unsub != nil && setExecSub != nil {
+			setExecSub(p.ID, unsub)
+		}
+		return true, res, nil
+
+	case "exec.list":
+		return true, map[string]any{"sessions": s.execManager().ListPTY()}, nil
 
 	case "exec.stdin":
 		var p struct {

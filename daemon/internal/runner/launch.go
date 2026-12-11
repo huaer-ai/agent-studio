@@ -1,17 +1,14 @@
 package runner
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
+	"syscall"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -73,42 +70,41 @@ func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
 	return argv
 }
 
+func promptExceedsArgvLimit(p proto.AgentStartParams) bool {
+	return len(p.Prompt) > maxArgvPromptBytes
+}
+
 func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc) ([]string, error) {
 	if len(p.Argv) > 0 {
 		return p.Argv, nil
 	}
+	largePrompt := promptExceedsArgvLimit(p)
 	switch backend {
 	case proto.BackendClaudeCode:
 		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose,
 		// and managed MCP/settings/local Git plugins must be passed explicitly via --mcp-config, --settings, and --plugin-dir.
 		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
-		managedFlags, hasMCP, hasTrailingFlag, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
+		managedFlags, _, _, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
 		if err != nil {
 			return nil, err
 		}
 		args = append(args, managedFlags...)
-		needDashDash := hasMCP && !hasTrailingFlag
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
-			needDashDash = false
 		}
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
-			needDashDash = false
 		}
 		if p.ReasoningEffort != "" {
 			args = append(args, "--effort", p.ReasoningEffort)
-			needDashDash = false
 		}
 		if p.NativeSessionID != "" {
 			args = append(args, "--resume", p.NativeSessionID)
-			needDashDash = false
 		}
-		if p.Prompt != "" {
-			if needDashDash {
-				args = append(args, "--")
-			}
-			args = append(args, p.Prompt)
+		// Always separate prompt with "--" so leading "-" prompts are never parsed as flags (#39);
+		// oversized prompts (>64 KiB) are omitted from argv and streamed via stdin instead.
+		if p.Prompt != "" && !largePrompt {
+			args = append(args, "--", p.Prompt)
 		}
 		return args, nil
 
@@ -138,6 +134,15 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.ReasoningEffort != "" {
 			args = append(args, "-c", "model_reasoning_effort="+p.ReasoningEffort)
 		}
+		if largePrompt {
+			if p.NativeSessionID != "" {
+				args = append(args, "--", p.NativeSessionID, "-")
+			} else {
+				args = append(args, "-")
+			}
+			return args, nil
+		}
+		args = append(args, "--")
 		if p.NativeSessionID != "" {
 			args = append(args, p.NativeSessionID)
 		}
@@ -172,7 +177,9 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "--conversation", p.NativeSessionID)
 		}
-		args = append(args, p.Prompt)
+		if !largePrompt {
+			args = append(args, "--", p.Prompt)
+		}
 		return args, nil
 
 	case proto.BackendOpencode:
@@ -190,7 +197,9 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "-s", p.NativeSessionID)
 		}
-		args = append(args, p.Prompt)
+		if !largePrompt {
+			args = append(args, "--", p.Prompt)
+		}
 		return args, nil
 
 	default:
@@ -199,28 +208,55 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 }
 
 func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc) (*exec.Cmd, error) {
-	cmd, _, err := buildCommandWithRoute(ctx, ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, nil)
+	cmd, _, _, err := buildCommandWithRoute(ctx, ctx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, nil, "")
 	return cmd, err
 }
 
-func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc) (*exec.Cmd, string, error) {
+func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc, pgidFile string) (*exec.Cmd, string, string, error) {
 	inContainer := p.ContainerID != ""
-	merged, err := managedEnvForBackendWithSetup(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, p.Env)
-	if err != nil {
-		return nil, "", err
+	var sanitizedExplicit map[string]string
+	if inContainer {
+		sanitizedExplicit = make(map[string]string, len(p.Env))
+		for k, v := range p.Env {
+			if !isProtectedContainerEnv(k) {
+				sanitizedExplicit[k] = v
+			}
+		}
+	} else {
+		sanitizedExplicit = p.Env
 	}
-	for k, v := range p.Env {
-		merged[k] = v
+	managedEnv, err := managedEnvForBackendWithSetup(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, sanitizedExplicit)
+	if err != nil {
+		return nil, "", "", err
+	}
+	merged := make(map[string]string, len(managedEnv)+len(sanitizedExplicit))
+	if inContainer {
+		// In sandbox containers, managed isolation env takes precedence over caller p.Env (#52).
+		for k, v := range sanitizedExplicit {
+			merged[k] = v
+		}
+		for k, v := range managedEnv {
+			merged[k] = v
+		}
+	} else {
+		for k, v := range managedEnv {
+			merged[k] = v
+		}
+		for k, v := range sanitizedExplicit {
+			merged[k] = v
+		}
 	}
 	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
 	if inContainer {
-		args := make([]string, 0, 12+len(argv))
+		args := make([]string, 0, 16+len(argv))
+		resolvedDockerHost := ""
 		if dockerHost != nil {
 			host, hostErr := dockerHost(setupCtx)
 			if hostErr != nil {
-				return nil, "", hostErr
+				return nil, "", "", hostErr
 			}
 			if host != "" {
+				resolvedDockerHost = host
 				args = append(args, "-H", host)
 			}
 		}
@@ -237,10 +273,15 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 			args = append(args, "-e", k+"="+merged[k])
 		}
 		args = append(args, p.ContainerID)
-		args = append(args, argv...)
-		return exec.CommandContext(runCtx, "docker", args...), boundRoute, nil
+		if pgidFile != "" {
+			args = append(args, wrapContainerPGIDArgv(pgidFile, argv)...)
+		} else {
+			args = append(args, argv...)
+		}
+		return exec.CommandContext(runCtx, "docker", args...), boundRoute, resolvedDockerHost, nil
 	}
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if p.Workdir != "" {
 		cmd.Dir = p.Workdir
 	}
@@ -263,7 +304,7 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		}
 		cmd.Env = env
 	}
-	return cmd, boundRoute, nil
+	return cmd, boundRoute, "", nil
 }
 
 func managedEnvForBackend(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, explicitEnv map[string]string) (map[string]string, error) {
@@ -389,59 +430,4 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 		}
 	}
 	return out, nil
-}
-
-func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			run.ingestLine("stdout", sc.Text())
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 0, 16*1024), 1024*1024)
-		for sc.Scan() {
-			run.buf.Append("stderr", map[string]any{"text": sc.Text()})
-		}
-	}()
-
-	wg.Wait()
-	err := run.cmd.Wait()
-
-	run.mu.Lock()
-	if run.exitedEmitted {
-		run.mu.Unlock()
-		return
-	}
-	code := 0
-	exitErrMsg := ""
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			code = exitErr.ExitCode()
-		} else {
-			code = -1
-		}
-		exitErrMsg = err.Error()
-	}
-	if run.handshakePending {
-		// Handshake/startup path owns terminal state & failure reason until handshake succeeds.
-		run.processExited = true
-		run.processExitCode = code
-		run.processExitErr = exitErrMsg
-		run.failPendingSwitchesLocked("process exited before completing ACP handshake")
-		run.mu.Unlock()
-		return
-	}
-	notifyExit := s.finishProcessLocked(run, code, exitErrMsg)
-	run.mu.Unlock()
-	if notifyExit != nil {
-		notifyExit()
-	}
 }

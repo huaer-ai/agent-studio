@@ -320,8 +320,9 @@ type AgentRunSummary struct {
 
 // AgentAttachParams / AgentAttachResult replay events after last_seq (I11).
 type AgentAttachParams struct {
-	RunID   string `json:"run_id"`
-	LastSeq uint64 `json:"last_seq"`
+	RunID    string `json:"run_id"`
+	LastSeq  uint64 `json:"last_seq"`
+	MaxBytes int    `json:"max_bytes,omitempty"`
 }
 type AgentAttachResult struct {
 	RunID                    string        `json:"run_id"`
@@ -335,6 +336,8 @@ type AgentAttachResult struct {
 	Error                    string        `json:"error,omitempty"`
 	LastSeq                  uint64        `json:"last_seq"`
 	Truncated                bool          `json:"truncated"`
+	HasMore                  bool          `json:"has_more,omitempty"`
+	NextSeq                  uint64        `json:"next_seq,omitempty"`
 	Events                   []AgentEvent  `json:"events"`
 }
 

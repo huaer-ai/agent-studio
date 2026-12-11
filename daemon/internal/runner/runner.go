@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -28,18 +29,23 @@ type ManagedProcess struct {
 	model                    string
 	providerRoute            string
 	inContainer              bool
+	containerID              string
+	dockerHost               string
+	containerPGIDFile        string
 	oneShot                  bool
 	stdinClosed              bool
 	reasoningEffort          string
 	unappliedReasoningEffort string
 	nativeSessionID          string
 	pendingApprovalID        string
+	pendingApprovalQueue     []string
 	pid                      int
 	exitCode                 *int
 	errMsg                   string
 	exitedEmitted            bool
 	handshakePending         bool
 	processExited            bool
+	processWaitDone          atomic.Bool
 	processExitCode          int
 	processExitErr           string
 	buf                      *ringbuf.Buffer
@@ -47,6 +53,7 @@ type ManagedProcess struct {
 	cmd                      *exec.Cmd
 	cancel                   context.CancelFunc
 	approvals                map[string]string // approval_id -> "pending" | "allow" | "deny"
+	approvalMeta             map[string]approvalMetaEntry
 	pendingSwitches          map[string]*pendingSwitch
 	switchSeq                uint64
 	modelSwitchGen           uint64
@@ -147,7 +154,7 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
-	cmd, _, err := buildCommandWithRoute(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	cmd, _, _, err := buildCommandWithRoute(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, "")
 	return cmd, err
 }
 
@@ -215,7 +222,11 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	}
 	// Process context belongs to the daemon, NEVER to the transient RPC connection or setup timeout (I11).
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd, boundRoute, cmdErr := buildCommandWithRoute(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup)
+	pgidFile := ""
+	if p.ContainerID != "" && p.RunID != "" {
+		pgidFile = containerPGIDFile(p.RunID)
+	}
+	cmd, boundRoute, resolvedDockerHost, cmdErr := buildCommandWithRoute(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, pgidFile)
 	if cmdErr != nil {
 		cancel()
 		if s.isStartingCanceled(sr) {
@@ -230,16 +241,26 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		cancel()
 		return proto.AgentRunSummary{}, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdout.Close()
+		_ = stdin.Close()
 		cancel()
 		return proto.AgentRunSummary{}, err
 	}
+	closePipes := func() {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+	}
 
-	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh
+	largePromptStdin := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh && promptExceedsArgvLimit(p)
+	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh && !largePromptStdin
+	oneShot := promptInArgv || largePromptStdin
 	protocol := resolveProtocol(p, res.backend, argv)
 	appliedEffort, initialNativeSession := res.effectiveEffort, p.NativeSessionID
 	if protocol == protocolACP {
@@ -248,20 +269,24 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	run := &ManagedProcess{
 		id: p.RunID, envID: p.EnvID, backend: res.backend, protocol: protocol, status: proto.RunStatusAt(0),
 		model: res.effectiveModel, providerRoute: boundRoute, inContainer: res.inContainer,
-		oneShot: promptInArgv, stdinClosed: promptInArgv, reasoningEffort: appliedEffort,
+		containerID: p.ContainerID, dockerHost: resolvedDockerHost, containerPGIDFile: pgidFile,
+		oneShot: oneShot, stdinClosed: oneShot, reasoningEffort: appliedEffort,
 		nativeSessionID: initialNativeSession, handshakePending: protocol == protocolACP,
 		acpModelConfigID: "model", acpEffortConfigID: "effort",
 		buf: sr.buf, stdin: stdin, cmd: cmd, cancel: cancel,
-		approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
+		approvals: make(map[string]string), approvalMeta: make(map[string]approvalMetaEntry),
+		pendingSwitches: make(map[string]*pendingSwitch),
 	}
 
 	s.mu.Lock()
 	if sr.canceled {
+		closePipes()
 		cancel()
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, errors.New("run-canceled-during-startup")
 	}
 	if err := cmd.Start(); err != nil {
+		closePipes()
 		cancel()
 		s.mu.Unlock()
 		return proto.AgentRunSummary{}, fmt.Errorf("start agent failed: %w", err)
@@ -269,6 +294,9 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	run.pid = cmd.Process.Pid
 	delete(s.starting, p.RunID)
 	s.runs[p.RunID] = run
+	if protocol != protocolACP {
+		run.mu.Lock()
+	}
 	s.mu.Unlock()
 
 	if protocol == protocolACP {
@@ -298,75 +326,25 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	}
 
 	startedData := map[string]any{"backend": string(res.backend), "model": res.effectiveModel, "reasoning_effort": appliedEffort, "pid": run.pid}
-	run.buf.Append("started", startedData)
+	evStarted, subsStarted := run.buf.AppendOnly("started", startedData)
 	if promptInArgv {
 		// One-shot prompt was already embedded in argv; close stdin so CLIs never block waiting for EOF.
 		_ = stdin.Close()
+	} else if largePromptStdin {
+		// Oversized prompt (>64 KiB) is streamed asynchronously to avoid pipe-buffer deadlock while stdinClosed blocks concurrent callers (#39).
+		go func(w io.WriteCloser, text string) {
+			_, _ = io.WriteString(w, text)
+			_ = w.Close()
+		}(stdin, p.Prompt)
 	} else if p.Prompt != "" {
 		_, _ = io.WriteString(stdin, p.Prompt+"\n")
 	}
+	summary = run.summaryLocked()
+	run.mu.Unlock()
+	ringbuf.Notify(evStarted, subsStarted)
 
 	go s.monitor(run, stdout, stderr)
-
-	run.mu.Lock()
-	defer run.mu.Unlock()
-	return run.summaryLocked(), nil
-}
-
-// Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
-// Also supports attaching to accepted runs currently in startup preparation and aborted startup/handshake records.
-func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
-	s.mu.Lock()
-	run, replayOnly, evicted := s.lookupRunLocked(runID)
-	var sr *startingRun
-	var srCanceled bool
-	if run == nil && !evicted {
-		sr = s.starting[runID]
-		if sr != nil {
-			srCanceled = sr.canceled
-		}
-	}
-	s.mu.Unlock()
-	if run == nil {
-		if evicted {
-			return proto.AgentAttachResult{}, nil, ErrRunReplayExpired
-		}
-		if sr == nil {
-			return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
-		}
-		var unsub func()
-		if subFn != nil && !srCanceled {
-			unsub = sr.buf.Subscribe(subFn)
-		}
-		events, currentLast, truncated := sr.buf.Replay(lastSeq)
-		status := proto.RunStatusAt(0)
-		if srCanceled {
-			status = proto.RunStatusAt(2)
-		}
-		return proto.AgentAttachResult{
-			RunID:     runID,
-			State:     status,
-			LastSeq:   currentLast,
-			Truncated: truncated,
-			Events:    events,
-		}, unsub, nil
-	}
-	var unsub func()
-	if subFn != nil && !replayOnly {
-		unsub = run.buf.Subscribe(subFn)
-	}
-	run.mu.Lock()
-	events, currentLast, truncated := run.buf.Replay(lastSeq)
-	summary := run.summaryLocked()
-	run.mu.Unlock()
-	return proto.AgentAttachResult{
-		RunID: runID, State: summary.State,
-		Model: summary.Model, ReasoningEffort: summary.ReasoningEffort,
-		UnappliedReasoningEffort: summary.UnappliedReasoningEffort,
-		NativeSessionID: summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
-		ExitCode: summary.ExitCode, Error: summary.Error,
-		LastSeq: currentLast, Truncated: truncated, Events: events,
-	}, unsub, nil
+	return summary, nil
 }
 
 // SendInput writes text to the running process's stdin.
@@ -384,6 +362,9 @@ func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult
 	defer run.mu.Unlock()
 	if run.status.IsTerminal() {
 		return proto.AgentInputResult{}, errors.New("run-already-exited")
+	}
+	if run.handshakePending {
+		return proto.AgentInputResult{}, errors.New("run-handshake-pending")
 	}
 	if run.stdinClosed || run.stdin == nil {
 		return proto.AgentInputResult{}, errors.New("stdin-closed")
@@ -419,25 +400,30 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	if prev := run.approvals[p.ApprovalID]; prev == "allow" || prev == "deny" {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: prev, Applied: false}, nil
+	} else if prev != "pending" {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, errors.New("approval-not-pending")
 	}
 	if run.status.IsTerminal() {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{}, errors.New("run-already-exited")
 	}
+	if run.handshakePending {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, errors.New("run-handshake-pending")
+	}
 	if run.stdinClosed || run.stdin == nil {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{}, errors.New("stdin-closed")
 	}
-	payload := formatApprovalPayload(run.backend, p)
+	payload := formatApprovalPayloadWithMeta(run.backend, run.protocol, p, run.approvalMeta[p.ApprovalID])
 	if _, err := run.stdin.Write(append(payload, '\n')); err != nil {
 		run.stdinClosed = true
 		run.mu.Unlock()
 		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", err)
 	}
 	run.approvals[p.ApprovalID] = p.Decision
-	if run.pendingApprovalID == p.ApprovalID {
-		run.pendingApprovalID = ""
-	}
+	run.removePendingApprovalLocked(p.ApprovalID)
 	ev, subs := run.buf.AppendOnly("approval_resolved", map[string]any{"approval_id": p.ApprovalID, "decision": p.Decision, "reason": p.Reason})
 	run.mu.Unlock()
 	ringbuf.Notify(ev, subs)

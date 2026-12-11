@@ -37,6 +37,7 @@ func TestBareHostRunRoutesSelectedProviderViaLoopbackAndFailsClosedWithoutGatewa
 	dir := t.TempDir()
 	managedDir := filepath.Join(dir, "managed")
 	content := proto.ProfileContent{
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1/32", Action: "direct"}},
 		ModelConfig: &proto.ModelConfig{
 			Providers: map[string]proto.ModelProviderSpec{
 				"a": {API: "anthropic-messages", BaseURL: srvA.URL, APIKeyRef: "AGENT_STUDIO_A", Models: []any{"claude-haiku-4-5"}},

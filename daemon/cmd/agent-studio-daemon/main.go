@@ -48,10 +48,11 @@ func main() {
 		stateDir    string
 		listenUDS   string
 		connectURL  string
-		hostID      string
-		tokenFile   string
-		showVersion bool
-		showArch    bool
+		hostID        string
+		tokenFile     string
+		allowInsecure bool
+		showVersion   bool
+		showArch      bool
 	)
 	defaultState := filepath.Join(os.Getenv("HOME"), ".agent-studio-daemon")
 	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
@@ -59,6 +60,7 @@ func main() {
 	flag.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
 	flag.StringVar(&hostID, "host-id", os.Getenv("AGENT_STUDIO_HOST_ID"), "registered host_id sent in Reverse WebSocket handshake")
 	flag.StringVar(&tokenFile, "token-file", os.Getenv("AGENT_STUDIO_TOKEN_FILE"), "path to 0600 file holding persistent Bearer host token")
+	flag.BoolVar(&allowInsecure, "allow-insecure", os.Getenv("AGENT_STUDIO_ALLOW_INSECURE") == "1", "explicitly allow non-loopback plaintext ws:// (unsafe; use wss:// in production)")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
 	flag.Parse()
@@ -120,11 +122,12 @@ func main() {
 				os.Exit(2)
 			}
 			cfg := rws.Config{
-				URL:       connectURL,
-				HostID:    hostID,
-				Token:     token,
-				Arch:      runtime.GOOS + "/" + runtime.GOARCH,
-				DaemonSHA: selfSHA256(),
+				URL:           connectURL,
+				HostID:        hostID,
+				Token:         token,
+				Arch:          runtime.GOOS + "/" + runtime.GOARCH,
+				DaemonSHA:     selfSHA256(),
+				AllowInsecure: allowInsecure,
 			}
 			wg.Add(1)
 			go func() {

@@ -187,15 +187,23 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 	initLocalClaudePluginRepo(t, claudeRepo, "check-demo")
 	initLocalClaudePluginRepo(t, ocRepo, "oc-only")
 
-	s := syncer.New(managedDir).WithCacheDir(cacheDir).WithFetcher(syncer.GitFetcher{Timeout: 10 * time.Second})
+	gitCfg := filepath.Join(tmp, "test.gitconfig")
+	cfgBody := "[url \"file://" + claudeRepo + "\"]\n\tinsteadOf = https://git.corp.internal/org/check-demo.git\n" +
+		"[url \"file://" + ocRepo + "\"]\n\tinsteadOf = https://git.corp.internal/org/oc-only.git\n"
+	if err := os.WriteFile(gitCfg, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write test gitconfig: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitCfg)
+
+	s := syncer.New(managedDir).WithCacheDir(cacheDir).WithFetcher(syncer.GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-claude", "d-1", proto.ProfileContent{
 		MCPServers: map[string]proto.MCPServerSpec{
 			"review": {Transport: "stdio", Command: "/bin/sh", Args: []string{"-c", "sleep 5"}, Backends: []string{"claude-code"}},
 		},
 		Plugins: []proto.PluginSpec{
 			{Name: "preinstalled-demo", Backend: "claude-code", SourceKind: "marketplace", Marketplace: "corp-market"},
-			{Name: "check-demo", Backend: "claude-code", SourceKind: "git", Source: "file://" + claudeRepo, Ref: "main"},
-			{Name: "oc-only", Backend: "opencode", SourceKind: "git", Source: "file://" + ocRepo, Ref: "main"},
+			{Name: "check-demo", Backend: "claude-code", SourceKind: "git", Source: "https://git.corp.internal/org/check-demo", Ref: "main"},
+			{Name: "oc-only", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/oc-only", Ref: "main"},
 		},
 	}, nil); err != nil || len(warnings) != 0 {
 		t.Fatalf("syncer failed: warnings=%v err=%v", warnings, err)

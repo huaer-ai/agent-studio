@@ -197,10 +197,32 @@ export class DaemonClient {
   execResize(id, cols, rows, opts) { return this.call('exec.resize', { id, cols, rows }, opts); }
   execSignal(id, signal = 'SIGINT', opts) { return this.call('exec.signal', { id, signal }, opts); }
   execForeground(id, opts) { return this.call('exec.foreground', { id }, opts); }
+  execAttach(id, last_seq = 0, opts) { return this.call('exec.attach', { id, last_seq }, opts); }
+  execList(opts) { return this.call('exec.list', {}, opts); }
   execWhich(command, env, opts) { return this.call('exec.which', { command, env }, opts); }
 
-  async attachAgent(run_id, last_seq = this.lastSeqOf(run_id)) {
-    const res = await this.call('agent.attach', { run_id, last_seq });
+  async #attachPaged(run_id, startSeq, rpcOpts) {
+    let cursor = startSeq;
+    let first = null, last = null, truncated = false;
+    const allEvents = [];
+    for (let page = 0; page < 64; page += 1) {
+      const res = await this.call('agent.attach', { run_id, last_seq: cursor }, rpcOpts);
+      if (!first) first = res;
+      last = res;
+      if (res?.truncated === true) truncated = true;
+      const batch = Array.isArray(res?.events) ? res.events : [];
+      for (const ev of batch) allEvents.push(ev);
+      if (res?.has_more !== true) break;
+      let next = typeof res.next_seq === 'number' ? res.next_seq : cursor;
+      for (const ev of batch) if (typeof ev?.seq === 'number' && ev.seq > next) next = ev.seq;
+      if (next <= cursor) break;
+      cursor = next;
+    }
+    return { ...(last ?? first ?? {}), truncated, events: allEvents };
+  }
+
+  async attachAgent(run_id, last_seq = this.lastSeqOf(run_id), opts) {
+    const res = await this.#attachPaged(run_id, last_seq, opts);
     if (typeof res?.last_seq === 'number') {
       if (res.last_seq > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, res.last_seq);
       const sub = this.#sub(run_id);
@@ -292,7 +314,7 @@ export class DaemonClient {
     let attached;
     try {
       const rpcOpts = timeoutMs !== undefined || signal !== undefined ? { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(signal !== undefined ? { signal } : {}) } : undefined;
-      attached = await this.call('agent.attach', { run_id, last_seq: wireFromSeq }, rpcOpts);
+      attached = await this.#attachPaged(run_id, wireFromSeq, rpcOpts);
     } catch (err) {
       sub.active -= 1;
       if (sub.active === 0) this.#finishReattach(run_id, sub);

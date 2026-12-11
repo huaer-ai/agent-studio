@@ -16,37 +16,56 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	wsGUID       = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxFrameSize = 16 * 1024 * 1024
+	wsGUID              = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	maxFrameSize        = 16 * 1024 * 1024
+	defaultWriteTimeout = 15 * time.Second
 )
 
 // Config defines outbound connection parameters for Reverse WebSocket mode.
 type Config struct {
-	URL         string
-	HostID      string
-	Token       string
-	Arch        string
-	DaemonSHA   string
-	MinBackoff  time.Duration
-	MaxBackoff  time.Duration
-	PingPeriod  time.Duration
-	ReadTimeout time.Duration
+	URL           string
+	HostID        string
+	Token         string
+	Arch          string
+	DaemonSHA     string
+	AllowInsecure bool
+	MinBackoff    time.Duration
+	MaxBackoff    time.Duration
+	PingPeriod    time.Duration
+	ReadTimeout   time.Duration
+	WriteTimeout  time.Duration
 }
 
 // Conn is a full-duplex RFC 6455 text-message WebSocket client connection.
 type Conn struct {
-	raw         net.Conn
-	br          *bufio.Reader
-	readTimeout time.Duration
-	writeMu     sync.Mutex
-	closed      bool
+	raw          net.Conn
+	br           *bufio.Reader
+	readTimeout  time.Duration
+	writeTimeout time.Duration
+	writeMu      sync.Mutex
+	closed       atomic.Bool
+}
+
+func isLoopbackHost(hostPort string) bool {
+	h := hostPort
+	if parsedHost, _, err := net.SplitHostPort(hostPort); err == nil {
+		h = parsedHost
+	}
+	h = strings.ToLower(strings.Trim(strings.TrimSpace(h), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 // Dial performs an RFC 6455 HTTP 101 WebSocket upgrade with Bearer authentication.
@@ -71,6 +90,9 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		} else {
 			host += ":80"
 		}
+	}
+	if !secure && !cfg.AllowInsecure && !isLoopbackHost(host) {
+		return nil, fmt.Errorf("insecure-transport-refused: plaintext %s:// to non-loopback %q requires wss:// or --allow-insecure", u.Scheme, u.Host)
 	}
 	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	var raw net.Conn
@@ -138,7 +160,11 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		_ = raw.Close()
 		return nil, errors.New("websocket accept key mismatch")
 	}
-	return &Conn{raw: raw, br: br, readTimeout: cfg.ReadTimeout}, nil
+	wt := cfg.WriteTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
+	return &Conn{raw: raw, br: br, readTimeout: cfg.ReadTimeout, writeTimeout: wt}, nil
 }
 
 func computeAccept(key string) string {
@@ -157,9 +183,12 @@ func (c *Conn) WritePing(payload []byte) error {
 }
 
 func (c *Conn) writeFrame(opcode byte, payload []byte) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	var mask [4]byte
@@ -185,6 +214,11 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	for i := 0; i < n; i++ {
 		masked[i] = payload[i] ^ mask[i%4]
 	}
+	wt := c.writeTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
+	_ = c.raw.SetWriteDeadline(time.Now().Add(wt))
 	if _, err := c.raw.Write(header); err != nil {
 		return err
 	}
@@ -270,15 +304,12 @@ func (c *Conn) ReadText() ([]byte, error) {
 	}
 }
 
-// Close closes the underlying TCP socket.
+// Close immediately closes the underlying TCP socket without waiting on writeMu so any
+// Write blocked by a silent NAT blackhole unblocks immediately (#57).
 func (c *Conn) Close() error {
-	c.writeMu.Lock()
-	if c.closed {
-		c.writeMu.Unlock()
+	if c.closed.Swap(true) {
 		return nil
 	}
-	c.closed = true
-	c.writeMu.Unlock()
 	return c.raw.Close()
 }
 

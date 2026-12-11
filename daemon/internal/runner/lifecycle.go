@@ -149,6 +149,7 @@ func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg s
 	}
 	run.exitCode = &code
 	run.pendingApprovalID = ""
+	run.pendingApprovalQueue = nil
 	run.failPendingSwitchesLocked("process exited before confirming model switch")
 	if run.status != proto.RunStatusAt(2) {
 		if code == 0 {
@@ -178,7 +179,12 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 		run.stdinClosed = true
 	}
 	if run.cmd != nil && run.cmd.Process != nil {
-		_ = run.cmd.Process.Kill()
+		if run.inContainer {
+			go signalContainerProcessTree(run.dockerHost, run.containerID, run.containerPGIDFile, "KILL", true)
+			_ = run.cmd.Process.Kill()
+		} else if !run.processWaitDone.Load() {
+			signalHostProcessGroup(run.pid, syscall.SIGKILL)
+		}
 	}
 	run.cancel()
 	var notify func()
@@ -241,21 +247,107 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 	if !run.status.IsTerminal() {
 		run.status = proto.RunStatusAt(2)
 		run.pendingApprovalID = ""
-		if run.cmd.Process != nil {
-			if p.Force {
-				_ = run.cmd.Process.Kill()
+		run.pendingApprovalQueue = nil
+		pid := run.pid
+		inContainer := run.inContainer
+		dockerHost := run.dockerHost
+		containerID := run.containerID
+		pgidFile := run.containerPGIDFile
+		if run.cmd != nil && run.cmd.Process != nil && !run.processWaitDone.Load() {
+			if inContainer {
+				sigName := "TERM"
+				if p.Force {
+					sigName = "KILL"
+				}
+				go signalContainerProcessTree(dockerHost, containerID, pgidFile, sigName, p.Force)
+				if p.Force {
+					_ = run.cmd.Process.Kill()
+				} else {
+					_ = run.cmd.Process.Signal(syscall.SIGTERM)
+				}
 			} else {
-				_ = run.cmd.Process.Signal(syscall.SIGTERM)
+				if p.Force {
+					signalHostProcessGroup(pid, syscall.SIGKILL)
+				} else {
+					signalHostProcessGroup(pid, syscall.SIGTERM)
+				}
 			}
 		}
-		go func(cancel context.CancelFunc) {
+		go func(r *ManagedProcess) {
 			time.Sleep(2 * time.Second)
-			cancel()
-		}(run.cancel)
+			if !r.processWaitDone.Load() {
+				if inContainer {
+					signalContainerProcessTree(dockerHost, containerID, pgidFile, "KILL", true)
+				} else {
+					signalHostProcessGroup(pid, syscall.SIGKILL)
+				}
+				r.cancel()
+			}
+		}(run)
 	}
 	status := run.status
 	run.mu.Unlock()
 	return proto.AgentCancelResult{RunID: p.RunID, State: status}, nil
+}
+
+// Attach replays missed events (seq > lastSeq) and subscribes subFn to live events until unsubscribe is called (I11).
+func (s *Supervisor) Attach(runID string, lastSeq uint64, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
+	return s.AttachPaged(runID, lastSeq, 0, subFn)
+}
+
+// AttachPaged replays missed events (seq > lastSeq) bounded to maxBytes JSON payload (0 = unbounded)
+// and subscribes subFn to live events until unsubscribe is called (I11, #67).
+// Snapshots startingRun atomically under s.mu so aborted startup transitions never return inconsistent state (#57.5).
+func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, subFn func(proto.AgentEvent)) (proto.AgentAttachResult, func(), error) {
+	s.mu.Lock()
+	run, replayOnly, evicted := s.lookupRunLocked(runID)
+	if run == nil {
+		if evicted {
+			s.mu.Unlock()
+			return proto.AgentAttachResult{}, nil, ErrRunReplayExpired
+		}
+		sr := s.starting[runID]
+		if sr == nil {
+			s.mu.Unlock()
+			return proto.AgentAttachResult{}, nil, errors.New("run-not-found")
+		}
+		var unsub func()
+		if subFn != nil && !sr.canceled {
+			unsub = sr.buf.Subscribe(subFn)
+		}
+		events, currentLast, truncated, hasMore, nextSeq := sr.buf.ReplayBounded(lastSeq, maxBytes)
+		status := proto.RunStatusAt(0)
+		if sr.canceled {
+			status = proto.RunStatusAt(2)
+		}
+		s.mu.Unlock()
+		return proto.AgentAttachResult{
+			RunID:     runID,
+			State:     status,
+			LastSeq:   currentLast,
+			Truncated: truncated,
+			HasMore:   hasMore,
+			NextSeq:   nextSeq,
+			Events:    events,
+		}, unsub, nil
+	}
+	s.mu.Unlock()
+	var unsub func()
+	if subFn != nil && !replayOnly {
+		unsub = run.buf.Subscribe(subFn)
+	}
+	run.mu.Lock()
+	events, currentLast, truncated, hasMore, nextSeq := run.buf.ReplayBounded(lastSeq, maxBytes)
+	summary := run.summaryLocked()
+	run.mu.Unlock()
+	return proto.AgentAttachResult{
+		RunID: runID, State: summary.State,
+		Model: summary.Model, ReasoningEffort: summary.ReasoningEffort,
+		UnappliedReasoningEffort: summary.UnappliedReasoningEffort,
+		NativeSessionID: summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
+		ExitCode: summary.ExitCode, Error: summary.Error,
+		LastSeq: currentLast, Truncated: truncated, HasMore: hasMore, NextSeq: nextSeq, Events: events,
+	}, unsub, nil
 }
 
 // List returns summaries of active runs, preparing runs, and bounded recent terminal runs

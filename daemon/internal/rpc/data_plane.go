@@ -45,7 +45,7 @@ func (s *Server) uploadManager() *hostfs.UploadManager {
 
 // dispatchDataPlane handles zero-SSH/zero-Node fs.*, host.*, and exec.* RPC methods.
 // Returns (handled, result, rpcErr).
-func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec func(hostexec.Event)) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "fs.workspaceRead":
 		var p struct {
@@ -259,6 +259,6 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		if handled, res, rpcErr := s.dispatchFSWritePlane(connID, req); handled {
 			return true, res, rpcErr
 		}
-		return s.dispatchExecPlane(req, emitExec)
+		return s.dispatchExecPlane(req, emitExec, setExecSub)
 	}
 }
