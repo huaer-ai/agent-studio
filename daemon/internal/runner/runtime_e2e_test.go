@@ -63,7 +63,7 @@ func TestRealCodexExecRoutesToSelectedProfileProviderAndOverride(t *testing.T) {
 	defer func() { _ = gw.Close(context.Background()) }()
 
 	content := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		ModelConfig: &proto.ModelConfig{Providers: map[string]proto.ModelProviderSpec{
 			"myroute": {API: "openai-responses", BaseURL: upstreamRoute.URL, APIKeyRef: "AGENT_STUDIO_CODEX_K", Models: []any{"gpt-5-codex"}},
 		}},
@@ -201,7 +201,7 @@ func TestRealClaudeRequestsHitHostGatewayNotContainer18080Settings(t *testing.T)
 	// Single Anthropic provider Profile (plus container-only ANTHROPIC_BASE_URL in Profile.env) —
 	// shared settings.json must NEVER pin :18080 and clobber runner-selected host gateway!
 	content := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		Env:         map[string]string{"ANTHROPIC_BASE_URL": "http://127.0.0.1:18080/_llm/anthropic"},
 		ModelConfig: &proto.ModelConfig{
 			Providers: map[string]proto.ModelProviderSpec{

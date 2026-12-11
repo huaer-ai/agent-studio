@@ -61,7 +61,7 @@ func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testi
 	}()
 
 	content := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		ModelConfig: &proto.ModelConfig{
 			Providers: map[string]proto.ModelProviderSpec{
 				"openai": {API: "openai-responses", BaseURL: "https://models.example.com/openai", Models: []any{"gpt-5-codex"}},

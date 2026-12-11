@@ -105,7 +105,7 @@ func TestProfileSyncTightensGatewayOnRevocationCleanupFailureAndKeepsV1OnPreComm
 		ProfileID: "p-sync-gw",
 		Digest:    "digest-v1",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"v1-only": {API: "openai-responses", BaseURL: upstreamLLM.URL, APIKeyRef: "AGENT_STUDIO_K1"},
@@ -239,7 +239,7 @@ func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) 
 		ProfileID: "p-race",
 		Digest:    "digest-A",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"route-a": {API: "openai-responses", BaseURL: upstreamA.URL},
@@ -254,7 +254,7 @@ func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) 
 		ProfileID: "p-race",
 		Digest:    "digest-B",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"route-b": {API: "openai-responses", BaseURL: upstreamB.URL},

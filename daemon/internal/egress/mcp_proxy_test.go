@@ -68,7 +68,7 @@ func TestMCPSSEEndpointRewriteSupportsInitializePostAndStaysScoped(t *testing.T)
 	}()
 
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"legacy": {
 				Transport:   "sse",
@@ -181,7 +181,7 @@ func TestHTTPMCPPreservesExactPathAndFixedQueryWithoutTrailingSlash(t *testing.T
 	}()
 
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"docs": {
 				Transport:   "http",

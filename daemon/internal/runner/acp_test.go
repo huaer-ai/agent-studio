@@ -228,6 +228,7 @@ func TestRealOpenCodeMappedVariantSendsReasoningParamOnHTTPRequest(t *testing.T)
 	dir := t.TempDir()
 	managed := filepath.Join(dir, "managed")
 	content := proto.ProfileContent{
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}},
 		ModelConfig: &proto.ModelConfig{
 			Providers: map[string]proto.ModelProviderSpec{
 				"oaic": {

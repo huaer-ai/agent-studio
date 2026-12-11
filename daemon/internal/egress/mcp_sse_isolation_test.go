@@ -58,7 +58,7 @@ func TestSSERouteSnapshotAtomicAndGenerationPinnedAcrossSamePathRotation(t *test
 
 	mkPolicy := func(u string) *Policy {
 		return BuildPolicy(proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			MCPServers:  map[string]proto.MCPServerSpec{"srv": {Transport: "sse", URL: u + "/sse"}},
 		}, nil)
 	}
@@ -174,7 +174,7 @@ func TestSSEEndpointCapacityNeverBulkRevokesActiveSessionsAndFailsClosedOnBadEnd
 	defer evilUpstream.Close()
 
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"evil": {Transport: "sse", URL: evilUpstream.URL + "/sse"},
 			"cap":  {Transport: "sse", URL: evilUpstream.URL + "/cap"},

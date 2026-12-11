@@ -5,6 +5,7 @@ package egress
 import (
 	"encoding/base64"
 	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -17,6 +18,7 @@ type CompiledRule struct {
 	Raw               proto.EgressRule
 	MatchLower        string
 	CIDR              *net.IPNet
+	IP                net.IP
 	AllowPrivate      bool
 	UpstreamURL       *url.URL
 	ProxyAuthHdr      string
@@ -56,14 +58,13 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 		}
 		if _, ipNet, err := net.ParseCIDR(cr.MatchLower); err == nil {
 			cr.CIDR = ipNet
-			cr.AllowPrivate = true
-		} else if net.ParseIP(cr.MatchLower) != nil {
+			cr.AllowPrivate = isNarrowNonPublicPrefix(ipNet)
+		} else if ip := net.ParseIP(strings.Trim(cr.MatchLower, "[]")); ip != nil {
+			cr.IP = ip
 			cr.AllowPrivate = true
 		}
 		if rule.Upstream != "" {
-			if u, err := url.Parse(rule.Upstream); err == nil && u.Host != "" {
-				cr.UpstreamURL = u
-			}
+			cr.UpstreamURL = parseUpstreamProxyURL(rule.Upstream)
 		}
 		if rule.CredentialRef != "" {
 			if val := secrets[rule.CredentialRef]; val != "" {
@@ -194,12 +195,57 @@ func matchPattern(r *CompiledRule, host string, ip net.IP) bool {
 	if r.MatchLower == "*" {
 		return true
 	}
-	if r.CIDR != nil && ip != nil {
-		return r.CIDR.Contains(ip)
+	if r.CIDR != nil {
+		return ip != nil && r.CIDR.Contains(ip)
+	}
+	if r.IP != nil {
+		// net.IP.Equal treats ::ffff:a.b.c.d and a.b.c.d as the same address, so an IPv4-mapped
+		// IPv6 literal cannot slip past a single-IP deny rule.
+		return ip != nil && r.IP.Equal(ip)
 	}
 	if strings.HasPrefix(r.MatchLower, "*.") {
 		suffix := r.MatchLower[1:] // ".example.com"
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}
 	return host == r.MatchLower
+}
+
+// isNarrowNonPublicPrefix reports whether a CIDR rule lies wholly inside one private/special range
+// (RFC1918, loopback, link-local, ULA, ...). Only such explicit rules lift the SSRF guard; a
+// catch-all like 0.0.0.0/0 or ::/0 must not silently turn it off.
+func isNarrowNonPublicPrefix(ipNet *net.IPNet) bool {
+	addr, ok := netip.AddrFromSlice(ipNet.IP)
+	if !ok {
+		return false
+	}
+	bits, _ := ipNet.Mask.Size()
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+		bits -= 96
+		if bits < 0 {
+			return false
+		}
+	}
+	pfx := netip.PrefixFrom(addr, bits)
+	for _, blocked := range blockedPrefixes {
+		if blocked.Bits() <= pfx.Bits() && blocked.Contains(pfx.Addr()) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseUpstreamProxyURL accepts only http:// or https:// proxy URLs with a host. Anything else
+// (a bare "proxy:3128", socks5://, user:pass@ in the URL) yields nil, and the gateway then fails
+// closed for that rule rather than connecting directly.
+func parseUpstreamProxyURL(raw string) *url.URL {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return u
+	}
+	return nil
 }

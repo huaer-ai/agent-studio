@@ -1,7 +1,6 @@
 package egress
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -41,13 +40,34 @@ type Gateway struct {
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
 func NewGateway(socketPath string) *Gateway {
-	return &Gateway{
+	g := &Gateway{
 		socketPath:  socketPath,
 		policy:      &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
 		sseSessions: make(map[string]*sseRouteSession),
-		transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	g.transport = &http.Transport{
+		// Reverse routes dial through the SSRF guard: loopback, metadata and private addresses are
+		// refused unless an explicit private egress rule allows them (I10/N1).
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return safeDialContextWith(ctx, dialer, g.privateDialAllowed(addr), network, addr)
 		},
+	}
+	return g
+}
+
+// privateDialAllowed returns the check that decides whether a reverse-route dial to addr may reach
+// a non-public IP: allowed when the target itself matches a narrow private CIDR/IP rule, or when the
+// resolved IP falls under an explicit private "direct" rule (e.g. direct 10.0.0.0/8 for an internal
+// model endpoint). A catch-all "*" or 0.0.0.0/0 rule never lifts the guard.
+func (g *Gateway) privateDialAllowed(addr string) func(net.IP) bool {
+	pol := g.currentPolicy()
+	if rule := pol.Match(addr); rule != nil && rule.Raw.Action != "deny" && rule.AllowPrivate {
+		return func(net.IP) bool { return true }
+	}
+	return func(ip net.IP) bool {
+		rule := pol.Match(ip.String())
+		return rule != nil && rule.Raw.Action == "direct" && rule.AllowPrivate
 	}
 }
 
@@ -57,6 +77,9 @@ func (g *Gateway) UpdatePolicy(policy *Policy) {
 	g.policy = policy
 	g.reconcileSSESessionsLocked(policy)
 	g.mu.Unlock()
+	// Pooled reverse-route connections were admitted under the old rules; drop idle ones so a
+	// tightened policy applies to the next request (Q1=C).
+	g.transport.CloseIdleConnections()
 }
 
 func (g *Gateway) currentPolicy() *Policy {
@@ -136,7 +159,8 @@ func (g *Gateway) Status() proto.EgressStatusResult {
 
 // ServeHTTP handles reverse-proxy gateway calls (_llm/_mcp/_git), HTTP CONNECT tunnels, and plain HTTP proxy requests.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/_llm/") || strings.HasPrefix(r.URL.Path, "/_mcp/") || strings.HasPrefix(r.URL.Path, "/_git/") || extractHost(r.Host) == GatewayHost {
+	if r.Method != http.MethodConnect && targetsGatewayItself(r) &&
+		(strings.HasPrefix(r.URL.Path, "/_llm/") || strings.HasPrefix(r.URL.Path, "/_mcp/") || strings.HasPrefix(r.URL.Path, "/_git/") || extractHost(r.Host) == GatewayHost) {
 		g.handleReverseGateway(w, r)
 		return
 	}
@@ -145,6 +169,23 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.handleHTTPProxy(w, r)
+}
+
+// targetsGatewayItself reports whether a request is addressed to the gateway (origin-form, the
+// virtual gateway host, or the in-container loopback bridge) rather than proxied to another host.
+// An absolute-form proxy request for http://other.example/_git/... must never reach reverse routes.
+func targetsGatewayItself(r *http.Request) bool {
+	if r.URL.Host == "" {
+		return true
+	}
+	host := extractHost(r.URL.Host)
+	if host == GatewayHost || host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +206,18 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "sse-endpoint-denied")
 		http.Error(w, "unauthorized MCP SSE endpoint path", http.StatusForbidden)
+		return
+	}
+	if snap.unsafePath {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "unsafe-path")
+		http.Error(w, "egress gateway route path must not contain dot-dot segments", http.StatusForbidden)
+		return
+	}
+	if snap.routeKind == "git" && !isGitSmartHTTPRequest(r.Method, snap.restEsc, r.URL.Query()) {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "git-path-denied")
+		http.Error(w, "git gateway route serves Git smart-HTTP (and LFS) endpoints only", http.StatusForbidden)
 		return
 	}
 	pol, routeKind, routeName, route, target, sseRouteGen := snap.pol, snap.routeKind, snap.routeName, snap.route, snap.target, snap.sseRouteGen
@@ -203,19 +256,27 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
 				return
 			}
-			if rule.UpstreamURL != nil {
-				pt := newUpstreamProxyTransport(rule)
-				if rule.ProxyAuthHdr != "" && target.Scheme == "http" {
-					outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
-				}
-				tr = pt
-				defer pt.CloseIdleConnections()
+			if rule.UpstreamURL == nil {
+				g.denyInvalidUpstream(w)
+				return
 			}
+			pt := newUpstreamProxyTransport(rule)
+			if rule.ProxyAuthHdr != "" && strings.EqualFold(target.Scheme, "http") {
+				outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
+			}
+			tr = pt
+			defer pt.CloseIdleConnections()
 		}
 	}
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if errors.Is(err, ErrSSRFBlocked) {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -281,6 +342,13 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	if outURL.Scheme == "" {
 		outURL.Scheme = "http"
 	}
+	outURL.Scheme = strings.ToLower(outURL.Scheme)
+	if outURL.Scheme != "http" && outURL.Scheme != "https" {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "denied")
+		http.Error(w, "unsupported proxy scheme", http.StatusBadRequest)
+		return
+	}
 	if outURL.Host == "" {
 		outURL.Host = targetHost
 	}
@@ -294,9 +362,12 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Proxy-Connection")
 
 	var tr *http.Transport
-	if rule.Raw.Action == "upstream_proxy" && rule.UpstreamURL != nil {
+	if rule.Raw.Action == "upstream_proxy" {
 		tr = newUpstreamProxyTransport(rule)
-		if rule.ProxyAuthHdr != "" {
+		// For https targets the transport authenticates the CONNECT via ProxyConnectHeader; the
+		// request itself then travels inside the end-to-end TLS tunnel to the target, so the
+		// upstream proxy credential must never be set on it (I10/N1).
+		if rule.ProxyAuthHdr != "" && outURL.Scheme == "http" {
 			outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
 		}
 	} else {
@@ -347,53 +418,19 @@ func (g *Gateway) allowProxyRule(w http.ResponseWriter, rule *CompiledRule) bool
 		http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
 		return false
 	}
+	if rule.Raw.Action == "upstream_proxy" && rule.UpstreamURL == nil {
+		g.denyInvalidUpstream(w)
+		return false
+	}
 	return true
 }
 
-func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
-	tr := &http.Transport{Proxy: http.ProxyURL(rule.UpstreamURL)}
-	if rule.ProxyAuthHdr != "" {
-		tr.ProxyConnectHeader = http.Header{"Proxy-Authorization": []string{rule.ProxyAuthHdr}}
-	}
-	return tr
-}
-
-func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
-	if rule.Raw.Action == "upstream_proxy" {
-		if rule.UpstreamURL == nil {
-			return nil, errors.New("upstream_proxy rule missing valid upstream url")
-		}
-		proxyAddr := rule.UpstreamURL.Host
-		if !strings.Contains(proxyAddr, ":") {
-			proxyAddr += ":80"
-		}
-		conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
-		if err != nil {
-			return nil, err
-		}
-		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetHostPort, targetHostPort)
-		if rule.ProxyAuthHdr != "" {
-			req += fmt.Sprintf("Proxy-Authorization: %s\r\n", rule.ProxyAuthHdr)
-		}
-		req += "\r\n"
-		if _, err := conn.Write([]byte(req)); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			_ = conn.Close()
-			return nil, fmt.Errorf("upstream proxy CONNECT rejected with status %d", resp.StatusCode)
-		}
-		return conn, nil
-	}
-	return safeDialContext(ctx, dialer, rule.AllowPrivate, "tcp", targetHostPort)
+// denyInvalidUpstream fails closed when an upstream_proxy rule has no usable http(s) proxy URL,
+// instead of silently falling back to a direct connection.
+func (g *Gateway) denyInvalidUpstream(w http.ResponseWriter) {
+	g.deniedCount.Add(1)
+	w.Header().Set("X-Agent-Studio-Egress", "upstream-proxy-invalid")
+	http.Error(w, "upstream_proxy rule has no valid http(s) upstream url", http.StatusBadGateway)
 }
 
 func copyHeaders(dst, src http.Header) {

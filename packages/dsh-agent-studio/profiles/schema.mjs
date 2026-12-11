@@ -90,6 +90,15 @@ function normalizeGit(git) {
   return { hosts: [...git.hosts].sort(), username, credentials: { token: git.credentials.token } };
 }
 
+// The gateway refuses (fails closed on) any upstream that is not a plain http(s) proxy URL, so a
+// typo like "proxy.corp:3128" is caught here instead of silently turning into a dead rule.
+function isUpstreamProxyURL(raw) {
+  let url;
+  try { url = new URL(raw.trim()); } catch { return false; }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== ''
+    && url.username === '' && url.password === '' && (url.pathname === '/' || url.pathname === '') && url.search === '' && url.hash === '';
+}
+
 function normalizeEgressRules(rules) {
   requireThat(Array.isArray(rules) && rules.length <= LIMITS.rules, 'invalid-profile', `egress_rules must be an array of at most ${LIMITS.rules} rules`);
   return rules.map((rule, index) => {
@@ -97,7 +106,11 @@ function normalizeEgressRules(rules) {
     checkPlainString(rule.match, `egress_rules[${index}].match`, 256);
     requireThat(rule.match.trim().length > 0, 'invalid-profile', `egress_rules[${index}].match cannot be empty`);
     requireThat(EGRESS_ACTIONS.includes(rule.action), 'invalid-profile', `egress_rules[${index}].action must be one of ${EGRESS_ACTIONS.join(', ')}`);
-    if (rule.upstream !== undefined) checkPlainString(rule.upstream, `egress_rules[${index}].upstream`, 512);
+    if (rule.upstream !== undefined) {
+      checkPlainString(rule.upstream, `egress_rules[${index}].upstream`, 512);
+      requireThat(isUpstreamProxyURL(rule.upstream), 'invalid-profile', `egress_rules[${index}].upstream must be an http:// or https:// proxy URL like http://proxy.corp:3128 (no user:password, path or query)`);
+    }
+    requireThat(rule.action !== 'upstream_proxy' || rule.upstream !== undefined, 'invalid-profile', `egress_rules[${index}].upstream is required when action is upstream_proxy`);
     if (rule.credential_ref !== undefined) credentialRef(rule.credential_ref);
     return rule;
   });

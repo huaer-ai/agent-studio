@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -25,8 +26,10 @@ type reverseSnapshot struct {
 	route       GatewayRoute
 	target      url.URL
 	sseRouteGen uint64
+	restEsc     string
 	notFound    bool
 	sseDenied   bool
+	unsafePath  bool
 }
 
 func splitFirstSegment(s string) (string, string) {
@@ -146,15 +149,40 @@ func parseSSEEndpointSegment(restEsc string) (reqGen uint64, epEsc string, ok bo
 	return gen, rest, true
 }
 
+// hasUnsafePathSegment reports whether an escaped path contains a dot-dot segment, whether literal,
+// percent-encoded (%2e%2e) or hidden behind an encoded separator (..%2f, ..%5c) that an upstream
+// may decode before normalizing. Such a path could climb out of a route's base path.
 func hasUnsafePathSegment(escapedPath string) bool {
 	for _, seg := range strings.Split(escapedPath, "/") {
-		if seg == ".." {
-			return true
-		}
 		unesc, err := url.PathUnescape(seg)
-		if err != nil || unesc == ".." {
+		if err != nil {
 			return true
 		}
+		for _, part := range strings.FieldsFunc(unesc, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if part == ".." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isGitSmartHTTPRequest limits /_git/<host>/ routes, which inject the Git credential, to the Git
+// smart-HTTP protocol (and the repository-scoped Git LFS API) so the credential cannot be used
+// against the forge's REST/GraphQL or admin APIs on the same host.
+func isGitSmartHTTPRequest(method, restEsc string, query url.Values) bool {
+	rest, err := url.PathUnescape(restEsc)
+	if err != nil {
+		return false
+	}
+	switch {
+	case strings.HasSuffix(rest, "/info/refs"):
+		svc := query.Get("service")
+		return (method == http.MethodGet || method == http.MethodHead) && (svc == "git-upload-pack" || svc == "git-receive-pack")
+	case strings.HasSuffix(rest, "/git-upload-pack"), strings.HasSuffix(rest, "/git-receive-pack"):
+		return method == http.MethodPost
+	case strings.Contains(rest, ".git/info/lfs/"):
+		return true
 	}
 	return false
 }
@@ -181,7 +209,7 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 	if !ok || route.TargetBase == nil {
 		return reverseSnapshot{pol: pol, notFound: true}
 	}
-	snap := reverseSnapshot{pol: pol, routeKind: routeKind, routeName: routeName, route: route}
+	snap := reverseSnapshot{pol: pol, routeKind: routeKind, routeName: routeName, route: route, restEsc: restEsc}
 	var sess *sseRouteSession
 	if routeKind == "mcp" && route.Transport == "sse" {
 		sess = g.sseSessions[routeName]
@@ -217,6 +245,10 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 		return snap
 	}
 
+	if hasUnsafePathSegment(restEsc) {
+		snap.unsafePath = true
+		return snap
+	}
 	if restEsc == "" {
 		target.Path = route.TargetBase.Path
 		target.RawPath = route.TargetBase.RawPath

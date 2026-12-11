@@ -13,22 +13,22 @@ import (
 var ErrSSRFBlocked = errors.New("ssrf-blocked")
 
 var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),       // unspecified / this network
-	netip.MustParsePrefix("10.0.0.0/8"),      // RFC1918
-	netip.MustParsePrefix("100.64.0.0/10"),   // CGNAT (RFC6598)
-	netip.MustParsePrefix("127.0.0.0/8"),     // loopback
-	netip.MustParsePrefix("169.254.0.0/16"),  // link-local & cloud metadata (169.254.169.254)
-	netip.MustParsePrefix("172.16.0.0/12"),   // RFC1918
-	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
-	netip.MustParsePrefix("192.168.0.0/16"),  // RFC1918
-	netip.MustParsePrefix("198.18.0.0/15"),   // benchmark
-	netip.MustParsePrefix("224.0.0.0/4"),     // multicast
-	netip.MustParsePrefix("240.0.0.0/4"),     // reserved / broadcast
-	netip.MustParsePrefix("::/128"),          // IPv6 unspecified
-	netip.MustParsePrefix("::1/128"),         // IPv6 loopback
-	netip.MustParsePrefix("fc00::/7"),        // IPv6 ULA
-	netip.MustParsePrefix("fe80::/10"),       // IPv6 link-local
-	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
+	netip.MustParsePrefix("0.0.0.0/8"),      // unspecified / this network
+	netip.MustParsePrefix("10.0.0.0/8"),     // RFC1918
+	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT (RFC6598)
+	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
+	netip.MustParsePrefix("169.254.0.0/16"), // link-local & cloud metadata (169.254.169.254)
+	netip.MustParsePrefix("172.16.0.0/12"),  // RFC1918
+	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
+	netip.MustParsePrefix("192.168.0.0/16"), // RFC1918
+	netip.MustParsePrefix("198.18.0.0/15"),  // benchmark
+	netip.MustParsePrefix("224.0.0.0/4"),    // multicast
+	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
+	netip.MustParsePrefix("::/128"),         // IPv6 unspecified
+	netip.MustParsePrefix("::1/128"),        // IPv6 loopback
+	netip.MustParsePrefix("fc00::/7"),       // IPv6 ULA
+	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
+	netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
 }
 
 // isPrivateOrSpecialIP reports whether ip is non-public (loopback, RFC1918, metadata, ULA, CGNAT, etc.).
@@ -52,12 +52,17 @@ func isPrivateOrSpecialIP(ip net.IP) bool {
 // safeDialContext resolves DNS upfront, rejects private/metadata IPs unless allowPrivate is set,
 // and dials the validated IP directly to eliminate DNS rebinding TOCTOU.
 func safeDialContext(ctx context.Context, dialer *net.Dialer, allowPrivate bool, network, addr string) (net.Conn, error) {
+	return safeDialContextWith(ctx, dialer, func(net.IP) bool { return allowPrivate }, network, addr)
+}
+
+// safeDialContextWith is safeDialContext with a per-IP decision on whether a non-public address may be dialed.
+func safeDialContextWith(ctx context.Context, dialer *net.Dialer, allowPrivate func(net.IP) bool, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !allowPrivate && isPrivateOrSpecialIP(ip) {
+		if isPrivateOrSpecialIP(ip) && !allowPrivate(ip) {
 			return nil, fmt.Errorf("%w: %s", ErrSSRFBlocked, ip.String())
 		}
 		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -70,11 +75,9 @@ func safeDialContext(ctx context.Context, dialer *net.Dialer, allowPrivate bool,
 	if len(resolved) == 0 {
 		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
 	}
-	if !allowPrivate {
-		for _, r := range resolved {
-			if isPrivateOrSpecialIP(r.IP) {
-				return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, r.IP.String())
-			}
+	for _, r := range resolved {
+		if isPrivateOrSpecialIP(r.IP) && !allowPrivate(r.IP) {
+			return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, r.IP.String())
 		}
 	}
 	var lastErr error
