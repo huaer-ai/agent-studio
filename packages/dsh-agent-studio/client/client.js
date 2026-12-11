@@ -19,8 +19,11 @@ async function call(method,payload={},opts={}) {
   const ctrl=(ms>0||outer)&&typeof AbortController===`function`?new AbortController():null;
   let timer=null;
   const work=(async()=>{
+    // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
+    const rpcId=globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
+    const body=method===`agent.control`&&payload.op_id===undefined?{...payload,op_id:`ui-${rpcId}`}:payload;
     const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},...(ctrl?{signal:ctrl.signal}:{}),
-      body:JSON.stringify({type:`client-request`,rpcId:globalThis.crypto.randomUUID(),method,payload})}).catch(err=>{
+      body:JSON.stringify({type:`client-request`,rpcId,method,payload:body})}).catch(err=>{
         if(err?.name===`AbortError`) throw Object.assign(new Error(`request timed out`),{code:`timeout`});
         throw Object.assign(new Error(`the dsh server did not answer`),{code:`network`});
       });
@@ -100,7 +103,7 @@ function loadModules() {
       import(`/agent-studio-assets/workspaces-tab.mjs`),
       import(`/agent-studio-assets/profiles-tab.mjs`),
     ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>({
-      dictionary:i18n.dictionary,
+      dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,
       HostsTab:hostsMod.createHostsTab(deps),
       WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
       RunsTab:workspacesMod.createRunsTab(deps),
@@ -213,9 +216,10 @@ function Panel() {
 
   const t=mods.dictionary();
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
-  const hostsReady=data.hosts.filter(host=>host.state===`ready`).length;
+  const availability=data.hosts.map(mods.hostAvailability);
+  const hostsReady=availability.filter(state=>state===`ready`).length;
   const connected=data.workspaces.filter(workspace=>workspace.connection?.state===`connected`).length;
-  const badHosts=data.hosts.filter(host=>host.state===`failed`||host.state===`suspended`).length;
+  const badHosts=availability.filter(state=>[`failed`,`suspended`,`disconnected`].includes(state)).length;
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length};
@@ -252,6 +256,15 @@ function PanelIcon({size}) {
 
 function apply(ctx) {
   const label=()=>isZh()?`主机`:`Hosts`;
+  // Optional services: keep Hosts independent of Better Sidebar and its load order.
+  ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{
+    const sidebar=scope.get(`betterSidebar`),seat=scope.get(`sidebarRight`);
+    let closed=false,stop;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchEditorGeneration})=>{
+      if(!closed) stop=watchEditorGeneration({sidebar,seat,call,isZh});
+    }).catch(error=>console.warn(`agent-studio: could not load editor warning`,error));
+    return ()=>{closed=true;stop?.();};
+  });
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
 }

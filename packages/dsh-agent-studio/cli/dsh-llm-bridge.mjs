@@ -100,6 +100,8 @@ export class DshLlmBridgeAdapter {
     const backend = PROVIDER_TO_BACKEND[options.provider];
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
+    const { prompt, userIndex, userMessage } = extractLatestUserTurn(options.messages);
+    requireThat(prompt.trim().length > 0, 'unsupported-input', 'remote code agent requires a non-empty user prompt in the current turn');
     const sessionId = options.sessionId ?? `ephemeral-${randomUUID()}`;
     const envTarget = await this.resolveSessionEnv(sessionId);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
@@ -113,7 +115,6 @@ export class DshLlmBridgeAdapter {
     const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
     const rawEffort = options.reasoningEffort ?? (defaults?.backend === backend ? defaults.reasoning_effort : '') ?? '';
     const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
-    const { prompt, userIndex, userMessage } = extractLatestUserTurn(options.messages);
 
     const turnIdentity = resolveTurnIdentity({
       options, sessionId, backend, messages: options.messages, userIndex, userMessage,

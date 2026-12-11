@@ -1,4 +1,52 @@
 // Hosts tab components: host registration form, host inventory cards, tags, and profile binding.
+// Profile writes commit centrally; the host acknowledgement, not its online badge, is authoritative.
+export function createHostSyncFeedback({ React, call, Button }) {
+  const h = React.createElement;
+  return function useHostSyncFeedback({ t, run, busy, onDone, hostName }) {
+    const [report, setReport] = React.useState(null);
+    const copy = t.profileSync;
+    async function callWithFeedback(method, payload) {
+      setReport(null);
+      const result = await call(method, payload);
+      const refresh = method === 'host.refresh';
+      if (!refresh || result?.host_sync) setReport({ hosts: result?.host_sync?.hosts, refresh });
+    }
+    function retry(entry) {
+      return run(`profile-sync:${entry.host_id}`, async () => {
+        const result = await call('daemon.sync_profile', { host_id: entry.host_id, reconnect: true });
+        const next = result?.host_sync?.hosts?.find(host => host.host_id === entry.host_id);
+        if (!next) throw new Error(copy.unreported);
+        // Preserve siblings and leave a newer save's report alone.
+        setReport(current => current?.hosts?.includes(entry)
+          ? { ...current, hosts: current.hosts.map(host => host === entry ? next : host) } : current);
+        await onDone();
+      });
+    }
+    if (!report) return { callWithFeedback, feedback: null };
+    const { hosts } = report;
+    const tone = !Array.isArray(hosts) ? 'warn' : hosts.some(host => host.status === 'failed') ? 'bad'
+      : hosts.some(host => host.status !== 'synced') ? 'warn' : hosts.length ? 'ok' : undefined;
+    const feedback = h('div', { className: 'as-note', 'data-tone': tone, role: 'status', 'data-testid': 'profile-sync-report' },
+      h('strong', null, report.refresh ? copy.onRefresh : copy.centralSaved),
+      !Array.isArray(hosts) ? h('div', null, copy.unreported) : !hosts.length ? h('div', null, copy.noHosts) : hosts.map(entry => {
+        const { host_id, status, reason, phase, code, message } = entry;
+        const detail = [...new Set([reason, phase, code, message].filter(Boolean))].join(' · ');
+        const retryable = entry.retryable && entry.retry_method === 'daemon.sync_profile' && status !== 'synced';
+        return h('div', { key: host_id, 'data-testid': 'profile-sync-host', 'data-host-id': host_id, 'data-status': status },
+          h('div', { className: 'as-head' },
+            h('span', null, `${hostName(host_id) || host_id}: ${copy.status[status] ?? copy.unreported}`),
+            retryable ? h(Button, { label: copy.retry, small: true, disabled: busy !== null, onClick: () => retry(entry), testId: 'profile-sync-retry' }) : null),
+          reason && copy.reasons[reason] ? h('div', null, copy.reasons[reason]) : null,
+          detail ? h('div', { className: 'as-mono' }, detail) : null);
+      }));
+    return { callWithFeedback, feedback };
+  };
+}
+
+// Registration can remain ready after a reverse connection drops; SSH has no such prerequisite.
+export const hostAvailability = host => host.state === 'ready' && host.transport === 'daemon' && host.daemon_online === false
+  ? 'disconnected' : host.state;
+
 const NAME_RULE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const ALIAS_RULE = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/;
 
@@ -11,7 +59,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     const [mode, setMode] = useState('ssh');
     const [form, setForm] = useState(empty);
     const [boot, setBoot] = useState(null);
-    const [copied, setCopied] = useState(false);
+    const [copyStatus, setCopyStatus] = useState('idle');
     const set = key => value => setForm(current => ({ ...current, [key]: value }));
     const name = form.name.trim(), alias = form.alias.trim();
     const nameBad = name !== '' && !NAME_RULE.test(name), aliasBad = alias !== '' && !ALIAS_RULE.test(alias);
@@ -30,7 +78,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             ...(form.origin.trim() ? { origin: form.origin.trim() } : {}),
           });
           setBoot(res);
-          setCopied(false);
+          setCopyStatus('idle');
         });
         return;
       }
@@ -50,16 +98,18 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     };
     const copyCmd = async () => {
       if (!boot?.command) return;
-      try { await globalThis.navigator?.clipboard?.writeText(boot.command); setCopied(true); }
-      catch (err) { console.warn('clipboard copy unavailable', err?.message ?? err); }
+      const clipboard = globalThis.navigator?.clipboard;
+      if (typeof clipboard?.writeText !== 'function') { setCopyStatus('manual'); return; }
+      try { await clipboard.writeText(boot.command); setCopyStatus('copied'); }
+      catch { setCopyStatus('manual'); }
     };
     return h('form', { className: 'as-card', 'data-testid': 'register-host', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, t.registerHost),
-        h(Button, { label: t.modeSsh, small: true, pressed: mode === 'ssh', onClick: () => { setMode('ssh'); setBoot(null); }, testId: 'register-mode-ssh' }),
         h(Button, { label: t.modeBash, small: true, pressed: mode === 'bash', onClick: () => setMode('bash'), testId: 'register-mode-bash' }),
+        h(Button, { label: t.modeSsh, small: true, pressed: mode === 'ssh', onClick: () => { setMode('ssh'); setBoot(null); }, testId: 'register-mode-ssh' }),
         h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'register-host-close' })),
-      h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : t.registerHint),
+      h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : `${t.step1Hint} ${t.registerHint}`),
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('div', { className: 'as-form' },
           h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
@@ -77,34 +127,40 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       boot ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'bootstrap-command-box' },
         h('code', { className: 'as-mono', style: { display: 'block', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
         h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(boot.expires_at)),
+        copyStatus === 'manual' ? h('div', { role: 'status', 'data-testid': 'bootstrap-copy-hint' }, t.copyManually) : null,
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
-          h(Button, { label: copied ? t.copied : t.copyCommand, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
+          h(Button, { label: copyStatus === 'copied' ? t.copied : t.copyCommand, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
           h(Button, { label: t.refreshNow, small: true, onClick: () => onDone(), testId: 'bootstrap-refresh' }))) : null,
       pending ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'registering' }, mode === 'bash' ? t.generating : t.registering) : null,
       h('div', { className: 'as-actions' }, h(Button, { label: mode === 'bash' ? t.generateCommand : t.register, variant: 'primary', submit: true, disabled: mode === 'bash' ? !readyBash : !readySsh, testId: mode === 'bash' ? 'host-bootstrap-generate' : 'host-register' })));
   }
 
+  const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
+
   function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere }) {
     const [editing, setEditing] = useState(false);
     const [tags, setTags] = useState(host.tags.join(', '));
+    const { callWithFeedback, feedback } = useHostSyncFeedback({ t, run, busy, onDone, hostName: id => id === host.host_id ? host.name : id });
     const mine = workspaces.filter(workspace => workspace.host_id === host.host_id).length;
     const key = name => `${name}:${host.host_id}`;
+    const availability = hostAvailability(host);
     const failed = host.state === 'failed';
     const facts = [host.alias, host.hostname, host.platform, host.arch, host.node?.version ? `node ${host.node.version}` : null].filter(Boolean).join(' · ');
     const profile = profiles.find(item => item.profile_id === host.profile_id);
     const missing = host.profile_id ? (checks[host.profile_id]?.credentials ?? []).filter(entry => !entry.configured).length : 0;
     return h('div', { className: 'as-card', 'data-tone': failed ? 'bad' : undefined, 'data-testid': 'host', 'data-host': host.name },
       h('div', { className: 'as-head' },
-        h('span', { className: 'as-title' }, host.name), h(Badge, { state: host.state, label: t.state[host.state] ?? host.state }),
+        h('span', { className: 'as-title' }, host.name), h(Badge, { state: availability, label: t.state[availability] ?? availability }),
         h('span', { className: 'as-sub as-grow', title: facts }, facts),
         h('div', { className: 'as-actions' },
-          h(Button, { label: t.refresh, small: true, disabled: busy === key('refresh'), onClick: () => run(key('refresh'), async () => { await call('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
+          h(Button, { label: t.refresh, small: true, disabled: busy !== null, onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
           h(Menu, {
             label: t.moreActions, testId: 'host-menu', items: [{
               label: t.remove, danger: true, testId: 'host-remove', disabled: busy === key('remove'),
               onClick: () => { if (globalThis.confirm(t.confirmRemoveHost)) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
             }],
           }))),
+      feedback,
       failed ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'host-failure' },
         h('div', null, t.explain[host.error_code] ?? t.explain.default),
         host.error_code ? h('div', { className: 'as-mono', style: { marginTop: '4px' }, 'data-testid': 'host-error-code' }, host.error_code) : null,
@@ -131,12 +187,12 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             host.daemon_sha256 ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-daemon' }, t.daemonReady) : null,
             host.transport === 'daemon' ? h('span', { className: 'as-chip', 'data-tone': host.daemon_online ? 'ok' : 'warn', 'data-testid': 'host-ws' }, host.daemon_online ? t.daemonOnline : t.daemonOffline) : null,
             host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn', 'data-testid': 'host-docker' }, host.docker_rootless ? t.dockerRootless : t.dockerRootful) : null,
-            host.state === 'ready' ? h(Button, { label: t.openHere, small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
+            host.state === 'ready' ? h(Button, { label: t.openHere, disabled: availability !== 'ready', small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
             h('span', { className: 'as-grow' }),
             h('label', { className: 'as-actions' }, h('span', { className: 'as-muted' }, t.profileOf),
               h('select', {
-                className: 'as-input', value: host.profile_id ?? '', disabled: busy === key('profile'), title: t.profilesApply, 'data-testid': 'host-profile',
-                onChange: event => run(key('profile'), async () => { await call('host.profile', { host_id: host.host_id, profile_id: event.target.value || null }); await onDone(); }),
+                className: 'as-input', value: host.profile_id ?? '', disabled: busy !== null, title: t.profilesApply, 'data-testid': 'host-profile',
+                onChange: event => run(key('profile'), async () => { await callWithFeedback('host.profile', { host_id: host.host_id, profile_id: event.target.value || null }); await onDone(); }),
               },
               h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name)))))));
   }

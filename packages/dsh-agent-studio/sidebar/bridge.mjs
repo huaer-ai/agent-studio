@@ -225,7 +225,7 @@ export const HANDLERS=Object.freeze({
  * @param options.original    () → the Sidebar's own `/sidebar/api` handler, or undefined
  * @returns a function that removes the routes
  */
-export function installSidebarBridge({webServer,admit,session,files,git,original,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
+export function installSidebarBridge({webServer,admit,session,files,git,original,editorGuard,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
   async function serve(method,req,res) {
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
@@ -249,7 +249,9 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       }
       const handler=handlers[method];
       if(handler===undefined) return fail(res,503,'unavailable',`${method} is not available for host workspaces yet`);
-      const value=await handler({payload,session:current,files:files(current.anchor),git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
+      const transfer=files(current.anchor);
+      if(method==='fs.read' || method==='fs.readPage') editorGuard?.bindRead(current);
+      const value=await handler({payload,session:current,files:transfer,git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
       if(controller.signal.aborted) return;
       if(method==='fs.tree' || method==='fs.trees') sendListing(res,value);
       else send(res,200,{ok:true,value});
@@ -261,7 +263,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
     }
   }
   const disposers=[...SESSION_METHODS,...RELAYED_METHODS].map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
-  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,log}));
+  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,editorGuard,log}));
   return ()=>{for(const dispose of disposers) dispose();};
 }
 

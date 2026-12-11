@@ -37,6 +37,13 @@ export class WorkspaceProvider {
 
   get(principal, workspace_id) { return view(this.row(principal, workspace_id), this.state.get(workspace_id)); }
 
+  /** Resolve one router-owned anchor, including failed workspaces but never a different owner or a tombstoned removal state. */
+  byAnchor(principal, anchor) {
+    const row = this.store.db.prepare('SELECT * FROM workspaces WHERE anchor_path=? AND principal_id=? AND state!=?')
+      .get(anchor, principal, EnvironmentState.removed);
+    return row ? view(row, this.state.get(row.workspace_id)) : undefined;
+  }
+
   list(principal, { host_id, include_failed = false } = {}) {
     const rows = include_failed
       ? this.store.db.prepare('SELECT * FROM workspaces WHERE principal_id=? AND state!=? ORDER BY name').all(principal, EnvironmentState.removed)

@@ -64,6 +64,14 @@ daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由
   ```bash
   daemon/sandbox/build-multiarch.sh ghcr.io/<org>/agent-studio-sandbox:v0.5 --push
   ```
+- **让 OpenCode 在沙箱中可用**：基础镜像提供隔离和网关桥，不等于容器里已经装好 Agent CLI；宿主机能运行 `opencode` 也不代表沙箱能运行。在执行主机上使用[派生镜像示例](examples/Dockerfile.opencode)，准备只含一个目标架构可执行文件 `opencode` 的构建上下文，从可信发布渠道核对预期 SHA-256，然后离线构建：
+  ```bash
+  docker build --network=none -f docs/examples/Dockerfile.opencode \
+    --build-arg STUDIO_BASE="$STUDIO_BASE" --build-arg OPENCODE_SHA256="$EXPECTED_SHA256" \
+    -t agent-studio-sandbox:opencode-local "$OPENCODE_BUILD_CONTEXT"
+  docker run --rm --network=none --entrypoint /usr/local/bin/opencode agent-studio-sandbox:opencode-local --version
+  ```
+  `STUDIO_BASE` 是本机已有、与 daemon 匹配的 Studio 基础镜像（发布时固定摘要）；不要使用普通 Linux 镜像替代。正常创建工作区时**不覆盖入口点**。在“新建 Docker 工作区”的镜像栏填 `agent-studio-sandbox:opencode-local`，或将档案 `sandbox_spec.image` 指向它。改镜像不会升级既有容器。档案还需包含实际可达的 `model_config.providers` 及 OpenCode 后端绑定，并同步给所选主机；选得出模型、容器内 CLI 可启动、工具确实落盘是三项不同检查。
 - **自动化验证覆盖**：
   - Go 单元测试（含 `-race`）：`daemon/internal/{egress,ringbuf,runner,sandbox,syncer,rpc}`（含 `sandbox.list` 标签枚举与双架构静态 ELF 验证）
   - 控制面与真实 Go Daemon 端到端：`scripts/dev/daemon-rpc.test.mjs`、`scripts/dev/step3-control-plane.test.mjs`（含真实 OpenSSH 静态二进制上传校验连接）

@@ -20,7 +20,7 @@ function cliPaths(value) {
 }
 
 export function createRpcDispatcher({
-  ctx, store, hosts, workspaces, router, profiles, git, transfers,
+  ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
   daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts, getCredentialProvider, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const syncHosts = syncBoundHosts ?? createHostProfileSyncer({ profiles, daemons, workspaces, store, logger: ctx?.logger });
@@ -193,6 +193,9 @@ export function createRpcDispatcher({
         return { ref, configured: method === 'credential.set', ...(host_sync.all_synced ? {} : { host_sync }) };
       }
 
+      case 'editor.status':
+        fields(input, ['session_id'], ['session_id']);
+        return editorStatus(principal, text(input.session_id, 'session_id'));
       case 'workspace.create':
         fields(input, ['host_id', 'root', 'name', 'kind', 'image'], ['host_id', 'root', 'name']);
         return workspaces.create(principal, {

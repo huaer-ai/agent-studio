@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { AgentBackend } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
+import { formatEventObservation } from './dsh-llm-bridge-format.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 
 describe('DshLlmBridgeAdapter remote tool call observation', () => {
@@ -65,6 +66,16 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\] ok/);
     assert.equal(chunks.at(-1)?.type, 'finish');
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+  });
+
+  it('renders OpenCode tool snapshots as text-only name, call ID and status without exposing inputs or output', () => {
+    const observed = new Map();
+    for (const [seq, tool, callID, status] of [[7, 'write', 'call-a', 'running'], [8, 'write', 'call-a', 'completed'], [9, 'bash', 'call-b', 'error']]) {
+      const part = { type: 'tool', id: `part-${seq}`, tool, callID, state: { status, input: { content: 'PRIVATE SOURCE' }, output: 'PRIVATE OUTPUT' } };
+      const ev = { seq, kind: 'tool_call', data: { type: 'tool_use', part } };
+      assert.deepEqual(formatEventObservation(ev, observed), { text: `\n[remote tool call: ${tool} (${callID}) (${status})]\n` });
+    }
+    assert.deepEqual([...observed], [['call-a', 'write'], ['call-b', 'bash']]);
   });
 
   it('transcribes Codex mcp_tool_call status=failed + error.message as failed (never ok) without emitting tool-call blocks', async () => {

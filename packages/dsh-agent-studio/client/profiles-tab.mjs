@@ -1,9 +1,16 @@
 // Profiles tab components: templates, credential references, document export/import, and single-version editor.
-const TEMPLATES = {
-  claude: { backends: { claude: { env: { ANTHROPIC_BASE_URL: 'https://models.example.com/anthropic', ANTHROPIC_MODEL: 'your-model' }, credentials: { ANTHROPIC_AUTH_TOKEN: 'AGENT_STUDIO_CLAUDE_TOKEN' } } } },
-  codex: { backends: { codex: { env: { OPENAI_BASE_URL: 'https://models.example.com/openai' }, credentials: { OPENAI_API_KEY: 'AGENT_STUDIO_CODEX_KEY' } } } },
+import { createHostSyncFeedback } from './hosts-tab.mjs';
+
+const anthropic = { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] };
+const openai = { api: 'openai-responses', baseURL: 'https://models.example.com/openai', apiKeyRef: 'AGENT_STUDIO_CODEX_KEY', models: ['gpt-5-codex'] };
+const claudeBinding = { provider: 'anthropic', model: anthropic.models[0] };
+const codexBinding = { provider: 'openai', model: openai.models[0] };
+const catalog = (providers, backend_bindings) => ({ model_config: { providers, backend_bindings } });
+export const TEMPLATES = {
+  claude: catalog({ anthropic }, { 'claude-code': claudeBinding }),
+  codex: catalog({ openai }, { codex: codexBinding }),
+  both: catalog({ anthropic, openai }, { 'claude-code': claudeBinding, codex: codexBinding }),
 };
-TEMPLATES.both = { backends: { ...TEMPLATES.claude.backends, ...TEMPLATES.codex.backends } };
 TEMPLATES.git = { backends: {}, git: { hosts: ['github.com', 'gitlab.com'], credentials: { token: 'AGENT_STUDIO_GIT_TOKEN' } } };
 TEMPLATES.enterprise = {
   backends: {},
@@ -12,18 +19,9 @@ TEMPLATES.enterprise = {
     { match: 'github.com', action: 'upstream_proxy', upstream: 'http://corp-proxy:3128', credential_ref: 'AGENT_STUDIO_PROXY_CRED' },
     { match: '*', action: 'deny' },
   ],
-  model_config: {
-    providers: {
-      anthropic: { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] },
-      openai: { api: 'openai-responses', baseURL: 'https://models.example.com/openai', apiKeyRef: 'AGENT_STUDIO_CODEX_KEY', models: ['gpt-5-codex'] },
-    },
-    backend_bindings: {
-      'claude-code': { provider: 'anthropic', model: 'claude-sonnet-4-6' },
-      codex: { provider: 'openai', model: 'gpt-5-codex' },
-      agy: { provider: 'openai', model: 'gpt-5-codex' },
-      opencode: { provider: 'anthropic', model: 'claude-sonnet-4-6' },
-    },
-  },
+  ...catalog({ anthropic, openai }, {
+    'claude-code': claudeBinding, codex: codexBinding, agy: codexBinding, opencode: claudeBinding,
+  }),
   skills: ['github:team/skills/review'],
   mcp_servers: { docs: { transport: 'http', url: 'https://mcp.example.com/docs', credentials: { AUTHORIZATION: 'AGENT_STUDIO_MCP_TOKEN' } } },
   plugins: [
@@ -33,11 +31,24 @@ TEMPLATES.enterprise = {
   sandbox_spec: { image: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest', cpus: 4, memory_mb: 4096, pids_limit: 512 },
 };
 const PROFILE_TEMPLATE = JSON.stringify(TEMPLATES.claude, null, 2);
+
+export function profileEditorText(content) {
+  const backends = content?.backends;
+  // Normalization drops empty legacy entries. Offer the editable env map without
+  // seeding an override (or a second credential) alongside the model catalog.
+  if (content?.model_config?.backend_bindings?.['claude-code'] && backends &&
+      typeof backends === 'object' && !Array.isArray(backends) &&
+      !Object.hasOwn(backends, 'claude') && !Object.hasOwn(backends, 'claude-code')) {
+    return JSON.stringify({ ...content, backends: { ...backends, claude: { env: {} } } }, null, 2);
+  }
+  return JSON.stringify(content, null, 2);
+}
 const jsonProblem = text => { try { JSON.parse(text); return null; } catch (error) { return String(error.message); } };
 
 export function createProfilesTab({ React, call, Button, Field, TextInput, Menu, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback, useRef } = React;
+  const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
 
   function CredentialRows({ t, profile, run, busy, onDone }) {
     const [check, setCheck] = useState(null);
@@ -118,7 +129,8 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
 
   function ProfileRow({ t, profile, hostNames, run, busy, onDone }) {
     const [editing, setEditing] = useState(false);
-    const [text, setText] = useState(JSON.stringify(profile.content, null, 2));
+    const [text, setText] = useState('');
+    const { callWithFeedback, feedback } = useHostSyncFeedback({ t, run, busy, onDone, hostName: hostNames });
     const key = name => `${name}:${profile.profile_id}`;
     const users = profile.hosts.map(id => hostNames(id)).filter(Boolean);
     const invalid = editing ? jsonProblem(text) : null;
@@ -128,7 +140,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
         h('span', { className: 'as-chip as-mono', 'data-testid': 'profile-digest' }, profile.digest?.slice(0, 8) ?? ''),
         h('span', { className: 'as-muted as-grow' }, `${t.usedBy}: ${users.length ? users.join(', ') : t.noHostUses}`),
         h('div', { className: 'as-actions' },
-          h(Button, { label: editing ? t.cancel : t.edit, small: true, onClick: () => { setText(JSON.stringify(profile.content, null, 2)); setEditing(current => !current); }, testId: 'profile-edit' }),
+          h(Button, { label: editing ? t.cancel : t.edit, small: true, onClick: () => { if (!editing) setText(profileEditorText(profile.content)); setEditing(!editing); }, testId: 'profile-edit' }),
           h(Menu, {
             label: t.moreActions, testId: 'profile-menu', items: [{
               label: t.remove, danger: true, testId: 'profile-remove', disabled: busy === key('remove'),
@@ -139,9 +151,10 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
         h('textarea', { className: 'as-input', style: { minHeight: '160px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'profile-content', onChange: event => setText(event.target.value) }),
         invalid !== null ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) : null,
         h('div', { className: 'as-actions' }, h(Button, {
-          label: t.save, variant: 'primary', disabled: busy === key('save') || invalid !== null, testId: 'profile-save',
-          onClick: () => run(key('save'), async () => { await call('profile.update', { profile_id: profile.profile_id, content: JSON.parse(text) }); setEditing(false); await onDone(); }),
+          label: t.save, variant: 'primary', disabled: busy !== null || invalid !== null, testId: 'profile-save',
+          onClick: () => run(key('save'), async () => { await callWithFeedback('profile.update', { profile_id: profile.profile_id, content: JSON.parse(text) }); setEditing(false); await onDone(); }),
         }))) : null,
+      feedback,
       h(CredentialRows, { t, profile, run, busy, onDone }));
   }
 

@@ -1,4 +1,6 @@
 // Workspaces tab components: workspace cards, host directory picker, tag-based host ranking, and onboarding steps.
+import { hostAvailability } from './hosts-tab.mjs';
+
 const joinPath = (base, name) => base === '/' ? `/${name}` : `${base}/${name}`;
 const FOLDER = 'M1.5 4.5v7.5h13V6h-6L7 4.5z';
 
@@ -106,36 +108,64 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
   }
 
   function AddWorkspace({ t, hosts, presetHost, run, busy, onDone, onClose, onOpened, go }) {
-    const ready = hosts.filter(host => host.state === 'ready');
-    const [form, setForm] = useState({ host_id: presetHost ?? '', root: '', name: '', kind: 'host', image: '' });
+    const ready = hosts.filter(host => hostAvailability(host) === 'ready');
+    const firstReady = ready[0]?.host_id ?? '';
+    const [form, setForm] = useState(() => ({ host_id: presetHost ?? firstReady, root: '', name: '', kind: 'host', image: '', browsedRoot: false }));
     const [picker, setPicker] = useState(null);
+    const browseSeq = useRef(0);
+    const [manualChoice, setManualChoice] = useState(0);
     const set = key => value => setForm(current => ({ ...current, [key]: value }));
-    const selectedHost = ready.find(host => host.host_id === form.host_id) ?? ready[0];
-    const hostId = selectedHost?.host_id ?? '';
-    const effectiveKind = selectedHost?.docker_ready ? form.kind : 'host';
+    const hostId = form.host_id;
+    const selectedHost = hosts.find(host => host.host_id === hostId);
+    const hostReady = ready.includes(selectedHost);
+    const sandbox = form.kind === 'sandbox';
+    const missingDocker = sandbox && hostReady && !selectedHost.docker_ready;
+    // Unmount an obsolete tag lookup on a manual choice or a change to its eligible hosts/tags;
+    // don't invalidate it for ordinary resource polls or for its own successful choice.
+    const eligibleTags = ready.filter(host => !sandbox || host.docker_ready)
+      .map(host => JSON.stringify([host.host_id, [...host.tags].sort()])).sort();
+    const pickKey = JSON.stringify([manualChoice, form.kind, eligibleTags]);
     const pending = busy === 'open';
-    const canOpen = !pending && hostId !== '' && form.root.trim() !== '' && form.name.trim() !== '';
-    const browse = useCallback(async (path, hidden) => {
+    const canOpen = !pending && hostReady && !missingDocker && form.root.trim() !== '' && form.name.trim() !== '';
+    // A form opened before the first host poll gets one default, never a rolling fallback.
+    useEffect(() => {
+      if (!hostId && firstReady) setForm(current => current.host_id ? current : { ...current, host_id: firstReady });
+    }, [hostId, firstReady]);
+    const closePicker = () => { ++browseSeq.current; setPicker(null); };
+    useEffect(() => {
+      if (!hostReady) setPicker(null);
+      return () => { ++browseSeq.current; };
+    }, [hostId, hostReady]);
+    const selectHost = id => {
+      if (id === hostId) return;
+      closePicker();
+      setForm(current => ({ ...current, host_id: id, root: current.browsedRoot ? '' : current.root, browsedRoot: false }));
+    };
+    const browse = async (path, hidden) => {
+      if (!hostReady) return;
+      const seq = ++browseSeq.current;
       const showHidden = hidden ?? picker?.hidden ?? false;
-      setPicker(current => ({ ...(current ?? { entries: [] }), loading: true, error: null, hidden: showHidden }));
+      setPicker(current => ({ ...current, loading: true, error: null, hidden: showHidden }));
       try {
         const listing = await call('host.browse', { host_id: hostId, ...(path ? { path } : {}), hidden: showHidden });
-        setPicker({ ...listing, loading: false, error: null, hidden: showHidden });
+        if (seq === browseSeq.current) setPicker({ ...listing, loading: false, error: null, hidden: showHidden });
       } catch (failure) {
-        setPicker(current => ({ ...(current ?? { entries: [] }), loading: false, error: failure, hidden: showHidden }));
+        if (seq === browseSeq.current) setPicker(current => ({ ...current, loading: false, error: failure, hidden: showHidden }));
       }
-    }, [hostId, picker?.hidden]);
-    const choose = path => { setForm(current => ({ ...current, root: path, name: current.name || path.split('/').filter(Boolean).pop() || 'root' })); setPicker(null); };
+    };
+    const choose = path => {
+      setForm(current => ({ ...current, root: path, browsedRoot: true, name: current.name || path.split('/').filter(Boolean).pop() || 'root' }));
+      closePicker();
+    };
     const open = () => {
       if (!canOpen) return;
       const name = form.name.trim();
       run('open', async () => {
         await call('workspace.create', {
-          host_id: hostId, root: form.root.trim(), name,
-          ...(effectiveKind === 'sandbox' ? { kind: 'sandbox' } : {}),
-          ...(effectiveKind === 'sandbox' && form.image.trim() ? { image: form.image.trim() } : {}),
+          host_id: hostId, root: form.root.trim(), name, kind: form.kind,
+          ...(sandbox && form.image.trim() ? { image: form.image.trim() } : {}),
         });
-        setForm({ host_id: hostId, root: '', name: '', kind: 'host', image: '' }); setPicker(null);
+        closePicker();
         await onDone();
         onOpened?.(name);
         onClose();
@@ -143,24 +173,28 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     };
     return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
       h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.addWorkspace), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
-      ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : h('div', { className: 'as-form' },
-        h(Field, { label: t.host }, h('select', { className: 'as-input', value: hostId, onChange: event => { set('host_id')(event.target.value); setPicker(null); }, 'data-testid': 'workspace-host' },
+      ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : null,
+      !hostId ? null : h('div', { className: 'as-form' },
+        h(Field, { label: t.host }, h('select', { className: 'as-input', value: hostId, onChange: event => { setManualChoice(n => n + 1); selectHost(event.target.value); }, 'data-testid': 'workspace-host' },
+          !hostReady ? h('option', { value: hostId, disabled: true }, selectedHost?.name ?? hostId) : null,
           ...ready.map(host => h('option', { key: host.host_id, value: host.host_id }, `${host.name}${host.tags.length ? ` · ${host.tags.join(', ')}` : ''}`)))),
-        selectedHost?.docker_ready ? h(Field, { label: t.environmentKind }, h('select', { className: 'as-input', value: effectiveKind, onChange: event => set('kind')(event.target.value), 'data-testid': 'workspace-kind' },
+        !hostReady ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-host-warning' }, t.workspaceHostUnavailable(selectedHost?.name ?? hostId)) : null,
+        h(Field, { label: t.environmentKind }, h('select', { className: 'as-input', value: form.kind, onChange: event => set('kind')(event.target.value), 'data-testid': 'workspace-kind' },
           h('option', { value: 'host' }, t.kindHost),
-          h('option', { value: 'sandbox' }, t.kindSandbox))) : null,
-        effectiveKind === 'sandbox' ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest' })) : null,
-        h(PickByTag, { t, hosts, selected: hostId, requireDocker: effectiveKind === 'sandbox', onUse: id => { set('host_id')(id); setPicker(null); } }),
+          h('option', { value: 'sandbox', disabled: !hostReady || !selectedHost.docker_ready }, t.kindSandbox))),
+        missingDocker ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-kind-warning' }, t.workspaceSandboxUnavailable) : null,
+        sandbox ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest' })) : null,
+        h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, onUse: selectHost }),
         h(Field, { label: t.root, wide: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
-          h(TextInput, { value: form.root, onChange: set('root'), testId: 'workspace-root', placeholder: '/home/me/project', autoFocus: true }),
-          h(Button, { label: t.browse, disabled: !hostId, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
-        picker ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: choose, close: () => setPicker(null) })) : null,
+          h(TextInput, { value: form.root, onChange: root => setForm(current => ({ ...current, root, browsedRoot: false })), testId: 'workspace-root', placeholder: '/home/me/project', autoFocus: true }),
+          h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
+        picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: choose, close: closePicker })) : null,
         h(Field, { label: t.workspaceName }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'workspace-name' }))),
-      ready.length === 0 ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
+      !hostId ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
   }
 
   function Steps({ t, data, go, openForm }) {
-    const hostReady = data.hosts.some(host => host.state === 'ready');
+    const hostReady = data.hosts.some(host => hostAvailability(host) === 'ready');
     const current = !hostReady ? 1 : data.workspaces.length === 0 ? 2 : 3;
     const action = number => number !== current ? null
       : number === 1 ? (data.hosts.length === 0 ? h(Button, { label: t.registerHost, variant: 'primary', onClick: () => go('hosts', { register: true }), testId: 'steps-register' }) : h(Button, { label: t.goHosts, variant: 'primary', onClick: () => go('hosts'), testId: 'steps-hosts' }))
@@ -254,13 +288,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
     const act = (tag, payload) => run(`${tag}:${entry.run_id}`, async () => {
-      await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, ...payload });
+      await call('agent.control', { run_id: entry.run_id, ...payload });
       await onDone();
     });
     const fetchLogs = (fromSeq, append) => {
       const gen = openGenRef.current;
       return run(`attach:${entry.run_id}`, async () => {
-        const res = await call('agent.control', { op_id: `ui-${globalThis.crypto.randomUUID()}`, run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
+        const res = await call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
         if (openGenRef.current !== gen) return;
         setLogState(prev => (append && prev === null ? null : mergeAttachLogState(prev, res, append)));
       });
@@ -349,5 +383,78 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
       runs.length === 0 ? h(Empty, { text: t.noRuns })
         : runs.map(entry => h(RunRow, { key: entry.run_id, t, entry, sessionTargetId: targetBySession.get(entry.session_id) ?? null, run, busy, onDone: load })));
+  };
+}
+
+// SC-15. A registry change redraws the mounted Better Sidebar header, not the file or CodeMirror.
+// We deliberately don't request a reload, read the draft, or take over Save/Ctrl+S.
+export function watchEditorGeneration({sidebar, seat, call, isZh, page=globalThis, intervalMs=3000}) {
+  if (!sidebar?.registerTabAction || !seat?.mounted?.getSnapshot) return () => {};
+  const label=()=>isZh()?'环境已变更 · 请复制草稿':'Environment changed · Copy draft';
+  const scopes=new Map();
+  let remove, disposed=false;
+  function active() {
+    const mounted=seat.mounted.getSnapshot(), ids=new Set();
+    if (!mounted) return ids;
+    // Inventory sessionId is the seat; a file resource can belong to another session.
+    // Match Better Sidebar's content scope, which its action and its Save both receive.
+    const tabs=seat.openTabs?.getSnapshot();
+    if (!tabs) return ids.add(mounted);
+    for(const tab of tabs) {
+      if (tab.sessionId!==mounted || !['editor','files'].includes(tab.kind)) continue;
+      const scoped=tab.kind==='editor' && /^dsh-resource:\/\/file\/session\/([^/]+)\//.exec(tab.contentId);
+      try {ids.add(scoped?decodeURIComponent(scoped[1]):mounted);} catch { /* invalid resource address */ }
+    }
+    return ids;
+  }
+  function redraw() {
+    remove?.();remove=undefined;
+    const stale=new Map([...scopes].filter(([,scope])=>scope.pair).map(([id,scope])=>[id,scope.pair]));
+    if (!stale.size) return;
+    remove=sidebar.registerTabAction({id:'agent-studio:stale-editor',label,order:-50,
+      when:tab=>stale.has(tab.sessionId) && tab.tabType==='editor' && !tab.isDir && !!tab.path,
+      run:tab=>{
+        const pair=stale.get(tab.sessionId);
+        if (!pair) return;
+        tab.fail(isZh()
+          ? `世代 ${pair}。旧会话不能保存到此沙箱。请先在编辑器中选中并复制草稿，不要刷新。然后在「主机 → 工作区」打开可用沙箱，在新会话中粘贴。`
+          : `Generation ${pair}. This session can no longer save to this sandbox. Select and copy the draft in the editor before refreshing. Open a ready sandbox in Hosts → Workspaces and paste into a new session.`);
+      },
+    });
+  }
+  async function poll(id,scope) {
+    if (scope.request) return;
+    const ctrl=new AbortController(); scope.request=ctrl;
+    try {
+      const state=await call('editor.status',{session_id:id},{signal:ctrl.signal,timeoutMs:5000});
+      if (ctrl.signal.aborted || disposed || scopes.get(id)!==scope) return;
+      const pair=!state.changed?undefined:state.bound_generation===null?String(state.generation):`${state.bound_generation} → ${state.generation}`;
+      if (scope.pair!==pair) {scope.pair=pair;redraw();}
+    } catch (error) {
+      // A timeout isn't evidence of a generation change (nor that a previously stale buffer is now safe).
+      if (!ctrl.signal.aborted && !['timeout','network','aborted'].includes(error?.code)) console.warn('agent-studio: editor status unavailable',error);
+    } finally {scope.request=undefined;}
+  }
+  function check() {
+    if (disposed) return;
+    const ids=active();let changed=false;
+    for (const [id,scope] of scopes) if (!ids.has(id)) {
+      scope.request?.abort();scopes.delete(id);if (scope.pair) changed=true;
+    }
+    if (changed) redraw();
+    if (page.document?.hidden) return;
+    return Promise.all([...ids].map(id=>{
+      if (!scopes.has(id)) scopes.set(id,{});
+      return poll(id,scopes.get(id));
+    }));
+  }
+  const subs=[seat.mounted.subscribe(check),seat.openTabs?.subscribe(check)];
+  const timer=page.setInterval(check,intervalMs);
+  page.addEventListener('focus',check);page.document?.addEventListener('visibilitychange',check);
+  void check();
+  return ()=>{
+    disposed=true;for(const scope of scopes.values()) scope.request?.abort();scopes.clear();
+    page.clearInterval(timer);subs.forEach(off=>off?.());remove?.();
+    page.removeEventListener('focus',check);page.document?.removeEventListener('visibilitychange',check);
   };
 }

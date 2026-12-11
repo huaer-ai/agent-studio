@@ -8,14 +8,15 @@ const nonEmptyStr = value => (typeof value === 'string' && value.trim().length >
 const stableIdValue = value => nonEmptyStr(value) ?? (typeof value === 'number' && Number.isFinite(value) ? String(value) : null);
 
 /**
- * Inspect ONLY the latest user message in `messages` (never falling back to an earlier user turn).
- * Rejects any non-text content block (image-only OR mixed text+image/file) and message-level attachments
- * with explicit `unsupported-input` before any remote run starts.
+ * A DSH session gives human input, injected context and retry markers the same `user` role.
+ * Only the human producer supplies the remote command; a model reply or tool result ends the search.
+ * Source-less user inputs remain valid for direct/legacy callers. Never interpret the text as metadata.
  */
 export function extractLatestUserTurn(messages = []) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg?.role !== 'user') continue;
+    if (msg?.role === 'assistant' || msg?.role === 'tool') break;
+    if (msg?.role !== 'user' || (msg.source !== undefined && msg.source?.kind !== 'user')) continue;
     if ((Array.isArray(msg.attachments) && msg.attachments.length > 0) || (Array.isArray(msg.images) && msg.images.length > 0)) {
       throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts; attachments/images are not supported');
     }
@@ -73,7 +74,8 @@ export function resolveTurnIdentity({
     return { turnKey, opId: `turn:${turnKey.slice(0, 40)}`, stable: true };
   }
   const turnKey = createHash('sha256').update(JSON.stringify({
-    kind: 'anon', sessionId, backend, userIndex, messages, environment_id, model, reasoning_effort,
+    // Later context/retry markers may change between attempts but do not start a new human turn.
+    kind: 'anon', sessionId, backend, userIndex, messages: messages.slice(0, userIndex + 1), environment_id, model, reasoning_effort,
   })).digest('hex');
   return { turnKey, opId: null, stable: false };
 }
@@ -221,6 +223,15 @@ export function formatEventObservation(ev, observedTools) {
     return { errorMessage, text: `\n[error] ${errorMessage}\n` };
   }
   if (ev.kind === 'tool_call') {
+    // OpenCode sends tool lifecycle snapshots, including sensitive input/output, inside `part`.
+    const part = ev.data?.part;
+    if (ev.data?.type === 'tool_use' && part?.type === 'tool') {
+      const id = nonEmptyStr(part.callID) ?? `tc-${ev.seq}`;
+      const name = nonEmptyStr(part.tool) ?? 'remote_tool';
+      const status = nonEmptyStr(part.state?.status) ?? 'unknown';
+      observedTools.set(id, name);
+      return { text: `\n[remote tool call: ${name} (${id}) (${status})]\n` };
+    }
     const id = String(ev.data?.id ?? ev.data?.tool_use_id ?? `tc-${ev.seq}`);
     const name = String(ev.data?.name ?? ev.data?.type ?? 'remote_tool');
     observedTools.set(id, name);

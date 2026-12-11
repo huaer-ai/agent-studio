@@ -144,7 +144,7 @@ export function decodeHtmlPath(pathname) {
   return {sessionId,path:`/${tail.join('/')}`};
 }
 
-export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
+export function installRawRoutes({webServer,admit,session,files,editorGuard,log=()=>{}}) {
   /** For a request whose query names a session in a host workspace: the session; otherwise undefined and the original answers. */
   const hostSession=req=>{
     const id=queryOf(req).get('sessionId');
@@ -179,11 +179,14 @@ export function installRawRoutes({webServer,admit,session,files,log=()=>{}}) {
 
   // The editor's save: the document is the body.
   const write=wrap('POST',async(req,res,signal,current)=>{
+    editorGuard?.checkWrite(current,current);
     const params=queryOf(req);
     const path=clientRelative(current,required(params,'path'));
     const raw=params.get('expectedMtimeMs'),parsed=raw===null?Number.NaN:Number(raw);
     const expectedVersion=params.get('expectedVersion');
     const body=await readBody(req,WRITE_BODY_MAX);
+    // Reconcile may have advanced the generation while the request streamed in.
+    if(current.workspace.kind==='sandbox') editorGuard?.checkWrite(current,session(current.sessionId));
     const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{}),...(expectedVersion?{expectedVersion}:{})},{input:body,signal});
     send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs,...(result.version?{version:result.version}:{})}});
   });

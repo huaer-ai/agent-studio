@@ -30,6 +30,19 @@ const view = (row, hosts = []) => ({
   hosts, created_at: row.created_at, updated_at: row.updated_at,
 });
 
+// Determine which protocol catalogs need to be re-read; endpoint, credential and host-only
+// changes don't alter model listings. Old records may predate model_config entirely.
+function collectCatalogChanges(changed, before, after) {
+  const prev = before?.model_config?.providers ?? {};
+  const next = after?.model_config?.providers ?? {};
+  for (const route of new Set([...Object.keys(prev), ...Object.keys(next)])) {
+    const a = prev[route], b = next[route];
+    if (a?.api === b?.api && JSON.stringify(a?.models) === JSON.stringify(b?.models)) continue;
+    for (const spec of [a, b]) if (Array.isArray(spec?.models) && spec.models.length) changed.add(spec.api);
+  }
+  return changed;
+}
+
 function collectCredentialRefs(content) {
   const entries = [];
   if (!isPlainObj(content)) return entries;
@@ -65,8 +78,10 @@ export class ProfileService {
    * @param options.store Agent Studio Store (schema >= 14)
    * @param options.credentials () => dsh's credential provider, or undefined while none is mounted
    * @param options.onChange (host_ids) called after an assignment or a profile changes (Q1=C immediate sync & reconnect)
+   * @param options.onCatalogChange (protocols) called once after a committed catalog mutation
    */
-  constructor({ store, credentials, onChange = () => {} }) {
+  constructor({ store, credentials, onChange = () => {}, onCatalogChange = () => {} }) {
+    this.onCatalogChange = onCatalogChange;
     this.store = store;
     this.credentials = credentials;
     this.onChange = onChange;
@@ -74,6 +89,10 @@ export class ProfileService {
     this.snapshots = new Map();
     // Per-host monotonic generation fence preventing stale async refresh() writes from clobbering newer state.
     this.refreshSeq = new Map();
+  }
+
+  #notifyCatalog(protocols) {
+    if (protocols.size) this.onCatalogChange(protocols);
   }
 
   #row(principal, profile_id) {
@@ -162,6 +181,7 @@ export class ProfileService {
     const normal = normalizeContent(content);
     let profile_id;
     this.store.transaction(() => { profile_id = this.#insertProfile(principal, clean, normal); });
+    this.#notifyCatalog(collectCatalogChanges(new Set(), null, normal));
     return this.get(principal, profile_id);
   }
 
@@ -172,7 +192,10 @@ export class ProfileService {
     const clean = name === undefined ? row.name : text(name, 'name', LIMITS.name);
     let changed = false;
     this.store.transaction(() => { changed = this.#overwriteProfile(principal, row, normal, { name: clean }); });
-    if (changed) this.onChange(this.#hostsOf(profile_id));
+    if (changed) {
+      this.#notifyCatalog(collectCatalogChanges(new Set(), JSON.parse(row.content_json), normal));
+      this.onChange(this.#hostsOf(profile_id));
+    }
     return this.get(principal, profile_id);
   }
 
@@ -222,8 +245,10 @@ export class ProfileService {
     }
     const results = [];
     const touched = [];
+    const protocols = new Set();
     this.store.transaction(() => {
       for (const item of this.#planImport(principal, document)) {
+        if (item.action !== 'unchanged') collectCatalogChanges(protocols, item.row && JSON.parse(item.row.content_json), item.normal);
         if (item.action === 'create') {
           const profile_id = this.#insertProfile(principal, item.name, item.normal);
           results.push({ name: item.name, action: 'created', profile_id });
@@ -241,6 +266,7 @@ export class ProfileService {
         unchanged: results.filter(r => r.action === 'unchanged').length,
       });
     });
+    this.#notifyCatalog(protocols);
     for (const profile_id of touched) this.onChange(this.#hostsOf(profile_id));
     return { dry_run: false, results };
   }
@@ -258,6 +284,7 @@ export class ProfileService {
       this.store.db.prepare('UPDATE environment_profiles SET state=?,updated_at=? WHERE profile_id=?').run(ProfileState.removed, now(), profile_id);
       this.store.audit(principal, 'profile.remove', profile_id, ProfileState.removed, { name: row.name });
     });
+    this.#notifyCatalog(collectCatalogChanges(new Set(), JSON.parse(row.content_json), null));
     return { profile_id, removed: true };
   }
 

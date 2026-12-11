@@ -2,7 +2,7 @@
 // Pure dsh plugin (N4: 0 lines modifying dsh core), compatible with dsh-better-sidebar & ds-harness-remote.
 import { mkdirSync, chmodSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { EnvironmentKind, EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
+import { EnvironmentKind, Store, StudioError, requireThat } from './store.mjs';
 import { HostProvider } from './providers/host-provider.mjs';
 import { WorkspaceProvider } from './providers/workspace-provider.mjs';
 import { createWorkspaceInUseCheck } from './providers/workspace-helpers.mjs';
@@ -12,6 +12,8 @@ import { routePresentation } from './router/presentation.mjs';
 import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
 import { installDshLlmBridge } from './cli/dsh-llm-bridge.mjs';
+import { routeProjectMarkerProbes } from './cli/project-marker-probes.mjs';
+import { FsError } from '@deepseek-ai/dsh-fs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
 import { DaemonHub } from './hosts/daemon-hub.mjs';
@@ -19,8 +21,10 @@ import { installShims } from './shims.mjs';
 import { WorkspaceGit } from './git/host-git.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
 import { installSidebarBridge, SIDEBAR_API } from './sidebar/bridge.mjs';
+import { createSandboxEditorGuard, resolveSidebarSession } from './sidebar/editor-guard.mjs';
 import { installClientAssets } from './client/assets.mjs';
-import { ProfileService } from './profiles/profile-service.mjs';
+import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mjs';
+import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc } from './cli/plugin-helpers.mjs';
@@ -68,6 +72,13 @@ export async function apply(ctx, config = {}) {
   const profiles = new ProfileService({
     store,
     credentials: () => credentialProvider,
+    onCatalogChange: protocols => {
+      for (const provider of REMOTE_PROVIDERS) {
+        if (BACKEND_PROTOCOLS[provider.slice('studio:'.length)].some(protocol => protocols.has(protocol))) {
+          ctx.emit('llm/models-updated', provider);
+        }
+      }
+    },
   });
   const syncBoundHosts = (hostIds, opts) => createHostProfileSyncer({
     profiles, daemons, workspaces, store, logger: ctx.logger,
@@ -144,6 +155,7 @@ export async function apply(ctx, config = {}) {
   const acts = createActs({ router, initiator: () => ctx.agents.currentInitiator() });
   const centralRoots = [resolveDshHome(config.dshHome), resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
   const agentServices = routeAgentServices({ fs: ctx.fs, sandbox: ctx.sandbox, sandboxPolicy: ctx.sandboxPolicy, subprocess: ctx.subprocess }, router, acts, { centralRoots });
+  const markerProbes = routeProjectMarkerProbes(ctx.fs, router, acts, FsError);
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);
   routeToolCalls(ctx, acts);
   routePresentation(ctx, router);
@@ -181,7 +193,7 @@ export async function apply(ctx, config = {}) {
   });
 
   ctx.effect(() => async () => {
-    terminal.dispose(); workingDirectory.dispose(); agentServices.dispose();
+    terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
     spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaces.dispose(); await hosts.dispose(); store.close();
   }, 'agent-studio: routing, connections and database');
@@ -194,6 +206,8 @@ export async function apply(ctx, config = {}) {
   const transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
+  const editorGuard = createSandboxEditorGuard(store);
+  const sidebarSession = (principal, sessionId) => resolveSidebarSession({ctx, router, workspaces}, principal, sessionId);
   ctx.effect(() => installSidebarBridge({
     webServer: ctx.webServer,
     admit: req => {
@@ -202,15 +216,8 @@ export async function apply(ctx, config = {}) {
       const verdict = connection.admit(req);
       return !(verdict !== null && typeof verdict === 'object' && 'rejection' in verdict);
     },
-    session: sessionId => {
-      const live = ctx.sessions.get(sessionId);
-      const cwd = live === undefined ? undefined : (ctx.workingDirectory?.get(live) ?? live.header?.cwd);
-      const hit = cwd ? router.locate(cwd) : undefined;
-      if (hit === undefined) return undefined;
-      const workspace = workspaces.list(store.principal, { include_failed: true }).find(entry => entry.anchor_path === hit.anchor)
-        ?? { anchor_path: hit.anchor, host_id: null, state: EnvironmentState.removed };
-      return { sessionId, cwd, anchor: hit.anchor, workspace };
-    },
+    session: sessionId => sidebarSession(store.principal, sessionId),
+    editorGuard,
     files: anchor => transfers.for(anchor),
     git: anchor => git.for(anchor),
     credentials: current => current.workspace.kind === EnvironmentKind.sandbox
@@ -221,6 +228,7 @@ export async function apply(ctx, config = {}) {
 
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
+    editorStatus: (principal, sessionId) => editorGuard.status(sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),

@@ -135,6 +135,27 @@ function makeFixture() {
 }
 
 describe('WorkspaceProvider regression guards', () => {
+  it('projects only the exact owner-scoped anchor with the current channel state', async () => {
+    const fx = makeFixture();
+    try {
+      const owner = fx.store.principal, ws = await fx.workspaces.create(owner, {
+        host_id: fx.hostId, root: '/srv/one', name: 'one', kind: EnvironmentKind.host,
+      });
+      const byAnchor = () => fx.workspaces.byAnchor(owner, ws.anchor_path);
+      assert.deepEqual(byAnchor(), fx.workspaces.get(owner, ws.workspace_id));
+      assert.equal(fx.workspaces.byAnchor('another-owner', ws.anchor_path), undefined);
+      assert.equal(fx.workspaces.byAnchor(owner, ws.anchor_path + '/child'), undefined);
+      fx.workspaces.setConnection(ws.workspace_id, ChannelState.suspended, 'daemon-unavailable');
+      const setState = fx.store.db.prepare('UPDATE workspaces SET state=? WHERE workspace_id=?');
+      for (const state of [EnvironmentState.creating, EnvironmentState.unknown, EnvironmentState.failed]) {
+        setState.run(state, ws.workspace_id);
+        assert.deepEqual(byAnchor(), fx.workspaces.list(owner, {include_failed:true})[0]);
+        assert.equal(byAnchor().connection.state, ChannelState.suspended);
+      }
+      setState.run(EnvironmentState.removed, ws.workspace_id);
+      assert.equal(byAnchor(), undefined);
+    } finally { await fx.cleanup(); }
+  });
   it('rejects sandbox creation when profile sets workspace_volume instead of returning ready (E14)', async () => {
     const fx = makeFixture();
     try {
