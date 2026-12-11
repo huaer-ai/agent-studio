@@ -15,10 +15,10 @@ import (
 
 func TestPluginMetaWriteFailurePreservesPreviousGenerationContent(t *testing.T) {
 	tmp := t.TempDir()
-	repoA := filepath.Join(tmp, "repo-a")
-	repoB := filepath.Join(tmp, "repo-b")
-	parkedA := filepath.Join(tmp, "repo-a-parked")
-	parkedB := filepath.Join(tmp, "repo-b-parked")
+	repoA := filepath.Join(tmp, "org/repo-a.git")
+	repoB := filepath.Join(tmp, "org/repo-b.git")
+	parkedA := filepath.Join(tmp, "org/repo-a-parked")
+	parkedB := filepath.Join(tmp, "org/repo-b-parked")
 	initLocalPluginRepo(t, repoA, "main", map[string]struct {
 		body string
 		mode os.FileMode
@@ -27,11 +27,12 @@ func TestPluginMetaWriteFailurePreservesPreviousGenerationContent(t *testing.T) 
 		body string
 		mode os.FileMode
 	}{"marker.txt": {body: "MARKER_REPO_B\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
-	specA := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"}
-	specB := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"}
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
+	specA := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-a.git", Ref: "main"}
+	specB := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-b.git", Ref: "main"}
 
 	// 1. Sync A cleanly.
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p1", "d1", proto.ProfileContent{Plugins: []proto.PluginSpec{specA}}, nil); err != nil || len(warnings) != 0 {
@@ -68,16 +69,18 @@ func TestPluginMetaWriteFailurePreservesPreviousGenerationContent(t *testing.T) 
 		t.Fatalf("offline reused checkout MUST serve MARKER_REPO_A, got %q", string(got))
 	}
 
-	// 4. Offline refresh for B MUST NOT reuse A as B.
+	// 4. #48: Offline upgrade to B MUST fail before commit/prune and preserve live A checkout!
 	if err := os.Rename(repoB, parkedB); err != nil {
 		t.Fatal(err)
 	}
-	_, warnings, err = s.SyncWithSecrets(context.Background(), "p1", "d2", proto.ProfileContent{Plugins: []proto.PluginSpec{specB}}, nil)
-	if err != nil || len(warnings) == 0 {
-		t.Fatalf("offline sync B expected warning: warnings=%v err=%v", warnings, err)
+	if _, _, err = s.SyncWithSecrets(context.Background(), "p1", "d2", proto.ProfileContent{Plugins: []proto.PluginSpec{specB}}, nil); err == nil || !strings.Contains(err.Error(), "plugin-fetch-failed") {
+		t.Fatalf("offline upgrade to B expected plugin-fetch-failed preserving A, got err=%v", err)
 	}
-	if got := readOpencodePlugins(t, managedDir); len(got) != 0 {
-		t.Fatalf("offline sync B must NOT reuse A or emit bare name, got: %v", got)
+	if got := readOpencodePlugins(t, managedDir); !slices.Equal(got, []string{"/etc/agent-studio/managed/plugins/editor"}) {
+		t.Fatalf("offline upgrade failure must preserve A projection, got: %v", got)
+	}
+	if got, _ := os.ReadFile(markerPath); strings.TrimSpace(string(got)) != "MARKER_REPO_A" {
+		t.Fatalf("offline upgrade failure must preserve MARKER_REPO_A, got %q", string(got))
 	}
 
 	// 5. Leftover *.tmp directory beside manifest.json must NOT block atomic updates once B is back online.
@@ -97,10 +100,10 @@ func TestPluginMetaWriteFailurePreservesPreviousGenerationContent(t *testing.T) 
 
 func TestPluginNamespaceIsolationEditorAndMetaJsonAndLegacyDirUpgrade(t *testing.T) {
 	tmp := t.TempDir()
-	repoA := filepath.Join(tmp, "repo-a")
-	repoB := filepath.Join(tmp, "repo-b")
-	parkedA := filepath.Join(tmp, "repo-a-parked")
-	parkedB := filepath.Join(tmp, "repo-b-parked")
+	repoA := filepath.Join(tmp, "org/repo-a.git")
+	repoB := filepath.Join(tmp, "org/repo-b.git")
+	parkedA := filepath.Join(tmp, "org/repo-a-parked")
+	parkedB := filepath.Join(tmp, "org/repo-b-parked")
 	initLocalPluginRepo(t, repoA, "main", map[string]struct {
 		body string
 		mode os.FileMode
@@ -109,11 +112,12 @@ func TestPluginNamespaceIsolationEditorAndMetaJsonAndLegacyDirUpgrade(t *testing
 		body string
 		mode os.FileMode
 	}{"marker.txt": {body: "EDITOR_REPO_B\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
-	specMeta := proto.PluginSpec{Name: "editor.meta.json", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"}
-	specEd := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"}
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
+	specMeta := proto.PluginSpec{Name: "editor.meta.json", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-a.git", Ref: "main"}
+	specEd := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-b.git", Ref: "main"}
 
 	// 1. Legacy upgrade: pre-existing real directories under plugins/ (from pre-generation layout) upgrade cleanly.
 	for _, legacy := range []string{"editor.meta.json", "editor"} {
@@ -199,14 +203,15 @@ func TestNpmPluginsBypassCheckoutCollisionAndPort443AndUnicodeFolding(t *testing
 		mode os.FileMode
 	}{"marker.txt": {body: "PORT_443_OK\n", mode: 0o644}}, nil)
 	gitCfg := filepath.Join(tmp, "port443.gitconfig")
-	cfgBody := "[url \"file://" + filepath.Join(tmp, "gl-repos") + "/\"]\n\tinsteadOf = https://gitlab.corp.internal/\n"
+	cfgBody := "[url \"file://" + filepath.Join(tmp, "gl-repos") + "/\"]\n\tinsteadOf = https://gitlab.corp.internal/\n" +
+		"[url \"file://" + tmp + "/\"]\n\tinsteadOf = https://git.corp.internal/\n"
 	if err := os.WriteFile(gitCfg, []byte(cfgBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", gitCfg)
 
 	managedGL := filepath.Join(tmp, "managed-gl")
-	sGL := New(managedGL).WithFetcher(GitFetcher{Timeout: 5 * time.Second})
+	sGL := New(managedGL).WithFetcher(GitFetcher{Timeout: 5 * time.Second, AllowFileProtocol: true})
 	if _, warnings, err := sGL.SyncWithSecrets(context.Background(), "p-443", "d1", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
 			{Name: "ed-443", Backend: "opencode", SourceKind: "gitlab", Host: "gitlab.corp.internal:443", Source: "https://gitlab.corp.internal:443/group/sub/editor.git", Ref: "main"},
@@ -229,25 +234,25 @@ func TestNpmPluginsBypassCheckoutCollisionAndPort443AndUnicodeFolding(t *testing
 	if safeAssetName("İdea") != "dea" || safeAssetName("idea") != "idea" {
 		t.Fatalf("unexpected ASCII asset names: İdea=%q idea=%q", safeAssetName("İdea"), safeAssetName("idea"))
 	}
-	repoIdea := filepath.Join(tmp, "repo-idea")
+	repoIdea := filepath.Join(tmp, "org/repo-idea.git")
 	initLocalPluginRepo(t, repoIdea, "main", map[string]struct {
 		body string
 		mode os.FileMode
 	}{"marker.txt": {body: "LOWER_IDEA\n", mode: 0o644}}, nil)
 	managedUni := filepath.Join(tmp, "managed-uni")
-	sUni := New(managedUni).WithFetcher(GitFetcher{Timeout: 5 * time.Second})
+	sUni := New(managedUni).WithFetcher(GitFetcher{Timeout: 5 * time.Second, AllowFileProtocol: true})
 	if _, warnings, err := sUni.SyncWithSecrets(context.Background(), "p-uni", "d1", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "İdea", Backend: "opencode", SourceKind: "git", Source: "file://" + glRepo, Ref: "main"},
-			{Name: "idea", Backend: "opencode", SourceKind: "git", Source: "file://" + repoIdea, Ref: "main"},
+			{Name: "İdea", Backend: "opencode", SourceKind: "git", Source: "https://gitlab.corp.internal/group/sub/editor.git", Ref: "main"},
+			{Name: "idea", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-idea.git", Ref: "main"},
 		},
 	}, nil); err != nil || len(warnings) != 0 {
 		t.Fatalf("İdea + idea should map to distinct dirs (dea vs idea): warnings=%v err=%v", warnings, err)
 	}
 	if _, _, err := sUni.SyncWithSecrets(context.Background(), "p-uni-col", "d2", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "İdea", Backend: "opencode", SourceKind: "git", Source: "file://" + glRepo, Ref: "main"},
-			{Name: "dea", Backend: "opencode", SourceKind: "git", Source: "file://" + repoIdea, Ref: "main"},
+			{Name: "İdea", Backend: "opencode", SourceKind: "git", Source: "https://gitlab.corp.internal/group/sub/editor.git", Ref: "main"},
+			{Name: "dea", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-idea.git", Ref: "main"},
 		},
 	}, nil); err == nil || !strings.Contains(err.Error(), "İdea") || !strings.Contains(err.Error(), "dea") {
 		t.Fatalf("expected collision between İdea and dea, got: %v", err)
@@ -256,10 +261,10 @@ func TestNpmPluginsBypassCheckoutCollisionAndPort443AndUnicodeFolding(t *testing
 
 func TestWholeProfileFailureOnSecondPluginPreservesFirstPluginOldContent(t *testing.T) {
 	tmp := t.TempDir()
-	repoA := filepath.Join(tmp, "editor-a")
-	repoB := filepath.Join(tmp, "editor-b")
-	fmtV1 := filepath.Join(tmp, "formatter-1")
-	fmtV2 := filepath.Join(tmp, "formatter-2")
+	repoA := filepath.Join(tmp, "org/editor-a.git")
+	repoB := filepath.Join(tmp, "org/editor-b.git")
+	fmtV1 := filepath.Join(tmp, "org/formatter-1.git")
+	fmtV2 := filepath.Join(tmp, "org/formatter-2.git")
 	for _, r := range []struct{ dir, marker string }{
 		{repoA, "EDITOR_A\n"},
 		{repoB, "EDITOR_B\n"},
@@ -271,16 +276,17 @@ func TestWholeProfileFailureOnSecondPluginPreservesFirstPluginOldContent(t *test
 			mode os.FileMode
 		}{"marker.txt": {body: r.marker, mode: 0o644}}, nil)
 	}
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
 	cacheDir := filepath.Join(tmp, "plugin-cache")
-	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 
 	// 1. Publish Profile v1: editor=A + formatter=V1.
 	v1 := proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"},
-			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "file://" + fmtV1, Ref: "main"},
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/editor-a.git", Ref: "main"},
+			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/formatter-1.git", Ref: "main"},
 		},
 	}
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-whole", "digest-v1", v1, nil); err != nil || len(warnings) != 0 {
@@ -294,8 +300,8 @@ func TestWholeProfileFailureOnSecondPluginPreservesFirstPluginOldContent(t *test
 	// 2. Attempt Profile v2: editor=B + formatter=V2, injecting ENOSPC on the SECOND plugin's meta write.
 	v2 := proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
-			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "file://" + fmtV2, Ref: "main"},
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/editor-b.git", Ref: "main"},
+			{Name: "formatter", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/formatter-2.git", Ref: "main"},
 		},
 	}
 	s.writePluginMetaFn = func(path string, meta pluginCacheMeta) error {
@@ -338,17 +344,18 @@ func TestWholeProfileFailureOnSecondPluginPreservesFirstPluginOldContent(t *test
 func TestRemovedAndDisabledPluginsRevokedFromSandboxManagedMount(t *testing.T) {
 	tmp := t.TempDir()
 	const revokedMarker = "REVOKED_PRIVATE_PLUGIN_SOURCE_MARKER_9911"
-	repo := filepath.Join(tmp, "private-plug")
-	parkedRepo := filepath.Join(tmp, "private-plug-parked")
+	repo := filepath.Join(tmp, "org/private-plug.git")
+	parkedRepo := filepath.Join(tmp, "org/private-plug-parked")
 	initLocalPluginRepo(t, repo, "main", map[string]struct {
 		body string
 		mode os.FileMode
 	}{"secret-src.js": {body: revokedMarker + "\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
 	cacheDir := filepath.Join(tmp, "plugin-cache")
-	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
-	spec := proto.PluginSpec{Name: "private-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repo, Ref: "main"}
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
+	spec := proto.PluginSpec{Name: "private-plug", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/private-plug.git", Ref: "main"}
 
 	// 1. Sync enabled plugin -> visible inside managedDir.
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-rev", "d1", proto.ProfileContent{Plugins: []proto.PluginSpec{spec}}, nil); err != nil || len(warnings) != 0 {

@@ -173,6 +173,19 @@ func planPlugins(specs []proto.PluginSpec) ([]plannedPlugin, error) {
 	return planned, nil
 }
 
+// SyncOutcome captures structured plugin sync metrics and failures for #48.
+type SyncOutcome struct {
+	PluginsSynced    int
+	PluginsProjected int
+	Warnings         []string
+	PluginFailures   []proto.PluginSyncFailure
+}
+
+func hasPublishedPlugin(managedDir, assetName string) bool {
+	_, err := os.Lstat(filepath.Join(managedDir, "plugins", assetName))
+	return err == nil
+}
+
 // Sync atomically writes non-secret Profile assets into managedDir without remote fetching.
 func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (int, []string, error) {
 	return s.SyncWithSecrets(context.Background(), profileID, digest, content, nil)
@@ -182,10 +195,16 @@ func (s *Syncer) Sync(profileID, digest string, content proto.ProfileContent) (i
 // and gateway-backed gitconfig into managedDir. resolveSecret is used strictly in host RAM for
 // transient host-side git authentication and is NEVER written to disk (I10).
 func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (int, []string, error) {
+	out, err := s.SyncDetailed(ctx, profileID, digest, content, resolveSecret)
+	return out.PluginsSynced, out.Warnings, err
+}
+
+// SyncDetailed performs the full atomic profile sync and returns structured plugin failures/warnings (#48).
+func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (SyncOutcome, error) {
 	// Pre-validate all plugin names and sources BEFORE touching disk so collisions or invalid specs never partially overwrite state.
 	planned, err := planPlugins(content.Plugins)
 	if err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 
 	s.mu.Lock()
@@ -193,10 +212,10 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 
 	dirMode := s.effectiveDirMode()
 	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 	if err := os.Chmod(s.managedDir, dirMode); err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 
 	manifest := Manifest{
@@ -249,9 +268,11 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	}
 
 	var warnings []string
+	var pluginFailures []proto.PluginSyncFailure
 	var stagedPlugins []stagedPluginPublish
 	var reusedPlugins []stagedPluginPublish
 	var stagedFiles []stagedFile
+	pluginsProjected := 0
 	activeGens := make(map[string]string)
 	committed := false
 	defer func() {
@@ -284,6 +305,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 			Enabled:     pp.enabled,
 			Config:      pl.Config,
 		}
+		projected := pp.enabled
 		if pp.enabled && s.fetcher != nil && pp.cloneURL != "" && !isSyntheticTestHost(pp.fetchHost) {
 			var token string
 			if resolveSecret != nil && pl.CredentialRef != "" {
@@ -309,7 +331,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 			}
 			pub, fetchErr, commitErr := s.stagePluginGeneration(ctx, fetcher, isGitFetcher, dirMode, pp, authHdr)
 			if commitErr != nil {
-				return 0, nil, commitErr
+				return SyncOutcome{}, commitErr
 			}
 			if fetchErr != nil {
 				if existingGen, existingMeta, ok := readVerifiedPublishedGen(s.managedDir, pp.assetName, pl.SourceKind, pp.cloneURL, pl.Ref, dirMode); ok {
@@ -322,13 +344,20 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 					})
 					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (reusing verified cached checkout): %v", pl.Name, fetchErr))
+					pluginFailures = append(pluginFailures, proto.PluginSyncFailure{Name: pl.Name, Reason: "cache-reused", ReusedCache: true, Error: fetchErr.Error()})
 				} else if hydrated, ok := s.stageHydrateFromHostCache(pp, dirMode); ok {
 					stagedPlugins = append(stagedPlugins, hydrated)
 					activeGens[pp.assetName] = hydrated.genID
 					mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 					warnings = append(warnings, fmt.Sprintf("plugin %s refresh warning (hydrated from host cache): %v", pl.Name, fetchErr))
+					pluginFailures = append(pluginFailures, proto.PluginSyncFailure{Name: pl.Name, Reason: "cache-reused", ReusedCache: true, Error: fetchErr.Error()})
+				} else if hasPublishedPlugin(s.managedDir, pp.assetName) {
+					// #48: never commit & prune a working previously-published plugin when an upgrade fetch fails.
+					return SyncOutcome{}, fmt.Errorf("plugin-fetch-failed: plugin %q upgrade fetch failed (preserving existing checkout): %w", pl.Name, fetchErr)
 				} else {
+					projected = false
 					warnings = append(warnings, fmt.Sprintf("plugin %s sync warning: %v", pl.Name, fetchErr))
+					pluginFailures = append(pluginFailures, proto.PluginSyncFailure{Name: pl.Name, Reason: "fetch-failed", ReusedCache: false, Error: fetchErr.Error()})
 				}
 			} else {
 				stagedPlugins = append(stagedPlugins, pub)
@@ -336,22 +365,25 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 				mp.LocalPath = "/etc/agent-studio/managed/plugins/" + pp.assetName
 			}
 		}
+		if projected {
+			pluginsProjected++
+		}
 		manifest.Plugins = append(manifest.Plugins, mp)
 	}
 
 	// Phase 2: stage ALL projection & manifest files to disk BEFORE flipping any live symlink or file.
 	skillsDir := filepath.Join(s.managedDir, "skills")
 	if err := ensureDirMode(skillsDir, dirMode); err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 	sfSkills, err := stageJSONAtomic(filepath.Join(skillsDir, "index.json"), map[string]any{"skills": manifest.Skills})
 	if err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 	stagedFiles = append(stagedFiles, sfSkills)
 	backendStaged, err := s.stageBackendProjections(dirMode, manifest, content)
 	if err != nil {
-		return 0, nil, err
+		return SyncOutcome{}, err
 	}
 	stagedFiles = append(stagedFiles, backendStaged...)
 	for _, item := range []struct {
@@ -365,7 +397,7 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	} {
 		sf, sErr := stageJSONAtomic(filepath.Join(s.managedDir, item.name), item.val)
 		if sErr != nil {
-			return 0, nil, sErr
+			return SyncOutcome{}, sErr
 		}
 		stagedFiles = append(stagedFiles, sf)
 	}
@@ -376,14 +408,14 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 	if len(stagedPlugins) > 0 {
 		pluginsDir := filepath.Join(s.managedDir, "plugins")
 		if err := ensureDirMode(pluginsDir, dirMode); err != nil {
-			return 0, nil, err
+			return SyncOutcome{}, err
 		}
 		for _, pub := range stagedPlugins {
 			pubPath := filepath.Join(pluginsDir, pub.assetName)
 			prev, swapErr := replaceSymlinkKeepingBackup(pluginsDir, pubPath, pub.relTarget)
 			if swapErr != nil {
 				rollbackSwappedEntries(swapped)
-				return 0, nil, fmt.Errorf("publish plugin %q symlink: %w", pub.assetName, swapErr)
+				return SyncOutcome{}, fmt.Errorf("publish plugin %q symlink: %w", pub.assetName, swapErr)
 			}
 			swapped = append(swapped, prev)
 		}
@@ -392,23 +424,29 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 		prev, bakErr := backupExistingRegularFile(sf.targetPath)
 		if bakErr != nil {
 			rollbackSwappedEntries(swapped)
-			return 0, nil, bakErr
+			return SyncOutcome{}, bakErr
 		}
 		if renameErr := os.Rename(sf.tmpPath, sf.targetPath); renameErr != nil {
 			if prev.kind == prevBackup && prev.backupPath != "" {
 				_ = os.Remove(prev.backupPath)
 			}
 			rollbackSwappedEntries(swapped)
-			return 0, nil, renameErr
+			return SyncOutcome{}, renameErr
 		}
 		swapped = append(swapped, prev)
 	}
 	committed = true
 	cleanupSwappedBackups(swapped)
 
+	out := SyncOutcome{
+		PluginsSynced:    len(manifest.Plugins),
+		PluginsProjected: pluginsProjected,
+		Warnings:         warnings,
+		PluginFailures:   pluginFailures,
+	}
 	// Phase 3: mirror verified gens to host cache, prune superseded gens, and revoke removed/disabled plugins.
 	if revokeErr := s.postCommitPruneAndRevoke(activeGens, stagedPlugins, reusedPlugins); revokeErr != nil {
-		return len(manifest.Plugins), warnings, revokeErr
+		return out, revokeErr
 	}
-	return len(manifest.Plugins), warnings, nil
+	return out, nil
 }

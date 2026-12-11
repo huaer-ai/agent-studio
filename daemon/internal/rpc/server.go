@@ -247,7 +247,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
 		s.profileSyncMu.Lock()
 		defer s.profileSyncMu.Unlock()
-		pluginsSynced, warnings, err := s.Syncer.SyncWithSecrets(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+		syncOut, err := s.Syncer.SyncDetailed(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
 			return p.ResolvedSecrets[ref]
 		})
 		if err != nil {
@@ -265,8 +265,10 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Digest:           p.Digest,
 			ManagedDir:       s.Syncer.ManagedDir(),
 			EgressRulesCount: len(pol.Rules),
-			PluginsSynced:    pluginsSynced,
-			Warnings:         warnings,
+			PluginsSynced:    syncOut.PluginsSynced,
+			PluginsProjected: syncOut.PluginsProjected,
+			Warnings:         syncOut.Warnings,
+			PluginFailures:   syncOut.PluginFailures,
 		}, nil
 
 	case "egress.status":

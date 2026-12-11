@@ -22,11 +22,13 @@ type reverseSnapshot struct {
 	pol         *Policy
 	routeKind   string
 	routeName   string
+	restEsc     string
 	route       GatewayRoute
 	target      url.URL
 	sseRouteGen uint64
 	notFound    bool
 	sseDenied   bool
+	unsafePath  bool
 }
 
 func splitFirstSegment(s string) (string, string) {
@@ -147,16 +149,57 @@ func parseSSEEndpointSegment(restEsc string) (reqGen uint64, epEsc string, ok bo
 }
 
 func hasUnsafePathSegment(escapedPath string) bool {
+	if strings.ContainsAny(escapedPath, "\\\x00") {
+		return true
+	}
 	for _, seg := range strings.Split(escapedPath, "/") {
-		if seg == ".." {
+		if seg == ".." || seg == "." {
 			return true
 		}
 		unesc, err := url.PathUnescape(seg)
-		if err != nil || unesc == ".." {
+		if err != nil || unesc == ".." || unesc == "." || strings.ContainsAny(unesc, "\\\x00") {
 			return true
 		}
 	}
 	return false
+}
+
+// isAllowedGitSmartHTTP restricts /_git/<host>/ strictly to Git Smart-HTTP endpoints so injected
+// Git credentials can never be used against GitHub/GitLab REST or GraphQL APIs on the same host (#51).
+func isAllowedGitSmartHTTP(method, restEsc, rawQuery string) bool {
+	if restEsc == "" || !strings.HasPrefix(restEsc, "/") || hasUnsafePathSegment(restEsc) {
+		return false
+	}
+	trimmed := strings.TrimPrefix(restEsc, "/")
+	switch method {
+	case "GET":
+		if !strings.HasSuffix(trimmed, "/info/refs") {
+			return false
+		}
+		repoPart := strings.TrimSuffix(trimmed, "/info/refs")
+		if repoPart == "" || strings.HasPrefix(repoPart, "/") {
+			return false
+		}
+		vals, err := url.ParseQuery(rawQuery)
+		if err != nil || len(vals) != 1 {
+			return false
+		}
+		svcs := vals["service"]
+		if len(svcs) != 1 {
+			return false
+		}
+		return svcs[0] == "git-upload-pack" || svcs[0] == "git-receive-pack"
+	case "POST":
+		if strings.HasSuffix(trimmed, "/git-upload-pack") {
+			return len(strings.TrimSuffix(trimmed, "/git-upload-pack")) > 0
+		}
+		if strings.HasSuffix(trimmed, "/git-receive-pack") {
+			return len(strings.TrimSuffix(trimmed, "/git-receive-pack")) > 0
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func mergeRawQuery(baseQuery, reqQuery string) string {
@@ -181,7 +224,7 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 	if !ok || route.TargetBase == nil {
 		return reverseSnapshot{pol: pol, notFound: true}
 	}
-	snap := reverseSnapshot{pol: pol, routeKind: routeKind, routeName: routeName, route: route}
+	snap := reverseSnapshot{pol: pol, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: route}
 	var sess *sseRouteSession
 	if routeKind == "mcp" && route.Transport == "sse" {
 		sess = g.sseSessions[routeName]
@@ -217,6 +260,10 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 		return snap
 	}
 
+	if restEsc != "" && hasUnsafePathSegment(restEsc) {
+		snap.unsafePath = true
+		return snap
+	}
 	if restEsc == "" {
 		target.Path = route.TargetBase.Path
 		target.RawPath = route.TargetBase.RawPath
@@ -224,7 +271,7 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 		joinedEsc := singleJoiningSlash(route.TargetBase.EscapedPath(), restEsc)
 		joinedPath, err := url.PathUnescape(joinedEsc)
 		if err != nil {
-			snap.sseDenied = true
+			snap.unsafePath = true
 			return snap
 		}
 		target.Path = joinedPath

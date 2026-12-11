@@ -371,7 +371,7 @@ func TestLoopbackMCPSSEFlushesFirstEventWhileUpstreamRemainsOpen(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	gw := NewGateway(shortUDSPath(t, "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
@@ -382,7 +382,7 @@ func TestLoopbackMCPSSEFlushesFirstEventWhileUpstreamRemainsOpen(t *testing.T) {
 	}()
 
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"sse-srv": {Transport: "sse", URL: upstream.URL + "/sse"},
 		},

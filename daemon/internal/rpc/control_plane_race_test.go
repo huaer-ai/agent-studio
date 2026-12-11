@@ -323,7 +323,7 @@ func TestBackpressureBusyNeverBlocksTrailingListOrCancel(t *testing.T) {
 
 	t.Run("profile-sync-queue-saturated", func(t *testing.T) {
 		tmp := t.TempDir()
-		gw := egress.NewGateway(filepath.Join(tmp, "egress.sock"))
+		gw := egress.NewGateway(shortRPCSock(t, "e.sock"))
 		if err := gw.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -362,7 +362,7 @@ func TestBackpressureBusyNeverBlocksTrailingListOrCancel(t *testing.T) {
 		pSlow := proto.ProfileSyncParams{
 			ProfileID: "p-q", Digest: "d1",
 			Content: proto.ProfileContent{
-				Plugins: []proto.PluginSpec{{Name: "plug-q", Backend: "opencode", SourceKind: "git", Source: "file:///tmp/fake-q", Ref: "main"}},
+				Plugins: []proto.PluginSpec{{Name: "plug-q", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/fake-q.git", Ref: "main"}},
 			},
 		}
 		// 1st enters blockingFetcher; next 16 fill profileSyncCh buffer; 18th (id=200) MUST return daemon-busy immediately!

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -46,7 +45,7 @@ func TestSSERouteSnapshotAtomicAndGenerationPinnedAcrossSamePathRotation(t *test
 	up2 := makeUpstream("upstream-2", rel2)
 	defer up2.Close()
 
-	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	gw := NewGateway(shortUDSPath(t, "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +57,7 @@ func TestSSERouteSnapshotAtomicAndGenerationPinnedAcrossSamePathRotation(t *test
 
 	mkPolicy := func(u string) *Policy {
 		return BuildPolicy(proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			MCPServers:  map[string]proto.MCPServerSpec{"srv": {Transport: "sse", URL: u + "/sse"}},
 		}, nil)
 	}
@@ -152,7 +151,7 @@ func TestSSERouteSnapshotAtomicAndGenerationPinnedAcrossSamePathRotation(t *test
 }
 
 func TestSSEEndpointCapacityNeverBulkRevokesActiveSessionsAndFailsClosedOnBadEndpoint(t *testing.T) {
-	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	gw := NewGateway(shortUDSPath(t, "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +173,7 @@ func TestSSEEndpointCapacityNeverBulkRevokesActiveSessionsAndFailsClosedOnBadEnd
 	defer evilUpstream.Close()
 
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"evil": {Transport: "sse", URL: evilUpstream.URL + "/sse"},
 			"cap":  {Transport: "sse", URL: evilUpstream.URL + "/cap"},

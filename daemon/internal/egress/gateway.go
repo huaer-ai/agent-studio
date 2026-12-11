@@ -1,14 +1,12 @@
 package egress
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,31 +22,47 @@ const GatewayHost = "agent-studio.egress"
 
 // Gateway runs strictly on the host over a Unix Domain Socket mounted into --network none containers (I10).
 type Gateway struct {
-	socketPath    string
-	mu            sync.RWMutex
-	policy        *Policy
-	listener      net.Listener
-	server        *http.Server
-	loopbackSrv   *http.Server
-	loopbackAddr  string
-	loopbackToken string
-	sseSessions   map[string]*sseRouteSession
-	sseRouteGen   uint64
-	transport     *http.Transport
-	deniedCount   atomic.Int64
-	proxiedCount  atomic.Int64
+	socketPath       string
+	mu               sync.RWMutex
+	policy           *Policy
+	listener         net.Listener
+	server           *http.Server
+	loopbackSrv      *http.Server
+	loopbackAddr     string
+	loopbackToken    string
+	sseSessions      map[string]*sseRouteSession
+	sseRouteGen      uint64
+	transport        *http.Transport
+	privateTransport *http.Transport
+	deniedCount      atomic.Int64
+	proxiedCount     atomic.Int64
 }
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
 func NewGateway(socketPath string) *Gateway {
+	baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return &Gateway{
 		socketPath:  socketPath,
 		policy:      &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
 		sseSessions: make(map[string]*sseRouteSession),
 		transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return safeDialContext(ctx, baseDialer, false, network, addr)
+			},
+		},
+		privateTransport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return safeDialContext(ctx, baseDialer, true, network, addr)
+			},
 		},
 	}
+}
+
+func (g *Gateway) directTransport(allowPrivate bool) *http.Transport {
+	if allowPrivate {
+		return g.privateTransport
+	}
+	return g.transport
 }
 
 // UpdatePolicy hot-swaps routing rules and in-memory secret injectors immediately (Q1=C).
@@ -115,6 +129,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 		err = srv.Shutdown(ctx)
 	}
 	g.transport.CloseIdleConnections()
+	g.privateTransport.CloseIdleConnections()
 	_ = os.Remove(g.socketPath)
 	return err
 }
@@ -134,14 +149,26 @@ func (g *Gateway) Status() proto.EgressStatusResult {
 	}
 }
 
+func isLocalGatewayHost(host string) bool {
+	h := extractHost(host)
+	return h == "" || h == GatewayHost || h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+func isReverseGatewayPath(path string) bool {
+	return strings.HasPrefix(path, "/_llm/") || strings.HasPrefix(path, "/_mcp/") || strings.HasPrefix(path, "/_git/")
+}
+
 // ServeHTTP handles reverse-proxy gateway calls (_llm/_mcp/_git), HTTP CONNECT tunnels, and plain HTTP proxy requests.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/_llm/") || strings.HasPrefix(r.URL.Path, "/_mcp/") || strings.HasPrefix(r.URL.Path, "/_git/") || extractHost(r.Host) == GatewayHost {
-		g.handleReverseGateway(w, r)
-		return
-	}
 	if r.Method == http.MethodConnect {
 		g.handleConnect(w, r)
+		return
+	}
+	// #51: only origin-form requests (or requests explicitly targeting the local gateway host) may enter
+	// the reverse gateway; an absolute proxy URL like "GET http://external.example.com/_git/foo" must not hijack /_git/.
+	if (r.URL.Host == "" && (isReverseGatewayPath(r.URL.Path) || extractHost(r.Host) == GatewayHost)) ||
+		(r.URL.Host != "" && isLocalGatewayHost(r.URL.Host) && (isReverseGatewayPath(r.URL.Path) || extractHost(r.URL.Host) == GatewayHost)) {
+		g.handleReverseGateway(w, r)
 		return
 	}
 	g.handleHTTPProxy(w, r)
@@ -155,6 +182,12 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown egress gateway route", http.StatusForbidden)
 		return
 	}
+	if snap.unsafePath {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "unsafe-path")
+		http.Error(w, "unsafe reverse gateway path", http.StatusForbidden)
+		return
+	}
 	if snap.route.MissingCredential != "" {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
@@ -165,6 +198,12 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "sse-endpoint-denied")
 		http.Error(w, "unauthorized MCP SSE endpoint path", http.StatusForbidden)
+		return
+	}
+	if snap.routeKind == "git" && !isAllowedGitSmartHTTP(r.Method, snap.restEsc, r.URL.RawQuery) {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "git-path-denied")
+		http.Error(w, "only Git Smart-HTTP endpoints are allowed on /_git/", http.StatusForbidden)
 		return
 	}
 	pol, routeKind, routeName, route, target, sseRouteGen := snap.pol, snap.routeKind, snap.routeName, snap.route, snap.target, snap.sseRouteGen
@@ -188,8 +227,9 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq.Host = target.Host
 
-	tr := g.transport
-	if rule := pol.Match(target.Host); rule != nil {
+	rule := pol.Match(target.Host)
+	tr := g.directTransport(rule != nil && rule.AllowPrivate)
+	if rule != nil {
 		if rule.Raw.Action == "deny" && rule.MatchLower != "*" {
 			g.deniedCount.Add(1)
 			w.Header().Set("X-Agent-Studio-Egress", "denied")
@@ -203,19 +243,29 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
 				return
 			}
-			if rule.UpstreamURL != nil {
-				pt := newUpstreamProxyTransport(rule)
-				if rule.ProxyAuthHdr != "" && target.Scheme == "http" {
-					outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
-				}
-				tr = pt
-				defer pt.CloseIdleConnections()
+			if rule.UpstreamURL == nil {
+				g.deniedCount.Add(1)
+				w.Header().Set("X-Agent-Studio-Egress", "invalid-upstream")
+				http.Error(w, "upstream_proxy rule missing valid upstream url", http.StatusBadGateway)
+				return
 			}
+			pt := newUpstreamProxyTransport(rule)
+			if rule.ProxyAuthHdr != "" && strings.EqualFold(target.Scheme, "http") {
+				outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
+			}
+			tr = pt
+			defer pt.CloseIdleConnections()
 		}
 	}
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if errors.Is(err, ErrSSRFBlocked) {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -281,6 +331,12 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	if outURL.Scheme == "" {
 		outURL.Scheme = "http"
 	}
+	if !strings.EqualFold(outURL.Scheme, "http") && !strings.EqualFold(outURL.Scheme, "https") {
+		g.deniedCount.Add(1)
+		w.Header().Set("X-Agent-Studio-Egress", "invalid-scheme")
+		http.Error(w, "unsupported proxy scheme", http.StatusForbidden)
+		return
+	}
 	if outURL.Host == "" {
 		outURL.Host = targetHost
 	}
@@ -294,21 +350,23 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Proxy-Connection")
 
 	var tr *http.Transport
-	if rule.Raw.Action == "upstream_proxy" && rule.UpstreamURL != nil {
+	if rule.Raw.Action == "upstream_proxy" {
+		if rule.UpstreamURL == nil {
+			g.deniedCount.Add(1)
+			w.Header().Set("X-Agent-Studio-Egress", "invalid-upstream")
+			http.Error(w, "upstream_proxy rule missing valid upstream url", http.StatusBadGateway)
+			return
+		}
 		tr = newUpstreamProxyTransport(rule)
-		if rule.ProxyAuthHdr != "" {
+		// #51: NEVER attach Proxy-Authorization to outReq for https:// URLs — Go's Transport sends
+		// ProxyConnectHeader on CONNECT and would otherwise leak outReq headers into the end-to-end TLS stream!
+		if rule.ProxyAuthHdr != "" && strings.EqualFold(outURL.Scheme, "http") {
 			outReq.Header.Set("Proxy-Authorization", rule.ProxyAuthHdr)
 		}
+		defer tr.CloseIdleConnections()
 	} else {
-		baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		allowPriv := rule.AllowPrivate
-		tr = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return safeDialContext(ctx, baseDialer, allowPriv, network, addr)
-			},
-		}
+		tr = g.directTransport(rule.AllowPrivate)
 	}
-	defer tr.CloseIdleConnections()
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
@@ -349,60 +407,3 @@ func (g *Gateway) allowProxyRule(w http.ResponseWriter, rule *CompiledRule) bool
 	}
 	return true
 }
-
-func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
-	tr := &http.Transport{Proxy: http.ProxyURL(rule.UpstreamURL)}
-	if rule.ProxyAuthHdr != "" {
-		tr.ProxyConnectHeader = http.Header{"Proxy-Authorization": []string{rule.ProxyAuthHdr}}
-	}
-	return tr
-}
-
-func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
-	if rule.Raw.Action == "upstream_proxy" {
-		if rule.UpstreamURL == nil {
-			return nil, errors.New("upstream_proxy rule missing valid upstream url")
-		}
-		proxyAddr := rule.UpstreamURL.Host
-		if !strings.Contains(proxyAddr, ":") {
-			proxyAddr += ":80"
-		}
-		conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
-		if err != nil {
-			return nil, err
-		}
-		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetHostPort, targetHostPort)
-		if rule.ProxyAuthHdr != "" {
-			req += fmt.Sprintf("Proxy-Authorization: %s\r\n", rule.ProxyAuthHdr)
-		}
-		req += "\r\n"
-		if _, err := conn.Write([]byte(req)); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			_ = conn.Close()
-			return nil, fmt.Errorf("upstream proxy CONNECT rejected with status %d", resp.StatusCode)
-		}
-		return conn, nil
-	}
-	return safeDialContext(ctx, dialer, rule.AllowPrivate, "tcp", targetHostPort)
-}
-
-func copyHeaders(dst, src http.Header) {
-	for k, vals := range src {
-		for _, v := range vals {
-			dst.Add(k, v)
-		}
-	}
-}
-
-// ParseUpstreamURL exposes URL helper for tests.
-func ParseUpstreamURL(raw string) (*url.URL, error) { return url.Parse(raw) }

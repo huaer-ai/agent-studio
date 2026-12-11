@@ -31,6 +31,31 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
 }
 
+// isNarrowPrivatePrefix reports whether pfx is a non-zero prefix wholly contained within one of the
+// known private/special address ranges (so 0.0.0.0/0, ::/0, or wide public CIDRs never disable SSRF protection).
+func isNarrowPrivatePrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() || pfx.Bits() <= 0 {
+		return false
+	}
+	masked := pfx.Masked()
+	addr := masked.Addr()
+	if addr.Is4In6() {
+		unmapped := addr.Unmap()
+		bits := masked.Bits() - 96
+		if bits <= 0 {
+			return false
+		}
+		masked = netip.PrefixFrom(unmapped, bits).Masked()
+		addr = masked.Addr()
+	}
+	for _, blocked := range blockedPrefixes {
+		if blocked.Addr().Is4() == addr.Is4() && blocked.Contains(addr) && masked.Bits() >= blocked.Bits() {
+			return true
+		}
+	}
+	return false
+}
+
 // isPrivateOrSpecialIP reports whether ip is non-public (loopback, RFC1918, metadata, ULA, CGNAT, etc.).
 func isPrivateOrSpecialIP(ip net.IP) bool {
 	if ip == nil {

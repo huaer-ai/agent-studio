@@ -2,7 +2,6 @@ package syncer
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -107,8 +106,12 @@ func (s *Syncer) stageClaudeConfig(path string, m Manifest) (stagedFile, error) 
 		env[k] = v
 	}
 	// Claude Code settings contract requires enabledPlugins to be an object mapping plugin ID -> bool.
+	// Skip git plugins that failed to materialize (#48).
 	enabled := make(map[string]bool)
 	for _, pl := range pluginsForBackend(m.Plugins, "claude-code") {
+		if isGitPluginSource(pl.SourceKind) && pl.LocalPath == "" && !isSyntheticTestHost(pl.Host) {
+			continue
+		}
 		enabled[claudePluginKey(pl)] = true
 	}
 	doc := map[string]any{
@@ -399,13 +402,14 @@ func (s *Syncer) stageGitConfig(path string, content proto.ProfileContent) (stag
 	hostSet := make(map[string]struct{})
 	if content.Git != nil {
 		for _, h := range content.Git.Hosts {
-			clean := strings.ToLower(strings.TrimSpace(h))
+			clean, err := canonicalHttpsHost(h)
+			if err != nil {
+				return stagedFile{}, fmt.Errorf("invalid git host %q: %w", h, err)
+			}
 			if clean == "" {
 				continue
 			}
-			if u, err := url.Parse("https://" + clean); err == nil && u.Host != "" {
-				hostSet[clean] = struct{}{}
-			}
+			hostSet[clean] = struct{}{}
 		}
 	}
 	hosts := make([]string, 0, len(hostSet))
@@ -417,7 +421,13 @@ func (s *Syncer) stageGitConfig(path string, content proto.ProfileContent) (stag
 	var b strings.Builder
 	b.WriteString("# Managed by agent-studio-daemon: routes Git HTTPS via container-external Egress Gateway (I10)\n")
 	for _, h := range hosts {
-		fmt.Fprintf(&b, "[url \"http://127.0.0.1:18080/_git/%s/\"]\n\tinsteadOf = https://%s/\n", h, h)
+		fmt.Fprintf(&b, "[url \"http://127.0.0.1:18080/_git/%s/\"]\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = https://%s/\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = https://git@%s/\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = https://x-access-token@%s/\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = https://oauth2@%s/\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = git@%s:\n", h)
+		fmt.Fprintf(&b, "\tinsteadOf = ssh://git@%s/\n", h)
 	}
 	return stageFileAtomic(path, []byte(b.String()))
 }

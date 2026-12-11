@@ -3,9 +3,9 @@ package syncer
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -32,15 +32,27 @@ type GitFetcher struct {
 	Timeout time.Duration
 	// DirMode optionally overrides the target directory mode (defaults to managedDirMode()).
 	DirMode os.FileMode
+	// AllowFileProtocol is strictly for unit tests using local git repositories; production leaves it false (#52).
+	AllowFileProtocol bool
 }
 
 // SyncGit clones a shallow copy of cloneURL into a staging directory, strips .git metadata
 // (guaranteeing zero auth config or repo bloat in the read-only sandbox mount), normalizes
 // group-mapped permissions without following symlinks, and swaps it into destDir.
 func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHeader string) error {
+	trimmedURL := strings.TrimSpace(cloneURL)
+	if trimmedURL == "" || strings.HasPrefix(trimmedURL, "-") {
+		return fmt.Errorf("invalid git clone URL %q", cloneURL)
+	}
+	if !f.AllowFileProtocol && !strings.HasPrefix(strings.ToLower(trimmedURL), "https://") {
+		return fmt.Errorf("git clone URL must use https:// (got %q)", cloneURL)
+	}
+	if ref != "" && (strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\r\n\x00")) {
+		return fmt.Errorf("invalid git ref %q", ref)
+	}
 	timeout := f.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = 60 * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -60,11 +72,17 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	defer func() { _ = os.RemoveAll(tmpRoot) }()
 	stage := filepath.Join(tmpRoot, "tree")
 
-	args := []string{"clone", "--depth", "1", "--single-branch"}
+	args := []string{"-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ext.allow=never"}
+	if f.AllowFileProtocol {
+		args = append(args, "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=always")
+	} else {
+		args = append(args, "-c", "protocol.file.allow=never", "-c", "protocol.http.allow=never")
+	}
+	args = append(args, "clone", "--depth", "1", "--single-branch")
 	if ref != "" {
 		args = append(args, "--branch", ref)
 	}
-	args = append(args, cloneURL, stage)
+	args = append(args, "--", trimmedURL, stage)
 
 	cmd := exec.CommandContext(runCtx, "git", args...)
 	env := append([]string{}, os.Environ()...)
@@ -229,10 +247,30 @@ func parseGitHubOrGitLabSourceURL(raw, sourceKind string) (string, string, error
 	return host, repo, nil
 }
 
+func isPrivateOrLoopbackHost(hostPort string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostPort))
+	if colon := strings.LastIndexByte(h, ':'); colon > 0 && !strings.Contains(h[colon+1:], "]") {
+		h = h[:colon]
+	}
+	h = strings.Trim(h, "[]")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || !addr.IsGlobalUnicast()
+}
+
 func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, fetchHost string, err error) {
 	rawHost := strings.ToLower(strings.TrimSpace(pl.Host))
 	if rawHost != "" && !gitHostRe.MatchString(rawHost) {
 		return "", "", "", "", "", fmt.Errorf("plugin %q has invalid host %q", pl.Name, pl.Host)
+	}
+	if pl.Ref != "" && (strings.HasPrefix(strings.TrimSpace(pl.Ref), "-") || strings.ContainsAny(pl.Ref, " \t\r\n\x00")) {
+		return "", "", "", "", "", fmt.Errorf("plugin %q has invalid ref %q", pl.Name, pl.Ref)
 	}
 	switch pl.SourceKind {
 	case "github", "gitlab":
@@ -277,16 +315,17 @@ func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, f
 		return host, repo, gitGateway, cloneURL, host, nil
 	case "git":
 		src := strings.TrimSpace(pl.Source)
-		if src == "" {
-			return "", "", "", "", "", fmt.Errorf("plugin %q (git) requires non-empty source", pl.Name)
+		if src == "" || strings.HasPrefix(src, "-") {
+			return "", "", "", "", "", fmt.Errorf("plugin %q (git) requires a valid https:// source URL", pl.Name)
 		}
-		if u, uErr := url.Parse(src); uErr == nil {
-			if u.User != nil {
-				return "", "", "", "", "", errors.New("git plugin source must not embed credentials; use credential_ref")
-			}
-			fetchHost = strings.ToLower(u.Hostname())
+		srcHost, srcRepo, srcErr := parseGitHubOrGitLabSourceURL(src, "git")
+		if srcErr != nil {
+			return "", "", "", "", "", fmt.Errorf("plugin %q: %w", pl.Name, srcErr)
 		}
-		return rawHost, strings.TrimSpace(pl.Repo), "", src, fetchHost, nil
+		if isPrivateOrLoopbackHost(srcHost) {
+			return "", "", "", "", "", fmt.Errorf("plugin %q host %q must not target loopback or private IP literals", pl.Name, srcHost)
+		}
+		return srcHost, srcRepo, "", fmt.Sprintf("https://%s/%s.git", srcHost, srcRepo), srcHost, nil
 	default:
 		return rawHost, strings.TrimSpace(pl.Repo), "", "", rawHost, nil
 	}

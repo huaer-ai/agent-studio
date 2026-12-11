@@ -183,13 +183,23 @@ type ProfileSyncParams struct {
 	ResolvedSecrets map[string]string `json:"resolved_secrets,omitempty"`
 }
 
+// PluginSyncFailure reports a per-plugin fetch failure or degraded cache reuse during profile.sync (#48).
+type PluginSyncFailure struct {
+	Name        string `json:"name"`
+	Reason      string `json:"reason"`
+	ReusedCache bool   `json:"reused_cache"`
+	Error       string `json:"error"`
+}
+
 // ProfileSyncResult is the response of profile.sync.
 type ProfileSyncResult struct {
-	Digest           string   `json:"digest"`
-	ManagedDir       string   `json:"managed_dir"`
-	EgressRulesCount int      `json:"egress_rules_count"`
-	PluginsSynced    int      `json:"plugins_synced"`
-	Warnings         []string `json:"warnings,omitempty"`
+	Digest           string              `json:"digest"`
+	ManagedDir       string              `json:"managed_dir"`
+	EgressRulesCount int                 `json:"egress_rules_count"`
+	PluginsSynced    int                 `json:"plugins_synced"`
+	PluginsProjected int                 `json:"plugins_projected,omitempty"`
+	Warnings         []string            `json:"warnings,omitempty"`
+	PluginFailures   []PluginSyncFailure `json:"plugin_failures,omitempty"`
 }
 
 // EgressStatusResult is the response of egress.status.
