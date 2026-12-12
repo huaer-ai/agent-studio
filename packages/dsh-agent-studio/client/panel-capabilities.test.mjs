@@ -17,7 +17,7 @@ try { ({chromium} = pw('playwright')); } catch (err) { if (err.code !== 'MODULE_
 const skip = !chromium || !existsSync(chromium.executablePath()) ? 'requires Playwright Chromium' :
   !existsSync(join(sdk, 'node_modules/@deepseek-ai/dsh-web-app/package.json')) || !existsSync(join(modules,'@deepseek-ai/dsh-ssh/lib/helper.js')) ? 'requires DSH web/SSH packages' : false;
 
-test('panel reads, run log operation IDs and copy feedback without secure-context APIs', {skip, timeout:120000}, async t => {
+async function panelBrowser(t) {
   const root = mkdtempSync(join(tmpdir(), 'as-capabilities-'));
   let dsh;
   t.after(async () => { try { await dsh?.stop(); } finally { rmSync(root, {recursive:true, force:true}); } });
@@ -31,12 +31,18 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   const page = await ctx.newPage();
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
+  return {dsh, page, pageErrors};
+}
+
+const ok = (route, value) => route.fulfill({json:{result:{ok:true,value}}});
+
+test('panel reads, run log operation IDs and copy feedback without secure-context APIs', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
   await page.addInitScript(() => {
     Object.defineProperty(crypto, 'randomUUID', {value:undefined});
     Object.defineProperty(navigator, 'clipboard', {configurable:true, value:undefined});
   });
   const run = {run_id:'cap-test', environment_id:'test', session_id:'cap-test', state:'completed', last_seq:0};
-  const ok = (route, value) => route.fulfill({json:{result:{ok:true,value}}});
   const envelopeIds = [], opIds = [];
   page.on('request', req => { if (req.url().includes('/agent-studio-rpc/')) envelopeIds.push(req.postDataJSON().rpcId); });
   await page.route('**/agent-studio-rpc/host.list', route => ok(route, [{host_id:'offline', name:'offline', tags:[], state:'ready', transport:'daemon', daemon_online:false}]));
@@ -75,4 +81,49 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   await ui('bootstrap-copy').click(); await ui('bootstrap-copy-hint').waitFor();
   assert.equal(await ui('bootstrap-copy').innerText(), 'Copy command');
   assert.deepEqual(pageErrors, [], `unexpected browser pageerror: ${pageErrors.join('; ')}`);
+});
+
+test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the live channel', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
+  const ui = id => page.getByTestId(id);
+  const host = {host_id:'edge', name:'edge', tags:[], state:'ready', docker_ready:true};
+  const ws = {host_id:'edge', name:'docs', kind:'sandbox', remote_root:'/srv/docs', workspace_id:'w1', dsh_workspace_id:'d1',
+    generation:1, state:'ready', connection:{state:'connected'}};
+  let rows = [], fresh = ws;
+  await page.route('**/agent-studio-rpc/host.list', route => ok(route, [host]));
+  await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, rows));
+  await page.route('**/agent-studio-rpc/workspace.get', route => ok(route, fresh));
+  await page.route('**/agent-studio-rpc/workspace.create', route => { rows = [ws]; return ok(route, ws); });
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  await ui('steps-open').click();
+  await ui('workspace-kind').selectOption('sandbox');
+  await ui('workspace-root').fill(ws.remote_root); await ui('workspace-name').fill(ws.name);
+  assert.equal(await ui('workspace-open').isDisabled(), true);
+  await ui('workspace-image').fill('studio:test');
+  await ui('tab-profiles').click(); await ui('tab-workspaces').click();
+  assert.equal(await ui('workspace-kind').inputValue(), 'sandbox');
+  assert.equal(await ui('workspace-image').inputValue(), 'studio:test');
+  const [request] = await Promise.all([page.waitForRequest(req => req.url().endsWith('/workspace.create')), ui('workspace-open').click()]);
+  assert.deepEqual(request.postDataJSON().payload, {host_id:'edge', kind:'sandbox', root:ws.remote_root, name:'docs', image:'studio:test'});
+  await ui('opened-open-session').waitFor();
+  // The poll still says connected, but the click-time response is authoritative.
+  fresh = {...ws, generation:2};
+  await ui('opened-open-session').click();
+  await ui('error').filter({hasText:'environment-generation-changed'}).waitFor();
+  fresh = {...ws, connection:{state:'suspended', code:'daemon-offline'}};
+  await ui('workspace-open-session').click();
+  await ui('error').filter({hasText:'daemon-offline'}).waitFor();
+  assert.equal(await ui('agent-studio-panel').isVisible(), true);
+  rows = [fresh];
+  await ui('workspace').locator('[data-state=suspended]').waitFor();
+  assert.equal(await ui('workspace-open-session').isDisabled(), true);
+  assert.equal(await ui('opened-note').count(), 0);
+  await ui('add-workspace-open').click();
+  assert.equal(await ui('workspace-root').inputValue(), '');
+  await ui('add-workspace-close').click();
+  await ui('tab-profiles').click(); await ui('tab-workspaces').click();
+  assert.equal(await ui('add-workspace').count(), 0);
+  assert.deepEqual(pageErrors, []);
 });
