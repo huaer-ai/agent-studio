@@ -20,49 +20,47 @@ import (
 // GatewayHost is the virtual hostname containers target for reverse-proxied LLM/MCP/Git routes.
 const GatewayHost = "agent-studio.egress"
 
+type dialPolicyCtxKey struct{}
+
+func withDialPolicy(ctx context.Context, pol *Policy) context.Context {
+	return context.WithValue(ctx, dialPolicyCtxKey{}, pol)
+}
+
 // Gateway runs strictly on the host over a Unix Domain Socket mounted into --network none containers (I10).
 type Gateway struct {
-	socketPath       string
-	mu               sync.RWMutex
-	policy           *Policy
-	listener         net.Listener
-	server           *http.Server
-	loopbackSrv      *http.Server
-	loopbackAddr     string
-	loopbackToken    string
-	sseSessions      map[string]*sseRouteSession
-	sseRouteGen      uint64
-	transport        *http.Transport
-	privateTransport *http.Transport
-	deniedCount      atomic.Int64
-	proxiedCount     atomic.Int64
+	socketPath    string
+	mu            sync.RWMutex
+	policy        *Policy
+	listener      net.Listener
+	server        *http.Server
+	loopbackSrv   *http.Server
+	loopbackAddr  string
+	loopbackToken string
+	sseSessions   map[string]*sseRouteSession
+	sseRouteGen   uint64
+	transport     *http.Transport
+	deniedCount   atomic.Int64
+	proxiedCount  atomic.Int64
 }
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
 func NewGateway(socketPath string) *Gateway {
 	baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	return &Gateway{
+	g := &Gateway{
 		socketPath:  socketPath,
 		policy:      &Policy{LLMRoutes: map[string]GatewayRoute{}, MCPRoutes: map[string]GatewayRoute{}, GitRoutes: map[string]GatewayRoute{}},
 		sseSessions: make(map[string]*sseRouteSession),
-		transport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return safeDialContext(ctx, baseDialer, false, network, addr)
-			},
-		},
-		privateTransport: &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return safeDialContext(ctx, baseDialer, true, network, addr)
-			},
+	}
+	g.transport = &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			pol, _ := ctx.Value(dialPolicyCtxKey{}).(*Policy)
+			if pol == nil {
+				pol = g.currentPolicy()
+			}
+			return safeDialContextWith(ctx, baseDialer, pol.allowPrivateIP(addr), network, addr)
 		},
 	}
-}
-
-func (g *Gateway) directTransport(allowPrivate bool) *http.Transport {
-	if allowPrivate {
-		return g.privateTransport
-	}
-	return g.transport
+	return g
 }
 
 // UpdatePolicy hot-swaps routing rules and in-memory secret injectors immediately (Q1=C).
@@ -71,6 +69,8 @@ func (g *Gateway) UpdatePolicy(policy *Policy) {
 	g.policy = policy
 	g.reconcileSSESessionsLocked(policy)
 	g.mu.Unlock()
+	// Drop pooled connections admitted under previous egress rules so tightened policy applies immediately (Q1=C).
+	g.transport.CloseIdleConnections()
 }
 
 func (g *Gateway) currentPolicy() *Policy {
@@ -129,7 +129,6 @@ func (g *Gateway) Close(ctx context.Context) error {
 		err = srv.Shutdown(ctx)
 	}
 	g.transport.CloseIdleConnections()
-	g.privateTransport.CloseIdleConnections()
 	_ = os.Remove(g.socketPath)
 	return err
 }
@@ -203,12 +202,12 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	if snap.routeKind == "git" && !isAllowedGitSmartHTTP(r.Method, snap.restEsc, r.URL.RawQuery) {
 		g.deniedCount.Add(1)
 		w.Header().Set("X-Agent-Studio-Egress", "git-path-denied")
-		http.Error(w, "only Git Smart-HTTP endpoints are allowed on /_git/", http.StatusForbidden)
+		http.Error(w, "only Git Smart-HTTP and LFS endpoints are allowed on /_git/", http.StatusForbidden)
 		return
 	}
 	pol, routeKind, routeName, route, target, sseRouteGen := snap.pol, snap.routeKind, snap.routeName, snap.route, snap.target, snap.sseRouteGen
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	outReq, err := http.NewRequestWithContext(withDialPolicy(r.Context(), pol), r.Method, target.String(), r.Body)
 	if err != nil {
 		http.Error(w, "bad gateway request", http.StatusBadRequest)
 		return
@@ -228,7 +227,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	outReq.Host = target.Host
 
 	rule := pol.Match(target.Host)
-	tr := g.directTransport(rule != nil && rule.AllowPrivate)
+	tr := g.transport
 	if rule != nil {
 		if rule.Raw.Action == "deny" && rule.MatchLower != "*" {
 			g.deniedCount.Add(1)
@@ -290,7 +289,7 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if !g.allowProxyRule(w, rule) {
 		return
 	}
-	upConn, err := g.dialRule(r.Context(), rule, target)
+	upConn, err := g.dialRule(r.Context(), pol, rule, target)
 	if err != nil {
 		if errors.Is(err, ErrSSRFBlocked) {
 			g.deniedCount.Add(1)
@@ -340,7 +339,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	if outURL.Host == "" {
 		outURL.Host = targetHost
 	}
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), r.Body)
+	outReq, err := http.NewRequestWithContext(withDialPolicy(r.Context(), pol), r.Method, outURL.String(), r.Body)
 	if err != nil {
 		http.Error(w, "bad proxy request", http.StatusBadRequest)
 		return
@@ -365,7 +364,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		defer tr.CloseIdleConnections()
 	} else {
-		tr = g.directTransport(rule.AllowPrivate)
+		tr = g.transport
 	}
 
 	resp, err := tr.RoundTrip(outReq)

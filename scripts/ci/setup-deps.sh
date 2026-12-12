@@ -35,6 +35,14 @@ for (const [name, deps] of Object.entries(EXPECTED)) {
       console.error(`${name}: version mismatch for ${dep} (want ${want})`); process.exit(1);
     }
   }
+  if (name === 'sdk') {
+    for (const nested of ['dsh-web-app', 'dsh-api-workspace-files']) {
+      if (!lf.packages?.[`node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/${nested}`]) {
+        console.error(`sdk: lockfile must use shallow/global layout (missing nested @deepseek-ai/${nested})`);
+        process.exit(1);
+      }
+    }
+  }
   for (const [k, v] of Object.entries(lf.packages ?? {})) {
     if (!k || v.link === true) continue;
     count += 1;
@@ -71,10 +79,15 @@ install_locked_dir() {
 
 # Note: @deepseek-ai/dsh and @deepseek-ai/dsh-*-ssh depend on @deepseek-ai/dsh-subprocess-local, koffi, and node-pty
 # whose postinstall hooks prepare native helpers, so --ignore-scripts stays off for sdk/ssh while npm ci enforces
-# exact lockfile integrity (#75).
-if [ -z "${AGENT_STUDIO_SDK:-}" ] && [ "$(installed "$prefix/lib/node_modules/@deepseek-ai/dsh")" != "$sdk_version" ]; then
-  echo "Installing @deepseek-ai/dsh@$sdk_version into .deps/lib/ via lockfile npm ci"
-  install_locked_dir sdk "$prefix/lib" "" "@deepseek-ai/dsh@$sdk_version"
+# exact lockfile integrity (#75). The sdk tree uses --install-strategy=shallow to match npm global layout
+# (.deps/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/*).
+if [ -z "${AGENT_STUDIO_SDK:-}" ] && {
+  [ "$(installed "$prefix/lib/node_modules/@deepseek-ai/dsh")" != "$sdk_version" ] \
+    || [ ! -d "$prefix/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-web-app" ] \
+    || [ ! -d "$prefix/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-api-workspace-files" ];
+}; then
+  echo "Installing @deepseek-ai/dsh@$sdk_version into .deps/lib/ via lockfile npm ci (--install-strategy=shallow)"
+  install_locked_dir sdk "$prefix/lib" "--install-strategy=shallow" "@deepseek-ai/dsh@$sdk_version"
   if [ -x "$prefix/lib/node_modules/.bin/dsh" ]; then
     mkdir -p "$prefix/bin"
     ln -sf ../lib/node_modules/.bin/dsh "$prefix/bin/dsh"
@@ -103,7 +116,7 @@ if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin
     "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version"
 fi
 sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
-[ -L "$plugins/node_modules/@deepseek-ai" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
+[ -L "$plugins/node_modules/@deepseek-ai" ] && [ -d "$plugins/node_modules/@deepseek-ai/dsh-web-app" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
 
 # The community Sidebar (dsh-better-sidebar): optional, only the tests that run it against host workspaces use it.
 # Pinned in the lockfile, installed with scripts off, and a failed install is a warning, not a failure.

@@ -90,6 +90,19 @@ func isProtectedContainerEnv(key string) bool {
 	}
 }
 
+// isProtectedBareHostManagedKey identifies Studio-managed config/token keys that caller p.Env
+// must not clobber on bare-host runs (defence-in-depth alongside schema.mjs, #52).
+func isProtectedBareHostManagedKey(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "AGENT_STUDIO_MANAGED_DIR", "AGENT_STUDIO_HOST_GATEWAY_TOKEN",
+		"AGENT_STUDIO_AGY_CONFIG", "AGENT_STUDIO_DSH_CONFIG",
+		"CLAUDE_SETTINGS_PATH", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT":
+		return true
+	default:
+		return false
+	}
+}
+
 func containerPGIDFile(runID string) string {
 	sum := sha256.Sum256([]byte(runID))
 	return "/tmp/.as-run-" + hex.EncodeToString(sum[:12]) + ".pgid"

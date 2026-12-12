@@ -242,3 +242,145 @@ func TestSecurity51HTTPSAbsoluteURINeverLeaksProxyAuthToTargetOrigin(t *testing.
 		t.Fatalf("CRITICAL LEAK: HTTPS target origin received Proxy-Authorization=%q", targetSawProxyAuth)
 	}
 }
+
+func TestSecurity51EncodedSlashTraversalGitLFSAndHostnamePrivateRules(t *testing.T) {
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = io.WriteString(w, "ok:"+r.URL.RequestURI())
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+	localhostBase := "http://localhost:" + upURL.Port()
+
+	sock := shortUDSPath(t, "s51-gaps.sock")
+	gw := NewGateway(sock)
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = gw.Close(context.Background()) }()
+
+	// 1. Encoded forward/back slash traversal (..%2f, %2e%2e%2f, ..%5c) MUST return 403 unsafe-path.
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.0/8", Action: "direct"}, {Match: "*", Action: "deny"}},
+		MCPServers: map[string]proto.MCPServerSpec{
+			"docs": {Transport: "http", URL: upstream.URL + "/v1/tenants/team-a", Credentials: map[string]string{"AUTHORIZATION": "AGENT_STUDIO_MCP"}},
+		},
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"local": {API: "openai-responses", BaseURL: localhostBase + "/v1", APIKeyRef: "AGENT_STUDIO_KEY"},
+			},
+		},
+	}, map[string]string{"AGENT_STUDIO_MCP": "Bearer mcp-real", "AGENT_STUDIO_KEY": "sk-real"}))
+
+	rawReq := func(path string) *http.Response {
+		conn, err := net.Dial("unix", sock)
+		if err != nil {
+			t.Fatalf("dial unix: %v", err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: "+GatewayHost+"\r\nConnection: close\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse(%s): %v", path, err)
+		}
+		_ = resp.Body.Close()
+		return resp
+	}
+	for _, p := range []string{
+		"/_mcp/docs/x/..%2f..%2fadmin",
+		"/_mcp/docs/%2e%2e%2fadmin",
+		"/_mcp/docs/x/..%5c..%5cadmin",
+		"/_llm/local/x/..%2f..%2fsecret",
+	} {
+		resp := rawReq(p)
+		if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Agent-Studio-Egress") != "unsafe-path" {
+			t.Fatalf("%s: expected 403 unsafe-path, got %d (%s)", p, resp.StatusCode, resp.Header.Get("X-Agent-Studio-Egress"))
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("traversal reached upstream %d times", hits)
+	}
+
+	// 2. Git LFS allow-list: repository-scoped .git/info/lfs/* allowed while forge REST APIs stay denied.
+	for _, c := range []struct {
+		method, rest, query string
+		want                bool
+	}{
+		{"GET", "/o/r.git/info/refs", "service=git-upload-pack", true},
+		{"HEAD", "/o/r.git/info/refs", "service=git-receive-pack", true},
+		{"POST", "/o/r.git/git-upload-pack", "", true},
+		{"POST", "/o/r.git/info/lfs/objects/batch", "", true},
+		{"GET", "/o/r.git/info/lfs/locks", "path=a.bin", true},
+		{"POST", "/group/sub/r.git/info/lfs/locks/verify", "", true},
+		{"PUT", "/o/r.git/info/lfs/objects/sha256", "", true},
+		{"POST", "/api/v4/projects/info/lfs/x", "", false},
+		{"POST", "/.git/info/lfs/objects/batch", "", false},
+		{"POST", "/o/.git/info/lfs/objects/batch", "", false},
+		{"POST", "/o/r.git/info/lfs/", "", false},
+		{"DELETE", "/o/r.git/info/lfs/locks/123", "", false},
+		{"POST", "/o/r.git/info/lfs/..%2f..%2fapi/v4/user", "", false},
+	} {
+		if got := isAllowedGitSmartHTTP(c.method, c.rest, c.query); got != c.want {
+			t.Fatalf("isAllowedGitSmartHTTP(%s %s?%s) = %v, want %v", c.method, c.rest, c.query, got, c.want)
+		}
+	}
+
+	// 3. Hostname-based private endpoint (http://localhost:PORT):
+	//    allowed by explicit narrow CIDR (127.0.0.0/8) or explicit "localhost" direct rule,
+	//    blocked by catch-all (*, 0.0.0.0/0), empty policy, or explicit IP deny rule.
+	client := udsHTTPClient(sock)
+	resp, err := client.Get("http://" + GatewayHost + "/_llm/local/responses")
+	if err != nil {
+		t.Fatalf("localhost with 127.0.0.0/8 direct failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits != 1 {
+		t.Fatalf("expected 200 for http://localhost with 127.0.0.0/8 direct rule, got %d (hits=%d)", resp.StatusCode, hits)
+	}
+
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+		EgressRules: []proto.EgressRule{{Match: "localhost", Action: "direct"}, {Match: "*", Action: "deny"}},
+		ModelConfig: &proto.ModelConfig{
+			Providers: map[string]proto.ModelProviderSpec{
+				"local": {API: "openai-responses", BaseURL: localhostBase + "/v1", APIKeyRef: "AGENT_STUDIO_KEY"},
+			},
+		},
+	}, map[string]string{"AGENT_STUDIO_KEY": "sk-real"}))
+	resp, err = client.Get("http://" + GatewayHost + "/_llm/local/responses")
+	if err != nil {
+		t.Fatalf("localhost with explicit localhost direct failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || hits != 2 {
+		t.Fatalf("expected 200 for http://localhost with localhost direct rule, got %d (hits=%d)", resp.StatusCode, hits)
+	}
+
+	// Tightening policy (0.0.0.0/0, *, or explicit 127.0.0.1 deny) must immediately drop idle conns and return 403 ssrf-blocked.
+	for _, rules := range [][]proto.EgressRule{
+		nil,
+		{{Match: "*", Action: "direct"}},
+		{{Match: "0.0.0.0/0", Action: "direct"}, {Match: "::/0", Action: "direct"}},
+		{{Match: "127.0.0.1", Action: "deny"}, {Match: "::1", Action: "deny"}, {Match: "localhost", Action: "direct"}},
+	} {
+		gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
+			EgressRules: rules,
+			ModelConfig: &proto.ModelConfig{
+				Providers: map[string]proto.ModelProviderSpec{
+					"local": {API: "openai-responses", BaseURL: localhostBase + "/v1", APIKeyRef: "AGENT_STUDIO_KEY"},
+				},
+			},
+		}, map[string]string{"AGENT_STUDIO_KEY": "sk-real"}))
+		resp, err = client.Get("http://" + GatewayHost + "/_llm/local/responses")
+		if err != nil {
+			t.Fatalf("rules=%v: %v", rules, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || resp.Header.Get("X-Agent-Studio-Egress") != "ssrf-blocked" {
+			t.Fatalf("rules=%v: expected 403 ssrf-blocked for http://localhost, got %d (%s)", rules, resp.StatusCode, resp.Header.Get("X-Agent-Studio-Egress"))
+		}
+	}
+	if hits != 2 {
+		t.Fatalf("blocked policies reached localhost upstream (%d != 2)", hits)
+	}
+}

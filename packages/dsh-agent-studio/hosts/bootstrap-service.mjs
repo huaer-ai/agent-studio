@@ -87,9 +87,9 @@ export class BootstrapService {
   }
 
   /** Revoke all unexpired bootstrap tokens issued for a host name (called on host.remove, #53/#62). */
-  revokeForHost(name) {
+  revokeForHost(name, principal) {
     for (const [key, entry] of this.tokens) {
-      if (entry.name === name) this.tokens.delete(key);
+      if (entry.name === name && (!principal || entry.principal === principal)) this.tokens.delete(key);
     }
   }
 
@@ -226,6 +226,11 @@ export class BootstrapService {
         try {
           if (typeof this.hosts.restoreBootstrapSnapshot === 'function') await this.hosts.restoreBootstrapSnapshot(entry.principal, host.host_id, prevSnapshot, written);
           else if (!prevSnapshot) await this.hosts.remove?.(entry.principal, host.host_id);
+          if (!prevSnapshot) {
+            this.daemons?.disconnectHost?.(host.host_id);
+            this.daemonHub?.revokeHostToken?.(host.host_id);
+            this.revokeForHost(entry.name, entry.principal);
+          }
         } catch (rbErr) { console.warn('bootstrap rollback host restore failed', rbErr); }
         try {
           if (!prevSnapshot) this.profiles?.dropHost?.(host.host_id);

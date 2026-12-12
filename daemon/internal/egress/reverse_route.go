@@ -157,22 +157,35 @@ func hasUnsafePathSegment(escapedPath string) bool {
 			return true
 		}
 		unesc, err := url.PathUnescape(seg)
-		if err != nil || unesc == ".." || unesc == "." || strings.ContainsAny(unesc, "\\\x00") {
+		if err != nil || strings.ContainsAny(unesc, "\\\x00") {
 			return true
+		}
+		for _, part := range strings.FieldsFunc(unesc, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if part == ".." || part == "." {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// isAllowedGitSmartHTTP restricts /_git/<host>/ strictly to Git Smart-HTTP endpoints so injected
-// Git credentials can never be used against GitHub/GitLab REST or GraphQL APIs on the same host (#51).
+// isAllowedGitSmartHTTP restricts /_git/<host>/ strictly to Git Smart-HTTP and repository-scoped
+// Git LFS endpoints so injected Git credentials can never be used against GitHub/GitLab REST or GraphQL APIs (#51).
 func isAllowedGitSmartHTTP(method, restEsc, rawQuery string) bool {
 	if restEsc == "" || !strings.HasPrefix(restEsc, "/") || hasUnsafePathSegment(restEsc) {
 		return false
 	}
 	trimmed := strings.TrimPrefix(restEsc, "/")
+	if idx := strings.Index(trimmed, ".git/info/lfs/"); idx > 0 && trimmed[idx-1] != '/' && idx+len(".git/info/lfs/") < len(trimmed) {
+		switch method {
+		case "GET", "HEAD", "POST", "PUT":
+			return true
+		default:
+			return false
+		}
+	}
 	switch method {
-	case "GET":
+	case "GET", "HEAD":
 		if !strings.HasSuffix(trimmed, "/info/refs") {
 			return false
 		}

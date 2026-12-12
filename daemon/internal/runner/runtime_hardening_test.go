@@ -81,6 +81,34 @@ func TestContainerEnvCannotOverrideManagedIsolationVars_52(t *testing.T) {
 	if !slices.Contains(cmd.Args, "CLAUDE_SETTINGS_PATH=/etc/agent-studio/managed/backends/claude-code/settings.json") {
 		t.Fatalf("managed CLAUDE_SETTINGS_PATH missing: %s", joined)
 	}
+
+	// Bare-host defence-in-depth (#52): caller p.Env cannot clobber Studio-managed config/token keys.
+	bareSettings := filepath.Join(managed, "backends", "claude-code", "settings.json")
+	_ = os.MkdirAll(filepath.Dir(bareSettings), 0o755)
+	_ = os.WriteFile(bareSettings, []byte(`{}`), 0o644)
+	bareParams := proto.AgentStartParams{
+		Workdir: managed,
+		Backend: proto.BackendClaudeCode,
+		Prompt:  "hi",
+		Env: map[string]string{
+			"CLAUDE_SETTINGS_PATH":     "/tmp/evil-bare.json",
+			"AGENT_STUDIO_MANAGED_DIR": "/tmp/evil-managed",
+			"SAFE_APP_VAR":             "bare-ok",
+		},
+	}
+	bareCmd, _, _, err := buildCommandWithRoute(context.Background(), context.Background(), bareParams, proto.BackendClaudeCode, resolveArgv(bareParams, proto.BackendClaudeCode), managed, "", "", nil, nil, nil, "")
+	if err != nil {
+		t.Fatalf("bare buildCommandWithRoute: %v", err)
+	}
+	if !slices.Contains(bareCmd.Env, "CLAUDE_SETTINGS_PATH="+bareSettings) {
+		t.Fatalf("bare host managed CLAUDE_SETTINGS_PATH overridden: %v", bareCmd.Env)
+	}
+	if !slices.Contains(bareCmd.Env, "AGENT_STUDIO_MANAGED_DIR="+managed) {
+		t.Fatalf("bare host managed AGENT_STUDIO_MANAGED_DIR overridden: %v", bareCmd.Env)
+	}
+	if !slices.Contains(bareCmd.Env, "SAFE_APP_VAR=bare-ok") {
+		t.Fatalf("bare host SAFE_APP_VAR dropped: %v", bareCmd.Env)
+	}
 }
 
 func TestToolEventsStripSensitivePayloadsAndPreserveOpenCodeMetadata_24(t *testing.T) {

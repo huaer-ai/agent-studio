@@ -38,6 +38,7 @@ export class HostProvider {
     identity = readHostIdentity,
     resources = readHostResources,
     getDaemon = () => undefined,
+    onRemove = () => {},
     applyPatchHunks,
     sandboxUnavailable,
     residentSearch = true,
@@ -45,6 +46,7 @@ export class HostProvider {
   }) {
     this.resourcesImpl = resources;
     this.getDaemon = getDaemon;
+    this.onRemove = onRemove;
     this.applyPatchHunks = applyPatchHunks;
     this.sandboxUnavailable = sandboxUnavailable;
     this.clock = clock;
@@ -341,9 +343,9 @@ export class HostProvider {
     return this.get(principal, host_id);
   }
 
-  /** Enforce I6 atomically at the provider boundary: refuse removing any host that still has non-removed environments (#56). */
+  /** Enforce I6 atomically at the provider boundary: refuse removing any host that still has non-removed environments (#56/#53). */
   async remove(principal, host_id) {
-    this.row(principal, host_id);
+    const row = this.row(principal, host_id);
     const live = this.store.db.prepare('SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND state!=? LIMIT 1')
       .get(principal, host_id, EnvironmentState.removed);
     requireThat(!live, 'host-has-workspaces', 'remove or move its workspaces first');
@@ -356,6 +358,7 @@ export class HostProvider {
       this.store.db.prepare('UPDATE hosts SET state=?,updated_at=? WHERE host_id=?').run(HostState.removed, now(), host_id);
       this.store.audit(principal, 'host.remove', host_id, HostState.removed, {});
     });
+    this.onRemove(host_id, row.name, principal);
   }
 
   async browse(principal, host_id, { path, hidden = false } = {}) {

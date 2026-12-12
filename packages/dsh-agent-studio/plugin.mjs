@@ -57,17 +57,24 @@ export async function apply(ctx, config = {}) {
   for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
+  let credentialProvider;
+  let workspaces;
+  let daemons;
+  let daemonHub;
+  let bootstrap;
   const hosts = new HostProvider({
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
+    onRemove: (host_id, hostName, principal) => {
+      daemons?.disconnectHost(host_id);
+      daemonHub?.revokeHostToken(host_id);
+      bootstrap?.revokeForHost?.(hostName, principal);
+    },
     applyPatchHunks: applyHunks,
     // The isolated SSH package tree's error is not an instance of the central SDK's HarnessError.
     sandboxUnavailable: detail => new SandboxUnavailableError('workspace-write', detail),
   });
   const router = new SessionRouter();
-  let credentialProvider;
-  let workspaces;
-  let daemons;
 
   const profiles = new ProfileService({
     store,
@@ -84,28 +91,30 @@ export async function apply(ctx, config = {}) {
     profiles, daemons, workspaces, store, logger: ctx.logger,
   })(hostIds, opts);
 
+  const onIdentityMismatch = async (host_id, generation) => {
+    await hosts.closeHost(host_id);
+    hosts.emit({ type: 'generation', host_id, generation });
+  };
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
     store,
     profiles,
     distDir: daemonDistDir,
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
+    onIdentityMismatch,
   });
 
   // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
-  const daemonHub = new DaemonHub({
+  daemonHub = new DaemonHub({
     root, store, daemons, logger: ctx.logger,
     onHostOnline: async host_id => {
       await syncBoundHosts([host_id], { reconnect: false });
       await workspaces?.reconnectSuspendedOnHost(host_id);
     },
-    onIdentityMismatch: async (host_id, generation) => {
-      await hosts.closeHost(host_id);
-      hosts.emit({ type: 'generation', host_id, generation });
-    },
+    onIdentityMismatch,
   });
 
-  const bootstrap = new BootstrapService({
+  bootstrap = new BootstrapService({
     hosts,
     profiles,
     daemons,

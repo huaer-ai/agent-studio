@@ -72,7 +72,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			cr.AllowPrivate = true
 		}
 		if rule.Upstream != "" {
-			if u, err := url.Parse(strings.TrimSpace(rule.Upstream)); err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" {
+			if u, err := url.Parse(strings.TrimSpace(rule.Upstream)); err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" && u.Hostname() != "" && u.User == nil {
 				cr.UpstreamURL = u
 			}
 		}
@@ -228,4 +228,34 @@ func matchPattern(r *CompiledRule, host string, ip net.IP, addr netip.Addr, hasA
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}
 	return host == r.MatchLower
+}
+
+// allowPrivateIP returns a per-IP SSRF allow predicate for direct dials to targetHostPort (#51).
+// Explicit non-wildcard IP deny rules always win. Non-public IPs are allowed only when targetHostPort
+// matched an explicit narrow private IP/CIDR rule (non-deny), matched an explicit "localhost" direct rule
+// (for loopback IPs only), or the resolved IP itself matches an explicit narrow private "direct" rule.
+// Catch-all rules (*, 0.0.0.0/0, ::/0) never disable SSRF protection.
+func (p *Policy) allowPrivateIP(targetHostPort string) func(net.IP) bool {
+	if p == nil {
+		return func(net.IP) bool { return false }
+	}
+	targetRule := p.Match(targetHostPort)
+	targetAllowPrivate := targetRule != nil && targetRule.Raw.Action != "deny" && targetRule.AllowPrivate
+	targetAllowLoopback := targetRule != nil && targetRule.Raw.Action == "direct" && targetRule.MatchLower == "localhost"
+	return func(ip net.IP) bool {
+		if ip == nil {
+			return false
+		}
+		ipRule := p.Match(ip.String())
+		if ipRule != nil && ipRule.Raw.Action == "deny" && ipRule.MatchLower != "*" {
+			return false
+		}
+		if targetAllowPrivate {
+			return true
+		}
+		if targetAllowLoopback && ip.IsLoopback() {
+			return true
+		}
+		return ipRule != nil && ipRule.Raw.Action == "direct" && ipRule.AllowPrivate
+	}
 }

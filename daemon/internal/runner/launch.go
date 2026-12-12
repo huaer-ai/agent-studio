@@ -243,7 +243,9 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 			merged[k] = v
 		}
 		for k, v := range sanitizedExplicit {
-			merged[k] = v
+			if !isProtectedBareHostManagedKey(k) {
+				merged[k] = v
+			}
 		}
 	}
 	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)

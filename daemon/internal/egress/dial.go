@@ -21,7 +21,7 @@ func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
 	return tr
 }
 
-func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
+func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 	if rule.Raw.Action == "upstream_proxy" {
 		if rule.UpstreamURL == nil {
@@ -70,7 +70,7 @@ func (g *Gateway) dialRule(ctx context.Context, rule *CompiledRule, targetHostPo
 		}
 		return conn, nil
 	}
-	return safeDialContext(ctx, dialer, rule.AllowPrivate, "tcp", targetHostPort)
+	return safeDialContextWith(ctx, dialer, pol.allowPrivateIP(targetHostPort), "tcp", targetHostPort)
 }
 
 func copyHeaders(dst, src http.Header) {

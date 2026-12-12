@@ -152,7 +152,7 @@ export function createRpcDispatcher({
           // #56: revoke host token first so a retired offline host can never reconnect, then tombstone its workspaces.
           daemonHub?.revokeHostToken(host_id);
           daemons?.disconnectHost(host_id);
-          bootstrap?.revokeForHost?.(hostRow.name);
+          bootstrap?.revokeForHost?.(hostRow.name, principal);
           for (const ws of hostWorkspaces) {
             await workspaces.remove(principal, ws.workspace_id, { retire_offline_host: true });
             git.forget(ws.anchor_path);
@@ -164,7 +164,7 @@ export function createRpcDispatcher({
         await hosts.remove(principal, host_id);
         daemons?.disconnectHost(host_id);
         daemonHub?.revokeHostToken(host_id);
-        bootstrap?.revokeForHost?.(hostRow.name);
+        bootstrap?.revokeForHost?.(hostRow.name, principal);
         profiles.dropHost(host_id);
         return { host_id, removed: true, ...(retireOffline ? { retired_workspaces: hostWorkspaces.length } : {}) };
       }

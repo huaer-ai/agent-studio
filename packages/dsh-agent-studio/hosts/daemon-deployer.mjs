@@ -186,11 +186,12 @@ export class DaemonDeployer {
    * @param options.distDir    directory containing agent-studio-daemon-linux-{amd64,arm64}
    * @param options.connectFn  (hostRow, artifact) => Promise<DaemonClient>
    */
-  constructor({ store, profiles, distDir, connectFn }) {
+  constructor({ store, profiles, distDir, connectFn, onIdentityMismatch = async () => {} }) {
     this.store = store;
     this.profiles = profiles;
     this.distDir = distDir;
     this.connectFn = connectFn;
+    this.onIdentityMismatch = onIdentityMismatch;
     this.clients = new Map();
     this.connecting = new Map();
     this.probing = new Map();
@@ -270,6 +271,16 @@ export class DaemonDeployer {
       if (row.identity) {
         const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
         if (!liveId || liveId !== row.identity) {
+          this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', {
+            expected: row.identity.slice(0, 12), found: String(liveId ?? '').slice(0, 12), transport: 'ssh-daemon',
+          });
+          const nextGen = (row.generation ?? 1) + 1;
+          // K4 (B3/#53): HostState is owned by host-provider.mjs; record generation & error_code='host-identity-changed' and notify suspension.
+          this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
+            .run(nextGen, 'host-identity-changed', now(), host_id);
+          try { client.close(); } catch (closeErr) { void closeErr; }
+          try { await this.onIdentityMismatch(host_id, nextGen); }
+          catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
           throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${host_id}`);
         }
         client._verifiedIdentity = liveId;
@@ -287,7 +298,7 @@ export class DaemonDeployer {
         ? client._verifiedDaemonSha
         : (reportedSha ?? row.daemon_sha256 ?? null);
       this.store.db.prepare(
-        `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
+        `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
       ).run(
         detectedArch ?? null, resolvedSha, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
         JSON.stringify(toolsObj), now(), host_id,
@@ -295,7 +306,9 @@ export class DaemonDeployer {
       this.clients.set(host_id, client);
       return client;
     } catch (err) {
-      try { client.close(); } catch (closeErr) { void closeErr; }
+      if (!client.closed) {
+        try { client.close(); } catch (closeErr) { void closeErr; }
+      }
       throw err;
     }
   }
