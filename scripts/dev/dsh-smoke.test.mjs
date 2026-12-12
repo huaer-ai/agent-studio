@@ -340,7 +340,11 @@ test('files move between a browser and the host: list, download and upload in ch
   try {
     const listing=await file('list');
     assert.deepEqual(listing.entries.map(entry=>[entry.name,entry.type]),[['docs','directory'],['link-out','other']],'a link out of the workspace is shown but not followed');
-    assert.deepEqual((await file('list',{path:'docs'})).entries,[{name:'readme.txt',type:'file',size:8}]);
+    // file.list entries gained a version field in cb935f7 (owner_rpc is add-only), so compare the stable
+    // fields and check that the version is a non-empty string (#40).
+    const docs=(await file('list',{path:'docs'})).entries;
+    assert.deepEqual(docs.map(({name,type,size})=>({name,type,size})),[{name:'readme.txt',type:'file',size:8}]);
+    assert.ok(docs.every(entry=>typeof entry.version==='string'&&entry.version.length>0),'each file entry carries a version string');
     const first=await file('download',{path:'docs/readme.txt'});
     assert.equal(Buffer.from(first.data,'base64').toString(),'read me\n');assert.equal(first.eof,true);
 
