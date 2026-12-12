@@ -857,6 +857,7 @@ rule:
       - packages/dsh-agent-studio/router/session-router.mjs::forCwd
       - packages/dsh-agent-studio/router/session-router.mjs::serving
       - packages/dsh-agent-studio/router/session-router.mjs::suspendWorkspace
+      - packages/dsh-agent-studio/router/agent-run.mjs::resolveExecutionEnv
       - packages/dsh-agent-studio/providers/workspace-provider.mjs::openAndBind
       - packages/dsh-agent-studio/providers/workspace-provider.mjs::connect
     why: 防止断线、删环境或重启后读写误落中央机器，同时修补现有 Sidebar 桥接绕过移除墓碑的漏洞
@@ -951,6 +952,8 @@ rule:
     on: [AgentRun.last_seq, AgentRun.pending_approval_id]
     enforced_by:
       - packages/dsh-agent-studio/router/agent-run.mjs::applyEvent
+      - packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimDispatchRegistration
+      - packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimControlOp
       - packages/dsh-agent-studio/providers/workspace-provider.mjs::openAndBind
       - packages/dsh-agent-studio/hosts/daemon-client.mjs::attachActiveRuns
       - daemon/internal/ringbuf/ringbuf.go::Buffer
@@ -1610,6 +1613,10 @@ log:
     change: 拍板 Q12：反向 WebSocket 为主传输（守护进程外连中央 /agent-studio/daemon-ws，持久每主机令牌，仅存哈希），Go 守护进程自带零 Node 数据面（fs/exec/browse/resources/分片上传），一行 curl|bash 零 SSH 零 Node 接入；OpenSSH 降为可选回退；同步修正 I6 的强制点到 HostProvider 与 rpc-dispatch
     why: 穿透 NAT 与防火墙、主机无需入站 SSH 或 Node，同时保持 fail-closed 与断线续传（I11）
     affected: [Host, HostDaemon, daemon_rpc, openssh, registerHost, I6, Q12]
+  - date: "2026-12-12"
+    change: 补齐 I3/I11 在 AgentRunCoordinator（resolveExecutionEnv、claimDispatchRegistration、claimControlOp）的强制配对与 scripts/dev/ 的 E1–E19 验收测试标记（#44），并收口 #55/#59/#62 内核路由、租约/GC 与一键接入默认形态尾项
+    why: 将 check_alignment 内核缺口清零并完整闭合审查剩余内核路径缺陷
+    affected: [I3, I11, dispatchAgentRun, controlAgentRun, router, E1, E2, E3, E4, E5, E6, E7, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19]
 
 # ═══════════ 检查器设置（不属于模型）═══════════
 check:

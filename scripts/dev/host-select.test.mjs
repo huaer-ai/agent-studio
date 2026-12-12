@@ -66,7 +66,7 @@ function fixture(table) {
 }
 const code=expected=>error=>error.code===expected;
 
-test('the host with the most room to spare is chosen, with the numbers and the record that SC-17 asks for',async()=>{
+test('the host with the most room to spare is chosen, with the numbers and the record that SC-17 asks for (E16)',async()=>{
   const f=fixture({busy:full(8,7,100,10),roomy:full(8,1,100,90),mid:full(8,4,100,50),unsure:{cores:null,load1:null,memory_total_kb:null,memory_available_kb:null,disk_free_kb:null},'cpu-only':full(2,0,100,100)});
   try {
     for(const name of ['busy','roomy','mid','unsure']) f.add(name,{tags:['gpu','linux']});

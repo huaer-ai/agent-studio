@@ -38,14 +38,20 @@ const PACKAGED_RIPGREP=/\/@vscode\/ripgrep[^/]*\/bin\/rg$/;
 
 // Agent CLIs that session backends launch by a path found on the CENTRAL machine (the plugin's configured
 // executable, or the one its SDK bundles). What runs on a host is the host's own, logged in there.
-const HOST_CLIS=new Set(['claude','codex']);
+const HOST_CLIS=new Set(['claude','codex','agy','opencode']);
+const WATCH_DISPOSERS=new WeakMap();
+const disposeEntry=entry=>{const fn=entry && WATCH_DISPOSERS.get(entry);if(fn) {WATCH_DISPOSERS.delete(entry);fn();}};
 
 /**
  * The executables an environment answers for: what the host reported at registration (absolute paths),
  * with its PATH as the fallback.
  */
 export function executablesFromTools(tools={}) {
-  return {rg:tools.rg || 'rg',git:tools.git || 'git',claude:tools.claude || 'claude',codex:tools.codex || 'codex'};
+  return {
+    rg:tools.rg || 'rg',git:tools.git || 'git',
+    claude:tools.claude || 'claude',codex:tools.codex || 'codex',
+    agy:tools.agy || 'agy',opencode:tools.opencode || 'opencode',
+  };
 }
 
 /** Map central-only absolute executables to the environment's own (resolved on its PATH). */
@@ -99,8 +105,11 @@ export class SessionRouter {
     // Remote environments get round-trip reduction unless explicitly disabled.
     // They also get change observation, which the official SSH file system lacks (./fs-watch.mjs);
     // checks read the raw environment fs so the metadata cache can never make one stale.
-    const fs=entry.local || entry.accelerate===false?entry.fs:withPollingWatch(accelerateFs(entry.fs,entry.acceleration),{statFs:entry.fs,...entry.watch});
-    return Object.freeze({...entry,fs,subprocess,root,env:Object.freeze({...(entry.env??{})}),...extra});
+    const wrapped=!(entry.local || entry.accelerate===false);
+    const fs=wrapped?withPollingWatch(accelerateFs(entry.fs,entry.acceleration),{statFs:entry.fs,...entry.watch}):entry.fs;
+    const prepared=Object.freeze({...entry,fs,subprocess,root,env:Object.freeze({...(entry.env??{})}),...extra});
+    if(wrapped && typeof fs.dispose==='function') WATCH_DISPOSERS.set(prepared,()=>fs.dispose());
+    return prepared;
   }
   /** Reject an anchor that equals, contains or lies inside another registered anchor. */
   assertAnchorFree(anchor,{workspace=false,sessionAnchor}={}) {
@@ -118,6 +127,7 @@ export class SessionRouter {
     const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
     if(!entry || typeof entry.key!=='string' || !entry.fs || !entry.subprocess) throw new StudioError('invalid-route');
     this.assertAnchorFree(normalized,{workspace:true});
+    disposeEntry(this.workspaces.get(normalized));
     const value=this.prepared(entry,{anchor:normalized});
     this.workspaces.set(normalized,value);
     // The environment-side root outlives a lost connection: prompt text and policy still name it.
@@ -127,10 +137,12 @@ export class SessionRouter {
   suspendWorkspace(anchor,code='environment-unavailable') {
     const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
     this.assertAnchorFree(normalized,{workspace:true});
+    disposeEntry(this.workspaces.get(normalized));
     this.workspaces.set(normalized,Object.freeze({unavailable:code,anchor:normalized}));
   }
   unbindWorkspace(anchor) {
     const normalized=normalizedAbsolute(anchor,'invalid-route-anchor');
+    disposeEntry(this.workspaces.get(normalized));
     this.workspaces.delete(normalized);this.roots.delete(normalized);
   }
   /**
@@ -194,10 +206,12 @@ export class SessionRouter {
   /** Mark a known session as currently unserviceable: calls fail with `code`, never fall back. */
   suspend(sessionId,code='environment-unavailable') {
     const current=this.sessions.get(sessionId);
+    disposeEntry(current);
     this.sessions.set(sessionId,Object.freeze({unavailable:code,anchor:current?.anchor,sessionId}));
   }
   unbind(sessionId) {
     const current=this.sessions.get(sessionId);
+    disposeEntry(current);
     if(current?.anchor!==undefined && this.anchors.get(current.anchor)===sessionId) this.anchors.delete(current.anchor);
     this.sessions.delete(sessionId);
   }

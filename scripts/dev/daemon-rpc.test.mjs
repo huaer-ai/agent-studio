@@ -38,7 +38,7 @@ test('daemon_rpc contract spec is valid JSON covering all required methods and e
   }
 });
 
-test('Node DaemonClient ↔ real Go Host Daemon: Egress Gateway external secret injection (I10) & process survival + seq replay (I11)', {
+test('Node DaemonClient ↔ real Go Host Daemon: Egress Gateway external secret injection (E4, I10) & process survival + seq replay (E7, I11)', {
   skip: !existsSync(DAEMON_BIN) ? `Go daemon binary not built at ${DAEMON_BIN}; run make -C daemon build-all` : false,
   timeout: 30000,
 }, async () => {

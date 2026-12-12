@@ -147,7 +147,7 @@ test('a host\'s backend variables: plain values and resolved credentials, per ba
   } finally {f.close();}
 });
 
-test('a profile in use cannot be removed; an assignment survives only while the host does',async()=>{
+test('a profile in use cannot be removed; an assignment survives only while the host does (E11)',async()=>{
   const f=fixture();
   try {
     const host=f.host('a'),profile=f.service.create(f.principal,{name:'team',content:content()});

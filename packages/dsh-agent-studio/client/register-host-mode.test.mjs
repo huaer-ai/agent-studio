@@ -39,13 +39,12 @@ function openRegistration() {
   return { render, get, submit, calls, controls };
 }
 
-test('new registration presents Bash first as recommended and generates a command without an SSH alias', async () => {
+test('new registration defaults to Bash one-liner (Q12=B/#62) and generates a command without an SSH alias', async () => {
   const { render, get, submit, calls, controls } = openRegistration();
   const hint = render();
   assert.deepEqual([...controls.keys()].filter(id => id.startsWith('register-mode-')), ['register-mode-bash', 'register-mode-ssh']);
   assert.match(get('register-mode-bash').label, /recommended/i);
-  assert.ok(hint.includes(TEXT.en.step1Hint));
-  get('register-mode-bash').onClick(); render();
+  assert.ok(hint.includes(TEXT.en.bootstrapHint));
   assert.equal(get('register-mode-bash').pressed, true);
   get('host-name').onChange('builder'); render();
   assert.equal(get('host-bootstrap-generate').disabled, false);
@@ -55,9 +54,10 @@ test('new registration presents Bash first as recommended and generates a comman
   assert.ok(!('alias' in calls[0][1]));
 });
 
-test('the existing SSH registration needs no mode switch and still requires an alias', async () => {
+test('switching to SSH fallback mode still requires an alias (#62)', async () => {
   const { render, get, submit, calls } = openRegistration();
   render();
+  get('register-mode-ssh').onClick(); render();
   assert.equal(get('register-mode-ssh').pressed, true);
   get('host-name').onChange('builder'); render();
   assert.equal(get('host-register').disabled, true);

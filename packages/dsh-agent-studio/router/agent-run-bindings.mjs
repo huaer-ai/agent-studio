@@ -2,7 +2,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { EnvironmentState, StudioError, migrateLegacyOpFingerprintsDb, requireThat } from '../store.mjs';
 import {
-  CURRENT_HOST_BOOT, DEFAULT_INTERRUPT_LEASE_MS, compareRunOrder, isStaleInterruptPending,
+  CURRENT_HOST_BOOT, DEFAULT_INTERRUPT_LEASE_MS, compareRunOrder, isStaleInterruptPending, isStalePreSendControlPending,
   isValidBackend, makeDispatchReceiptPersistError, makeDispatchStatePersistError,
   makeReceiptPersistError, makeStatePersistError, normalizeBackend,
 } from './agent-run-helpers.mjs';
@@ -124,7 +124,7 @@ export function updateDispatchOp(store, principal, op_id, patch, expectedClaimId
   catch (err) { console.warn('updateDispatchOp failed', err); return false; }
 }
 export function persistFailedDispatchOp({ store, principal, op_id, run_id, claim_id, error_code, error_message, err, pendingDispatchTransitions }) {
-  const patch = { status: 'failed', error_code, error_message };
+  const patch = { status: 'failed', error_code, error_message, updated_at: Date.now() };
   try { writeDispatchOpClaim(store, principal, op_id, patch, claim_id); }
   catch (pErr) {
     pendingDispatchTransitions.set(`${principal}:${op_id}`, { run_id, claim_id, patch, makeError: e => makeDispatchStatePersistError(e, err, run_id) });
@@ -132,7 +132,7 @@ export function persistFailedDispatchOp({ store, principal, op_id, run_id, claim
   }
 }
 export function persistCompletedDispatchOp({ store, principal, op_id, run_id, claim_id, pendingDispatchTransitions }) {
-  const patch = { status: 'completed' };
+  const patch = { status: 'completed', updated_at: Date.now() };
   try {
     const ok = writeDispatchOpClaim(store, principal, op_id, patch, claim_id);
     if (!ok && hasDb(store)) {
@@ -222,22 +222,18 @@ export function loadDispatchOpStatusIndex(store, bindings) {
 
 export function claimControlOp(store, principal, op_id, { run_id, command, rawFp, owner_id = '', nowMs = Date.now(), leaseMs = DEFAULT_INTERRUPT_LEASE_MS, fallbackExpiry = null }) {
   const claim_id = randomUUID();
-  const leaseMeta = command === 'interrupt'
-    ? { owner_id, owner_pid: process.pid, owner_host_boot: CURRENT_HOST_BOOT, lease_expires_at: nowMs + leaseMs }
-    : {};
-  const canReclaimInterrupt = existing =>
-    existing?.command === 'interrupt' && command === 'interrupt'
-    && (existing.status === 'retryable' || isStaleInterruptPending(existing, nowMs, fallbackExpiry))
-    && fingerprintMatches(store, existing.fp, rawFp);
+  const leaseMeta = { owner_id, owner_pid: process.pid, owner_host_boot: CURRENT_HOST_BOOT, lease_expires_at: nowMs + leaseMs, ...(command === 'interrupt' ? {} : { pre_send: true }) };
+  const canReclaim = existing => existing?.command === command && fingerprintMatches(store, existing.fp, rawFp)
+    && (command === 'interrupt' ? (existing.status === 'retryable' || isStaleInterruptPending(existing, nowMs, fallbackExpiry)) : isStalePreSendControlPending(existing, nowMs));
   if (hasDb(store)) {
     return runInTx(store, () => {
       const fp = digestFingerprint(store, rawFp), key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
       const existing = parseJson(getDep(store, key), key);
       if (existing) {
         if (existing.status === 'unsent') delDep(store, key);
-        else if (canReclaimInterrupt(existing)) {
-          putDep(store, key, JSON.stringify({ op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true, ...leaseMeta }));
-          return { claimed: true, fp: existing.fp, claim_id, everSent: true };
+        else if (canReclaim(existing)) {
+          putDep(store, key, JSON.stringify({ op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ...(command === 'interrupt' ? { ever_sent: true } : {}), ...leaseMeta }));
+          return { claimed: true, fp: existing.fp, claim_id, everSent: command === 'interrupt' };
         } else return { claimed: false, existing };
       }
       const record = { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending', ...leaseMeta };
@@ -250,14 +246,29 @@ export function claimControlOp(store, principal, op_id, { run_id, command, rawFp
   if (!st) return { claimed: true, fp, claim_id, everSent: false };
   const existing = st.controlOps.get(`${principal}:${op_id}`);
   if (existing && existing.status !== 'unsent') {
-    if (canReclaimInterrupt(existing)) {
-      st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ever_sent: true, ...leaseMeta });
-      return { claimed: true, fp: existing.fp, claim_id, everSent: true };
+    if (canReclaim(existing)) {
+      st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp: existing.fp, status: 'pending', ...(command === 'interrupt' ? { ever_sent: true } : {}), ...leaseMeta });
+      return { claimed: true, fp: existing.fp, claim_id, everSent: command === 'interrupt' };
     }
     return { claimed: false, existing };
   }
   st.controlOps.set(`${principal}:${op_id}`, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'pending', ...leaseMeta });
   return { claimed: true, fp, claim_id, everSent: false };
+}
+export function markControlOpSending(store, principal, op_id, claim_id) {
+  const key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
+  if (hasDb(store)) {
+    return runInTx(store, () => {
+      const cur = parseJson(getDep(store, key), key);
+      if (!cur || cur.claim_id !== claim_id || cur.status !== 'pending') return false;
+      putDep(store, key, JSON.stringify({ ...cur, pre_send: false }));
+      return true;
+    });
+  }
+  const st = fallbackFor(store), cur = st?.controlOps.get(`${principal}:${op_id}`);
+  if (!cur || cur.claim_id !== claim_id || cur.status !== 'pending') return false;
+  st.controlOps.set(`${principal}:${op_id}`, { ...cur, pre_send: false });
+  return true;
 }
 export function renewInterruptLease(store, principal, op_id, claim_id, leaseExpiresAt) {
   const key = `${CONTROL_OP_PREFIX}${principal}:${op_id}`;
@@ -315,7 +326,7 @@ export function loadControlOp(store, principal, op_id) {
 export function resolveExistingControlOp({ store, principal, op_id, run_id, command, rawFp, persisted, liveRunView, controlOps, uncertainControls, nowMs = Date.now(), fallbackExpiry = null }) {
   if (!persisted || persisted.status === 'unsent') return null;
   requireThat(fingerprintMatches(store, persisted.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with ${persisted.status || 'persisted'} control request`);
-  if ((persisted.status === 'retryable' || isStaleInterruptPending(persisted, nowMs, fallbackExpiry)) && persisted.command === 'interrupt' && command === 'interrupt') return null;
+  if (persisted.command === command && (command === 'interrupt' ? (persisted.status === 'retryable' || isStaleInterruptPending(persisted, nowMs, fallbackExpiry)) : isStalePreSendControlPending(persisted, nowMs))) return null;
   const opKey = `${principal}:${op_id}`;
   if (persisted.status === 'completed' && persisted.result) {
     const res = liveRunView ? { ...persisted.result, run: liveRunView } : { ...persisted.result };
@@ -367,7 +378,7 @@ export function recordUncertainControlError({ store, principal, op_id, run_id, c
 }
 export function persistCompletedControlReceipt({ store, principal, op_id, run_id, command, fp, claim_id, result, controlOps, uncertainControls }) {
   const opKey = `${principal}:${op_id}`;
-  try { saveControlOp(store, principal, op_id, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'completed', result }, claim_id); }
+  try { saveControlOp(store, principal, op_id, { op_id, claim_id, principal_id: principal, run_id, command, fp, status: 'completed', result, updated_at: Date.now() }, claim_id); }
   catch (pErr) {
     if (pErr?.code === 'control-claim-superseded') {
       const current = loadControlOp(store, principal, op_id);

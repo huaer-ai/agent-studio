@@ -36,45 +36,55 @@ const signatureOf=info=>info===undefined?'absent':JSON.stringify([info.type,info
  */
 export function withPollingWatch(fs,{intervalMs=2000,statFs=fs,setTimer=setTimeout,clearTimer=clearTimeout}={}) {
   const watchers=new Set();
-  const kick=()=>{for(const watcher of watchers) watcher.check();};
+  let disposed=false;
+  const kick=()=>{if(!disposed) for(const watcher of watchers) watcher.check();};
+  const dispose=()=>{
+    disposed=true;
+    for(const watcher of [...watchers]) watcher.stopNow();
+    watchers.clear();
+  };
 
   async function watch(target,changed,signal) {
     signal?.throwIfAborted();
+    if(disposed) return async()=>{};
     let stopped=false,timer,checking,last;
+    const stopNow=()=>{stopped=true;clearTimer(timer);timer=undefined;watchers.delete(watcher);};
     const watcher={
       check() {
         // Never two checks of one target at once; a mutation during a check asks for one more.
-        if(stopped) return;
+        if(stopped || disposed) return;
         if(checking!==undefined) {watcher.again=true;return;}
         clearTimer(timer);
         checking=(async()=>{
           try {
             const next=signatureOf(await statFs.stat(target,signal));
-            if(stopped) return;
+            if(stopped || disposed) return;
             if(next!==last) {last=next;changed();}
           } catch(error) {
-            if(stopped || signal?.aborted) return;
-            stopped=true;watchers.delete(watcher);changed(error instanceof Error?error:new Error(String(error)));
+            if(stopped || disposed || signal?.aborted) return;
+            stopNow();changed(error instanceof Error?error:new Error(String(error)));
           }
         })().finally(()=>{
           checking=undefined;
-          if(stopped) return;
+          if(stopped || disposed) return;
           if(watcher.again) {watcher.again=false;watcher.check();return;}
           timer=setTimer(()=>watcher.check(),intervalMs);
           timer?.unref?.();
         });
       },
+      stopNow,
       again:false,
     };
     // The first reading is the baseline, taken before the watch is reported active.
     last=signatureOf(await statFs.stat(target,signal));
     signal?.throwIfAborted();
+    if(disposed) return async()=>{};
     watchers.add(watcher);
     timer=setTimer(()=>watcher.check(),intervalMs);
     timer?.unref?.();
     const stop=async()=>{
-      stopped=true;clearTimer(timer);watchers.delete(watcher);
-      await checking?.catch(()=>{});
+      stopNow();
+      await checking?.catch(err=>{void err;});
     };
     signal?.addEventListener('abort',()=>{void stop();},{once:true});
     return stop;
@@ -83,6 +93,7 @@ export function withPollingWatch(fs,{intervalMs=2000,statFs=fs,setTimer=setTimeo
   return new Proxy(fs,{
     get(target,prop) {
       if(prop==='watch') return watch;
+      if(prop==='dispose') return dispose;
       const value=Reflect.get(target,prop,target);
       if(typeof value!=='function') return value;
       if(!MUTATIONS.has(prop)) return value.bind(target);

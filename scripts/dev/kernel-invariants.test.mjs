@@ -16,6 +16,10 @@ import { ProfileService, normalizeContent } from '../../packages/dsh-agent-studi
 import { HostProvider } from '../../packages/dsh-agent-studio/providers/host-provider.mjs';
 import { WorkspaceProvider } from '../../packages/dsh-agent-studio/providers/workspace-provider.mjs';
 import { SessionRouter } from '../../packages/dsh-agent-studio/router/session-router.mjs';
+import { accelerateFs } from '../../packages/dsh-agent-studio/router/fs-accelerator.mjs';
+import { withPollingWatch } from '../../packages/dsh-agent-studio/router/fs-watch.mjs';
+import { AgentRunCoordinator, RunState } from '../../packages/dsh-agent-studio/router/agent-run.mjs';
+import { RemoteBackendAdapter } from '../../packages/dsh-agent-studio/router/remote-adapter.mjs';
 import { installClientAssets } from '../../packages/dsh-agent-studio/client/assets.mjs';
 import { WorkspaceTransfers } from '../../packages/dsh-agent-studio/transfer/file-transfer.mjs';
 import { WorkspaceGit } from '../../packages/dsh-agent-studio/git/host-git.mjs';
@@ -35,7 +39,7 @@ function makeStore() {
   return { root, store, principal: store.principal, insertHost, close: () => { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
-test('extended Profile schema: 5 backends, egress_rules, model_config protocol check, mcp_servers, GitHub/GitLab plugins, sandbox_spec', async () => {
+test('extended Profile schema: 5 backends, egress_rules, model_config protocol check, mcp_servers, GitHub/GitLab plugins, sandbox_spec (E9)', async () => {
   const f = makeStore();
   try {
     const full = {
@@ -149,7 +153,7 @@ test('ProfileService.refresh() generation fence drops stale async credential res
   } finally { f.close(); }
 });
 
-test('HostProvider enforces I6 directly in remove() for creating/failed/ready workspaces and locks openEnvironment()', async () => {
+test('HostProvider enforces I6 directly in remove() for creating/failed/ready workspaces and locks openEnvironment() (E3)', async () => {
   const f = makeStore();
   try {
     const hostId = f.insertHost('h1');
@@ -194,7 +198,7 @@ test('HostProvider enforces I6 directly in remove() for creating/failed/ready wo
   } finally { f.close(); }
 });
 
-test('WorkspaceProvider: cross-restart tombstone (Q2=B, I3), failed cleanup (Q3=B), and permanent error retry stop', async () => {
+test('WorkspaceProvider: cross-restart tombstone (Q2=B, I3, E8), failed cleanup (Q3=B, E12), and permanent error retry stop', async () => {
   const f = makeStore();
   const anchorsRoot = join(f.root, 'anchors');
   mkdirSync(anchorsRoot, { recursive: true, mode: 0o700 });
@@ -307,4 +311,119 @@ test('WorkspaceTransfers and WorkspaceGit refresh handles after same-generation 
   assert.notEqual(t2, t1, 'transfer handle must refresh on reconnect');
   assert.equal(t2.fs, fs2);
   assert.notEqual(g2, g1, 'git service must refresh on reconnect');
+});
+
+test('#55 kernel: accelerateFs evicts non-directory refreshes and SessionRouter disposes polling watches on suspend/rebind', async () => {
+  let now = 0;
+  let dirState = { type: 'directory', version: 'd1' };
+  const base = {
+    async stat() { return dirState; },
+    async lstat() { return dirState; },
+    async resolve(p) { return { targetKey: p }; },
+  };
+  const acc = accelerateFs(base, { clock: () => now, directoryTtlMs: 100, maxStaleMs: 5000 });
+  assert.equal((await acc.stat({ targetKey: '/d' })).type, 'directory');
+  dirState = { type: 'file', size: 3, version: 'f1' };
+  now = 200;
+  await acc.stat({ targetKey: '/d' }); // triggers background refresh
+  await new Promise(r => setImmediate(r));
+  assert.equal((await acc.stat({ targetKey: '/d' })).type, 'file', 'non-directory refresh must evict directories cache');
+
+  const timers = [];
+  const watched = withPollingWatch(base, {
+    intervalMs: 1000,
+    setTimer: (fn, ms) => { const t = { fn, ms, cleared: false, unref() {} }; timers.push(t); return t; },
+    clearTimer: t => { if (t) t.cleared = true; },
+  });
+  await watched.watch({ targetKey: '/d' }, () => {}, new AbortController().signal);
+  assert.equal(timers.filter(t => !t.cleared).length, 1);
+  watched.dispose();
+  assert.equal(timers.filter(t => !t.cleared).length, 0, 'dispose() clears all active polling timers');
+
+  const router = new SessionRouter();
+  const rTimers = [];
+  const sub = { spawn() {} };
+  const bind = key => router.bindWorkspace('/tmp/anchor-watch-55', {
+    key, root: '/srv/app', fs: base, subprocess: sub,
+    watch: {
+      intervalMs: 1000,
+      setTimer: (fn, ms) => { const t = { fn, ms, cleared: false, unref() {} }; rTimers.push(t); return t; },
+      clearTimer: t => { if (t) t.cleared = true; },
+    },
+  });
+  const e1 = bind('ws:1');
+  await e1.fs.watch({ targetKey: '/srv/app' }, () => {}, new AbortController().signal);
+  assert.equal(rTimers.filter(t => !t.cleared).length, 1);
+  bind('ws:2');
+  assert.equal(rTimers.filter(t => !t.cleared).length, 0, 'rebinding workspace disposes old polling watchers');
+});
+
+test('#59 kernel: RemoteBackendAdapter deduplicates seq/preserves delta/replays tool_call/wakes on abort, and coordinator supports pre-send lease reclaim & GC', async () => {
+  const f = makeStore();
+  try {
+    let listener = null;
+    const coord = {
+      async dispatchAgentRun() { return { run_id: 'r-59', state: RunState.running }; },
+      subscribe(_id, fn) { listener = fn; return () => { listener = null; }; },
+      get() { return { run_id: 'r-59', native_session_id: 'ns-59' }; },
+      async controlAgentRun(_p, req) {
+        if (req.command === 'attach') {
+          listener?.({ seq: 1, kind: 'assistant_delta', data: { delta: 'Hel' } });
+          listener?.({ seq: 2, kind: 'tool_call', data: { id: 'tc1', name: 'read', args: { p: 'a' } } });
+          return {
+            run: { run_id: 'r-59', state: RunState.running, native_session_id: 'ns-59' },
+            events: [
+              { seq: 1, kind: 'assistant_delta', data: { delta: 'Hel' } },
+              { seq: 2, kind: 'tool_call', data: { id: 'tc1', name: 'read', args: { p: 'a' } } },
+            ],
+          };
+        }
+        return { interrupted: true };
+      },
+    };
+    const adapter = new RemoteBackendAdapter({
+      coordinator: coord, principal: f.principal,
+      modelsForBackend: async () => [],
+      resolveSessionEnv: async () => ({ environment_id: 'ws-59' }),
+    });
+    const ac = new AbortController();
+    const got = [];
+    for await (const chunk of adapter.stream({ provider: 'studio:codex', model: 'm', sessionId: 's', messages: [{ role: 'user', content: 'hi' }], signal: ac.signal })) {
+      got.push(chunk);
+      if (chunk.type === 'tool-call') {
+        listener?.({ seq: 3, kind: 'assistant_delta', data: { delta: 'lo' } });
+        ac.abort();
+      }
+    }
+    assert.deepEqual(got.filter(c => c.type === 'text-delta').map(c => c.text), ['Hel', 'lo']);
+    assert.equal(got.filter(c => c.type === 'tool-call').length, 1);
+    assert.equal(got.at(-1).type, 'finish');
+
+    // Coordinator pre-send input lease reclaim + workspace GC (#59).
+    let nowMs = 10_000;
+    let sendCalls = 0;
+    const daemon = {
+      onEvent() {},
+      async startAgent(p) { return { run_id: p.run_id, state: RunState.running, last_seq: 1 }; },
+      async attachAgent(id) { return { run_id: id, state: RunState.running, last_seq: 1, truncated: false, events: [] }; },
+      async sendInput() { sendCalls += 1; return { accepted: true }; },
+    };
+    const realCoord = new AgentRunCoordinator({ store: f.store, resolveEnv: async () => ({ daemon, workdir: f.root }), interruptLeaseMs: 1000, clock: () => nowMs });
+    const run = await realCoord.dispatchAgentRun(f.principal, { op_id: 'op-gc-1', environment_id: 'ws-gc', session_id: 's-gc', backend: 'codex', prompt: 'hi' });
+    // Seed an expired pre-send input claim (crashed before sendInput) -> reclaimable!
+    const preKey = `agent_control_op:${f.principal}:op-presend`;
+    const fp = JSON.stringify({ run_id: run.run_id, command: 'input', text: 'go', eof: false });
+    f.store.db.prepare('INSERT OR REPLACE INTO deployment(key,value) VALUES(?,?)').run(preKey, JSON.stringify({
+      op_id: 'op-presend', claim_id: 'old-c', principal_id: f.principal, run_id: run.run_id, command: 'input',
+      fp, status: 'pending', pre_send: true, lease_expires_at: 5000,
+    }));
+    const sentRes = await realCoord.controlAgentRun(f.principal, { op_id: 'op-presend', run_id: run.run_id, command: 'input', text: 'go' });
+    assert.equal(sentRes.accepted, true);
+    assert.equal(sendCalls, 1);
+
+    const pruned = realCoord.pruneWorkspace('ws-gc');
+    assert.equal(pruned.runsRemoved, 1);
+    assert.ok(pruned.opsRemoved >= 2);
+    assert.equal(realCoord.list(f.principal, { environment_id: 'ws-gc' }).length, 0);
+  } finally { f.close(); }
 });

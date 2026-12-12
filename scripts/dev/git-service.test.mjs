@@ -161,7 +161,7 @@ test('log lists commits newest first with their refs, and refuses a made-up ref'
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 
-test('stage, unstage, discard, commit and switch do exactly what they say',{skip},async()=>{
+test('stage, unstage, discard, commit and switch do exactly what they say (E19)',{skip},async()=>{
   const root=committed({'a.txt':'one\n','b.txt':'two\n'});
   try {
     const git_=service(root);

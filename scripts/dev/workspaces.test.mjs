@@ -64,7 +64,7 @@ test.after(async()=>{
 });
 const read=(s,session,anchor,path='a.txt')=>s.service.read({sessionId:session,workspaceRoot:anchor},path,{});
 
-test('a workspace on a registered host is served to sessions dsh knows only by its anchor',{skip,timeout:300000},async()=>{
+test('a workspace on a registered host is served to sessions dsh knows only by its anchor (E5)',{skip,timeout:300000},async()=>{
   const s=await setup();
   const host=await s.hosts.register(s.principal,{name:'host-one',alias:s.host.alias,tags:['linux'],node:process.execPath,installRoot:join(s.host.workspace,'..','helper')});
   s.hostId=host.host_id;
@@ -96,7 +96,7 @@ test('a second create for the same directory, a missing directory and a file are
   await assert.rejects(s.workspaces.create(s.principal,{host_id:s.hostId,root:'relative',name:'x'}),error=>error.code==='invalid-environment-root');
 });
 
-test('losing the connection fails every session closed, then reconnects on its own',{skip,timeout:300000},async()=>{
+test('losing the connection fails every session closed, then reconnects on its own (E7)',{skip,timeout:300000},async()=>{
   const s=await setup(),anchor=s.workspace.anchor_path;
   const environment=s.hosts.environments.get(`ws:${s.workspace.workspace_id}`);
   execFileSync('ssh',['-S',environment.connection.controlPath(),'-O','exit',s.host.alias],{stdio:'ignore',timeout:10000});
@@ -131,7 +131,7 @@ test('after a central restart every workspace starts closed and opens in the bac
   assert.equal(workspaces.list(s.principal)[0].connection.state,'connected');
 });
 
-test('a host whose identity changed suspends its workspaces until someone accepts it',{skip,timeout:300000},async()=>{
+test('a host whose identity changed suspends its workspaces until someone accepts it (E2)',{skip,timeout:300000},async()=>{
   const s=await setup(),anchor=s.workspace.anchor_path;
   identityFlags.changed=true;
   try {
@@ -147,7 +147,7 @@ test('a host whose identity changed suspends its workspaces until someone accept
   } finally {identityFlags.changed=false;}
 });
 
-test('a different machine behind the alias is caught when the connection is reopened, with no refresh involved',{skip,timeout:300000},async()=>{
+test('a different machine behind the alias is caught when the connection is reopened, with no refresh involved (E6)',{skip,timeout:300000},async()=>{
   const s=await setup(),anchor=s.workspace.anchor_path;
   // Back to the real machine as the recorded identity, then accept it.
   await s.hosts.refresh(s.principal,s.hostId,{node:process.execPath,installRoot:join(s.host.workspace,'..','helper')});

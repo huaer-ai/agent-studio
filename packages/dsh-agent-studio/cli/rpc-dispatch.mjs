@@ -157,6 +157,7 @@ export function createRpcDispatcher({
             await workspaces.remove(principal, ws.workspace_id, { retire_offline_host: true });
             git.forget(ws.anchor_path);
             transfers.forget(ws.anchor_path, ws.workspace_id);
+            coordinator?.pruneWorkspace?.(ws.workspace_id);
           }
         } else {
           requireThat(hostWorkspaces.length === 0, 'host-has-workspaces', 'remove or move its workspaces first');
@@ -257,6 +258,7 @@ export function createRpcDispatcher({
         await workspaces.remove(principal, wsId);
         git.forget(anchor);
         transfers.forget(anchor, wsId);
+        coordinator?.pruneWorkspace?.(wsId);
         return { workspace_id: wsId, removed: true };
       }
 
