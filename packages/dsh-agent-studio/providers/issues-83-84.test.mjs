@@ -64,25 +64,24 @@ describe('#83 sandbox workspace_root safety guard (I10, I7)', () => {
 
     let createSandboxCalls = 0;
     const router = new FakeRouter();
-    const hosts = new HostProvider({ store });
+    const daemon = {
+      info: async () => ({ identity: idA, arch: HostArch.amd64, docker: { available: true } }),
+      createSandbox: async p => {
+        createSandboxCalls += 1;
+        return { container_id: `cid-${createSandboxCalls}`, network_mode: 'none', root: p.workspace_root };
+      },
+      inspectSandbox: async cid => ({ exists: true, running: true, status: 'running', container_id: cid }),
+      attachActiveRuns: async () => {},
+      close() {},
+    };
+    const hosts = new HostProvider({ store, getDaemon: () => daemon });
     const wp = new WorkspaceProvider({
       store,
       hosts,
       router,
       registry: { create: async () => ({ id: 'dsh-ws-1' }), delete: async () => {} },
       anchorsRoot: join(dir, 'anchors'),
-      daemons: {
-        getClient: () => ({
-          info: async () => ({ identity: idA, arch: HostArch.amd64, docker: { available: true } }),
-          createSandbox: async p => {
-            createSandboxCalls += 1;
-            return { container_id: `cid-${createSandboxCalls}`, network_mode: 'none', root: p.workspace_root };
-          },
-          inspectSandbox: async cid => ({ exists: true, running: true, status: 'running', container_id: cid }),
-          attachActiveRuns: async () => {},
-          close() {},
-        }),
-      },
+      daemons: { getClient: () => daemon },
     });
     // Stub openEnvironment fs probe to avoid needing live daemon RPC for allowed directory tests.
     hosts.openEnvironment = async (_principal, { root, key }) => ({

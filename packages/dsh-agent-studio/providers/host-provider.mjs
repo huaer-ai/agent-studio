@@ -403,7 +403,8 @@ export class HostProvider {
         const environment = {
           ...opened,
           node: undefined,
-          executables: executablesFromTools(JSON.parse(row.tools_json)),
+          // Host probes return absolute host paths. Docker exec resolves tools on the image's PATH instead.
+          executables: executablesFromTools(container_id ? {} : JSON.parse(row.tools_json)),
           close: async opts => { this.environments.delete(key); await opened.close(opts); },
         };
         this.environments.set(key, environment);

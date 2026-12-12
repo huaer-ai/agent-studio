@@ -168,6 +168,8 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
     // #75: never silently pull an unpublished mutable :latest default image; require an explicit image or profile sandbox_spec.image.
     requireThat(resolvedImage.length > 0, 'sandbox-image-required', 'explicit sandbox image is required (pass image or configure profile sandbox_spec.image)');
   }
+  // A registered reverse host can still be ready after losing its channel. Reject before reserving the root.
+  if (host.transport === 'daemon') requireThat(host.daemon_online, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
   return { host, sandboxSpec, resolvedImage };
 }
 
