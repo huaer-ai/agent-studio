@@ -21,6 +21,7 @@ export const UPLOAD_SOURCE=readFileSync(new URL('./upload.host.mjs',import.meta.
 export const OPERATIONS_SOURCE=readFileSync(new URL('./fsops.host.mjs',import.meta.url),'utf8');
 export const LIMITS=Object.freeze({file:100*1024*1024,chunk:512*1024,entries:2000,uploads:8,idleMs:60000,finishMs:60000,path:4096,name:200});
 const BASE64=/^[A-Za-z0-9+/]*={0,2}$/;
+const MUTATE_OPS=new Set(['write','rename','mkdir','createFile','remove']);
 
 /** A path inside the workspace, relative to its root: '' for the root itself. */
 export function relativePath(input,{allowRoot=true}={}) {
@@ -40,7 +41,7 @@ export function fileName(input) {
 
 /** The part of the environment this needs: file system, subprocess, root, optional Go Host Daemon, and optional host node. */
 export class FileTransfer {
-  constructor({fs,subprocess,root,hostRoot,node,daemon,limits=LIMITS}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.hostRoot=hostRoot ?? root;this.node=node;this.daemon=daemon;this.limits=limits;}
+  constructor({fs,subprocess,root,hostRoot,node,daemon,limits=LIMITS,onMutate}) {this.fs=fs;this.subprocess=subprocess;this.root=root;this.hostRoot=hostRoot ?? root;this.node=node;this.daemon=daemon;this.limits=limits;this.onMutate=onMutate;}
 
   /**
    * One file operation on the host: uses zero-Node Go Host Daemon when connected without Node (or daemon transport),
@@ -49,7 +50,9 @@ export class FileTransfer {
   async operate(operation,{input,signal,timeoutMs=60000}={}) {
     if(this.daemon && !(typeof this.node==='string' && this.node.startsWith('/'))) {
       requireThat(!this.daemon.closed,'daemon-disconnected','host daemon disconnected; reconnect the workspace before accessing files');
-      return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal,strictRoot:this.fs?.sandboxMode==='workspace-write'});
+      const res=await operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal,strictRoot:this.fs?.sandboxMode==='workspace-write'});
+      if(MUTATE_OPS.has(operation?.op)) this.onMutate?.();
+      return res;
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
     const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
@@ -74,6 +77,7 @@ export class FileTransfer {
       handle.stdin.end(input);
       const reply=await answer.promise;
       if(!reply.ok) throw new StudioError(String(reply.code ?? 'fs-error'),String(reply.message ?? 'the operation failed'));
+      if(MUTATE_OPS.has(operation?.op)) this.onMutate?.();
       return reply.value;
     } finally {
       clearTimeout(timer);signal?.removeEventListener('abort',cancel);
@@ -249,7 +253,7 @@ export class WorkspaceTransfers {
     const entry=this.router.serving(anchor);
     const known=this.transfers.get(anchor);
     if(known?.key===entry.key && known.entry===entry) return known.transfer;
-    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,hostRoot:entry.hostRoot ?? entry.root,node:entry.node,daemon:entry.daemon,limits:this.limits});
+    const transfer=new FileTransfer({fs:entry.raw ?? entry.fs,subprocess:entry.subprocess,root:entry.root,hostRoot:entry.hostRoot ?? entry.root,node:entry.node,daemon:entry.daemon,limits:this.limits,onMutate:()=>entry.fs?.invalidate?.()});
     this.transfers.set(anchor,{key:entry.key,entry,transfer});
     return transfer;
   }
@@ -307,6 +311,7 @@ export class WorkspaceTransfers {
     try {
       const done=await entry.upload.finish();
       this.#drop(id,false);
+      this.router.workspaces?.get?.(entry.anchor)?.fs?.invalidate?.();
       return done;
     } catch(error) {
       this.#drop(id,true);

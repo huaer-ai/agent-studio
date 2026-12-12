@@ -41,6 +41,13 @@ export function isStaleInterruptPending(rec, nowMs = Date.now(), fallbackExpiry 
   if (rec.owner_host_boot && rec.owner_host_boot === CURRENT_HOST_BOOT && Number.isInteger(rec.owner_pid) && rec.owner_pid > 0 && rec.owner_pid !== process.pid && isPidDefinitelyDead(rec.owner_pid)) return true;
   return false;
 }
+/** Pre-send crash recovery for input/approve: ONLY reclaims claims proven never sent over the wire (pre_send===true, I11/#59). */
+export function isStalePreSendControlPending(rec, nowMs = Date.now()) {
+  if (!rec || rec.status !== 'pending' || rec.pre_send !== true || (rec.command !== 'input' && rec.command !== 'approve')) return false;
+  if (typeof rec.lease_expires_at === 'number' && nowMs >= rec.lease_expires_at) return true;
+  if (rec.owner_host_boot && rec.owner_host_boot === CURRENT_HOST_BOOT && Number.isInteger(rec.owner_pid) && rec.owner_pid > 0 && rec.owner_pid !== process.pid && isPidDefinitelyDead(rec.owner_pid)) return true;
+  return false;
+}
 export function makeStatePersistError(cause, transportErr, run_id) {
   const errMsg = transportErr?.message ?? String(transportErr);
   const outErr = new StudioError('control-state-persist-failed', `interrupt transport failed (${errMsg}) and retryable state could not be persisted: ${cause?.message ?? String(cause)}`);

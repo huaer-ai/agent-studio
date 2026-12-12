@@ -37,7 +37,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       claude: '', codex: '', agy: '', opencode: '',
       origin: globalThis.location?.origin ?? '', profile_id: '', allow_insecure: false,
     };
-    const initialDraft = { mode: 'ssh', form: empty, boot: null, bootStale: false, copyStatus: 'idle' };
+    const initialDraft = { mode: 'bash', form: empty, boot: null, bootStale: false, copyStatus: 'idle' };
     const normalizeDraft = raw => ({
       ...initialDraft,
       ...(raw ?? {}),

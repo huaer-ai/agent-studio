@@ -86,7 +86,7 @@ test('DaemonDeployer selects linux/amd64 and linux/arm64 static binaries and ver
   } finally { f.close(); }
 });
 
-test('Layer 2 studio_* orchestrator tools obey dsh-tools contract and have zero collision with remote_*', async () => {
+test('Layer 2 studio_* orchestrator tools obey dsh-tools contract and have zero collision with remote_* (E15)', async () => {
   const calls = [];
   const registered = [];
   const fakeCtx = {
@@ -122,7 +122,7 @@ test('Layer 2 studio_* orchestrator tools obey dsh-tools contract and have zero 
   installed.dispose();
 });
 
-test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendAdapter + DaemonDeployer.syncHostProfile', {
+test('Real Go Daemon + AgentRunCoordinator + switchSessionModel + RemoteBackendAdapter + DaemonDeployer.syncHostProfile (E10, E13, E15, E18)', {
   skip: !existsSync(DAEMON_BIN) ? `Go daemon binary missing at ${DAEMON_BIN}` : false,
   timeout: 30000,
 }, async () => {

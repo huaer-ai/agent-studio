@@ -127,7 +127,7 @@ test('the sandbox policy of a workspace session confines the host project, not t
   } finally {routing.dispose();}
 });
 
-test('processes start in the environment with a scrubbed environment and a translated cwd',()=>{
+test('processes start in the environment with a scrubbed environment and a translated cwd (E17)',()=>{
   const {log,central,router,acts}=world(),routing=routeAgentServices({subprocess:central.subprocess},router,acts);
   try {
     const act=acts.of(agentIn(`${ANCHOR}/pkg`));

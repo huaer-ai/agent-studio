@@ -77,6 +77,8 @@ test('the management panel registers a host and opens a workspace on it, in a re
   await steps.getByTestId('steps-register').click();
   await page.getByTestId('host-name').waitFor({timeout:10000});
   assert.equal(await page.evaluate(()=>document.activeElement?.dataset?.testid),'host-name','the first field has the focus');
+  assert.equal(await page.getByTestId('register-mode-bash').getAttribute('aria-pressed'),'true','one-liner onboarding is default (Q12=B/#62)');
+  await page.getByTestId('register-mode-ssh').click();
 
   // Register: the helper is uploaded and verified, then the host reads ready.
   // Names are checked as they are typed, and a refused name does not submit.
@@ -204,6 +206,7 @@ test('the panel shows why a host could not be registered and offers a way forwar
   await page.getByTestId('agent-studio-panel').waitFor({timeout:15000});
   await page.getByTestId('tab-hosts').click();
   await page.getByTestId('register-host-open').click();
+  await page.getByTestId('register-mode-ssh').click();
   // A host that is reachable but cannot run the helper (no Node at the given path) fails the same way
   // for the same reason on any machine, with no dependency on name resolution or the network.
   const fixtureHost=fixture.hosts[0];

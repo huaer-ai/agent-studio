@@ -311,10 +311,12 @@ export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, 
     if (localBefore) return localBefore;
     // I11: query authoritative Go Host Daemon for surviving runs using read-only socket probe (never deploys/restarts daemon).
     // When explicitly retiring a permanently offline host (retire_offline_host: true, #56), local central occupancy was already checked above.
+    const liveClient = daemons?.getClient?.(row.host_id);
     const needDaemonCheck = !retireOfflineHost && daemons && (
       row.state === EnvironmentState.ready
       || row.state === EnvironmentState.creating
-      || (row.state === EnvironmentState.unknown && row.error_code !== REMOVE_PENDING_CODE && row.kind === EnvironmentKind.sandbox)
+      || (row.state === EnvironmentState.unknown && row.error_code !== REMOVE_PENDING_CODE)
+      || (row.state === EnvironmentState.failed && Boolean(liveClient))
     );
     if (needDaemonCheck) {
       let daemon = daemons.getClient?.(row.host_id);

@@ -100,12 +100,16 @@ export class RemoteBackendAdapter {
 
     const prompt = latestPromptText(options.messages);
     const queue = [];
+    const liveBuffer = [];
+    const seenSeqs = new Set();
     let wake = null;
+    let replayedDone = false;
     let finished = false;
-    const push = chunk => {
-      queue.push(chunk);
+    let aborted = false;
+    const signalWake = () => {
       if (wake) { const resolve = wake; wake = null; resolve(); }
     };
+    const push = chunk => { queue.push(chunk); signalWake(); };
 
     const run = await this.coordinator.dispatchAgentRun(this.principal, {
       op_id: `turn:${sessionId}:${randomUUID()}`,
@@ -119,42 +123,84 @@ export class RemoteBackendAdapter {
       ...(envTarget.argv ? { argv: envTarget.argv } : {}),
     });
 
+    const nativeSid = () => {
+      try { return this.coordinator.get(this.principal, run.run_id).native_session_id; }
+      catch (err) { console.warn('remote adapter get failed', err); return undefined; }
+    };
+    const toChunk = ev => {
+      const seq = typeof ev?.seq === 'number' ? ev.seq : 0;
+      if (seq > 0) {
+        if (seenSeqs.has(seq)) return null;
+        seenSeqs.add(seq);
+      }
+      if (ev?.kind === 'assistant_delta') {
+        const text = ev.data?.delta ?? ev.data?.text ?? '';
+        return text ? { type: 'text-delta', text } : null;
+      }
+      if (ev?.kind === 'stdout') {
+        const text = ev.data?.text ?? '';
+        return text ? { type: 'text-delta', text: text.endsWith('\n') ? text : `${text}\n` } : null;
+      }
+      if (ev?.kind === 'tool_call') {
+        return {
+          type: 'tool-call',
+          id: ev.data?.id ?? `tc-${seq}`,
+          name: ev.data?.name ?? 'remote_tool',
+          arguments: JSON.stringify(ev.data?.args ?? {}),
+        };
+      }
+      if (ev?.kind === 'exited') {
+        if (finished) return null;
+        finished = true;
+        return {
+          type: 'finish',
+          finishReason: ev.data?.exit_code === 0 ? 'stop' : 'error',
+          metadata: { run_id: run.run_id, native_session_id: nativeSid() },
+        };
+      }
+      return null;
+    };
+
     const onAbort = () => {
+      aborted = true;
       void this.coordinator.controlAgentRun(this.principal, {
         op_id: `abort:${run.run_id}:${randomUUID()}`,
         run_id: run.run_id,
         command: 'interrupt',
-      }).catch(err => console.warn('remote adapter abort failed', err));
+      }).catch(err => console.warn('remote adapter abort failed', err)).finally(() => signalWake());
+      signalWake();
     };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+    else options.signal?.addEventListener('abort', onAbort, { once: true });
 
     const unsub = this.coordinator.subscribe(run.run_id, ev => {
-      if (ev.kind === 'stdout' || ev.kind === 'assistant_delta') {
-        const text = ev.data?.text ?? ev.data?.delta ?? '';
-        if (text) push({ type: 'text-delta', text: `${text}\n` });
-      } else if (ev.kind === 'tool_call') {
-        push({ type: 'tool-call', id: ev.data?.id ?? `tc-${ev.seq}`, name: ev.data?.name ?? 'remote_tool', arguments: JSON.stringify(ev.data?.args ?? {}) });
-      } else if (ev.kind === 'exited') {
-        finished = true;
-        push({ type: 'finish', finishReason: ev.data?.exit_code === 0 ? 'stop' : 'error', metadata: { run_id: run.run_id, native_session_id: this.coordinator.get(this.principal, run.run_id).native_session_id } });
-      }
+      if (!replayedDone) { liveBuffer.push(ev); return; }
+      const chunk = toChunk(ev);
+      if (chunk) push(chunk);
     });
 
     try {
-      // Replay any events emitted before subscription attached.
+      // Replay events emitted before subscription attached and merge with liveBuffer by seq (#59).
       const replayed = await this.coordinator.controlAgentRun(this.principal, {
         op_id: `attach:${run.run_id}`,
         run_id: run.run_id,
         command: 'attach',
         last_seq: 0,
       });
-      for (const ev of replayed.events) {
-        if (ev.kind === 'stdout' || ev.kind === 'assistant_delta') {
-          const text = ev.data?.text ?? ev.data?.delta ?? '';
-          if (text) yield { type: 'text-delta', text: `${text}\n` };
+      const merged = [...(replayed.events ?? []), ...liveBuffer].sort(
+        (a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0),
+      );
+      liveBuffer.length = 0;
+      replayedDone = true;
+      for (const ev of merged) {
+        const chunk = toChunk(ev);
+        if (chunk) {
+          yield chunk;
+          if (chunk.type === 'finish') return;
         }
       }
-      if (replayed.run.state !== RunState.running) {
+      if (!finished && replayed.run.state !== RunState.running) {
+        finished = true;
         yield {
           type: 'finish',
           finishReason: replayed.run.state === RunState.completed ? 'stop' : 'error',
@@ -163,15 +209,28 @@ export class RemoteBackendAdapter {
         return;
       }
 
-      while (!finished) {
+      while (!finished && !aborted) {
         while (queue.length > 0) {
           const chunk = queue.shift();
           yield chunk;
           if (chunk.type === 'finish') return;
         }
+        if (finished || aborted) break;
         await new Promise(resolve => { wake = resolve; });
       }
-      while (queue.length > 0) yield queue.shift();
+      while (queue.length > 0) {
+        const chunk = queue.shift();
+        yield chunk;
+        if (chunk.type === 'finish') return;
+      }
+      if (!finished && aborted) {
+        finished = true;
+        yield {
+          type: 'finish',
+          finishReason: 'aborted',
+          metadata: { run_id: run.run_id, native_session_id: nativeSid() },
+        };
+      }
     } finally {
       unsub();
       options.signal?.removeEventListener('abort', onAbort);

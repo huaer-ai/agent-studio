@@ -33,22 +33,26 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
   const usable=entry=>entry!==undefined && clock()-entry.at<=maxStaleMs;
   let generation=0; // bumps on invalidation so late background refreshes cannot resurrect entries
   // Serve a cached entry; when past its TTL, refresh once in the background.
-  const serve=(map,cacheKey,entry,ttl,refresh)=>{
+  const serve=(map,cacheKey,entry,ttl,refresh,accept)=>{
     if(!fresh(entry,ttl) && !entry.refreshing) {
       entry.refreshing=true;stats.staleServed++;
       const at=generation;
-      refresh().then(value=>{if(at===generation && map.get(cacheKey)===entry) map.set(cacheKey,{at:clock(),value,settled:true,promise:Promise.resolve(value)});},
-        ()=>{if(map.get(cacheKey)===entry) map.delete(cacheKey);});
+      refresh().then(value=>{
+        if(at!==generation || map.get(cacheKey)!==entry) return;
+        if(accept && !accept(value)) {map.delete(cacheKey);return;}
+        map.set(cacheKey,{at:clock(),value,settled:true,promise:Promise.resolve(value)});
+      },()=>{if(map.get(cacheKey)===entry) map.delete(cacheKey);});
     }
     return entry.value;
   };
   const invalidate=()=>{generation++;resolved.clear();settled.clear();directories.clear();sizes.clear();seeds.clear();};
+  const isDir=value=>value?.type==='directory';
   const noteFile=(targetKey,value)=>{if(targetKey!==undefined && Number.isSafeInteger(value?.size)) sizes.set(targetKey,{at:clock(),size:value.size});};
   const key=target=>target?.targetKey;
   const handlersStat=async(target,...rest)=>{
     const targetKey=key(target),cacheKey=`stat\0${targetKey}`;
     const cached=directories.get(cacheKey);
-    if(targetKey!==undefined && usable(cached)) {stats.directoryHits++;return serve(directories,cacheKey,cached,directoryTtlMs,()=>fs.stat(target,...rest));}
+    if(targetKey!==undefined && usable(cached)) {stats.directoryHits++;return serve(directories,cacheKey,cached,directoryTtlMs,()=>fs.stat(target,...rest),isDir);}
     const seed=seeds.get(targetKey);
     if(seed!==undefined) {seeds.delete(targetKey);if(fresh(seed,coalesceMs)) {stats.coalescedStats++;return seed.value;}}
     const value=await fs.stat(target,...rest);
@@ -59,7 +63,7 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
   const handlersLstat=async(path,options={},...rest)=>{
     const pathKey=`${options?.cwd ?? ''}\0${path}`,cacheKey=`lstat\0${pathKey}`;
     const cached=directories.get(cacheKey);
-    if(usable(cached)) {stats.directoryHits++;return serve(directories,cacheKey,cached,directoryTtlMs,()=>fs.lstat(path,options,...rest));}
+    if(usable(cached)) {stats.directoryHits++;return serve(directories,cacheKey,cached,directoryTtlMs,()=>fs.lstat(path,options,...rest),isDir);}
     const value=await fs.lstat(path,options,...rest);
     if(value?.type==='directory') directories.set(cacheKey,{at:clock(),value});
     else if(value?.type==='file') {
@@ -104,6 +108,7 @@ export function accelerateFs(fs,{resolveTtlMs=3000,directoryTtlMs=1000,maxStaleM
   return new Proxy(fs,{
     get(target,prop) {
       if(prop==='accelerationStats') return {...stats};
+      if(prop==='invalidate') return invalidate;
       if(Object.hasOwn(handlers,prop)) return handlers[prop];
       const value=Reflect.get(target,prop,target);
       if(typeof value!=='function') return value;

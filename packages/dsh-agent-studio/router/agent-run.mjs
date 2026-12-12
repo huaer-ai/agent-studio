@@ -6,11 +6,12 @@ import {
   claimControlOp, claimDispatchRegistration, compensateUnsentControl, compensateUnsentDispatch, confirmUncertainDispatchOp,
   deleteControlOp, deleteDispatchRegistration, fingerprintMatches, flushPendingDispatchTransition,
   flushPendingRetryableTransition, hasDurableStore, listVerifiedRunBindingsForEnv, loadControlOp,
-  loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markInterruptRetryable,
+  loadDispatchOp, loadDispatchOpStatusIndex, loadVerifiedRunBinding, markControlOpSending, markInterruptRetryable,
   markRunBindingEvicted, markRunBindingsEvicted, migrateLegacyOpFingerprints,
   persistCompletedControlReceipt, persistCompletedDispatchOp, persistFailedDispatchOp,
   recordUncertainControlError, renewInterruptLease, resolveExistingControlOp, updateDispatchOp,
 } from './agent-run-bindings.mjs';
+import { pruneExpiredAgentOps, pruneWorkspaceAgentData } from './agent-run-gc.mjs';
 import {
   DEFAULT_INTERRUPT_LEASE_MS, applyEventModelFields, applyExistingDiscoverySummary,
   applySessionOrApprovalEvent, applyStartedMeta, applySwitchMeta, buildAgentRunView,
@@ -230,12 +231,17 @@ export class AgentRunCoordinator {
     return replayed;
   }
 
-  async #resolveDaemon(principal, environment_id) {
-    const resolved = await this.resolveEnv(principal, environment_id, { purpose: 'control' });
+  /** Fail-closed environment/daemon resolution enforcing I3 before dispatch, control, or model switch. */
+  async resolveExecutionEnv(principal, environment_id, purpose = 'control') {
+    const resolved = await this.resolveEnv(principal, environment_id, { purpose });
     requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
     this.#hookDaemon(resolved.daemon);
     return resolved;
   }
+  pruneWorkspace(environment_id) {
+    return pruneWorkspaceAgentData({ store: this.store, environment_id, runs: this.runs, owners: this.owners, listeners: this.listeners, dispatchOps: this.dispatchOps, controlOps: this.controlOps, uncertainControls: this.uncertainControls });
+  }
+  pruneExpiredOps(maxAgeMs) { return pruneExpiredAgentOps({ store: this.store, nowMs: this.clock(), maxAgeMs }); }
   #requireRun(principal, run_id) {
     const run = this.runs.get(run_id);
     requireThat(run !== undefined && this.owners.get(run_id) === principal, 'run-not-found');
@@ -262,7 +268,7 @@ export class AgentRunCoordinator {
     let existing = this.runs.get(prior.run_id);
     if (!existing) {
       try {
-        const resolved = await this.#resolveDaemon(principal, prior.environment_id);
+        const resolved = await this.resolveExecutionEnv(principal, prior.environment_id, 'control');
         const binding = loadVerifiedRunBinding(this.store, prior.run_id, prior.environment_id);
         const markEvicted = prior.status !== 'pending' && prior.status !== 'unsent' && prior.status !== 'uncertain';
         if (binding) await this.#probePersistedBinding(resolved.daemon, binding, prior.environment_id, { markEvicted });
@@ -300,10 +306,8 @@ export class AgentRunCoordinator {
       const finishRegistration = enterPendingDispatchGate(this.pendingDispatches, environment_id);
       let resolved, run_id, run, claim;
       try {
-        resolved = await this.resolveEnv(principal, environment_id, { purpose: 'dispatch' });
-        requireThat(resolved?.daemon, 'daemon-unavailable', `host daemon is not connected for environment ${environment_id}`);
+        resolved = await this.resolveExecutionEnv(principal, environment_id, 'dispatch');
         if (model) this.checkModel(resolved.profileContent, normBackend, model);
-        this.#hookDaemon(resolved.daemon);
         run_id = `run-${randomUUID()}`;
         run = new AgentRun({ id: run_id, environment_id, session_id, backend: normBackend, model, reasoning_effort, native_session_id: native_session_id ?? '' });
         claim = claimDispatchRegistration(this.store, principal, op_id, rawFp, run);
@@ -366,7 +370,7 @@ export class AgentRunCoordinator {
   async controlAgentRun(principal, { op_id, run_id, command, last_seq, text, eof, approval_id, decision, reason, force }) {
     validateControlInput({ op_id, command, text, approval_id, decision }, CONTROL_COMMANDS);
     if (command === 'attach') {
-      const run = this.#requireRun(principal, run_id), resolved = await this.#resolveDaemon(principal, run.environment_id);
+      const run = this.#requireRun(principal, run_id), resolved = await this.resolveExecutionEnv(principal, run.environment_id, 'control');
       const reqFromSeq = Number.isInteger(last_seq) && last_seq >= 0 ? last_seq : run.contiguous_seq;
       const wireFromSeq = Math.min(reqFromSeq, run.contiguous_seq);
       let attached;
@@ -396,7 +400,7 @@ export class AgentRunCoordinator {
     if (persistedRes) return persistedRes;
     const run = this.#requireRun(principal, run_id);
     const exec = (async () => {
-      const resolved = await this.#resolveDaemon(principal, run.environment_id);
+      const resolved = await this.resolveExecutionEnv(principal, run.environment_id, 'control');
       const claim = claimControlOp(this.store, principal, op_id, { run_id, command, rawFp, owner_id: this.ownerId, nowMs: this.clock(), leaseMs: this.interruptLeaseMs, fallbackExpiry });
       if (!claim.claimed) {
         const res = resolveExistingControlOp({ store: this.store, principal, op_id, run_id, command, rawFp, persisted: claim.existing, liveRunView: run.view(), controlOps: this.controlOps, uncertainControls: this.uncertainControls, nowMs: this.clock(), fallbackExpiry });
@@ -404,14 +408,16 @@ export class AgentRunCoordinator {
         throw new StudioError('control-result-unknown', `op_id ${op_id} claim held by another coordinator`);
       }
       const storedFp = claim.fp;
-      const stopLease = command === 'interrupt' ? startLeaseTimer(this.interruptLeaseMs, () => renewInterruptLease(this.store, principal, op_id, claim.claim_id, this.clock() + this.interruptLeaseMs)) : () => {};
+      const stopLease = startLeaseTimer(this.interruptLeaseMs, () => renewInterruptLease(this.store, principal, op_id, claim.claim_id, this.clock() + this.interruptLeaseMs));
       let result;
       try {
         try {
           if (command === 'input') {
+            markControlOpSending(this.store, principal, op_id, claim.claim_id);
             const sent = await resolved.daemon.sendInput({ run_id, text, eof: eof === true });
             result = { run: run.view(), accepted: sent.accepted === true };
           } else if (command === 'approve') {
+            markControlOpSending(this.store, principal, op_id, claim.claim_id);
             const ap = await resolved.daemon.approve({ run_id, approval_id, decision, ...(reason ? { reason } : {}) });
             if (run.pending_approval_id === approval_id) run.pending_approval_id = null;
             result = { run: run.view(), approval_id, decision: ap.decision, applied: ap.applied === true };
@@ -437,7 +443,7 @@ export class AgentRunCoordinator {
   }
   /** Apply an intra-backend model switch on the underlying Go Host Daemon run (used by switchSessionModel). */
   async applyModelSwitch(principal, run_id, { model, reasoning_effort, expected_run_id, beforeRpc }) {
-    const run = this.#requireRun(principal, run_id), resolved = await this.#resolveDaemon(principal, run.environment_id);
+    const run = this.#requireRun(principal, run_id), resolved = await this.resolveExecutionEnv(principal, run.environment_id, 'control');
     if (expected_run_id !== undefined) {
       const activeId = this.activeForSession(principal, run.session_id)?.id ?? null;
       if (activeId !== expected_run_id) throw makeRunTargetMismatchError(run.session_id, expected_run_id, activeId);

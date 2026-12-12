@@ -58,7 +58,7 @@ test.after(async()=>{
 const register=(provider,principal,host,tags)=>provider.register(principal,{name:host.name,alias:host.alias,tags,
   node:process.execPath,installRoot:join(host.workspace,'..','helper')});
 
-test('hosts register over SSH with a verified helper, tags and a stable identity',{skip,timeout:300000},async()=>{
+test('hosts register over SSH with a verified helper, tags and a stable identity (E1)',{skip,timeout:300000},async()=>{
   const s=await setup(),local=await localHelperDigest(modules);
   const one=await register(s.provider,s.principal,s.one,['linux','trusted']);
   assert.equal(one.state,'ready');

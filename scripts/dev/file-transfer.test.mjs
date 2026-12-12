@@ -124,7 +124,7 @@ test('download: windows add up to the exact bytes; a changed file, a link out an
   } finally {w.clean();}
 });
 
-test('upload: the bytes arrive exactly, nothing is left behind, empty files work',async()=>{
+test('upload: the bytes arrive exactly, nothing is left behind, empty files work (E14)',async()=>{
   const w=workspace();
   try {
     const payload=randomBytes(700*1000+3);
