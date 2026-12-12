@@ -30,37 +30,15 @@ export { HOST_NAME, HOST_TAG, isReverseWs };
 
 export class HostProvider {
   constructor({
-    store,
-    modules,
-    provision = provisionHelper,
-    open = openSshEnvironment,
-    browse = browseDirectory,
-    identity = readHostIdentity,
-    resources = readHostResources,
-    getDaemon = () => undefined,
-    onRemove = () => {},
-    applyPatchHunks,
-    sandboxUnavailable,
-    residentSearch = true,
-    clock = () => new Date(),
+    store, modules, provision = provisionHelper, open = openSshEnvironment, browse = browseDirectory,
+    identity = readHostIdentity, resources = readHostResources, getDaemon = () => undefined,
+    onRemove = () => {}, applyPatchHunks, sandboxUnavailable, residentSearch = true, clock = () => new Date(),
   }) {
-    this.resourcesImpl = resources;
-    this.getDaemon = getDaemon;
-    this.onRemove = onRemove;
-    this.applyPatchHunks = applyPatchHunks;
-    this.sandboxUnavailable = sandboxUnavailable;
-    this.clock = clock;
-    this.store = store;
-    this.modules = modules;
-    this.provision = provision;
-    this.openImpl = open;
-    this.browseImpl = browse;
-    this.identityImpl = identity;
-    this.residentSearch = residentSearch;
-    this.environments = new Map();
-    this.opening = new Map();
-    this.listeners = new Set();
-    this.digest = undefined;
+    Object.assign(this, {
+      store, modules, provision, openImpl: open, browseImpl: browse, identityImpl: identity,
+      resourcesImpl: resources, getDaemon, onRemove, applyPatchHunks, sandboxUnavailable,
+      residentSearch, clock, environments: new Map(), opening: new Map(), listeners: new Set(), digest: undefined,
+    });
   }
 
   onEvent(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
@@ -286,6 +264,31 @@ export class HostProvider {
 
   async finalizeIdentityChange(host_id, generation) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation }); }
 
+  #clearIdentityMismatchError(host_id) {
+    this.store.db.prepare(
+      "UPDATE hosts SET error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=? AND error_code='host-identity-changed'",
+    ).run(now(), host_id);
+  }
+
+  async #verifyOpenIdentity(principal, row, rawLiveId, transport, label) {
+    const valid = transport === 'daemon'
+      ? (typeof rawLiveId === 'string' && /^[a-f0-9]{64}$/.test(rawLiveId))
+      : (typeof rawLiveId === 'string' && rawLiveId.length > 0);
+    if (!valid || rawLiveId !== row.identity) {
+      this.store.audit(principal, 'host.identity', row.host_id, 'mismatch', {
+        expected: row.identity.slice(0, 12), found: String(rawLiveId ?? '').slice(0, 12), ...(transport ? { transport } : {}),
+      });
+      const nextGen = this.store.transaction(() => {
+        this.store.db.prepare('UPDATE hosts SET generation=generation+1,error_code=?,updated_at=? WHERE host_id=?')
+          .run('host-identity-changed', now(), row.host_id);
+        return this.store.db.prepare('SELECT generation FROM hosts WHERE host_id=?').get(row.host_id)?.generation ?? ((row.generation ?? 1) + 1);
+      });
+      await this.finalizeIdentityChange(row.host_id, nextGen);
+      throw new StudioError('host-identity-changed', `the machine behind ${label} is not the one that was registered; refresh the host to accept it`);
+    }
+    this.#clearIdentityMismatchError(row.host_id);
+  }
+
   async registerBootstrapped(principal, {
     name, alias, tags = [], identity, hostname, platform, arch, daemon_sha256, hostId, tokenHash,
     docker_ready = false, docker_rootless = false, managed_config_dir = null, node_path = null, node_version = null, tools = {},
@@ -384,15 +387,13 @@ export class HostProvider {
       if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
         // I4 / #37 / #53: verify live daemon identity matches pinned row.identity before opening any environment.
-        if (row.identity && daemon._verifiedIdentity !== row.identity) {
-          if (typeof daemon.info === 'function') {
+        if (row.identity) {
+          if (daemon._verifiedIdentity !== row.identity && typeof daemon.info === 'function') {
             const info = await daemon.info();
-            const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
-            if (!liveId || liveId !== row.identity) {
-              this.store.audit(principal, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: String(liveId ?? '').slice(0, 12), transport: 'daemon' });
-              throw new StudioError('host-identity-changed', `the machine behind ${row.name} does not match the registered identity; refresh the host to accept it`);
-            }
-            daemon._verifiedIdentity = liveId;
+            await this.#verifyOpenIdentity(principal, row, info?.identity, 'daemon', row.name);
+            daemon._verifiedIdentity = row.identity;
+          } else if (daemon._verifiedIdentity === row.identity && row.error_code === 'host-identity-changed') {
+            this.#clearIdentityMismatchError(host_id);
           }
         }
         const opened = openDaemonEnvironment({
@@ -416,10 +417,7 @@ export class HostProvider {
       }
       if (row.identity !== null) {
         const live = await this.identityImpl(row.alias);
-        if (live !== row.identity) {
-          this.store.audit(principal, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: String(live).slice(0, 12) });
-          throw new StudioError('host-identity-changed', `the machine behind ${row.alias} is not the one that was registered; refresh the host to accept it`);
-        }
+        await this.#verifyOpenIdentity(principal, row, live, undefined, row.alias);
       }
       const opened = await this.openImpl({
         alias: row.alias,
