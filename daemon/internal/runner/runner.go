@@ -98,9 +98,10 @@ type Supervisor struct {
 	managedDir        string
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
-	sandboxCodexSetup SandboxCodexSetupFunc
-	switchTimeout     time.Duration
-	acpInitTimeout    time.Duration
+	sandboxCodexSetup  SandboxCodexSetupFunc
+	whitelistedSecrets map[string]string
+	switchTimeout      time.Duration
+	acpInitTimeout     time.Duration
 }
 
 // NewSupervisor creates a process supervisor.
@@ -157,6 +158,9 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 		return nil, errors.New("empty command argv")
 	}
 	cmd, _, _, err := buildCommandWithRoute(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, "")
+	if err == nil {
+		applyWhitelistedSecrets(cmd, launchParams.ContainerID, s.snapshotWhitelistedSecrets())
+	}
 	return cmd, err
 }
 
@@ -236,6 +240,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		}
 		return proto.AgentRunSummary{}, cmdErr
 	}
+	applyWhitelistedSecrets(cmd, res.launchParams.ContainerID, s.snapshotWhitelistedSecrets())
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()

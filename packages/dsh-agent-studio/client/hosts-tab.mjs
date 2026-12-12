@@ -178,6 +178,10 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     const availability = hostAvailability(host);
     // #60: Any non-empty error_code surfaces alert/error guidance (even if state stayed ready on older records).
     const failed = host.state === 'failed' || Boolean(host.error_code);
+    const persistenceLabel = host.persistence_mode === 'systemd-user-linger' ? 'systemd+linger'
+      : host.persistence_mode === 'systemd-user-no-linger' ? 'systemd (no linger)'
+      : host.persistence_mode === 'systemd-system' ? 'systemd (system)'
+      : host.persistence_mode === 'nohup' ? 'nohup (volatile)' : null;
     const facts = [host.alias, host.hostname, host.platform, host.arch, host.node?.version ? `node ${host.node.version}` : null].filter(Boolean).join(' · ');
     const profile = profiles.find(item => item.profile_id === host.profile_id);
     const missing = host.profile_id ? (checks[host.profile_id]?.credentials ?? []).filter(entry => !entry.configured).length : 0;
@@ -204,6 +208,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, host.name), h(Badge, { state: availability, label: t.state[availability] ?? availability }),
         host.generation ? h('span', { className: 'as-chip as-mono', 'data-testid': 'host-generation' }, t.hostGeneration ? t.hostGeneration(host.generation) : `gen ${host.generation}`) : null,
+        persistenceLabel ? h('span', { className: 'as-chip as-mono', 'data-testid': 'host-persistence' }, persistenceLabel) : null,
         h('span', { className: 'as-sub as-grow', title: facts }, facts),
         h('div', { className: 'as-actions' },
           h(Button, { label: t.refresh, small: true, disabled: busy !== null, onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),

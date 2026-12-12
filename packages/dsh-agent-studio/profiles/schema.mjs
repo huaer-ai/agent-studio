@@ -223,6 +223,11 @@ function normalizeMcpServers(servers) {
       requireThat(typeof entry.command === 'string' && entry.command.trim().length > 0, 'invalid-profile', `mcp_servers.${name}.command required for stdio`);
       checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);
       if (entry.url !== undefined) checkPlainString(entry.url, `mcp_servers.${name}.url`, 512);
+      if (entry.credentials !== undefined) {
+        requireThat(entry.credentials !== null && typeof entry.credentials === 'object' && !Array.isArray(entry.credentials) && Object.keys(entry.credentials).length === 0,
+          'unsupported-stdio-mcp-credentials',
+          `mcp_servers.${name}: stdio MCP does not support credentials injection (Q6=B); use remote http/sse MCP via Egress Gateway or whitelisted Profile.secrets`);
+      }
     } else {
       checkHttpURL(entry.url, `mcp_servers.${name}.url`, 512);
       if (entry.command !== undefined) checkPlainString(entry.command, `mcp_servers.${name}.command`, 512);

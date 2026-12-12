@@ -304,8 +304,14 @@ export class WorkspaceTransfers {
     const entry=this.#owned(principal,id);
     this.#assertUploadLive(id,entry);
     this.timers.clear(entry.timer);
-    try {return await entry.upload.finish();}
-    finally {this.#drop(id,true);}
+    try {
+      const done=await entry.upload.finish();
+      this.#drop(id,false);
+      return done;
+    } catch(error) {
+      this.#drop(id,true);
+      throw error;
+    }
   }
   abort(principal,id) {
     const entry=this.uploads.get(id);
@@ -314,10 +320,12 @@ export class WorkspaceTransfers {
     this.#drop(id,true);
     return {aborted:true};
   }
-  /** A workspace went away or was replaced: its uploads cannot continue. */
+  /** A workspace went away or was replaced: only its uploads are aborted (#55). */
   forget(anchor,workspace) {
     this.transfers.delete(anchor);
-    for(const [id,entry] of this.uploads) if(workspace===undefined || entry.workspace===workspace) this.#drop(id,true);
+    for(const [id,entry] of this.uploads) {
+      if(entry.anchor===anchor || (workspace!==undefined && entry.workspace===workspace)) this.#drop(id,true);
+    }
   }
   dispose() {for(const id of [...this.uploads.keys()]) this.#drop(id,true);this.transfers.clear();}
 }

@@ -394,9 +394,9 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   const pid=running(state);
   if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
   const {manifest,workspaces,allWorkspaces,incompatible_profiles}=verifyBackup(from);
-  // Check ALL workspace rows (including failed/unknown/removed) so cleanup can NEVER rm outside state/anchors (#56).
+  // Check ALL workspace rows (including failed/unknown/removed) with normalized paths so cleanup can NEVER rm outside state/anchors (#56).
   const anchors_root=`${join(state,'anchors')}/`;
-  const moved=(allWorkspaces ?? workspaces).filter(anchor=>!anchor.startsWith(anchors_root));
+  const moved=(allWorkspaces ?? workspaces).filter(anchor=>typeof anchor!=='string' || !anchor.startsWith('/') || !resolve(anchor).startsWith(anchors_root));
   if(moved.length>0) fail('state-moved',`the backup was made in another place (its workspaces' anchors are not under ${anchors_root}): restore into the same state directory, or move dsh's whole home together with it`);
   mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
   const stamp=clock().toISOString().replace(/[:.]/g,'-');

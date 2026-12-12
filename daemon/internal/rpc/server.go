@@ -299,11 +299,13 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			if errors.Is(err, syncer.ErrRevocationIncomplete) {
 				pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
 				s.Gateway.UpdatePolicy(pol)
+				s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
 			}
 			return nil, internalErr(err)
 		}
 		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
 		s.Gateway.UpdatePolicy(pol)
+		s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
 		return proto.ProfileSyncResult{
 			Digest:           p.Digest,
 			ManagedDir:       s.Syncer.ManagedDir(),

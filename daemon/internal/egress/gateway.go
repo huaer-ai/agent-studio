@@ -84,7 +84,7 @@ func (g *Gateway) Start() error {
 	dirMode := os.FileMode(0o700)
 	sockMode := os.FileMode(0o600)
 	if os.Geteuid() == 0 {
-		// Root-owned daemon drops rootful containers to 10001:<egid>; allow group traversal/connect.
+		// Root-owned daemon runs rootful containers as unprivileged uid/gid (never GID 0, #58) with studio GID 10001.
 		dirMode = 0o750
 		sockMode = 0o660
 	}
@@ -95,6 +95,9 @@ func (g *Gateway) Start() error {
 	if err := os.Chmod(sockDir, dirMode); err != nil {
 		return err
 	}
+	if os.Geteuid() == 0 {
+		_ = os.Chown(sockDir, 0, 10001)
+	}
 	_ = os.Remove(g.socketPath)
 	ln, err := net.Listen("unix", g.socketPath)
 	if err != nil {
@@ -103,6 +106,9 @@ func (g *Gateway) Start() error {
 	if err := os.Chmod(g.socketPath, sockMode); err != nil {
 		_ = ln.Close()
 		return err
+	}
+	if os.Geteuid() == 0 {
+		_ = os.Chown(g.socketPath, 0, 10001)
 	}
 	g.mu.Lock()
 	g.listener = ln

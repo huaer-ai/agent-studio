@@ -10,6 +10,11 @@ import { WorkspaceProvider } from './workspace-provider.mjs';
 import { DaemonDeployer, binaryDigest } from '../hosts/daemon-deployer.mjs';
 import { DaemonHub } from '../hosts/daemon-hub.mjs';
 import { BootstrapService } from '../hosts/bootstrap-service.mjs';
+import { WorkspaceTransfers } from '../transfer/file-transfer.mjs';
+import { normalizeContent } from '../profiles/schema.mjs';
+import { hostView } from './host-view.mjs';
+import { createHostsTab } from '../client/hosts-tab.mjs';
+import { dictionary } from '../client/i18n.mjs';
 
 function makeTempStore(t) {
   const dir = mkdtempSync(join(tmpdir(), 'as-rev3-'));
@@ -182,5 +187,82 @@ describe('PR #73 Review Round-3 Fixes (#53 SSH identity suspension & HostProvide
     assert.equal(bootstrap.tokens.size, 0, 'bootstrap rollback must revoke remaining pending bootstrap tokens for rb-box');
     const rbRow = store.db.prepare('SELECT state FROM hosts WHERE host_id=?').get(issuedHostId);
     assert.equal(rbRow.state, HostState.removed);
+  });
+
+  it('#55/#59/#71: WorkspaceTransfers.forget isolates by anchor, stdio MCP credentials fail closed, and host persistence_mode renders', async () => {
+    // 1. #55: WorkspaceTransfers.forget(anchorA) must abort ONLY workspace A uploads and preserve workspace B!
+    const aborted = [];
+    const fakeEntry = (anchor, tag) => ({
+      key: `k-${tag}`,
+      root: `/srv/${tag}`,
+      generation: 1,
+      fs: {},
+      subprocess: {},
+      daemon: {
+        closed: false,
+        fsUploadBegin: async () => ({ upload_id: `u-${tag}` }),
+        fsUploadAbort: async id => { aborted.push(id); },
+      },
+    });
+    const servingMap = new Map([['/anchors/a', fakeEntry('/anchors/a', 'a')], ['/anchors/b', fakeEntry('/anchors/b', 'b')]]);
+    const transfers = new WorkspaceTransfers({ serving: anchor => servingMap.get(anchor) });
+    const upA = await transfers.begin('owner', 'ws-a', '/anchors/a', { path: '', name: 'a.txt', size: 4, overwrite: true });
+    const upB = await transfers.begin('owner', 'ws-b', '/anchors/b', { path: '', name: 'b.txt', size: 4, overwrite: true });
+    transfers.forget('/anchors/a');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(aborted, ['u-a']);
+    assert.equal(transfers.uploads.has(upA.upload_id), false);
+    assert.equal(transfers.uploads.has(upB.upload_id), true, 'unrelated workspace B upload must NOT be aborted by forget(anchorA)');
+    transfers.dispose();
+
+    // 2. #59: stdio MCP with credentials fails closed (Q6=B) instead of silently dropping credentials.
+    assert.throws(
+      () => normalizeContent({
+        mcp_servers: {
+          local_tool: { transport: 'stdio', command: 'npx', args: ['-y', 'tool'], credentials: { API_KEY: 'AGENT_STUDIO_MCP_STDIO' } },
+        },
+      }),
+      err => err.code === 'unsupported-stdio-mcp-credentials',
+    );
+    assert.ok(normalizeContent({
+      mcp_servers: { local_tool: { transport: 'stdio', command: 'npx', args: ['-y', 'tool'] } },
+    }).mcp_servers.local_tool);
+
+    // 3. #71: hostView projects persistence_mode and HostRow displays it cleanly.
+    const view = hostView({
+      host_id: 'h1', name: 'box-p', transport: 'ssh', alias: 'box-p', tags_json: '[]', state: 'ready',
+      generation: 1, identity: 'a'.repeat(64), hostname: 'box-p', platform: 'linux', arch: 'linux/amd64',
+      daemon_sha256: null, docker_ready: 1, managed_config_dir: '/m', helper_version: null, helper_path: null,
+      helper_sha256: null, node_path: null, node_version: null,
+      tools_json: JSON.stringify({ reverse_ws: true, persistence_mode: 'systemd-user-linger' }),
+      error_code: null, created_at: now(), updated_at: now(),
+    });
+    assert.equal(view.persistence_mode, 'systemd-user-linger');
+    assert.equal(view.tools.persistence_mode, undefined);
+
+    const fakeReact = {
+      Fragment: Symbol('Fragment'),
+      createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity).filter(Boolean) }),
+      useState: init => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useRef: v => ({ current: v }),
+    };
+    const HostsTab = createHostsTab({
+      React: fakeReact, call: async () => ({}),
+      Badge: () => null, Button: () => null, Field: () => null, TextInput: () => null, Empty: () => null, SectionHead: () => null, Menu: () => null,
+      parseTags: () => [], hostNameValid: () => true, aliasValid: () => true,
+    });
+    let persistenceChip = null;
+    const walk = node => {
+      if (!node || typeof node !== 'object') return;
+      if (typeof node.type === 'function') return walk(node.type({ ...node.props, children: node.children }));
+      if (node.props?.['data-testid'] === 'host-persistence') persistenceChip = node.children.join('');
+      for (const c of node.children ?? []) walk(c);
+    };
+    walk(HostsTab({
+      t: dictionary(), profiles: [], checks: {}, run: async () => {}, busy: null, load: async () => {}, go: () => {}, openHere: () => {},
+      data: { loaded: true, hosts: [view], workspaces: [], profiles: [], checks: {} },
+    }));
+    assert.equal(persistenceChip, 'systemd+linger');
   });
 });

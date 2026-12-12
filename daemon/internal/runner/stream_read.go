@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,6 +103,103 @@ func isProtectedBareHostManagedKey(key string) bool {
 	default:
 		return false
 	}
+}
+
+// SetWhitelistedSecrets replaces the in-memory map of non-HTTP business secrets declared in Profile.secrets (Q9=A, #59).
+func (s *Supervisor) SetWhitelistedSecrets(secrets map[string]string) {
+	if s == nil {
+		return
+	}
+	cp := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		if k != "" && v != "" {
+			cp[k] = v
+		}
+	}
+	s.mu.Lock()
+	s.whitelistedSecrets = cp
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) snapshotWhitelistedSecrets() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.whitelistedSecrets) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(s.whitelistedSecrets))
+	for k, v := range s.whitelistedSecrets {
+		cp[k] = v
+	}
+	return cp
+}
+
+// applyWhitelistedSecrets injects Profile.secrets strictly in process RAM without touching disk or
+// exposing secret values in `docker exec` argv (using `-e KEY` so Docker CLI reads from cmd.Env, Q9=A, #59).
+func applyWhitelistedSecrets(cmd *exec.Cmd, containerID string, secrets map[string]string) {
+	if cmd == nil || len(secrets) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(secrets))
+	for k, v := range secrets {
+		if k == "" || v == "" || isProtectedContainerEnv(k) || isProtectedBareHostManagedKey(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	if containerID != "" {
+		insertAt := -1
+		for i := 1; i < len(cmd.Args); i++ {
+			switch cmd.Args[i] {
+			case "-H", "-w", "-e", "-u", "--user", "--workdir", "--env":
+				i++
+			default:
+				if cmd.Args[i] == containerID {
+					insertAt = i
+				}
+			}
+			if insertAt > 0 {
+				break
+			}
+		}
+		if insertAt > 0 {
+			extra := make([]string, 0, len(keys)*2)
+			for _, k := range keys {
+				extra = append(extra, "-e", k)
+			}
+			args := make([]string, 0, len(cmd.Args)+len(extra))
+			args = append(args, cmd.Args[:insertAt]...)
+			args = append(args, extra...)
+			args = append(args, cmd.Args[insertAt:]...)
+			cmd.Args = args
+		}
+	}
+	base := cmd.Env
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	override := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		override[k] = struct{}{}
+	}
+	env := make([]string, 0, len(base)+len(keys))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, drop := override[k]; !drop {
+			env = append(env, kv)
+		}
+	}
+	for _, k := range keys {
+		env = append(env, k+"="+secrets[k])
+	}
+	cmd.Env = env
 }
 
 func containerPGIDFile(runID string) string {

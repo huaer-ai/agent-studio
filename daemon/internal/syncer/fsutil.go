@@ -205,3 +205,37 @@ func copyRegularFile(src, dst string, mode os.FileMode) error {
 	}
 	return nil
 }
+
+// mirrorFileInPlace copies src into dst without changing dst's inode (O_TRUNC), so running Docker
+// containers bind-mounted read-only to dst immediately observe hot profile.sync updates (#58).
+func mirrorFileInPlace(src, dst string, mode os.FileMode) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(data)
+	cErr := f.Chmod(mode)
+	clErr := f.Close()
+	return errors.Join(wErr, cErr, clErr)
+}
+
+// chownTreeGroup sets group ownership on root and its entries without following symlinks when running as root (#58).
+func chownTreeGroup(root string, gid int) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	_ = filepath.WalkDir(root, func(path string, _ fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		_ = os.Lchown(path, -1, gid)
+		return nil
+	})
+}

@@ -441,6 +441,10 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 	}
 	committed = true
 	cleanupSwappedBackups(swapped)
+	// Mirror committed Codex config in-place into .live-config.toml (preserving inode for container RO bind mounts, #58)
+	// and align managed tree group ownership to unprivileged studio GID 10001 when running as root.
+	_ = mirrorFileInPlace(filepath.Join(s.managedDir, "backends", "codex", "config.toml"), filepath.Join(s.managedDir, "backends", "codex", ".live-config.toml"), 0o640)
+	chownTreeGroup(s.managedDir, 10001)
 
 	out := SyncOutcome{
 		PluginsSynced:    len(manifest.Plugins),

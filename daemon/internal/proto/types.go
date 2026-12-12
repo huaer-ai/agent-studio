@@ -162,6 +162,11 @@ type MCPServerSpec struct {
 	Backends    []string          `json:"backends,omitempty"`
 }
 
+// ProfileSandboxSpec carries the subset of Profile.sandbox_spec relevant to profile.sync (e.g. credential ref exclusion).
+type ProfileSandboxSpec struct {
+	RegistryCredentialRef string `json:"registry_credential_ref,omitempty"`
+}
+
 // ProfileContent is the declarative Profile payload pushed by profile.sync.
 type ProfileContent struct {
 	Backends    map[string]json.RawMessage `json:"backends,omitempty"`
@@ -173,6 +178,7 @@ type ProfileContent struct {
 	Skills      []string                   `json:"skills,omitempty"`
 	MCPServers  map[string]MCPServerSpec   `json:"mcp_servers,omitempty"`
 	Plugins     []PluginSpec               `json:"plugins,omitempty"`
+	SandboxSpec *ProfileSandboxSpec        `json:"sandbox_spec,omitempty"`
 }
 
 // ProfileSyncParams is the request of profile.sync.

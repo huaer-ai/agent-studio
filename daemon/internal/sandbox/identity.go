@@ -15,6 +15,8 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+const UnprivilegedStudioGID = 10001
+
 var containerUserRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
 
 // bindIdentity chooses the container process identity and daemon-owned mount modes without
@@ -92,6 +94,9 @@ func writeContainerIdentityFiles(identityDir string, uid, gid int) error {
 		group.WriteString("root:x:0:\n")
 		if gid != 0 {
 			fmt.Fprintf(&group, "agent:x:%d:\n", gid)
+		}
+		if gid != UnprivilegedStudioGID {
+			fmt.Fprintf(&group, "studio:x:%d:agent\n", UnprivilegedStudioGID)
 		}
 		if gid != 65534 {
 			group.WriteString("nogroup:x:65534:\n")
