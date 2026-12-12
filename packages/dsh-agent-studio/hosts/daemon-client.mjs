@@ -139,7 +139,14 @@ export class DaemonClient {
   info(opts) { return this.call('daemon.info', undefined, opts); }
   syncProfile(params, opts) { return this.call('profile.sync', params, opts); }
   egressStatus(opts) { return this.call('egress.status', undefined, opts); }
-  createSandbox(params, opts) { return this.call('sandbox.create', params, opts); }
+  createSandbox(params, opts) {
+    return this.call('sandbox.create', params, opts).catch(err => {
+      if (err?.code === 'daemon-rpc-error' && /\bunsafe-sandbox-root\b/.test(err.message)) {
+        throw new StudioError('unsafe-sandbox-root', err.message);
+      }
+      throw err;
+    });
+  }
   inspectSandbox(container_id, opts) { return this.call('sandbox.inspect', { container_id }, opts); }
   startSandbox(container_id, opts) { return this.call('sandbox.start', { container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
