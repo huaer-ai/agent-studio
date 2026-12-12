@@ -62,27 +62,15 @@ export class DaemonClient {
     });
   }
 
-  /** Wrap a spawned child process (e.g. `ssh <alias> agent-studio-daemon`) speaking NDJSON on stdio. */
   static fromStdio(child) {
-    return new DaemonClient({
-      input: child.stdout,
-      output: child.stdin,
-      close: () => {
-        try { child.stdin.end(); } catch (err) { console.warn('daemon stdio end ignored:', err?.message ?? err); }
-      },
-    });
+    return new DaemonClient({ input: child.stdout, output: child.stdin, close: () => {
+      try { child.stdin.end(); } catch (err) { console.warn('daemon stdio end ignored:', err?.message ?? err); }
+    } });
   }
-
   /** Wrap a Reverse WebSocket frame transport speaking one JSON-RPC line per text message. */
-  static fromTransport({ sendLine, onLine, onClose, close }) {
-    return new DaemonClient({ sendLine, onLine, onClose, close });
-  }
+  static fromTransport({ sendLine, onLine, onClose, close }) { return new DaemonClient({ sendLine, onLine, onClose, close }); }
 
-  onEvent(listener) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
-  }
-
+  onEvent(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   onNotification(method, listener) {
     let set = this.notificationListeners.get(method);
     if (!set) { set = new Set(); this.notificationListeners.set(method, set); }
@@ -166,6 +154,7 @@ export class DaemonClient {
   // ---- Zero-Node Data Plane RPCs (FS, Browse, Resources, Exec)
   fsWorkspaceRead(params, opts) { return this.call('fs.workspaceRead', params, opts); }
   fsWorkspaceList(params, opts) { return this.call('fs.workspaceList', params, opts); }
+  fsWorkspaceWrite(params, opts) { return this.call('fs.workspaceWrite', params, opts); }
   fsResolve(path, cwd, opts) { return this.call('fs.resolve', withRoot({ path, cwd }, opts), opts); }
   fsStat(target, opts) { return this.call('fs.stat', withRoot({ target }, opts), opts); }
   fsLstat(path, cwd, opts) { return this.call('fs.lstat', withRoot({ path, cwd }, opts), opts); }
@@ -456,12 +445,9 @@ export class DaemonClient {
   }
 
   #notifyClose(reason) {
-    for (const listener of this.closeListeners) {
-      try { listener(reason); } catch (err) { console.warn('daemon close listener error', err); }
-    }
+    for (const listener of this.closeListeners) { try { listener(reason); } catch (err) { console.warn('daemon close listener error', err); } }
     this.closeListeners.clear();
   }
-
   #rejectAll(reason) {
     for (const [, entry] of this.pending) {
       entry.cleanup();

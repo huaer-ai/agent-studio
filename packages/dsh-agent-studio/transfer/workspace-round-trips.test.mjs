@@ -20,6 +20,7 @@ function answer({ method, params }) {
     case 'fs.workspaceList': return { result: { entries: params.path === ''
       ? [{ name: 'sub', type: 'directory' }] : [{ name: 'doc.txt', ...info }], truncated: false } };
     case 'fs.workspaceRead': return { result: { info, data_b64 } };
+    case 'fs.workspaceWrite': return { result: { ...info, size: Buffer.from(params.data_b64, 'base64').length, version: 'file-v2', mtimeMs: 250 } };
     case 'fs.search': return { result: { matches: [path], dirs: [], truncated: false } };
     default: throw new Error(`unexpected RPC: ${method}`);
   }
@@ -47,13 +48,14 @@ function bind(t, respond = answer, kind = 'host') {
   t.after(async () => { router.unbindWorkspace(anchor); await environment.close(); daemon.close(); });
   return {
     invoke: (method, payload) => HANDLERS[method]({ files: transfers.for(anchor), session: { anchor, cwd: anchor, workspace }, payload }),
+    operate: (op, opts) => transfers.for(anchor).operate(op, opts),
     sent: () => frames.splice(0),
   };
 }
 
 for (const kind of ['host', 'sandbox']) {
-  test(`#31: ${kind} root, child, small read and filename search each use one frame`, async t => {
-    const { invoke, sent } = bind(t, answer, kind);
+  test(`#31: ${kind} root, child, small read, filename search and write each use one frame`, async t => {
+    const { invoke, operate, sent } = bind(t, answer, kind);
     const strictRoot = kind === 'sandbox';
     for (const [requested, relative, name, isDir] of [['.', '', 'sub', true], ['sub', 'sub', 'doc.txt', false]]) {
       const { entries } = await invoke('fs.tree', { path: requested });
@@ -69,22 +71,34 @@ for (const kind of ['host', 'sandbox']) {
     ]);
     assert.deepEqual((await invoke('fs.search', { query: 'doc.txt' })).matches, [`${root}/${path}`]);
     assert.deepEqual(sent().map(frame => frame.method), ['fs.search']);
+    const wr = await operate({ op: 'write', path, maxBytes: 8 << 20, expectedMtimeMs: info.mtimeMs, expectedVersion: info.version }, { input: 'updated\n' });
+    assert.equal(wr.version, 'file-v2');
+    assert.deepEqual(sent().map(frame => frame.method), ['fs.workspaceWrite']);
   });
 }
 
-test('#31: only method-not-found selects legacy reads, once per method and client', async t => {
-  const { invoke, sent } = bind(t, frame => {
+test('#31: only method-not-found selects legacy reads/writes, once per method and client', async t => {
+  const { invoke, operate, sent } = bind(t, frame => {
     switch (frame.method) {
-      case 'fs.workspaceRead': return unknownMethod;
+      case 'fs.workspaceRead':
+      case 'fs.workspaceWrite':
+        return unknownMethod;
       case 'fs.resolve': return { result: { targetKey: posix.resolve(frame.params.cwd, frame.params.path) } };
       case 'fs.stat': return { result: { info } };
       case 'fs.readBytes': return { result: { data_b64 } };
+      case 'fs.readRange': return { result: { data_b64 } };
+      case 'fs.writeBytes': return { result: { ...info, version: 'legacy-v2', mtimeMs: 260 } };
       default: return answer(frame);
     }
   });
   const legacy = ['fs.resolve', 'fs.resolve', 'fs.stat', 'fs.readBytes'];
   for (const expected of [['fs.workspaceRead', ...legacy], legacy]) {
     assert.equal((await invoke('fs.read', { path })).content, content);
+    assert.deepEqual(sent().map(f => f.method), expected);
+  }
+  const legacyWrite = ['fs.resolve', 'fs.resolve', 'fs.stat', 'fs.readRange', 'fs.writeBytes'];
+  for (const expected of [['fs.workspaceWrite', ...legacyWrite], legacyWrite]) {
+    assert.equal((await operate({ op: 'write', path, expectedVersion: info.version }, { input: 'hello\n' })).version, 'legacy-v2');
     assert.deepEqual(sent().map(f => f.method), expected);
   }
   await invoke('fs.tree', { path: '.' });
