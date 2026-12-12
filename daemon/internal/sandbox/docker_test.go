@@ -124,8 +124,15 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
 		}
 	}
-	if target, err := os.Readlink(filepath.Join(res.AgentStateDir, ".codex", "config.toml")); err != nil || target != "/etc/agent-studio/managed/backends/codex/config.toml" {
-		t.Fatalf("expected writable .codex/config.toml symlink to managed projection, got %q (%v)", target, err)
+	codexMount := filepath.Join(res.AgentStateDir, ".codex", "config.toml")
+	if st, err := os.Lstat(codexMount); err != nil || !st.Mode().IsRegular() {
+		t.Fatalf("expected regular-file RO bind-mount target at .codex/config.toml (no symlink for runc to follow), got %v (%v)", st, err)
+	}
+	if !strings.Contains(joined, filepath.Join(dir, "managed", "backends", "codex", ".live-config.toml")+":/var/lib/agent-studio/state/.codex/config.toml:ro") {
+		t.Fatalf("expected read-only .live-config.toml bind-mount on .codex/config.toml, got: %s", joined)
+	}
+	if err := mgr.EnsureCodexConfig(context.Background(), "ws-1"); err != nil {
+		t.Fatalf("EnsureCodexConfig on newly created RO-mounted sandbox failed: %v", err)
 	}
 	if !slices.Contains(runCall, "no-new-privileges:true") || !slices.Contains(runCall, "ALL") {
 		t.Fatalf("expected hardened container flags, got: %v", runCall)

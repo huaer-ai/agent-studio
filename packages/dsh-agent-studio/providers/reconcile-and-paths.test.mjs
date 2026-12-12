@@ -143,9 +143,9 @@ describe('Workspace reconcile healthy preservation, host filter & external conta
       fx.addHost('host-1', ['/srv/h1-healthy', '/srv/h1-pending', '/srv/h1-doomed']);
       fx.addHost('host-2', ['/srv/h2-healthy', '/srv/h2-pending']);
 
-      const h1Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-healthy', name: 'h1-ok', kind: EnvironmentKind.sandbox });
-      const h1Doomed = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-doomed', name: 'h1-doomed', kind: EnvironmentKind.sandbox });
-      const h2Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-2', root: '/srv/h2-healthy', name: 'h2-ok', kind: EnvironmentKind.sandbox });
+      const h1Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-healthy', name: 'h1-ok', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
+      const h1Doomed = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/h1-doomed', name: 'h1-doomed', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
+      const h2Healthy = await fx.workspaces.create(fx.store.principal, { host_id: 'host-2', root: '/srv/h2-healthy', name: 'h2-ok', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
       assert.equal(h1Healthy.connection.state, ChannelState.connected);
       assert.equal(h1Doomed.connection.state, ChannelState.connected);
       assert.equal(h2Healthy.connection.state, ChannelState.connected);
@@ -209,8 +209,8 @@ describe('Workspace reconcile healthy preservation, host filter & external conta
     const fx = makeReconcileFixture();
     try {
       fx.addHost('host-1', ['/srv/transient', '/srv/stopped']);
-      const wsTransient = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/transient', name: 'trans', kind: EnvironmentKind.sandbox });
-      const wsStopped = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/stopped', name: 'stopd', kind: EnvironmentKind.sandbox });
+      const wsTransient = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/transient', name: 'trans', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
+      const wsStopped = await fx.workspaces.create(fx.store.principal, { host_id: 'host-1', root: '/srv/stopped', name: 'stopd', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
       assert.equal(wsTransient.generation, 1);
       assert.equal(wsStopped.generation, 1);
 
@@ -313,7 +313,7 @@ describe('Sandbox path namespace boundary under /workspace/project vs /home/user
         ['ws-under-workspace', '/workspace/project', 'WS'],
         ['ws-under-home', '/home/user/project', 'HOME'],
       ]) {
-        const ws = await fx.workspaces.create(fx.store.principal, { host_id: 'host-ws', root: rootPath, name, kind: EnvironmentKind.sandbox });
+        const ws = await fx.workspaces.create(fx.store.principal, { host_id: 'host-ws', root: rootPath, name, kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' });
         assert.equal(ws.connection.state, ChannelState.connected, `create failed for ${rootPath}`);
         const reconnected = await fx.workspaces.reconnect(fx.store.principal, ws.workspace_id);
         assert.equal(reconnected.connection.state, ChannelState.connected, `reconnect failed for ${rootPath}`);

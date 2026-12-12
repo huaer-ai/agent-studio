@@ -9,8 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -32,30 +32,82 @@ type StartParams struct {
 // Event is pushed as an `exec.event` JSON-RPC notification.
 type Event struct {
 	ID       string  `json:"id"`
+	Seq      uint64  `json:"seq,omitempty"`
 	Kind     string  `json:"kind"` // stdout | stderr | exit
 	DataB64  string  `json:"data_b64,omitempty"`
 	ExitCode *int    `json:"exit_code,omitempty"`
 	Signal   *string `json:"signal,omitempty"`
 }
 
-type procEntry struct {
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	ptyMaster   *os.File
-	inContainer bool
-	exited      bool
+// PTYAttachResult is returned by exec.attach when re-subscribing to a surviving or recently exited PTY (#57.3).
+type PTYAttachResult struct {
+	ID        string  `json:"id"`
+	Alive     bool    `json:"alive"`
+	PID       int     `json:"pid,omitempty"`
+	LastSeq   uint64  `json:"last_seq"`
+	Truncated bool    `json:"truncated"`
+	Events    []Event `json:"events"`
 }
 
-// Manager tracks active short-lived host data-plane processes (Git, rg, tools).
+// PTYSessionSummary describes one active or recently exited PTY session.
+type PTYSessionSummary struct {
+	ID      string `json:"id"`
+	Alive   bool   `json:"alive"`
+	PID     int    `json:"pid,omitempty"`
+	LastSeq uint64 `json:"last_seq"`
+}
+
+type stdinMsg struct {
+	data []byte
+	eof  bool
+}
+
+type procEntry struct {
+	mu                sync.Mutex // protects ptyMaster ioctls & close only (never held during stdin writes)
+	id                string
+	cmd               *exec.Cmd
+	pid               int
+	ptyMaster         *os.File
+	inContainer       bool
+	containerID       string
+	dockerHost        string
+	containerPGIDFile string
+
+	stdinAllowed bool
+	isPTY        bool
+	stdinQ       *stdinQueue
+
+	starting    bool // protected by Manager.mu
+	killPending bool // protected by Manager.mu (B2: kill arrived while exec.start was spawning)
+	killGraceMs int  // protected by Manager.mu
+
+	exited atomic.Bool
+	reaped atomic.Bool
+
+	ptySubMu      sync.Mutex
+	ptySubs       map[uint64]func(Event)
+	ptyNextSub    uint64
+	ptyRing       []Event
+	ptyRingBytes  int
+	ptyNextSeq    uint64
+	ptyTruncated  bool
+	ptyFinishedAt time.Time
+}
+
+// Manager tracks active short-lived host data-plane processes (Git, rg, tools) and persistent PTYs.
 type Manager struct {
-	mu         sync.Mutex
-	procs      map[string]*procEntry
-	dockerHost func(context.Context) (string, error)
+	mu              sync.Mutex
+	procs           map[string]*procEntry
+	ptyArchive      map[string]*procEntry
+	ptyArchiveOrder []string
+	dockerHost      func(context.Context) (string, error)
 }
 
 func NewManager() *Manager {
-	return &Manager{procs: make(map[string]*procEntry)}
+	return &Manager{
+		procs:      make(map[string]*procEntry),
+		ptyArchive: make(map[string]*procEntry),
+	}
 }
 
 // WithDockerHost pins `docker exec` to the same Docker engine endpoint resolved by sandbox.Manager.
@@ -64,65 +116,26 @@ func (m *Manager) WithDockerHost(fn func(context.Context) (string, error)) *Mana
 	return m
 }
 
-// Which resolves an executable on the host PATH (or explicit override PATH in env).
-func Which(command string, env map[string]*string) (string, error) {
-	if strings.Contains(command, "/") {
-		if fi, err := os.Stat(command); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return command, nil
-		}
-		return "", os.ErrNotExist
-	}
-	if env != nil {
-		if p, ok := env["PATH"]; ok && p != nil {
-			for _, dir := range strings.Split(*p, ":") {
-				if dir == "" {
-					continue
-				}
-				cand := dir + "/" + command
-				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-					return cand, nil
-				}
-			}
-			return "", os.ErrNotExist
-		}
-	}
-	return exec.LookPath(command)
-}
-
-func buildEnv(overrides map[string]*string) []string {
-	merged := make(map[string]string)
-	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
-			merged[k] = v
-		}
-	}
-	for k, v := range overrides {
-		if v == nil {
-			delete(merged, k)
-		} else {
-			merged[k] = *v
-		}
-	}
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
 // BuildCommand builds the exec.Cmd for a host or sandbox container process (exported for cross-package engine tests).
 func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
+	cmd, _, err := m.buildCommandInternal(p, "")
+	return cmd, err
+}
+
+func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cmd, string, error) {
 	if p.ID == "" || len(p.Argv) == 0 {
-		return nil, errors.New("id and argv are required")
+		return nil, "", errors.New("id and argv are required")
 	}
 	if p.ContainerID != "" {
-		args := make([]string, 0, 8+len(p.Argv))
+		args := make([]string, 0, 12+len(p.Argv))
+		resolvedHost := ""
 		if m.dockerHost != nil {
 			host, err := m.dockerHost(context.Background())
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if host != "" {
+				resolvedHost = host
 				args = append(args, "-H", host)
 			}
 		}
@@ -139,8 +152,12 @@ func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
 			}
 		}
 		args = append(args, p.ContainerID)
-		args = append(args, p.Argv...)
-		return exec.Command("docker", args...), nil
+		if pgidFile != "" && !p.PTY {
+			args = append(args, wrapExecContainerPGID(pgidFile, p.Argv)...)
+		} else {
+			args = append(args, p.Argv...)
+		}
+		return exec.Command("docker", args...), resolvedHost, nil
 	}
 	cmd := exec.Command(p.Argv[0], p.Argv[1:]...)
 	if p.Cwd != "" {
@@ -149,56 +166,150 @@ func (m *Manager) BuildCommand(p StartParams) (*exec.Cmd, error) {
 	if p.Env != nil {
 		cmd.Env = buildEnv(p.Env)
 	}
-	return cmd, nil
+	return cmd, "", nil
+}
+
+func (e *procEntry) startStdinWriter(w io.WriteCloser, closeOnEOF bool) {
+	if e.stdinQ != nil {
+		e.stdinQ.startWriter(w, closeOnEOF)
+	}
+}
+
+func (e *procEntry) closeStdinQueue() {
+	if e.stdinQ != nil {
+		e.stdinQ.close()
+	}
+}
+
+func (e *procEntry) enqueueStdin(data []byte, eof bool) error {
+	if !e.stdinAllowed || e.stdinQ == nil {
+		return errors.New("stdin not piped")
+	}
+	return e.stdinQ.enqueue(data, eof)
 }
 
 // Start spawns a process (pipe or real Linux PTY when p.PTY=true) and streams stdout/stderr/exit notifications via emit.
 func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
-	cmd, err := m.BuildCommand(p)
+	pid, _, err := m.StartWithUnsub(p, emit)
+	return pid, err
+}
+
+// StartWithUnsub spawns a process and returns an optional unsubscribe hook for persistent PTY streams (#57.3).
+func (m *Manager) StartWithUnsub(p StartParams, emit func(Event)) (int, func(), error) {
+	res, err := m.ReserveStart(p)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
+	}
+	return m.RunReserved(res, emit)
+}
+
+// RunReserved completes slow exec setup and launches a process previously claimed via ReserveStart (B1, B2).
+func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, func(), error) {
+	p := res.params
+	entry := res.entry
+	releaseEntry := func() {
+		entry.closeStdinQueue()
+		m.mu.Lock()
+		if m.procs[p.ID] == entry {
+			delete(m.procs, p.ID)
+		}
+		m.mu.Unlock()
+	}
+
+	m.mu.Lock()
+	killedEarly := entry.killPending
+	m.mu.Unlock()
+	if killedEarly {
+		releaseEntry()
+		entry.exited.Store(true)
+		entry.reaped.Store(true)
+		sig := "SIGTERM"
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
+		}
+		return 0, nil, errors.New("exec-killed-before-start")
+	}
+
+	pgidFile := ""
+	if p.ContainerID != "" && !p.PTY {
+		pgidFile = execContainerPGIDFile(p.ID)
+	}
+	cmd, resolvedHost, err := m.buildCommandInternal(p, pgidFile)
+	if err != nil {
+		releaseEntry()
+		return 0, nil, err
 	}
 	if p.PTY {
-		return m.startPTY(cmd, p, emit)
+		return m.startPTY(cmd, p, entry, resolvedHost, emit)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, err
+		releaseEntry()
+		return 0, nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return 0, err
+		_ = stdout.Close()
+		releaseEntry()
+		return 0, nil, err
 	}
 	var stdin io.WriteCloser
 	if p.StdinPipe || p.StdinData != "" {
 		stdin, err = cmd.StdinPipe()
 		if err != nil {
-			return 0, err
+			_ = stdout.Close()
+			_ = stderr.Close()
+			releaseEntry()
+			return 0, nil, err
 		}
 	}
-	if err := cmd.Start(); err != nil {
-		return 0, err
-	}
-	entry := &procEntry{cmd: cmd, stdin: stdin}
+
+	// Re-check killPending right before fork/exec so a kill that arrived during buildCommandInternal prevents spawning.
 	m.mu.Lock()
-	m.procs[p.ID] = entry
+	killedEarly = entry.killPending
+	m.mu.Unlock()
+	if killedEarly {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		releaseEntry()
+		entry.exited.Store(true)
+		entry.reaped.Store(true)
+		sig := "SIGTERM"
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", Signal: &sig})
+		}
+		return 0, nil, errors.New("exec-killed-before-start")
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		releaseEntry()
+		return 0, nil, err
+	}
+
+	m.mu.Lock()
+	entry.cmd = cmd
+	entry.pid = cmd.Process.Pid
+	entry.inContainer = p.ContainerID != ""
+	entry.containerID = p.ContainerID
+	entry.dockerHost = resolvedHost
+	entry.containerPGIDFile = pgidFile
+	entry.starting = false
+	killNow := entry.killPending
+	graceMs := entry.killGraceMs
 	m.mu.Unlock()
 
-	if p.StdinData != "" && stdin != nil {
-		go func() {
-			entry.mu.Lock()
-			defer entry.mu.Unlock()
-			if entry.stdin == nil {
-				return
-			}
-			_, _ = io.WriteString(entry.stdin, p.StdinData)
-			if !p.StdinPipe {
-				_ = entry.stdin.Close()
-				entry.stdin = nil
-			}
-		}()
+	if stdin != nil {
+		entry.startStdinWriter(stdin, true)
 	}
 
 	go func() {
@@ -209,7 +320,7 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 			buf := make([]byte, 32*1024)
 			for {
 				n, rerr := r.Read(buf)
-				if n > 0 {
+				if n > 0 && emit != nil {
 					emit(Event{ID: p.ID, Kind: kind, DataB64: base64.StdEncoding.EncodeToString(buf[:n])})
 				}
 				if rerr != nil {
@@ -221,38 +332,30 @@ func (m *Manager) Start(p StartParams, emit func(Event)) (int, error) {
 		go pump("stderr", stderr)
 		wg.Wait()
 		werr := cmd.Wait()
-		code := 0
-		var sigStr *string
-		if werr != nil {
-			var ee *exec.ExitError
-			if errors.As(werr, &ee) {
-				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-					s := ws.Signal().String()
-					sigStr = &s
-					code = -1
-				} else {
-					code = ee.ExitCode()
-				}
-			} else {
-				code = -1
-			}
-		}
-		entry.mu.Lock()
-		entry.exited = true
-		entry.mu.Unlock()
+		entry.reaped.Store(true)
+		entry.exited.Store(true)
+		entry.closeStdinQueue()
+		code, sigStr := waitResult(werr)
 		m.mu.Lock()
-		delete(m.procs, p.ID)
+		if m.procs[p.ID] == entry {
+			delete(m.procs, p.ID)
+		}
 		m.mu.Unlock()
 		var exitPtr *int
 		if sigStr == nil {
 			exitPtr = &code
 		}
-		emit(Event{ID: p.ID, Kind: "exit", ExitCode: exitPtr, Signal: sigStr})
+		if emit != nil {
+			emit(Event{ID: p.ID, Kind: "exit", ExitCode: exitPtr, Signal: sigStr})
+		}
 	}()
-	return cmd.Process.Pid, nil
+	if killNow {
+		m.killEntry(entry, graceMs)
+	}
+	return entry.pid, nil, nil
 }
 
-// WriteStdin delivers base64 bytes (and optional EOF) to a running exec process.
+// WriteStdin delivers base64 bytes (and optional EOF) non-blockingly in FIFO order via per-process writer queue (#65, B1).
 func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
 	m.mu.Lock()
 	entry := m.procs[id]
@@ -260,48 +363,63 @@ func (m *Manager) WriteStdin(id, dataB64 string, eof bool) error {
 	if entry == nil {
 		return errors.New("process not found")
 	}
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if entry.stdin == nil {
-		return errors.New("stdin not piped")
-	}
+	var raw []byte
 	if dataB64 != "" {
-		raw, err := base64.StdEncoding.DecodeString(dataB64)
+		var err error
+		raw, err = base64.StdEncoding.DecodeString(dataB64)
 		if err != nil {
 			return err
 		}
-		if _, err := entry.stdin.Write(raw); err != nil {
-			return err
-		}
 	}
-	if eof && entry.ptyMaster == nil {
-		_ = entry.stdin.Close()
-		entry.stdin = nil
+	if entry.isPTY {
+		eof = false
 	}
-	return nil
+	return entry.enqueueStdin(raw, eof)
 }
 
-// Kill terminates a running process group (SIGTERM, escalating to SIGKILL after graceMs).
+// Kill terminates a running or still-starting process group (SIGTERM -> SIGKILL) without blocking or racing (#57, #65, B2).
 func (m *Manager) Kill(id string, graceMs int) error {
 	m.mu.Lock()
 	entry := m.procs[id]
-	m.mu.Unlock()
-	if entry == nil || entry.cmd.Process == nil {
+	if entry == nil {
+		m.mu.Unlock()
 		return nil
 	}
-	pid := entry.cmd.Process.Pid
-	entry.mu.Lock()
-	var fgPgid int
-	if entry.ptyMaster != nil && !entry.inContainer {
-		if g, err := getPTYForegroundPgid(entry.ptyMaster); err == nil && g > 0 && g != pid {
-			fgPgid = g
-		}
+	if entry.starting {
+		entry.killPending = true
+		entry.killGraceMs = graceMs
+		m.mu.Unlock()
+		return nil
 	}
-	entry.mu.Unlock()
-	if fgPgid > 0 {
+	m.mu.Unlock()
+	m.killEntry(entry, graceMs)
+	return nil
+}
+
+func (m *Manager) killEntry(entry *procEntry, graceMs int) {
+	if entry == nil || entry.cmd == nil || entry.pid <= 0 || entry.reaped.Load() {
+		return
+	}
+	pid := entry.pid
+	var fgPgid int
+	if !entry.inContainer {
+		entry.mu.Lock()
+		if entry.ptyMaster != nil && !entry.exited.Load() {
+			if g, err := getPTYForegroundPgid(entry.ptyMaster); err == nil && g > 0 && g != pid {
+				fgPgid = g
+			}
+		}
+		entry.mu.Unlock()
+	}
+	if entry.inContainer && entry.containerPGIDFile != "" {
+		go signalExecContainerTree(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
+	}
+	if fgPgid > 0 && !entry.reaped.Load() {
 		_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if !entry.reaped.Load() {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	}
 	if graceMs <= 0 {
 		graceMs = 1500
 	}
@@ -309,15 +427,16 @@ func (m *Manager) Kill(id string, graceMs int) error {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(graceMs)*time.Millisecond)
 		defer cancel()
 		<-ctx.Done()
-		entry.mu.Lock()
-		done := entry.exited
-		entry.mu.Unlock()
-		if !done {
-			if fgPgid > 0 {
+		if !entry.reaped.Load() {
+			if entry.inContainer && entry.containerPGIDFile != "" {
+				signalExecContainerTree(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
+			}
+			if fgPgid > 0 && !entry.reaped.Load() {
 				_ = syscall.Kill(-fgPgid, syscall.SIGKILL)
 			}
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			if !entry.reaped.Load() {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
 		}
 	}()
-	return nil
 }

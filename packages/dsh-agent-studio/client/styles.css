@@ -62,7 +62,7 @@ textarea.as-input{resize:vertical}
 .as-banner{display:flex;gap:10px;align-items:flex-start;border:1px solid color-mix(in srgb,var(--as-danger) 50%,transparent);border-left:3px solid var(--as-danger);border-radius:var(--as-radius);padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .as-note{border-radius:6px;padding:8px 10px;background:var(--as-hover);font-size:13px;overflow-wrap:anywhere}
 .as-note[data-tone=bad]{border-left:3px solid var(--as-danger)}.as-note[data-tone=warn]{border-left:3px solid var(--as-warn)}
-.as-cred{display:grid;grid-template-columns:minmax(0,1.5fr) 64px minmax(130px,1fr) 84px 64px;gap:8px;align-items:center}.as-cred .as-chip{justify-self:start}
+.as-cred{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(76px,auto) minmax(130px,1fr) auto auto;gap:8px;align-items:center}.as-cred .as-chip{justify-self:start}
 .as-branch-new{flex:0 1 320px;flex-wrap:nowrap}
 .as-empty{display:flex;flex-direction:column;gap:10px;align-items:flex-start;padding:22px 18px;border:1px dashed var(--as-border);border-radius:var(--as-radius);color:var(--as-text2)}
 .as-note[data-tone=ok]{border-left:3px solid var(--as-ok)}

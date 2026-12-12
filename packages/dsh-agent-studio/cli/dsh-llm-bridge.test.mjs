@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { AgentBackend } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
+import { formatEventObservation } from './dsh-llm-bridge-format.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 
 describe('DshLlmBridgeAdapter remote tool call observation', () => {
@@ -61,10 +62,21 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     assert.equal(localToolExecutions, 0);
 
     const rendered = textParts.join('');
-    assert.match(rendered, /\[remote tool call: bash \(tc-42\)\]/);
-    assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\] ok/);
+    assert.match(rendered, /\[remote tool call: bash \(tc-42\) \(running\)\]/);
+    assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\]/);
+    assert.ok(!rendered.includes('rm -rf /tmp/demo'), '#24: raw tool input command must never leak into central observation text');
     assert.equal(chunks.at(-1)?.type, 'finish');
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
+  });
+
+  it('renders OpenCode tool snapshots as text-only name, call ID and status without exposing inputs or output', () => {
+    const observed = new Map();
+    for (const [seq, tool, callID, status] of [[7, 'write', 'call-a', 'running'], [8, 'write', 'call-a', 'completed'], [9, 'bash', 'call-b', 'error']]) {
+      const part = { type: 'tool', id: `part-${seq}`, tool, callID, state: { status, input: { content: 'PRIVATE SOURCE' }, output: 'PRIVATE OUTPUT' } };
+      const ev = { seq, kind: 'tool_call', data: { type: 'tool_use', part } };
+      assert.deepEqual(formatEventObservation(ev, observed), { text: `\n[remote tool call: ${tool} (${callID}) (${status})]\n` });
+    }
+    assert.deepEqual([...observed], [['call-a', 'write'], ['call-b', 'bash']]);
   });
 
   it('transcribes Codex mcp_tool_call status=failed + error.message as failed (never ok) without emitting tool-call blocks', async () => {
@@ -126,9 +138,10 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
 
     assert.deepEqual(chunks.filter(c => c.type === 'tool-call-delta' || c.block?.type === 'tool-call'), []);
     const rendered = textParts.join('');
-    assert.match(rendered, /\[remote tool call: mcp_tool_call \(mcp-7\)\]/);
-    assert.match(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(failed\)\] 403 Forbidden: missing repo scope/);
+    assert.match(rendered, /\[remote tool call: mcp_tool_call \(mcp-7\) \(running\)\]/);
+    assert.match(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(failed\)\]/);
     assert.doesNotMatch(rendered, /\[remote tool result: mcp_tool_call \(mcp-7\) \(ok\)\]/);
+    assert.ok(!rendered.includes('403 Forbidden'), '#24: raw tool error payload must not leak into central observation text');
   });
 
   it('switchSessionModel returns fork_required instead of fake switched when switching providers on an active claude-code run', async () => {

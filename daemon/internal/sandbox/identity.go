@@ -10,28 +10,41 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+const UnprivilegedStudioGID = 10001
+
 var containerUserRe = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
 
 // bindIdentity chooses the container process identity and daemon-owned mount modes without
-// importing host supplementary groups.
-//   - Rootless Docker (Q11 primary): container 0:0 maps inside RootlessKit's userns to the
-//     unprivileged host user, preserving repo file ownership, git safety, and host cleanup.
-//     Paired with --cap-drop ALL, no-new-privileges, and --read-only rootfs.
-//   - Standard rootful Docker with non-root daemon: align with host euid:egid (non-root).
-//   - Standard rootful Docker with root daemon (uid 0): drop to non-root 10001:<gid> with
-//     group-accessible daemon directories (never run rootful containers as host UID 0).
+// importing host supplementary groups or ever granting host GID 0 to a rootful container (#58).
 func bindIdentity(rootless bool, uid, gid int) (user string, stateMode, sharedDirMode os.FileMode) {
 	if rootless {
 		return "0:0", 0o700, 0o700
 	}
 	if uid == 0 {
-		return "10001:" + strconv.Itoa(gid), 0o770, 0o750
+		return "10001:10001", 0o770, 0o750
+	}
+	if gid == 0 {
+		return strconv.Itoa(uid) + ":10001", 0o770, 0o750
 	}
 	return strconv.Itoa(uid) + ":" + strconv.Itoa(gid), 0o700, 0o700
+}
+
+// bindIdentityForWorkspace aligns rootful root-daemon sandboxes with a non-root WorkspaceRoot owner
+// when available, falling back to unprivileged 10001:10001 (never UID 0 or GID 0, #58).
+func bindIdentityForWorkspace(rootless bool, uid, gid int, workspaceRoot string) (user string, stateMode, sharedDirMode os.FileMode) {
+	if !rootless && uid == 0 && workspaceRoot != "" {
+		if fi, err := os.Stat(workspaceRoot); err == nil {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil && st.Uid > 0 && st.Gid > 0 {
+				return fmt.Sprintf("%d:%d", st.Uid, st.Gid), 0o770, 0o750
+			}
+		}
+	}
+	return bindIdentity(rootless, uid, gid)
 }
 
 func parseContainerUser(user string, rootless bool) (int, int, error) {
@@ -44,8 +57,8 @@ func parseContainerUser(user string, rootless bool) (int, int, error) {
 	if err1 != nil || err2 != nil {
 		return 0, 0, errors.New("container user uid/gid out of range")
 	}
-	if !rootless && uid == 0 {
-		return 0, 0, errors.New("rootful sandbox user must be non-root (uid > 0)")
+	if !rootless && (uid == 0 || gid == 0) {
+		return 0, 0, errors.New("rootful sandbox user must be non-root (uid > 0 and gid > 0)")
 	}
 	if rootless && uid == 0 && gid != 0 {
 		return 0, 0, errors.New("rootless uid 0 must pair with gid 0")
@@ -78,11 +91,12 @@ func writeContainerIdentityFiles(identityDir string, uid, gid int) error {
 		if uid != 65534 {
 			passwd.WriteString("nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n")
 		}
-		if gid == 0 {
-			group.WriteString("root:x:0:agent\n")
-		} else {
-			group.WriteString("root:x:0:\n")
+		group.WriteString("root:x:0:\n")
+		if gid != 0 {
 			fmt.Fprintf(&group, "agent:x:%d:\n", gid)
+		}
+		if gid != UnprivilegedStudioGID {
+			fmt.Fprintf(&group, "studio:x:%d:agent\n", UnprivilegedStudioGID)
 		}
 		if gid != 65534 {
 			group.WriteString("nogroup:x:65534:\n")

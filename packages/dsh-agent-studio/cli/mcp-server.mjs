@@ -1,20 +1,26 @@
 // An MCP server (stdio) over the same RPC the panel and the command line use.
 //
 // An agent that calls these tools acts with the owner's authority, so what is offered is
-// deliberately a small part of the whole, chosen by what could go wrong if a model were
-// talked into misusing it:
+// deliberately tiered by what could go wrong if a model were talked into misusing it (I5/K6):
 //
 //   read          always available: status, hosts, workspaces, profiles (never credential
 //                 values), a workspace's Git state and file listing;
 //   write         with --allow-write: open or reconnect a workspace, refresh a host, set tags;
-//   destructive   with --allow-destructive: remove a workspace or a host, and each such call
-//                 must also carry `confirm: true`.
+//   destructive   with --allow-destructive (implies write): remove a workspace or a host;
+//                 every destructive call must also carry `confirm: true`;
+//   orchestrator  with --allow-orchestrator (implies write): orchestrator read/dispatch tools
+//                 (agent_dispatch, agent_list, agent_get, egress_status, workspace_reconcile,
+//                 session_switch_model) plus gated high-impact tools (host_bootstrap,
+//                 profile_apply, host_assign_profile, agent_control interrupt) which carry
+//                 destructiveHint: true and require `confirm: true`;
+//   approve       with --allow-approve (requires --allow-orchestrator): permits `agent_control`
+//                 with `command: "approve"` (also requires `confirm: true`) so an external agent
+//                 cannot rubber-stamp approvals for runs it dispatched without explicit opt-in.
 //
-// Never offered here, whatever the flags: registering a host (it reaches any machine the SSH
-// configuration can), anything about credentials or profile contents, uploads and downloads,
-// and Git writes. The command line has the full surface; it needs a person at a terminal.
-// Tools that are not allowed are not even listed. Every write made through here is audited
-// by the server with its origin (`mcp`).
+// Never offered here, whatever the flags: SSH host registration (`host.register`), reading or
+// writing credential secret values (`credential.set`/`unset`), file uploads/downloads, and Git
+// writes. Tools that are not allowed are not even listed. Every write made through here is
+// audited by the server with its origin (`mcp`).
 import {createInterface} from 'node:readline';
 
 export const PROTOCOL_VERSIONS=Object.freeze(['2025-06-18','2025-03-26','2024-11-05']);
@@ -52,24 +58,26 @@ export const TOOLS=Object.freeze([
   {name:'host_remove',mode:'destructive',method:'host.remove',description:'Remove a host that has no workspaces. Requires confirm: true.',schema:object({host_id:id,confirm:{type:'boolean'}},['host_id','confirm']),map:a=>({host_id:a.host_id})},
 ]);
 
+const stripConfirm=args=>{const out={...args};delete out.confirm;return out;};
+
 export const ORCHESTRATOR_TOOLS=Object.freeze([
-  {name:'host_bootstrap',mode:'orchestrator',method:'host.bootstrap_token',description:'Generate a one-liner curl|bash onboarding command for a new Linux execution host.',
-    schema:object({name:{type:'string',minLength:1,maxLength:63},alias:{type:'string',minLength:1,maxLength:128},tags:{type:'array',items:{type:'string'},maxItems:20},profile_id:id,origin:{type:'string',minLength:1,maxLength:512}},['name'])},
-  {name:'profile_apply',mode:'orchestrator',method:'profile.apply',description:'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, plugins, sandbox_spec) and immediately sync bound hosts.',
-    schema:object({name:{type:'string',minLength:1,maxLength:100},content:{type:'object',additionalProperties:true}},['name','content'])},
-  {name:'host_assign_profile',mode:'orchestrator',method:'host.profile',description:'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload.',
-    schema:object({host_id:id,profile_id:{oneOf:[id,{type:'null'}]}},['host_id','profile_id'])},
+  {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate a one-liner curl|bash onboarding command for a new Linux execution host. Requires confirm: true.',
+    schema:object({name:{type:'string',minLength:1,maxLength:63},alias:{type:'string',minLength:1,maxLength:128},tags:{type:'array',items:{type:'string'},maxItems:20},profile_id:id,origin:{type:'string',minLength:1,maxLength:512},confirm:{type:'boolean'}},['name','confirm']),map:stripConfirm},
+  {name:'profile_apply',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'profile.apply',description:'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, plugins, sandbox_spec) and immediately sync bound hosts. Requires confirm: true.',
+    schema:object({name:{type:'string',minLength:1,maxLength:100},content:{type:'object',additionalProperties:true},confirm:{type:'boolean'}},['name','content','confirm']),map:stripConfirm},
+  {name:'host_assign_profile',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.profile',description:'Bind or unbind a profile on a host, triggering immediate isolated config sync and Egress Gateway hot-reload. Requires confirm: true.',
+    schema:object({host_id:id,profile_id:{oneOf:[id,{type:'null'}]},confirm:{type:'boolean'}},['host_id','profile_id','confirm']),map:stripConfirm},
   {name:'workspace_reconcile',mode:'orchestrator',method:'workspace.reconcile',description:'Reconcile unknown/failed environments against live Docker container labels and reconnect ready workspaces.',
     schema:object({host_id:id})},
-  {name:'egress_status',mode:'orchestrator',method:'egress.status',description:'Inspect live container-external Egress Gateway UDS listener state and routing counters.',
+  {name:'egress_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'egress.status',description:'Inspect live container-external Egress Gateway UDS listener state and routing counters.',
     schema:object({host_id:id},['host_id'])},
   {name:'agent_dispatch',mode:'orchestrator',method:'agent.dispatch',description:'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
     schema:object({op_id:id,environment_id:id,session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},prompt:{type:'string',maxLength:65536},native_session_id:id},['op_id','environment_id','session_id','backend'])},
-  {name:'agent_control',mode:'orchestrator',method:'agent.control',description:'Control a managed AgentRun: attach (replay from last_seq), send input, approve/deny a pending approval, or interrupt.',
-    schema:object({op_id:id,run_id:id,command:{type:'string',enum:['attach','input','approve','interrupt']},last_seq:{type:'integer',minimum:0},text:{type:'string',maxLength:65536},eof:{type:'boolean'},approval_id:id,decision:{type:'string',enum:['allow','deny']},reason:{type:'string',maxLength:500},force:{type:'boolean'}},['op_id','run_id','command'])},
-  {name:'agent_list',mode:'orchestrator',method:'agent.list',description:'List active and completed AgentRuns across hosts/sandboxes.',
+  {name:'agent_control',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'agent.control',description:'Control a managed AgentRun: attach (replay from last_seq), send input, interrupt (requires confirm: true), or approve/deny (requires --allow-approve and confirm: true).',
+    schema:object({op_id:id,run_id:id,command:{type:'string',enum:['attach','input','approve','interrupt']},last_seq:{type:'integer',minimum:0},text:{type:'string',maxLength:65536},eof:{type:'boolean'},approval_id:id,decision:{type:'string',enum:['allow','deny']},reason:{type:'string',maxLength:500},force:{type:'boolean'},confirm:{type:'boolean'}},['op_id','run_id','command']),map:stripConfirm},
+  {name:'agent_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.list',description:'List active and completed AgentRuns across hosts/sandboxes.',
     schema:object({environment_id:id,session_id:id})},
-  {name:'agent_get',mode:'orchestrator',method:'agent.get',description:'Get one managed AgentRun summary.',
+  {name:'agent_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.get',description:'Get one managed AgentRun summary.',
     schema:object({run_id:id},['run_id'])},
   {name:'session_switch_model',mode:'orchestrator',method:'session.switch_model',description:'Switch model or reasoning effort within the same backend live, or report fork_required for cross-backend switch.',
     schema:object({session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},expected_run_id:id},['session_id','backend','model'])},
@@ -92,7 +100,7 @@ function matchesRule(rule,value) {
     return true;
   }
   if(rule.type==='boolean') return typeof value==='boolean';
-  if(rule.type==='integer') return Number.isInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
+  if(rule.type==='integer') return Number.isSafeInteger(value) && value>=(rule.minimum ?? -Infinity) && value<=(rule.maximum ?? Infinity);
   if(rule.type==='array') return Array.isArray(value) && value.length<=(rule.maxItems ?? Infinity) && value.every(item=>typeof item==='string' && item.length<=200 && !/[\u0000-\u001f]/.test(item));
   if(rule.type==='object') return value!==null && typeof value==='object' && !Array.isArray(value);
   return false;
@@ -108,17 +116,17 @@ function validate(schema,args) {
   return undefined;
 }
 
-/** Whether a tool is offered under the given permissions. */
+/** Whether a tool is offered under the given permissions (#74: --allow-orchestrator implies --allow-write). */
 export const offered=(tool,{allowWrite,allowDestructive,allowOrchestrator=false})=>tool.mode==='read'
-  || (tool.mode==='write' && (allowWrite || allowDestructive))
+  || (tool.mode==='write' && (allowWrite || allowDestructive || allowOrchestrator))
   || (tool.mode==='destructive' && allowDestructive)
   || (tool.mode==='orchestrator' && allowOrchestrator);
 
 /**
  * @param options.call (method, payload, {signal}) => value, the RPC
- * @param options.allowWrite/allowDestructive/allowOrchestrator which tools are offered
+ * @param options.allowWrite/allowDestructive/allowOrchestrator/allowApprove which tools & commands are offered
  */
-export function createServer({call,allowWrite=false,allowDestructive=false,allowOrchestrator=false,version='0.5.0'}) {
+export function createServer({call,allowWrite=false,allowDestructive=false,allowOrchestrator=false,allowApprove=false,version='0.5.0'}) {
   const permissions={allowWrite,allowDestructive,allowOrchestrator};
   const catalog=allowOrchestrator?[...TOOLS,...ORCHESTRATOR_TOOLS]:TOOLS;
   const tools=catalog.filter(tool=>offered(tool,permissions));
@@ -135,7 +143,14 @@ export function createServer({call,allowWrite=false,allowDestructive=false,allow
     const args=params.arguments ?? {};
     const problem=validate(tool.schema,args);
     if(problem) return textResult(`invalid-arguments: ${problem}`,true);
-    if(tool.mode==='destructive' && args.confirm!==true) return textResult(`confirmation-required: ${tool.name} cannot be undone; call it again with confirm: true once the person asking has agreed`,true);
+    // #74 (I5/K6): gate approval decisions behind dedicated --allow-approve and require confirm: true on high-impact orchestrator operations.
+    if(tool.name==='agent_control' && args.command==='approve' && !allowApprove) {
+      return textResult('approval-not-allowed: agent_control approve requires starting the MCP server with --allow-approve',true);
+    }
+    const needsConfirm=tool.mode==='destructive' || tool.confirmRequired===true || (tool.name==='agent_control' && (args.command==='approve' || args.command==='interrupt'));
+    if(needsConfirm && args.confirm!==true) {
+      return textResult(`confirmation-required: ${tool.name}${tool.name==='agent_control'?` (${args.command})`:''} has high impact or cannot be undone; call it again with confirm: true once the person asking has agreed`,true);
+    }
     const payload=tool.map?tool.map(args):args;
     try {
       return textResult(JSON.stringify(await call(tool.method,payload,{signal}),null,2),false);
@@ -157,12 +172,12 @@ export function createServer({call,allowWrite=false,allowDestructive=false,allow
         initialized=true;
         const asked=params?.protocolVersion;
         return reply(id,{protocolVersion:PROTOCOL_VERSIONS.includes(asked)?asked:PROTOCOL_VERSIONS[0],capabilities:{tools:{listChanged:false}},serverInfo:{name:'agent-studio',version},
-          instructions:'Manage hosts and workspaces of Agent Studio. Credentials are never readable here. Removing things needs confirm: true and the person\'s agreement.'});
+          instructions:'Manage hosts and workspaces of Agent Studio. Credentials are never readable here. Removing things and high-impact orchestrator actions need confirm: true and the person\'s agreement.'});
       }
       case 'ping': return reply(id,{});
       case 'tools/list':
         if(!initialized) return failure(id,-32002,'initialize first');
-        return reply(id,{tools:tools.map(tool=>({name:tool.name,description:tool.description,inputSchema:tool.schema,annotations:ANNOTATIONS[tool.mode]}))});
+        return reply(id,{tools:tools.map(tool=>({name:tool.name,description:tool.description,inputSchema:tool.schema,annotations:tool.annotations ?? ANNOTATIONS[tool.mode]}))});
       case 'tools/call': {
         if(!initialized) return failure(id,-32002,'initialize first');
         if(params===null || typeof params!=='object' || typeof params.name!=='string') return failure(id,-32602,'a tool name is required');

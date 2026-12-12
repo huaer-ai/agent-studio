@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -57,7 +56,7 @@ func TestSSESessionSurvivesIdenticalPolicyEvictsChangedAndBlocksStaleRepopulate(
 	}))
 	defer newUpstream.Close()
 
-	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	gw := NewGateway(shortUDSPath(t, "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +67,7 @@ func TestSSESessionSurvivesIdenticalPolicyEvictsChangedAndBlocksStaleRepopulate(
 	}()
 
 	contentV1 := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"legacy": {Transport: "sse", URL: oldUpstream.URL + "/sse"},
 		},
@@ -124,7 +123,7 @@ func TestSSESessionSurvivesIdenticalPolicyEvictsChangedAndBlocksStaleRepopulate(
 
 	// 3. Changing route upstream URL MUST evict the old session (now 403!).
 	contentV2 := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"legacy": {Transport: "sse", URL: newUpstream.URL + "/sse"},
 		},
@@ -198,7 +197,7 @@ func TestGzipSSEStreamRewritesEndpointAndCompletesInitializePost(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+			gw := NewGateway(shortUDSPath(t, "egress.sock"))
 			if err := gw.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +207,7 @@ func TestGzipSSEStreamRewritesEndpointAndCompletesInitializePost(t *testing.T) {
 				_ = gw.Close(shutCtx)
 			}()
 			gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-				EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+				EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 				MCPServers: map[string]proto.MCPServerSpec{
 					"gz": {Transport: "sse", URL: upstream.URL + "/sse"},
 				},
@@ -304,7 +303,7 @@ func TestSSEFollowUpPreservesEscapedPathSegment(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	gw := NewGateway(filepath.Join(t.TempDir(), "egress.sock"))
+	gw := NewGateway(shortUDSPath(t, "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +313,7 @@ func TestSSEFollowUpPreservesEscapedPathSegment(t *testing.T) {
 		_ = gw.Close(shutCtx)
 	}()
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 		MCPServers: map[string]proto.MCPServerSpec{
 			"esc": {Transport: "sse", URL: upstream.URL + "/sse"},
 		},

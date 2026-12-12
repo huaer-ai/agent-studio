@@ -20,6 +20,16 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
+func shortRPCSock(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "as-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 func initTestGitRepo(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -45,15 +55,20 @@ func initTestGitRepo(t *testing.T, dir string) {
 
 func TestProfileSyncTightensGatewayOnRevocationCleanupFailureAndKeepsV1OnPreCommitFailure(t *testing.T) {
 	tmp := t.TempDir()
-	repo := filepath.Join(tmp, "priv-repo")
+	repo := filepath.Join(tmp, "org/priv-repo.git")
 	initTestGitRepo(t, repo)
+	gitCfg := filepath.Join(tmp, "local.gitconfig")
+	if err := os.WriteFile(gitCfg, []byte("[url \"file://"+tmp+"/\"]\n\tinsteadOf = https://git.corp.internal/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitCfg)
 
 	upstreamLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("LLM_V1_OK"))
 	}))
 	defer upstreamLLM.Close()
 
-	gw := egress.NewGateway(filepath.Join(tmp, "egress.sock"))
+	gw := egress.NewGateway(shortRPCSock(t, "e.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("start gateway: %v", err)
 	}
@@ -64,7 +79,7 @@ func TestProfileSyncTightensGatewayOnRevocationCleanupFailureAndKeepsV1OnPreComm
 	}()
 
 	managedDir := filepath.Join(tmp, "managed")
-	sy := syncer.New(managedDir).WithCacheDir(filepath.Join(tmp, "cache")).WithFetcher(syncer.GitFetcher{Timeout: 10 * time.Second})
+	sy := syncer.New(managedDir).WithCacheDir(filepath.Join(tmp, "cache")).WithFetcher(syncer.GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 	srv := &Server{Gateway: gw, Syncer: sy}
 
 	callSync := func(p proto.ProfileSyncParams) *proto.RPCError {
@@ -105,14 +120,14 @@ func TestProfileSyncTightensGatewayOnRevocationCleanupFailureAndKeepsV1OnPreComm
 		ProfileID: "p-sync-gw",
 		Digest:    "digest-v1",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"v1-only": {API: "openai-responses", BaseURL: upstreamLLM.URL, APIKeyRef: "AGENT_STUDIO_K1"},
 				},
 			},
 			Plugins: []proto.PluginSpec{
-				{Name: "priv-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repo, Ref: "main"},
+				{Name: "priv-plug", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/priv-repo.git", Ref: "main"},
 			},
 		},
 		ResolvedSecrets: map[string]string{"AGENT_STUDIO_K1": "sk-v1-secret"},
@@ -205,7 +220,7 @@ func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) 
 	upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("B")) }))
 	defer upstreamB.Close()
 
-	gw := egress.NewGateway(filepath.Join(tmp, "egress.sock"))
+	gw := egress.NewGateway(shortRPCSock(t, "e.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("start gateway: %v", err)
 	}
@@ -239,14 +254,14 @@ func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) 
 		ProfileID: "p-race",
 		Digest:    "digest-A",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"route-a": {API: "openai-responses", BaseURL: upstreamA.URL},
 				},
 			},
 			Plugins: []proto.PluginSpec{
-				{Name: "plug-a", Backend: "opencode", SourceKind: "git", Source: "file:///tmp/fake-plug-a", Ref: "main"},
+				{Name: "plug-a", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/fake-plug-a.git", Ref: "main"},
 			},
 		},
 	}
@@ -254,7 +269,7 @@ func TestConcurrentProfileSyncConnectionsNeverSplitDiskAndGateway(t *testing.T) 
 		ProfileID: "p-race",
 		Digest:    "digest-B",
 		Content: proto.ProfileContent{
-			EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+			EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}, {Match: "*", Action: "direct"}},
 			ModelConfig: &proto.ModelConfig{
 				Providers: map[string]proto.ModelProviderSpec{
 					"route-b": {API: "openai-responses", BaseURL: upstreamB.URL},

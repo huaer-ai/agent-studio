@@ -1,6 +1,6 @@
 // Cross-arch (linux/amd64 + linux/arm64) Go Host Daemon binary locator, SHA-256 verifier,
 // persistent DaemonClient pool, and hot Profile syncer (Q10=A, N3, I10, Q1=C).
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
@@ -141,15 +141,18 @@ export function createSshDaemonConnector({
     const currentSha = await sshExec(alias, `if [ -x ${JSON.stringify(remoteBin)} ]; then sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
     let upgraded = false;
     if (currentSha !== expectedSha) {
-      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}`, remoteBin, { sshBin });
+      const randSuffix = randomBytes(6).toString('hex');
+      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}.${randSuffix}`, remoteBin, { sshBin });
       const verifiedSha = await sshExec(alias, `sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'`, { sshBin });
       requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
       upgraded = true;
     }
 
-    // Ensure one persistent host-side Go Host Daemon is listening on daemon.sock so SSH disconnects never kill running AgentRuns (I11).
+    // Ensure one persistent host-side Go Host Daemon is listening on daemon.sock serialized via mkdir lock (#72, I11).
     const ensureCmd = [
-      `SOCK=${JSON.stringify(remoteSock)}; BIN=${JSON.stringify(remoteBin)}; STATE=${JSON.stringify(resolvedState)}; PIDFILE=${JSON.stringify(`${resolvedState}/daemon.pid`)}`,
+      `SOCK=${JSON.stringify(remoteSock)}; BIN=${JSON.stringify(remoteBin)}; STATE=${JSON.stringify(resolvedState)}; PIDFILE=${JSON.stringify(`${resolvedState}/daemon.pid`)}; LOCKDIR=${JSON.stringify(`${resolvedState}/.start.lock`)}`,
+      'i=0; while ! mkdir "$LOCKDIR" 2>/dev/null; do i=$((i+1)); [ "$i" -ge 100 ] && { echo "daemon-start-lock-timeout" >&2; exit 1; }; sleep 0.05; done',
+      'trap \'rmdir "$LOCKDIR" 2>/dev/null || true\' EXIT',
       upgraded ? 'if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi; rm -f "$SOCK"' : '',
       'if ! [ -S "$SOCK" ] || ! "$BIN" connect-uds --socket "$SOCK" </dev/null >/dev/null 2>&1; then',
       '  if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi',
@@ -183,12 +186,16 @@ export class DaemonDeployer {
    * @param options.distDir    directory containing agent-studio-daemon-linux-{amd64,arm64}
    * @param options.connectFn  (hostRow, artifact) => Promise<DaemonClient>
    */
-  constructor({ store, profiles, distDir, connectFn }) {
+  constructor({ store, profiles, distDir, connectFn, onIdentityMismatch = async () => {} }) {
     this.store = store;
     this.profiles = profiles;
     this.distDir = distDir;
     this.connectFn = connectFn;
+    this.onIdentityMismatch = onIdentityMismatch;
     this.clients = new Map();
+    this.connecting = new Map();
+    this.probing = new Map();
+    this.disconnectGen = new Map();
     this.syncChains = new Map();
   }
 
@@ -211,8 +218,9 @@ export class DaemonDeployer {
     return { arch, filename, path, sha256 };
   }
 
-  /** Close and forget any cached DaemonClient for one host (called on host.remove / host.refresh). */
+  /** Close and forget any cached DaemonClient for one host and invalidate in-flight connects (#72). */
   disconnectHost(host_id) {
+    this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
     const client = this.clients.get(host_id);
     if (client) {
       client.close();
@@ -231,55 +239,100 @@ export class DaemonDeployer {
     return undefined;
   }
 
-  /** Ensure a host has an active verified Go Host Daemon connection and persist its probed facts. */
-  async ensureConnected(host_id, { allowUpgrade = false } = {}) {
+  /** Ensure a host has an active verified Go Host Daemon connection (single-flight per host, #72, #53). */
+  ensureConnected(host_id, { allowUpgrade = false } = {}) {
     const existing = this.getClient(host_id);
-    if (existing) return existing;
+    if (existing) return Promise.resolve(existing);
+    if (this.connecting.has(host_id)) return this.connecting.get(host_id);
+    const genAtStart = this.disconnectGen.get(host_id) ?? 0;
+    const work = this.#doEnsureConnected(host_id, { allowUpgrade, genAtStart }).finally(() => {
+      if (this.connecting.get(host_id) === work) this.connecting.delete(host_id);
+    });
+    this.connecting.set(host_id, work);
+    return work;
+  }
+
+  async #doEnsureConnected(host_id, { allowUpgrade, genAtStart }) {
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
     requireThat(row !== undefined, 'host-not-found');
+    requireThat(row.state === HostState.ready, 'host-not-ready', `host ${host_id} is in state ${row.state}`);
     requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
     requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
     const artifact = (row.arch && this.hasBinaryFor(row.arch)) ? this.artifactForArch(row.arch) : undefined;
     const client = await this.connectFn(row, artifact, { allowUpgrade });
-    const info = await client.info();
-    const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-    let toolsObj = {};
-    try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
-    toolsObj.docker_rootless = Boolean(info.docker?.rootless);
-    toolsObj.daemon_managed = true;
-    // Finding 6: never overwrite remote hosts.daemon_sha256 with unverified local artifact digest on pure attach.
-    const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
-    const resolvedSha = typeof client._verifiedDaemonSha === 'string'
-      ? client._verifiedDaemonSha
-      : (reportedSha ?? row.daemon_sha256 ?? null);
-    this.store.db.prepare(
-      `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,updated_at=? WHERE host_id=?`,
-    ).run(
-      detectedArch ?? null,
-      resolvedSha,
-      info.docker?.available ? 1 : 0,
-      info.managed_config_dir ?? null,
-      JSON.stringify(toolsObj),
-      now(),
-      host_id,
-    );
-    this.clients.set(host_id, client);
-    return client;
+    try {
+      if ((this.disconnectGen.get(host_id) ?? 0) !== genAtStart) {
+        throw new StudioError('daemon-disconnected', 'host disconnected while establishing daemon connection');
+      }
+      const info = await client.info();
+      if ((this.disconnectGen.get(host_id) ?? 0) !== genAtStart) {
+        throw new StudioError('daemon-disconnected', 'host disconnected during daemon handshake');
+      }
+      if (row.identity) {
+        const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+        if (!liveId || liveId !== row.identity) {
+          this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', {
+            expected: row.identity.slice(0, 12), found: String(liveId ?? '').slice(0, 12), transport: 'ssh-daemon',
+          });
+          const nextGen = (row.generation ?? 1) + 1;
+          // K4 (B3/#53): HostState is owned by host-provider.mjs; record generation & error_code='host-identity-changed' and notify suspension.
+          this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
+            .run(nextGen, 'host-identity-changed', now(), host_id);
+          try { client.close(); } catch (closeErr) { void closeErr; }
+          try { await this.onIdentityMismatch(host_id, nextGen); }
+          catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
+          throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${host_id}`);
+        }
+        client._verifiedIdentity = liveId;
+      } else if (typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity)) {
+        client._verifiedIdentity = info.identity;
+      }
+      const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
+      let toolsObj = {};
+      try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
+      toolsObj.docker_rootless = Boolean(info.docker?.rootless);
+      toolsObj.daemon_managed = true;
+      // Finding 6: never overwrite remote hosts.daemon_sha256 with unverified local artifact digest on pure attach.
+      const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
+      const resolvedSha = typeof client._verifiedDaemonSha === 'string'
+        ? client._verifiedDaemonSha
+        : (reportedSha ?? row.daemon_sha256 ?? null);
+      this.store.db.prepare(
+        `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
+      ).run(
+        detectedArch ?? null, resolvedSha, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
+        JSON.stringify(toolsObj), now(), host_id,
+      );
+      this.clients.set(host_id, client);
+      return client;
+    } catch (err) {
+      if (!client.closed) {
+        try { client.close(); } catch (closeErr) { void closeErr; }
+      }
+      throw err;
+    }
   }
 
   /**
    * Obtain a read-only DaemonClient to query surviving runs without deploying, upgrading, or restarting
-   * any host daemon process (F5/I11). Fails closed if the existing daemon socket cannot be reached.
+   * any host daemon process (F5/I11). Single-flight per host (#72).
    */
-  async probeOccupancyClient(host_id) {
+  probeOccupancyClient(host_id) {
     const existing = this.getClient(host_id);
-    if (existing) return { client: existing, ephemeral: false };
-    const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
-    requireThat(row !== undefined, 'host-not-found');
-    requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
-    requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
-    const client = await this.connectFn(row, undefined, { probeOnly: true });
-    return { client, ephemeral: true };
+    if (existing) return Promise.resolve({ client: existing, ephemeral: false });
+    if (this.probing.has(host_id)) return this.probing.get(host_id);
+    const work = (async () => {
+      const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+      requireThat(row !== undefined, 'host-not-found');
+      requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+      requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
+      const client = await this.connectFn(row, undefined, { probeOnly: true });
+      return { client, ephemeral: true };
+    })().finally(() => {
+      if (this.probing.get(host_id) === work) this.probing.delete(host_id);
+    });
+    this.probing.set(host_id, work);
+    return work;
   }
 
   /**
@@ -318,6 +371,10 @@ export class DaemonDeployer {
 
   async #syncHostProfileSerialized(host_id) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
+      const hostRow = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(host_id);
+      if (!hostRow || hostRow.state !== HostState.ready || hostRow.error_code === 'host-identity-changed') {
+        return { synced: false, reason: hostRow?.error_code || 'host-not-ready' };
+      }
       const client = this.getClient(host_id);
       if (!client) return { synced: false, reason: 'daemon-not-connected' };
       const target = this.#readHostSyncTarget(host_id);

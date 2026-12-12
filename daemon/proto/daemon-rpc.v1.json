@@ -112,6 +112,16 @@
         "required": ["exists", "running", "status", "container_id"]
       }
     },
+    "sandbox.start": {
+      "description": "Restart an existing stopped managed Docker sandbox container in place, preserving container_id and generation.",
+      "params": {
+        "required": ["container_id"],
+        "properties": { "container_id": { "type": "string" } }
+      },
+      "result": {
+        "required": ["exists", "running", "status", "container_id"]
+      }
+    },
     "sandbox.list": {
       "description": "List all Docker containers labeled agent-studio.managed=true for startup & explicit reconcileEnvironments (Q3=B, E12).",
       "params": {},
@@ -153,16 +163,21 @@
       }
     },
     "agent.attach": {
-      "description": "Attach to a live or recently exited AgentRun and replay missed events with seq > last_seq (I11).",
+      "description": "Attach to a live or recently exited AgentRun and replay missed events with seq > last_seq in byte-bounded pages (I11).",
       "params": {
         "required": ["run_id"],
         "properties": {
           "run_id": { "type": "string" },
-          "last_seq": { "type": "integer", "minimum": 0 }
+          "last_seq": { "type": "integer", "minimum": 0 },
+          "max_bytes": { "type": "integer", "minimum": 0 }
         }
       },
       "result": {
-        "required": ["run_id", "state", "last_seq", "truncated", "events"]
+        "required": ["run_id", "state", "last_seq", "truncated", "events"],
+        "properties": {
+          "has_more": { "type": "boolean" },
+          "next_seq": { "type": "integer", "minimum": 0 }
+        }
       }
     },
     "agent.input": {
@@ -250,6 +265,8 @@
     "exec.resize": { "description": "Resize a running PTY terminal window via TIOCSWINSZ (delivers SIGWINCH); returns capability error for non-PTY processes." },
     "exec.signal": { "description": "Send a POSIX signal to a PTY's foreground process group via TIOCGPGRP; returns capability error when unsupported." },
     "exec.foreground": { "description": "Inspect a PTY's current foreground process group PID and command name." },
+    "exec.attach": { "description": "Re-attach to a surviving PTY exec session after reconnect and replay buffered stdout/exit events after last_seq (I11)." },
+    "exec.list": { "description": "List surviving active or recently exited PTY exec sessions." },
     "exec.which": { "description": "Resolve an executable on the host PATH." }
   }
 }

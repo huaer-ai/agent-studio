@@ -162,6 +162,11 @@ type MCPServerSpec struct {
 	Backends    []string          `json:"backends,omitempty"`
 }
 
+// ProfileSandboxSpec carries the subset of Profile.sandbox_spec relevant to profile.sync (e.g. credential ref exclusion).
+type ProfileSandboxSpec struct {
+	RegistryCredentialRef string `json:"registry_credential_ref,omitempty"`
+}
+
 // ProfileContent is the declarative Profile payload pushed by profile.sync.
 type ProfileContent struct {
 	Backends    map[string]json.RawMessage `json:"backends,omitempty"`
@@ -173,6 +178,7 @@ type ProfileContent struct {
 	Skills      []string                   `json:"skills,omitempty"`
 	MCPServers  map[string]MCPServerSpec   `json:"mcp_servers,omitempty"`
 	Plugins     []PluginSpec               `json:"plugins,omitempty"`
+	SandboxSpec *ProfileSandboxSpec        `json:"sandbox_spec,omitempty"`
 }
 
 // ProfileSyncParams is the request of profile.sync.
@@ -183,13 +189,23 @@ type ProfileSyncParams struct {
 	ResolvedSecrets map[string]string `json:"resolved_secrets,omitempty"`
 }
 
+// PluginSyncFailure reports a per-plugin fetch failure or degraded cache reuse during profile.sync (#48).
+type PluginSyncFailure struct {
+	Name        string `json:"name"`
+	Reason      string `json:"reason"`
+	ReusedCache bool   `json:"reused_cache"`
+	Error       string `json:"error"`
+}
+
 // ProfileSyncResult is the response of profile.sync.
 type ProfileSyncResult struct {
-	Digest           string   `json:"digest"`
-	ManagedDir       string   `json:"managed_dir"`
-	EgressRulesCount int      `json:"egress_rules_count"`
-	PluginsSynced    int      `json:"plugins_synced"`
-	Warnings         []string `json:"warnings,omitempty"`
+	Digest           string              `json:"digest"`
+	ManagedDir       string              `json:"managed_dir"`
+	EgressRulesCount int                 `json:"egress_rules_count"`
+	PluginsSynced    int                 `json:"plugins_synced"`
+	PluginsProjected int                 `json:"plugins_projected,omitempty"`
+	Warnings         []string            `json:"warnings,omitempty"`
+	PluginFailures   []PluginSyncFailure `json:"plugin_failures,omitempty"`
 }
 
 // EgressStatusResult is the response of egress.status.
@@ -310,8 +326,9 @@ type AgentRunSummary struct {
 
 // AgentAttachParams / AgentAttachResult replay events after last_seq (I11).
 type AgentAttachParams struct {
-	RunID   string `json:"run_id"`
-	LastSeq uint64 `json:"last_seq"`
+	RunID    string `json:"run_id"`
+	LastSeq  uint64 `json:"last_seq"`
+	MaxBytes int    `json:"max_bytes,omitempty"`
 }
 type AgentAttachResult struct {
 	RunID                    string        `json:"run_id"`
@@ -325,6 +342,8 @@ type AgentAttachResult struct {
 	Error                    string        `json:"error,omitempty"`
 	LastSeq                  uint64        `json:"last_seq"`
 	Truncated                bool          `json:"truncated"`
+	HasMore                  bool          `json:"has_more,omitempty"`
+	NextSeq                  uint64        `json:"next_seq,omitempty"`
 	Events                   []AgentEvent  `json:"events"`
 }
 

@@ -36,9 +36,14 @@ export function acceptWebSocket(req,socket,head) {
   const finish=()=>{if(closed) return;closed=true;for(const callback of closes) callback();};
   const close=(code=1000,reason='')=>{
     if(closed) return;
+    closed=true;
+    buffer=Buffer.alloc(0);
+    fragments=undefined;
     const text=Buffer.from(reason).subarray(0,100);
     try {socket.write(frame(0x8,Buffer.concat([Buffer.from([code>>8,code&0xFF]),text])));} catch { /* already gone */ }
-    socket.end();finish();
+    if(code!==1000) socket.end(()=>socket.destroy());
+    else socket.end();
+    for(const callback of closes) callback();
   };
   const deliver=payload=>{for(const callback of messages) callback(payload.toString('utf8'));};
   const consume=()=>{
@@ -72,7 +77,7 @@ export function acceptWebSocket(req,socket,head) {
       return close(1003,'text only');
     }
   };
-  socket.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);consume();});
+  socket.on('data',chunk=>{if(closed) return;buffer=Buffer.concat([buffer,chunk]);consume();});
   socket.on('close',finish);
   socket.on('error',()=>{try {socket.destroy();} catch { /* already gone */ }finish();});
   if(head?.length) {buffer=Buffer.from(head);consume();}

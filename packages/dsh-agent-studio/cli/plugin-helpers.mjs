@@ -51,11 +51,19 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles }) 
   };
 }
 
-/** Enumerate protocol-compatible, routable models across profiles without letting bad/legacy profiles break the catalog (#4817254013, #4817352400). */
-export function listCatalogModelsForBackend(profiles, principal, backend) {
+/** Enumerate protocol-compatible, routable models across profiles (scoped to hostId or active hostIds when supplied, #59). */
+export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds } = {}) {
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
   const items = [];
-  for (const prof of profiles.list(principal)) {
+  let sourceProfiles = profiles.list(principal);
+  if (hostId && typeof profiles.assigned === 'function') {
+    const pid = profiles.assigned(hostId);
+    sourceProfiles = pid ? sourceProfiles.filter(p => p.profile_id === pid) : [];
+  } else if (Array.isArray(hostIds) && typeof profiles.assigned === 'function') {
+    const boundIds = new Set(hostIds.map(id => profiles.assigned(id)).filter(Boolean));
+    sourceProfiles = sourceProfiles.filter(p => boundIds.has(p.profile_id));
+  }
+  for (const prof of sourceProfiles) {
     const providers = prof.content?.model_config?.providers;
     if (!providers || typeof providers !== 'object' || Array.isArray(providers)) continue;
     for (const [route, spec] of Object.entries(providers)) {
@@ -121,10 +129,16 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
     let phase;
     let code;
     let message;
+    let warnings;
+    let failed_plugins;
 
     if (hostExpectsDaemon({ store, host_id, daemons, requireDaemon })) {
       try {
         const res = await daemons.syncHostProfile(host_id);
+        if (Array.isArray(res?.warnings) && res.warnings.length > 0) warnings = res.warnings;
+        const hardFailures = Array.isArray(res?.plugin_failures)
+          ? res.plugin_failures.filter(f => f && !f.reused_cache)
+          : [];
         if (res?.synced === false) {
           reason = typeof res.reason === 'string' && res.reason ? res.reason : 'daemon-sync-failed';
           if (PENDING_SYNC_REASONS.has(reason)) {
@@ -135,6 +149,13 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
             code = reason;
             message = typeof res.message === 'string' && res.message ? res.message : `host profile sync did not complete (${reason})`;
           }
+        } else if (hardFailures.length > 0) {
+          if (res?.digest) digest = res.digest;
+          status = 'failed';
+          phase = 'plugin_sync';
+          code = 'plugin-fetch-failed';
+          failed_plugins = hardFailures.map(f => f.name).filter(Boolean);
+          message = hardFailures.map(f => `${f.name}: ${f.error || f.reason || 'fetch failed'}`).join('; ');
         } else if (res?.digest) {
           digest = res.digest;
         }
@@ -165,6 +186,8 @@ export function createHostProfileSyncer({ profiles, daemons, workspaces, store, 
       ...(phase ? { phase } : {}),
       ...(code ? { code } : {}),
       ...(message ? { message } : {}),
+      ...(warnings ? { warnings } : {}),
+      ...(failed_plugins ? { failed_plugins } : {}),
       ...(status !== 'synced' ? { retryable: true, retry_method: 'daemon.sync_profile' } : {}),
     };
     if (status !== 'synced') {
@@ -242,7 +265,11 @@ function readJsonBody(req, maxBytes) {
 
 function sendJson(res, payload) {
   if (res.writableEnded) return;
-  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  });
   res.end(JSON.stringify(payload));
 }
 

@@ -128,19 +128,19 @@ func TestResolveArgvMatchesReal5Backends(t *testing.T) {
 			name:    "claude prompt with model, effort, resume",
 			backend: proto.BackendClaudeCode,
 			params:  proto.AgentStartParams{Prompt: "fix bug", Model: "claude-sonnet-4-5", ReasoningEffort: "high", NativeSessionID: "sess-1"},
-			want:    []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-4-5", "--effort", "high", "--resume", "sess-1", "fix bug"},
+			want:    []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-4-5", "--effort", "high", "--resume", "sess-1", "--", "fix bug"},
 		},
 		{
 			name:    "codex exec prompt with model and effort",
 			backend: proto.BackendCodex,
 			params:  proto.AgentStartParams{Prompt: "run tests", Model: "gpt-5.4", ReasoningEffort: "high"},
-			want:    []string{"codex", "exec", "--skip-git-repo-check", "--json", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high", "run tests"},
+			want:    []string{"codex", "exec", "--skip-git-repo-check", "--json", "-m", "gpt-5.4", "-c", "model_reasoning_effort=high", "--", "run tests"},
 		},
 		{
 			name:    "agy print prompt with conversation resume",
 			backend: proto.BackendAgy,
 			params:  proto.AgentStartParams{Prompt: "summarize", Model: "gemini-2.5-pro", ReasoningEffort: "medium", NativeSessionID: "conv-9"},
-			want:    []string{"agy", "--print", "--output-format", "stream-json", "--model", "gemini-2.5-pro", "--effort", "medium", "--conversation", "conv-9", "summarize"},
+			want:    []string{"agy", "--print", "--output-format", "stream-json", "--model", "gemini-2.5-pro", "--effort", "medium", "--conversation", "conv-9", "--", "summarize"},
 		},
 		{
 			name:    "agy interactive acp",
@@ -152,7 +152,7 @@ func TestResolveArgvMatchesReal5Backends(t *testing.T) {
 			name:    "opencode run prompt with variant and session",
 			backend: proto.BackendOpencode,
 			params:  proto.AgentStartParams{Prompt: "audit", Model: "openai/gpt-5", ReasoningEffort: "high", NativeSessionID: "oc-7"},
-			want:    []string{"opencode", "run", "--format", "json", "-m", "openai/gpt-5", "--variant", "high", "-s", "oc-7", "audit"},
+			want:    []string{"opencode", "run", "--format", "json", "-m", "openai/gpt-5", "--variant", "high", "-s", "oc-7", "--", "audit"},
 		},
 		{
 			name:    "opencode interactive acp",

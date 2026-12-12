@@ -17,8 +17,8 @@ import (
 
 func TestLateFileSwapFailureRollsBackAllFilesAndLegacyPluginDir(t *testing.T) {
 	tmp := t.TempDir()
-	repoA := filepath.Join(tmp, "editor-a")
-	repoB := filepath.Join(tmp, "editor-b")
+	repoA := filepath.Join(tmp, "org/editor-a.git")
+	repoB := filepath.Join(tmp, "org/editor-b.git")
 	for _, r := range []struct{ dir, marker string }{
 		{repoA, "EDITOR_A\n"},
 		{repoB, "EDITOR_B\n"},
@@ -28,17 +28,18 @@ func TestLateFileSwapFailureRollsBackAllFilesAndLegacyPluginDir(t *testing.T) {
 			mode os.FileMode
 		}{"marker.txt": {body: r.marker, mode: 0o644}}, nil)
 	}
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
 	cacheDir := filepath.Join(tmp, "plugin-cache")
-	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 
 	// 1. Publish v1 cleanly (skills=skill-v1, APP_MODE=v1, editor=A).
 	v1 := proto.ProfileContent{
 		Skills: []string{"skill-v1"},
 		Env:    map[string]string{"APP_MODE": "v1"},
 		Plugins: []proto.PluginSpec{
-			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"},
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/editor-a.git", Ref: "main"},
 		},
 	}
 	if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-atomic", "digest-v1", v1, nil); err != nil || len(warnings) != 0 {
@@ -67,8 +68,8 @@ func TestLateFileSwapFailureRollsBackAllFilesAndLegacyPluginDir(t *testing.T) {
 		Skills: []string{"skill-v2"},
 		Env:    map[string]string{"APP_MODE": "v2"},
 		Plugins: []proto.PluginSpec{
-			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
-			{Name: "legacy-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
+			{Name: "editor", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/editor-b.git", Ref: "main"},
+			{Name: "legacy-plug", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/editor-b.git", Ref: "main"},
 		},
 	}
 	if _, _, err := s.SyncWithSecrets(context.Background(), "p-atomic", "digest-v2", v2, nil); err == nil {
@@ -150,12 +151,13 @@ func TestUpgradedLegacyPublishedPluginSurvivesOfflineDisableAndReenable(t *testi
 	// Subcase 1: upgraded 378d0e4 layout (no host cache) -> offline enabled sync -> disable -> offline re-enable.
 	t.Run("offline enabled sync then disable then re-enable", func(t *testing.T) {
 		tmp := t.TempDir()
+		setupLocalGitMap(t, tmp)
 		managedDir := filepath.Join(tmp, "managed")
 		cacheDir := filepath.Join(tmp, "plugin-cache")
-		offlineURL := "file://" + filepath.Join(tmp, "offline-repo-does-not-exist")
+		offlineURL := "https://git.corp.internal/org/offline-repo-does-not-exist.git"
 		seedPreCacheLayout(t, managedDir, offlineURL, "UPGRADED_MARKER_1")
 
-		s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second})
+		s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second, AllowFileProtocol: true})
 		spec := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: offlineURL, Ref: "main"}
 
 		if _, warnings, err := s.SyncWithSecrets(context.Background(), "p-up", "d1", proto.ProfileContent{Plugins: []proto.PluginSpec{spec}}, nil); err != nil || len(warnings) == 0 {
@@ -190,12 +192,13 @@ func TestUpgradedLegacyPublishedPluginSurvivesOfflineDisableAndReenable(t *testi
 	// Subcase 2: upgraded 378d0e4 layout (no host cache) -> immediate disable -> offline re-enable.
 	t.Run("immediate disable after upgrade then offline re-enable", func(t *testing.T) {
 		tmp := t.TempDir()
+		setupLocalGitMap(t, tmp)
 		managedDir := filepath.Join(tmp, "managed")
 		cacheDir := filepath.Join(tmp, "plugin-cache")
-		offlineURL := "file://" + filepath.Join(tmp, "offline-repo-2")
+		offlineURL := "https://git.corp.internal/org/offline-repo-2.git"
 		seedPreCacheLayout(t, managedDir, offlineURL, "UPGRADED_MARKER_2")
 
-		s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second})
+		s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second, AllowFileProtocol: true})
 		spec := proto.PluginSpec{Name: "editor", Backend: "opencode", SourceKind: "git", Source: offlineURL, Ref: "main"}
 
 		if _, _, err := s.SyncWithSecrets(context.Background(), "p-up2", "d1", proto.ProfileContent{}, nil); err != nil {
@@ -216,16 +219,17 @@ func TestUpgradedLegacyPublishedPluginSurvivesOfflineDisableAndReenable(t *testi
 func TestRevocationCleanupFailureSurfacesErrorAndCompletesOnRetry(t *testing.T) {
 	tmp := t.TempDir()
 	const secretMarker = "PRIVATE_SOURCE_MUST_NOT_SILENTLY_STAY_8842"
-	repo := filepath.Join(tmp, "priv-repo")
+	repo := filepath.Join(tmp, "org/priv-repo.git")
 	initLocalPluginRepo(t, repo, "main", map[string]struct {
 		body string
 		mode os.FileMode
 	}{"src.js": {body: secretMarker + "\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
 	cacheDir := filepath.Join(tmp, "plugin-cache")
-	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
-	spec := proto.PluginSpec{Name: "priv-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repo, Ref: "main"}
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
+	spec := proto.PluginSpec{Name: "priv-plug", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/priv-repo.git", Ref: "main"}
 
 	if _, _, err := s.SyncWithSecrets(context.Background(), "p-err", "d1", proto.ProfileContent{Plugins: []proto.PluginSpec{spec}}, nil); err != nil {
 		t.Fatalf("initial sync failed: %v", err)

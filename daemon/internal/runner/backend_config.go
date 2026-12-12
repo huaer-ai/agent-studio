@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -202,7 +203,7 @@ func prepareManagedCodexHome(
 				usedLoopback = true
 				fmt.Fprintf(&b, "\n[model_providers.%s]\n", syncer.FormatTOMLKey(syncer.CodexProviderID(name)))
 				fmt.Fprintf(&b, "name = %s\n", syncer.QuoteTOMLString(name))
-				fmt.Fprintf(&b, "base_url = %s\n", syncer.QuoteTOMLString(baseURL+"/_llm/"+name))
+				fmt.Fprintf(&b, "base_url = %s\n", syncer.QuoteTOMLString(baseURL+"/_llm/"+url.PathEscape(name)))
 				fmt.Fprintf(&b, "env_key = %s\n", syncer.QuoteTOMLString(hostGatewayTokenEnv))
 				b.WriteString("wire_api = \"responses\"\n")
 			}
@@ -219,7 +220,7 @@ func prepareManagedCodexHome(
 				}
 				usedLoopback = true
 				fmt.Fprintf(&b, "\n[mcp_servers.%s]\n", key)
-				fmt.Fprintf(&b, "url = %s\n", syncer.QuoteTOMLString(baseURL+"/_mcp/"+name))
+				fmt.Fprintf(&b, "url = %s\n", syncer.QuoteTOMLString(baseURL+"/_mcp/"+url.PathEscape(name)))
 				fmt.Fprintf(&b, "bearer_token_env_var = %s\n", syncer.QuoteTOMLString(hostGatewayTokenEnv))
 				continue
 			}
@@ -326,7 +327,7 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 		// Use ${ENV_VAR} expansion so the host gateway bearer token NEVER appears in process argv (cmd.Args).
 		servers[name] = map[string]any{
 			"type":    srv.Transport,
-			"url":     baseURL + "/_mcp/" + name,
+			"url":     baseURL + "/_mcp/" + url.PathEscape(name),
 			"headers": map[string]string{"Authorization": "Bearer ${" + hostGatewayTokenEnv + "}"},
 		}
 	}

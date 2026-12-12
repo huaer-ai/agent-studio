@@ -61,6 +61,10 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 // emitApprovalRequest records a newly discovered approval_id and appends approval_request once;
 // duplicate announcements for already-pending or already-decided IDs never reset state or reopen UI cards.
 func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any) {
+	r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{}, payload)
+}
+
+func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMetaEntry, payload map[string]any) {
 	if aid == "" {
 		r.buf.Append("approval_request", payload)
 		return
@@ -71,7 +75,12 @@ func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any)
 		return
 	}
 	r.approvals[aid] = "pending"
-	r.pendingApprovalID = aid
+	if r.approvalMeta == nil {
+		r.approvalMeta = make(map[string]approvalMetaEntry)
+	}
+	r.approvalMeta[aid] = meta
+	r.pendingApprovalQueue = append(r.pendingApprovalQueue, aid)
+	r.pendingApprovalID = r.pendingApprovalQueue[0]
 	ev, subs := r.buf.AppendOnly("approval_request", payload)
 	r.mu.Unlock()
 	ringbuf.Notify(ev, subs)
@@ -91,8 +100,19 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	// 1. Explicit studio envelope protocol (used by shims, fixtures, and custom wrappers).
 	if kind, ok := obj["event"].(string); ok && kind != "" {
 		if kind == "approval_request" {
-			aid, _ := obj["approval_id"].(string)
-			r.emitApprovalRequest(aid, obj)
+			aid, rawID := jsonIDToString(obj["approval_id"])
+			if aid == "" {
+				aid, rawID = jsonIDToString(obj["id"])
+			}
+			r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, obj)
+			return
+		}
+		if kind == "tool_call" || kind == "tool_use" {
+			r.buf.Append("tool_call", extractToolSummary(obj, "", "running"))
+			return
+		}
+		if kind == "tool_result" {
+			r.buf.Append("tool_result", extractToolSummary(obj, "", "completed"))
 			return
 		}
 		r.buf.Append(kind, obj)
@@ -103,6 +123,11 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		r.buf.Append("native_session", map[string]any{"session_id": sid})
 	}
 
+	// 2. JSON-RPC 2.0 notifications & requests (ACP: opencode/agy; Codex App-Server) (#57.4).
+	if r.ingestJSONRPCMethod(obj) {
+		return
+	}
+
 	typ, _ := obj["type"].(string)
 	switch typ {
 	case "system":
@@ -110,11 +135,11 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		return
 
 	case "control_request":
-		aid, _ := obj["request_id"].(string)
+		aid, rawID := jsonIDToString(obj["request_id"])
 		if aid == "" {
-			aid, _ = obj["approval_id"].(string)
+			aid, rawID = jsonIDToString(obj["approval_id"])
 		}
-		r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "request": obj["request"], "raw": obj})
+		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "request": obj["request"], "raw": obj})
 		return
 
 	case "content_block_delta":
@@ -147,11 +172,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 							r.buf.Append("assistant_delta", map[string]any{"text": txt})
 						}
 					case "tool_use":
-						r.buf.Append("tool_call", map[string]any{
-							"id":    blk["id"],
-							"name":  blk["name"],
-							"input": blk["input"],
-						})
+						r.buf.Append("tool_call", extractToolSummary(blk, "", "running"))
 					}
 				}
 				return
@@ -168,7 +189,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 				for _, rawBlock := range blocks {
 					blk, ok := rawBlock.(map[string]any)
 					if ok && blk["type"] == "tool_result" {
-						r.buf.Append("tool_result", blk)
+						r.buf.Append("tool_result", extractToolSummary(blk, "", "completed"))
 					}
 				}
 				return
@@ -206,17 +227,13 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			}
 		case "command_execution", "mcp_tool_call", "function_call":
 			if typ == "item.started" {
-				r.buf.Append("tool_call", map[string]any{
-					"id":    item["id"],
-					"name":  itemType,
-					"input": item,
-				})
+				r.buf.Append("tool_call", extractToolSummary(item, itemType, "running"))
 			} else if typ == "item.completed" {
-				r.buf.Append("tool_result", item)
+				r.buf.Append("tool_result", extractToolSummary(item, itemType, "completed"))
 			}
 		case "approval_request":
-			aid, _ := item["id"].(string)
-			r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "item": item})
+			aid, rawID := jsonIDToString(item["id"])
+			r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "item": item})
 		}
 		return
 
@@ -238,19 +255,19 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		return
 
 	case "tool_use", "tool_call":
-		r.buf.Append("tool_call", obj)
+		r.buf.Append("tool_call", extractToolSummary(obj, "", "running"))
 		return
 
 	case "tool_result":
-		r.buf.Append("tool_result", obj)
+		r.buf.Append("tool_result", extractToolSummary(obj, "", "completed"))
 		return
 
 	case "permission", "approval_request":
-		aid, _ := obj["approval_id"].(string)
+		aid, rawID := jsonIDToString(obj["approval_id"])
 		if aid == "" {
-			aid, _ = obj["id"].(string)
+			aid, rawID = jsonIDToString(obj["id"])
 		}
-		r.emitApprovalRequest(aid, map[string]any{"approval_id": aid, "raw": obj})
+		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "raw": obj})
 		return
 	}
 
@@ -276,42 +293,6 @@ func extractErrorMessage(obj map[string]any) string {
 		}
 	}
 	return "agent error"
-}
-
-func formatApprovalPayload(backend proto.BackendName, p proto.AgentApproveParams) []byte {
-	switch backend {
-	case proto.BackendClaudeCode:
-		b, _ := json.Marshal(map[string]any{
-			"type": "control_response",
-			"response": map[string]any{
-				"subtype":    "success",
-				"request_id": p.ApprovalID,
-				"response": map[string]any{
-					"behavior": p.Decision,
-					"message":  p.Reason,
-				},
-			},
-		})
-		return b
-	case proto.BackendCodex, proto.BackendAgy, proto.BackendOpencode:
-		b, _ := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      p.ApprovalID,
-			"result": map[string]any{
-				"decision": p.Decision,
-				"reason":   p.Reason,
-			},
-		})
-		return b
-	default:
-		b, _ := json.Marshal(map[string]any{
-			"type":        "approval_response",
-			"approval_id": p.ApprovalID,
-			"decision":    p.Decision,
-			"reason":      p.Reason,
-		})
-		return b
-	}
 }
 
 func extractACPConfigOptions(res map[string]any) ([]acpConfigOption, bool) {

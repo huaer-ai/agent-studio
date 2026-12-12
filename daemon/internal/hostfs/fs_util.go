@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const maxVersionHashBytes = 16 * 1024 * 1024
+
 func versionOf(fi os.FileInfo) string {
 	var dev, ino uint64
 	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
@@ -23,8 +25,54 @@ func versionOf(fi os.FileInfo) string {
 	return fmt.Sprintf("%d:%d:%d:%d", dev, ino, fi.ModTime().UnixNano(), fi.Size())
 }
 
+// versionOfBytes appends a 64-bit SHA-256 content fingerprint for regular files <= 16 MiB
+// so in-place equal-length external edits with preserved mtime still invalidate CAS (#45).
+func versionOfBytes(fi os.FileInfo, data []byte) string {
+	base := versionOf(fi)
+	if !fi.Mode().IsRegular() || fi.Size() > maxVersionHashBytes {
+		return base
+	}
+	sum := sha256.Sum256(data)
+	return base + ":" + hex.EncodeToString(sum[:8])
+}
+
+func versionOfOpenFile(f *os.File, fi os.FileInfo) string {
+	base := versionOf(fi)
+	if !fi.Mode().IsRegular() || fi.Size() > maxVersionHashBytes {
+		return base
+	}
+	h := sha256.New()
+	sr := io.NewSectionReader(f, 0, fi.Size())
+	if _, err := io.Copy(h, sr); err != nil {
+		return base
+	}
+	return base + ":" + hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func versionOfPath(path string, fi os.FileInfo) string {
+	base := versionOf(fi)
+	if !fi.Mode().IsRegular() || fi.Size() > maxVersionHashBytes {
+		return base
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return base
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxVersionHashBytes {
+		return base
+	}
+	h := sha256.New()
+	if _, err := io.CopyN(h, f, st.Size()); err != nil && !errors.Is(err, io.EOF) {
+		return base
+	}
+	return base + ":" + hex.EncodeToString(h.Sum(nil)[:8])
+}
+
 func mtimeMsOf(fi os.FileInfo) float64 {
-	return float64(fi.ModTime().UnixNano()) / 1e6
+	t := fi.ModTime()
+	return float64(t.Unix())*1e3 + float64(t.Nanosecond())/1e6
 }
 
 func kindOf(fi os.FileInfo, follow bool) string {
@@ -51,6 +99,22 @@ func infoOf(fi os.FileInfo, follow bool) *Info {
 	return out
 }
 
+func infoOfWithVersion(fi os.FileInfo, follow bool, version string) *Info {
+	out := infoOf(fi, follow)
+	if version != "" {
+		out.Version = version
+	}
+	return out
+}
+
+func infoOfPath(path string, fi os.FileInfo, follow bool) *Info {
+	out := infoOf(fi, follow)
+	if out.Type == "file" {
+		out.Version = versionOfPath(path, fi)
+	}
+	return out
+}
+
 func mapOS(err error) error {
 	if err == nil {
 		return nil
@@ -58,6 +122,9 @@ func mapOS(err error) error {
 	var fe *FSError
 	if errors.As(err, &fe) {
 		return err
+	}
+	if strings.Contains(err.Error(), "escapes from parent") {
+		return fsErr("FS_PERMISSION_DENIED", err.Error())
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return fsErr("FS_NOT_FOUND", err.Error())
@@ -71,14 +138,24 @@ func mapOS(err error) error {
 	return fsErr("FS_IO_ERROR", err.Error())
 }
 
-// readBoundedText reads up to maxBytes of a file so large files never blow past the 16 MiB RPC frame cap.
+// readBoundedText reads up to maxBytes of a regular file without blocking on FIFOs/devices (#65).
 func readBoundedText(path string, maxBytes int64) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", mapOS(err)
 	}
 	defer func() { _ = f.Close() }()
-	if fi, serr := f.Stat(); serr == nil && fi.Size() > maxBytes {
+	fi, serr := f.Stat()
+	if serr != nil {
+		return "", mapOS(serr)
+	}
+	if fi.IsDir() {
+		return "", fsErr("FS_IS_DIRECTORY", "target is a directory")
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fsErr("not-a-file", "expected a regular file")
+	}
+	if fi.Size() > maxBytes {
 		return "", fsErr("FS_TOO_LARGE", fmt.Sprintf("file exceeds %d byte text RPC limit", maxBytes))
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
@@ -171,7 +248,7 @@ func moveFileCreateDstDir(src, dst Target, dstCanon, expectedSrcVersion string, 
 		unlockSrc()
 		return MoveResult{}, mapOS(err)
 	}
-	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+	if expectedSrcVersion != "" && versionOfPath(src.TargetKey, sfi) != expectedSrcVersion {
 		unlockSrc()
 		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
 	}
@@ -246,7 +323,7 @@ func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *
 	if err != nil {
 		return MoveResult{}, mapOS(err)
 	}
-	if expectedSrcVersion != "" && versionOf(sfi) != expectedSrcVersion {
+	if expectedSrcVersion != "" && versionOfPath(src.TargetKey, sfi) != expectedSrcVersion {
 		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
 	}
 	s, err := readBoundedText(src.TargetKey, MaxTextBytes)

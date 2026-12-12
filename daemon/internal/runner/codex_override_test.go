@@ -63,7 +63,7 @@ func TestCodexExplicitOverrideDisjointFromProfileRouteNamedOverrideAndEmptyKey(t
 	// Legitimate Profile route literally named "override" (produces [model_providers.agent_studio_override]
 	// with env_key="AGENT_STUDIO_HOST_GATEWAY_TOKEN" in bare-host config.toml!).
 	content := proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "*", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1/32", Action: "direct"}, {Match: "*", Action: "direct"}},
 		ModelConfig: &proto.ModelConfig{Providers: map[string]proto.ModelProviderSpec{
 			"override": {API: "openai-responses", BaseURL: profileUpstream.URL, APIKeyRef: "AGENT_STUDIO_OV_K", Models: []any{"gpt-5-codex"}},
 		}},

@@ -13,14 +13,24 @@ const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
+let activeUiWorkspace=null;
+const uiWorkspaceListeners=new Set();
+function setUiWorkspace(next) {
+  activeUiWorkspace=next??null;
+  for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);
+}
+
 async function call(method,payload={},opts={}) {
   const ms=opts.timeoutMs??0;
   const outer=opts.signal??null;
   const ctrl=(ms>0||outer)&&typeof AbortController===`function`?new AbortController():null;
   let timer=null;
   const work=(async()=>{
+    // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
+    const rpcId=globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
+    const body=method===`agent.control`&&payload.op_id===undefined?{...payload,op_id:`ui-${rpcId}`}:payload;
     const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},...(ctrl?{signal:ctrl.signal}:{}),
-      body:JSON.stringify({type:`client-request`,rpcId:globalThis.crypto.randomUUID(),method,payload})}).catch(err=>{
+      body:JSON.stringify({type:`client-request`,rpcId,method,payload:body})}).catch(err=>{
         if(err?.name===`AbortError`) throw Object.assign(new Error(`request timed out`),{code:`timeout`});
         throw Object.assign(new Error(`the dsh server did not answer`),{code:`network`});
       });
@@ -49,16 +59,16 @@ const parseTags=text=>text.split(`,`).map(tag=>tag.trim().toLowerCase()).filter(
 function Badge({state,label}) {
   return h(`span`,{className:`as-pill`,style:{border:`0`,padding:`0`},'data-state':state},h(`span`,{className:`as-dot`,'data-tone':TONE[state]}),label);
 }
-function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit}) {
+function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit,ariaLabel}) {
   const className=[`as-btn`,variant&&`as-btn-${variant}`,small&&`as-btn-small`].filter(Boolean).join(` `);
-  return h(`button`,{type:submit?`submit`:`button`,className,disabled,onClick,title,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
+  return h(`button`,{type:submit?`submit`:`button`,className,disabled,onClick,title,'aria-label':ariaLabel,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
 }
-function Field({label,children,wide,help,invalid}) {
-  return h(`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,null,label),children,
+function Field({label,children,wide,help,invalid,asDiv}) {
+  return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,null,label),children,
     help?h(`span`,{style:{fontSize:`11px`,...(invalid?{color:`var(--as-danger)`}:{})}},help):null);
 }
-function TextInput({value,onChange,testId,placeholder,type,autoFocus}) {
-  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
+function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel}) {
+  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
 }
 function Problem({t,error,testId,className}) {
   const friendly=t.errors[error.code]??t.explain[error.code];
@@ -100,12 +110,16 @@ function loadModules() {
       import(`/agent-studio-assets/workspaces-tab.mjs`),
       import(`/agent-studio-assets/profiles-tab.mjs`),
     ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>({
-      dictionary:i18n.dictionary,
+      dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,
       HostsTab:hostsMod.createHostsTab(deps),
       WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
       RunsTab:workspacesMod.createRunsTab(deps),
       ProfilesTab:profilesMod.createProfilesTab(deps),
-    }));
+    })).catch(err=>{
+      // #62: Clear cached rejected promise so transient import failures can retry without full reload.
+      bundlePromise=null;
+      throw err;
+    });
   }
   return bundlePromise;
 }
@@ -119,17 +133,25 @@ function Panel() {
   const [busy,setBusy]=useState(null);
   const [tab,setTab]=useState(()=>{const saved=remembered.get();return TABS.includes(saved)?saved:`workspaces`;});
   const [intent,setIntent]=useState(null);
+  const [modAttempt,setModAttempt]=useState(0);
+  const [uiWorkspace,setUiWsState]=useState(()=>activeUiWorkspace);
+  // #62: Lift unsaved profile drafts and bootstrap command state above tab unmount boundary.
+  const [hostDraft,setHostDraft]=useState(null);
+  const [profileDrafts,setProfileDrafts]=useState({});
   const alive=useRef(true);
   const loadSeq=useRef(0);
   const appliedSeq=useRef(0);
   const inFlight=useRef(0);
   const unmountCtrl=useRef(null);
+  const openSessionSeq=useRef(0);
+  const tabRefs=useRef({});
 
   useEffect(()=>{
     let active=true;
+    setModError(null);
     loadModules().then(loaded=>{if(active) setMods(loaded);},failure=>{if(active) setModError(failure);});
     return ()=>{active=false;};
-  },[]);
+  },[modAttempt]);
 
   const load=useCallback(async()=>{
     const seq=++loadSeq.current;
@@ -195,6 +217,13 @@ function Panel() {
     return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
   },[load]);
 
+  useEffect(()=>{
+    const listener=next=>setUiWsState(next);
+    uiWorkspaceListeners.add(listener);
+    setUiWsState(activeUiWorkspace);
+    return ()=>{uiWorkspaceListeners.delete(listener);};
+  },[]);
+
   const go=(name,next)=>{setIntent(next??null);setTab(name);remembered.set(name);};
   const consumeIntent=useCallback(()=>setIntent(null),[]);
   const run=useCallback(async(name,action)=>{
@@ -208,14 +237,45 @@ function Panel() {
     finally {if(alive.current) setBusy(null);}
   },[load]);
 
-  if(modError) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},h(`div`,{className:`as-banner`,role:`alert`},String(modError.message??modError)));
+  // #47: Direct verified workspace entry by host:path card; fails in place on 503/unavailable without falling back to another workspace.
+  const openSession=uiWorkspace?.openWorkspace?async workspace=>{
+    const seq=++openSessionSeq.current;
+    const fresh=await call(`workspace.get`,{workspace_id:workspace.workspace_id},{timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null});
+    if(!alive.current||seq!==openSessionSeq.current) return;
+    if(!fresh||fresh.state!==`ready`||!fresh.dsh_workspace_id) {
+      throw Object.assign(new Error(`workspace is not ready to open a session`),{code:fresh?.error_code||`workspace-not-found`});
+    }
+    await uiWorkspace.openWorkspace(fresh.dsh_workspace_id);
+  }:undefined;
+
+  const onTabKeyDown=event=>{
+    const idx=TABS.indexOf(tab);
+    let nextIdx=-1;
+    if(event.key===`ArrowRight`) nextIdx=(idx+1)%TABS.length;
+    else if(event.key===`ArrowLeft`) nextIdx=(idx-1+TABS.length)%TABS.length;
+    else if(event.key===`Home`) nextIdx=0;
+    else if(event.key===`End`) nextIdx=TABS.length-1;
+    if(nextIdx<0) return;
+    event.preventDefault();
+    const next=TABS[nextIdx];
+    go(next);
+    tabRefs.current[next]?.focus?.();
+  };
+
+  if(modError) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
+    h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}),
+    h(`div`,{className:`as-wrap`},
+      h(`div`,{className:`as-banner`,role:`alert`},
+        h(`div`,{className:`as-grow`},String(modError.message??modError)),
+        h(Button,{label:isZh()?`重试`:`Retry`,small:true,onClick:()=>setModAttempt(n=>n+1),testId:`panel-retry-load`}))));
   if(!mods) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}));
 
   const t=mods.dictionary();
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
-  const hostsReady=data.hosts.filter(host=>host.state===`ready`).length;
+  const availability=data.hosts.map(mods.hostAvailability);
+  const hostsReady=availability.filter(state=>state===`ready`).length;
   const connected=data.workspaces.filter(workspace=>workspace.connection?.state===`connected`).length;
-  const badHosts=data.hosts.filter(host=>host.state===`failed`||host.state===`suspended`).length;
+  const badHosts=data.hosts.filter((host,i)=>Boolean(host.error_code)||[`failed`,`suspended`,`disconnected`].includes(availability[i])).length;
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length};
@@ -230,17 +290,17 @@ function Panel() {
         data.loaded?h(`div`,{className:`as-summary`,'data-testid':`summary`},
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
-          attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
+          attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
       problem?h(`div`,{className:`as-banner`,role:`alert`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
-      h(`div`,{className:`as-tabs`,role:`tablist`},
-        ...TABS.map(name=>h(`button`,{key:name,type:`button`,role:`tab`,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
+      h(`div`,{className:`as-tabs`,role:`tablist`,onKeyDown:onTabKeyDown},
+        ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
           t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
-      tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName})
-        :tab===`hosts`?h(mods.HostsTab,{...common,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+      tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession})
+        :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
         :tab===`runs`?h(mods.RunsTab,{...common,hostName})
-        :h(mods.ProfilesTab,{...common,hostName})));
+        :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})));
 }
 
 function PanelIcon({size}) {
@@ -252,6 +312,19 @@ function PanelIcon({size}) {
 
 function apply(ctx) {
   const label=()=>isZh()?`主机`:`Hosts`;
+  ctx.inject?.([`uiWorkspace`],scope=>{
+    setUiWorkspace(scope.get(`uiWorkspace`));
+    return ()=>{setUiWorkspace(null);};
+  });
+  // Optional services: keep Hosts independent of Better Sidebar and its load order.
+  ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{
+    const sidebar=scope.get(`betterSidebar`),seat=scope.get(`sidebarRight`);
+    let closed=false,stop;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchEditorGeneration})=>{
+      if(!closed) stop=watchEditorGeneration({sidebar,seat,call,isZh});
+    }).catch(error=>console.warn(`agent-studio: could not load editor warning`,error));
+    return ()=>{closed=true;stop?.();};
+  });
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
 }

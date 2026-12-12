@@ -47,7 +47,8 @@ export class FileTransfer {
    * otherwise runs ./fsops.host.mjs over the environment subprocess.
    */
   async operate(operation,{input,signal,timeoutMs=60000}={}) {
-    if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+    if(this.daemon && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+      requireThat(!this.daemon.closed,'daemon-disconnected','host daemon disconnected; reconnect the workspace before accessing files');
       return operateViaDaemon(this.daemon,this.hostRoot,operation,{input,signal,strictRoot:this.fs?.sandboxMode==='workspace-write'});
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
@@ -136,9 +137,11 @@ export class FileTransfer {
     fileName(name);
     requireThat(Number.isSafeInteger(size) && size>=0,'invalid-size');
     requireThat(size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
-    if(this.daemon && !this.daemon.closed && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+    if(this.daemon && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+      requireThat(!this.daemon.closed,'daemon-disconnected','host daemon disconnected; reconnect the workspace before uploading');
       try {
-        const res=await this.daemon.fsUploadBegin({root:this.hostRoot,dir,name,size,maxBytes:this.limits.file,overwrite:overwrite===true},{signal});
+        const strictRoot=this.fs?.sandboxMode==='workspace-write';
+        const res=await this.daemon.fsUploadBegin({root:this.hostRoot,dir,name,size,maxBytes:this.limits.file,overwrite:overwrite===true,...(strictRoot?{strictRoot:true}:{})},{signal});
         return new DaemonUpload({daemon:this.daemon,id:res.upload_id,size,limits:this.limits});
       } catch(error) {
         const code=error?.fsCode;
@@ -252,12 +255,24 @@ export class WorkspaceTransfers {
   }
   async begin(principal,workspace,anchor,request,signal) {
     requireThat(this.uploads.size<this.limits.uploads,'too-many-uploads');
+    const serving=this.router.serving(anchor);
     const upload=await this.for(anchor).openUpload(request,signal);
     const id=randomUUID();
-    const entry={principal,workspace,upload,timer:undefined};
+    const entry={principal,workspace,anchor,generation:serving.generation,upload,timer:undefined};
     this.uploads.set(id,entry);
     this.#arm(id,entry);
     return {upload_id:id,chunk_bytes:this.limits.chunk};
+  }
+  #assertUploadLive(id,entry) {
+    try {
+      const current=this.router.serving(entry.anchor);
+      if(entry.generation!==undefined && current.generation!==entry.generation) {
+        throw new StudioError('environment-generation-changed','workspace generation changed during upload');
+      }
+    } catch(error) {
+      this.#drop(id,true);
+      throw error;
+    }
   }
   #arm(id,entry) {
     this.timers.clear(entry.timer);
@@ -278,6 +293,7 @@ export class WorkspaceTransfers {
   }
   async chunk(principal,id,{offset,data}) {
     const entry=this.#owned(principal,id);
+    this.#assertUploadLive(id,entry);
     requireThat(typeof data==='string' && data.length<=Math.ceil(this.limits.chunk/3)*4+4 && BASE64.test(data),'invalid-chunk');
     this.#arm(id,entry);
     try {await entry.upload.write(offset,Buffer.from(data,'base64'));}
@@ -286,9 +302,16 @@ export class WorkspaceTransfers {
   }
   async commit(principal,id) {
     const entry=this.#owned(principal,id);
+    this.#assertUploadLive(id,entry);
     this.timers.clear(entry.timer);
-    try {return await entry.upload.finish();}
-    finally {this.#drop(id,true);}
+    try {
+      const done=await entry.upload.finish();
+      this.#drop(id,false);
+      return done;
+    } catch(error) {
+      this.#drop(id,true);
+      throw error;
+    }
   }
   abort(principal,id) {
     const entry=this.uploads.get(id);
@@ -297,10 +320,12 @@ export class WorkspaceTransfers {
     this.#drop(id,true);
     return {aborted:true};
   }
-  /** A workspace went away or was replaced: its uploads cannot continue. */
+  /** A workspace went away or was replaced: only its uploads are aborted (#55). */
   forget(anchor,workspace) {
     this.transfers.delete(anchor);
-    for(const [id,entry] of this.uploads) if(workspace===undefined || entry.workspace===workspace) this.#drop(id,true);
+    for(const [id,entry] of this.uploads) {
+      if(entry.anchor===anchor || (workspace!==undefined && entry.workspace===workspace)) this.#drop(id,true);
+    }
   }
   dispose() {for(const id of [...this.uploads.keys()]) this.#drop(id,true);this.transfers.clear();}
 }

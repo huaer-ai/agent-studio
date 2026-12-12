@@ -31,6 +31,31 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),        // IPv6 multicast
 }
 
+// isNarrowPrivatePrefix reports whether pfx is a non-zero prefix wholly contained within one of the
+// known private/special address ranges (so 0.0.0.0/0, ::/0, or wide public CIDRs never disable SSRF protection).
+func isNarrowPrivatePrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() || pfx.Bits() <= 0 {
+		return false
+	}
+	masked := pfx.Masked()
+	addr := masked.Addr()
+	if addr.Is4In6() {
+		unmapped := addr.Unmap()
+		bits := masked.Bits() - 96
+		if bits <= 0 {
+			return false
+		}
+		masked = netip.PrefixFrom(unmapped, bits).Masked()
+		addr = masked.Addr()
+	}
+	for _, blocked := range blockedPrefixes {
+		if blocked.Addr().Is4() == addr.Is4() && blocked.Contains(addr) && masked.Bits() >= blocked.Bits() {
+			return true
+		}
+	}
+	return false
+}
+
 // isPrivateOrSpecialIP reports whether ip is non-public (loopback, RFC1918, metadata, ULA, CGNAT, etc.).
 func isPrivateOrSpecialIP(ip net.IP) bool {
 	if ip == nil {
@@ -52,12 +77,17 @@ func isPrivateOrSpecialIP(ip net.IP) bool {
 // safeDialContext resolves DNS upfront, rejects private/metadata IPs unless allowPrivate is set,
 // and dials the validated IP directly to eliminate DNS rebinding TOCTOU.
 func safeDialContext(ctx context.Context, dialer *net.Dialer, allowPrivate bool, network, addr string) (net.Conn, error) {
+	return safeDialContextWith(ctx, dialer, func(net.IP) bool { return allowPrivate }, network, addr)
+}
+
+// safeDialContextWith is safeDialContext with a per-IP decision on whether a non-public address may be dialed (#51).
+func safeDialContextWith(ctx context.Context, dialer *net.Dialer, allowPrivate func(net.IP) bool, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if !allowPrivate && isPrivateOrSpecialIP(ip) {
+		if isPrivateOrSpecialIP(ip) && (allowPrivate == nil || !allowPrivate(ip)) {
 			return nil, fmt.Errorf("%w: %s", ErrSSRFBlocked, ip.String())
 		}
 		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -70,15 +100,32 @@ func safeDialContext(ctx context.Context, dialer *net.Dialer, allowPrivate bool,
 	if len(resolved) == 0 {
 		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
 	}
-	if !allowPrivate {
-		for _, r := range resolved {
-			if isPrivateOrSpecialIP(r.IP) {
-				return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, r.IP.String())
+	var dialable []net.IPAddr
+	var blockedIP net.IP
+	allLoopback := true
+	for _, r := range resolved {
+		if !r.IP.IsLoopback() {
+			allLoopback = false
+		}
+		if isPrivateOrSpecialIP(r.IP) {
+			if allowPrivate != nil && allowPrivate(r.IP) {
+				dialable = append(dialable, r)
+			} else if blockedIP == nil {
+				blockedIP = r.IP
 			}
+		} else {
+			dialable = append(dialable, r)
 		}
 	}
+	// Reject if zero IPs are allowed, or if any non-loopback hostname resolved to an unauthorized private IP (rebinding defense).
+	if len(dialable) == 0 || (blockedIP != nil && !allLoopback) {
+		if blockedIP == nil {
+			blockedIP = resolved[0].IP
+		}
+		return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, blockedIP.String())
+	}
 	var lastErr error
-	for _, r := range resolved {
+	for _, r := range dialable {
 		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(r.IP.String(), port))
 		if dialErr == nil {
 			return conn, nil

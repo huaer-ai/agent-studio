@@ -44,7 +44,7 @@ export function mergeDaemonTools(existingJson, probed, dockerRootless = false) {
 export function hostView(row) {
   if (!row) return row;
   const rawTools = JSON.parse(row.tools_json);
-  const { reverse_ws, docker_rootless, daemon_token_hash: _tokHash, ...publicTools } = rawTools && typeof rawTools === 'object' ? rawTools : {};
+  const { reverse_ws, docker_rootless, daemon_token_hash: _tokHash, persistence_mode, ...publicTools } = rawTools && typeof rawTools === 'object' ? rawTools : {};
   return {
     host_id: row.host_id,
     name: row.name,
@@ -60,6 +60,7 @@ export function hostView(row) {
     daemon_sha256: row.daemon_sha256 ?? null,
     docker_ready: row.docker_ready === 1,
     docker_rootless: docker_rootless === true,
+    persistence_mode: typeof persistence_mode === 'string' ? persistence_mode : null,
     managed_config_dir: row.managed_config_dir ?? null,
     helper: { version: row.helper_version, path: row.helper_path, sha256: row.helper_sha256 },
     node: { path: row.node_path, version: row.node_version },

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,10 +48,11 @@ func main() {
 		stateDir    string
 		listenUDS   string
 		connectURL  string
-		hostID      string
-		tokenFile   string
-		showVersion bool
-		showArch    bool
+		hostID        string
+		tokenFile     string
+		allowInsecure bool
+		showVersion   bool
+		showArch      bool
 	)
 	defaultState := filepath.Join(os.Getenv("HOME"), ".agent-studio-daemon")
 	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
@@ -57,6 +60,7 @@ func main() {
 	flag.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
 	flag.StringVar(&hostID, "host-id", os.Getenv("AGENT_STUDIO_HOST_ID"), "registered host_id sent in Reverse WebSocket handshake")
 	flag.StringVar(&tokenFile, "token-file", os.Getenv("AGENT_STUDIO_TOKEN_FILE"), "path to 0600 file holding persistent Bearer host token")
+	flag.BoolVar(&allowInsecure, "allow-insecure", os.Getenv("AGENT_STUDIO_ALLOW_INSECURE") == "1", "explicitly allow non-loopback plaintext ws:// (unsafe; use wss:// in production)")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
 	flag.Parse()
@@ -91,7 +95,7 @@ func main() {
 	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
 	srv := &rpc.Server{
 		Gateway:    gw,
-		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: 3 * time.Second}),
+		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
 		Sandbox:    sb,
 		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
@@ -118,11 +122,12 @@ func main() {
 				os.Exit(2)
 			}
 			cfg := rws.Config{
-				URL:       connectURL,
-				HostID:    hostID,
-				Token:     token,
-				Arch:      runtime.GOOS + "/" + runtime.GOARCH,
-				DaemonSHA: selfSHA256(),
+				URL:           connectURL,
+				HostID:        hostID,
+				Token:         token,
+				Arch:          runtime.GOOS + "/" + runtime.GOARCH,
+				DaemonSHA:     selfSHA256(),
+				AllowInsecure: allowInsecure,
 			}
 			wg.Add(1)
 			go func() {
@@ -174,22 +179,41 @@ func selfSHA256() string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+func gitFetchTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("AGENT_STUDIO_GIT_FETCH_TIMEOUT_SEC")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec >= 1 && sec <= 600 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return 60 * time.Second
+}
+
 func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	_ = os.Remove(path)
+	if _, statErr := os.Lstat(path); statErr == nil {
+		if probe, dialErr := net.DialTimeout("unix", path, 500*time.Millisecond); dialErr == nil {
+			_ = probe.Close()
+			return fmt.Errorf("uds socket %s is already served by an active daemon", path)
+		}
+		_ = os.Remove(path)
+	}
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return err
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
+		_ = os.Remove(path)
 		return err
 	}
+	ownInfo, _ := os.Lstat(path)
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(path)
+		if curInfo, statErr := os.Lstat(path); statErr == nil && ownInfo != nil && os.SameFile(ownInfo, curInfo) {
+			_ = os.Remove(path)
+		}
 	}()
 	go func() {
 		<-ctx.Done()
@@ -201,7 +225,16 @@ func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return err
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "agent-studio-daemon: transient uds accept error: %v\n", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
 		go func(c net.Conn) {
 			defer func() { _ = c.Close() }()

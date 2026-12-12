@@ -4,9 +4,8 @@ import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError
 import { RunState } from '../router/agent-run.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
-export const DEFAULT_SANDBOX_IMAGE = 'ghcr.io/deepseek-ai/agent-studio-sandbox:latest';
 export const REMOVE_PENDING_CODE = 'remove-result-unknown';
-export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
+export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
 export const AMBIGUOUS_DAEMON_ERRORS = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-unreachable']);
 const DETERMINISTIC_REMOVE_CONFLICTS = new Set(['workspace-in-use', 'workspace-has-sessions', 'workspace-busy', 'conflict']);
 
@@ -47,7 +46,14 @@ export function isDeterministicRemoveConflict(error) {
   return /\bworkspace[-_ ]in[-_ ]use\b/i.test(String(error.message ?? ''));
 }
 
-export const anchorHomeOf = (anchorsRoot, anchor) => (posix.dirname(anchor) === anchorsRoot ? anchor : posix.dirname(anchor));
+export const anchorHomeOf = (anchorsRoot, anchor) => {
+  const rootNorm = posix.normalize(String(anchorsRoot ?? '')).replace(/\/+$/, '');
+  const ancNorm = posix.normalize(String(anchor ?? '')).replace(/\/+$/, '');
+  requireThat(rootNorm.startsWith('/') && ancNorm.startsWith(`${rootNorm}/`), 'invalid-anchor-path', 'anchor escapes anchorsRoot');
+  const candidate = posix.dirname(ancNorm) === rootNorm ? ancNorm : posix.dirname(ancNorm);
+  requireThat(candidate.startsWith(`${rootNorm}/`) && candidate !== rootNorm, 'invalid-anchor-path', 'anchor home escapes anchorsRoot');
+  return candidate;
+};
 
 export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth }) {
   return {
@@ -62,6 +68,14 @@ export function buildSandboxPayload({ workspace_id, principal, host, name, root,
     ...(sandboxSpec?.pids_limit !== undefined ? { pids_limit: sandboxSpec.pids_limit } : {}),
     ...(registryAuth ? { registry_auth: registryAuth } : {}),
   };
+}
+
+export function isMatchingReconcileContainer(row, match) {
+  if (!match || !match.container_id) return false;
+  if (match.running === false) return false;
+  if (match.owner && match.owner !== row.principal_id) return false;
+  if (typeof match.generation === 'number' && match.generation > 0 && match.generation !== (row.generation ?? 1)) return false;
+  return true;
 }
 
 export function groupRowsByHost(rows) {
@@ -80,7 +94,7 @@ export function restoreWorkspaceRoute(router, anchorPath, prevRoute) {
   else router.unbindWorkspace(anchorPath);
 }
 
-export function validateWorkspaceCreate({ principal, host_id, root, name, kind, hosts, profiles }) {
+export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(typeof root === 'string' && root.startsWith('/') && posix.normalize(root) === root, 'invalid-environment-root');
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
@@ -90,12 +104,18 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
     ? profiles.assignedForExecution(principal, host_id)
     : (() => { const pid = profiles?.assigned?.(host_id); return pid ? profiles.get(principal, pid) : null; })();
   let sandboxSpec;
+  let resolvedImage;
   if (kind === EnvironmentKind.sandbox) {
     requireThat(host.docker_ready === true, 'docker-unavailable');
     sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
+    resolvedImage = typeof image === 'string' && image.trim()
+      ? image.trim()
+      : (typeof sandboxSpec?.image === 'string' && sandboxSpec.image.trim() ? sandboxSpec.image.trim() : '');
+    // #75: never silently pull an unpublished mutable :latest default image; require an explicit image or profile sandbox_spec.image.
+    requireThat(resolvedImage.length > 0, 'sandbox-image-required', 'explicit sandbox image is required (pass image or configure profile sandbox_spec.image)');
   }
-  return { host, sandboxSpec };
+  return { host, sandboxSpec, resolvedImage };
 }
 
 async function withExistingDaemon(daemons, hostId, fn) {
@@ -141,6 +161,34 @@ export async function inspectConnectedSandbox({ daemons, row }) {
   }
 }
 
+/**
+ * E6 / F3 / I4 / N-a: verify a sandbox container exists and is running before binding.
+ * When startStopped=true (explicit reconnect or post-reboot Reverse WS reconnect), restarts a stopped
+ * container in place via daemon sandbox.start while preserving container_id and generation.
+ */
+export async function ensureSandboxRunning({ daemons, row, startStopped = false, onDestroyed }) {
+  if (row.kind !== EnvironmentKind.sandbox || !row.container_id || !daemons) return undefined;
+  const daemonClient = daemons.getClient(row.host_id) ?? await daemons.ensureConnected(row.host_id);
+  let insp = await daemonClient.inspectSandbox(row.container_id);
+  if (insp && insp.exists === false) {
+    onDestroyed?.(row);
+    throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
+  }
+  if (insp && insp.exists === true && insp.running === false) {
+    if (startStopped && typeof daemonClient.startSandbox === 'function') {
+      insp = await daemonClient.startSandbox(row.container_id);
+      if (insp && insp.exists === false) {
+        onDestroyed?.(row);
+        throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
+      }
+    }
+    if (!insp || insp.running !== true) {
+      throw new StudioError('container-stopped', `sandbox container ${row.container_id} is stopped on host`);
+    }
+  }
+  return daemonClient;
+}
+
 export function buildRouterEntry({ environment, row, watch, activeDaemon, profiles }) {
   const isSandbox = row.kind === EnvironmentKind.sandbox;
   return {
@@ -151,7 +199,10 @@ export function buildRouterEntry({ environment, row, watch, activeDaemon, profil
     fs: environment.fs, subprocess: environment.subprocess, sandbox: environment.sandbox,
     search: environment.search, executables: environment.executables, watch,
     raw: environment.fs, node: environment.node, daemon: activeDaemon,
-    backendEnv: profiles ? name => profiles.backendEnv(row.host_id, name) : undefined,
+    // I10 / #36: Docker sandboxes NEVER receive resolved backends.<name>.credentials via docker exec -e.
+    backendEnv: isSandbox
+      ? (typeof profiles?.sandboxBackendEnv === 'function' ? name => profiles.sandboxBackendEnv(row.host_id, name) : undefined)
+      : (profiles ? name => profiles.backendEnv(row.host_id, name) : undefined),
   };
 }
 
@@ -213,7 +264,8 @@ function hostHasDaemon(daemons, hostId, liveClient) {
  * coordinator Map starts empty while Go Host Daemon still supervises surviving AgentRuns).
  */
 export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, workspaceRegistry, router, querySessionActivity, getCoordinator, daemons } = {}) {
-  return async (principal, row) => {
+  return async (principal, row, opts = {}) => {
+    const retireOfflineHost = opts?.retireOfflineHost === true;
     const coord = getCoordinator?.();
     // F5: wait for any in-flight dispatchAgentRun that passed workspaces.get() before remove gated new dispatches to finish registering.
     if (coord && typeof coord.drainPendingDispatches === 'function') {
@@ -258,7 +310,8 @@ export function createWorkspaceInUseCheck({ sessions, agents, workingDirectory, 
     const localBefore = await checkLocalOccupancy();
     if (localBefore) return localBefore;
     // I11: query authoritative Go Host Daemon for surviving runs using read-only socket probe (never deploys/restarts daemon).
-    const needDaemonCheck = daemons && (
+    // When explicitly retiring a permanently offline host (retire_offline_host: true, #56), local central occupancy was already checked above.
+    const needDaemonCheck = !retireOfflineHost && daemons && (
       row.state === EnvironmentState.ready
       || row.state === EnvironmentState.creating
       || (row.state === EnvironmentState.unknown && row.error_code !== REMOVE_PENDING_CODE && row.kind === EnvironmentKind.sandbox)

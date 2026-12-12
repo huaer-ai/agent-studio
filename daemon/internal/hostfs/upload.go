@@ -9,14 +9,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const uploadIdleTTL = 5 * time.Minute
 
 // UploadManager manages zero-Node streaming atomic uploads to the host filesystem (Q4=B).
-// Each upload has its own mutex, owner connection ID, and idle TTL so concurrent RPCs are race-free
-// and disconnected connections never leak open fds or temp files.
+// Each upload pins its workspace os.Root and target parent directory FD at Begin so Commit
+// publishes via syscall.Renameat with zero symlink TOCTOU escape (#46).
 type UploadManager struct {
 	mu      sync.Mutex
 	uploads map[string]*activeUpload
@@ -25,9 +26,14 @@ type UploadManager struct {
 type activeUpload struct {
 	mu         sync.Mutex
 	owner      string
+	ws         *workspaceDir
+	parentFD   *os.File
 	file       *os.File
-	tmpPath    string
-	dstPath    string
+	tmpRel     string
+	tmpBase    string
+	dstRel     string
+	dstBase    string
+	lockTarget string
 	size       int64
 	written    int64
 	overwrite  bool
@@ -39,10 +45,6 @@ func NewUploadManager() *UploadManager {
 	return &UploadManager{uploads: make(map[string]*activeUpload)}
 }
 
-func isInside(rootReal, p string) bool {
-	return p == rootReal || strings.HasPrefix(p, rootReal+string(filepath.Separator))
-}
-
 func (up *activeUpload) cleanupLocked() {
 	if up.closed {
 		return
@@ -52,7 +54,17 @@ func (up *activeUpload) cleanupLocked() {
 		_ = up.file.Close()
 		up.file = nil
 	}
-	_ = os.Remove(up.tmpPath)
+	if up.ws != nil {
+		if up.tmpRel != "" {
+			_ = up.ws.Remove(up.tmpRel)
+		}
+		_ = up.ws.Close()
+		up.ws = nil
+	}
+	if up.parentFD != nil {
+		_ = up.parentFD.Close()
+		up.parentFD = nil
+	}
 }
 
 func (u *UploadManager) pruneIdle() {
@@ -97,8 +109,14 @@ func (u *UploadManager) AbortOwner(owner string) {
 	}
 }
 
-// Begin validates destination containment & overwrite rules and opens a private temp file.
+// Begin validates destination containment & overwrite rules and opens a private temp file inside pinned os.Root.
 func (u *UploadManager) Begin(owner, root, dir, name string, size, maxBytes int64, overwrite bool) (string, error) {
+	return u.BeginStrict(owner, root, dir, name, size, maxBytes, overwrite, false)
+}
+
+// BeginStrict pins the workspace root with os.OpenRoot (rejecting non-canonical roots when strictRoot is true)
+// and pins the destination parent directory FD so Commit cannot be redirected outside the workspace (#46).
+func (u *UploadManager) BeginStrict(owner, root, dir, name string, size, maxBytes int64, overwrite, strictRoot bool) (string, error) {
 	u.pruneIdle()
 	if size < 0 || (maxBytes > 0 && size > maxBytes) {
 		return "", fsErr("file-too-large", "upload exceeds size limit")
@@ -106,39 +124,68 @@ func (u *UploadManager) Begin(owner, root, dir, name string, size, maxBytes int6
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00\r\n") {
 		return "", fsErr("invalid-name", "invalid file name")
 	}
-	rootReal, err := filepath.EvalSymlinks(root)
+	dirRel := dir
+	if dirRel == "" {
+		dirRel = "."
+	}
+	w, rel, err := openWorkspace(root, dirRel, strictRoot)
 	if err != nil {
-		return "", mapOS(err)
+		return "", err
 	}
-	parentJoin := rootReal
-	if dir != "" {
-		parentJoin = filepath.Join(rootReal, dir)
-	}
-	parentReal, err := filepath.EvalSymlinks(parentJoin)
+	parentFD, _, parentRel, err := w.open(rel, true)
 	if err != nil {
-		return "", mapOS(err)
+		_ = w.Close()
+		return "", err
 	}
-	if !isInside(rootReal, parentReal) {
-		return "", fsErr("outside-workspace", "upload target leaves workspace")
+	dstRel := name
+	if parentRel != "." && parentRel != "" {
+		dstRel = filepath.Join(parentRel, name)
 	}
-	dst := filepath.Join(parentReal, name)
-	if fi, serr := os.Lstat(dst); serr == nil {
+	if fi, serr := w.Lstat(dstRel); serr == nil {
 		if !overwrite {
+			_ = parentFD.Close()
+			_ = w.Close()
 			return "", fsErr("already-exists", "file already exists")
 		}
 		if fi.IsDir() || !fi.Mode().IsRegular() {
+			_ = parentFD.Close()
+			_ = w.Close()
 			return "", fsErr("not-a-file", "destination is not a regular file")
 		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		_ = parentFD.Close()
+		_ = w.Close()
+		return "", mapOS(serr)
 	}
-	tmp, err := os.CreateTemp(parentReal, ".as-upload-*")
+	tmpBase := ".as-upload-" + randHex(8)
+	tmpRel := tmpBase
+	if parentRel != "." && parentRel != "" {
+		tmpRel = filepath.Join(parentRel, tmpBase)
+	}
+	tmp, err := w.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
+		_ = parentFD.Close()
+		_ = w.Close()
 		return "", mapOS(err)
 	}
 	var idBytes [12]byte
 	_, _ = rand.Read(idBytes[:])
 	id := hex.EncodeToString(idBytes[:])
 	u.mu.Lock()
-	u.uploads[id] = &activeUpload{owner: owner, file: tmp, tmpPath: tmp.Name(), dstPath: dst, size: size, overwrite: overwrite, lastActive: time.Now()}
+	u.uploads[id] = &activeUpload{
+		owner:      owner,
+		ws:         w,
+		parentFD:   parentFD,
+		file:       tmp,
+		tmpRel:     tmpRel,
+		tmpBase:    tmpBase,
+		dstRel:     dstRel,
+		dstBase:    name,
+		lockTarget: filepath.Join(w.canonical, dstRel),
+		size:       size,
+		overwrite:  overwrite,
+		lastActive: time.Now(),
+	}
 	u.mu.Unlock()
 	return id, nil
 }
@@ -174,7 +221,7 @@ func (u *UploadManager) WriteChunk(id string, offset int64, b64 string) (int64, 
 	return up.written, nil
 }
 
-// Commit verifies byte count, fsyncs, and atomically renames the uploaded file into place.
+// Commit verifies byte count, fsyncs, and atomically publishes via pinned os.Root + syscall.Renameat (#46).
 func (u *UploadManager) Commit(id string) (int64, error) {
 	u.mu.Lock()
 	up := u.uploads[id]
@@ -185,21 +232,21 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 	}
 	up.mu.Lock()
 	defer up.mu.Unlock()
-	if up.closed || up.file == nil {
+	if up.closed || up.file == nil || up.ws == nil || up.parentFD == nil {
 		return 0, fsErr("upload-not-found", "upload session closed")
 	}
 	if up.written != up.size {
 		up.cleanupLocked()
 		return 0, fsErr("size-mismatch", "incomplete upload")
 	}
-	unlockPath, lockErr := lockPath(up.dstPath)
+	unlockPath, lockErr := lockPath(up.lockTarget)
 	if lockErr != nil {
 		up.cleanupLocked()
 		return 0, lockErr
 	}
 	defer unlockPath()
 	mode := defaultNewFileMode()
-	if existingFi, lerr := os.Lstat(up.dstPath); lerr == nil {
+	if existingFi, lerr := up.ws.Lstat(up.dstRel); lerr == nil {
 		if !up.overwrite {
 			up.cleanupLocked()
 			return 0, fsErr("already-exists", "file already exists")
@@ -211,7 +258,7 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 		mode = existingFi.Mode().Perm()
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		up.cleanupLocked()
-		return 0, mapOS(lerr)
+		return 0, mapConfinedErr(lerr)
 	}
 	if err := up.file.Chmod(mode); err != nil {
 		up.cleanupLocked()
@@ -223,16 +270,21 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 	}
 	if err := up.file.Close(); err != nil {
 		up.file = nil
-		up.closed = true
-		_ = os.Remove(up.tmpPath)
+		up.cleanupLocked()
 		return 0, mapOS(err)
 	}
 	up.file = nil
-	up.closed = true
-	if err := os.Rename(up.tmpPath, up.dstPath); err != nil {
-		_ = os.Remove(up.tmpPath)
-		return 0, mapOS(err)
+	renameErr := syscall.Renameat(int(up.parentFD.Fd()), up.tmpBase, int(up.parentFD.Fd()), up.dstBase)
+	if renameErr != nil {
+		up.cleanupLocked()
+		return 0, mapOS(renameErr)
 	}
+	up.tmpRel = ""
+	up.closed = true
+	_ = up.parentFD.Close()
+	up.parentFD = nil
+	_ = up.ws.Close()
+	up.ws = nil
 	return up.written, nil
 }
 

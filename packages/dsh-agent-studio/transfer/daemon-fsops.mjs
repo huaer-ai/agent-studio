@@ -73,9 +73,10 @@ function decodeUtf8Strict(bytes) {
 }
 
 async function resolveInside(daemon, root, rel, signal, strictRoot = false) {
-  const rootTarget = await daemon.fsResolve('.', root, { signal });
+  const rootOpt = strictRoot ? { root } : {};
+  const rootTarget = await daemon.fsResolve('.', root, { ...rootOpt, signal });
   if (strictRoot) requireThat(posix.relative(root, rootTarget.targetKey) === '', 'outside-workspace', 'the sandbox root is not canonical');
-  const target = rel === '' ? rootTarget : await daemon.fsResolve(rel, root, { signal });
+  const target = rel === '' ? rootTarget : await daemon.fsResolve(rel, root, { ...rootOpt, signal });
   requireThat(inside(rootTarget.targetKey, target.targetKey), 'outside-workspace', 'the path resolves outside the workspace');
   return { rootTarget, target };
 }
@@ -86,12 +87,13 @@ async function resolveInside(daemon, root, rel, signal, strictRoot = false) {
  */
 export async function operateViaDaemon(daemon, root, operation, { input, signal, strictRoot = false } = {}) {
   const op = operation.op;
+  const rootOpt = strictRoot ? { root } : {};
   try {
     if (op === 'stat') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
-      const { target } = await resolveInside(daemon, root, rel, signal);
-      const res = await daemon.fsStat(target, { signal });
+      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
+      const res = await daemon.fsStat(target, { ...rootOpt, signal });
       requireThat(res?.info != null, 'not-found');
       const info = res.info;
       return { isFile: info.type === 'file', isDirectory: info.type === 'directory', size: info.size ?? 0, mtimeMs: info.mtimeMs ?? 0, ...(info.version ? { version: info.version } : {}) };
@@ -106,7 +108,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       if (combined === undefined) {
         ({ target } = await resolveInside(daemon, root, rel, signal, strictRoot));
         // On older daemons avoid a blocking byte read of a FIFO or other special file.
-        info = (await daemon.fsStat(target, { signal }))?.info;
+        info = (await daemon.fsStat(target, { ...rootOpt, signal }))?.info;
         requireThat(info != null, 'not-found');
         if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
         requireThat(info.type === 'file', 'not-a-file', 'expected a regular file');
@@ -116,10 +118,10 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       }
       const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0, ver = info.version ? { version: info.version } : {};
       if (size > maxEditable) {
-        const headB64 = combined ? combined.data_b64 : (await daemon.fsReadRange(target, 0, headLen, { signal })).data_b64;
+        const headB64 = combined ? combined.data_b64 : (await daemon.fsReadRange(target, 0, headLen, { ...rootOpt, signal })).data_b64;
         return { kind: 'too-large', size, mtimeMs, ...ver, head: headB64, reason: 'size' };
       }
-      const encoded = combined ? combined.data_b64 : (await daemon.fsReadBytes(target, size + 1, { signal })).data_b64;
+      const encoded = combined ? combined.data_b64 : (await daemon.fsReadBytes(target, size + 1, { ...rootOpt, signal })).data_b64;
       const bytes = Buffer.from(encoded, 'base64');
       if (combined) requireThat(bytes.length === size, 'fs-error', 'incomplete workspace read');
 
@@ -137,15 +139,15 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
     if (op === 'readPage') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
-      const { target } = await resolveInside(daemon, root, rel, signal);
-      const info = (await daemon.fsStat(target, { signal }))?.info;
+      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
+      const info = (await daemon.fsStat(target, { ...rootOpt, signal }))?.info;
       requireThat(info != null, 'not-found');
       if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
       const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0;
       const offset = Math.max(0, Math.floor(Number(operation.offset) || 0));
       if (offset >= size) return { kind: 'text', text: '', offset, nextOffset: size, eof: true, size, mtimeMs, encoding: 'utf8' };
       const pageBytes = operation.pageBytes ?? 128 * 1024;
-      let win = Buffer.from((await daemon.fsReadRange(target, offset, Math.min(pageBytes, size - offset), { signal })).data_b64, 'base64');
+      let win = Buffer.from((await daemon.fsReadRange(target, offset, Math.min(pageBytes, size - offset), { ...rootOpt, signal })).data_b64, 'base64');
       let next = offset + win.length;
       if (next < size) {
         const last = win.lastIndexOf(0x0A);
@@ -163,14 +165,14 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
     if (op === 'write') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
-      const { target } = await resolveInside(daemon, root, rel, signal);
+      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
       const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
       if (operation.maxBytes && buf.length > operation.maxBytes) throw new StudioError('too-large', 'file exceeds write limit');
-      const existing = (await daemon.fsStat(target, { signal }))?.info;
+      const existing = (await daemon.fsStat(target, { ...rootOpt, signal }))?.info;
       let outBuf = buf;
       if (existing) {
         requireThat(existing.type === 'file', 'not-a-file', 'that is not a regular file');
-        const sample = Buffer.from((await daemon.fsReadRange(target, 0, Math.min(65536, existing.size ?? 0), { signal })).data_b64, 'base64');
+        const sample = Buffer.from((await daemon.fsReadRange(target, 0, Math.min(65536, existing.size ?? 0), { ...rootOpt, signal })).data_b64, 'base64');
         const bom = sample.length >= 3 && sample[0] === 0xEF && sample[1] === 0xBB && sample[2] === 0xBF;
         const latin = sample.toString('latin1');
         const crlf = (latin.match(/\r\n/g) ?? []).length, lf = (latin.match(/(?<!\r)\n/g) ?? []).length;
@@ -180,22 +182,22 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       }
       const expectedMtimeMs = (operation.expectedMtimeMs !== undefined && operation.expectedMtimeMs !== null) ? operation.expectedMtimeMs : undefined;
       const expectedVersion = typeof operation.expectedVersion === 'string' && operation.expectedVersion ? operation.expectedVersion : undefined;
-      const saved = await daemon.fsWriteBytes(target, outBuf.toString('base64'), true, expectedMtimeMs, { signal, ...(expectedVersion ? { expectedVersion } : {}) });
+      const saved = await daemon.fsWriteBytes(target, outBuf.toString('base64'), true, expectedMtimeMs, { ...rootOpt, signal, ...(expectedVersion ? { expectedVersion } : {}) });
       return { mtimeMs: saved.mtimeMs ?? Date.now(), ...(saved.version ? { version: saved.version } : {}), size: outBuf.length };
     }
 
     if (op === 'mkdir') {
       const dir = normalRel(operation.path ?? ''), name = validName(operation.name);
-      const { target } = await resolveInside(daemon, root, dir === '' ? name : `${dir}/${name}`, signal);
-      await daemon.fsMkdir(target.targetKey, true, { signal });
+      const { target } = await resolveInside(daemon, root, dir === '' ? name : `${dir}/${name}`, signal, strictRoot);
+      await daemon.fsMkdir(target.targetKey, true, { ...rootOpt, signal });
       return { path: dir === '' ? name : `${dir}/${name}` };
     }
 
     if (op === 'createFile') {
       const dir = normalRel(operation.path ?? ''), name = validName(operation.name);
       const rel = dir === '' ? name : `${dir}/${name}`;
-      const { target } = await resolveInside(daemon, root, rel, signal);
-      await daemon.fsWriteBytes(target, '', false, undefined, { signal });
+      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
+      await daemon.fsWriteBytes(target, '', false, undefined, { ...rootOpt, signal });
       return { path: rel };
     }
 
@@ -203,10 +205,10 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       const rel = normalRel(operation.path), name = validName(operation.name);
       requireThat(rel !== '', 'invalid-path');
       const parentRel = posix.dirname(rel) === '.' ? '' : posix.dirname(rel);
-      const { target: parentTarget } = await resolveInside(daemon, root, parentRel, signal);
+      const { target: parentTarget } = await resolveInside(daemon, root, parentRel, signal, strictRoot);
       const srcPath = posix.join(parentTarget.targetKey, posix.basename(rel));
       const dstPath = posix.join(parentTarget.targetKey, name);
-      await daemon.fsRename(srcPath, dstPath, true, { signal });
+      await daemon.fsRename(srcPath, dstPath, true, { ...rootOpt, signal });
       return { path: parentRel === '' ? name : `${parentRel}/${name}` };
     }
 
@@ -214,11 +216,11 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
       const parentRel = posix.dirname(rel) === '.' ? '' : posix.dirname(rel);
-      const { target: parentTarget } = await resolveInside(daemon, root, parentRel, signal);
+      const { target: parentTarget } = await resolveInside(daemon, root, parentRel, signal, strictRoot);
       const itemPath = posix.join(parentTarget.targetKey, posix.basename(rel));
-      const info = (await daemon.fsLstat(itemPath, root, { signal }))?.info;
+      const info = (await daemon.fsLstat(itemPath, root, { ...rootOpt, signal }))?.info;
       requireThat(info != null, 'not-found');
-      await daemon.fsRemove(itemPath, info.type === 'directory', { signal });
+      await daemon.fsRemove(itemPath, info.type === 'directory', { ...rootOpt, signal });
       return { path: rel };
     }
 
@@ -232,6 +234,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
         excludePaths: operation.exclude?.paths ?? [],
         maxMatches: operation.maxMatches ?? 200,
         maxVisited: operation.maxVisited ?? 100000,
+        ...(strictRoot ? { strictRoot: true } : {}),
       }, { signal });
     }
 

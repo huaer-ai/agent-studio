@@ -1,8 +1,9 @@
-# Multi-arch (linux/amd64 + linux/arm64) hardened sandbox base image for Agent Studio (Q11=B, N3, I10).
+# Multi-arch (linux/amd64 + linux/arm64) hardened sandbox base image for Agent Studio (Q11=B, N3, I10, #75).
+# Base images are pinned to official Docker Hub multi-arch OCI index digests; update via Dependabot.
 # Runs under Docker --network none with ZERO sshd and ZERO embedded credentials;
 # PID 1 launches `agent-studio-daemon uds-bridge` mapping 127.0.0.1:18080 -> /run/agent-studio/egress.sock.
 
-FROM --platform=$BUILDPLATFORM golang:1.24-bookworm AS daemon-builder
+FROM --platform=$BUILDPLATFORM golang:1.24-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS daemon-builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 WORKDIR /src
@@ -13,7 +14,7 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags "-s -w" -o /out/agent-studio-daemon ./cmd/agent-studio-daemon
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git ripgrep jq python3 python3-venv nodejs npm bash tini \
     && rm -rf /var/lib/apt/lists/* \

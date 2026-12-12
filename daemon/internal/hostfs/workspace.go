@@ -138,7 +138,8 @@ func WorkspaceRead(root, path string, maxEditable, head int64, strictRoot bool) 
 	defer f.Close()
 	info := infoOf(fi, true)
 	n := fi.Size()
-	if n > maxEditable {
+	fullRead := n <= maxEditable
+	if !fullRead {
 		n = min(n, head)
 	}
 	// Metadata and bytes belong to the same descriptor. Never read beyond the
@@ -153,6 +154,11 @@ func WorkspaceRead(root, path string, maxEditable, head int64, strictRoot bool) 
 	}
 	if int64(len(data)) != n || versionOf(after) != info.Version {
 		return nil, fsErr("FS_CONFLICT", "file changed while reading")
+	}
+	if fullRead {
+		info.Version = versionOfBytes(after, data)
+	} else {
+		info.Version = versionOfOpenFile(f, after)
 	}
 	return &WorkspaceReadResult{info, data}, nil
 }

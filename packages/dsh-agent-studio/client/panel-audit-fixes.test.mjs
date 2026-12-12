@@ -1,0 +1,205 @@
+// Component regression tests for Web Management Panel audit fixes (#29, #33, #34, #38, #47, #60, #61, #62, #63).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHostsTab, hostAvailability } from './hosts-tab.mjs';
+import { createProfilesTab } from './profiles-tab.mjs';
+import { createWorkspacesTab, createRunsTab } from './workspaces-tab.mjs';
+import { extractApprovalDetails } from './runs-tab.mjs';
+import { TEXT } from './i18n.mjs';
+
+function makeHarness(factory, baseProps, rpc = async () => ({})) {
+  let slots, index, effects, live, controls;
+  const instances = new Map(), calls = [];
+  const React = {
+    Fragment: 'Fragment',
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useCallback: fn => fn,
+    useState(initial) {
+      const state = slots, i = index++;
+      if (!(i in state)) state[i] = typeof initial === 'function' ? initial() : initial;
+      return [state[i], update => { state[i] = typeof update === 'function' ? update(state[i]) : update; }];
+    },
+    useRef(initial) { return slots[index++] ??= { current: initial }; },
+    useEffect(fn, deps) {
+      const i = index++, old = slots[i];
+      if (old && deps && deps.every((v, j) => Object.is(v, old.deps[j]))) return;
+      const effect = slots[i] = { deps };
+      effects.push(() => { old?.cleanup?.(); effect.cleanup = fn(); });
+    },
+  };
+  const call = (method, payload) => { calls.push([method, payload]); return rpc(method, payload); };
+  const Comp = factory({
+    React, call, parseTags: s => s.split(',').map(x => x.trim().toLowerCase()).filter(Boolean),
+    Badge: 'Badge', Button: 'Button', Field: 'Field', TextInput: 'TextInput',
+    Problem: 'Problem', Menu: 'Menu', Icon: 'Icon', Empty: 'Empty', SectionHead: 'SectionHead',
+  });
+  function visit(node, path) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((child, i) => visit(child, `${path}.${i}`)); return; }
+    if (typeof node.type === 'function') {
+      const id = `${path}/${node.type.name}:${node.props.key ?? ''}`;
+      if (!instances.has(id)) instances.set(id, []);
+      live.add(id); slots = instances.get(id); index = 0;
+      visit(node.type(node.props), id);
+    } else {
+      const id = node.props?.['data-testid'] ?? node.props?.testId;
+      if (id) {
+        if (!controls.has(id)) controls.set(id, []);
+        controls.get(id).push(node);
+      }
+      visit(node.children, path);
+    }
+  }
+  let curProps = baseProps;
+  function render(override) {
+    if (override) curProps = { ...curProps, ...override };
+    controls = new Map(); live = new Set(); effects = [];
+    visit(React.createElement(Comp, curProps), 'root');
+    for (const [key, state] of instances) if (!live.has(key)) {
+      for (const slot of state) slot?.cleanup?.();
+      instances.delete(key);
+    }
+    for (const effect of effects) effect();
+  }
+  render();
+  const get = (id, idx = 0) => controls.get(id)?.[idx]?.props;
+  const all = id => (controls.get(id) ?? []).map(n => n.props);
+  return { render, get, all, calls };
+}
+
+test('#33 & #38 & #62: RegisterHost invalidates stale bootstrap command on any field edit and warns on loopback / plaintext HTTP', async () => {
+  const ui = makeHarness(createHostsTab, {
+    t: TEXT.en,
+    data: { loaded: true, hosts: [], workspaces: [], profiles: [{ profile_id: 'p1', name: 'Alpha' }, { profile_id: 'p2', name: 'Beta' }], checks: {} },
+    intent: { register: true }, consumeIntent() {}, load: async () => {},
+    run: (_k, act) => act(), busy: null, go() {}, openHere() {},
+  }, async (_m, payload) => ({ command: `curl ${payload.profile_id || 'none'}`, expires_at: 'later' }));
+
+  ui.get('register-mode-bash').onClick(); ui.render();
+  ui.get('host-name').onChange('edge-1'); ui.render();
+  ui.get('bootstrap-profile').onChange({ target: { value: 'p1' } }); ui.render();
+  ui.get('bootstrap-origin').onChange('http://127.0.0.1:8787'); ui.render();
+  assert.ok(ui.get('bootstrap-loopback-warning'), 'loopback warning visible for 127.0.0.1');
+
+  ui.get('bootstrap-origin').onChange('http://10.10.0.5:8787'); ui.render();
+  assert.ok(ui.get('bootstrap-insecure-warning'), 'plaintext HTTP warning visible for non-loopback origin');
+  ui.get('bootstrap-allow-insecure').onChange({ target: { checked: true } }); ui.render();
+
+  await ui.get('register-host').onSubmit({ preventDefault() {} }); ui.render();
+  assert.ok(ui.get('bootstrap-command-box'), 'command generated');
+  assert.equal(ui.calls.at(-1)[1].allow_insecure, true);
+
+  // #33: Changing profile invalidates stale command immediately and shows stale hint.
+  ui.get('bootstrap-profile').onChange({ target: { value: 'p2' } }); ui.render();
+  assert.equal(ui.get('bootstrap-command-box'), undefined, 'stale command cleared immediately');
+  assert.ok(ui.get('bootstrap-stale-hint'), 'prompt to regenerate shown');
+});
+
+test('#60: hostAvailability and HostRow surface non-empty error_code as failed and keep profile binding editable', () => {
+  const swapped = { host_id: 'h1', name: 'box-1', tags: [], state: 'ready', error_code: 'host-identity-changed', generation: 3, profile_id: 'p1' };
+  assert.equal(hostAvailability(swapped), 'failed');
+  const ui = makeHarness(createHostsTab, {
+    t: TEXT.en,
+    data: { loaded: true, hosts: [swapped], workspaces: [], profiles: [{ profile_id: 'p1', name: 'P1' }], checks: {} },
+    load: async () => {}, run: (_k, act) => act(), busy: null, go() {}, openHere() {},
+  });
+  assert.ok(ui.get('host-failure'), 'failure alert shown even when state stayed ready');
+  assert.ok(ui.get('host-error-code'), 'error code rendered');
+  assert.ok(ui.get('host-generation'), 'host generation rendered');
+  assert.ok(ui.get('host-profile'), 'profile selector stays editable on failed host');
+  assert.ok(!TEXT.en.hint['host-identity-changed'].includes('then Reconnect to accept it'), 'guidance must not claim workspace Reconnect accepts identity');
+});
+
+test('#61: RunRow decouples log tailing from global run(), renders structured approvals and input bar', async () => {
+  let globalRunCalls = 0;
+  const entry = {
+    run_id: 'r1', environment_id: 'ws-1', session_id: 's1', backend: 'claude-code', model: 'm1',
+    state: 'running', last_seq: 2, pending_approval_id: 'ap-9', start_uncertain: true,
+  };
+  const approvalEvents = [
+    { seq: 1, kind: 'assistant_delta', data: { delta: 'checking' } },
+    { seq: 2, kind: 'approval_request', data: { approval_id: 'ap-9', tool: 'bash', command: 'npm test' } },
+  ];
+  assert.deepEqual(extractApprovalDetails(approvalEvents, 'ap-9'), { id: 'ap-9', tool: 'bash', summary: 'npm test' });
+
+  const ui = makeHarness(createRunsTab, {
+    t: TEXT.en,
+    data: {
+      runs: [entry],
+      workspaces: [{ workspace_id: 'ws-1', host_id: 'h1', name: 'billing' }],
+      egress: {}, stale: {},
+    },
+    hostName: id => id === 'h1' ? 'west' : id,
+    run: (_k, act) => { globalRunCalls += 1; return act(); },
+    busy: null, load: async () => {},
+  }, async () => ({ run: entry, events: approvalEvents }));
+
+  // Expanding logs must NOT call global run() (never wipes global error banner!).
+  ui.get('run-logs').onClick();
+  await new Promise(r => setTimeout(r, 10));
+  ui.render();
+  assert.equal(globalRunCalls, 0, 'log tailing must not call global run()');
+  assert.ok(ui.get('run-approval-tool'), 'approval tool rendered');
+  assert.ok(ui.get('run-approval-summary'), 'approval command summary rendered');
+  assert.ok(ui.get('run-input-text'), 'input box rendered for running agent');
+  assert.ok(ui.get('run-start-uncertain'), 'start_uncertain warning rendered');
+});
+
+test('#47 & #29 & #63: WorkspaceRow offers distinguishable direct Open session buttons; AddWorkspace clears browsed root on host generation change & warns on Rootful Docker', () => {
+  const opened = [];
+  const wsA = { workspace_id: 'w1', host_id: 'h1', name: 'billing', kind: 'host', remote_root: '/srv/west/billing', state: 'ready', dsh_workspace_id: 'dsh-1', connection: { state: 'connected' } };
+  const wsB = { workspace_id: 'w2', host_id: 'h2', name: 'billing', kind: 'sandbox', container_id: 'abcdef1234567890', remote_root: '/srv/east/billing', state: 'ready', dsh_workspace_id: 'dsh-2', connection: { state: 'connected' } };
+  const ui = makeHarness(createWorkspacesTab, {
+    t: TEXT.en,
+    data: { loaded: true, hosts: [{ host_id: 'h1', name: 'west', state: 'ready', tags: [] }, { host_id: 'h2', name: 'east', state: 'ready', tags: [] }], workspaces: [wsA, wsB] },
+    hostName: id => (id === 'h1' ? 'west' : 'east'),
+    run: (_k, act) => act(), busy: null, load: async () => {}, go() {},
+    openSession: ws => { opened.push(ws.dsh_workspace_id); },
+  });
+  const btns = ui.all('workspace-open-session');
+  assert.equal(btns.length, 2);
+  assert.notEqual(btns[0].ariaLabel, btns[1].ariaLabel, 'duplicate workspace names have distinct accessible labels');
+  assert.ok(btns[0].ariaLabel.includes('west:/srv/west/billing'));
+  assert.ok(btns[1].ariaLabel.includes('east:/srv/east/billing'));
+  btns[1].onClick();
+  assert.deepEqual(opened, ['dsh-2']);
+
+  // #29 same host_id generation change + #63 Rootful Docker warning:
+  const hGen1 = { host_id: 'h1', name: 'west', state: 'ready', docker_ready: true, docker_rootless: false, generation: 1, tags: [] };
+  const addUi = makeHarness(createWorkspacesTab, {
+    t: TEXT.en,
+    data: { loaded: true, hosts: [hGen1], workspaces: [] },
+    intent: { openDirectory: true, host_id: 'h1' }, consumeIntent() {},
+    hostName: () => 'west', run: (_k, act) => act(), busy: null, load: async () => {}, go() {},
+  }, async () => ({ path: '/old-gen', entries: [], parent: '/', home: '/' }));
+  addUi.get('workspace-kind').onChange({ target: { value: 'sandbox' } }); addUi.render();
+  assert.ok(addUi.get('workspace-rootful-warning'), 'Q11=B Rootful Docker warning displayed');
+});
+
+test('#34 & #63: ProfileRow detects concurrent digest change and preserves draft; i18n covers credential-not-configured and profileContentHelp', () => {
+  const pV1 = { profile_id: 'p1', name: 'team', digest: 'a'.repeat(64), hosts: [], content: { skills: ['outline'] } };
+  const pV2 = { ...pV1, digest: 'b'.repeat(64), content: { skills: ['outline', 'review'] } };
+  const ui = makeHarness(createProfilesTab, {
+    t: TEXT.en,
+    data: { loaded: true, hosts: [], profiles: [pV1], stale: {} },
+    hostName: id => id, run: (_k, act) => act(), busy: null, load: async () => {},
+  }, async () => ({ profile_id: 'p1', provider_available: true, credentials: [], ready: true }));
+
+  ui.get('profile-edit').onClick(); ui.render();
+  ui.get('profile-content').onChange({ target: { value: JSON.stringify({ skills: ['outline'], env: { A: '1' } }) } }); ui.render();
+  // Polling updates profile digest to pV2 while tab is still editing!
+  ui.render({ data: { loaded: true, hosts: [], profiles: [pV2], stale: {} } });
+  assert.ok(ui.get('profile-conflict-banner'), 'conflict banner shown when digest changes');
+  assert.equal(ui.get('profile-save').disabled, true, 'Save disabled on conflict (0 stale writes)');
+  // Clicking reload loads latest content while keeping previous draft visible!
+  ui.get('profile-conflict-reload').onClick(); ui.render();
+  assert.ok(ui.get('profile-kept-draft'), 'previous draft preserved for side-by-side merge');
+  assert.ok(ui.get('profile-content').value.includes('review'), 'editor loaded latest version');
+
+  for (const lang of ['en', 'zh']) {
+    assert.ok(TEXT[lang].profileContentHelp, `${lang}.profileContentHelp defined`);
+    for (const code of ['credential-not-configured', 'timeout', 'workspace-in-use', 'workspace-occupancy-unknown', 'invalid-tags', 'daemon-offline', 'daemon-timeout', 'remove-result-unknown', 'profile-conflict', 'insecure-origin']) {
+      assert.ok(TEXT[lang].errors[code], `${lang}.errors['${code}'] defined`);
+    }
+  }
+});

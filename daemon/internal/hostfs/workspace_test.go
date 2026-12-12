@@ -44,7 +44,7 @@ func TestWorkspaceReadBoundsAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(filepath.Join(root, "sample"))
-	want := versionOf(st)
+	want := versionOfPath(filepath.Join(root, "sample"), st)
 	for _, p := range []string{"sample", "inside"} {
 		r, e := WorkspaceRead(root, p, 8, 2, true)
 		if e != nil || string(r.Data) != "contents" || r.Info.Version != want || *r.Info.Size != 8 {

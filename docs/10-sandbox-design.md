@@ -51,7 +51,9 @@ daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由
 ## 4. 统一单版本 `Profile` 与双层控制面
 
 - **单版本原地更新（`Q9=A`、`Q1=C`）**：废除多版本历史表，统一通过 8 段结构（`egress_rules`、`model_config`、`backends`、`skills`、`mcp_servers`、`plugins`、`git`、`sandbox_spec` + `secrets` 引用）在控制面或总控会话一次下发，变更立即同步至托管目录并热更新容器外 `Egress Gateway`。
-- **插件源与边界**：`Profile.plugins`（执行端 Code Agent 插件）原生支持 `github`、`gitlab`（含自建 GitLab 与多级子组）、`git`、`npm`、`marketplace`，与运行在中央的 DSH Plugin（`agent-studio-dsh`、`dsh-better-sidebar`、`ds-harness-remote`）完全分层。
+- **插件源与边界**：`Profile.plugins`（执行端 Code Agent 插件）原生支持 `github`、`gitlab`（含自建 GitLab 与多级子组）、`git`（仅允许 `https://` 协议，拒绝本地路径与私有/回环 IP）、`npm`、`marketplace`，与运行在中央的 DSH Plugin（`agent-studio-dsh`、`dsh-better-sidebar`、`ds-harness-remote`）完全分层。
+- **私网端点防 SSRF 与停止容器恢复（N-a / N-b）**：容器外 `Egress Gateway` 仅允许经显式 IP/CIDR 规则放行私网地址，私网域名（如 `http://ollama.lan:11434`）会被 SSRF 检查 fail-closed 拦截，请改用 IP 字面量加对应 CIDR 放行规则；主机重启后若沙箱容器处于停止态（`container-stopped`），主机重新上线或点击“重新连接”时由守护进程通过 `sandbox.start` 原地 `docker start` 同一容器（保留 `container_id` 与世代号）。
+- **显式沙箱镜像要求（#75）**：创建 Docker 沙箱必须通过表单或档案 `sandbox_spec.image` 显式提供镜像（不再隐式回退到未发布的可变 `:latest` 标签）。
 - **双层控制面**：
   - **层 1（单会话直驱）**：经 `ctx.llm.registerAdapter` 零 fork 注册 4 个外部后端（`studio:claude-code`、`studio:codex`、`studio:agy`、`studio:opencode`）+ 原生 `dsh`，支持 T3 Code 风格同后端实时切模型（`switchSessionModel`）及跨后端安全分叉。
   - **层 2（中央总控 Agent）**：经 `ctx.tools.register` 注册 `studio_*` 全局调度与统一配置下发工具集，与 `ds-harness-remote` 的 `remote_*` 零冲突共存。
@@ -64,6 +66,17 @@ daemon 自管目录（`managed`、`egress`、`agent-state` 与同步产物）由
   ```bash
   daemon/sandbox/build-multiarch.sh ghcr.io/<org>/agent-studio-sandbox:v0.5 --push
   ```
+- **让 OpenCode 在沙箱中可用**：基础镜像提供隔离和网关桥，不等于容器里已经装好 Agent CLI；宿主机能运行 `opencode` 也不代表沙箱能运行。在执行主机上使用[派生镜像示例](examples/Dockerfile.opencode)，准备只含一个目标架构可执行文件 `opencode` 的构建上下文，从可信发布渠道核对预期 SHA-256，然后离线构建：
+  ```bash
+  docker build --network=none -f docs/examples/Dockerfile.opencode \
+    --build-arg STUDIO_BASE="$STUDIO_BASE" --build-arg OPENCODE_SHA256="$EXPECTED_SHA256" \
+    -t agent-studio-sandbox:opencode-local "$OPENCODE_BUILD_CONTEXT"
+  docker run --rm --network=none --entrypoint /usr/local/bin/opencode agent-studio-sandbox:opencode-local --version
+  ```
+  `STUDIO_BASE` 是本机已有、与 daemon 匹配的 Studio 基础镜像（发布时固定摘要）；不要使用普通 Linux 镜像替代。正常创建工作区时**不覆盖入口点**。在“新建 Docker 工作区”的镜像栏填 `agent-studio-sandbox:opencode-local`，或将档案 `sandbox_spec.image` 指向它。改镜像不会升级既有容器。档案还需包含实际可达的 `model_config.providers` 及 OpenCode 后端绑定，并同步给所选主机；选得出模型、容器内 CLI 可启动、工具确实落盘是三项不同检查。
+- **零 SSH 反向 WebSocket 传输与持久化边界（#38 / #71）**：
+  - 一键引导脚本（`/agent-studio/bootstrap.sh`）与静态 Go Host Daemon（`agent-studio-daemon --connect`）默认要求非回环地址使用 **HTTPS / WSS（TLS）**，仅当运维在可信私网显式启用 `allow_insecure`（`--allow-insecure`）时才允许非回环明文 `http://` / `ws://`。
+  - 引导脚本在具备 `systemd` 的主机上优先安装系统级 unit（root）或用户级 `systemd --user` unit 并自动执行 `loginctl enable-linger` 以防止 SSH 退出登录或主机重启后守护进程掉线；若无 `systemd` 或无法启用 linger，会在引导日志及主机注册元数据中显式标注 `persistence_mode` 与告警。
 - **自动化验证覆盖**：
   - Go 单元测试（含 `-race`）：`daemon/internal/{egress,ringbuf,runner,sandbox,syncer,rpc}`（含 `sandbox.list` 标签枚举与双架构静态 ELF 验证）
   - 控制面与真实 Go Daemon 端到端：`scripts/dev/daemon-rpc.test.mjs`、`scripts/dev/step3-control-plane.test.mjs`（含真实 OpenSSH 静态二进制上传校验连接）

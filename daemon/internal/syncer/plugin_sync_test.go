@@ -15,6 +15,16 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+func setupLocalGitMap(t *testing.T, baseDir string) {
+	t.Helper()
+	gitCfg := filepath.Join(baseDir, "local-map.gitconfig")
+	cfgBody := "[url \"file://" + baseDir + "/\"]\n\tinsteadOf = https://git.corp.internal/\n"
+	if err := os.WriteFile(gitCfg, []byte(cfgBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", gitCfg)
+}
+
 func initLocalPluginRepo(t *testing.T, dir, branch string, files map[string]struct {
 	body string
 	mode os.FileMode
@@ -176,7 +186,7 @@ func TestPluginSyncGroupPermissionsUnderStrictUmask0077AndNoSymlinkFollow(t *tes
 		t.Fatal(err)
 	}
 
-	repoDir := filepath.Join(tmp, "plugin-repo")
+	repoDir := filepath.Join(tmp, "org/plugin-repo.git")
 	initLocalPluginRepo(t, repoDir, "main", map[string]struct {
 		body string
 		mode os.FileMode
@@ -187,18 +197,19 @@ func TestPluginSyncGroupPermissionsUnderStrictUmask0077AndNoSymlinkFollow(t *tes
 	}, map[string]string{
 		"escape-link": outsideSecret,
 	})
+	setupLocalGitMap(t, tmp)
 
 	oldUmask := syscall.Umask(0o077)
 	defer syscall.Umask(oldUmask)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 	// Exercise root-daemon group-mapped mode (10001:<egid>) deterministically even on unprivileged CI runners.
 	s.euidFn = func() int { return 0 }
 
 	count, warnings, err := s.SyncWithSecrets(context.Background(), "p-umask", "d-1", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "umask-plug", Backend: "opencode", SourceKind: "git", Source: "file://" + repoDir, Ref: "main"},
+			{Name: "umask-plug", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/plugin-repo.git", Ref: "main"},
 		},
 	}, nil)
 	if err != nil || count != 1 || len(warnings) != 0 {
@@ -229,8 +240,8 @@ func TestPluginSyncGroupPermissionsUnderStrictUmask0077AndNoSymlinkFollow(t *tes
 
 func TestPluginNameCollisionRejectedBeforeDiskWriteAndDistinctReposIsolated(t *testing.T) {
 	tmp := t.TempDir()
-	repoA := filepath.Join(tmp, "repo-a")
-	repoB := filepath.Join(tmp, "repo-b")
+	repoA := filepath.Join(tmp, "org/repo-a.git")
+	repoB := filepath.Join(tmp, "org/repo-b.git")
 	initLocalPluginRepo(t, repoA, "main", map[string]struct {
 		body string
 		mode os.FileMode
@@ -239,16 +250,17 @@ func TestPluginNameCollisionRejectedBeforeDiskWriteAndDistinctReposIsolated(t *t
 		body string
 		mode os.FileMode
 	}{"marker.txt": {body: "MARKER_REPO_B\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 
 	// 1. Colliding case variants MUST be rejected BEFORE writing anything to disk, naming both plugins.
 	for _, pair := range [][2]string{{"TeamTools", "teamtools"}, {"teamtools", "TeamTools"}, {"foo/bar", "foo_bar"}} {
 		_, _, err := s.SyncWithSecrets(context.Background(), "p-col", "d-col", proto.ProfileContent{
 			Plugins: []proto.PluginSpec{
-				{Name: pair[0], Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"},
-				{Name: pair[1], Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
+				{Name: pair[0], Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-a.git", Ref: "main"},
+				{Name: pair[1], Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-b.git", Ref: "main"},
 			},
 		}, nil)
 		if err == nil || !strings.Contains(err.Error(), pair[0]) || !strings.Contains(err.Error(), pair[1]) {
@@ -262,8 +274,8 @@ func TestPluginNameCollisionRejectedBeforeDiskWriteAndDistinctReposIsolated(t *t
 	// 2. Non-colliding names MUST each materialize their own repo contents cleanly.
 	count, warnings, err := s.SyncWithSecrets(context.Background(), "p-ok", "d-ok", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
-			{Name: "team-tools-a", Backend: "opencode", SourceKind: "git", Source: "file://" + repoA, Ref: "main"},
-			{Name: "team-tools-b", Backend: "opencode", SourceKind: "git", Source: "file://" + repoB, Ref: "main"},
+			{Name: "team-tools-a", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-a.git", Ref: "main"},
+			{Name: "team-tools-b", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/repo-b.git", Ref: "main"},
 		},
 	}, nil)
 	if err != nil || count != 2 || len(warnings) != 0 {
@@ -303,7 +315,7 @@ func TestGitHubAndGitLabSourceURLNormalizedAndFetchedAndUnsupportedRejected(t *t
 	t.Setenv("GIT_CONFIG_GLOBAL", gitCfg)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 
 	count, warnings, err := s.SyncWithSecrets(context.Background(), "p-src", "d-src", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
@@ -345,20 +357,21 @@ func TestGitHubAndGitLabSourceURLNormalizedAndFetchedAndUnsupportedRejected(t *t
 
 func TestGitPluginRefreshFailurePreservesVerifiedCacheAndNeverFallsBackToBareName(t *testing.T) {
 	tmp := t.TempDir()
-	repoDir := filepath.Join(tmp, "offline-repo")
-	parkedDir := filepath.Join(tmp, "offline-repo-parked")
+	repoDir := filepath.Join(tmp, "org/offline-repo.git")
+	parkedDir := filepath.Join(tmp, "org/offline-repo-parked")
 	initLocalPluginRepo(t, repoDir, "main", map[string]struct {
 		body string
 		mode os.FileMode
 	}{"entry.js": {body: "REV_1\n", mode: 0o644}}, nil)
+	setupLocalGitMap(t, tmp)
 
 	managedDir := filepath.Join(tmp, "managed")
-	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second})
+	s := New(managedDir).WithFetcher(GitFetcher{Timeout: 5 * time.Second, AllowFileProtocol: true})
 	spec := proto.PluginSpec{
 		Name:       "offline-review-plugin",
 		Backend:    "opencode",
 		SourceKind: "git",
-		Source:     "file://" + repoDir,
+		Source:     "https://git.corp.internal/org/offline-repo.git",
 		Ref:        "main",
 	}
 
@@ -394,22 +407,24 @@ func TestGitPluginRefreshFailurePreservesVerifiedCacheAndNeverFallsBackToBareNam
 		t.Fatalf("sync 2 must keep cached entry.js inode intact: err=%v ino1=%d ino2=%v", err, ino1, st2)
 	}
 
-	// 3. Repo unavailable AND ref changed -> MUST NOT reuse mismatched cache AND MUST NOT fall back to bare name!
+	// 3. #48: Repo unavailable AND ref changed -> MUST abort before commit/prune so working main checkout is preserved!
 	changedRef := spec
 	changedRef.Ref = "v2"
-	_, warnings, err = s.SyncWithSecrets(context.Background(), "p-off", "d-2", proto.ProfileContent{Plugins: []proto.PluginSpec{changedRef}}, nil)
-	if err != nil || len(warnings) == 0 {
-		t.Fatalf("sync 3 expected warning: warnings=%v err=%v", warnings, err)
+	if _, _, err = s.SyncWithSecrets(context.Background(), "p-off", "d-2", proto.ProfileContent{Plugins: []proto.PluginSpec{changedRef}}, nil); err == nil || !strings.Contains(err.Error(), "plugin-fetch-failed") {
+		t.Fatalf("sync 3 expected plugin-fetch-failed error preserving working checkout, got err=%v", err)
 	}
-	if got := readOpencodePlugins(t, managedDir); len(got) != 0 {
-		t.Fatalf("sync 3 with mismatched ref must NOT reuse stale cache or emit bare name, got: %v", got)
+	if got := readOpencodePlugins(t, managedDir); !slices.Equal(got, []string{wantPath}) {
+		t.Fatalf("sync 3 must preserve previously published working plugin, got: %v", got)
+	}
+	if gotBody, _ := os.ReadFile(entryPath); strings.TrimSpace(string(gotBody)) != "REV_1" {
+		t.Fatalf("sync 3 must preserve REV_1 checkout on disk, got %q", string(gotBody))
 	}
 
-	// 4. First-time unreachable Git plugin (no cache) -> MUST NOT fall back to bare display name!
-	brandNew := proto.PluginSpec{Name: "never-cloned", Backend: "opencode", SourceKind: "git", Source: "file://" + filepath.Join(tmp, "missing-repo"), Ref: "main"}
-	_, warnings, err = s.SyncWithSecrets(context.Background(), "p-new", "d-new", proto.ProfileContent{Plugins: []proto.PluginSpec{brandNew}}, nil)
-	if err != nil || len(warnings) == 0 {
-		t.Fatalf("sync 4 expected warning: warnings=%v err=%v", warnings, err)
+	// 4. First-time unreachable Git plugin (no cache) -> structured failure + zero projection, never bare name!
+	brandNew := proto.PluginSpec{Name: "never-cloned", Backend: "opencode", SourceKind: "git", Source: "https://git.corp.internal/org/missing-repo.git", Ref: "main"}
+	out4, err := s.SyncDetailed(context.Background(), "p-new", "d-new", proto.ProfileContent{Plugins: []proto.PluginSpec{brandNew}}, nil)
+	if err != nil || len(out4.Warnings) == 0 || out4.PluginsProjected != 0 || len(out4.PluginFailures) != 1 || out4.PluginFailures[0].ReusedCache {
+		t.Fatalf("sync 4 expected unreused structured failure: out=%+v err=%v", out4, err)
 	}
 	if got := readOpencodePlugins(t, managedDir); len(got) != 0 {
 		t.Fatalf("sync 4 unreachable git plugin must NOT emit bare display name, got: %v", got)

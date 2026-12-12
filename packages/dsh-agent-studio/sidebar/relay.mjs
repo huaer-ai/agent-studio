@@ -8,6 +8,7 @@
 
 /** `text` with every place under `from` named under `to` instead. Only whole path segments count: `/a/notes` is not `/a/notes2`. */
 export function rebaseText(text,from,to) {
+  if(typeof from!=='string' || typeof to!=='string') return text;
   const root=from.replace(/\/+$/,''),target=to.replace(/\/+$/,'');
   if(root==='' || !text.includes(root)) return text;
   let out='',at=0;

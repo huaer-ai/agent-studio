@@ -2,7 +2,7 @@
 // Pure dsh plugin (N4: 0 lines modifying dsh core), compatible with dsh-better-sidebar & ds-harness-remote.
 import { mkdirSync, chmodSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { EnvironmentKind, EnvironmentState, Store, StudioError, requireThat } from './store.mjs';
+import { EnvironmentKind, Store, StudioError, requireThat } from './store.mjs';
 import { HostProvider } from './providers/host-provider.mjs';
 import { WorkspaceProvider } from './providers/workspace-provider.mjs';
 import { createWorkspaceInUseCheck } from './providers/workspace-helpers.mjs';
@@ -12,6 +12,8 @@ import { routePresentation } from './router/presentation.mjs';
 import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
 import { installDshLlmBridge } from './cli/dsh-llm-bridge.mjs';
+import { routeProjectMarkerProbes } from './cli/project-marker-probes.mjs';
+import { FsError } from '@deepseek-ai/dsh-fs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
 import { DaemonHub } from './hosts/daemon-hub.mjs';
@@ -19,8 +21,10 @@ import { installShims } from './shims.mjs';
 import { WorkspaceGit } from './git/host-git.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
 import { installSidebarBridge, SIDEBAR_API } from './sidebar/bridge.mjs';
+import { createSandboxEditorGuard, resolveSidebarSession } from './sidebar/editor-guard.mjs';
 import { installClientAssets } from './client/assets.mjs';
-import { ProfileService } from './profiles/profile-service.mjs';
+import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mjs';
+import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc } from './cli/plugin-helpers.mjs';
@@ -53,48 +57,64 @@ export async function apply(ctx, config = {}) {
   for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
+  let credentialProvider;
+  let workspaces;
+  let daemons;
+  let daemonHub;
+  let bootstrap;
   const hosts = new HostProvider({
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
+    onRemove: (host_id, hostName, principal) => {
+      daemons?.disconnectHost(host_id);
+      daemonHub?.revokeHostToken(host_id);
+      bootstrap?.revokeForHost?.(hostName, principal);
+    },
     applyPatchHunks: applyHunks,
     // The isolated SSH package tree's error is not an instance of the central SDK's HarnessError.
     sandboxUnavailable: detail => new SandboxUnavailableError('workspace-write', detail),
   });
   const router = new SessionRouter();
-  let credentialProvider;
-  let workspaces;
-  let daemons;
 
   const profiles = new ProfileService({
     store,
     credentials: () => credentialProvider,
+    onCatalogChange: protocols => {
+      for (const provider of REMOTE_PROVIDERS) {
+        if (BACKEND_PROTOCOLS[provider.slice('studio:'.length)].some(protocol => protocols.has(protocol))) {
+          ctx.emit('llm/models-updated', provider);
+        }
+      }
+    },
   });
   const syncBoundHosts = (hostIds, opts) => createHostProfileSyncer({
     profiles, daemons, workspaces, store, logger: ctx.logger,
   })(hostIds, opts);
 
+  const onIdentityMismatch = async (host_id, generation) => {
+    await hosts.closeHost(host_id);
+    hosts.emit({ type: 'generation', host_id, generation });
+  };
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
     store,
     profiles,
     distDir: daemonDistDir,
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
+    onIdentityMismatch,
   });
 
   // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
-  const daemonHub = new DaemonHub({
+  daemonHub = new DaemonHub({
     root, store, daemons, logger: ctx.logger,
     onHostOnline: async host_id => {
       await syncBoundHosts([host_id], { reconnect: false });
       await workspaces?.reconnectSuspendedOnHost(host_id);
     },
-    onIdentityMismatch: async (host_id, generation) => {
-      await hosts.closeHost(host_id);
-      hosts.emit({ type: 'generation', host_id, generation });
-    },
+    onIdentityMismatch,
   });
 
-  const bootstrap = new BootstrapService({
+  bootstrap = new BootstrapService({
     hosts,
     profiles,
     daemons,
@@ -115,9 +135,11 @@ export async function apply(ctx, config = {}) {
   });
 
   let coordinator;
+  let transfers;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
     getCoordinator: () => coordinator,
+    onSuspend: anchor => transfers?.forget?.(anchor),
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
     inUse: createWorkspaceInUseCheck({
       sessions: ctx.sessions,
@@ -144,6 +166,7 @@ export async function apply(ctx, config = {}) {
   const acts = createActs({ router, initiator: () => ctx.agents.currentInitiator() });
   const centralRoots = [resolveDshHome(config.dshHome), resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
   const agentServices = routeAgentServices({ fs: ctx.fs, sandbox: ctx.sandbox, sandboxPolicy: ctx.sandboxPolicy, subprocess: ctx.subprocess }, router, acts, { centralRoots });
+  const markerProbes = routeProjectMarkerProbes(ctx.fs, router, acts, FsError);
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);
   routeToolCalls(ctx, acts);
   routePresentation(ctx, router);
@@ -152,6 +175,18 @@ export async function apply(ctx, config = {}) {
   ctx.inject(['terminalController'], scope => {
     terminal = routeAgentEntryPoints(scope.terminalController, acts);
     scope.effect(() => () => { terminal.dispose(); terminal = { dispose() {} }; });
+  });
+
+  let sessionPersistence;
+  ctx.inject(['sessionPersistence'], scope => {
+    sessionPersistence = scope.sessionPersistence;
+    scope.effect(() => () => { sessionPersistence = undefined; });
+  });
+
+  let authConnection;
+  ctx.inject(['connection.authentication'], scope => {
+    authConnection = scope.connection;
+    scope.effect(() => () => { authConnection = undefined; });
   });
 
   let skillPicker = { dispose() {} };
@@ -168,20 +203,35 @@ export async function apply(ctx, config = {}) {
       coordinator,
       principal: store.principal,
       sessionDefaults,
-      modelsForBackend: backend => listCatalogModelsForBackend(profiles, store.principal, backend),
-      resolveSessionEnv: sessionId => {
+      // Upstream dsh-llm LlmAdapter.listModels(provider) takes no session/host context; scope catalog to profiles bound to non-removed hosts (#59).
+      modelsForBackend: backend => listCatalogModelsForBackend(
+        profiles,
+        store.principal,
+        backend,
+        { hostIds: hosts.list(store.principal).map(h => h.host_id) },
+      ),
+      resolveSessionEnv: async sessionId => {
         const live = ctx.sessions.get(sessionId);
-        const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+        let cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+        if (!cwd && sessionPersistence?.stat) {
+          try { cwd = (await sessionPersistence.stat(sessionId))?.cwd; }
+          catch (err) { ctx.logger?.debug?.('agent-studio: cold session stat unavailable for %s: %s', sessionId, err?.message ?? String(err)); }
+        }
         const hit = cwd ? router.locate(cwd) : undefined;
-        const ws = hit ? workspaces.list(store.principal).find(w => w.anchor_path === hit.anchor) : undefined;
-        return ws ? { environment_id: ws.workspace_id } : undefined;
+        if (!hit) return undefined;
+        const ws = workspaces.byAnchor(store.principal, hit.anchor);
+        if (!ws || ws.tombstone || ws.state === 'removed') throw new StudioError('workspace-removed', 'workspace was removed');
+        if (ws.state !== 'ready') {
+          throw new StudioError(ws.error_code || 'workspace-unavailable', `workspace ${ws.workspace_id} is ${ws.state} (${ws.error_code || 'unavailable'})`);
+        }
+        return { environment_id: ws.workspace_id };
       },
     });
     scope.effect(() => () => reg.dispose());
   });
 
   ctx.effect(() => async () => {
-    terminal.dispose(); workingDirectory.dispose(); agentServices.dispose();
+    terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
     spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaces.dispose(); await hosts.dispose(); store.close();
   }, 'agent-studio: routing, connections and database');
@@ -191,26 +241,41 @@ export async function apply(ctx, config = {}) {
 
   const diagnosticSessions = new Map(), diagnosticWatches = new Map();
   const git = new WorkspaceGit(router);
-  const transfers = new WorkspaceTransfers(router);
+  transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
+  const admitRequest = req => {
+    const conn = authConnection ?? ctx.connection;
+    if (!conn) return { rejection: 403 };
+    if (typeof conn.admit === 'function') {
+      const verdict = conn.admit(req);
+      if (verdict === null || typeof verdict !== 'object') return { rejection: 403 };
+      if ('rejection' in verdict) return verdict;
+      if (verdict.peer !== undefined && verdict.peer?.principal?.kind !== 'owner') return { rejection: 403 };
+      return verdict;
+    }
+    if (typeof conn.requestRejection === 'function') {
+      const rejection = conn.requestRejection(req);
+      return rejection === undefined ? { ok: true } : { rejection };
+    }
+    return { rejection: 403 };
+  };
+  const isOwnerAdmitted = req => {
+    const verdict = admitRequest(req);
+    return verdict !== null && typeof verdict === 'object' && !('rejection' in verdict);
+  };
+
+  const editorGuard = createSandboxEditorGuard(store);
+  const sidebarSession = (principal, sessionId) => resolveSidebarSession({
+    ctx, router, workspaces, sessionPersistence: () => sessionPersistence,
+  }, principal, sessionId);
   ctx.effect(() => installSidebarBridge({
     webServer: ctx.webServer,
-    admit: req => {
-      const connection = ctx.connection;
-      if (typeof connection.requestRejection === 'function') return connection.requestRejection(req) === undefined;
-      const verdict = connection.admit(req);
-      return !(verdict !== null && typeof verdict === 'object' && 'rejection' in verdict);
-    },
-    session: sessionId => {
-      const live = ctx.sessions.get(sessionId);
-      const cwd = live === undefined ? undefined : (ctx.workingDirectory?.get(live) ?? live.header?.cwd);
-      const hit = cwd ? router.locate(cwd) : undefined;
-      if (hit === undefined) return undefined;
-      const workspace = workspaces.list(store.principal, { include_failed: true }).find(entry => entry.anchor_path === hit.anchor)
-        ?? { anchor_path: hit.anchor, host_id: null, state: EnvironmentState.removed };
-      return { sessionId, cwd, anchor: hit.anchor, workspace };
-    },
+    admit: isOwnerAdmitted,
+    session: sessionId => sidebarSession(store.principal, sessionId),
+    editorGuard,
+    uploads: transfers,
+    anchorsRoot,
     files: anchor => transfers.for(anchor),
     git: anchor => git.for(anchor),
     credentials: current => current.workspace.kind === EnvironmentKind.sandbox
@@ -221,8 +286,10 @@ export async function apply(ctx, config = {}) {
 
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
+    editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
+    getSessionPersistence: () => sessionPersistence,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
     diagnosticSessions, diagnosticWatches,
   });
@@ -253,9 +320,11 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  // Layer 2 Central Orchestrator `studio_*` tools (only mounted when ctx.tools exists; zero collision with ds-harness-remote).
+  // Layer 2 Central Orchestrator `studio_*` tools (only mounted when ctx.tools exists; blocked inside workspace/sandbox sessions, #53).
   ctx.inject(['tools'], scope => {
     const installed = installOrchestratorTools(scope, {
+      router,
+      acts,
       invoke: async (method, payload, signal) => {
         const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
         if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
@@ -268,13 +337,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
   ctx.effect(() => installClientAssets({
     webServer: ctx.webServer,
-    admit: req => {
-      if (typeof ctx.connection.requestRejection === 'function') {
-        const rejection = ctx.connection.requestRejection(req);
-        return rejection === undefined ? true : { rejection };
-      }
-      return ctx.connection.admit(req);
-    },
+    admit: admitRequest,
   }), 'agent-studio: client assets');
   ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
   ctx.effect(() => daemonHub.mount(ctx.webServer), 'agent-studio: Reverse WebSocket daemon hub');

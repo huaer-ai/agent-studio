@@ -8,7 +8,7 @@
 浏览器／DSH Go 类 Android app
         │  Tailscale 或 HTTPS 反向代理（入口认证）
 中央 dsh 宿主：全局会话与环境配置
-  ├─ 会话层：原生会话；后端 = dsh 原生 Agent／Claude Code 插件／Codex 插件
+  ├─ 会话层：原生会话；后端 = dsh 原生 Agent／Claude Code／Codex／Agy／OpenCode 2.0
   ├─ 工作区界面：原生文件树、预览、搜索、终端；Agent Studio 的 Git 与环境面板（UI slots）
   ├─ 管理面（Agent Studio 插件）：主机、环境、档案、自动化、审计
   └─ 环境层（Agent Studio 核心）
@@ -28,7 +28,7 @@
 | 组件 | 负责 | 不负责 |
 |---|---|---|
 | dsh 宿主 | 会话、消息流、工具卡、审批与提问卡、模型调用、插件加载、UI 框架、入口认证 | 远程文件与进程的具体实现 |
-| 会话后端插件 | 原生 Agent，或 Claude Code、Codex 的进程管理与事件映射（复用生态插件） | 决定进程在哪台机器运行；这由路由器决定 |
+| 会话后端插件 | 原生 Agent，或 Claude Code、Codex、Agy、OpenCode 2.0 的进程管理与事件映射（经 Go Host Daemon 统一托管） | 决定进程在哪台机器运行；这由路由器决定 |
 | Agent Studio 环境层 | provider、清单、生命周期、档案、绑定、路由、连接、重连、审计 | 会话 UI；不复制 dsh 已有的能力 |
 | Agent Studio 管理面 | 主机、环境、档案、自动化的界面与 Remote 接口、命令行、MCP 工具 | 会话管理（沿用原生） |
 | helper | 在主机上执行 fs、进程、PTY、监听、Git、搜索；管理沙箱容器；心跳 | 认证主体、授权决策 |
@@ -90,9 +90,10 @@
 | 后端 | 实现 | 说明 |
 |---|---|---|
 | dsh 原生 Agent | dsh 自带 Agent 循环与工具 | 工具经路由器在目标环境执行 |
-| Claude Code | 复用生态插件（经 Claude Agent SDK 驱动 Claude Code 进程） | 进程经路由器在目标环境启动 |
-| Codex | 复用生态插件（经 `codex app-server` 驱动 Codex） | 同上 |
-| 兜底 | 官方 ACP 适配器，加改造后的 Agent Studio ACP 客户端 | 生态插件不可用时启用，同样进入主对话框 |
+| Claude Code | 经 Go Host Daemon 托管并对接 `dsh-llm` 远程适配器（`studio:claude-code`） | 进程经路由器在目标主机或沙箱启动，支持同后端切模型 |
+| Codex | 经 Go Host Daemon 托管并对接 `dsh-llm` 远程适配器（`studio:codex`） | 同上 |
+| Agy | 经 Go Host Daemon 托管并对接 `dsh-llm` 远程适配器（`studio:agy`） | 支持 ACP 与 stream-json，落入统一消息流 |
+| OpenCode 2.0 | 经 Go Host Daemon 托管并对接 `dsh-llm` 远程适配器（`studio:opencode`） | 支持多协议自定义 provider、MCP 与插件投影 |
 
 所有交互都落在 dsh 原生会话原语上（消息流、工具卡、审批卡、提问卡、中断、恢复），不另做侧栏任务面板。这样浏览器和手机 app 都能原生呈现。必须满足的条件：
 
@@ -151,7 +152,8 @@
 
 ## 13. 安全边界
 
-- **入口**：dsh 入口必须认证；经 Tailscale 或 HTTPS 反向代理访问，不直接暴露公网。
+- **入口**：dsh 入口必须认证；经 Tailscale 或 HTTPS 反向代理访问，不直接暴露公网；非回环执行端反向 WebSocket 引导与连回默认强制 HTTPS/WSS（仅可信私网显式启用 `allow_insecure` 时放行明文）。
+- **常驻保活与防 SSRF 边界**：Linux 执行主机优先经 `systemd`（系统级或用户级加 `loginctl enable-linger`）托管静态 Go Host Daemon，避免退出登录或主机重启后掉线；容器外 `Egress Gateway` 默认拦截全部回环/私网/链路本地 IP（防 SSRF），仅放行在 `egress_rules` 中由显式 IP/CIDR 规则允许的目标——因此自建私网模型或远程 MCP 端点须使用 IP 字面量并配对应 CIDR 放行规则（私网域名默认 fail-closed 拦截）。
 - **凭据**：
   - 主机 SSH 私钥只在中央，Agent 和环境内进程看不到；
   - 档案凭据按引用注入目标进程；

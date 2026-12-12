@@ -1,0 +1,10 @@
+# Overlay for an existing Agent Studio sandbox base (not a standalone base).
+# Build context: one reviewed, target-architecture OpenCode executable named opencode.
+ARG STUDIO_BASE
+FROM ${STUDIO_BASE}
+ARG OPENCODE_SHA256
+COPY --chmod=0755 opencode /usr/local/bin/opencode
+RUN test -n "${OPENCODE_SHA256}" && \
+    printf '%s  %s\n' "${OPENCODE_SHA256}" /usr/local/bin/opencode | sha256sum --check --strict - && \
+    /usr/local/bin/opencode --version
+# The base image's runtime user, workspace, and UDS bridge entrypoint are preserved.

@@ -89,7 +89,7 @@ func TestGitLabPrivatePluginColdCloneUsesGitHTTPBasicAuthAndZeroDiskSecrets(t *t
 
 	managedDir := filepath.Join(tmp, "managed")
 	cacheDir := filepath.Join(tmp, "plugin-cache")
-	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second})
+	s := New(managedDir).WithCacheDir(cacheDir).WithFetcher(GitFetcher{Timeout: 10 * time.Second, AllowFileProtocol: true})
 	count, warnings, err := s.SyncWithSecrets(context.Background(), "p-gl-http", "d-gl-http", proto.ProfileContent{
 		Plugins: []proto.PluginSpec{
 			{

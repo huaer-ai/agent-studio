@@ -1,0 +1,330 @@
+package runner
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	// Prompts larger than 64 KiB are fed via stdin to avoid Linux MAX_ARG_STRLEN (128 KiB) E2BIG failures (#39).
+	maxArgvPromptBytes = 64 * 1024
+	stdoutMaxLineBytes = 4 * 1024 * 1024
+	stderrMaxLineBytes = 1024 * 1024
+)
+
+// readStreamLines reads newline-delimited lines from r without stalling or exiting early on lines
+// exceeding maxLineBytes (#66). Oversized lines are drained to the next newline, reported via onOversize,
+// and reading continues for all subsequent lines until EOF.
+func readStreamLines(r io.Reader, maxLineBytes int, onLine func(string), onOversize func(totalBytes int)) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	buf := make([]byte, 0, 4096)
+	for {
+		buf = buf[:0]
+		total := 0
+		oversize := false
+		var readErr error
+		for {
+			frag, err := br.ReadSlice('\n')
+			if len(frag) > 0 {
+				total += len(frag)
+				if !oversize {
+					if len(buf)+len(frag) > maxLineBytes {
+						oversize = true
+						buf = buf[:0]
+					} else {
+						buf = append(buf, frag...)
+					}
+				}
+			}
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			readErr = err
+			break
+		}
+		if total > 0 {
+			if oversize {
+				if onOversize != nil {
+					onOversize(total)
+				}
+			} else {
+				line := strings.TrimSuffix(string(buf), "\n")
+				line = strings.TrimSuffix(line, "\r")
+				if onLine != nil {
+					onLine(line)
+				}
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+// isProtectedContainerEnv identifies sandbox isolation, egress proxy, Docker, and managed config variables
+// that caller-supplied p.Env MUST NOT override inside a container (#52).
+func isProtectedContainerEnv(key string) bool {
+	u := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(u, "DOCKER_") || strings.HasPrefix(u, "OPENCODE_CONFIG") {
+		return true
+	}
+	switch u {
+	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"CLAUDE_CONFIG_DIR", "CLAUDE_SETTINGS_PATH", "CODEX_HOME",
+		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_SSH_COMMAND",
+		"GIT_PROXY_COMMAND", "GIT_ASKPASS", "XDG_CONFIG_HOME",
+		"AGENT_STUDIO_MANAGED_DIR":
+		return true
+	default:
+		return false
+	}
+}
+
+// isProtectedBareHostManagedKey identifies Studio-managed config/token keys that caller p.Env
+// must not clobber on bare-host runs (defence-in-depth alongside schema.mjs, #52).
+func isProtectedBareHostManagedKey(key string) bool {
+	switch strings.ToUpper(strings.TrimSpace(key)) {
+	case "AGENT_STUDIO_MANAGED_DIR", "AGENT_STUDIO_HOST_GATEWAY_TOKEN",
+		"AGENT_STUDIO_AGY_CONFIG", "AGENT_STUDIO_DSH_CONFIG",
+		"CLAUDE_SETTINGS_PATH", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT":
+		return true
+	default:
+		return false
+	}
+}
+
+// SetWhitelistedSecrets replaces the in-memory map of non-HTTP business secrets declared in Profile.secrets (Q9=A, #59).
+func (s *Supervisor) SetWhitelistedSecrets(secrets map[string]string) {
+	if s == nil {
+		return
+	}
+	cp := make(map[string]string, len(secrets))
+	for k, v := range secrets {
+		if k != "" && v != "" {
+			cp[k] = v
+		}
+	}
+	s.mu.Lock()
+	s.whitelistedSecrets = cp
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) snapshotWhitelistedSecrets() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.whitelistedSecrets) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(s.whitelistedSecrets))
+	for k, v := range s.whitelistedSecrets {
+		cp[k] = v
+	}
+	return cp
+}
+
+// applyWhitelistedSecrets injects Profile.secrets strictly in process RAM without touching disk or
+// exposing secret values in `docker exec` argv (using `-e KEY` so Docker CLI reads from cmd.Env, Q9=A, #59).
+func applyWhitelistedSecrets(cmd *exec.Cmd, containerID string, secrets map[string]string) {
+	if cmd == nil || len(secrets) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(secrets))
+	for k, v := range secrets {
+		if k == "" || v == "" || isProtectedContainerEnv(k) || isProtectedBareHostManagedKey(k) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	if containerID != "" {
+		insertAt := -1
+		for i := 1; i < len(cmd.Args); i++ {
+			switch cmd.Args[i] {
+			case "-H", "-w", "-e", "-u", "--user", "--workdir", "--env":
+				i++
+			default:
+				if cmd.Args[i] == containerID {
+					insertAt = i
+				}
+			}
+			if insertAt > 0 {
+				break
+			}
+		}
+		if insertAt > 0 {
+			extra := make([]string, 0, len(keys)*2)
+			for _, k := range keys {
+				extra = append(extra, "-e", k)
+			}
+			args := make([]string, 0, len(cmd.Args)+len(extra))
+			args = append(args, cmd.Args[:insertAt]...)
+			args = append(args, extra...)
+			args = append(args, cmd.Args[insertAt:]...)
+			cmd.Args = args
+		}
+	}
+	base := cmd.Env
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	override := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		override[k] = struct{}{}
+	}
+	env := make([]string, 0, len(base)+len(keys))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, drop := override[k]; !drop {
+			env = append(env, kv)
+		}
+	}
+	for _, k := range keys {
+		env = append(env, k+"="+secrets[k])
+	}
+	cmd.Env = env
+}
+
+func containerPGIDFile(runID string) string {
+	sum := sha256.Sum256([]byte(runID))
+	return "/tmp/.as-run-" + hex.EncodeToString(sum[:12]) + ".pgid"
+}
+
+func wrapContainerPGIDArgv(pgidFile string, argv []string) []string {
+	out := make([]string, 0, len(argv)+5)
+	out = append(out, "sh", "-c", `echo "$$" > "$1" 2>/dev/null; shift; exec "$@"`, "--", pgidFile)
+	out = append(out, argv...)
+	return out
+}
+
+// signalContainerProcessTree terminates the recorded root process and all its descendants inside
+// a Docker sandbox container without depending on pkill/setsid (#57.2).
+func signalContainerProcessTree(dockerHost, containerID, pgidFile, sigName string, cleanup bool) {
+	if containerID == "" || pgidFile == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := make([]string, 0, 10)
+	if dockerHost != "" {
+		args = append(args, "-H", dockerHost)
+	}
+	script := `p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || exit 0
+targets=" $p "
+for _pass in 1 2 3; do
+  for d in /proc/[0-9]*; do
+    pid=${d#/proc/}
+    [ "$pid" = "$$" ] && continue
+    s=$(cat "$d/stat" 2>/dev/null) || continue
+    rest=${s##*) }
+    set -- $rest
+    ppid=$2; pgrp=$3
+    case "$targets" in
+      *" $ppid "*|*" $pgrp "*)
+        case "$targets" in *" $pid "*) ;; *) targets="$targets$pid " ;; esac ;;
+    esac
+  done
+done
+kill -"$2" -"$p" 2>/dev/null || true
+for pid in $targets; do kill -"$2" "$pid" 2>/dev/null || true; done`
+	if cleanup {
+		script += "\nrm -f \"$1\" 2>/dev/null || true"
+	}
+	args = append(args, "exec", containerID, "sh", "-c", script, "--", pgidFile, sigName)
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdin = nil
+	_ = cmd.Run()
+}
+
+func signalHostProcessGroup(pid int, sig syscall.Signal) {
+	if pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, sig)
+	_ = syscall.Kill(pid, sig)
+}
+
+func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		readStreamLines(stdout, stdoutMaxLineBytes,
+			func(line string) { run.ingestLine("stdout", line) },
+			func(total int) {
+				run.buf.Append("error", map[string]any{
+					"code":    "output-line-too-large",
+					"stream":  "stdout",
+					"bytes":   total,
+					"limit":   stdoutMaxLineBytes,
+					"message": fmt.Sprintf("stdout line (%d bytes) exceeded %d-byte limit and was skipped", total, stdoutMaxLineBytes),
+				})
+			})
+	}()
+	go func() {
+		defer wg.Done()
+		readStreamLines(stderr, stderrMaxLineBytes,
+			func(line string) { run.buf.Append("stderr", map[string]any{"text": line}) },
+			func(total int) {
+				run.buf.Append("error", map[string]any{
+					"code":    "output-line-too-large",
+					"stream":  "stderr",
+					"bytes":   total,
+					"limit":   stderrMaxLineBytes,
+					"message": fmt.Sprintf("stderr line (%d bytes) exceeded %d-byte limit and was skipped", total, stderrMaxLineBytes),
+				})
+			})
+	}()
+
+	wg.Wait()
+	err := run.cmd.Wait()
+	run.processWaitDone.Store(true)
+
+	run.mu.Lock()
+	if run.exitedEmitted {
+		run.mu.Unlock()
+		return
+	}
+	code := 0
+	exitErrMsg := ""
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = -1
+		}
+		exitErrMsg = err.Error()
+	}
+	if run.handshakePending {
+		// Handshake/startup path owns terminal state & failure reason until handshake succeeds.
+		run.processExited = true
+		run.processExitCode = code
+		run.processExitErr = exitErrMsg
+		run.failPendingSwitchesLocked("process exited before completing ACP handshake")
+		run.mu.Unlock()
+		return
+	}
+	notifyExit := s.finishProcessLocked(run, code, exitErrMsg)
+	run.mu.Unlock()
+	if notifyExit != nil {
+		notifyExit()
+	}
+}

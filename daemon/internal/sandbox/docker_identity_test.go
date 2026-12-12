@@ -73,8 +73,11 @@ func TestSandboxCreateRootfulAlignsHostIdentityAndFixesPermissions(t *testing.T)
 	if !strings.Contains(joined, "--user "+wantUser+" ") {
 		t.Fatalf("expected --user %s, got: %s", wantUser, joined)
 	}
-	if slices.Contains(runCall, "--read-only") {
-		t.Fatalf("rootful non-root container should not force --read-only: %s", joined)
+	if !slices.Contains(runCall, "--read-only") {
+		t.Fatalf("rootful container must also enforce --read-only (#58): %s", joined)
+	}
+	if !strings.Contains(joined, "--tmpfs /tmp:rw,nosuid,nodev,size=512m") {
+		t.Fatalf("rootful container must bound /tmp tmpfs size (#58): %s", joined)
 	}
 	if !strings.Contains(joined, "-e USER=agent") || !strings.Contains(joined, "-e LOGNAME=agent") {
 		t.Fatalf("expected USER/LOGNAME=agent env vars, got: %s", joined)
@@ -161,7 +164,7 @@ func TestBindIdentityMapping(t *testing.T) {
 		sharedMode os.FileMode
 	}{
 		{false, 1234, 2345, "1234:2345", 0o700, 0o700},
-		{false, 0, 0, "10001:0", 0o770, 0o750},
+		{false, 0, 0, "10001:10001", 0o770, 0o750},
 		{true, 1234, 2345, "0:0", 0o700, 0o700},
 	} {
 		user, stateMode, sharedMode := bindIdentity(tc.rootless, tc.uid, tc.gid)
@@ -190,7 +193,8 @@ func TestBuildCreateArgsValidatesUserParameter(t *testing.T) {
 		{"0:1000", false, false},
 		{"0:1000", true, false},
 		{"1000:1000", false, true},
-		{"10001:0", false, true},
+		{"10001:0", false, false},
+		{"10001:10001", false, true},
 		{"0:0", true, true},
 	} {
 		_, err := mgr.BuildCreateArgs(base, "/tmp/s/sandboxes/ws-u/agent-state", tc.user, tc.rootless)

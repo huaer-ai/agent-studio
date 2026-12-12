@@ -4,6 +4,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -143,7 +144,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
 	}
-	uid, _, err := parseContainerUser(user, rootless)
+	uid, gid, err := parseContainerUser(user, rootless)
 	if err != nil {
 		return nil, err
 	}
@@ -175,8 +176,16 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"--label", "agent-studio.managed=true",
 		"--label", "agent-studio.env_id=" + p.EnvID,
 	}
+	if !rootless && os.Geteuid() == 0 && gid != UnprivilegedStudioGID {
+		// Allow root-daemon workspace-aligned containers to access 0:10001 managed & egress mounts without GID 0 (#58).
+		args = append(args, "--group-add", strconv.Itoa(UnprivilegedStudioGID))
+	}
 	if strings.TrimSpace(p.Owner) != "" {
-		args = append(args, "--label", "agent-studio.owner="+strings.TrimSpace(p.Owner))
+		owner := strings.TrimSpace(p.Owner)
+		if strings.ContainsAny(owner, "\r\n|") {
+			return nil, errors.New("invalid owner label")
+		}
+		args = append(args, "--label", "agent-studio.owner="+owner)
 	}
 	if p.Generation > 0 {
 		args = append(args, "--label", "agent-studio.generation="+strconv.Itoa(p.Generation))
@@ -186,15 +195,12 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"--network", "none",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
+		// #58: enforce --read-only rootfs and bounded /tmp tmpfs in BOTH rootless and rootful modes.
+		"--read-only",
+		"--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",
+		"--tmpfs", "/var/tmp:rw,nosuid,nodev,size=256m",
 	)
-	if rootless {
-		// Prevent rootless container UID 0 from modifying container rootfs (/etc, /usr, /bin).
-		args = append(args,
-			"--read-only",
-			"--tmpfs", "/tmp:rw,nosuid,nodev",
-			"--tmpfs", "/var/tmp:rw,nosuid,nodev",
-		)
-	}
+	codexManagedFile := filepath.Join(m.managedConfigDir, "backends", "codex", ".live-config.toml")
 	args = append(args,
 		"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
 		"--memory", fmt.Sprintf("%dm", memMB),
@@ -208,6 +214,8 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"-v", m.egressSocketDir+":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
 		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
+		// #58: bind-mount Codex config.toml read-only so container processes cannot unlink/tamper with it.
+		"-v", codexManagedFile+":/var/lib/agent-studio/state/.codex/config.toml:ro",
 		// Synthesized read-only identity files so getpwuid / os.userInfo() / getpass work for any mapped host UID.
 		"-v", filepath.Join(identityDir, "passwd")+":/etc/passwd:ro",
 		"-v", filepath.Join(identityDir, "group")+":/etc/group:ro",
@@ -234,7 +242,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	user, stateMode, sharedDirMode := bindIdentity(info.Rootless, os.Geteuid(), os.Getegid())
+	user, stateMode, sharedDirMode := bindIdentityForWorkspace(info.Rootless, os.Geteuid(), os.Getegid(), p.WorkspaceRoot)
 	args, err := m.BuildCreateArgs(p, agentStateDir, user, info.Rootless)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
@@ -252,8 +260,13 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := ensureCodexConfigNoFollow(agentStateDir, stateMode); err != nil {
+	if err := prepareCodexMountpointNoFollow(agentStateDir, stateMode); err != nil {
 		return proto.SandboxCreateResult{}, err
+	}
+	_ = os.WriteFile(filepath.Join(filepath.Dir(agentStateDir), codexROMountSentinel), []byte("1\n"), 0o600)
+	if os.Geteuid() == 0 && !info.Rootless && uid > 0 && gid > 0 {
+		_ = os.Chown(agentStateDir, uid, gid)
+		_ = os.Chown(filepath.Join(agentStateDir, ".codex"), uid, gid)
 	}
 	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
@@ -261,11 +274,16 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.Chmod(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	prepareLiveCodexConfig(m.managedConfigDir, sharedDirMode)
 	if err := os.MkdirAll(m.egressSocketDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
 	if err := os.Chmod(m.egressSocketDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
+	}
+	if os.Geteuid() == 0 {
+		_ = os.Chown(m.managedConfigDir, 0, UnprivilegedStudioGID)
+		_ = os.Chown(m.egressSocketDir, 0, UnprivilegedStudioGID)
 	}
 	identityDir := filepath.Join(filepath.Dir(agentStateDir), "identity")
 	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
@@ -306,18 +324,19 @@ func isDockerNotFoundError(stderr string) bool {
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
 // Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
 func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
-	if strings.TrimSpace(containerID) == "" {
-		return proto.SandboxInspectResult{}, errors.New("container_id required")
+	id, err := validateContainerID(containerID)
+	if err != nil {
+		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", containerID)...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
 			return proto.SandboxInspectResult{
 				Exists:      false,
 				Running:     false,
 				Status:      "missing",
-				ContainerID: containerID,
+				ContainerID: id,
 			}, nil
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
@@ -332,11 +351,21 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 		Exists:      true,
 		Running:     running,
 		Status:      status,
-		ContainerID: containerID,
+		ContainerID: id,
 	}, nil
 }
 
-// List enumerates all Docker containers labeled agent-studio.managed=true (Q3=B, E12).
+func parseDockerLabelsCSV(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+// List enumerates all Docker containers labeled agent-studio.managed=true using JSON output (#58, Q3=B, E12).
 func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 	host, _ := m.resolveDockerHost(ctx)
 	out, stderr, err := m.runner.Run(
@@ -345,7 +374,7 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 		m.dockerArgs(host, "",
 			"ps", "-a",
 			"--filter", "label=agent-studio.managed=true",
-			"--format", "{{.ID}}|{{.Label \"agent-studio.env_id\"}}|{{.State}}|{{.Label \"agent-studio.owner\"}}|{{.Label \"agent-studio.generation\"}}",
+			"--format", "{{json .}}",
 		)...,
 	)
 	if err != nil {
@@ -356,6 +385,29 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
+		}
+		if strings.HasPrefix(line, "{") {
+			var doc struct {
+				ID     string `json:"ID"`
+				State  string `json:"State"`
+				Labels string `json:"Labels"`
+			}
+			if json.Unmarshal([]byte(line), &doc) == nil && doc.ID != "" {
+				labels := parseDockerLabelsCSV(doc.Labels)
+				status := strings.TrimSpace(doc.State)
+				entry := proto.SandboxListEntry{
+					ContainerID: strings.TrimSpace(doc.ID),
+					EnvID:       labels["agent-studio.env_id"],
+					Running:     strings.EqualFold(status, "running"),
+					Status:      status,
+					Owner:       labels["agent-studio.owner"],
+				}
+				if gen, parseErr := strconv.Atoi(labels["agent-studio.generation"]); parseErr == nil {
+					entry.Generation = gen
+				}
+				entries = append(entries, entry)
+				continue
+			}
 		}
 		parts := strings.Split(line, "|")
 		if len(parts) < 3 {
@@ -381,20 +433,34 @@ func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
 	return proto.SandboxListResult{Containers: entries}, nil
 }
 
-// Remove stops and deletes a sandbox container.
+// Remove stops and deletes a sandbox container and reclaims its host <stateRoot>/sandboxes/<env_id> dir (#58).
 func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (proto.SandboxRemoveResult, error) {
-	if strings.TrimSpace(containerID) == "" {
-		return proto.SandboxRemoveResult{}, errors.New("container_id required")
+	id, err := validateContainerID(containerID)
+	if err != nil {
+		return proto.SandboxRemoveResult{}, err
+	}
+	host, _ := m.resolveDockerHost(ctx)
+	var envID string
+	if m.stateRoot != "" {
+		if labelOut, _, lerr := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.env_id"}}`, "--", id)...); lerr == nil {
+			envID = strings.TrimSpace(labelOut)
+		}
 	}
 	args := []string{"rm"}
 	if force {
 		args = append(args, "-f")
 	}
-	args = append(args, containerID)
-	host, _ := m.resolveDockerHost(ctx)
+	args = append(args, "--", id)
 	_, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
 	if err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	return proto.SandboxRemoveResult{ContainerID: containerID, Removed: true}, nil
+	if m.stateRoot != "" && safeIDRe.MatchString(envID) {
+		sandboxesBase := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
+		target := filepath.Clean(filepath.Join(sandboxesBase, envID))
+		if strings.HasPrefix(target, sandboxesBase+string(filepath.Separator)) {
+			_ = os.RemoveAll(target)
+		}
+	}
+	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
 }

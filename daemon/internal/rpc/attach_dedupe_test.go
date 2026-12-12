@@ -21,10 +21,11 @@ import (
 // subscription on the wire (never emitting N duplicate stdout/exited frames for one input).
 func TestRepeatedAttachOnSameConnEmitsExactOnceOnWire(t *testing.T) {
 	tmp := t.TempDir()
+	egressDir := filepath.Join(tmp, "egress")
 	srv := &Server{
 		Syncer:     syncer.New(filepath.Join(tmp, "managed")),
-		Gateway:    egress.NewGateway(filepath.Join(tmp, "egress.sock")),
-		Sandbox:    sandbox.NewManager(filepath.Join(tmp, "managed"), filepath.Join(tmp, "egress.sock"), filepath.Join(tmp, "state"), nil),
+		Gateway:    egress.NewGateway(filepath.Join(egressDir, "egress.sock")),
+		Sandbox:    sandbox.NewManager(filepath.Join(tmp, "managed"), egressDir, filepath.Join(tmp, "state"), nil),
 		Supervisor: runner.NewSupervisor(),
 	}
 

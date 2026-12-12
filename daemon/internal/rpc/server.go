@@ -12,12 +12,14 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
@@ -55,12 +57,17 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 
 	var subMu sync.Mutex
 	runUnsubs := make(map[string]func())
+	execUnsubs := make(map[string]func())
 	defer func() {
 		subMu.Lock()
 		for _, fn := range runUnsubs {
 			fn()
 		}
+		for _, fn := range execUnsubs {
+			fn()
+		}
 		runUnsubs = nil
+		execUnsubs = nil
 		subMu.Unlock()
 	}()
 	hasRunSub := func(runID string) bool {
@@ -69,23 +76,25 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		_, ok := runUnsubs[runID]
 		return ok
 	}
-	setRunSub := func(runID string, fn func()) {
+	setSub := func(m *map[string]func(), id string, fn func()) {
 		if fn == nil {
 			return
 		}
 		subMu.Lock()
-		if runUnsubs == nil {
+		if *m == nil {
 			subMu.Unlock()
 			fn()
 			return
 		}
-		prev := runUnsubs[runID]
-		runUnsubs[runID] = fn
+		prev := (*m)[id]
+		(*m)[id] = fn
 		subMu.Unlock()
 		if prev != nil {
 			prev()
 		}
 	}
+	setRunSub := func(runID string, fn func()) { setSub(&runUnsubs, runID, fn) }
+	setExecSub := func(execID string, fn func()) { setSub(&execUnsubs, execID, fn) }
 
 	sendResp := func(id json.RawMessage, result any, rpcErr *proto.RPCError) {
 		if len(id) == 0 {
@@ -109,13 +118,14 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
 	}
 	handleReq := func(req proto.Request) {
-		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub)
+		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub, setExecSub)
 		sendResp(req.ID, result, rpcErr)
 	}
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	asyncSem := make(chan struct{}, 32)
+	dataPlaneSem := make(chan struct{}, 64)
 	profileSyncCh := make(chan proto.Request, 16)
 	wg.Add(1)
 	go func() {
@@ -181,6 +191,10 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			}(req.ID, res)
 			continue
 		}
+		if req.Method == "exec.start" {
+			s.startExecAsync(req, dataPlaneSem, &wg, emitExec, setExecSub, sendResp, sendBusy)
+			continue
+		}
 		if isAsyncRPCMethod(req.Method) {
 			select {
 			case asyncSem <- struct{}{}:
@@ -198,6 +212,23 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			}(req)
 			continue
 		}
+		if isDataPlaneAsyncMethod(req.Method) {
+			select {
+			case dataPlaneSem <- struct{}{}:
+			default:
+				sendBusy(req.ID, req.Method)
+				continue
+			}
+			wg.Add(1)
+			go func(r proto.Request) {
+				defer func() {
+					<-dataPlaneSem
+					wg.Done()
+				}()
+				handleReq(r)
+			}(req)
+			continue
+		}
 		handleReq(req)
 	}
 	return sc.Err()
@@ -208,7 +239,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 func isAsyncRPCMethod(method string) bool {
 	switch method {
 	case "agent.switch_model",
-		"sandbox.create", "sandbox.inspect", "sandbox.list", "sandbox.remove",
+		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"daemon.info":
 		return true
 	default:
@@ -216,8 +247,20 @@ func isAsyncRPCMethod(method string) bool {
 	}
 }
 
-func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func())) (any, *proto.RPCError) {
-	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec); handled {
+// isDataPlaneAsyncMethod isolates blocking fs.*/host.*/exec.* RPCs into a bounded worker pool so blocking
+// syscalls never freeze the host connection (#65), while preserving strict wire order for non-blocking
+// FIFO-queued exec.stdin and agent.input as well as fast-lane exec.kill/exec.signal (B1, B2).
+func isDataPlaneAsyncMethod(method string) bool {
+	if method == "exec.kill" || method == "exec.signal" || method == "exec.stdin" || method == "exec.start" {
+		return false
+	}
+	return strings.HasPrefix(method, "fs.") ||
+		strings.HasPrefix(method, "host.") ||
+		strings.HasPrefix(method, "exec.")
+}
+
+func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func()), setExecSub func(string, func())) (any, *proto.RPCError) {
+	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec, setExecSub); handled {
 		return res, rpcErr
 	}
 	switch req.Method {
@@ -247,7 +290,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
 		s.profileSyncMu.Lock()
 		defer s.profileSyncMu.Unlock()
-		pluginsSynced, warnings, err := s.Syncer.SyncWithSecrets(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+		syncOut, err := s.Syncer.SyncDetailed(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
 			return p.ResolvedSecrets[ref]
 		})
 		if err != nil {
@@ -256,17 +299,21 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			if errors.Is(err, syncer.ErrRevocationIncomplete) {
 				pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
 				s.Gateway.UpdatePolicy(pol)
+				s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
 			}
 			return nil, internalErr(err)
 		}
 		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
 		s.Gateway.UpdatePolicy(pol)
+		s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
 		return proto.ProfileSyncResult{
 			Digest:           p.Digest,
 			ManagedDir:       s.Syncer.ManagedDir(),
 			EgressRulesCount: len(pol.Rules),
-			PluginsSynced:    pluginsSynced,
-			Warnings:         warnings,
+			PluginsSynced:    syncOut.PluginsSynced,
+			PluginsProjected: syncOut.PluginsProjected,
+			Warnings:         syncOut.Warnings,
+			PluginFailures:   syncOut.PluginFailures,
 		}, nil
 
 	case "egress.status":
@@ -289,6 +336,17 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			return nil, invalidParams(err)
 		}
 		res, err := s.Sandbox.Inspect(ctx, p.ContainerID)
+		if err != nil {
+			return nil, internalErr(err)
+		}
+		return res, nil
+
+	case "sandbox.start":
+		var p proto.SandboxInspectParams
+		if err := decodeParams(req.Params, &p); err != nil {
+			return nil, invalidParams(err)
+		}
+		res, err := s.Sandbox.Start(ctx, p.ContainerID)
 		if err != nil {
 			return nil, internalErr(err)
 		}
@@ -332,7 +390,11 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if hasRunSub(p.RunID) {
 			subFn = nil
 		}
-		res, unsub, err := s.Supervisor.Attach(p.RunID, p.LastSeq, subFn)
+		maxBytes := p.MaxBytes
+		if maxBytes <= 0 {
+			maxBytes = ringbuf.DefaultAttachMaxBytes
+		}
+		res, unsub, err := s.Supervisor.AttachPaged(p.RunID, p.LastSeq, maxBytes, subFn)
 		if err != nil {
 			return nil, internalErr(err)
 		}

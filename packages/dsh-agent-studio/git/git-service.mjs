@@ -60,11 +60,32 @@ export class GitService {
     return result;
   }
   /** Writes take the repository's index lock one at a time; reads never wait for them. */
-  #write(action,{network=false}={}) {
-    const guarded=async()=>{await this.guard(undefined,{fresh:true,network});return action();};
-    const work=this.queue.then(guarded,guarded);
-    this.queue=work.then(()=>undefined,()=>undefined);
-    return work;
+  #write(action,{network=false,signal}={}) {
+    signal?.throwIfAborted();
+    const waitSlot=()=>{
+      if(!signal) return this.queue;
+      return new Promise((resolve,reject)=>{
+        if(signal.aborted) { reject(signal.reason); return; }
+        const onAbort=()=>reject(signal.reason);
+        signal.addEventListener('abort',onAbort,{once:true});
+        this.queue.then(
+          ()=>{ signal.removeEventListener('abort',onAbort); resolve(); },
+          ()=>{ signal.removeEventListener('abort',onAbort); resolve(); },
+        );
+      });
+    };
+    const guarded=async()=>{
+      signal?.throwIfAborted();
+      await this.guard(signal,{fresh:true,network});
+      signal?.throwIfAborted();
+      return action();
+    };
+    const queued=waitSlot().then(guarded);
+    this.queue=this.queue.then(
+      ()=>queued.then(()=>undefined,()=>undefined),
+      ()=>queued.then(()=>undefined,()=>undefined),
+    );
+    return queued;
   }
 
   /**
@@ -74,7 +95,7 @@ export class GitService {
   async guard(signal,{fresh=false,network=false}={}) {
     if(!fresh && this.checkedAt>0 && Date.now()-this.checkedAt<GUARD_TTL_MS) return;
     this.checkedAt=0;
-    const result=await this.run([this.git,...BASE_CONFIG,'config','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
+    const result=await this.run([this.git,...BASE_CONFIG,'config','--no-includes','--show-scope','--list','-z'],{cwd:this.root,env:{...BASE_ENV,GIT_OPTIONAL_LOCKS:'0'},maxBytes:LIMITS.output,signal});
     if(result.exitCode!==0) {
       const detail=String(result.stderr || result.stdout || '').trim().slice(0,500);
       throw Object.assign(new StudioError('git-unsafe-config',detail ? `cannot verify repository git configuration: ${detail}` : `cannot verify repository git configuration (exit ${result.exitCode})`),{exitCode:result.exitCode,stderr:String(result.stderr ?? '')});
@@ -139,8 +160,8 @@ export class GitService {
     return {branches};
   }
 
-  async stage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['add','--',...list],{signal});return this.status(signal,{trusted:true});});}
-  async unstage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['reset','-q','--',...list],{ok:[0,1],signal});return this.status(signal,{trusted:true});});}
+  async stage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['add','--',...list],{signal});return this.status(signal,{trusted:true});},{signal});}
+  async unstage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['reset','-q','--',...list],{ok:[0,1],signal});return this.status(signal,{trusted:true});},{signal});}
 
   /** Throw away changes to paths: tracked files go back to the index, untracked ones are deleted. Needs `confirm: true`. */
   async discard({paths,confirm},signal) {
@@ -154,7 +175,7 @@ export class GitService {
       if(tracked.length) await this.#git(['restore','--worktree','--',...tracked],{signal});
       if(untracked.length) await this.#git(['clean','-f','-q','-d','--',...untracked],{signal});
       return this.status(signal,{trusted:true});
-    });
+    },{signal});
   }
 
   /** Commit what is staged. `identity` (name and email) applies to this commit only. */
@@ -167,10 +188,16 @@ export class GitService {
       args.push('-c',`user.name=${identity.name}`,'-c',`user.email=${identity.email}`);
     }
     return this.#write(async()=>{
+      const where=await this.repository(signal,{trusted:true});
+      if(where.repository && where.prefix) {
+        const staged=await this.#git(['diff','--cached','--name-only','-z'],{ok:[0,1],readOnly:true,signal});
+        const outside=String(staged.stdout).split('\0').filter(Boolean).filter(p=>!p.startsWith(where.prefix));
+        requireThat(outside.length===0,'git-outside-workspace',`staged changes outside this workspace (${outside.slice(0,3).join(', ')}) cannot be committed from a subdirectory workspace`);
+      }
       await this.#git([...args,'commit','-q','--no-verify','--no-gpg-sign',...(amend?['--amend']:[]),'-m',message],{signal});
       const head=await this.log({limit:1},signal);
       return {commit:head.commits[0] ?? null};
-    });
+    },{signal});
   }
 
   /** Switch branch, or create one and switch to it. */
@@ -180,7 +207,7 @@ export class GitService {
       await this.#git(['check-ref-format','--branch',branch],{signal});
       await this.#git(['switch','-q',...(create?['-c']:[]),branch],{signal});
       return this.status(signal,{trusted:true});
-    });
+    },{signal});
   }
 
   /** Line counts of every changed path, kept apart for the two sides: `{staged, unstaged}`, each `{path: counts}`. */
@@ -325,17 +352,17 @@ export class GitService {
   }
 
   /** Stage or unstage everything under the workspace. */
-  async stageAll(signal) {return this.#write(async()=>{await this.#git(['add','-A','--','.'],{signal});return this.status(signal,{trusted:true});});}
-  async unstageAll(signal) {return this.#write(async()=>{await this.#git(['reset','-q','--','.'],{ok:[0,1],signal});return this.status(signal,{trusted:true});});}
+  async stageAll(signal) {return this.#write(async()=>{await this.#git(['add','-A','--','.'],{signal});return this.status(signal,{trusted:true});},{signal});}
+  async unstageAll(signal) {return this.#write(async()=>{await this.#git(['reset','-q','--','.'],{ok:[0,1],signal});return this.status(signal,{trusted:true});},{signal});}
 
   /** Undo one commit with a new commit, or apply one onto the current branch; a conflict is left for a terminal, as git leaves it. */
   async revert({hash},signal) {
     requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
-    return this.#write(async()=>{await this.#git(['revert','--no-edit',hash],{signal});return this.status(signal,{trusted:true});});
+    return this.#write(async()=>{await this.#git(['revert','--no-edit','--no-gpg-sign',hash],{signal});return this.status(signal,{trusted:true});},{signal});
   }
   async cherryPick({hash},signal) {
     requireThat(typeof hash==='string' && SHORT_OID.test(hash),'invalid-git-ref');
-    return this.#write(async()=>{await this.#git(['cherry-pick',hash],{signal});return this.status(signal,{trusted:true});});
+    return this.#write(async()=>{await this.#git(['cherry-pick','--no-gpg-sign',hash],{signal});return this.status(signal,{trusted:true});},{signal});
   }
 
   /**
@@ -356,7 +383,7 @@ export class GitService {
       const result=await this.#git([...config,...args],{signal,secrets,timeoutMs:NETWORK_TIMEOUT_MS,
         env:{...NETWORK_ENV,GIT_ALLOW_PROTOCOL:allowProtocol,...env}});
       return {output:redact(String(result.stderr||result.stdout).trim().slice(-2000),secrets)};
-    },{network:true});
+    },{network:true,signal});
   }
 
   async init(signal) {
@@ -364,6 +391,6 @@ export class GitService {
       requireThat(!(await this.repository(signal,{trusted:true})).repository,'already-a-repository');
       await this.#git(['init','-q','-b','main'],{signal});
       return this.status(signal,{trusted:true});
-    });
+    },{signal});
   }
 }

@@ -45,7 +45,7 @@ func (s *Server) uploadManager() *hostfs.UploadManager {
 
 // dispatchDataPlane handles zero-SSH/zero-Node fs.*, host.*, and exec.* RPC methods.
 // Returns (handled, result, rpcErr).
-func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec func(hostexec.Event)) (bool, any, *proto.RPCError) {
+func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec func(hostexec.Event), setExecSub func(string, func())) (bool, any, *proto.RPCError) {
 	switch req.Method {
 	case "fs.workspaceRead":
 		var p struct {
@@ -81,11 +81,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		var p struct {
 			Path string `json:"path"`
 			Cwd  string `json:"cwd"`
+			Root string `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		t, err := hostfs.Resolve(p.Path, p.Cwd)
+		var (
+			t   hostfs.Target
+			err error
+		)
+		if p.Root != "" {
+			t, err = hostfs.ResolveConfined(p.Root, p.Path, p.Cwd)
+		} else {
+			t, err = hostfs.Resolve(p.Path, p.Cwd)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -94,11 +103,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 	case "fs.stat":
 		var p struct {
 			Target hostfs.Target `json:"target"`
+			Root   string        `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		info, err := hostfs.Stat(p.Target)
+		var (
+			info *hostfs.Info
+			err  error
+		)
+		if p.Root != "" {
+			info, err = hostfs.StatConfined(p.Root, p.Target)
+		} else {
+			info, err = hostfs.Stat(p.Target)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -108,11 +126,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		var p struct {
 			Path string `json:"path"`
 			Cwd  string `json:"cwd"`
+			Root string `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		info, err := hostfs.Lstat(p.Path, p.Cwd)
+		var (
+			info *hostfs.Info
+			err  error
+		)
+		if p.Root != "" {
+			info, err = hostfs.LstatConfined(p.Root, p.Path, p.Cwd)
+		} else {
+			info, err = hostfs.Lstat(p.Path, p.Cwd)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -121,11 +148,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 	case "fs.readText":
 		var p struct {
 			Target hostfs.Target `json:"target"`
+			Root   string        `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		text, err := hostfs.ReadText(p.Target)
+		var (
+			text string
+			err  error
+		)
+		if p.Root != "" {
+			text, err = hostfs.ReadTextConfined(p.Root, p.Target)
+		} else {
+			text, err = hostfs.ReadText(p.Target)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -135,11 +171,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		var p struct {
 			Target   hostfs.Target `json:"target"`
 			MaxBytes int64         `json:"maxBytes"`
+			Root     string        `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		b64, err := hostfs.ReadBytes(p.Target, p.MaxBytes)
+		var (
+			b64 string
+			err error
+		)
+		if p.Root != "" {
+			b64, err = hostfs.ReadBytesConfined(p.Root, p.Target, p.MaxBytes)
+		} else {
+			b64, err = hostfs.ReadBytes(p.Target, p.MaxBytes)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -150,11 +195,20 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 			Target hostfs.Target `json:"target"`
 			Offset int64         `json:"offset"`
 			Length int64         `json:"length"`
+			Root   string        `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		b64, err := hostfs.ReadRange(p.Target, p.Offset, p.Length)
+		var (
+			b64 string
+			err error
+		)
+		if p.Root != "" {
+			b64, err = hostfs.ReadRangeConfined(p.Root, p.Target, p.Offset, p.Length)
+		} else {
+			b64, err = hostfs.ReadRange(p.Target, p.Offset, p.Length)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
@@ -163,206 +217,24 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 	case "fs.list":
 		var p struct {
 			Target hostfs.Target `json:"target"`
+			Root   string        `json:"root"`
 		}
 		if err := decodeParams(req.Params, &p); err != nil {
 			return true, nil, invalidParams(err)
 		}
-		entries, err := hostfs.ListDir(p.Target)
+		var (
+			entries []hostfs.DirEntry
+			err     error
+		)
+		if p.Root != "" {
+			entries, err = hostfs.ListDirConfined(p.Root, p.Target)
+		} else {
+			entries, err = hostfs.ListDir(p.Target)
+		}
 		if err != nil {
 			return true, nil, fsRPCError(err)
 		}
 		return true, map[string]any{"entries": entries}, nil
-
-	case "fs.write":
-		var p struct {
-			Target   hostfs.Target       `json:"target"`
-			Content  string              `json:"content"`
-			Expected *hostfs.WriteIntent `json:"expected"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		res, err := hostfs.WriteText(p.Target, p.Content, p.Expected)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, res, nil
-
-	case "fs.writeBytes":
-		var p struct {
-			Target          hostfs.Target `json:"target"`
-			DataB64         string        `json:"data_b64"`
-			Overwrite       bool          `json:"overwrite"`
-			ExpectedMtimeMs *float64      `json:"expectedMtimeMs"`
-			ExpectedVersion string        `json:"expectedVersion"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		info, err := hostfs.WriteBytesBase64(p.Target, p.DataB64, p.Overwrite, p.ExpectedMtimeMs, p.ExpectedVersion)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, info, nil
-
-	case "fs.edit":
-		var p struct {
-			Target          hostfs.Target   `json:"target"`
-			Edit            hostfs.EditSpec `json:"edit"`
-			ExpectedVersion string          `json:"expectedVersion"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		res, err := hostfs.EditText(p.Target, p.Edit, p.ExpectedVersion)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, res, nil
-
-	case "fs.delete":
-		var p struct {
-			Target          hostfs.Target `json:"target"`
-			ExpectedVersion string        `json:"expectedVersion"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		res, err := hostfs.DeleteFile(p.Target, p.ExpectedVersion)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, res, nil
-
-	case "fs.move":
-		var p struct {
-			Source                hostfs.Target       `json:"source"`
-			Destination           hostfs.Target       `json:"destination"`
-			ExpectedSourceVersion string              `json:"expectedSourceVersion"`
-			ExpectedDestination   *hostfs.WriteIntent `json:"expectedDestination"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		res, err := hostfs.MoveFile(p.Source, p.Destination, p.ExpectedSourceVersion, p.ExpectedDestination)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, res, nil
-
-	case "fs.mkdir":
-		var p struct {
-			Path      string `json:"path"`
-			Exclusive bool   `json:"exclusive"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		if err := hostfs.Mkdir(p.Path, p.Exclusive); err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"ok": true}, nil
-
-	case "fs.rename":
-		var p struct {
-			From      string `json:"from"`
-			To        string `json:"to"`
-			NoClobber bool   `json:"noClobber"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		if err := hostfs.RenamePath(p.From, p.To, p.NoClobber); err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"ok": true}, nil
-
-	case "fs.remove":
-		var p struct {
-			Path      string `json:"path"`
-			Recursive bool   `json:"recursive"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		if err := hostfs.RemovePath(p.Path, p.Recursive); err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"ok": true}, nil
-
-	case "fs.search":
-		var p struct {
-			Root         string   `json:"root"`
-			Query        string   `json:"query"`
-			ExcludeNames []string `json:"excludeNames"`
-			ExcludePaths []string `json:"excludePaths"`
-			MaxMatches   int      `json:"maxMatches"`
-			MaxVisited   int      `json:"maxVisited"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		res, err := hostfs.SearchNames(p.Root, p.Query, p.ExcludeNames, p.ExcludePaths, p.MaxMatches, p.MaxVisited)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, res, nil
-
-	case "fs.uploadBegin":
-		var p struct {
-			Root      string `json:"root"`
-			Dir       string `json:"dir"`
-			Name      string `json:"name"`
-			Size      int64  `json:"size"`
-			MaxBytes  int64  `json:"maxBytes"`
-			Overwrite bool   `json:"overwrite"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		id, err := s.uploadManager().Begin(connID, p.Root, p.Dir, p.Name, p.Size, p.MaxBytes, p.Overwrite)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"upload_id": id}, nil
-
-	case "fs.uploadChunk":
-		var p struct {
-			UploadID string `json:"upload_id"`
-			Offset   int64  `json:"offset"`
-			DataB64  string `json:"data_b64"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		written, err := s.uploadManager().WriteChunk(p.UploadID, p.Offset, p.DataB64)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"written": written}, nil
-
-	case "fs.uploadCommit":
-		var p struct {
-			UploadID string `json:"upload_id"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		size, err := s.uploadManager().Commit(p.UploadID)
-		if err != nil {
-			return true, nil, fsRPCError(err)
-		}
-		return true, map[string]any{"size": size}, nil
-
-	case "fs.uploadAbort":
-		var p struct {
-			UploadID string `json:"upload_id"`
-		}
-		if err := decodeParams(req.Params, &p); err != nil {
-			return true, nil, invalidParams(err)
-		}
-		s.uploadManager().Abort(p.UploadID)
-		return true, map[string]any{"ok": true}, nil
 
 	case "host.browse":
 		var p struct {
@@ -384,6 +256,9 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		return true, hostfs.Resources(), nil
 
 	default:
-		return s.dispatchExecPlane(req, emitExec)
+		if handled, res, rpcErr := s.dispatchFSWritePlane(connID, req); handled {
+			return true, res, rpcErr
+		}
+		return s.dispatchExecPlane(req, emitExec, setExecSub)
 	}
 }

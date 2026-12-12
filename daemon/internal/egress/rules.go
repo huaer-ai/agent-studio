@@ -5,18 +5,24 @@ package egress
 import (
 	"encoding/base64"
 	"net"
+	"net/netip"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
+var validGitHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$`)
+
 // CompiledRule is a pre-parsed egress rule with resolved host-side credentials (memory-only).
 type CompiledRule struct {
 	Raw               proto.EgressRule
 	MatchLower        string
 	CIDR              *net.IPNet
+	SingleIP          netip.Addr
+	HasSingleIP       bool
 	AllowPrivate      bool
 	UpstreamURL       *url.URL
 	ProxyAuthHdr      string
@@ -54,14 +60,19 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			Raw:        rule,
 			MatchLower: strings.ToLower(strings.TrimSpace(rule.Match)),
 		}
-		if _, ipNet, err := net.ParseCIDR(cr.MatchLower); err == nil {
-			cr.CIDR = ipNet
-			cr.AllowPrivate = true
-		} else if net.ParseIP(cr.MatchLower) != nil {
+		if pfx, err := netip.ParsePrefix(cr.MatchLower); err == nil {
+			if _, ipNet, cErr := net.ParseCIDR(cr.MatchLower); cErr == nil {
+				cr.CIDR = ipNet
+				// #51: only explicit narrow private CIDRs disable SSRF checks; 0.0.0.0/0 and ::/0 never do.
+				cr.AllowPrivate = isNarrowPrivatePrefix(pfx)
+			}
+		} else if addr, err := netip.ParseAddr(strings.Trim(cr.MatchLower, "[]")); err == nil {
+			cr.SingleIP = addr.Unmap()
+			cr.HasSingleIP = true
 			cr.AllowPrivate = true
 		}
 		if rule.Upstream != "" {
-			if u, err := url.Parse(rule.Upstream); err == nil && u.Host != "" {
+			if u, err := url.Parse(strings.TrimSpace(rule.Upstream)); err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" && u.Hostname() != "" && u.User == nil {
 				cr.UpstreamURL = u
 			}
 		}
@@ -152,7 +163,11 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			user = "x-access-token"
 		}
 		for _, host := range content.Git.Hosts {
-			u, err := url.Parse("https://" + host)
+			clean := strings.ToLower(strings.TrimSpace(host))
+			if !validGitHostRe.MatchString(clean) {
+				continue
+			}
+			u, err := url.Parse("https://" + clean)
 			if err != nil || u.Host == "" {
 				continue
 			}
@@ -160,7 +175,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			if token != "" {
 				hdrs["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+token))
 			}
-			p.GitRoutes[strings.ToLower(host)] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
+			p.GitRoutes[clean] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
 		}
 	}
 	return p
@@ -173,9 +188,14 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 	}
 	host := extractHost(targetHostPort)
 	ip := net.ParseIP(host)
+	addr, hasAddr := netip.Addr{}, false
+	if parsed, err := netip.ParseAddr(host); err == nil {
+		addr = parsed.Unmap()
+		hasAddr = true
+	}
 	for i := range p.Rules {
 		r := &p.Rules[i]
-		if matchPattern(r, host, ip) {
+		if matchPattern(r, host, ip, addr, hasAddr) {
 			return r
 		}
 	}
@@ -190,11 +210,17 @@ func extractHost(hostPort string) string {
 	return strings.ToLower(strings.Trim(h, "[]"))
 }
 
-func matchPattern(r *CompiledRule, host string, ip net.IP) bool {
+func matchPattern(r *CompiledRule, host string, ip net.IP, addr netip.Addr, hasAddr bool) bool {
 	if r.MatchLower == "*" {
 		return true
 	}
+	if r.HasSingleIP && hasAddr {
+		return addr == r.SingleIP
+	}
 	if r.CIDR != nil && ip != nil {
+		if hasAddr {
+			return r.CIDR.Contains(addr.AsSlice())
+		}
 		return r.CIDR.Contains(ip)
 	}
 	if strings.HasPrefix(r.MatchLower, "*.") {
@@ -202,4 +228,34 @@ func matchPattern(r *CompiledRule, host string, ip net.IP) bool {
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}
 	return host == r.MatchLower
+}
+
+// allowPrivateIP returns a per-IP SSRF allow predicate for direct dials to targetHostPort (#51).
+// Explicit non-wildcard IP deny rules always win. Non-public IPs are allowed only when targetHostPort
+// matched an explicit narrow private IP/CIDR rule (non-deny), matched an explicit "localhost" direct rule
+// (for loopback IPs only), or the resolved IP itself matches an explicit narrow private "direct" rule.
+// Catch-all rules (*, 0.0.0.0/0, ::/0) never disable SSRF protection.
+func (p *Policy) allowPrivateIP(targetHostPort string) func(net.IP) bool {
+	if p == nil {
+		return func(net.IP) bool { return false }
+	}
+	targetRule := p.Match(targetHostPort)
+	targetAllowPrivate := targetRule != nil && targetRule.Raw.Action != "deny" && targetRule.AllowPrivate
+	targetAllowLoopback := targetRule != nil && targetRule.Raw.Action == "direct" && targetRule.MatchLower == "localhost"
+	return func(ip net.IP) bool {
+		if ip == nil {
+			return false
+		}
+		ipRule := p.Match(ip.String())
+		if ipRule != nil && ipRule.Raw.Action == "deny" && ipRule.MatchLower != "*" {
+			return false
+		}
+		if targetAllowPrivate {
+			return true
+		}
+		if targetAllowLoopback && ip.IsLoopback() {
+			return true
+		}
+		return ipRule != nil && ipRule.Raw.Action == "direct" && ipRule.AllowPrivate
+	}
 }
