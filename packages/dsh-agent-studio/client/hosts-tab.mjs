@@ -20,7 +20,8 @@ function inspectOrigin(raw) {
   try {
     const u = new URL(trimmed);
     const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    const loopback = h === 'localhost' || h === '::1' || h.endsWith('.localhost') || /^127\./.test(h);
+    // Match bootstrap-script's isLoopbackHost; a DNS label like 127.example.test isn't a loopback IP.
+    const loopback = h === 'localhost' || h === '::1' || /^127(?:\.\d{1,3}){3}$/.test(h);
     return { loopback, insecureNonLoopback: u.protocol === 'http:' && !loopback };
   } catch {
     return { loopback: false, insecureNonLoopback: false };
@@ -57,7 +58,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       if (invalidatesBoot) bootGen.current += 1;
       updateDraft(prev => ({
         ...prev,
-        form: { ...prev.form, [key]: value },
+        // Plaintext consent is scoped to the address shown when the user checked it.
+        form: { ...prev.form, [key]: value, ...(key === 'origin' ? { allow_insecure: false } : {}) },
         ...(invalidatesBoot ? { boot: null, bootStale: Boolean(prev.boot) || prev.bootStale, copyStatus: 'idle' } : {}),
       }));
     };
@@ -71,7 +73,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     const pending = busy === 'register' || busy === 'bootstrap';
     const originInfo = mode === 'bash' ? inspectOrigin(form.origin) : { loopback: false, insecureNonLoopback: false };
     const readySsh = !pending && name !== '' && alias !== '' && !nameBad && !aliasBad;
-    const readyBash = !pending && name !== '' && !nameBad && !aliasBad;
+    const allowPlaintext = originInfo.insecureNonLoopback && form.allow_insecure === true;
+    const readyBash = !pending && name !== '' && !nameBad && !aliasBad && (!originInfo.insecureNonLoopback || allowPlaintext);
 
     const submit = () => {
       if (mode === 'bash') {
@@ -84,7 +87,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             tags: parseTags(form.tags),
             ...(form.profile_id ? { profile_id: form.profile_id } : {}),
             ...(form.origin.trim() ? { origin: form.origin.trim() } : {}),
-            ...(form.allow_insecure ? { allow_insecure: true } : {}),
+            ...(allowPlaintext ? { allow_insecure: true } : {}),
           });
           if (bootGen.current !== gen) return;
           updateDraft(prev => ({ ...prev, boot: res, bootStale: false, copyStatus: 'idle' }));
@@ -136,7 +139,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('div', { className: 'as-form' },
           h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
-          h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'ubuntu@10.147.18.30' : 'my-server' })),
+          h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : mode === 'bash' ? t.bootstrapAliasHelp : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'user@host.example' : 'my-server' })),
           h(Field, { label: t.tags, help: t.tagsHelp }, h(TextInput, { value: form.tags, onChange: set('tags'), testId: 'host-tags', placeholder: 'linux, gpu' })),
           h(Field, { label: t.profileOf }, h('select', { className: 'as-input', value: form.profile_id, onChange: event => set('profile_id')(event.target.value), 'data-testid': mode === 'bash' ? 'bootstrap-profile' : 'ssh-profile', 'aria-label': t.profileOf },
             h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name)))),

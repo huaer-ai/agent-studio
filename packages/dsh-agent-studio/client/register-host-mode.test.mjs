@@ -54,6 +54,35 @@ test('new registration defaults to Bash one-liner (Q12=B/#62) and generates a co
   assert.ok(!('alias' in calls[0][1]));
 });
 
+test('#91: changing origin revokes plaintext consent, including on Enter submission', async () => {
+  const { render, get, submit, calls } = openRegistration();
+  const address = origin => { get('bootstrap-origin').onChange(origin); render(); };
+  render(); get('host-name').onChange('builder'); render();
+  address('http://a.example.test');
+  get('bootstrap-allow-insecure').onChange({ target: { checked: true } }); render();
+  await submit(); render();
+  assert.equal(calls[0][1].allow_insecure, true);
+  address('http://b.example.test');
+  assert.equal(get('bootstrap-allow-insecure').checked, false);
+  assert.equal(get('host-bootstrap-generate').disabled, true);
+  assert.equal(get('bootstrap-command'), undefined);
+  await submit(); assert.equal(calls.length, 1);
+  get('bootstrap-allow-insecure').onChange({ target: { checked: true } }); render();
+  address('https://b.example.test');
+  await submit(); assert.equal(calls.length, 2);
+  assert.ok(!('allow_insecure' in calls[1][1]));
+  address('http://127.0.0.1:3000');
+  await submit(); assert.equal(calls.length, 3);
+  assert.ok(!('allow_insecure' in calls[2][1]));
+  for (const host of ['127.example.test', 'build.localhost']) {
+    address(`http://${host}`);
+    assert.equal(get('bootstrap-allow-insecure').checked, false);
+    assert.equal(get('host-bootstrap-generate').disabled, true);
+  }
+  address('http://[::1]:3000');
+  assert.equal(get('host-bootstrap-generate').disabled, false);
+});
+
 test('switching to SSH fallback mode still requires an alias (#62)', async () => {
   const { render, get, submit, calls } = openRegistration();
   render();

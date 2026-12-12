@@ -3,6 +3,9 @@ import { hostAvailability } from './hosts-tab.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
 
+// The persistent Environment can remain ready while its runtime channel is suspended.
+export const sessionReady = workspace => workspace?.state === 'ready' && workspace.connection?.state === 'connected' && Boolean(workspace.dsh_workspace_id);
+
 const joinPath = (base, name) => base === '/' ? `/${name}` : `${base}/${name}`;
 const FOLDER = 'M1.5 4.5v7.5h13V6h-6L7 4.5z';
 
@@ -45,7 +48,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         h('div', { className: 'as-actions' },
           canOpenDirect ? h(Button, {
             label: t.openSession, variant: connected ? 'primary' : undefined, small: true,
-            disabled: busy !== null || !connected,
+            disabled: busy !== null || !sessionReady(workspace),
             ariaLabel: t.openSessionAria ? t.openSessionAria(workspace.name, where) : `${t.openSession} ${workspace.name} (${where})`,
             title: `${workspace.name} — ${where}`,
             onClick: () => run(key('open-session'), () => openSession(workspace)),
@@ -121,13 +124,23 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         result && result.excluded.length > 0 ? h('div', { className: 'as-muted' }, `${t.pickSkipped}: ${result.excluded.map(entry => `${entry.name} (${entry.detail ?? entry.reason})`).join(', ')}`) : null) : null);
   }
 
-  function AddWorkspace({ t, hosts, presetHost, run, busy, onDone, onClose, onOpened, go }) {
+  function AddWorkspace({ t, hosts, profiles, presetHost, draft, onDraft, run, busy, onDone, onClose, onOpened, go }) {
     const ready = hosts.filter(host => hostAvailability(host) === 'ready');
     const firstReady = ready[0]?.host_id ?? '';
-    const [form, setForm] = useState(() => ({ host_id: presetHost ?? firstReady, root: '', name: '', kind: 'host', image: '', browsedRoot: false }));
+    const [form, setForm] = useState(() => {
+      const host_id = presetHost ?? draft?.host_id ?? firstReady;
+      if (!draft) return { host_id, root: '', name: '', kind: 'host', image: '', browsedRoot: false };
+      // Opening a different host explicitly must never carry the previous host's path across.
+      const generation = hosts.find(host => host.host_id === host_id)?.generation;
+      if (host_id !== draft.host_id || (draft.browsedRoot && draft.browsedGeneration !== generation)) {
+        return { ...draft, host_id, root: '', name: draft.customName ? draft.name : '', browsedRoot: false };
+      }
+      return draft;
+    });
+    // Save only input values, not pending requests, picker results or the host's profile defaults.
+    useEffect(() => { onDraft?.(form); }, [form, onDraft]);
     const [picker, setPicker] = useState(null);
     const browseSeq = useRef(0);
-    const prevHostGen = useRef({ hostId: presetHost ?? firstReady, gen: hosts.find(h_ => h_.host_id === (presetHost ?? firstReady))?.generation ?? null });
     const [manualChoice, setManualChoice] = useState(0);
     const set = key => value => setForm(current => ({ ...current, [key]: value }));
     const hostId = form.host_id;
@@ -143,29 +156,30 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       .map(host => JSON.stringify([host.host_id, [...host.tags].sort()])).sort();
     const pickKey = JSON.stringify([manualChoice, form.kind, eligibleTags]);
     const pending = busy === 'open';
-    const canOpen = !pending && hostReady && !missingDocker && form.root.trim() !== '' && form.name.trim() !== '';
+    const profile = profiles?.find(item => item.profile_id === selectedHost?.profile_id);
+    const image = profile?.content?.sandbox_spec?.image;
+    const defaultImage = typeof image === 'string' ? image.trim() : '';
+    const missingImage = sandbox && !defaultImage && !form.image.trim();
+    const staleRoot = form.browsedRoot && form.browsedGeneration !== selectedHost?.generation;
+    const canOpen = !pending && hostReady && !missingDocker && !missingImage && !staleRoot && form.root.trim() !== '' && form.name.trim() !== '';
     // A form opened before the first host poll gets one default, never a rolling fallback.
     useEffect(() => {
       if (!hostId && firstReady) setForm(current => current.host_id ? current : { ...current, host_id: firstReady });
     }, [hostId, firstReady]);
     const closePicker = () => { ++browseSeq.current; setPicker(null); };
     useEffect(() => {
-      if (!hostReady) setPicker(null);
+      setPicker(null);
       return () => { ++browseSeq.current; };
-    }, [hostId, hostReady]);
-    // #29: If the SAME host_id changes generation (host replaced/re-registered), clear browsed root and drop pending browse!
+    }, [hostId, hostReady, hostGeneration]);
+    // #29: A browsed directory belongs to one host generation, even across missing polls or tab changes.
     useEffect(() => {
-      const prev = prevHostGen.current;
-      if (prev.hostId === hostId && prev.gen !== null && hostGeneration !== null && prev.gen !== hostGeneration) {
-        closePicker();
-        setForm(current => current.browsedRoot ? { ...current, root: '', browsedRoot: false } : current);
-      }
-      prevHostGen.current = { hostId, gen: hostGeneration };
-    }, [hostId, hostGeneration]);
+      if (staleRoot) setForm(current => ({ ...current, root: '', name: current.customName ? current.name : '', browsedRoot: false }));
+    }, [staleRoot]);
     const selectHost = id => {
       if (id === hostId) return;
       closePicker();
-      setForm(current => ({ ...current, host_id: id, root: current.browsedRoot ? '' : current.root, browsedRoot: false }));
+      setForm(current => ({ ...current, host_id: id, root: current.browsedRoot ? '' : current.root,
+        name: current.browsedRoot && !current.customName ? '' : current.name, browsedRoot: false }));
     };
     const browse = async (path, hidden) => {
       if (!hostReady) return;
@@ -180,7 +194,8 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       }
     };
     const choose = path => {
-      setForm(current => ({ ...current, root: path, browsedRoot: true, name: current.name || path.split('/').filter(Boolean).pop() || 'root' }));
+      setForm(current => ({ ...current, root: path, browsedRoot: true, browsedGeneration: selectedHost.generation,
+        name: current.customName ? current.name : path.split('/').filter(Boolean).pop() || 'root' }));
       closePicker();
     };
     const open = () => {
@@ -193,14 +208,14 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
         });
         closePicker();
         await onDone();
-        onOpened?.({ name, workspace: created ?? null });
+        onOpened?.(created?.workspace_id ?? null);
         onClose();
       });
     };
     return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
       h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.addWorkspace), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
       ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : null,
-      !hostId ? null : h('div', { className: 'as-form' },
+      !hostId ? null : h('div', { className: 'as-form as-workspace-form' },
         h(Field, { label: t.host }, h('select', { className: 'as-input', value: hostId, onChange: event => { setManualChoice(n => n + 1); selectHost(event.target.value); }, 'data-testid': 'workspace-host' },
           !hostReady ? h('option', { value: hostId, disabled: true }, selectedHost?.name ?? hostId) : null,
           ...ready.map(host => h('option', { key: host.host_id, value: host.host_id }, `${host.name}${host.tags.length ? ` · ${host.tags.join(', ')}` : ''}`)))),
@@ -210,14 +225,16 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
           h('option', { value: 'sandbox', disabled: !hostReady || !selectedHost.docker_ready }, t.kindSandbox))),
         missingDocker ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-kind-warning' }, t.workspaceSandboxUnavailable) : null,
         rootfulDocker && t.sandboxRootfulWarn ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-rootful-warning' }, t.sandboxRootfulWarn) : null,
-        sandbox ? h(Field, { label: t.sandboxImage, wide: true }, h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: 'agent-studio-sandbox:local' })) : null,
+        sandbox ? h(Field, { label: defaultImage ? t.sandboxImage : t.sandboxImageRequired, wide: true,
+          help: defaultImage ? t.sandboxImageDefault(defaultImage) : t.sandboxImageHint, invalid: missingImage },
+          h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: defaultImage || 'agent-studio-sandbox:local', required: !defaultImage })) : null,
         h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, onUse: selectHost }),
         // #63: Do not wrap input + Browse button inside one <label>.
         h(Field, { label: t.root, wide: true, asDiv: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
           h(TextInput, { value: form.root, onChange: root => setForm(current => ({ ...current, root, browsedRoot: false })), testId: 'workspace-root', ariaLabel: t.root, placeholder: '/home/me/project', autoFocus: true }),
           h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
         picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: choose, close: closePicker })) : null,
-        h(Field, { label: t.workspaceName }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'workspace-name' }))),
+        h(Field, { label: t.workspaceName }, h(TextInput, { value: form.name, onChange: name => setForm(current => ({ ...current, name, customName: Boolean(name.trim()) })), testId: 'workspace-name' }))),
       !hostId ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
   }
 
@@ -235,8 +252,10 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, title), h('span', { className: 'as-muted' }, hint), action(number)))));
   }
 
-  return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession }) {
-    const [adding, setAdding] = useState(Boolean(intent?.openDirectory));
+  return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, workspaceDraft, setWorkspaceDraft }) {
+    const [newForm, setAdding] = useState(Boolean(intent?.openDirectory));
+    const adding = newForm || Boolean(workspaceDraft);
+    const closeForm = () => { setAdding(false); setWorkspaceDraft?.(null); };
     const [preset] = useState(intent?.host_id);
     const [opened, setOpened] = useState(null);
     const [hostFilter, setHostFilter] = useState('');
@@ -257,22 +276,24 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       label: busy === 'reconcile' ? t.reconciling : t.reconcile, small: true, disabled: busy === 'reconcile', testId: 'workspace-reconcile',
       onClick: () => run('reconcile', async () => { await call('workspace.reconcile', activeHostFilter ? { host_id: activeHostFilter } : {}); await load(); }),
     }) : null;
-    const openedName = typeof opened === 'string' ? opened : opened?.name;
-    const openedWs = typeof opened === 'object' && opened?.workspace
-      ? (data.workspaces.find(w => w.workspace_id === opened.workspace.workspace_id) ?? opened.workspace)
-      : null;
+    const openedWs = opened && data.workspaces.find(w => w.workspace_id === opened);
+    const showOpened = sessionReady(openedWs);
+    useEffect(() => {
+      if (opened && !showOpened) setOpened(null);
+    }, [opened, showOpened]);
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
-      openedName ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
-        h('span', { className: 'as-grow' }, t.opened(openedName)),
-        openSession && openedWs?.dsh_workspace_id ? h(Button, {
+      showOpened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
+        h('span', { className: 'as-grow' }, t.opened(openedWs.name, Boolean(openSession))),
+        openSession ? h(Button, {
           label: t.openSession, small: true, variant: 'primary', disabled: busy !== null,
           onClick: () => run(`open-session:${openedWs.workspace_id}`, () => openSession(openedWs)),
           testId: 'opened-open-session',
         }) : null,
         h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
-      !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
-      adding ? h(AddWorkspace, { t, hosts: data.hosts, presetHost: preset, run, busy, onDone: load, onClose: () => setAdding(false), onOpened: setOpened, go }) : null,
+      !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
+      adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
+        run, busy, onDone: load, onClose: closeForm, onOpened: setOpened, go }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
         filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
