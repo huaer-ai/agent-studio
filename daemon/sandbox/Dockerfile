@@ -3,7 +3,7 @@
 # Runs under Docker --network none with ZERO sshd and ZERO embedded credentials;
 # PID 1 launches `agent-studio-daemon uds-bridge` mapping 127.0.0.1:18080 -> /run/agent-studio/egress.sock.
 
-FROM --platform=$BUILDPLATFORM golang:1.24-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac AS daemon-builder
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS daemon-builder
 ARG TARGETOS=linux
 ARG TARGETARCH
 WORKDIR /src
