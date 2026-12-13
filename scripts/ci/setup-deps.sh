@@ -58,7 +58,7 @@ fi
 
 sdk_version=$(node -p "require('./$lock').sdk.version")
 prefix=$PWD/.deps
-installed() { node -p "try{require('$1/package.json').version}catch{''}" 2>/dev/null; }
+installed() { node -p 'try { require(process.argv[1]).version } catch { "" }' "$1/package.json"; }
 
 # Helper: enforce lockfile-verified `npm ci` whenever scripts/ci/locks/<name>/package-lock.json is present (#75).
 install_locked_dir() {
@@ -94,6 +94,14 @@ if [ -z "${AGENT_STUDIO_SDK:-}" ] && {
   fi
 fi
 
+# An explicit SDK is allowed, but it must match the release tested here. Also
+# validate a restored CI cache before linking any plugins into the runtime.
+sdk_root=$(node --input-type=module - "${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}" "$sdk_version" <<'NODE'
+import { checkedSdk } from './packages/dsh-agent-studio/cli/install-profile.mjs';
+console.log(checkedSdk(process.argv[2], process.argv[3]));
+NODE
+)
+
 # Official SSH backend packages share one dependency tree (one Cordis instance).
 ssh=$prefix/ssh
 if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_version" ]; then
@@ -115,8 +123,15 @@ if [ "$(installed "$plugins/node_modules/dsh-plugin-claude")" != "$claude_plugin
   install_locked_dir plugins "$plugins" "--ignore-scripts --legacy-peer-deps" \
     "dsh-plugin-claude@$claude_plugin_version" "dsh-plugin-codex-app-server@$codex_plugin_version"
 fi
-sdk_scope=${AGENT_STUDIO_SDK:-$prefix/lib/node_modules/@deepseek-ai/dsh}/node_modules/@deepseek-ai
-[ -L "$plugins/node_modules/@deepseek-ai" ] && [ -d "$plugins/node_modules/@deepseek-ai/dsh-web-app" ] || { rm -rf "$plugins/node_modules/@deepseek-ai"; ln -s "$sdk_scope" "$plugins/node_modules/@deepseek-ai"; }
+sdk_scope="$sdk_root/node_modules/@deepseek-ai"
+plugin_scope="$plugins/node_modules/@deepseek-ai"
+if [ -e "$plugin_scope" ] && [ ! -L "$plugin_scope" ]; then
+  echo "Refusing to replace a non-link plugin dependency: $plugin_scope" >&2
+  exit 1
+fi
+if [ ! -L "$plugin_scope" ] || [ "$(readlink "$plugin_scope")" != "$sdk_scope" ]; then
+  ln -sfn "$sdk_scope" "$plugin_scope"
+fi
 
 # The community Sidebar (dsh-better-sidebar): optional, only the tests that run it against host workspaces use it.
 # Pinned in the lockfile, installed with scripts off, and a failed install is a warning, not a failure.

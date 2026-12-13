@@ -36,6 +36,7 @@ function fixture(t, { custom = false, shared = false } = {}) {
   }
   const version = '1.2.3-rc.7'; // synthetic pin: the installer must not hard-code a release
   write(join(repo, 'scripts/ci/deps.lock.json'), { sdk: { version } });
+  for (const kind of ['sdk', 'ssh', 'sidebar']) write(join(repo, `scripts/ci/locks/${kind}/package-lock.json`), { packages: {} });
   write(join(sdk, 'package.json'), { name: '@deepseek-ai/dsh', version });
   write(join(sdk, 'lib/bin.js'), 'console.log(JSON.stringify([process.env.DSH_HOME, ...process.argv.slice(2)]))');
   for (const dep of ['dsh-base', 'dsh-web-app', 'dsh-api-workspace-files']) {
@@ -48,6 +49,9 @@ function fixture(t, { custom = false, shared = false } = {}) {
   write(join(source, 'package.json'), { name: 'agent-studio-dsh' });
   write(join(source, 'plugin.mjs'), '');
   write(join(source, 'node_modules/leftover'), 'must not shadow the pinned SDK');
+  const helper = 'packages/dsh-agent-studio/cli/install-profile.mjs';
+  mkdirSync(dirname(join(repo, helper)), { recursive: true });
+  copyFileSync(new URL(`../../${helper}`, import.meta.url), join(repo, helper));
   write(join(source, 'cli/agent-studio.mjs'), `#!/usr/bin/env node
 console.log(JSON.stringify([process.env.AGENT_STUDIO_ROOT, ...process.argv.slice(2)]));\n`, 0o755);
 
@@ -162,6 +166,22 @@ test('mismatched SDK or mixed nested release cannot generate a profile', t => {
   write(join(sdk, 'node_modules/@deepseek-ai/dsh-base/package.json'), { name: '@deepseek-ai/dsh-base', version: '0.1.0' });
   assert.match(install().stderr, /Expected @deepseek-ai\/dsh-base/);
   assert.equal(existsSync(dir), false);
+});
+
+test('#141: required modules follow the checkout lock, not the global SDK or a hard-coded release', t => {
+  const { repo, dir, sdk, install, version } = fixture(t, { custom: true });
+  const prefix = 'node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/';
+  write(join(repo, 'scripts/ci/locks/sdk/package-lock.json'), { packages: {
+    [prefix + 'dsh-session-data-persisted']: { version },
+    [prefix + 'dsh-other-platform']: { version, optional: true },
+  } });
+  const missing = install();
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /dsh-session-data-persisted/);
+  assert.equal(existsSync(dir), false);
+  write(join(sdk, 'node_modules/@deepseek-ai/dsh-session-data-persisted/package.json'),
+    { name: '@deepseek-ai/dsh-session-data-persisted', version });
+  assert.equal(install().status, 0);
 });
 
 test('reject remote execution, path traversal, unmanaged profiles and redirected plugin destinations', t => {
