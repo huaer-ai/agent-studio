@@ -36,7 +36,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     };
     const remove = {
       label: t.remove, danger: true, testId: 'workspace-remove', disabled: busy === key('remove'),
-      onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace)) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id }); await onDone(); }); },
+      onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace(workspace.name, where))) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id }); await onDone(); }); },
     };
     const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
     const canOpenDirect = Boolean(openSession && isEnvReady && workspace.dsh_workspace_id);

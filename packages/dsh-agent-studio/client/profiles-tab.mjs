@@ -50,7 +50,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
 
-  function CredentialRows({ t, profile, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
+  function CredentialRows({ t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
     const [check, setCheck] = useState(null);
     const [checkError, setCheckError] = useState(null);
     const [values, setValues] = useState({});
@@ -94,7 +94,13 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
           }),
           entry.configured ? h(Button, {
             label: t.clearValue, small: true, variant: 'danger', disabled: busy !== null, testId: 'credential-remove',
-            onClick: () => run(`credential:${entry.ref}`, async () => { await invokeCred('credential.unset', { ref: entry.ref }); await changed(); }),
+            onClick: () => {
+              if (!globalThis.confirm(t.confirmClearCredential(profile.name, entry.ref, boundHosts))) return;
+              return run(`credential:${entry.ref}`, async () => {
+                await invokeCred('credential.unset', { ref: entry.ref });
+                await changed();
+              });
+            },
           }) : h('span', null))));
   }
 
@@ -140,7 +146,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
           h(Button, { label: t.cancel, onClick: () => setPlan(null), testId: 'profile-import-cancel' }))) : null);
   }
 
-  function ProfileRow({ t, profile, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
+  function ProfileRow({ t, profile, boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
     const [localDraft, setLocalDraft] = useState(null);
     const activeDraft = draft !== undefined ? draft : localDraft;
     const setActiveDraft = next => { if (setDraft) setDraft(next); else setLocalDraft(next); };
@@ -199,7 +205,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
           h(Menu, {
             label: t.moreActions, testId: 'profile-menu', items: [{
               label: t.remove, danger: true, testId: 'profile-remove', disabled: busy === key('remove'),
-              onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile)) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
+              onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile(profile.name))) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
             }],
           }))),
       editing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
@@ -221,7 +227,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
           onClick: saveEdit,
         }))) : null,
       feedback,
-      h(CredentialRows, { t, profile, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }));
+      h(CredentialRows, { t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }));
   }
 
   function NewProfile({ t, run, busy, onDone, onClose, draft, setDraft }) {
@@ -280,6 +286,8 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
       });
     };
     const open = h(Button, { label: t.newProfile, variant: 'primary', onClick: () => setAdding(true), testId: 'new-profile-open' });
+    // credential.unset re-syncs every bound host, not just those on this card.
+    const boundHosts = new Set(data.profiles.flatMap(item => item.hosts)).size;
     const empty = data.loaded && data.profiles.length === 0;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.profiles, count: data.profiles.length },
@@ -291,7 +299,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noProfiles }))
         : data.profiles.map(profile => h(ProfileRow, {
-          key: profile.profile_id, t, profile, hostNames: hostName, run, busy, onDone: load,
+          key: profile.profile_id, t, profile, boundHosts, hostNames: hostName, run, busy, onDone: load,
           draft: setProfileDrafts ? (profileDrafts?.[profile.profile_id] ?? null) : undefined,
           setDraft: setProfileDrafts ? setDraftFor(profile.profile_id) : undefined,
           credVersion, onCredChanged: () => setCredVersion(n => n + 1),
