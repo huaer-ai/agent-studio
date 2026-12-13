@@ -77,4 +77,5 @@ SANDBOX_IMAGE=agent-studio-sandbox:local node daemon/sandbox/verify-coding-sessi
 
 - **S3 / E19**：[测试模型](daemon/sandbox/coding-model.mjs)只决定下一个工具并校验上次工具结果，不代写文件、不提供测试输出。真实 dsh AgentLoop 先复现两项失败，再检索、读取、跨文件修复、补测、构建、处理中文文件名并选择性提交。分别核对 Git 暂存区、工作目录和第二份项目。
 - **S5 / E7、E8、E18**：给已构建的 CLI 派发一个明确命令；运行中拒绝移除。只切断测试反向连接，离线时拒绝新访问，原进程继续处理订单。重连后校验事件序号和重复派发的收据，账本只能有一条记录。移除后旧会话不能再读或执行，第二个项目仍可用。
-- 这条命令不启动商业模型、OpenCode CLI 或浏览器，不替代端到端人工验收。需要 [#92](https://github.com/huaer-ai/agent-studio/pull/92) 的容器内工具解析及 [#98](https://github.com/huaer-ai/agent-studio/pull/98) 的 dsh 0.3 文件作用域适配。
+- **可选：让真实 OpenCode 在断线期间编程（S3 / S5、I10 / I11）**。将 `SANDBOX_IMAGE` 指向预装了可信 OpenCode CLI 的本地镜像（基础镜像不含它；已实测 1.2.20），在上述命令末尾加 `--opencode`。脚本在第二个沙箱里从原生 dsh 会话发送任务，不覆盖后端命令。[回环模型](daemon/sandbox/opencode-replay.mjs)通过 Egress Gateway 提供工具选择，在 OpenCode 复现失败并读完两个源文件后暂缓响应。确认主机失联、新读取被拒后，才允许 OpenCode 编辑两处、跑测试、构建、记账。先确认 dsh 自动收到一份完整答复，再查询事件序号，防止人为补播掩盖重连问题。检查用户暂存和未暂存的内容未被覆盖、没有额外提交、只有一条账目。
+- 两种模式都不调用商业模型或启动浏览器，不替代端到端人工验收。需要 [#92](https://github.com/huaer-ai/agent-studio/pull/92) 的容器内工具解析及 [#98](https://github.com/huaer-ai/agent-studio/pull/98) 的 dsh 0.3 文件作用域适配。

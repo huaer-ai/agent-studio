@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startDsh } from '../../scripts/dev/dsh-process.mjs';
+import { localOpenCode } from './opencode-replay.mjs';
 
 // Black-box Workspace RPC contract (EnvironmentChannel, not AgentRun).
 const CHANNEL_UP = 'connected', RUN_COMPLETED = 'completed';
@@ -96,7 +97,7 @@ test('currency', () => assert.equal(receipt(order),'USD 24.75'));`);
   return cwd;
 }
 
-let dsh, relay;
+let dsh, relay, opencode;
 const work = [];
 let pendingRun;
 async function verify() {
@@ -133,8 +134,9 @@ async function verify() {
   });
   const host = await until(async () => (await rpc('host.list')).find(h => h.daemon_online), 'daemon registration');
   assert.equal(host.docker_ready, true);
+  if (process.argv.includes('--opencode')) opencode = await localOpenCode();
   const { profile_id } = await rpc('profile.apply', { name: 'offline-coding', content: {
-    egress_rules: [{ match: '*', action: 'deny' }], sandbox_spec: { image },
+    egress_rules: [{ match: '*', action: 'deny' }], sandbox_spec: { image }, ...opencode?.profile,
   } });
   await rpc('host.profile', { host_id: host.host_id, profile_id });
   for (const name of projects) {
@@ -249,6 +251,11 @@ async function verify() {
   assert.ok(removed.is_error && removed.content.some(b => b.text?.includes('workspace-removed')));
   assert.equal((await file(sibling.session)).text.trim(), sibling.name);
   ok('removed session denied; sibling still serves its own data');
+  if (opencode) {
+    const version = cmd('docker', ['exec', sibling.container_id, 'opencode', '--version']).trim();
+    console.log('OpenCode in the second sandbox:', version);
+    await opencode.verify({ ws: sibling, rpc, native, file, relay, until, git, pending: id => { pendingRun = id; } });
+  }
 }
 
 async function remove(ws) {
@@ -264,6 +271,7 @@ async function remove(ws) {
 try { await verify(); }
 finally {
   relay?.setOnline(true);
+  opencode?.close();
   try {
     if (work.length) await until(async () => (await dsh.rpc('host.list')).some(h => h.daemon_online), 'cleanup connection');
     if (pendingRun) await dsh.rpc('agent.control', { op_id: randomUUID(), run_id: pendingRun, command: 'interrupt', force: true });
