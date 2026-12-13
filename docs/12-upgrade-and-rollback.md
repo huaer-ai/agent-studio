@@ -37,7 +37,7 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 
 ### 安装后如何确认使用的是新版 dsh（#104、#105）
 
-按 [安装脚本](../scripts/deploy/install-and-test.sh) 的 `--install-dsh-profile` 步骤生成独立档案后，请使用安装输出中完整的 **Launch command**。它指定本次安装使用的 `DSH_HOME` 和 SDK 入口，不要简写成 PATH 里的全局 `dsh`。可在仓库根目录执行下列检查，两行版本必须一致：
+只安装、不运行整套验收时，在仓库根目录运行 `bash scripts/deploy/install-and-test.sh --install-only`。安装独立档案后，请使用[安装脚本](../scripts/deploy/install-and-test.sh)输出中完整的 **Launch command**。它指定本次安装使用的 `DSH_HOME` 和 SDK 入口，不要简写成 PATH 里的全局 `dsh`。可在仓库根目录执行下列检查，两行版本必须一致：
 
 ```bash
 node -p "require('./scripts/ci/deps.lock.json').sdk.version"

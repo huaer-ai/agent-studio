@@ -20,7 +20,20 @@ function fixture(t) {
   }
   const sdk = join(repo, 'sdk');
   put(join(repo, 'scripts/ci/deps.lock.json'), { sdk: { version: '1.2.3' } });
-  put(join(repo, 'packages/dsh-agent-studio/package.json'), { name: 'agent-studio-dsh' });
+  const source = join(repo, 'packages/dsh-agent-studio');
+  put(join(source, 'package.json'), { name: 'agent-studio-dsh' });
+  put(join(source, 'plugin.mjs'), '');
+  mkdirSync(join(source, 'cli'));
+  writeFileSync(join(source, 'cli/agent-studio.mjs'), '#!/usr/bin/env node\n', { mode: 0o755 });
+  put(join(repo, 'scripts/ci/locks/sdk/package-lock.json'), { packages: {
+    'node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-host-authentication-token': { version: '1.2.3' },
+    'node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-session-data-persisted': { version: '1.2.3' },
+  } });
+  put(join(repo, 'scripts/ci/locks/ssh/package-lock.json'), { packages: {} });
+  put(join(repo, '.deps/ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh/package.json'),
+    { name: '@deepseek-ai/dsh-sandbox-ssh', version: '1.2.3' });
+  put(join(sdk, 'node_modules/@deepseek-ai/dsh-api-workspace-files/package.json'),
+    { name: '@deepseek-ai/dsh-api-workspace-files', version: '1.2.3' });
   put(join(sdk, 'package.json'), { name: '@deepseek-ai/dsh', version: '1.2.3' });
   put(join(sdk, 'lib/bin.js'), '');
   for (const dep of ['dsh-base', 'dsh-web-app', 'dsh-host-authentication-token', 'dsh-session-data-persisted']) {
