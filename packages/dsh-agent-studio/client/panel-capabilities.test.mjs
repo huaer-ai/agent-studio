@@ -17,14 +17,14 @@ try { ({chromium} = pw('playwright')); } catch (err) { if (err.code !== 'MODULE_
 const skip = !chromium || !existsSync(chromium.executablePath()) ? 'requires Playwright Chromium' :
   !existsSync(join(sdk, 'node_modules/@deepseek-ai/dsh-web-app/package.json')) || !existsSync(join(modules,'@deepseek-ai/dsh-ssh/lib/helper.js')) ? 'requires DSH web/SSH packages' : false;
 
-async function panelBrowser(t) {
+async function panelBrowser(t, locale = 'en-US') {
   const root = mkdtempSync(join(tmpdir(), 'as-capabilities-'));
   let dsh;
   t.after(async () => { try { await dsh?.stop(); } finally { rmSync(root, {recursive:true, force:true}); } });
   dsh = await startDsh({root, sdk, modules});
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const ctx = await browser.newContext({locale:'en-US', viewport:{width:1280, height:800}});
+  const ctx = await browser.newContext({locale, viewport:{width:1280, height:800}});
   await ctx.addCookies(dsh.cookie.split('; ').map(pair => {
     const i = pair.indexOf('='); return {name:pair.slice(0,i), value:pair.slice(i+1), url:dsh.origin};
   }));
@@ -125,5 +125,32 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   await ui('add-workspace-close').click();
   await ui('tab-profiles').click(); await ui('tab-workspaces').click();
   assert.equal(await ui('add-workspace').count(), 0);
+  assert.deepEqual(pageErrors, []);
+});
+
+test('#113: a wrapped sandbox menu stays inside the panel on resize', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t, 'zh-CN');
+  const host = {host_id:'edge', name:'coding-fixture', tags:[], state:'ready', docker_ready:true};
+  const ws = {host_id:'edge', name:'receipts', kind:'sandbox', remote_root:'/srv/projects/receipts/billing',
+    workspace_id:'w1', dsh_workspace_id:'d1', container_id:'a'.repeat(64), state:'ready', connection:{state:'connected'}};
+  await page.route('**/agent-studio-rpc/host.list', route => ok(route, [host]));
+  await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, [ws]));
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'继续', exact:true}).click();
+  await page.getByRole('button', {name:'主机', exact:true}).click();
+  const menu = page.getByTestId('workspace-menu');
+  const remove = page.getByTestId('workspace-remove');
+  for (const width of [390, 320, 1280]) {
+    await page.setViewportSize({width, height:844});
+    await menu.click();
+    await remove.waitFor();
+    // A popup can be clipped on the left without increasing document.scrollWidth.
+    const panel = await page.getByTestId('agent-studio-panel').boundingBox();
+    const box = await page.getByRole('menu').boundingBox();
+    assert.ok(box.x >= panel.x && box.x + box.width <= panel.x + panel.width,
+      `menu outside panel at ${width}px: x=${box.x}, width=${box.width}`);
+    await page.keyboard.press('Escape');
+    await remove.waitFor({state:'hidden'});
+  }
   assert.deepEqual(pageErrors, []);
 });

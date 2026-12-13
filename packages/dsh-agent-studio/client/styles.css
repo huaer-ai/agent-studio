@@ -27,6 +27,8 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-muted{color:var(--as-muted);font-size:12px}
 .as-sub{color:var(--as-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .as-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+/* Keep right-aligned menus inside the card when header actions wrap. */
+.as-head>.as-actions:has(>.as-menu){margin-inline-start:auto;justify-content:flex-end}
 .as-mono{font-family:var(--as-mono);font-size:12px;overflow-wrap:anywhere}
 .as-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;cursor:pointer;line-height:1.35;white-space:nowrap}
 .as-btn:hover:not(:disabled){background:var(--as-hover)}
