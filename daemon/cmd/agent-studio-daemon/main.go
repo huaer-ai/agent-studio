@@ -93,6 +93,8 @@ func main() {
 	}()
 
 	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
+	// #83: sandbox workspace roots may never overlap the token file or the daemon binary.
+	sb.WithProtectedPaths(absOrEmpty(tokenFile), selfExecutable())
 	srv := &rpc.Server{
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
@@ -285,4 +287,25 @@ func runConnectUDS(args []string) {
 		done <- struct{}{}
 	}()
 	<-done
+}
+
+// absOrEmpty returns an absolute form of a configured path, or "" when unset.
+func absOrEmpty(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return ""
+	}
+	return abs
+}
+
+// selfExecutable returns the running daemon binary's path, or "" when it cannot be determined.
+func selfExecutable() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
 }

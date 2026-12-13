@@ -42,6 +42,7 @@ type Manager struct {
 	managedConfigDir string
 	egressSocketDir  string
 	stateRoot        string
+	protectedPaths   []string
 	runner           CommandRunner
 	mu               sync.Mutex
 	dockerHost       string
@@ -139,6 +140,10 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	}
 	if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
 		return nil, errors.New("workspace_root must be an absolute path")
+	}
+	// #83 / I10: never bind / , a home directory, system dirs, or the daemon's own files read-write.
+	if err := m.CheckWorkspaceRoot(p.WorkspaceRoot); err != nil {
+		return nil, err
 	}
 	workspaceMount := p.WorkspaceRoot + ":/workspace:rw"
 	if strings.TrimSpace(p.Image) == "" {

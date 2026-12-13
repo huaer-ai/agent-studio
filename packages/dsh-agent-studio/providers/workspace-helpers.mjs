@@ -94,6 +94,28 @@ export function restoreWorkspaceRoute(router, anchorPath, prevRoute) {
   else router.unbindWorkspace(anchorPath);
 }
 
+// #83 / I10: folders a Docker sandbox may never bind read-write as /workspace. The daemon repeats this check
+// against the host's real home, symlinks and its own state/token/binary paths; this is the central first line.
+const SANDBOX_ROOTS_EXACT = new Set(['/', '/home', '/root', '/var', '/var/lib', '/var/tmp', '/opt', '/srv', '/mnt', '/media', '/tmp', '/snap']);
+const SANDBOX_ROOTS_TREE = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32', '/boot', '/proc', '/sys', '/dev', '/run', '/var/run', '/var/log', '/var/lib/docker', '/var/lib/containerd'];
+const HOME_SENSITIVE_DIRS = new Set(['.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws', '.agent-studio', '.agent-studio-daemon']);
+const DAEMON_DIR_NAMES = new Set(['.agent-studio', '.agent-studio-daemon']);
+
+/** Returns a reason string when root must not be a sandbox workspace root, otherwise null. */
+export function unsafeSandboxRootReason(root) {
+  const clean = posix.normalize(String(root ?? '')).replace(/(.)\/+$/, '$1');
+  if (SANDBOX_ROOTS_EXACT.has(clean)) return `${clean} is the filesystem root or a system directory; pick a project folder inside it`;
+  for (const sys of SANDBOX_ROOTS_TREE) {
+    if (clean === sys || clean.startsWith(`${sys}/`)) return `${clean} is inside the system directory ${sys}`;
+  }
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.some(part => DAEMON_DIR_NAMES.has(part))) return 'the workspace overlaps the agent-studio daemon\'s own files';
+  const home = parts[0] === 'home' ? 2 : (parts[0] === 'root' ? 1 : 0);
+  if (home > 0 && parts.length === home) return 'a home directory cannot be a sandbox workspace; pick a project folder inside it';
+  if (home > 0 && HOME_SENSITIVE_DIRS.has(parts[home])) return `the workspace overlaps ~/${parts[home]}, which holds credentials or start-up files`;
+  return null;
+}
+
 export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(typeof root === 'string' && root.startsWith('/') && posix.normalize(root) === root, 'invalid-environment-root');
@@ -106,6 +128,8 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   let sandboxSpec;
   let resolvedImage;
   if (kind === EnvironmentKind.sandbox) {
+    const unsafe = unsafeSandboxRootReason(root);
+    requireThat(unsafe === null, 'unsafe-sandbox-root', unsafe ?? undefined);
     requireThat(host.docker_ready === true, 'docker-unavailable');
     sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
