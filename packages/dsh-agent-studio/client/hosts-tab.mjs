@@ -168,8 +168,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       mode === 'bash' && bootStale && !boot && t.bootstrapChanged ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-stale-hint' }, t.bootstrapChanged) : null,
       boot ? h('div', { className: 'as-note', 'data-tone': expired ? 'warn' : 'ok', 'data-testid': 'bootstrap-command-box' },
         expired ? h('div', { role: 'status', 'data-testid': 'bootstrap-expired' }, t.bootstrapExpired)
-          : h('code', { className: 'as-mono', style: { display: 'block', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
-        !expired ? h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(new Date(deadline).toLocaleString())) : null,
+          : h('code', { className: 'as-mono', style: { display: 'block', maxHeight: '8em', overflowY: 'auto', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
+        !expired ? h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(`${new Date(deadline).toLocaleString()} ${t.bootstrapLocal}`), ' ', t.bootstrapVerify) : null,
         !expired && copyStatus === 'manual' ? h('div', { role: 'status', 'data-testid': 'bootstrap-copy-hint' }, t.copyManually) : null,
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
           h(Button, { label: !expired && copyStatus === 'copied' ? t.copied : t.copyCommand, disabled: expired || pending, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
