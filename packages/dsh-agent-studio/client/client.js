@@ -73,7 +73,8 @@ function useFormOpener(adding) {
   },[adding]);
   return button;
 }
-const FieldContext=React.createContext(null);
+let fieldContext;
+const getFieldContext=()=>fieldContext??=React.createContext(null);
 function Field({label,children,wide,help,invalid,asDiv}) {
   const id=React.useId();
   const props={'aria-labelledby':id,'aria-describedby':help?`${id}-hint`:undefined,'aria-invalid':invalid||undefined};
@@ -81,11 +82,11 @@ function Field({label,children,wide,help,invalid,asDiv}) {
   // input inherits the field hints; native selects and textareas are direct.
   const control=children.type===`select`||children.type===`textarea`?React.cloneElement(children,props):children;
   return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,{id},label),
-    h(FieldContext.Provider,{value:props},control),
+    h(getFieldContext().Provider,{value:props},control),
     help?h(`span`,{id:`${id}-hint`,style:invalid?{color:`var(--as-danger)`}:undefined},help):null);
 }
 function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel,required}) {
-  const field=React.useContext(FieldContext);
+  const field=React.useContext(getFieldContext());
   return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,required,...field,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
 }
 function Problem({t,error,testId,className}) {
@@ -184,7 +185,7 @@ function Panel() {
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
   const tabRefs=useRef({});
-  const tabId=React.useId();
+  const tabId=React.useId?.()??PANEL_ID;
 
   useEffect(()=>{
     let active=true;

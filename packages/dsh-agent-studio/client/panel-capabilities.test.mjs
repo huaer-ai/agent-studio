@@ -160,6 +160,10 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
   await ui('tab-workspaces').press('ArrowRight');
   await focused('tab-hosts');
   assert.equal(await panel.getByRole('tabpanel').getByTestId('host').count(), 1);
+  assert.match(await ui('host-persistence-label').innerText(), /no automatic restart/i);
+  assert.equal(await ui('host-persistence').isVisible(), false);
+  await ui('host').locator('summary').press('Enter');
+  assert.equal(await ui('host-persistence').innerText(), 'nohup');
   await ui('tab-hosts').press('Home');
   await focused('tab-workspaces');
   await ui('workspace-menu').press('Enter');
