@@ -160,7 +160,8 @@ if [ -n "${AGENT_STUDIO_SDK:-}" ]; then
   # setup-deps links plugin dependencies to this directory; relative links break.
   AGENT_STUDIO_SDK="$(realpath -e -- "$AGENT_STUDIO_SDK")"
 fi
-bash scripts/ci/setup-deps.sh
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \
+  AGENT_STUDIO_CHECK_PROFILE="$INSTALL_DSH_PROFILE" bash scripts/ci/setup-deps.sh
 AGENT_STUDIO_SDK="$(realpath -e -- "${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}")"
 export AGENT_STUDIO_SDK
 
