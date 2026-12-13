@@ -207,10 +207,25 @@ test('#96: live WorkspaceFiles scopes use immutable cwd, never /workspace as loc
   }
   const service = { ctx: { fs: { id: 'central' } } };
   for (const method of WORKSPACE_FILE_METHODS) service[method] = async function () { return this.ctx.fs.id; };
-  const routing = routeWorkspaceFiles(service, workspaceFileScopes(sessions, router));
+  service.stat = async function (scope) { return [this.ctx.fs.id, scope.workspaceRoot]; };
+  const scopes = workspaceFileScopes(sessions, router);
+  const routing = routeWorkspaceFiles(service, scopes);
   t.after(() => routing.dispose());
+  sessions.set('nested', { header: { cwd: '/anchors/a/apps/shop' } });
+  const stat = () => service.stat({ sessionId: 'nested', workspaceRoot: '/workspace' });
+  assert.deepEqual(await stat(), ['a', '/workspace/apps/shop']);
+  assert.equal(scopes.services('nested'), scopes.services('nested'));
+  router.suspendWorkspace('/anchors/a', 'channel-disconnected');
+  await assert.rejects(stat(), { code: 'channel-disconnected' });
+  router.bindWorkspace('/anchors/a', { key: 'a', root: '/workspace', fs: { id: 'restored' }, subprocess: {}, accelerate: false });
+  assert.deepEqual(await stat(), ['restored', '/workspace/apps/shop']);
+  router.bind('direct', { key: 'explicit', root: '/explicit', fs: { id: 'direct' }, subprocess: {}, accelerate: false });
+  sessions.set('direct', { header: { cwd: '/anchors/b' } });
+  assert.deepEqual(await service.stat({ sessionId: 'direct' }), ['direct', '/explicit']);
+  router.suspend('direct');
+  await assert.rejects(service.stat({ sessionId: 'direct' }), { code: 'environment-unavailable' });
   const read = (sessionId, workspaceRoot = '/workspace') => service.read({ sessionId, workspaceRoot });
-  assert.equal(await read('a'), 'a');
+  assert.equal(await read('a'), 'restored');
   assert.equal(await read('b'), 'b');
   assert.equal(await read('local', '/local'), 'central');
   router.suspendWorkspace('/anchors/a', 'workspace-removed');

@@ -22,12 +22,22 @@ export function studioLoginUrl(ctx, origin) {
 // immediately. Cold scopes still carry a central cwd. All binding, confinement
 // and availability decisions stay in SessionRouter.
 export function workspaceFileScopes(sessions, router) {
+  // Keep a stable feed view for a nested session, but never cache a routing
+  // decision: rebinding a workspace must invalidate the previous view.
+  const nested = new WeakMap();
   return {
     services(sessionId) {
       const bound = router.services(sessionId);
       if (bound !== undefined || typeof sessionId !== 'string') return bound;
-      const cwd = sessions.get(sessionId)?.header?.cwd;
-      return router.forCwd(cwd)?.entry;
+      const session = sessions.get(sessionId);
+      if (!session?.header?.cwd) return undefined;
+      const hit = router.forCwd(session.header.cwd);
+      if (!hit || hit.cwd === hit.entry.root) return hit?.entry;
+      const cached = nested.get(session);
+      if (cached?.entry === hit.entry && cached.view.root === hit.cwd) return cached.view;
+      const view = Object.freeze({ ...hit.entry, root: hit.cwd });
+      nested.set(session, { entry: hit.entry, view });
+      return view;
     },
     forCwd: cwd => router.forCwd(cwd),
   };
