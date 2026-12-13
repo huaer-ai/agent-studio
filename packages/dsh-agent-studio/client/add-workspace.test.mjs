@@ -14,9 +14,9 @@ function deferred() {
 
 // Render the panel's own component functions with persistent hook slots, keyed
 // child lifetimes and the RPC port injected. No DOM, daemon or SDK required.
-function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = null, workspaces = [] } = {}) {
-  const setWorkspaceDraft = next => { draft = next; };
-  let slots, index, effects, live, controls;
+function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = null, workspaces = [], load = async () => {} } = {}) {
+  const setWorkspaceDraft = next => { draft = typeof next === 'function' ? next(draft) : next; };
+  let slots, index, effects, live, controls, pending;
   const instances = new Map(), calls = [];
   const React = {
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -55,7 +55,7 @@ function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = nul
     hosts = next; controls = new Map(); live = new Set(); effects = [];
     visit(React.createElement(Tab, { t: TEXT.en, data: { loaded: true, hosts, workspaces, profiles }, hostName: id => id,
       workspaceDraft: draft, setWorkspaceDraft,
-      intent: { openDirectory: true, host_id: preset }, consumeIntent() {}, load: async () => {}, run: (_key, act) => act(),
+      intent: { openDirectory: true, host_id: preset }, consumeIntent() {}, load, run: (_key, act) => { pending = act(); },
     }), 'tab');
     for (const [key, state] of instances) if (!live.has(key)) {
       for (const slot of state) slot?.cleanup?.();
@@ -71,8 +71,32 @@ function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = nul
     render();
   }
   function fill() { change('workspace-root', '/project'); change('workspace-name', 'my-project'); }
-  return { get, change, fill, render, calls, draft: () => draft, submit: () => get('add-workspace').onSubmit({ preventDefault() {} }) };
+  function submit() {
+    pending = undefined;
+    get('add-workspace').onSubmit({ preventDefault() {} });
+    return pending;
+  }
+  return { get, change, fill, render, calls, draft: () => draft, submit };
 }
+
+test('#138: preserve edits made during the post-create refresh, then close an unchanged submission', async () => {
+  const refreshing = deferred(), release = deferred();
+  const ui = mount([A], 'A', async () => ({ workspace_id: 'w1' }), {
+    load: () => { refreshing.resolve(); return release.promise; },
+  });
+  ui.fill();
+  const first = ui.submit();
+  await refreshing.promise;
+  ui.change('workspace-root', '/next');
+  release.resolve();
+  await first; ui.render();
+  assert.equal(ui.get('workspace-root')?.value, '/next');
+  assert.equal(ui.draft().root, '/next');
+  await ui.submit(); ui.render();
+  assert.equal(ui.calls[1][1].root, '/next');
+  assert.equal(ui.draft(), null);
+  assert.equal(ui.get('add-workspace'), undefined);
+});
 
 test('#120: typed and browsed names follow the directory until the user edits the name', async () => {
   const ui = mount([A], 'A', async () => listing('/src/work/'));

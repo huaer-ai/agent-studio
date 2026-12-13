@@ -165,6 +165,52 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   assert.deepEqual(pageErrors, []);
 });
 
+test('#138: a late create only closes its own draft after leaving and returning to Workspaces', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
+  const ui = id => page.getByTestId(id);
+  const hosts = ['east', 'west'].map(name => ({name, host_id:name, tags:[], state:'ready', docker_ready:true}));
+  const rows = [], gates = [Promise.withResolvers(), Promise.withResolvers()];
+  await page.route('**/agent-studio-rpc/host.list', route => ok(route, hosts));
+  await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, rows));
+  await page.route('**/agent-studio-rpc/workspace.create', async route => {
+    const {payload} = route.request().postDataJSON();
+    const i = rows.length;
+    await gates[i].promise;
+    const ws = {...payload, remote_root:payload.root, workspace_id:`w${i}`, dsh_workspace_id:`d${i}`,
+      generation:1, state:'ready', connection:{state:'connected'}};
+    rows.push(ws);
+    return ok(route, ws);
+  });
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  await ui('steps-open').click();
+  const submitAndReturn = async () => {
+    const [request] = await Promise.all([page.waitForRequest('**/agent-studio-rpc/workspace.create'), ui('workspace-open').click()]);
+    await ui('tab-profiles').click();
+    await ui('tab-workspaces').click();
+    assert.equal(await ui('workspace-open').isDisabled(), true);
+    return request.postDataJSON().payload;
+  };
+  await ui('workspace-kind').selectOption('sandbox');
+  await ui('workspace-root').fill('/srv/a');
+  await ui('workspace-image').fill('studio:first');
+  assert.deepEqual(await submitAndReturn(), {host_id:'east', kind:'sandbox', root:'/srv/a', name:'a', image:'studio:first'});
+  await ui('workspace-host').selectOption('west');
+  await ui('workspace-root').fill('/srv/b');
+  await ui('workspace-name').fill('second');
+  await ui('workspace-image').fill('studio:second');
+  gates[0].resolve();
+  // Session entry becomes enabled only after the create and its follow-up refresh finish.
+  await page.locator('[data-testid="workspace-open-session"]:enabled').waitFor();
+  assert.equal(await ui('add-workspace').count(), 1);
+  assert.deepEqual(await submitAndReturn(), {host_id:'west', kind:'sandbox', root:'/srv/b', name:'second', image:'studio:second'});
+  gates[1].resolve();
+  await ui('workspace').nth(1).waitFor();
+  await ui('add-workspace').waitFor({state:'detached'});
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#123/#124: keyboard users can navigate the panel, recover focus and hear actionable errors', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t);
   const ui = id => page.getByTestId(id);

@@ -225,10 +225,8 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           host_id: hostId, root, name, kind: form.kind,
           ...(sandbox && form.image.trim() ? { image: form.image.trim() } : {}),
         });
-        closePicker();
         await onDone();
-        onOpened?.(created?.workspace_id ?? null);
-        onClose();
+        onOpened(created?.workspace_id ?? null, form);
       });
     };
     return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
@@ -300,11 +298,17 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   }
 
   return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, hasSessions, workspaceDraft, setWorkspaceDraft }) {
-    const [newForm, setAdding] = useState(Boolean(intent?.openDirectory));
+    const [newForm, setAdding] = useState(Boolean(intent?.openDirectory) && !workspaceDraft);
     const adding = newForm || Boolean(workspaceDraft);
     const closeForm = () => { setAdding(false); setWorkspaceDraft?.(null); };
     const [preset] = useState(intent?.host_id);
     const [opened, setOpened] = useState(null);
+    const finishOpen = (id, submitted) => {
+      setOpened(id);
+      setAdding(false);
+      // #138: tab remounts reuse the same draft object; every edit replaces it.
+      setWorkspaceDraft?.(current => current === submitted ? null : current);
+    };
     const [hostFilter, setHostFilter] = useState('');
     const [query, setQuery] = useState('');
     useEffect(() => {
@@ -346,7 +350,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       !inlineOpened ? notice : null,
       !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,
       adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, workspaces: data.workspaces, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
-        run, busy, onDone: load, onClose: closeForm, onOpened: setOpened, go }) : null,
+        run, busy, onDone: load, onClose: closeForm, onOpened: finishOpen, go }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
         filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
