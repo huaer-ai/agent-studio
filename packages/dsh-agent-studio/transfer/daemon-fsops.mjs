@@ -165,9 +165,24 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
     if (op === 'write') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');
-      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
       const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
       if (operation.maxBytes && buf.length > operation.maxBytes) throw new StudioError('too-large', 'file exceeds write limit');
+      const expectedMtimeMs = (operation.expectedMtimeMs !== undefined && operation.expectedMtimeMs !== null) ? operation.expectedMtimeMs : undefined;
+      const expectedVersion = typeof operation.expectedVersion === 'string' && operation.expectedVersion ? operation.expectedVersion : undefined;
+      const combined = await tryWorkspaceMethod(daemon, 'fsWorkspaceWrite', {
+        root,
+        path: rel,
+        data_b64: buf.toString('base64'),
+        maxBytes: operation.maxBytes ?? 0,
+        ...(expectedMtimeMs !== undefined ? { expectedMtimeMs } : {}),
+        ...(expectedVersion ? { expectedVersion } : {}),
+        strictRoot,
+      }, signal);
+      if (combined !== undefined) {
+        requireThat(combined.type === 'file' && typeof combined.version === 'string', 'fs-error', 'invalid workspace write result');
+        return { mtimeMs: combined.mtimeMs ?? Date.now(), version: combined.version, size: combined.size ?? buf.length };
+      }
+      const { target } = await resolveInside(daemon, root, rel, signal, strictRoot);
       const existing = (await daemon.fsStat(target, { ...rootOpt, signal }))?.info;
       let outBuf = buf;
       if (existing) {
@@ -180,8 +195,6 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
         if (crlf > lf && !text.includes('\r')) text = text.replace(/\n/g, '\r\n');
         outBuf = Buffer.concat([bom ? Buffer.from([0xEF, 0xBB, 0xBF]) : Buffer.alloc(0), Buffer.from(text, 'utf8')]);
       }
-      const expectedMtimeMs = (operation.expectedMtimeMs !== undefined && operation.expectedMtimeMs !== null) ? operation.expectedMtimeMs : undefined;
-      const expectedVersion = typeof operation.expectedVersion === 'string' && operation.expectedVersion ? operation.expectedVersion : undefined;
       const saved = await daemon.fsWriteBytes(target, outBuf.toString('base64'), true, expectedMtimeMs, { ...rootOpt, signal, ...(expectedVersion ? { expectedVersion } : {}) });
       return { mtimeMs: saved.mtimeMs ?? Date.now(), ...(saved.version ? { version: saved.version } : {}), size: outBuf.length };
     }

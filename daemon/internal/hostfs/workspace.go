@@ -213,28 +213,35 @@ func WorkspaceList(root, path string, limit int, strictRoot bool) (*WorkspaceLis
 	top := workspaceHeap{}
 	truncated := false
 	for {
-		names, readErr := d.Readdirnames(batchSize)
-		if cap(top) == 0 && len(names) > 0 {
+		dirEntries, readErr := d.ReadDir(batchSize)
+		if cap(top) == 0 && len(dirEntries) > 0 {
 			if limit == 0 {
 				return &WorkspaceListResult{top, true}, nil
 			}
 			// Avoid reserving the whole limit for a small directory; a full
 			// batch may have more to follow, so keep the single large allocation.
 			capacity := limit
-			if len(names) < batchSize {
-				capacity = min(len(names), limit)
+			if len(dirEntries) < batchSize {
+				capacity = min(len(dirEntries), limit)
 			}
 			top = make(workspaceHeap, 0, capacity)
 		}
-		for _, name := range names {
+		for _, de := range dirEntries {
+			name := de.Name()
 			e := WorkspaceEntry{Name: name, Type: "other"}
-			_, fi, err := w.stat(filepath.Join(path, name))
-			if err == nil {
-				e.Type = kindOf(fi, true)
-				if e.Type == "file" {
-					sz := fi.Size()
-					e.Size = &sz
-					e.Version = versionOf(fi)
+			// Real directory entries cannot be symlinks (IsDir() is false for ModeSymlink)
+			// and never carry Size/Version, so skip redundant fstatat syscalls (#31).
+			if de.Type().IsDir() {
+				e.Type = "directory"
+			} else {
+				_, fi, err := w.stat(filepath.Join(path, name))
+				if err == nil {
+					e.Type = kindOf(fi, true)
+					if e.Type == "file" {
+						sz := fi.Size()
+						e.Size = &sz
+						e.Version = versionOf(fi)
+					}
 				}
 			}
 			if len(top) < limit {

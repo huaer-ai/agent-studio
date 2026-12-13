@@ -5,7 +5,7 @@ LDFLAGS := -s -w
 .PHONY: test build-amd64 build-arm64 build-all verify-static clean
 
 test:
-	$(GO) test -v -race ./...
+	$(GO) test -v -race -p 1 ./...
 
 build-amd64:
 	@mkdir -p $(DIST)

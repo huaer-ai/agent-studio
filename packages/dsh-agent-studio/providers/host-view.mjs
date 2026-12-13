@@ -1,5 +1,5 @@
 // Pure host projection & validation helpers shared by HostProvider.
-import { HostArch, now, requireThat } from '../store.mjs';
+import { HostArch, requireThat } from '../store.mjs';
 
 export const HOST_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const HOST_TAG = /^[a-z0-9][a-z0-9_.:-]{0,31}$/;
@@ -69,20 +69,4 @@ export function hostView(row) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
-}
-
-/**
- * I4 / #84: record a refused machine identity on the host row like the daemon path does:
- * error_code='host-identity-changed' and one generation bump, until refresh accepts the new identity.
- * Returns the new generation when this call set the mark, or null when it already stood.
- */
-export function markIdentityMismatch(store, host_id) {
-  const marked = store.db.prepare(`UPDATE hosts SET generation=generation+1,error_code='host-identity-changed',updated_at=?
-    WHERE host_id=? AND (error_code IS NULL OR error_code!='host-identity-changed')`).run(now(), host_id);
-  return marked.changes === 1 ? store.db.prepare('SELECT generation FROM hosts WHERE host_id=?').get(host_id)?.generation ?? null : null;
-}
-
-/** I4 / #84: once the registered machine answers again, clear only host-identity-changed, never another error_code. */
-export function clearIdentityMismatch(store, host_id) {
-  store.db.prepare(`UPDATE hosts SET error_code=NULL,updated_at=? WHERE host_id=? AND error_code='host-identity-changed'`).run(now(), host_id);
 }

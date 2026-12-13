@@ -19,6 +19,7 @@ import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-serv
 import { DaemonHub } from './hosts/daemon-hub.mjs';
 import { installShims } from './shims.mjs';
 import { WorkspaceGit } from './git/host-git.mjs';
+import { installWorkspaceChangesBridge } from './git/workspace-changes.mjs';
 import { WorkspaceTransfers } from './transfer/file-transfer.mjs';
 import { installSidebarBridge, SIDEBAR_API } from './sidebar/bridge.mjs';
 import { createSandboxEditorGuard, resolveSidebarSession } from './sidebar/editor-guard.mjs';
@@ -136,10 +137,16 @@ export async function apply(ctx, config = {}) {
 
   let coordinator;
   let transfers;
+  let git;
+  let workspaceChanges;
   workspaces = new WorkspaceProvider({
     store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
     getCoordinator: () => coordinator,
-    onSuspend: anchor => transfers?.forget?.(anchor),
+    onSuspend: anchor => {
+      transfers?.forget?.(anchor);
+      git?.forget?.(anchor);
+      void workspaceChanges?.forgetAnchor?.(anchor);
+    },
     retry: config.retry ?? { minMs: 1000, maxMs: 30000 }, watch: config.watch,
     inUse: createWorkspaceInUseCheck({
       sessions: ctx.sessions,
@@ -170,6 +177,7 @@ export async function apply(ctx, config = {}) {
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);
   routeToolCalls(ctx, acts);
   routePresentation(ctx, router);
+  workspaceChanges = installWorkspaceChangesBridge({ ctx, router, anchorsRoot });
 
   let terminal = { dispose() {} };
   ctx.inject(['terminalController'], scope => {
@@ -224,6 +232,7 @@ export async function apply(ctx, config = {}) {
         if (ws.state !== 'ready') {
           throw new StudioError(ws.error_code || 'workspace-unavailable', `workspace ${ws.workspace_id} is ${ws.state} (${ws.error_code || 'unavailable'})`);
         }
+        await workspaceChanges?.waitReadyForTurn(sessionId);
         return { environment_id: ws.workspace_id };
       },
     });
@@ -233,6 +242,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => async () => {
     terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
     spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
+    await workspaceChanges?.dispose();
     await workspaces.dispose(); await hosts.dispose(); store.close();
   }, 'agent-studio: routing, connections and database');
 
@@ -240,7 +250,7 @@ export async function apply(ctx, config = {}) {
   ctx.logger.info('agent-studio: %d workspace(s) reconnecting', started.workspaces);
 
   const diagnosticSessions = new Map(), diagnosticWatches = new Map();
-  const git = new WorkspaceGit(router);
+  git = new WorkspaceGit(router);
   transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
 
