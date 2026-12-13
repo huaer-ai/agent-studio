@@ -7,6 +7,13 @@ import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
 import { formatEventObservation } from './dsh-llm-bridge-format.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 
+it('#115: the shared provider label does not advertise an unverified host CLI version', () => {
+  const adapter = new DshLlmBridgeAdapter({});
+  assert.deepEqual(adapter.providerInfo('studio:opencode'), {
+    id: 'studio:opencode', name: 'OpenCode (Remote Sandbox)',
+  });
+});
+
 describe('DshLlmBridgeAdapter remote tool call observation', () => {
   it('renders paired remote tool_call + tool_result as observational text and emits zero tool-call blocks', async () => {
     const events = [
