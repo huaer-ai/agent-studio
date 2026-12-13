@@ -41,7 +41,7 @@ agent-studio status
 | **内核收敛与存储 v14** | 退役旧 v0.4 `preview`（33 源码 + 10 测试）；净化 [store.mjs](packages/dsh-agent-studio/store.mjs) 到 Schema v14；单版本 8 段 `Profile`（`egress_rules` / `model_config` / `skills` / `mcp_servers` / 支持 GitHub & 自建 GitLab 的 `plugins` / `git` / `sandbox_spec` / `secrets` 引用）；跨重启持久化删除墓碑与 `failed` 清理 | **已完成并验证** |
 | **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy 密文注入，密钥永不进容器）、Docker `--network none` 沙箱管理、主机隔离目录同步、进程保活 + 单调 `seq` 环形缓冲续播 + 幂等审批 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
 | **控制面双层调度与零 fork `dsh` 插件** | 0 行修改 `dsh` 核心源码（`N4`）；统一 `ctx.llm.registerAdapter` 接入 5 后端 + T3 Code 风格同后端实时切模型（`switchSessionModel`）；层 2 总控 15 个 `studio_*` 工具（与 `ds-harness-remote` 的 `remote_*` 及 `dsh-better-sidebar` 零冲突共存）；无构建模块化 Web 面板 | **已完成并验证** |
-| **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 已就绪（支持 Docker Hub / `ghcr.io` 的 `linux/amd64` + `linux/arm64` 清单）；待在具备 `dockerd`、真实模型与目标主机的环境完成真容器实跑 | **待宿主机 Docker 实测** |
+| **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 支持 `linux/amd64` + `linux/arm64`。已在 Linux arm64 跑通[双容器编程回归](daemon/sandbox/verify-coding-session.mjs)：真实工具、确定性模型。 | **仍需跨主机、真实模型及其余后端验收** |
 
 ## 核心设计
 
@@ -97,3 +97,19 @@ scripts/ci/run-offline.sh
 # 启动本机 2 节点 OpenSSH 夹具以运行真实 dsh + SSH 集成测试
 scripts/ci/ssh-host-fixture.sh start 2
 ```
+
+### 两个真实沙箱中的编程与断线回归（按需运行）
+
+在能访问本地 Docker 的 Linux 开发机上运行，需 `git`、`rg`、`curl`。首次安装依赖或构建镜像需要联网。已有可信的本地 Studio 镜像时可省略 `docker build`，改用它的完整名称。脚本不使用当前用户的 dsh 会话、模型密钥或现有项目；会创建两个独立 Git 仓库、两个 `--network none` 容器和仅监听回环的临时服务，退出时核对目标后清理。
+
+```bash
+scripts/ci/setup-deps.sh
+make -C daemon build-all
+docker build -t agent-studio-sandbox:local -f daemon/sandbox/Dockerfile daemon
+SANDBOX_IMAGE=agent-studio-sandbox:local node daemon/sandbox/verify-coding-session.mjs
+```
+
+- **S3 / E19**：[测试模型](daemon/sandbox/coding-model.mjs)只决定下一个工具并校验上次工具结果，不代写文件、不提供测试输出。真实 dsh AgentLoop 先复现两项失败，再检索、读取、跨文件修复、补测、构建、处理中文文件名并选择性提交。分别核对 Git 暂存区、工作目录和第二份项目。
+- **S5 / E7、E8、E18**：给已构建的 CLI 派发一个明确命令；运行中拒绝移除。只切断测试反向连接，离线时拒绝新访问，原进程继续处理订单。重连后校验事件序号和重复派发的收据，账本只能有一条记录。移除后旧会话不能再读或执行，第二个项目仍可用。
+- **可选：让真实 OpenCode 在断线期间编程（S3 / S5、I10 / I11）**。将 `SANDBOX_IMAGE` 指向预装了可信 OpenCode CLI 的本地镜像（基础镜像不含它；已实测 1.2.20），在上述命令末尾加 `--opencode`。脚本在第二个沙箱里从原生 dsh 会话发送任务，不覆盖后端命令。[回环模型](daemon/sandbox/opencode-replay.mjs)通过 Egress Gateway 提供工具选择，在 OpenCode 复现失败并读完两个源文件后暂缓响应。确认主机失联、新读取被拒后，才允许 OpenCode 编辑两处、跑测试、构建、记账。先确认 dsh 自动收到一份完整答复，再查询事件序号，防止人为补播掩盖重连问题。检查用户暂存和未暂存的内容未被覆盖、没有额外提交、只有一条账目。
+- 两种模式都使用本仓库锁定的 dsh，无需切换到升级分支。它们不调用商业模型，也不启动浏览器，不能替代跨主机或浏览器端到端验收。

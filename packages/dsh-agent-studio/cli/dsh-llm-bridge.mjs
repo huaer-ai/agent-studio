@@ -251,6 +251,7 @@ export class DshLlmBridgeAdapter {
         });
       };
 
+      let previousWasTool = false;
       const deliverInOrderEvent = ev => {
         if (!ev || finished) return;
         if (ev.kind === 'exited') {
@@ -264,7 +265,15 @@ export class DshLlmBridgeAdapter {
         const obs = formatEventObservation(ev, observedTools, openTextIndex === null ? backend : undefined);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
-        if (obs.text) emitText(obs.text);
+        if (obs.text) {
+          // Tool observations have one newline on each side. Markdown folds
+          // that newline into prose unless we separate the paragraphs (#99).
+          // Preserve all token boundaries within the assistant response.
+          const tool = ev.kind === 'tool_call' || ev.kind === 'tool_result';
+          const separate = openTextIndex !== null && previousWasTool !== tool;
+          emitText(separate ? `\n${obs.text}` : obs.text);
+          previousWasTool = tool;
+        }
       };
 
       const drainContiguous = () => {
