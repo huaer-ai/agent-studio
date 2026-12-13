@@ -43,6 +43,7 @@ type Manager struct {
 	egressSocketDir  string
 	stateRoot        string
 	installDir       string
+	protectedPaths   []string
 	runner           CommandRunner
 	mu               sync.Mutex
 	dockerHost       string

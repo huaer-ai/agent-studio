@@ -24,6 +24,20 @@ var systemSandboxSubtrees = []string{
 	"/boot", "/dev", "/proc", "/sys", "/run",
 }
 
+// homeSensitiveDirs hold credentials or login/start-up files (e.g. systemd user units); a sandbox root may not overlap them.
+var homeSensitiveDirs = []string{".ssh", ".gnupg", ".config", ".local", ".docker", ".kube", ".aws"}
+
+// WithProtectedPaths adds daemon-owned paths outside the state dir (e.g. a custom --token-file) that a sandbox
+// workspace root may neither equal, contain, nor sit inside.
+func (m *Manager) WithProtectedPaths(paths ...string) *Manager {
+	for _, p := range paths {
+		if p = strings.TrimSpace(p); p != "" && filepath.IsAbs(p) {
+			m.protectedPaths = append(m.protectedPaths, filepath.Clean(p))
+		}
+	}
+	return m
+}
+
 func defaultDaemonInstallDir() string {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
@@ -127,9 +141,15 @@ func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string) (string, 
 	for _, d := range []string{m.stateRoot, m.managedConfigDir, m.egressSocketDir, m.installDir, agentStateDir} {
 		addResolvedPair(protectedSet, d)
 	}
+	for _, d := range m.protectedPaths {
+		addResolvedPair(protectedSet, d)
+	}
 	for h := range homeSet {
 		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio"))
 		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio-daemon"))
+		for _, d := range homeSensitiveDirs {
+			addResolvedPair(protectedSet, filepath.Join(h, d))
+		}
 	}
 
 	reject := func(reason string) error {

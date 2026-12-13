@@ -93,6 +93,10 @@ func main() {
 	}()
 
 	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
+	// A custom --token-file may live outside the state dir; sandbox roots must never expose it.
+	if abs, err := filepath.Abs(tokenFile); err == nil && strings.TrimSpace(tokenFile) != "" {
+		sb.WithProtectedPaths(abs)
+	}
 	srv := &rpc.Server{
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
