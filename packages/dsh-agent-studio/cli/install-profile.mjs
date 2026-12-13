@@ -43,7 +43,7 @@ export function checkedSdk(path, expected, repo = checkout) {
   return root;
 }
 
-export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name = 'agent-studio', sdk, documentsDirectory }) {
+export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name = 'agent-studio', sdk, documentsDirectory, checkOnly = false }) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)) throw new Error('Invalid DSH_PROFILE_NAME');
   if (!isAbsolute(dshHome)) throw new Error('DSH_HOME must be absolute');
   if (documentsDirectory !== undefined && !isAbsolute(documentsDirectory)) throw new Error('AGENT_STUDIO_DOCUMENTS_DIR must be absolute');
@@ -68,6 +68,7 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   const profiles = resolve(dshHome, 'profiles'), dir = join(profiles, name);
   const deps = join(dir, 'node_modules'), studio = join(dir, 'studio'), bin = join(dir, 'bin');
   const source = join(repo, 'packages/dsh-agent-studio');
+  if (realpathSync(source) !== source) throw new Error(`Refusing redirected plugin source: ${source}`);
   if (dir.startsWith(`${source}/`)) throw new Error('DSH_HOME must not place a profile inside the plugin source');
   if (manifest(source).name !== 'agent-studio-dsh' || !stat(join(source, 'plugin.mjs'))?.isFile()) {
     throw new Error(`Missing Agent Studio plugin in ${source}`);
@@ -89,6 +90,7 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     const file = join(deps, dep);
     if (stat(file) && !stat(file).isSymbolicLink()) throw new Error(`Refusing to replace ${file}`);
   }
+  if (checkOnly) return { dir, root, version };
   for (const path of [deps, bin, config.root]) mkdirSync(path, { recursive: true, mode: 0o700 });
   for (const dep of links) {
     const file = join(deps, dep), target = join(root, 'node_modules', dep);
@@ -109,9 +111,10 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   return { dir, root, version };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
   const { HOME: home, DSH_HOME: dshHome, DSH_PROFILE_NAME: name, AGENT_STUDIO_SDK: sdk } = process.env;
   const documentsDirectory = process.env.AGENT_STUDIO_DOCUMENTS_DIR || undefined;
-  const { dir, root, version } = installProfile({ repo: resolve(checkout), home, dshHome, name, sdk, documentsDirectory });
-  console.log(`Installed dsh profile: ${dir}\nLinked SDK: ${root} (${version})`);
+  const checkOnly = process.argv[2] === '--check';
+  const { dir, root, version } = installProfile({ repo: resolve(checkout), home, dshHome, name, sdk, documentsDirectory, checkOnly });
+  if (!checkOnly) console.log(`Installed dsh profile: ${dir}\nLinked SDK: ${root} (${version})`);
 }

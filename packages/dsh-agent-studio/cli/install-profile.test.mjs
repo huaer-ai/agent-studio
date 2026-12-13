@@ -43,6 +43,17 @@ function fixture(t) {
   return { options: { home, repo, sdk }, dir: join(home, '.dsh/profiles/agent-studio'), put };
 }
 
+test('#141: deployment preflight performs the same validation without writing a profile', t => {
+  const { options, dir, put } = fixture(t);
+  const check = () => installProfile({ ...options, checkOnly: true });
+  assert.deepEqual(check(), { dir, root: options.sdk, version: '1.2.3' });
+  assert.ok(!existsSync(options.home));
+  put(join(dir, 'package.json'), { name: 'different-profile' });
+  assert.throws(check, /Unmanaged profile/);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'))).name, 'different-profile');
+  assert.ok(!existsSync(join(dir, 'node_modules')));
+});
+
 test('#104: replacing a valid old SDK link selects the pinned tree, not a global default', t => {
   const { options, dir, put } = fixture(t);
   const previous = join(options.home, 'old-sdk');

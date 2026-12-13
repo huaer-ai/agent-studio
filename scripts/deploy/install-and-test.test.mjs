@@ -2,7 +2,7 @@
 // downloads, build tools, services, SSH or writable dependency cache.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -15,7 +15,7 @@ const write = (file, value, mode = 0o600) => {
   writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value), { mode });
 };
 
-function fixture(t, { custom = false, shared = false } = {}) {
+function fixture(t, { custom = false, shared = false, realSetup = false } = {}) {
   const base = realpathSync(tmpdir()), root = mkdtempSync(join(base, 'studio-install-'));
   t.after(() => {
     assert.equal(dirname(root), base);
@@ -55,9 +55,9 @@ function fixture(t, { custom = false, shared = false } = {}) {
   write(join(source, 'cli/agent-studio.mjs'), `#!/usr/bin/env node
 console.log(JSON.stringify([process.env.AGENT_STUDIO_ROOT, ...process.argv.slice(2)]));\n`, 0o755);
 
-  // There is no setup-deps script in this repository. Intercept the expected
-  // invocation; fail any attempt to run the actual verification pipeline.
+  // Only the cross-script regression runs setup-deps. Never allow downloads or service startup.
   for (const tool of ['make', 'bash', 'go', 'npm', 'docker', 'dsh', 'ssh', 'sshd']) {
+    if (realSetup && tool === 'bash') continue;
     write(join(tools, tool), `#!/bin/sh
 echo "${tool} $*" >> "$TRACE"
 case "${tool} $*" in
@@ -182,6 +182,39 @@ test('#141: required modules follow the checkout lock, not the global SDK or a h
   write(join(sdk, 'node_modules/@deepseek-ai/dsh-session-data-persisted/package.json'),
     { name: '@deepseek-ai/dsh-session-data-persisted', version });
   assert.equal(install().status, 0);
+});
+
+test('#141: a failed profile check cannot switch an existing plugin link to a different SDK', t => {
+  const { home, repo, sdk, dir, env, install } = fixture(t, { realSetup: true });
+  // Run both shipped scripts. Provide only package metadata for the real lock, never run npm.
+  const ci = join(repo, 'scripts/ci');
+  for (const file of ['setup-deps.sh', 'deps.lock.json', 'locks']) {
+    cpSync(new URL(`../ci/${file}`, import.meta.url), join(ci, file), { recursive: true });
+  }
+  for (const tree of ['sdk', 'ssh', 'sidebar', 'plugins']) {
+    const root = join(repo, '.deps', tree === 'sdk' ? 'lib' : tree);
+    const { packages } = json(join(ci, 'locks', tree, 'package-lock.json'));
+    for (const [path, pkg] of Object.entries(packages)) {
+      const name = path.split('node_modules/').at(-1);
+      if (pkg.optional || !/^(?:@deepseek-ai\/)?dsh(?:-|$)/.test(name)) continue;
+      write(join(root, path, 'package.json'), { name, version: pkg.version });
+    }
+  }
+  const previous = join(home, 'previous-sdk'), link = join(repo, '.deps/plugins/node_modules/@deepseek-ai');
+  write(join(previous, 'dsh-web-app/marker'), 'original');
+  symlinkSync(previous, link);
+  env.AGENT_STUDIO_DOCUMENTS_DIR = 'relative';
+  const failed = install();
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /AGENT_STUDIO_DOCUMENTS_DIR must be absolute/);
+  assert.equal(realpathSync(link), previous);
+  assert.equal(existsSync(dir), false);
+  delete env.AGENT_STUDIO_DOCUMENTS_DIR;
+  const installed = install();
+  assert.equal(installed.status, 0, installed.stderr);
+  assert.equal(realpathSync(link), join(sdk, 'node_modules/@deepseek-ai'));
+  assert.equal(read(join(previous, 'dsh-web-app/marker')), 'original');
+  assert.doesNotMatch(read(env.TRACE), /npm /);
 });
 
 test('reject remote execution, path traversal, unmanaged profiles and redirected plugin destinations', t => {
