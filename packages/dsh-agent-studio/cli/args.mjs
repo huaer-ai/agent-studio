@@ -1,8 +1,13 @@
 // A small argument parser: `--name value`, `--name=value`, repeated options, flags, `--` to end options.
 export class UsageError extends Error {}
 
-/** Global options can stand anywhere before `--`; --root belongs to workspace create. */
-export function extractGlobals(argv, {root, isTTY = false} = {}) {
+export function commandKey([first, second], commands) {
+  const pair = `${first} ${second}`;
+  return Object.hasOwn(commands, pair) ? pair : Object.hasOwn(commands, first) ? first : undefined;
+}
+
+/** Global options can stand anywhere before `--`, except as a command option's value. */
+export function extractGlobals(argv, {root, isTTY = false, commands = {}} = {}) {
   const rest = [];
   let help = false, format;
   for (let at = 0; at < argv.length; at++) {
@@ -21,7 +26,13 @@ export function extractGlobals(argv, {root, isTTY = false} = {}) {
       format = next;
       continue;
     }
+    // Match parseArgs: a separate value is literal, even if it looks like --json or --state.
+    const spec = commands[commandKey(rest, commands)]?.spec;
     rest.push(item);
+    if (spec && item.startsWith('--') && !item.includes('=') && at + 1 < argv.length) {
+      const name = item.slice(2);
+      if (spec.values?.includes(name) || spec.lists?.includes(name)) rest.push(argv[++at]);
+    }
   }
   return {rest, root, help, version: argv.length === 1 && argv[0] === '--version', format: format ?? (isTTY ? 'table' : 'json')};
 }

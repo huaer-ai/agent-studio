@@ -7,7 +7,7 @@ import {ClientError,connect,stateDirectory} from './client.mjs';
 import {UsageError,extractGlobals} from './args.mjs';
 import {resolveTargets} from './targets.mjs';
 import {formatResult} from './output.mjs';
-import {USAGE,execute} from './commands.mjs';
+import {COMMANDS,USAGE,execute} from './commands.mjs';
 import {createServer,serveStdio} from './mcp-server.mjs';
 
 const VERSION='0.5.0';
@@ -78,7 +78,7 @@ async function runMcp(argv,root) {
 
 async function main() {
   let globals;
-  try {globals=extractGlobals(process.argv.slice(2),{root:process.env.AGENT_STUDIO_ROOT,isTTY:stdout.isTTY});}
+  try {globals=extractGlobals(process.argv.slice(2),{root:process.env.AGENT_STUDIO_ROOT,isTTY:stdout.isTTY,commands:COMMANDS});}
   catch(error) {stderr.write(`error: ${error.message}\n`);return 2;}
   if(globals.version) {stdout.write(`${VERSION}\n`);return 0;}
   if(globals.help || globals.rest.length===0) {(globals.help?stdout:stderr).write(`${USAGE}\n`);return globals.help?0:2;}

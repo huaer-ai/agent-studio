@@ -11,7 +11,7 @@
 import {basename} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {isLoopbackHost} from '../hosts/bootstrap-script.mjs';
-import {UsageError,parseArgs} from './args.mjs';
+import {UsageError,commandKey,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
 
@@ -210,7 +210,7 @@ export const COMMANDS={
     spec:{values:['env','session','backend','model','effort','prompt','op-id','native-session']},
     run:(args,io)=>{
       const o=args.options;
-      if(!o.env || !o.session || !o.backend) throw new UsageError('usage: agent-studio agent dispatch --env ENVIRONMENT_ID --session SESSION_ID --backend BACKEND [options]');
+      if(!o.env || !o.session || !o.backend || args.positional.length) throw new UsageError(`usage: agent-studio ${COMMANDS['agent dispatch'].usage}`);
       return io.call('agent.dispatch',present({
         op_id:o['op-id'] ?? `cli-${randomUUID()}`,environment_id:o.env,session_id:o.session,backend:o.backend,
         model:o.model,reasoning_effort:o.effort,prompt:o.prompt,native_session_id:o['native-session'],
@@ -276,7 +276,7 @@ exit status: 0 done, 1 refused or failed (the reason goes to standard error), 2 
 /** Run one command line (without the program name and global options). */
 export async function execute(argv,io) {
   const first=argv[0],second=argv[1];
-  const key=COMMANDS[`${first} ${second}`]?`${first} ${second}`:COMMANDS[first]?first:undefined;
+  const key=commandKey(argv,COMMANDS);
   if(key===undefined) throw new UsageError(first===undefined?'a command is required':`unknown command: ${[first,second].filter(item=>item!==undefined && !item.startsWith('--')).join(' ')}`);
   const command=COMMANDS[key];
   const args=parseArgs(argv.slice(key.includes(' ')?2:1),command.spec);

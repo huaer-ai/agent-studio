@@ -119,6 +119,13 @@ test('#117/#122: actual CLI with an isolated fake owner RPC preserves JSON, bina
   const download = await run(['files', 'download', 'lab:/srv/app', 'file.bin', '--format=table']);
   assert.deepEqual(download.stdout, bytes);
   assert.equal(calls.at(-1)[1].workspace_id, 'w1');
+  const dispatch = ['agent', 'dispatch', '--env', 'lab:/srv/app', '--session', 's1', '--backend', 'codex', '--prompt', '--json', '--op-id', 'op-1'];
+  await run(dispatch);
+  assert.deepEqual(calls.at(-1), ['agent.dispatch', { environment_id: 'w1', session_id: 's1', backend: 'codex',
+    prompt: '--json', op_id: 'op-1', _via: 'cli' }, 'test-owner=fixture']);
+  const count = calls.length;
+  await assert.rejects(run([...dispatch, 'unexpected']), error => error.code === 2);
+  assert.equal(calls.length, count);
   const mcp = await run(['mcp', '--format=table'], '{"jsonrpc":"2.0","method":"ping","id":9}\n');
   assert.deepEqual(JSON.parse(mcp.stdout), { jsonrpc: '2.0', id: 9, result: {} });
 });
