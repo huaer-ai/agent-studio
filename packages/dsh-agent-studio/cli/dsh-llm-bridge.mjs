@@ -29,7 +29,7 @@ const PROVIDER_LABELS = Object.freeze({
   'studio:claude-code': 'Claude Code (Remote Sandbox)',
   'studio:codex': 'Codex (Remote Sandbox)',
   'studio:agy': 'Agy (Remote Sandbox)',
-  'studio:opencode': 'OpenCode 2.0 (Remote Sandbox)',
+  'studio:opencode': 'OpenCode (Remote Sandbox)',
 });
 
 /**
