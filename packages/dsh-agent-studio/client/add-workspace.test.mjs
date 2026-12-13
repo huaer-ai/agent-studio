@@ -14,7 +14,8 @@ function deferred() {
 
 // Render the panel's own component functions with persistent hook slots, keyed
 // child lifetimes and the RPC port injected. No DOM, daemon or SDK required.
-function mount(hosts, preset, rpc = async () => {}) {
+function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = null } = {}) {
+  const setWorkspaceDraft = next => { draft = next; };
   let slots, index, effects, live, controls;
   const instances = new Map(), calls = [];
   const React = {
@@ -52,7 +53,8 @@ function mount(hosts, preset, rpc = async () => {}) {
   }
   function render(next = hosts) {
     hosts = next; controls = new Map(); live = new Set(); effects = [];
-    visit(React.createElement(Tab, { t: TEXT.en, data: { loaded: true, hosts, workspaces: [] },
+    visit(React.createElement(Tab, { t: TEXT.en, data: { loaded: true, hosts, workspaces: [], profiles },
+      workspaceDraft: draft, setWorkspaceDraft,
       intent: { openDirectory: true, host_id: preset }, consumeIntent() {}, load: async () => {}, run: (_key, act) => act(),
     }), 'tab');
     for (const [key, state] of instances) if (!live.has(key)) {
@@ -69,7 +71,7 @@ function mount(hosts, preset, rpc = async () => {}) {
     render();
   }
   function fill() { change('workspace-root', '/project'); change('workspace-name', 'my-project'); }
-  return { get, change, fill, render, calls, submit: () => get('add-workspace').onSubmit({ preventDefault() {} }) };
+  return { get, change, fill, render, calls, draft: () => draft, submit: () => get('add-workspace').onSubmit({ preventDefault() {} }) };
 }
 
 test('switching to a host without Docker keeps sandbox intent; only explicit host mode opens a bare directory', () => {
@@ -113,8 +115,9 @@ test('polling cannot replace the initial host or a preset; a recovered sandbox u
 
 test('an offline reverse daemon is unavailable despite ready state; SSH does not require daemon_online', () => {
   const online = { ...A, transport: 'daemon', daemon_online: true }, offline = { ...online, daemon_online: false };
-  const ssh = { ...C, transport: 'ssh', daemon_online: false };
-  const ui = mount([online, ssh]);
+  const ssh = { ...C, transport: 'ssh', daemon_online: false, profile_id: 'build' };
+  const profiles = [{ profile_id: 'build', content: { sandbox_spec: { image: 'studio:build' } } }];
+  const ui = mount([online, ssh], undefined, undefined, { profiles });
   ui.fill(); ui.change('workspace-kind', 'sandbox'); ui.render([offline, ssh]);
   assert.equal(ui.get('workspace-host').value, 'A'); assert.ok(ui.get('workspace-host-warning'));
   assert.equal(ui.get('workspace-open').disabled, true); assert.equal(ui.get('workspace-browse').disabled, true);
@@ -123,6 +126,53 @@ test('an offline reverse daemon is unavailable despite ready state; SSH does not
   assert.equal(ui.get('workspace-open').disabled, false); assert.equal(ui.get('workspace-browse').disabled, false);
   ui.submit(); assert.deepEqual(ui.calls, [['workspace.create', { host_id: 'C', root: '/project', name: 'my-project', kind: 'sandbox' }]]);
   assert.equal(mount([offline, ssh]).get('workspace-host').value, 'C');
+});
+
+test('#90: require an explicit image unless the selected host profile supplies it; re-evaluate on polls', () => {
+  const profile = { profile_id: 'build', content: { sandbox_spec: { image: 'studio:build' } } };
+  const ui = mount([A, { ...C, profile_id: 'build' }], undefined, undefined, { profiles: [profile] });
+  ui.fill(); ui.change('workspace-kind', 'sandbox'); ui.change('workspace-image', '   ');
+  assert.equal(ui.get('workspace-image').required, true);
+  assert.equal(ui.get('workspace-open').disabled, true);
+  ui.submit(); assert.deepEqual(ui.calls, []);
+  ui.change('workspace-host', 'C');
+  assert.equal(ui.get('workspace-image').placeholder, 'studio:build');
+  assert.equal(ui.get('workspace-image').required, false);
+  assert.equal(ui.get('workspace-open').disabled, false);
+  profile.content.sandbox_spec.image = ' '; ui.render();
+  assert.equal(ui.get('workspace-open').disabled, true);
+  ui.change('workspace-image', 'studio:override'); ui.submit();
+  assert.deepEqual(ui.calls, [['workspace.create', { host_id: 'C', kind: 'sandbox', image: 'studio:override', root: '/project', name: 'my-project' }]]);
+});
+
+test('#90: restore the sandbox draft, not picker results or a browsed root from another host generation', async () => {
+  const edge = { ...A, generation: 1 };
+  let path = '/src/one';
+  const ui = mount([edge, C], 'A', async () => listing(path));
+  const pick = async next => {
+    path = next; await ui.get('workspace-browse').onClick(); ui.render();
+    ui.get('picker-use').onClick(); ui.render();
+  };
+  ui.change('workspace-kind', 'sandbox'); ui.change('workspace-image', 'studio:test');
+  await pick('/src/one'); await pick('/src/two');
+  assert.equal(ui.get('workspace-name').value, 'two');
+  ui.change('workspace-name', 'docs'); await pick('/src/three');
+  await ui.get('workspace-browse').onClick(); ui.render();
+  const draft = ui.draft();
+  const restored = mount([C, edge], undefined, undefined, { draft });
+  assert.equal(restored.get('workspace-host').value, 'A');
+  assert.equal(restored.get('workspace-kind').value, 'sandbox');
+  assert.equal(restored.get('workspace-image').value, 'studio:test');
+  assert.equal(restored.get('workspace-name').value, 'docs');
+  assert.equal(restored.get('workspace-root').value, '/src/three');
+  assert.equal(restored.get('directory-picker'), undefined);
+  for (const [hosts, preset] of [[[{ ...edge, generation: 2 }], undefined], [[edge, C], 'C']]) {
+    const switched = mount(hosts, preset, undefined, { draft });
+    assert.equal(switched.get('workspace-root').value, '');
+    assert.equal(switched.get('workspace-open').disabled, true);
+    assert.equal(switched.get('workspace-kind').value, 'sandbox');
+  }
+  restored.get('add-workspace-close').onClick(); assert.equal(restored.draft(), null);
 });
 
 test('browse results belong to the host, picker lifetime and latest request, including late errors', async () => {

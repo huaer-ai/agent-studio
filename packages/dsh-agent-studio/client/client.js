@@ -65,10 +65,10 @@ function Button({label,onClick,disabled,testId,variant,small,pressed,title,submi
 }
 function Field({label,children,wide,help,invalid,asDiv}) {
   return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,null,label),children,
-    help?h(`span`,{style:{fontSize:`11px`,...(invalid?{color:`var(--as-danger)`}:{})}},help):null);
+    help?h(`span`,{style:invalid?{color:`var(--as-danger)`}:undefined},help):null);
 }
-function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel}) {
-  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
+function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel,required}) {
+  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,required,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
 }
 function Problem({t,error,testId,className}) {
   const friendly=t.errors[error.code]??t.explain[error.code];
@@ -110,7 +110,7 @@ function loadModules() {
       import(`/agent-studio-assets/workspaces-tab.mjs`),
       import(`/agent-studio-assets/profiles-tab.mjs`),
     ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>({
-      dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,
+      dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
       HostsTab:hostsMod.createHostsTab(deps),
       WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
       RunsTab:workspacesMod.createRunsTab(deps),
@@ -135,7 +135,8 @@ function Panel() {
   const [intent,setIntent]=useState(null);
   const [modAttempt,setModAttempt]=useState(0);
   const [uiWorkspace,setUiWsState]=useState(()=>activeUiWorkspace);
-  // #62: Lift unsaved profile drafts and bootstrap command state above tab unmount boundary.
+  // Drafts live only for this panel, across tab changes, never in browser storage.
+  const [workspaceDraft,setWorkspaceDraft]=useState(null);
   const [hostDraft,setHostDraft]=useState(null);
   const [profileDrafts,setProfileDrafts]=useState({});
   const alive=useRef(true);
@@ -242,8 +243,12 @@ function Panel() {
     const seq=++openSessionSeq.current;
     const fresh=await call(`workspace.get`,{workspace_id:workspace.workspace_id},{timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null});
     if(!alive.current||seq!==openSessionSeq.current) return;
-    if(!fresh||fresh.state!==`ready`||!fresh.dsh_workspace_id) {
-      throw Object.assign(new Error(`workspace is not ready to open a session`),{code:fresh?.error_code||`workspace-not-found`});
+    if(!mods.sessionReady(fresh)) {
+      const code=fresh?.connection?.code||fresh?.error_code||(fresh?.state===`ready`?`channel-disconnected`:`workspace-not-found`);
+      throw Object.assign(new Error(mods.dictionary().openSessionUnavailable),{code});
+    }
+    if(fresh.workspace_id!==workspace.workspace_id||fresh.dsh_workspace_id!==workspace.dsh_workspace_id||fresh.generation!==workspace.generation) {
+      throw Object.assign(new Error(mods.dictionary().openSessionUnavailable),{code:`environment-generation-changed`});
     }
     await uiWorkspace.openWorkspace(fresh.dsh_workspace_id);
   }:undefined;
@@ -297,7 +302,7 @@ function Panel() {
       h(`div`,{className:`as-tabs`,role:`tablist`,onKeyDown:onTabKeyDown},
         ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
           t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
-      tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession})
+      tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,workspaceDraft,setWorkspaceDraft})
         :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
         :tab===`runs`?h(mods.RunsTab,{...common,hostName})
         :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})));

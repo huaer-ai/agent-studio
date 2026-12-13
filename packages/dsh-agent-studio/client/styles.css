@@ -41,8 +41,11 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-input{font:inherit;font-size:13px;padding:6px 8px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;min-width:0;width:100%}
 select.as-input{width:auto;max-width:100%}
 textarea.as-input{resize:vertical}
-.as-field{display:flex;flex-direction:column;gap:4px;min-width:0}.as-field>span{font-size:12px;color:var(--as-muted)}
-.as-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 12px;align-items:end}
+.as-field{display:flex;flex-direction:column;gap:4px;min-width:0}.as-field>span{font-size:12px;color:var(--as-text2);overflow-wrap:anywhere}
+.as-field>span:first-child{font-size:13px;font-weight:500;color:inherit}
+.as-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 12px;align-items:start}
+.as-workspace-form{grid-template-columns:repeat(2,minmax(0,1fr))}
+@container (max-width:640px){.as-workspace-form{grid-template-columns:minmax(0,1fr)}}
 .as-wide{grid-column:1/-1}
 .as-chip{padding:1px 9px;border-radius:999px;border:1px solid var(--as-border);font-size:12px;white-space:nowrap}
 .as-chip[data-tone=ok]{color:var(--as-ok);border-color:color-mix(in srgb,var(--as-ok) 45%,transparent)}
