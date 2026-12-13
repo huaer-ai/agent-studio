@@ -1,4 +1,4 @@
-// One-liner zero-SSH host onboarding (`curl -fsSL <origin>/agent-studio/bootstrap.sh?token=... | bash`):
+// One-liner zero-SSH host onboarding (download and verify bootstrap.sh before running bash):
 // issues short-lived single-use tokens, serves the matching static Go Host Daemon binary (amd64/arm64),
 // registers the host back into dsh to mint a persistent per-host Bearer token, and starts the persistent
 // Go Host Daemon connecting outbound via Reverse WebSocket (/agent-studio/daemon-ws) — zero SSH, zero Node.js!
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { HostArch, StudioError, requireThat } from '../store.mjs';
 import { HOST_NAME, HOST_TAG } from '../providers/host-view.mjs';
 import { binaryDigest } from './daemon-deployer.mjs';
-import { cleanOrigin, renderBootstrapScript, wsUrlFromOrigin } from './bootstrap-script.mjs';
+import { BOOTSTRAP_HINTS, cleanOrigin, renderBootstrapCommand, renderBootstrapScript, wsUrlFromOrigin } from './bootstrap-script.mjs';
 
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 const MAX_ACTIVE_TOKENS = 32;
@@ -116,7 +116,7 @@ export class BootstrapService {
     const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh?token=${token}`;
     return {
       token, expires_at: new Date(expiresAt).toISOString(), origin: resolvedOrigin, ws_url: wsUrlFromOrigin(resolvedOrigin),
-      script_url, command: `curl -fsSL "${script_url}" | bash`, available_arches: Object.keys(digests),
+      script_url, command: renderBootstrapCommand(script_url, this.renderScript(token)), available_arches: Object.keys(digests),
       ...(insecure ? { insecure_transport: true } : {}),
     };
   }
@@ -267,7 +267,9 @@ function respondError(res, err) {
   const code = err instanceof StudioError ? err.code : 'internal';
   res.statusCode = code === 'unauthorized' ? 401 : code === 'payload-too-large' ? 413 : 400;
   res.setHeader('content-type', 'application/json; charset=utf-8');
-  res.end(JSON.stringify({ ok: false, error: { code: `agent-studio/${code}`, message: err?.message ?? 'bootstrap request failed' } }));
+  res.setHeader('cache-control', 'no-store');
+  const message = Object.hasOwn(BOOTSTRAP_HINTS, code) ? BOOTSTRAP_HINTS[code] : BOOTSTRAP_HINTS.internal;
+  res.end(JSON.stringify({ ok: false, error: { code: `agent-studio/${code}`, message } }));
 }
 
 export function installBootstrapRoutes({ webServer, bootstrap }) {

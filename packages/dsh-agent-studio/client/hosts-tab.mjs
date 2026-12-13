@@ -113,8 +113,18 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       });
     };
 
+    const deadline = new Date(boot?.expires_at).getTime();
+    const [expiredAt, markExpired] = useState(null);
+    const expired = Boolean(boot) && (expiredAt === deadline || !(deadline > Date.now()));
+    useEffect(() => {
+      if (!Number.isFinite(deadline) || expired) return;
+      const timer = setTimeout(() => markExpired(deadline), Math.max(0, deadline - Date.now()));
+      return () => clearTimeout(timer);
+    }, [deadline, expired]);
+
     const copyCmd = async () => {
-      if (!boot?.command) return;
+      // Background tabs can delay the expiry timer. Recheck at the point of use.
+      if (!boot?.command || expired || !(deadline > Date.now())) return;
       const gen = bootGen.current;
       const clipboard = globalThis.navigator?.clipboard;
       if (typeof clipboard?.writeText !== 'function') { updateDraft(prev => ({ ...prev, copyStatus: 'manual' })); return; }
@@ -156,15 +166,16 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
             h(Field, { label: t.agyPath ?? 'Agy path (optional)' }, h(TextInput, { value: form.agy, onChange: set('agy'), testId: 'host-agy', placeholder: '/usr/local/bin/agy' })),
             h(Field, { label: t.opencodePath ?? 'OpenCode path (optional)' }, h(TextInput, { value: form.opencode, onChange: set('opencode'), testId: 'host-opencode', placeholder: '/usr/local/bin/opencode' })))) : null),
       mode === 'bash' && bootStale && !boot && t.bootstrapChanged ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-stale-hint' }, t.bootstrapChanged) : null,
-      boot ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'bootstrap-command-box' },
-        h('code', { className: 'as-mono', style: { display: 'block', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
-        h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(boot.expires_at)),
-        copyStatus === 'manual' ? h('div', { role: 'status', 'data-testid': 'bootstrap-copy-hint' }, t.copyManually) : null,
+      boot ? h('div', { className: 'as-note', 'data-tone': expired ? 'warn' : 'ok', 'data-testid': 'bootstrap-command-box' },
+        expired ? h('div', { role: 'status', 'data-testid': 'bootstrap-expired' }, t.bootstrapExpired)
+          : h('code', { className: 'as-mono', style: { display: 'block', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
+        !expired ? h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(new Date(deadline).toLocaleString())) : null,
+        !expired && copyStatus === 'manual' ? h('div', { role: 'status', 'data-testid': 'bootstrap-copy-hint' }, t.copyManually) : null,
         h('div', { className: 'as-actions', style: { marginTop: '8px' } },
-          h(Button, { label: copyStatus === 'copied' ? t.copied : t.copyCommand, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
+          h(Button, { label: !expired && copyStatus === 'copied' ? t.copied : t.copyCommand, disabled: expired || pending, small: true, variant: 'primary', onClick: copyCmd, testId: 'bootstrap-copy' }),
           h(Button, { label: t.refreshNow, small: true, onClick: () => onDone(), testId: 'bootstrap-refresh' }))) : null,
       pending ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'registering' }, mode === 'bash' ? t.generating : t.registering) : null,
-      h('div', { className: 'as-actions' }, h(Button, { label: mode === 'bash' ? t.generateCommand : t.register, variant: 'primary', submit: true, disabled: mode === 'bash' ? !readyBash : !readySsh, testId: mode === 'bash' ? 'host-bootstrap-generate' : 'host-register' })));
+      h('div', { className: 'as-actions' }, h(Button, { label: mode === 'bash' ? (boot ? t.bootstrapRegenerate : t.generateCommand) : t.register, variant: 'primary', submit: true, disabled: mode === 'bash' ? !readyBash : !readySsh, testId: mode === 'bash' ? 'host-bootstrap-generate' : 'host-register' })));
   }
 
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
