@@ -205,6 +205,43 @@ describe('Workspace reconcile healthy preservation, host filter & external conta
     }
   });
 
+  it('#110: one deletion stays retired across explicit retries, a cold reconcile and a daemon reconnect', async () => {
+    const fx = makeReconcileFixture();
+    let cold;
+    try {
+      const { store, workspaces, hosts, fakeDaemons, liveContainers, inspectCalls } = fx;
+      const host_id = 'host-1', root = '/srv/receipt';
+      fx.addHost(host_id, [root]);
+      const ws = await workspaces.create(store.principal, { host_id, root, name: 'receipt', kind: EnvironmentKind.sandbox, image: 'studio:test' });
+      const id = ws.workspace_id, code = 'container-destroyed-externally';
+      liveContainers.get(host_id).delete(id);
+      await (await workspaces.reconcile({ host_id })).settled;
+      const checks = inspectCalls.length;
+      for (let i = 0; i < 2; i++) await assert.rejects(workspaces.reconnect(store.principal, id), { code });
+      assert.equal(workspaces.get(store.principal, id).generation, ws.generation + 1);
+      await workspaces.dispose();
+
+      // No in-memory suspension survives a restart. A stale daemon reply must
+      // not allow the old workspace to be bound, even to its former ID.
+      const router = new SessionRouter();
+      cold = new WorkspaceProvider({ store, hosts, router, daemons: { getClient: key => fakeDaemons.get(key) } });
+      liveContainers.get(host_id).set(id, { env_id: id, container_id: ws.container_id, running: true });
+      await (await cold.reconcile()).settled;
+      await cold.reconnectSuspendedOnHost(host_id);
+      await assert.rejects(cold.reconnect(store.principal, id), { code });
+      const after = cold.get(store.principal, id);
+      assert.equal(after.generation, ws.generation + 1);
+      assert.deepEqual(after.connection, { state: ChannelState.suspended, code });
+      assert.throws(() => router.serving(ws.anchor_path), { code });
+      assert.equal(inspectCalls.length, checks, 'a known deletion must not touch Docker again');
+      assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM audit_events WHERE action=? AND resource_id=?')
+        .get('workspace.container_destroyed', id).n, 1);
+    } finally {
+      await cold?.dispose();
+      await fx.cleanup();
+    }
+  });
+
   it('distinguishes transient Docker outage and stopped containers from external destruction, recovering the same container without generation bump', async () => {
     const fx = makeReconcileFixture();
     try {
