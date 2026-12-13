@@ -1,6 +1,6 @@
 // Pure message/metadata/tool-result formatting and turn-identity helpers for DshLlmBridgeAdapter.
 import { createHash } from 'node:crypto';
-import { StudioError } from '../store.mjs';
+import { AgentBackend, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 
 const NON_TERMINAL_FINISH_CODES = new Set(['REPLAY_INCOMPLETE', 'ABORT_UNCONFIRMED']);
@@ -202,8 +202,16 @@ export function mergeAndSortEvents(replayedEvents = [], liveEvents = []) {
   return merged;
 }
 
+// #134: a fresh OpenCode home emits these informational lines before the first reply.
+// Match whole events only. Diagnostics and sequence numbers stay untouched in the daemon.
+const OPENCODE_STARTUP_PROGRESS = new Set([
+  'Performing one time database migration, may take a few minutes...',
+  'sqlite-migration:done',
+  'Database migration complete.',
+]);
+
 /** Format a non-terminal daemon event into observational text / metadata updates (never local tool-call blocks). */
-export function formatEventObservation(ev, observedTools) {
+export function formatEventObservation(ev, observedTools, startupBackend) {
   if (ev.kind === 'native_session' && typeof ev.data?.session_id === 'string' && ev.data.session_id) {
     return { nativeSessionId: ev.data.session_id };
   }
@@ -213,6 +221,7 @@ export function formatEventObservation(ev, observedTools) {
   }
   if (ev.kind === 'stderr') {
     const text = ev.data?.text ?? '';
+    if (startupBackend === AgentBackend.opencode && OPENCODE_STARTUP_PROGRESS.has(text)) return {};
     return text ? { text: `[stderr] ${text}\n` } : {};
   }
   if (ev.kind === 'approval_request') {
