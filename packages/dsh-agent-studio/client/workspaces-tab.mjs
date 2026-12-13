@@ -1,12 +1,22 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
+export { installModelSetup } from './model-setup.mjs';
 export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.
 export const sessionReady = workspace => workspace?.state === 'ready' && workspace.connection?.state === 'connected' && Boolean(workspace.dsh_workspace_id);
 
 const joinPath = (base, name) => base === '/' ? `/${name}` : `${base}/${name}`;
+// Match validateWorkspaceCreate: collapse separators, never resolve dot segments or expand ~.
+const canonicalRoot = value => value.replace(/\/{2,}/g, '/').replace(/\/$/, '') || (value.startsWith('/') ? '/' : '');
+const directoryName = value => canonicalRoot(value).split('/').pop() || (value.startsWith('/') ? 'root' : '');
+function rootIssue(t, root) {
+  if (!root) return t.missingField(t.root);
+  if (!root.startsWith('/') || /\/(?:\.|\.\.)(?:\/|$)/.test(root)) return t.rootRule;
+  if (root.length > 4096 || /[\u0000-\u001f]/.test(root) || root !== root.trim()) return t.rootCharacters;
+  return null;
+}
 const FOLDER = 'M1.5 4.5v7.5h13V6h-6L7 4.5z';
 
 const humanKb = kb => {
@@ -19,7 +29,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession }) {
+  function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
@@ -48,7 +58,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
           canOpenDirect ? h(Button, {
-            label: t.openSession, variant: connected ? 'primary' : undefined, small: true,
+            label: t.openSession, variant: connected && !onboarding ? 'primary' : undefined, small: true,
             disabled: busy !== null || !sessionReady(workspace),
             ariaLabel: t.openSessionAria ? t.openSessionAria(workspace.name, where) : `${t.openSession} ${workspace.name} (${where})`,
             title: `${workspace.name} — ${where}`,
@@ -125,7 +135,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         result && result.excluded.length > 0 ? h('div', { className: 'as-muted' }, `${t.pickSkipped}: ${result.excluded.map(entry => `${entry.name} (${entry.detail ?? entry.reason})`).join(', ')}`) : null) : null);
   }
 
-  function AddWorkspace({ t, hosts, profiles, presetHost, draft, onDraft, run, busy, onDone, onClose, onOpened, go }) {
+  function AddWorkspace({ t, hosts, profiles, workspaces, presetHost, draft, onDraft, run, busy, onDone, onClose, onOpened, go }) {
     const ready = hosts.filter(host => hostAvailability(host) === 'ready');
     const firstReady = ready[0]?.host_id ?? '';
     const [form, setForm] = useState(() => {
@@ -162,7 +172,17 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const defaultImage = typeof image === 'string' ? image.trim() : '';
     const missingImage = sandbox && !defaultImage && !form.image.trim();
     const staleRoot = form.browsedRoot && form.browsedGeneration !== selectedHost?.generation;
-    const canOpen = !pending && hostReady && !missingDocker && !missingImage && !staleRoot && form.root.trim() !== '' && form.name.trim() !== '';
+    const root = canonicalRoot(form.root);
+    const invalidPath = rootIssue(t, root);
+    const duplicate = !invalidPath && workspaces.some(ws => ws.host_id === hostId && ws.remote_root && canonicalRoot(ws.remote_root) === root);
+    const pathProblem = invalidPath || (duplicate ? t.errors['workspace-already-exists'] : null);
+    const name = form.name.trim();
+    const badName = name.length > 100 || /[\u0000-\u001f]/.test(form.name);
+    const missing = staleRoot || !root ? t.missingField(t.root) : !name ? t.missingField(t.workspaceName) : null;
+    const issue = !hostReady ? t.workspaceHostUnavailable(selectedHost?.name ?? hostId)
+      : missingDocker ? t.workspaceSandboxUnavailable : missingImage ? t.sandboxImageHint
+      : pathProblem || (badName ? t.errors['invalid-workspace-name'] : missing);
+    const canOpen = !pending && hostReady && !missingDocker && !missingImage && !staleRoot && invalidPath === null && !duplicate && !badName && name !== '';
     // A form opened before the first host poll gets one default, never a rolling fallback.
     useEffect(() => {
       if (!hostId && firstReady) setForm(current => current.host_id ? current : { ...current, host_id: firstReady });
@@ -194,23 +214,20 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         if (seq === browseSeq.current) setPicker(current => ({ ...current, loading: false, error: failure, hidden: showHidden }));
       }
     };
-    const choose = path => {
-      setForm(current => ({ ...current, root: path, browsedRoot: true, browsedGeneration: selectedHost.generation,
-        name: current.customName ? current.name : path.split('/').filter(Boolean).pop() || 'root' }));
+    const changeRoot = (path, browsedRoot) => {
+      setForm(current => ({ ...current, root: path, browsedRoot, browsedGeneration: selectedHost?.generation,
+        name: current.customName ? current.name : directoryName(path) }));
       closePicker();
     };
     const open = () => {
       if (!canOpen) return;
-      const name = form.name.trim();
       run('open', async () => {
         const created = await call('workspace.create', {
-          host_id: hostId, root: form.root.trim(), name, kind: form.kind,
+          host_id: hostId, root, name, kind: form.kind,
           ...(sandbox && form.image.trim() ? { image: form.image.trim() } : {}),
         });
-        closePicker();
         await onDone();
-        onOpened?.(created?.workspace_id ?? null);
-        onClose();
+        onOpened(created?.workspace_id ?? null, form);
       });
     };
     return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
@@ -231,34 +248,68 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: defaultImage || 'agent-studio-sandbox:local', required: !defaultImage })) : null,
         h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, onUse: selectHost }),
         // #63: Do not wrap input + Browse button inside one <label>.
-        h(Field, { label: t.root, wide: true, asDiv: true }, h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
-          h(TextInput, { value: form.root, onChange: root => setForm(current => ({ ...current, root, browsedRoot: false })), testId: 'workspace-root', ariaLabel: t.root, placeholder: '/home/me/project', autoFocus: true }),
-          h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(form.root.trim().startsWith('/') ? form.root.trim() : undefined), testId: 'workspace-browse' }))),
-        picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: choose, close: closePicker })) : null,
-        h(Field, { label: t.workspaceName }, h(TextInput, { value: form.name, onChange: name => setForm(current => ({ ...current, name, customName: Boolean(name.trim()) })), testId: 'workspace-name' }))),
-      !hostId ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
+        h(Field, { label: t.requiredLabel(t.root), wide: true, asDiv: true, invalid: Boolean(root && pathProblem),
+          help: root && pathProblem ? pathProblem : root !== form.root ? t.normalizedRoot(root) : null },
+          h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
+            h(TextInput, { value: form.root, required: true, onChange: value => changeRoot(value, false), testId: 'workspace-root', ariaLabel: t.root, placeholder: '/home/me/project', autoFocus: true }),
+            h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(invalidPath ? undefined : root), testId: 'workspace-browse' }))),
+        picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: path => changeRoot(path, true), close: closePicker })) : null,
+        h(Field, { label: t.requiredLabel(t.workspaceName), invalid: badName, help: badName ? t.errors['invalid-workspace-name'] : null },
+          h(TextInput, { value: form.name, required: true, onChange: value => setForm(current => ({ ...current, name: value, customName: true })), testId: 'workspace-name' }))),
+      !hostId ? null : h('div', { className: 'as-actions' },
+        h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, title: issue, testId: 'workspace-open' }),
+        missing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'workspace-required' }, missing) : null));
   }
 
-  function Steps({ t, data, go, openForm, opener }) {
+  function FirstSession({ t, workspaces, hostName, openSession, run, busy }) {
+    // Pin the initial sole target. Polls must never replace it with another workspace.
+    const [id, setId] = useState(() => workspaces.length === 1 ? workspaces[0].workspace_id : '');
+    const target = workspaces.find(ws => ws.workspace_id === id);
+    const ready = sessionReady(target);
+    if (!openSession) return h('span', { className: 'as-muted' }, t.sidebarSession);
+    return h('div', { className: 'as-actions', style: { maxWidth: '100%' } },
+      h('select', { className: 'as-input', value: target ? id : '', 'data-testid': 'steps-workspace', 'aria-label': t.chooseSessionWorkspace,
+        onChange: event => setId(event.target.value) },
+        h('option', { value: '', disabled: true }, t.chooseSessionWorkspace),
+        ...workspaces.map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id, disabled: !sessionReady(ws) },
+          `${ws.name} — ${hostName(ws.host_id) ?? ws.host_id}:${ws.remote_root}`))),
+      h(Button, { label: t.openSession, variant: 'primary', disabled: !ready || busy != null, testId: 'steps-session',
+        onClick: () => { if (ready && busy == null) run(`open-session:${id}`, () => openSession(target)); } }),
+      !ready ? h('span', { className: 'as-muted' }, target ? t.openSessionUnavailable : t.chooseSessionWorkspace) : null);
+  }
+
+  function Steps({ t, data, go, openForm, opener, hostName, openSession, run, busy, recent }) {
     const hostReady = data.hosts.some(host => hostAvailability(host) === 'ready');
     const current = !hostReady ? 1 : data.workspaces.length === 0 ? 2 : 3;
     const action = number => number !== current ? null
       : number === 1 ? (data.hosts.length === 0 ? h(Button, { label: t.registerHost, variant: 'primary', onClick: () => go('hosts', { register: true }), testId: 'steps-register' }) : h(Button, { label: t.goHosts, variant: 'primary', onClick: () => go('hosts'), testId: 'steps-hosts' }))
-      : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', buttonRef: opener, onClick: openForm, testId: 'steps-open' }) : null;
+      : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', buttonRef: opener, onClick: openForm, testId: 'steps-open' })
+      : recent ?? h(FirstSession, { t, workspaces: data.workspaces, hostName, openSession, run, busy });
     return h('div', { className: 'as-card', 'data-testid': 'getting-started' },
       h('strong', null, t.gettingStarted),
       ...[[1, t.step1, t.step1Hint], [2, t.step2, t.step2Hint], [3, t.step3, t.step3Hint]].map(([number, title, hint]) =>
-        h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start' }, 'aria-current': number === current ? 'step' : undefined, 'data-step': String(number), 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
+        h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start' }, 'data-step': String(number), 'aria-current': number === current ? 'step' : undefined, 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
           h('span', { className: 'as-step', 'aria-hidden': true }, number < current ? '✓' : String(number)),
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, number < current ? t.stepComplete(title) : title), h('span', { className: 'as-muted' }, hint), action(number)))));
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } },
+            h('strong', null, number < current ? t.stepComplete(title) : title),
+            number < current || (number === 3 && recent) ? null : h('span', { className: 'as-muted' }, hint), action(number)))),
+      h('div', { className: 'as-actions', 'data-testid': 'steps-external' }, h('strong', null, t.externalOptional),
+        h(Button, { label: t.setUpModels, small: true, onClick: () => go('profiles'), testId: 'steps-profiles' }),
+        h('span', { className: 'as-muted' }, t.externalIntro)));
   }
 
-  return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, workspaceDraft, setWorkspaceDraft }) {
-    const [newForm, setAdding] = useState(Boolean(intent?.openDirectory));
+  return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, hasSessions, workspaceDraft, setWorkspaceDraft }) {
+    const [newForm, setAdding] = useState(Boolean(intent?.openDirectory) && !workspaceDraft);
     const adding = newForm || Boolean(workspaceDraft);
     const closeForm = () => { setAdding(false); setWorkspaceDraft?.(null); };
     const [preset] = useState(intent?.host_id);
     const [opened, setOpened] = useState(null);
+    const finishOpen = (id, submitted) => {
+      setOpened(id);
+      setAdding(false);
+      // #138: tab remounts reuse the same draft object; every edit replaces it.
+      setWorkspaceDraft?.(current => current === submitted ? null : current);
+    };
     const [hostFilter, setHostFilter] = useState('');
     const [query, setQuery] = useState('');
     useEffect(() => {
@@ -283,26 +334,32 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     useEffect(() => {
       if (opened && !showOpened) setOpened(null);
     }, [opened, showOpened]);
-    return h('div', { className: 'as-section' },
-      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
-      showOpened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
+    const onboarding = data.loaded && !adding && (empty || !hasSessions);
+    // The just-opened confirmation already starts a session in the right workspace.
+    // Use it as step three, not a third call to action for the same directory.
+    const inlineOpened = onboarding && showOpened && data.workspaces.length === 1 && data.hosts.some(host => hostAvailability(host) === 'ready');
+    const notice = showOpened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
         h('span', { className: 'as-grow' }, t.opened(openedWs.name, Boolean(openSession))),
         openSession ? h(Button, {
           label: t.openSession, small: true, variant: 'primary', disabled: busy !== null,
           onClick: () => run(`open-session:${openedWs.workspace_id}`, () => openSession(openedWs)),
           testId: 'opened-open-session',
         }) : null,
-        h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
+        h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null;
+    return h('div', { className: 'as-section' },
+      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
+      !inlineOpened ? notice : null,
       !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,
-      adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
-        run, busy, onDone: load, onClose: closeForm, onOpened: setOpened, go }) : null,
+      adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, workspaces: data.workspaces, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
+        run, busy, onDone: load, onClose: closeForm, onOpened: finishOpen, go }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
         filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
         filterText ? h('div', { style: { flex: '1 1 200px' } }, h(TextInput, { value: query, onChange: setQuery, testId: 'workspace-search', ariaLabel: t.searchWorkspaces, placeholder: t.searchWorkspaces })) : null) : null,
+      onboarding ? h(Steps, { t, data, go, opener, hostName, openSession, run, busy, recent: inlineOpened ? notice : null, openForm: () => setAdding(true) }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
-        : empty ? (adding ? null : h(Steps, { t, data, go, opener, openForm: () => setAdding(true) }))
+        : empty ? null
         : shown.length === 0 ? h('div', { className: 'as-muted' }, t.noMatches)
-        : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load, openSession })));
+        : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load, openSession, onboarding })));
   };
 }

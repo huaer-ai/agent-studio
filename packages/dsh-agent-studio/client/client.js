@@ -163,10 +163,12 @@ function loadModules() {
   return bundlePromise;
 }
 
-function Panel() {
+function Panel({useWorkspaces}={}) {
   const [mods,setMods]=useState(null);
   const [modError,setModError]=useState(null);
   const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
+  // Count only registered Studio workspaces, including sessions opened through dsh's sidebar.
+  const hasSessions=useWorkspaces?.(state=>state.items.some(item=>item.sessionIds.length>0&&data.workspaces.some(ws=>ws.dsh_workspace_id===item.workspaceId)));
   const [error,setError]=useState(null);
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
@@ -346,7 +348,7 @@ function Panel() {
           t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
       ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
         hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
-        tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,workspaceDraft,setWorkspaceDraft})
+        tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
         :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
         :tab===`runs`?h(mods.RunsTab,{...common,hostName})
         :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
@@ -376,6 +378,14 @@ function apply(ctx) {
   });
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
+  ctx.inject?.([`layout`],scope=>{
+    const openProfiles=()=>{remembered.set(`profiles`);scope.get(`layout`).selectPanel(PANEL_ID);};
+    let closed=false;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installModelSetup})=>{
+      if(!closed) installModelSetup(scope.slots,{React,call,openProfiles,timeoutMs:READ_TIMEOUT_MS});
+    }).catch(error=>console.warn(`agent-studio: could not load model setup`,error));
+    return ()=>{closed=true;};
+  });
 }
 
 exports.PANEL_ID=PANEL_ID;exports.apply=apply;exports.inject=[`slots`];

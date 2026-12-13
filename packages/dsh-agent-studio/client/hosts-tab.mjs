@@ -32,7 +32,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
   const h = React.createElement;
   const { useState, useEffect, useRef = init => ({ current: init }) } = React;
 
-  function RegisterHost({ t, profiles = [], onDone, onClose, onRegisterSync, run, busy, draft, setDraft }) {
+  function RegisterHost({ t, hosts, profiles = [], openHere, onDone, onClose, onRegisterSync, run, busy, draft, setDraft }) {
     const empty = {
       name: '', alias: '', tags: '', node: '', installRoot: '',
       claude: '', codex: '', agy: '', opencode: '',
@@ -72,9 +72,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const nameBad = name !== '' && !NAME_RULE.test(name), aliasBad = alias !== '' && !ALIAS_RULE.test(alias);
     const pending = busy === 'register' || busy === 'bootstrap';
     const originInfo = mode === 'bash' ? inspectOrigin(form.origin) : { loopback: false, insecureNonLoopback: false };
-    const readySsh = !pending && name !== '' && alias !== '' && !nameBad && !aliasBad;
     const allowPlaintext = originInfo.insecureNonLoopback && form.allow_insecure === true;
-    const readyBash = !pending && name !== '' && !nameBad && !aliasBad && (!originInfo.insecureNonLoopback || allowPlaintext);
+    const missing = !name ? t.missingField(t.name) : mode === 'ssh' && !alias ? t.missingField(t.alias) : null;
+    const valid = !pending && name !== '' && !nameBad && !aliasBad;
+    const readySsh = valid && alias !== '';
+    const readyBash = valid && (!originInfo.insecureNonLoopback || allowPlaintext);
 
     const submit = () => {
       if (mode === 'bash') {
@@ -90,7 +92,8 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             ...(allowPlaintext ? { allow_insecure: true } : {}),
           });
           if (bootGen.current !== gen) return;
-          updateDraft(prev => ({ ...prev, boot: res, bootStale: false, copyStatus: 'idle' }));
+          const registration = { name, previousId: hosts.find(host => host.name === name)?.host_id };
+          updateDraft(prev => ({ ...prev, registration, boot: res, bootStale: false, copyStatus: 'idle' }));
         });
         return;
       }
@@ -139,6 +142,17 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       }
     };
 
+    // #137: another tab can issue a command with the same name. Never infer success from a new host ID alone.
+    const connected = mode === 'bash' && boot?.registration_id && cur.registration?.name === name && hosts.find(host =>
+      host.registration_id === boot.registration_id && host.name === name && host.host_id !== cur.registration.previousId &&
+      host.transport === 'daemon' && host.daemon_online === true && hostAvailability(host) === 'ready');
+    if (connected) {
+      const finish = () => { updateDraft(() => initialDraft); onClose(); };
+      return h('div', { className: 'as-note as-actions', 'data-tone': 'ok', role: 'status', 'data-testid': 'register-connected' },
+        h('span', { className: 'as-grow' }, t.hostConnected(connected.name)),
+        h(Button, { label: t.openHere, variant: 'primary', testId: 'register-open-directory', onClick: () => { finish(); openHere(connected.host_id); } }),
+        h(Button, { label: t.dismiss, variant: 'ghost', small: true, onClick: finish, testId: 'register-host-close' }));
+    }
     return h('form', { className: 'as-card', 'data-testid': 'register-host', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, t.registerHost),
@@ -148,10 +162,10 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : t.registerHint),
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('div', { className: 'as-form' },
-          h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
-          h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.alias, help: aliasBad ? t.errors['invalid-ssh-alias'] : mode === 'bash' ? t.bootstrapAliasHelp : t.aliasHelp, invalid: aliasBad }, h(TextInput, { value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'user@host.example' : 'my-server' })),
+          h(Field, { label: t.requiredLabel(t.name), help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { required: true, value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
+          h(Field, { label: mode === 'bash' ? t.bootstrapAliasOptional : t.requiredLabel(t.alias), help: aliasBad ? t.errors['invalid-ssh-alias'] : mode === 'bash' ? t.bootstrapAliasHelp : t.aliasHelp, invalid: aliasBad }, h(TextInput, { required: mode === 'ssh', value: form.alias, onChange: set('alias'), testId: 'host-alias', placeholder: mode === 'bash' ? 'user@host.example' : 'my-server' })),
           h(Field, { label: t.tags, help: t.tagsHelp }, h(TextInput, { value: form.tags, onChange: set('tags'), testId: 'host-tags', placeholder: 'linux, gpu' })),
-          h(Field, { label: t.profileOf }, h('select', { className: 'as-input', value: form.profile_id, onChange: event => set('profile_id')(event.target.value), 'data-testid': mode === 'bash' ? 'bootstrap-profile' : 'ssh-profile', 'aria-label': t.profileOf },
+          h(Field, { label: t.profileOf, help: t.profileOptional }, h('select', { className: 'as-input', value: form.profile_id, onChange: event => set('profile_id')(event.target.value), 'data-testid': mode === 'bash' ? 'bootstrap-profile' : 'ssh-profile', 'aria-label': t.profileOf },
             h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name)))),
           mode === 'bash' ? h(Field, { label: t.bootstrapOrigin, wide: true }, h(TextInput, { value: form.origin, onChange: set('origin'), testId: 'bootstrap-origin', placeholder: 'https://dsh.example.com' })) : null),
         originInfo.loopback && t.bootstrapLoopbackWarn ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-loopback-warning' }, t.bootstrapLoopbackWarn) : null,
@@ -168,6 +182,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             h(Field, { label: t.codexPath }, h(TextInput, { value: form.codex, onChange: set('codex'), testId: 'host-codex', placeholder: '/home/me/.nvm/versions/node/v22/bin/codex' })),
             h(Field, { label: t.agyPath ?? 'Agy path (optional)' }, h(TextInput, { value: form.agy, onChange: set('agy'), testId: 'host-agy', placeholder: '/usr/local/bin/agy' })),
             h(Field, { label: t.opencodePath ?? 'OpenCode path (optional)' }, h(TextInput, { value: form.opencode, onChange: set('opencode'), testId: 'host-opencode', placeholder: '/usr/local/bin/opencode' })))) : null),
+      missing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'register-host-required' }, missing) : null,
       mode === 'bash' && bootStale && !boot && t.bootstrapChanged ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-stale-hint' }, t.bootstrapChanged) : null,
       boot ? h('div', { className: 'as-note', 'data-tone': expired ? 'warn' : 'ok', 'data-testid': 'bootstrap-command-box' },
         expired ? h('div', { role: 'status', 'data-testid': 'bootstrap-expired' }, t.bootstrapExpired)
@@ -278,7 +293,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),
       regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note' },
         `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => `${e.host_id}: ${e.status}`).join(', ')})`) : null,
-      adding ? h(RegisterHost, { t, profiles: data.profiles, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
+      adding ? h(RegisterHost, { t, hosts: data.hosts, profiles: data.profiles, openHere, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
         : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })));

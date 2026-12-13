@@ -156,6 +156,46 @@ describe('WorkspaceProvider regression guards', () => {
       assert.equal(byAnchor(), undefined);
     } finally { await fx.cleanup(); }
   });
+  it('#136 I7: a stale ready host view cannot reserve a slot after the stored host stops being ready', async () => {
+    const fx = makeFixture();
+    try {
+      const owner = fx.store.principal;
+      const request = { host_id: fx.hostId, name: 'repo', root: '/srv/repo/', kind: EnvironmentKind.sandbox, image: 'test' };
+      const setHost = fx.store.db.prepare('UPDATE hosts SET state=? WHERE host_id=?');
+      setHost.run(HostState.failed, fx.hostId);
+      assert.equal(fx.hosts.get(owner, fx.hostId).state, HostState.ready);
+      await assert.rejects(fx.workspaces.create(owner, request), { code: 'host-not-ready' });
+      assert.deepEqual(fx.workspaces.list(owner, { include_failed: true }), []);
+      assert.equal(fx.getCreatedCount(), 0);
+      setHost.run(HostState.ready, fx.hostId);
+      assert.equal((await fx.workspaces.create(owner, request)).remote_root, '/srv/repo');
+    } finally { await fx.cleanup(); }
+  });
+
+  it('#120 I1: canonicalizes slashes before creation and detects legacy live roots without modifying them', async () => {
+    const fx = makeFixture();
+    try {
+      const p = fx.store.principal;
+      const create = root => fx.workspaces.create(p, { host_id: fx.hostId, name: 'repo', root });
+      for (const root of ['~/repo', '/srv/../repo', '/srv//./repo', '/srv/repo\0']) {
+        await assert.rejects(create(root), { code: 'invalid-environment-root' });
+      }
+      const ws = await create('/srv//repo///');
+      assert.equal(ws.remote_root, '/srv/repo');
+      await assert.rejects(create('/srv/repo/'), { code: 'workspace-already-exists' });
+      fx.store.db.prepare('UPDATE workspaces SET remote_root=? WHERE workspace_id=?').run('/srv/repo/', ws.workspace_id);
+      await assert.rejects(create('/srv/repo'), { code: 'workspace-already-exists' });
+      await assert.rejects(fx.workspaces.create(p, { host_id: fx.hostId, root: '/srv//repo/', name: 'other', kind: EnvironmentKind.sandbox, image: 'test' }), { code: 'workspace-already-exists' });
+      assert.equal(fx.workspaces.get(p, ws.workspace_id).remote_root, '/srv/repo/');
+      assert.equal(fx.getCreatedCount(), 0);
+      assert.equal(fx.getOpenEnvCalls(), 1);
+      await fx.workspaces.remove(p, ws.workspace_id);
+      assert.equal((await create('/srv/repo')).remote_root, '/srv/repo');
+      assert.equal((await create('///')).remote_root, '/');
+      await assert.rejects(create('/'), { code: 'workspace-already-exists' });
+    } finally { await fx.cleanup(); }
+  });
+
   it('rejects sandbox creation when profile sets workspace_volume instead of returning ready (E14)', async () => {
     const fx = makeFixture();
     try {

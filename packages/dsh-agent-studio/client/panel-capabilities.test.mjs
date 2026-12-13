@@ -17,11 +17,11 @@ try { ({chromium} = pw('playwright')); } catch (err) { if (err.code !== 'MODULE_
 const skip = !chromium || !existsSync(chromium.executablePath()) ? 'requires Playwright Chromium' :
   !existsSync(join(sdk, 'node_modules/@deepseek-ai/dsh-web-app/package.json')) || !existsSync(join(modules,'@deepseek-ai/dsh-ssh/lib/helper.js')) ? 'requires DSH web/SSH packages' : false;
 
-async function panelBrowser(t, locale = 'en-US') {
+async function panelBrowser(t, locale = 'en-US', env = {}) {
   const root = mkdtempSync(join(tmpdir(), 'as-capabilities-'));
   let dsh;
   t.after(async () => { try { await dsh?.stop(); } finally { rmSync(root, {recursive:true, force:true}); } });
-  dsh = await startDsh({root, sdk, modules});
+  dsh = await startDsh({root, sdk, modules, env});
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const ctx = await browser.newContext({locale, viewport:{width:1280, height:800}});
@@ -83,6 +83,39 @@ test('panel reads, run log operation IDs and copy feedback without secure-contex
   assert.deepEqual(pageErrors, [], `unexpected browser pageerror: ${pageErrors.join('; ')}`);
 });
 
+test('#119: first session opens the chosen workspace and an empty model catalog leads to Profiles', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t, 'en-US', {AGENT_STUDIO_DIAGNOSTICS:'1'});
+  // Let dsh bootstrap its local session first; then add a separate empty workspace for Studio.
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  const {workspace} = await dsh.rpc('diag.native', {namespace:'workspace', method:'create', args:{request:{path:join(dsh.root, 'tmp')}}});
+  assert.deepEqual(workspace.sessionIds, []);
+  const host = {host_id:'edge', name:'edge', tags:[], state:'ready', profile_id:null};
+  const ws = {host_id:'edge', name:'docs', kind:'host', remote_root:'/srv/docs', workspace_id:'w1',
+    dsh_workspace_id:workspace.workspaceId, generation:1, state:'ready', connection:{state:'connected'}};
+  await page.route('**/agent-studio-rpc/host.list', r => ok(r, [host]));
+  await page.route('**/agent-studio-rpc/host.get', r => ok(r, host));
+  await page.route('**/agent-studio-rpc/workspace.list', r => ok(r, [ws]));
+  await page.route('**/agent-studio-rpc/workspace.get', r => ok(r, ws));
+  const ui = id => page.getByTestId(id);
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  await ui('workspace').waitFor();
+  assert.ok(await ui('steps-session').count(), await ui('agent-studio-panel').innerText());
+  assert.equal(await ui('getting-started').locator('[aria-current=step]').getAttribute('data-step'), '3');
+  assert.equal(await ui('steps-workspace').inputValue(), ws.workspace_id);
+  await ui('steps-session').click();
+  await page.setViewportSize({width:390, height:844});
+  const setup = ui('studio-model-setup').filter({hasText:'No profile is assigned'});
+  await setup.waitFor();
+  const dismissBox = await ui('studio-model-dismiss').boundingBox();
+  assert.ok(dismissBox.width >= 24 && dismissBox.x + dismissBox.width <= 390);
+  await setup.click();
+  await ui('profile-model-help').waitFor();
+  await ui('tab-workspaces').click(); await ui('workspace').waitFor();
+  assert.equal(await ui('getting-started').count(), 0);
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the live channel', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t);
   const ui = id => page.getByTestId(id);
@@ -108,6 +141,10 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   const [request] = await Promise.all([page.waitForRequest(req => req.url().endsWith('/workspace.create')), ui('workspace-open').click()]);
   assert.deepEqual(request.postDataJSON().payload, {host_id:'edge', kind:'sandbox', root:ws.remote_root, name:'docs', image:'studio:test'});
   await ui('opened-open-session').waitFor();
+  const current = ui('getting-started').locator('[aria-current=step]');
+  assert.equal(await current.getAttribute('data-step'), '3');
+  assert.equal(await current.getByTestId('opened-open-session').count(), 1);
+  assert.equal(await ui('steps-session').count(), 0, 'reuse the connected confirmation instead of another session button');
   // The poll still says connected, but the click-time response is authoritative.
   fresh = {...ws, generation:2};
   await ui('opened-open-session').click();
@@ -125,6 +162,52 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   await ui('add-workspace-close').click();
   await ui('tab-profiles').click(); await ui('tab-workspaces').click();
   assert.equal(await ui('add-workspace').count(), 0);
+  assert.deepEqual(pageErrors, []);
+});
+
+test('#138: a late create only closes its own draft after leaving and returning to Workspaces', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
+  const ui = id => page.getByTestId(id);
+  const hosts = ['east', 'west'].map(name => ({name, host_id:name, tags:[], state:'ready', docker_ready:true}));
+  const rows = [], gates = [Promise.withResolvers(), Promise.withResolvers()];
+  await page.route('**/agent-studio-rpc/host.list', route => ok(route, hosts));
+  await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, rows));
+  await page.route('**/agent-studio-rpc/workspace.create', async route => {
+    const {payload} = route.request().postDataJSON();
+    const i = rows.length;
+    await gates[i].promise;
+    const ws = {...payload, remote_root:payload.root, workspace_id:`w${i}`, dsh_workspace_id:`d${i}`,
+      generation:1, state:'ready', connection:{state:'connected'}};
+    rows.push(ws);
+    return ok(route, ws);
+  });
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  await ui('steps-open').click();
+  const submitAndReturn = async () => {
+    const [request] = await Promise.all([page.waitForRequest('**/agent-studio-rpc/workspace.create'), ui('workspace-open').click()]);
+    await ui('tab-profiles').click();
+    await ui('tab-workspaces').click();
+    assert.equal(await ui('workspace-open').isDisabled(), true);
+    return request.postDataJSON().payload;
+  };
+  await ui('workspace-kind').selectOption('sandbox');
+  await ui('workspace-root').fill('/srv/a');
+  await ui('workspace-image').fill('studio:first');
+  assert.deepEqual(await submitAndReturn(), {host_id:'east', kind:'sandbox', root:'/srv/a', name:'a', image:'studio:first'});
+  await ui('workspace-host').selectOption('west');
+  await ui('workspace-root').fill('/srv/b');
+  await ui('workspace-name').fill('second');
+  await ui('workspace-image').fill('studio:second');
+  gates[0].resolve();
+  // Session entry becomes enabled only after the create and its follow-up refresh finish.
+  await page.locator('[data-testid="workspace-open-session"]:enabled').waitFor();
+  assert.equal(await ui('add-workspace').count(), 1);
+  assert.deepEqual(await submitAndReturn(), {host_id:'west', kind:'sandbox', root:'/srv/b', name:'second', image:'studio:second'});
+  gates[1].resolve();
+  await ui('workspace').nth(1).waitFor();
+  await ui('add-workspace').waitFor({state:'detached'});
   assert.deepEqual(pageErrors, []);
 });
 

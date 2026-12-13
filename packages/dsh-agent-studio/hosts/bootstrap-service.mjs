@@ -109,12 +109,15 @@ export class BootstrapService {
     requireThat(this.tokens.size < MAX_ACTIVE_TOKENS, 'too-many-bootstrap-tokens', `maximum ${MAX_ACTIVE_TOKENS} active bootstrap tokens reached; wait for existing tokens to expire`);
     const token = randomBytes(32).toString('hex');
     const expiresAt = Date.now() + TOKEN_TTL_MS;
+    // #137: correlate a registration without deriving the public receipt from the single-use token.
+    const registration_id = randomUUID();
     this.tokens.set(token, {
-      principal, name, alias: alias || null, tags: cleanTags, profile_id: profile_id || null,
+      registration_id, principal, name, alias: alias || null, tags: cleanTags, profile_id: profile_id || null,
       origin: resolvedOrigin, allow_insecure: insecure && allow_insecure === true, digests, expiresAt,
     });
     const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh?token=${token}`;
     return {
+      registration_id,
       token, expires_at: new Date(expiresAt).toISOString(), origin: resolvedOrigin, ws_url: wsUrlFromOrigin(resolvedOrigin),
       script_url, command: renderBootstrapCommand(script_url, this.renderScript(token)), available_arches: Object.keys(digests),
       ...(insecure ? { insecure_transport: true } : {}),
@@ -162,6 +165,7 @@ export class BootstrapService {
       ? { [key]: rawTools[key].slice(0, 1024) } : {});
     const persistenceMode = typeof payload.persistence_mode === 'string' && PERSIST_MODES.has(payload.persistence_mode) ? payload.persistence_mode : undefined;
     const tools = {
+      registration_id: entry.registration_id,
       ...absTool('rg'), ...absTool('git'), ...absTool('claude'), ...absTool('codex'), ...absTool('agy'), ...absTool('opencode'),
       ...(persistenceMode ? { persistence_mode: persistenceMode } : {}),
     };
