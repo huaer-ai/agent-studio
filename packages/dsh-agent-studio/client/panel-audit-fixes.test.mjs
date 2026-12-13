@@ -47,6 +47,7 @@ function makeHarness(factory, baseProps, rpc = async () => ({})) {
         if (!controls.has(id)) controls.set(id, []);
         controls.get(id).push(node);
       }
+      if (node.type === 'Field') visit(node.props.help, `${path}.help`);
       visit(node.children, path);
     }
   }
@@ -108,6 +109,73 @@ test('#60: hostAvailability and HostRow surface non-empty error_code as failed a
   assert.ok(ui.get('host-generation'), 'host generation rendered');
   assert.ok(ui.get('host-profile'), 'profile selector stays editable on failed host');
   assert.ok(!TEXT.en.hint['host-identity-changed'].includes('then Reconnect to accept it'), 'guidance must not claim workspace Reconnect accepts identity');
+});
+
+test('#119: a new online daemon with the issued name leads to that exact host, not an existing or offline one', async () => {
+  const host = { host_id: 'first', name: 'build', transport: 'daemon', daemon_online: true, state: 'ready', tags: [] };
+  const data = { loaded: true, hosts: [host], workspaces: [], profiles: [], checks: {} };
+  const opened = [];
+  const ui = makeHarness(createHostsTab, {
+    t: TEXT.zh, data, intent: { register: true }, busy: null, openHere: id => opened.push(id),
+    run: (_key, act) => act(), load: async () => {},
+  }, async () => ({ command: 'example', expires_at: new Date(Date.now() + 60000).toISOString() }));
+  assert.ok(ui.get('register-host-required'));
+  assert.equal(ui.get('host-name').required, true);
+  assert.equal(ui.get('host-alias').required, false);
+  ui.get('host-name').onChange('build'); ui.render();
+  assert.equal(ui.get('host-bootstrap-generate').disabled, false, 'native dsh needs no profile');
+  ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
+  assert.equal(ui.get('register-connected'), undefined);
+  const next = { ...host, host_id: 'second', name: 'target' };
+  ui.get('host-name').onChange('target'); ui.render();
+  ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
+  for (const changes of [{ name: 'other' }, { daemon_online: false }, { transport: 'ssh' }, { error_code: 'host-identity-changed' }]) {
+    ui.render({ data: { ...data, hosts: [host, { ...next, ...changes }] } });
+    assert.equal(ui.get('register-connected'), undefined);
+  }
+  ui.render({ data: { ...data, hosts: [host, next] } });
+  assert.ok(ui.get('register-connected'));
+  assert.equal(ui.get('bootstrap-command'), undefined);
+  ui.get('register-open-directory').onClick();
+  assert.deepEqual(opened, ['second']);
+});
+
+test('#119: optional profiles, explicit first session target, and no fallback after a poll', () => {
+  const host = { host_id: 'h1', name: 'edge', state: 'ready', tags: [] };
+  const one = { workspace_id: 'w1', host_id: 'h1', dsh_workspace_id: 'd1', name: 'app', remote_root: '/srv/app', state: 'ready', connection: { state: 'connected' } };
+  const two = { ...one, workspace_id: 'w2', dsh_workspace_id: 'd2', remote_root: '/opt/app' };
+  const data = { loaded: true, hosts: [host], workspaces: [one, two] };
+  const opened = [], tabs = [];
+  const ui = makeHarness(createWorkspacesTab, {
+    t: TEXT.en, data, hostName: () => host.name, run: (_k, act) => act(), busy: null,
+    go: tab => tabs.push(tab), openSession: ws => opened.push(ws.dsh_workspace_id),
+  });
+  ui.get('steps-profiles').onClick(); assert.deepEqual(tabs, ['profiles']);
+  assert.equal(ui.get('steps-session').disabled, true);
+  ui.get('steps-workspace').onChange({ target: { value: 'w2' } }); ui.render();
+  ui.get('steps-session').onClick(); assert.deepEqual(opened, ['d2']);
+  ui.render({ data: { ...data, workspaces: [one] } });
+  assert.equal(ui.get('steps-session').disabled, true);
+  ui.get('steps-session').onClick(); assert.deepEqual(opened, ['d2']);
+  ui.render({ hasSessions: true }); assert.equal(ui.get('getting-started'), undefined);
+});
+
+test('#120: a new profile explains a missing name and validates both name and JSON on submit', () => {
+  const ui = makeHarness(createProfilesTab, {
+    t: TEXT.en, data: { loaded: true, profiles: [] }, busy: null, run: (_key, act) => act(),
+  });
+  ui.get('new-profile-open').onClick(); ui.render();
+  assert.ok(ui.get('profile-name-required'));
+  assert.ok(ui.get('profile-name').required);
+  for (const name of [' ', 'a'.repeat(101), 'a\0']) {
+    ui.get('profile-name').onChange(name); ui.render();
+    assert.equal(ui.get('profile-create').disabled, true);
+    ui.get('new-profile').onSubmit({ preventDefault() {} });
+  }
+  ui.get('profile-name').onChange('native'); ui.render(); assert.equal(ui.get('profile-create').disabled, false);
+  ui.get('new-profile-content').onChange({ target: { value: '{' } }); ui.render();
+  assert.ok(ui.get('new-profile-json-error')); assert.equal(ui.get('profile-create').disabled, true);
+  ui.get('new-profile').onSubmit({ preventDefault() {} }); assert.deepEqual(ui.calls, []);
 });
 
 test('#61: RunRow decouples log tailing from global run(), renders structured approvals and input bar', async () => {

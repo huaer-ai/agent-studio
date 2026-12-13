@@ -70,15 +70,16 @@ export class WorkspaceProvider {
     this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
   }
 
-  async create(principal, { host_id, root, name, kind = EnvironmentKind.host, image }) {
-    const { host, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles });
+  async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image }) {
+    const { host, root, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root: inputRoot, name, kind, image, hosts: this.hosts, profiles: this.profiles });
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
     this.store.transaction(() => {
       const hostNow = this.store.db.prepare('SELECT state FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
       requireThat(hostNow?.state === HostState.ready, 'host-not-ready');
-      const taken = this.store.db.prepare('SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND remote_root=? AND state!=?').get(principal, host_id, root, EnvironmentState.removed);
+      // I1: legacy roots may end in a slash. Compare inside the insert transaction without rewriting live routes.
+      const taken = this.store.db.prepare("SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=? AND rtrim(remote_root, '/')=rtrim(?, '/') AND state!=?").get(principal, host_id, root, EnvironmentState.removed);
       requireThat(!taken, 'workspace-already-exists');
       this.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,anchor_path,generation,state,tombstone,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,0,?,?)`).run(workspace_id, principal, name, host_id, kind, root, anchor, host.generation ?? 1, EnvironmentState.creating, at, at);

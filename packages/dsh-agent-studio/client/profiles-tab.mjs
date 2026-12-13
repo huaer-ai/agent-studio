@@ -235,7 +235,9 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
     const setCur = next => { if (setDraft) setDraft(next); else setLocalState(next); };
     const { name, text } = cur;
     const invalid = jsonProblem(text);
-    const ready = busy !== 'profile-create' && name.trim() !== '' && invalid === null;
+    const nameBad = name.trim().length > 100 || /[\u0000-\u001f]/.test(name);
+    const nameMissing = !name.trim();
+    const ready = busy !== 'profile-create' && !nameMissing && !nameBad && invalid === null;
     const submit = () => {
       if (!ready) return;
       run('profile-create', async () => {
@@ -248,13 +250,14 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
     const template = key => JSON.stringify(TEMPLATES[key], null, 2);
     return h('form', { className: 'as-card', 'data-testid': 'new-profile', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
       h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.newProfile), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'new-profile-close' })),
-      h(Field, { label: t.profileName }, h(TextInput, { value: name, onChange: val => setCur({ ...cur, name: val }), testId: 'profile-name', placeholder: 'team-endpoint', autoFocus: true })),
+      h(Field, { label: t.requiredLabel(t.profileName), invalid: nameBad, help: nameBad ? t.profileNameRule : null }, h(TextInput, { required: true, value: name, onChange: val => setCur({ ...cur, name: val }), testId: 'profile-name', placeholder: 'team-endpoint', autoFocus: true })),
       h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.startFrom),
         ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
           h(Button, { key, label, small: true, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
-      h(Field, { label: t.profileContent, invalid: invalid !== null, help: invalid === null ? t.profileContentHelp : h('span', { role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) },
-        h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) })),
-      h('div', { className: 'as-actions' }, h(Button, { label: t.save, variant: 'primary', submit: true, disabled: !ready, testId: 'profile-create' })));
+      h(Field, { label: t.requiredLabel(t.profileContent), invalid: invalid !== null, help: invalid === null ? t.profileContentHelp : h('span', { role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) },
+        h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, required: true, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) })),
+      h('div', { className: 'as-actions' }, h(Button, { label: t.save, variant: 'primary', submit: true, disabled: !ready, testId: 'profile-create' }),
+        nameMissing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'profile-name-required' }, t.missingField(t.profileName)) : null));
   }
 
   return function ProfilesTab({ t, data, hostName, run, busy, load, profileDrafts, setProfileDrafts }) {
@@ -293,6 +296,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         h('div', { className: 'as-actions' }, h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }), adding ? null : open)),
       importFeedback,
       h('div', { className: 'as-muted' }, `${t.profilesHint} ${t.profilesApply}`),
+      h('div', { className: 'as-muted', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
       h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' }, t.tokenNote),
       adding ? h(NewProfile, { t, run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : undefined }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)

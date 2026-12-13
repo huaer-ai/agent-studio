@@ -1,6 +1,10 @@
 // Browser panel i18n strings (English and Chinese).
+import { ONBOARDING } from './onboarding-text.mjs';
+export { ONBOARDING };
+
 export const TEXT = {
   en: {
+    ...ONBOARDING.en,
     panel: 'Hosts', title: 'Agent Studio · Hosts and workspaces', hosts: 'Hosts', workspaces: 'Workspaces',
     noHosts: 'No hosts yet. Register a Linux machine with a Bash command (no SSH required) or use SSH deployment.', noWorkspaces: 'No workspaces yet. Open a directory on a ready host.',
     registerHost: 'Register a host', name: 'Name', alias: 'SSH alias', tags: 'Tags (comma separated)', advanced: 'Advanced',
@@ -111,7 +115,7 @@ export const TEXT = {
     nameRule: 'Lower-case letters, digits and hyphens.', tagsHelp: 'Lower-case words, for example gpu, linux.',
     errors: {
       'invalid-origin': 'Enter the central server address including http:// or https://, without a path, query, or fragment.',
-      'invalid-environment-root': 'Enter an absolute path on the host, such as /srv/app. Do not use ~, double slashes or relative segments.',
+      'invalid-environment-root': 'Enter an absolute path on the host, such as /srv/app. Do not use ~ or relative segments.',
       'environment-root-not-directory': 'Choose an existing directory on this host, not a file.',
       'unsafe-sandbox-root': 'Select a dedicated project folder, not a system, home or credentials directory.',
       'workspace-not-ready': 'The workspace is not ready. Check its host and connection before retrying.',
@@ -214,6 +218,7 @@ export const TEXT = {
     },
   },
   zh: {
+    ...ONBOARDING.zh,
     panel: '主机', title: 'Agent Studio · 主机与工作区', hosts: '主机', workspaces: '工作区',
     noHosts: '还没有主机。可在 Linux 主机上运行 Bash 命令接入，无需 SSH；也可通过 SSH 部署。', noWorkspaces: '还没有工作区。把就绪主机上的一个目录打开为工作区。',
     registerHost: '注册主机', name: '名称', alias: 'SSH 别名', tags: '标签（逗号分隔）', advanced: '高级',
@@ -324,7 +329,7 @@ export const TEXT = {
     nameRule: '小写字母、数字和连字符。', tagsHelp: '小写单词，例如 gpu、linux。',
     errors: {
       'invalid-origin': '请填写带 http:// 或 https:// 的中央服务地址，不要包含路径、查询参数或片段。',
-      'invalid-environment-root': '请填写主机上的绝对路径，例如 /srv/app。不要使用 ~、连续斜杠或相对路径片段。',
+      'invalid-environment-root': '请填写主机上的绝对路径，例如 /srv/app。不要使用 ~ 或相对路径片段。',
       'environment-root-not-directory': '请选择这台主机上已有的目录，不能选择文件。',
       'unsafe-sandbox-root': '请选择单独的项目目录，不要使用系统目录、用户主目录或凭据目录。',
       'workspace-not-ready': '工作区尚未就绪，请检查主机和工作区的连接状态后重试。',

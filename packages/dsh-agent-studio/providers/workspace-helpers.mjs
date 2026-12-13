@@ -148,7 +148,10 @@ export function validateSandboxRoot(root, host) {
 
 export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
-  requireThat(typeof root === 'string' && root.startsWith('/') && posix.normalize(root) === root, 'invalid-environment-root');
+  requireThat(typeof root === 'string' && root.startsWith('/') && !/[\u0000-\u001f]/.test(root), 'invalid-environment-root', 'Enter an absolute path on the host, for example /srv/app.');
+  // I1: only canonicalize separators. Resolving .. lexically can pick the wrong directory across symlinks.
+  root = root.replace(/\/{2,}/g, '/').replace(/\/$/, '') || '/';
+  requireThat(posix.normalize(root) === root, 'invalid-environment-root', 'Enter an absolute path without . or .. components.');
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
   const host = hosts.get(principal, host_id);
   requireThat(host.state === HostState.ready, 'host-not-ready');
@@ -168,7 +171,7 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
     // #75: never silently pull an unpublished mutable :latest default image; require an explicit image or profile sandbox_spec.image.
     requireThat(resolvedImage.length > 0, 'sandbox-image-required', 'explicit sandbox image is required (pass image or configure profile sandbox_spec.image)');
   }
-  return { host, sandboxSpec, resolvedImage };
+  return { host, root, sandboxSpec, resolvedImage };
 }
 
 async function withExistingDaemon(daemons, hostId, fn) {

@@ -14,7 +14,7 @@ function deferred() {
 
 // Render the panel's own component functions with persistent hook slots, keyed
 // child lifetimes and the RPC port injected. No DOM, daemon or SDK required.
-function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = null } = {}) {
+function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = null, workspaces = [] } = {}) {
   const setWorkspaceDraft = next => { draft = next; };
   let slots, index, effects, live, controls;
   const instances = new Map(), calls = [];
@@ -53,7 +53,7 @@ function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = nul
   }
   function render(next = hosts) {
     hosts = next; controls = new Map(); live = new Set(); effects = [];
-    visit(React.createElement(Tab, { t: TEXT.en, data: { loaded: true, hosts, workspaces: [], profiles },
+    visit(React.createElement(Tab, { t: TEXT.en, data: { loaded: true, hosts, workspaces, profiles }, hostName: id => id,
       workspaceDraft: draft, setWorkspaceDraft,
       intent: { openDirectory: true, host_id: preset }, consumeIntent() {}, load: async () => {}, run: (_key, act) => act(),
     }), 'tab');
@@ -73,6 +73,49 @@ function mount(hosts, preset, rpc = async () => {}, { profiles = [], draft = nul
   function fill() { change('workspace-root', '/project'); change('workspace-name', 'my-project'); }
   return { get, change, fill, render, calls, draft: () => draft, submit: () => get('add-workspace').onSubmit({ preventDefault() {} }) };
 }
+
+test('#120: typed and browsed names follow the directory until the user edits the name', async () => {
+  const ui = mount([A], 'A', async () => listing('/src/work/'));
+  assert.equal(ui.get('workspace-root').required, true);
+  assert.equal(ui.get('workspace-name').required, true);
+  assert.ok(ui.get('workspace-required'));
+  for (const [path, name] of [['/', 'root'], ['/srv/', 'srv'], ['/srv//app//', 'app']]) {
+    ui.change('workspace-root', path);
+    assert.equal(ui.get('workspace-name').value, name);
+    assert.equal(ui.get('workspace-open').disabled, false);
+  }
+  ui.change('workspace-name', 'manual'); ui.change('workspace-root', '/src/other');
+  assert.equal(ui.get('workspace-name').value, 'manual');
+  await ui.get('workspace-browse').onClick(); ui.render(); ui.get('picker-use').onClick(); ui.render();
+  assert.equal(ui.get('workspace-name').value, 'manual');
+  ui.change('workspace-name', ''); ui.change('workspace-root', '/srv/app');
+  assert.equal(ui.get('workspace-open').title, TEXT.en.missingField(TEXT.en.workspaceName));
+  ui.submit(); assert.equal(ui.calls.length, 1);
+  ui.change('workspace-name', 'x'.repeat(101)); ui.submit();
+  assert.equal(ui.get('workspace-open').title, TEXT.en.errors['invalid-workspace-name']);
+  assert.equal(ui.calls.length, 1);
+});
+
+test('#120: reject ambiguous roots, also on Enter, and send the canonical host directory', () => {
+  const ui = mount([A]);
+  for (const path of ['~/project', 'repo', '/srv/../app', '/srv/./app', '/srv/a\0b', '/srv/app /']) {
+    ui.change('workspace-root', path); ui.submit();
+    assert.equal(ui.get('workspace-open').disabled, true);
+    assert.match(ui.get('workspace-open').title, /absolute path|characters/);
+  }
+  ui.change('workspace-root', '/srv//app///'); ui.submit();
+  assert.deepEqual(ui.calls, [['workspace.create', { host_id: 'A', root: '/srv/app', name: 'app', kind: 'host' }]]);
+});
+
+test('#120: a legacy trailing slash blocks a duplicate only on the same host', () => {
+  const workspaces = [{ host_id: 'A', workspace_id: 'w1', remote_root: '/srv/app/', name: 'old', kind: 'sandbox' }];
+  const ui = mount([A, B], 'A', undefined, { workspaces });
+  ui.change('workspace-root', '/srv//app'); ui.submit();
+  assert.equal(ui.get('workspace-open').title, TEXT.en.errors['workspace-already-exists']);
+  assert.deepEqual(ui.calls, []);
+  ui.change('workspace-host', 'B'); ui.submit();
+  assert.deepEqual(ui.calls, [['workspace.create', { host_id: 'B', root: '/srv/app', name: 'app', kind: 'host' }]]);
+});
 
 test('switching to a host without Docker keeps sandbox intent; only explicit host mode opens a bare directory', () => {
   const ui = mount([A, B]);
