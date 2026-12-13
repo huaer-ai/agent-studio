@@ -47,12 +47,19 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
     }, [id, provider, visible]);
     if (!visible || !hint || hint.id !== id || hint.provider !== provider) return null;
     const t = dictionary();
+    const button = { background: 'transparent', color: 'inherit', border: 0, borderRadius: 6, font: 'inherit', cursor: 'pointer' };
     const configure = h('button', {
       type: 'button', role: dismiss ? 'menuitem' : undefined, 'data-testid': 'studio-model-setup', disabled: locked,
-      style: { textAlign: 'start', whiteSpace: 'normal', padding: '8px', fontSize: '13px', color: 'inherit', overflowWrap: 'anywhere' },
+      style: { ...button, textAlign: 'start', whiteSpace: 'normal', minWidth: 0, padding: '6px 8px', fontSize: '13px', lineHeight: 1.5, overflowWrap: 'anywhere' },
       onClick: () => { dismiss?.(); openProfiles(); },
-    }, t[hint.reason], ' ', h('strong', null, t.setUpModels));
-    return dismiss ? configure : h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } }, configure,
-      h('button', { type: 'button', 'aria-label': t.dismiss, onClick: () => setHint(null) }, '×'));
+    }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, t.setUpModels));
+    if (dismiss) return configure;
+    // The dock can render before the panel stylesheet. Follow the composer's own bounds and theme.
+    return h('div', { style: {
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', boxSizing: 'border-box', margin: '0 auto',
+      width: 'calc(100% - 2 * var(--dsh-composer-side-clearance, 16px))', maxWidth: 'var(--dsh-composer-card-max-width, 100%)',
+      padding: '2px 6px', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82c4) 9%, transparent)',
+    } }, configure, h('button', { type: 'button', 'aria-label': t.dismiss, title: t.dismiss, 'data-testid': 'studio-model-dismiss',
+      style: { ...button, flex: 'none', width: 32, height: 32, fontSize: 18 }, onClick: () => setHint(null) }, '×'));
   };
 }

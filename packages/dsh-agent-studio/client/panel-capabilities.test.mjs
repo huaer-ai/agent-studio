@@ -104,7 +104,12 @@ test('#119: first session opens the chosen workspace and an empty model catalog 
   assert.equal(await ui('getting-started').locator('[aria-current=step]').getAttribute('data-step'), '3');
   assert.equal(await ui('steps-workspace').inputValue(), ws.workspace_id);
   await ui('steps-session').click();
-  await ui('studio-model-setup').filter({hasText:'No profile is assigned'}).click();
+  await page.setViewportSize({width:390, height:844});
+  const setup = ui('studio-model-setup').filter({hasText:'No profile is assigned'});
+  await setup.waitFor();
+  const dismissBox = await ui('studio-model-dismiss').boundingBox();
+  assert.ok(dismissBox.width >= 24 && dismissBox.x + dismissBox.width <= 390);
+  await setup.click();
   await ui('profile-model-help').waitFor();
   await ui('tab-workspaces').click(); await ui('workspace').waitFor();
   assert.equal(await ui('getting-started').count(), 0);
@@ -136,6 +141,10 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   const [request] = await Promise.all([page.waitForRequest(req => req.url().endsWith('/workspace.create')), ui('workspace-open').click()]);
   assert.deepEqual(request.postDataJSON().payload, {host_id:'edge', kind:'sandbox', root:ws.remote_root, name:'docs', image:'studio:test'});
   await ui('opened-open-session').waitFor();
+  const current = ui('getting-started').locator('[aria-current=step]');
+  assert.equal(await current.getAttribute('data-step'), '3');
+  assert.equal(await current.getByTestId('opened-open-session').count(), 1);
+  assert.equal(await ui('steps-session').count(), 0, 'reuse the connected confirmation instead of another session button');
   // The poll still says connected, but the click-time response is authoritative.
   fresh = {...ws, generation:2};
   await ui('opened-open-session').click();

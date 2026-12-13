@@ -29,7 +29,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession }) {
+  function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const state = isEnvReady ? (workspace.connection?.state ?? 'disconnected') : envState;
@@ -57,7 +57,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
           canOpenDirect ? h(Button, {
-            label: t.openSession, variant: connected ? 'primary' : undefined, small: true,
+            label: t.openSession, variant: connected && !onboarding ? 'primary' : undefined, small: true,
             disabled: busy !== null || !sessionReady(workspace),
             ariaLabel: t.openSessionAria ? t.openSessionAria(workspace.name, where) : `${t.openSession} ${workspace.name} (${where})`,
             title: `${workspace.name} — ${where}`,
@@ -279,19 +279,21 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       !ready ? h('span', { className: 'as-muted' }, target ? t.openSessionUnavailable : t.chooseSessionWorkspace) : null);
   }
 
-  function Steps({ t, data, go, openForm, opener, hostName, openSession, run, busy }) {
+  function Steps({ t, data, go, openForm, opener, hostName, openSession, run, busy, recent }) {
     const hostReady = data.hosts.some(host => hostAvailability(host) === 'ready');
     const current = !hostReady ? 1 : data.workspaces.length === 0 ? 2 : 3;
     const action = number => number !== current ? null
       : number === 1 ? (data.hosts.length === 0 ? h(Button, { label: t.registerHost, variant: 'primary', onClick: () => go('hosts', { register: true }), testId: 'steps-register' }) : h(Button, { label: t.goHosts, variant: 'primary', onClick: () => go('hosts'), testId: 'steps-hosts' }))
       : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', buttonRef: opener, onClick: openForm, testId: 'steps-open' })
-      : h(FirstSession, { t, workspaces: data.workspaces, hostName, openSession, run, busy });
+      : recent ?? h(FirstSession, { t, workspaces: data.workspaces, hostName, openSession, run, busy });
     return h('div', { className: 'as-card', 'data-testid': 'getting-started' },
       h('strong', null, t.gettingStarted),
       ...[[1, t.step1, t.step1Hint], [2, t.step2, t.step2Hint], [3, t.step3, t.step3Hint]].map(([number, title, hint]) =>
         h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start' }, 'data-step': String(number), 'aria-current': number === current ? 'step' : undefined, 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
           h('span', { className: 'as-step', 'aria-hidden': true }, number < current ? '✓' : String(number)),
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, number < current ? t.stepComplete(title) : title), h('span', { className: 'as-muted' }, hint), action(number)))),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } },
+            h('strong', null, number < current ? t.stepComplete(title) : title),
+            number < current || (number === 3 && recent) ? null : h('span', { className: 'as-muted' }, hint), action(number)))),
       h('div', { className: 'as-actions', 'data-testid': 'steps-external' }, h('strong', null, t.externalOptional),
         h(Button, { label: t.setUpModels, small: true, onClick: () => go('profiles'), testId: 'steps-profiles' }),
         h('span', { className: 'as-muted' }, t.externalIntro)));
@@ -327,16 +329,21 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     useEffect(() => {
       if (opened && !showOpened) setOpened(null);
     }, [opened, showOpened]);
-    return h('div', { className: 'as-section' },
-      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
-      showOpened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
+    const onboarding = data.loaded && !adding && (empty || !hasSessions);
+    // The just-opened confirmation already starts a session in the right workspace.
+    // Use it as step three, not a third call to action for the same directory.
+    const inlineOpened = onboarding && showOpened && data.workspaces.length === 1 && data.hosts.some(host => hostAvailability(host) === 'ready');
+    const notice = showOpened ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'opened-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
         h('span', { className: 'as-grow' }, t.opened(openedWs.name, Boolean(openSession))),
         openSession ? h(Button, {
           label: t.openSession, small: true, variant: 'primary', disabled: busy !== null,
           onClick: () => run(`open-session:${openedWs.workspace_id}`, () => openSession(openedWs)),
           testId: 'opened-open-session',
         }) : null,
-        h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
+        h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null;
+    return h('div', { className: 'as-section' },
+      h(SectionHead, { title: t.workspaces, count: data.workspaces.length }, reconcileBtn, adding || empty ? null : open),
+      !inlineOpened ? notice : null,
       !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,
       adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, workspaces: data.workspaces, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
         run, busy, onDone: load, onClose: closeForm, onOpened: setOpened, go }) : null,
@@ -344,10 +351,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
         filterText ? h('div', { style: { flex: '1 1 200px' } }, h(TextInput, { value: query, onChange: setQuery, testId: 'workspace-search', ariaLabel: t.searchWorkspaces, placeholder: t.searchWorkspaces })) : null) : null,
-      data.loaded && !adding && (empty || !hasSessions) ? h(Steps, { t, data, go, opener, hostName, openSession, run, busy, openForm: () => setAdding(true) }) : null,
+      onboarding ? h(Steps, { t, data, go, opener, hostName, openSession, run, busy, recent: inlineOpened ? notice : null, openForm: () => setAdding(true) }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? null
         : shown.length === 0 ? h('div', { className: 'as-muted' }, t.noMatches)
-        : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load, openSession })));
+        : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load, openSession, onboarding })));
   };
 }
