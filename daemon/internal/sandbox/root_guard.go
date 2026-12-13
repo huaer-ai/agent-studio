@@ -1,0 +1,180 @@
+package sandbox
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ErrUnsafeSandboxRoot indicates a sandbox workspace_root overlaps OS/home/daemon internals (I10, #83).
+var ErrUnsafeSandboxRoot = errors.New("unsafe-sandbox-root")
+
+var exactForbiddenSandboxRoots = map[string]struct{}{
+	"/":      {},
+	"/home":  {},
+	"/Users": {},
+	"/tmp":   {},
+}
+
+var systemSandboxSubtrees = []string{
+	"/etc", "/usr", "/var", "/root", "/bin", "/sbin",
+	"/lib", "/lib32", "/lib64", "/libx32",
+	"/boot", "/dev", "/proc", "/sys", "/run",
+}
+
+func defaultDaemonInstallDir() string {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		return ""
+	}
+	base := filepath.Base(exe)
+	if strings.HasSuffix(base, ".test") {
+		return ""
+	}
+	return filepath.Clean(filepath.Dir(exe))
+}
+
+// WithInstallDir overrides the daemon binary install directory guarded against sandbox mounting (used in tests).
+func (m *Manager) WithInstallDir(dir string) *Manager {
+	m.installDir = strings.TrimSpace(dir)
+	return m
+}
+
+func evalExistingPrefix(absPath string) (string, error) {
+	clean := filepath.Clean(absPath)
+	var tail []string
+	cur := clean
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: cannot resolve workspace_root symlinks: %w", ErrUnsafeSandboxRoot, err)
+		}
+		if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: dangling symlink at %s cannot be mounted as a sandbox workspace", ErrUnsafeSandboxRoot, cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			out := cur
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSameOrWithin(child, parent string) bool {
+	c := filepath.Clean(child)
+	p := filepath.Clean(parent)
+	if p == "/" {
+		return c == "/"
+	}
+	return c == p || strings.HasPrefix(c, p+string(filepath.Separator))
+}
+
+func pathsOverlap(a, b string) bool {
+	return isSameOrWithin(a, b) || isSameOrWithin(b, a)
+}
+
+func isUserHomePattern(clean string) bool {
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	return len(parts) == 2 && (parts[0] == "home" || parts[0] == "Users") && parts[1] != ""
+}
+
+func addResolvedPair(set map[string]struct{}, raw string) {
+	p := strings.TrimSpace(raw)
+	if p == "" || !filepath.IsAbs(p) {
+		return
+	}
+	clean := filepath.Clean(p)
+	if clean != "/" {
+		set[clean] = struct{}{}
+	}
+	if real, err := evalExistingPrefix(clean); err == nil && real != "/" {
+		set[real] = struct{}{}
+	}
+}
+
+// ValidateWorkspaceRoot resolves symlinks and rejects unsafe host roots before bind-mounting /workspace (I10, #83).
+func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string) (string, error) {
+	if rawRoot == "" || !filepath.IsAbs(rawRoot) {
+		return "", errors.New("workspace_root must be an absolute path")
+	}
+	lexRoot := filepath.Clean(rawRoot)
+	realRoot, err := evalExistingPrefix(lexRoot)
+	if err != nil {
+		return "", err
+	}
+
+	homeSet := make(map[string]struct{})
+	if uh, uerr := os.UserHomeDir(); uerr == nil {
+		addResolvedPair(homeSet, uh)
+	}
+	addResolvedPair(homeSet, os.Getenv("HOME"))
+
+	protectedSet := make(map[string]struct{})
+	for _, d := range []string{m.stateRoot, m.managedConfigDir, m.egressSocketDir, m.installDir, agentStateDir} {
+		addResolvedPair(protectedSet, d)
+	}
+	for h := range homeSet {
+		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio"))
+		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio-daemon"))
+	}
+
+	reject := func(reason string) error {
+		return fmt.Errorf("%w: %s (%s)", ErrUnsafeSandboxRoot, rawRoot, reason)
+	}
+
+	for _, candidate := range []string{lexRoot, realRoot} {
+		if _, bad := exactForbiddenSandboxRoots[candidate]; bad || isUserHomePattern(candidate) {
+			return "", reject("cannot mount root, /tmp, or top-level user home directory")
+		}
+		if _, isHome := homeSet[candidate]; isHome {
+			return "", reject("cannot mount user home directory")
+		}
+		for _, sysDir := range systemSandboxSubtrees {
+			if isSameOrWithin(candidate, sysDir) {
+				return "", reject("cannot mount system directory " + sysDir)
+			}
+		}
+		for _, seg := range strings.Split(strings.TrimPrefix(candidate, "/"), "/") {
+			if seg == ".agent-studio" || seg == ".agent-studio-daemon" {
+				return "", reject("cannot mount agent-studio daemon directory")
+			}
+		}
+		for prot := range protectedSet {
+			if pathsOverlap(candidate, prot) {
+				return "", reject("overlaps daemon state, install, managed config, or egress socket directory " + prot)
+			}
+		}
+	}
+	return realRoot, nil
+}
+
+func isDockerNotFoundError(stderr string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stderr))
+	return strings.Contains(lower, "no such object") ||
+		strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "error: no such")
+}
+
+func parseDockerLabelsCSV(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, pair := range strings.Split(raw, ",") {
+		if k, v, ok := strings.Cut(pair, "="); ok {
+			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}

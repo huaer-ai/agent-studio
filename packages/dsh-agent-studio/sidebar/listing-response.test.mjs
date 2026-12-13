@@ -24,9 +24,9 @@ test('tree and batch: one serialization, UTF-8 Content-Length, unchanged envelop
   }
 });
 
-test('non-listings, errors and local delegation do not acquire a listing header',async()=>{
+test('non-listings and errors carry UTF-8 Content-Length while local delegation passes through untouched',async()=>{
   for(const [method,options,status] of [['fs.read',{value:'x'},200],['fs.tree',{admit:false},403],['fs.tree',{error:Object.assign(Error('missing'),{code:'not-found'})},404],['fs.trees',{value:{toJSON(){throw Error('bad listing');}}},400]]) {
-    const [s,h,text]=await call(method,options);assert.equal(s,status);assert.equal(h['content-length'],undefined);
+    const [s,h,text]=await call(method,options);assert.equal(s,status);assert.equal(h['content-length'],Buffer.byteLength(text));
     assert.equal(JSON.parse(text).ok,s===200);if(method==='fs.trees')assert.deepEqual(JSON.parse(text).error,{code:'fs-error',message:'bad listing'});
   }
   assert.deepEqual(await call('fs.tree',{local:true}),[202,{'x-original':'true'},'original']);

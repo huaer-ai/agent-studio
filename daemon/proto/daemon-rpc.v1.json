@@ -237,6 +237,7 @@
     },
     "fs.workspaceRead": { "description": "Optional. Confined read for {root,path,maxEditable,head,strictRoot}: returns {info,data_b64} from one descriptor. At most 5 MiB editable, otherwise at most a 4096-byte head. JSON-RPC -32601 on older daemons." },
     "fs.workspaceList": { "description": "Optional. Confined directory level for {root,path,limit,strictRoot}: returns {entries,truncated}, up to 2000 entries, directories first then UTF-16 name order. Only file entries carry size/version; outside or unresolvable links are other." },
+    "fs.workspaceWrite": { "description": "Optional. Confined single-RPC atomic write for {root,path,data_b64,maxBytes,expectedMtimeMs,expectedVersion,strictRoot}: enforces CAS, preserves BOM/CRLF, and returns updated Info. JSON-RPC -32601 on older daemons." },
     "fs.resolve": { "description": "Canonicalize a path relative to cwd into {targetKey, displayPath}." },
     "fs.stat": { "description": "Stat a resolved Target (follows symlinks), returning Info or null." },
     "fs.lstat": { "description": "Lstat a path without following symlinks." },

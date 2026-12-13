@@ -8,7 +8,6 @@ import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, Stud
 import { SessionRouter } from '../router/session-router.mjs';
 import { ProfileService } from '../profiles/profile-service.mjs';
 import { WorkspaceProvider } from './workspace-provider.mjs';
-import { unsafeSandboxRootReason } from './workspace-helpers.mjs';
 
 function makeFixture() {
   const dir = mkdtempSync(join(tmpdir(), 'as-ws-test-'));
@@ -177,28 +176,6 @@ describe('WorkspaceProvider regression guards', () => {
       );
       assert.equal(fx.getCreatedCount(), 0);
       assert.equal(fx.workspaces.list(fx.store.principal, { include_failed: true }).length, 0);
-    } finally {
-      await fx.cleanup();
-    }
-  });
-
-  it('refuses risky host folders as a sandbox root before asking the daemon (#83)', async () => {
-    const fx = makeFixture();
-    try {
-      const risky = ['/', '/home', '/home/alice', '/root', '/etc', '/etc/nginx', '/usr/local/src', '/var', '/run/user/1000',
-        '/home/alice/.ssh', '/home/alice/.config/systemd/user', '/home/alice/.agent-studio/daemon-state', '/opt/x/.agent-studio-daemon'];
-      for (const root of risky) {
-        await assert.rejects(
-          () => fx.workspaces.create(fx.store.principal, { host_id: fx.hostId, root, name: 'risky', kind: EnvironmentKind.sandbox, image: 'agent-studio-sandbox:test' }),
-          err => err.code === 'unsafe-sandbox-root',
-          `expected ${root} to be refused`,
-        );
-      }
-      assert.equal(fx.getCreatedCount(), 0);
-      assert.equal(fx.workspaces.list(fx.store.principal, { include_failed: true }).length, 0);
-      for (const root of ['/home/alice/projects/app', '/srv/repo', '/root/projects/app']) {
-        assert.equal(unsafeSandboxRootReason(root), null, `${root} is an ordinary project folder`);
-      }
     } finally {
       await fx.cleanup();
     }

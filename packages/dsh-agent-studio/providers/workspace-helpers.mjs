@@ -94,26 +94,56 @@ export function restoreWorkspaceRoute(router, anchorPath, prevRoute) {
   else router.unbindWorkspace(anchorPath);
 }
 
-// #83 / I10: folders a Docker sandbox may never bind read-write as /workspace. The daemon repeats this check
-// against the host's real home, symlinks and its own state/token/binary paths; this is the central first line.
-const SANDBOX_ROOTS_EXACT = new Set(['/', '/home', '/root', '/var', '/var/lib', '/var/tmp', '/opt', '/srv', '/mnt', '/media', '/tmp', '/snap']);
-const SANDBOX_ROOTS_TREE = ['/etc', '/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32', '/boot', '/proc', '/sys', '/dev', '/run', '/var/run', '/var/log', '/var/lib/docker', '/var/lib/containerd'];
-const HOME_SENSITIVE_DIRS = new Set(['.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws', '.agent-studio', '.agent-studio-daemon']);
-const DAEMON_DIR_NAMES = new Set(['.agent-studio', '.agent-studio-daemon']);
+const SANDBOX_EXACT_FORBIDDEN = new Set(['/', '/home', '/Users', '/tmp']);
+const SANDBOX_SYSTEM_SUBTREES = Object.freeze([
+  '/etc', '/usr', '/var', '/root', '/bin', '/sbin',
+  '/lib', '/lib32', '/lib64', '/libx32', '/boot', '/dev', '/proc', '/sys', '/run',
+]);
+const sameOrWithinPosix = (child, parent) => (parent === '/' ? child === '/' : child === parent || child.startsWith(`${parent}/`));
 
-/** Returns a reason string when root must not be a sandbox workspace root, otherwise null. */
-export function unsafeSandboxRootReason(root) {
-  const clean = posix.normalize(String(root ?? '')).replace(/(.)\/+$/, '$1');
-  if (SANDBOX_ROOTS_EXACT.has(clean)) return `${clean} is the filesystem root or a system directory; pick a project folder inside it`;
-  for (const sys of SANDBOX_ROOTS_TREE) {
-    if (clean === sys || clean.startsWith(`${sys}/`)) return `${clean} is inside the system directory ${sys}`;
+export function validateSandboxRoot(root, host) {
+  const clean = posix.normalize(root).replace(/\/+$/, '') || '/';
+  const homes = new Set();
+  const protectedDirs = new Set();
+  if (typeof host?.managed_config_dir === 'string' && host.managed_config_dir.startsWith('/')) {
+    const managedDir = posix.normalize(host.managed_config_dir).replace(/\/+$/, '') || '/';
+    if (managedDir !== '/') protectedDirs.add(managedDir);
+    if (posix.basename(managedDir) === 'managed') {
+      const stateDir = posix.dirname(managedDir);
+      if (stateDir !== '/') {
+        protectedDirs.add(stateDir);
+        protectedDirs.add(posix.join(stateDir, 'egress'));
+      }
+      if (posix.basename(stateDir) === '.agent-studio-daemon') {
+        const home = posix.dirname(stateDir);
+        if (home !== '/') homes.add(home);
+      }
+      if (posix.basename(posix.dirname(stateDir)) === '.agent-studio') {
+        const studioBase = posix.dirname(stateDir);
+        if (studioBase !== '/') {
+          protectedDirs.add(studioBase);
+          protectedDirs.add(posix.join(studioBase, 'daemon'));
+          const home = posix.dirname(studioBase);
+          if (home !== '/') homes.add(home);
+        }
+      }
+    }
   }
-  const parts = clean.split('/').filter(Boolean);
-  if (parts.some(part => DAEMON_DIR_NAMES.has(part))) return 'the workspace overlaps the agent-studio daemon\'s own files';
-  const home = parts[0] === 'home' ? 2 : (parts[0] === 'root' ? 1 : 0);
-  if (home > 0 && parts.length === home) return 'a home directory cannot be a sandbox workspace; pick a project folder inside it';
-  if (home > 0 && HOME_SENSITIVE_DIRS.has(parts[home])) return `the workspace overlaps ~/${parts[home]}, which holds credentials or start-up files`;
-  return null;
+  const reject = reason => { throw new StudioError('unsafe-sandbox-root', `unsafe sandbox workspace root ${root}: ${reason}`); };
+  if (SANDBOX_EXACT_FORBIDDEN.has(clean) || /^\/(?:home|Users)\/[^/]+$/.test(clean) || homes.has(clean)) {
+    reject('cannot mount root, /tmp, or user home directory');
+  }
+  for (const sysDir of SANDBOX_SYSTEM_SUBTREES) {
+    if (sameOrWithinPosix(clean, sysDir)) reject(`cannot mount system directory ${sysDir}`);
+  }
+  if (clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
+    reject('cannot mount agent-studio daemon directory');
+  }
+  for (const dir of protectedDirs) {
+    if (dir !== '/' && (sameOrWithinPosix(clean, dir) || sameOrWithinPosix(dir, clean))) {
+      reject(`overlaps daemon directory ${dir}`);
+    }
+  }
 }
 
 export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
@@ -128,8 +158,7 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   let sandboxSpec;
   let resolvedImage;
   if (kind === EnvironmentKind.sandbox) {
-    const unsafe = unsafeSandboxRootReason(root);
-    requireThat(unsafe === null, 'unsafe-sandbox-root', unsafe ?? undefined);
+    validateSandboxRoot(root, host);
     requireThat(host.docker_ready === true, 'docker-unavailable');
     sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');

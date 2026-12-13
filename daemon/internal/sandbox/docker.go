@@ -42,7 +42,7 @@ type Manager struct {
 	managedConfigDir string
 	egressSocketDir  string
 	stateRoot        string
-	protectedPaths   []string
+	installDir       string
 	runner           CommandRunner
 	mu               sync.Mutex
 	dockerHost       string
@@ -59,6 +59,7 @@ func NewManager(managedConfigDir, egressSocketDir, stateRoot string, runner Comm
 		managedConfigDir: managedConfigDir,
 		egressSocketDir:  egressSocketDir,
 		stateRoot:        stateRoot,
+		installDir:       defaultDaemonInstallDir(),
 		runner:           runner,
 	}
 }
@@ -138,14 +139,11 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
 		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
-	if p.WorkspaceRoot == "" || !filepath.IsAbs(p.WorkspaceRoot) {
-		return nil, errors.New("workspace_root must be an absolute path")
-	}
-	// #83 / I10: never bind / , a home directory, system dirs, or the daemon's own files read-write.
-	if err := m.CheckWorkspaceRoot(p.WorkspaceRoot); err != nil {
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir)
+	if err != nil {
 		return nil, err
 	}
-	workspaceMount := p.WorkspaceRoot + ":/workspace:rw"
+	workspaceMount := resolvedRoot + ":/workspace:rw"
 	if strings.TrimSpace(p.Image) == "" {
 		return nil, errors.New("sandbox image is required")
 	}
@@ -247,7 +245,11 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	user, stateMode, sharedDirMode := bindIdentityForWorkspace(info.Rootless, os.Geteuid(), os.Getegid(), p.WorkspaceRoot)
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir)
+	if err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
+	user, stateMode, sharedDirMode := bindIdentityForWorkspace(info.Rootless, os.Geteuid(), os.Getegid(), resolvedRoot)
 	args, err := m.BuildCreateArgs(p, agentStateDir, user, info.Rootless)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
@@ -319,13 +321,6 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}, nil
 }
 
-func isDockerNotFoundError(stderr string) bool {
-	lower := strings.ToLower(strings.TrimSpace(stderr))
-	return strings.Contains(lower, "no such object") ||
-		strings.Contains(lower, "no such container") ||
-		strings.Contains(lower, "error: no such")
-}
-
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
 // Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
 func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
@@ -358,16 +353,6 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 		Status:      status,
 		ContainerID: id,
 	}, nil
-}
-
-func parseDockerLabelsCSV(raw string) map[string]string {
-	out := make(map[string]string)
-	for _, pair := range strings.Split(raw, ",") {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return out
 }
 
 // List enumerates all Docker containers labeled agent-studio.managed=true using JSON output (#58, Q3=B, E12).

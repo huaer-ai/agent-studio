@@ -77,6 +77,25 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		}
 		return true, result, nil
 
+	case "fs.workspaceWrite":
+		var p struct {
+			Root            string   `json:"root"`
+			Path            string   `json:"path"`
+			DataB64         string   `json:"data_b64"`
+			MaxBytes        int64    `json:"maxBytes"`
+			ExpectedMtimeMs *float64 `json:"expectedMtimeMs"`
+			ExpectedVersion string   `json:"expectedVersion"`
+			StrictRoot      bool     `json:"strictRoot"`
+		}
+		if err := decodeParams(req.Params, &p); err != nil {
+			return true, nil, invalidParams(err)
+		}
+		info, err := hostfs.WorkspaceWrite(p.Root, p.Path, p.DataB64, p.MaxBytes, p.ExpectedMtimeMs, p.ExpectedVersion, p.StrictRoot)
+		if err != nil {
+			return true, nil, fsRPCError(err)
+		}
+		return true, info, nil
+
 	case "fs.resolve":
 		var p struct {
 			Path string `json:"path"`
