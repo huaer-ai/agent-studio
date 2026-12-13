@@ -136,6 +136,46 @@ function makeReconcileFixture() {
   };
 }
 
+describe('Reverse host workspace creation and executable paths', () => {
+  it('#87: sandbox tools resolve inside the image; bare workspaces keep host paths', async t => {
+    const fx = makeReconcileFixture();
+    t.after(fx.cleanup);
+    fx.addHost('edge', ['/srv/bare', '/srv/box']);
+    const tools = { reverse_ws: true, git: '/opt/host/git', rg: '/opt/host/rg', codex: '/opt/host/codex' };
+    fx.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), 'edge');
+    for (const [kind, name] of [[EnvironmentKind.host, 'bare'], [EnvironmentKind.sandbox, 'box']]) {
+      const ws = await fx.workspaces.create(fx.store.principal, { host_id: 'edge', kind, name, root: `/srv/${name}`, image: 'studio:test' });
+      const entry = fx.router.serving(ws.anchor_path);
+      for (const cmd of ['git', 'rg', 'codex']) {
+        assert.equal(entry.executables[cmd], kind === EnvironmentKind.sandbox ? cmd : tools[cmd]);
+      }
+    }
+  });
+
+  it('#88: a known-offline reverse host never reserves a path; both kinds can retry after reconnect', async t => {
+    const fx = makeReconcileFixture();
+    t.after(fx.cleanup);
+    fx.addHost('edge', ['/srv/bare', '/srv/box']);
+    fx.store.db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify({ reverse_ws: true }), 'edge');
+    const daemon = fx.fakeDaemons.get('edge');
+    fx.fakeDaemons.delete('edge');
+    const inputs = [
+      { host_id: 'edge', root: '/srv/bare', name: 'bare' },
+      { host_id: 'edge', root: '/srv/box', name: 'box', kind: EnvironmentKind.sandbox, image: 'studio:test' },
+    ];
+    for (const input of inputs) {
+      await assert.rejects(fx.workspaces.create(fx.store.principal, input), { code: 'daemon-offline' });
+      assert.deepEqual(fx.workspaces.list(fx.store.principal, { include_failed: true }), []);
+    }
+    assert.equal(fx.liveContainers.size, 0);
+    fx.fakeDaemons.set('edge', daemon);
+    for (const input of inputs) {
+      const ws = await fx.workspaces.create(fx.store.principal, input);
+      assert.equal(ws.connection.state, ChannelState.connected);
+    }
+  });
+});
+
 describe('Workspace reconcile healthy preservation, host filter & external container removal (B / F3)', () => {
   it('skips healthy connected environments, converges pending environments, respects host_id filter, and catches externally deleted sandboxes while daemon stays online', async () => {
     const fx = makeReconcileFixture();
