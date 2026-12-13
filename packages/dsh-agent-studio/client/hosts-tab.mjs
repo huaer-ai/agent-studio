@@ -132,10 +132,10 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       }
     };
 
-    // Only confirm a new reverse connection for the issued command, never an existing namesake.
-    const connected = mode === 'bash' && boot && cur.registration?.name === name && hosts.find(host =>
-      host.name === name && host.host_id !== cur.registration.previousId && host.transport === 'daemon' &&
-      host.daemon_online === true && hostAvailability(host) === 'ready');
+    // #137: another tab can issue a command with the same name. Never infer success from a new host ID alone.
+    const connected = mode === 'bash' && boot?.registration_id && cur.registration?.name === name && hosts.find(host =>
+      host.registration_id === boot.registration_id && host.name === name && host.host_id !== cur.registration.previousId &&
+      host.transport === 'daemon' && host.daemon_online === true && hostAvailability(host) === 'ready');
     if (connected) {
       const finish = () => { updateDraft(() => initialDraft); onClose(); };
       return h('div', { className: 'as-note as-actions', 'data-tone': 'ok', role: 'status', 'data-testid': 'register-connected' },

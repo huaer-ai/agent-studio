@@ -118,7 +118,7 @@ test('#119: a new online daemon with the issued name leads to that exact host, n
   const ui = makeHarness(createHostsTab, {
     t: TEXT.zh, data, intent: { register: true }, busy: null, openHere: id => opened.push(id),
     run: (_key, act) => act(), load: async () => {},
-  }, async () => ({ command: 'example', expires_at: new Date(Date.now() + 60000).toISOString() }));
+  }, async () => ({ registration_id: 'this-command', command: 'example', expires_at: new Date(Date.now() + 60000).toISOString() }));
   assert.ok(ui.get('register-host-required'));
   assert.equal(ui.get('host-name').required, true);
   assert.equal(ui.get('host-alias').required, false);
@@ -126,7 +126,7 @@ test('#119: a new online daemon with the issued name leads to that exact host, n
   assert.equal(ui.get('host-bootstrap-generate').disabled, false, 'native dsh needs no profile');
   ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
   assert.equal(ui.get('register-connected'), undefined);
-  const next = { ...host, host_id: 'second', name: 'target' };
+  const next = { ...host, host_id: 'second', name: 'target', registration_id: 'this-command' };
   ui.get('host-name').onChange('target'); ui.render();
   ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
   for (const changes of [{ name: 'other' }, { daemon_online: false }, { transport: 'ssh' }, { error_code: 'host-identity-changed' }]) {
@@ -138,6 +138,32 @@ test('#119: a new online daemon with the issued name leads to that exact host, n
   assert.equal(ui.get('bootstrap-command'), undefined);
   ui.get('register-open-directory').onClick();
   assert.deepEqual(opened, ['second']);
+});
+
+test('#137: only the page whose command registered this host may offer a direct handoff', async () => {
+  const opened = [];
+  const data = { loaded: true, hosts: [], workspaces: [], profiles: [], checks: {} };
+  const page = async registration_id => {
+    const ui = makeHarness(createHostsTab, {
+      t: TEXT.en, data, intent: { register: true }, busy: null, openHere: id => opened.push(id),
+      run: (_key, act) => act(), load: async () => {},
+    }, async () => ({ command: 'example', registration_id, expires_at: new Date(Date.now() + 60000).toISOString() }));
+    ui.get('host-name').onChange('lab'); ui.render();
+    ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
+    return ui;
+  };
+  const [a, b, legacy] = await Promise.all(['A', 'B', undefined].map(page));
+  const host = { host_id: 'from-B', name: 'lab', transport: 'daemon', daemon_online: true, state: 'ready', tags: [] };
+  const poll = (ui, registration_id) => ui.render({ data: { ...data, hosts: [{ ...host, registration_id }] } });
+  for (const [ui, receipt] of [[a, 'B'], [legacy, undefined], [b, undefined]]) {
+    poll(ui, receipt);
+    assert.equal(ui.get('register-connected'), undefined);
+    assert.equal(ui.get('register-open-directory'), undefined);
+    assert.ok(ui.get('bootstrap-command'));
+  }
+  poll(b, 'B'); assert.ok(b.get('register-open-directory'));
+  poll(b, 'C'); assert.equal(b.get('register-open-directory'), undefined, 're-registration supersedes the receipt');
+  assert.deepEqual(opened, []);
 });
 
 test('#119: optional profiles, explicit first session target, and no fallback after a poll', () => {
