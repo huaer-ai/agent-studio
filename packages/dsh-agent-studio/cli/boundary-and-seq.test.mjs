@@ -5,7 +5,37 @@ import { createRpcDispatcher } from './rpc-dispatch.mjs';
 import { execute } from './commands.mjs';
 import { createServer } from './mcp-server.mjs';
 import { UsageError } from './args.mjs';
-import { StudioError } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, StudioError } from '../store.mjs';
+
+test('#107: session target uses the live or persisted anchor, never an execution path or previous run', async () => {
+  const sessions = new Map([['a', { header: { cwd: '/anchors/one/src' } }], ['local', { header: { cwd: '/workspace' } }]]);
+  const ws = { kind: EnvironmentKind.sandbox, name: 'receipts', host_id: 'h1', state: EnvironmentState.ready,
+    remote_root: '/private/path', container_id: 'private-id', connection: { state: ChannelState.connected } };
+  const dispatch = createRpcDispatcher({
+    ctx: { sessions, workingDirectory: { get: () => '/workspace' } },
+    getSessionPersistence: () => ({ stat: async id => id === 'b' ? { header: { cwd: '/anchors/two' } } : undefined }),
+    router: { locate: cwd => cwd.startsWith('/anchors/') ? { anchor: cwd.split('/').slice(0, 3).join('/') } : undefined },
+    workspaces: { byAnchor: (owner, anchor) => owner !== 'owner' ? undefined : anchor === '/anchors/one' ? ws : { ...ws, name: 'other' } },
+    hosts: { get(owner, id) { assert.deepEqual([owner, id], ['owner', 'h1']); return { name: 'builder', alias: 'private' }; } },
+  });
+  const status = (session_id, extra, owner = 'owner') => dispatch('session.environment.status', { session_id, ...extra }, undefined, owner);
+  const view = { host: 'builder', kind: EnvironmentKind.sandbox, name: ws.name, connected: true, offline: false };
+  assert.deepEqual(await status('a'), view);
+  assert.deepEqual(await status('b'), { ...view, name: 'other' });
+  assert.equal(await status('local'), null);
+  assert.equal(await status('missing'), null);
+  await assert.rejects(status('a', { workspace_id: 'two' }), { code: 'unknown-field' });
+  await assert.rejects(status('a', { cwd: '/anchors/two' }), { code: 'unknown-field' });
+  assert.deepEqual(await status('a', {}, 'different-owner'), { removed: true });
+  ws.connection = { state: ChannelState.suspended, code: 'daemon-offline' };
+  assert.deepEqual(await status('a'), { ...view, connected: false, offline: true });
+  ws.connection = { state: ChannelState.suspended, code: 'host-identity-changed' };
+  assert.deepEqual(await status('a'), { ...view, connected: false });
+  ws.connection = { state: ChannelState.connected };
+  assert.deepEqual(await status('a'), view);
+  ws.tombstone = true;
+  assert.deepEqual(await status('a'), { removed: true });
+});
 
 test('#53: installOrchestratorTools blocks studio_* inside managed workspace/sandbox sessions and omits raw sandbox.create/remove', async () => {
   const registered = [];

@@ -1,5 +1,5 @@
 // Unified owner RPC method dispatcher shared by Web panel, CLI, MCP server, and Layer 2 studio_* orchestrator tools.
-import { EnvironmentKind, StudioError, fields, requireThat, text } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
 import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
@@ -230,6 +230,21 @@ export function createRpcDispatcher({
         return { ref, configured: method === 'credential.set', ...(host_sync.all_synced ? {} : { host_sync }) };
       }
 
+      case 'session.environment.status': {
+        // S5: resolve the trusted anchor, never /workspace, an old AgentRun, or
+        // a browser-provided path. locate() also sees suspended bindings.
+        fields(input, ['session_id'], ['session_id']);
+        const id = text(input.session_id, 'session_id');
+        const cwd = ctx.sessions.get(id)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), id);
+        const hit = cwd && router.locate(cwd);
+        if (!hit) return null;
+        const ws = workspaces.byAnchor(principal, hit.anchor);
+        if (!ws || ws.tombstone) return { removed: true };
+        const { name, kind, connection } = ws;
+        const connected = ws.state === EnvironmentState.ready && !ws.error_code && connection?.state === ChannelState.connected;
+        return { name, kind, host: hosts.get(principal, ws.host_id).name, connected,
+          offline: !connected && connection?.code === 'daemon-offline' };
+      }
       case 'editor.status':
         fields(input, ['session_id'], ['session_id']);
         return editorStatus(principal, text(input.session_id, 'session_id'));
