@@ -10,12 +10,26 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # Include both parents of the pull_request merge commit.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Check the PR merge result against its target branch
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # A missing base would silently skip diff checks. Never compare a clean tree to itself.
+          parent=$(git rev-parse --verify HEAD^1)
+          if [ "$parent" != "$BASE_SHA" ]; then
+            echo 'The checkout does not match this pull request base.' >&2
+            exit 1
+          fi
+          python3 .kernel-map/bin/check_alignment.py --root . --base "$parent"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: daemon/go.mod
