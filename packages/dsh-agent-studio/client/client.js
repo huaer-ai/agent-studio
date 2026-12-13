@@ -59,37 +59,75 @@ const parseTags=text=>text.split(`,`).map(tag=>tag.trim().toLowerCase()).filter(
 function Badge({state,label}) {
   return h(`span`,{className:`as-pill`,style:{border:`0`,padding:`0`},'data-state':state},h(`span`,{className:`as-dot`,'data-tone':TONE[state]}),label);
 }
-function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit,ariaLabel}) {
+function Button({label,onClick,disabled,testId,variant,small,pressed,title,submit,ariaLabel,buttonRef}) {
   const className=[`as-btn`,variant&&`as-btn-${variant}`,small&&`as-btn-small`].filter(Boolean).join(` `);
-  return h(`button`,{type:submit?`submit`:`button`,className,disabled,onClick,title,'aria-label':ariaLabel,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
+  return h(`button`,{ref:buttonRef,type:submit?`submit`:`button`,className,disabled,onClick,title,'aria-label':ariaLabel,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
 }
+// Launch buttons are unmounted while a form is open. Use the remounted button,
+// not the detached element, and never take focus on the initial panel load.
+function useFormOpener(adding) {
+  const button=useRef(null),previous=useRef(adding);
+  useEffect(()=>{
+    if(previous.current&&!adding) button.current?.focus();
+    previous.current=adding;
+  },[adding]);
+  return button;
+}
+const FieldContext=React.createContext(null);
 function Field({label,children,wide,help,invalid,asDiv}) {
-  return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,null,label),children,
-    help?h(`span`,{style:invalid?{color:`var(--as-danger)`}:undefined},help):null);
+  const id=React.useId();
+  const props={'aria-labelledby':id,'aria-describedby':help?`${id}-hint`:undefined,'aria-invalid':invalid||undefined};
+  // A directory has a nested input and a separate Browse button. Only the
+  // input inherits the field hints; native selects and textareas are direct.
+  const control=children.type===`select`||children.type===`textarea`?React.cloneElement(children,props):children;
+  return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,{id},label),
+    h(FieldContext.Provider,{value:props},control),
+    help?h(`span`,{id:`${id}-hint`,style:invalid?{color:`var(--as-danger)`}:undefined},help):null);
 }
 function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel,required}) {
-  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,required,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
+  const field=React.useContext(FieldContext);
+  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,required,...field,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
 }
 function Problem({t,error,testId,className}) {
   const friendly=t.errors[error.code]??t.explain[error.code];
+  const message=error.message||error.code||String(error);
+  const detail=error.code&&error.code!==message?`${error.code}: ${message}`:message;
   return h(`div`,{className,'data-tone':`bad`,role:`alert`,'data-testid':testId},
     friendly?h(`div`,null,friendly):null,
-    h(`div`,{className:friendly?`as-mono as-muted`:undefined,style:friendly?{marginTop:`2px`}:undefined},`${error.code?`${error.code}: `:``}${error.message}`));
+    h(`div`,{className:friendly?`as-mono as-muted`:undefined,style:friendly?{marginTop:`2px`}:undefined},detail));
 }
 function Menu({label,testId,items}) {
   const [open,setOpen]=useState(false);
-  const ref=useRef(null);
-  useEffect(()=>{
-    if(!open) return undefined;
+  const ref=useRef(null),trigger=useRef(null),startLast=useRef(false);
+  const id=React.useId();
+  const choices=()=>[...ref.current.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+  const close=()=>{setOpen(false);trigger.current?.focus();};
+  const show=last=>{startLast.current=last;setOpen(true);};
+  React.useLayoutEffect(()=>{
+    if(!open) return;
+    choices().at(startLast.current?-1:0)?.focus();
     const away=event=>{if(!ref.current?.contains(event.target)) setOpen(false);};
-    const escape=event=>{if(event.key===`Escape`) setOpen(false);};
-    document.addEventListener(`mousedown`,away);document.addEventListener(`keydown`,escape);
-    return ()=>{document.removeEventListener(`mousedown`,away);document.removeEventListener(`keydown`,escape);};
+    document.addEventListener(`pointerdown`,away);
+    return ()=>document.removeEventListener(`pointerdown`,away);
   },[open]);
-  return h(`div`,{className:`as-menu`,ref},
-    h(`button`,{type:`button`,className:`as-btn as-btn-ghost`,onClick:()=>setOpen(current=>!current),'aria-haspopup':`menu`,'aria-expanded':String(open),'aria-label':label,title:label,'data-testid':testId},`⋯`),
-    open?h(`div`,{className:`as-menu-list`,role:`menu`},...items.map(item=>h(`button`,{key:item.testId,type:`button`,role:`menuitem`,className:`as-menu-item${item.danger?` as-danger`:``}`,disabled:item.disabled,
-      'data-testid':item.testId,onClick:()=>{setOpen(false);item.onClick();}},item.label))):null);
+  const onKeyDown=event=>{
+    const key=event.key;
+    if(!open) {
+      if(key===`ArrowDown`||key===`ArrowUp`) {event.preventDefault();show(key===`ArrowUp`);}
+      return;
+    }
+    // Return to the trigger before the browser advances Tab/Shift+Tab.
+    if(key===`Tab`) {close();return;}
+    if(![`ArrowUp`,`ArrowDown`,`Home`,`End`,`Escape`].includes(key)) return;
+    event.preventDefault();event.stopPropagation();
+    if(key===`Escape`) {close();return;}
+    const list=choices(),index=list.indexOf(document.activeElement);
+    if(list.length) list[key===`Home`?0:key===`End`?list.length-1:(index+(key===`ArrowUp`?-1:1)+list.length)%list.length].focus();
+  };
+  return h(`div`,{className:`as-menu`,ref,onKeyDown},
+    h(`button`,{ref:trigger,type:`button`,className:`as-btn as-btn-ghost`,onClick:()=>open?close():show(false),'aria-haspopup':`menu`,'aria-expanded':String(open),'aria-controls':open?id:undefined,'aria-label':label,title:label,'data-testid':testId},`⋯`),
+    open?h(`div`,{id,className:`as-menu-list`,role:`menu`,'aria-label':label},...items.map(item=>h(`button`,{key:item.testId,type:`button`,role:`menuitem`,tabIndex:-1,className:`as-menu-item${item.danger?` as-danger`:``}`,disabled:item.disabled,
+      'data-testid':item.testId,onClick:()=>{close();item.onClick();}},item.label))):null);
 }
 const Icon=({d,size=14})=>h(`svg`,{width:size,height:size,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,strokeLinejoin:`round`,'aria-hidden':true,style:{flex:`none`}},h(`path`,{d}));
 const Empty=({text,children})=>h(`div`,{className:`as-empty`},h(`div`,null,text),children);
@@ -100,7 +138,7 @@ const remembered={
   set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
 };
 
-const deps={React,call,parseTags,Badge,Button,Field,TextInput,Problem,Menu,Icon,Empty,SectionHead};
+const deps={React,useFormOpener,call,parseTags,Badge,Button,Field,TextInput,Problem,Menu,Icon,Empty,SectionHead};
 let bundlePromise=null;
 function loadModules() {
   if(!bundlePromise) {
@@ -146,6 +184,7 @@ function Panel() {
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
   const tabRefs=useRef({});
+  const tabId=React.useId();
 
   useEffect(()=>{
     let active=true;
@@ -273,7 +312,9 @@ function Panel() {
       h(`div`,{className:`as-banner`,role:`alert`},
         h(`div`,{className:`as-grow`},String(modError.message??modError)),
         h(Button,{label:isZh()?`重试`:`Retry`,small:true,onClick:()=>setModAttempt(n=>n+1),testId:`panel-retry-load`}))));
-  if(!mods) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}));
+  if(!mods) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`,'aria-busy':true},
+    h(`link`,{rel:`stylesheet`,href:`/agent-studio-assets/styles.css`}),
+    h(`div`,{className:`as-wrap`,role:`status`},isZh()?`正在加载主机与工作区…`:`Loading hosts and workspaces…`));
 
   const t=mods.dictionary();
   const hostName=id=>data.hosts.find(host=>host.host_id===id)?.name;
@@ -296,16 +337,18 @@ function Panel() {
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
           attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
-      problem?h(`div`,{className:`as-banner`,role:`alert`},
+      problem?h(`div`,{className:`as-banner`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
-      h(`div`,{className:`as-tabs`,role:`tablist`,onKeyDown:onTabKeyDown},
-        ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
+      h(`div`,{className:`as-tabs`,role:`tablist`,'aria-label':t.title,onKeyDown:onTabKeyDown},
+        ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,id:`${tabId}-tab-${name}`,'aria-controls':`${tabId}-panel-${name}`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
           t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
-      tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,workspaceDraft,setWorkspaceDraft})
+      ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
+        hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
+        tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,workspaceDraft,setWorkspaceDraft})
         :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
         :tab===`runs`?h(mods.RunsTab,{...common,hostName})
-        :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})));
+        :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
 }
 
 function PanelIcon({size}) {

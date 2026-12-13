@@ -15,7 +15,7 @@ const humanKb = kb => {
   return `${kb} KB`;
 };
 
-export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, SectionHead }) {
+export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
@@ -238,18 +238,18 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
       !hostId ? null : h('div', { className: 'as-actions' }, h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, testId: 'workspace-open' })));
   }
 
-  function Steps({ t, data, go, openForm }) {
+  function Steps({ t, data, go, openForm, opener }) {
     const hostReady = data.hosts.some(host => hostAvailability(host) === 'ready');
     const current = !hostReady ? 1 : data.workspaces.length === 0 ? 2 : 3;
     const action = number => number !== current ? null
       : number === 1 ? (data.hosts.length === 0 ? h(Button, { label: t.registerHost, variant: 'primary', onClick: () => go('hosts', { register: true }), testId: 'steps-register' }) : h(Button, { label: t.goHosts, variant: 'primary', onClick: () => go('hosts'), testId: 'steps-hosts' }))
-      : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', onClick: openForm, testId: 'steps-open' }) : null;
+      : number === 2 ? h(Button, { label: t.openDirectory, variant: 'primary', buttonRef: opener, onClick: openForm, testId: 'steps-open' }) : null;
     return h('div', { className: 'as-card', 'data-testid': 'getting-started' },
       h('strong', null, t.gettingStarted),
       ...[[1, t.step1, t.step1Hint], [2, t.step2, t.step2Hint], [3, t.step3, t.step3Hint]].map(([number, title, hint]) =>
-        h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start', opacity: number > current ? 0.65 : 1 }, 'data-step': String(number), 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
+        h('div', { key: number, style: { display: 'flex', gap: '12px', alignItems: 'flex-start' }, 'aria-current': number === current ? 'step' : undefined, 'data-step': String(number), 'data-state': number < current ? 'done' : number === current ? 'current' : 'todo' },
           h('span', { className: 'as-step', 'aria-hidden': true }, number < current ? '✓' : String(number)),
-          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, title), h('span', { className: 'as-muted' }, hint), action(number)))));
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0, alignItems: 'flex-start' } }, h('strong', null, number < current ? t.stepComplete(title) : title), h('span', { className: 'as-muted' }, hint), action(number)))));
   }
 
   return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, workspaceDraft, setWorkspaceDraft }) {
@@ -271,9 +271,10 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
     const filterHosts = withWorkspaces.length > 1, filterText = data.workspaces.length > 8;
     const activeHostFilter = filterHosts && withWorkspaces.some(host => host.host_id === hostFilter) ? hostFilter : '';
     const shown = data.workspaces.filter(workspace => (!activeHostFilter || workspace.host_id === activeHostFilter) && (!needle || `${workspace.name} ${workspace.remote_root}`.toLowerCase().includes(needle)));
-    const open = h(Button, { label: t.openDirectory, variant: 'primary', onClick: () => setAdding(true), testId: 'add-workspace-open' });
+    const opener = useFormOpener?.(adding);
+    const open = h(Button, { buttonRef: opener, label: t.openDirectory, variant: 'primary', onClick: () => setAdding(true), testId: 'add-workspace-open' });
     const reconcileBtn = !empty ? h(Button, {
-      label: busy === 'reconcile' ? t.reconciling : t.reconcile, small: true, disabled: busy === 'reconcile', testId: 'workspace-reconcile',
+      label: busy === 'reconcile' ? t.reconciling : t.reconcile, small: true, disabled: busy === 'reconcile', testId: 'workspace-reconcile', title: t.reconcileHint,
       onClick: () => run('reconcile', async () => { await call('workspace.reconcile', activeHostFilter ? { host_id: activeHostFilter } : {}); await load(); }),
     }) : null;
     const openedWs = opened && data.workspaces.find(w => w.workspace_id === opened);
@@ -291,7 +292,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
           testId: 'opened-open-session',
         }) : null,
         h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setOpened(null), testId: 'opened-dismiss' })) : null,
-      !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint) : null,
+      !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,
       adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
         run, busy, onDone: load, onClose: closeForm, onOpened: setOpened, go }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
@@ -299,7 +300,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
         filterText ? h('div', { style: { flex: '1 1 200px' } }, h(TextInput, { value: query, onChange: setQuery, testId: 'workspace-search', ariaLabel: t.searchWorkspaces, placeholder: t.searchWorkspaces })) : null) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
-        : empty ? (adding ? null : h(Steps, { t, data, go, openForm: () => setAdding(true) }))
+        : empty ? (adding ? null : h(Steps, { t, data, go, opener, openForm: () => setAdding(true) }))
         : shown.length === 0 ? h('div', { className: 'as-muted' }, t.noMatches)
         : shown.map(workspace => h(WorkspaceRow, { key: workspace.workspace_id, t, workspace, hostName: hostName(workspace.host_id), run, busy, onDone: load, openSession })));
   };

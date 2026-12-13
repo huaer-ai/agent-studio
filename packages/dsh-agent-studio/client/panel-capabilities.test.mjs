@@ -128,6 +128,78 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   assert.deepEqual(pageErrors, []);
 });
 
+test('#123/#124: keyboard users can navigate the panel, recover focus and hear actionable errors', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
+  const ui = id => page.getByTestId(id);
+  const host = {host_id:'edge', name:'lab', tags:[], state:'ready', docker_ready:true, persistence_mode:'nohup'};
+  const ws = {name:'test', workspace_id:'w', host_id:'edge', state:'ready', remote_root:'/project', connection:{state:'connected'}};
+  await page.route('**/agent-studio-rpc/host.list', route => ok(route, [host]));
+  await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, [ws]));
+  const moduleGate = Promise.withResolvers();
+  await page.route('**/agent-studio-assets/profiles-tab.mjs', async route => {
+    await moduleGate.promise;
+    await route.continue();
+  });
+  const code = 'invalid-environment-root';
+  await page.route('**/agent-studio-rpc/workspace.reconcile', route => route.fulfill({json:{result:{ok:false, error:{code, message:code}}}}));
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue', exact:true}).click();
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  const focused = async id => assert.equal(await ui(id).evaluate(el => el === document.activeElement), true, id);
+  const panel = ui('agent-studio-panel');
+  try {
+    await panel.getByRole('status').filter({hasText:'Loading hosts'}).waitFor({timeout:5000});
+    assert.equal(await panel.getAttribute('aria-busy'), 'true');
+  } finally { moduleGate.resolve(); }
+  await ui('workspace-menu').waitFor();
+  assert.equal(await panel.getAttribute('aria-busy'), null);
+  assert.equal(await panel.getByRole('tabpanel').count(), 1);
+  for (const tab of await panel.getByRole('tab').all()) {
+    assert.ok(await tab.evaluate(el => document.getElementById(el.getAttribute('aria-controls'))?.getAttribute('aria-labelledby') === el.id));
+  }
+  await ui('tab-workspaces').press('ArrowRight');
+  await focused('tab-hosts');
+  assert.equal(await panel.getByRole('tabpanel').getByTestId('host').count(), 1);
+  await ui('tab-hosts').press('Home');
+  await focused('tab-workspaces');
+  await ui('workspace-menu').press('Enter');
+  await ui('workspace-reconnect').waitFor();
+  await focused('workspace-reconnect');
+  for (const [key, target] of [['ArrowUp','workspace-remove'],['ArrowDown','workspace-reconnect'],['End','workspace-remove'],['Home','workspace-reconnect'],['Escape','workspace-menu']]) {
+    await page.keyboard.press(key);
+    await focused(target);
+  }
+  await page.keyboard.press('ArrowUp');
+  await focused('workspace-remove');
+  await page.keyboard.press('Tab');
+  assert.equal(await panel.getByRole('menu').count(), 0);
+  await ui('workspace-reconcile').click();
+  await ui('error').waitFor();
+  const error = await ui('error').textContent();
+  assert.equal(error.split(code).length, 2);
+  assert.match(error, /absolute path/i);
+  for (const [tab, form] of [['workspaces','add-workspace'], ['hosts','register-host'], ['profiles','new-profile']]) {
+    await ui(`tab-${tab}`).click();
+    await ui(`${form}-open`).press('Enter');
+    await ui(`${form}-close`).waitFor();
+    if (tab === 'hosts') {
+      await ui('host-name').fill('Invalid Name');
+      assert.equal(await ui('host-name').getAttribute('aria-invalid'), 'true');
+      assert.match(await ui('host-name').evaluate(el => document.getElementById(el.getAttribute('aria-describedby')).textContent), /lower-case/i);
+      await ui('host-name').fill('correct');
+      assert.notEqual(await ui('host-name').getAttribute('aria-invalid'), 'true');
+    }
+    if (tab === 'profiles') {
+      await ui('new-profile-content').fill('{');
+      assert.equal(await ui('new-profile-content').getAttribute('aria-invalid'), 'true');
+      assert.equal(await ui('new-profile-content').evaluate(el => document.getElementById(el.getAttribute('aria-describedby')).textContent), await ui('new-profile-json-error').textContent());
+    }
+    await ui(`${form}-close`).press('Enter');
+    await focused(`${form}-open`);
+  }
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#121: destructive confirmations identify the exact target and credential scope before dispatch', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t, 'zh-CN');
   const ref = 'AGENT_STUDIO_TEST_KEY';
