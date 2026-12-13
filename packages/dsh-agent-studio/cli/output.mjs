@@ -40,7 +40,7 @@ export function formatResult(argv, value, format) {
       return table(['NAME', 'HOSTS', 'UPDATED', 'PROFILE ID'], value.map(p => [p.name, p.hosts?.length, p.updated_at, p.profile_id]));
     case 'agent list':
       return table(['BACKEND', 'MODEL', 'STATE', 'APPROVAL', 'WORKSPACE ID', 'RUN ID'], value.runs.map(r => [
-        r.backend, r.model, r.state, r.pending_approval_id, r.environment_id, r.run_id,
+        r.backend, r.model, status(r.state, r.start_uncertain && 'start-uncertain'), r.pending_approval_id, r.environment_id, r.run_id,
       ]));
     default: return json();
   }

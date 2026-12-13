@@ -64,6 +64,20 @@ test('#122: output flags honor TTY defaults and the option terminator; detail, s
   assert.deepEqual(JSON.parse(formatResult(['profile', 'list'], [data], 'json')), [data]);
 });
 
+test('#140: agent list distinguishes unconfirmed starts in terminal output without changing JSON', () => {
+  const argv = ['agent', 'list', '--env', 'lab:/srv/app'];
+  const run = { backend: 'codex', model: 'test', environment_id: 'w1', state: 'running', run_id: 'r1' };
+  const value = { runs: [{ ...run, start_uncertain: true, error: 'daemon-timeout' }, { ...run, run_id: 'r2' }] };
+  const json = JSON.stringify(value, null, 2);
+  const table = formatResult(argv, value, extractGlobals(argv, { isTTY: true }).format);
+  const [, uncertain, confirmed] = table.split('\n');
+  assert.match(uncertain, /running \(start-uncertain\).*r1$/);
+  assert.match(confirmed, /running\s+-\s+w1\s+r2$/);
+  assert.equal(formatResult(argv, value, extractGlobals(argv).format), json);
+  assert.equal(formatResult(argv, value, extractGlobals([...argv, '--json'], { isTTY: true }).format), json);
+  assert.doesNotMatch(formatResult(argv, { runs: [run] }, 'table'), /uncertain/);
+});
+
 test('#117/#122: actual CLI with an isolated fake owner RPC preserves JSON, binary, MCP and stderr boundaries', async t => {
   const home = temporaryHome(t), root = join(home, '.agent-studio', 'state');
   const calls = [];
