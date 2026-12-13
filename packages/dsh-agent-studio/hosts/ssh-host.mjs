@@ -64,8 +64,17 @@ export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
             `ssh ${alias}: ${last || error.message}`);
           failure.exitCode=error.code;reject(failure);return;
         }
+        if(inputError || !child.stdin.writableFinished) {
+          const failure=new StudioError('ssh-script-failed',`ssh ${alias}: script input was not delivered`);
+          failure.cause=inputError;
+          reject(failure);return;
+        }
         resolve({stdout:String(stdout),stderr:String(stderr)});
       });
+    // SSH can exit before consuming stdin. Its Socket emits a separate error
+    // (#100); keep the exit status and stderr above authoritative on failure.
+    let inputError;
+    child.stdin.on('error',error=>{inputError=error;});
     child.stdin.end(script);
   });
 }
