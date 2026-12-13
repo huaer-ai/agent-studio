@@ -143,10 +143,13 @@ export class WorkspaceProvider {
     return this.connecting.get(workspace_id);
   }
 
-  #markContainerDestroyed(row, currentGen) {
-    const baseGen = currentGen ?? row.generation ?? 1;
-    const nextGen = baseGen + 1;
-    const upd = this.store.db.prepare('UPDATE workspaces SET generation=?,error_code=?,updated_at=? WHERE workspace_id=? AND generation=?').run(nextGen, 'container-destroyed-externally', now(), row.workspace_id, baseGen);
+  #markContainerDestroyed(row) {
+    // Commit only the inspected generation and container, never a concurrent
+    // removal or a second observation of the same destruction (I4 / #110).
+    const nextGen = row.generation + 1;
+    const upd = this.store.db.prepare(`UPDATE workspaces SET generation=?,error_code=?,updated_at=?
+      WHERE workspace_id=? AND generation=? AND container_id=? AND state=? AND tombstone=0 AND error_code IS NOT ?`)
+      .run(nextGen, 'container-destroyed-externally', now(), row.workspace_id, row.generation, row.container_id, row.state, 'container-destroyed-externally');
     if (upd.changes === 1) this.store.audit(row.principal_id, 'workspace.container_destroyed', row.workspace_id, 'suspended', { container_id: row.container_id, generation: nextGen });
     return upd.changes === 1;
   }
@@ -158,6 +161,9 @@ export class WorkspaceProvider {
     this.router.suspendWorkspace(row.anchor_path, 'environment-connecting');
     let environment;
     try {
+      // The channel map is empty after a restart. Never probe or rebind a
+      // known-deleted sandbox, even on an explicit reconnect (E6).
+      requireThat(row.error_code !== 'container-destroyed-externally', 'container-destroyed-externally', 'sandbox was deleted; remove the workspace and open a new sandbox');
       const daemonClient = await ensureSandboxRunning({
         daemons: this.daemons,
         row,
@@ -330,8 +336,7 @@ export class WorkspaceProvider {
               this.setConnection(id, ChannelState.suspended, check.code);
               await this.close(id, { preserveProcesses: true }); this.schedule(id);
             } else if (check.ok && check.info?.exists === false && stillLive) {
-              const fresh = this.store.db.prepare('SELECT state,generation,tombstone,container_id FROM workspaces WHERE workspace_id=?').get(id);
-              if (fresh?.state === EnvironmentState.ready && fresh.tombstone === 0 && fresh.container_id === row.container_id && fresh.generation === row.generation && this.#markContainerDestroyed(row, fresh.generation)) {
+              if (this.#markContainerDestroyed(row)) {
                 this.router.suspendWorkspace(row.anchor_path, 'container-destroyed-externally'); this.#notifySuspend(row.anchor_path, 'container-destroyed-externally');
                 this.setConnection(id, ChannelState.suspended, 'container-destroyed-externally');
                 await this.close(id); reconciled += 1;

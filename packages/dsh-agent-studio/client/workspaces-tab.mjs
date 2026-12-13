@@ -19,8 +19,9 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession }) {
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
-    const state = isEnvReady ? (workspace.connection?.state ?? 'disconnected') : envState;
-    const code = isEnvReady ? workspace.connection?.code : workspace.error_code;
+    const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
+    const destroyed = code === 'container-destroyed-externally';
+    const state = !isEnvReady ? envState : destroyed ? 'suspended' : (workspace.connection?.state ?? 'disconnected');
     const connected = isEnvReady && state === 'connected';
     const key = name => `${name}:${workspace.workspace_id}`;
     const hint = t.hint[code] ?? (state === 'suspended' ? t.hint.suspended : null);
@@ -51,7 +52,7 @@ export function createWorkspacesTab({ React, call, Badge, Button, Field, TextInp
             onClick: () => run(key('open-session'), () => openSession(workspace)),
             testId: 'workspace-open-session',
           }) : null,
-          isEnvReady && !connected ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
+          isEnvReady && !connected && !destroyed ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: connected ? [reconnect, remove] : [remove] }))),
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,

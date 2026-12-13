@@ -145,6 +145,25 @@ test('#61: RunRow decouples log tailing from global run(), renders structured ap
   assert.ok(ui.get('run-start-uncertain'), 'start_uncertain warning rendered');
 });
 
+test('#110: a stopped sandbox offers restart; a destroyed sandbox keeps only removal and no session entry', async () => {
+  const ws = { workspace_id: 'receipt', dsh_workspace_id: 'd1', name: 'receipt', host_id: 'h1', kind: 'sandbox', remote_root: '/srv/receipt' };
+  const data = row => ({ loaded: true, hosts: [{ host_id: 'h1', name: 'east' }], workspaces: [{ ...ws, ...row }] });
+  const ui = makeHarness(createWorkspacesTab, {
+    t: TEXT.en, data: data({ connection: { state: 'suspended', code: 'container-stopped' } }),
+    hostName: id => id, load: async () => {}, run: (_key, act) => act(), busy: null, openSession() {},
+  });
+  await ui.get('workspace-reconnect').onClick();
+  assert.deepEqual(ui.calls, [['workspace.reconnect', { workspace_id: ws.workspace_id }]]);
+  const code = 'container-destroyed-externally';
+  for (const row of [{ connection: { state: 'suspended', code } }, { error_code: code }]) {
+    ui.render({ data: data(row) });
+    assert.equal(ui.get('workspace-reconnect'), undefined);
+    assert.equal(ui.get('workspace-open-session').disabled, true);
+    assert.deepEqual(ui.get('workspace-menu').items.map(item => item.testId), ['workspace-remove']);
+    assert.ok(ui.get('workspace-note'));
+  }
+});
+
 test('#47 & #29 & #63: WorkspaceRow offers distinguishable direct Open session buttons; AddWorkspace clears browsed root on host generation change & warns on Rootful Docker', () => {
   const opened = [];
   const wsA = { workspace_id: 'w1', host_id: 'h1', name: 'billing', kind: 'host', remote_root: '/srv/west/billing', state: 'ready', dsh_workspace_id: 'dsh-1', connection: { state: 'connected' } };
