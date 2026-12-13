@@ -24,6 +24,8 @@ import {
   isReverseWs,
   mergeDaemonTools,
   normalizeTags,
+  markIdentityMismatch,
+  clearIdentityMismatch,
 } from './host-view.mjs';
 
 export { HOST_NAME, HOST_TAG, isReverseWs };
@@ -417,9 +419,12 @@ export class HostProvider {
       if (row.identity !== null) {
         const live = await this.identityImpl(row.alias);
         if (live !== row.identity) {
-          this.store.audit(principal, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: String(live).slice(0, 12) });
+          this.store.audit(principal, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: String(live).slice(0, 12), transport: 'ssh' });
+          const generation = markIdentityMismatch(this.store, host_id); // #84: same handling as the daemon path
+          if (generation !== null) await this.finalizeIdentityChange(host_id, generation);
           throw new StudioError('host-identity-changed', `the machine behind ${row.alias} is not the one that was registered; refresh the host to accept it`);
         }
+        clearIdentityMismatch(this.store, host_id);
       }
       const opened = await this.openImpl({
         alias: row.alias,
