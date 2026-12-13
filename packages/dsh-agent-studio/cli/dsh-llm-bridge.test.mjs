@@ -13,8 +13,9 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
       { seq: 1, kind: 'assistant_delta', data: { text: 'Inspecting repository...' } },
       { seq: 2, kind: 'tool_call', data: { id: 'tc-42', name: 'bash', input: { command: 'rm -rf /tmp/demo && echo ok' } } },
       { seq: 3, kind: 'tool_result', data: { tool_use_id: 'tc-42', content: [{ type: 'text', text: 'ok' }] } },
-      { seq: 4, kind: 'assistant_delta', data: { text: 'Done.' } },
-      { seq: 5, kind: 'exited', data: { state: RunState.completed, exit_code: 0 } },
+      { seq: 4, kind: 'assistant_delta', data: { text: 'Do' } },
+      { seq: 5, kind: 'assistant_delta', data: { text: 'ne.' } },
+      { seq: 6, kind: 'exited', data: { state: RunState.completed, exit_code: 0 } },
     ];
 
     const coordinator = {
@@ -64,6 +65,10 @@ describe('DshLlmBridgeAdapter remote tool call observation', () => {
     const rendered = textParts.join('');
     assert.match(rendered, /\[remote tool call: bash \(tc-42\) \(running\)\]/);
     assert.match(rendered, /\[remote tool result: bash \(tc-42\) \(ok\)\]/);
+    assert.deepEqual(rendered.split('\n\n'), [
+      'Inspecting repository...', '[remote tool call: bash (tc-42) (running)]',
+      '[remote tool result: bash (tc-42) (ok)]', 'Done.',
+    ], '#99: keep tool observations outside the assistant paragraphs without splitting tokens');
     assert.ok(!rendered.includes('rm -rf /tmp/demo'), '#24: raw tool input command must never leak into central observation text');
     assert.equal(chunks.at(-1)?.type, 'finish');
     assert.equal(chunks.at(-1)?.reason?.kind, 'stop');
