@@ -1,7 +1,7 @@
 import { posix } from 'node:path';
 import { StudioError } from '../store.mjs';
 
-// SDK 0.2.2-rc.5 Linux plans. Match the entire wrapper AND payload so a
+// SDK 0.3.0-rc.1 Linux plans. Match the entire wrapper AND payload so a
 // changed runner dialect or an unexpected host write grant fails closed.
 const BWRAP = [
   'bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc',

@@ -2,7 +2,7 @@
 import { EnvironmentKind, StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
-import { createHostProfileSyncer, emptyHostSyncReport } from './plugin-helpers.mjs';
+import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
 import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 
@@ -46,7 +46,7 @@ export function createRpcDispatcher({
       ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === refRun.environment_id);
     } else if (ctx?.sessions && router) {
       const live = ctx.sessions.get(session_id);
-      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : (await getSessionPersistence?.()?.stat?.(session_id))?.cwd;
+      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : await storedSessionCwd(getSessionPersistence?.(), session_id);
       const hit = cwd ? router.locate(cwd) : undefined;
       if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
     }

@@ -271,9 +271,10 @@ function respondError(res, err) {
 }
 
 export function installBootstrapRoutes({ webServer, bootstrap }) {
+  // Machine requests cannot carry a browser session. Each handler verifies its own bootstrap token.
   const disposers = [];
   disposers.push(webServer.register({
-    kind: 'exact', path: '/agent-studio/bootstrap.sh',
+    kind: 'exact', auth: 'anonymous', path: '/agent-studio/bootstrap.sh',
     handler: (req, res) => {
       if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {
@@ -285,7 +286,7 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
   }));
   for (const [arch, file] of Object.entries(BIN_BY_ARCH)) {
     disposers.push(webServer.register({
-      kind: 'exact', path: `/agent-studio/bin/${file}`,
+      kind: 'exact', auth: 'anonymous', path: `/agent-studio/bin/${file}`,
       handler: (req, res) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') { res.statusCode = 405; res.end('method not allowed'); return; }
         try {
@@ -301,7 +302,7 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
     }));
   }
   disposers.push(webServer.register({
-    kind: 'exact', path: '/agent-studio/register-callback',
+    kind: 'exact', auth: 'anonymous', path: '/agent-studio/register-callback',
     handler: async (req, res) => {
       if (req.method !== 'POST') { res.statusCode = 405; res.end('method not allowed'); return; }
       try {

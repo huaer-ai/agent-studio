@@ -28,7 +28,7 @@ import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mj
 import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
-import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc } from './cli/plugin-helpers.mjs';
+import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -168,7 +168,7 @@ export async function apply(ctx, config = {}) {
     resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles }),
   });
 
-  const routing = routeWorkspaceFiles(ctx.workspaceFiles, router);
+  const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
   const acts = createActs({ router, initiator: () => ctx.agents.currentInitiator() });
   const centralRoots = [resolveDshHome(config.dshHome), resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
@@ -222,7 +222,7 @@ export async function apply(ctx, config = {}) {
         const live = ctx.sessions.get(sessionId);
         let cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
         if (!cwd && sessionPersistence?.stat) {
-          try { cwd = (await sessionPersistence.stat(sessionId))?.cwd; }
+          try { cwd = await storedSessionCwd(sessionPersistence, sessionId); }
           catch (err) { ctx.logger?.debug?.('agent-studio: cold session stat unavailable for %s: %s', sessionId, err?.message ?? String(err)); }
         }
         const hit = cwd ? router.locate(cwd) : undefined;
@@ -261,12 +261,8 @@ export async function apply(ctx, config = {}) {
       const verdict = conn.admit(req);
       if (verdict === null || typeof verdict !== 'object') return { rejection: 403 };
       if ('rejection' in verdict) return verdict;
-      if (verdict.peer !== undefined && verdict.peer?.principal?.kind !== 'owner') return { rejection: 403 };
+      if (verdict.peer?.principal?.kind !== 'owner') return { rejection: 403 };
       return verdict;
-    }
-    if (typeof conn.requestRejection === 'function') {
-      const rejection = conn.requestRejection(req);
-      return rejection === undefined ? { ok: true } : { rejection };
     }
     return { rejection: 403 };
   };
@@ -355,7 +351,7 @@ export async function apply(ctx, config = {}) {
   void ctx.loader.await().then(() => {
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
-    writeFileSync(loginFile, `${ctx.connection.authenticatedUrl(`${origin}/`)}\n`, { mode: 0o600 });
+    writeFileSync(loginFile, `${studioLoginUrl(ctx, origin)}\n`, { mode: 0o600 });
     chmodSync(loginFile, 0o600);
     const readyTemp = join(root, 'ready.json.tmp');
     writeFileSync(readyTemp, JSON.stringify({ pid: process.pid, origin, login_file: loginFile, root, shims }, null, 2), { mode: 0o600 });
