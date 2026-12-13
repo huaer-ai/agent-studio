@@ -128,6 +128,55 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   assert.deepEqual(pageErrors, []);
 });
 
+test('#121: destructive confirmations identify the exact target and credential scope before dispatch', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t, 'zh-CN');
+  const ref = 'AGENT_STUDIO_TEST_KEY';
+  const hosts = ['edge', 'other'].map(name => ({name, host_id:name, tags:[], state:'ready', daemon_online:false, profile_id:`p-${name}`}));
+  const profiles = hosts.map(host => ({name:`team-${host.name}`, profile_id:host.profile_id, hosts:[host.host_id]}));
+  const ws = {name:'app', workspace_id:'w-1', host_id:'edge', remote_root:'/srv/项目/app', state:'ready'};
+  const calls = [], prompts = [];
+  let accept = false;
+  page.on('dialog', async dialog => {
+    prompts.push(dialog.message());
+    if (accept) await dialog.accept(); else await dialog.dismiss();
+  });
+  for (const [method, result] of Object.entries({
+    'host.list':hosts, 'workspace.list':[ws], 'profile.list':profiles,
+    'profile.check':{credentials:[{ref, configured:true}]},
+  })) await page.route(`**/agent-studio-rpc/${method}`, route => ok(route, result));
+  await page.route(/\/agent-studio-rpc\/(credential\.unset|(?:host|workspace|profile)\.remove)$/, route => {
+    const {method, payload} = route.request().postDataJSON();
+    calls.push({method, payload});
+    return ok(route, {});
+  });
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'继续', exact:true}).click();
+  await page.getByRole('button', {name:'主机', exact:true}).click();
+  const ui = id => page.getByTestId(id).first();
+  const dismiss = async (menu, action, expected) => {
+    if (menu) await ui(menu).click();
+    await ui(action).click();
+    assert.equal(prompts.length, 1, action);
+    const message = prompts.pop();
+    for (const value of expected) assert.ok(message.includes(value), `${action}: ${message}`);
+    assert.ok(!message.includes('unsaved-input'));
+    assert.deepEqual(calls, []);
+  };
+  await dismiss('workspace-menu', 'workspace-remove', ['app', 'edge:/srv/项目/app', '文件']);
+  await ui('tab-hosts').click();
+  await dismiss('host-menu', 'host-remove', ['edge']);
+  await dismiss('host-menu', 'host-retire-offline', ['edge', '1 个工作区']);
+  await ui('tab-profiles').click();
+  await dismiss('profile-menu', 'profile-remove', ['team-edge']);
+  await ui('credential-input').fill('unsaved-input');
+  await dismiss(null, 'credential-remove', ['team-edge', ref, '2 台主机', '所有']);
+  assert.equal(await ui('credential-input').inputValue(), 'unsaved-input');
+  accept = true;
+  await Promise.all([page.waitForResponse('**/agent-studio-rpc/credential.unset'), ui('credential-remove').click()]);
+  assert.deepEqual(calls, [{method:'credential.unset', payload:{ref}}]);
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#113: a wrapped sandbox menu stays inside the panel on resize', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t, 'zh-CN');
   const host = {host_id:'edge', name:'coding-fixture', tags:[], state:'ready', docker_ready:true};

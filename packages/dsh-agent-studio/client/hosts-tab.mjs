@@ -198,13 +198,13 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
       h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name))));
     const menuItems = [{
       label: t.remove, danger: true, testId: 'host-remove', disabled: busy === key('remove'),
-      onClick: () => { if (globalThis.confirm(t.confirmRemoveHost)) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
+      onClick: () => { if (globalThis.confirm(t.confirmRemoveHost(host.name))) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
     }];
     // B4: only offer offline retirement when the host daemon is genuinely offline (never for an online host with e.g. host-profile-sync-failed).
     if (mine > 0 && host.daemon_online === false && t.retireOfflineHost) {
       menuItems.push({
         label: t.retireOfflineHost, danger: true, testId: 'host-retire-offline', disabled: busy === key('retire'),
-        onClick: () => { if (globalThis.confirm(t.confirmRetireOfflineHost)) run(key('retire'), async () => { await call('host.remove', { host_id: host.host_id, retire_offline_host: true }); await onDone(); }); },
+        onClick: () => { if (globalThis.confirm(t.confirmRetireOfflineHost(host.name, mine))) run(key('retire'), async () => { await call('host.remove', { host_id: host.host_id, retire_offline_host: true }); await onDone(); }); },
       });
     }
     return h('div', { className: 'as-card', 'data-tone': failed ? 'bad' : undefined, 'data-testid': 'host', 'data-host': host.name },
