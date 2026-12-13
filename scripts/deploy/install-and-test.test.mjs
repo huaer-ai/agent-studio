@@ -96,6 +96,23 @@ for (const custom of [false, true]) {
   });
 }
 
+test('headless Documents is opt-in, absolute, and does not replace the Studio state root', t => {
+  const { home, dir, install, env } = fixture(t);
+  const patch = join(dir, 'cordis.patch.yml');
+  const plain = install();
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.equal(json(patch).some(row => row.id === 'workspace-controller'), false);
+  env.AGENT_STUDIO_DOCUMENTS_DIR = 'relative';
+  assert.match(install().stderr, /AGENT_STUDIO_DOCUMENTS_DIR must be absolute/);
+  assert.equal(json(patch).some(row => row.id === 'workspace-controller'), false);
+  const documentsDirectory = join(home, '本地 Documents');
+  env.AGENT_STUDIO_DOCUMENTS_DIR = documentsDirectory;
+  assert.equal(install().status, 0);
+  assert.equal(existsSync(documentsDirectory), false, 'installer itself does not create a central workspace');
+  assert.deepEqual(json(patch)[1], { id: 'workspace-controller', config: { documentsDirectory } });
+  assert.equal(json(patch).at(-1).insert[0].config.root, join(home, '.agent-studio/state'));
+});
+
 test('a symlinked dependency cache is rejected before building or installing', t => {
   const { env, install } = fixture(t, { shared: true });
   const result = install();

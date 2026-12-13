@@ -16,6 +16,7 @@ bash scripts/deploy/install-and-test.sh --install-only
 
 - 保留这个仓库及其 `.deps/` 和 `daemon/dist/`；不要与别的版本共用依赖目录，也不要把安装目录移走。使用默认安装时不要设置 `AGENT_STUDIO_SDK`。若显式指定，必须是与本次锁文件同版、带独立依赖树的 SDK 包目录。
 - 默认 Web Profile 是 `~/.dsh/profiles/agent-studio/`。已有自管同名 Profile 时，另选名称，如 `DSH_PROFILE_NAME=studio-lab bash scripts/deploy/install-and-test.sh --install-only`。使用自定义 `DSH_HOME` 时请给绝对路径。以上情形都要用安装输出的实际命令，不要照抄下面的默认路径。
+- 无桌面 Linux 第一次打开时，若提示“无法创建默认工作区”，这是 dsh 的**中央机本地目录**提示，不代表主机接入失败。可在页面手动选目录；需要首次启动自动创建本地工作区时，可在安装命令前显式设置 `AGENT_STUDIO_DOCUMENTS_DIR="$HOME/Documents"`（绝对路径）。不要把这里设为执行主机上的项目路径。
 - 重装会替换安装器管理的插件副本和 Profile 配置。升级前先停服务并[备份](12-upgrade-and-rollback.md)。各 Profile 默认共用同一用户的 `~/.agent-studio/state`，不要同时启动多个实例读写它。
 
 ## 2. 启动并打开面板

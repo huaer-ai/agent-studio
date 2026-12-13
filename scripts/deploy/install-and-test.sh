@@ -209,7 +209,14 @@ if (existsSync(join(sidebar, 'lib/index.js'))) {
   checkScope(join(repo, '.deps/sidebar/node_modules'), ['dsh-client-ui-slots']);
   insert.push({ id: 'better-sidebar', name: join(sidebar, 'lib/index.js'), config: {} });
 }
-const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }, { insert }];
+const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
+// #105: opt in explicitly. Never infer a central project from a remote path.
+const documentsDirectory = process.env.AGENT_STUDIO_DOCUMENTS_DIR;
+if (documentsDirectory) {
+  if (!isAbsolute(documentsDirectory)) throw new Error('AGENT_STUDIO_DOCUMENTS_DIR must be absolute');
+  overlay.push({ id: 'workspace-controller', config: { documentsDirectory } });
+}
+overlay.push({ insert });
 
 if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)) throw new Error('Invalid DSH_PROFILE_NAME');
 if (!isAbsolute(dshHome)) throw new Error('DSH_HOME must be absolute');
@@ -258,6 +265,12 @@ writeFileSync(pkg, JSON.stringify(profile, null, 2) + '\n');
 writeFileSync(patch, JSON.stringify(overlay, null, 2) + '\n');
 console.log(`Installed dsh profile: ${dir}\nLinked SDK: ${sdk} (${version})`);
 NODE
+  if [ -z "${AGENT_STUDIO_DOCUMENTS_DIR:-}" ]; then
+    documents=$(xdg-user-dir DOCUMENTS 2>/dev/null || true)
+    if [[ "$documents" != /* || "$documents" == "$HOME" ]]; then
+      echo 'No XDG Documents folder: dsh may warn on first launch. Choose a folder in the UI or set AGENT_STUDIO_DOCUMENTS_DIR to an absolute local path when installing.' >&2
+    fi
+  fi
   printf 'Launch command: DSH_HOME=%q node %q --profile %q --host 127.0.0.1 --port 3081 --no-open\n' \
     "$DSH_HOME" "$AGENT_STUDIO_SDK/lib/bin.js" "$DSH_PROFILE_NAME"
   printf 'CLI (another Bash terminal, after startup):\n  export PATH=%q:"$PATH"\n  export AGENT_STUDIO_ROOT=%q\n  agent-studio status\n' \
