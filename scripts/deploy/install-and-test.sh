@@ -29,7 +29,7 @@ Modes:
 
 Options:
   --remote-dir DIR            Target directory on remote host (default: $HOME/agent-studio)
-  --install-dsh-profile       Install zero-fork pure dsh profile (dsh --profile agent-studio)
+  --install-dsh-profile       Install the profile and print the pinned SDK launch command
   --ssh-alias ALIAS           Run scripts/real-host-check.mjs against this OpenSSH alias
   --image IMAGE               Docker sandbox image tag to build/verify (default: agent-studio-sandbox:local)
   --skip-docker               Skip Docker sandbox image build and real --network none container checks
@@ -135,82 +135,21 @@ echo "  Installed: ${HOME}/.agent-studio/daemon/agent-studio-daemon (sha256=${IN
 echo "== [3/6] Verify lockfile integrity and install pinned dsh SDK, SSH packages, backend plugins & dsh-better-sidebar"
 bash scripts/ci/setup-deps.sh --verify-only
 bash scripts/ci/setup-deps.sh
-export AGENT_STUDIO_SDK="${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}"
+AGENT_STUDIO_SDK="$(realpath -- "${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}")"
+export AGENT_STUDIO_SDK
 
 if [ "$INSTALL_DSH_PROFILE" -eq 1 ]; then
   echo "== [3b] Installing pure zero-fork dsh profile '${DSH_PROFILE_NAME}' (N4)"
-  DSH_HOME_DIR="${DSH_HOME:-${HOME}/.dsh}"
-  PROF_DIR="${DSH_HOME_DIR}/profiles/${DSH_PROFILE_NAME}"
-  mkdir -p "${PROF_DIR}/node_modules"
-  cat > "${PROF_DIR}/package.json" <<'JSON'
-{
-  "name": "agent-studio-host-profile",
-  "private": true,
-  "type": "module",
-  "dsh": {
-    "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"]
-    }
-  }
-}
-JSON
-  # Prefer the active global `dsh` binary's own SDK packages so Cordis/dsh-sandbox share one module graph;
-  # fall back to the pinned `.deps` SDK when `dsh` is not installed globally.
-  DSH_BIN="$(command -v dsh 2>/dev/null || true)"
-  PROFILE_SDK_ROOT="$(node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const bin = process.argv[1];
-    if (!bin) process.exit(0);
-    try {
-      let dir = path.dirname(fs.realpathSync(bin));
-      for (let i = 0; i < 6; i++) {
-        if (fs.existsSync(path.join(dir, "node_modules", "@deepseek-ai"))) { console.log(dir); process.exit(0); }
-        const parent = path.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
-    } catch {}
-  ' "$DSH_BIN" 2>/dev/null || true)"
-  PROFILE_SDK_ROOT="${PROFILE_SDK_ROOT:-${AGENT_STUDIO_SDK}}"
-  for dep in @deepseek-ai ws yaml; do
-    if [ -e "${PROFILE_SDK_ROOT}/node_modules/${dep}" ]; then
-      if [ -L "${PROF_DIR}/node_modules/${dep}" ] || [ ! -e "${PROF_DIR}/node_modules/${dep}" ]; then
-        ln -sfn "${PROFILE_SDK_ROOT}/node_modules/${dep}" "${PROF_DIR}/node_modules/${dep}"
-      fi
+  DSH_HOME="${DSH_HOME:-$HOME/.dsh}" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" node packages/dsh-agent-studio/cli/install-profile.mjs
+  if [ -z "${AGENT_STUDIO_DOCUMENTS_DIR:-}" ]; then
+    documents=$(xdg-user-dir DOCUMENTS 2>/dev/null || true)
+    if [[ "$documents" != /* || "$documents" == "$HOME" ]]; then
+      echo '  No XDG Documents folder: dsh may warn on first launch. Choose a folder in the UI or set AGENT_STUDIO_DOCUMENTS_DIR to an absolute local path when installing.' >&2
     fi
-  done
-  # Copy the plugin inside the profile directory so Node ESM resolves `@deepseek-ai/*`
-  # from `${PROF_DIR}/node_modules` and dsh discovers `agent-studio-dsh/client.js`.
-  rm -rf "${PROF_DIR}/studio"
-  cp -a "${REPO}/packages/dsh-agent-studio" "${PROF_DIR}/studio"
-  SIDEBAR_ENTRY="${REPO}/.deps/sidebar/node_modules/dsh-better-sidebar/lib/index.js"
-  cat > "${PROF_DIR}/cordis.patch.yml" <<YAML
-# Pure Agent Studio v0.5+ overlay profile (0 lines modifying dsh core, N4).
-- id: connection
-  inject: [webStartup, webServer]
-- insert:
-    - id: agent-studio
-      name: "./studio/plugin.mjs"
-      config:
-        root: "${HOME}/.agent-studio/state"
-        modules: "${REPO}/.deps/ssh/node_modules"
-        daemonDistDir: "${REPO}/daemon/dist"
-YAML
-  if [ -f "${SIDEBAR_ENTRY}" ]; then
-    cat >> "${PROF_DIR}/cordis.patch.yml" <<YAML
-    - id: better-sidebar
-      name: "${SIDEBAR_ENTRY}"
-      config: {}
-YAML
   fi
-  echo "  Installed dsh profile at: ${PROF_DIR}"
-  echo "  Linked SDK packages from: ${PROFILE_SDK_ROOT}"
-  if command -v dsh >/dev/null 2>&1; then
-    echo "  Launch command: dsh --profile ${DSH_PROFILE_NAME}"
-  else
-    echo "  Launch command: node \"${AGENT_STUDIO_SDK}/lib/bin.js\" --profile ${DSH_PROFILE_NAME}"
-  fi
+  # Never launch a global dsh with a different SDK than the profile (#104).
+  printf '  Launch command: DSH_HOME=%q node %q --profile %q\n' \
+    "${DSH_HOME:-$HOME/.dsh}" "${AGENT_STUDIO_SDK}/lib/bin.js" "$DSH_PROFILE_NAME"
 fi
 
 echo "== [4/6] Docker --network none sandbox image & Go Host Daemon Egress Gateway E2E"

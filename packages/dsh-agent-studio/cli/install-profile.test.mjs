@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempDisposableSync, readFileSync, realpathSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { installProfile } from './install-profile.mjs';
+
+function fixture(t) {
+  const base = realpathSync(tmpdir());
+  const temp = mkdtempDisposableSync(join(base, 'studio-profile-'));
+  t.after(() => {
+    assert.equal(dirname(temp.path), base);
+    assert.equal(realpathSync(temp.path), temp.path);
+    temp.remove();
+  });
+  const home = join(temp.path, 'home 中文'), repo = join(temp.path, 'repo "test"');
+  function put(path, value) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify(value));
+  }
+  const sdk = join(repo, 'sdk');
+  put(join(repo, 'scripts/ci/deps.lock.json'), { sdk: { version: '1.2.3' } });
+  put(join(repo, 'packages/dsh-agent-studio/package.json'), { name: 'agent-studio-dsh' });
+  put(join(sdk, 'package.json'), { name: '@deepseek-ai/dsh', version: '1.2.3' });
+  put(join(sdk, 'lib/bin.js'), '');
+  for (const dep of ['dsh-base', 'dsh-web-app', 'dsh-host-authentication-token', 'dsh-session-data-persisted']) {
+    put(join(sdk, 'node_modules/@deepseek-ai', dep, 'package.json'), { name: `@deepseek-ai/${dep}`, version: '1.2.3' });
+  }
+  for (const name of ['ws', 'yaml']) mkdirSync(join(sdk, 'node_modules', name));
+  return { options: { home, repo, sdk }, dir: join(home, '.dsh/profiles/agent-studio'), put };
+}
+
+test('#104: replacing a valid old SDK link selects the pinned tree, not a global default', t => {
+  const { options, dir, put } = fixture(t);
+  const previous = join(options.home, 'old-sdk');
+  put(join(previous, 'dsh-web-app/package.json'), { version: '0.1.0' });
+  put(join(dir, 'package.json'), { name: 'agent-studio-host-profile' });
+  mkdirSync(join(dir, 'node_modules'));
+  symlinkSync(previous, join(dir, 'node_modules/@deepseek-ai'));
+  assert.equal(installProfile(options).root, options.sdk);
+  assert.equal(installProfile(options).version, '1.2.3');
+  for (const name of ['@deepseek-ai', 'ws', 'yaml']) {
+    assert.equal(realpathSync(join(dir, 'node_modules', name)), join(options.sdk, 'node_modules', name));
+  }
+  assert.ok(existsSync(join(previous, 'dsh-web-app/package.json')));
+  const overlay = JSON.parse(readFileSync(join(dir, 'cordis.patch.yml')));
+  assert.equal(overlay.some(row => row.id === 'workspace-controller'), false);
+  assert.equal(overlay.at(-1).insert[0].config.modules, join(options.repo, '.deps/ssh/node_modules'));
+});
+
+test('#104: reject mixed runtime trees and foreign or redirected targets before modifying a profile', t => {
+  const { options, dir, put } = fixture(t);
+  const foreign = join(options.home, 'existing');
+  put(join(foreign, 'package.json'), { name: '@deepseek-ai/dsh', version: '0.1.0' });
+  assert.throws(() => installProfile({ ...options, sdk: foreign }), /Expected @deepseek-ai\/dsh@1.2.3/);
+  assert.throws(() => installProfile({ ...options, name: '../../escaped' }), /DSH_PROFILE_NAME/);
+  assert.ok(!existsSync(dir));
+  put(join(dir, 'package.json'), { name: 'different-profile' });
+  assert.throws(() => installProfile(options), /Unmanaged profile/);
+  put(join(dir, 'package.json'), { name: 'agent-studio-host-profile' });
+  symlinkSync(foreign, join(dir, 'studio'));
+  assert.throws(() => installProfile(options), /Refusing profile symlink/);
+  assert.ok(!existsSync(join(dir, 'node_modules')));
+  put(join(options.sdk, 'node_modules/@deepseek-ai/dsh-base/package.json'), { name: '@deepseek-ai/dsh-base', version: '1.1.0' });
+  assert.throws(() => installProfile(options), /Expected @deepseek-ai\/dsh-base/);
+});
+
+test('#105: first-use documents location is opt-in, absolute and passed to the SDK without shell quoting', t => {
+  const { options, dir } = fixture(t);
+  assert.throws(() => installProfile({ ...options, documentsDirectory: 'relative' }), /must be absolute/);
+  const documentsDirectory = join(options.home, 'docs 中文');
+  installProfile({ ...options, documentsDirectory });
+  const overlay = JSON.parse(readFileSync(join(dir, 'cordis.patch.yml')));
+  assert.deepEqual(overlay.find(row => row.id === 'workspace-controller')?.config, { documentsDirectory });
+  assert.ok(!existsSync(documentsDirectory), 'the SDK alone owns default workspace creation');
+});

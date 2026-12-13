@@ -35,6 +35,18 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 3. 核对：`agent-studio host list`、`workspace list`（状态应变回 connected）、`files list`；新增的功能从空开始。
 4. 新版本需要新 helper 时：`host refresh <主机>`。新版本的 helper 并排装进新目录，旧版本目录不动。
 
+### 安装后如何确认使用的是新版 dsh（#104、#105）
+
+按 [安装脚本](../scripts/deploy/install-and-test.sh) 的 `--install-dsh-profile` 步骤生成独立档案后，请使用安装输出中完整的 **Launch command**。它指定本次安装使用的 `DSH_HOME` 和 SDK 入口，不要简写成 PATH 里的全局 `dsh`。可在仓库根目录执行下列检查，两行版本必须一致：
+
+```bash
+node -p "require('./scripts/ci/deps.lock.json').sdk.version"
+node "${AGENT_STUDIO_SDK:-$PWD/.deps/lib/node_modules/@deepseek-ai/dsh}/lib/bin.js" --version
+```
+
+- 默认使用项目锁定的 SDK。若显式指定 `AGENT_STUDIO_SDK`，它必须指向同版、带独立依赖树的 SDK 包目录。切换版本时停服务、先备份，再按目标版本重跑依赖安装和档案生成；不要混用旧全局宿主和新插件。生成的档案引用安装目录，请保留该目录。自管同名档案不会被覆盖，可另设 `DSH_PROFILE_NAME`。
+- 无桌面的 Linux 上，如果 `xdg-user-dir DOCUMENTS` 不存在或返回主目录，dsh 首次打开可能提示无法创建默认工作区。可以在界面里选择文件夹；如确实需要首次启动时自动创建**中央本地**工作区，可在部署机上运行本地安装之前设置 `export AGENT_STUDIO_DOCUMENTS_DIR="$HOME/Documents"`。SDK 仅在不存在工作区、无会话历史且符合首次启动条件时使用该目录。它与远端沙箱根目录无关，不迁移已有工作区，也不是断线回退路径。
+
 ## 4. 回滚
 
 1. 停 dsh。
