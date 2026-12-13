@@ -156,6 +156,22 @@ describe('WorkspaceProvider regression guards', () => {
       assert.equal(byAnchor(), undefined);
     } finally { await fx.cleanup(); }
   });
+  it('#136 I7: a stale ready host view cannot reserve a slot after the stored host stops being ready', async () => {
+    const fx = makeFixture();
+    try {
+      const owner = fx.store.principal;
+      const request = { host_id: fx.hostId, name: 'repo', root: '/srv/repo/', kind: EnvironmentKind.sandbox, image: 'test' };
+      const setHost = fx.store.db.prepare('UPDATE hosts SET state=? WHERE host_id=?');
+      setHost.run(HostState.failed, fx.hostId);
+      assert.equal(fx.hosts.get(owner, fx.hostId).state, HostState.ready);
+      await assert.rejects(fx.workspaces.create(owner, request), { code: 'host-not-ready' });
+      assert.deepEqual(fx.workspaces.list(owner, { include_failed: true }), []);
+      assert.equal(fx.getCreatedCount(), 0);
+      setHost.run(HostState.ready, fx.hostId);
+      assert.equal((await fx.workspaces.create(owner, request)).remote_root, '/srv/repo');
+    } finally { await fx.cleanup(); }
+  });
+
   it('#120 I1: canonicalizes slashes before creation and detects legacy live roots without modifying them', async () => {
     const fx = makeFixture();
     try {

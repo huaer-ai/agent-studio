@@ -152,6 +152,16 @@ export function canonicalWorkspaceRoot(root) {
   return root.replace(/\/{2,}/g, '/').replace(/\/$/, '') || '/';
 }
 
+// I7 / I1: call inside the insert transaction. Recheck the host before reserving
+// a path, including legacy roots with a trailing slash, without rewriting live routes.
+export function requireWorkspaceSlot(db, { principal, host_id, root }) {
+  const host = db.prepare('SELECT state FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
+  requireThat(host?.state === HostState.ready, 'host-not-ready');
+  const taken = db.prepare(`SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=?
+    AND rtrim(remote_root, '/')=rtrim(?, '/') AND state!=?`).get(principal, host_id, root, EnvironmentState.removed);
+  requireThat(!taken, 'workspace-already-exists');
+}
+
 export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(posix.isAbsolute(root) && posix.normalize(root) === root, 'invalid-environment-root', 'Enter an absolute path without . or .. components.');
