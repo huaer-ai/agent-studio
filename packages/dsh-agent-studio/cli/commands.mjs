@@ -10,7 +10,8 @@
 //   state                    the Agent Studio state directory (for the `state` commands, which work on files and need no dsh)
 import {basename} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {UsageError,parseArgs} from './args.mjs';
+import {isLoopbackHost} from '../hosts/bootstrap-script.mjs';
+import {UsageError,commandKey,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
 
@@ -91,12 +92,20 @@ export const COMMANDS={
       const executables=present({claude:o.claude,codex:o.codex,agy:o.agy,opencode:o.opencode});
       return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
     }},
-  'host bootstrap':{usage:'host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]   (generate one-liner curl|bash onboarding command)',
-    spec:{values:['name','alias','profile','origin'],lists:['tag']},
-    run:(args,io)=>{
+  'host bootstrap':{usage:'host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL [--allow-insecure]]   (use reachable HTTPS; plaintext HTTP exposes tokens and profile secrets, trusted private networks only)',
+    spec:{values:['name','alias','profile','origin'],lists:['tag'],flags:['allow-insecure']},
+    run:async(args,io)=>{
       const o=args.options;
-      if(!o.name) throw new UsageError('usage: agent-studio host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]');
-      return io.call('host.bootstrap_token',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,origin:o.origin}));
+      if(!o.name || args.positional.length) throw new UsageError(`usage: agent-studio ${COMMANDS['host bootstrap'].usage}`);
+      const allow=o['allow-insecure']===true;
+      if((allow || o.origin!==undefined) && !o.origin?.trim()) throw new UsageError(allow?'supply an explicit --origin URL for --allow-insecure':'--origin needs a URL');
+      if(allow) io.note?.('WARNING: --allow-insecure permits plaintext HTTP/WS. Host tokens and profile secrets can be intercepted. Only use a trusted private network.');
+      const result=await io.call('host.bootstrap_token',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,origin:o.origin,allow_insecure:allow || undefined}));
+      const origin=result?.origin ?? o.origin;
+      if(origin && URL.canParse(origin) && isLoopbackHost(new URL(origin).hostname)) {
+        io.note?.('WARNING: loopback address. A remote host would connect to itself. Use --origin with a reachable HTTPS address of the central dsh.');
+      }
+      return result;
     }},
   'host refresh':{usage:'host refresh HOST_ID [--node PATH] [--install-root PATH]',spec:{values:['node','install-root']},
     run:(args,io)=>{exact(args,1,'host refresh HOST_ID');return io.call('host.refresh',present({host_id:args.positional[0],node:args.options.node,install_root:args.options['install-root']}));}},
@@ -108,7 +117,7 @@ export const COMMANDS={
   'host profile':{usage:'host profile HOST_ID PROFILE_ID|none',
     run:(args,io)=>{exact(args,2,'host profile HOST_ID PROFILE_ID|none');return io.call('host.profile',{host_id:args.positional[0],profile_id:args.positional[1]==='none'?null:args.positional[1]});}},
 
-  'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
+  'workspace list':{usage:'workspace list [--host HOST_ID] [--include-failed]',spec:{values:['host'],flags:['include-failed']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host,include_failed:args.options['include-failed']}))},
   'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
   'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME [--kind host|sandbox] [--image IMAGE]   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
     spec:{values:['host','root','name','kind','image'],lists:['tag']},
@@ -201,7 +210,7 @@ export const COMMANDS={
     spec:{values:['env','session','backend','model','effort','prompt','op-id','native-session']},
     run:(args,io)=>{
       const o=args.options;
-      if(!o.env || !o.session || !o.backend) throw new UsageError('usage: agent-studio agent dispatch --env ENVIRONMENT_ID --session SESSION_ID --backend BACKEND [options]');
+      if(!o.env || !o.session || !o.backend || args.positional.length) throw new UsageError(`usage: agent-studio ${COMMANDS['agent dispatch'].usage}`);
       return io.call('agent.dispatch',present({
         op_id:o['op-id'] ?? `cli-${randomUUID()}`,environment_id:o.env,session_id:o.session,backend:o.backend,
         model:o.model,reasoning_effort:o.effort,prompt:o.prompt,native_session_id:o['native-session'],
@@ -244,11 +253,21 @@ export const COMMANDS={
 
 export const USAGE=`agent-studio — manage hosts, workspaces and environment profiles of a running dsh with the Agent Studio plugin.
 
-usage: agent-studio [--state DIR] <command> [arguments]
+usage: agent-studio [--state DIR] [--format table|json] <command> [arguments]
 
-  --state DIR   the Agent Studio state directory of the running dsh (default: $AGENT_STUDIO_ROOT)
+  --state DIR           default: $AGENT_STUDIO_ROOT, otherwise an existing private ~/.agent-studio/state
+  --format table|json   tables for terminal summaries; JSON for pipes and detailed results
+  --json                shorthand for --format json; rpc and profile export always use JSON
 
-commands (output is JSON; destructive commands need --yes):
+HOST_ID and PROFILE_ID also accept exact names. WORKSPACE_ID and ENVIRONMENT_ID
+accept a unique workspace name or HOST:/absolute/path. Full IDs take precedence.
+In host profile, none clears the binding; use an ID for a profile named none.
+Examples:
+  agent-studio host profile lab claude
+  agent-studio workspace get lab:/srv/app
+  agent-studio host list --json
+
+commands (destructive commands need --yes):
 ${Object.values(COMMANDS).map(command=>`  ${command.usage}`).join('\n')}
   mcp [--allow-write] [--allow-destructive] [--allow-orchestrator] [--allow-approve]   run an MCP server on standard input and output
 
@@ -257,7 +276,7 @@ exit status: 0 done, 1 refused or failed (the reason goes to standard error), 2 
 /** Run one command line (without the program name and global options). */
 export async function execute(argv,io) {
   const first=argv[0],second=argv[1];
-  const key=COMMANDS[`${first} ${second}`]?`${first} ${second}`:COMMANDS[first]?first:undefined;
+  const key=commandKey(argv,COMMANDS);
   if(key===undefined) throw new UsageError(first===undefined?'a command is required':`unknown command: ${[first,second].filter(item=>item!==undefined && !item.startsWith('--')).join(' ')}`);
   const command=COMMANDS[key];
   const args=parseArgs(argv.slice(key.includes(' ')?2:1),command.spec);

@@ -180,7 +180,12 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_host_bootstrap',
-    description: 'Generate a short-lived one-liner curl|bash command (with central dsh address & single-use token) that installs & starts the static Go Host Daemon on a Linux host and registers it automatically.',
+    description: 'Generate a short-lived command with a single-use token to install and register the Linux Host Daemon. Use an HTTPS origin reachable from that host; only the owner can opt in to plaintext HTTP via the panel or CLI.',
+    map(args) {
+      // I5: the runtime may call execute() directly without validating the tool schema.
+      requireThat(!Object.hasOwn(args, 'allow_insecure'), 'invalid-input', 'Use HTTPS. Plaintext HTTP requires the owner to opt in via the panel or CLI, not a tool argument.');
+      return args;
+    },
     parameters: {
       required: ['name'],
       properties: {
