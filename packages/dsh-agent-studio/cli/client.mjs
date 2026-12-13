@@ -5,7 +5,8 @@
 // uses: fetching it answers 303 with the session cookie, and every call carries that
 // cookie. Whoever can read the file already has the access it gives, so this adds no
 // authority: it is how a process of the same user on the central machine proves it.
-import {readFileSync} from 'node:fs';
+import {lstatSync,readFileSync} from 'node:fs';
+import {homedir} from 'node:os';
 import http from 'node:http';
 import https from 'node:https';
 import {join} from 'node:path';
@@ -42,6 +43,16 @@ export function plainFetch(url,{method='GET',headers={},body,signal}={}) {
 
 export class ClientError extends Error {
   constructor(code,message) {super(message);this.code=code;}
+}
+
+/** Never fall through an explicit selection to another deployment. Only discover
+ * an existing, owner-controlled install directory; do not create or follow it. */
+export function stateDirectory(root, home=homedir()) {
+  if(root!==undefined) return root;
+  const path=join(home,'.agent-studio','state');
+  const info=lstatSync(path,{throwIfNoEntry:false});
+  if(!info?.isDirectory() || (info.mode & 0o022) || (process.getuid && info.uid!==process.getuid())) return undefined;
+  return path;
 }
 
 /** The readiness record of the running dsh, or a ClientError saying why there is none. */

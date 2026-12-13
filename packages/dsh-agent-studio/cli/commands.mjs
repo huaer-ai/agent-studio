@@ -117,7 +117,7 @@ export const COMMANDS={
   'host profile':{usage:'host profile HOST_ID PROFILE_ID|none',
     run:(args,io)=>{exact(args,2,'host profile HOST_ID PROFILE_ID|none');return io.call('host.profile',{host_id:args.positional[0],profile_id:args.positional[1]==='none'?null:args.positional[1]});}},
 
-  'workspace list':{usage:'workspace list [--host HOST_ID]',spec:{values:['host']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host}))},
+  'workspace list':{usage:'workspace list [--host HOST_ID] [--include-failed]',spec:{values:['host'],flags:['include-failed']},run:(args,io)=>io.call('workspace.list',present({host_id:args.options.host,include_failed:args.options['include-failed']}))},
   'workspace get':{usage:'workspace get WORKSPACE_ID',run:(args,io)=>{exact(args,1,'workspace get WORKSPACE_ID');return io.call('workspace.get',{workspace_id:args.positional[0]});}},
   'workspace create':{usage:'workspace create (--host HOST_ID | --tag TAG...) --root ABSOLUTE_PATH --name NAME [--kind host|sandbox] [--image IMAGE]   (with --tag, the ready host carrying every tag with the most room to spare is used, and said so)',
     spec:{values:['host','root','name','kind','image'],lists:['tag']},
@@ -253,11 +253,21 @@ export const COMMANDS={
 
 export const USAGE=`agent-studio — manage hosts, workspaces and environment profiles of a running dsh with the Agent Studio plugin.
 
-usage: agent-studio [--state DIR] <command> [arguments]
+usage: agent-studio [--state DIR] [--format table|json] <command> [arguments]
 
-  --state DIR   the Agent Studio state directory of the running dsh (default: $AGENT_STUDIO_ROOT)
+  --state DIR           default: $AGENT_STUDIO_ROOT, otherwise an existing private ~/.agent-studio/state
+  --format table|json   tables for terminal summaries; JSON for pipes and detailed results
+  --json                shorthand for --format json; rpc and profile export always use JSON
 
-commands (output is JSON; destructive commands need --yes):
+HOST_ID and PROFILE_ID also accept exact names. WORKSPACE_ID and ENVIRONMENT_ID
+accept a unique workspace name or HOST:/absolute/path. Full IDs take precedence.
+In host profile, none clears the binding; use an ID for a profile named none.
+Examples:
+  agent-studio host profile lab claude
+  agent-studio workspace get lab:/srv/app
+  agent-studio host list --json
+
+commands (destructive commands need --yes):
 ${Object.values(COMMANDS).map(command=>`  ${command.usage}`).join('\n')}
   mcp [--allow-write] [--allow-destructive] [--allow-orchestrator] [--allow-approve]   run an MCP server on standard input and output
 

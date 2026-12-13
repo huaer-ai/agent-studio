@@ -1,6 +1,31 @@
 // A small argument parser: `--name value`, `--name=value`, repeated options, flags, `--` to end options.
 export class UsageError extends Error {}
 
+/** Global options can stand anywhere before `--`; --root belongs to workspace create. */
+export function extractGlobals(argv, {root, isTTY = false} = {}) {
+  const rest = [];
+  let help = false, format;
+  for (let at = 0; at < argv.length; at++) {
+    const item = argv[at];
+    if (item === '--') { rest.push(...argv.slice(at)); break; }
+    if (item === '--help' || item === '-h') { help = true; continue; }
+    if (item === '--state' || item.startsWith('--state=')) {
+      root = item === '--state' ? argv[++at] : item.slice(8);
+      if (!root || root.startsWith('--')) throw new UsageError('--state needs a directory');
+      continue;
+    }
+    if (item === '--json' || item === '--format' || item.startsWith('--format=')) {
+      const next = item === '--json' ? 'json' : item === '--format' ? argv[++at] : item.slice(9);
+      if (next !== 'json' && next !== 'table') throw new UsageError('--format needs table or json');
+      if (format && format !== next) throw new UsageError('conflicting output formats');
+      format = next;
+      continue;
+    }
+    rest.push(item);
+  }
+  return {rest, root, help, version: argv.length === 1 && argv[0] === '--version', format: format ?? (isTTY ? 'table' : 'json')};
+}
+
 /**
  * @param argv the arguments after the program name
  * @param spec {flags:[names], values:[names that take one value], lists:[names that take one value and may repeat]}

@@ -3,29 +3,15 @@
 // plugin, from a terminal or a script, and an MCP server for agents (see ./mcp-server.mjs).
 import {closeSync,fstatSync,openSync,readFileSync,readSync,writeFileSync} from 'node:fs';
 import {stdin,stdout,stderr,exit} from 'node:process';
-import {ClientError,connect} from './client.mjs';
-import {UsageError} from './args.mjs';
+import {ClientError,connect,stateDirectory} from './client.mjs';
+import {UsageError,extractGlobals} from './args.mjs';
+import {resolveTargets} from './targets.mjs';
+import {formatResult} from './output.mjs';
 import {USAGE,execute} from './commands.mjs';
 import {createServer,serveStdio} from './mcp-server.mjs';
 
 const VERSION='0.5.0';
 const UNREACHABLE=new Set(['no-root','not-running','unreachable','login-failed','login-unreadable']);
-
-/** `--state DIR` and the help and version flags may stand anywhere; the rest belongs to the command (`--root` is a workspace's own). */
-function extractGlobals(argv) {
-  const rest=[];let root=process.env.AGENT_STUDIO_ROOT,help=false,version=false;
-  for(let at=0;at<argv.length;at++) {
-    const item=argv[at];
-    if(item==='--') {rest.push(...argv.slice(at));break;}
-    if(item==='--state') {root=argv[++at];if(root===undefined) throw new UsageError('--state needs a value');}
-    else if(item.startsWith('--state=')) root=item.slice(8);
-    else if(item==='--help' || item==='-h') help=true;
-    // `--version` prints the version only when it stands alone; `profile get ID --version 2` is the command's own.
-    else if(item==='--version' && argv.length===1) version=true;
-    else rest.push(item);
-  }
-  return {rest,root,help,version};
-}
 
 /** A secret from standard input, or typed at a terminal without being shown. */
 function readSecret() {
@@ -92,16 +78,19 @@ async function runMcp(argv,root) {
 
 async function main() {
   let globals;
-  try {globals=extractGlobals(process.argv.slice(2));}
+  try {globals=extractGlobals(process.argv.slice(2),{root:process.env.AGENT_STUDIO_ROOT,isTTY:stdout.isTTY});}
   catch(error) {stderr.write(`error: ${error.message}\n`);return 2;}
   if(globals.version) {stdout.write(`${VERSION}\n`);return 0;}
   if(globals.help || globals.rest.length===0) {(globals.help?stdout:stderr).write(`${USAGE}\n`);return globals.help?0:2;}
   try {
-    if(globals.rest[0]==='mcp') {await runMcp(globals.rest.slice(1),globals.root);return 0;}
+    const root=stateDirectory(globals.root);
+    if(globals.rest[0]==='mcp') {await runMcp(globals.rest.slice(1),root);return 0;}
     // Connected on the first call, so a wrong command line is reported as such even when dsh is not running.
     let connection;
-    const call=async(method,payload,options)=>{connection??=await connect({root:globals.root,via:'cli'});return connection.call(method,payload,options);};
-    const io={call,state:globals.root,note:text=>stderr.write(`${text}\n`),
+    const rpc=async(method,payload,options)=>{connection??=await connect({root,via:'cli'});return connection.call(method,payload,options);};
+    // Resolve only named CLI commands, after argument and --yes checks. Raw RPC and MCP keep their exact payloads.
+    const call=globals.rest[0]==='rpc'?rpc:resolveTargets(rpc);
+    const io={call,state:root,note:text=>stderr.write(`${text}\n`),
       readText:async path=>path==='-'?readFileSync(0,'utf8'):readFileSync(path,'utf8'),
       readSecret,
       fileSize:path=>fstatSize(path),
@@ -109,7 +98,7 @@ async function main() {
       writeFile:(path,bytes)=>writeFileSync(path,bytes,{mode:0o600}),
       writeOut:bytes=>new Promise((resolve,reject)=>stdout.write(bytes,error=>error?reject(error):resolve()))};
     const value=await execute(globals.rest,io);
-    if(value!==undefined) stdout.write(`${JSON.stringify(value,null,2)}\n`);
+    if(value!==undefined) await io.writeOut(`${formatResult(globals.rest,value,globals.format)}\n`);
     return 0;
   } catch(error) {
     if(error instanceof UsageError) {stderr.write(`error: ${error.message}\n(agent-studio --help lists the commands)\n`);return 2;}
