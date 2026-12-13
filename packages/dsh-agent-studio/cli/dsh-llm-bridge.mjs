@@ -261,7 +261,7 @@ export class DshLlmBridgeAdapter {
           } else finishStream(finishChunk(st, ec));
           return;
         }
-        const obs = formatEventObservation(ev, observedTools);
+        const obs = formatEventObservation(ev, observedTools, openTextIndex === null ? backend : undefined);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
         if (obs.text) emitText(obs.text);
