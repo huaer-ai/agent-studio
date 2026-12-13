@@ -28,7 +28,7 @@ function inspectOrigin(raw) {
   }
 }
 
-export function createHostsTab({ React, call, parseTags, Badge, Button, Field, TextInput, Menu, Empty, SectionHead }) {
+export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, Button, Field, TextInput, Menu, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useRef = init => ({ current: init }) } = React;
 
@@ -145,7 +145,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
         h(Button, { label: t.modeBash, small: true, pressed: mode === 'bash', onClick: () => switchMode('bash'), testId: 'register-mode-bash' }),
         h(Button, { label: t.modeSsh, small: true, pressed: mode === 'ssh', onClick: () => switchMode('ssh'), testId: 'register-mode-ssh' }),
         h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'register-host-close' })),
-      h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : `${t.step1Hint} ${t.registerHint}`),
+      h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : t.registerHint),
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
         h('div', { className: 'as-form' },
           h(Field, { label: t.name, help: nameBad ? t.errors['invalid-host-name'] : t.nameRule, invalid: nameBad }, h(TextInput, { value: form.name, onChange: set('name'), testId: 'host-name', placeholder: 'build-server', autoFocus: true })),
@@ -192,10 +192,7 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     const availability = hostAvailability(host);
     // #60: Any non-empty error_code surfaces alert/error guidance (even if state stayed ready on older records).
     const failed = host.state === 'failed' || Boolean(host.error_code);
-    const persistenceLabel = host.persistence_mode === 'systemd-user-linger' ? 'systemd+linger'
-      : host.persistence_mode === 'systemd-user-no-linger' ? 'systemd (no linger)'
-      : host.persistence_mode === 'systemd-system' ? 'systemd (system)'
-      : host.persistence_mode === 'nohup' ? 'nohup (volatile)' : null;
+    const persistenceLabel = t.persistence?.[host.persistence_mode];
     const facts = [host.alias, host.hostname, host.platform, host.arch, host.node?.version ? `node ${host.node.version}` : null].filter(Boolean).join(' · ');
     const profile = profiles.find(item => item.profile_id === host.profile_id);
     const missing = host.profile_id ? (checks[host.profile_id]?.credentials ?? []).filter(entry => !entry.configured).length : 0;
@@ -221,12 +218,14 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     return h('div', { className: 'as-card', 'data-tone': failed ? 'bad' : undefined, 'data-testid': 'host', 'data-host': host.name },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, host.name), h(Badge, { state: availability, label: t.state[availability] ?? availability }),
-        host.generation ? h('span', { className: 'as-chip as-mono', 'data-testid': 'host-generation' }, t.hostGeneration ? t.hostGeneration(host.generation) : `gen ${host.generation}`) : null,
-        persistenceLabel ? h('span', { className: 'as-chip as-mono', 'data-testid': 'host-persistence' }, persistenceLabel) : null,
+        persistenceLabel ? h('span', { className: 'as-chip as-persistence', title: host.persistence_mode, 'data-testid': 'host-persistence-label' }, persistenceLabel) : null,
         h('span', { className: 'as-sub as-grow', title: facts }, facts),
         h('div', { className: 'as-actions' },
           h(Button, { label: t.refresh, small: true, disabled: busy !== null, onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
           h(Menu, { label: t.moreActions, testId: 'host-menu', items: menuItems }))),
+      host.generation || host.persistence_mode ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
+        host.generation ? h('div', { className: 'as-mono', 'data-testid': 'host-generation' }, t.hostGeneration(host.generation)) : null,
+        host.persistence_mode ? h('code', { 'data-testid': 'host-persistence' }, host.persistence_mode === 'systemd-user-linger' ? 'systemd+linger' : host.persistence_mode) : null) : null,
       feedback,
       failed ? h(React.Fragment, null,
         h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'host-failure' },
@@ -272,7 +271,8 @@ export function createHostsTab({ React, call, parseTags, Badge, Button, Field, T
     };
     const [regSync, setRegSync] = useState(null);
     useEffect(() => { if (intent) { if (intent.register) setAdding(true); consumeIntent?.(); } }, [intent]);
-    const open = h(Button, { label: t.registerHost, variant: 'primary', onClick: () => setAdding(true), testId: 'register-host-open' });
+    const opener = useFormOpener?.(adding);
+    const open = h(Button, { buttonRef: opener, label: t.registerHost, variant: 'primary', onClick: () => setAdding(true), testId: 'register-host-open' });
     const empty = data.loaded && data.hosts.length === 0;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),

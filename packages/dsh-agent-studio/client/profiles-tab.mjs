@@ -45,7 +45,7 @@ export function profileEditorText(content) {
 }
 const jsonProblem = text => { try { JSON.parse(text); return null; } catch (error) { return String(error.message); } };
 
-export function createProfilesTab({ React, call, Button, Field, TextInput, Menu, Empty, SectionHead }) {
+export function createProfilesTab({ React, useFormOpener, call, Button, Field, TextInput, Problem, Menu, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
@@ -69,7 +69,7 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
     const invokeCred = (method, payload) => callWithFeedback ? callWithFeedback(method, payload) : call(method, payload);
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
       staleCheck && t.profileCheckStale ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'profile-check-stale' }, t.profileCheckStale) : null,
-      checkError ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'credential-check-error' }, `${checkError.code ? `${checkError.code}: ` : ''}${checkError.message ?? String(checkError)}`) : null,
+      checkError ? h(Problem, { t, error: checkError, className: 'as-note', testId: 'credential-check-error' }) : null,
       check?.provider_available === false && t.profileProviderUnavailable ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'profile-provider-unavailable' }, t.profileProviderUnavailable) : null,
       check?.compatibility_error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-compat-error' },
         h('div', null, t.profileIncompatible ?? 'Incompatible profile:'),
@@ -213,15 +213,14 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
           h('div', null, t.profileConflict),
           h('div', { className: 'as-actions', style: { marginTop: '6px' } },
             h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
-        h('textarea', {
+        h(Field, { label: t.profileContent, invalid: invalid !== null, help: invalid === null ? null : h('span', { role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) }, h('textarea', {
           className: 'as-input', style: { minHeight: '160px', fontFamily: 'var(--as-mono)', fontSize: '12px' },
           value: text, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
           onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
-        }),
+        })),
         keptDraft !== null ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'profile-kept-draft' },
           h('div', { className: 'as-muted' }, t.profileDraftRef),
           h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '140px', margin: '4px 0 0', whiteSpace: 'pre-wrap' } }, keptDraft)) : null,
-        invalid !== null ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) : null,
         h('div', { className: 'as-actions' }, h(Button, {
           label: t.save, variant: 'primary', disabled: busy !== null || invalid !== null || hasConflict, testId: 'profile-save',
           onClick: saveEdit,
@@ -253,9 +252,8 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
       h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.startFrom),
         ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
           h(Button, { key, label, small: true, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
-      h(Field, { label: t.profileContent, help: t.profileContentHelp },
+      h(Field, { label: t.profileContent, invalid: invalid !== null, help: invalid === null ? t.profileContentHelp : h('span', { role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) },
         h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) })),
-      invalid !== null ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) : null,
       h('div', { className: 'as-actions' }, h(Button, { label: t.save, variant: 'primary', submit: true, disabled: !ready, testId: 'profile-create' })));
   }
 
@@ -285,7 +283,8 @@ export function createProfilesTab({ React, call, Button, Field, TextInput, Menu,
         return copy;
       });
     };
-    const open = h(Button, { label: t.newProfile, variant: 'primary', onClick: () => setAdding(true), testId: 'new-profile-open' });
+    const opener = useFormOpener?.(adding);
+    const open = h(Button, { buttonRef: opener, label: t.newProfile, variant: 'primary', onClick: () => setAdding(true), testId: 'new-profile-open' });
     // credential.unset re-syncs every bound host, not just those on this card.
     const boundHosts = new Set(data.profiles.flatMap(item => item.hosts)).size;
     const empty = data.loaded && data.profiles.length === 0;

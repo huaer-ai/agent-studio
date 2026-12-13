@@ -54,7 +54,7 @@ export function extractApprovalDetails(events, approvalId) {
   return null;
 }
 
-export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead }) {
+export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead, Problem }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
@@ -178,14 +178,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
         isSessionTarget ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'run-session-target' }, t.runSessionTarget) : null,
         hasExitCode ? h('span', { className: 'as-chip', 'data-tone': entry.exit_code === 0 ? 'ok' : 'warn', 'data-testid': 'run-exit-code' }, t.runExitCode ? t.runExitCode(entry.exit_code) : `exit ${entry.exit_code}`) : null,
-        h('span', { className: 'as-chip' }, t.seqLabel(entry.last_seq ?? 0)),
-        h('span', { className: 'as-sub as-grow as-mono', title: `${entry.environment_id} / ${entry.session_id}` }, whereLabel),
+        h('span', { className: 'as-sub as-grow as-mono', title: `${entry.environment_id} / ${entry.session_id} · ${t.seqLabel(entry.last_seq ?? 0)}` }, whereLabel),
         h('div', { className: 'as-actions' },
           h(Button, { label: logState !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
           active ? h(Button, { label: t.runInterrupt, small: true, disabled: actionBusy !== null, onClick: () => act('interrupt', { command: 'interrupt' }), testId: 'run-interrupt' }) : null)),
       entry.start_uncertain ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-start-uncertain' }, t.runStartUncertain) : null,
       entry.error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-error' }, String(entry.error)) : null,
-      actionError ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-action-error' }, `${actionError.code ? `${actionError.code}: ` : ''}${actionError.message ?? String(actionError)}`) : null,
+      actionError ? h(Problem, { t, error: actionError, className: 'as-note', testId: 'run-action-error' }) : null,
       entry.pending_approval_id ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-approval' },
         h('div', null, t.pendingApproval(entry.pending_approval_id)),
         approvalDetails?.tool ? h('div', { className: 'as-mono', style: { marginTop: '4px' }, 'data-testid': 'run-approval-tool' }, t.runApprovalTool ? t.runApprovalTool(approvalDetails.tool) : approvalDetails.tool) : null,
@@ -241,7 +240,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             h('span', { className: 'as-chip' }, t.egressRules(st.rules_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
-            h('span', { className: 'as-sub as-grow as-mono' }, st.socket_path ?? '')))),
+            st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
+              h('code', { className: 'as-mono' }, st.socket_path)) : null))),
       h(SectionHead, { title: t.runs, count: runs.length }),
       staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
       runs.length === 0 ? h(Empty, { text: t.noRuns })
