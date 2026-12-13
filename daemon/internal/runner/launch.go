@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -214,6 +215,10 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 
 func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc, pgidFile string) (*exec.Cmd, string, string, error) {
 	inContainer := p.ContainerID != ""
+	// The container id is placed before argv in `docker exec`; a value starting with "-" would be read as a flag.
+	if inContainer && !proto.ValidContainerID(p.ContainerID) {
+		return nil, "", "", errors.New("invalid-container-id")
+	}
 	var sanitizedExplicit map[string]string
 	if inContainer {
 		sanitizedExplicit = make(map[string]string, len(p.Env))

@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
 // StartParams starts one host (or sandbox container) subprocess or interactive PTY terminal.
@@ -127,6 +129,10 @@ func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cm
 		return nil, "", errors.New("id and argv are required")
 	}
 	if p.ContainerID != "" {
+		// The container id is placed before argv in `docker exec`; a value starting with "-" would be read as a flag.
+		if !proto.ValidContainerID(p.ContainerID) {
+			return nil, "", errors.New("invalid-container-id")
+		}
 		args := make([]string, 0, 12+len(p.Argv))
 		resolvedHost := ""
 		if m.dockerHost != nil {

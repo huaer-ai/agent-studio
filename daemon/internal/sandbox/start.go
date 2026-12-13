@@ -4,17 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
-var safeContainerIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
-
 func validateContainerID(containerID string) (string, error) {
 	id := strings.TrimSpace(containerID)
-	if !safeContainerIDRe.MatchString(id) {
+	if !proto.ValidContainerID(id) {
 		return "", errors.New("invalid-container-id")
 	}
 	return id, nil

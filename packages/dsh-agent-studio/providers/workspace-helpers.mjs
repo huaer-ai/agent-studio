@@ -101,6 +101,8 @@ const SANDBOX_SYSTEM_SUBTREES = Object.freeze([
 ]);
 const sameOrWithinPosix = (child, parent) => (parent === '/' ? child === '/' : child === parent || child.startsWith(`${parent}/`));
 
+const HOME_SENSITIVE_DIRS = new Set(['.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws']);
+
 export function validateSandboxRoot(root, host) {
   const clean = posix.normalize(root).replace(/\/+$/, '') || '/';
   const homes = new Set();
@@ -136,6 +138,10 @@ export function validateSandboxRoot(root, host) {
   for (const sysDir of SANDBOX_SYSTEM_SUBTREES) {
     if (sameOrWithinPosix(clean, sysDir)) reject(`cannot mount system directory ${sysDir}`);
   }
+  // Per-user credential and start-up folders (e.g. ~/.ssh, systemd user units in ~/.config) are never sandbox roots.
+  const parts = clean.split('/').filter(Boolean);
+  const homeDepth = /^\/(?:home|Users)\/[^/]+\//.test(clean) ? 2 : [...homes].find(h => clean.startsWith(`${h}/`))?.split('/').filter(Boolean).length;
+  if (homeDepth && HOME_SENSITIVE_DIRS.has(parts[homeDepth])) reject(`overlaps the home folder ~/${parts[homeDepth]}`);
   if (clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
     reject('cannot mount agent-studio daemon directory');
   }
