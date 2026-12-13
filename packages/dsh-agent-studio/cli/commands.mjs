@@ -10,6 +10,7 @@
 //   state                    the Agent Studio state directory (for the `state` commands, which work on files and need no dsh)
 import {basename} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {isLoopbackHost} from '../hosts/bootstrap-script.mjs';
 import {UsageError,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
@@ -91,12 +92,20 @@ export const COMMANDS={
       const executables=present({claude:o.claude,codex:o.codex,agy:o.agy,opencode:o.opencode});
       return io.call('host.register',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,node:o.node,install_root:o['install-root'],source:o.source,executables:Object.keys(executables).length?executables:undefined}));
     }},
-  'host bootstrap':{usage:'host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]   (generate one-liner curl|bash onboarding command)',
-    spec:{values:['name','alias','profile','origin'],lists:['tag']},
-    run:(args,io)=>{
+  'host bootstrap':{usage:'host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL [--allow-insecure]]   (use reachable HTTPS; plaintext HTTP exposes tokens and profile secrets, trusted private networks only)',
+    spec:{values:['name','alias','profile','origin'],lists:['tag'],flags:['allow-insecure']},
+    run:async(args,io)=>{
       const o=args.options;
-      if(!o.name) throw new UsageError('usage: agent-studio host bootstrap --name NAME [--alias SSH_ALIAS] [--tag TAG]... [--profile PROFILE_ID] [--origin URL]');
-      return io.call('host.bootstrap_token',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,origin:o.origin}));
+      if(!o.name || args.positional.length) throw new UsageError(`usage: agent-studio ${COMMANDS['host bootstrap'].usage}`);
+      const allow=o['allow-insecure']===true;
+      if((allow || o.origin!==undefined) && !o.origin?.trim()) throw new UsageError(allow?'supply an explicit --origin URL for --allow-insecure':'--origin needs a URL');
+      if(allow) io.note?.('WARNING: --allow-insecure permits plaintext HTTP/WS. Host tokens and profile secrets can be intercepted. Only use a trusted private network.');
+      const result=await io.call('host.bootstrap_token',present({name:o.name,alias:o.alias,tags:o.tag,profile_id:o.profile,origin:o.origin,allow_insecure:allow || undefined}));
+      const origin=result?.origin ?? o.origin;
+      if(origin && URL.canParse(origin) && isLoopbackHost(new URL(origin).hostname)) {
+        io.note?.('WARNING: loopback address. A remote host would connect to itself. Use --origin with a reachable HTTPS address of the central dsh.');
+      }
+      return result;
     }},
   'host refresh':{usage:'host refresh HOST_ID [--node PATH] [--install-root PATH]',spec:{values:['node','install-root']},
     run:(args,io)=>{exact(args,1,'host refresh HOST_ID');return io.call('host.refresh',present({host_id:args.positional[0],node:args.options.node,install_root:args.options['install-root']}));}},

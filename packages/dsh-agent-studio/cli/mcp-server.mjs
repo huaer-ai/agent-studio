@@ -61,7 +61,7 @@ export const TOOLS=Object.freeze([
 const stripConfirm=args=>{const out={...args};delete out.confirm;return out;};
 
 export const ORCHESTRATOR_TOOLS=Object.freeze([
-  {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate a one-liner curl|bash onboarding command for a new Linux execution host. Requires confirm: true.',
+  {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate an onboarding command for a Linux execution host. Requires confirm: true. Use a reachable HTTPS origin; only the owner can opt in to plaintext HTTP via the panel or CLI.',
     schema:object({name:{type:'string',minLength:1,maxLength:63},alias:{type:'string',minLength:1,maxLength:128},tags:{type:'array',items:{type:'string'},maxItems:20},profile_id:id,origin:{type:'string',minLength:1,maxLength:512},confirm:{type:'boolean'}},['name','confirm']),map:stripConfirm},
   {name:'profile_apply',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'profile.apply',description:'Create or update a single-version profile (egress_rules, model_config, skills, mcp_servers, plugins, sandbox_spec) and immediately sync bound hosts. Requires confirm: true.',
     schema:object({name:{type:'string',minLength:1,maxLength:100},content:{type:'object',additionalProperties:true},confirm:{type:'boolean'}},['name','content','confirm']),map:stripConfirm},
@@ -142,7 +142,10 @@ export function createServer({call,allowWrite=false,allowDestructive=false,allow
     if(!tool) return textResult(`tool-not-available: ${String(params?.name).slice(0,80)} is not offered by this server`,true);
     const args=params.arguments ?? {};
     const problem=validate(tool.schema,args);
-    if(problem) return textResult(`invalid-arguments: ${problem}`,true);
+    if(problem) {
+      const hint=tool.name==='host_bootstrap' && Object.hasOwn(args,'allow_insecure') ? '; use HTTPS or ask the owner to opt in via the panel or CLI' : '';
+      return textResult(`invalid-arguments: ${problem}${hint}`,true);
+    }
     // #74 (I5/K6): gate approval decisions behind dedicated --allow-approve and require confirm: true on high-impact orchestrator operations.
     if(tool.name==='agent_control' && args.command==='approve' && !allowApprove) {
       return textResult('approval-not-allowed: agent_control approve requires starting the MCP server with --allow-approve',true);

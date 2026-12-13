@@ -80,14 +80,19 @@ export function createRpcDispatcher({
       case 'host.bootstrap_token': {
         fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure'], ['name']);
         requireThat(bootstrap !== undefined, 'bootstrap-unavailable', 'bootstrap service is not mounted');
-        return bootstrap.issueToken(principal, {
-          name: text(input.name, 'name', 63),
-          ...(input.alias !== undefined && input.alias !== '' ? { alias: text(input.alias, 'alias', 128) } : {}),
-          ...(input.tags !== undefined ? { tags: input.tags } : {}),
-          ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
-          ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
-          ...(input.allow_insecure === true ? { allow_insecure: true } : {}),
-        });
+        try {
+          return await bootstrap.issueToken(principal, {
+            name: text(input.name, 'name', 63),
+            ...(input.alias !== undefined && input.alias !== '' ? { alias: text(input.alias, 'alias', 128) } : {}),
+            ...(input.tags !== undefined ? { tags: input.tags } : {}),
+            ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
+            ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
+            ...(input.allow_insecure === true ? { allow_insecure: true } : {}),
+          });
+        } catch (error) {
+          if (error?.code !== 'insecure-origin') throw error;
+          throw new StudioError('insecure-origin', 'Use a reachable HTTPS origin. Plaintext HTTP exposes host tokens and profile secrets. On a trusted private network only, ask the owner to opt in via the panel or agent-studio host bootstrap --name NAME --origin URL --allow-insecure.');
+        }
       }
       case 'host.list':
         fields(input, ['tags']);
