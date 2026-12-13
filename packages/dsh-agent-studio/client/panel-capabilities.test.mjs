@@ -360,5 +360,28 @@ test('#113: a wrapped sandbox menu stays inside the panel on resize', {skip, tim
     await page.keyboard.press('Escape');
     await remove.waitFor({state:'hidden'});
   }
+
+  // #145: DSH can give the panel less room than the browser viewport. Leave
+  // room for the first action only: focusing it won't reveal the second one.
+  const panel = page.getByTestId('agent-studio-panel');
+  const trigger = await menu.boundingBox();
+  const height = trigger.y + trigger.height - (await panel.boundingBox()).y + 42;
+  await panel.evaluate((el, h) => { el.style.height = `${h}px`; }, height);
+  await menu.click();
+  const popup = page.getByRole('menu');
+  const box = await popup.boundingBox();
+  assert.ok(box.y >= (await panel.boundingBox()).y && box.y + box.height <= trigger.y,
+    `#145: expected the whole menu above the trigger, got ${box.y}…${box.y + box.height} at y=${trigger.y}`);
+  assert.equal((await menu.boundingBox()).y, trigger.y, 'opening the menu should not scroll the panel');
+  await panel.evaluate(el => el.style.removeProperty('height'));
+  await page.waitForFunction(() => {
+    const button = document.querySelector('[data-testid="workspace-menu"]');
+    const list = document.getElementById(button.getAttribute('aria-controls'));
+    return list.getBoundingClientRect().top >= button.getBoundingClientRect().bottom;
+  });
+  await page.keyboard.press('End');
+  assert.ok(await remove.evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Escape');
+  assert.ok(await menu.evaluate(el => el === document.activeElement));
   assert.deepEqual(pageErrors, []);
 });

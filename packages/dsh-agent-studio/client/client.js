@@ -106,10 +106,30 @@ function Menu({label,testId,items}) {
   const show=last=>{startLast.current=last;setOpen(true);};
   React.useLayoutEffect(()=>{
     if(!open) return;
+    const anchor = ref.current;
+    const panel = anchor.closest('.as-page');
+    const list = anchor.querySelector('[role="menu"]');
+    // #145: measure above first so inserting the popup at the bottom cannot
+    // extend the scroll range and move the trigger before we decide where it fits.
+    const place = () => {
+      const bounds = panel.getBoundingClientRect();
+      const button = anchor.getBoundingClientRect();
+      const needed = list.getBoundingClientRect().height + parseFloat(getComputedStyle(list).marginTop);
+      const fitsBelow = bounds.bottom - button.bottom >= needed;
+      const fitsAbove = button.top - bounds.top >= needed;
+      list.toggleAttribute('data-below', fitsBelow || !fitsAbove);
+    };
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(panel);
+    resize.observe(list);
     choices().at(startLast.current?-1:0)?.focus();
     const away=event=>{if(!ref.current?.contains(event.target)) setOpen(false);};
     document.addEventListener(`pointerdown`,away);
-    return ()=>document.removeEventListener(`pointerdown`,away);
+    return () => {
+      resize.disconnect();
+      document.removeEventListener(`pointerdown`,away);
+    };
   },[open]);
   const onKeyDown=event=>{
     const key=event.key;
