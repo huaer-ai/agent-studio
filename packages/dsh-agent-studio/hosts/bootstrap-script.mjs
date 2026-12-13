@@ -1,4 +1,5 @@
-// One-liner zero-SSH bootstrap bash template & origin security guards (#38, #41, #71).
+// One-liner zero-SSH bootstrap bash template & origin security guards (#38, #41, #71, #116).
+import { createHash } from 'node:crypto';
 import { HostArch, StudioError, requireThat } from '../store.mjs';
 import { DAEMON_WS_PATH } from './daemon-hub.mjs';
 
@@ -30,12 +31,45 @@ export function wsUrlFromOrigin(origin) {
 // POSIX single-quote escaping so `$`, backticks, and escapes are never expanded by bash (N-d).
 export const shellQuote = value => `'${String(value ?? '').replaceAll("'", "'\\''")}'`;
 
+// Do not pipe an in-flight download to bash. A 200 alone cannot distinguish a
+// complete script from a truncated chunked response or a proxy's login page.
+export function renderBootstrapCommand(url, script) {
+  const sha = createHash('sha256').update(script).digest('hex');
+  return [
+    '(fail() { echo "$1" >&2; exit 1; };',
+    `r=$(curl -qs --max-time 30 -w '%{http_code}' ${shellQuote(url)}) || fail 'Bootstrap download failed; check the central address, network and TLS.';`,
+    `case "$r" in *200) ;; *401|*403) fail ${shellQuote(BOOTSTRAP_HINTS.unauthorized)} ;; *) fail 'Bootstrap download rejected; check the central address and regenerate the command.' ;; esac;`,
+    's=${r%???}; hash=$(printf %s "$s" | sha256sum) &&',
+    `[ "\${hash%% *}" = ${sha} ] || fail 'Incomplete or invalid bootstrap; check sha256sum and regenerate the command.';`,
+    'printf %s "$s" | bash)',
+  ].join(' ');
+}
+
+// Only these fixed hints may cross the bootstrap boundary. In particular, never
+// print a raw response, a proxy error page, an exception path or a token (#116).
+export const BOOTSTRAP_HINTS = Object.freeze({
+  unauthorized: 'Bootstrap token invalid, expired or already used; regenerate the command in the Hosts panel.',
+  'host-name-taken': 'Host name already taken; choose a different name in the Hosts panel and regenerate the command.',
+  'invalid-host-name': 'Invalid host name; correct the name in the Hosts panel and regenerate the command.',
+  'invalid-ssh-alias': 'Invalid SSH alias; correct or clear the alias and regenerate the command.',
+  'invalid-tags': 'Invalid host tags; correct the tags and regenerate the command.',
+  'profile-not-found': 'Profile unavailable; select an existing profile and regenerate the command.',
+  'daemon-digest-mismatch': 'Daemon digest mismatch; verify the central daemon build and regenerate the command.',
+  'daemon-binary-missing': 'Daemon binary missing; install the matching central daemon build and regenerate the command.',
+  'unsupported-host-arch': 'Unsupported host architecture; use Linux amd64 or arm64 with a matching central build.',
+  'invalid-host-identity': 'Invalid host identity; check hostname and sha256sum on this machine.',
+  internal: 'Bootstrap failed; check central dsh logs and regenerate the command.',
+});
+
 export function renderBootstrapScript(entry, rawToken) {
   const shaAmd64 = entry.digests[HostArch.amd64] ?? '';
   const shaArm64 = entry.digests[HostArch.arm64] ?? '';
   const insecureFlag = entry.allow_insecure ? ' --allow-insecure' : '';
+  const errorCases = Object.entries(BOOTSTRAP_HINTS).map(([code, hint]) =>
+    `    agent-studio/${code}|${code}) fail ${shellQuote(`Registration failed (${code}): ${hint}`)} ;;`).join('\n');
   return `#!/usr/bin/env bash
 set -euo pipefail
+fail() { echo "$1" >&2; exit 1; }
 ORIGIN=${shellQuote(entry.origin)}
 TOKEN=${shellQuote(rawToken)}
 HOST_NAME=${shellQuote(entry.name)}
@@ -65,15 +99,18 @@ if [ -x "$BIN_PATH" ]; then CUR_SHA="$(sha256sum "$BIN_PATH" | awk '{print $1}')
 if [ "$CUR_SHA" != "$EXPECTED_SHA" ]; then
   echo "==> Downloading static Go Host Daemon ($ARCH) from $ORIGIN"
   TMP_BIN="$BIN_PATH.tmp.$$"
-  curl -fsSL "$ORIGIN/agent-studio/bin/$BIN_NAME?token=$TOKEN" -o "$TMP_BIN"
+  trap 'rm -f "$TMP_BIN"' EXIT
+  HTTP="$(curl -qs --max-time 120 -w '%{http_code}' "$ORIGIN/agent-studio/bin/$BIN_NAME?token=$TOKEN" -o "$TMP_BIN")" || fail 'Daemon download failed; check network, TLS and available disk space.'
+  case "$HTTP" in
+    200) ;;
+    401|403) fail ${shellQuote(BOOTSTRAP_HINTS.unauthorized)} ;;
+    *) fail ${shellQuote(BOOTSTRAP_HINTS['daemon-binary-missing'])} ;;
+  esac
   GOT_SHA="$(sha256sum "$TMP_BIN" | awk '{print $1}')"
-  if [ "$GOT_SHA" != "$EXPECTED_SHA" ]; then
-    rm -f "$TMP_BIN"
-    echo "SHA-256 mismatch: expected $EXPECTED_SHA got $GOT_SHA" >&2
-    exit 1
-  fi
+  [ "$GOT_SHA" = "$EXPECTED_SHA" ] || fail 'Daemon SHA-256 mismatch; verify the central build and regenerate the command.'
   chmod 0755 "$TMP_BIN"
   mv -f "$TMP_BIN" "$BIN_PATH"
+  trap - EXIT
 fi
 
 HOST_SHORT="$(hostname -s 2>/dev/null || hostname)"
@@ -142,16 +179,33 @@ JSON
 )"
 
 echo "==> Registering host with central dsh ($ORIGIN)"
-RESP="$(curl -fsSL -X POST "$ORIGIN/agent-studio/register-callback" -H 'content-type: application/json' -d "$PAYLOAD")"
-jget() { printf '%s' "$RESP" | sed -n "s/.*\\"$1\\":\\"\\([^\\"]*\\)\\".*/\\1/p"; }
+# Keep the token off the callback command line. Never follow a POST redirect.
+REPLY="$(printf %s "$PAYLOAD" | curl -qs --max-time 60 -w '%{http_code}' "$ORIGIN/agent-studio/register-callback" -H 'content-type: application/json' --data-binary @-)" || fail 'Registration response lost; check the network and refresh Hosts before regenerating the command.'
+HTTP="\${REPLY: -3}"
+RESP="\${REPLY%???}"
+jget() { printf '%s' "$RESP" | sed -n "s/.*\\"$1\\"[[:space:]]*:[[:space:]]*\\"\\([^\\"]*\\)\\".*/\\1/p"; }
+case "$HTTP" in 401|403) fail ${shellQuote(BOOTSTRAP_HINTS.unauthorized)} ;; esac
+if [[ "$HTTP" != 200 || "$RESP" != '{"ok":true,'*'}' ]]; then
+  case "$(jget code)" in
+${errorCases}
+  esac
+  [ "$HTTP" != 200 ] || fail 'Invalid registration response; check central dsh and refresh Hosts before retrying.'
+  fail "Registration failed (HTTP $HTTP); check central dsh logs and regenerate the command."
+fi
 HOST_ID="$(jget host_id)"
 HOST_TOKEN="$(jget host_token)"
 WS_URL="$(jget ws_url)"
-[ -n "$HOST_ID" ] && [ -n "$HOST_TOKEN" ] && [ -n "$WS_URL" ] || { echo "Invalid registration response: $RESP" >&2; exit 1; }
+[[ "$HOST_ID" =~ ^[A-Za-z0-9_-]{1,128}$ && "$HOST_TOKEN" =~ ^[a-f0-9]{64}$ && "$WS_URL" == ${shellQuote(wsUrlFromOrigin(entry.origin))} ]] || fail 'Invalid registration response; check central dsh and refresh Hosts before retrying.'
 
 (umask 077; printf '%s\\n' "$HOST_TOKEN" > "$TOKEN_FILE")
 chmod 0600 "$TOKEN_FILE"
 
+case "$PERSIST_MODE" in
+  systemd-system) LOG_HINT='journalctl -u agent-studio-daemon.service' ;;
+  systemd-user-*) LOG_HINT='journalctl --user -u agent-studio-daemon.service' ;;
+  *) LOG_HINT="$STATE_DIR/daemon.log" ;;
+esac
+trap 'fail "Local daemon startup failed; check $LOG_HINT"' ERR
 echo "==> Starting persistent Go Host Daemon (mode=$PERSIST_MODE, Reverse WS -> $WS_URL, UDS: $SOCK_PATH)"
 if [ "$PERSIST_MODE" = "systemd-system" ]; then
   cat > /etc/systemd/system/agent-studio-daemon.service <<UNIT
@@ -204,8 +258,12 @@ else
   echo $! > "$STATE_DIR/daemon.pid"
 fi
 
-for _ in $(seq 1 40); do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
-[ -S "$SOCK_PATH" ] || { echo "Go Host Daemon socket did not appear at $SOCK_PATH" >&2; exit 1; }
-echo "==> Done! Host $HOST_NAME ($HOST_ID) started (persistence=$PERSIST_MODE); dialing zero-SSH Reverse WebSocket -> $WS_URL"
+for _ in {1..40}; do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
+[ -S "$SOCK_PATH" ] || fail "Local daemon socket did not appear; check $LOG_HINT"
+"$BIN_PATH" connect-uds --socket "$SOCK_PATH" </dev/null >/dev/null 2>&1 || fail "Local daemon socket is not responding; check $LOG_HINT"
+trap - ERR
+# A live UDS confirms local startup only. The authenticated Hosts panel has the hub's verdict.
+echo "==> Local daemon started for $HOST_NAME; zero-SSH Reverse WebSocket connection NOT confirmed."
+echo "Refresh Hosts in central dsh to verify the connection. If offline, check WebSocket access to $WS_URL and logs: $LOG_HINT"
 `;
 }
