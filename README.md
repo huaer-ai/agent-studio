@@ -1,6 +1,6 @@
 # Agent Studio
 
-一个跑在自己基础设施上的中央 `dsh` 控制台与全局调度平面：统一纳管多台 Linux 执行主机（`linux/amd64` + `linux/arm64`）及 Docker `--network none` 强隔离沙箱，在同一个 `dsh` 控制台中无缝直驱 5 类 Code Agent（`dsh`、`claude-code`、`codex`、`agy`、`opencode` 2.0），或由中央总控 Agent（`studio_*` 工具集）全局并发调度多沙箱任务与下发配置。
+一个跑在自己基础设施上的中央 `dsh` 控制台与全局调度平面：统一纳管多台 Linux 执行主机（`linux/amd64` + `linux/arm64`）及 Docker `--network none` 强隔离沙箱，在同一个 `dsh` 控制台中无缝直驱 5 类 Code Agent（`dsh`、`claude-code`、`codex`、`agy`、`opencode`），或由中央总控 Agent（`studio_*` 工具集）全局并发调度多沙箱任务与下发配置。
 
 ## 快速开始
 
