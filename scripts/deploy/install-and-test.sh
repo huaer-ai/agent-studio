@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Agent Studio v0.5+ turnkey installer, pure dsh plugin integrator, and real-host / Docker sandbox E2E test runner.
 #
-# Usage:
-#   1) Run directly on the target Linux host (e.g. 10.147.18.30):
-#      bash scripts/deploy/install-and-test.sh --local [--install-dsh-profile] [--ssh-alias ALIAS] [--skip-docker] [--skip-ci]
-#
-#   2) Push clean git tree and execute remotely over SSH from another host:
-#      bash scripts/deploy/install-and-test.sh --remote ubuntu@10.147.18.30 [--remote-dir ~/agent-studio] [--install-dsh-profile]
+# Install the central Web profile without running tests or starting services:
+#   bash scripts/deploy/install-and-test.sh --install-only
+# Developer verification (local or on a dedicated SSH target):
+#   bash scripts/deploy/install-and-test.sh --local --install-dsh-profile
+#   bash scripts/deploy/install-and-test.sh --remote user@host.example.com --install-dsh-profile
 set -euo pipefail
 
 MODE="local"
@@ -14,6 +13,7 @@ REMOTE_TARGET=""
 REMOTE_DIR="\$HOME/agent-studio"
 SSH_ALIAS=""
 INSTALL_DSH_PROFILE=0
+INSTALL_ONLY=0
 SKIP_DOCKER=0
 SKIP_CI=0
 SANDBOX_IMAGE="${SANDBOX_IMAGE:-agent-studio-sandbox:local}"
@@ -24,12 +24,13 @@ usage() {
 Usage: scripts/deploy/install-and-test.sh [options]
 
 Modes:
+  --install-only              Install the local Web profile and CLI; no tests, Docker, SSH or service startup
   --local                     Run installation, builds, and verification on this machine (default)
   --remote [user@]host        Sync repo via git archive over SSH and run full deploy+test on target host
 
 Options:
   --remote-dir DIR            Target directory on remote host (default: $HOME/agent-studio)
-  --install-dsh-profile       Install zero-fork pure dsh profile (dsh --profile agent-studio)
+  --install-dsh-profile       Also install the profile during verification; print pinned launch and CLI commands
   --ssh-alias ALIAS           Run scripts/real-host-check.mjs against this OpenSSH alias
   --image IMAGE               Docker sandbox image tag to build/verify (default: agent-studio-sandbox:local)
   --skip-docker               Skip Docker sandbox image build and real --network none container checks
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
     --remote-dir) REMOTE_DIR="${2:?missing remote dir}"; shift 2 ;;
     --ssh-alias) SSH_ALIAS="${2:?missing ssh alias}"; shift 2 ;;
     --image) SANDBOX_IMAGE="${2:?missing image}"; shift 2 ;;
+    --install-only) INSTALL_ONLY=1; INSTALL_DSH_PROFILE=1; shift ;;
     --install-dsh-profile) INSTALL_DSH_PROFILE=1; shift ;;
     --skip-docker) SKIP_DOCKER=1; shift ;;
     --skip-ci) SKIP_CI=1; shift ;;
@@ -58,6 +60,10 @@ cd "$REPO"
 
 # ---- Mode B: push clean git snapshot over SSH and invoke --local remotely ----
 if [ "$MODE" = "remote" ]; then
+  if [ "$INSTALL_ONLY" -eq 1 ]; then
+    echo 'ERROR: --install-only is local; run it on the central machine without --remote.' >&2
+    exit 2
+  fi
   echo "==> Pushing clean git snapshot of $(git rev-parse --short HEAD) to ${REMOTE_TARGET}:${REMOTE_DIR}"
   REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
   if [ "$REMOTE_DIR" = '\$HOME/agent-studio' ]; then
@@ -78,139 +84,105 @@ if [ "$MODE" = "remote" ]; then
   exec ssh -t "$REMOTE_TARGET" "cd -- ${REMOTE_DIR_EXPR} && bash scripts/deploy/install-and-test.sh ${remote_flags}"
 fi
 
-# ---- Mode A: Local deployment & full verification ----
-export PATH="${HOME}/.local/go/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:${PATH}"
-
-echo "========================================================================"
-echo " Agent Studio v0.5+ Full Deploy & Verification ($(hostname))"
-echo "========================================================================"
-
-echo "== [1/6] Preflight environment check"
-ARCH_RAW="$(uname -m)"
-case "$ARCH_RAW" in
-  x86_64|amd64) HOST_ARCH="linux/amd64"; DAEMON_FILE="agent-studio-daemon-linux-amd64" ;;
-  aarch64|arm64) HOST_ARCH="linux/arm64"; DAEMON_FILE="agent-studio-daemon-linux-arm64" ;;
-  *) echo "ERROR: unsupported Linux arch: $ARCH_RAW (supported: x86_64/amd64, aarch64/arm64)" >&2; exit 2 ;;
-esac
+# Both modes install from this checkout; never update a shared dependency cache.
+if [ -L .deps ]; then
+  echo 'ERROR: .deps is a symlink. Install from a dedicated checkout with its own .deps directory.' >&2
+  exit 2
+fi
+if [ "$INSTALL_ONLY" -eq 0 ]; then
+  export PATH="${HOME}/.local/go/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:${PATH}"
+fi
+[ "$(uname -s)" = Linux ] || { echo 'ERROR: Linux required' >&2; exit 2; }
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 [ "$NODE_MAJOR" -ge 24 ] || { echo "ERROR: Node 24+ required, found $(node --version)" >&2; exit 2; }
-echo "  Arch:   $HOST_ARCH"
-echo "  Node:   $(node --version)"
-echo "  Python: $(python3 --version 2>&1)"
-echo "  Git:    $(git --version)"
-if command -v go >/dev/null 2>&1; then
-  echo "  Go:     $(go version)"
+
+if [ "$INSTALL_ONLY" -eq 1 ]; then
+  # The plugin serves these two binaries to execution hosts. The central machine
+  # does not need an installed daemon, a Docker engine or an SSH fixture.
+  for tool in npm make go sha256sum; do
+    command -v "$tool" >/dev/null || { echo "ERROR: missing $tool; install it before running --install-only" >&2; exit 2; }
+  done
+  echo '==> Building Host Daemon downloads for linux/amd64 and linux/arm64'
+  make -C daemon build-all
 else
-  echo "  Go:     not installed (will require prebuilt daemon/dist/${DAEMON_FILE})"
-fi
-for cli in dsh claude codex agy opencode; do
-  if command -v "$cli" >/dev/null 2>&1; then
-    echo "  CLI:    $cli => $(command -v "$cli")"
+  echo "========================================================================"
+  echo " Agent Studio v0.5+ Full Deploy & Verification ($(hostname))"
+  echo "========================================================================"
+
+  echo "== [1/6] Preflight environment check"
+  ARCH_RAW="$(uname -m)"
+  case "$ARCH_RAW" in
+    x86_64|amd64) HOST_ARCH="linux/amd64"; DAEMON_FILE="agent-studio-daemon-linux-amd64" ;;
+    aarch64|arm64) HOST_ARCH="linux/arm64"; DAEMON_FILE="agent-studio-daemon-linux-arm64" ;;
+    *) echo "ERROR: unsupported Linux arch: $ARCH_RAW (supported: x86_64/amd64, aarch64/arm64)" >&2; exit 2 ;;
+  esac
+  echo "  Arch:   $HOST_ARCH"
+  echo "  Node:   $(node --version)"
+  echo "  Python: $(python3 --version 2>&1)"
+  echo "  Git:    $(git --version)"
+  if command -v go >/dev/null 2>&1; then
+    echo "  Go:     $(go version)"
   else
-    echo "  CLI:    $cli => (not installed)"
+    echo "  Go:     not installed (will require prebuilt daemon/dist/${DAEMON_FILE})"
   fi
-done
-
-DOCKER_OK=0
-if [ "$SKIP_DOCKER" -eq 0 ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-  DOCKER_OK=1
-  echo "  Docker: $(docker info --format '{{.ServerVersion}} ({{.SecurityOptions}})' 2>/dev/null)"
-else
-  echo "  Docker: unavailable or skipped (--skip-docker=${SKIP_DOCKER})"
-fi
-
-echo "== [2/6] Build & install static Go Host Daemon (${DAEMON_FILE})"
-if command -v go >/dev/null 2>&1; then
-  make -C daemon test
-  make -C daemon verify-static
-fi
-[ -x "daemon/dist/${DAEMON_FILE}" ] || { echo "ERROR: missing daemon/dist/${DAEMON_FILE}; install Go 1.24+ and re-run" >&2; exit 2; }
-install -d -m 0700 "${HOME}/.agent-studio/daemon" "${HOME}/.agent-studio/state"
-install -m 0755 "daemon/dist/${DAEMON_FILE}" "${HOME}/.agent-studio/daemon/agent-studio-daemon"
-LOCAL_SHA="$(sha256sum "daemon/dist/${DAEMON_FILE}" | awk '{print $1}')"
-INSTALLED_SHA="$(sha256sum "${HOME}/.agent-studio/daemon/agent-studio-daemon" | awk '{print $1}')"
-[ "$LOCAL_SHA" = "$INSTALLED_SHA" ] || { echo "ERROR: daemon binary SHA-256 verification failed" >&2; exit 2; }
-echo "  Installed: ${HOME}/.agent-studio/daemon/agent-studio-daemon (sha256=${INSTALLED_SHA})"
-
-echo "== [3/6] Verify lockfile integrity and install pinned dsh SDK, SSH packages, backend plugins & dsh-better-sidebar"
-bash scripts/ci/setup-deps.sh --verify-only
-bash scripts/ci/setup-deps.sh
-export AGENT_STUDIO_SDK="${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}"
-
-if [ "$INSTALL_DSH_PROFILE" -eq 1 ]; then
-  echo "== [3b] Installing pure zero-fork dsh profile '${DSH_PROFILE_NAME}' (N4)"
-  DSH_HOME_DIR="${DSH_HOME:-${HOME}/.dsh}"
-  PROF_DIR="${DSH_HOME_DIR}/profiles/${DSH_PROFILE_NAME}"
-  mkdir -p "${PROF_DIR}/node_modules"
-  cat > "${PROF_DIR}/package.json" <<'JSON'
-{
-  "name": "agent-studio-host-profile",
-  "private": true,
-  "type": "module",
-  "dsh": {
-    "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"]
-    }
-  }
-}
-JSON
-  # Prefer the active global `dsh` binary's own SDK packages so Cordis/dsh-sandbox share one module graph;
-  # fall back to the pinned `.deps` SDK when `dsh` is not installed globally.
-  DSH_BIN="$(command -v dsh 2>/dev/null || true)"
-  PROFILE_SDK_ROOT="$(node -e '
-    const fs = require("node:fs");
-    const path = require("node:path");
-    const bin = process.argv[1];
-    if (!bin) process.exit(0);
-    try {
-      let dir = path.dirname(fs.realpathSync(bin));
-      for (let i = 0; i < 6; i++) {
-        if (fs.existsSync(path.join(dir, "node_modules", "@deepseek-ai"))) { console.log(dir); process.exit(0); }
-        const parent = path.dirname(dir);
-        if (parent === dir) break;
-        dir = parent;
-      }
-    } catch {}
-  ' "$DSH_BIN" 2>/dev/null || true)"
-  PROFILE_SDK_ROOT="${PROFILE_SDK_ROOT:-${AGENT_STUDIO_SDK}}"
-  for dep in @deepseek-ai ws yaml; do
-    if [ -e "${PROFILE_SDK_ROOT}/node_modules/${dep}" ]; then
-      if [ -L "${PROF_DIR}/node_modules/${dep}" ] || [ ! -e "${PROF_DIR}/node_modules/${dep}" ]; then
-        ln -sfn "${PROFILE_SDK_ROOT}/node_modules/${dep}" "${PROF_DIR}/node_modules/${dep}"
-      fi
+  for cli in claude codex agy opencode; do
+    if command -v "$cli" >/dev/null 2>&1; then
+      echo "  CLI:    $cli => $(command -v "$cli")"
+    else
+      echo "  CLI:    $cli => (not installed)"
     fi
   done
-  # Copy the plugin inside the profile directory so Node ESM resolves `@deepseek-ai/*`
-  # from `${PROF_DIR}/node_modules` and dsh discovers `agent-studio-dsh/client.js`.
-  rm -rf "${PROF_DIR}/studio"
-  cp -a "${REPO}/packages/dsh-agent-studio" "${PROF_DIR}/studio"
-  SIDEBAR_ENTRY="${REPO}/.deps/sidebar/node_modules/dsh-better-sidebar/lib/index.js"
-  cat > "${PROF_DIR}/cordis.patch.yml" <<YAML
-# Pure Agent Studio v0.5+ overlay profile (0 lines modifying dsh core, N4).
-- id: connection
-  inject: [webStartup, webServer]
-- insert:
-    - id: agent-studio
-      name: "./studio/plugin.mjs"
-      config:
-        root: "${HOME}/.agent-studio/state"
-        modules: "${REPO}/.deps/ssh/node_modules"
-        daemonDistDir: "${REPO}/daemon/dist"
-YAML
-  if [ -f "${SIDEBAR_ENTRY}" ]; then
-    cat >> "${PROF_DIR}/cordis.patch.yml" <<YAML
-    - id: better-sidebar
-      name: "${SIDEBAR_ENTRY}"
-      config: {}
-YAML
-  fi
-  echo "  Installed dsh profile at: ${PROF_DIR}"
-  echo "  Linked SDK packages from: ${PROFILE_SDK_ROOT}"
-  if command -v dsh >/dev/null 2>&1; then
-    echo "  Launch command: dsh --profile ${DSH_PROFILE_NAME}"
+
+  DOCKER_OK=0
+  if [ "$SKIP_DOCKER" -eq 0 ] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    DOCKER_OK=1
+    echo "  Docker: $(docker info --format '{{.ServerVersion}} ({{.SecurityOptions}})' 2>/dev/null)"
   else
-    echo "  Launch command: node \"${AGENT_STUDIO_SDK}/lib/bin.js\" --profile ${DSH_PROFILE_NAME}"
+    echo "  Docker: unavailable or skipped (--skip-docker=${SKIP_DOCKER})"
   fi
+
+  echo "== [2/6] Build & install static Go Host Daemon (${DAEMON_FILE})"
+  if command -v go >/dev/null 2>&1; then
+    make -C daemon test
+    make -C daemon verify-static
+  fi
+  [ -x "daemon/dist/${DAEMON_FILE}" ] || { echo "ERROR: missing daemon/dist/${DAEMON_FILE}; install Go 1.24+ and re-run" >&2; exit 2; }
+  install -d -m 0700 "${HOME}/.agent-studio/daemon" "${HOME}/.agent-studio/state"
+  install -m 0755 "daemon/dist/${DAEMON_FILE}" "${HOME}/.agent-studio/daemon/agent-studio-daemon"
+  LOCAL_SHA="$(sha256sum "daemon/dist/${DAEMON_FILE}" | awk '{print $1}')"
+  INSTALLED_SHA="$(sha256sum "${HOME}/.agent-studio/daemon/agent-studio-daemon" | awk '{print $1}')"
+  [ "$LOCAL_SHA" = "$INSTALLED_SHA" ] || { echo "ERROR: daemon binary SHA-256 verification failed" >&2; exit 2; }
+  echo "  Installed: ${HOME}/.agent-studio/daemon/agent-studio-daemon (sha256=${INSTALLED_SHA})"
+fi
+
+echo '==> Installing locked SDK and dependencies'
+if [ -n "${AGENT_STUDIO_SDK:-}" ]; then
+  # setup-deps links plugin dependencies to this directory; relative links break.
+  AGENT_STUDIO_SDK="$(realpath -e -- "$AGENT_STUDIO_SDK")"
+fi
+DSH_HOME="${DSH_HOME:-$HOME/.dsh}" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \
+  AGENT_STUDIO_CHECK_PROFILE="$INSTALL_DSH_PROFILE" bash scripts/ci/setup-deps.sh
+AGENT_STUDIO_SDK="$(realpath -e -- "${AGENT_STUDIO_SDK:-$REPO/.deps/lib/node_modules/@deepseek-ai/dsh}")"
+export AGENT_STUDIO_SDK
+
+if [ "$INSTALL_DSH_PROFILE" -eq 1 ]; then
+  DSH_HOME="${DSH_HOME:-$HOME/.dsh}"
+  DSH_HOME="$DSH_HOME" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" node packages/dsh-agent-studio/cli/install-profile.mjs
+  if [ -z "${AGENT_STUDIO_DOCUMENTS_DIR:-}" ]; then
+    documents=$(xdg-user-dir DOCUMENTS 2>/dev/null || true)
+    if [[ "$documents" != /* || "$documents" == "$HOME" ]]; then
+      echo 'No XDG Documents folder: dsh may warn on first launch. Choose a folder in the UI or set AGENT_STUDIO_DOCUMENTS_DIR to an absolute local path when installing.' >&2
+    fi
+  fi
+  printf 'Launch command: DSH_HOME=%q node %q --profile %q --host 127.0.0.1 --port 3081 --no-open\n' \
+    "$DSH_HOME" "$AGENT_STUDIO_SDK/lib/bin.js" "$DSH_PROFILE_NAME"
+  printf 'CLI (another Bash terminal, after startup):\n  export PATH=%q:"$PATH"\n  export AGENT_STUDIO_ROOT=%q\n  agent-studio status\n' \
+    "$DSH_HOME/profiles/$DSH_PROFILE_NAME/bin" "$HOME/.agent-studio/state"
+fi
+if [ "$INSTALL_ONLY" -eq 1 ]; then
+  echo 'Installed only. No services started.'
+  if [ -f docs/13-getting-started.md ]; then echo 'See docs/13-getting-started.md for first login.'; fi
+  exit 0
 fi
 
 echo "== [4/6] Docker --network none sandbox image & Go Host Daemon Egress Gateway E2E"

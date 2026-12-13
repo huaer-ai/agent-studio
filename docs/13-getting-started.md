@@ -1,0 +1,101 @@
+# 首次使用：从安装到第一个主机会话
+
+**中央机**运行 dsh Web 和 Agent Studio，保存会话、凭据和主机登记。**执行主机**存放项目、运行命令，只需接入 Go 守护进程。可以先用同一台 Linux 机器试用；跨机时，浏览器能打开页面不代表执行主机也能连回中央机。
+
+## 1. 只在中央机安装
+
+用自己的普通账号，不要用 `sudo`。准备 Bash、Git、Node.js 24+（含 npm、`node:sqlite`）、Go 1.24+、GNU Make 和 `sha256sum`，并确保能访问 npm 仓库。若原生 npm 包需要本地编译，还需 Python 3、C/C++ 编译工具。先在终端确认 `node --version`、`npm --version`、`go version` 和 `make --version` 可用。
+
+```bash
+git clone https://github.com/huaer-ai/agent-studio.git
+cd agent-studio
+bash scripts/deploy/install-and-test.sh --install-only
+```
+
+已有专用源码目录就从仓库根目录执行最后一行。安装会编译两种 Linux 架构的守护进程供下载，按[仓库锁文件](../scripts/ci/deps.lock.json)安装依赖，生成一个带 Studio 插件的 dsh Web Profile 和一个 CLI 链接。**不会**在中央机启动服务、注册主机、构建 Docker 镜像或运行验收。`--skip-ci` 不是只安装；`--remote` 用于在另一台测试机部署并验收，不是接入执行主机。
+
+- 保留这个仓库及其 `.deps/` 和 `daemon/dist/`；不要与别的版本共用依赖目录，也不要把安装目录移走。使用默认安装时不要设置 `AGENT_STUDIO_SDK`。若显式指定，必须是与本次锁文件同版、带独立依赖树的 SDK 包目录。
+- 默认 Web Profile 是 `~/.dsh/profiles/agent-studio/`。已有自管同名 Profile 时，另选名称，如 `DSH_PROFILE_NAME=studio-lab bash scripts/deploy/install-and-test.sh --install-only`。使用自定义 `DSH_HOME` 时请给绝对路径。以上情形都要用安装输出的实际命令，不要照抄下面的默认路径。
+- 无桌面 Linux 第一次打开时，若提示“无法创建默认工作区”，这是 dsh 的**中央机本地目录**提示，不代表主机接入失败。可在页面手动选目录；需要首次启动自动创建本地工作区时，可在安装命令前显式设置 `AGENT_STUDIO_DOCUMENTS_DIR="$HOME/Documents"`（绝对路径）。不要把这里设为执行主机上的项目路径。
+- 重装会替换安装器管理的插件副本和 Profile 配置。升级前先停服务并[备份](12-upgrade-and-rollback.md)。各 Profile 默认共用同一用户的 `~/.agent-studio/state`，不要同时启动多个实例读写它。
+
+## 2. 启动并打开面板
+
+安装成功后，在中央机复制执行输出的 **Launch command**。默认安装在仓库根目录可用：
+
+```bash
+DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile agent-studio --host 127.0.0.1 --port 3081 --no-open
+```
+
+这里直接调用刚安装的 SDK，**不要换成 PATH 上的全局 `dsh`**。`--no-open` 表示不自动打开浏览器。保持终端运行；端口已占用可换空闲端口，并同步修改下文中的转发端口和接入地址。停止按 `Ctrl+C`，下次重复启动命令即可，不必重装。
+
+**怎么看实际版本？** 在仓库根目录另开终端，运行 `node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version`，与安装输出核对。自定义 SDK 时用 Launch command 中的同一个入口。不要只看欢迎弹窗：[上游 0.3.0-rc.1 的预览说明仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，这不代表启动了旧版。
+
+1. 在中央机浏览器打开启动终端给出的**完整登录链接**，不要只输入裸地址。找不到链接时，可由同一账号在本机私下查看 `~/.agent-studio/state/login.url`。它相当于所有者凭据，勿贴到聊天、工单或日志里。
+2. 如果浏览器在另一台电脑，而中央机仅监听回环地址，可在浏览器所在电脑建立 SSH 隧道（替换账号和主机，保持隧道运行），再在本机浏览器打开同一条回环登录链接：
+
+   ```bash
+   ssh -N -L 127.0.0.1:3081:127.0.0.1:3081 user@central.example.com
+   ```
+
+3. 点 dsh 侧栏的**双层服务器图标「主机 / Hosts」**，应看到「工作区」「主机」「档案」「代理与网关」。初次没有主机是正常的。若 dsh 提示选择本地目录，那是中央机上的本地工作区，不是要接入的远端项目。
+
+## 3. 接入第一台执行主机
+
+目标为 Linux x86_64 或 ARM64，需要 Bash、`curl`、`sha256sum`、`awk` 等常规命令和可写的用户主目录。接入本身不要求目标机装 dsh、Node.js、Go、Docker 或开放 SSH 入站。只授予守护进程所需权限；它能以运行账号身份访问项目并执行操作。
+
+先确定表单中「执行主机可访问的中央 dsh 地址」。这里填**协议、主机和可选端口**，不要填登录链接、令牌或子路径：
+
+| 场景 | 监听与填写方式 |
+| --- | --- |
+| 同机试用 | 保留默认监听，填 `http://127.0.0.1:3081`。跨机时这个地址指向执行主机自己；浏览器的 SSH 隧道也不会替执行主机转发。 |
+| 跨机，推荐 HTTPS | 中央机可继续只监听回环地址。让同机 HTTPS 反向代理把 `/agent-studio/` 下的下载和注册请求转发到 `http://127.0.0.1:3081`，保留路径、查询参数和认证头；为 `/agent-studio/daemon-ws` 支持 WebSocket Upgrade 和长连接。填实际可达且证书受信的地址，如 `https://studio.example.com`。浏览器仍可经隧道管理，无需公开整个控制台。 |
+| 仅可信、受限私网 | 如确实接受明文传输风险，将启动命令的 `--host 127.0.0.1` 换成中央机的具体私网地址，限制入站来源，填 `http://<中央机私网地址>:3081`，在面板显式勾选允许明文 HTTP。HTTP/WS 可能暴露令牌、下发的凭据和操作内容，不要在公网这样做。 |
+
+不要在代理日志记录带令牌的查询串。只在信任中央机和下载来源时运行生成的命令。
+
+1. 点 **主机 → 注册主机 → 一键 Bash 命令接入**。名称用未占用的小写短名，如 `lab`；SSH 别名可留空，档案先选「（无）」。确认上面的地址，点「生成接入命令」。
+2. 将完整命令复制到**执行主机**，用能访问项目的普通账号运行。命令包含一次性令牌，默认 10 分钟有效；过期、已用或地址填错时重新生成，不要转发给别人。
+3. 目标机下载并校验守护进程，注册后主动连回中央机。回到面板刷新，确认 `lab` **就绪且在线**。不要只凭本地脚本跑完判断成功。若提示 `nohup` 或用户服务未启用 linger，注销或重启后可能需要恢复服务。
+
+## 4. 打开目录和会话
+
+在「工作区」点「打开目录」，选择 `lab`。第一次可以打开已有的普通项目目录：用「浏览」选择，或填**执行主机上的绝对路径**（如 `/srv/app`，不是中央机路径或 `~/app`），核对工作区名如 `app`，点「打开」。普通主机目录**不隔离**，请勿选择不信任的项目；需要容器隔离时，先在执行主机准备可用的 Docker 引擎和[沙箱镜像](10-sandbox-design.md)。
+
+等工作区已连接，点「打开会话」，也可从侧栏该工作区创建新会话。在会话终端运行 `pwd` 核对目标目录。若工作区断线，先检查主机在线状态再重连；不会改在中央机执行。
+
+### 可选：为外部后端配置模型
+
+只用原生 dsh 可跳过 Studio 档案，模型账号仍按 dsh 自身要求配置。要使用 Claude Code、Codex、Agy 或 OpenCode，请确保相应 CLI 在执行环境可用，然后：
+
+1. 「档案 → 新建档案」，为要用的后端配置兼容协议、模型和绑定，替换模板中的 `models.example.com` 和示例模型 ID。档案只写 `AGENT_STUDIO_*` 凭据引用，不写密钥值。
+2. 保存后，在档案的「凭据」里设置对应的值；回「主机」给 `lab` 绑定该档案。这里的**环境档案**与安装时的 **dsh Web Profile** 不是同一件事。
+3. 确认同步成功，再在会话选择后端和模型。模型列表为空时先检查绑定、后端协议和模型目录，启动提示缺少凭据时检查引用是否已设置。
+
+## 5. 在中央机用 CLI 检查
+
+保持 Web 进程运行，用同一账号另开一个 Bash 终端，执行安装输出的两行 `export`。默认是：
+
+```bash
+export PATH="$HOME/.dsh/profiles/agent-studio/bin:$PATH"
+export AGENT_STUDIO_ROOT="$HOME/.agent-studio/state"
+command -v agent-studio
+agent-studio status
+agent-studio host list
+agent-studio workspace list
+```
+
+`command -v` 应指向上面的 Profile；主机和工作区列表应与界面一致。安装器不修改 shell 配置。想在新终端继续使用，可自行把两行 `export` 加到 Bash 的 `~/.bashrc` 或 Zsh 的 `~/.zshrc`，重开终端。无需改 PATH 也能运行：
+
+```bash
+"$HOME/.dsh/profiles/agent-studio/bin/agent-studio" --state "$HOME/.agent-studio/state" status
+```
+
+`--state` 优先于 `AGENT_STUDIO_ROOT`，指的是 **Studio 状态目录**，不是 dsh 的主目录或远端项目。`agent-studio --help` 可离线查看命令。
+
+| 现象 | 先检查 |
+| --- | --- |
+| 找不到命令、看不到「主机」图标 | 核对安装输出中的 PATH、`DSH_HOME`、Profile 名和启动入口。不要启动另一份全局 dsh。 |
+| `no-root`、`not-running` 或登录失败 | 确认是同一账号、同一状态目录，启动终端未退出。等待写入 `ready.json`，再运行 `status`；不要分享 `login.url`。 |
+| 注册后离线 | 从执行主机检查中央地址、证书和 WebSocket 代理。用户服务可看 `journalctl --user -u agent-studio-daemon.service`；`nohup` 模式看 `~/.agent-studio/daemon-state/daemon.log`。 |
+| `daemon-binary-missing` 或 SDK 版本不符 | 检查安装目录是否被移动、`.deps/` 是否来自别的版本。停止服务，备份后在专用源码目录重装，使用新输出的启动命令。 |

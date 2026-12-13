@@ -1,0 +1,120 @@
+// Deployment only. The launcher, bundles, plugins and profile must resolve one SDK tree (#104, #141).
+import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
+  realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const json = path => JSON.parse(readFileSync(path, 'utf8'));
+const manifest = dir => json(join(dir, 'package.json'));
+const stat = path => lstatSync(path, { throwIfNoEntry: false });
+const checkout = fileURLToPath(new URL('../../../', import.meta.url));
+const links = ['@deepseek-ai', 'ws', 'yaml'];
+
+function checkPackage(dir, expected, pin) {
+  const pkg = manifest(dir);
+  if (!pin || pkg.name !== expected || pkg.version !== pin) {
+    throw new Error(`Expected ${expected}@${pin}, found ${pkg.name}@${pkg.version} in ${dir}`);
+  }
+}
+
+// Different releases ship different session and authentication packages. Check mandatory
+// entries in this scope, plus any installed extras; optional platform packages may be absent.
+function checkScope(repo, tree, modules, version, required) {
+  const { packages } = json(join(repo, 'scripts/ci/locks', tree, 'package-lock.json'));
+  const prefix = (tree === 'sdk' ? 'node_modules/@deepseek-ai/dsh/' : '') + 'node_modules/@deepseek-ai/';
+  const scope = join(modules, '@deepseek-ai');
+  const names = new Set([...required, ...readdirSync(scope).filter(dep => dep.startsWith('dsh-'))]);
+  for (const [path, pkg] of Object.entries(packages)) {
+    if (pkg.optional || !path.startsWith(prefix + 'dsh-')) continue;
+    const name = path.slice(prefix.length);
+    if (!name.includes('/')) names.add(name);
+  }
+  for (const name of names) checkPackage(join(scope, name), `@deepseek-ai/${name}`, version);
+}
+
+export function checkedSdk(path, expected, repo = checkout) {
+  const root = realpathSync(path);
+  checkPackage(root, '@deepseek-ai/dsh', expected);
+  if (!stat(join(root, 'lib/bin.js'))?.isFile()) throw new Error(`Missing dsh launcher in ${root}`);
+  checkScope(repo, 'sdk', join(root, 'node_modules'), expected, ['dsh-base', 'dsh-web-app', 'dsh-api-workspace-files']);
+  for (const dep of links) {
+    if (!existsSync(join(root, 'node_modules', dep))) throw new Error(`SDK dependency missing: ${dep}`);
+  }
+  return root;
+}
+
+export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name = 'agent-studio', sdk, documentsDirectory, checkOnly = false }) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)) throw new Error('Invalid DSH_PROFILE_NAME');
+  if (!isAbsolute(dshHome)) throw new Error('DSH_HOME must be absolute');
+  if (documentsDirectory !== undefined && !isAbsolute(documentsDirectory)) throw new Error('AGENT_STUDIO_DOCUMENTS_DIR must be absolute');
+  const lock = json(join(repo, 'scripts/ci/deps.lock.json'));
+  const version = lock.sdk.version;
+  const root = checkedSdk(sdk ?? join(repo, '.deps/lib/node_modules/@deepseek-ai/dsh'), version, repo);
+  const modules = join(repo, '.deps/ssh/node_modules');
+  checkScope(repo, 'ssh', modules, version, ['dsh-sandbox-ssh']);
+  const config = { root: resolve(home, '.agent-studio/state'), modules, daemonDistDir: join(repo, 'daemon/dist') };
+  const insert = [{ id: 'agent-studio', name: './studio/plugin.mjs', config }];
+  const sidebar = join(repo, '.deps/sidebar/node_modules/dsh-better-sidebar');
+  if (existsSync(join(sidebar, 'lib/index.js'))) {
+    checkPackage(sidebar, lock.sidebar.package, lock.sidebar.version);
+    checkScope(repo, 'sidebar', join(repo, '.deps/sidebar/node_modules'), version, ['dsh-client-ui-slots']);
+    insert.push({ id: 'better-sidebar', name: join(sidebar, 'lib/index.js'), config: {} });
+  }
+  const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
+  // #105: opt in explicitly. Never infer a central project from a remote path.
+  if (documentsDirectory !== undefined) overlay.push({ id: 'workspace-controller', config: { documentsDirectory } });
+  overlay.push({ insert });
+
+  const profiles = resolve(dshHome, 'profiles'), dir = join(profiles, name);
+  const deps = join(dir, 'node_modules'), studio = join(dir, 'studio'), bin = join(dir, 'bin');
+  const source = join(repo, 'packages/dsh-agent-studio');
+  if (realpathSync(source) !== source) throw new Error(`Refusing redirected plugin source: ${source}`);
+  if (dir.startsWith(`${source}/`)) throw new Error('DSH_HOME must not place a profile inside the plugin source');
+  if (manifest(source).name !== 'agent-studio-dsh' || !stat(join(source, 'plugin.mjs'))?.isFile()) {
+    throw new Error(`Missing Agent Studio plugin in ${source}`);
+  }
+  const pkg = join(dir, 'package.json'), patch = join(dir, 'cordis.patch.yml');
+  const profile = { name: 'agent-studio-host-profile', private: true, type: 'module',
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } };
+  // Refuse unmanaged profiles and redirected outputs before replacing anything.
+  for (const path of [dshHome, profiles, dir, deps, studio, bin, pkg, patch]) {
+    if (stat(path)?.isSymbolicLink()) throw new Error(`Refusing profile symlink: ${path}`);
+  }
+  if (stat(dir) && (!stat(pkg) || manifest(dir).name !== profile.name)) throw new Error(`Unmanaged profile: ${dir}`);
+  if (stat(studio) && (realpathSync(studio) !== studio || manifest(studio).name !== 'agent-studio-dsh' ||
+      repo === studio || repo.startsWith(`${studio}/`))) throw new Error(`Unsafe plugin directory: ${studio}`);
+  const cli = join(bin, 'agent-studio'), entry = '../studio/cli/agent-studio.mjs';
+  if (stat(cli) && (!stat(cli).isSymbolicLink() || readlinkSync(cli) !== entry)) throw new Error(`Unmanaged CLI: ${cli}`);
+  accessSync(join(source, 'cli/agent-studio.mjs'), constants.X_OK);
+  for (const dep of links) {
+    const file = join(deps, dep);
+    if (stat(file) && !stat(file).isSymbolicLink()) throw new Error(`Refusing to replace ${file}`);
+  }
+  if (checkOnly) return { dir, root, version };
+  for (const path of [deps, bin, config.root]) mkdirSync(path, { recursive: true, mode: 0o700 });
+  for (const dep of links) {
+    const file = join(deps, dep), target = join(root, 'node_modules', dep);
+    if (stat(file)) {
+      if (existsSync(file) && realpathSync(file) === realpathSync(target)) continue;
+      if (realpathSync(deps) !== deps || !stat(file).isSymbolicLink()) throw new Error(`Unsafe dependency link: ${file}`);
+      rmSync(file); // The old link, not its SDK.
+    }
+    symlinkSync(target, file, 'dir');
+  }
+  if (stat(studio)) rmSync(studio, { recursive: true });
+  // A developer's local dependencies would shadow the profile's pinned imports.
+  cpSync(source, studio, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+  if (!stat(cli)) symlinkSync(entry, cli);
+  // JSON is valid YAML, including paths containing quotes and spaces.
+  writeFileSync(pkg, JSON.stringify(profile, null, 2) + '\n');
+  writeFileSync(patch, JSON.stringify(overlay, null, 2) + '\n');
+  return { dir, root, version };
+}
+
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
+  const { HOME: home, DSH_HOME: dshHome, DSH_PROFILE_NAME: name, AGENT_STUDIO_SDK: sdk } = process.env;
+  const documentsDirectory = process.env.AGENT_STUDIO_DOCUMENTS_DIR || undefined;
+  const checkOnly = process.argv[2] === '--check';
+  const { dir, root, version } = installProfile({ repo: resolve(checkout), home, dshHome, name, sdk, documentsDirectory, checkOnly });
+  if (!checkOnly) console.log(`Installed dsh profile: ${dir}\nLinked SDK: ${root} (${version})`);
+}
