@@ -30,6 +30,10 @@ if [ -f .kernel-map/bin/check_alignment.py ] && [ -f kernel.yaml ]; then
 fi
 
 echo '== node'
+# Some branches predate the installer tests. Keep the other test globs mandatory.
+shopt -s nullglob
+deploy_tests=(scripts/deploy/*.test.mjs)
+shopt -u nullglob
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
   NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
-  node --test --test-concurrency=1 scripts/dev/*.test.mjs daemon/sandbox/bridge-ready.test.mjs packages/dsh-agent-studio/*/*.test.mjs
+  node --test --test-concurrency=1 scripts/dev/*.test.mjs daemon/sandbox/bridge-ready.test.mjs packages/dsh-agent-studio/*/*.test.mjs "${deploy_tests[@]}"
