@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
 import {
   AMBIGUOUS_DAEMON_ERRORS, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
-  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, ensureSandboxRunning, folderName, groupRowsByHost,
+  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, canonicalWorkspaceRoot, ensureSandboxRunning, folderName, groupRowsByHost,
   inspectConnectedSandbox, isDeterministicRemoveConflict, isMatchingReconcileContainer, listHostSandboxes,
   removeSandboxOnDaemon, runAuditedCleanup, validateWorkspaceCreate, viewWorkspace as view,
 } from './workspace-helpers.mjs';
@@ -71,7 +71,8 @@ export class WorkspaceProvider {
   }
 
   async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image }) {
-    const { host, root, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root: inputRoot, name, kind, image, hosts: this.hosts, profiles: this.profiles });
+    const root = canonicalWorkspaceRoot(inputRoot);
+    const { host, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles });
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
