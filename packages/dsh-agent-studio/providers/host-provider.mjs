@@ -278,12 +278,17 @@ export class HostProvider {
       this.store.audit(principal, 'host.identity', row.host_id, 'mismatch', {
         expected: row.identity.slice(0, 12), found: String(rawLiveId ?? '').slice(0, 12), ...(transport ? { transport } : {}),
       });
-      const nextGen = this.store.transaction(() => {
-        this.store.db.prepare('UPDATE hosts SET generation=generation+1,error_code=?,updated_at=? WHERE host_id=?')
-          .run('host-identity-changed', now(), row.host_id);
-        return this.store.db.prepare('SELECT generation FROM hosts WHERE host_id=?').get(row.host_id)?.generation ?? ((row.generation ?? 1) + 1);
+      // A mismatch already marked on this host is the same episode: refuse again, but count it only once.
+      const { nextGen, repeated } = this.store.transaction(() => {
+        const current = this.store.db.prepare('SELECT error_code FROM hosts WHERE host_id=?').get(row.host_id);
+        const again = current?.error_code === 'host-identity-changed';
+        this.store.db.prepare('UPDATE hosts SET generation=generation+?,error_code=?,updated_at=? WHERE host_id=?')
+          .run(again ? 0 : 1, 'host-identity-changed', now(), row.host_id);
+        const gen = this.store.db.prepare('SELECT generation FROM hosts WHERE host_id=?').get(row.host_id)?.generation ?? ((row.generation ?? 1) + 1);
+        return { nextGen: gen, repeated: again };
       });
-      await this.finalizeIdentityChange(row.host_id, nextGen);
+      if (repeated) await this.closeHost(row.host_id);
+      else await this.finalizeIdentityChange(row.host_id, nextGen);
       throw new StudioError('host-identity-changed', `the machine behind ${label} is not the one that was registered; refresh the host to accept it`);
     }
     this.#clearIdentityMismatchError(row.host_id);
