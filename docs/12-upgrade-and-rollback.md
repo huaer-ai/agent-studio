@@ -10,8 +10,8 @@
 | 插件代码 | dsh 加载的插件目录 | 换成新版本目录 | 换回旧版本目录，**同时**恢复旧状态（旧版本拒绝打开更新的数据库） |
 | helper / Go Host Daemon | 每台主机上独立安装的静态二进制与托管目录，内容由 SHA-256 摘要锁定 | `host refresh` 或重新一键接入 | 换回旧插件后 `host refresh` 校验或重新接入 |
 | 档案 | 状态库里，**单版本原地更新**（内核 `Q9=A` / `K1`，不维护多版本历史表） | `profile apply` / `profile update` 立即同步已绑定主机与外置网关（`Q1=C`） | 使用变更前 `profile export` 导出并纳入 Git 管理的声明式档案文件重新 `profile import` / `profile apply` |
-| 凭据的**值** | **dsh 自己的**凭据库（dsh 主目录），不在本包的状态里 | 不变 | 不变；备份状态不含它 |
-| 会话、dsh 自己的工作区登记 | dsh 主目录 | 不变 | 不变 |
+| 凭据的**值** | **dsh 自己的**凭据库（dsh 主目录），不在本包的状态里 | 保留并单独备份 | 随 dsh 主目录还原；Studio 状态备份不含它 |
+| 会话、dsh 自己的工作区登记 | dsh 主目录 | 沿用原目录并检查已有会话 | 和 Studio 状态恢复到同一停机点 |
 
 所以一次完整的备份是**两样**：Agent Studio 的状态（下面的命令），加上 dsh 的主目录（凭据值、会话、工作区登记在里面；用你平时备份目录的办法即可，停着 dsh 备份最稳）。本包的备份**不含**凭据值、helper 安装、就绪与登录文件。
 
@@ -30,16 +30,28 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 
 ## 3. 升级
 
-1. 备份：`state backup`（在线即可），并备份 dsh 主目录。
-2. 换上新版本的插件目录，重启 dsh。新版本发现旧 schema 就在启动时迁移（每一步在一个事务里），已有的主机、工作区、档案原样保留；工作区自己重连。
-3. 核对：`agent-studio host list`、`workspace list`（状态应变回 connected）、`files list`；新增的功能从空开始。
-4. 新版本需要新 helper 时：`host refresh <主机>`。新版本的 helper 并排装进新目录，旧版本目录不动。
+### 从 DSH `0.2.2-rc.5` 切换到 `0.3.0-rc.2`
+
+1. **留好退路**。记录旧版源码目录、实际启动命令、`DSH_HOME`、Profile 名、状态目录和自定义安装选项。保留旧版 `.deps/`、`daemon/dist/` 和原路径；新版本使用另一份独立检出。中央机的 Node.js 需满足 `^24.22.3 || >=26.13.1`（不包括 25.x），启动服务的用户也要用这个版本。
+2. **停写并备份**。等任务完成，保存编辑器草稿，停掉共用这份状态的实例。用旧版 CLI 执行第 2 节的 `state backup` 和 `state verify`，另行安全备份整个 dsh 主目录（保留权限和符号链接）。二者应来自同一个停机点。项目文件不在这两份备份里，按项目自己的方式留存。
+3. **成套安装**。确认新检出的[依赖锁](../scripts/ci/deps.lock.json)是 `0.3.0-rc.2`。沿用原账号、主目录、Profile 名和本地 Documents 设置；默认安装不要继承旧的 `AGENT_STUDIO_SDK`。在新检出的根目录执行：
+
+   ```bash
+   bash scripts/deploy/install-and-test.sh --install-only
+   node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version
+   ```
+
+   应显示 `0.3.0-rc.2`。自管 SDK 用安装输出里的实际入口核对。安装会替换受管的插件副本和依赖链接，不会启动服务。只换全局 `dsh`、只拷插件或混用两套依赖均不等价。
+4. **启动与核对**。用新安装输出的 `Launch command` 启动，另开终端按输出设置 CLI。核对 `agent-studio host list`、`agent-studio workspace list` 和 `agent-studio files list <工作区 ID>`；等连接回到 `connected`，确认档案绑定不变。在**原会话**打开已知的非空文件，再在**新会话**用 `pwd` 核对项目位置。若不符，停止写入并检查启动路径，不要靠删除、重建工作区来修复。
+5. **仅 SSH 回退主机**：用 `agent-studio host refresh <主机 ID>` 校验并安装同版 helper；使用自定义 Node 或安装根时沿用 `--node`、`--install-root`。执行 `agent-studio workspace reconnect <工作区 ID>` 后复查原文件。新旧 helper 分目录保留。反向连接的 Go Daemon 不需要 SSH helper。
+
+新版本如需迁移旧数据库，会在启动时逐步执行事务。**本次两个 SDK 对应的 Studio 状态库都是 schema 14**；相同 schema 不代表可以混用 Web Profile、依赖和会话数据。
 
 ## 4. 回滚
 
-1. 停 dsh。
-2. 换回旧版本的插件目录。**同时**恢复升级前的状态：`state restore --from <升级前的备份> --yes`。如果不恢复，旧版本遇到已经迁移过的数据库会**拒绝打开**（`newer-database`），不会去改它。
-3. 启动 dsh；工作区重连。升级之后做的事（新建或修改的档案等）不在回滚后的状态里，但在 `previous-<时间>/` 里完整保留，需要时可以另行取回。
+1. 停掉新版本。另存当前的 dsh 主目录和 Studio 状态，避免丢失升级后新增的会话、登记和档案。确认手上有同一停机点的两份旧备份。
+2. 将升级前的 dsh 主目录恢复到原位置，确保受管 Profile 链接指向原来的旧版检出。使用旧版 CLI 在原状态路径执行 `agent-studio --state <状态目录> state verify <旧备份目录>`，再执行 `agent-studio --state <状态目录> state restore --from <旧备份目录> --yes`。不要只切启动入口。旧插件若遇到比它更新的数据库，会拒绝打开（`newer-database`）。
+3. 用记录的**旧版启动命令**启动，复查主机、档案、连接和原会话的文件内容。被替换的数据库保存在 `previous-<时间>/`，**不含** dsh 会话或项目文件。若需要恢复升级后的会话，请保留第 1 步另存的副本。
 4. 只想撤销**档案**的改动，不需要回滚整个状态：Agent Studio 采用单版本档案（见 [KERNEL.md](../KERNEL.md) `Q9=A` / `K1`，不提供多版本历史回滚命令）；变更前先用 `agent-studio profile export > profiles.json` 留存声明式配置（建议纳入 Git），回退时直接执行 `agent-studio profile import --file profiles.json`（先加 `--dry-run` 预览差异）或 `agent-studio profile apply <档案> --file <旧文件>` 原地恢复并即时同步已绑定主机。
 
 ## 5. helper 出了问题
@@ -55,15 +67,17 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 3. 把状态变成“上一个版本的样子”（schema 12，没有档案相关的表）并再备份一份；
 4. 用现在的代码启动 dsh：迁移到新 schema，主机、标签、工作区还在，工作区自己重连，文件照常读出，新增部分为空；
 5. 升级后再做一件事，然后停 dsh、恢复升级前的备份、再启动：工作区重新被服务，升级后的那件事完整保留在 `previous-…` 里；
-6. 档案声明式导出、导入与原地更新回退：更新档案后验证摘要变化与绑定主机同步，再通过导出的声明式文档恢复先前配置；
+6. 重建档案并原地更新，确认摘要变化，档案内容和主机绑定均正确；
 7. 篡改主机上的 helper：`host refresh` 以 `helper-digest-mismatch` 拒绝，工作区不重连、保持关闭；删掉该发布、`host refresh`、重连：恢复正常。
 
 [state.test.mjs](../scripts/dev/state.test.mjs) 的 11 个单元测试逐项覆盖第 2 节的每一条规则（含数据在预写日志里时的备份、被篡改的快照与清单、不是数据库的文件、更新版本的备份、运行中拒绝与死进程的残留文件、状态被搬走、旧状态不被覆盖），以及“旧版本遇到更新的数据库拒绝而不损坏它”。
 
+另做了[跨版本冷启动演练](https://github.com/huaer-ai/agent-studio/pull/147)，与上面的自动化 schema 测试分开。Linux arm64、本机回环 OpenSSH、独立用户目录、两套真实 SDK 与受管 Web Profile：旧版建立主机、档案、工作区和会话，备份后换用 RC2；核对原生工作区 ID、档案绑定和摘要，刷新 helper 前后原会话均能读到同一份带中文文件名的内容，新会话能在子目录执行命令。再新增一个档案，停机还原两份旧备份，旧版重启后原会话、原档案与文件仍在，新增档案不在恢复后的列表中，被替换的数据库另存。
+
 ## 7. 限制
 
-- **没有真正的第二个版本**：只有一个 schema 13，“上一个版本的状态”是把当前 schema 去掉 13 加的那几张表模拟出来的；迁移本身是真实的，但“旧版本的插件代码在新数据库上运行”靠 `newer-database` 的拒绝测试覆盖，没有真的装一个旧版本。以后每次 schema 变化都应当在这个演练里加一步。
-- **运行中的任务与会话**：演练核对了状态库、连接和文件服务，没有核对一个正在运行的 Claude Code 会话在升级重启中的命运。dsh 重启本身会结束进程；本包没有进程续接（V-107）。
+- **两种演练回答不同问题**：模拟旧 schema 的自动化用例验证数据库迁移；双 SDK 实测验证版本切换与恢复，并未跨越 Studio 的 schema 版本。
+- **运行中的任务与会话**：这里只验证停机前已保存的会话。执行端断线补播不等于升级时能无损迁移运行中的 CLI、审批或未保存的草稿。
 - 备份不含凭据值与 dsh 主目录，要自己另备；恢复也不会恢复它们。
 - 没有自动定时备份，也没有备份的保留与清理策略；备份目录要自己管理，并按密码目录保护（里面有主机别名、工作区路径与审计）。
 - 状态只能恢复到原路径（`state-moved`）；搬迁整套环境请连同 dsh 主目录一起搬并保持路径不变。
