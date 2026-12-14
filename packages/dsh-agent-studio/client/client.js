@@ -20,14 +20,16 @@ function setUiWorkspace(next) {
   for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);
 }
 
+// randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
+const requestId=()=>globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
+
 async function call(method,payload={},opts={}) {
   const ms=opts.timeoutMs??0;
   const outer=opts.signal??null;
   const ctrl=(ms>0||outer)&&typeof AbortController===`function`?new AbortController():null;
   let timer=null;
   const work=(async()=>{
-    // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
-    const rpcId=globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
+    const rpcId=requestId();
     const body=method===`agent.control`&&payload.op_id===undefined?{...payload,op_id:`ui-${rpcId}`}:payload;
     const reply=await fetch(`/agent-studio-rpc/${method}`,{method:`POST`,headers:{'content-type':`application/json`},...(ctrl?{signal:ctrl.signal}:{}),
       body:JSON.stringify({type:`client-request`,rpcId,method,payload:body})}).catch(err=>{
@@ -172,7 +174,7 @@ function loadModules() {
       dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
       HostsTab:hostsMod.createHostsTab(deps),
       WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
-      RunsTab:workspacesMod.createRunsTab(deps),
+      RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
       ProfilesTab:profilesMod.createProfilesTab(deps),
     })).catch(err=>{
       // #62: Clear cached rejected promise so transient import failures can retry without full reload.

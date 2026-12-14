@@ -336,6 +336,65 @@ test('#121: destructive confirmations identify the exact target and credential s
   assert.deepEqual(pageErrors, []);
 });
 
+test('#155/#156: stale approvals disappear, failed reads retry and only acknowledged input clears its draft', {skip, timeout:120000}, async t => {
+  const {dsh, page, pageErrors} = await panelBrowser(t);
+  const entry = {run_id:'runner', session_id:'s', environment_id:'orders', state:'running', pending_approval_id:'A'};
+  const ui = id => page.getByTestId(`run-${id}`);
+  const sends = [], release = Promise.withResolvers();
+  let lookups = 0;
+  await page.addInitScript(() => Object.defineProperty(crypto, 'randomUUID', {value:undefined}));
+  await page.route('**/agent-studio-rpc/agent.list', route => ok(route, {runs:[entry]}));
+  await page.route('**/agent-studio-rpc/agent.control', async route => {
+    const {payload} = route.request().postDataJSON();
+    if (payload.command === 'attach') {
+      if (entry.pending_approval_id === 'B' && !lookups++) return route.abort();
+      if (!entry.pending_approval_id) return route.abort();
+      const data = entry.pending_approval_id === 'A' ? {approval_id:'A', tool:'Bash', cmd:'node --test'} :
+        {approval_id:'B', request:{tool_name:'Read', input:{file_path:'src/receipt.js'}}};
+      return ok(route, {events:[{kind:'approval_request', data}]});
+    }
+    if (payload.command === 'approve') {
+      assert.equal(payload.approval_id, entry.pending_approval_id);
+      assert.equal(payload.decision, 'deny');
+      entry.pending_approval_id = payload.approval_id === 'A' ? 'B' : null;
+      return ok(route, {applied:true});
+    }
+    assert.equal(payload.command, 'input'); sends.push(payload);
+    if (sends.length === 1) return route.abort();
+    if (sends.length === 2) await release.promise;
+    return ok(route, {accepted:sends.length !== 3});
+  });
+  await page.goto(dsh.origin, {waitUntil:'networkidle'});
+  await page.getByRole('button', {name:'Continue', exact:true}).click();
+  await page.getByRole('button', {name:'Hosts', exact:true}).click();
+  await page.getByTestId('tab-runs').click();
+  await ui('approval-summary').filter({hasText:'node --test'}).waitFor();
+  await ui('deny').click(); await ui('approval-error').waitFor();
+  assert.doesNotMatch(await ui('approval').innerText(), /Bash|node --test/);
+  assert.equal(await ui('approve').isDisabled(), true);
+  await ui('approval-refresh').click();
+  await ui('approval-summary').filter({hasText:'src/receipt.js'}).waitFor();
+  assert.equal(await ui('approve').isEnabled(), true);
+  await ui('deny').click(); await ui('approval').waitFor({state:'hidden'});
+  await ui('logs').click(); await ui('log-error').waitFor();
+  assert.equal(await ui('log-refresh').isEnabled(), true);
+  const input = ui('input-text'), send = ui('input-send');
+  await input.fill('check totals'); await send.click();
+  await ui('action-error').filter({hasText:'unconfirmed'}).waitFor();
+  assert.equal(await input.inputValue(), 'check totals');
+  await send.click(); await input.fill('build'); release.resolve();
+  await page.locator('[data-testid="run-input-send"]:enabled').waitFor();
+  assert.equal(await input.inputValue(), 'build');
+  assert.match(sends[0].op_id, /^ui-[a-f0-9]{32}$/);
+  assert.deepEqual(sends[1], sends[0]);
+  await send.click(); await ui('action-error').filter({hasText:'did not accept'}).waitFor();
+  assert.equal(await input.inputValue(), 'build');
+  await send.click(); await page.waitForFunction(() => document.querySelector('[data-testid="run-input-text"]').value === '');
+  assert.equal(new Set(sends.map(s => s.op_id)).size, 3);
+  assert.deepEqual(sends.map(s => s.text), ['check totals\n', 'check totals\n', 'build\n', 'build\n']);
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#113: a wrapped sandbox menu stays inside the panel on resize', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t, 'zh-CN');
   const host = {host_id:'edge', name:'coding-fixture', tags:[], state:'ready', docker_ready:true};

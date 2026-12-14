@@ -239,6 +239,59 @@ test('#61: RunRow decouples log tailing from global run(), renders structured ap
   assert.ok(ui.get('run-start-uncertain'), 'start_uncertain warning rendered');
 });
 
+test('#155: approval details belong to the pending request, not a late attach or another event', async () => {
+  const event = (approval_id, fields) => ({ kind: 'approval_request', data: { approval_id, ...fields } });
+  const a = event('A', { tool: 'Bash', cmd: 'node --test' });
+  const b = event('B', { request: { tool_name: 'Read', input: { file_path: 'src/receipt.js' } } });
+  assert.equal(extractApprovalDetails([a], 'A').summary, 'node --test');
+  assert.deepEqual(extractApprovalDetails([a, b], 'B'), { id: 'B', tool: 'Read', summary: 'src/receipt.js' });
+  assert.equal(extractApprovalDetails([event('C', { item: { command: 'git status' } })], 'C').summary, 'git status');
+  assert.equal(extractApprovalDetails([event('D', { raw: { name: 'Read', input: 'README.md' } })], 'D').summary, 'README.md');
+  assert.equal(extractApprovalDetails([event('E', { raw: { id: 'E' } })], 'E'), null);
+  const data = (id, stale = false) => ({ stale: { runs: stale }, runs: [{
+    run_id: 'run1', session_id: 's1', state: 'running', pending_approval_id: id,
+  }] });
+  const pending = [];
+  const ui = makeHarness(createRunsTab, { t: TEXT.en, data: data('A'), load: async () => {} }, async (_method, payload) => {
+    if (payload.command === 'attach') return new Promise(resolve => pending.push(resolve));
+  });
+  const finish = async (resolve, events) => { resolve({ events }); await new Promise(setImmediate); ui.render(); };
+  assert.equal(ui.get('run-approve').disabled, true);
+  ui.render({ data: data('B') });
+  await finish(pending[1], [a]);
+  assert.equal(ui.get('run-approval-tool'), undefined);
+  assert.equal(ui.get('run-approve').disabled, true);
+  assert.equal(ui.get('run-deny').disabled, false);
+  ui.get('run-approval-refresh').onClick(); ui.render();
+  await finish(pending[2], [a, b]);
+  assert.equal(ui.get('run-approve').disabled, false);
+  await finish(pending[0], [a]);
+  ui.render({ data: data('B', true) });
+  assert.equal(ui.get('run-approve').disabled, true);
+  ui.render({ data: data('B') });
+  await ui.get('run-deny').onClick();
+  assert.deepEqual(ui.calls.at(-1)[1], { run_id: 'run1', command: 'approve', approval_id: 'B', decision: 'deny' });
+  ui.render({ data: data('C') });
+  assert.equal(ui.get('run-approval-tool'), undefined);
+  assert.equal(ui.get('run-approve').disabled, true);
+});
+
+test('#156: a failed auto-tail pauses without dropping events or moving the retry cursor', async () => {
+  const data = { runs: [{ run_id: 'r', state: 'running', last_seq: 2 }] };
+  let attempts = 0;
+  const ui = makeHarness(createRunsTab, { t: TEXT.zh, data }, async () => {
+    if (++attempts === 2) throw new Error('offline');
+    return { events: [{ seq: attempts === 1 ? 1 : 2, kind: 'stdout' }] };
+  });
+  await ui.get('run-logs').onClick(); ui.render();
+  await new Promise(setImmediate); ui.render(); ui.render();
+  assert.ok(ui.get('run-log-error'));
+  assert.equal(attempts, 2);
+  await ui.get('run-log-refresh').onClick(); ui.render();
+  assert.equal(ui.get('run-log-error'), undefined);
+  assert.deepEqual(ui.calls.map(([, payload]) => payload.last_seq), [0, 1, 1]);
+});
+
 test('#110: a stopped sandbox offers restart; a destroyed sandbox keeps only removal and no session entry', async () => {
   const ws = { workspace_id: 'receipt', dsh_workspace_id: 'd1', name: 'receipt', host_id: 'h1', kind: 'sandbox', remote_root: '/srv/receipt' };
   const data = row => ({ loaded: true, hosts: [{ host_id: 'h1', name: 'east' }], workspaces: [{ ...ws, ...row }] });
