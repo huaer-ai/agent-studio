@@ -374,6 +374,62 @@ function Panel({useWorkspaces}={}) {
         :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
 }
 
+// S3/S5: show the execution target in the conversation, not just in Hosts.
+// A disconnected control channel says nothing about whether the job exited.
+function SessionEnvironment({sessionId}) {
+  const [snapshot,setSnapshot]=useState(null);
+  useEffect(()=>{
+    if(!sessionId) return;
+    const ctrl=new AbortController();
+    let timer,pending=false,stopped=false;
+    async function refresh() {
+      if(stopped||pending||document.hidden) return;
+      clearTimeout(timer);pending=true;
+      try {
+        const target=await call(`session.environment.status`,{session_id:sessionId},{signal:ctrl.signal,timeoutMs:READ_TIMEOUT_MS});
+        if(ctrl.signal.aborted) return;
+        stopped=!target||target.removed;
+        setSnapshot({sessionId,target});
+      } catch(error) {
+        if(ctrl.signal.aborted) return;
+        // Never retain a green badge after a failed check, or expose a cached
+        // host name to a client that lost access to the owner endpoint.
+        stopped=[`http-401`,`http-403`,`unauthorized`].includes(error.code);
+        setSnapshot(prev=>!stopped&&prev?.sessionId===sessionId?{...prev,unknown:true}:null);
+      } finally {
+        pending=false;
+        if(!stopped&&!ctrl.signal.aborted) timer=setTimeout(refresh,POLL_MS);
+      }
+    }
+    document.addEventListener(`visibilitychange`,refresh);
+    void refresh();
+    return ()=>{ctrl.abort();clearTimeout(timer);document.removeEventListener(`visibilitychange`,refresh);};
+  },[sessionId]);
+  const target=snapshot?.sessionId===sessionId?snapshot?.target:null;
+  if(!target) return null;
+  const tr=(zh,en)=>isZh()?zh:en;
+  const kind=target.kind===`sandbox`?tr(`沙箱`,`Sandbox`):tr(`远程目录`,`Remote folder`);
+  const location=`${kind} · ${target.host} / ${target.name}`;
+  const ok=!snapshot.unknown&&target.connected;
+  const status=snapshot.unknown?tr(`连接状态未知`,`Connection unknown`)
+    :target.removed?tr(`工作区已移除`,`Workspace removed`)
+    :ok?tr(`已连接`,`Connected`):target.offline?tr(`主机离线`,`Host offline`):tr(`工作区不可用`,`Workspace unavailable`);
+  const hint=ok?null:!snapshot.unknown&&target.offline
+    ?tr(`暂时无法发起新操作。已有任务可能仍在运行，重连后请先核对结果，勿重复发送。`,`New operations are blocked. Your task may still be running. Check the result after reconnecting before you retry.`)
+    :tr(`请到「主机 → 工作区」检查后再继续。`,`Check Hosts → Workspaces before continuing.`);
+  const accent=ok?`var(--dsw-alias-state-success-primary,#2e9d57)`:`var(--dsw-alias-state-warn-primary,#d19a1e)`;
+  return h(`div`,{role:`status`,'data-testid':`session-environment`,style:{
+    boxSizing:`border-box`,margin:`0 auto`,width:`calc(100% - 2 * var(--dsh-composer-side-clearance,16px))`,
+    maxWidth:`var(--dsh-composer-card-max-width,100%)`,fontSize:`calc(13px + var(--dsh-content-font-delta-secondary,0px))`,
+    lineHeight:1.5,padding:`5px 14px`,borderRadius:`var(--dsw-radius-md,8px)`,
+    background:ok?undefined:`color-mix(in srgb, ${accent} 12%, transparent)`,overflowWrap:`anywhere`}},
+    h(`div`,{style:{display:`flex`,alignItems:`center`,gap:7}},
+      h(`span`,{'aria-hidden':true,style:{width:7,height:7,borderRadius:`50%`,background:accent,flex:`none`}}),
+      h(`strong`,{style:{flex:`none`,fontWeight:550}},status),
+      target.removed?null:h(`bdi`,{title:location,style:{overflow:`hidden`,whiteSpace:`nowrap`,textOverflow:`ellipsis`}},location)),
+    hint?h(`div`,{style:{paddingInlineStart:14}},hint):null);
+}
+
 function PanelIcon({size}) {
   const edge=size??16;
   return h(`svg`,{width:edge,height:edge,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,'aria-hidden':true},
@@ -396,6 +452,7 @@ function apply(ctx) {
     }).catch(error=>console.warn(`agent-studio: could not load editor warning`,error));
     return ()=>{closed=true;stop?.();};
   });
+  ctx.slots.inject(`conversation.input.dock`,()=>ctx.slots.register({name:`conversation.input.dock`,id:`agent-studio-environment`,order:50},SessionEnvironment));
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
   ctx.inject?.([`layout`],scope=>{
