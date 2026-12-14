@@ -217,7 +217,7 @@ export const TEXT = {
     },
     state: { ready: 'ready', registering: 'registering', creating: 'creating', unknown: 'unknown', failed: 'failed', connected: 'connected', connecting: 'connecting', suspended: 'suspended', disconnected: 'disconnected', running: 'running', completed: 'completed', interrupted: 'interrupted' },
     hint: {
-      suspended: 'Closed: sessions in it fail instead of touching any other machine. Press Reconnect once the host can be reached again.',
+      suspended: 'New operations are blocked, not redirected to another machine. Existing tasks may still be running. Press Reconnect if needed when the host is back, then check results before retrying.',
       'host-identity-changed': 'The machine behind this host changed. Verify it in Hosts and refresh (SSH) or re-bootstrap (Reverse WS) to accept the new identity; workspace Reconnect alone will not accept it.',
       'container-stopped': 'The sandbox container is stopped. Press Reconnect to restart the same container without losing state or changing generation.',
       'container-destroyed-externally': 'This container was deleted outside Studio and cannot reconnect. Use More actions to remove the workspace, then open the same project in a new sandbox. Files on the host are untouched.',
@@ -437,7 +437,7 @@ export const TEXT = {
     },
     state: { ready: '就绪', registering: '注册中', creating: '创建中', unknown: '未知', failed: '失败', connected: '已连接', connecting: '连接中', suspended: '已挂起', disconnected: '未连接', running: '运行中', completed: '已完成', interrupted: '已打断' },
     hint: {
-      suspended: '已关闭：其中的会话会直接失败，不会碰到任何其他机器。主机恢复可达后点“重新连接”。',
+      suspended: '新操作暂时不可用，不会转到其他机器。已有任务可能仍在运行。主机恢复后如仍未连接，请点“重新连接”，核对任务结果后再决定是否重试。',
       'host-identity-changed': '该主机背后的机器身份已变化。请先在“主机”页核实并刷新（SSH）或重新一键接入（反向 WS）以接受新身份；仅点击工作区“重新连接”无法接受新身份。',
       'container-stopped': '沙箱容器已停止运行。点击“重新连接”即可由守护进程原地重启同一容器并无损恢复（不改变世代号）。',
       'container-destroyed-externally': '容器已在外部删除，无法重新连接。请从“更多操作”移除此工作区，再用原项目目录新建沙箱。移除工作区不会删除主机上的项目文件。',
