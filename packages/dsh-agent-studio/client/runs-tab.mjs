@@ -47,46 +47,86 @@ export function extractApprovalDetails(events, approvalId) {
     const data = ev.data ?? {};
     const id = data.approval_id ?? data.id;
     if (String(id) !== String(approvalId)) continue;
-    const tool = briefValue(data.tool ?? data.name ?? data.method ?? data.action, 80);
-    const summary = briefValue(data.command ?? data.summary ?? data.message ?? data.reason ?? data.params ?? data.input ?? data.args, 240);
-    return { id: String(id), tool, summary };
+    // The daemon keeps Claude requests, item events and permission events
+    // nested. Read the action fields, never stringify the whole raw envelope.
+    const op = data.request ?? data.item ?? data.raw ?? data;
+    const tool = briefValue(op.tool_name ?? op.tool ?? op.name ?? op.action ?? data.tool, 80);
+    const summary = briefValue(op.command ?? op.cmd ?? op.input?.command ?? op.input?.file_path ??
+      op.summary ?? op.message ?? op.reason ?? op.params ?? op.input ?? op.args, 240);
+    if (!tool && !summary) return null;
+    return { id: String(id), tool: tool || briefValue(data.method, 80), summary };
   }
   return null;
 }
 
-export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead, Problem }) {
+export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead, Problem, requestId, timeoutMs }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
-  function RunRow({ t, entry, workspaceLabel, sessionTargetId, run, busy, onDone }) {
+  // A RunRow is keyed by run_id; this child is keyed by approval_id. Never
+  // render a previous request's details while the next one is being fetched.
+  function Approval({ t, runId, id, events, act, busy, stale }) {
+    const [lookup, setLookup] = useState(null);
+    const [attempt, setAttempt] = useState(0);
+    const fromLogs = extractApprovalDetails(events, id);
+    const inLogs = Boolean(fromLogs);
+    useEffect(() => {
+      if (inLogs) return;
+      const ctrl = new AbortController();
+      call('agent.control', { run_id: runId, command: 'attach', last_seq: 0 }, { signal: ctrl.signal, timeoutMs }).then(res => {
+        if (!ctrl.signal.aborted) setLookup({ details: extractApprovalDetails(res?.events, id) });
+      }, error => {
+        if (!ctrl.signal.aborted) setLookup({ error });
+      });
+      return () => ctrl.abort();
+    }, [runId, id, attempt, inLogs]);
+    const details = fromLogs ?? lookup?.details;
+    const decide = decision => act(decision, { command: 'approve', approval_id: id, decision });
+    return h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-approval' },
+      h('div', null, t.pendingApproval(id)),
+      details?.tool ? h('div', { className: 'as-mono', 'data-testid': 'run-approval-tool' }, t.runApprovalTool(details.tool)) : null,
+      details?.summary ? h('div', { className: 'as-mono', 'data-testid': 'run-approval-summary' }, t.runApprovalSummary(details.summary)) : null,
+      !details ? h('div', { 'data-testid': 'run-approval-status' }, !lookup ? t.loading : t.runApprovalMissing) : null,
+      !details && lookup?.error ? h(Problem, { t, error: lookup.error, testId: 'run-approval-error' }) : null,
+      h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+        !details && lookup ? h(Button, { label: t.refresh, small: true, onClick: () => { setLookup(null); setAttempt(n => n + 1); }, testId: 'run-approval-refresh' }) : null,
+        h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: busy || stale || !details, onClick: () => decide('allow'), testId: 'run-approve' }),
+        h(Button, { label: t.runDeny, small: true, disabled: busy, onClick: () => decide('deny'), testId: 'run-deny' })));
+  }
+
+  function RunRow({ t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale }) {
     const [logState, setLogState] = useState(null);
     const [tailing, setTailing] = useState(false);
     const [logError, setLogError] = useState(null);
     const [actionBusy, setActionBusy] = useState(null);
     const [actionError, setActionError] = useState(null);
-    const [approvalDetails, setApprovalDetails] = useState(null);
-    const [inputText, setInputText] = useState('');
+    const [draft, setDraft] = useState({ text: '' });
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
     const lastAutoKey = useRef('');
     const openGenRef = useRef(0);
     const aliveRef = useRef(true);
-    const approvalFetchedRef = useRef('');
     useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
 
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
 
     // #61: Per-run isolated action runner so parallel AgentRuns never block each other.
-    const act = async (tag, payload) => {
+    const act = async (tag, payload, onReceipt) => {
       setActionError(null);
       setActionBusy(tag);
+      let received = false;
       try {
-        await call('agent.control', { run_id: entry.run_id, ...payload });
+        const receipt = await call('agent.control', { run_id: entry.run_id, ...payload });
+        received = true;
+        if (aliveRef.current) onReceipt?.(receipt);
         await onDone();
       } catch (failure) {
-        if (aliveRef.current) setActionError(failure);
+        if (!aliveRef.current) return;
+        const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
+          ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
+        setActionError(uncertain ? new Error(t.runInputUnknown, { cause: failure }) : failure);
       } finally {
         if (aliveRef.current) setActionBusy(null);
       }
@@ -98,17 +138,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       setTailing(true);
       setLogError(null);
       try {
-        const res = await call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: fromSeq });
+        const res = await call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: fromSeq }, { timeoutMs });
         if (!aliveRef.current || openGenRef.current !== gen) return;
         if (autoKey !== null) lastAutoKey.current = autoKey;
-        setLogState(prev => {
-          const next = (append && prev === null) ? null : mergeAttachLogState(prev, res, append);
-          if (entry.pending_approval_id && next?.events) {
-            const info = extractApprovalDetails(next.events, entry.pending_approval_id);
-            if (info) setApprovalDetails(info);
-          }
-          return next;
-        });
+        setLogState(prev => mergeAttachLogState(prev, res, append));
       } catch (failure) {
         if (aliveRef.current && openGenRef.current === gen) setLogError(failure);
       } finally {
@@ -116,37 +149,24 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       }
     };
 
-    // Auto-load approval context once when pending_approval_id appears so operator never blind-approves (#61).
-    useEffect(() => {
-      const aid = entry.pending_approval_id;
-      if (!aid) { setApprovalDetails(null); approvalFetchedRef.current = ''; return; }
-      const fromLogs = extractApprovalDetails(logState?.events, aid);
-      if (fromLogs) { setApprovalDetails(fromLogs); return; }
-      if (approvalFetchedRef.current === aid) return;
-      approvalFetchedRef.current = aid;
-      void call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: 0 }).then(res => {
-        if (!aliveRef.current) return;
-        const found = extractApprovalDetails(res?.events, aid);
-        if (found) setApprovalDetails(found);
-      }, () => { if (aliveRef.current) approvalFetchedRef.current = ''; });
-    }, [entry.pending_approval_id, entry.run_id, logState]);
-
     const toggleLogs = () => {
       openGenRef.current += 1;
       lastAutoKey.current = '';
       setLogError(null);
       if (logState !== null) { setLogState(null); setTailing(false); return; }
-      void fetchLogs(0, false);
+      // Mount first so initial errors and the cursor-zero retry are visible.
+      setLogState(mergeAttachLogState(null, null));
+      return fetchLogs(0, false);
     };
 
     useEffect(() => {
-      if (logState === null || tailing) return;
+      if (logState === null || tailing || logError) return;
       const targetSeq = Math.max(typeof entry.last_seq === 'number' ? entry.last_seq : 0, logState.knownLastSeq ?? 0);
       const key = `${logState.lastSeq}:${targetSeq}`;
       if (targetSeq > logState.lastSeq && lastAutoKey.current !== key) {
         void fetchLogs(logState.lastSeq, true, key);
       }
-    }, [entry.last_seq, logState, tailing]);
+    }, [entry.last_seq, logState, tailing, logError]);
 
     const doSwitch = () => {
       if (!model.trim()) return;
@@ -161,10 +181,18 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
 
     const sendInput = () => {
-      if (!inputText.trim() || actionBusy !== null) return;
-      const text = inputText;
-      void act('input', { command: 'input', text: text.endsWith('\n') ? text : `${text}\n` }).then(() => {
-        if (aliveRef.current) setInputText('');
+      if (!draft.text.trim() || actionBusy !== null) return;
+      // A lost acknowledgement is not proof of non-delivery. Retrying the
+      // same draft reuses its control receipt, not the transport's RPC id.
+      const sent = draft.op_id ? draft : { ...draft, op_id: `ui-${requestId()}` };
+      setDraft(sent);
+      const text = sent.text.endsWith('\n') ? sent.text : `${sent.text}\n`;
+      return act('input', { command: 'input', op_id: sent.op_id, text }, receipt => {
+        const accepted = receipt?.accepted;
+        if (accepted !== true) setActionError(new Error(accepted === false ? t.runInputRejected : t.runInputUnknown));
+        // An explicit rejection permits a fresh attempt. Missing receipts
+        // keep the id. A later edit (even to identical text) is a new draft.
+        if (typeof accepted === 'boolean') setDraft(current => current !== sent ? current : { text: accepted ? '' : sent.text });
       });
     };
 
@@ -185,16 +213,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       entry.start_uncertain ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-start-uncertain' }, t.runStartUncertain) : null,
       entry.error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-error' }, String(entry.error)) : null,
       actionError ? h(Problem, { t, error: actionError, className: 'as-note', testId: 'run-action-error' }) : null,
-      entry.pending_approval_id ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-approval' },
-        h('div', null, t.pendingApproval(entry.pending_approval_id)),
-        approvalDetails?.tool ? h('div', { className: 'as-mono', style: { marginTop: '4px' }, 'data-testid': 'run-approval-tool' }, t.runApprovalTool ? t.runApprovalTool(approvalDetails.tool) : approvalDetails.tool) : null,
-        approvalDetails?.summary ? h('div', { className: 'as-mono', style: { marginTop: '2px' }, 'data-testid': 'run-approval-summary' }, t.runApprovalSummary ? t.runApprovalSummary(approvalDetails.summary) : approvalDetails.summary) : null,
-        h('div', { className: 'as-actions', style: { marginTop: '6px' } },
-          h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: actionBusy !== null, onClick: () => act('approve', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'allow' }), testId: 'run-approve' }),
-          h(Button, { label: t.runDeny, small: true, disabled: actionBusy !== null, onClick: () => act('deny', { command: 'approve', approval_id: entry.pending_approval_id, decision: 'deny' }), testId: 'run-deny' }))) : null,
+      active && entry.pending_approval_id ? h(Approval, {
+        key: entry.pending_approval_id, id: entry.pending_approval_id, runId: entry.run_id, t,
+        events: logState?.events, act, busy: actionBusy !== null, stale,
+      }) : null,
       active ? h('div', { className: 'as-actions', 'data-testid': 'run-input-bar' },
-        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: inputText, onChange: setInputText, placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
-        h(Button, { label: t.runSendInput ?? 'Send', small: true, disabled: !inputText.trim() || actionBusy !== null, onClick: sendInput, testId: 'run-input-send' })) : null,
+        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: text => setDraft({ text }), placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
+        h(Button, { label: t.runSendInput ?? 'Send', small: true, disabled: !draft.text.trim() || actionBusy !== null, onClick: sendInput, testId: 'run-input-send' })) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },
         h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, ariaLabel: t.switchModel, testId: 'run-model-input' })),
         h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, ariaLabel: t.effortPlaceholder, testId: 'run-effort-input' })),
@@ -204,9 +229,9 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         t.switchOutcome ? t.switchOutcome(switchResult) : `${switchResult.mode}: ${switchResult.model ?? ''}`) : null,
       logState !== null ? h('div', { className: 'as-section', style: { gap: '6px' }, 'data-testid': 'run-log-panel' },
         logState.truncated ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'run-log-truncated' }, t.runLogsTruncated) : null,
-        logError ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-log-error' }, t.runLogError ? t.runLogError(logError.message ?? String(logError)) : String(logError.message ?? logError)) : null,
+        logError ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-log-error' }, t.runLogError(t.errors[logError.code] ?? logError.message ?? String(logError))) : null,
         h('div', { className: 'as-actions' },
-          h('span', { className: 'as-muted as-grow', 'data-testid': 'run-log-cursor' }, t.runLogsCursor(logState.lastSeq)),
+          h('span', { className: 'as-muted as-grow', 'data-testid': 'run-log-cursor' }, tailing ? t.loading : logError && !logState.lastSeq ? null : t.runLogsCursor(logState.lastSeq)),
           h(Button, { label: t.runLogsRefresh(logState.lastSeq), small: true, disabled: tailing, onClick: () => fetchLogs(logState.lastSeq, true), testId: 'run-log-refresh' })),
         h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
           logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—')) : null);
@@ -249,7 +274,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           key: entry.run_id, t, entry,
           workspaceLabel: workspaceLabelFor(entry.environment_id),
           sessionTargetId: targetBySession.get(entry.session_id) ?? null,
-          run, busy, onDone: load,
+          run, busy, onDone: load, stale: staleRuns,
         })));
   };
 }
