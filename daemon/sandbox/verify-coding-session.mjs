@@ -184,10 +184,15 @@ async function verify() {
     return result.content.map(b => b.text).join('').trim();
   };
   assert.equal(await pwd('src'), '/workspace/src');
+  assert.equal(await pwd('/workspace/src'), '/workspace/src');
+  for (const run_in_background of [false, true]) {
+    const invalid = await tool('bash', { description: 'Check rejected command directory', command: 'pwd', workdir: '..', run_in_background });
+    assert.ok(invalid.is_error && invalid.content.some(b => b.text?.includes('working-directory-outside-workspace')));
+  }
   assert.equal(await pwd(), '/workspace');
   const outside = await tool('read', { file_path: '../sibling/src/project.txt' });
   assert.ok(outside.is_error && outside.content.some(b => b.text?.includes('escapes sandbox root')));
-  ok('per-command cwd resets; a sibling path is refused');
+  ok('per-command cwd resets; invalid foreground/background directories and a sibling read are refused');
 
   // E7 / I11: use an explicit command rather than an AI binary for the
   // transport test. An order arriving via the bind mount releases the job
