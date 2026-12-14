@@ -57,7 +57,8 @@ textarea.as-input{resize:vertical}
 .as-chip[data-tone=warn]{color:var(--as-warn);border-color:color-mix(in srgb,var(--as-warn) 45%,transparent)}
 .as-chips{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .as-menu{position:relative}
-.as-menu-list{position:absolute;right:0;top:100%;margin-top:4px;min-width:170px;background:var(--dsw-alias-bg-layer-2,Canvas);color:inherit;border:1px solid var(--as-border);border-radius:8px;padding:4px;box-shadow:var(--dsw-elevation-prominent,0 8px 24px rgba(0,0,0,.25));z-index:30;display:flex;flex-direction:column}
+.as-menu-list{position:absolute;right:0;bottom:100%;margin-block:4px;min-width:170px;background:var(--dsw-alias-bg-layer-2,Canvas);color:inherit;border:1px solid var(--as-border);border-radius:8px;padding:4px;box-shadow:var(--dsw-elevation-prominent,0 8px 24px rgba(0,0,0,.25));z-index:30;display:flex;flex-direction:column}
+.as-menu-list[data-below]{top:100%;bottom:auto}
 .as-menu-item{font:inherit;font-size:13px;text-align:left;border:0;background:none;color:inherit;padding:7px 10px;border-radius:6px;cursor:pointer}
 .as-menu-item:hover:not(:disabled){background:var(--as-hover)}.as-menu-item.as-danger{color:var(--as-danger)}
 .as-scroll{max-height:340px;overflow:auto;border:1px solid var(--as-soft);border-radius:6px}
