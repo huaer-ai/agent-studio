@@ -34,7 +34,7 @@
 
 ## 4. 外部事实核对（2026-11-28）
 
-- dsh 开源，当前 `0.2.2-rc.5`。官方有 `ctx.fs`／`ctx.subprocess`／沙箱 seam 及 SSH、E2B 后端，以及只消费这些接口的原生文件树与终端。
+- dsh 开源，当时为 `0.2.2-rc.5`（当前基线见[集成方案](04-integration-plan.md)）。官方有 `ctx.fs`／`ctx.subprocess`／沙箱 seam 及 SSH、E2B 后端，以及只消费这些接口的原生文件树与终端。
 - Claude Code 与 Codex 已有生态插件作为 dsh 会话后端，提供工具卡、审批卡、提问卡、中断与恢复，进程经 dsh subprocess 服务启动。
 - DSH Go 是社区 Android 客户端，经 SSH 或中继连接 dsh，可回应审批与提问。
 - 社区 dsh-remote 采用“本地镜像 + 自定义远程工具”，网络手法可借鉴，架构不采用。
@@ -399,7 +399,7 @@ V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的
 - 目录选择器每次导航是一次 SSH 往返（约百毫秒级），名字里带换行的目录不会列出（仍可手输路径）；
 - 状态靠 3 秒轮询刷新，不是服务端推送；
 - Git 面板与上传下载见后面两个小节；
-- 手写的打包格式与 slot 名称跟随固定的 SDK 版本（0.2.2-rc.5）；官方说明插件 API 在预览期仍会演进，升级 SDK 时要重跑这个测试；
+- 手写的打包格式与 slot 名称跟随固定的 SDK 版本（本次验证为 0.2.2-rc.5）；官方说明插件 API 在预览期仍会演进，升级 SDK 时要重跑这个测试；
 - 手机验证用的是手机尺寸的 Chromium 视口，不是真实 Android 手机（V-108）。
 
 ### V-104（部分）Sidebar 在主机工作区上的桥接（2026-12-01，第一至三阶段）
@@ -423,7 +423,7 @@ V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的
   - **https 远程的令牌**来自主机的档案：档案内容可以有一个 `git` 段 `{hosts:[github.com],username?:x-access-token,credentials:{token:AGENT_STUDIO_GIT_TOKEN}}`，只存对凭据的引用（粘贴令牌本身会被拒绝），主机名是不带通配符和协议的小写域名（最多 16 个）。推送或拉取时，令牌只放在那一个 git 进程的**环境变量**里，不进命令行、不落盘、不写进仓库配置；每个列出的主机有自己的、按 URL 限定的凭据助手（`credential.https://<主机>.helper`，只回答 `get`），所以指向别的主机的远程永远拿不到它；报错里出现的令牌会被替换。令牌没有设置时操作停下并点名那个引用（`credential-not-configured`）。这个令牌只给 git，不会进入 Claude Code 或 Codex 的进程环境；
   - 同样的局限：令牌在主机上那个 git 进程的环境里，同一用户能读到，与后端令牌一样（见“环境档案与凭据引用”一节的限制）。
 - **实时刷新**：Sidebar 的文件树通过 WebSocket `/sidebar/ws/fs-watch` 告诉服务端它展开了哪些文件夹，服务端在文件夹有变化时推送 `{dir}`。这条 socket 也是 Sidebar 自己注册的（升级路由），同样原地包装；主机会话由我们接手：用一个[很小的 WebSocket 服务端](../packages/dsh-agent-studio/sidebar/ws.mjs)（只处理文本帧，有大小上限，握手与关闭、ping，不认识的帧按标准关闭码关掉，不增加依赖），对每个被监听的文件夹每 2 秒列一次目录，名称、类型或大小变了就推送一次，读不了了推送一次，恢复了再推送一次；每个 socket 最多监听 64 个文件夹。推送的 `dir` 就是客户端发来的那个路径字符串，因为它的树就是用它给层级编号的。文件树的每一行只显示名称、是否隐藏、是否符号链接，不显示大小和时间，所以大小不变的就地修改本来就没有什么要在树里更新（核对过客户端：它不读这些字段）；已打开的文件也不会因为主机上别的程序改了它而重新载入——Sidebar 自己的设计就是只在模型的文件工具改了文件时重新载入（见 `changes.ops` 一段），保存时的版本检查会拦住基于旧内容的覆盖。
-- **依赖**：Sidebar 作为可选依赖固定在 0.33.0（[deps.lock.json](../scripts/ci/deps.lock.json)），安装时不执行脚本，装不上只是警告，需要它的测试带原因跳过。
+- **依赖**：当时 Sidebar 作为可选依赖固定在 0.33.0（[deps.lock.json](../scripts/ci/deps.lock.json)），安装时不执行脚本，装不上只是警告，需要它的测试带原因跳过。
 
 **已桥接**：`session.cwd`；文件：`fs.tree`、`fs.trees`（一次请求一次主机往返，按它的 `explorerExclude` 子集过滤，单层失败原地报告）、`fs.read`、`fs.readPage`、`fs.search`、`fs.rename`、`fs.mkdir`、`fs.createFile`、`fs.remove`，原始路由 `/sidebar/write`（保存）、`/sidebar/upload`（分片流式上传，需要的子文件夹自动建，不覆盖已有文件）、`/sidebar/file`（带 Range、媒体类型、下载头）、`/sidebar/html/…`（HTML 查看器要的页面和它旁边的文件，响应头与 Sidebar 自己的一样：沙箱策略、`nosniff`、不带 referrer）；Git：`git.push`、`git.pull`、`git.status`（含两侧行数）、`git.worktrees`、`git.diff`、`git.diff-head`、`git.commit-diff`、`git.show`、`git.blame`（空列表）、`git.stage`、`git.unstage`、`git.commit`、`git.discard`、`git.revert`、`git.cherry-pick`、`git.branch`、`git.checkout`、`git.log`、`git.graph`、`git.history`。
 
@@ -442,11 +442,11 @@ V-104 的最后一项做完了：v0.5 的面板早就走官方 UI slots，旧的
 - “压缩下载”（`archive.build` 现在明确回答暂不支持）；
 - HTML 页面旁边的文件（样式、图片、脚本）在查看器里加载不了：沙箱里的页面请求不带 cookie，Sidebar 自己的路由对没有 cookie 的请求同样回 403（核对过），所以这是它自己的行为，不是桥接造成的；查看器里的“临时关闭沙箱”我试过，页面里的样式仍没有加载（原因没有再追，可能是响应头里的沙箱策略）；页面本身能显示，路由本身对带 cookie 的请求会正确地给出这些文件；
 - AI 提交说明（`git.suggest-message`）、blame 的真实内容、`git.worktrees`（返回空列表）、`fetch` 和 `push` 的更多选项（Sidebar 自己也没有）；
-- 管理页里自己写的那套 Git 与文件面板已删除（见这两小节开头的说明）：没装 Sidebar 时，主机工作区的文件与 Git 只能经命令行与 MCP 使用，所以 Sidebar 是想在界面里用它们的前提（可选依赖，固定在 0.33.0）。
+- 管理页里自己写的那套 Git 与文件面板已删除（见这两小节开头的说明）：没装 Sidebar 时，主机工作区的文件与 Git 只能经命令行与 MCP 使用，所以 Sidebar 是想在界面里用它们的前提（可选依赖，当时固定在 0.33.0）。
 
 **限制**：
 
-- 桥接依赖 Sidebar 的接口格式、它把路由注册在 `/sidebar/api` 与四条原始路由上（其中两条是前缀路由）、以及 dsh 的路由表字段 `webServer.exact` 与 `webServer.prefixes`；版本固定在 0.33.0，升级前要重跑上面的测试；
+- 桥接依赖 Sidebar 的接口格式、它把路由注册在 `/sidebar/api` 与四条原始路由上（其中两条是前缀路由）、以及 dsh 的路由表字段 `webServer.exact` 与 `webServer.prefixes`；当时版本固定在 0.33.0，升级前要重跑上面的测试；
 - 保存的版本保护只对“经这条路径的保存”成立：主机上其他程序在读与保存之间改了文件，最迟只有基线检查这一道防线（SC-12 的边界，文件视图底部有提示）；
 - 只验证了 Chromium，没有在真实手机和其他浏览器上看过。
 

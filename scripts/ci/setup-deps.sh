@@ -19,6 +19,7 @@ const EXPECTED = {
     '@deepseek-ai/dsh-ssh': sdkVer, '@deepseek-ai/dsh-fs-ssh': sdkVer,
     '@deepseek-ai/dsh-subprocess-ssh': sdkVer, '@deepseek-ai/dsh-sandbox-ssh': sdkVer,
     '@deepseek-ai/dsh-sandbox-policy': sdkVer, '@deepseek-ai/dsh-session-projection': sdkVer,
+    '@deepseek-ai/dsh-session-data-persisted': sdkVer,
   },
   plugins: { 'dsh-plugin-claude': '0.1.0', 'dsh-plugin-codex-app-server': '0.2.2' },
   sidebar: { 'dsh-better-sidebar': sidebarVer },
@@ -36,7 +37,7 @@ for (const [name, deps] of Object.entries(EXPECTED)) {
     }
   }
   if (name === 'sdk') {
-    for (const nested of ['dsh-web-app', 'dsh-api-workspace-files']) {
+    for (const nested of ['dsh-web-app', 'dsh-api-workspace-files', 'dsh-host-authentication-token', 'dsh-session-store', 'dsh-session-data-persisted']) {
       if (!lf.packages?.[`node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/${nested}`]) {
         console.error(`sdk: lockfile must use shallow/global layout (missing nested @deepseek-ai/${nested})`);
         process.exit(1);
@@ -46,6 +47,9 @@ for (const [name, deps] of Object.entries(EXPECTED)) {
   for (const [k, v] of Object.entries(lf.packages ?? {})) {
     if (!k || v.link === true) continue;
     count += 1;
+    if (k.includes('node_modules/@deepseek-ai/dsh-') && v.version !== sdkVer) {
+      console.error(`${name}: mixed dsh versions at ${k}: ${v.version} (want ${sdkVer})`); process.exit(1);
+    }
     if (typeof v.integrity !== 'string' || !INT_RE.test(v.integrity)) { console.error(`${name}: missing integrity on ${k}`); process.exit(1); }
     if (typeof v.resolved !== 'string' || !v.resolved.startsWith('https://registry.npmjs.org/')) { console.error(`${name}: unexpected resolved URL on ${k}`); process.exit(1); }
   }
@@ -104,12 +108,12 @@ NODE
 
 # Official SSH backend packages share one dependency tree (one Cordis instance).
 ssh=$prefix/ssh
-if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_version" ]; then
+if [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-sandbox-ssh")" != "$sdk_version" ] || [ "$(installed "$ssh/node_modules/@deepseek-ai/dsh-session-data-persisted")" != "$sdk_version" ]; then
   echo "Installing dsh SSH backend $sdk_version into .deps/ssh/ via lockfile npm ci"
   install_locked_dir ssh "$ssh" "" \
     "@deepseek-ai/dsh-ssh@$sdk_version" "@deepseek-ai/dsh-fs-ssh@$sdk_version" \
     "@deepseek-ai/dsh-subprocess-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-ssh@$sdk_version" "@deepseek-ai/dsh-sandbox-policy@$sdk_version" \
-    "@deepseek-ai/dsh-session-projection@$sdk_version"
+    "@deepseek-ai/dsh-session-projection@$sdk_version" "@deepseek-ai/dsh-session-data-persisted@$sdk_version"
 fi
 
 # The community Sidebar (dsh-better-sidebar): optional, only the tests that run it against host workspaces use it.

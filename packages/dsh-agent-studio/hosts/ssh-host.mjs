@@ -26,6 +26,7 @@ const VERSION=/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/;
 const SAFE_PATH=/^\/[A-Za-z0-9_.\/@+-]*$/;
 const HELPER_PACKAGE='@deepseek-ai/dsh-ssh';
 const SSH_PACKAGES=Object.freeze({
+  sessionData:['dsh-session-data-persisted','PersistedSessionDataService'],
   projection:['dsh-session-projection','SessionProjectionRegistry'],
   policy:['dsh-sandbox-policy','SandboxPolicyService'],
   ssh:['dsh-ssh','SshConnection'],
@@ -351,6 +352,7 @@ export async function openSshEnvironment({alias,helper,node,workspace,modules,mo
   const packages=await loadPackages(modules);
   const ctx=new packages.Context(),fibers=[];
   const plug=(plugin,config)=>{fibers.push(ctx.plugin(plugin,config));};
+  plug(packages.sessionData);
   plug(packages.projection);
   plug(packages.policy,{mode,workspaceRoot:workspace});
   plug(packages.ssh,{host:alias,helper:helper.helper,helperHash:helper.sha256,workspace,launch:{kind:'node-script',node:node ?? helper.node},

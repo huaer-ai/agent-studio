@@ -2,6 +2,52 @@
 import { ChannelState, StudioError } from '../store.mjs';
 import { BACKEND_PROTOCOLS, PROVIDER_ROUTE } from '../profiles/schema.mjs';
 
+// dsh 0.3 moved the login URL to the token provider. Do not write an arbitrary
+// plugin-provided URL to the private file the CLI will authenticate against.
+export function studioLoginUrl(ctx, origin) {
+  const entries = [];
+  ctx.emit(ctx.webServer, 'webserver/entry-url', origin, entries);
+  for (const entry of entries) {
+    if (entry?.label !== 'dsh web' || entry.open !== true || typeof entry.url !== 'string' || !URL.canParse(entry.url)) continue;
+    const url = new URL(entry.url);
+    if (url.origin === origin && url.pathname === '/' && !url.username && !url.password && url.searchParams.get('token')) return url.href;
+  }
+  throw new StudioError('login-unavailable', 'The dsh web token provider did not supply a same-origin login URL');
+}
+
+// In 0.3 the live WorkspaceFileScope carries the *execution* path from
+// sandboxPolicy (often just /workspace). That path is neither unique nor a
+// central filesystem path. Recover the canonical cwd from the trusted live
+// Session, not the request. Resolve on every call so suspend/remove take effect
+// immediately. Cold scopes still carry a central cwd. All binding, confinement
+// and availability decisions stay in SessionRouter.
+export function workspaceFileScopes(sessions, router) {
+  // Keep a stable feed view for a nested session, but never cache a routing
+  // decision: rebinding a workspace must invalidate the previous view.
+  const nested = new WeakMap();
+  return {
+    services(sessionId) {
+      const bound = router.services(sessionId);
+      if (bound !== undefined || typeof sessionId !== 'string') return bound;
+      const session = sessions.get(sessionId);
+      if (!session?.header?.cwd) return undefined;
+      const hit = router.forCwd(session.header.cwd);
+      if (!hit || hit.cwd === hit.entry.root) return hit?.entry;
+      const cached = nested.get(session);
+      if (cached?.entry === hit.entry && cached.view.root === hit.cwd) return cached.view;
+      const view = Object.freeze({ ...hit.entry, root: hit.cwd });
+      nested.set(session, { entry: hit.entry, view });
+      return view;
+    },
+    forCwd: cwd => router.forCwd(cwd),
+  };
+}
+
+export async function storedSessionCwd(persistence, sessionId) {
+  const stat = await persistence?.stat?.(sessionId);
+  return stat?.header?.cwd ?? stat?.cwd;
+}
+
 function assertWorkspaceVerifiedForDispatch(ws, environment_id) {
   if (ws.tombstone === true) throw new StudioError('workspace-removed', `environment ${environment_id} has been removed`);
   if (typeof ws.error_code === 'string' && ws.error_code) {
@@ -291,7 +337,7 @@ export function mountOwnerRpc(ctx, channel, handler, { maxBodyBytes = DEFAULT_MA
       path: channel,
       handler: async (req, res) => {
         const admission = ctx.connection.admit(req);
-        if (!admission || typeof admission !== 'object' || 'rejection' in admission) {
+        if (admission?.peer?.principal?.kind !== 'owner' || 'rejection' in admission) {
           const status = typeof admission?.rejection === 'number' ? admission.rejection : 403;
           res.writeHead(status);
           res.end(status === 401 ? 'unauthorized' : 'forbidden');

@@ -371,7 +371,7 @@ export class DaemonHub {
   isOnline(host_id) { const c = this.live.get(host_id); return Boolean(c && !c.closed); }
 
   /** Register `/agent-studio/daemon-ws` on dsh's official `webServer.registerUpgrade` API (N4). */
-  mount(webServer) { return webServer.registerUpgrade({ path: DAEMON_WS_PATH, handler: (req, socket, head) => this.#handleUpgrade(req, socket, head) }); }
+  mount(webServer) { return webServer.registerUpgrade({ path: DAEMON_WS_PATH, auth: 'anonymous', handler: (req, socket, head) => this.#handleUpgrade(req, socket, head) }); }
 
   #trackPending(host_id, client) {
     let set = this.pending.get(host_id);
