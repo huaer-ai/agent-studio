@@ -46,6 +46,12 @@ func initLocalClaudePluginRepo(t *testing.T, dir, pluginName string) {
 	if err := os.WriteFile(filepath.Join(dir, ".claude-plugin", "plugin.json"), []byte(manifest+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(dir, "commands"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "commands", "studio-check.md"), []byte("Local fixture only.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	for _, args := range [][]string{
 		{"init", "-b", "main"},
 		{"config", "user.email", "test@agent-studio.local"},
@@ -281,7 +287,10 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 			t.Fatal(err)
 		}
 		withoutFlags := runPluginList(preHome, nil)
-		withProdFlags := runPluginList(preHome, flags)
+		// #158: 2.1.71 parses --plugin-dir <paths...> greedily, including
+		// "plugin list". Bind just this probe's value, not the real launch argv.
+		listFlags := []string{"--settings", wantSettings, "--plugin-dir=" + wantPluginDir}
+		withProdFlags := runPluginList(preHome, listFlags)
 		findPlug := func(list []claudePluginEntry, id string) (claudePluginEntry, bool) {
 			for _, item := range list {
 				if item.ID == id {
@@ -302,9 +311,13 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 		if err := os.MkdirAll(cleanHome, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cleanList := runPluginList(cleanHome, flags)
-		if p, ok := findPlug(cleanList, "check-demo@inline"); !ok || !p.Enabled {
-			t.Fatalf("clean HOME with production --plugin-dir must discover check-demo@inline enabled=true, got %+v", cleanList)
+		cleanList := runPluginList(cleanHome, listFlags)
+		// Older CLIs list installed plugins only. Check inline metadata when
+		// exposed, and always require the live command from this Git plugin below.
+		if _, listsInline := findPlug(withProdFlags, "check-demo@inline"); listsInline || len(cleanList) != 0 {
+			if p, ok := findPlug(cleanList, "check-demo@inline"); !ok || !p.Enabled {
+				t.Fatalf("clean HOME with production --plugin-dir must discover check-demo@inline enabled=true, got %+v", cleanList)
+			}
 		}
 
 		// 3. Real Claude control channel (`mcp_status`) using exact production interactive argv MUST register Profile MCP server ("review", scope="dynamic").
@@ -336,19 +349,25 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 			}
 			_ = streamCmd.Wait()
 		}()
-		if _, err := stdinPipe.Write([]byte(`{"type":"control_request","request_id":"req-mcp-1","request":{"subtype":"mcp_status"}}` + "\n")); err != nil {
+		const probes = `{"type":"control_request","request_id":"req-init","request":{"subtype":"initialize"}}
+{"type":"control_request","request_id":"req-mcp-1","request":{"subtype":"mcp_status"}}
+`
+		if _, err := stdinPipe.Write([]byte(probes)); err != nil {
 			t.Fatal(err)
 		}
 		sc := bufio.NewScanner(stdoutPipe)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		var sawReview bool
+		var sawPlugin, sawReview bool
 		for sc.Scan() {
-			line := sc.Text()
+			line := sc.Bytes()
 			var resp struct {
 				Type     string `json:"type"`
 				Response struct {
 					RequestID string `json:"request_id"`
 					Response  struct {
+						Commands []struct {
+							Name string `json:"name"`
+						} `json:"commands"`
 						MCPServers []struct {
 							Name  string `json:"name"`
 							Scope string `json:"scope"`
@@ -356,14 +375,38 @@ func TestClaudeDefaultLaunchAppliesSettingsAndDiscoversLocalGitPlugins(t *testin
 					} `json:"response"`
 				} `json:"response"`
 			}
-			if json.Unmarshal([]byte(line), &resp) == nil && resp.Type == "control_response" && resp.Response.RequestID == "req-mcp-1" {
+			if json.Unmarshal(line, &resp) != nil || resp.Type != "control_response" {
+				continue
+			}
+			switch resp.Response.RequestID {
+			case "req-init":
+				for _, command := range resp.Response.Response.Commands {
+					switch command.Name {
+					case "check-demo:studio-check":
+						sawPlugin = true
+					case "oc-only:studio-check":
+						t.Fatal("Claude registered the OpenCode-only plugin")
+					}
+				}
+				if !sawPlugin {
+					t.Fatal("Claude did not load the synced check-demo command in a clean HOME")
+				}
+			case "req-mcp-1":
 				for _, srv := range resp.Response.Response.MCPServers {
 					if srv.Name == "review" && srv.Scope == "dynamic" {
 						sawReview = true
 					}
 				}
+			}
+			if sawPlugin && sawReview {
 				break
 			}
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !sawPlugin {
+			t.Fatal("missing Claude initialize response for the plugin probe")
 		}
 		if !sawReview {
 			t.Fatalf("real claude mcp_status control channel did not report Profile MCP server 'review' (scope=dynamic); argv=%v", streamCmd.Args)
