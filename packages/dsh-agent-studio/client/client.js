@@ -398,6 +398,18 @@ function apply(ctx) {
   });
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
+  // RC2: lower priority wins the same list cell. Register before fetching
+  // assets so a restored chat never flashes the anchor or shows two rows.
+  ctx.inject?.([`remote`],scope=>{
+    const name=`conversation.session.panel.environment.row`;
+    const host={getSnapshot:()=>scope.remote.$host,subscribe:fn=>scope.on(`connection/reset`,fn)};
+    const Folder=React.lazy(async()=>{
+      const {createSessionFolder}=await import(`/agent-studio-assets/workspaces-tab.mjs`);
+      return {default:createSessionFolder({React,call,isZh,timeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS})};
+    });
+    scope.slots.inject(name,()=>scope.slots.register({name,id:`project`,order:0,priority:-1,locale:`sessionPanel`,
+      inject:()=>({hooks:{host}})},props=>h(React.Suspense,{fallback:null},h(Folder,props))));
+  });
   ctx.inject?.([`layout`],scope=>{
     const openProfiles=()=>{remembered.set(`profiles`);scope.get(`layout`).selectPanel(PANEL_ID);};
     let closed=false;

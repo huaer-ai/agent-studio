@@ -2,6 +2,7 @@
 import { hostAvailability } from './hosts-tab.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { installModelSetup } from './model-setup.mjs';
+export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.
