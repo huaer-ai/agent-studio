@@ -13,6 +13,7 @@ import { createActs } from './router/agent-act.mjs';
 import { AgentRunCoordinator } from './router/agent-run.mjs';
 import { installDshLlmBridge } from './cli/dsh-llm-bridge.mjs';
 import { routeProjectMarkerProbes } from './cli/project-marker-probes.mjs';
+import { guardCommandWorkdir } from './cli/command-workdir.mjs';
 import { FsError } from '@deepseek-ai/dsh-fs';
 import { DaemonDeployer, createSshDaemonConnector } from './hosts/daemon-deployer.mjs';
 import { BootstrapService, installBootstrapRoutes } from './hosts/bootstrap-service.mjs';
@@ -176,6 +177,7 @@ export async function apply(ctx, config = {}) {
   const markerProbes = routeProjectMarkerProbes(ctx.fs, router, acts, FsError);
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);
   routeToolCalls(ctx, acts);
+  guardCommandWorkdir(ctx, router);
   routePresentation(ctx, router);
   workspaceChanges = installWorkspaceChangesBridge({ ctx, router, anchorsRoot });
 
