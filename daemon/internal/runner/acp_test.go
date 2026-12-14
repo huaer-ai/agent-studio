@@ -16,6 +16,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func TestSupersededLateAckCannotOverwriteNewerConfirmedModelOrEffort(t *testing.T) {
@@ -249,7 +250,7 @@ func TestRealOpenCodeMappedVariantSendsReasoningParamOnHTTPRequest(t *testing.T)
 	if _, _, err := syncer.New(managed).Sync("p-wire", "d-wire", content); err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
-	gw := egress.NewGateway(filepath.Join(dir, "egress.sock"))
+	gw := egress.NewGateway(filepath.Join(testutil.SocketDir(t), "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("gw.Start failed: %v", err)
 	}
