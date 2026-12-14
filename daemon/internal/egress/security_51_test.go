@@ -9,23 +9,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func shortUDSPath(t *testing.T, name string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "as-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return filepath.Join(dir, name)
+	return filepath.Join(testutil.SocketDir(t), name)
 }
 
 func TestSecurity51ReverseGatewaySSRFTraversalGitWhitelistAndHostHijack(t *testing.T) {

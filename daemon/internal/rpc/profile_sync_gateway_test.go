@@ -18,16 +18,12 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func shortRPCSock(t *testing.T, name string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "as-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return filepath.Join(dir, name)
+	return filepath.Join(testutil.SocketDir(t), name)
 }
 
 func initTestGitRepo(t *testing.T, dir string) {

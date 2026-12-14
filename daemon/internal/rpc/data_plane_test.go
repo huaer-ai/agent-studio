@@ -19,10 +19,11 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func TestDataPlaneFSUploadAndExecStreaming(t *testing.T) {
-	root := t.TempDir()
+	root := testutil.SocketDir(t)
 	gw := egress.NewGateway(filepath.Join(root, "egress", "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatal(err)

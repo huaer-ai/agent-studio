@@ -19,6 +19,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 type fakeDockerRunner struct {
@@ -50,7 +51,7 @@ func TestBareHostCodexAndClaudeRemoteMCPUseAuthenticatedLoopbackGateway(t *testi
 	}))
 	defer upstreamMCP.Close()
 
-	gw := egress.NewGateway(filepath.Join(tmp, "egress.sock"))
+	gw := egress.NewGateway(filepath.Join(testutil.SocketDir(t), "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("start gateway: %v", err)
 	}
