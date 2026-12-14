@@ -4,7 +4,7 @@
 
 ## 1. 只在中央机安装
 
-用自己的普通账号，不要用 `sudo`。准备 Bash、Git、Node.js 24+（含 npm、`node:sqlite`）、Go 1.24+、GNU Make 和 `sha256sum`，并确保能访问 npm 仓库。若原生 npm 包需要本地编译，还需 Python 3、C/C++ 编译工具。先在终端确认 `node --version`、`npm --version`、`go version` 和 `make --version` 可用。
+用自己的普通账号，不要用 `sudo`。准备 Bash、Git、Node.js `^24.22.3 || >=26.13.1`（含 npm、`node:sqlite`；建议使用最新的 24.x，25.x 不适用）、Go 1.24+、GNU Make 和 `sha256sum`，并确保能访问 npm 仓库。若原生 npm 包需要本地编译，还需 Python 3、C/C++ 编译工具。先在终端确认 `node --version`、`npm --version`、`go version` 和 `make --version` 可用。
 
 ```bash
 git clone https://github.com/huaer-ai/agent-studio.git

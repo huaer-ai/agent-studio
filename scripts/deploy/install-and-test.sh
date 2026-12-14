@@ -93,8 +93,8 @@ if [ "$INSTALL_ONLY" -eq 0 ]; then
   export PATH="${HOME}/.local/go/bin:${HOME}/.npm-global/bin:${HOME}/.local/bin:${PATH}"
 fi
 [ "$(uname -s)" = Linux ] || { echo 'ERROR: Linux required' >&2; exit 2; }
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-[ "$NODE_MAJOR" -ge 24 ] || { echo "ERROR: Node 24+ required, found $(node --version)" >&2; exit 2; }
+# Check before building or installing anything, including the host daemon.
+node packages/dsh-agent-studio/cli/check-node.cjs
 
 if [ "$INSTALL_ONLY" -eq 1 ]; then
   # The plugin serves these two binaries to execution hosts. The central machine

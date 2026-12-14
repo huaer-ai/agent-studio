@@ -4,8 +4,7 @@
 # kernel-map alignment check, and Node tests.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-major=$(node -p 'process.versions.node.split(".")[0]')
-if [ "$major" -lt 24 ]; then echo "Node 24+ required, found $(node --version)" >&2; exit 2; fi
+# setup-deps checks the SDK's Node.js range before installing dependencies.
 scripts/ci/setup-deps.sh
 export AGENT_STUDIO_SDK=${AGENT_STUDIO_SDK:-$PWD/.deps/lib/node_modules/@deepseek-ai/dsh}
 

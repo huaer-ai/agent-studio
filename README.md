@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-只在**中央机**装一次。准备 Linux、Bash、Git、Node.js 24+（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录安装，不需要全局 `dsh`、Docker 或 SSH 服务：
+只在**中央机**装一次。准备 Linux、Bash、Git、Node.js `^24.22.3 || >=26.13.1`（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录安装，不需要全局 `dsh`、Docker 或 SSH 服务：
 
 ```bash
 git clone https://github.com/huaer-ai/agent-studio.git
@@ -79,7 +79,7 @@ agent-studio status
 
 ## 开发与验证
 
-以下是开发者验收命令，**不是首次安装步骤**。需要 Node 24+（`node:sqlite`）、Python 3.12+；如需本地编译与测试 Go `Host Daemon`，需 Go 1.24+。
+以下是开发者验收命令，**不是首次安装步骤**。需要与安装相同的 Node.js 版本范围（`node:sqlite`）、Python 3.12+；如需本地编译与测试 Go `Host Daemon`，需 Go 1.24+。
 
 ```bash
 # 离线验证安装入口（隔离的模拟依赖、临时 HOME，不启动服务）

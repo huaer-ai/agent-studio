@@ -7,6 +7,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import runtime from '../../packages/dsh-agent-studio/cli/check-node.cjs';
 
 const read = path => readFileSync(path, 'utf8');
 const json = path => JSON.parse(read(path));
@@ -51,6 +52,7 @@ function fixture(t, { custom = false, shared = false, realSetup = false } = {}) 
   write(join(source, 'node_modules/leftover'), 'must not shadow the pinned SDK');
   const helper = 'packages/dsh-agent-studio/cli/install-profile.mjs';
   mkdirSync(dirname(join(repo, helper)), { recursive: true });
+  copyFileSync(new URL('../../packages/dsh-agent-studio/cli/check-node.cjs', import.meta.url), join(repo, 'packages/dsh-agent-studio/cli/check-node.cjs'));
   copyFileSync(new URL(`../../${helper}`, import.meta.url), join(repo, helper));
   write(join(source, 'cli/agent-studio.mjs'), `#!/usr/bin/env node
 console.log(JSON.stringify([process.env.AGENT_STUDIO_ROOT, ...process.argv.slice(2)]));\n`, 0o755);
@@ -71,6 +73,19 @@ esac\n`, 0o755);
   const shell = line => execFileSync('/bin/bash', ['-ec', line], opts).trim();
   return { home, repo, dir, sdk, env, install, shell, version };
 }
+
+test('preflight matches both pinned engines, including the unsupported 25.x gap', () => {
+  for (const [tree, pkg] of [['sdk', '@deepseek-ai/dsh'], ['plugins', 'dsh-plugin-codex-app-server']]) {
+    const lock = json(new URL(`../ci/locks/${tree}/package-lock.json`, import.meta.url));
+    assert.equal(runtime.range, lock.packages[`node_modules/${pkg}`].engines.node);
+  }
+  for (const version of ['23.99.0', '24.22.2', '25.0.0', '26.12.9', '26.13.0', '26.13.1-rc.1']) {
+    assert.equal(runtime.supported(version), false, version);
+  }
+  for (const version of ['24.22.3', '24.23.0', '26.13.1', '26.14.0', '27.0.0']) {
+    assert.equal(runtime.supported(version), true, version);
+  }
+});
 
 for (const custom of [false, true]) {
   test(`--install-only: copyable pinned launcher and CLI (${custom ? 'custom paths' : 'defaults'})`, t => {

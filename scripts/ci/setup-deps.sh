@@ -21,7 +21,7 @@ const EXPECTED = {
     '@deepseek-ai/dsh-sandbox-policy': sdkVer, '@deepseek-ai/dsh-session-projection': sdkVer,
     '@deepseek-ai/dsh-session-data-persisted': sdkVer,
   },
-  plugins: { 'dsh-plugin-claude': '0.1.0', 'dsh-plugin-codex-app-server': '0.2.2' },
+  plugins: { 'dsh-plugin-claude': '0.1.0', 'dsh-plugin-codex-app-server': '0.2.4' },
   sidebar: { 'dsh-better-sidebar': sidebarVer },
 };
 const INT_RE = /^sha(?:512|256)-[A-Za-z0-9+/]+=*$/;
@@ -60,6 +60,7 @@ if [ "${1:-}" = "--verify-only" ]; then
   exit 0
 fi
 
+node packages/dsh-agent-studio/cli/check-node.cjs
 sdk_version=$(node -p "require('./$lock').sdk.version")
 prefix=$PWD/.deps
 installed() { node -p 'try { require(process.argv[1]).version } catch { "" }' "$1/package.json"; }
@@ -135,7 +136,7 @@ fi
 # Session backends that run an agent CLI as a dsh model provider. Their peer dependencies must be the SDK's
 # own modules (one Cordis instance), so the scope is linked to the SDK rather than installed again.
 claude_plugin_version=0.1.0
-codex_plugin_version=0.2.2
+codex_plugin_version=0.2.4
 plugins=$prefix/plugins
 if [ -L "$plugins" ] || [ -L "$plugins/node_modules" ]; then
   echo "Refusing a redirected plugin cache: $plugins" >&2

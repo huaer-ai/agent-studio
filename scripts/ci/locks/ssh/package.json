@@ -2,12 +2,12 @@
   "name": "agent-studio-ssh-deps",
   "private": true,
   "dependencies": {
-    "@deepseek-ai/dsh-fs-ssh": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox-policy": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-sandbox-ssh": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-session-data-persisted": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-ssh": "0.3.0-rc.1",
-    "@deepseek-ai/dsh-subprocess-ssh": "0.3.0-rc.1"
+    "@deepseek-ai/dsh-fs-ssh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-sandbox-policy": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-sandbox-ssh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-data-persisted": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-ssh": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-subprocess-ssh": "0.3.0-rc.2"
   }
 }

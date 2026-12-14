@@ -3,6 +3,6 @@
   "private": true,
   "dependencies": {
     "dsh-plugin-claude": "0.1.0",
-    "dsh-plugin-codex-app-server": "0.2.2"
+    "dsh-plugin-codex-app-server": "0.2.4"
   }
 }

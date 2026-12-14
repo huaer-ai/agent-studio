@@ -11,11 +11,12 @@
 
 ## 2. dsh 版本与接口
 
-项目验证基线锁定 [dsh `0.3.0-rc.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.1) 和可选 Better Sidebar `0.34.1`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.3.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
+项目验证基线锁定 [dsh `0.3.0-rc.2`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)、同版 SSH 依赖和可选 Better Sidebar `0.35.1`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.3.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
 
 - Web：从官方 token 插件的 `webserver/entry-url` 获取同源登录入口；仅引导脚本、二进制、注册回调和反向 WS 使用各自的机器凭据，不要求浏览器 Cookie。面板、RPC 和侧栏仍限 owner。
 - 会话：SSH 投影先安装 `sessionData`。0.3 的 live `workspaceFiles` scope 来自执行策略，两个容器都可能是 `/workspace`；须用 `sessionId` 取不可变会话目录再交给原路由器，不能用执行路径识别环境。冷会话从 `stat().header.cwd` 恢复。
-- 限制：原模型目录接口迁到 `models/catalog`，标准预设不再提供 `working_directory`，侧栏编辑入口已变。旧的社区 Codex app-server 插件还依赖被移除的会话导出；它与 Studio 的远程 Codex 后端是不同的接入路径。见 [#97](https://github.com/huaer-ai/agent-studio/issues/97)，不据此宣称全部后端验收通过。
+- 模型目录：`dsh-plugin-codex-app-server` `0.2.4` 已适配 0.3。与 SDK 一样，它要求 Node.js `^24.22.3 || >=26.13.1`。实测 `models/catalog` 返回 `codex` 和 `claude-code`，两者都能选 `default`。[回归](../scripts/deploy/session-plugins.test.mjs)使用隔离的空 CLI，不调用模型。Claude 插件 `0.1.0` 的声明仍是 `<0.3.0`，不能据此保证完整兼容。社区插件和 Studio 的远程执行后端是不同接入路径。
+- 升级门槛：原 `session/modelCatalog` 已迁到 `models/catalog`，标准预设不再提供 `working_directory`，侧栏编辑入口已变。验收迁移单独跟踪 [#97](https://github.com/huaer-ai/agent-studio/issues/97)。
 
 | 用途 | 官方包 | 用法 |
 |---|---|---|
