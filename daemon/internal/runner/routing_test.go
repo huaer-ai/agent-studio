@@ -15,6 +15,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func TestBareHostRunRoutesSelectedProviderViaLoopbackAndFailsClosedWithoutGateway(t *testing.T) {
@@ -66,7 +67,7 @@ func TestBareHostRunRoutesSelectedProviderViaLoopbackAndFailsClosedWithoutGatewa
 	}
 
 	// 2. Bare host WITH live Egress Gateway loopback: asserts BOTH bare model AND reachable loopback endpoint for z.
-	gw := egress.NewGateway(filepath.Join(dir, "egress.sock"))
+	gw := egress.NewGateway(filepath.Join(testutil.SocketDir(t), "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("gw.Start failed: %v", err)
 	}

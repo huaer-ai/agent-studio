@@ -16,6 +16,7 @@
 import {createHash} from 'node:crypto';
 import {execFile,spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
+import {hostname} from 'node:os';
 import {basename,dirname,join,posix} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {StudioError,requireThat} from '../store.mjs';
@@ -89,6 +90,18 @@ export const identityOf=({machine,hostname})=>{
   const mid=trimmedMid || shortHost;
   return createHash('sha256').update(`${mid}\n${shortHost}\n`).digest('hex');
 };
+
+export async function localHostIdentity() {
+  for (const path of ['/etc/machine-id', '/var/lib/dbus/machine-id']) {
+    try {
+      const machine = (await readFile(path, 'utf8')).trim();
+      if (machine) return identityOf({ machine, hostname: hostname() });
+    } catch (error) {
+      if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+  return identityOf({ hostname: hostname() });
+}
 
 const READ_MACHINE_ID_SH=`MID=""
 for f in /etc/machine-id /var/lib/dbus/machine-id; do

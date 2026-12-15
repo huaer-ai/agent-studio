@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func udsHTTPClient(sock string) *http.Client {
@@ -47,7 +48,7 @@ func TestEgressGatewayDefaultDenyAndExternalSecretInjection(t *testing.T) {
 	}))
 	defer directServer.Close()
 
-	sock := filepath.Join(t.TempDir(), "egress.sock")
+	sock := shortUDSPath(t, "egress.sock")
 	gw := NewGateway(sock)
 	if err := gw.Start(); err != nil {
 		t.Fatalf("Start gateway failed: %v", err)
@@ -177,7 +178,7 @@ func TestUDSBridgeAndRuleMatching(t *testing.T) {
 	}
 
 	// Verify UDSBridge forwards TCP loopback -> UDS cleanly.
-	sock := filepath.Join(t.TempDir(), "bridge.sock")
+	sock := shortUDSPath(t, "bridge.sock")
 	gw := NewGateway(sock)
 	if err := gw.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -224,7 +225,7 @@ func TestEgressSSRFMissingCredentialsGoogleHeaderAndLLMGateway(t *testing.T) {
 	}))
 	defer upProxy.Close()
 
-	sock := filepath.Join(t.TempDir(), "egress-sec.sock")
+	sock := shortUDSPath(t, "egress-sec.sock")
 	gw := NewGateway(sock)
 	if err := gw.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -326,7 +327,7 @@ func TestEgressSSRFMissingCredentialsGoogleHeaderAndLLMGateway(t *testing.T) {
 }
 
 func TestGatewayStartEnforcesExplicitDirectoryAndSocketPermissions(t *testing.T) {
-	sockDir := filepath.Join(t.TempDir(), "egress")
+	sockDir := filepath.Join(testutil.SocketDir(t), "egress")
 	if err := os.MkdirAll(sockDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

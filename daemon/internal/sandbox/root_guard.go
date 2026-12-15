@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -25,7 +26,10 @@ var systemSandboxSubtrees = []string{
 }
 
 // homeSensitiveDirs hold credentials or login/start-up files (e.g. systemd user units); a sandbox root may not overlap them.
-var homeSensitiveDirs = []string{".ssh", ".gnupg", ".config", ".local", ".docker", ".kube", ".aws"}
+var homeSensitiveDirs = []string{
+	".ssh", ".gnupg", ".config", ".local", ".docker", ".kube", ".aws", ".azure",
+	".claude", ".codex", ".dsh", ".agents", ".gemini", ".antigravity", ".opencode",
+}
 
 // WithProtectedPaths adds daemon-owned paths outside the state dir (e.g. a custom --token-file) that a sandbox
 // workspace root may neither equal, contain, nor sit inside.
@@ -121,7 +125,7 @@ func addResolvedPair(set map[string]struct{}, raw string) {
 }
 
 // ValidateWorkspaceRoot resolves symlinks and rejects unsafe host roots before bind-mounting /workspace (I10, #83).
-func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string) (string, error) {
+func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string, protectedHomes ...string) (string, error) {
 	if rawRoot == "" || !filepath.IsAbs(rawRoot) {
 		return "", errors.New("workspace_root must be an absolute path")
 	}
@@ -144,12 +148,19 @@ func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string) (string, 
 	for _, d := range m.protectedPaths {
 		addResolvedPair(protectedSet, d)
 	}
+	credentialDirs := make(map[string]struct{})
 	for h := range homeSet {
 		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio"))
 		addResolvedPair(protectedSet, filepath.Join(h, ".agent-studio-daemon"))
 		for _, d := range homeSensitiveDirs {
-			addResolvedPair(protectedSet, filepath.Join(h, d))
+			addResolvedPair(credentialDirs, filepath.Join(h, d))
 		}
+	}
+	for _, key := range []string{"DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		addResolvedPair(credentialDirs, os.Getenv(key))
+	}
+	for _, dir := range protectedHomes {
+		addResolvedPair(credentialDirs, dir)
 	}
 
 	reject := func(reason string) error {
@@ -168,7 +179,16 @@ func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string) (string, 
 				return "", reject("cannot mount system directory " + sysDir)
 			}
 		}
-		for _, seg := range strings.Split(strings.TrimPrefix(candidate, "/"), "/") {
+		parts := strings.Split(strings.TrimPrefix(candidate, "/"), "/")
+		if len(parts) >= 3 && (parts[0] == "home" || parts[0] == "Users") && slices.Contains(homeSensitiveDirs, parts[2]) {
+			return "", reject("overlaps a home credential or configuration directory")
+		}
+		for dir := range credentialDirs {
+			if pathsOverlap(candidate, dir) {
+				return "", reject("overlaps a home credential or configuration directory")
+			}
+		}
+		for _, seg := range parts {
 			if seg == ".agent-studio" || seg == ".agent-studio-daemon" {
 				return "", reject("cannot mount agent-studio daemon directory")
 			}

@@ -1,6 +1,10 @@
 // Browser panel i18n strings (English and Chinese).
 import { ONBOARDING } from './onboarding-text.mjs';
 export { ONBOARDING };
+import { RUN_TEXT } from './run-text.mjs';
+export { RUN_TEXT };
+
+const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
 export const TEXT = {
   en: {
@@ -10,7 +14,7 @@ export const TEXT = {
     registerHost: 'Register a host', name: 'Name', alias: 'SSH alias', tags: 'Tags (comma separated)', advanced: 'Advanced',
     nodePath: 'Node path on the host', claudePath: 'Claude Code path on the host (optional)', codexPath: 'Codex path on the host (optional)',
     agyPath: 'Agy path on the host (optional)', opencodePath: 'OpenCode path on the host (optional)',
-    installRoot: 'Helper install directory', register: 'Register', registering: 'Registering (uploading & starting Go Host Daemon and verifying helper)…',
+    installRoot: 'Helper install directory', register: 'Register', registering: 'Registering the host and verifying installed programs…',
     modeSsh: 'SSH auto-deploy (fallback)', modeBash: 'One-liner Bash command (recommended, no SSH)',
     bootstrapOrigin: 'Central dsh address reachable by host', bootstrapAliasOptional: 'SSH alias (optional)',
     bootstrapAliasHelp: 'Leave blank to record the host IP. No SSH setup is needed.',
@@ -23,45 +27,17 @@ export const TEXT = {
     bootstrapLocal: 'local time', bootstrapVerify: 'After running the command, refresh Hosts to check the connection.',
     generateCommand: 'Generate command', generating: 'Generating…', copyCommand: 'Copy command', copied: 'Copied',
     copyManually: 'The browser could not copy the command. Select the command above and copy it manually.',
-    bootstrapHint: 'Run this one-liner on the target Linux host (amd64 or arm64). It downloads the verified static Go Host Daemon from this dsh, registers the host, and the daemon dials back OUT to this dsh over WebSocket: no SSH, no inbound port and no Node.js needed on the host.',
+    bootstrapHint: 'Run this command on the Linux host (amd64 or arm64). It downloads and verifies the host service, registers the host and connects it to this server. No SSH, inbound port or Node.js needed.',
     bootstrapExpires: at => `Single-use token expires at ${at}.`,
-    refreshNow: 'Refresh hosts', daemonReady: 'Go Daemon', daemonOnline: 'Connected', daemonOffline: 'Offline',
+    refreshNow: 'Refresh hosts', daemonReady: 'Host service installed', daemonOnline: 'Connected', daemonOffline: 'Offline',
     details: 'Details', stepComplete: title => `Completed: ${title}`,
     persistence: {'systemd-user-linger':'Runs after logout', 'systemd-user-no-linger':'May stop on logout', 'systemd-system':'System service', nohup:'Temporary process (no automatic restart)'},
     hostGeneration: gen => `Host identity revision: ${gen}`, hostIdentityRebootstrap: 'Verify the machine, then re-bootstrap or press Refresh (SSH) to accept its new identity.',
     dockerRootless: 'Docker (Rootless)', dockerRootful: 'Docker (Rootful)',
-    reconcile: 'Refresh status', reconcileHint: 'If the status looks wrong, check the host and restore available connections.', reconciling: 'Checking status…', sandboxImage: 'Sandbox image',
+    reconcile: refreshStatus.en, reconcileHint: 'If the status looks wrong, check the host and restore available connections.', reconciling: 'Checking status…', sandboxImage: 'Sandbox image',
     sandboxImageRequired: 'Sandbox image (required)', sandboxImageHint: 'Enter an image or set sandbox_spec.image in the host profile.',
     sandboxImageDefault: image => `Leave blank to use the profile image: ${image}`,
-    runs: 'Agents & Egress', noRuns: 'No tasks yet. Start one from the orchestrator or a remote session.',
-    egressTitle: 'Egress Gateways', noEgress: 'No online Go Host Daemon reporting Egress Gateway status yet.',
-    egressRules: n => `${n} rules`, egressProxied: n => `${n} proxied`, egressDenied: n => `${n} denied`,
-    runApprove: 'Allow', runDeny: 'Deny', runInterrupt: 'Interrupt', runAttach: 'Logs', runHideLogs: 'Hide logs',
-    runInputPlaceholder: 'Send input to running agent…', runSendInput: 'Send',
-    runExitCode: code => `exit ${code}`, runStartUncertain: 'Start confirmation timed out; check logs or refresh before re-dispatching.',
-    runApprovalTool: name => `Tool: ${name}`, runApprovalSummary: detail => `Details: ${detail}`,
-    runLogError: msg => `Log refresh failed (retrying): ${msg}`,
-    staleRuns: 'Showing last known runs (refresh failed; retrying).', staleEgress: 'stale (refresh failed)',
-    runLogsTruncated: 'Earlier output was evicted from the daemon ring buffer; showing available tail only.',
-    runLogsRefresh: seq => `Refresh (from #${seq})`, runLogsCursor: seq => `loaded up to #${seq}`,
-    switchModel: 'Switch model', modelPlaceholder: 'e.g. claude-opus-4-6', effortPlaceholder: 'effort (optional)',
-    runSessionTarget: 'Session target', runOlderInSession: targetId => `Older active run in session; model switching applies to latest active run ${targetId}.`,
-    switchOutcome: res => res.mode === 'fork_required'
-      ? `New session required (${res.reason ?? 'backend_changed'}): cannot hot-switch ${res.previous_model || res.previous_backend} → ${res.model}.`
-      : res.mode === 'next_turn'
-        ? `Saved for next turn (${res.reason ?? 'live_switch_unsupported'}): ${res.model} did not hot-switch this run.`
-        : res.mode === 'unknown'
-          ? `Switch confirmation timed out (${res.requested_model}); current model still reported as ${res.current_model || 'unknown'}.`
-          : res.mode === 'configured'
-            ? `Saved default model for next turn: ${res.model}.`
-            : res.mode === 'superseded'
-              ? `Switch superseded (${res.reason ?? 'newer_request'}): ${res.model} was neither applied nor saved.`
-              : res.mode === 'switched'
-                ? (res.unapplied_reasoning_effort
-                  ? `Switched model to ${res.model}; reasoning effort "${res.unapplied_reasoning_effort}" was not applied.`
-                  : `Switched live to ${res.model}${res.reasoning_effort ? ` (${res.reasoning_effort})` : ''}.`)
-                : `Model switch returned status "${res.mode || 'unknown'}" for ${res.model || 'model'} (not applied live).`,
-    pendingApproval: id => `Waiting approval: ${id}`, seqLabel: n => `Latest event: #${n}`,
+    ...RUN_TEXT.en,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
     open: 'Open', opening: 'Opening…', reconnect: 'Reconnect', confirmRemoveHost: name => `Remove host “${name}”?`,
@@ -171,19 +147,29 @@ export const TEXT = {
       'host-not-found': 'Host not found.',
       'profile-not-found': 'Profile not found.',
       'invalid-tags': 'Tags must use lower-case letters, digits and - _ . :, up to 32 characters.',
-      'daemon-offline': 'The Go Host Daemon on this host is offline. Wait for it to reconnect or check the host.',
-      'daemon-timeout': 'The Go Host Daemon did not reply before the timeout.',
-      'daemon-disconnected': 'The connection to the Go Host Daemon dropped mid-operation.',
-      'daemon-unavailable': 'The Go Host Daemon is currently unavailable.',
-      'remove-result-unknown': 'Removal could not be confirmed because the host disconnected mid-operation; run Reconcile after reconnect.',
-      'environment-result-unknown': 'Daemon disconnected mid-operation; run Reconcile once the host reconnects.',
+      'daemon-offline': 'The host service is offline. Wait for it to reconnect or check the host.',
+      'daemon-timeout': 'The host service did not reply in time.',
+      'daemon-disconnected': 'The host disconnected during the operation.',
+      'daemon-unavailable': 'The host service is currently unavailable.',
+      'remove-result-unknown': `Removal could not be confirmed. After the host reconnects, select “${refreshStatus.en}” in Workspaces.`,
+      'environment-result-unknown': `The host disconnected before confirming the result. Once it reconnects, select “${refreshStatus.en}” in Workspaces.`,
+      'control-result-unknown': 'The task may have received your action. Check its output and current status before retrying.',
+      'run-starting': 'The task is starting. Wait for it to start before trying again.',
+      'workspace-remove-conflict': 'The workspace changed during removal. Refresh the list and check its status before retrying.',
+      'unsupported-host-arch': 'Use a Linux host with an x86-64 or ARM64 processor.',
+      'ssh-script-failed': 'The remote command did not complete over SSH. Check the host connection and account permissions.',
+      'ssh-environment-timeout': 'Opening the workspace over SSH timed out. Check the host connection and try again.',
+      'environment-connecting': 'The workspace is still connecting. Wait for it to connect before trying again.',
+      'workspace-unavailable': 'The workspace is unavailable. Check the connection in Workspaces.',
+      'profile-not-ready': 'The host has not loaded its profile yet. Check the profile sync status in Hosts.',
+      'idempotency-key-conflict': 'This request ID was already used for another action. Check the previous result before starting a new action.',
       'insecure-origin': 'Plaintext HTTP is refused for non-loopback hosts unless explicitly allowed.',
       'too-many-bootstrap-tokens': 'Too many active bootstrap tokens are pending; wait for them to expire or be used.',
       'sandbox-backend-credentials-forbidden': 'Sandboxes cannot inject backends.*.credentials directly; use model_config via the container-external Egress Gateway.',
       'plugin-fetch-failed': 'One or more Git plugins failed to fetch on the host; see the sync report.',
       'host-identity-changed': 'The machine identity behind this host changed; verify the host and refresh or re-bootstrap it.',
       'approval-not-pending': 'That approval request is no longer pending.',
-      'environment-generation-changed': 'The workspace generation changed; open a new session instead of saving from this stale tab.',
+      'environment-generation-changed': 'The workspace has changed. Copy your draft and open a new session before saving.',
       'host-route-unavailable': 'Bare-host model route requires an active host loopback Egress Gateway.',
       'host-mcp-route-unavailable': 'Bare-host remote MCP requires an active host loopback Egress Gateway.',
       'use-workspace-api': 'Manage Docker sandboxes through workspace.create / workspace.remove.',
@@ -214,9 +200,9 @@ export const TEXT = {
     },
     state: { ready: 'ready', registering: 'registering', creating: 'creating', unknown: 'unknown', failed: 'failed', connected: 'connected', connecting: 'connecting', suspended: 'suspended', disconnected: 'disconnected', running: 'running', completed: 'completed', interrupted: 'interrupted' },
     hint: {
-      suspended: 'Closed: sessions in it fail instead of touching any other machine. Press Reconnect once the host can be reached again.',
-      'host-identity-changed': 'The machine behind this host changed. Verify it in Hosts and refresh (SSH) or re-bootstrap (Reverse WS) to accept the new identity; workspace Reconnect alone will not accept it.',
-      'container-stopped': 'The sandbox container is stopped. Press Reconnect to restart the same container without losing state or changing generation.',
+      suspended: 'New operations are blocked, not redirected to another machine. Existing tasks may still be running. Press Reconnect if needed when the host is back, then check results before retrying.',
+      'host-identity-changed': 'The machine has changed. Verify it in Hosts, then select Refresh for SSH or run the registration command again. Reconnecting the workspace cannot confirm a new machine.',
+      'container-stopped': 'The sandbox is stopped. Select Reconnect to restart the same container.',
       'container-destroyed-externally': 'This container was deleted outside Studio and cannot reconnect. Use More actions to remove the workspace, then open the same project in a new sandbox. Files on the host are untouched.',
     },
   },
@@ -227,7 +213,7 @@ export const TEXT = {
     registerHost: '注册主机', name: '名称', alias: 'SSH 别名', tags: '标签（逗号分隔）', advanced: '高级',
     nodePath: '主机上的 Node 路径', claudePath: '主机上的 Claude Code 路径（可选）', codexPath: '主机上的 Codex 路径（可选）',
     agyPath: '主机上的 Agy 路径（可选）', opencodePath: '主机上的 OpenCode 路径（可选）',
-    installRoot: 'helper 安装目录', register: '注册', registering: '正在注册（自动上传并启动 Go Host Daemon 及校验 helper）…',
+    installRoot: '辅助程序安装目录', register: '注册', registering: '正在注册主机并校验安装的程序…',
     modeSsh: 'SSH 自动部署（备用）', modeBash: '一键 Bash 命令接入（推荐，无需 SSH）',
     bootstrapOrigin: '执行主机可访问的中央 dsh 地址', bootstrapAliasOptional: 'SSH 别名（可选）',
     bootstrapAliasHelp: '留空会记录主机 IP，无需配置 SSH。',
@@ -240,45 +226,17 @@ export const TEXT = {
     bootstrapLocal: '本地时间', bootstrapVerify: '执行后请刷新主机列表，确认连接状态。',
     generateCommand: '生成接入命令', generating: '生成中…', copyCommand: '复制命令', copied: '已复制',
     copyManually: '浏览器未能复制命令。请选中上方命令，手动复制。',
-    bootstrapHint: '在目标 Linux 主机（amd64/arm64）执行下方命令：自动从中央 dsh 下载并校验静态 Go Host Daemon、注册主机；守护进程主动反向 WebSocket 连回中央 dsh：无需 SSH、无需开放入站端口、主机无需 Node.js。',
+    bootstrapHint: '在目标 Linux 主机（amd64/arm64）执行下方命令，即可下载并校验主机服务、注册主机并主动连接中央服务器。无需 SSH、开放入站端口或安装 Node.js。',
     bootstrapExpires: at => `一次性令牌有效期至 ${at}（使用后立即失效）。`,
-    refreshNow: '刷新主机列表', daemonReady: 'Go Daemon', daemonOnline: '已连接', daemonOffline: '已离线',
+    refreshNow: '刷新主机列表', daemonReady: '已安装主机服务', daemonOnline: '已连接', daemonOffline: '已离线',
     details: '详情', stepComplete: title => `已完成：${title}`,
     persistence: {'systemd-user-linger':'退出登录后继续运行', 'systemd-user-no-linger':'退出登录后可能停止', 'systemd-system':'系统服务', nohup:'临时进程（不会自动重启）'},
     hostGeneration: gen => `主机身份版本：${gen}`, hostIdentityRebootstrap: '请核实该主机身份，然后重新执行一键接入或点击刷新（SSH）接受新身份。',
     dockerRootless: 'Docker (Rootless)', dockerRootful: 'Docker (Rootful)',
-    reconcile: '刷新并恢复', reconcileHint: '当状态不符时，向主机重新核实并恢复可用连接。', reconciling: '正在核实…', sandboxImage: '沙箱镜像',
+    reconcile: refreshStatus.zh, reconcileHint: '当状态不符时，向主机重新核实并恢复可用连接。', reconciling: '正在核实…', sandboxImage: '沙箱镜像',
     sandboxImageRequired: '沙箱镜像（必填）', sandboxImageHint: '请填写镜像，或在主机绑定的档案中配置 sandbox_spec.image。',
     sandboxImageDefault: image => `留空将使用档案中的镜像：${image}`,
-    runs: '代理与网关', noRuns: '暂无任务。可从总控或远程会话启动任务。',
-    egressTitle: '出网分流网关（Egress Gateway）', noEgress: '暂无在线 Go Host Daemon 上报网关状态。',
-    egressRules: n => `${n} 条规则`, egressProxied: n => `放行 ${n}`, egressDenied: n => `阻断 ${n}`,
-    runApprove: '批准', runDeny: '拒绝', runInterrupt: '打断', runAttach: '查看输出', runHideLogs: '收起输出',
-    runInputPlaceholder: '向运行中的代理发送输入…', runSendInput: '发送',
-    runExitCode: code => `退出码 ${code}`, runStartUncertain: '启动确认超时；请先查看日志或刷新后再决定是否重派。',
-    runApprovalTool: name => `工具：${name}`, runApprovalSummary: detail => `详情：${detail}`,
-    runLogError: msg => `日志刷新失败（将重试）：${msg}`,
-    staleRuns: '显示上次成功获取的运行列表（刷新失败，正在重试）。', staleEgress: '数据过期（拉取失败）',
-    runLogsTruncated: '更早的输出已被主机事件环覆盖，当前仅显示剩余尾部（历史不完整）。',
-    runLogsRefresh: seq => `按游标续拉（自 #${seq}）`, runLogsCursor: seq => `已加载至 #${seq}`,
-    switchModel: '切换模型', modelPlaceholder: '例如 claude-opus-4-6', effortPlaceholder: '推理档位（可选）',
-    runSessionTarget: '会话当前目标', runOlderInSession: targetId => `该会话已有更新的活动运行；模型切换仅对最新活动运行 ${targetId} 生效。`,
-    switchOutcome: res => res.mode === 'fork_required'
-      ? `需要新建会话（${res.reason ?? 'backend_changed'}）：无法原地热切换 ${res.previous_model || res.previous_backend} → ${res.model}。`
-      : res.mode === 'next_turn'
-        ? `已保存至下一轮生效（${res.reason ?? 'live_switch_unsupported'}）：当前运行未实时热切换为 ${res.model}。`
-        : res.mode === 'unknown'
-          ? `模型切换确认超时（目标 ${res.requested_model}）；当前仍显示 ${res.current_model || '未知'}。`
-          : res.mode === 'configured'
-            ? `已保存下一轮默认模型：${res.model}。`
-            : res.mode === 'superseded'
-              ? `切换已被更新请求覆盖（${res.reason ?? 'newer_request'}）：未应用也未保存 ${res.model}。`
-              : res.mode === 'switched'
-                ? (res.unapplied_reasoning_effort
-                  ? `已切换模型为 ${res.model}，但推理档位“${res.unapplied_reasoning_effort}”未被后端应用。`
-                  : `已实时切换至 ${res.model}${res.reasoning_effort ? `（${res.reasoning_effort}）` : ''}。`)
-                : `模型 ${res.model || ''} 切换状态“${res.mode || 'unknown'}”（未确认实时切换）。`,
-    pendingApproval: id => `等待审批：${id}`, seqLabel: n => `最近事件：第 ${n} 条`,
+    ...RUN_TEXT.zh,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
     open: '打开', opening: '正在打开…', reconnect: '重新连接', confirmRemoveHost: name => `移除主机「${name}」？`,
@@ -388,19 +346,29 @@ export const TEXT = {
       'host-not-found': '找不到该主机。',
       'profile-not-found': '找不到该档案。',
       'invalid-tags': '标签只能用小写字母、数字和 - _ . :，最长 32 个字符。',
-      'daemon-offline': '该主机的 Go Host Daemon 当前离线，请待重连或检查主机状态。',
-      'daemon-timeout': '主机 Go Host Daemon 响应超时。',
-      'daemon-disconnected': '操作途中与主机 Go Host Daemon 连接断开。',
-      'daemon-unavailable': '主机 Go Host Daemon 当前不可用。',
-      'remove-result-unknown': '移除途中与主机断连，无法确认远端清理结果；请待重连后点击“对账恢复”。',
-      'environment-result-unknown': '操作途中与守护进程断连，请在主机恢复后点击“对账恢复”。',
+      'daemon-offline': '主机服务已离线，请等待重新连接或检查主机状态。',
+      'daemon-timeout': '主机服务未及时响应。',
+      'daemon-disconnected': '操作期间与主机的连接已断开。',
+      'daemon-unavailable': '主机服务暂时不可用。',
+      'remove-result-unknown': `无法确认移除是否成功。主机重新连接后，请在“工作区”点击“${refreshStatus.zh}”。`,
+      'environment-result-unknown': `主机在确认结果前断开了连接。重新连接后，请在“工作区”点击“${refreshStatus.zh}”。`,
+      'control-result-unknown': '任务可能已收到这次操作。请先查看输出和当前状态，再决定是否重试。',
+      'run-starting': '任务正在启动，请在启动完成后重试。',
+      'workspace-remove-conflict': '移除期间工作区发生了变化。请刷新列表，确认当前状态后再重试。',
+      'unsupported-host-arch': '请选择使用 x86-64 或 ARM64 处理器的 Linux 主机。',
+      'ssh-script-failed': '远程命令未能通过 SSH 执行完毕，请检查主机连接和账号权限。',
+      'ssh-environment-timeout': '通过 SSH 打开工作区超时，请检查主机连接后重试。',
+      'environment-connecting': '工作区正在连接，请在连接成功后重试。',
+      'workspace-unavailable': '工作区暂时不可用，请在“工作区”检查连接状态。',
+      'profile-not-ready': '主机尚未加载档案，请在“主机”检查档案同步状态。',
+      'idempotency-key-conflict': '本次请求的编号已用于其他操作。请先核对上次操作的结果，再发起新操作。',
       'insecure-origin': '非回环地址默认禁止明文 HTTP，除非显式允许。',
       'too-many-bootstrap-tokens': '待使用的接入令牌数量已达上限，请等待现有令牌使用或过期。',
       'sandbox-backend-credentials-forbidden': '沙箱禁止直接注入 backends.*.credentials，请改用 model_config 经容器外 Egress Gateway 注入。',
       'plugin-fetch-failed': '主机拉取部分 Git 插件失败，请查看同步报告详情。',
       'host-identity-changed': '该主机机器身份已变化，请在主机页核实后刷新或重新一键接入。',
       'approval-not-pending': '该审批项已处理或不再等待审批。',
-      'environment-generation-changed': '工作区世代已变更，旧标签页不能继续保存，请在新会话中操作。',
+      'environment-generation-changed': '工作区已变更，旧标签页不能继续保存。请复制草稿，再打开新会话。',
       'host-route-unavailable': '裸机模型路由需要本机回环 Egress Gateway 处于活跃状态。',
       'host-mcp-route-unavailable': '裸机远程 MCP 需要本机回环 Egress Gateway 处于活跃状态。',
       'use-workspace-api': '请通过工作区管理接口创建或移除 Docker 沙箱。',
@@ -431,9 +399,9 @@ export const TEXT = {
     },
     state: { ready: '就绪', registering: '注册中', creating: '创建中', unknown: '未知', failed: '失败', connected: '已连接', connecting: '连接中', suspended: '已挂起', disconnected: '未连接', running: '运行中', completed: '已完成', interrupted: '已打断' },
     hint: {
-      suspended: '已关闭：其中的会话会直接失败，不会碰到任何其他机器。主机恢复可达后点“重新连接”。',
-      'host-identity-changed': '该主机背后的机器身份已变化。请先在“主机”页核实并刷新（SSH）或重新一键接入（反向 WS）以接受新身份；仅点击工作区“重新连接”无法接受新身份。',
-      'container-stopped': '沙箱容器已停止运行。点击“重新连接”即可由守护进程原地重启同一容器并无损恢复（不改变世代号）。',
+      suspended: '新操作暂时不可用，不会转到其他机器。已有任务可能仍在运行。主机恢复后如仍未连接，请点“重新连接”，核对任务结果后再决定是否重试。',
+      'host-identity-changed': '这台主机的机器身份已变化。请先在“主机”页核实，再点“刷新”（SSH 接入）或重新执行接入命令。仅重新连接工作区无法确认新机器。',
+      'container-stopped': '沙箱已停止运行。点击“重新连接”可重启原来的容器。',
       'container-destroyed-externally': '容器已在外部删除，无法重新连接。请从“更多操作”移除此工作区，再用原项目目录新建沙箱。移除工作区不会删除主机上的项目文件。',
     },
   },

@@ -12,6 +12,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
 )
 
 func TestOneShotClosedStdinRejectsLiveSwitchWithoutFakeSuccess(t *testing.T) {
@@ -100,7 +101,7 @@ func TestBareHostOpencodeProjectsCustomProviderAndModelsCatalog(t *testing.T) {
 		t.Fatalf("Sync failed: %v", err)
 	}
 
-	gw := egress.NewGateway(filepath.Join(dir, "egress.sock"))
+	gw := egress.NewGateway(filepath.Join(testutil.SocketDir(t), "egress.sock"))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("gw.Start failed: %v", err)
 	}

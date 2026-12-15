@@ -199,6 +199,7 @@ async function main() {
       digest: 'deploy-e2e-v1',
       content: {
         egress_rules: [
+          { match: upstream.address().address, action: 'llm_gateway' },
           { match: 'allowed.example.invalid', action: 'direct' },
         ],
         model_config: {

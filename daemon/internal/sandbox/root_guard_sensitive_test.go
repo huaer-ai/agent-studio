@@ -4,11 +4,61 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
-// A sandbox root may not overlap per-user credential or start-up folders (for example ~/.ssh or the
-// systemd user units in ~/.config), nor a token file kept outside the daemon state dir.
+func TestSandboxBackendHomes(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "users", "alice")
+	dsh := filepath.Join(base, "central", "custom-home")
+	codex := filepath.Join(base, "codex-data")
+	t.Setenv("HOME", home)
+	t.Setenv("DSH_HOME", filepath.Join(base, "other-home"))
+	t.Setenv("CODEX_HOME", codex)
+	for _, dir := range []string{home, dsh, codex} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(dsh, alias); err != nil {
+		t.Fatal(err)
+	}
+	claude := filepath.Join(base, "settings")
+	if err := os.Mkdir(claude, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(claude, filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager("", "", filepath.Join(base, "state"), nil).WithInstallDir("")
+	params := proto.SandboxCreateParams{EnvID: "guard", Image: "img:1", GuardDshHome: dsh}
+	rejected := []string{filepath.Dir(dsh)}
+	for _, dir := range []string{
+		claude, filepath.Join(home, ".claude"), filepath.Join(home, ".codex"), filepath.Join(home, ".dsh"),
+		"/home/other/.claude", "/Users/other/.codex", dsh, alias, codex, os.Getenv("DSH_HOME"),
+	} {
+		rejected = append(rejected, dir, filepath.Join(dir, "not-created", "project"))
+	}
+	for _, root := range rejected {
+		params.WorkspaceRoot = root
+		_, err := mgr.BuildCreateArgs(params, "", "0:0", true)
+		if !errors.Is(err, ErrUnsafeSandboxRoot) || !strings.Contains(err.Error(), "credential") {
+			t.Errorf("%s: expected a credential-specific rejection, got %v", root, err)
+		}
+	}
+	for _, root := range []string{filepath.Join(home, ".codex-demo"), filepath.Join(home, "project", ".claude"), filepath.Join(filepath.Dir(dsh), "not-created", "project")} {
+		params.WorkspaceRoot = root
+		args, err := mgr.BuildCreateArgs(params, "", "0:0", true)
+		if err != nil || strings.Contains(strings.Join(args, " "), dsh) {
+			t.Errorf("%s: wanted a project mount without the central path: %v %v", root, args, err)
+		}
+	}
+}
+
 func TestValidateWorkspaceRootRefusesHomeCredentialDirsAndTokenFile(t *testing.T) {
 	base := t.TempDir()
 	home := filepath.Join(base, "users", "alice")
