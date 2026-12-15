@@ -194,6 +194,9 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
+    const markUnconfirmed = (opId, delivery) => setDraft(current => ({
+      ...current, delivery: current.op_id === opId ? delivery : 'previous',
+    }));
 
     // #61: Per-run isolated action runner so parallel AgentRuns never block each other.
     const act = async (tag, payload, onReceipt) => {
@@ -210,8 +213,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
         if (uncertain) {
-          const delivery = failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed';
-          setDraft(current => current.op_id === payload.op_id ? { ...current, delivery } : current);
+          markUnconfirmed(payload.op_id, failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed');
         } else setActionError(failure);
       } finally {
         if (aliveRef.current) setActionBusy(null);
@@ -267,6 +269,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
 
     const needsResend = draft.delivery === 'unknown';
+    const editInput = text => setDraft(current => current.delivery ? { text, delivery: 'previous' } : { text });
     const sendInput = async (asNew = false) => {
       if (sendingInput.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
       // A transport retry reuses the receipt. Only explicit resubmission can supersede an unknown control op (I11).
@@ -277,10 +280,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       try {
         await act('input', { command: 'input', op_id, text }, receipt => {
           const accepted = receipt?.accepted;
+          if (typeof accepted !== 'boolean') return markUnconfirmed(op_id, 'unconfirmed');
           if (accepted === false) setActionError(new Error(t.runInputRejected));
           setDraft(current => {
             if (current.op_id !== op_id) return current;
-            if (typeof accepted !== 'boolean') return { ...current, delivery: 'unconfirmed' };
             return { text: accepted ? '' : current.text };
           });
         });
@@ -311,12 +314,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         events: logState?.events, act, busy: actionBusy !== null, stale,
       }) : null,
       active ? h('div', { className: 'as-actions', 'data-testid': 'run-input-bar' },
-        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: text => setDraft({ text }), placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
-        !needsResend ? h(Button, { label: draft.delivery ? t.runInputRetry : t.runSendInput, small: true,
+        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: editInput, placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
+        !needsResend ? h(Button, { label: draft.delivery === 'unconfirmed' ? t.runInputRetry : t.runSendInput, small: true,
           disabled: !draft.text.trim() || actionBusy !== null || stale, onClick: () => sendInput(), testId: 'run-input-send' }) : null) : null,
       active && draft.delivery ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status',
-        'data-testid': actionError ? 'run-input-warning' : 'run-action-error' },
-        h('div', null, needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
+        'data-testid': 'run-input-delivery' },
+        h('div', null, draft.delivery === 'previous' ? t.runInputPrevious : needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
+        draft.delivery === 'previous' && logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs }) : null,
         needsResend ? h(Button, { label: t.runInputResend, small: true, disabled: actionBusy !== null || stale,
           onClick: () => sendInput(true), testId: 'run-input-resend' }) : null) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },

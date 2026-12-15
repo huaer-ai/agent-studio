@@ -343,6 +343,25 @@ test('#161: a persisted unknown input needs explicit resubmission with a fresh o
   assert.equal(ui.get('run-input-resend'), undefined);
 });
 
+test('#168: transport failures and incomplete receipts never attach a previous op_id to a new draft', async () => {
+  for (const code of ['timeout', 'network', 'http-503', null]) {
+    const release = Promise.withResolvers();
+    const data = { runs: [{ run_id: 'r', state: 'running' }] };
+    const ui = makeHarness(createRunsTab, { t: TEXT.en, data, load: async () => {} }, () => release.promise);
+    ui.get('run-input-text').onChange('first'); ui.render();
+    const sent = ui.get('run-input-send').onClick();
+    ui.get('run-input-text').onChange('next'); ui.render();
+    if (code) release.reject(Object.assign(new Error(code), { code }));
+    else release.resolve({});
+    await sent; ui.render();
+    assert.ok(ui.get('run-input-delivery'), code);
+    assert.equal(ui.get('run-input-send').label, TEXT.en.runSendInput);
+    assert.equal(ui.get('run-input-text').value, 'next');
+    await ui.get('run-input-send').onClick();
+    assert.notEqual(ui.calls[0][1].op_id, ui.calls[1][1].op_id);
+  }
+});
+
 test('#156: a failed auto-tail pauses without dropping events or moving the retry cursor', async () => {
   const data = { runs: [{ run_id: 'r', state: 'running', last_seq: 2 }] };
   let attempts = 0;

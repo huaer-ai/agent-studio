@@ -113,7 +113,7 @@ test('#161: an unknown result survives a log check and resends only on explicit 
   });
   await ui('input-text').fill('请继续');
   await ui('input-send').click();
-  await ui('action-error').filter({ hasText: '可能导致重复执行' }).waitFor();
+  await ui('input-delivery').filter({ hasText: '可能导致重复执行' }).waitFor();
   assert.equal(await ui('input-text').inputValue(), '请继续');
   assert.equal(await ui('input-send').count(), 0);
   await ui('logs').click();
@@ -126,5 +126,39 @@ test('#161: an unknown result survives a log check and resends only on explicit 
   assert.notEqual(sends[0].op_id, sends[1].op_id);
   assert.equal(sends[1].text, '请继续\n');
   assert.deepEqual(sends[1], { ...sends[0], op_id: sends[1].op_id });
+  assert.deepEqual(pageErrors, []);
+});
+
+test('#168: editing in flight keeps the new draft and warns about the previous input', { skip, timeout: 120000 }, async t => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const sends = [];
+  const { page, ui, pageErrors } = await openRuns(t, { run_id: 'r', state: 'running' }, async (route, payload) => {
+    if (payload.command === 'attach') return ok(route, { events: [{ seq: 1, kind: 'stdout', data: { text: '收到第一条' } }] });
+    sends.push(payload);
+    if (sends.length > 1) return ok(route, { accepted: true });
+    started.resolve();
+    await release.promise;
+    return route.fulfill({ json: { result: { ok: false, error: { code: 'agent-studio/control-result-unknown' } } } });
+  });
+  await ui('input-text').fill('第一条');
+  await ui('input-send').click();
+  await started.promise;
+  await ui('input-text').fill('第二条');
+  release.resolve();
+  await page.locator('[data-testid="run-input-send"]:enabled').waitFor();
+  assert.equal(await ui('input-delivery').count(), 1);
+  assert.match(await ui('input-delivery').innerText(), /上一条.*未确认/);
+  assert.equal(await ui('action-error').count(), 0);
+  assert.equal(await ui('input-resend').count(), 0);
+  assert.equal(await ui('input-text').inputValue(), '第二条');
+  await ui('input-text').fill('修改第二条');
+  await ui('input-delivery').getByRole('button').click();
+  await ui('log-output').filter({ hasText: '收到第一条' }).waitFor();
+  assert.equal(sends.length, 1);
+  await ui('input-send').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="run-input-text"]').value === '');
+  await ui('input-delivery').waitFor({ state: 'hidden' });
+  assert.deepEqual(sends.map(send => send.text), ['第一条\n', '修改第二条\n']);
+  assert.notEqual(sends[0].op_id, sends[1].op_id);
   assert.deepEqual(pageErrors, []);
 });

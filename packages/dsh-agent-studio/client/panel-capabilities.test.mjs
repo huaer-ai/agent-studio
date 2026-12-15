@@ -358,7 +358,7 @@ test('#155/#156: stale approvals disappear, failed reads retry and only acknowle
   assert.equal(await ui('log-refresh').isEnabled(), true);
   const input = ui('input-text'), send = ui('input-send');
   await input.fill('check totals'); await send.click();
-  await ui('action-error').filter({hasText:'unconfirmed'}).waitFor();
+  await ui('input-delivery').filter({hasText:'unconfirmed'}).waitFor();
   assert.equal(await input.inputValue(), 'check totals');
   await send.click(); await input.fill('build'); release.resolve();
   await page.locator('[data-testid="run-input-send"]:enabled').waitFor();
