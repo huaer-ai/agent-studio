@@ -2,39 +2,8 @@
 // Run-list, attach and bootstrap replies are fixtures; no paid backend or live credentials are needed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync, mkdtempSync, rmSync} from 'node:fs';
-import {createRequire} from 'node:module';
-import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {startDsh} from '../../../scripts/dev/dsh-process.mjs';
-import {REPO} from '../../../scripts/dev/test-env.mjs';
-
-const sdk = process.env.AGENT_STUDIO_SDK ?? join(REPO, '.deps/lib/node_modules/@deepseek-ai/dsh');
-const modules = process.env.AGENT_STUDIO_SSH_MODULES ?? join(REPO, '.deps/ssh/node_modules');
-const pw = createRequire(join(process.env.AGENT_STUDIO_PLAYWRIGHT ?? join(REPO, '.deps/browser/node_modules'), 'resolve.cjs'));
-let chromium;
-try { ({chromium} = pw('playwright')); } catch (err) { if (err.code !== 'MODULE_NOT_FOUND') throw err; }
-const skip = !chromium || !existsSync(chromium.executablePath()) ? 'requires Playwright Chromium' :
-  !existsSync(join(sdk, 'node_modules/@deepseek-ai/dsh-web-app/package.json')) || !existsSync(join(modules,'@deepseek-ai/dsh-ssh/lib/helper.js')) ? 'requires DSH web/SSH packages' : false;
-
-async function panelBrowser(t, locale = 'en-US', env = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'as-capabilities-'));
-  let dsh;
-  t.after(async () => { try { await dsh?.stop(); } finally { rmSync(root, {recursive:true, force:true}); } });
-  dsh = await startDsh({root, sdk, modules, env});
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const ctx = await browser.newContext({locale, viewport:{width:1280, height:800}});
-  await ctx.addCookies(dsh.cookie.split('; ').map(pair => {
-    const i = pair.indexOf('='); return {name:pair.slice(0,i), value:pair.slice(i+1), url:dsh.origin};
-  }));
-  const page = await ctx.newPage();
-  const pageErrors = [];
-  page.on('pageerror', error => pageErrors.push(error.message));
-  return {dsh, page, pageErrors};
-}
-
-const ok = (route, value) => route.fulfill({json:{result:{ok:true,value}}});
+import {ok, panelBrowser, skip} from './panel-browser.mjs';
 
 test('panel reads, run log operation IDs and copy feedback without secure-context APIs', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t);
@@ -223,7 +192,7 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
     await moduleGate.promise;
     await route.continue();
   });
-  const code = 'invalid-environment-root';
+  let code = 'invalid-environment-root';
   await page.route('**/agent-studio-rpc/workspace.reconcile', route => route.fulfill({json:{result:{ok:false, error:{code, message:code}}}}));
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
   await page.getByRole('button', {name:'Continue', exact:true}).click();
@@ -265,6 +234,15 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
   const error = await ui('error').textContent();
   assert.equal(error.split(code).length, 2);
   assert.match(error, /absolute path/i);
+  for (const outcome of ['remove-result-unknown', 'environment-result-unknown']) {
+    code = outcome;
+    await ui('workspace-reconcile').click();
+    await ui('error').filter({hasText:code}).waitFor();
+    await page.locator('[data-testid="workspace-reconcile"]:enabled').waitFor();
+    const label = await ui('workspace-reconcile').innerText();
+    const message = await ui('error').innerText();
+    assert.ok(message.includes(label), `${message} should refer to “${label}”`);
+  }
   for (const [tab, form] of [['workspaces','add-workspace'], ['hosts','register-host'], ['profiles','new-profile']]) {
     await ui(`tab-${tab}`).click();
     await ui(`${form}-open`).press('Enter');

@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ok, panelBrowser, skip } from './panel-browser.mjs';
+
+async function openRuns(t, entry, control) {
+  const { dsh, page, pageErrors } = await panelBrowser(t, 'zh-CN');
+  await page.route('**/agent-studio-rpc/agent.list', route => ok(route, { runs: [entry] }));
+  await page.route('**/agent-studio-rpc/agent.control', route => control(route, route.request().postDataJSON().payload));
+  await page.goto(dsh.origin, { waitUntil: 'networkidle' });
+  await page.getByRole('button', { name: '继续', exact: true }).click();
+  await page.getByRole('button', { name: '主机', exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('tab-runs').click();
+  return { page, pageErrors, ui: id => page.getByTestId(`run-${id}`) };
+}
+
+test('#162: expand a long command before approval, then review the next write separately', { skip, timeout: 120000 }, async t => {
+  const entry = { run_id: 'r', state: 'running', pending_approval_id: 'long-command' };
+  const command = `printf 'a  b'\n${'文件'.repeat(160)}\nprintf '尾部 <end>'`;
+  const content = '一\n  二\n三\n四\n五\n六\n';
+  const approvals = [];
+  const { pageErrors, ui } = await openRuns(t, entry, (route, payload) => {
+    const approval_id = entry.pending_approval_id;
+    if (payload.command === 'attach') {
+      const request = approval_id === 'long-command' ? { tool_name: 'Bash', input: { command } } :
+        { tool_name: 'Write', input: { file_path: 'README.md', content } };
+      return ok(route, { events: [{ kind: 'approval_request', data: { approval_id, request } }] });
+    }
+    approvals.push([payload.command, payload.approval_id, payload.decision]);
+    entry.pending_approval_id = approval_id === 'long-command' ? 'write-file' : null;
+    return ok(route, { applied: true });
+  });
+  await ui('approval-truncated').filter({ hasText: '内容已截断' }).waitFor();
+  assert.equal(await ui('approve').isDisabled(), true);
+  assert.equal(await ui('deny').isEnabled(), true);
+  assert.doesNotMatch(await ui('approval').innerText(), /尾部|long-command/);
+  await ui('approval-expand').click();
+  assert.equal(await ui('approval-summary').textContent(), command);
+  assert.equal(await ui('approval-summary').evaluate(el => getComputedStyle(el).whiteSpace), 'pre-wrap');
+  assert.ok(await ui('approval').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await ui('approval-expand').click();
+  assert.equal(await ui('approve').isDisabled(), true);
+  await ui('approval-expand').click();
+  await ui('approve').click();
+  await ui('approval-after').waitFor();
+  assert.match(await ui('approval').innerText(), /新内容（6 行）/);
+  assert.match(await ui('approval-after').textContent(), /^一\n  二\n三/);
+  assert.equal(await ui('approve').isDisabled(), true);
+  await ui('approval-expand').click();
+  assert.equal(await ui('approval-after').textContent(), content);
+  await ui('deny').click();
+  await ui('approval').waitFor({ state: 'hidden' });
+  assert.deepEqual(approvals, [['approve', 'long-command', 'allow'], ['approve', 'write-file', 'deny']]);
+  assert.deepEqual(pageErrors, []);
+});
+
+test('#161: an unknown result survives a log check and resends only on explicit confirmation', { skip, timeout: 120000 }, async t => {
+  const entry = { run_id: 'r', state: 'running' };
+  const sends = [];
+  const { page, pageErrors, ui } = await openRuns(t, entry, (route, payload) => {
+    if (payload.command === 'attach') return ok(route, { events: [{ seq: 1, kind: 'stdout', data: { text: '等待输入' } }] });
+    sends.push(payload);
+    if (sends.length === 1) return route.fulfill({ json: { result: {
+      ok: false, error: { code: 'agent-studio/control-result-unknown' },
+    } } });
+    return ok(route, { accepted: true });
+  });
+  await ui('input-text').fill('请继续');
+  await ui('input-send').click();
+  await ui('action-error').filter({ hasText: '可能导致重复执行' }).waitFor();
+  assert.equal(await ui('input-text').inputValue(), '请继续');
+  assert.equal(await ui('input-send').count(), 0);
+  await ui('logs').click();
+  await ui('log-output').filter({ hasText: '等待输入' }).waitFor();
+  assert.equal(sends.length, 1);
+  await page.getByRole('button', { name: '确认未送达，作为新输入发送' }).click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="run-input-text"]').value === '');
+  assert.equal(await ui('input-resend').count(), 0);
+  assert.equal(sends.length, 2);
+  assert.notEqual(sends[0].op_id, sends[1].op_id);
+  assert.equal(sends[1].text, '请继续\n');
+  assert.deepEqual(sends[1], { ...sends[0], op_id: sends[1].op_id });
+  assert.deepEqual(pageErrors, []);
+});

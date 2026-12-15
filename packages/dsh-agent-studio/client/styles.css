@@ -70,6 +70,9 @@ textarea.as-input{resize:vertical}
 .as-sticky{position:sticky;bottom:0;background:var(--dsw-alias-bg-layer-1,Canvas);padding-top:8px}
 .as-banner{display:flex;gap:10px;align-items:flex-start;border:1px solid color-mix(in srgb,var(--as-danger) 50%,transparent);border-left:3px solid var(--as-danger);border-radius:var(--as-radius);padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .as-note{border-radius:6px;padding:8px 10px;background:var(--as-hover);font-size:13px;overflow-wrap:anywhere}
+.as-approval-block{margin:5px 0;min-width:0}
+.as-approval-block pre{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;margin:2px 0;padding:6px 8px;max-height:32vh;background:var(--as-layer);line-height:1.5}
+.as-approval-block pre:focus-visible{outline:2px solid var(--as-accent)}
 .as-note[data-tone=bad]{border-left:3px solid var(--as-danger)}.as-note[data-tone=warn]{border-left:3px solid var(--as-warn)}
 .as-cred{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(76px,auto) minmax(130px,1fr) auto auto;gap:8px;align-items:center}.as-cred .as-chip{justify-self:start}
 .as-branch-new{flex:0 1 320px;flex-wrap:nowrap}
