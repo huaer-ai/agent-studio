@@ -4,7 +4,7 @@
 
 ## 快速开始
 
-只在**中央机**装一次。准备 Linux、Bash、Git、Node.js 24+（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录安装，不需要全局 `dsh`、Docker 或 SSH 服务：
+只在**中央机**装一次。准备 Linux、Bash、Git、Node.js `^24.22.3 || >=26.13.1`（含 npm）、Go 1.24+、Make、`sha256sum` 和 npm 网络访问。用普通用户在独立的源码目录安装，不需要全局 `dsh`、Docker 或 SSH 服务：
 
 ```bash
 git clone https://github.com/huaer-ai/agent-studio.git
@@ -12,7 +12,7 @@ cd agent-studio
 bash scripts/deploy/install-and-test.sh --install-only
 ```
 
-安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
+本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.3.0-rc.2`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
 
 ```bash
 DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile agent-studio --host 127.0.0.1 --port 3081 --no-open
@@ -79,7 +79,7 @@ agent-studio status
 
 ## 开发与验证
 
-以下是开发者验收命令，**不是首次安装步骤**。需要 Node 24+（`node:sqlite`）、Python 3.12+；如需本地编译与测试 Go `Host Daemon`，需 Go 1.24+。
+以下是开发者验收命令，**不是首次安装步骤**。需要与安装相同的 Node.js 版本范围（`node:sqlite`）、Python 3.12+；如需本地编译与测试 Go `Host Daemon`，需 Go 1.24+。
 
 ```bash
 # 离线验证安装入口（隔离的模拟依赖、临时 HOME，不启动服务）

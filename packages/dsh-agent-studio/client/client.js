@@ -65,32 +65,6 @@ function Button({label,onClick,disabled,testId,variant,small,pressed,title,submi
   const className=[`as-btn`,variant&&`as-btn-${variant}`,small&&`as-btn-small`].filter(Boolean).join(` `);
   return h(`button`,{ref:buttonRef,type:submit?`submit`:`button`,className,disabled,onClick,title,'aria-label':ariaLabel,'data-testid':testId,...(pressed===undefined?{}:{'aria-pressed':String(pressed)})},label);
 }
-// Launch buttons are unmounted while a form is open. Use the remounted button,
-// not the detached element, and never take focus on the initial panel load.
-function useFormOpener(adding) {
-  const button=useRef(null),previous=useRef(adding);
-  useEffect(()=>{
-    if(previous.current&&!adding) button.current?.focus();
-    previous.current=adding;
-  },[adding]);
-  return button;
-}
-let fieldContext;
-const getFieldContext=()=>fieldContext??=React.createContext(null);
-function Field({label,children,wide,help,invalid,asDiv}) {
-  const id=React.useId();
-  const props={'aria-labelledby':id,'aria-describedby':help?`${id}-hint`:undefined,'aria-invalid':invalid||undefined};
-  // A directory has a nested input and a separate Browse button. Only the
-  // input inherits the field hints; native selects and textareas are direct.
-  const control=children.type===`select`||children.type===`textarea`?React.cloneElement(children,props):children;
-  return h(asDiv?`div`:`label`,{className:`as-field${wide?` as-wide`:``}`},h(`span`,{id},label),
-    h(getFieldContext().Provider,{value:props},control),
-    help?h(`span`,{id:`${id}-hint`,style:invalid?{color:`var(--as-danger)`}:undefined},help):null);
-}
-function TextInput({value,onChange,testId,placeholder,type,autoFocus,ariaLabel,required}) {
-  const field=React.useContext(getFieldContext());
-  return h(`input`,{className:`as-input`,type:type??`text`,value,placeholder,autoFocus,required,...field,'aria-label':ariaLabel,onChange:event=>onChange(event.target.value),'data-testid':testId,autoComplete:`off`,spellCheck:false});
-}
 function Problem({t,error,testId,className}) {
   const friendly=t.errors[error.code]??t.explain[error.code];
   const message=error.message||error.code||String(error);
@@ -161,7 +135,6 @@ const remembered={
   set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
 };
 
-const deps={React,useFormOpener,call,parseTags,Badge,Button,Field,TextInput,Problem,Menu,Icon,Empty,SectionHead};
 let bundlePromise=null;
 function loadModules() {
   if(!bundlePromise) {
@@ -170,13 +143,16 @@ function loadModules() {
       import(`/agent-studio-assets/hosts-tab.mjs`),
       import(`/agent-studio-assets/workspaces-tab.mjs`),
       import(`/agent-studio-assets/profiles-tab.mjs`),
-    ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>({
-      dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
-      HostsTab:hostsMod.createHostsTab(deps),
-      WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
-      RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
-      ProfilesTab:profilesMod.createProfilesTab(deps),
-    })).catch(err=>{
+    ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>{
+      const deps={React,call,parseTags,Badge,Button,Problem,Menu,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
+      return {
+        dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
+        HostsTab:hostsMod.createHostsTab(deps),
+        WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
+        RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
+        ProfilesTab:profilesMod.createProfilesTab(deps),
+      };
+    }).catch(err=>{
       // #62: Clear cached rejected promise so transient import failures can retry without full reload.
       bundlePromise=null;
       throw err;
@@ -457,6 +433,18 @@ function apply(ctx) {
   ctx.slots.inject(`conversation.input.dock`,()=>ctx.slots.register({name:`conversation.input.dock`,id:`agent-studio-environment`,order:50},SessionEnvironment));
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
+  // RC2: lower priority wins the same list cell. Register before fetching
+  // assets so a restored chat never flashes the anchor or shows two rows.
+  ctx.inject?.([`remote`],scope=>{
+    const name=`conversation.session.panel.environment.row`;
+    const host={getSnapshot:()=>scope.remote.$host,subscribe:fn=>scope.on(`connection/reset`,fn)};
+    const Folder=React.lazy(async()=>{
+      const {createSessionFolder}=await import(`/agent-studio-assets/workspaces-tab.mjs`);
+      return {default:createSessionFolder({React,call,isZh,timeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS})};
+    });
+    scope.slots.inject(name,()=>scope.slots.register({name,id:`project`,order:0,priority:-1,locale:`sessionPanel`,
+      inject:()=>({hooks:{host}})},props=>h(React.Suspense,{fallback:null},h(Folder,props))));
+  });
   ctx.inject?.([`layout`],scope=>{
     const openProfiles=()=>{remembered.set(`profiles`);scope.get(`layout`).selectPanel(PANEL_ID);};
     let closed=false;

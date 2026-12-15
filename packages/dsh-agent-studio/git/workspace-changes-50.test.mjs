@@ -83,7 +83,9 @@ async function createHarness(t, { bridgeFirst = false } = {}) {
   const { Context } = await import(join(MODS, 'cordis/lib/index.js'));
   const { LocalFileSystem } = await import(join(MODS, 'dsh-fs-local/lib/index.js'));
   const { LocalSubprocessRuntime } = await import(join(MODS, 'dsh-subprocess-local/lib/index.js'));
-  const { SessionStore } = await import(join(MODS, 'dsh-session/lib/index.js'));
+  const { buildSessionHeader } = await import(join(MODS, 'dsh-session/lib/index.js'));
+  const { SessionStore } = await import(join(MODS, 'dsh-session-store/lib/index.js'));
+  const { PersistedSessionDataService } = await import(join(MODS, 'dsh-session-data-persisted/lib/index.js'));
   const workspaceChangesPlugin = await import(join(MODS, 'dsh-workspace-changes/lib/index.js'));
 
   const sandboxDir = mkdtempSync(join(tmpdir(), 'as-50-'));
@@ -112,11 +114,33 @@ async function createHarness(t, { bridgeFirst = false } = {}) {
   router.bindWorkspace(anchor, buildRouterEntry({ environment: env, row: wsRow, activeDaemon: daemon }));
 
   const ctx = new Context();
+  let routing;
+  t.after(async () => {
+    await routing?.dispose?.();
+    router.unbindWorkspace(anchor);
+    await env.close();
+    daemon.close();
+    if (daemonProc.exitCode === null && !daemonProc.signalCode) await new Promise(resolve => daemonProc.once('exit', resolve));
+    await ctx.fiber.dispose();
+    rmSync(sandboxDir, { recursive: true, force: true });
+  });
+
   let currentAgent;
   const acts = createActs({ router, initiator: () => currentAgent });
   new LocalFileSystem(ctx, { cwd: centralHome, diffBasisMaxBytes: 1 << 20 });
   new LocalSubprocessRuntime(ctx);
-  new SessionStore(ctx);
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(PersistedSessionDataService);
+  async function createSession(id, cwd) {
+    const data = await ctx.sessionData.create(buildSessionHeader(id, { cwd }));
+    let detach;
+    ctx.effect(() => async () => { try { await data.close(); } finally { detach?.(); } });
+    const session = ctx.sessions.prepare(data, { mode: 'create' });
+    await data.flush();
+    detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    return session;
+  }
   ctx.provide('agents', { currentInitiator: () => currentAgent, get: () => currentAgent });
 
   const mountRouting = () => {
@@ -127,21 +151,10 @@ async function createHarness(t, { bridgeFirst = false } = {}) {
     return { bridge, dispose: async () => { await bridge.dispose(); rTools(); rSvc.dispose(); rSub.dispose(); } };
   };
 
-  let routing;
   if (bridgeFirst) routing = mountRouting();
   await ctx.plugin(workspaceChangesPlugin);
   if (!bridgeFirst) routing = mountRouting();
   await new Promise(resolve => setImmediate(resolve));
-
-  t.after(async () => {
-    await routing?.dispose?.();
-    router.unbindWorkspace(anchor);
-    await env.close();
-    daemon.close();
-    await new Promise(resolve => daemonProc.once('exit', resolve));
-    await ctx.fiber.dispose();
-    rmSync(sandboxDir, { recursive: true, force: true });
-  });
 
   return {
     ctx,
@@ -151,7 +164,7 @@ async function createHarness(t, { bridgeFirst = false } = {}) {
     targetRepo,
     localRepo,
     targetTmp,
-    bridge: routing.bridge,
+    bridge: routing.bridge, createSession,
     setInitiator: ag => { currentAgent = ag; },
   };
 }
@@ -160,7 +173,7 @@ for (const bridgeFirst of [false, true]) {
   test(`#50 P1 conservation, target isolation, diff accuracy, and local control (bridgeFirst=${bridgeFirst})`, { skip: HAS_SDK ? false : 'SDK or Go daemon missing' }, async t => {
     const h = await createHarness(t, { bridgeFirst });
     const { ctx, anchor, targetRepo, localRepo, targetTmp, bridge, router } = h;
-    const session = ctx.sessions.create('sess-remote-50', { meta: { cwd: anchor } });
+    const session = await h.createSession('sess-remote-50', anchor);
     const agent = { session, ctx };
 
     const before = captureGitSnapshot(targetRepo);
@@ -269,7 +282,7 @@ for (const bridgeFirst of [false, true]) {
     assert.equal(readdirSync(targetTmp).filter(n => n.startsWith('as-ws-changes-')).length, 0);
 
     // 5. Non-Studio local session positive control in the exact same Cordis instance!
-    const localSession = ctx.sessions.create('sess-local-50', { meta: { cwd: localRepo } });
+    const localSession = await h.createSession('sess-local-50', localRepo);
     const localAgent = { session: localSession, ctx };
     localSession.append('turn/start', { turn: 1 });
     await ctx.waterfall('tools/pre-execute', { agent: localAgent, name: 'fs' }, async () => {

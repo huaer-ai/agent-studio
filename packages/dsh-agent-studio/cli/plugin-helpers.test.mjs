@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mountOwnerRpc } from './plugin-helpers.mjs';
+import { SessionRouter, routeWorkspaceFiles, WORKSPACE_FILE_METHODS } from '../router/session-router.mjs';
+import { mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './plugin-helpers.mjs';
 import { installClientAssets } from '../client/assets.mjs';
 
 function makeReq({ method = 'POST', url = '/agent-studio-rpc/status', headers = { 'content-type': 'application/json' }, body = '' } = {}) {
@@ -95,6 +96,13 @@ test('mountOwnerRpc falls back to webServer gated by connection.admit when conne
   assert.equal(res.statusCode, 403);
   assert.equal(res.body, 'forbidden');
 
+  for (const denied of [{}, { peer: { principal: { kind: 'guest' } } }]) {
+    admission = denied;
+    res = makeRes();
+    await registered.handler(makeReq({ body: '{}' }), res);
+    assert.equal(res.statusCode, 403);
+  }
+
   // 2. Admitted requests validate method, endpoint, content-type, size, JSON, and envelope
   admission = { peer: { principal: { kind: 'owner' } } };
 
@@ -170,4 +178,68 @@ test('installClientAssets rejects both false and dsh Connection { rejection } ve
 
   dispose();
   assert.equal(routes.size, 0);
+});
+
+
+test('0.3 token sign-in never publishes a foreign URL, a non-token entry or an untrusted path', () => {
+  const origin = 'http://127.0.0.1:35001';
+  const entries = [];
+  const ctx = { webServer: {}, emit(server, name, base, urls) {
+    assert.equal(server, this.webServer);
+    assert.equal(name, 'webserver/entry-url');
+    assert.equal(base, origin);
+    urls.push(...entries);
+  } };
+  for (const url of ['invalid', 'https://other.invalid/?token=fake', `${origin}/link?token=fake`, `${origin}/?token=`]) {
+    entries.push({ label: 'dsh web', open: true, url });
+  }
+  assert.throws(() => studioLoginUrl(ctx, origin), { code: 'login-unavailable' });
+  entries.push({ label: 'dsh web', open: true, url: `${origin}/?token=test` });
+  assert.equal(studioLoginUrl(ctx, origin), entries.at(-1).url);
+});
+
+test('#96: live WorkspaceFiles scopes use immutable cwd, never /workspace as local or cross-session identity', async t => {
+  const router = new SessionRouter();
+  const sessions = new Map();
+  for (const id of ['a', 'b']) {
+    router.bindWorkspace(`/anchors/${id}`, { key: id, root: '/workspace', fs: { id }, subprocess: {}, accelerate: false });
+    sessions.set(id, { header: { cwd: `/anchors/${id}` } });
+  }
+  const service = { ctx: { fs: { id: 'central' } } };
+  for (const method of WORKSPACE_FILE_METHODS) service[method] = async function () { return this.ctx.fs.id; };
+  service.stat = async function (scope) { return [this.ctx.fs.id, scope.workspaceRoot]; };
+  const scopes = workspaceFileScopes(sessions, router);
+  const routing = routeWorkspaceFiles(service, scopes);
+  t.after(() => routing.dispose());
+  sessions.set('nested', { header: { cwd: '/anchors/a/apps/shop' } });
+  const stat = () => service.stat({ sessionId: 'nested', workspaceRoot: '/workspace' });
+  assert.deepEqual(await stat(), ['a', '/workspace/apps/shop']);
+  assert.equal(scopes.services('nested'), scopes.services('nested'));
+  router.suspendWorkspace('/anchors/a', 'channel-disconnected');
+  await assert.rejects(stat(), { code: 'channel-disconnected' });
+  router.bindWorkspace('/anchors/a', { key: 'a', root: '/workspace', fs: { id: 'restored' }, subprocess: {}, accelerate: false });
+  assert.deepEqual(await stat(), ['restored', '/workspace/apps/shop']);
+  router.bind('direct', { key: 'explicit', root: '/explicit', fs: { id: 'direct' }, subprocess: {}, accelerate: false });
+  sessions.set('direct', { header: { cwd: '/anchors/b' } });
+  assert.deepEqual(await service.stat({ sessionId: 'direct' }), ['direct', '/explicit']);
+  router.suspend('direct');
+  await assert.rejects(service.stat({ sessionId: 'direct' }), { code: 'environment-unavailable' });
+  const read = (sessionId, workspaceRoot = '/workspace') => service.read({ sessionId, workspaceRoot });
+  assert.equal(await read('a'), 'restored');
+  assert.equal(await read('b'), 'b');
+  assert.equal(await read('local', '/local'), 'central');
+  router.suspendWorkspace('/anchors/a', 'workspace-removed');
+  await assert.rejects(read('a'), { code: 'workspace-removed' });
+  assert.throws(() => service.changes({ sessionId: 'a', workspaceRoot: '/workspace' }), { code: 'workspace-removed' });
+  assert.equal(await read('b'), 'b');
+  sessions.clear();
+  await assert.rejects(read('a', '/anchors/a'), { code: 'workspace-removed' });
+  assert.equal(await read('b', '/anchors/b'), 'b');
+});
+
+test('stored sessions resolve the header supplied by the 0.3 persistence provider', async () => {
+  const stat = id => ({ header: { cwd: `/anchors/${id}` }, cwd: '/legacy', revision: 2 });
+  assert.equal(await storedSessionCwd({ stat }, 'stored'), '/anchors/stored');
+  assert.equal(await storedSessionCwd({ stat: () => ({ cwd: '/legacy' }) }, 'old'), '/legacy');
+  assert.equal(await storedSessionCwd(undefined, 'missing'), undefined);
 });

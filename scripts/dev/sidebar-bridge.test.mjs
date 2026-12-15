@@ -430,8 +430,11 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     // Files: open and edit a document, search, preview an image and upload a file; the host's files are what change.
     await page.getByRole('tab',{name:/Files/}).first().click();
     await page.getByText('README.md',{exact:true}).first().click();
-    await page.getByRole('button',{name:'Edit',exact:true}).click({timeout:15000});
-    await page.locator('.cm-content').first().click();
+    const edit=page.getByRole('tablist').getByRole('tab',{name:'Edit',exact:true});
+    await edit.click({timeout:15000});
+    await edit.and(page.locator('[aria-selected="true"]')).waitFor({timeout:15000});
+    assert.equal(await edit.getAttribute('aria-selected'),'true');
+    await page.locator('.cm-content[contenteditable=true]:visible').click();
     await page.keyboard.press('Control+End');
     await page.keyboard.type('edited from the sidebar');
     await page.getByRole('button',{name:'Save',exact:true}).click();

@@ -107,11 +107,12 @@ test('Claude Code and Codex run on the host, in the project, with nothing from t
   const workspace=await dsh.rpc('workspace.create',{host_id:registered.host_id,root:project,name:'backend-project'});
 
   // Both plugins load in the real dsh and offer their models.
-  const catalog=await dsh.rpc('diag.native',{namespace:'session',method:'modelCatalog',args:{}});
+  const catalog=await dsh.rpc('diag.native',{namespace:'models',method:'catalog',args:{}});
   assert.deepEqual([...catalog.routableProviders].sort(),['claude-code','codex']);
   assert.deepEqual(catalog.failures,[]);
 
   for(const [provider,name,pattern] of [['claude-code','claude',/stream-json/],['codex','codex',/app-server/]]) {
+    assert.ok(catalog.groups.find(group=>group.id===provider)?.models.some(model=>model.id==='default'),`${provider} offers default`);
     const {sessionId}=await dsh.rpc('diag.native',{namespace:'session',method:'create',args:{request:{workspaceId:workspace.dsh_workspace_id}}});
     await dsh.rpc('diag.native',{namespace:'session',method:'selectModel',args:{request:{sessionId,provider,model:'default'}}});
     await dsh.rpc('diag.native',{namespace:'session',method:'prompt',args:{request:{requestId:`request-${name}`,sessionId,mode:'queue',content:[{type:'text',text:'say hello'}]}}});

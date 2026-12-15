@@ -2,7 +2,7 @@
 import { ChannelState, EnvironmentKind, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { credentialRef, credentialValue } from '../profiles/profile-service.mjs';
 import { switchSessionModel } from './orchestrator-tools.mjs';
-import { createHostProfileSyncer, emptyHostSyncReport } from './plugin-helpers.mjs';
+import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
 import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 
@@ -46,7 +46,7 @@ export function createRpcDispatcher({
       ws = workspaces.list(principal, { include_failed: true }).find(w => w.workspace_id === refRun.environment_id);
     } else if (ctx?.sessions && router) {
       const live = ctx.sessions.get(session_id);
-      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : (await getSessionPersistence?.()?.stat?.(session_id))?.cwd;
+      const cwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : await storedSessionCwd(getSessionPersistence?.(), session_id);
       const hit = cwd ? router.locate(cwd) : undefined;
       if (hit) ws = workspaces.list(principal, { include_failed: true }).find(w => w.anchor_path === hit.anchor);
     }
@@ -351,6 +351,35 @@ export function createRpcDispatcher({
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });
+
+      // S3: the native panel's directory is also its menu target. Only local
+      // sessions can use that menu; never send a central anchor to the user.
+      case 'session.folder.get': {
+        fields(input, ['session_id'], ['session_id']);
+        const id = text(input.session_id, 'session_id');
+        const live = ctx.sessions.get(id);
+        const created = live?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), id);
+        if (!created) return { unavailable: true };
+        const hit = router.locate(created);
+        if (!hit) {
+          const root = workspaces.anchorsRoot;
+          if (root && (created === root || created.startsWith(`${root}/`))) return { unavailable: true };
+          return { local: true };
+        }
+        const ws = workspaces.byAnchor(principal, hit.anchor);
+        if (!ws || ws.tombstone) return { removed: true };
+        const { name, kind } = ws;
+        const target = { name, kind, host: hosts.get(principal, ws.host_id).name };
+        if (ws.state !== EnvironmentState.ready || ws.error_code || ws.connection?.state !== ChannelState.connected) {
+          return { ...target, unavailable: true };
+        }
+        // The projected directory alone (e.g. /workspace) cannot identify a
+        // sandbox. Use a nested directory only within the same binding.
+        const current = live && ctx.workingDirectory?.get(live);
+        const cwd = router.locate(current)?.anchor === hit.anchor ? current : created;
+        const route = router.forCwd(cwd);
+        return { ...target, path: route.cwd };
+      }
 
       // ---- Git & File Data Plane
       case 'git.status': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).status(signal);
