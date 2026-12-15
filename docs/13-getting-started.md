@@ -29,7 +29,9 @@ DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin
 
 这里直接调用刚安装的 SDK，**不要换成 PATH 上的全局 `dsh`**。`--no-open` 表示不自动打开浏览器。保持终端运行；端口已占用可换空闲端口，并同步修改下文中的转发端口和接入地址。停止按 `Ctrl+C`，下次重复启动命令即可，不必重装。
 
-**怎么看实际版本？** 在仓库根目录另开终端，运行 `node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version`。本版本应显示 `0.3.0-rc.2`。自定义 SDK 时用 Launch command 中的同一个入口。不要只看欢迎弹窗：[RC2 的预览说明仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，这不代表启动了旧版。
+**怎么看实际版本？** [RC2 首次欢迎弹窗仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，不代表升级失败。阅读并确认后，打开左下角 **账号菜单 → 设置 → 通用设置**，在底部查看「当前版本」。本版 Web 页面应显示 `0.3.0-rc.2`。
+
+要核对中央机的启动入口，在仓库根目录另开终端运行 `node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version`。自定义 SDK 时用 Launch command 中的同一个入口。若网页与命令行版本不同，先确认连接的是刚启动的服务，再重新加载页面。
 
 1. 在中央机浏览器打开启动终端给出的**完整登录链接**，不要只输入裸地址。找不到链接时，可由同一账号在本机私下查看 `~/.agent-studio/state/login.url`。它相当于所有者凭据，勿贴到聊天、工单或日志里。
 2. 如果浏览器在另一台电脑，而中央机仅监听回环地址，可在浏览器所在电脑建立 SSH 隧道（替换账号和主机，保持隧道运行），再在本机浏览器打开同一条回环登录链接：
