@@ -24,9 +24,11 @@ test('a mounted file gets a scoped warning after reconcile, without opening, rel
   assert.equal(action.when(tab),true);
   for(const props of [{sessionId:'local'},{tabType:'terminal'},{path:''},{isDir:true}]) assert.equal(action.when({...tab,...props}),false);
   let strip;action.run({...tab,fail:message=>{strip=message;}});
-  assert.match(strip,/世代 1 → 2.*复制草稿.*新会话/);
+  assert.match(strip,/工作区已变更.*复制草稿.*新会话/);
+  assert.doesNotMatch(strip,/世代|1 → 2/);
   lang='en';assert.equal(action.label(),'Environment changed · Copy draft');action.run({...tab,fail:message=>{strip=message;}});
-  assert.match(strip,/Generation 1 → 2.*can no longer save.*copy the draft.*new session/);
+  assert.match(strip,/workspace has changed.*can no longer save.*copy the draft.*new session/);
+  assert.doesNotMatch(strip,/generation|1 → 2/i);
   await tick();assert.equal(registered,1,'same generation does not churn the mounted tab');
   let late;next=new Promise(resolve=>late=resolve);void tick();
   value={changed:false};seat.mounted.set('local');seat.openTabs.set([{sessionId:'local',kind:'editor'}]);await settle();

@@ -198,6 +198,15 @@ test('#124: panel error guidance matches the actual recovery action in both lang
   }
 });
 
+test('#170: sandbox and SSH setup failures have distinct localized recovery messages', () => {
+  for (const code of ['unsupported-workspace-volume', 'invalid-host-identity', 'daemon-digest-mismatch',
+    'daemon-upload-failed', 'ssh-environment-failed', 'sandbox-unavailable']) {
+    assert.match(TEXT.zh.errors[code] ?? '', /\p{Script=Han}/u, code);
+    assert.match(TEXT.en.errors[code] ?? '', /[a-z]+ [a-z]+/i, code);
+    assert.notEqual(TEXT.zh.errors[code], TEXT.en.errors[code]);
+  }
+});
+
 test('#120: a new profile explains a missing name and validates both name and JSON on submit', () => {
   const ui = makeHarness(createProfilesTab, {
     t: TEXT.en, data: { loaded: true, profiles: [] }, busy: null, run: (_key, act) => act(),
