@@ -1,4 +1,6 @@
 // Pure coordinator environment resolver & resilient model catalog helpers used by plugin.mjs (zero dsh-core imports).
+import { posix } from 'node:path';
+import { toAnchorPath } from '../router/agent-routing.mjs';
 import { ChannelState, StudioError } from '../store.mjs';
 import { BACKEND_PROTOCOLS, PROVIDER_ROUTE } from '../profiles/schema.mjs';
 
@@ -15,6 +17,25 @@ export function studioLoginUrl(ctx, origin) {
   throw new StudioError('login-unavailable', 'The dsh web token provider did not supply a same-origin login URL');
 }
 
+function workspaceFilePath(entry, path, cwd) {
+  if (!cwd || typeof path !== 'string' || !path.startsWith('/')) return path;
+  const anchor = toAnchorPath(entry, entry, cwd);
+  if (path !== anchor && !path.startsWith(`${anchor}/`)) return path;
+  const relative = posix.relative(anchor, path);
+  return relative === '..' || relative.startsWith('../') ? path : posix.join(cwd, relative);
+}
+
+function workspaceFileFs(entry) {
+  return new Proxy(entry.fs, {
+    get(target, method) {
+      const value = Reflect.get(target, method, target);
+      if (typeof value !== 'function') return value;
+      if (method !== 'resolve' && method !== 'lstat') return value.bind(target);
+      return (path, options, ...rest) => value.call(target, workspaceFilePath(entry, path, options?.cwd), options, ...rest);
+    },
+  });
+}
+
 // In 0.3 the live WorkspaceFileScope carries the *execution* path from
 // sandboxPolicy (often just /workspace). That path is neither unique nor a
 // central filesystem path. Recover the canonical cwd from the trusted live
@@ -22,16 +43,27 @@ export function studioLoginUrl(ctx, origin) {
 // immediately. Cold scopes still carry a central cwd. All binding, confinement
 // and availability decisions stay in SessionRouter.
 export function workspaceFileScopes(sessions, router) {
+  const views = new WeakMap();
+  function viewFor(entry) {
+    if (!entry?.anchor || entry.local) return entry;
+    if (!views.has(entry)) views.set(entry, Object.freeze({ ...entry, fs: workspaceFileFs(entry) }));
+    return views.get(entry);
+  }
+  function forCwd(cwd) {
+    const hit = router.forCwd(cwd);
+    return hit && { ...hit, entry: viewFor(hit.entry) };
+  }
+
   // Keep a stable feed view for a nested session, but never cache a routing
   // decision: rebinding a workspace must invalidate the previous view.
   const nested = new WeakMap();
   return {
     services(sessionId) {
       const bound = router.services(sessionId);
-      if (bound !== undefined || typeof sessionId !== 'string') return bound;
+      if (bound !== undefined || typeof sessionId !== 'string') return viewFor(bound);
       const session = sessions.get(sessionId);
       if (!session?.header?.cwd) return undefined;
-      const hit = router.forCwd(session.header.cwd);
+      const hit = forCwd(session.header.cwd);
       if (!hit || hit.cwd === hit.entry.root) return hit?.entry;
       const cached = nested.get(session);
       if (cached?.entry === hit.entry && cached.view.root === hit.cwd) return cached.view;
@@ -39,7 +71,7 @@ export function workspaceFileScopes(sessions, router) {
       nested.set(session, { entry: hit.entry, view });
       return view;
     },
-    forCwd: cwd => router.forCwd(cwd),
+    forCwd,
   };
 }
 
