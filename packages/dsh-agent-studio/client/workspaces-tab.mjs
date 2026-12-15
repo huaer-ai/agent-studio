@@ -1,6 +1,7 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
+export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
 export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
