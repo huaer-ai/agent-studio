@@ -2,10 +2,12 @@
 import { posix } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { sandboxProtection, existingSandboxGuard } from './sandbox-root.mjs';
+export { validateSandboxRoot } from './sandbox-root.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
 export const REMOVE_PENDING_CODE = 'remove-result-unknown';
-export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
+export const PERMANENT_RETRY_STOP = new Set(['host-identity-changed', 'container-destroyed-externally', 'container-stopped', 'unsafe-sandbox-root', 'sandbox-guard-unavailable', 'ssh-auth-failed', 'ssh-host-key-failed', REMOVE_PENDING_CODE]);
 export const AMBIGUOUS_DAEMON_ERRORS = new Set(['daemon-disconnected', 'daemon-timeout', 'daemon-unreachable']);
 const DETERMINISTIC_REMOVE_CONFLICTS = new Set(['workspace-in-use', 'workspace-has-sessions', 'workspace-busy', 'conflict']);
 
@@ -55,7 +57,7 @@ export const anchorHomeOf = (anchorsRoot, anchor) => {
   return candidate;
 };
 
-export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth, protectedDshHome }) {
+export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth, protectedDshHome, protectedRoots }) {
   return {
     env_id: workspace_id,
     owner: principal,
@@ -63,6 +65,7 @@ export function buildSandboxPayload({ workspace_id, principal, host, name, root,
     name,
     workspace_root: root,
     ...(protectedDshHome ? { protected_dsh_home: protectedDshHome } : {}),
+    ...(protectedRoots?.length ? { protected_roots: protectedRoots } : {}),
     image: resolvedImage,
     ...(sandboxSpec?.cpus !== undefined ? { cpus: sandboxSpec.cpus } : {}),
     ...(sandboxSpec?.memory_mb !== undefined ? { memory_mb: sandboxSpec.memory_mb } : {}),
@@ -95,75 +98,6 @@ export function restoreWorkspaceRoute(router, anchorPath, prevRoute) {
   else router.unbindWorkspace(anchorPath);
 }
 
-const SANDBOX_EXACT_FORBIDDEN = new Set(['/', '/home', '/Users', '/tmp']);
-const SANDBOX_SYSTEM_SUBTREES = Object.freeze([
-  '/etc', '/usr', '/var', '/root', '/bin', '/sbin',
-  '/lib', '/lib32', '/lib64', '/libx32', '/boot', '/dev', '/proc', '/sys', '/run',
-]);
-const sameOrWithinPosix = (child, parent) => (parent === '/' ? child === '/' : child === parent || child.startsWith(`${parent}/`));
-
-const HOME_SENSITIVE_DIRS = new Set([
-  '.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws', '.azure',
-  '.claude', '.codex', '.dsh', '.agents', '.gemini', '.antigravity', '.opencode',
-]);
-
-export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME) {
-  const clean = posix.normalize(root).replace(/\/+$/, '') || '/';
-  const homes = new Set();
-  const protectedDirs = new Set();
-  if (typeof host?.managed_config_dir === 'string' && host.managed_config_dir.startsWith('/')) {
-    const managedDir = posix.normalize(host.managed_config_dir).replace(/\/+$/, '') || '/';
-    if (managedDir !== '/') protectedDirs.add(managedDir);
-    if (posix.basename(managedDir) === 'managed') {
-      const stateDir = posix.dirname(managedDir);
-      if (stateDir !== '/') {
-        protectedDirs.add(stateDir);
-        protectedDirs.add(posix.join(stateDir, 'egress'));
-      }
-      if (posix.basename(stateDir) === '.agent-studio-daemon') {
-        const home = posix.dirname(stateDir);
-        if (home !== '/') homes.add(home);
-      }
-      if (posix.basename(posix.dirname(stateDir)) === '.agent-studio') {
-        const studioBase = posix.dirname(stateDir);
-        if (studioBase !== '/') {
-          protectedDirs.add(studioBase);
-          protectedDirs.add(posix.join(studioBase, 'daemon'));
-          const home = posix.dirname(studioBase);
-          if (home !== '/') homes.add(home);
-        }
-      }
-    }
-  }
-  const reject = reason => { throw new StudioError('unsafe-sandbox-root', `unsafe sandbox workspace root ${root}: ${reason}`); };
-  if (SANDBOX_EXACT_FORBIDDEN.has(clean) || /^\/(?:home|Users)\/[^/]+$/.test(clean) || homes.has(clean)) {
-    reject('cannot mount root, /tmp, or user home directory');
-  }
-  for (const sysDir of SANDBOX_SYSTEM_SUBTREES) {
-    if (sameOrWithinPosix(clean, sysDir)) reject(`cannot mount system directory ${sysDir}`);
-  }
-  // Per-user credential and start-up folders (e.g. ~/.ssh, systemd user units in ~/.config) are never sandbox roots.
-  const parts = clean.split('/').filter(Boolean);
-  if (parts.length >= 3 && ['home', 'Users'].includes(parts[0])) homes.add(`/${parts[0]}/${parts[1]}`);
-  for (const home of homes) {
-    if (!clean.startsWith(`${home}/`)) continue;
-    const dir = clean.slice(home.length + 1).split('/', 1)[0];
-    if (HOME_SENSITIVE_DIRS.has(dir)) reject(`overlaps a home credential or configuration directory ~/${dir}`);
-  }
-  if (dshHome?.startsWith('/')) {
-    const dir = posix.normalize(dshHome).replace(/\/+$/, '') || '/';
-    if (dir === '/' || sameOrWithinPosix(clean, dir) || sameOrWithinPosix(dir, clean)) reject('overlaps the dsh home directory');
-  }
-  if (clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
-    reject('cannot mount agent-studio daemon directory');
-  }
-  for (const dir of protectedDirs) {
-    if (dir !== '/' && (sameOrWithinPosix(clean, dir) || sameOrWithinPosix(dir, clean))) {
-      reject(`overlaps daemon directory ${dir}`);
-    }
-  }
-}
-
 // I1: only canonicalize separators. Resolving .. lexically can pick the wrong directory across symlinks.
 export function canonicalWorkspaceRoot(root) {
   requireThat(typeof root === 'string' && root.startsWith('/') && !/[\u0000-\u001f]/.test(root), 'invalid-environment-root', 'Enter an absolute path on the host, for example /srv/app.');
@@ -180,7 +114,7 @@ export function requireWorkspaceSlot(db, { principal, host_id, root }) {
   requireThat(!taken, 'workspace-already-exists');
 }
 
-export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles, dshHome, centralIdentity }) {
+export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles, dshHome, centralIdentity, privateRoots }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(posix.isAbsolute(root) && posix.normalize(root) === root, 'invalid-environment-root', 'Enter an absolute path without . or .. components.');
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
@@ -191,12 +125,10 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
     : (() => { const pid = profiles?.assigned?.(host_id); return pid ? profiles.get(principal, pid) : null; })();
   let sandboxSpec;
   let resolvedImage;
-  let protectedDshHome;
+  let protection;
   if (kind === EnvironmentKind.sandbox) {
     // Only a co-located daemon may learn the central path to resolve symlinks at mount time.
-    const knownRemote = centralIdentity && host.identity && host.identity !== centralIdentity;
-    validateSandboxRoot(root, host, knownRemote ? null : dshHome);
-    if (centralIdentity && host.identity === centralIdentity) protectedDshHome = dshHome;
+    protection = sandboxProtection(root, host, { centralIdentity, dshHome, privateRoots });
     requireThat(host.docker_ready === true, 'docker-unavailable');
     sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
@@ -208,7 +140,7 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   }
   // A registered reverse host can still be ready after losing its channel. Reject before reserving the root.
   if (host.transport === 'daemon') requireThat(host.daemon_online, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
-  return { host, sandboxSpec, resolvedImage, protectedDshHome };
+  return { host, sandboxSpec, resolvedImage, ...protection };
 }
 
 async function withExistingDaemon(daemons, hostId, fn) {
@@ -243,14 +175,14 @@ export async function listHostSandboxes({ daemons, store, host_id, principal_id,
   }
 }
 
-export async function inspectConnectedSandbox({ daemons, row }) {
+export async function connectedSandboxError({ daemons, row, provider, environment }) {
   try {
-    const daemon = daemons.getClient?.(row.host_id) ?? await daemons.ensureConnected?.(row.host_id);
-    if (!daemon) return { ok: false, code: 'daemon-unavailable' };
-    if (typeof daemon.inspectSandbox !== 'function') return { ok: true, info: null };
-    return { ok: true, info: await daemon.inspectSandbox(row.container_id) };
+    const daemon = await ensureSandboxRunning({ daemons, row, provider });
+    if (environment?.daemon && (environment.daemon !== daemon || daemon.closed || daemons.getClient(row.host_id) !== daemon)) {
+      return 'channel-disconnected';
+    }
   } catch (err) {
-    return { ok: false, code: (typeof err?.code === 'string' && err.code) || 'docker-unavailable' };
+    return (typeof err?.code === 'string' && err.code) || 'docker-unavailable';
   }
 }
 
@@ -259,17 +191,23 @@ export async function inspectConnectedSandbox({ daemons, row }) {
  * When startStopped=true (explicit reconnect or post-reboot Reverse WS reconnect), restarts a stopped
  * container in place via daemon sandbox.start while preserving container_id and generation.
  */
-export async function ensureSandboxRunning({ daemons, row, startStopped = false, onDestroyed }) {
-  if (row.kind !== EnvironmentKind.sandbox || !row.container_id || !daemons) return undefined;
-  const daemonClient = daemons.getClient(row.host_id) ?? await daemons.ensureConnected(row.host_id);
-  let insp = await daemonClient.inspectSandbox(row.container_id);
+export async function ensureSandboxRunning({ daemons, row, provider, startStopped = false, onDestroyed }) {
+  if (row.kind !== EnvironmentKind.sandbox) return undefined;
+  requireThat(row.container_id && daemons, 'sandbox-guard-unavailable');
+  const guard = await existingSandboxGuard(row, provider);
+  const daemonClient = daemons.getClient?.(row.host_id) ?? await daemons.ensureConnected?.(row.host_id);
+  requireThat(daemonClient, 'daemon-unavailable');
+  requireThat(typeof daemonClient.inspectSandbox === 'function', 'sandbox-guard-unavailable');
+  let insp = await daemonClient.inspectSandbox(row.container_id, { guard });
+  requireThat(typeof insp?.exists === 'boolean' && typeof insp.running === 'boolean', 'sandbox-guard-unavailable');
   if (insp && insp.exists === false) {
     onDestroyed?.(row);
     throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);
   }
   if (insp && insp.exists === true && insp.running === false) {
     if (startStopped && typeof daemonClient.startSandbox === 'function') {
-      insp = await daemonClient.startSandbox(row.container_id);
+      insp = await daemonClient.startSandbox(row.container_id, { guard });
+      requireThat(typeof insp?.exists === 'boolean' && typeof insp.running === 'boolean', 'sandbox-guard-unavailable');
       if (insp && insp.exists === false) {
         onDestroyed?.(row);
         throw new StudioError('container-destroyed-externally', `sandbox container ${row.container_id} no longer exists on host`);

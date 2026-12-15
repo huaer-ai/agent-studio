@@ -135,6 +135,24 @@ function makeFixture() {
 }
 
 describe('WorkspaceProvider regression guards', () => {
+  it('#169 suspends an existing sandbox before rebinding or restarting when a root becomes private', async context => {
+    const fixture = makeFixture();
+    context.after(() => fixture.cleanup());
+    const { store, workspaces, hostId, daemons } = fixture;
+    const workspace = await workspaces.create(store.principal, {
+      host_id: hostId, root: '/srv/private', name: 'test', image: 'image:1', kind: EnvironmentKind.sandbox,
+    });
+    workspaces.privateRoots = ['/srv/private/control'];
+    const daemon = daemons.getClient();
+    daemon.inspectSandbox = daemon.startSandbox = () => assert.fail('unsafe root reached the daemon');
+    const status = () => workspaces.get(store.principal, workspace.workspace_id).connection;
+    await (await workspaces.reconcile()).settled;
+    assert.equal(status().state, ChannelState.suspended);
+    assert.equal(status().code, 'unsafe-sandbox-root');
+    assert.equal(workspaces.pending.size, 0);
+    await assert.rejects(workspaces.reconnect(store.principal, workspace.workspace_id), { code: 'unsafe-sandbox-root' });
+    assert.equal(fixture.getOpenEnvCalls(), 1);
+  });
   it('projects only the exact owner-scoped anchor with the current channel state', async () => {
     const fx = makeFixture();
     try {

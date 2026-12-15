@@ -388,7 +388,8 @@ test('#110: a stopped sandbox offers restart; a destroyed sandbox keeps only rem
   await ui.get('workspace-reconnect').onClick();
   assert.deepEqual(ui.calls, [['workspace.reconnect', { workspace_id: ws.workspace_id }]]);
   const code = 'container-destroyed-externally';
-  for (const row of [{ connection: { state: 'suspended', code } }, { error_code: code }]) {
+  for (const row of [{ connection: { state: 'suspended', code } }, { error_code: code },
+    { connection: { state: 'suspended', code: 'unsafe-sandbox-root' } }]) {
     ui.render({ data: data(row) });
     assert.equal(ui.get('workspace-reconnect'), undefined);
     assert.equal(ui.get('workspace-open-session').disabled, true);

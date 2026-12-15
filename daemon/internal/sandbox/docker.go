@@ -140,7 +140,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
 		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, p.GuardDshHome)
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, p.GuardDshHome)
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -325,12 +325,17 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 // Inspect checks whether containerID still exists and is running (used by Q3=B startup reconcile).
 // Only an explicit Docker not-found error reports Exists=false; daemon restarts, socket errors, or timeouts return an error.
 func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
-	id, err := validateContainerID(containerID)
+	return m.InspectWithGuard(ctx, proto.SandboxInspectParams{ContainerID: containerID})
+}
+
+func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInspectParams) (proto.SandboxInspectResult, error) {
+	id, err := validateContainerID(params.ContainerID)
 	if err != nil {
 		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", "{{.State.Running}}|{{.State.Status}}", "--", id)...)
+	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{json .Mounts}}`
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", format, "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
 			return proto.SandboxInspectResult{
@@ -342,16 +347,17 @@ func (m *Manager) Inspect(ctx context.Context, containerID string) (proto.Sandbo
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 2)
-	running := len(parts) > 0 && parts[0] == "true"
-	status := "unknown"
-	if len(parts) > 1 {
-		status = parts[1]
+	parts := strings.SplitN(strings.TrimSpace(out), "|", 4)
+	if len(parts) != 4 || parts[2] != "true" {
+		return proto.SandboxInspectResult{}, errors.New("container-not-managed: expected agent-studio.managed=true")
+	}
+	if err := m.validateWorkspaceMount(parts[3], params); err != nil {
+		return proto.SandboxInspectResult{}, err
 	}
 	return proto.SandboxInspectResult{
 		Exists:      true,
-		Running:     running,
-		Status:      status,
+		Running:     parts[0] == "true",
+		Status:      parts[1],
 		ContainerID: id,
 	}, nil
 }

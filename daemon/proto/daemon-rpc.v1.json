@@ -30,6 +30,7 @@
           "pid": { "type": "integer" },
           "identity": { "type": "string" },
           "hostname": { "type": "string" },
+          "sandbox_root_guard": { "type": "boolean", "description": "Checks protected roots and the actual workspace bind mount on create, inspect and start." },
           "tools": { "type": "object", "additionalProperties": { "type": "string" } },
           "docker": {
             "type": "object",
@@ -91,6 +92,7 @@
           "name": { "type": "string" },
           "workspace_root": { "type": "string" },
           "protected_dsh_home": { "type": "string", "description": "Additional host-only mount exclusion for a co-located control plane; never forwarded to Docker." },
+          "protected_roots": { "type": "array", "items": { "type": "string" }, "description": "Co-located private paths; never forwarded to Docker." },
           "workspace_volume": { "type": "string" },
           "image": { "type": "string" },
           "cpus": { "type": "number" },
@@ -107,7 +109,11 @@
       "description": "Inspect live Docker container state for startup reconcile (Q3=B) and external destruction detection.",
       "params": {
         "required": ["container_id"],
-        "properties": { "container_id": { "type": "string" } }
+        "properties": {
+          "container_id": { "type": "string" },
+          "workspace_root": { "type": "string" },
+          "protected_roots": { "type": "array", "items": { "type": "string" } }
+        }
       },
       "result": {
         "required": ["exists", "running", "status", "container_id"]
@@ -117,7 +123,11 @@
       "description": "Restart an existing stopped managed Docker sandbox container in place, preserving container_id and generation.",
       "params": {
         "required": ["container_id"],
-        "properties": { "container_id": { "type": "string" } }
+        "properties": {
+          "container_id": { "type": "string" },
+          "workspace_root": { "type": "string" },
+          "protected_roots": { "type": "array", "items": { "type": "string" } }
+        }
       },
       "result": {
         "required": ["exists", "running", "status", "container_id"]

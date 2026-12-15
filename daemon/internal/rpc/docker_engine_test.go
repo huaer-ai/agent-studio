@@ -37,7 +37,7 @@ func (r *switchingContextRunner) Run(_ context.Context, name string, args ...str
 	case "run":
 		return "cid-pinned-a\n", "", nil
 	case "inspect":
-		return "true|running\n", "", nil
+		return `true|running|true|[{"Type":"bind","Source":"/srv/project","Destination":"/workspace"}]`, "", nil
 	case "rm":
 		return "cid-pinned-a\n", "", nil
 	default:

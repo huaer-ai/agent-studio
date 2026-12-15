@@ -29,6 +29,7 @@ var systemSandboxSubtrees = []string{
 var homeSensitiveDirs = []string{
 	".ssh", ".gnupg", ".config", ".local", ".docker", ".kube", ".aws", ".azure",
 	".claude", ".codex", ".dsh", ".agents", ".gemini", ".antigravity", ".opencode",
+	".password-store", ".pki", ".kaggle", ".oci", ".terraform.d", ".netrc", ".npmrc", ".git-credentials", ".cache", ".gcloud", ".cargo",
 }
 
 // WithProtectedPaths adds daemon-owned paths outside the state dir (e.g. a custom --token-file) that a sandbox
@@ -156,10 +157,13 @@ func (m *Manager) ValidateWorkspaceRoot(rawRoot, agentStateDir string, protected
 			addResolvedPair(credentialDirs, filepath.Join(h, d))
 		}
 	}
-	for _, key := range []string{"DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	for _, key := range []string{"DSH_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"} {
 		addResolvedPair(credentialDirs, os.Getenv(key))
 	}
 	for _, dir := range protectedHomes {
+		if dir != "" && (!filepath.IsAbs(dir) || filepath.Clean(dir) == "/") {
+			return "", fmt.Errorf("%w: invalid protected directory", ErrUnsafeSandboxRoot)
+		}
 		addResolvedPair(credentialDirs, dir)
 	}
 

@@ -176,6 +176,7 @@ echo "$@" >> "${dockerLog}"
 case "$*" in
   *"context inspect"*) echo "unix:///tmp/fake-docker.sock"; exit 0 ;;
   *"info --format"*) echo "29.4.3|[name=rootless]"; exit 0 ;;
+  *"inspect --format"*) printf '%s\\n' 'false|exited|true|[{"Type":"bind","Source":"${projectsDir}/home-link","Destination":"/workspace"}]'; exit 0 ;;
   *) echo "unexpected docker subcommand: $*" >&2; exit 2 ;;
 esac
 `);
@@ -208,7 +209,11 @@ esac
       () => client.createSandbox({ env_id: 'ws-dsh', workspace_root: alias, image: 'img:1', protected_dsh_home: dshHome }),
       { code: 'unsafe-sandbox-root', message: /credential/ },
     );
+    const guard = { workspace_root: alias, protected_roots: [dshHome] };
+    await assert.rejects(client.inspectSandbox('old-cid', { guard }), { code: 'unsafe-sandbox-root' });
+    await assert.rejects(client.startSandbox('old-cid', { guard }), { code: 'unsafe-sandbox-root' });
     const logged = existsSync(dockerLog) ? await import('node:fs').then(m => m.readFileSync(dockerLog, 'utf8')) : '';
+    assert.doesNotMatch(logged, /start -- old-cid/);
     assert.equal(logged.includes('run -d'), false, 'docker run must NEVER be executed for a protected directory');
   });
 });

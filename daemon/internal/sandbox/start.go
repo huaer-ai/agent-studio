@@ -2,8 +2,10 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -20,30 +22,16 @@ func validateContainerID(containerID string) (string, error) {
 // Start restarts an existing stopped managed sandbox container in place (`docker start`),
 // preserving its container_id and generation (N-a) and refusing containers without agent-studio.managed=true (N2).
 func (m *Manager) Start(ctx context.Context, containerID string) (proto.SandboxInspectResult, error) {
-	id, err := validateContainerID(containerID)
-	if err != nil {
-		return proto.SandboxInspectResult{}, err
+	return m.StartWithGuard(ctx, proto.SandboxInspectParams{ContainerID: containerID})
+}
+
+func (m *Manager) StartWithGuard(ctx context.Context, params proto.SandboxInspectParams) (proto.SandboxInspectResult, error) {
+	inspected, err := m.InspectWithGuard(ctx, params)
+	if err != nil || !inspected.Exists {
+		return inspected, err
 	}
+	id := inspected.ContainerID
 	host, _ := m.resolveDockerHost(ctx)
-	managedOut, inspectStderr, inspectErr := m.runner.Run(
-		ctx,
-		m.dockerBin,
-		m.dockerArgs(host, "", "inspect", "--format", `{{index .Config.Labels "agent-studio.managed"}}`, "--", id)...,
-	)
-	if inspectErr != nil {
-		if isDockerNotFoundError(inspectStderr) {
-			return proto.SandboxInspectResult{
-				Exists:      false,
-				Running:     false,
-				Status:      "missing",
-				ContainerID: id,
-			}, nil
-		}
-		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(inspectStderr), inspectErr)
-	}
-	if strings.TrimSpace(managedOut) != "true" {
-		return proto.SandboxInspectResult{}, errors.New("container-not-managed: refusing to start container without agent-studio.managed=true label")
-	}
 	_, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "start", "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
@@ -56,5 +44,34 @@ func (m *Manager) Start(ctx context.Context, containerID string) (proto.SandboxI
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-start-failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	return m.Inspect(ctx, id)
+	return m.InspectWithGuard(ctx, params)
+}
+
+func (m *Manager) validateWorkspaceMount(raw string, params proto.SandboxInspectParams) error {
+	var mounts []struct{ Type, Source, Destination string }
+	if err := json.Unmarshal([]byte(raw), &mounts); err != nil {
+		return fmt.Errorf("%w: invalid mount metadata: %v", ErrUnsafeSandboxRoot, err)
+	}
+	var source string
+	for _, mount := range mounts {
+		if mount.Destination != "/workspace" {
+			continue
+		}
+		if source != "" || mount.Type != "bind" || !filepath.IsAbs(mount.Source) {
+			return fmt.Errorf("%w: expected a single workspace bind mount", ErrUnsafeSandboxRoot)
+		}
+		source = mount.Source
+	}
+	if source == "" {
+		return fmt.Errorf("%w: workspace bind mount missing", ErrUnsafeSandboxRoot)
+	}
+	actual, err := m.ValidateWorkspaceRoot(source, "", params.ProtectedRoots...)
+	if err != nil || params.WorkspaceRoot == "" {
+		return err
+	}
+	expected, err := m.ValidateWorkspaceRoot(params.WorkspaceRoot, "", params.ProtectedRoots...)
+	if err != nil || actual != expected {
+		return fmt.Errorf("%w: workspace mount no longer matches the registered root", ErrUnsafeSandboxRoot)
+	}
+	return nil
 }
