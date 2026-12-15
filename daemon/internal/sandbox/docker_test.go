@@ -56,7 +56,7 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 			case "run":
 				return "cid-abc123\n", "", nil
 			case "inspect":
-				return "true|running\n", "", nil
+				return `true|running|true|[{"Type":"bind","Source":"/srv/project","Destination":"/workspace"}]`, "", nil
 			case "rm":
 				return "cid-abc123\n", "", nil
 			default:
@@ -359,7 +359,7 @@ func TestSandboxLabelsAndEphemeralRegistryAuthPreservesHostConfigAndPinnedEngine
 				return "cid-priv|ws-priv|running|owner-1|3\n", "", nil
 			}
 			if sub == "inspect" {
-				return "true|running\n", "", nil
+				return `true|running|true|[{"Type":"bind","Source":"/srv/project","Destination":"/workspace"}]`, "", nil
 			}
 			if sub == "rm" {
 				return "cid-priv\n", "", nil

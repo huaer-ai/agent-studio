@@ -198,6 +198,15 @@ test('#124: panel error guidance matches the actual recovery action in both lang
   }
 });
 
+test('#170: sandbox and SSH setup failures have distinct localized recovery messages', () => {
+  for (const code of ['unsupported-workspace-volume', 'invalid-host-identity', 'daemon-digest-mismatch',
+    'daemon-upload-failed', 'ssh-environment-failed', 'sandbox-unavailable']) {
+    assert.match(TEXT.zh.errors[code] ?? '', /\p{Script=Han}/u, code);
+    assert.match(TEXT.en.errors[code] ?? '', /[a-z]+ [a-z]+/i, code);
+    assert.notEqual(TEXT.zh.errors[code], TEXT.en.errors[code]);
+  }
+});
+
 test('#120: a new profile explains a missing name and validates both name and JSON on submit', () => {
   const ui = makeHarness(createProfilesTab, {
     t: TEXT.en, data: { loaded: true, profiles: [] }, busy: null, run: (_key, act) => act(),
@@ -343,6 +352,25 @@ test('#161: a persisted unknown input needs explicit resubmission with a fresh o
   assert.equal(ui.get('run-input-resend'), undefined);
 });
 
+test('#168: transport failures and incomplete receipts never attach a previous op_id to a new draft', async () => {
+  for (const code of ['timeout', 'network', 'http-503', null]) {
+    const release = Promise.withResolvers();
+    const data = { runs: [{ run_id: 'r', state: 'running' }] };
+    const ui = makeHarness(createRunsTab, { t: TEXT.en, data, load: async () => {} }, () => release.promise);
+    ui.get('run-input-text').onChange('first'); ui.render();
+    const sent = ui.get('run-input-send').onClick();
+    ui.get('run-input-text').onChange('next'); ui.render();
+    if (code) release.reject(Object.assign(new Error(code), { code }));
+    else release.resolve({});
+    await sent; ui.render();
+    assert.ok(ui.get('run-input-delivery'), code);
+    assert.equal(ui.get('run-input-send').label, TEXT.en.runSendInput);
+    assert.equal(ui.get('run-input-text').value, 'next');
+    await ui.get('run-input-send').onClick();
+    assert.notEqual(ui.calls[0][1].op_id, ui.calls[1][1].op_id);
+  }
+});
+
 test('#156: a failed auto-tail pauses without dropping events or moving the retry cursor', async () => {
   const data = { runs: [{ run_id: 'r', state: 'running', last_seq: 2 }] };
   let attempts = 0;
@@ -369,7 +397,8 @@ test('#110: a stopped sandbox offers restart; a destroyed sandbox keeps only rem
   await ui.get('workspace-reconnect').onClick();
   assert.deepEqual(ui.calls, [['workspace.reconnect', { workspace_id: ws.workspace_id }]]);
   const code = 'container-destroyed-externally';
-  for (const row of [{ connection: { state: 'suspended', code } }, { error_code: code }]) {
+  for (const row of [{ connection: { state: 'suspended', code } }, { error_code: code },
+    { connection: { state: 'suspended', code: 'unsafe-sandbox-root' } }]) {
     ui.render({ data: data(row) });
     assert.equal(ui.get('workspace-reconnect'), undefined);
     assert.equal(ui.get('workspace-open-session').disabled, true);

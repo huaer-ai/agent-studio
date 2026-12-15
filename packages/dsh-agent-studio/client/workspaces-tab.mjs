@@ -1,6 +1,7 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
+export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
 export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
@@ -66,7 +67,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
             onClick: () => run(key('open-session'), () => openSession(workspace)),
             testId: 'workspace-open-session',
           }) : null,
-          isEnvReady && !connected && !destroyed ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
+          isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: connected ? [reconnect, remove] : [remove] }))),
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,

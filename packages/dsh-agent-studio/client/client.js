@@ -421,6 +421,13 @@ function apply(ctx) {
     setUiWorkspace(scope.get(`uiWorkspace`));
     return ()=>{setUiWorkspace(null);};
   });
+  ctx.inject?.([`sidebarRight`],scope=>{
+    let closed=false,stop;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{
+      if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));
+    }).catch(error=>console.warn(`agent-studio: could not load sidebar resize support`,error));
+    return ()=>{closed=true;stop?.();};
+  });
   // Optional services: keep Hosts independent of Better Sidebar and its load order.
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{
     const sidebar=scope.get(`betterSidebar`),seat=scope.get(`sidebarRight`);

@@ -60,7 +60,7 @@ node scripts/bench/workspace-latency.mjs --rtt 0,30,100,200 --iterations 20
 结论：
 
 - 列目录、stat、保存在 0–200ms 往返下都是 1 次往返，p95 在预算内；读文件从约 8 次降到 2 次。
-- 读文件剩下的 2 次是 lstat 加内容读取。要达到预算里的 1 次，需要 helper 提供“stat 加读取”的合并操作，属于上游协议改动。
+- [SSH 回退读取小文件](https://github.com/huaer-ai/agent-studio/issues/154)的 2 次往返分别是 `lstat` 和内容读取，不是反向 Go Daemon 的测量结果。要降为 1 次，需要上游 helper 在同一请求中检查末级链接并返回版本和有界内容，不能跨请求复用文件内容或版本。升级后先跑[读取语义回归](../packages/dsh-agent-studio/hosts/ssh-read.test.mjs)，再在专用环境给本节基准命令加 `--check-p95 read`；100 ms RTT 下的目标是 p95 ≤ 130 ms，不等同于通过 CI 的 2.3 次往返上限。
 - 搜索（约 7 次）和启动进程（约 6 次）的开销来自官方 subprocess-ssh：每条进程流单独建立转发和 TLS。计划在 V-103 用每个环境一个常驻工作进程承载搜索与 Git，使单次请求降为 1 次往返加执行时间。变更观察已先用轮询补上（[fs-watch.mjs](../packages/dsh-agent-studio/router/fs-watch.mjs)）；搜索已改由每个环境一个常驻进程承载，降为 1 次往返（100ms 往返下 728ms → 107ms，见[设计评审记录](07-design-review.md)），启动进程仍约 6 次。
 - 建连（打开环境）在 200ms 往返下约 2 秒，打开会话时预热（NF-03）。
 - 原始数据：[加速前](benchmarks/workspace-latency-2026-11-28-native.json)、[加速后](benchmarks/workspace-latency-2026-11-28-accelerated.json)。

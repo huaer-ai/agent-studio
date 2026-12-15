@@ -194,32 +194,9 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 			}
 		}
 		allowOpt, denyOpt := extractACPPermissionOptions(params)
-		payload := map[string]any{
-			"approval_id": aid,
-			"method":      method,
-		}
-		if tc, ok := params["toolCall"].(map[string]any); ok {
-			if title := firstNonEmptyStr(tc, "title", "kind", "toolName"); title != "" {
-				payload["tool"] = title
-			}
-			if tid := firstNonEmptyStr(tc, "toolCallId", "id"); tid != "" {
-				payload["tool_call_id"] = tid
-			}
-		}
-		if cmd := firstNonEmptyStr(params, "command", "parsedCmd", "reason"); cmd != "" {
-			payload["summary"] = cmd
-		}
-		if cmdSlice, ok := params["command"].([]any); ok && len(cmdSlice) > 0 {
-			parts := make([]string, 0, len(cmdSlice))
-			for _, p := range cmdSlice {
-				if s, ok := p.(string); ok {
-					parts = append(parts, s)
-				}
-			}
-			if len(parts) > 0 {
-				payload["command"] = strings.Join(parts, " ")
-			}
-		}
+		payload := r.approvalDetails(method, params)
+		payload["approval_id"] = aid
+		payload["method"] = method
 		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{
 			rawID:         rawID,
 			method:        method,
@@ -247,11 +224,14 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 			}
 			return true
 		case "tool_call":
+			r.trackApprovalItem(approvalKey(params, "acp", firstNonEmptyStr(upd, "toolCallId", "id")), upd, true, false)
 			r.buf.Append("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
 			return true
 		case "tool_call_update":
 			st := strings.ToLower(firstNonEmptyStr(upd, "status"))
-			if st == "completed" || st == "failed" || st == "error" || st == "cancelled" {
+			done := st == "completed" || st == "failed" || st == "error" || st == "cancelled"
+			r.trackApprovalItem(approvalKey(params, "acp", firstNonEmptyStr(upd, "toolCallId", "id")), upd, false, done)
+			if done {
 				if st == "failed" {
 					st = "error"
 				}
@@ -269,12 +249,19 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		}
 		return true
 
+	case method == "item/fileChange/patchUpdated":
+		r.trackApprovalItem(approvalKey(params, "fileChange", firstNonEmptyStr(params, "itemId")), params, false, false)
+		return true
+
 	case method == "item/started" || method == "item/completed" || method == "item/updated":
 		item, ok := params["item"].(map[string]any)
 		if !ok {
 			return true
 		}
 		itemType := firstNonEmptyStr(item, "type")
+		if itemType == "fileChange" || itemType == "commandExecution" {
+			r.trackApprovalItem(approvalKey(params, itemType, firstNonEmptyStr(item, "id")), item, method == "item/started", method == "item/completed")
+		}
 		switch itemType {
 		case "agentMessage", "agent_message", "message":
 			if method == "item/completed" {

@@ -76,9 +76,9 @@ func TestSandboxContainerIDValidationAndManagedLabelGuard_N2(t *testing.T) {
 				}
 				inspectStep++
 				if inspectStep == 1 {
-					return "true\n", "", nil
+					return `false|exited|true|[{"Type":"bind","Source":"/srv/project","Destination":"/workspace"}]`, "", nil
 				}
-				return "true|running\n", "", nil
+				return `true|running|true|[{"Type":"bind","Source":"/srv/project","Destination":"/workspace"}]`, "", nil
 			case "start":
 				if !slices.Contains(args, "--") {
 					t.Errorf("expected `--` separator in start args: %v", args)

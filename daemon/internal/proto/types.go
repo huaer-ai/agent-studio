@@ -102,6 +102,7 @@ type DaemonInfoResult struct {
 	Tools            map[string]string `json:"tools,omitempty"`
 	Docker           DockerInfo        `json:"docker"`
 	ManagedConfigDir string            `json:"managed_config_dir"`
+	SandboxRootGuard bool              `json:"sandbox_root_guard,omitempty"`
 	EgressSocket     string            `json:"egress_socket"`
 }
 
@@ -232,6 +233,7 @@ type SandboxCreateParams struct {
 	Name            string        `json:"name,omitempty"`
 	WorkspaceRoot   string        `json:"workspace_root"`
 	GuardDshHome    string        `json:"protected_dsh_home,omitempty"`
+	ProtectedRoots  []string      `json:"protected_roots,omitempty"`
 	WorkspaceVolume string        `json:"workspace_volume,omitempty"`
 	Image           string        `json:"image"`
 	CPUs            float64       `json:"cpus,omitempty"`
@@ -252,7 +254,9 @@ type SandboxCreateResult struct {
 
 // SandboxInspectParams / SandboxInspectResult inspect container state.
 type SandboxInspectParams struct {
-	ContainerID string `json:"container_id"`
+	ContainerID    string   `json:"container_id"`
+	WorkspaceRoot  string   `json:"workspace_root,omitempty"`
+	ProtectedRoots []string `json:"protected_roots,omitempty"`
 }
 type SandboxInspectResult struct {
 	Exists      bool   `json:"exists"`

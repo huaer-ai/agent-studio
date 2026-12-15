@@ -278,6 +278,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Tools:            hostfs.ProbeTools(),
 			Docker:           s.Sandbox.Probe(ctx),
 			ManagedConfigDir: s.Syncer.ManagedDir(),
+			SandboxRootGuard: true,
 			EgressSocket:     s.Gateway.Status().SocketPath,
 		}, nil
 
@@ -335,7 +336,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Sandbox.Inspect(ctx, p.ContainerID)
+		res, err := s.Sandbox.InspectWithGuard(ctx, p)
 		if err != nil {
 			return nil, internalErr(err)
 		}
@@ -346,7 +347,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Sandbox.Start(ctx, p.ContainerID)
+		res, err := s.Sandbox.StartWithGuard(ctx, p)
 		if err != nil {
 			return nil, internalErr(err)
 		}

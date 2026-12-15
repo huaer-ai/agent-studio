@@ -56,6 +56,7 @@ type ManagedProcess struct {
 	cancel                   context.CancelFunc
 	approvals                map[string]string // approval_id -> "pending" | "allow" | "deny"
 	approvalMeta             map[string]approvalMetaEntry
+	approvalItems            map[approvalItemKey]map[string]any
 	pendingSwitches          map[string]*pendingSwitch
 	switchSeq                uint64
 	modelSwitchGen           uint64

@@ -46,6 +46,9 @@ function approvalBlocks(details, t) {
   const blocks = [];
   if (details?.tool) blocks.push(approvalBlock('tool', details.tool, t.runApprovalTool('')));
   if (details?.summary) blocks.push(approvalBlock('summary', details.summary, t.runApprovalSummary('')));
+  for (const [key, text] of Object.entries(details?.fields ?? {})) {
+    blocks.push(approvalBlock(key, text, t.runApprovalFields[key]));
+  }
   for (const key of ['before', 'after']) {
     const text = details?.[key];
     if (text === undefined) continue;
@@ -53,6 +56,34 @@ function approvalBlocks(details, t) {
     blocks.push(approvalBlock(key, text, t.runApprovalContent(key, lines, details.replaceAll)));
   }
   return blocks;
+}
+
+function changeText(change) {
+  if (!change || typeof change !== 'object') return approvalText(change);
+  const { diff, oldText, newText, old_string, new_string, ...metadata } = change;
+  const lines = Object.keys(metadata).length ? [approvalText(metadata)] : [];
+  if (diff != null) lines.push(approvalText(diff));
+  for (const [sign, value] of [['-', oldText ?? old_string], ['+', newText ?? new_string]]) {
+    if (typeof value === 'string') lines.push(value.split('\n').map(line => `${sign} ${line}`).join('\n'));
+  }
+  return lines.join('\n');
+}
+
+function reviewFields(op, input, summary) {
+  const fields = {};
+  const changes = input?.edits ?? op.changes ?? op.diff;
+  const values = {
+    cwd: op.cwd ?? input?.cwd, grantRoot: op.grantRoot, locations: op.locations,
+    reason: op.reason, rawInput: op.rawInput, commandActions: op.commandActions,
+    networkApprovalContext: op.networkApprovalContext, additionalPermissions: op.additionalPermissions,
+    changes: Array.isArray(changes) ? changes.map(changeText).join('\n\n') : changes, preview: op.preview,
+  };
+  for (const [key, value] of Object.entries(values)) {
+    if (value == null || (typeof value === 'object' && !Object.keys(value).length)) continue;
+    const text = approvalText(value);
+    if (text.trim() && !(key === 'reason' && text === summary)) fields[key] = text;
+  }
+  return fields;
 }
 
 export function extractApprovalDetails(events, approvalId) {
@@ -68,11 +99,14 @@ export function extractApprovalDetails(events, approvalId) {
     const op = data.request ?? data.item ?? data.raw ?? data;
     const tool = approvalText(op.tool_name ?? op.tool ?? op.name ?? op.action ?? data.tool);
     const input = op.input ?? op.params ?? op.args;
-    const path = input?.file_path ?? input?.filePath ?? input?.path ?? op.file_path;
+    const path = input?.file_path ?? input?.filePath ?? input?.path ?? op.file_path ?? op.path;
     const summary = approvalText(op.command ?? op.cmd ?? input?.command ?? input?.cmd ?? path ??
       op.summary ?? op.message ?? op.reason ?? input);
-    if (!tool.trim() && !summary.trim()) return null;
+    const fields = reviewFields(op, input, summary);
+    if (!tool.trim() && !summary.trim() && !data.method && !Object.keys(fields).length && !data.details_truncated) return null;
     const details = { id: String(id), tool: tool || approvalText(data.method), summary };
+    if (Object.keys(fields).length) details.fields = fields;
+    if (data.details_truncated) details.incomplete = true;
     if (path || /^(write|edit)$/i.test(tool)) {
       const fields = input ?? op;
       const before = fields.old_string ?? fields.oldString;
@@ -81,6 +115,8 @@ export function extractApprovalDetails(events, approvalId) {
       if (typeof after === 'string') details.after = after;
       if (fields.replace_all === true || fields.replaceAll === true) details.replaceAll = true;
     }
+    if (!summary.trim() && !Object.keys(fields).some(key => key !== 'cwd' && key !== 'preview') &&
+      details.before === undefined && details.after === undefined) details.missing = true;
     return details;
   }
   return null;
@@ -115,7 +151,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const expanded = reviewed !== null && reviewed.length === blocks.length && blocks.every((block, i) =>
       block.key === reviewed[i].key && block.text === reviewed[i].text && block.label === reviewed[i].label);
     const needsReview = truncated && !expanded;
-    const cannotAllow = busy || stale || !details || needsReview;
+    const cannotAllow = busy || stale || !details || details.missing || details.incomplete || needsReview;
     const decide = decision => {
       if (busy || (decision === 'allow' && cannotAllow)) return;
       return act(decision, { command: 'approve', approval_id: id, decision });
@@ -126,15 +162,17 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h('span', { className: 'as-muted' }, label),
         h('pre', { className: 'as-mono as-scroll', tabIndex: expanded && clipped ? 0 : undefined,
           'aria-label': label, 'data-testid': `run-approval-${key}` }, expanded ? text : preview))),
-      needsReview ? h('div', { 'data-testid': 'run-approval-truncated' }, t.runApprovalTruncated) : null,
+      details?.incomplete ? h('div', { 'data-testid': 'run-approval-incomplete' }, t.runApprovalIncomplete) :
+        needsReview ? h('div', { 'data-testid': 'run-approval-truncated' }, t.runApprovalTruncated) : null,
+      details?.missing && !details.incomplete ? h('div', { 'data-testid': 'run-approval-status' }, t.runApprovalNoAction) : null,
       !details ? h('div', { 'data-testid': 'run-approval-status' }, !lookup ? t.loading : t.runApprovalMissing) : null,
       !details && lookup?.error ? h(Problem, { t, error: lookup.error, testId: 'run-approval-error' }) : null,
       h('div', { className: 'as-actions', style: { marginTop: '6px' } },
         !details && lookup ? h(Button, { label: t.refresh, small: true, onClick: () => { setLookup(null); setAttempt(n => n + 1); }, testId: 'run-approval-refresh' }) : null,
         truncated ? h('button', { type: 'button', className: 'as-btn as-btn-small', 'aria-expanded': expanded,
           onClick: () => setReviewed(expanded ? null : blocks), 'data-testid': 'run-approval-expand' },
-          expanded ? t.runApprovalCollapse : t.runApprovalExpand) : null,
-        h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: cannotAllow, onClick: () => decide('allow'), testId: 'run-approve' }),
+          expanded ? t.runApprovalCollapse : details.incomplete ? t.runApprovalPreview : t.runApprovalExpand) : null,
+        details?.missing || details?.incomplete ? null : h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: cannotAllow, onClick: () => decide('allow'), testId: 'run-approve' }),
         h(Button, { label: t.runDeny, small: true, disabled: busy, onClick: () => decide('deny'), testId: 'run-deny' })));
   }
 
@@ -156,6 +194,9 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
+    const markUnconfirmed = (opId, delivery) => setDraft(current => ({
+      ...current, delivery: current.op_id === opId ? delivery : 'previous',
+    }));
 
     // #61: Per-run isolated action runner so parallel AgentRuns never block each other.
     const act = async (tag, payload, onReceipt) => {
@@ -172,8 +213,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
         if (uncertain) {
-          const delivery = failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed';
-          setDraft(current => current.op_id === payload.op_id ? { ...current, delivery } : current);
+          markUnconfirmed(payload.op_id, failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed');
         } else setActionError(failure);
       } finally {
         if (aliveRef.current) setActionBusy(null);
@@ -229,6 +269,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
 
     const needsResend = draft.delivery === 'unknown';
+    const editInput = text => setDraft(current => current.delivery ? { text, delivery: 'previous' } : { text });
     const sendInput = async (asNew = false) => {
       if (sendingInput.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
       // A transport retry reuses the receipt. Only explicit resubmission can supersede an unknown control op (I11).
@@ -239,10 +280,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       try {
         await act('input', { command: 'input', op_id, text }, receipt => {
           const accepted = receipt?.accepted;
+          if (typeof accepted !== 'boolean') return markUnconfirmed(op_id, 'unconfirmed');
           if (accepted === false) setActionError(new Error(t.runInputRejected));
           setDraft(current => {
             if (current.op_id !== op_id) return current;
-            if (typeof accepted !== 'boolean') return { ...current, delivery: 'unconfirmed' };
             return { text: accepted ? '' : current.text };
           });
         });
@@ -273,12 +314,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         events: logState?.events, act, busy: actionBusy !== null, stale,
       }) : null,
       active ? h('div', { className: 'as-actions', 'data-testid': 'run-input-bar' },
-        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: text => setDraft({ text }), placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
-        !needsResend ? h(Button, { label: draft.delivery ? t.runInputRetry : t.runSendInput, small: true,
+        h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: editInput, placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
+        !needsResend ? h(Button, { label: draft.delivery === 'unconfirmed' ? t.runInputRetry : t.runSendInput, small: true,
           disabled: !draft.text.trim() || actionBusy !== null || stale, onClick: () => sendInput(), testId: 'run-input-send' }) : null) : null,
       active && draft.delivery ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status',
-        'data-testid': actionError ? 'run-input-warning' : 'run-action-error' },
-        h('div', null, needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
+        'data-testid': 'run-input-delivery' },
+        h('div', null, draft.delivery === 'previous' ? t.runInputPrevious : needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
+        draft.delivery === 'previous' && logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs }) : null,
         needsResend ? h(Button, { label: t.runInputResend, small: true, disabled: actionBusy !== null || stale,
           onClick: () => sendInput(true), testId: 'run-input-resend' }) : null) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },

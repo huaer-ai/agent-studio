@@ -127,6 +127,58 @@ function makeRaceFixture({ resolveAuthHook, createSandboxHook, regCreateHook, re
 }
 
 describe('WorkspaceProvider concurrent create/reconcile/remove fencing and F5 conflict recovery', () => {
+  it('#169 rechecks the live bind before reusing a sandbox on profile changes', async context => {
+    const fixture = makeRaceFixture();
+    context.after(() => fixture.cleanup());
+    const { store, workspaces, hostId, router } = fixture;
+    const workspace = await workspaces.create(store.principal, {
+      host_id: hostId, root: '/srv/project', name: 'project', kind: EnvironmentKind.sandbox,
+    });
+    const key = `ws:${workspace.workspace_id}`;
+    const environment = workspaces.hosts.environments.get(key);
+    const previousRoute = router.serving(workspace.anchor_path);
+    const daemon = workspaces.daemons.getClient(hostId);
+    environment.daemon = daemon;
+    const inspected = [];
+    daemon.inspectSandbox = async (container, { guard }) => {
+      inspected.push([container, guard.workspace_root]);
+      return { exists: true, running: true };
+    };
+    await workspaces.reconnectHost(hostId);
+    assert.deepEqual(inspected, [[workspace.container_id, workspace.remote_root]]);
+    assert.equal(workspaces.hosts.environments.get(key), environment);
+    const currentRoute = router.serving(workspace.anchor_path);
+    assert.notEqual(currentRoute, previousRoute);
+    assert.equal(currentRoute.raw, environment.fs);
+    assert.equal(currentRoute.daemon, daemon);
+    daemon.inspectSandbox = async () => { throw new StudioError('unsafe-sandbox-root'); };
+    await workspaces.reconnectHost(hostId);
+    assert.equal(workspaces.get(store.principal, workspace.workspace_id).connection.code, 'unsafe-sandbox-root');
+    assert.equal(workspaces.hosts.environments.has(key), false);
+    assert.equal(workspaces.pending.size, 0);
+  });
+
+  it('#169 discards a late profile inspection after the host generation changes', async context => {
+    const fixture = makeRaceFixture();
+    context.after(() => fixture.cleanup());
+    const { store, workspaces, hostId, router } = fixture;
+    const workspace = await workspaces.create(store.principal, {
+      host_id: hostId, root: '/srv/race', name: 'race', kind: EnvironmentKind.sandbox,
+    });
+    const daemon = workspaces.daemons.getClient(hostId);
+    workspaces.hosts.environments.get(`ws:${workspace.workspace_id}`).daemon = daemon;
+    const started = deferred(), inspected = deferred();
+    daemon.inspectSandbox = async () => { started.resolve(); return inspected.promise; };
+    const reconnect = workspaces.reconnectHost(hostId);
+    await started.promise;
+    workspaces.onHostEvent({ type: 'generation', host_id: hostId, generation: 2 });
+    inspected.resolve({ exists: true, running: true });
+    await reconnect;
+    const current = workspaces.get(store.principal, workspace.workspace_id);
+    assert.equal(current.connection.code, 'host-identity-changed');
+    assert.equal(router.workspaces.get(workspace.anchor_path).unavailable, 'host-identity-changed');
+  });
+
   it('blocks late createSandbox after remove completes while create was awaiting registry auth', async () => {
     const authStarted = deferred();
     const authRelease = deferred();

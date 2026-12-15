@@ -3,6 +3,7 @@
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { StudioError } from '../store.mjs';
+import { localHostIdentity } from './ssh-host.mjs';
 
 export const DAEMON_RPC_PROTOCOL = '1.0.0';
 
@@ -139,16 +140,22 @@ export class DaemonClient {
   info(opts) { return this.call('daemon.info', undefined, opts); }
   syncProfile(params, opts) { return this.call('profile.sync', params, opts); }
   egressStatus(opts) { return this.call('egress.status', undefined, opts); }
-  createSandbox(params, opts) {
-    return this.call('sandbox.create', params, opts).catch(err => {
+  async #sandbox(method, params, opts) {
+    if (params.workspace_root || method === 'sandbox.start' || params.protected_roots?.length || params.protected_dsh_home) {
+      const info = this.sandboxInfo ??= await this.info(opts);
+      if (info?.sandbox_root_guard !== true) throw new StudioError('sandbox-guard-unavailable');
+      if ((params.protected_roots?.length || params.protected_dsh_home) && info.identity !== await localHostIdentity()) throw new StudioError('host-identity-changed');
+    }
+    return this.call(method, params, opts).catch(err => {
       if (err?.code === 'daemon-rpc-error' && /\bunsafe-sandbox-root\b/.test(err.message)) {
         throw new StudioError('unsafe-sandbox-root', err.message);
       }
       throw err;
     });
   }
-  inspectSandbox(container_id, opts) { return this.call('sandbox.inspect', { container_id }, opts); }
-  startSandbox(container_id, opts) { return this.call('sandbox.start', { container_id }, { timeoutMs: 60000, ...opts }); }
+  createSandbox(params, opts) { return this.#sandbox('sandbox.create', params, opts); }
+  inspectSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.inspect', { ...guard, container_id }, opts); }
+  startSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.start', { ...guard, container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
   removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
   startAgent(params, opts) { return this.call('agent.start', params, opts); }

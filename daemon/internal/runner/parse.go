@@ -139,7 +139,12 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		if aid == "" {
 			aid, rawID = jsonIDToString(obj["approval_id"])
 		}
-		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "request": obj["request"], "raw": obj})
+		payload := boundedDetails(map[string]any{"request": obj["request"], "raw": obj})
+		if payload["details_truncated"] == true {
+			payload = boundedDetails(map[string]any{"request": obj["request"]})
+		}
+		payload["approval_id"] = aid
+		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, payload)
 		return
 
 	case "content_block_delta":
