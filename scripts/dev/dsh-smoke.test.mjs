@@ -136,7 +136,12 @@ test('native tools and the terminal of a session created by dsh itself run on th
   const seen=await tool('read',{file_path:'a.txt'});
   assert.ok(text(seen).includes(`<path>${join(root,'a.txt')}</path>`),text(seen));
   assert.ok(!text(seen).includes(workspace.anchor_path),'tool results show host paths');
-  assert.equal(text(await tool('working_directory',{})),root,'the working directory reads as the host path');
+  const pwd=async workdir=>{
+    const result=await tool('bash',{description:'Check command directory',command:'pwd',workdir});
+    assert.equal(result.is_error,false,text(result));
+    return text(result).trim();
+  };
+  assert.equal(await pwd(),root,'the working directory reads as the host path');
   // The tool result keeps the anchor in its metadata: dsh's own UI links files through it.
   assert.equal(seen.meta?.path?.startsWith(workspace.anchor_path),true,JSON.stringify(seen.meta));
   // A host path handed to a tool that mints a session cwd is refused; the model is told what to pass.
@@ -150,7 +155,14 @@ test('native tools and the terminal of a session created by dsh itself run on th
   for(let attempt=0;attempt<80 && !existsSync(join(root,'background-marker.txt'));attempt++) await sleep(100);
   assert.equal(readFileSync(join(root,'background-marker.txt'),'utf8').trim(),root,'a background job ran in the host project directory');
   const promoted=await tool('bash',{description:'promoted on timeout',command:'pwd; sleep 2',timeoutMs:500});
-  assert.equal(text(promoted).split('\n')[0],root,'a command moved to the background on timeout started on the host');
+  assert.equal(promoted.is_error,false,text(promoted));
+  assert.equal(promoted.value.kind,'promoted');
+  assert.ok(promoted.value.jobId);
+  const finished=await tool('job_output',{job_id:promoted.value.jobId,wait:true,timeout_ms:30000});
+  assert.equal(finished.is_error,false,text(finished));
+  assert.equal(finished.value.job.status,'completed');
+  // RC2 consumes partial output on promotion. The first bytes may arrive only after promotion.
+  assert.equal((promoted.value.output+finished.value.text).split('\n')[0],root,'the promoted job ran in the host project');
 
   // File tools: relative and host-absolute paths both reach the host, never the central machine.
   assert.match(text(await tool('read',{file_path:'a.txt'})),/bytes on the host/);
@@ -170,13 +182,16 @@ test('native tools and the terminal of a session created by dsh itself run on th
   assert.equal(readFileSync(join(root,'from-write.txt'),'utf8'),'by write\n');
   assert.deepEqual(readdirSync(workspace.anchor_path),[],'the central anchor never holds project files');
 
-  // The working directory follows cd inside the workspace and refuses to leave it.
-  assert.equal((await tool('working_directory',{cd:'src'})).is_error,false);
-  assert.equal(text(await tool('bash',{description:'where am I',command:'pwd'})).split('\n')[0],join(root,'src'));
-  assert.equal((await tool('working_directory',{cd:'..'})).is_error,false);
-  const escaped=await tool('working_directory',{cd:'..'});
-  assert.equal(escaped.is_error,true);
-  assert.match(text(escaped),/outside-workspace/);
+  // In RC2 workdir is scoped to one command. The next command must use the original cwd.
+  assert.equal(await pwd('src'),join(root,'src'));
+  assert.equal(await pwd(),root);
+  assert.equal(await pwd(join(root,'src')),join(root,'src'));
+  for(const run_in_background of [false,true]) {
+    const escaped=await tool('bash',{description:'Check invalid workdir',command:'pwd',workdir:'..',run_in_background});
+    assert.equal(escaped.is_error,true);
+    assert.match(text(escaped),/working-directory-outside-workspace/);
+  }
+  assert.equal(await pwd(),root);
 
   // The browser terminal: its shell starts in the host project, never in the central anchor.
   assert.ok((await dsh.rpc('diag.terminal',{session_id,action:'shells'})).length>0);
