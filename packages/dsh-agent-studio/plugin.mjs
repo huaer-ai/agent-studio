@@ -136,12 +136,13 @@ export async function apply(ctx, config = {}) {
     scope.effect(() => () => { credentialProvider = undefined; });
   });
 
+  const dshHome = resolveDshHome(config.dshHome);
   let coordinator;
   let transfers;
   let git;
   let workspaceChanges;
   workspaces = new WorkspaceProvider({
-    store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, profiles, daemons,
+    store, hosts, router, registry: ctx.workspaceRegistry, anchorsRoot, dshHome, profiles, daemons,
     getCoordinator: () => coordinator,
     onSuspend: anchor => {
       transfers?.forget?.(anchor);
@@ -172,7 +173,7 @@ export async function apply(ctx, config = {}) {
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, router);
   const spawning = routeHostSubprocess(ctx.subprocess, router);
   const acts = createActs({ router, initiator: () => ctx.agents.currentInitiator() });
-  const centralRoots = [resolveDshHome(config.dshHome), resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
+  const centralRoots = [dshHome, resolveAgentsHome(config.agentsHome), process.env.DSH_BUNDLED_SKILL_DIR, ...(config.centralRoots ?? [])].filter(Boolean);
   const agentServices = routeAgentServices({ fs: ctx.fs, sandbox: ctx.sandbox, sandboxPolicy: ctx.sandboxPolicy, subprocess: ctx.subprocess }, router, acts, { centralRoots });
   const markerProbes = routeProjectMarkerProbes(ctx.fs, router, acts, FsError);
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);

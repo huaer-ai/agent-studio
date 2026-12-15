@@ -32,11 +32,27 @@ export function mergeAttachLogState(prev, res, append = false) {
   };
 }
 
-function briefValue(val, max = 240) {
-  if (val === undefined || val === null || val === '') return '';
-  const text = typeof val === 'string' ? val : (() => { try { return JSON.stringify(val); } catch { return String(val); } })();
-  const clean = text.replace(/\s+/g, ' ').trim();
-  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+function approvalText(value) {
+  if (value == null) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+}
+
+function approvalBlock(key, text, label) {
+  const preview = text.slice(0, 240).split('\n', 4).join('\n');
+  return { key, text, label, preview: preview === text ? text : `${preview}…`, truncated: preview !== text };
+}
+
+function approvalBlocks(details, t) {
+  const blocks = [];
+  if (details?.tool) blocks.push(approvalBlock('tool', details.tool, t.runApprovalTool('')));
+  if (details?.summary) blocks.push(approvalBlock('summary', details.summary, t.runApprovalSummary('')));
+  for (const key of ['before', 'after']) {
+    const text = details?.[key];
+    if (text === undefined) continue;
+    const lines = text ? text.replace(/\n$/, '').split('\n').length : 0;
+    blocks.push(approvalBlock(key, text, t.runApprovalContent(key, lines, details.replaceAll)));
+  }
+  return blocks;
 }
 
 export function extractApprovalDetails(events, approvalId) {
@@ -50,11 +66,22 @@ export function extractApprovalDetails(events, approvalId) {
     // The daemon keeps Claude requests, item events and permission events
     // nested. Read the action fields, never stringify the whole raw envelope.
     const op = data.request ?? data.item ?? data.raw ?? data;
-    const tool = briefValue(op.tool_name ?? op.tool ?? op.name ?? op.action ?? data.tool, 80);
-    const summary = briefValue(op.command ?? op.cmd ?? op.input?.command ?? op.input?.file_path ??
-      op.summary ?? op.message ?? op.reason ?? op.params ?? op.input ?? op.args, 240);
-    if (!tool && !summary) return null;
-    return { id: String(id), tool: tool || briefValue(data.method, 80), summary };
+    const tool = approvalText(op.tool_name ?? op.tool ?? op.name ?? op.action ?? data.tool);
+    const input = op.input ?? op.params ?? op.args;
+    const path = input?.file_path ?? input?.filePath ?? input?.path ?? op.file_path;
+    const summary = approvalText(op.command ?? op.cmd ?? input?.command ?? input?.cmd ?? path ??
+      op.summary ?? op.message ?? op.reason ?? input);
+    if (!tool.trim() && !summary.trim()) return null;
+    const details = { id: String(id), tool: tool || approvalText(data.method), summary };
+    if (path || /^(write|edit)$/i.test(tool)) {
+      const fields = input ?? op;
+      const before = fields.old_string ?? fields.oldString;
+      const after = fields.new_string ?? fields.newString ?? fields.content;
+      if (typeof before === 'string') details.before = before;
+      if (typeof after === 'string') details.after = after;
+      if (fields.replace_all === true || fields.replaceAll === true) details.replaceAll = true;
+    }
+    return details;
   }
   return null;
 }
@@ -81,16 +108,33 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       return () => ctrl.abort();
     }, [runId, id, attempt, inLogs]);
     const details = fromLogs ?? lookup?.details;
-    const decide = decision => act(decision, { command: 'approve', approval_id: id, decision });
+    const [reviewed, setReviewed] = useState(null);
+    const blocks = approvalBlocks(details, t);
+    const truncated = blocks.some(block => block.truncated);
+    // A fresh attach can replace the preview while the same approval is pending.
+    const expanded = reviewed !== null && reviewed.length === blocks.length && blocks.every((block, i) =>
+      block.key === reviewed[i].key && block.text === reviewed[i].text && block.label === reviewed[i].label);
+    const needsReview = truncated && !expanded;
+    const cannotAllow = busy || stale || !details || needsReview;
+    const decide = decision => {
+      if (busy || (decision === 'allow' && cannotAllow)) return;
+      return act(decision, { command: 'approve', approval_id: id, decision });
+    };
     return h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-approval' },
-      h('div', null, t.pendingApproval(id)),
-      details?.tool ? h('div', { className: 'as-mono', 'data-testid': 'run-approval-tool' }, t.runApprovalTool(details.tool)) : null,
-      details?.summary ? h('div', { className: 'as-mono', 'data-testid': 'run-approval-summary' }, t.runApprovalSummary(details.summary)) : null,
+      h('strong', { title: id }, t.pendingApproval),
+      blocks.map(({ key, text, preview, label, truncated: clipped }) => h('div', { key, className: 'as-approval-block' },
+        h('span', { className: 'as-muted' }, label),
+        h('pre', { className: 'as-mono as-scroll', tabIndex: expanded && clipped ? 0 : undefined,
+          'aria-label': label, 'data-testid': `run-approval-${key}` }, expanded ? text : preview))),
+      needsReview ? h('div', { 'data-testid': 'run-approval-truncated' }, t.runApprovalTruncated) : null,
       !details ? h('div', { 'data-testid': 'run-approval-status' }, !lookup ? t.loading : t.runApprovalMissing) : null,
       !details && lookup?.error ? h(Problem, { t, error: lookup.error, testId: 'run-approval-error' }) : null,
       h('div', { className: 'as-actions', style: { marginTop: '6px' } },
         !details && lookup ? h(Button, { label: t.refresh, small: true, onClick: () => { setLookup(null); setAttempt(n => n + 1); }, testId: 'run-approval-refresh' }) : null,
-        h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: busy || stale || !details, onClick: () => decide('allow'), testId: 'run-approve' }),
+        truncated ? h('button', { type: 'button', className: 'as-btn as-btn-small', 'aria-expanded': expanded,
+          onClick: () => setReviewed(expanded ? null : blocks), 'data-testid': 'run-approval-expand' },
+          expanded ? t.runApprovalCollapse : t.runApprovalExpand) : null,
+        h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: cannotAllow, onClick: () => decide('allow'), testId: 'run-approve' }),
         h(Button, { label: t.runDeny, small: true, disabled: busy, onClick: () => decide('deny'), testId: 'run-deny' })));
   }
 
@@ -104,6 +148,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
+    const sendingInput = useRef(false);
     const lastAutoKey = useRef('');
     const openGenRef = useRef(0);
     const aliveRef = useRef(true);
@@ -126,7 +171,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         if (!aliveRef.current) return;
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
-        setActionError(uncertain ? new Error(t.runInputUnknown, { cause: failure }) : failure);
+        if (uncertain) {
+          const delivery = failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed';
+          setDraft(current => current.op_id === payload.op_id ? { ...current, delivery } : current);
+        } else setActionError(failure);
       } finally {
         if (aliveRef.current) setActionBusy(null);
       }
@@ -180,20 +228,27 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       });
     };
 
-    const sendInput = () => {
-      if (!draft.text.trim() || actionBusy !== null) return;
-      // A lost acknowledgement is not proof of non-delivery. Retrying the
-      // same draft reuses its control receipt, not the transport's RPC id.
-      const sent = draft.op_id ? draft : { ...draft, op_id: `ui-${requestId()}` };
-      setDraft(sent);
-      const text = sent.text.endsWith('\n') ? sent.text : `${sent.text}\n`;
-      return act('input', { command: 'input', op_id: sent.op_id, text }, receipt => {
-        const accepted = receipt?.accepted;
-        if (accepted !== true) setActionError(new Error(accepted === false ? t.runInputRejected : t.runInputUnknown));
-        // An explicit rejection permits a fresh attempt. Missing receipts
-        // keep the id. A later edit (even to identical text) is a new draft.
-        if (typeof accepted === 'boolean') setDraft(current => current !== sent ? current : { text: accepted ? '' : sent.text });
-      });
+    const needsResend = draft.delivery === 'unknown';
+    const sendInput = async (asNew = false) => {
+      if (sendingInput.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
+      // A transport retry reuses the receipt. Only explicit resubmission can supersede an unknown control op (I11).
+      const op_id = !asNew && draft.op_id ? draft.op_id : `ui-${requestId()}`;
+      sendingInput.current = true;
+      setDraft({ text: draft.text, op_id });
+      const text = draft.text.endsWith('\n') ? draft.text : `${draft.text}\n`;
+      try {
+        await act('input', { command: 'input', op_id, text }, receipt => {
+          const accepted = receipt?.accepted;
+          if (accepted === false) setActionError(new Error(t.runInputRejected));
+          setDraft(current => {
+            if (current.op_id !== op_id) return current;
+            if (typeof accepted !== 'boolean') return { ...current, delivery: 'unconfirmed' };
+            return { text: accepted ? '' : current.text };
+          });
+        });
+      } finally {
+        sendingInput.current = false;
+      }
     };
 
     const switchTone = switchResult && (switchResult.mode !== 'switched' || switchResult.unapplied_reasoning_effort) && switchResult.mode !== 'configured' ? 'warn' : 'ok';
@@ -219,7 +274,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       }) : null,
       active ? h('div', { className: 'as-actions', 'data-testid': 'run-input-bar' },
         h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: text => setDraft({ text }), placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
-        h(Button, { label: t.runSendInput ?? 'Send', small: true, disabled: !draft.text.trim() || actionBusy !== null, onClick: sendInput, testId: 'run-input-send' })) : null,
+        !needsResend ? h(Button, { label: draft.delivery ? t.runInputRetry : t.runSendInput, small: true,
+          disabled: !draft.text.trim() || actionBusy !== null || stale, onClick: () => sendInput(), testId: 'run-input-send' }) : null) : null,
+      active && draft.delivery ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status',
+        'data-testid': actionError ? 'run-input-warning' : 'run-action-error' },
+        h('div', null, needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
+        needsResend ? h(Button, { label: t.runInputResend, small: true, disabled: actionBusy !== null || stale,
+          onClick: () => sendInput(true), testId: 'run-input-resend' }) : null) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },
         h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, ariaLabel: t.switchModel, testId: 'run-model-input' })),
         h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, ariaLabel: t.effortPlaceholder, testId: 'run-effort-input' })),

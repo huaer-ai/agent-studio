@@ -231,6 +231,7 @@ type SandboxCreateParams struct {
 	Generation      int           `json:"generation,omitempty"`
 	Name            string        `json:"name,omitempty"`
 	WorkspaceRoot   string        `json:"workspace_root"`
+	GuardDshHome    string        `json:"protected_dsh_home,omitempty"`
 	WorkspaceVolume string        `json:"workspace_volume,omitempty"`
 	Image           string        `json:"image"`
 	CPUs            float64       `json:"cpus,omitempty"`

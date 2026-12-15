@@ -3,6 +3,7 @@
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { localHostIdentity } from '../hosts/ssh-host.mjs';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
 import {
   AMBIGUOUS_DAEMON_ERRORS, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
@@ -14,8 +15,8 @@ import {
 export { WORKSPACE_NAME, folderName };
 
 export class WorkspaceProvider {
-  constructor({ store, hosts, router, registry, anchorsRoot, retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, inUse, getCoordinator, onSuspend = () => {}, timers = { set: setTimeout, clear: clearTimeout } }) {
-    Object.assign(this, { store, hosts, router, registry, anchorsRoot, retry, watch, profiles, daemons, inUse, getCoordinator, onSuspend, timers });
+  constructor({ store, hosts, router, registry, anchorsRoot, dshHome = process.env.DSH_HOME, retry = { minMs: 1000, maxMs: 30000 }, watch, profiles, daemons, inUse, getCoordinator, onSuspend = () => {}, timers = { set: setTimeout, clear: clearTimeout } }) {
+    Object.assign(this, { store, hosts, router, registry, anchorsRoot, dshHome, retry, watch, profiles, daemons, inUse, getCoordinator, onSuspend, timers });
     this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
     this.reconcileChain = Promise.resolve();
@@ -72,7 +73,8 @@ export class WorkspaceProvider {
 
   async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image }) {
     const root = canonicalWorkspaceRoot(inputRoot);
-    const { host, sandboxSpec, resolvedImage } = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles });
+    const centralIdentity = kind === EnvironmentKind.sandbox && this.dshHome ? await localHostIdentity() : undefined;
+    const { host, sandboxSpec, resolvedImage, protectedDshHome } = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles, dshHome: this.dshHome, centralIdentity });
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
@@ -92,7 +94,7 @@ export class WorkspaceProvider {
         creatingContainer = true;
         daemonClient = this.daemons.getClient(host_id) ?? await this.daemons.ensureConnected(host_id);
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
-        const created = await daemonClient.createSandbox(buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth }));
+        const created = await daemonClient.createSandbox(buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth, protectedDshHome }));
         creatingContainer = false;
         containerId = created.container_id;
         requireThat(this.store.db.prepare('UPDATE workspaces SET container_id=?,updated_at=? WHERE workspace_id=? AND state=? AND tombstone=0').run(containerId, now(), workspace_id, EnvironmentState.creating).changes === 1, 'workspace-removed');

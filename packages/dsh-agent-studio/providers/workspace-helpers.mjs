@@ -55,13 +55,14 @@ export const anchorHomeOf = (anchorsRoot, anchor) => {
   return candidate;
 };
 
-export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth }) {
+export function buildSandboxPayload({ workspace_id, principal, host, name, root, resolvedImage, sandboxSpec, registryAuth, protectedDshHome }) {
   return {
     env_id: workspace_id,
     owner: principal,
     generation: host.generation ?? 1,
     name,
     workspace_root: root,
+    ...(protectedDshHome ? { protected_dsh_home: protectedDshHome } : {}),
     image: resolvedImage,
     ...(sandboxSpec?.cpus !== undefined ? { cpus: sandboxSpec.cpus } : {}),
     ...(sandboxSpec?.memory_mb !== undefined ? { memory_mb: sandboxSpec.memory_mb } : {}),
@@ -101,9 +102,12 @@ const SANDBOX_SYSTEM_SUBTREES = Object.freeze([
 ]);
 const sameOrWithinPosix = (child, parent) => (parent === '/' ? child === '/' : child === parent || child.startsWith(`${parent}/`));
 
-const HOME_SENSITIVE_DIRS = new Set(['.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws']);
+const HOME_SENSITIVE_DIRS = new Set([
+  '.ssh', '.gnupg', '.config', '.local', '.docker', '.kube', '.aws', '.azure',
+  '.claude', '.codex', '.dsh', '.agents', '.gemini', '.antigravity', '.opencode',
+]);
 
-export function validateSandboxRoot(root, host) {
+export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME) {
   const clean = posix.normalize(root).replace(/\/+$/, '') || '/';
   const homes = new Set();
   const protectedDirs = new Set();
@@ -140,8 +144,16 @@ export function validateSandboxRoot(root, host) {
   }
   // Per-user credential and start-up folders (e.g. ~/.ssh, systemd user units in ~/.config) are never sandbox roots.
   const parts = clean.split('/').filter(Boolean);
-  const homeDepth = /^\/(?:home|Users)\/[^/]+\//.test(clean) ? 2 : [...homes].find(h => clean.startsWith(`${h}/`))?.split('/').filter(Boolean).length;
-  if (homeDepth && HOME_SENSITIVE_DIRS.has(parts[homeDepth])) reject(`overlaps the home folder ~/${parts[homeDepth]}`);
+  if (parts.length >= 3 && ['home', 'Users'].includes(parts[0])) homes.add(`/${parts[0]}/${parts[1]}`);
+  for (const home of homes) {
+    if (!clean.startsWith(`${home}/`)) continue;
+    const dir = clean.slice(home.length + 1).split('/', 1)[0];
+    if (HOME_SENSITIVE_DIRS.has(dir)) reject(`overlaps a home credential or configuration directory ~/${dir}`);
+  }
+  if (dshHome?.startsWith('/')) {
+    const dir = posix.normalize(dshHome).replace(/\/+$/, '') || '/';
+    if (dir === '/' || sameOrWithinPosix(clean, dir) || sameOrWithinPosix(dir, clean)) reject('overlaps the dsh home directory');
+  }
   if (clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
     reject('cannot mount agent-studio daemon directory');
   }
@@ -168,7 +180,7 @@ export function requireWorkspaceSlot(db, { principal, host_id, root }) {
   requireThat(!taken, 'workspace-already-exists');
 }
 
-export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles }) {
+export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles, dshHome, centralIdentity }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(posix.isAbsolute(root) && posix.normalize(root) === root, 'invalid-environment-root', 'Enter an absolute path without . or .. components.');
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
@@ -179,8 +191,12 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
     : (() => { const pid = profiles?.assigned?.(host_id); return pid ? profiles.get(principal, pid) : null; })();
   let sandboxSpec;
   let resolvedImage;
+  let protectedDshHome;
   if (kind === EnvironmentKind.sandbox) {
-    validateSandboxRoot(root, host);
+    // Only a co-located daemon may learn the central path to resolve symlinks at mount time.
+    const knownRemote = centralIdentity && host.identity && host.identity !== centralIdentity;
+    validateSandboxRoot(root, host, knownRemote ? null : dshHome);
+    if (centralIdentity && host.identity === centralIdentity) protectedDshHome = dshHome;
     requireThat(host.docker_ready === true, 'docker-unavailable');
     sandboxSpec = execProfile?.content?.sandbox_spec;
     requireThat(!sandboxSpec?.workspace_volume, 'unsupported-workspace-volume', 'sandbox_spec.workspace_volume is not supported yet; omit it so editor and sandbox share one filesystem');
@@ -192,7 +208,7 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   }
   // A registered reverse host can still be ready after losing its channel. Reject before reserving the root.
   if (host.transport === 'daemon') requireThat(host.daemon_online, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
-  return { host, sandboxSpec, resolvedImage };
+  return { host, sandboxSpec, resolvedImage, protectedDshHome };
 }
 
 async function withExistingDaemon(daemons, hostId, fn) {

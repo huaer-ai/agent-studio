@@ -140,7 +140,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
 		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir)
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, p.GuardDshHome)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir)
+	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, p.GuardDshHome)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}

@@ -198,8 +198,18 @@ esac
       () => client.createSandbox({ env_id: 'ws-symlink', workspace_root: linkToState, image: 'img:1', owner: 'owner', generation: 1 }),
       err => err instanceof StudioError && err.code === 'unsafe-sandbox-root',
     );
+    const dshHome = join(work, 'central-home');
+    const alias = join(projectsDir, 'home-link');
+    mkdirSync(dshHome);
+    symlinkSync(dshHome, alias);
+    const { localHostIdentity } = await import('../hosts/ssh-host.mjs');
+    assert.equal((await client.info()).identity, await localHostIdentity());
+    await assert.rejects(
+      () => client.createSandbox({ env_id: 'ws-dsh', workspace_root: alias, image: 'img:1', protected_dsh_home: dshHome }),
+      { code: 'unsafe-sandbox-root', message: /credential/ },
+    );
     const logged = existsSync(dockerLog) ? await import('node:fs').then(m => m.readFileSync(dockerLog, 'utf8')) : '';
-    assert.equal(logged.includes('run -d'), false, 'docker run must NEVER be executed for symlinked stateDir');
+    assert.equal(logged.includes('run -d'), false, 'docker run must NEVER be executed for a protected directory');
   });
 });
 

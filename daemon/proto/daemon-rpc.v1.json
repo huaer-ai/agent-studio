@@ -90,6 +90,7 @@
           "generation": { "type": "integer" },
           "name": { "type": "string" },
           "workspace_root": { "type": "string" },
+          "protected_dsh_home": { "type": "string", "description": "Additional host-only mount exclusion for a co-located control plane; never forwarded to Docker." },
           "workspace_volume": { "type": "string" },
           "image": { "type": "string" },
           "cpus": { "type": "number" },
