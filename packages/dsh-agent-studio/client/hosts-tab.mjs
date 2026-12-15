@@ -1,6 +1,7 @@
 // Hosts tab components: host registration form (#28, #33, #38, #62), host inventory cards (#60, #63), tags, and profile binding.
 import { createHostSyncFeedback } from './host-sync-feedback.mjs';
 export { createHostSyncFeedback };
+export { createFormControls } from './form-controls.mjs';
 
 // Registration can remain ready after a reverse connection drops; SSH has no such prerequisite.
 // Any non-empty error_code (e.g. host-identity-changed) must surface as failed instead of green ready (#60).
