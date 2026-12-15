@@ -54,6 +54,52 @@ test('#162: expand a long command before approval, then review the next write se
   assert.deepEqual(pageErrors, []);
 });
 
+test('#167: review ACP, Codex and MultiEdit separately; missing or clipped details cannot be approved', { skip, timeout: 120000 }, async t => {
+  const entry = { run_id: 'r', state: 'running', pending_approval_id: 'acp' };
+  const requests = {
+    acp: { method: 'session/request_permission', tool: 'edit', rawInput: { path: 'main.js', text: 'new' },
+      changes: [{ path: 'main.js', oldText: 'before', newText: 'after' }] },
+    codex: { method: 'item/fileChange/requestApproval', grantRoot: '/work', cwd: '/work/sub',
+      changes: [{ path: 'README.md', diff: '-old\n+new' }] },
+    multi: { request: { tool_name: 'MultiEdit', input: { file_path: 'file.txt', edits: [
+      { old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd', replace_all: true },
+    ] } } },
+    missing: { method: 'item/fileChange/requestApproval' },
+    clipped: { method: 'session/request_permission', details_truncated: true, preview: '部分内容' },
+  };
+  const decisions = [];
+  const { ui, pageErrors } = await openRuns(t, entry, (route, payload) => {
+    const approval_id = entry.pending_approval_id;
+    if (payload.command === 'attach') return ok(route, { events: [{ kind: 'approval_request', data: { approval_id, ...requests[approval_id] } }] });
+    decisions.push([payload.approval_id, payload.decision]);
+    entry.pending_approval_id = Object.keys(requests)[decisions.length] ?? null;
+    return ok(route, { applied: true });
+  });
+  assert.match(await ui('approval-rawInput').innerText(), /main.js/);
+  assert.equal(await ui('approve').isDisabled(), true);
+  await ui('approval-expand').click();
+  assert.match(await ui('approval-changes').textContent(), /- before\n\+ after/);
+  await ui('approve').click();
+  assert.equal(await ui('approval-grantRoot').innerText(), '/work');
+  assert.equal(await ui('approval-cwd').innerText(), '/work/sub');
+  await ui('approval-expand').click();
+  assert.match(await ui('approval-changes').textContent(), /README.md.*-old\n\+new/s);
+  await ui('approve').click();
+  await ui('approval-summary').filter({ hasText: 'file.txt' }).waitFor();
+  await ui('approval-expand').click();
+  assert.match(await ui('approval-changes').textContent(), /- a\n\+ b.*replace_all.*- c\n\+ d/s);
+  await ui('deny').click();
+  await ui('approval-status').filter({ hasText: '未提供操作详情' }).waitFor();
+  assert.equal(await ui('approve').count(), 0);
+  await ui('deny').click();
+  await ui('approval-incomplete').waitFor();
+  assert.equal(await ui('approve').count(), 0);
+  await ui('deny').click();
+  await ui('approval').waitFor({ state: 'hidden' });
+  assert.deepEqual(decisions, [['acp', 'allow'], ['codex', 'allow'], ['multi', 'deny'], ['missing', 'deny'], ['clipped', 'deny']]);
+  assert.deepEqual(pageErrors, []);
+});
+
 test('#161: an unknown result survives a log check and resends only on explicit confirmation', { skip, timeout: 120000 }, async t => {
   const entry = { run_id: 'r', state: 'running' };
   const sends = [];
