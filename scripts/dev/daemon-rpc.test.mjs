@@ -11,7 +11,7 @@ import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DaemonClient } from '../../packages/dsh-agent-studio/hosts/daemon-client.mjs';
 import { DaemonDeployer, createSshDaemonConnector } from '../../packages/dsh-agent-studio/hosts/daemon-deployer.mjs';
@@ -176,20 +176,29 @@ test('Node DaemonClient ↔ real Go Host Daemon: Egress Gateway external secret 
 test('createSshDaemonConnector uploads, SHA-256 verifies, and connects to Go Host Daemon over real OpenSSH', {
   skip: !existsSync(DAEMON_BIN) || !existsSync(FIXTURE_PATH) ? 'requires built Go daemon binary and running SSH fixture' : false,
   timeout: 30000,
-}, async () => {
+}, async context => {
   const fixture = JSON.parse(readFileSync(FIXTURE_PATH, 'utf8'));
   const host = fixture.hosts[0];
   const sshBin = join(fixture.bin, 'ssh');
+  const stopFixtureDaemon = target => execFileSync('python3', [
+    '-I', join(REPO, 'scripts/dev/stop_fixture_daemon.py'), target,
+  ], { timeout: 8000 });
+  stopFixtureDaemon('--check');
+  const remoteBase = mkdtempSync(join(host.workspace, '..', 'go-daemon-'));
+  context.after(() => {
+    stopFixtureDaemon(remoteBase);
+    rmSync(remoteBase, { recursive: true, force: true });
+  });
   const root = mkdtempSync(join(tmpdir(), 'agent-studio-ssh-daemon-'));
-  const remoteBase = join(host.workspace, '..', `go-daemon-${process.pid}`);
   const store = new Store(root);
+  let deployer;
   try {
     store.db.prepare(
       `INSERT INTO hosts(host_id,principal_id,name,transport,alias,tags_json,state,generation,tools_json,created_at,updated_at)
        VALUES('h-ssh',?,'ssh-box','ssh',?,'[]',?,1,'{}','t','t')`,
     ).run(store.principal, host.alias, HostState.ready);
 
-    const deployer = new DaemonDeployer({
+    deployer = new DaemonDeployer({
       store,
       distDir: DIST_DIR,
       connectFn: createSshDaemonConnector({
@@ -208,10 +217,9 @@ test('createSshDaemonConnector uploads, SHA-256 verifies, and connects to Go Hos
     assert.ok(saved.managed_config_dir.includes('managed'));
     const status = await client.egressStatus();
     assert.equal(status.listening, true);
-    deployer.dispose();
   } finally {
+    deployer?.dispose();
     store.close();
     rmSync(root, { recursive: true, force: true });
-    rmSync(remoteBase, { recursive: true, force: true });
   }
 });
