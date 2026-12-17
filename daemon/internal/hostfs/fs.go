@@ -266,6 +266,10 @@ func WriteText(target Target, content string, expected *WriteIntent) (WriteResul
 }
 
 func writeTextLocked(writePath string, content string, expected *WriteIntent) (WriteResult, error) {
+	return writeTextLockedWithMode(writePath, content, expected, nil)
+}
+
+func writeTextLockedWithMode(writePath string, content string, expected *WriteIntent, modeOverride *os.FileMode) (WriteResult, error) {
 	if int64(len(content)) > MaxTextBytes {
 		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
 	}
@@ -298,6 +302,9 @@ func writeTextLocked(writePath string, content string, expected *WriteIntent) (W
 		}
 	} else if expected != nil && expected.Kind == "replaceIfVersion" {
 		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
+	}
+	if modeOverride != nil {
+		perm = modeOverride.Perm()
 	}
 	rawBytes := []byte(content)
 	nextFi, err := atomicWriteFile(writePath, rawBytes, perm, prevMod)

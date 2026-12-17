@@ -106,7 +106,8 @@ func moveFileCreateDstDirConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVe
 	}
 	defer unlockSrc()
 	defer unlockDst()
-	wr, err := writeTextInRootLocked(w, dstRel, s, expectedDst)
+	srcPerm := sfi.Mode().Perm()
+	wr, err := writeTextInRootLockedWithMode(w, dstRel, s, expectedDst, &srcPerm)
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -133,7 +134,8 @@ func moveFileLockedTwoConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVersi
 	if err != nil {
 		return MoveResult{}, err
 	}
-	wr, err := writeTextInRootLocked(w, dstRel, s, expectedDst)
+	srcPerm := sfi.Mode().Perm()
+	wr, err := writeTextInRootLockedWithMode(w, dstRel, s, expectedDst, &srcPerm)
 	if err != nil {
 		return MoveResult{}, err
 	}

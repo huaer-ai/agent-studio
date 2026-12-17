@@ -363,7 +363,6 @@ export class HostProvider {
     const row = this.row(principal, host_id);
     requireThat(row.state === HostState.ready, 'host-not-ready');
     requireThat(!isIdentityUnverified(row), HOST_IDENTITY_CHANGED, 'host identity changed; verify and refresh or re-bootstrap the host first');
-    this.store.audit(principal, 'host.browse', host_id, 'listed', { path: path ?? '~' });
     const daemon = this.getDaemon(host_id);
     if (isReverseWs(row)) {
       requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');

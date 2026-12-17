@@ -29,6 +29,7 @@ import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mj
 import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
+import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, READ_ONLY_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -59,6 +60,14 @@ export async function apply(ctx, config = {}) {
   for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
+  const auditRetentionDays = config.auditRetentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS;
+  try { pruneAuditEvents(store, auditRetentionDays); }
+  catch (err) { ctx.logger?.warn?.('agent-studio: startup audit prune failed: %s', err?.message ?? String(err)); }
+  const auditPruneTimer = setInterval(() => {
+    try { pruneAuditEvents(store, auditRetentionDays); }
+    catch (err) { ctx.logger?.warn?.('agent-studio: periodic audit prune failed: %s', err?.message ?? String(err)); }
+  }, AUDIT_PRUNE_INTERVAL_MS);
+  auditPruneTimer.unref?.();
   let credentialProvider;
   let workspaces;
   let daemons;
@@ -243,6 +252,7 @@ export async function apply(ctx, config = {}) {
   });
 
   ctx.effect(() => async () => {
+    clearInterval(auditPruneTimer);
     terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
     spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaceChanges?.dispose();
@@ -303,7 +313,6 @@ export async function apply(ctx, config = {}) {
     diagnosticSessions, diagnosticWatches,
   });
 
-  const READ_ONLY = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect)$/;
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };
 
@@ -319,11 +328,11 @@ export async function apply(ctx, config = {}) {
         input = Object.fromEntries(Object.entries(input).filter(([key]) => key !== '_via'));
       }
       const value = await dispatch(method, input, signal, principal);
-      if (via !== undefined && !READ_ONLY.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
+      if (via !== undefined && !READ_ONLY_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';
-      store.audit(principal ?? 'unauthenticated', 'rpc.denied', String(method).slice(0, 100), 'denied', { code });
+      auditRpcFailure(store, { method, input, principal, code });
       if (!(error instanceof StudioError)) ctx.logger.error('agent-studio RPC failed (%s): %s', method, error);
       return { ok: false, error: { code: `agent-studio/${code}`, message: error instanceof StudioError ? error.message : process.env.AGENT_STUDIO_DIAGNOSTICS === '1' ? String(error?.stack ?? error) : 'Operation failed; see the server log', details: {} } };
     }
