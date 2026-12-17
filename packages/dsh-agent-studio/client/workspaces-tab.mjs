@@ -303,12 +303,13 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   return function WorkspacesTab({ t, data, hostName, run, busy, load, go, intent, consumeIntent, openSession, hasSessions, workspaceDraft, setWorkspaceDraft }) {
     const [newForm, setAdding] = useState(Boolean(intent?.openDirectory) && !workspaceDraft);
     const adding = newForm || Boolean(workspaceDraft);
-    const closeForm = () => { setAdding(false); setWorkspaceDraft?.(null); };
-    const [preset] = useState(intent?.host_id);
+    const [preset, setPreset] = useState(intent?.host_id);
+    const closeForm = () => { setAdding(false); setPreset(undefined); setWorkspaceDraft?.(null); };
     const [opened, setOpened] = useState(null);
     const finishOpen = (id, submitted) => {
       setOpened(id);
       setAdding(false);
+      setPreset(undefined);
       // #138: tab remounts reuse the same draft object; every edit replaces it.
       setWorkspaceDraft?.(current => current === submitted ? null : current);
     };
@@ -317,6 +318,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     useEffect(() => {
       if (!intent) return;
       if (intent.clearFilters) { setHostFilter(''); setQuery(''); }
+      if (intent.openDirectory) {
+        if (intent.host_id !== undefined) setPreset(intent.host_id);
+        if (!workspaceDraft) setAdding(true);
+      }
       consumeIntent?.();
     }, [intent]);
     const empty = data.loaded && data.workspaces.length === 0;

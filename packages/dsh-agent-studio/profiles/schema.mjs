@@ -144,6 +144,15 @@ function normalizeEgressRules(rules) {
   });
 }
 
+function checkReasoningEfforts(arr, label) {
+  requireThat(Array.isArray(arr) && arr.length <= 32, 'invalid-profile', `${label} must be an array of at most 32 efforts`);
+  assertNoPlaintextSecrets(arr, label);
+  for (const [i, item] of arr.entries()) {
+    checkPlainString(item, `${label}[${i}]`, 64);
+    requireThat(item.trim().length > 0, 'invalid-profile', `${label}[${i}] cannot be empty`);
+  }
+}
+
 function normalizeModelConfig(modelConfig) {
   fields(modelConfig, ['providers', 'backend_bindings'], []);
   const providers = modelConfig.providers ?? {};
@@ -170,24 +179,26 @@ function normalizeModelConfig(modelConfig) {
       }
     }
     if (spec.models !== undefined) {
-      requireThat(Array.isArray(spec.models), 'invalid-profile', `model_config.providers.${route}.models must be an array`);
+      requireThat(Array.isArray(spec.models) && spec.models.length <= 256, 'invalid-profile', `model_config.providers.${route}.models must be an array`);
       for (const [idx, m] of spec.models.entries()) {
+        const mLabel = `model_config.providers.${route}.models[${idx}]`;
         if (typeof m === 'string') {
-          checkPlainString(m, `model_config.providers.${route}.models[${idx}]`, 256);
-          requireThat(m.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}] cannot be empty`);
+          checkPlainString(m, mLabel, 256);
+          requireThat(m.trim().length > 0, 'invalid-profile', `${mLabel} cannot be empty`);
         } else {
-          requireThat(m !== null && typeof m === 'object' && !Array.isArray(m), 'invalid-profile', `model_config.providers.${route}.models[${idx}] must be a string or object`);
-          checkPlainString(m.id, `model_config.providers.${route}.models[${idx}].id`, 256);
-          requireThat(m.id.trim().length > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].id cannot be empty`);
-          if (m.name !== undefined) checkPlainString(m.name, `model_config.providers.${route}.models[${idx}].name`, 256);
-          if (m.contextWindow !== undefined) requireThat(Number.isInteger(m.contextWindow) && m.contextWindow > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].contextWindow must be a positive integer`);
-          if (m.maxTokens !== undefined) requireThat(Number.isInteger(m.maxTokens) && m.maxTokens > 0, 'invalid-profile', `model_config.providers.${route}.models[${idx}].maxTokens must be a positive integer`);
-          if (m.reasoningEfforts !== undefined) requireThat(Array.isArray(m.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.models[${idx}].reasoningEfforts must be an array`);
+          requireThat(m !== null && typeof m === 'object' && !Array.isArray(m), 'invalid-profile', `${mLabel} must be a string or object`);
+          assertNoPlaintextSecrets(m, mLabel);
+          checkPlainString(m.id, `${mLabel}.id`, 256);
+          requireThat(m.id.trim().length > 0, 'invalid-profile', `${mLabel}.id cannot be empty`);
+          if (m.name !== undefined) checkPlainString(m.name, `${mLabel}.name`, 256);
+          if (m.contextWindow !== undefined) requireThat(Number.isInteger(m.contextWindow) && m.contextWindow > 0, 'invalid-profile', `${mLabel}.contextWindow must be a positive integer`);
+          if (m.maxTokens !== undefined) requireThat(Number.isInteger(m.maxTokens) && m.maxTokens > 0, 'invalid-profile', `${mLabel}.maxTokens must be a positive integer`);
+          if (m.reasoningEfforts !== undefined) checkReasoningEfforts(m.reasoningEfforts, `${mLabel}.reasoningEfforts`);
         }
       }
     }
     if (spec.reasoningEfforts !== undefined) {
-      requireThat(Array.isArray(spec.reasoningEfforts), 'invalid-profile', `model_config.providers.${route}.reasoningEfforts must be an array`);
+      checkReasoningEfforts(spec.reasoningEfforts, `model_config.providers.${route}.reasoningEfforts`);
     }
     normalizedProviders[route] = spec;
   }
