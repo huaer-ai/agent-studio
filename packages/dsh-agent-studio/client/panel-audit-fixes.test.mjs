@@ -123,7 +123,10 @@ test('#119: a new online daemon with the issued name leads to that exact host, n
   assert.equal(ui.get('host-name').required, true);
   assert.equal(ui.get('host-alias').required, false);
   ui.get('host-name').onChange('build'); ui.render();
-  assert.equal(ui.get('host-bootstrap-generate').disabled, false, 'native dsh needs no profile');
+  assert.ok(ui.get('bootstrap-replace-warning'), '#173: existing host name shows replace warning');
+  assert.equal(ui.get('host-bootstrap-generate').disabled, true, '#173: existing host name requires explicit replace confirmation');
+  ui.get('bootstrap-replace-host').onChange({ target: { checked: true } }); ui.render();
+  assert.equal(ui.get('host-bootstrap-generate').disabled, false, 'native dsh needs no profile once replace confirmed');
   ui.get('register-host').onSubmit({ preventDefault() {} }); await Promise.resolve(); ui.render();
   assert.equal(ui.get('register-connected'), undefined);
   const next = { ...host, host_id: 'second', name: 'target', registration_id: 'this-command' };

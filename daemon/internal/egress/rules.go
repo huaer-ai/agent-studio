@@ -56,20 +56,23 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 		GitRoutes: make(map[string]GatewayRoute),
 	}
 	for _, rule := range content.EgressRules {
+		matchLower := strings.ToLower(strings.TrimSpace(rule.Match))
 		cr := CompiledRule{
 			Raw:        rule,
-			MatchLower: strings.ToLower(strings.TrimSpace(rule.Match)),
+			MatchLower: matchLower,
 		}
-		if pfx, err := netip.ParsePrefix(cr.MatchLower); err == nil {
-			if _, ipNet, cErr := net.ParseCIDR(cr.MatchLower); cErr == nil {
+		if pfx, err := netip.ParsePrefix(matchLower); err == nil {
+			if _, ipNet, cErr := net.ParseCIDR(matchLower); cErr == nil {
 				cr.CIDR = ipNet
 				// #51: only explicit narrow private CIDRs disable SSRF checks; 0.0.0.0/0 and ::/0 never do.
 				cr.AllowPrivate = isNarrowPrivatePrefix(pfx)
 			}
-		} else if addr, err := netip.ParseAddr(strings.Trim(cr.MatchLower, "[]")); err == nil {
+		} else if addr, err := netip.ParseAddr(strings.Trim(matchLower, "[]")); err == nil {
 			cr.SingleIP = addr.Unmap()
 			cr.HasSingleIP = true
 			cr.AllowPrivate = true
+		} else {
+			cr.MatchLower = normalizeRuleMatch(matchLower)
 		}
 		if rule.Upstream != "" {
 			if u, err := url.Parse(strings.TrimSpace(rule.Upstream)); err == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) && u.Host != "" && u.Hostname() != "" && u.User == nil {
@@ -187,6 +190,9 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 		return nil
 	}
 	host := extractHost(targetHostPort)
+	if host == "" {
+		return nil
+	}
 	ip := net.ParseIP(host)
 	addr, hasAddr := netip.Addr{}, false
 	if parsed, err := netip.ParseAddr(host); err == nil {
@@ -202,12 +208,41 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 	return nil
 }
 
+// normalizeHostFQDN strips trailing FQDN root dots (e.g. "blocked.example." -> "blocked.example")
+// while keeping dot-only strings non-empty so they never alias an empty host (#178).
+func normalizeHostFQDN(host string) string {
+	if host == "" {
+		return ""
+	}
+	trimmed := strings.TrimRight(host, ".")
+	if trimmed == "" {
+		return host
+	}
+	return trimmed
+}
+
+// normalizeRuleMatch canonicalizes domain and wildcard egress rule patterns without letting
+// degenerate rules such as "*." collapse into catch-all "*" (#178).
+func normalizeRuleMatch(matchLower string) string {
+	if matchLower == "" || matchLower == "*" {
+		return matchLower
+	}
+	if strings.HasPrefix(matchLower, "*.") {
+		suffix := strings.TrimRight(matchLower[2:], ".")
+		if suffix == "" {
+			return matchLower
+		}
+		return "*." + suffix
+	}
+	return normalizeHostFQDN(matchLower)
+}
+
 func extractHost(hostPort string) string {
 	h := strings.TrimSpace(hostPort)
 	if host, _, err := net.SplitHostPort(h); err == nil {
-		return strings.ToLower(strings.Trim(host, "[]"))
+		h = host
 	}
-	return strings.ToLower(strings.Trim(h, "[]"))
+	return normalizeHostFQDN(strings.ToLower(strings.Trim(h, "[]")))
 }
 
 func matchPattern(r *CompiledRule, host string, ip net.IP, addr netip.Addr, hasAddr bool) bool {
@@ -223,7 +258,7 @@ func matchPattern(r *CompiledRule, host string, ip net.IP, addr netip.Addr, hasA
 		}
 		return r.CIDR.Contains(ip)
 	}
-	if strings.HasPrefix(r.MatchLower, "*.") {
+	if len(r.MatchLower) > 2 && strings.HasPrefix(r.MatchLower, "*.") {
 		suffix := r.MatchLower[1:] // ".example.com"
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}

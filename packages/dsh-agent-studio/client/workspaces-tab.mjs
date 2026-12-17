@@ -99,7 +99,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   }
 
   function PickByTag({ t, hosts, selected, requireDocker = false, onUse }) {
-    const tags = [...new Set(hosts.filter(host => host.state === 'ready').flatMap(host => host.tags))].sort();
+    const tags = [...new Set(hosts.filter(host => hostAvailability(host) === 'ready').flatMap(host => host.tags))].sort();
     const [choice, setChoice] = useState(null);
     const alive = useRef(true);
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);

@@ -13,7 +13,7 @@ export const hostAvailability = host => {
 
 const NAME_RULE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const ALIAS_RULE = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/;
-const BOOTSTRAP_FIELDS = new Set(['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure']);
+const BOOTSTRAP_FIELDS = new Set(['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure', 'replace_host']);
 
 function inspectOrigin(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -33,11 +33,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
   const h = React.createElement;
   const { useState, useEffect, useRef = init => ({ current: init }) } = React;
 
-  function RegisterHost({ t, hosts, profiles = [], openHere, onDone, onClose, onRegisterSync, run, busy, draft, setDraft }) {
+  function RegisterHost({ t, hosts, workspaces = [], profiles = [], openHere, onDone, onClose, onRegisterSync, run, busy, draft, setDraft }) {
     const empty = {
       name: '', alias: '', tags: '', node: '', installRoot: '',
       claude: '', codex: '', agy: '', opencode: '',
-      origin: globalThis.location?.origin ?? '', profile_id: '', allow_insecure: false,
+      origin: globalThis.location?.origin ?? '', profile_id: '', allow_insecure: false, replace_host: false,
     };
     const initialDraft = { mode: 'bash', form: empty, boot: null, bootStale: false, copyStatus: 'idle' };
     const normalizeDraft = raw => ({
@@ -59,8 +59,8 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       if (invalidatesBoot) bootGen.current += 1;
       updateDraft(prev => ({
         ...prev,
-        // Plaintext consent is scoped to the address shown when the user checked it.
-        form: { ...prev.form, [key]: value, ...(key === 'origin' ? { allow_insecure: false } : {}) },
+        // Plaintext consent is scoped to the address shown; replace consent is scoped to the host name shown (#91, #173).
+        form: { ...prev.form, [key]: value, ...(key === 'origin' ? { allow_insecure: false } : {}), ...(key === 'name' ? { replace_host: false } : {}) },
         ...(invalidatesBoot ? { boot: null, bootStale: Boolean(prev.boot) || prev.bootStale, copyStatus: 'idle' } : {}),
       }));
     };
@@ -74,10 +74,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const pending = busy === 'register' || busy === 'bootstrap';
     const originInfo = mode === 'bash' ? inspectOrigin(form.origin) : { loopback: false, insecureNonLoopback: false };
     const allowPlaintext = originInfo.insecureNonLoopback && form.allow_insecure === true;
+    const existingHost = mode === 'bash' && name ? hosts.find(host => host.name === name) : undefined;
+    const existingWorkspaces = existingHost ? workspaces.filter(ws => ws.host_id === existingHost.host_id).length : 0;
+    const allowReplace = Boolean(existingHost) && form.replace_host === true;
     const missing = !name ? t.missingField(t.name) : mode === 'ssh' && !alias ? t.missingField(t.alias) : null;
     const valid = !pending && name !== '' && !nameBad && !aliasBad;
     const readySsh = valid && alias !== '';
-    const readyBash = valid && (!originInfo.insecureNonLoopback || allowPlaintext);
+    const readyBash = valid && (!originInfo.insecureNonLoopback || allowPlaintext) && (!existingHost || allowReplace);
 
     const submit = () => {
       if (mode === 'bash') {
@@ -91,9 +94,10 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             ...(form.profile_id ? { profile_id: form.profile_id } : {}),
             ...(form.origin.trim() ? { origin: form.origin.trim() } : {}),
             ...(allowPlaintext ? { allow_insecure: true } : {}),
+            ...(allowReplace ? { replace_host: true } : {}),
           });
           if (bootGen.current !== gen) return;
-          const registration = { name, previousId: hosts.find(host => host.name === name)?.host_id };
+          const registration = { name, previousId: existingHost?.host_id, replaceHost: allowReplace };
           updateDraft(prev => ({ ...prev, registration, boot: res, bootStale: false, copyStatus: 'idle' }));
         });
         return;
@@ -143,9 +147,9 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       }
     };
 
-    // #137: another tab can issue a command with the same name. Never infer success from a new host ID alone.
+    // #137/#173: another tab can issue a command with the same name. Match the exact registration_id receipt (and reject previous host ID unless replaceHost was confirmed).
     const connected = mode === 'bash' && boot?.registration_id && cur.registration?.name === name && hosts.find(host =>
-      host.registration_id === boot.registration_id && host.name === name && host.host_id !== cur.registration.previousId &&
+      host.registration_id === boot.registration_id && host.name === name && (cur.registration.replaceHost || host.host_id !== cur.registration.previousId) &&
       host.transport === 'daemon' && host.daemon_online === true && hostAvailability(host) === 'ready');
     if (connected) {
       const finish = () => { updateDraft(() => initialDraft); onClose(); };
@@ -169,6 +173,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
           h(Field, { label: t.profileOf, help: t.profileOptional }, h('select', { className: 'as-input', value: form.profile_id, onChange: event => set('profile_id')(event.target.value), 'data-testid': mode === 'bash' ? 'bootstrap-profile' : 'ssh-profile', 'aria-label': t.profileOf },
             h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name)))),
           mode === 'bash' ? h(Field, { label: t.bootstrapOrigin, wide: true }, h(TextInput, { value: form.origin, onChange: set('origin'), testId: 'bootstrap-origin', placeholder: 'https://dsh.example.com' })) : null),
+        existingHost && t.bootstrapReplaceWarn ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-replace-warning' },
+          h('div', null, t.bootstrapReplaceWarn(existingHost.name, existingHost.host_id, existingHost.identity ? existingHost.identity.slice(0, 12) : '—', existingWorkspaces)),
+          h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center', marginTop: '6px' } },
+            h('input', { type: 'checkbox', checked: Boolean(form.replace_host), onChange: event => set('replace_host')(event.target.checked), 'data-testid': 'bootstrap-replace-host' }),
+            t.bootstrapReplaceHost(existingHost.name))) : null,
         originInfo.loopback && t.bootstrapLoopbackWarn ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-loopback-warning' }, t.bootstrapLoopbackWarn) : null,
         originInfo.insecureNonLoopback && t.bootstrapInsecureWarn ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-insecure-warning' },
           h('div', null, t.bootstrapInsecureWarn),
@@ -294,7 +303,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),
       regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note' },
         `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => `${e.host_id}: ${e.status}`).join(', ')})`) : null,
-      adding ? h(RegisterHost, { t, hosts: data.hosts, profiles: data.profiles, openHere, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
+      adding ? h(RegisterHost, { t, hosts: data.hosts, workspaces: data.workspaces, profiles: data.profiles, openHere, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
         : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })));

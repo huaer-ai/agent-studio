@@ -1,9 +1,95 @@
-// Pure host projection & validation helpers shared by HostProvider.
-import { HostArch, requireThat } from '../store.mjs';
+// Pure host projection, validation & identity-boundary helpers shared by HostProvider, DaemonHub, DaemonDeployer and WorkspaceProvider.
+import { EnvironmentState, HostArch, HostState, now, requireThat } from '../store.mjs';
 
 export const HOST_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const HOST_TAG = /^[a-z0-9][a-z0-9_.:-]{0,31}$/;
+export const HOST_IDENTITY_CHANGED = 'host-identity-changed';
 const MAX_TAGS = 32;
+
+export const isIdentityUnverified = host => host?.error_code === HOST_IDENTITY_CHANGED;
+
+export function parseToolsJson(raw) {
+  try {
+    const parsed = JSON.parse(raw ?? '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+/** Read { [workspace_id]: priorHostIdentity } pending manual confirmation after host identity replacement (#173). */
+export function readPendingIdentityWorkspaces(toolsJson) {
+  const raw = parseToolsJson(toolsJson).pending_identity_workspaces;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [id, ident] of Object.entries(raw)) {
+    if (typeof id === 'string' && typeof ident === 'string' && ident.length > 0) out[id] = ident;
+  }
+  return out;
+}
+
+/**
+ * Compute updated pending_identity_workspaces when a host switches from prevIdentity to nextIdentity (#173).
+ * Existing non-removed workspaces keep their earliest unverified identity (so A->B->C still remembers A).
+ * If the host returns to a workspace's original identity (B->A), that workspace clears automatically.
+ */
+export function mergePendingIdentityWorkspaces(existingToolsJson, workspaceIds, prevIdentity, nextIdentity) {
+  const map = readPendingIdentityWorkspaces(existingToolsJson);
+  for (const id of workspaceIds) {
+    if (!Object.hasOwn(map, id) && prevIdentity) map[id] = prevIdentity;
+  }
+  for (const [id, orig] of Object.entries(map)) {
+    if (orig === nextIdentity) delete map[id];
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
+/** Compute updated pending_identity_workspaces for a host row inside an active SQLite transaction (#173). */
+export function nextPendingIdentityWorkspaces(db, hostId, existingToolsJson, prevIdentity, nextIdentity) {
+  const changed = prevIdentity !== null && prevIdentity !== undefined && prevIdentity !== nextIdentity;
+  const wsIds = changed
+    ? db.prepare('SELECT workspace_id FROM workspaces WHERE host_id=? AND state!=?').all(hostId, EnvironmentState.removed).map(r => r.workspace_id)
+    : [];
+  return mergePendingIdentityWorkspaces(existingToolsJson, wsIds, changed ? prevIdentity : null, nextIdentity);
+}
+
+/** Whether workspace_id is blocked from automatic reconnection onto a host whose identity was replaced (#173). */
+export function workspaceAwaitingIdentityConfirmation(hostRow, workspaceId) {
+  if (!hostRow) return false;
+  const prior = readPendingIdentityWorkspaces(hostRow.tools_json)[workspaceId];
+  return typeof prior === 'string' && prior !== hostRow.identity;
+}
+
+/** Remove one workspace_id from a host's pending_identity_workspaces marker (on explicit reconnect or removal). */
+export function clearPendingIdentityWorkspace(db, hostId, workspaceId) {
+  const row = db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(hostId);
+  if (!row) return;
+  const tools = parseToolsJson(row.tools_json);
+  if (!tools.pending_identity_workspaces || !Object.hasOwn(tools.pending_identity_workspaces, workspaceId)) return;
+  delete tools.pending_identity_workspaces[workspaceId];
+  if (Object.keys(tools.pending_identity_workspaces).length === 0) delete tools.pending_identity_workspaces;
+  db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), hostId);
+}
+
+/**
+ * Record a host identity mismatch at most once per mismatch episode (#84, #172).
+ * Never touches hosts.state (K4). Only the first transition into host-identity-changed increments generation.
+ */
+export function recordIdentityMismatchOnce(store, { host_id, principal_id, expected, found, transport, auditRepeated = true }) {
+  const details = { expected: String(expected ?? '').slice(0, 12), found: String(found ?? '').slice(0, 12), ...(transport ? { transport } : {}) };
+  return store.transaction(() => {
+    const current = store.db.prepare('SELECT generation, error_code FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    if (!current) return { nextGen: null, repeated: true };
+    const repeated = current.error_code === HOST_IDENTITY_CHANGED;
+    if (repeated) {
+      if (auditRepeated) store.audit(principal_id, 'host.identity', host_id, 'mismatch', details);
+      return { nextGen: current.generation ?? 1, repeated: true };
+    }
+    const nextGen = (current.generation ?? 1) + 1;
+    store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
+      .run(nextGen, HOST_IDENTITY_CHANGED, now(), host_id);
+    store.audit(principal_id, 'host.identity', host_id, 'mismatch', details);
+    return { nextGen, repeated: false };
+  });
+}
 
 export function normalizeTags(tags) {
   requireThat(Array.isArray(tags) && tags.length <= MAX_TAGS, 'invalid-host-tags');
@@ -29,7 +115,7 @@ export function isReverseWs(row) {
 export function mergeDaemonTools(existingJson, probed, dockerRootless = false) {
   let base = {};
   try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeDaemonTools parse error:', err?.message ?? err); base = {}; }
-  const out = { ...base, reverse_ws: true, docker_rootless: dockerRootless === true };
+  const out = { ...base, reverse_ws: true, daemon_managed: true, docker_rootless: dockerRootless === true };
   if (probed && typeof probed === 'object') {
     for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
       if (typeof probed[key] === 'string' && probed[key].startsWith('/')) {
@@ -44,7 +130,10 @@ export function mergeDaemonTools(existingJson, probed, dockerRootless = false) {
 export function hostView(row) {
   if (!row) return row;
   const rawTools = JSON.parse(row.tools_json);
-  const { reverse_ws, docker_rootless, daemon_token_hash: _tokHash, persistence_mode, registration_id, ...publicTools } = rawTools && typeof rawTools === 'object' ? rawTools : {};
+  const {
+    reverse_ws, docker_rootless, daemon_token_hash: _tokHash, persistence_mode, registration_id,
+    pending_identity_workspaces: _pendingIdentity, ...publicTools
+  } = rawTools && typeof rawTools === 'object' ? rawTools : {};
   return {
     host_id: row.host_id,
     ...(reverse_ws === true && typeof registration_id === 'string' ? { registration_id } : {}),

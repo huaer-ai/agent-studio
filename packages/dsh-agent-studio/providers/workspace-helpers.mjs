@@ -2,6 +2,7 @@
 import { posix } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { HOST_IDENTITY_CHANGED, isIdentityUnverified } from './host-view.mjs';
 import { sandboxProtection, existingSandboxGuard } from './sandbox-root.mjs';
 export { validateSandboxRoot } from './sandbox-root.mjs';
 
@@ -104,11 +105,12 @@ export function canonicalWorkspaceRoot(root) {
   return root.replace(/\/{2,}/g, '/').replace(/\/$/, '') || '/';
 }
 
-// I7 / I1: call inside the insert transaction. Recheck the host before reserving
+// I7 / I1 / #174: call inside the insert transaction. Recheck the host state & identity before reserving
 // a path, including legacy roots with a trailing slash, without rewriting live routes.
 export function requireWorkspaceSlot(db, { principal, host_id, root }) {
-  const host = db.prepare('SELECT state FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
+  const host = db.prepare('SELECT state,error_code FROM hosts WHERE host_id=? AND principal_id=?').get(host_id, principal);
   requireThat(host?.state === HostState.ready, 'host-not-ready');
+  requireThat(!isIdentityUnverified(host), HOST_IDENTITY_CHANGED, 'host identity changed; verify and refresh or re-bootstrap the host before opening new workspaces');
   const taken = db.prepare(`SELECT 1 FROM workspaces WHERE principal_id=? AND host_id=?
     AND rtrim(remote_root, '/')=rtrim(?, '/') AND state!=?`).get(principal, host_id, root, EnvironmentState.removed);
   requireThat(!taken, 'workspace-already-exists');
@@ -120,6 +122,7 @@ export function validateWorkspaceCreate({ principal, host_id, root, name, kind, 
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
   const host = hosts.get(principal, host_id);
   requireThat(host.state === HostState.ready, 'host-not-ready');
+  requireThat(!isIdentityUnverified(host), HOST_IDENTITY_CHANGED, 'host identity changed; verify and refresh or re-bootstrap the host before opening new workspaces');
   const execProfile = profiles?.assignedForExecution
     ? profiles.assignedForExecution(principal, host_id)
     : (() => { const pid = profiles?.assigned?.(host_id); return pid ? profiles.get(principal, pid) : null; })();

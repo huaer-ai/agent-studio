@@ -93,7 +93,25 @@ export class BootstrapService {
     }
   }
 
-  issueToken(principal, { name, alias, tags = [], profile_id, origin, allow_insecure = false } = {}) {
+  #existingHostSummary(principal, name) {
+    if (typeof this.hosts?.describeExistingByName === 'function') return this.hosts.describeExistingByName(principal, name);
+    const snap = this.hosts?.captureBootstrapSnapshot?.(principal, name);
+    if (!snap?.host) return null;
+    return { host_id: snap.host.host_id, name: snap.host.name, identity: snap.host.identity ?? null, workspace_count: 0 };
+  }
+
+  #assertCanUseName(principal, name, replaceHost) {
+    if (replaceHost === true) return;
+    const existing = this.#existingHostSummary(principal, name);
+    if (!existing) return;
+    const idPrefix = existing.identity ? existing.identity.slice(0, 12) : 'none';
+    throw new StudioError(
+      'host-name-taken',
+      `host "${name}" already exists (host_id=${existing.host_id}, identity=${idPrefix}, workspaces=${existing.workspace_count ?? 0}); pass replace_host: true to replace it`,
+    );
+  }
+
+  issueToken(principal, { name, alias, tags = [], profile_id, origin, allow_insecure = false, replace_host = false } = {}) {
     requireThat(typeof name === 'string' && HOST_NAME.test(name), 'invalid-host-name');
     if (alias !== undefined && alias !== '') requireThat(typeof alias === 'string' && SSH_ALIAS.test(alias), 'invalid-ssh-alias');
     if (profile_id && this.profiles) {
@@ -104,6 +122,8 @@ export class BootstrapService {
     const digests = this.#digests();
     requireThat(Object.keys(digests).length > 0, 'daemon-binary-missing', 'no static Go Host Daemon binaries found in daemon/dist (run: make -C daemon verify-static)');
     const { origin: resolvedOrigin, insecure } = cleanOrigin(origin ?? this.getOrigin(), { allowInsecure: allow_insecure === true });
+    // #173: refuse silent host-name takeover unless the caller explicitly confirmed replacing the existing host.
+    this.#assertCanUseName(principal, name, replace_host === true);
 
     this.#prune();
     requireThat(this.tokens.size < MAX_ACTIVE_TOKENS, 'too-many-bootstrap-tokens', `maximum ${MAX_ACTIVE_TOKENS} active bootstrap tokens reached; wait for existing tokens to expire`);
@@ -113,7 +133,7 @@ export class BootstrapService {
     const registration_id = randomUUID();
     this.tokens.set(token, {
       registration_id, principal, name, alias: alias || null, tags: cleanTags, profile_id: profile_id || null,
-      origin: resolvedOrigin, allow_insecure: insecure && allow_insecure === true, digests, expiresAt,
+      origin: resolvedOrigin, allow_insecure: insecure && allow_insecure === true, replace_host: replace_host === true, digests, expiresAt,
     });
     const script_url = `${resolvedOrigin}/agent-studio/bootstrap.sh?token=${token}`;
     return {
@@ -198,6 +218,7 @@ export class BootstrapService {
         if (entry.profile_id && this.profiles) await this.profiles.prepareAssignment(entry.principal, entry.profile_id);
         validateProfile();
         const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
+        if (prevSnapshot && entry.replace_host !== true) this.#assertCanUseName(entry.principal, entry.name, false);
         const targetHostId = prevSnapshot?.host?.host_id ?? `host-${randomUUID()}`;
         const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);
         const nextGen = prevSnapshot ? prevSnapshot.host.generation + (changed ? 1 : 0) : 1;
@@ -218,6 +239,7 @@ export class BootstrapService {
         return { ...host, host_token: staged?.token ?? null, ws_url, ...(persistenceMode ? { persistence_mode: persistenceMode } : {}) };
       }
       const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
+      if (prevSnapshot && entry.replace_host !== true) this.#assertCanUseName(entry.principal, entry.name, false);
       const host = await this.hosts.registerBootstrapped(entry.principal, regPayload);
       const written = { tags_json: JSON.stringify(entry.tags), profile_id: entry.profile_id ?? undefined };
       const changed = Boolean(prevSnapshot && prevSnapshot.host.identity !== null && prevSnapshot.host.identity !== payload.identity);

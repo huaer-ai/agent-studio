@@ -5,6 +5,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, HostState, now } from '../store.mjs';
+import { mergeDaemonTools, recordIdentityMismatchOnce } from '../providers/host-view.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 export const DAEMON_WS_PATH = '/agent-studio/daemon-ws';
@@ -252,6 +253,7 @@ export class DaemonHub {
     this.tokenHashes = this.#loadTokens();
     this.live = new Map();
     this.pending = new Map();
+    this.lastMismatchId = new Map();
   }
 
   #loadTokens() {
@@ -362,6 +364,7 @@ export class DaemonHub {
         throw err;
       }
     }
+    this.lastMismatchId.delete(host_id);
     const pend = this.pending.get(host_id);
     if (pend) { for (const c of [...pend]) c.close(); this.pending.delete(host_id); }
     const cur = this.live.get(host_id);
@@ -415,24 +418,28 @@ export class DaemonHub {
       const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
         .get(host_id, HostState.removed);
       if (!row || client.closed || !this.tokenHashes.has(host_id)) { untrack(); client.close(); return; }
-      // I4 / #37: verify identity BEFORE promoting to live/registerClient or closing existing verified connection.
+      // I4 / #37 / #172: verify identity BEFORE promoting to live/registerClient or closing existing verified connection.
+      // Repeated Reverse-WS reconnects during an active mismatch episode still fail closed but never re-bump generation or spam audits.
       if (row.identity && liveId !== row.identity) {
-        this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: liveId.slice(0, 12), transport: 'daemon' });
-        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
         untrack();
         client.close();
-        if (!this.isOnline(host_id)) {
-          const nextGen = (row.generation ?? 1) + 1;
-          // K4 (B3): HostState is owned exclusively by providers/host-provider.mjs; hub only records generation & error_code.
-          this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
-            .run(nextGen, 'host-identity-changed', now(), host_id);
-          await this.onIdentityMismatch(host_id, nextGen);
+        this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
+        if (this.isOnline(host_id)) {
+          this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: liveId.slice(0, 12), transport: 'daemon' });
+          return;
         }
+        const auditRepeated = this.lastMismatchId.get(host_id) !== liveId;
+        const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
+          host_id, principal_id: row.principal_id, expected: row.identity, found: liveId, transport: 'daemon', auditRepeated,
+        });
+        this.lastMismatchId.set(host_id, liveId);
+        if (!repeated && nextGen !== null) await this.onIdentityMismatch(host_id, nextGen);
         return;
       }
+      this.lastMismatchId.delete(host_id);
       const arch = Object.values(HostArch).includes(info.arch) ? info.arch : (Object.values(HostArch).includes(hdrArch) ? hdrArch : row.arch);
       const sha = /^[a-f0-9]{64}$/.test(hdrSha) ? hdrSha : row.daemon_sha256;
-      const mergedTools = mergeHostTools(row.tools_json, info.tools, info.docker?.rootless === true);
+      const mergedTools = mergeDaemonTools(row.tools_json, info.tools, info.docker?.rootless === true);
       // K4 (B3/#37/#60): never write hosts.state or wipe unrelated error_code; clear ONLY host-identity-changed once liveId === row.identity.
       this.store.db.prepare(
         "UPDATE hosts SET identity=COALESCE(identity,?),arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,hostname=COALESCE(?,hostname),tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?",
@@ -466,17 +473,6 @@ export class DaemonHub {
     this.pending.clear();
     for (const client of this.live.values()) client.close();
     this.live.clear();
+    this.lastMismatchId.clear();
   }
-}
-
-function mergeHostTools(existingJson, probed, dockerRootless = false) {
-  let base = {};
-  try { base = JSON.parse(existingJson ?? '{}') ?? {}; } catch (err) { console.warn('mergeHostTools parse error:', err?.message ?? err); base = {}; }
-  const out = { ...base, reverse_ws: true, daemon_managed: true, docker_rootless: dockerRootless === true };
-  if (probed && typeof probed === 'object') {
-    for (const key of ['rg', 'git', 'claude', 'codex', 'agy', 'opencode']) {
-      if (typeof probed[key] === 'string' && probed[key].startsWith('/')) out[key] = probed[key].slice(0, 1024);
-    }
-  }
-  return out;
 }

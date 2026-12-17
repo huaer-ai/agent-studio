@@ -123,7 +123,7 @@ describe('Deferred atomic bootstrap commit & non-starving UI load sequencing v26
       // 2. Start re-bootstrap awaiting AGENT_STUDIO_REBOOT_KEY; concurrently update host.tags -> ['after'] AND profile.assign -> p3,
       // then fail token persistence with EACCES!
       armCredGate('AGENT_STUDIO_REBOOT_KEY');
-      const tok1 = bootstrap.issueToken(env.principal, { name: 'edge-box', tags: ['re-tag'], profile_id: p2.profile_id });
+      const tok1 = bootstrap.issueToken(env.principal, { name: 'edge-box', tags: ['re-tag'], profile_id: p2.profile_id, replace_host: true });
       const reCall = bootstrap.completeCallback({ token: tok1.token, arch: ARCH, daemon_sha256: sha, identity: '2'.repeat(64) }, '10.0.0.11');
       await credGateReached;
 
@@ -150,7 +150,7 @@ describe('Deferred atomic bootstrap commit & non-starving UI load sequencing v26
       assert.equal(bound1?.profile_id, p3.profile_id, 'concurrent profile.assign update must NOT be reverted');
 
       // 3. Also verify fallback path (custom-overridden profiles.assign) preserves concurrent host.tags update on rollback!
-      const tok2 = bootstrap.issueToken(env.principal, { name: 'edge-box', tags: ['fallback-tag'], profile_id: p2.profile_id });
+      const tok2 = bootstrap.issueToken(env.principal, { name: 'edge-box', tags: ['fallback-tag'], profile_id: p2.profile_id, replace_host: true });
       const origAssign = profiles.assign.bind(profiles);
       profiles.assign = async () => {
         hosts.setTags(env.principal, initial.host_id, ['after-fallback']);
