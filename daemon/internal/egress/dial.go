@@ -21,11 +21,23 @@ func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
 	return tr
 }
 
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
 func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule, targetHostPort string) (net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 	if rule.Raw.Action == "upstream_proxy" {
 		if rule.UpstreamURL == nil {
 			return nil, errors.New("upstream_proxy rule missing valid upstream url")
+		}
+		if err := pol.checkUpstreamProxyTarget(targetHostPort); err != nil {
+			return nil, err
 		}
 		proxyAddr := rule.UpstreamURL.Host
 		isHTTPSProxy := strings.EqualFold(rule.UpstreamURL.Scheme, "https")
@@ -49,16 +61,25 @@ func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule,
 		if err != nil {
 			return nil, err
 		}
+		deadline := time.Now().Add(15 * time.Second)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetDeadline(deadline)
+		stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
 		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", targetHostPort, targetHostPort)
 		if rule.ProxyAuthHdr != "" {
 			req += fmt.Sprintf("Proxy-Authorization: %s\r\n", rule.ProxyAuthHdr)
 		}
 		req += "\r\n"
 		if _, err := conn.Write([]byte(req)); err != nil {
+			stopCancel()
 			_ = conn.Close()
 			return nil, err
 		}
-		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+		stopCancel()
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
@@ -68,9 +89,17 @@ func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule,
 			_ = conn.Close()
 			return nil, fmt.Errorf("upstream proxy CONNECT rejected with status %d", resp.StatusCode)
 		}
+		if ctx.Err() != nil {
+			_ = conn.Close()
+			return nil, ctx.Err()
+		}
+		_ = conn.SetDeadline(time.Time{})
+		if br.Buffered() > 0 {
+			return &bufferedConn{Conn: conn, r: br}, nil
+		}
 		return conn, nil
 	}
-	return safeDialContextWith(ctx, dialer, pol.allowPrivateIP(targetHostPort), "tcp", targetHostPort)
+	return safeDialContextPolicy(ctx, dialer, pol, "tcp", targetHostPort)
 }
 
 func copyHeaders(dst, src http.Header) {
