@@ -11,7 +11,7 @@
 
 ## 2. dsh 版本与接口
 
-项目验证基线锁定 [dsh `0.3.0-rc.2`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.2)、同版 SSH 依赖和可选 Better Sidebar `0.35.1`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.3.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
+项目验证基线锁定 [dsh `0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4)、同版 SSH 依赖和可选 Better Sidebar `0.35.1`，以[依赖锁](../scripts/ci/deps.lock.json)和 `scripts/ci/setup-deps.sh` 为准。这是候选版，不是 `0.3.0` 正式版，不跟随 `latest` 或 `next` 浮动。安装仅更新仓库内 `.deps`，不替换全局宿主。
 
 - Web：从官方 token 插件的 `webserver/entry-url` 获取同源登录入口；仅引导脚本、二进制、注册回调和反向 WS 使用各自的机器凭据，不要求浏览器 Cookie。面板、RPC 和侧栏仍限 owner。
 - 会话：SSH 投影先安装 `sessionData`。0.3 的 live `workspaceFiles` scope 来自执行策略，两个容器都可能是 `/workspace`；须用 `sessionId` 取不可变会话目录再交给原路由器，不能用执行路径识别环境。冷会话从 `stat().header.cwd` 恢复。
