@@ -68,22 +68,22 @@ func wrapExecContainerPGID(pgidFile string, argv []string) []string {
 	return out
 }
 
-func signalExecContainerTree(dockerHost, containerID, pgidFile, sigName string, cleanup bool) {
-	if containerID == "" || pgidFile == "" {
-		return
+func buildExecContainerSignalScript(cleanup bool) string {
+	script := `pgid_file=$1
+sig=$2
+p=$(cat "$pgid_file" 2>/dev/null)
+case "$p" in
+  ''|*[!0-9]*|0|1) `
+	if cleanup {
+		script += `rm -f -- "$pgid_file" 2>/dev/null || true; `
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	args := make([]string, 0, 10)
-	if dockerHost != "" {
-		args = append(args, "-H", dockerHost)
-	}
-	script := `p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || exit 0
+	script += `exit 0 ;;
+esac
 targets=" $p "
 for _pass in 1 2 3; do
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
-    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue
     s=$(cat "$d/stat" 2>/dev/null) || continue
     rest=${s##*) }
     set -- $rest
@@ -94,12 +94,25 @@ for _pass in 1 2 3; do
     esac
   done
 done
-kill -"$2" -"$p" 2>/dev/null || true
-for pid in $targets; do kill -"$2" "$pid" 2>/dev/null || true; done`
+kill -"$sig" -"$p" 2>/dev/null || true
+for pid in $targets; do kill -"$sig" "$pid" 2>/dev/null || true; done`
 	if cleanup {
-		script += "\nrm -f \"$1\" 2>/dev/null || true"
+		script += "\nrm -f -- \"$pgid_file\" 2>/dev/null || true"
 	}
-	args = append(args, "exec", containerID, "sh", "-c", script, "--", pgidFile, sigName)
+	return script
+}
+
+func signalExecContainerTree(dockerHost, containerID, pgidFile, sigName string, cleanup bool) {
+	if containerID == "" || pgidFile == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := make([]string, 0, 10)
+	if dockerHost != "" {
+		args = append(args, "-H", dockerHost)
+	}
+	args = append(args, "exec", containerID, "sh", "-c", buildExecContainerSignalScript(cleanup), "--", pgidFile, sigName)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin = nil
 	_ = cmd.Run()

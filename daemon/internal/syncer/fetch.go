@@ -72,7 +72,16 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	defer func() { _ = os.RemoveAll(tmpRoot) }()
 	stage := filepath.Join(tmpRoot, "tree")
 
-	args := []string{"-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ext.allow=never"}
+	args := []string{
+		"-c", "protocol.allow=never",
+		"-c", "protocol.https.allow=always",
+		"-c", "protocol.ext.allow=never",
+		"-c", "http.followRedirects=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "submodule.recurse=false",
+		"-c", "core.symlinks=false",
+	}
 	if f.AllowFileProtocol {
 		args = append(args, "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=always")
 	} else {
@@ -85,12 +94,20 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	args = append(args, "--", trimmedURL, stage)
 
 	cmd := exec.CommandContext(runCtx, "git", args...)
-	env := append([]string{}, os.Environ()...)
-	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false")
+	env := scrubbedGitEnv(f.AllowFileProtocol)
 	if authHeader != "" {
+		origin, ok := gitOriginScope(trimmedURL)
+		if !ok {
+			return fmt.Errorf("refusing to send git credentials to non-HTTP(S) URL %q", cloneURL)
+		}
+		if f.AllowFileProtocol {
+			if rewritten, rok := resolveTestInsteadOfOrigin(trimmedURL); rok {
+				origin = rewritten
+			}
+		}
 		env = append(env,
 			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraHeader",
+			"GIT_CONFIG_KEY_0=http."+origin+".extraHeader",
 			"GIT_CONFIG_VALUE_0="+authHeader,
 		)
 	}
@@ -106,6 +123,71 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 		return fmt.Errorf("normalize plugin permissions: %w", err)
 	}
 	return swapDirectory(stage, destDir)
+}
+
+func gitOriginScope(rawURL string) (string, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return "", false
+	}
+	return scheme + "://" + u.Host + "/", true
+}
+
+// resolveTestInsteadOfOrigin maps test-only GIT_CONFIG_GLOBAL url.*.insteadOf rewrites
+// so AllowFileProtocol tests still scope http.<origin>.extraHeader strictly to the rewritten origin.
+func resolveTestInsteadOfOrigin(rawURL string) (string, bool) {
+	cfg := os.Getenv("GIT_CONFIG_GLOBAL")
+	if cfg == "" || cfg == "/dev/null" {
+		return "", false
+	}
+	out, err := exec.Command("git", "config", "--file", cfg, "--get-regexp", `^url\..*\.insteadof$`).Output()
+	if err != nil {
+		return "", false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		key, val, ok := strings.Cut(line, " ")
+		if !ok || val == "" || !strings.HasPrefix(rawURL, val) {
+			continue
+		}
+		target := strings.TrimSuffix(strings.TrimPrefix(key, "url."), ".insteadof")
+		if origin, ok := gitOriginScope(target); ok {
+			return origin, true
+		}
+	}
+	return "", false
+}
+
+func scrubbedGitEnv(allowGlobalConfig bool) []string {
+	out := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		switch {
+		case allowGlobalConfig && k == "GIT_CONFIG_GLOBAL":
+			out = append(out, kv)
+			continue
+		case strings.HasPrefix(k, "GIT_CONFIG_"),
+			k == "GIT_CURL_VERBOSE",
+			k == "GIT_TRACE",
+			strings.HasPrefix(k, "GIT_TRACE_"),
+			k == "GIT_ASKPASS",
+			k == "GIT_TERMINAL_PROMPT":
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=/bin/false",
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+	if !allowGlobalConfig {
+		out = append(out, "GIT_CONFIG_GLOBAL=/dev/null")
+	}
+	return out
 }
 
 func swapDirectory(stage, destDir string) error {
