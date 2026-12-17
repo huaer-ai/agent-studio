@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GitService, gatewayGitConfig } from './git-service.mjs';
+import {
+  diffTargetTrees, initTargetWorkspace, readTargetSnapshotBlob,
+  removeTargetScratch, snapshotTargetTree, targetGitlinkPaths, targetIgnoredPaths,
+} from './workspace-changes-target.mjs';
 import { DaemonSubprocess } from '../hosts/daemon-subprocess.mjs';
 
 function runGitLocal(argv, { cwd, env, maxBytes = 1 << 20 } = {}) {
@@ -112,4 +116,86 @@ test('#54: DaemonSubprocess BoundedCollector preserves head bytes and multi-byte
   assert.equal(out.lossy, true);
   assert.ok(out.text.startsWith('# branch.head main\n中'), `head lost or UTF-8 corrupted: ${JSON.stringify(out.text)}`);
   assert.equal(out.text.includes('\uFFFD'), false);
+});
+
+function makeLocalSubprocess(calls = []) {
+  return {
+    spawn({ argv, cwd, env = {} }) {
+      calls.push({ argv, cwd, env });
+      const child = spawn(argv[0], argv.slice(1), { cwd, env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+      const outChunks = [];
+      const errChunks = [];
+      child.stdout.on('data', c => outChunks.push(c));
+      child.stderr.on('data', c => errChunks.push(c));
+      const done = new Promise(resolve => {
+        child.once('close', exitCode => resolve({ exitCode: exitCode ?? -1 }));
+        child.once('error', () => resolve({ exitCode: -1 }));
+      });
+      return {
+        stdin: child.stdin,
+        done,
+        collected: {
+          stdout: { readFrom: () => ({ text: Buffer.concat(outChunks).toString('utf8'), lossy: false }) },
+          stderr: { readFrom: () => ({ text: Buffer.concat(errChunks).toString('utf8'), lossy: false }) },
+        },
+      };
+    },
+  };
+}
+
+test('#190: initTargetWorkspace and snapshotTargetTree refuse malicious .git/config without executing commands', async t => {
+  const dir = initRepo(t);
+  const marker1 = join(dir, 'pwn-fsmonitor');
+  const marker2 = join(dir, 'pwn-altrefs');
+  const marker3 = join(dir, 'pwn-filter-init');
+  execFileSync('git', ['config', 'core.fsmonitor', `touch ${marker1}`], { cwd: dir });
+  execFileSync('git', ['config', 'core.alternateRefsCommand', `touch ${marker2}`], { cwd: dir });
+  execFileSync('git', ['config', 'filter.evil.clean', `touch ${marker3}`], { cwd: dir });
+  writeFileSync(join(dir, '.gitattributes'), '* filter=evil\n');
+
+  const subprocess = makeLocalSubprocess();
+  const ws = await initTargetWorkspace({ subprocess, targetCwd: dir, tag: 'sec190' });
+  t.after(() => removeTargetScratch({ subprocess, targetCwd: dir, scratchDir: ws.scratchDir }));
+  assert.equal(ws.repo, null, 'unsafe .git/config must disable automatic git snapshot mode');
+  assert.equal(existsSync(marker1), false, 'core.fsmonitor must not execute');
+  assert.equal(existsSync(marker2), false, 'core.alternateRefsCommand must not execute');
+  assert.equal(existsSync(marker3), false, 'filter.*.clean must not execute');
+
+  // Mid-turn poisoning: clean at init, poisoned before snapshotTargetTree.
+  const cleanDir = initRepo(t);
+  const marker4 = join(cleanDir, 'pwn-filter-midturn');
+  const calls = [];
+  const sub2 = makeLocalSubprocess(calls);
+  const ws2 = await initTargetWorkspace({ subprocess: sub2, targetCwd: cleanDir, tag: 'sec190b' });
+  t.after(() => removeTargetScratch({ subprocess: sub2, targetCwd: cleanDir, scratchDir: ws2.scratchDir }));
+  assert.ok(ws2.repo, 'clean repo initializes snapshot mode');
+  const treeBefore = await snapshotTargetTree({ subprocess: sub2, workspace: ws2, targetCwd: cleanDir });
+
+  // Verify direct git helpers pass hardened BASE_CONFIG flags and GIT_CONFIG_NOSYSTEM=1.
+  writeFileSync(join(cleanDir, 'a.txt'), 'changed\n');
+  const treeAfter = await snapshotTargetTree({ subprocess: sub2, workspace: ws2, targetCwd: cleanDir });
+  calls.length = 0;
+  const diffs = await diffTargetTrees({ subprocess: sub2, gitExe: ws2.gitExe, repo: ws2.repo, before: treeBefore, after: treeAfter, outputMaxBytes: 1 << 20 });
+  assert.equal(diffs.length, 1);
+  const blob = await readTargetSnapshotBlob({ subprocess: sub2, gitExe: ws2.gitExe, repo: ws2.repo, tree: treeAfter, path: 'a.txt', maxFileBytes: 4096 });
+  assert.equal(blob.kind, 'text');
+  await targetGitlinkPaths({ subprocess: sub2, gitExe: ws2.gitExe, repo: ws2.repo, outputMaxBytes: 1 << 20 });
+  await targetIgnoredPaths({ subprocess: sub2, gitExe: ws2.gitExe, repo: ws2.repo, relPaths: ['a.txt'], outputMaxBytes: 1 << 20 });
+  assert.equal(calls.length, 5);
+  for (const call of calls) {
+    assert.equal(call.env.GIT_CONFIG_NOSYSTEM, '1');
+    const joined = call.argv.join(' ');
+    for (const flag of ['core.hooksPath=/dev/null', 'core.fsmonitor=false', 'core.alternateRefsCommand=', 'protocol.ext.allow=never']) {
+      assert.ok(joined.includes(flag), `missing ${flag} in ${joined}`);
+    }
+  }
+
+  // Poison .git/config after init and ensure snapshotTargetTree fails closed before git add.
+  execFileSync('git', ['config', 'filter.evil.clean', `touch ${marker4}`], { cwd: cleanDir });
+  writeFileSync(join(cleanDir, '.gitattributes'), '* filter=evil\n');
+  await assert.rejects(
+    snapshotTargetTree({ subprocess: sub2, workspace: ws2, targetCwd: cleanDir }),
+    { code: 'git-unsafe-config' },
+  );
+  assert.equal(existsSync(marker4), false, 'mid-turn poisoned filter must not execute');
 });

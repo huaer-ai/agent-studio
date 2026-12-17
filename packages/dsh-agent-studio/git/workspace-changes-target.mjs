@@ -4,11 +4,25 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { StudioError } from '../store.mjs';
+import { BASE_CONFIG, parseConfigList, unsafeConfigKeys } from './git-parse.mjs';
 import { isInside, parseNumstat } from './line-diff.mjs';
 
 const SCRATCH_DIR_RE = /^\/[^\0\r\n]*\/as-ws-changes-[A-Za-z0-9._-]+$/;
 const SAFE_TAG_RE = /^[A-Za-z0-9._-]{1,40}$/;
-const GIT_SCRUB_ENV = Object.freeze({ GIT_CONFIG_COUNT: '0', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' });
+const GIT_SCRUB_ENV = Object.freeze({
+  GIT_CONFIG_COUNT: '0',
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_OPTIONAL_LOCKS: '0',
+  GIT_PAGER: 'cat',
+  GIT_EDITOR: ':',
+  GIT_ASKPASS: '/bin/false',
+  GIT_SSH_COMMAND: '/bin/false',
+  GIT_PROXY_COMMAND: '/bin/false',
+  GIT_ALLOW_PROTOCOL: '',
+  LC_ALL: 'C',
+});
+const SAFE_GIT_SH_FLAGS = '-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.alternateRefsCommand= -c core.pager=cat -c core.editor=: -c credential.helper= -c protocol.ext.allow=never';
 const STDERR_CAP = 16 * 1024;
 const GRACE_MS = 2000;
 const BINARY_PROBE_BYTES = 8000;
@@ -38,7 +52,7 @@ fi
 [ -z "$git_bin" ] && git_bin="$(command -v git 2>/dev/null || true)"
 printf 'CWD=%s\\nHOME=%s\\nTMP=%s\\nSCRATCH=%s\\nGIT=%s\\n' "$cwd_c" "$home_c" "$tmp_c" "$scratch" "$git_bin"
 [ -n "$git_bin" ] || exit 0
-rp_out="$("$git_bin" -C "$cwd_c" rev-parse --show-toplevel --absolute-git-dir --git-path objects 2>&1)"
+rp_out="$("$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$cwd_c" rev-parse --show-toplevel --absolute-git-dir --git-path objects 2>&1)"
 rc=$?
 if [ "$rc" -eq 128 ]; then printf 'NOT_GIT=1\\n'; exit 0; fi
 if [ "$rc" -ne 0 ]; then printf '%s\\n' "$rp_out" >&2; exit "$rc"; fi
@@ -65,15 +79,15 @@ if [ -f "$git_dir/index" ]; then cp -p -- "$git_dir/index" "$idx" 2>/dev/null ||
 export GIT_INDEX_FILE="$idx"
 export GIT_OBJECT_DIRECTORY="$obj_dir"
 export GIT_ALTERNATE_OBJECT_DIRECTORIES="$alt_dir"
-export GIT_CONFIG_COUNT=0 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C
+export GIT_CONFIG_COUNT=0 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C
 if [ -n "$excl" ]; then
-  "$git_bin" -C "$repo_root" add --all --ignore-errors -- . ":(exclude)$excl" >/dev/null
+  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" add --all --ignore-errors -- . ":(exclude)$excl" >/dev/null
 else
-  "$git_bin" -C "$repo_root" add --all --ignore-errors >/dev/null
+  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" add --all --ignore-errors >/dev/null
 fi
 rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then exit "$rc"; fi
-"$git_bin" -C "$repo_root" write-tree
+"$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" write-tree
 `;
 
 async function runTargetCommand(subprocess, { argv, cwd, env = {}, stdinData, maxBytes = 8 * 1024 * 1024, timeoutMs = 30000, signal }) {
@@ -119,6 +133,18 @@ function parseFacts(text) {
   return facts;
 }
 
+async function isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot, timeoutMs = 30000, signal }) {
+  // #190: inspect .git/config via hardened --no-includes before running any automatic snapshot git command.
+  const cfgRes = await runTargetCommand(subprocess, {
+    argv: [gitExe, ...BASE_CONFIG, '-C', repoRoot, 'config', '--no-includes', '--show-scope', '--list', '-z'],
+    cwd: repoRoot,
+    maxBytes: 1 << 20,
+    timeoutMs,
+    signal,
+  });
+  return cfgRes.exitCode === 0 && !cfgRes.truncated && unsafeConfigKeys(parseConfigList(cfgRes.stdout)).length === 0;
+}
+
 export async function initTargetWorkspace({ subprocess, gitHint = 'git', targetCwd, tag, timeoutMs = 30000, signal }) {
   const safeTag = SAFE_TAG_RE.test(String(tag ?? '')) ? String(tag) : 'session';
   const res = assertOk(
@@ -141,6 +167,9 @@ export async function initTargetWorkspace({ subprocess, gitHint = 'git', targetC
   if (!f.GIT || f.NOT_GIT === '1' || !f.REPO_ROOT || !f.GIT_DIR || !f.REPO_OBJECTS) {
     return { paths, scratchDir, gitExe: f.GIT || '', repo: null };
   }
+  if (!await isSafeTargetRepoConfig({ subprocess, gitExe: f.GIT, repoRoot: f.REPO_ROOT, timeoutMs, signal })) {
+    return { paths, scratchDir, gitExe: f.GIT, repo: null };
+  }
   const excludes = isInside(f.REPO_ROOT, scratchDir) ? posix.relative(f.REPO_ROOT, scratchDir) : '';
   return {
     paths,
@@ -158,6 +187,9 @@ export async function initTargetWorkspace({ subprocess, gitHint = 'git', targetC
 
 export async function snapshotTargetTree({ subprocess, workspace, targetCwd, timeoutMs = 30000, signal }) {
   const { scratchDir, gitExe, repo } = workspace;
+  if (!await isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot: repo.root, timeoutMs, signal })) {
+    throw new StudioError('git-unsafe-config', 'refusing automatic git snapshot: unsafe repository git configuration');
+  }
   const res = assertOk(
     await runTargetCommand(subprocess, {
       argv: [
@@ -182,7 +214,7 @@ export async function diffTargetTrees({ subprocess, gitExe, repo, before, after,
   if (before === after) return [];
   const res = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, '-C', repo.root, 'diff-tree', '-r', '-M', '-z', '--numstat', before, after],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'diff-tree', '-r', '-M', '-z', '--numstat', before, after],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: outputMaxBytes,
@@ -198,7 +230,7 @@ export async function diffTargetTrees({ subprocess, gitExe, repo, before, after,
 export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, path, maxFileBytes, timeoutMs, signal }) {
   const lsRes = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, '-C', repo.root, 'ls-tree', '-z', '-l', tree, '--', path],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'ls-tree', '-z', '-l', tree, '--', path],
       cwd: repo.root,
       env: { ...gitEnv(repo), GIT_LITERAL_PATHSPECS: '1' },
       maxBytes: 65536,
@@ -214,7 +246,7 @@ export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, p
   if (size > maxFileBytes) return { kind: 'oversized' };
   const blobRes = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, '-C', repo.root, 'cat-file', 'blob', match[2]],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'cat-file', 'blob', match[2]],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: maxFileBytes + 1,
@@ -230,7 +262,7 @@ export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, p
 export async function targetGitlinkPaths({ subprocess, gitExe, repo, outputMaxBytes, timeoutMs, signal }) {
   const res = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, '-C', repo.root, 'ls-files', '-z', '--stage'],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'ls-files', '-z', '--stage'],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: outputMaxBytes,
@@ -249,7 +281,7 @@ export async function targetGitlinkPaths({ subprocess, gitExe, repo, outputMaxBy
 export async function targetIgnoredPaths({ subprocess, gitExe, repo, relPaths, outputMaxBytes, timeoutMs, signal }) {
   if (relPaths.length === 0) return new Set();
   const res = await runTargetCommand(subprocess, {
-    argv: [gitExe, '-C', repo.root, 'check-ignore', '-z', '--stdin'],
+    argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'check-ignore', '-z', '--stdin'],
     cwd: repo.root,
     env: gitEnv(repo),
     stdinData: `${relPaths.join('\0')}\0`,

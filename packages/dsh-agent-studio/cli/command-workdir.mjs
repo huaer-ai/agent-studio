@@ -2,15 +2,20 @@ import { posix } from 'node:path';
 import { toEnvironmentPath } from '../router/agent-routing.mjs';
 import { requireThat } from '../store.mjs';
 
-// S3 / E17: a shell's per-call workdir never goes through workingDirectory.set.
-// Check it after native approval, before a foreground or detached job can start.
-// This controls the starting directory, not what a bare-host shell can do.
+const FORBIDDEN_CENTRAL_TOOLS = new Set(['cua', 'cua_run_code']);
+
+// S3 / E17 / #191: guard tool execution in managed workspace sessions:
+//  - block central-host Computer Use tools (`cua`, `cua_run_code`) as defense-in-depth (I3);
+//  - check a shell's per-call workdir (which never goes through workingDirectory.set)
+//    after native approval, before a foreground or detached job can start.
 export function guardCommandWorkdir(ctx, router) {
   return ctx.on('tools/execute', async (exec, next) => {
-    const workdir = exec.arguments?.workdir;
-    if ((exec.name !== 'bash' && exec.name !== 'pwsh') || typeof workdir !== 'string') return next();
     const hit = router.locate(exec.agent?.session?.header?.cwd);
     if (!hit) return next();
+    requireThat(!FORBIDDEN_CENTRAL_TOOLS.has(exec.name), 'forbidden-in-workspace-session',
+      `tool ${exec.name} is forbidden inside a managed remote/sandbox workspace session`);
+    const workdir = exec.arguments?.workdir;
+    if ((exec.name !== 'bash' && exec.name !== 'pwsh') || typeof workdir !== 'string') return next();
 
     const { agent, signal } = exec;
     const entry = router.serving(hit.anchor);

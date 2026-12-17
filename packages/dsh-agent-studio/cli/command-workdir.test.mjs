@@ -84,3 +84,16 @@ test('ordinary local sessions, unrelated tools and omitted workdir retain native
   assert.equal(f.started.length, 3);
   assert.deepEqual(f.resolved, []);
 });
+
+test('#191 (I3): forbid central Computer Use tools (cua, cua_run_code) inside managed workspace sessions', async () => {
+  const f = fixture();
+  for (const name of ['cua', 'cua_run_code']) {
+    await assert.rejects(f.call(undefined, { name }), { code: 'forbidden-in-workspace-session' });
+    await assert.rejects(f.call('/srv/project', { name, cwd: `${anchor}/nested` }), { code: 'forbidden-in-workspace-session' });
+  }
+  assert.deepEqual(f.started, []);
+  // Ordinary central-host local sessions remain unaffected.
+  await f.call(undefined, { name: 'cua', cwd: '/local' });
+  await f.call(undefined, { name: 'cua_run_code', cwd: '/local' });
+  assert.equal(f.started.length, 2);
+});

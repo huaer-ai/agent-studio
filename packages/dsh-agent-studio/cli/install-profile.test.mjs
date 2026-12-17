@@ -98,3 +98,11 @@ test('#105: first-use documents location is opt-in, absolute and passed to the S
   assert.deepEqual(overlay.find(row => row.id === 'workspace-controller')?.config, { documentsDirectory });
   assert.ok(!existsSync(documentsDirectory), 'the SDK alone owns default workspace creation');
 });
+
+test('#191: generated host profile explicitly disables ui-cua and cua-runtime on all platforms', t => {
+  const { options, dir } = fixture(t);
+  installProfile(options);
+  const overlay = JSON.parse(readFileSync(join(dir, 'cordis.patch.yml')));
+  assert.deepEqual(overlay.find(row => row.id === 'ui-cua'), { id: 'ui-cua', disabled: true });
+  assert.deepEqual(overlay.find(row => row.id === 'cua-runtime'), { id: 'cua-runtime', disabled: true });
+});

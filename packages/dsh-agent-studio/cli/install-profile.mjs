@@ -63,7 +63,8 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   const overlay = [{ id: 'connection', inject: ['webStartup', 'webServer'] }];
   // #105: opt in explicitly. Never infer a central project from a remote path.
   if (documentsDirectory !== undefined) overlay.push({ id: 'workspace-controller', config: { documentsDirectory } });
-  overlay.push({ insert });
+  // #191 (I3): disable central desktop Computer Use in Agent Studio host profile.
+  overlay.push({ id: 'ui-cua', disabled: true }, { id: 'cua-runtime', disabled: true }, { insert });
 
   const profiles = resolve(dshHome, 'profiles'), dir = join(profiles, name);
   const deps = join(dir, 'node_modules'), studio = join(dir, 'studio'), bin = join(dir, 'bin');

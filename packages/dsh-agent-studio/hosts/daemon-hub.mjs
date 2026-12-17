@@ -128,11 +128,7 @@ export function acceptWebSocket(req, socket, head) {
       const b0 = h2[0], b1 = h2[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
-      if (!VALID_OPCODES.has(opcode)) {
-        socket.destroy();
-        finish('protocol-error');
-        return;
-      }
+      if (!VALID_OPCODES.has(opcode)) { socket.destroy(); finish('protocol-error'); return; }
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
       let offset = 2;
@@ -146,19 +142,11 @@ export function acceptWebSocket(req, socket, head) {
         const h10 = queue.peekHeader(10);
         if (!h10) return;
         const big = h10.readBigUInt64BE(2);
-        if (big > BigInt(MAX_FRAME_BYTES)) {
-          socket.destroy();
-          finish('frame-too-large');
-          return;
-        }
+        if (big > BigInt(MAX_FRAME_BYTES)) { socket.destroy(); finish('frame-too-large'); return; }
         len = Number(big);
         offset = 10;
       }
-      if (len > MAX_FRAME_BYTES) {
-        socket.destroy();
-        finish('frame-too-large');
-        return;
-      }
+      if (len > MAX_FRAME_BYTES) { socket.destroy(); finish('frame-too-large'); return; }
       const maskLen = masked ? 4 : 0;
       if (queue.length < offset + maskLen + len) return;
 
@@ -171,22 +159,13 @@ export function acceptWebSocket(req, socket, head) {
 
       if (opcode === 0x8) {
         if (!socket.destroyed) socket.end(encodeServerFrame(0x8, Buffer.alloc(0)));
-        socket.destroy();
-        finish('peer-closed');
-        return;
+        socket.destroy(); finish('peer-closed'); return;
       }
-      if (opcode === 0x9) {
-        if (!socket.destroyed) socket.write(encodeServerFrame(0xA, payload));
-        continue;
-      }
+      if (opcode === 0x9) { if (!socket.destroyed) socket.write(encodeServerFrame(0xA, payload)); continue; }
       if (opcode === 0xA) continue;
       fragments.push(payload);
       fragBytes += payload.length;
-      if (fragBytes > MAX_FRAME_BYTES) {
-        socket.destroy();
-        finish('message-too-large');
-        return;
-      }
+      if (fragBytes > MAX_FRAME_BYTES) { socket.destroy(); finish('message-too-large'); return; }
       if (fin) {
         const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, fragBytes);
         fragments = [];
@@ -329,6 +308,7 @@ export class DaemonHub {
         done = true; cleanProbe();
         this.tokenHashes.set(host_id, hash);
         try { this.#saveTokens(); } catch (err) { this.logger?.warn?.('daemon-hub: post-commit token file sync failed: %s', err?.message ?? err); }
+        this.#closePending(host_id);
         const prev = this.live.get(host_id);
         if (prev) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); prev.close(); }
       },
@@ -365,10 +345,14 @@ export class DaemonHub {
       }
     }
     this.lastMismatchId.delete(host_id);
-    const pend = this.pending.get(host_id);
-    if (pend) { for (const c of [...pend]) c.close(); this.pending.delete(host_id); }
+    this.#closePending(host_id);
     const cur = this.live.get(host_id);
     if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
+  }
+
+  #closePending(host_id) {
+    const pend = this.pending.get(host_id);
+    if (pend) { for (const c of [...pend]) c.close(); this.pending.delete(host_id); }
   }
 
   isOnline(host_id) { const c = this.live.get(host_id); return Boolean(c && !c.closed); }
@@ -400,12 +384,13 @@ export class DaemonHub {
     const client = DaemonClient.fromTransport(transport);
     const untrack = this.#trackPending(host_id, client);
     client.onClose(() => untrack());
+    const authHash = sha256Hex(match[1]);
     const hdrArch = String(req.headers['x-agent-studio-arch'] ?? '').trim();
     const hdrSha = String(req.headers['x-agent-studio-daemon-sha'] ?? '').trim();
-    void this.#initializeHost(host_id, client, hdrArch, hdrSha, untrack);
+    void this.#initializeHost(host_id, client, hdrArch, hdrSha, untrack, authHash);
   }
 
-  async #initializeHost(host_id, client, hdrArch, hdrSha, untrack) {
+  async #initializeHost(host_id, client, hdrArch, hdrSha, untrack, authHash) {
     try {
       const info = await client.info({ timeoutMs: 15_000 });
       const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
@@ -417,7 +402,8 @@ export class DaemonHub {
       }
       const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
         .get(host_id, HostState.removed);
-      if (!row || client.closed || !this.tokenHashes.has(host_id)) { untrack(); client.close(); return; }
+      const tokenValid = () => { const cur = this.tokenHashes.get(host_id); return Boolean(cur && safeEqualHex(cur, authHash)); };
+      if (!row || client.closed || !tokenValid()) { untrack(); client.close(); return; }
       // I4 / #37 / #172: verify identity BEFORE promoting to live/registerClient or closing existing verified connection.
       // Repeated Reverse-WS reconnects during an active mismatch episode still fail closed but never re-bump generation or spam audits.
       if (row.identity && liveId !== row.identity) {
@@ -446,7 +432,7 @@ export class DaemonHub {
       ).run(liveId, arch ?? null, sha ?? null, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
         typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : null, JSON.stringify(mergedTools), now(), host_id);
       untrack();
-      if (client.closed) return;
+      if (client.closed || !tokenValid()) { client.close(); return; }
       client._verifiedIdentity = liveId;
       const prev = this.live.get(host_id);
       this.live.set(host_id, client);
