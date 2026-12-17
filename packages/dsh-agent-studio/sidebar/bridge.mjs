@@ -29,8 +29,8 @@ const FS_TREES_MAX=64;
 /** Methods of the Sidebar's API that read the session's workspace; everything else (settings, side chat, …) is not ours. */
 export const SESSION_METHODS=Object.freeze([
   'session.cwd','fs.tree','fs.trees','fs.search','fs.read','fs.readPage','fs.rename','fs.mkdir','fs.createFile','fs.remove',
-  'git.worktrees','git.status','git.diff','git.diff-head','git.stage','git.unstage','git.commit','git.push','git.pull','git.branch','git.checkout',
-  'git.graph','git.history','git.log','git.commit-diff','git.discard','git.revert','git.cherry-pick','git.show','git.blame','git.suggest-message',
+  'git.worktrees','git.init','git.status','git.diff','git.diff-head','git.stage','git.unstage','git.commit','git.push','git.pull','git.branch','git.checkout',
+  'git.graph','git.history','git.log','git.commit-diff','git.commit-info','git.discard','git.revert','git.cherry-pick','git.show','git.blame','git.suggest-message',
   'archive.build',
 ]);
 /**
@@ -152,6 +152,7 @@ export const HANDLERS=Object.freeze({
   'fs.remove':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'remove',path:requiredPath(session,payload)},{signal})).path)}),
 
   'git.worktrees':()=>[],
+  'git.init':async({git,signal})=>{await git.init(signal);return done();},
 
   'git.status':async({session,git,signal})=>{
     const status=await git.status(signal);

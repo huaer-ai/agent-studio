@@ -218,3 +218,72 @@ test('#55: /sidebar/ws/fs-watch rejects upgrade before 101 when workspace is sus
     server.close();
   }
 });
+
+test('#192: git.init routes to target GitService and git.commit-info fails closed instead of hitting central anchor', async () => {
+  const webServer = makeWebServer();
+  let originalCalls = 0;
+  let initCalls = 0;
+  const hostSession = {
+    sessionId: 's-host',
+    cwd: '/anchors/ws1',
+    anchor: '/anchors/ws1',
+    workspace: { workspace_id: 'ws1', name: 'ws1', kind: 'host', remote_root: '/remote/proj' },
+  };
+  const dispose = installSidebarBridge({
+    webServer,
+    admit: () => true,
+    anchorsRoot: '/anchors',
+    session: id => (id === 's-host' ? hostSession : undefined),
+    files: () => ({}),
+    git: () => ({
+      async init(signal) {
+        assert.ok(signal instanceof AbortSignal);
+        initCalls += 1;
+        return { repository: true };
+      },
+    }),
+    original: () => (_req, res) => {
+      originalCalls += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, value: { from: 'central' } }));
+    },
+    rawRoutes: false,
+  });
+  try {
+    const bodyOf = r => JSON.parse(Buffer.concat(r.chunks).toString('utf8'));
+    // 1. Host session git.init routes strictly to target GitService.init, never central original.
+    const rInit = mockRes();
+    await webServer.exact.get('/sidebar/api/git.init').handler(
+      mockReq('/sidebar/api/git.init', { body: JSON.stringify({ sessionId: 's-host' }) }),
+      rInit,
+    );
+    assert.equal(rInit.status, 200);
+    assert.deepEqual(bodyOf(rInit), { ok: true, value: { ok: true } });
+    assert.equal(initCalls, 1);
+    assert.equal(originalCalls, 0);
+
+    // 2. Host session git.commit-info fails closed with 503 instead of executing central git.
+    const rInfo = mockRes();
+    await webServer.exact.get('/sidebar/api/git.commit-info').handler(
+      mockReq('/sidebar/api/git.commit-info', { body: JSON.stringify({ sessionId: 's-host', hash: 'abcdef1' }) }),
+      rInfo,
+    );
+    assert.equal(rInfo.status, 503);
+    assert.equal(bodyOf(rInfo).error?.code, 'unavailable');
+    assert.equal(originalCalls, 0);
+
+    // 3. Ordinary local session still replays both endpoints to original.
+    for (const method of ['git.init', 'git.commit-info']) {
+      const rLocal = mockRes();
+      await webServer.exact.get(`/sidebar/api/${method}`).handler(
+        mockReq(`/sidebar/api/${method}`, { body: JSON.stringify({ sessionId: 's-local', hash: 'abcdef1' }) }),
+        rLocal,
+      );
+      assert.equal(rLocal.status, 200);
+      assert.deepEqual(bodyOf(rLocal).value, { from: 'central' });
+    }
+    assert.equal(originalCalls, 2);
+  } finally {
+    dispose();
+  }
+});
