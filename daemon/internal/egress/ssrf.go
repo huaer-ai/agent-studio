@@ -12,6 +12,9 @@ import (
 // loopback, link-local, metadata, or non-global address without an explicit CIDR/IP allow rule.
 var ErrSSRFBlocked = errors.New("ssrf-blocked")
 
+// ErrPolicyDenied is returned when a target or its resolved public IP matches an explicit non-wildcard deny rule.
+var ErrPolicyDenied = errors.New("policy-denied")
+
 var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // unspecified / this network
 	netip.MustParsePrefix("10.0.0.0/8"),      // RFC1918
@@ -82,15 +85,36 @@ func safeDialContext(ctx context.Context, dialer *net.Dialer, allowPrivate bool,
 
 // safeDialContextWith is safeDialContext with a per-IP decision on whether a non-public address may be dialed (#51).
 func safeDialContextWith(ctx context.Context, dialer *net.Dialer, allowPrivate func(net.IP) bool, network, addr string) (net.Conn, error) {
+	return safeDialContextChecked(ctx, dialer, allowPrivate, nil, network, addr)
+}
+
+// safeDialContextPolicy enforces both private/special SSRF rules and explicit non-wildcard IP/CIDR deny rules on all resolved IPs.
+func safeDialContextPolicy(ctx context.Context, dialer *net.Dialer, pol *Policy, network, addr string) (net.Conn, error) {
+	if pol == nil {
+		return safeDialContextChecked(ctx, dialer, nil, nil, network, addr)
+	}
+	return safeDialContextChecked(ctx, dialer, pol.allowPrivateIP(addr), pol.isIPExplicitlyDenied, network, addr)
+}
+
+func safeDialContextChecked(ctx context.Context, dialer *net.Dialer, allowPrivate, ipDenied func(net.IP) bool, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateOrSpecialIP(ip) && (allowPrivate == nil || !allowPrivate(ip)) {
-			return nil, fmt.Errorf("%w: %s", ErrSSRFBlocked, ip.String())
+	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
+		if parsed.Zone() != "" {
+			return nil, fmt.Errorf("%w: zone id not allowed in %s", ErrSSRFBlocked, host)
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		unmapped := parsed.Unmap()
+		ip := net.IP(unmapped.AsSlice())
+		if isPrivateOrSpecialIP(ip) {
+			if allowPrivate == nil || !allowPrivate(ip) {
+				return nil, fmt.Errorf("%w: %s", ErrSSRFBlocked, unmapped.String())
+			}
+		} else if ipDenied != nil && ipDenied(ip) {
+			return nil, fmt.Errorf("%w: %s", ErrPolicyDenied, unmapped.String())
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
 	}
 
 	resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -101,7 +125,8 @@ func safeDialContextWith(ctx context.Context, dialer *net.Dialer, allowPrivate f
 		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
 	}
 	var dialable []net.IPAddr
-	var blockedIP net.IP
+	var blockedPrivate net.IP
+	var blockedPublic net.IP
 	allLoopback := true
 	for _, r := range resolved {
 		if !r.IP.IsLoopback() {
@@ -110,19 +135,26 @@ func safeDialContextWith(ctx context.Context, dialer *net.Dialer, allowPrivate f
 		if isPrivateOrSpecialIP(r.IP) {
 			if allowPrivate != nil && allowPrivate(r.IP) {
 				dialable = append(dialable, r)
-			} else if blockedIP == nil {
-				blockedIP = r.IP
+			} else if blockedPrivate == nil {
+				blockedPrivate = r.IP
+			}
+		} else if ipDenied != nil && ipDenied(r.IP) {
+			if blockedPublic == nil {
+				blockedPublic = r.IP
 			}
 		} else {
 			dialable = append(dialable, r)
 		}
 	}
+	if blockedPublic != nil {
+		return nil, fmt.Errorf("%w: %s resolved to %s", ErrPolicyDenied, host, blockedPublic.String())
+	}
 	// Reject if zero IPs are allowed, or if any non-loopback hostname resolved to an unauthorized private IP (rebinding defense).
-	if len(dialable) == 0 || (blockedIP != nil && !allLoopback) {
-		if blockedIP == nil {
-			blockedIP = resolved[0].IP
+	if len(dialable) == 0 || (blockedPrivate != nil && !allLoopback) {
+		if blockedPrivate == nil {
+			blockedPrivate = resolved[0].IP
 		}
-		return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, blockedIP.String())
+		return nil, fmt.Errorf("%w: %s resolved to %s", ErrSSRFBlocked, host, blockedPrivate.String())
 	}
 	var lastErr error
 	for _, r := range dialable {

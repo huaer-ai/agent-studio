@@ -68,7 +68,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 				cr.AllowPrivate = isNarrowPrivatePrefix(pfx)
 			}
 		} else if addr, err := netip.ParseAddr(strings.Trim(matchLower, "[]")); err == nil {
-			cr.SingleIP = addr.Unmap()
+			cr.SingleIP = addr.WithZone("").Unmap()
 			cr.HasSingleIP = true
 			cr.AllowPrivate = true
 		} else {
@@ -170,6 +170,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			if !validGitHostRe.MatchString(clean) {
 				continue
 			}
+			clean = strings.TrimSuffix(clean, ":443")
 			u, err := url.Parse("https://" + clean)
 			if err != nil || u.Host == "" {
 				continue
@@ -193,15 +194,14 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 	if host == "" {
 		return nil
 	}
-	ip := net.ParseIP(host)
 	addr, hasAddr := netip.Addr{}, false
 	if parsed, err := netip.ParseAddr(host); err == nil {
-		addr = parsed.Unmap()
+		addr = parsed.WithZone("").Unmap()
 		hasAddr = true
 	}
 	for i := range p.Rules {
 		r := &p.Rules[i]
-		if matchPattern(r, host, ip, addr, hasAddr) {
+		if matchPattern(r, host, addr, hasAddr) {
 			return r
 		}
 	}
@@ -237,32 +237,80 @@ func normalizeRuleMatch(matchLower string) string {
 	return normalizeHostFQDN(matchLower)
 }
 
-func extractHost(hostPort string) string {
+func extractRawHost(hostPort string) string {
 	h := strings.TrimSpace(hostPort)
 	if host, _, err := net.SplitHostPort(h); err == nil {
 		h = host
 	}
-	return normalizeHostFQDN(strings.ToLower(strings.Trim(h, "[]")))
+	return strings.Trim(h, "[]")
 }
 
-func matchPattern(r *CompiledRule, host string, ip net.IP, addr netip.Addr, hasAddr bool) bool {
+func extractHost(hostPort string) string {
+	return normalizeHostFQDN(strings.ToLower(extractRawHost(hostPort)))
+}
+
+func matchPattern(r *CompiledRule, host string, addr netip.Addr, hasAddr bool) bool {
 	if r.MatchLower == "*" {
 		return true
 	}
 	if r.HasSingleIP && hasAddr {
 		return addr == r.SingleIP
 	}
-	if r.CIDR != nil && ip != nil {
-		if hasAddr {
-			return r.CIDR.Contains(addr.AsSlice())
-		}
-		return r.CIDR.Contains(ip)
+	if r.CIDR != nil && hasAddr {
+		return r.CIDR.Contains(addr.AsSlice())
 	}
 	if len(r.MatchLower) > 2 && strings.HasPrefix(r.MatchLower, "*.") {
 		suffix := r.MatchLower[1:] // ".example.com"
 		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
 	}
 	return host == r.MatchLower
+}
+
+// isIPExplicitlyDenied reports whether ip matches an explicit non-wildcard deny rule.
+func (p *Policy) isIPExplicitlyDenied(ip net.IP) bool {
+	if p == nil || ip == nil {
+		return false
+	}
+	ipRule := p.Match(ip.String())
+	return ipRule != nil && ipRule.Raw.Action == "deny" && ipRule.MatchLower != "*"
+}
+
+// checkUpstreamProxyTarget enforces SSRF protection before forwarding an upstream_proxy request or CONNECT tunnel.
+// Private/special IP literals, IPv6 zone IDs, and localhost/*.localhost are blocked unless explicitly allowed by a narrow rule.
+func (p *Policy) checkUpstreamProxyTarget(targetHostPort string) error {
+	rawHost := extractRawHost(targetHostPort)
+	if rawHost == "" {
+		return nil
+	}
+	targetRule := p.Match(targetHostPort)
+	if parsed, err := netip.ParseAddr(rawHost); err == nil {
+		if parsed.Zone() != "" {
+			return ErrSSRFBlocked
+		}
+		addr := parsed.Unmap()
+		ip := net.IP(addr.AsSlice())
+		if p.isIPExplicitlyDenied(ip) {
+			if isPrivateOrSpecialIP(ip) {
+				return ErrSSRFBlocked
+			}
+			return ErrPolicyDenied
+		}
+		if isPrivateOrSpecialIP(ip) {
+			if targetRule == nil || targetRule.Raw.Action != "upstream_proxy" || !targetRule.AllowPrivate {
+				return ErrSSRFBlocked
+			}
+		}
+		return nil
+	}
+	normHost := normalizeHostFQDN(strings.ToLower(rawHost))
+	if normHost == "localhost" || strings.HasSuffix(normHost, ".localhost") {
+		explicitLocalhost := targetRule != nil && targetRule.Raw.Action == "upstream_proxy" && targetRule.MatchLower != "*" &&
+			(targetRule.MatchLower == "localhost" || targetRule.MatchLower == normHost || strings.HasSuffix(targetRule.MatchLower, ".localhost"))
+		if !explicitLocalhost || p.isIPExplicitlyDenied(net.ParseIP("127.0.0.1")) || p.isIPExplicitlyDenied(net.ParseIP("::1")) {
+			return ErrSSRFBlocked
+		}
+	}
+	return nil
 }
 
 // allowPrivateIP returns a per-IP SSRF allow predicate for direct dials to targetHostPort (#51).

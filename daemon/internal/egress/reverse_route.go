@@ -1,6 +1,8 @@
 package egress
 
 import (
+	"context"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -15,17 +17,21 @@ const (
 type sseRouteSession struct {
 	gen       uint64
 	signature string
+	ctx       context.Context
+	cancel    context.CancelFunc
 	paths     map[string]int // escapedPath -> active open SSE stream refcount (0 means closed/reclaimable)
 }
 
 type reverseSnapshot struct {
 	pol         *Policy
+	tr          *http.Transport
 	routeKind   string
 	routeName   string
 	restEsc     string
 	route       GatewayRoute
 	target      url.URL
 	sseRouteGen uint64
+	sseCtx      context.Context
 	notFound    bool
 	sseDenied   bool
 	unsafePath  bool
@@ -75,19 +81,21 @@ func lookupReverseRoute(pol *Policy, escPath string) (routeKind, routeName, rest
 		routeKind = "git"
 		rawHost, rest := splitFirstSegment(strings.TrimPrefix(escPath, "/_git/"))
 		if decoded, err := url.PathUnescape(rawHost); err == nil {
-			routeName, restEsc = strings.ToLower(decoded), rest
+			routeName, restEsc = strings.TrimSuffix(strings.ToLower(decoded), ":443"), rest
 			route, ok = pol.GitRoutes[routeName]
 		}
 	}
 	return routeKind, routeName, restEsc, route, ok
 }
 
-func sseRouteSignature(r GatewayRoute) string {
+func sseRouteSignature(pol *Policy, r GatewayRoute) string {
 	var b strings.Builder
 	b.WriteString(r.Transport)
 	b.WriteByte('\x00')
 	if r.TargetBase != nil {
 		b.WriteString(r.TargetBase.String())
+		b.WriteByte('\x00')
+		b.WriteString(ruleSignature(pol.Match(r.TargetBase.Host)))
 	}
 	b.WriteByte('\x00')
 	b.WriteString(r.MissingCredential)
@@ -104,32 +112,67 @@ func sseRouteSignature(r GatewayRoute) string {
 			b.WriteString(r.Headers[k])
 		}
 	}
+	if pol != nil {
+		for i := range pol.Rules {
+			cr := &pol.Rules[i]
+			if cr.HasSingleIP || cr.CIDR != nil {
+				b.WriteByte('\x01')
+				b.WriteString(ruleSignature(cr))
+			}
+		}
+	}
 	return b.String()
 }
 
 // reconcileSSESessionsLocked preserves live SSE endpoint sessions across identical Profile re-syncs
-// while evicting changed/deleted routes and bumping their generation so stale streams cannot repopulate them.
-func (g *Gateway) reconcileSSESessionsLocked(policy *Policy) {
+// while evicting changed/deleted routes, bumping their generation, and returning cancel funcs for evicted streams.
+func (g *Gateway) reconcileSSESessionsLocked(policy *Policy) []context.CancelFunc {
 	next := make(map[string]*sseRouteSession)
+	kept := make(map[*sseRouteSession]bool)
 	if policy != nil {
 		for name, route := range policy.MCPRoutes {
 			if route.Transport != "sse" || route.TargetBase == nil {
 				continue
 			}
-			sig := sseRouteSignature(route)
+			sig := sseRouteSignature(policy, route)
 			if old := g.sseSessions[name]; old != nil && old.signature == sig {
 				next[name] = old
+				kept[old] = true
 				continue
 			}
 			g.sseRouteGen++
+			sessCtx, sessCancel := context.WithCancel(context.Background())
 			next[name] = &sseRouteSession{
 				gen:       g.sseRouteGen,
 				signature: sig,
+				ctx:       sessCtx,
+				cancel:    sessCancel,
 				paths:     make(map[string]int),
 			}
 		}
 	}
+	var evicted []context.CancelFunc
+	for _, old := range g.sseSessions {
+		if old != nil && !kept[old] && old.cancel != nil {
+			evicted = append(evicted, old.cancel)
+		}
+	}
 	g.sseSessions = next
+	return evicted
+}
+
+func (g *Gateway) cancelAllSSESessionsLocked() []context.CancelFunc {
+	if len(g.sseSessions) == 0 {
+		return nil
+	}
+	cancels := make([]context.CancelFunc, 0, len(g.sseSessions))
+	for _, sess := range g.sseSessions {
+		if sess != nil && sess.cancel != nil {
+			cancels = append(cancels, sess.cancel)
+		}
+	}
+	g.sseSessions = make(map[string]*sseRouteSession)
+	return cancels
 }
 
 func parseSSEEndpointSegment(restEsc string) (reqGen uint64, epEsc string, ok bool) {
@@ -233,16 +276,18 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 	defer g.mu.RUnlock()
 
 	pol := g.policy
+	tr := g.transport
 	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, escPath)
 	if !ok || route.TargetBase == nil {
-		return reverseSnapshot{pol: pol, notFound: true}
+		return reverseSnapshot{pol: pol, tr: tr, notFound: true}
 	}
-	snap := reverseSnapshot{pol: pol, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: route}
+	snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: route}
 	var sess *sseRouteSession
 	if routeKind == "mcp" && route.Transport == "sse" {
 		sess = g.sseSessions[routeName]
 		if sess != nil {
 			snap.sseRouteGen = sess.gen
+			snap.sseCtx = sess.ctx
 		}
 	}
 

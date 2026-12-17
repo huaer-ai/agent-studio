@@ -3,6 +3,7 @@ package egress
 import (
 	"bufio"
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -123,7 +124,7 @@ func (g *Gateway) rewriteMCPSSEEndpoint(routeName string, routeGen uint64, upstr
 
 // serveMCPSSEStream handles identity or gzip-encoded MCP SSE streams, stripping Content-Encoding
 // when decoded so downstream clients receive clean rewritten `event: endpoint` lines immediately.
-func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, upstreamTarget url.URL, routeName string, routeGen uint64) {
+func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, upstreamTarget url.URL, routeName string, routeGen uint64, sessCtx context.Context) {
 	var reader io.Reader = resp.Body
 	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch ce {
@@ -143,13 +144,13 @@ func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, 
 	}
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
-	g.copyMCPSSEStream(w, reader, upstreamTarget, routeName, routeGen)
+	g.copyMCPSSEStream(w, reader, upstreamTarget, routeName, routeGen, sessCtx)
 }
 
 // copyMCPSSEStream forwards an SSE stream with immediate per-event flushing while rewriting
 // same-origin `event: endpoint` URIs into `/_mcp/<name>/__sse_endpoint/g<gen><escapedPath>`.
 // Failed endpoint rewrites NEVER fall through as raw upstream endpoints: they emit an explicit error event and close.
-func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstreamTarget url.URL, routeName string, routeGen uint64) {
+func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstreamTarget url.URL, routeName string, routeGen uint64, sessCtx context.Context) {
 	owned := make(map[string]bool)
 	defer g.releaseSSEStreamPaths(routeName, routeGen, owned)
 
@@ -240,6 +241,14 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 			}
 		}
 		if err != nil {
+			if sessCtx != nil && sessCtx.Err() != nil {
+				g.deniedCount.Add(1)
+				_, _ = io.WriteString(w, "event: error\ndata: stale-sse-route-generation\n\n")
+				if canFlush {
+					flusher.Flush()
+				}
+				return
+			}
 			if len(rawBlock) > 0 {
 				_ = flushBlock()
 			}
