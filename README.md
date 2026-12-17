@@ -12,7 +12,7 @@ cd agent-studio
 bash scripts/deploy/install-and-test.sh --install-only
 ```
 
-本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.3.0-rc.2`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
+本版本[锁定](scripts/ci/deps.lock.json) **DSH `0.3.0-rc.4`**，不跟随 npm 标签。旧环境请先读[升级与回滚](docs/12-upgrade-and-rollback.md)，不要在运行中覆盖 Profile。安装会生成 Web Profile 和 CLI，不启动服务，也不跑验收。**安装成功后**执行输出的 `Launch command`，不要换成全局 `dsh`。默认安装可在仓库根目录运行：
 
 ```bash
 DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --profile agent-studio --host 127.0.0.1 --port 3081 --no-open

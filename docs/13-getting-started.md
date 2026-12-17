@@ -29,7 +29,7 @@ DSH_HOME="$HOME/.dsh" node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin
 
 这里直接调用刚安装的 SDK，**不要换成 PATH 上的全局 `dsh`**。`--no-open` 表示不自动打开浏览器。保持终端运行；端口已占用可换空闲端口，并同步修改下文中的转发端口和接入地址。停止按 `Ctrl+C`，下次重复启动命令即可，不必重装。
 
-**怎么看实际版本？** [RC2 首次欢迎弹窗仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，不代表升级失败。阅读并确认后，打开左下角 **账号菜单 → 设置 → 通用设置**，在底部查看「当前版本」。本版 Web 页面应显示 `0.3.0-rc.2`。
+**怎么看实际版本？** [RC4 首次欢迎弹窗仍写着 0.2](https://github.com/huaer-ai/agent-studio/issues/133)，不代表升级失败。阅读并确认后，打开左下角 **账号菜单 → 设置 → 通用设置**，在底部查看「当前版本」。本版 Web 页面应显示 `0.3.0-rc.4`。
 
 要核对中央机的启动入口，在仓库根目录另开终端运行 `node "$PWD/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version`。自定义 SDK 时用 Launch command 中的同一个入口。若网页与命令行版本不同，先确认连接的是刚启动的服务，再重新加载页面。
 
