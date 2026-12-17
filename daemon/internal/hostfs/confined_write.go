@@ -36,6 +36,10 @@ func WriteTextConfined(root string, target Target, content string, expected *Wri
 }
 
 func writeTextInRootLocked(w *workspaceDir, rel, content string, expected *WriteIntent) (WriteResult, error) {
+	return writeTextInRootLockedWithMode(w, rel, content, expected, nil)
+}
+
+func writeTextInRootLockedWithMode(w *workspaceDir, rel, content string, expected *WriteIntent, modeOverride *os.FileMode) (WriteResult, error) {
 	resolvedRel, fi, statErr := w.stat(rel)
 	existed := statErr == nil
 	if statErr != nil {
@@ -75,6 +79,9 @@ func writeTextInRootLocked(w *workspaceDir, rel, content string, expected *Write
 		if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			return WriteResult{}, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
 		}
+	}
+	if modeOverride != nil {
+		perm = modeOverride.Perm()
 	}
 	createParents := expected == nil || expected.Kind != "replaceIfVersion"
 	rawBytes := []byte(content)

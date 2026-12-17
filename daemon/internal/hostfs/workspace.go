@@ -7,10 +7,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf16"
+	"unsafe"
 )
 
 // Hard limits on one sidebar RPC, independent of limits supplied by the caller.
@@ -59,26 +61,135 @@ func openWorkspace(root, path string, strictRoot bool) (*workspaceDir, string, e
 	return &workspaceDir{r, canon}, path, nil
 }
 
-// Root.Stat/OpenFile do not follow absolute links, even internal ones. Translate
-// such links relative to the canonical root; even if a component is swapped after
-// this translation, the actual operations still traverse via the pinned root.
+func readlinkAt(dirfd int, name string) (string, error) {
+	namePtr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return "", err
+	}
+	for size := 256; size <= 65536; size *= 2 {
+		buf := make([]byte, size)
+		n, _, errno := syscall.Syscall6(
+			syscall.SYS_READLINKAT,
+			uintptr(dirfd),
+			uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, 0,
+		)
+		runtime.KeepAlive(namePtr)
+		runtime.KeepAlive(&buf)
+		if errno != 0 {
+			return "", errno
+		}
+		if int(n) < len(buf) {
+			return string(buf[:n]), nil
+		}
+	}
+	return "", syscall.ENAMETOOLONG
+}
+
+func readlinkInRoot(w *workspaceDir, rel string) (string, error) {
+	parent := filepath.Dir(rel)
+	base := filepath.Base(rel)
+	dir, err := w.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = dir.Close() }()
+	return readlinkAt(int(dir.Fd()), base)
+}
+
+// stat resolves path strictly within the pinned root, following relative and internal
+// absolute symlinks component-by-component so leaf symlinks resolve to their real target
+// path inside the workspace without ever escaping root (#46, #177).
 func (w *workspaceDir) stat(path string) (string, os.FileInfo, error) {
-	fi, err := w.Stat(path)
-	if err == nil {
-		return path, fi, nil
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		fi, err := w.Stat(".")
+		return ".", fi, mapOS(err)
 	}
-	// Resolve the existing prefix so a missing leaf below an external directory
-	// is still classified as outside. Only the pinned root can serve metadata.
-	canon, evalErr := evalExistingPrefix(filepath.Join(w.canonical, path))
-	if evalErr != nil {
-		return "", nil, mapOS(evalErr)
-	}
-	rel, relErr := filepath.Rel(w.canonical, canon)
-	if relErr != nil || !filepath.IsLocal(rel) {
+	if !filepath.IsLocal(clean) {
 		return "", nil, fsErr("outside-workspace", "the path resolves outside the workspace")
 	}
-	fi, err = w.Stat(rel)
-	return rel, fi, mapOS(err)
+	// Fast path for non-symlink leaves inside the pinned root (preserves directory listing throughput).
+	if lfi, lerr := w.Lstat(clean); lerr == nil && lfi.Mode()&os.ModeSymlink == 0 {
+		return clean, lfi, nil
+	}
+	const maxSymlinkHops = 40
+	parts := strings.Split(clean, string(filepath.Separator))
+	cur := ""
+	hops := 0
+	var lastFI os.FileInfo
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if cur == "" {
+				return "", nil, fsErr("outside-workspace", "the path resolves outside the workspace")
+			}
+			cur = filepath.Dir(cur)
+			if cur == "." {
+				cur = ""
+			}
+			lastFI = nil
+			continue
+		}
+		next := part
+		if cur != "" {
+			next = cur + "/" + part
+		}
+		lfi, err := w.Lstat(next)
+		if err != nil {
+			return "", nil, mapOS(err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			lastFI = lfi
+			continue
+		}
+		hops++
+		if hops > maxSymlinkHops {
+			return "", nil, fsErr("FS_IO_ERROR", "too many symbolic links")
+		}
+		target, rerr := readlinkInRoot(w, next)
+		if rerr != nil {
+			return "", nil, mapOS(rerr)
+		}
+		if filepath.IsAbs(target) {
+			cleanedTarget := filepath.Clean(target)
+			relTarget, relErr := filepath.Rel(w.canonical, cleanedTarget)
+			if relErr != nil || !filepath.IsLocal(relTarget) {
+				if canonTarget, evalErr := evalExistingPrefix(cleanedTarget); evalErr == nil {
+					relTarget, relErr = filepath.Rel(w.canonical, canonTarget)
+				}
+			}
+			if relErr != nil || !filepath.IsLocal(relTarget) {
+				return "", nil, fsErr("outside-workspace", "the path resolves outside the workspace")
+			}
+			cur = ""
+			lastFI = nil
+			if relTarget != "." {
+				parts = append(strings.Split(relTarget, string(filepath.Separator)), parts...)
+			}
+			continue
+		}
+		parts = append(strings.Split(target, string(filepath.Separator)), parts...)
+		lastFI = nil
+	}
+	if cur == "" {
+		cur = "."
+	}
+	if lastFI == nil {
+		fi, err := w.Stat(cur)
+		if err != nil {
+			return "", nil, mapOS(err)
+		}
+		lastFI = fi
+	}
+	return cur, lastFI, nil
 }
 
 func checkFileKind(fi os.FileInfo, directory bool) error {

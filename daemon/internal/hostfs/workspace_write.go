@@ -64,6 +64,11 @@ func WorkspaceWrite(root, path, b64 string, maxBytes int64, expectedMtimeMs *flo
 	if _, _, preErr := w.stat(rel); preErr != nil {
 		var fe *FSError
 		if !errors.Is(preErr, os.ErrNotExist) && !(errors.As(preErr, &fe) && fe.Code == "FS_NOT_FOUND") {
+			if errors.As(preErr, &fe) && fe.Code == "outside-workspace" {
+				if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+					return nil, fsErr("FS_PERMISSION_DENIED", "cannot write through escaping symlink")
+				}
+			}
 			return nil, preErr
 		}
 		if !createParents {

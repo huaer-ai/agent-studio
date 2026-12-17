@@ -302,7 +302,8 @@ func moveFileCreateDstDir(src, dst Target, dstCanon, expectedSrcVersion string, 
 	}
 	defer unlockSrc()
 	defer unlockDst()
-	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	srcPerm := sfi.Mode().Perm()
+	wr, err := writeTextLockedWithMode(dstCanon, s, expectedDst, &srcPerm)
 	if err != nil {
 		return MoveResult{}, err
 	}
@@ -330,7 +331,8 @@ func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *
 	if err != nil {
 		return MoveResult{}, err
 	}
-	wr, err := writeTextLocked(dstCanon, s, expectedDst)
+	srcPerm := sfi.Mode().Perm()
+	wr, err := writeTextLockedWithMode(dstCanon, s, expectedDst, &srcPerm)
 	if err != nil {
 		return MoveResult{}, err
 	}
