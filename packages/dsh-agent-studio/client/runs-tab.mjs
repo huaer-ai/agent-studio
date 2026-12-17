@@ -32,6 +32,53 @@ export function mergeAttachLogState(prev, res, append = false) {
   };
 }
 
+function inputSnippet(text) {
+  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > 60 ? `${clean.slice(0, 59)}…` : clean;
+}
+
+function pushUnconfirmed(list, op_id, text, kind) {
+  if (!op_id) return list;
+  const next = list.filter(item => item.op_id !== op_id);
+  return [...next, { op_id, preview: inputSnippet(text), kind }];
+}
+
+/**
+ * Pure state machine keeping previous unconfirmed input deliveries independent of the active draft (#161, #168, #179).
+ * Sending, accepting, rejecting, or failing a later input never clears an earlier unconfirmed input; only an independent
+ * receipt for that op_id or an explicit user dismiss clears it.
+ */
+export function transitionInputState(state, action) {
+  const { draft, unconfirmed } = state;
+  switch (action.type) {
+    case 'edit': {
+      const nextUnconfirmed = draft.delivery && draft.op_id
+        ? pushUnconfirmed(unconfirmed, draft.op_id, draft.sentText ?? draft.text, draft.delivery)
+        : unconfirmed;
+      return { draft: { text: action.text }, unconfirmed: nextUnconfirmed };
+    }
+    case 'send':
+      return { draft: { text: action.text, sentText: action.text, op_id: action.op_id }, unconfirmed };
+    case 'resolve': {
+      const nextUnconfirmed = unconfirmed.filter(item => item.op_id !== action.op_id);
+      const nextDraft = draft.op_id === action.op_id ? { text: action.accepted ? '' : draft.text } : draft;
+      return { draft: nextDraft, unconfirmed: nextUnconfirmed };
+    }
+    case 'reject_error':
+      return { draft: draft.op_id === action.op_id ? { text: draft.text } : draft, unconfirmed };
+    case 'uncertain':
+      if (draft.op_id === action.op_id) {
+        return { draft: { ...draft, sentText: action.text, delivery: action.kind }, unconfirmed };
+      }
+      return { draft, unconfirmed: pushUnconfirmed(unconfirmed, action.op_id, action.text, action.kind) };
+    case 'dismiss':
+      return { draft, unconfirmed: unconfirmed.filter(item => item.op_id !== action.op_id) };
+    default:
+      return state;
+  }
+}
+
 function approvalText(value) {
   if (value == null) return '';
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
@@ -182,7 +229,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [logError, setLogError] = useState(null);
     const [actionBusy, setActionBusy] = useState(null);
     const [actionError, setActionError] = useState(null);
-    const [draft, setDraft] = useState({ text: '' });
+    const [inputState, setInputState] = useState({ draft: { text: '' }, unconfirmed: [] });
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
@@ -192,11 +239,11 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const aliveRef = useRef(true);
     useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
 
+    const { draft, unconfirmed } = inputState;
     const active = entry.state === 'running';
     const isSessionTarget = active && sessionTargetId === entry.run_id;
-    const markUnconfirmed = (opId, delivery) => setDraft(current => ({
-      ...current, delivery: current.op_id === opId ? delivery : 'previous',
-    }));
+    const markUnconfirmed = (op_id, text, kind) => setInputState(current =>
+      transitionInputState(current, { type: 'uncertain', op_id, text, kind }));
 
     // #61: Per-run isolated action runner so parallel AgentRuns never block each other.
     const act = async (tag, payload, onReceipt) => {
@@ -213,8 +260,11 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
         if (uncertain) {
-          markUnconfirmed(payload.op_id, failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed');
-        } else setActionError(failure);
+          markUnconfirmed(payload.op_id, payload.text, failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed');
+        } else {
+          if (tag === 'input' && payload.op_id) setInputState(current => transitionInputState(current, { type: 'reject_error', op_id: payload.op_id }));
+          setActionError(failure);
+        }
       } finally {
         if (aliveRef.current) setActionBusy(null);
       }
@@ -269,23 +319,22 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
 
     const needsResend = draft.delivery === 'unknown';
-    const editInput = text => setDraft(current => current.delivery ? { text, delivery: 'previous' } : { text });
+    const editInput = text => setInputState(current => transitionInputState(current, { type: 'edit', text }));
+    const dismissUnconfirmed = op_id => setInputState(current => transitionInputState(current, { type: 'dismiss', op_id }));
     const sendInput = async (asNew = false) => {
       if (sendingInput.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
       // A transport retry reuses the receipt. Only explicit resubmission can supersede an unknown control op (I11).
       const op_id = !asNew && draft.op_id ? draft.op_id : `ui-${requestId()}`;
+      const rawText = draft.text;
       sendingInput.current = true;
-      setDraft({ text: draft.text, op_id });
-      const text = draft.text.endsWith('\n') ? draft.text : `${draft.text}\n`;
+      setInputState(current => transitionInputState(current, { type: 'send', op_id, text: rawText }));
+      const text = rawText.endsWith('\n') ? rawText : `${rawText}\n`;
       try {
         await act('input', { command: 'input', op_id, text }, receipt => {
           const accepted = receipt?.accepted;
-          if (typeof accepted !== 'boolean') return markUnconfirmed(op_id, 'unconfirmed');
+          if (typeof accepted !== 'boolean') return markUnconfirmed(op_id, rawText, 'unconfirmed');
           if (accepted === false) setActionError(new Error(t.runInputRejected));
-          setDraft(current => {
-            if (current.op_id !== op_id) return current;
-            return { text: accepted ? '' : current.text };
-          });
+          setInputState(current => transitionInputState(current, { type: 'resolve', op_id, accepted }));
         });
       } finally {
         sendingInput.current = false;
@@ -317,12 +366,25 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h('div', { style: { flex: '1 1 220px' } }, h(TextInput, { value: draft.text, onChange: editInput, placeholder: t.runInputPlaceholder ?? 'Send input…', ariaLabel: t.runInputPlaceholder ?? 'Send input', testId: 'run-input-text' })),
         !needsResend ? h(Button, { label: draft.delivery === 'unconfirmed' ? t.runInputRetry : t.runSendInput, small: true,
           disabled: !draft.text.trim() || actionBusy !== null || stale, onClick: () => sendInput(), testId: 'run-input-send' }) : null) : null,
-      active && draft.delivery ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status',
-        'data-testid': 'run-input-delivery' },
-        h('div', null, draft.delivery === 'previous' ? t.runInputPrevious : needsResend ? t.runInputUnknown : t.runInputUnconfirmed),
-        draft.delivery === 'previous' && logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs }) : null,
-        needsResend ? h(Button, { label: t.runInputResend, small: true, disabled: actionBusy !== null || stale,
-          onClick: () => sendInput(true), testId: 'run-input-resend' }) : null) : null,
+      active && draft.delivery ? h('div', {
+        className: 'as-note', 'data-tone': 'warn', role: 'status',
+        'data-testid': 'run-input-delivery', 'data-op-id': draft.op_id ?? '',
+      },
+        h('div', null, needsResend ? t.runInputUnknown : t.runInputUnconfirmed,
+          inputSnippet(draft.sentText ?? draft.text) ? h('code', { className: 'as-mono', style: { marginLeft: '6px' }, 'data-testid': 'run-input-preview' }, inputSnippet(draft.sentText ?? draft.text)) : null),
+        h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+          logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs, testId: 'run-input-logs' }) : null,
+          needsResend ? h(Button, { label: t.runInputResend, small: true, disabled: actionBusy !== null || stale,
+            onClick: () => sendInput(true), testId: 'run-input-resend' }) : null)) : null,
+      active && unconfirmed.length > 0 ? unconfirmed.map(item => h('div', {
+        key: item.op_id, className: 'as-note', 'data-tone': 'warn', role: 'status',
+        'data-testid': 'run-input-delivery', 'data-unconfirmed-op-id': item.op_id,
+      },
+        h('div', null, t.runInputPrevious,
+          item.preview ? h('code', { className: 'as-mono', style: { marginLeft: '6px' }, 'data-testid': 'run-input-preview' }, item.preview) : null),
+        h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+          logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs, testId: 'run-input-logs' }) : null,
+          h(Button, { label: t.dismiss ?? 'Dismiss', small: true, variant: 'ghost', onClick: () => dismissUnconfirmed(item.op_id), testId: 'run-input-dismiss' })))) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },
         h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, ariaLabel: t.switchModel, testId: 'run-model-input' })),
         h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, ariaLabel: t.effortPlaceholder, testId: 'run-effort-input' })),
