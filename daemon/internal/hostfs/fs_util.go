@@ -302,15 +302,7 @@ func moveFileCreateDstDir(src, dst Target, dstCanon, expectedSrcVersion string, 
 	}
 	defer unlockSrc()
 	defer unlockDst()
-	srcPerm := sfi.Mode().Perm()
-	wr, err := writeTextLockedWithMode(dstCanon, s, expectedDst, &srcPerm)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	if err := os.Remove(src.TargetKey); err != nil {
-		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
-	}
-	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
+	return finishBareMove(src.TargetKey, dst.TargetKey, dstCanon, s, sfi, expectedDst)
 }
 
 func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
@@ -331,12 +323,49 @@ func moveFileLockedTwo(src, dst Target, expectedSrcVersion string, expectedDst *
 	if err != nil {
 		return MoveResult{}, err
 	}
+	return finishBareMove(src.TargetKey, dst.TargetKey, dstCanon, s, sfi, expectedDst)
+}
+
+func sameParentDirEntryBare(srcPath, dstPath string) bool {
+	if filepath.Base(srcPath) != filepath.Base(dstPath) {
+		return false
+	}
+	spfi, serr := os.Stat(filepath.Dir(srcPath))
+	dpfi, derr := os.Stat(filepath.Dir(dstPath))
+	return serr == nil && derr == nil && os.SameFile(spfi, dpfi)
+}
+
+// finishBareMove writes dst while preserving src mode and guards against self-move
+// or symlink-to-src alias deletion (#177, #187).
+func finishBareMove(srcPath, dstPath, dstCanon, s string, sfi os.FileInfo, expectedDst *WriteIntent) (MoveResult, error) {
+	srcVer := versionOfPath(srcPath, sfi)
+	if sameParentDirEntryBare(srcPath, dstPath) {
+		if expectedDst != nil && expectedDst.Kind == "createIfAbsent" {
+			return MoveResult{}, fsErr("FS_ALREADY_EXISTS", "file already exists")
+		}
+		if expectedDst != nil && expectedDst.Kind == "replaceIfVersion" && srcVer != expectedDst.Version {
+			return MoveResult{}, fsErr("FS_CONFLICT", "destination changed since last read")
+		}
+		return MoveResult{
+			SourceBefore:  &s,
+			Destination:   WriteResult{Operation: "update", Version: srcVer, Before: &s, After: s},
+			SourceDeleted: false,
+		}, nil
+	}
+	srcLfi, _ := os.Lstat(srcPath)
+	dstLfi, dstLstatErr := os.Lstat(dstPath)
+	dfi, dstStatErr := os.Stat(dstCanon)
+	dstSymlinkToSrc := dstLstatErr == nil && dstLfi.Mode()&os.ModeSymlink != 0 &&
+		dstStatErr == nil && os.SameFile(sfi, dfi) && (srcLfi == nil || srcLfi.Mode()&os.ModeSymlink == 0)
 	srcPerm := sfi.Mode().Perm()
 	wr, err := writeTextLockedWithMode(dstCanon, s, expectedDst, &srcPerm)
 	if err != nil {
 		return MoveResult{}, err
 	}
-	if err := os.Remove(src.TargetKey); err != nil {
+	if dstSymlinkToSrc {
+		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
+	}
+	if err := os.Remove(srcPath); err != nil {
 		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
 	}
 	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil

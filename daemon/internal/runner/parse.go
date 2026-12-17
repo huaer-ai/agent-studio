@@ -70,7 +70,7 @@ func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMe
 		return
 	}
 	r.mu.Lock()
-	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" {
+	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" || prev == "resolving" {
 		r.mu.Unlock()
 		return
 	}

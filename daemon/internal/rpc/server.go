@@ -238,7 +238,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 // which have dedicated non-blocking reservation/FIFO paths above) that must not block fast queries/cancels.
 func isAsyncRPCMethod(method string) bool {
 	switch method {
-	case "agent.switch_model",
+	case "agent.switch_model", "agent.approve",
 		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"daemon.info":
 		return true

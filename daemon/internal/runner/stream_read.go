@@ -214,24 +214,25 @@ func wrapContainerPGIDArgv(pgidFile string, argv []string) []string {
 	return out
 }
 
-// signalContainerProcessTree terminates the recorded root process and all its descendants inside
-// a Docker sandbox container without depending on pkill/setsid (#57.2).
-func signalContainerProcessTree(dockerHost, containerID, pgidFile, sigName string, cleanup bool) {
-	if containerID == "" || pgidFile == "" {
-		return
+// buildContainerSignalScript returns a POSIX sh script that saves $1/$2 before `set -- $rest`
+// clobbers positional parameters (#185), validates the recorded pgid (>1 numeric), signals the
+// process group and descendants, and removes only the original pgidFile when cleanup is requested.
+func buildContainerSignalScript(cleanup bool) string {
+	script := `pgid_file=$1
+sig=$2
+p=$(cat "$pgid_file" 2>/dev/null)
+case "$p" in
+  ''|*[!0-9]*|0|1) `
+	if cleanup {
+		script += `rm -f -- "$pgid_file" 2>/dev/null || true; `
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	args := make([]string, 0, 10)
-	if dockerHost != "" {
-		args = append(args, "-H", dockerHost)
-	}
-	script := `p=$(cat "$1" 2>/dev/null); [ -n "$p" ] || exit 0
+	script += `exit 0 ;;
+esac
 targets=" $p "
 for _pass in 1 2 3; do
   for d in /proc/[0-9]*; do
     pid=${d#/proc/}
-    [ "$pid" = "$$" ] && continue
+    [ "$pid" = "$$" ] || [ "$pid" = "1" ] && continue
     s=$(cat "$d/stat" 2>/dev/null) || continue
     rest=${s##*) }
     set -- $rest
@@ -242,12 +243,27 @@ for _pass in 1 2 3; do
     esac
   done
 done
-kill -"$2" -"$p" 2>/dev/null || true
-for pid in $targets; do kill -"$2" "$pid" 2>/dev/null || true; done`
+kill -"$sig" -"$p" 2>/dev/null || true
+for pid in $targets; do kill -"$sig" "$pid" 2>/dev/null || true; done`
 	if cleanup {
-		script += "\nrm -f \"$1\" 2>/dev/null || true"
+		script += "\nrm -f -- \"$pgid_file\" 2>/dev/null || true"
 	}
-	args = append(args, "exec", containerID, "sh", "-c", script, "--", pgidFile, sigName)
+	return script
+}
+
+// signalContainerProcessTree terminates the recorded root process and all its descendants inside
+// a Docker sandbox container without depending on pkill/setsid (#57.2, #185).
+func signalContainerProcessTree(dockerHost, containerID, pgidFile, sigName string, cleanup bool) {
+	if containerID == "" || pgidFile == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := make([]string, 0, 10)
+	if dockerHost != "" {
+		args = append(args, "-H", dockerHost)
+	}
+	args = append(args, "exec", containerID, "sh", "-c", buildContainerSignalScript(cleanup), "--", pgidFile, sigName)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Stdin = nil
 	_ = cmd.Run()

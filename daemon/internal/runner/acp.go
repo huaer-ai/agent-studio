@@ -115,20 +115,26 @@ func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[str
 		r.mu.Unlock()
 		return switchAck{ok: false, errMsg: "process exited"}, false
 	}
+	w := r.stdin
+	entry := &pendingSwitch{ch: ch, kind: "rpc"}
 	if r.pendingSwitches == nil {
 		r.pendingSwitches = make(map[string]*pendingSwitch)
 	}
-	r.pendingSwitches[reqID] = &pendingSwitch{ch: ch, kind: "rpc"}
+	r.pendingSwitches[reqID] = entry
+	r.mu.Unlock()
 	r.stdinWriteMu.Lock()
-	_, werr := r.stdin.Write(append(payload, '\n'))
+	_, werr := w.Write(append(payload, '\n'))
 	r.stdinWriteMu.Unlock()
 	if werr != nil {
-		delete(r.pendingSwitches, reqID)
+		r.mu.Lock()
+		if r.pendingSwitches[reqID] == entry {
+			delete(r.pendingSwitches, reqID)
+		}
 		r.stdinClosed = true
+		r.closeInputQueue()
 		r.mu.Unlock()
 		return switchAck{ok: false, errMsg: werr.Error()}, false
 	}
-	r.mu.Unlock()
 
 	if timeout <= 0 {
 		timeout = defaultACPInitTimeout

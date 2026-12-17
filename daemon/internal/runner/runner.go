@@ -412,27 +412,37 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	if prev := run.approvals[p.ApprovalID]; prev == "allow" || prev == "deny" {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: prev, Applied: false}, nil
+	} else if prev == "resolving" {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{}, errors.New("approval-in-progress")
 	} else if prev != "pending" {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{}, errors.New("approval-not-pending")
 	}
-	if run.status.IsTerminal() {
+	if run.status.IsTerminal() || run.handshakePending || run.stdinClosed || run.stdin == nil {
+		errMsg := "stdin-closed"
+		if run.status.IsTerminal() {
+			errMsg = "run-already-exited"
+		} else if run.handshakePending {
+			errMsg = "run-handshake-pending"
+		}
 		run.mu.Unlock()
-		return proto.AgentApproveResult{}, errors.New("run-already-exited")
+		return proto.AgentApproveResult{}, errors.New(errMsg)
 	}
-	if run.handshakePending {
-		run.mu.Unlock()
-		return proto.AgentApproveResult{}, errors.New("run-handshake-pending")
-	}
-	if run.stdinClosed || run.stdin == nil {
-		run.mu.Unlock()
-		return proto.AgentApproveResult{}, errors.New("stdin-closed")
-	}
+	w := run.stdin
 	payload := formatApprovalPayloadWithMeta(run.backend, run.protocol, p, run.approvalMeta[p.ApprovalID])
+	run.approvals[p.ApprovalID] = "resolving"
+	run.mu.Unlock()
+
 	run.stdinWriteMu.Lock()
-	_, werr := run.stdin.Write(append(payload, '\n'))
+	_, werr := w.Write(append(payload, '\n'))
 	run.stdinWriteMu.Unlock()
+
+	run.mu.Lock()
 	if werr != nil {
+		if run.approvals[p.ApprovalID] == "resolving" {
+			run.approvals[p.ApprovalID] = "pending"
+		}
 		run.stdinClosed = true
 		run.closeInputQueue()
 		run.mu.Unlock()
