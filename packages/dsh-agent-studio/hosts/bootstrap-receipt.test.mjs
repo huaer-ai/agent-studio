@@ -19,11 +19,11 @@ test('#137: same-name bootstrap commands have independent receipts; only the com
   const hosts = new HostProvider({ store });
   const profiles = new ProfileService({ store, credentials: () => undefined });
   const bootstrap = new BootstrapService({ hosts, profiles, distDir: dir, getOrigin: () => 'https://studio.example' });
-  const issue = name => {
+  const issue = (name, opts = {}) => {
     const profile_id = profiles.create(owner, { name, content: { backends: {} } }).profile_id;
-    return { ...bootstrap.issueToken(owner, { name: 'lab', profile_id }), profile_id };
+    return { ...bootstrap.issueToken(owner, { name: 'lab', profile_id, ...opts }), profile_id };
   };
-  const a = issue('profile-a'), b = issue('profile-b');
+  const a = issue('profile-a', { replace_host: true }), b = issue('profile-b');
   assert.match(a.registration_id, /^[a-f0-9-]{36}$/);
   assert.notEqual(a.registration_id, b.registration_id);
   assert.deepEqual(hosts.list(owner), []);
@@ -43,7 +43,7 @@ test('#137: same-name bootstrap commands have independent receipts; only the com
   };
   const { host_id } = await complete(b);
   verify(host_id, b);
-  const stale = issue('profile-old');
+  const stale = issue('profile-old', { replace_host: true });
   profiles.remove(owner, stale.profile_id);
   await assert.rejects(complete(stale), { code: 'profile-not-found' });
   verify(host_id, b);

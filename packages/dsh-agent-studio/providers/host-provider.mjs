@@ -5,25 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { EnvironmentState, HostArch, HostState, StudioError, now, requireThat } from '../store.mjs';
 import { ResidentSearch } from '../router/search-worker.mjs';
 import { executablesFromTools } from '../router/session-router.mjs';
-import {
-  SSH_ALIAS,
-  browseDirectory,
-  headroom,
-  localHelperDigest,
-  openSshEnvironment,
-  provisionHelper,
-  readHostIdentity,
-  readHostResources,
-} from '../hosts/ssh-host.mjs';
+import { SSH_ALIAS, browseDirectory, headroom, localHelperDigest, openSshEnvironment, provisionHelper, readHostIdentity, readHostResources } from '../hosts/ssh-host.mjs';
 import { openDaemonEnvironment } from '../hosts/daemon-environment.mjs';
 import {
-  HOST_NAME,
-  HOST_TAG,
-  detectArch,
-  hostView,
-  isReverseWs,
-  mergeDaemonTools,
-  normalizeTags,
+  HOST_IDENTITY_CHANGED, HOST_NAME, HOST_TAG, detectArch, hostView, isIdentityUnverified,
+  isReverseWs, mergeDaemonTools, nextPendingIdentityWorkspaces, normalizeTags, parseToolsJson, recordIdentityMismatchOnce,
 } from './host-view.mjs';
 
 export { HOST_NAME, HOST_TAG, isReverseWs };
@@ -71,7 +57,9 @@ export class HostProvider {
       }));
   }
 
-  select(principal, { tags = [] } = {}) { return this.list(principal, { tags }).filter(host => host.state === HostState.ready); }
+  select(principal, { tags = [] } = {}) {
+    return this.list(principal, { tags }).filter(host => host.state === HostState.ready && !isIdentityUnverified(host));
+  }
 
   async rank(principal, { tags = [], require_docker = false, requireDocker = false, timeoutMs = 15000, concurrency = 8 } = {}) {
     const needDocker = require_docker === true || requireDocker === true;
@@ -89,6 +77,8 @@ export class HostProvider {
     for (const host of hosts) {
       if (host.state !== HostState.ready) {
         result.excluded.push({ host_id: host.host_id, name: host.name, reason: 'not-ready', detail: host.state });
+      } else if (isIdentityUnverified(host)) {
+        result.excluded.push({ host_id: host.host_id, name: host.name, reason: 'identity-changed', detail: host.error_code });
       } else if (needDocker && !host.docker_ready) {
         result.excluded.push({ host_id: host.host_id, name: host.name, reason: 'docker-unavailable', detail: 'docker not ready' });
       } else {
@@ -192,6 +182,8 @@ export class HostProvider {
       this.store.transaction(() => {
         const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
         const mergedTools = mergeDaemonTools(freshTools, info.tools, info.docker?.rootless === true);
+        const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, freshTools, row.identity, liveId);
+        if (pendingWs) mergedTools.pending_identity_workspaces = pendingWs; else delete mergedTools.pending_identity_workspaces;
         this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
           docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(HostState.ready, changed ? 1 : 0, liveId, nextHost, arch ?? null,
@@ -211,9 +203,12 @@ export class HostProvider {
     const changed = row.identity !== null && row.identity !== facts.identity;
     const arch = detectArch(facts.platform);
     this.store.transaction(() => {
+      const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
+      const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, freshTools, row.identity, facts.identity);
+      const nextTools = pendingWs ? { ...facts.tools, pending_identity_workspaces: pendingWs } : facts.tools;
       this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,platform=?,arch=?,helper_version=?,helper_path=?,
         helper_sha256=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
-        .run(HostState.ready, changed ? 1 : 0, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(facts.tools), now(), host_id);
+        .run(HostState.ready, changed ? 1 : 0, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(nextTools), now(), host_id);
       this.store.audit(principal, 'host.refresh', host_id, changed ? 'identity-changed' : HostState.ready, { identity: facts.identity, arch });
     });
     if (changed) {
@@ -223,10 +218,16 @@ export class HostProvider {
     return this.get(principal, host_id);
   }
 
-  /**
-   * Register or update a host initialized via one-liner bootstrap script (`curl ... | bash`)
-   * with verified Go Host Daemon digest, arch, Docker capability, and machine identity.
-   */
+  /** Return summary of an existing non-removed host using `name`, or null (#173). */
+  describeExistingByName(principal, name) {
+    const host = this.store.db.prepare('SELECT host_id,name,state,identity,generation,error_code FROM hosts WHERE principal_id=? AND name=? AND state!=?')
+      .get(principal, name, HostState.removed);
+    if (!host) return null;
+    const workspace_count = this.store.db.prepare('SELECT COUNT(*) AS c FROM workspaces WHERE principal_id=? AND host_id=? AND state!=?')
+      .get(principal, host.host_id, EnvironmentState.removed)?.c ?? 0;
+    return { ...host, workspace_count };
+  }
+
   /** Capture pre-bootstrap host + profile binding snapshot for atomic re-bootstrap rollback (#4817453269, #4817540788). */
   captureBootstrapSnapshot(principal, name) {
     const host = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
@@ -275,21 +276,13 @@ export class HostProvider {
       ? (typeof rawLiveId === 'string' && /^[a-f0-9]{64}$/.test(rawLiveId))
       : (typeof rawLiveId === 'string' && rawLiveId.length > 0);
     if (!valid || rawLiveId !== row.identity) {
-      this.store.audit(principal, 'host.identity', row.host_id, 'mismatch', {
-        expected: row.identity.slice(0, 12), found: String(rawLiveId ?? '').slice(0, 12), ...(transport ? { transport } : {}),
-      });
       // A mismatch already marked on this host is the same episode: refuse again, but count it only once.
-      const { nextGen, repeated } = this.store.transaction(() => {
-        const current = this.store.db.prepare('SELECT error_code FROM hosts WHERE host_id=?').get(row.host_id);
-        const again = current?.error_code === 'host-identity-changed';
-        this.store.db.prepare('UPDATE hosts SET generation=generation+?,error_code=?,updated_at=? WHERE host_id=?')
-          .run(again ? 0 : 1, 'host-identity-changed', now(), row.host_id);
-        const gen = this.store.db.prepare('SELECT generation FROM hosts WHERE host_id=?').get(row.host_id)?.generation ?? ((row.generation ?? 1) + 1);
-        return { nextGen: gen, repeated: again };
+      const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
+        host_id: row.host_id, principal_id: principal, expected: row.identity, found: rawLiveId, transport, auditRepeated: true,
       });
-      if (repeated) await this.closeHost(row.host_id);
+      if (repeated || nextGen === null) await this.closeHost(row.host_id);
       else await this.finalizeIdentityChange(row.host_id, nextGen);
-      throw new StudioError('host-identity-changed', `the machine behind ${label} is not the one that was registered; refresh the host to accept it`);
+      throw new StudioError(HOST_IDENTITY_CHANGED, `the machine behind ${label} is not the one that was registered; refresh the host to accept it`);
     }
     this.#clearIdentityMismatchError(row.host_id);
   }
@@ -305,13 +298,8 @@ export class HostProvider {
     const normalized = normalizeTags(tags);
     const existing = this.store.db.prepare('SELECT * FROM hosts WHERE principal_id=? AND name=? AND state!=?')
       .get(principal, name, HostState.removed);
-    let prevTokenHash;
-    if (tokenHash === undefined && existing?.tools_json) {
-      try {
-        const parsed = JSON.parse(existing.tools_json);
-        if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'daemon_token_hash')) prevTokenHash = parsed.daemon_token_hash;
-      } catch { prevTokenHash = undefined; }
-    }
+    const prevParsed = existing?.tools_json ? parseToolsJson(existing.tools_json) : {};
+    const prevTokenHash = tokenHash === undefined && Object.hasOwn(prevParsed, 'daemon_token_hash') ? prevParsed.daemon_token_hash : undefined;
     const storedTools = {
       ...tools, reverse_ws: true, daemon_managed: true, docker_rootless: docker_rootless === true,
       ...(tokenHash !== undefined ? { daemon_token_hash: tokenHash } : prevTokenHash !== undefined ? { daemon_token_hash: prevTokenHash } : {}),
@@ -323,10 +311,12 @@ export class HostProvider {
         host_id = existing.host_id;
         changed = existing.identity !== null && existing.identity !== identity;
         nextGen = existing.generation + (changed ? 1 : 0);
+        const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, existing.tools_json, existing.identity, identity);
+        const nextTools = pendingWs ? { ...storedTools, pending_identity_workspaces: pendingWs } : storedTools;
         this.store.db.prepare(`UPDATE hosts SET alias=?,tags_json=?,state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,
           daemon_sha256=?,docker_ready=?,managed_config_dir=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
           .run(alias, JSON.stringify(normalized), HostState.ready, nextGen, identity, hostname ?? null, platform ?? null, arch ?? null,
-            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(storedTools), at, host_id);
+            daemon_sha256 ?? null, docker_ready ? 1 : 0, managed_config_dir, node_path, node_version, JSON.stringify(nextTools), at, host_id);
         this.store.audit(principal, 'host.bootstrap', host_id, changed ? 'identity-changed' : HostState.ready, { name, alias, transport: 'daemon', arch, docker_ready: Boolean(docker_ready) });
       } else {
         host_id = hostId || `host-${randomUUID()}`;
@@ -372,6 +362,7 @@ export class HostProvider {
   async browse(principal, host_id, { path, hidden = false } = {}) {
     const row = this.row(principal, host_id);
     requireThat(row.state === HostState.ready, 'host-not-ready');
+    requireThat(!isIdentityUnverified(row), HOST_IDENTITY_CHANGED, 'host identity changed; verify and refresh or re-bootstrap the host first');
     this.store.audit(principal, 'host.browse', host_id, 'listed', { path: path ?? '~' });
     const daemon = this.getDaemon(host_id);
     if (isReverseWs(row)) {

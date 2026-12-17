@@ -138,7 +138,7 @@ describe('Atomic bootstrap serialization, load sequencing & attach replay cursor
 
       // Also verify reverse order: C fails AFTER B already succeeded -> B stays intact!
       const pC = profiles.create(env.principal, { name: 'prof-c', content: { backends: {} } });
-      const tokC = bootstrap.issueToken(env.principal, { name: 'shared-box', profile_id: pC.profile_id });
+      const tokC = bootstrap.issueToken(env.principal, { name: 'shared-box', profile_id: pC.profile_id, replace_host: true });
       profiles.assign = async () => { throw new StudioError('profile-not-found', 'deleted mid-rebootstrap'); };
       await assert.rejects(
         () => bootstrap.completeCallback({ token: tokC.token, arch: ARCH, daemon_sha256: sha, identity: '3'.repeat(64) }, '10.0.0.3'),
@@ -152,7 +152,7 @@ describe('Atomic bootstrap serialization, load sequencing & attach replay cursor
       assert.equal(daemonHub.verifyToken(resB.host_id, resB.host_token), true);
 
       // Scenario 2: Re-bootstrap an existing ready host with a NEW identity while daemon-tokens.json write fails!
-      const tokRe = bootstrap.issueToken(env.principal, { name: 'shared-box', profile_id: pC.profile_id });
+      const tokRe = bootstrap.issueToken(env.principal, { name: 'shared-box', profile_id: pC.profile_id, replace_host: true });
       const genEvents = [];
       hosts.onEvent(ev => genEvents.push(ev));
       // Inject real token file write failure by making token directory unwritable!

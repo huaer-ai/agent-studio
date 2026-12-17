@@ -180,7 +180,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_host_bootstrap',
-    description: 'Generate a short-lived command with a single-use token to install and register the Linux Host Daemon. Use an HTTPS origin reachable from that host; only the owner can opt in to plaintext HTTP via the panel or CLI.',
+    description: 'Generate a short-lived command with a single-use token to install and register the Linux Host Daemon. Use an HTTPS origin reachable from that host; only the owner can opt in to plaintext HTTP via the panel or CLI. Pass replace_host: true explicitly to replace an existing non-removed host with the same name.',
     map(args) {
       // I5: the runtime may call execute() directly without validating the tool schema.
       requireThat(!Object.hasOwn(args, 'allow_insecure'), 'invalid-input', 'Use HTTPS. Plaintext HTTP requires the owner to opt in via the panel or CLI, not a tool argument.');
@@ -194,6 +194,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
         tags: { type: 'array', items: { type: 'string' } },
         profile_id: { type: 'string' },
         origin: { type: 'string' },
+        replace_host: { type: 'boolean', description: 'Set to true only when intentionally replacing an existing host with the same name.' },
       },
     },
     method: 'host.bootstrap_token',

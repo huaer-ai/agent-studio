@@ -6,6 +6,7 @@ import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
 import { normalizeContent } from '../profiles/schema.mjs';
+import { recordIdentityMismatchOnce } from '../providers/host-view.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 const BINARY_BY_ARCH = Object.freeze({
@@ -271,16 +272,15 @@ export class DaemonDeployer {
       if (row.identity) {
         const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
         if (!liveId || liveId !== row.identity) {
-          this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', {
-            expected: row.identity.slice(0, 12), found: String(liveId ?? '').slice(0, 12), transport: 'ssh-daemon',
+          // K4 (B3/#53/#172): HostState is owned by host-provider.mjs; record mismatch once per episode and notify suspension.
+          const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
+            host_id, principal_id: row.principal_id, expected: row.identity, found: liveId, transport: 'ssh-daemon', auditRepeated: true,
           });
-          const nextGen = (row.generation ?? 1) + 1;
-          // K4 (B3/#53): HostState is owned by host-provider.mjs; record generation & error_code='host-identity-changed' and notify suspension.
-          this.store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
-            .run(nextGen, 'host-identity-changed', now(), host_id);
           try { client.close(); } catch (closeErr) { void closeErr; }
-          try { await this.onIdentityMismatch(host_id, nextGen); }
-          catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
+          if (!repeated && nextGen !== null) {
+            try { await this.onIdentityMismatch(host_id, nextGen); }
+            catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
+          }
           throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${host_id}`);
         }
         client._verifiedIdentity = liveId;

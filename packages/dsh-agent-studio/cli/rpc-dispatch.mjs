@@ -78,8 +78,9 @@ export function createRpcDispatcher({
         return { ...withProfile(hosts.get(principal, registered.host_id)), ...(host_sync ? { host_sync } : {}) };
       }
       case 'host.bootstrap_token': {
-        fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure'], ['name']);
+        fields(input, ['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure', 'replace_host'], ['name']);
         requireThat(bootstrap !== undefined, 'bootstrap-unavailable', 'bootstrap service is not mounted');
+        if (input.replace_host !== undefined) requireThat(typeof input.replace_host === 'boolean', 'invalid-input', 'replace_host must be a boolean');
         try {
           return await bootstrap.issueToken(principal, {
             name: text(input.name, 'name', 63),
@@ -88,6 +89,7 @@ export function createRpcDispatcher({
             ...(input.profile_id !== undefined && input.profile_id !== null ? { profile_id: text(input.profile_id, 'profile_id') } : {}),
             ...(input.origin !== undefined && input.origin !== '' ? { origin: text(input.origin, 'origin', 512) } : {}),
             ...(input.allow_insecure === true ? { allow_insecure: true } : {}),
+            ...(input.replace_host === true ? { replace_host: true } : {}),
           });
         } catch (error) {
           if (error?.code !== 'insecure-origin') throw error;

@@ -124,7 +124,7 @@ describe('Crash-safe token staging, credential rotation fence & read-poll timeou
 
       // Case 1: Rotation ('one' -> 'two') completes while re-bootstrap is paused holding stale 'one'!
       armGate();
-      const tok1 = bootstrap.issueToken(env.principal, { name: 'rot-box', profile_id: prof.profile_id });
+      const tok1 = bootstrap.issueToken(env.principal, { name: 'rot-box', profile_id: prof.profile_id, replace_host: true });
       const re1 = bootstrap.completeCallback({ token: tok1.token, arch: ARCH, daemon_sha256: sha, identity: 'c'.repeat(64) }, '10.0.0.30');
       await gateReached;
       currentSecret = 'two';
@@ -136,7 +136,7 @@ describe('Crash-safe token staging, credential rotation fence & read-poll timeou
 
       // Case 2: Revocation ('two' -> undefined) completes while re-bootstrap is paused holding stale 'two'!
       armGate();
-      const tok2 = bootstrap.issueToken(env.principal, { name: 'rot-box', profile_id: prof.profile_id });
+      const tok2 = bootstrap.issueToken(env.principal, { name: 'rot-box', profile_id: prof.profile_id, replace_host: true });
       const re2 = bootstrap.completeCallback({ token: tok2.token, arch: ARCH, daemon_sha256: sha, identity: 'c'.repeat(64) }, '10.0.0.30');
       await gateReached;
       currentSecret = undefined;
