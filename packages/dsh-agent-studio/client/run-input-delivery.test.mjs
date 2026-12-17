@@ -167,3 +167,62 @@ test('#179 RunRow UI: keeps A notice & logs button before B receipt, after B acc
   assert.equal(ui.allById('run-input-delivery').length, 1);
   assert.match(ui.deliveryTexts()[0], /任务D/);
 });
+
+test('#193 state machine: retry preserves prevDelivery across mid-flight edit and non-uncertain reject_error', () => {
+  let s = { draft: { text: 'cmd-1' }, unconfirmed: [] };
+  s = transitionInputState(s, { type: 'send', op_id: 'op-1', text: 'cmd-1' });
+  s = transitionInputState(s, { type: 'uncertain', op_id: 'op-1', text: 'cmd-1', kind: 'unconfirmed' });
+
+  // Start retry of op-1: prevDelivery must be retained while retry is in flight.
+  s = transitionInputState(s, { type: 'send', op_id: 'op-1', text: 'cmd-1' });
+  assert.equal(s.draft.prevDelivery, 'unconfirmed');
+  assert.equal(s.draft.op_id, 'op-1');
+
+  // If retry fails with a definitive error (e.g. daemon-offline), restore op_id and delivery warning.
+  const afterFail = transitionInputState(s, { type: 'reject_error', op_id: 'op-1' });
+  assert.equal(afterFail.draft.op_id, 'op-1');
+  assert.equal(afterFail.draft.delivery, 'unconfirmed');
+
+  // If user edits text while retry is in flight, promote op-1 into unconfirmed[] instead of losing it.
+  const afterEdit = transitionInputState(s, { type: 'edit', text: 'cmd-2' });
+  assert.deepEqual(afterEdit.draft, { text: 'cmd-2' });
+  assert.deepEqual(afterEdit.unconfirmed, [{ op_id: 'op-1', preview: 'cmd-1', kind: 'unconfirmed' }]);
+});
+
+test('#193 RunRow UI: control-receipt-persist-failed -> unknown, internal -> unconfirmed, and offline retry preserves op_id', async () => {
+  let step = 0;
+  const ui = makeRunHarness(async (_method, payload) => {
+    if (payload.command !== 'input') return { ok: true };
+    step += 1;
+    if (step === 1) throw Object.assign(new Error('persist failed'), { code: 'control-receipt-persist-failed' });
+    if (step === 2) throw Object.assign(new Error('internal error'), { code: 'internal' });
+    if (step === 3) throw Object.assign(new Error('offline'), { code: 'daemon-offline' });
+    return { accepted: true };
+  });
+
+  // 1. control-receipt-persist-failed must enter 'unknown' (explicit Resend button, never dropped).
+  ui.byId('run-input-text').onChange('first');
+  await ui.byId('run-input-send').onClick();
+  assert.equal(ui.allById('run-input-resend').length, 1);
+  const firstOpId = ui.calls[0][1].op_id;
+  assert.equal(ui.byId('run-input-delivery')['data-op-id'], firstOpId);
+
+  // 2. Edit new draft -> first moves to unconfirmed; send second -> 'internal' enters 'unconfirmed' (Retry).
+  ui.byId('run-input-text').onChange('second');
+  await ui.byId('run-input-send').onClick();
+  const secondOpId = ui.calls[1][1].op_id;
+  assert.notEqual(secondOpId, firstOpId);
+  assert.equal(ui.allById('run-input-resend').length, 0);
+  assert.equal(ui.allById('run-input-send').length, 1);
+
+  // 3. Retry second -> fails with daemon-offline -> op_id and unconfirmed state MUST be restored!
+  await ui.byId('run-input-send').onClick();
+  assert.equal(ui.calls[2][1].op_id, secondOpId, 'retry must reuse original op_id');
+  const deliveries = ui.allById('run-input-delivery');
+  assert.ok(deliveries.some(d => d['data-op-id'] === secondOpId), 'offline retry must restore draft op_id');
+
+  // 4. Subsequent retry succeeds -> still reuses secondOpId, never duplicates!
+  await ui.byId('run-input-send').onClick();
+  assert.equal(ui.calls[3][1].op_id, secondOpId);
+  assert.equal(ui.byId('run-input-text').value, '');
+});

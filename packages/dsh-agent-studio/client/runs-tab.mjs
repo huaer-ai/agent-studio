@@ -53,25 +53,26 @@ export function transitionInputState(state, action) {
   const { draft, unconfirmed } = state;
   switch (action.type) {
     case 'edit': {
-      const nextUnconfirmed = draft.delivery && draft.op_id
-        ? pushUnconfirmed(unconfirmed, draft.op_id, draft.sentText ?? draft.text, draft.delivery)
-        : unconfirmed;
+      // #193: preserve unconfirmed evidence even if the user edits while a retry is in flight.
+      const priorKind = draft.delivery ?? draft.prevDelivery;
+      const nextUnconfirmed = priorKind && draft.op_id ? pushUnconfirmed(unconfirmed, draft.op_id, draft.sentText ?? draft.text, priorKind) : unconfirmed;
       return { draft: { text: action.text }, unconfirmed: nextUnconfirmed };
     }
-    case 'send':
-      return { draft: { text: action.text, sentText: action.text, op_id: action.op_id }, unconfirmed };
-    case 'resolve': {
-      const nextUnconfirmed = unconfirmed.filter(item => item.op_id !== action.op_id);
-      const nextDraft = draft.op_id === action.op_id ? { text: action.accepted ? '' : draft.text } : draft;
-      return { draft: nextDraft, unconfirmed: nextUnconfirmed };
+    case 'send': {
+      const prevDelivery = draft.op_id === action.op_id ? (draft.delivery ?? draft.prevDelivery) : undefined;
+      return { draft: { text: action.text, sentText: action.text, op_id: action.op_id, ...(prevDelivery ? { prevDelivery } : {}) }, unconfirmed };
     }
+    case 'resolve':
+      return { draft: draft.op_id === action.op_id ? { text: action.accepted ? '' : draft.text } : draft, unconfirmed: unconfirmed.filter(item => item.op_id !== action.op_id) };
     case 'reject_error':
-      return { draft: draft.op_id === action.op_id ? { text: draft.text } : draft, unconfirmed };
+      if (draft.op_id !== action.op_id) return state;
+      return draft.prevDelivery
+        ? { draft: { text: draft.text, sentText: draft.sentText ?? draft.text, op_id: draft.op_id, delivery: draft.prevDelivery }, unconfirmed }
+        : { draft: { text: draft.text }, unconfirmed };
     case 'uncertain':
-      if (draft.op_id === action.op_id) {
-        return { draft: { ...draft, sentText: action.text, delivery: action.kind }, unconfirmed };
-      }
-      return { draft, unconfirmed: pushUnconfirmed(unconfirmed, action.op_id, action.text, action.kind) };
+      return draft.op_id === action.op_id
+        ? { draft: { ...draft, sentText: action.text, delivery: action.kind, prevDelivery: undefined }, unconfirmed }
+        : { draft, unconfirmed: pushUnconfirmed(unconfirmed, action.op_id, action.text, action.kind) };
     case 'dismiss':
       return { draft, unconfirmed: unconfirmed.filter(item => item.op_id !== action.op_id) };
     default:
@@ -234,10 +235,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
     const sendingInput = useRef(false);
+    const actBusyRef = useRef(false);
     const lastAutoKey = useRef('');
     const openGenRef = useRef(0);
+    const fetchSeqRef = useRef(0);
+    const fetchCtrlRef = useRef(null);
     const aliveRef = useRef(true);
-    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; fetchCtrlRef.current?.abort(); }; }, []);
 
     const { draft, unconfirmed } = inputState;
     const active = entry.state === 'running';
@@ -245,8 +249,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const markUnconfirmed = (op_id, text, kind) => setInputState(current =>
       transitionInputState(current, { type: 'uncertain', op_id, text, kind }));
 
-    // #61: Per-run isolated action runner so parallel AgentRuns never block each other.
+    // #61/#193/#195: Per-run isolated action runner with sync re-entry lock & full uncertain-delivery coverage.
     const act = async (tag, payload, onReceipt) => {
+      if (actBusyRef.current) return;
+      actBusyRef.current = true;
       setActionError(null);
       setActionBusy(tag);
       let received = false;
@@ -257,42 +263,49 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         await onDone();
       } catch (failure) {
         if (!aliveRef.current) return;
+        const unknownCodes = ['control-result-unknown', 'control-receipt-persist-failed'];
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
-          ['control-result-unknown', 'network', 'timeout'].includes(failure.code));
+          [...unknownCodes, 'internal', 'network', 'timeout'].includes(failure.code));
         if (uncertain) {
-          markUnconfirmed(payload.op_id, payload.text, failure.code === 'control-result-unknown' ? 'unknown' : 'unconfirmed');
+          markUnconfirmed(payload.op_id, payload.text, unknownCodes.includes(failure.code) ? 'unknown' : 'unconfirmed');
         } else {
           if (tag === 'input' && payload.op_id) setInputState(current => transitionInputState(current, { type: 'reject_error', op_id: payload.op_id }));
           setActionError(failure);
         }
       } finally {
+        actBusyRef.current = false;
         if (aliveRef.current) setActionBusy(null);
       }
     };
 
-    // #61: Decoupled local log fetch — NEVER calls global run() or wipes global error banner.
+    // #61/#195: Decoupled local log fetch with single-request seq + AbortController fence.
     const fetchLogs = async (fromSeq, append, autoKey = null) => {
-      const gen = openGenRef.current;
+      fetchCtrlRef.current?.abort();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      fetchCtrlRef.current = ctrl;
+      const gen = openGenRef.current, seq = ++fetchSeqRef.current;
       setTailing(true);
       setLogError(null);
       try {
-        const res = await call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: fromSeq }, { timeoutMs });
-        if (!aliveRef.current || openGenRef.current !== gen) return;
+        const res = await call('agent.control', { run_id: entry.run_id, command: 'attach', last_seq: fromSeq }, { timeoutMs, signal: ctrl?.signal ?? null });
+        if (!aliveRef.current || openGenRef.current !== gen || fetchSeqRef.current !== seq) return;
         if (autoKey !== null) lastAutoKey.current = autoKey;
         setLogState(prev => mergeAttachLogState(prev, res, append));
       } catch (failure) {
-        if (aliveRef.current && openGenRef.current === gen) setLogError(failure);
+        if (aliveRef.current && openGenRef.current === gen && fetchSeqRef.current === seq) setLogError(failure);
       } finally {
-        if (aliveRef.current && openGenRef.current === gen) setTailing(false);
+        if (aliveRef.current && openGenRef.current === gen && fetchSeqRef.current === seq) {
+          if (fetchCtrlRef.current === ctrl) fetchCtrlRef.current = null;
+          setTailing(false);
+        }
       }
     };
 
     const toggleLogs = () => {
-      openGenRef.current += 1;
-      lastAutoKey.current = '';
+      fetchCtrlRef.current?.abort(); fetchCtrlRef.current = null;
+      fetchSeqRef.current += 1; openGenRef.current += 1; lastAutoKey.current = '';
       setLogError(null);
       if (logState !== null) { setLogState(null); setTailing(false); return; }
-      // Mount first so initial errors and the cursor-zero retry are visible.
       setLogState(mergeAttachLogState(null, null));
       return fetchLogs(0, false);
     };
