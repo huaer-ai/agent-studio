@@ -27,6 +27,17 @@ func lockWaitTimeout() time.Duration {
 	return defaultLockWaitTimeout
 }
 
+// lockKeyFromParentInfo computes the exact SHA-256 lock key shared with Node `fsops.host.mjs`:
+// sha256("<parent_dev>:<parent_ino>:<basename>"), without ever touching paths outside os.Root (#197).
+func lockKeyFromParentInfo(fi os.FileInfo, base string) (string, error) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return "", fsErr("FS_IO_ERROR", "cannot inspect lock directory metadata")
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", uint64(st.Dev), uint64(st.Ino), base)))
+	return hex.EncodeToString(sum[:]), nil
+}
+
 // targetLockKey computes the exact SHA-256 lock key shared with Node `fsops.host.mjs`:
 // sha256("<parent_dev>:<parent_ino>:<basename(canonicalPath)>").
 func targetLockKey(canonicalPath string) (string, error) {
@@ -34,12 +45,7 @@ func targetLockKey(canonicalPath string) (string, error) {
 	if err != nil {
 		return "", mapOS(err)
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
-		return "", fsErr("FS_IO_ERROR", "cannot inspect lock directory metadata")
-	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", uint64(st.Dev), uint64(st.Ino), filepath.Base(canonicalPath))))
-	return hex.EncodeToString(sum[:]), nil
+	return lockKeyFromParentInfo(fi, filepath.Base(canonicalPath))
 }
 
 // tryAcquireCrossProcessLock makes a single non-blocking attempt to bind the shared Linux

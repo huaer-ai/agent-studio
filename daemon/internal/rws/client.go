@@ -52,6 +52,8 @@ type Conn struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	writeMu      sync.Mutex
+	pipeMu       sync.Mutex
+	pipeClosers  []func()
 	closed       atomic.Bool
 }
 
@@ -66,6 +68,21 @@ func isLoopbackHost(hostPort string) bool {
 	}
 	addr, err := netip.ParseAddr(h)
 	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func dialTargetAddr(u *url.URL, secure bool) (string, error) {
+	hostname := u.Hostname()
+	if hostname == "" {
+		return "", fmt.Errorf("invalid ws url: missing host")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if secure {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(hostname, port), nil
 }
 
 // Dial performs an RFC 6455 HTTP 101 WebSocket upgrade with Bearer authentication.
@@ -83,13 +100,9 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	default:
 		return nil, fmt.Errorf("unsupported ws scheme %q", u.Scheme)
 	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		if secure {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
+	host, err := dialTargetAddr(u, secure)
+	if err != nil {
+		return nil, err
 	}
 	if !secure && !cfg.AllowInsecure && !isLoopbackHost(host) {
 		return nil, fmt.Errorf("insecure-transport-refused: plaintext %s:// to non-loopback %q requires wss:// or --allow-insecure", u.Scheme, u.Host)
@@ -119,23 +132,21 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 	}
 
 	var reqBuf strings.Builder
-	fmt.Fprintf(&reqBuf, "GET %s HTTP/1.1\r\n", path)
-	fmt.Fprintf(&reqBuf, "Host: %s\r\n", u.Host)
-	reqBuf.WriteString("Upgrade: websocket\r\n")
-	reqBuf.WriteString("Connection: Upgrade\r\n")
-	fmt.Fprintf(&reqBuf, "Sec-WebSocket-Key: %s\r\n", secKey)
-	reqBuf.WriteString("Sec-WebSocket-Version: 13\r\n")
-	if cfg.Token != "" {
-		fmt.Fprintf(&reqBuf, "Authorization: Bearer %s\r\n", cfg.Token)
-	}
-	if cfg.HostID != "" {
-		fmt.Fprintf(&reqBuf, "X-Agent-Studio-Host-Id: %s\r\n", cfg.HostID)
-	}
-	if cfg.Arch != "" {
-		fmt.Fprintf(&reqBuf, "X-Agent-Studio-Arch: %s\r\n", cfg.Arch)
-	}
-	if cfg.DaemonSHA != "" {
-		fmt.Fprintf(&reqBuf, "X-Agent-Studio-Daemon-Sha: %s\r\n", cfg.DaemonSHA)
+	fmt.Fprintf(&reqBuf, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n", path, u.Host, secKey)
+	for _, hdr := range [][2]string{
+		{"Authorization", func() string {
+			if cfg.Token != "" {
+				return "Bearer " + cfg.Token
+			}
+			return ""
+		}()},
+		{"X-Agent-Studio-Host-Id", cfg.HostID},
+		{"X-Agent-Studio-Arch", cfg.Arch},
+		{"X-Agent-Studio-Daemon-Sha", cfg.DaemonSHA},
+	} {
+		if hdr[1] != "" {
+			fmt.Fprintf(&reqBuf, "%s: %s\r\n", hdr[0], hdr[1])
+		}
 	}
 	reqBuf.WriteString("\r\n")
 
@@ -220,10 +231,12 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	}
 	_ = c.raw.SetWriteDeadline(time.Now().Add(wt))
 	if _, err := c.raw.Write(header); err != nil {
+		_ = c.Close()
 		return err
 	}
 	if n > 0 {
 		if _, err := c.raw.Write(masked); err != nil {
+			_ = c.Close()
 			return err
 		}
 	}
@@ -310,15 +323,44 @@ func (c *Conn) Close() error {
 	if c.closed.Swap(true) {
 		return nil
 	}
-	return c.raw.Close()
+	err := c.raw.Close()
+	c.pipeMu.Lock()
+	closers := c.pipeClosers
+	c.pipeClosers = nil
+	c.pipeMu.Unlock()
+	for _, fn := range closers {
+		fn()
+	}
+	return err
 }
 
 // NewNDJSONStreams adapts a WebSocket Conn to line-delimited io.Reader and io.Writer
 // so rpc.Server.ServeConn can serve directly over Reverse WebSocket with zero code duplication.
 func (c *Conn) NewNDJSONStreams() (io.Reader, io.Writer) {
+	return c.newNDJSONStreams(nil)
+}
+
+func (c *Conn) newNDJSONStreams(onDisconnect func()) (io.Reader, io.Writer) {
 	pr, pw := io.Pipe()
+	c.pipeMu.Lock()
+	if c.closed.Load() {
+		c.pipeMu.Unlock()
+		_ = pr.Close()
+		_ = pw.Close()
+		if onDisconnect != nil {
+			onDisconnect()
+		}
+		return pr, &wsLineWriter{conn: c}
+	}
+	c.pipeClosers = append(c.pipeClosers, func() { _ = pr.Close() })
+	c.pipeMu.Unlock()
 	go func() {
-		defer func() { _ = pw.Close() }()
+		defer func() {
+			if onDisconnect != nil {
+				onDisconnect()
+			}
+			_ = pw.Close()
+		}()
 		for {
 			msg, err := c.ReadText()
 			if err != nil {
@@ -351,82 +393,4 @@ func (w *wsLineWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-// ConnectLoop keeps a persistent outbound Reverse WebSocket session alive with exponential backoff,
-// ping keepalive, and Pong read-deadline detection against silent NAT/firewall blackholes.
-func ConnectLoop(ctx context.Context, cfg Config, serve func(context.Context, io.Reader, io.Writer) error) {
-	minB := cfg.MinBackoff
-	if minB <= 0 {
-		minB = time.Second
-	}
-	maxB := cfg.MaxBackoff
-	if maxB <= 0 {
-		maxB = 30 * time.Second
-	}
-	pingPeriod := cfg.PingPeriod
-	if pingPeriod <= 0 {
-		pingPeriod = 15 * time.Second
-	}
-	if cfg.ReadTimeout <= 0 {
-		cfg.ReadTimeout = pingPeriod * 3
-	}
-	backoff := minB
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		conn, err := Dial(ctx, cfg)
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-				backoff *= 2
-				if backoff > maxB {
-					backoff = maxB
-				}
-				continue
-			}
-		}
-		connectedAt := time.Now()
-		connCtx, cancel := context.WithCancel(ctx)
-		go func() {
-			ticker := time.NewTicker(pingPeriod)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-connCtx.Done():
-					return
-				case <-ticker.C:
-					if err := conn.WritePing([]byte("ping")); err != nil {
-						_ = conn.Close()
-						return
-					}
-				}
-			}
-		}()
-		go func() {
-			<-connCtx.Done()
-			_ = conn.Close()
-		}()
-		r, w := conn.NewNDJSONStreams()
-		_ = serve(connCtx, r, w)
-		cancel()
-		_ = conn.Close()
-		if time.Since(connectedAt) >= 10*time.Second {
-			backoff = minB
-		} else {
-			backoff *= 2
-			if backoff > maxB {
-				backoff = maxB
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-	}
 }

@@ -45,9 +45,9 @@ func main() {
 	}
 
 	var (
-		stateDir    string
-		listenUDS   string
-		connectURL  string
+		stateDir      string
+		listenUDS     string
+		connectURL    string
 		hostID        string
 		tokenFile     string
 		allowInsecure bool
@@ -93,9 +93,17 @@ func main() {
 	}()
 
 	sb := sandbox.NewManager(managedDir, egressDir, stateDir, nil)
-	// A custom --token-file may live outside the state dir; sandbox roots must never expose it.
-	if abs, err := filepath.Abs(tokenFile); err == nil && strings.TrimSpace(tokenFile) != "" {
-		sb.WithProtectedPaths(abs)
+	// Custom --token-file or --listen-uds may live outside stateDir; sandbox roots must never expose them (#198).
+	var protected []string
+	for _, raw := range []string{tokenFile, listenUDS} {
+		if strings.TrimSpace(raw) != "" {
+			if abs, err := filepath.Abs(raw); err == nil {
+				protected = append(protected, abs)
+			}
+		}
+	}
+	if len(protected) > 0 {
+		sb.WithProtectedPaths(protected...)
 	}
 	srv := &rpc.Server{
 		Gateway:    gw,

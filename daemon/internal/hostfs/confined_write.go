@@ -10,10 +10,6 @@ import (
 	"time"
 )
 
-func lockConfinedTarget(w *workspaceDir, rel string) (func(), error) {
-	return lockPath(filepath.Join(w.canonical, rel))
-}
-
 func WriteTextConfined(root string, target Target, content string, expected *WriteIntent) (WriteResult, error) {
 	if int64(len(content)) > MaxTextBytes {
 		return WriteResult{}, fsErr("FS_TOO_LARGE", "content exceeds text RPC limit")
@@ -112,6 +108,9 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 	}
 	unlock, err := lockConfinedTarget(w, rel)
 	if err != nil {
+		if hasExpected && isConfinedNotExist(err) {
+			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
+		}
 		return nil, err
 	}
 	defer unlock()
@@ -252,8 +251,8 @@ func MoveFileConfined(root string, src, dst Target, expectedSrcVersion string, e
 		return MoveResult{}, err
 	}
 	if dstParent := filepath.Dir(dstRel); dstParent != "." && dstParent != "" {
-		if fi, pErr := w.Stat(dstParent); pErr != nil {
-			if errors.Is(pErr, os.ErrNotExist) {
+		if _, fi, pErr := w.stat(dstParent); pErr != nil {
+			if isConfinedNotExist(pErr) {
 				return moveFileCreateDstDirConfined(w, srcRel, dstRel, expectedSrcVersion, expectedDst)
 			}
 			return MoveResult{}, mapConfinedErr(pErr)
@@ -289,23 +288,32 @@ func RenameConfined(root, from, to string, noClobber bool) error {
 	if fromRel == "." || toRel == "." {
 		return fsErr("FS_PERMISSION_DENIED", "cannot rename workspace root")
 	}
-	if noClobber {
-		if _, lerr := w.Lstat(toRel); lerr == nil {
-			return fsErr("FS_ALREADY_EXISTS", "destination already exists")
-		} else if !errors.Is(lerr, os.ErrNotExist) {
-			return mapConfinedErr(lerr)
-		}
+	oldParentRel, _, err := w.stat(filepath.Dir(fromRel))
+	if err != nil {
+		return mapConfinedErr(err)
 	}
-	oldParentFD, err := w.OpenFile(filepath.Dir(fromRel), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	newParentRel, _, err := w.stat(filepath.Dir(toRel))
+	if err != nil {
+		return mapConfinedErr(err)
+	}
+	oldParentFD, err := w.OpenFile(oldParentRel, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return mapConfinedErr(err)
 	}
 	defer func() { _ = oldParentFD.Close() }()
-	newParentFD, err := w.OpenFile(filepath.Dir(toRel), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	newParentFD, err := w.OpenFile(newParentRel, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return mapConfinedErr(err)
 	}
 	defer func() { _ = newParentFD.Close() }()
+	if noClobber {
+		// #197: atomic kernel RENAME_NOREPLACE eliminates Lstat -> Renameat TOCTOU race.
+		err := renameatNoReplace(int(oldParentFD.Fd()), filepath.Base(fromRel), int(newParentFD.Fd()), filepath.Base(toRel))
+		if errors.Is(err, syscall.EEXIST) {
+			return fsErr("FS_ALREADY_EXISTS", "destination already exists")
+		}
+		return mapConfinedErr(err)
+	}
 	return mapConfinedErr(syscall.Renameat(int(oldParentFD.Fd()), filepath.Base(fromRel), int(newParentFD.Fd()), filepath.Base(toRel)))
 }
 

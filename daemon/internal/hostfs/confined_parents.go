@@ -6,9 +6,123 @@ import (
 	"path/filepath"
 )
 
+func isConfinedNotExist(err error) bool {
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var fe *FSError
+	return errors.As(err, &fe) && fe.Code == "FS_NOT_FOUND"
+}
+
+// confinedLockKey computes the cross-process lock key strictly inside the pinned os.Root
+// without ever calling filepath.EvalSymlinks or os.Stat outside the workspace (#197).
+func confinedLockKey(w *workspaceDir, rel string) (string, error) {
+	resolvedRel, _, statErr := w.stat(rel)
+	if statErr != nil {
+		if !isConfinedNotExist(statErr) {
+			return "", mapConfinedErr(statErr)
+		}
+		parentRel := filepath.Dir(rel)
+		resolvedParent, parentFI, pErr := w.stat(parentRel)
+		if pErr != nil {
+			return "", mapConfinedErr(pErr)
+		}
+		if !parentFI.IsDir() {
+			return "", fsErr("FS_IO_ERROR", "parent path is not a directory")
+		}
+		_ = resolvedParent
+		return lockKeyFromParentInfo(parentFI, filepath.Base(rel))
+	}
+	if resolvedRel == "." || resolvedRel == "" {
+		_, rootFI, rErr := w.stat(".")
+		if rErr != nil {
+			return "", mapConfinedErr(rErr)
+		}
+		return lockKeyFromParentInfo(rootFI, ".")
+	}
+	parentRel := filepath.Dir(resolvedRel)
+	_, parentFI, pErr := w.stat(parentRel)
+	if pErr != nil {
+		return "", mapConfinedErr(pErr)
+	}
+	if !parentFI.IsDir() {
+		return "", fsErr("FS_IO_ERROR", "parent path is not a directory")
+	}
+	return lockKeyFromParentInfo(parentFI, filepath.Base(resolvedRel))
+}
+
+func lockConfinedTarget(w *workspaceDir, rel string) (func(), error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		key, err := confinedLockKey(w, rel)
+		if err != nil {
+			return nil, err
+		}
+		unlock, err := acquirePathKey(key)
+		if err != nil {
+			return nil, err
+		}
+		curKey, curErr := confinedLockKey(w, rel)
+		if curErr == nil && curKey == key {
+			return unlock, nil
+		}
+		unlock()
+		if curErr != nil {
+			return nil, curErr
+		}
+	}
+	return nil, fsErr("FS_CONFLICT", "the target path changed while waiting to write")
+}
+
+func lockTwoConfinedTargets(w *workspaceDir, aRel, bRel string) (func(), error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		ka, err := confinedLockKey(w, aRel)
+		if err != nil {
+			return nil, err
+		}
+		kb, err := confinedLockKey(w, bRel)
+		if err != nil {
+			return nil, err
+		}
+		var unlock func()
+		if ka == kb {
+			unlock, err = acquirePathKey(ka)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			first, second := ka, kb
+			if kb < ka {
+				first, second = kb, ka
+			}
+			u1, err := acquirePathKey(first)
+			if err != nil {
+				return nil, err
+			}
+			u2, err := acquirePathKey(second)
+			if err != nil {
+				u1()
+				return nil, err
+			}
+			unlock = func() { u2(); u1() }
+		}
+		ka2, errA := confinedLockKey(w, aRel)
+		kb2, errB := confinedLockKey(w, bRel)
+		if errA == nil && errB == nil && ka2 == ka && kb2 == kb {
+			return unlock, nil
+		}
+		unlock()
+		if errA != nil {
+			return nil, errA
+		}
+		if errB != nil {
+			return nil, errB
+		}
+	}
+	return nil, fsErr("FS_CONFLICT", "the target path changed while waiting to move")
+}
+
 // ensureConfinedParentForWrite creates missing parent directories inside the confined os.Root
-// BEFORE targetLockKey stats the parent directory (#176), matching bare-host and WorkspaceWrite
-// semantics without ever creating directories when CAS preconditions require an existing file.
+// BEFORE locking (#176, #197), using w.stat so valid internal absolute directory symlinks work.
 func ensureConfinedParentForWrite(w *workspaceDir, rel string, createParents bool, missingErr error) error {
 	if rel == "." || rel == "" {
 		return nil
@@ -17,14 +131,14 @@ func ensureConfinedParentForWrite(w *workspaceDir, rel string, createParents boo
 	if parent == "." || parent == "" {
 		return nil
 	}
-	fi, err := w.Stat(parent)
+	_, fi, err := w.stat(parent)
 	if err == nil {
 		if !fi.IsDir() {
 			return fsErr("FS_IO_ERROR", "parent path is not a directory")
 		}
 		return nil
 	}
-	if errors.Is(err, os.ErrNotExist) {
+	if isConfinedNotExist(err) {
 		if !createParents {
 			return missingErr
 		}
@@ -34,21 +148,22 @@ func ensureConfinedParentForWrite(w *workspaceDir, rel string, createParents boo
 }
 
 // moveFileCreateDstDirConfined handles MoveFileConfined when the destination parent directory
-// does not yet exist (#176), mirroring bare-host moveFileCreateDstDir (#20, #21):
-//  1. Locks source and validates source existence, expectedSrcVersion, readability, and
-//     expectedDst != replaceIfVersion BEFORE creating any destination directory.
-//  2. Creates missing destination parent directories safely inside os.Root while holding the source lock.
-//  3. Acquires the destination lock without deadlock (ordered or non-blocking TryLock, falling back
-//     to canonical two-path locking on contention).
+// does not yet exist (#176, #197), using confined os.Root lock keys with post-lock re-verification.
 func moveFileCreateDstDirConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
-	srcPath := filepath.Join(w.canonical, srcRel)
-	srcKey, err := targetLockKey(canonicalLockKey(srcPath))
+	srcKey, err := confinedLockKey(w, srcRel)
 	if err != nil {
 		return MoveResult{}, err
 	}
 	unlockSrc, err := acquirePathKey(srcKey)
 	if err != nil {
 		return MoveResult{}, err
+	}
+	if curSrcKey, kErr := confinedLockKey(w, srcRel); kErr != nil || curSrcKey != srcKey {
+		unlockSrc()
+		if kErr != nil {
+			return MoveResult{}, kErr
+		}
+		return MoveResult{}, fsErr("FS_CONFLICT", "the source path changed while waiting to move")
 	}
 	sResRel, sfi, err := w.stat(srcRel)
 	if err != nil {
@@ -72,8 +187,7 @@ func moveFileCreateDstDirConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVe
 		unlockSrc()
 		return MoveResult{}, mkErr
 	}
-	dstPath := filepath.Join(w.canonical, dstRel)
-	dstKey, err := targetLockKey(canonicalLockKey(dstPath))
+	dstKey, err := confinedLockKey(w, dstRel)
 	if err != nil {
 		unlockSrc()
 		return MoveResult{}, err
@@ -104,13 +218,21 @@ func moveFileCreateDstDirConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVe
 		unlockSrc()
 		return moveFileLockedTwoConfined(w, srcRel, dstRel, expectedSrcVersion, expectedDst)
 	}
+	if curDstKey, kErr := confinedLockKey(w, dstRel); kErr != nil || curDstKey != dstKey {
+		unlockDst()
+		unlockSrc()
+		if kErr != nil {
+			return MoveResult{}, kErr
+		}
+		return moveFileLockedTwoConfined(w, srcRel, dstRel, expectedSrcVersion, expectedDst)
+	}
 	defer unlockSrc()
 	defer unlockDst()
 	return finishConfinedMove(w, srcRel, dstRel, s, sResRel, sfi, expectedDst)
 }
 
 func moveFileLockedTwoConfined(w *workspaceDir, srcRel, dstRel, expectedSrcVersion string, expectedDst *WriteIntent) (MoveResult, error) {
-	unlock, err := lockTwoPaths(filepath.Join(w.canonical, srcRel), filepath.Join(w.canonical, dstRel))
+	unlock, err := lockTwoConfinedTargets(w, srcRel, dstRel)
 	if err != nil {
 		return MoveResult{}, err
 	}
