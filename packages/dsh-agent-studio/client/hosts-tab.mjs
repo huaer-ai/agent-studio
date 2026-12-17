@@ -14,6 +14,7 @@ export const hostAvailability = host => {
 const NAME_RULE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const ALIAS_RULE = /^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$/;
 const BOOTSTRAP_FIELDS = new Set(['name', 'alias', 'tags', 'profile_id', 'origin', 'allow_insecure', 'replace_host']);
+let nextDraftSeq = 0;
 
 function inspectOrigin(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -39,7 +40,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       claude: '', codex: '', agy: '', opencode: '',
       origin: globalThis.location?.origin ?? '', profile_id: '', allow_insecure: false, replace_host: false,
     };
-    const initialDraft = { mode: 'bash', form: empty, boot: null, bootStale: false, copyStatus: 'idle' };
+    const initialDraft = { seq: 0, mode: 'bash', form: empty, boot: null, bootStale: false, copyStatus: 'idle' };
     const normalizeDraft = raw => ({
       ...initialDraft,
       ...(raw ?? {}),
@@ -52,26 +53,34 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       else setLocalState(prev => updater(normalizeDraft(prev)));
     };
     const { mode, form, boot, bootStale, copyStatus } = cur;
-    const bootGen = useRef(0);
+    const aliveRef = useRef(true);
+    const localSeqRef = useRef(cur.seq);
+    localSeqRef.current = cur.seq;
+    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+
+    const name = form.name.trim(), alias = form.alias.trim();
+    const nameBad = name !== '' && !NAME_RULE.test(name), aliasBad = alias !== '' && !ALIAS_RULE.test(alias);
+    const pending = busy === 'register' || busy === 'bootstrap';
 
     const set = key => value => {
       const invalidatesBoot = BOOTSTRAP_FIELDS.has(key);
-      if (invalidatesBoot) bootGen.current += 1;
+      const nextSeq = invalidatesBoot ? ++nextDraftSeq : null;
+      if (nextSeq !== null) localSeqRef.current = nextSeq;
       updateDraft(prev => ({
         ...prev,
+        ...(nextSeq !== null ? { seq: nextSeq } : {}),
         // Plaintext consent is scoped to the address shown; replace consent is scoped to the host name shown (#91, #173).
         form: { ...prev.form, [key]: value, ...(key === 'origin' ? { allow_insecure: false } : {}), ...(key === 'name' ? { replace_host: false } : {}) },
         ...(invalidatesBoot ? { boot: null, bootStale: Boolean(prev.boot) || prev.bootStale, copyStatus: 'idle' } : {}),
       }));
     };
     const switchMode = nextMode => {
-      bootGen.current += 1;
-      updateDraft(prev => ({ ...prev, mode: nextMode, boot: null, bootStale: false, copyStatus: 'idle' }));
+      if (pending) return;
+      const gen = ++nextDraftSeq;
+      localSeqRef.current = gen;
+      updateDraft(prev => ({ ...prev, seq: gen, mode: nextMode, boot: null, bootStale: false, copyStatus: 'idle' }));
     };
 
-    const name = form.name.trim(), alias = form.alias.trim();
-    const nameBad = name !== '' && !NAME_RULE.test(name), aliasBad = alias !== '' && !ALIAS_RULE.test(alias);
-    const pending = busy === 'register' || busy === 'bootstrap';
     const originInfo = mode === 'bash' ? inspectOrigin(form.origin) : { loopback: false, insecureNonLoopback: false };
     const allowPlaintext = originInfo.insecureNonLoopback && form.allow_insecure === true;
     const existingHost = mode === 'bash' && name ? hosts.find(host => host.name === name) : undefined;
@@ -85,7 +94,9 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const submit = () => {
       if (mode === 'bash') {
         if (!readyBash) return;
-        const gen = ++bootGen.current;
+        const gen = ++nextDraftSeq;
+        localSeqRef.current = gen;
+        updateDraft(prev => ({ ...prev, seq: gen }));
         run('bootstrap', async () => {
           const res = await call('host.bootstrap_token', {
             name,
@@ -96,13 +107,18 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             ...(allowPlaintext ? { allow_insecure: true } : {}),
             ...(allowReplace ? { replace_host: true } : {}),
           });
-          if (bootGen.current !== gen) return;
           const registration = { name, previousId: existingHost?.host_id, replaceHost: allowReplace };
-          updateDraft(prev => ({ ...prev, registration, boot: res, bootStale: false, copyStatus: 'idle' }));
+          // #195: fence against draft-level seq & mode so stale slow bootstrap replies never clobber edits/SSH mode across tab switches.
+          updateDraft(prev => (prev.seq !== gen || prev.mode !== 'bash')
+            ? prev
+            : { ...prev, registration, boot: res, bootStale: false, copyStatus: 'idle' });
         });
         return;
       }
       if (!readySsh) return;
+      const gen = ++nextDraftSeq;
+      localSeqRef.current = gen;
+      updateDraft(prev => ({ ...prev, seq: gen }));
       run('register', async () => {
         const executables = {
           ...(form.claude.trim() ? { claude: form.claude.trim() } : {}),
@@ -118,9 +134,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
           ...(Object.keys(executables).length > 0 ? { executables } : {}),
         });
         if (registered?.host_sync) onRegisterSync?.(registered.host_sync);
-        updateDraft(() => initialDraft);
+        let matched = true;
+        updateDraft(prev => {
+          if (prev.seq !== gen || prev.mode !== 'ssh') { matched = false; return prev; }
+          return { ...initialDraft, seq: ++nextDraftSeq, adding: false };
+        });
         await onDone();
-        onClose();
+        if (matched && aliveRef.current && localSeqRef.current === gen) onClose();
       });
     };
 
@@ -130,20 +150,21 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     useEffect(() => {
       if (!Number.isFinite(deadline) || expired) return;
       const timer = setTimeout(() => markExpired(deadline), Math.max(0, deadline - Date.now()));
+      timer?.unref?.();
       return () => clearTimeout(timer);
     }, [deadline, expired]);
 
     const copyCmd = async () => {
       // Background tabs can delay the expiry timer. Recheck at the point of use.
       if (!boot?.command || expired || !(deadline > Date.now())) return;
-      const gen = bootGen.current;
+      const gen = cur.seq;
       const clipboard = globalThis.navigator?.clipboard;
-      if (typeof clipboard?.writeText !== 'function') { updateDraft(prev => ({ ...prev, copyStatus: 'manual' })); return; }
+      if (typeof clipboard?.writeText !== 'function') { updateDraft(prev => (prev.seq === gen && prev.mode === 'bash' ? { ...prev, copyStatus: 'manual' } : prev)); return; }
       try {
         await clipboard.writeText(boot.command);
-        if (bootGen.current === gen) updateDraft(prev => ({ ...prev, copyStatus: 'copied' }));
+        updateDraft(prev => (prev.seq === gen && prev.mode === 'bash' ? { ...prev, copyStatus: 'copied' } : prev));
       } catch {
-        if (bootGen.current === gen) updateDraft(prev => ({ ...prev, copyStatus: 'manual' }));
+        updateDraft(prev => (prev.seq === gen && prev.mode === 'bash' ? { ...prev, copyStatus: 'manual' } : prev));
       }
     };
 
@@ -161,8 +182,8 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     return h('form', { className: 'as-card', 'data-testid': 'register-host', noValidate: true, onSubmit: event => { event.preventDefault(); submit(); } },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, t.registerHost),
-        h(Button, { label: t.modeBash, small: true, pressed: mode === 'bash', onClick: () => switchMode('bash'), testId: 'register-mode-bash' }),
-        h(Button, { label: t.modeSsh, small: true, pressed: mode === 'ssh', onClick: () => switchMode('ssh'), testId: 'register-mode-ssh' }),
+        h(Button, { label: t.modeBash, small: true, disabled: pending, pressed: mode === 'bash', onClick: () => switchMode('bash'), testId: 'register-mode-bash' }),
+        h(Button, { label: t.modeSsh, small: true, disabled: pending, pressed: mode === 'ssh', onClick: () => switchMode('ssh'), testId: 'register-mode-ssh' }),
         h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'register-host-close' })),
       h('div', { className: 'as-muted' }, mode === 'bash' ? t.bootstrapHint : t.registerHint),
       h('fieldset', { disabled: pending, style: { border: 0, padding: 0, margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '10px' } },
@@ -194,7 +215,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             h(Field, { label: t.opencodePath ?? 'OpenCode path (optional)' }, h(TextInput, { value: form.opencode, onChange: set('opencode'), testId: 'host-opencode', placeholder: '/usr/local/bin/opencode' })))) : null),
       missing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'register-host-required' }, missing) : null,
       mode === 'bash' && bootStale && !boot && t.bootstrapChanged ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'bootstrap-stale-hint' }, t.bootstrapChanged) : null,
-      boot ? h('div', { className: 'as-note', 'data-tone': expired ? 'warn' : 'ok', 'data-testid': 'bootstrap-command-box' },
+      mode === 'bash' && boot ? h('div', { className: 'as-note', 'data-tone': expired ? 'warn' : 'ok', 'data-testid': 'bootstrap-command-box' },
         expired ? h('div', { role: 'status', 'data-testid': 'bootstrap-expired' }, t.bootstrapExpired)
           : h('code', { className: 'as-mono', style: { display: 'block', maxHeight: '8em', overflowY: 'auto', wordBreak: 'break-all', userSelect: 'all' }, 'data-testid': 'bootstrap-command' }, boot.command),
         !expired ? h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.bootstrapExpires(`${new Date(deadline).toLocaleString()} ${t.bootstrapLocal}`), ' ', t.bootstrapVerify) : null,
@@ -264,7 +285,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             ...(editing ? [
               h('div', { key: 'edit', className: 'as-actions', style: { flex: '1 1 260px' } },
                 h(TextInput, { value: tags, onChange: setTags, testId: 'tags-input', ariaLabel: t.tags, placeholder: 'linux, gpu', autoFocus: true }),
-                h(Button, { label: t.saveTags, variant: 'primary', small: true, testId: 'tags-save', onClick: () => run(key('tags'), async () => { await call('host.tags', { host_id: host.host_id, tags: parseTags(tags) }); setEditing(false); await onDone(); }) }),
+                h(Button, { label: t.saveTags, variant: 'primary', small: true, disabled: busy !== null, testId: 'tags-save', onClick: () => run(key('tags'), async () => { await call('host.tags', { host_id: host.host_id, tags: parseTags(tags) }); setEditing(false); await onDone(); }) }),
                 h(Button, { label: t.cancel, small: true, onClick: () => { setTags(host.tags.join(', ')); setEditing(false); } })),
             ] : [
               ...host.tags.map(tag => h('span', { key: tag, className: 'as-chip', 'data-testid': 'tag' }, tag)),

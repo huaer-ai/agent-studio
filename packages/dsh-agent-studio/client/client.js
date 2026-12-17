@@ -184,6 +184,7 @@ function Panel({useWorkspaces}={}) {
   const inFlight=useRef(0);
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
+  const activeOps=useRef(new Set());
   const tabRefs=useRef({});
   const tabId=React.useId?.()??PANEL_ID;
 
@@ -218,22 +219,19 @@ function Panel({useWorkspaces}={}) {
       if(alive.current&&seq>appliedSeq.current) {
         appliedSeq.current=seq;
         setData(prev=>{
-          const nextEgress={},staleEgress={};
-          for(const item of egressOutcomes) {
-            if(item.ok) nextEgress[item.id]=item.value;
-            else {
-              if(Object.hasOwn(prev.egress??{},item.id)) nextEgress[item.id]=prev.egress[item.id];
-              staleEgress[item.id]=item.error?.message??item.error?.code??`error`;
+          const merge=(outcomes,prevMap)=>{
+            const next={},stale={};
+            for(const item of outcomes) {
+              if(item.ok) next[item.id]=item.value;
+              else {
+                if(Object.hasOwn(prevMap??{},item.id)) next[item.id]=prevMap[item.id];
+                stale[item.id]=item.error?.message??item.error?.code??`error`;
+              }
             }
-          }
-          const nextChecks={},staleChecks={};
-          for(const item of checkOutcomes) {
-            if(item.ok) nextChecks[item.id]=item.value;
-            else {
-              if(Object.hasOwn(prev.checks??{},item.id)) nextChecks[item.id]=prev.checks[item.id];
-              staleChecks[item.id]=item.error?.message??item.error?.code??`error`;
-            }
-          }
+            return [next,stale];
+          };
+          const [nextEgress,staleEgress]=merge(egressOutcomes,prev.egress);
+          const [nextChecks,staleChecks]=merge(checkOutcomes,prev.checks);
           return {
             hosts,workspaces,profiles,
             runs:runsOutcome.ok?(runsOutcome.value?.runs??[]):prev.runs,
@@ -268,14 +266,11 @@ function Panel({useWorkspaces}={}) {
   const go=(name,next)=>{setIntent(next??null);setTab(name);remembered.set(name);};
   const consumeIntent=useCallback(()=>setIntent(null),[]);
   const run=useCallback(async(name,action)=>{
-    setError(null);setBusy(name);
-    try {await action();}
-    catch(failure) {
-      if(alive.current) setError(failure);
-      await load();
-      if(alive.current) setError(failure);
-    }
-    finally {if(alive.current) setBusy(null);}
+    if(activeOps.current.has(name)) return;
+    activeOps.current.add(name); setError(null); setBusy(name);
+    try { await action(); }
+    catch(failure) { if(alive.current) setError(failure); await load(); if(alive.current) setError(failure); }
+    finally { activeOps.current.delete(name); if(alive.current) setBusy([...activeOps.current].at(-1)??null); }
   },[load]);
 
   // #47: Direct verified workspace entry by host:path card; fails in place on 503/unavailable without falling back to another workspace.
@@ -445,10 +440,12 @@ function apply(ctx) {
   ctx.inject?.([`remote`],scope=>{
     const name=`conversation.session.panel.environment.row`;
     const host={getSnapshot:()=>scope.remote.$host,subscribe:fn=>scope.on(`connection/reset`,fn)};
-    const Folder=React.lazy(async()=>{
-      const {createSessionFolder}=await import(`/agent-studio-assets/workspaces-tab.mjs`);
-      return {default:createSessionFolder({React,call,isZh,timeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS})};
-    });
+    // #194 (I3): never reject into SlotErrorBoundary (which abdicates priority:-1 to native ProjectRow exposing anchor_path).
+    const FolderFallback=()=>h(`div`,{'data-session-panel-row':``,'data-session-panel-project':``,'data-testid':`studio-session-folder-fallback`},
+      h(`span`,{'data-row-part':`body`},h(`span`,{'data-row-part':`content`},isZh()?`目录不可用`:`Folder unavailable`)));
+    const Folder=React.lazy(()=>import(`/agent-studio-assets/workspaces-tab.mjs`).then(
+      ({createSessionFolder})=>({default:createSessionFolder({React,call,isZh,timeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS})}),
+      err=>{console.warn(`agent-studio: could not load session folder`,err);return {default:FolderFallback};}));
     scope.slots.inject(name,()=>scope.slots.register({name,id:`project`,order:0,priority:-1,locale:`sessionPanel`,
       inject:()=>({hooks:{host}})},props=>h(React.Suspense,{fallback:null},h(Folder,props))));
   });
