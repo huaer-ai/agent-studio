@@ -369,8 +369,9 @@ test('#168: transport failures and incomplete receipts never attach a previous o
     assert.ok(ui.get('run-input-delivery'), code);
     assert.equal(ui.get('run-input-send').label, TEXT.en.runSendInput);
     assert.equal(ui.get('run-input-text').value, 'next');
-    await ui.get('run-input-send').onClick();
+    await ui.get('run-input-send').onClick(); ui.render();
     assert.notEqual(ui.calls[0][1].op_id, ui.calls[1][1].op_id);
+    assert.ok(ui.get('run-input-delivery'), `#179: sending B must not clear unconfirmed A (${code})`);
   }
 });
 

@@ -23,6 +23,10 @@ func WriteTextConfined(root string, target Target, content string, expected *Wri
 		return WriteResult{}, err
 	}
 	defer func() { _ = w.Close() }()
+	createParents := expected == nil || expected.Kind != "replaceIfVersion"
+	if err := ensureConfinedParentForWrite(w, rel, createParents, fsErr("FS_NOT_FOUND", "file no longer exists")); err != nil {
+		return WriteResult{}, err
+	}
 	unlock, err := lockConfinedTarget(w, rel)
 	if err != nil {
 		return WriteResult{}, err
@@ -95,6 +99,10 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 		return nil, err
 	}
 	defer func() { _ = w.Close() }()
+	hasExpected := expectedVersion != "" || expectedMtimeMs != nil
+	if err := ensureConfinedParentForWrite(w, rel, !hasExpected, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")); err != nil {
+		return nil, err
+	}
 	unlock, err := lockConfinedTarget(w, rel)
 	if err != nil {
 		return nil, err
@@ -144,7 +152,6 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
-	hasExpected := expectedVersion != "" || expectedMtimeMs != nil
 	nextFi, err := atomicWriteInRoot(w, resolvedRel, raw, perm, prevMod, !hasExpected)
 	if err != nil {
 		return nil, err
@@ -237,30 +244,17 @@ func MoveFileConfined(root string, src, dst Target, expectedSrcVersion string, e
 	if err != nil {
 		return MoveResult{}, err
 	}
-	unlock, err := lockTwoPaths(filepath.Join(w.canonical, srcRel), filepath.Join(w.canonical, dstRel))
-	if err != nil {
-		return MoveResult{}, err
+	if dstParent := filepath.Dir(dstRel); dstParent != "." && dstParent != "" {
+		if fi, pErr := w.Stat(dstParent); pErr != nil {
+			if errors.Is(pErr, os.ErrNotExist) {
+				return moveFileCreateDstDirConfined(w, srcRel, dstRel, expectedSrcVersion, expectedDst)
+			}
+			return MoveResult{}, mapConfinedErr(pErr)
+		} else if !fi.IsDir() {
+			return MoveResult{}, fsErr("FS_IO_ERROR", "parent path is not a directory")
+		}
 	}
-	defer unlock()
-	sResRel, sfi, err := w.stat(srcRel)
-	if err != nil {
-		return MoveResult{}, mapConfinedErr(err)
-	}
-	if expectedSrcVersion != "" && versionInRoot(w, sResRel, sfi) != expectedSrcVersion {
-		return MoveResult{}, fsErr("FS_CONFLICT", "source changed since last read")
-	}
-	s, err := readBoundedInRoot(w, sResRel, MaxTextBytes)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	wr, err := writeTextInRootLocked(w, dstRel, s, expectedDst)
-	if err != nil {
-		return MoveResult{}, err
-	}
-	if err := w.Remove(srcRel); err != nil {
-		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
-	}
-	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil
+	return moveFileLockedTwoConfined(w, srcRel, dstRel, expectedSrcVersion, expectedDst)
 }
 
 func MkdirConfined(root, path string, exclusive bool) error {
