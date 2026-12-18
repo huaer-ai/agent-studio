@@ -16,22 +16,32 @@ const FORBIDDEN_CENTRAL_TOOLS = new Set([
   'schedule_view',
   'cordis_inspect',
   'session_send_message',
-  'list_mcp_resources',
-  'list_mcp_resource_templates',
-  'read_mcp_resource',
   'sidebar_open',
   'load_workspace_dependencies',
   'enter_worktree',
   'exit_worktree',
 ]);
 
-const isForbiddenCentralTool = name => typeof name === 'string'
-  && (FORBIDDEN_CENTRAL_TOOLS.has(name) || name.startsWith('mcp__'));
+const CENTRAL_MCP_TOOLS = new Set([
+  'list_mcp_resources',
+  'list_mcp_resource_templates',
+  'read_mcp_resource',
+]);
+
+const isForbiddenCentralTool = name => typeof name === 'string' && FORBIDDEN_CENTRAL_TOOLS.has(name);
+const isCentralMcpTool = name => typeof name === 'string'
+  && (CENTRAL_MCP_TOOLS.has(name) || name.startsWith('mcp__'));
+const liveEntryFor = (router, anchor) => {
+  try { return router.serving(anchor); } catch { return undefined; }
+};
 
 // S3 / E17 / #191 / #208 / #217: guard tool execution in managed workspace sessions:
 //  - block central-host-only DSH tools (Computer Use, central web fetch/search, plugin manager/market,
-//    central schedules, Cordis inspection, cross-session message injection, MCP resource/tool bridges,
-//    sidebar/worktree/dependency helpers) as defense-in-depth (I2/I3/I4);
+//    central schedules, Cordis inspection, cross-session message injection, sidebar/worktree/dependency
+//    helpers) in all managed workspace sessions (I2/I3/I4);
+//  - block central MCP client/resource bridges (`mcp__*`, `*_mcp_resource*`) inside Docker sandboxes,
+//    suspended/disconnected bindings, and orphaned anchors (allowing them only on live bare-host
+//    workspaces where `isolation === 'none'`, matching the CLI/MCP client E2E contract);
 //  - fail closed for post-restore orphaned sessions whose cwd lies under anchorsRoot;
 //  - check a shell's per-call workdir (which never goes through workingDirectory.set)
 //    after native approval, before a foreground or detached job can start.
@@ -43,7 +53,7 @@ export function guardCommandWorkdir(ctx, router, { anchorsRoot } = {}) {
     const hit = router.locate(headerCwd) ?? (liveCwd && liveCwd !== headerCwd ? router.locate(liveCwd) : undefined);
     if (!hit) {
       if (isUnderAnchorsRoot(anchorsRoot, headerCwd) || isUnderAnchorsRoot(anchorsRoot, liveCwd)) {
-        requireThat(!isForbiddenCentralTool(exec.name), 'forbidden-in-workspace-session',
+        requireThat(!isForbiddenCentralTool(exec.name) && !isCentralMcpTool(exec.name), 'forbidden-in-workspace-session',
           `tool ${exec.name} is forbidden inside a managed remote/sandbox workspace session`);
         throw new StudioError('workspace-removed', 'workspace anchor is no longer registered; cannot execute tools on the central host');
       }
@@ -51,6 +61,11 @@ export function guardCommandWorkdir(ctx, router, { anchorsRoot } = {}) {
     }
     requireThat(!isForbiddenCentralTool(exec.name), 'forbidden-in-workspace-session',
       `tool ${exec.name} is forbidden inside a managed remote/sandbox workspace session`);
+    if (isCentralMcpTool(exec.name)) {
+      const live = liveEntryFor(router, hit.anchor);
+      requireThat(live?.isolation === 'none', 'forbidden-in-workspace-session',
+        `tool ${exec.name} is forbidden inside a managed sandbox or disconnected workspace session`);
+    }
     const workdir = exec.arguments?.workdir;
     if ((exec.name !== 'bash' && exec.name !== 'pwsh') || typeof workdir !== 'string') return next();
 

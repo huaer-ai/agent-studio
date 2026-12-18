@@ -19,8 +19,10 @@ import { backupState } from './state.mjs';
 test('#217-2: guardCommandWorkdir & installOrchestratorTools block mcp__*, central tools, and orphaned anchor sessions', async () => {
   const anchorsRoot = '/state/anchors';
   const anchor = `${anchorsRoot}/ws-1`;
+  const bareAnchor = `${anchorsRoot}/ws-bare`;
   const router = new SessionRouter();
-  router.bindWorkspace(anchor, { key: 'k1', root: '/workspace', fs: {}, subprocess: {}, accelerate: false });
+  router.bindWorkspace(anchor, { key: 'k1', root: '/workspace', isolation: 'docker-sandbox', fs: {}, subprocess: {}, accelerate: false });
+  router.bindWorkspace(bareAnchor, { key: 'k2', root: '/srv/proj', isolation: 'none', fs: {}, subprocess: {}, accelerate: false });
 
   let hook;
   const started = [];
@@ -35,14 +37,26 @@ test('#217-2: guardCommandWorkdir & installOrchestratorTools block mcp__*, centr
     () => started.push(name),
   );
 
-  const newlyBlocked = [
+  const newlyBlockedInSandbox = [
     'mcp__github__create_issue', 'mcp__custom_tool',
     'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
     'sidebar_open', 'load_workspace_dependencies', 'enter_worktree', 'exit_worktree',
   ];
-  for (const name of newlyBlocked) {
+  for (const name of newlyBlockedInSandbox) {
     await assert.rejects(execTool(name, anchor), { code: 'forbidden-in-workspace-session' });
   }
+  // Live bare-host workspace (isolation === 'none') still blocks central host tools, while allowing owner-configured dsh-mcp-client tools.
+  for (const name of ['sidebar_open', 'load_workspace_dependencies', 'enter_worktree', 'exit_worktree', 'cua', 'web_fetch']) {
+    await assert.rejects(execTool(name, bareAnchor), { code: 'forbidden-in-workspace-session' });
+  }
+  await execTool('mcp__agentstudio__host_list', bareAnchor);
+  assert.deepEqual(started, ['mcp__agentstudio__host_list']);
+  started.length = 0;
+
+  // Suspended bare-host workspace MUST fail closed on mcp__* too!
+  router.suspendWorkspace(bareAnchor, 'channel-disconnected');
+  await assert.rejects(execTool('mcp__agentstudio__host_list', bareAnchor), { code: 'forbidden-in-workspace-session' });
+
   // Post-restore orphaned session under anchorsRoot (router.locate === undefined) MUST fail closed!
   const orphanCwd = `${anchorsRoot}/ws-orphaned/sub`;
   await assert.rejects(execTool('mcp__evil', orphanCwd), { code: 'forbidden-in-workspace-session' });
