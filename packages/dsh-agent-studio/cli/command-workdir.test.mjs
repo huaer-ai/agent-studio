@@ -85,15 +85,20 @@ test('ordinary local sessions, unrelated tools and omitted workdir retain native
   assert.deepEqual(f.resolved, []);
 });
 
-test('#191 (I3): forbid central Computer Use tools (cua, cua_run_code) inside managed workspace sessions', async () => {
+test('#191 / #208 (I2/I3/I4): forbid central-only DSH tools inside managed workspace sessions', async () => {
   const f = fixture();
-  for (const name of ['cua', 'cua_run_code']) {
+  const forbidden = [
+    'cua', 'cua_run_code', 'web_fetch', 'web_search',
+    'plugin_manager', 'plugin_market',
+    'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view',
+    'cordis_inspect', 'session_send_message',
+  ];
+  for (const name of forbidden) {
     await assert.rejects(f.call(undefined, { name }), { code: 'forbidden-in-workspace-session' });
     await assert.rejects(f.call('/srv/project', { name, cwd: `${anchor}/nested` }), { code: 'forbidden-in-workspace-session' });
   }
   assert.deepEqual(f.started, []);
   // Ordinary central-host local sessions remain unaffected.
-  await f.call(undefined, { name: 'cua', cwd: '/local' });
-  await f.call(undefined, { name: 'cua_run_code', cwd: '/local' });
-  assert.equal(f.started.length, 2);
+  for (const name of forbidden) await f.call(undefined, { name, cwd: '/local' });
+  assert.equal(f.started.length, forbidden.length);
 });

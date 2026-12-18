@@ -107,7 +107,9 @@ export function createSshDaemonConnector({
     const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    child.stderr?.resume();
     const client = DaemonClient.fromStdio(child);
+    child.once('error', () => { if (!client.closed) client.close(); });
     client._attachedExisting = attachedExisting;
     client._verifiedDaemonSha = verifiedSha;
     const origClose = client.close.bind(client);
@@ -339,31 +341,52 @@ export class DaemonDeployer {
   probeOccupancyClient(host_id) {
     const existing = this.getClient(host_id);
     if (existing) return Promise.resolve({ client: existing, ephemeral: false });
-    if (this.probing.has(host_id)) return this.probing.get(host_id);
-    const work = (async () => {
-      const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
-      requireThat(row !== undefined, 'host-not-found');
-      requireThat(!parseToolsJson(row.tools_json).reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
-      requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
-      const client = await this.connectFn(row, undefined, { probeOnly: true });
-      try {
-        if (row.identity) {
-          requireThat(typeof client.info === 'function', 'host-identity-changed', `daemon client for host ${host_id} cannot verify identity`);
-          const info = await client.info();
-          await this.#verifyDaemonIdentity(row, client, info);
+    let entry = this.probing.get(host_id);
+    if (!entry) {
+      entry = { refs: 0, promise: null };
+      entry.promise = (async () => {
+        const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+        requireThat(row !== undefined, 'host-not-found');
+        requireThat(!parseToolsJson(row.tools_json).reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+        requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
+        const client = await this.connectFn(row, undefined, { probeOnly: true });
+        try {
+          if (row.identity) {
+            requireThat(typeof client.info === 'function', 'host-identity-changed', `daemon client for host ${host_id} cannot verify identity`);
+            const info = await client.info();
+            await this.#verifyDaemonIdentity(row, client, info);
+          }
+          return client;
+        } catch (err) {
+          if (!client.closed) { try { client.close(); } catch (closeErr) { void closeErr; } }
+          throw err;
         }
-        return { client, ephemeral: true };
-      } catch (err) {
-        if (!client.closed) {
-          try { client.close(); } catch (closeErr) { void closeErr; }
-        }
-        throw err;
-      }
-    })().finally(() => {
-      if (this.probing.get(host_id) === work) this.probing.delete(host_id);
+      })().finally(() => {
+        if (this.probing.get(host_id) === entry) this.probing.delete(host_id);
+      });
+      this.probing.set(host_id, entry);
+    }
+    entry.refs += 1;
+    return entry.promise.then(client => {
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        entry.refs -= 1;
+        if (entry.refs <= 0 && !client.closed) client.close();
+      };
+      const leased = new Proxy(client, {
+        get(target, prop, recv) {
+          if (prop === 'close') return release;
+          const val = Reflect.get(target, prop, recv);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      return { client: leased, ephemeral: true };
+    }, err => {
+      entry.refs -= 1;
+      throw err;
     });
-    this.probing.set(host_id, work);
-    return work;
   }
 
   /**

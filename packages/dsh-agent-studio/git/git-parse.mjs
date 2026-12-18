@@ -156,7 +156,7 @@ export function parseConfigList(text) {
 }
 
 const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$/;
-const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$/;
+const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/;
 
 export function unsafeConfigKeys(entries, { network = false } = {}) {
   const bad = [];

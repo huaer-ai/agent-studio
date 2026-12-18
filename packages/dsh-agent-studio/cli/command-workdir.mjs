@@ -2,10 +2,24 @@ import { posix } from 'node:path';
 import { toEnvironmentPath } from '../router/agent-routing.mjs';
 import { requireThat } from '../store.mjs';
 
-const FORBIDDEN_CENTRAL_TOOLS = new Set(['cua', 'cua_run_code']);
+const FORBIDDEN_CENTRAL_TOOLS = new Set([
+  'cua',
+  'cua_run_code',
+  'web_fetch',
+  'web_search',
+  'plugin_manager',
+  'plugin_market',
+  'schedule_create',
+  'schedule_edit',
+  'schedule_list',
+  'schedule_view',
+  'cordis_inspect',
+  'session_send_message',
+]);
 
-// S3 / E17 / #191: guard tool execution in managed workspace sessions:
-//  - block central-host Computer Use tools (`cua`, `cua_run_code`) as defense-in-depth (I3);
+// S3 / E17 / #191 / #208: guard tool execution in managed workspace sessions:
+//  - block central-host-only DSH tools (Computer Use, central web fetch/search, plugin manager/market,
+//    central schedules, Cordis inspection, cross-session message injection) as defense-in-depth (I2/I3/I4);
 //  - check a shell's per-call workdir (which never goes through workingDirectory.set)
 //    after native approval, before a foreground or detached job can start.
 export function guardCommandWorkdir(ctx, router) {

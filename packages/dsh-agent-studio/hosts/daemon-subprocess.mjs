@@ -95,7 +95,7 @@ class DaemonProcess {
     this.stdin = stdio.stdin === 'pipe' ? inStream : undefined;
     this.stdout = stdio.stdout === 'pipe' ? outStream : undefined;
     this.stderr = stdio.stderr === 'pipe' ? errStream : undefined;
-    for (const s of [outStream, errStream]) s.on('error', err => { void err; });
+    for (const s of [inStream, outStream, errStream]) s.on('error', err => { void err; });
 
     this.outCollector = (stdio.stdout && typeof stdio.stdout === 'object') ? new BoundedCollector(stdio.stdout.maxBytes) : undefined;
     this.errCollector = (stdio.stderr && typeof stdio.stderr === 'object') ? new BoundedCollector(stdio.stderr.maxBytes) : undefined;
@@ -206,6 +206,26 @@ export class DaemonSubprocess {
     this.live = new Set();
   }
   async resolveExecutable(command, env, signal) {
+    if (this.container_id) {
+      const cmd = String(command ?? '');
+      if (cmd && !/[\u0000\r\n]/.test(cmd)) {
+        const script = 'case "$1" in */*) [ -f "$1" ] && [ -x "$1" ] && printf "%s\\n" "$1" && exit 0; exit 1 ;; esac; IFS=:; for d in $PATH; do [ -n "$d" ] || d=.; [ -f "$d/$1" ] && [ -x "$d/$1" ] && printf "%s\\n" "$d/$1" && exit 0; done; exit 1';
+        const handle = this.spawn({
+          argv: ['/bin/sh', '-c', script, 'which', cmd],
+          cwd: '/workspace',
+          env,
+          stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 1024 } },
+          signal,
+        });
+        const exit = await handle.done;
+        const found = handle.collected.stdout.readFrom(0).text.trim().split('\n')[0]?.trim() ?? '';
+        if (exit?.exitCode === 0 && found) return found;
+      }
+      const err = new Error(`executable not found in sandbox container: ${command}`);
+      err.name = 'SubprocessExecutableNotFoundError';
+      err.code = 'SUBPROCESS_EXECUTABLE_NOT_FOUND';
+      throw err;
+    }
     const res = await this.daemon.execWhich(command, normalizeEnv(env), { signal });
     if (!res?.path) {
       const err = new Error(`executable not found on host: ${command}`);
