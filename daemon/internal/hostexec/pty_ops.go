@@ -24,7 +24,6 @@ func (e *procEntry) appendPTYEvent(ev Event) {
 		dropped := e.ptyRing[0]
 		e.ptyRing = e.ptyRing[1:]
 		e.ptyRingBytes -= len(dropped.DataB64) + 64
-		e.ptyTruncated = true
 	}
 	if ev.Kind == "exit" {
 		e.exited.Store(true)
@@ -74,10 +73,10 @@ func (e *procEntry) snapshotPTY(lastSeq uint64, subFn func(Event)) (PTYAttachRes
 			e.ptySubMu.Unlock()
 		}
 	}
-	truncated := e.ptyTruncated
+	truncated := false
 	if len(e.ptyRing) > 0 {
 		oldest := e.ptyRing[0].Seq
-		if (lastSeq > 0 && lastSeq+1 < oldest) || (lastSeq == 0 && oldest > 1) {
+		if oldest > 1 && lastSeq < oldest-1 {
 			truncated = true
 		}
 	}
@@ -115,7 +114,18 @@ func (m *Manager) archivePTYLocked(id string, entry *procEntry) {
 	m.ptyArchive[id] = entry
 }
 
-func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resolvedHost string, emit func(Event)) (int, func(), error) {
+func (m *Manager) removePTYArchiveOrderLocked(id string) {
+	n := 0
+	for _, cur := range m.ptyArchiveOrder {
+		if cur != id {
+			m.ptyArchiveOrder[n] = cur
+			n++
+		}
+	}
+	m.ptyArchiveOrder = m.ptyArchiveOrder[:n]
+}
+
+func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resolvedHost, pgidFile string, emit func(Event)) (int, func(), error) {
 	releaseEntry := func() {
 		entry.closeStdinQueue()
 		m.mu.Lock()
@@ -164,11 +174,13 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 	entry.inContainer = p.ContainerID != ""
 	entry.containerID = p.ContainerID
 	entry.dockerHost = resolvedHost
+	entry.containerPGIDFile = pgidFile
 	entry.ptySubs = make(map[uint64]func(Event))
 	entry.starting = false
 	killNow := entry.killPending
 	graceMs := entry.killGraceMs
 	delete(m.ptyArchive, p.ID)
+	m.removePTYArchiveOrderLocked(p.ID)
 	m.mu.Unlock()
 
 	unsub := entry.addPTYSubscriber(emit)

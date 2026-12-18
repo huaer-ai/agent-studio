@@ -1,0 +1,146 @@
+package runner
+
+import (
+	"fmt"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+func resolveArgv(p proto.AgentStartParams, backend proto.BackendName) []string {
+	argv, _ := resolveArgvForManaged(p, backend, "", "", nil)
+	return argv
+}
+
+func promptExceedsArgvLimit(p proto.AgentStartParams) bool {
+	return len(p.Prompt) > maxArgvPromptBytes
+}
+
+func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc) ([]string, error) {
+	if len(p.Argv) > 0 {
+		return p.Argv, nil
+	}
+	if err := validateStartArgValues(p); err != nil {
+		return nil, err
+	}
+	largePrompt := promptExceedsArgvLimit(p)
+	switch backend {
+	case proto.BackendClaudeCode:
+		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose.
+		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
+		managedFlags, _, _, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, managedFlags...)
+		if p.Prompt == "" {
+			args = append(args, "--input-format", "stream-json")
+		}
+		if p.Model != "" {
+			args = append(args, "--model", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--effort", p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, "--resume", p.NativeSessionID)
+		}
+		if p.Prompt != "" && !largePrompt {
+			args = append(args, "--", p.Prompt)
+		}
+		return args, nil
+
+	case proto.BackendCodex:
+		providerFlags := codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
+		if p.Prompt == "" {
+			args := append([]string{"codex", "app-server"}, providerFlags...)
+			if p.Model != "" {
+				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", p.ReasoningEffort))
+			}
+			return args, nil
+		}
+		args := []string{"codex", "exec"}
+		if p.NativeSessionID != "" {
+			args = append(args, "resume")
+		}
+		args = append(append(args, "--skip-git-repo-check", "--json"), providerFlags...)
+		if p.Model != "" {
+			args = append(args, "-m", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+p.ReasoningEffort)
+		}
+		if largePrompt {
+			if p.NativeSessionID != "" {
+				args = append(args, "--", p.NativeSessionID, "-")
+			} else {
+				args = append(args, "-")
+			}
+			return args, nil
+		}
+		args = append(args, "--")
+		if p.NativeSessionID != "" {
+			args = append(args, p.NativeSessionID)
+		}
+		args = append(args, p.Prompt)
+		return args, nil
+
+	case proto.BackendAgy:
+		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		if p.Prompt == "" {
+			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" {
+				return []string{"agy", "acp"}, nil
+			}
+			args := []string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}
+			if p.Model != "" {
+				args = append(args, "--model", p.Model)
+			}
+			if p.ReasoningEffort != "" {
+				args = append(args, "--effort", p.ReasoningEffort)
+			}
+			if p.NativeSessionID != "" {
+				args = append(args, "--conversation", p.NativeSessionID)
+			}
+			return args, nil
+		}
+		args := []string{"agy", "--print", "--output-format", "stream-json"}
+		if p.Model != "" {
+			args = append(args, "--model", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--effort", p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, "--conversation", p.NativeSessionID)
+		}
+		if !largePrompt {
+			args = append(args, "--", p.Prompt)
+		}
+		return args, nil
+
+	case proto.BackendOpencode:
+		// Verified against real opencode 1.18.x / 2.0: non-interactive uses `opencode run --format json [-m] [--variant] [-s]`, stdio ACP uses `opencode acp`.
+		if p.Prompt == "" {
+			return []string{"opencode", "acp"}, nil
+		}
+		args := []string{"opencode", "run", "--format", "json"}
+		if p.Model != "" {
+			args = append(args, "-m", p.Model)
+		}
+		if p.ReasoningEffort != "" {
+			args = append(args, "--variant", p.ReasoningEffort)
+		}
+		if p.NativeSessionID != "" {
+			args = append(args, "-s", p.NativeSessionID)
+		}
+		if !largePrompt {
+			args = append(args, "--", p.Prompt)
+		}
+		return args, nil
+
+	default:
+		return []string{"dsh"}, nil
+	}
+}

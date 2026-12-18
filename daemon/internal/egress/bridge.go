@@ -5,6 +5,8 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -76,4 +78,63 @@ func tunnel(a, b net.Conn) {
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+}
+
+func (c *bufferedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func normalizeConnectTarget(raw string) string {
+	target := strings.TrimSpace(raw)
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		if port == "" {
+			return net.JoinHostPort(strings.Trim(host, "[]"), "443")
+		}
+		return net.JoinHostPort(strings.Trim(host, "[]"), port)
+	}
+	return net.JoinHostPort(strings.Trim(target, "[]"), "443")
+}
+
+func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
+	pol := g.currentPolicy()
+	rawTarget := r.Host
+	if strings.TrimSpace(rawTarget) == "" && r.URL != nil {
+		rawTarget = r.URL.Host
+	}
+	target := normalizeConnectTarget(rawTarget)
+	rule := pol.Match(target)
+	if !g.allowProxyRule(w, rule) {
+		return
+	}
+	upConn, err := g.dialRule(r.Context(), pol, rule, target)
+	if err != nil {
+		g.writeDialError(w, err, "dial upstream failed")
+		return
+	}
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upConn.Close()
+		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, rw, err := hijacker.Hijack()
+	if err != nil {
+		_ = upConn.Close()
+		return
+	}
+	var tunClient net.Conn = clientConn
+	if rw != nil && rw.Reader != nil && rw.Reader.Buffered() > 0 {
+		tunClient = &bufferedConn{Conn: clientConn, r: rw.Reader}
+	}
+	unregister := g.registerTunnel(pol, target, rule, clientConn, upConn)
+	if unregister == nil {
+		return
+	}
+	defer unregister()
+	g.proxiedCount.Add(1)
+	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	tunnel(tunClient, upConn)
 }

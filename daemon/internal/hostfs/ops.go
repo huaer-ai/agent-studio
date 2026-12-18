@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -53,12 +54,29 @@ func RemovePath(path string, recursive bool) error {
 }
 
 func RenamePath(from, to string, noClobber bool) error {
-	if noClobber {
-		if _, err := os.Lstat(to); err == nil {
-			return fsErr("FS_ALREADY_EXISTS", "destination already exists")
-		}
+	if !noClobber {
+		return mapOS(os.Rename(from, to))
 	}
-	return mapOS(os.Rename(from, to))
+	fromClean := filepath.Clean(from)
+	toClean := filepath.Clean(to)
+	if toClean == "/" {
+		return fsErr("FS_ALREADY_EXISTS", "destination already exists")
+	}
+	oldParent, err := os.OpenFile(filepath.Dir(fromClean), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return mapOS(err)
+	}
+	defer func() { _ = oldParent.Close() }()
+	newParent, err := os.OpenFile(filepath.Dir(toClean), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return mapOS(err)
+	}
+	defer func() { _ = newParent.Close() }()
+	err = renameatNoReplace(int(oldParent.Fd()), filepath.Base(fromClean), int(newParent.Fd()), filepath.Base(toClean))
+	if errors.Is(err, syscall.EEXIST) {
+		return fsErr("FS_ALREADY_EXISTS", "destination already exists")
+	}
+	return mapOS(err)
 }
 
 // Browse lists immediate sub-directories of path (defaulting to $HOME), matching host.browse.

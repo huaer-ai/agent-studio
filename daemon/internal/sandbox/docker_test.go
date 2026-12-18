@@ -110,26 +110,32 @@ func TestSandboxCreateEnforcesNetworkNoneAndReadOnlyManagedMounts(t *testing.T) 
 	if !strings.Contains(joined, identityDir+"/passwd:/etc/passwd:ro") || !strings.Contains(joined, identityDir+"/group:/etc/group:ro") {
 		t.Fatalf("expected synthesized read-only /etc/passwd and /etc/group mounts, got: %s", joined)
 	}
+	codexStateDir := filepath.Join(filepath.Dir(res.AgentStateDir), "codex-state")
 	for path, want := range map[string]os.FileMode{
-		res.AgentStateDir:                   0o700,
-		filepath.Join(res.AgentStateDir, ".codex"): 0o700,
-		filepath.Dir(res.AgentStateDir):     0o700,
-		dir + "/managed":                    0o700,
-		dir + "/egress":                     0o700,
-		filepath.Join(identityDir, "passwd"): 0o444,
-		filepath.Join(identityDir, "group"):  0o444,
+		res.AgentStateDir:                           0o700,
+		filepath.Join(res.AgentStateDir, ".codex"):  0o700,
+		codexStateDir:                               0o700,
+		filepath.Dir(res.AgentStateDir):             0o700,
+		dir + "/managed":                            0o700,
+		dir + "/egress":                             0o700,
+		filepath.Join(identityDir, "passwd"):        0o444,
+		filepath.Join(identityDir, "group"):         0o444,
 	} {
 		st, err := os.Stat(path)
 		if err != nil || st.Mode().Perm() != want {
 			t.Fatalf("expected %s mode %o, got %v (%v)", path, want, st, err)
 		}
 	}
-	codexMount := filepath.Join(res.AgentStateDir, ".codex", "config.toml")
-	if st, err := os.Lstat(codexMount); err != nil || !st.Mode().IsRegular() {
-		t.Fatalf("expected regular-file RO bind-mount target at .codex/config.toml (no symlink for runc to follow), got %v (%v)", st, err)
+	codexMount := filepath.Join(codexStateDir, "config.toml")
+	if st, err := os.Lstat(codexMount); err != nil || !st.Mode().IsRegular() || st.Size() != 0 || st.Mode().Perm() != 0o444 {
+		t.Fatalf("expected 0-byte 0444 regular-file RO bind-mount target at codex-state/config.toml, got %v (%v)", st, err)
 	}
-	if !strings.Contains(joined, filepath.Join(dir, "managed", "backends", "codex", ".live-config.toml")+":/var/lib/agent-studio/state/.codex/config.toml:ro") {
-		t.Fatalf("expected read-only .live-config.toml bind-mount on .codex/config.toml, got: %s", joined)
+	codexDirMountArg := codexStateDir + ":/var/lib/agent-studio/state/.codex:rw"
+	codexFileMountArg := filepath.Join(dir, "managed", "backends", "codex", ".live-config.toml") + ":/var/lib/agent-studio/state/.codex/config.toml:ro"
+	dirIdx := strings.Index(joined, codexDirMountArg)
+	fileIdx := strings.Index(joined, codexFileMountArg)
+	if dirIdx < 0 || fileIdx < 0 || dirIdx >= fileIdx {
+		t.Fatalf("expected .codex mountpoint (%s) BEFORE config.toml:ro mount (%s), got: %s", codexDirMountArg, codexFileMountArg, joined)
 	}
 	if err := mgr.EnsureCodexConfig(context.Background(), "ws-1"); err != nil {
 		t.Fatalf("EnsureCodexConfig on newly created RO-mounted sandbox failed: %v", err)

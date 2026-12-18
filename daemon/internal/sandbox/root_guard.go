@@ -212,13 +212,3 @@ func isDockerNotFoundError(stderr string) bool {
 		strings.Contains(lower, "no such container") ||
 		strings.Contains(lower, "error: no such")
 }
-
-func parseDockerLabelsCSV(raw string) map[string]string {
-	out := make(map[string]string)
-	for _, pair := range strings.Split(raw, ",") {
-		if k, v, ok := strings.Cut(pair, "="); ok {
-			out[strings.TrimSpace(k)] = strings.TrimSpace(v)
-		}
-	}
-	return out
-}

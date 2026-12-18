@@ -1,6 +1,7 @@
 package syncer
 
 import (
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -18,8 +19,12 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),
@@ -31,8 +36,12 @@ var loopbackOrMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
@@ -116,8 +125,8 @@ func parseLegacyIPv4Literal(host string) (netip.Addr, bool) {
 
 func stripHostPortNormalized(hostPort string) string {
 	h := strings.ToLower(strings.TrimSpace(hostPort))
-	if colon := strings.LastIndexByte(h, ':'); colon > 0 && !strings.Contains(h[colon+1:], "]") {
-		h = h[:colon]
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
 	}
 	h = strings.Trim(h, "[]")
 	return strings.TrimRight(h, ".")

@@ -2,6 +2,7 @@ package hostexec
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -58,10 +59,19 @@ func buildEnv(overrides map[string]*string) []string {
 
 func execContainerPGIDFile(id string) string {
 	sum := sha256.Sum256([]byte(id))
-	return "/tmp/.as-exec-" + hex.EncodeToString(sum[:12]) + ".pgid"
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	return "/tmp/.as-exec-" + hex.EncodeToString(sum[:8]) + "-" + hex.EncodeToString(nonce[:]) + ".pgid"
 }
 
 func wrapExecContainerPGID(pgidFile string, argv []string) []string {
+	out := make([]string, 0, len(argv)+5)
+	out = append(out, "sh", "-c", `trap ':' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; "$@"; rc=$?; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
+	out = append(out, argv...)
+	return out
+}
+
+func wrapExecContainerPTYPGID(pgidFile string, argv []string) []string {
 	out := make([]string, 0, len(argv)+5)
 	out = append(out, "sh", "-c", `echo "$$" > "$1" 2>/dev/null; shift; exec "$@"`, "--", pgidFile)
 	out = append(out, argv...)

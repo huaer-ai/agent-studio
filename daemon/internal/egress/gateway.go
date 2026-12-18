@@ -23,6 +23,7 @@ const GatewayHost = "agent-studio.egress"
 // Gateway runs strictly on the host over a Unix Domain Socket mounted into --network none containers (I10).
 type Gateway struct {
 	socketPath    string
+	socketInfo    os.FileInfo
 	mu            sync.RWMutex
 	policy        *Policy
 	listener      net.Listener
@@ -106,8 +107,13 @@ func (g *Gateway) Start() error {
 	if err != nil {
 		return err
 	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
+	ownInfo, _ := os.Lstat(g.socketPath)
 	if err := os.Chmod(g.socketPath, sockMode); err != nil {
 		_ = ln.Close()
+		removeSocketIfSame(g.socketPath, ownInfo)
 		return err
 	}
 	if os.Geteuid() == 0 {
@@ -115,23 +121,41 @@ func (g *Gateway) Start() error {
 	}
 	g.mu.Lock()
 	g.listener = ln
+	g.socketInfo = ownInfo
 	g.server = &http.Server{Handler: g, ReadHeaderTimeout: 30 * time.Second}
 	g.mu.Unlock()
 	if err := g.startLoopback(); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(g.socketPath)
+		g.mu.Lock()
+		g.listener = nil
+		g.socketInfo = nil
+		g.server = nil
+		g.mu.Unlock()
+		removeSocketIfSame(g.socketPath, ownInfo)
 		return err
 	}
 	go func() { _ = g.server.Serve(ln) }()
 	return nil
 }
 
-// Close shuts down the listener, active tunnels/SSE sessions, and removes the socket file.
+func removeSocketIfSame(path string, ownInfo os.FileInfo) {
+	if ownInfo == nil {
+		return
+	}
+	if curInfo, err := os.Lstat(path); err == nil && os.SameFile(ownInfo, curInfo) {
+		_ = os.Remove(path)
+	}
+}
+
+// Close shuts down the listener, active tunnels/SSE sessions, and removes the socket file
+// only if its inode still matches this gateway instance (#215).
 func (g *Gateway) Close(ctx context.Context) error {
 	g.mu.Lock()
 	g.closing = true
 	srv := g.server
+	ownInfo := g.socketInfo
 	g.listener = nil
+	g.socketInfo = nil
 	curTr := g.transport
 	allTunnels := g.closeAllTunnelsLocked()
 	allSSE := g.cancelAllSSESessionsLocked()
@@ -148,7 +172,7 @@ func (g *Gateway) Close(ctx context.Context) error {
 	if curTr != nil {
 		curTr.CloseIdleConnections()
 	}
-	_ = os.Remove(g.socketPath)
+	removeSocketIfSame(g.socketPath, ownInfo)
 	return err
 }
 
@@ -303,42 +327,6 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	copyStreamingResponse(w, resp.Body)
-}
-
-func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
-	pol := g.currentPolicy()
-	target := r.Host
-	if !strings.Contains(target, ":") {
-		target += ":443"
-	}
-	rule := pol.Match(target)
-	if !g.allowProxyRule(w, rule) {
-		return
-	}
-	upConn, err := g.dialRule(r.Context(), pol, rule, target)
-	if err != nil {
-		g.writeDialError(w, err, "dial upstream failed")
-		return
-	}
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		_ = upConn.Close()
-		http.Error(w, "hijacking unsupported", http.StatusInternalServerError)
-		return
-	}
-	clientConn, _, err := hijacker.Hijack()
-	if err != nil {
-		_ = upConn.Close()
-		return
-	}
-	unregister := g.registerTunnel(pol, target, rule, clientConn, upConn)
-	if unregister == nil {
-		return
-	}
-	defer unregister()
-	g.proxiedCount.Add(1)
-	_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
-	tunnel(clientConn, upConn)
 }
 
 func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {

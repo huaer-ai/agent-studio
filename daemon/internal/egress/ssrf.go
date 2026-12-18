@@ -28,8 +28,12 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.18.0.0/15"),  // benchmark
 	netip.MustParsePrefix("224.0.0.0/4"),    // multicast
 	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
+	netip.MustParsePrefix("::/96"),          // IPv4-compatible IPv6 (deprecated RFC4291)
 	netip.MustParsePrefix("::/128"),         // IPv6 unspecified
 	netip.MustParsePrefix("::1/128"),        // IPv6 loopback
+	netip.MustParsePrefix("64:ff9b::/96"),   // IPv6 well-known NAT64 (RFC6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"), // IPv6 local-use NAT64 (RFC8215)
+	netip.MustParsePrefix("100::/64"),       // IPv6 discard-only (RFC6666)
 	netip.MustParsePrefix("fc00::/7"),       // IPv6 ULA
 	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
 	netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
