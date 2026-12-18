@@ -1,4 +1,5 @@
 // Shared by the Sidebar bridge's routes: the Sidebar's wire envelope, bounded bodies, workspace paths and error mapping.
+import {homedir} from 'node:os';
 import {posix} from 'node:path';
 
 export class WireError extends Error {
@@ -44,6 +45,34 @@ export function relativeToWorkspace(anchor,cwd,raw) {
 }
 
 const under=(root,path)=>path===root || path.startsWith(root.endsWith('/')?root:`${root}/`);
+
+export function normalizeAnchorPath(raw) {
+  if(typeof raw!=='string' || raw==='' || raw.includes('\0')) return undefined;
+  let candidate=raw.startsWith('//')?raw.replace(/^\/+/,'/'):raw;
+  if(candidate==='~' || candidate.startsWith('~/')) {
+    const home=homedir();
+    candidate=candidate==='~'?home:`${home}${candidate.slice(1)}`;
+  } else if(candidate==='/~' || candidate.startsWith('/~/')) {
+    const home=homedir();
+    candidate=candidate==='/~'?home:`${home}${candidate.slice(2)}`;
+  }
+  if(!candidate.startsWith('/')) return undefined;
+  return posix.normalize(candidate.replace(/^\/+/,'/'));
+}
+
+/**
+ * True when `raw` (including `//...` UNC-form and `~`/`~/`/`/~/` home-relative spellings)
+ * normalizes to `anchorsRoot` or any path beneath it.
+ */
+export function pathUnderAnchors(anchorsRoot,raw) {
+  if(typeof anchorsRoot!=='string' || anchorsRoot==='' || !anchorsRoot.startsWith('/')) return false;
+  const norm=normalizeAnchorPath(raw);
+  if(norm===undefined) return false;
+  let root=posix.normalize(anchorsRoot.replace(/^\/+/,'/'));
+  if(root.length>1 && root.endsWith('/')) root=root.slice(0,-1);
+  const prefix=root==='/'?'/':`${root}/`;
+  return norm===root || norm.startsWith(prefix);
+}
 
 /**
  * A path the client sent, as a workspace-relative path. The client is shown the host's own paths (they are what the agent's

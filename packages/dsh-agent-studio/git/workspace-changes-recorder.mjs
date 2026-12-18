@@ -66,14 +66,21 @@ export class RemoteTurnRecorder {
     if (this.workspace) return this.workspace;
     if (!this.initPromise) {
       const tag = String(this.session.id ?? 's').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 32) || 's';
-      this.initPromise = initTargetWorkspace({
+      const pending = initTargetWorkspace({
         subprocess: this.entry.subprocess,
         gitHint: this.entry.executables?.git ?? 'git',
         targetCwd: this.targetCwd,
         tag,
         timeoutMs: this.config.timeoutMs,
         signal,
-      }).then(ws => { this.workspace = ws; return ws; });
+      }).then(
+        ws => { this.workspace = ws; return ws; },
+        err => {
+          if (this.initPromise === pending) this.initPromise = null;
+          throw err;
+        },
+      );
+      this.initPromise = pending;
     }
     return this.initPromise;
   }
@@ -281,6 +288,7 @@ export class RemoteTurnRecorder {
     await this.chain;
     const scratchDir = this.workspace?.scratchDir;
     this.workspace = undefined;
+    this.initPromise = null;
     if (scratchDir) await removeTargetScratch({ subprocess: this.entry.subprocess, targetCwd: this.targetCwd, scratchDir });
   }
 }

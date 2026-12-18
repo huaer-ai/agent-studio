@@ -8,7 +8,7 @@ export const BASE_CONFIG = [
   '-c', 'core.alternateRefsCommand=', '-c', 'commit.gpgSign=false', '-c', 'protocol.ext.allow=never',
   '-c', 'credential.helper=', '-c', 'advice.detachedHead=false', '-c', 'color.ui=false',
   '-c', 'gpg.program=false', '-c', 'gpg.openpgp.program=false', '-c', 'gpg.x509.program=false',
-  '-c', 'gpg.ssh.program=false', '-c', 'log.showSignature=false',
+  '-c', 'gpg.ssh.program=false', '-c', 'log.showSignature=false', '-c', 'submodule.recurse=false',
 ];
 // The only filter commands accepted from a repository's own configuration: git-lfs as it installs itself.
 const LFS_FILTERS = new Set([
@@ -63,7 +63,10 @@ export function parseNumstat(output) {
   const counts = {};
   for (const record of String(output).split('\0')) {
     const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record);
-    if (match) counts[match[3]] = match[1] === '-' ? { binary: true } : { additions: Number(match[1]), deletions: Number(match[2]) };
+    if (match) {
+      const value = match[1] === '-' ? { binary: true } : { additions: Number(match[1]), deletions: Number(match[2]) };
+      Object.defineProperty(counts, match[3], { value, enumerable: true, writable: true, configurable: true });
+    }
   }
   return counts;
 }
@@ -155,7 +158,7 @@ export function parseConfigList(text) {
   return entries;
 }
 
-const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$/;
+const ALWAYS_UNSAFE_KEYS = /^include\.path$|^includeif\..+\.path$|^core\.(?:worktree|alternaterefscommand)$|^merge\..+\.driver$|^extensions\.partialclone$|^remote\..+\.(?:promisor|partialclonefilter)$|^ssh\.variant$|^gpg\.ssh\.defaultkeycommand$|^submodule\.recurse$|^submodule\..+\.update$/;
 const NETWORK_KEYS = /^core\.(?:sshcommand|gitproxy|askpass)$|^remote\..+\.(?:uploadpack|receivepack|vcs|proxy)$|^credential\.(?:.+\.)?helper$|^protocol\..+\.allow$|^http\.(?:.+\.)?(?:proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslbackend|schannelcheckrevoke|extraheader|cookiefile|followredirects)$|^url\..+\.(?:push)?insteadof$/;
 
 export function unsafeConfigKeys(entries, { network = false } = {}) {

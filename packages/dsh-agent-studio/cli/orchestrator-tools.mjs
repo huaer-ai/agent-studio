@@ -2,6 +2,7 @@
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
+import { isPlainObject, isUnderAnchorsRoot } from './rpc-validators.mjs';
 import {
   VALID_BACKENDS, assertExpectedRun, checkRouteCredential, latestHistoricalSessionRun,
   normalizeBackend, resolveModelRoute, validateBackendModel,
@@ -166,7 +167,13 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   output: jsonOutput,
   async execute(args, exec) {
     assertAllowed?.(exec, { name, method });
-    const payload = map(args ?? {});
+    const raw = args === undefined ? {} : args;
+    requireThat(isPlainObject(raw), 'invalid-input', `${name} arguments must be a plain object`);
+    const payload = map(raw);
+    const allowedProps = parameters?.properties ?? {};
+    for (const key of Object.keys(raw)) {
+      requireThat(Object.hasOwn(allowedProps, key), 'invalid-input', `${name} does not accept argument "${key}"`);
+    }
     const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
     return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
   },
@@ -336,7 +343,7 @@ export function createOrchestratorTools({ invoke, assertAllowed }) {
 }
 
 /** Register all `studio_*` Layer 2 orchestrator tools on dsh's ctx.tools (zero core fork, N4). */
-export function installOrchestratorTools(ctx, { invoke, router, acts, assertAllowed, store, principal, onDenied } = {}) {
+export function installOrchestratorTools(ctx, { invoke, router, acts, anchorsRoot, assertAllowed, store, principal, onDenied } = {}) {
   if (!ctx?.tools?.register) {
     throw new StudioError('dsh-tools-unavailable', 'ctx.tools.register is not mounted');
   }
@@ -353,8 +360,14 @@ export function installOrchestratorTools(ctx, { invoke, router, acts, assertAllo
     assertAllowed?.(exec, meta);
     if (acts?.current?.() !== undefined) denyWorkspaceSession(meta);
     const agent = exec?.agent;
-    const cwd = agent ? (ctx.workingDirectory?.get?.(agent.session) ?? agent.session?.header?.cwd) : undefined;
-    if (typeof cwd === 'string' && router?.locate?.(cwd) !== undefined) denyWorkspaceSession(meta);
+    const liveCwd = agent ? ctx.workingDirectory?.get?.(agent.session) : undefined;
+    const headerCwd = agent?.session?.header?.cwd;
+    for (const candidate of [liveCwd, headerCwd]) {
+      if (typeof candidate !== 'string') continue;
+      if (router?.locate?.(candidate) !== undefined || isUnderAnchorsRoot(anchorsRoot, candidate)) {
+        denyWorkspaceSession(meta);
+      }
+    }
   };
   const definitions = createOrchestratorTools({ invoke, assertAllowed: guard });
   const disposers = definitions.map(def => ctx.tools.register(def));

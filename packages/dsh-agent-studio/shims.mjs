@@ -19,16 +19,18 @@ export const SHIMMED_CLIS=Object.freeze(['claude','codex']);
 const script=name=>`#!/bin/sh
 # Agent Studio placeholder for \`${name}\`. In a workspace session Agent Studio runs the host's own \`${name}\`
 # instead of this file; here, on the central machine, it forwards to an installed one if there is one.
+set -f
 self="$0"
-old_ifs="$IFS"; IFS=:
-for dir in $PATH; do
+rest="$PATH:"
+while [ -n "$rest" ]; do
+  dir="\${rest%%:*}"
+  rest="\${rest#*:}"
+  [ -z "$dir" ] && dir=.
   candidate="$dir/${name}"
   if [ -f "$candidate" ] && [ -x "$candidate" ] && [ ! "$candidate" -ef "$self" ]; then
-    IFS="$old_ifs"
     exec "$candidate" "$@"
   fi
 done
-IFS="$old_ifs"
 echo "${name} is not installed on the central machine; workspace sessions run the host's own ${name}" >&2
 exit 127
 `;

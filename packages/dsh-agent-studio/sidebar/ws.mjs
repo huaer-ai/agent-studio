@@ -25,6 +25,7 @@ export function frame(opcode,payload=Buffer.alloc(0)) {
  * @returns {send(text), close(code?, reason?), onMessage(fn), onClose(fn), closed}
  */
 export function acceptWebSocket(req,socket,head) {
+  if(socket.destroyed===true || socket.writable===false) return undefined;
   const key=req.headers['sec-websocket-key'];
   if(String(req.headers.upgrade ?? '').toLowerCase()!=='websocket' || typeof key!=='string' || key.length<16 || req.headers['sec-websocket-version']!=='13') {
     socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -79,13 +80,14 @@ export function acceptWebSocket(req,socket,head) {
   };
   socket.on('data',chunk=>{if(closed) return;buffer=Buffer.concat([buffer,chunk]);consume();});
   socket.on('close',finish);
-  socket.on('error',()=>{try {socket.destroy();} catch { /* already gone */ }finish();});
+  socket.once('end',()=>{try {socket.destroy?.();} catch(err) {void err;} finish();});
+  socket.on('error',()=>{try {socket.destroy?.();} catch(err) {void err;} finish();});
   if(head?.length) {buffer=Buffer.from(head);consume();}
   return {
     send:text=>{if(!closed) socket.write(frame(0x1,Buffer.from(String(text),'utf8')));},
     close,
     onMessage:callback=>{messages.push(callback);},
-    onClose:callback=>{closes.push(callback);},
+    onClose:callback=>{if(closed) callback(); else closes.push(callback);},
     get closed() {return closed;},
   };
 }

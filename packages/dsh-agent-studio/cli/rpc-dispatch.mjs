@@ -4,6 +4,7 @@ import { credentialRef, credentialValue } from '../profiles/profile-service.mjs'
 import { switchSessionModel } from './orchestrator-tools.mjs';
 import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
 import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
+import { isAnchorServing, isUnderAnchorsRoot, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
@@ -152,7 +153,7 @@ export function createRpcDispatcher({
           const isOnline = Boolean(daemonHub?.isOnline?.(host_id))
             || Boolean(daemons?.getClient?.(host_id))
             || (hostRow.open_environments ?? 0) > 0
-            || hostWorkspaces.some(ws => ws.connection?.state === 'connected' || ws.connection?.state === 'connecting' || Boolean(router?.isServing?.(ws.anchor_path)));
+            || hostWorkspaces.some(ws => ws.connection?.state === 'connected' || ws.connection?.state === 'connecting' || isAnchorServing(router, ws.anchor_path));
           requireThat(!isOnline, 'host-online-cannot-retire', 'host is online or serving workspaces; remove its workspaces normally instead of retiring offline');
         }
         if (retireOffline && hostWorkspaces.length > 0) {
@@ -248,9 +249,12 @@ export function createRpcDispatcher({
           cwd = stored?.header?.cwd ?? stored?.cwd;
         }
         const hit = cwd && router.locate(cwd);
-        if (!hit) return null;
+        if (!hit) {
+          if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
+          return null;
+        }
         const ws = workspaces.byAnchor(principal, hit.anchor);
-        if (!ws || ws.tombstone) return { removed: true };
+        if (!ws || ws.tombstone || ws.state === EnvironmentState.removed) return { removed: true };
         const { name, kind, connection } = ws;
         const connected = ws.state === EnvironmentState.ready && !ws.error_code && connection?.state === ChannelState.connected;
         return { name, kind, host: hosts.get(principal, ws.host_id).name, connected,
@@ -332,6 +336,7 @@ export function createRpcDispatcher({
       }
       case 'agent.dispatch':
         fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
+        validateDispatchArgs(input);
         return coordinator.dispatchAgentRun(principal, input);
       case 'agent.control': {
         fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
@@ -364,8 +369,7 @@ export function createRpcDispatcher({
         if (!created) return { unavailable: true };
         const hit = router.locate(created);
         if (!hit) {
-          const root = workspaces.anchorsRoot;
-          if (root && (created === root || created.startsWith(`${root}/`))) return { unavailable: true };
+          if (isUnderAnchorsRoot(workspaces?.anchorsRoot, created)) return { unavailable: true };
           return { local: true };
         }
         const ws = workspaces.byAnchor(principal, hit.anchor);

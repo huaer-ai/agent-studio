@@ -19,8 +19,10 @@ export function validateBackendModel(profileContent, backend, model) {
 
   const allowedProtocols = BACKEND_PROTOCOLS[norm] ?? [];
   const bindings = profileContent?.model_config?.backend_bindings ?? {};
-  const explicitBinding = bindings[norm] ?? (norm === AgentBackend.claudeCode ? bindings.claude : undefined);
-  if (explicitBinding) {
+  const explicitBinding = Object.hasOwn(bindings, norm)
+    ? bindings[norm]
+    : (norm === AgentBackend.claudeCode && Object.hasOwn(bindings, 'claude') ? bindings.claude : undefined);
+  if (explicitBinding && typeof explicitBinding.provider === 'string' && Object.hasOwn(providers, explicitBinding.provider)) {
     const prov = providers[explicitBinding.provider];
     if (prov) {
       requireThat(
@@ -104,7 +106,9 @@ export function resolveModelRoute(profileContent, backend, model) {
     }
   }
   const bindings = profileContent?.model_config?.backend_bindings ?? {};
-  const bound = bindings[backend] ?? (backend === AgentBackend.claudeCode ? bindings.claude : undefined);
+  const bound = Object.hasOwn(bindings, backend)
+    ? bindings[backend]
+    : (backend === AgentBackend.claudeCode && Object.hasOwn(bindings, 'claude') ? bindings.claude : undefined);
   if ((!model || model.length === 0) && bound?.provider && Object.hasOwn(providers, bound.provider)) return bound.provider;
   return '';
 }
@@ -113,13 +117,44 @@ export function resolveModelRoute(profileContent, backend, model) {
 export async function checkRouteCredential(profileContent, backend, model, checkCredentialConfigured) {
   if (typeof checkCredentialConfigured !== 'function' || !profileContent?.model_config?.providers) return;
   const providers = profileContent.model_config.providers;
-  let route = resolveModelRoute(profileContent, backend, model);
+  const norm = normalizeBackend(backend);
+  let route = resolveModelRoute(profileContent, norm, model);
   if (!route) {
-    const allowed = BACKEND_PROTOCOLS[backend] ?? [];
+    const allowed = BACKEND_PROTOCOLS[norm] ?? [];
     const compatible = Object.keys(providers).sort().filter(r => allowed.includes(providers[r]?.api));
-    if (compatible.length === 1) route = compatible[0];
+    if (compatible.length === 1) {
+      route = compatible[0];
+    } else if (compatible.length > 1) {
+      const bindings = profileContent?.model_config?.backend_bindings ?? {};
+      const explicitBinding = Object.hasOwn(bindings, norm)
+        ? bindings[norm]
+        : (norm === AgentBackend.claudeCode && Object.hasOwn(bindings, 'claude') ? bindings.claude : undefined);
+      const boundRoute = typeof explicitBinding?.provider === 'string'
+        && Object.hasOwn(providers, explicitBinding.provider)
+        && compatible.includes(explicitBinding.provider)
+        ? explicitBinding.provider
+        : '';
+      if (boundRoute) {
+        const boundRef = providers[boundRoute]?.apiKeyRef;
+        if (!boundRef || await checkCredentialConfigured(boundRef)) return;
+      }
+      const missing = [];
+      for (const r of compatible) {
+        if (r === boundRoute) {
+          missing.push(`${r}:${providers[r].apiKeyRef}`);
+          continue;
+        }
+        const ref = providers[r]?.apiKeyRef;
+        if (!ref || await checkCredentialConfigured(ref)) return;
+        missing.push(`${r}:${ref}`);
+      }
+      throw new StudioError(
+        'credential-not-configured',
+        `no compatible provider for backend "${norm}" has a configured credential (${missing.join(', ')})`,
+      );
+    }
   }
-  const apiKeyRef = route ? providers[route]?.apiKeyRef : undefined;
+  const apiKeyRef = route && Object.hasOwn(providers, route) ? providers[route]?.apiKeyRef : undefined;
   if (!apiKeyRef) return;
   const configured = await checkCredentialConfigured(apiKeyRef);
   if (!configured) {

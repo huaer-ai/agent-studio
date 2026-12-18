@@ -22,7 +22,7 @@ const GIT_SCRUB_ENV = Object.freeze({
   GIT_ALLOW_PROTOCOL: '',
   LC_ALL: 'C',
 });
-const SAFE_GIT_SH_FLAGS = '-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.alternateRefsCommand= -c core.pager=cat -c core.editor=: -c credential.helper= -c protocol.ext.allow=never';
+const SAFE_GIT_SH_FLAGS = '-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.alternateRefsCommand= -c core.pager=cat -c core.editor=: -c credential.helper= -c protocol.ext.allow=never -c submodule.recurse=false';
 const STDERR_CAP = 16 * 1024;
 const GRACE_MS = 2000;
 const BINARY_PROBE_BYTES = 8000;
@@ -133,11 +133,13 @@ function parseFacts(text) {
   return facts;
 }
 
-async function isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot, timeoutMs = 30000, signal }) {
-  // #190: inspect .git/config via hardened --no-includes before running any automatic snapshot git command.
+async function isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot, gitDir, cwd, timeoutMs = 30000, signal }) {
+  // #190 / #217: inspect the discovered repo's exact gitDir via --git-dir + --no-includes so core.worktree
+  // pointing outside targetCwd cannot redirect `git -C repoRoot config` away from the real .git/config.
+  if (typeof gitDir !== 'string' || !gitDir.startsWith('/')) return false;
   const cfgRes = await runTargetCommand(subprocess, {
-    argv: [gitExe, ...BASE_CONFIG, '-C', repoRoot, 'config', '--no-includes', '--show-scope', '--list', '-z'],
-    cwd: repoRoot,
+    argv: [gitExe, ...BASE_CONFIG, '--git-dir', gitDir, 'config', '--no-includes', '--show-scope', '--list', '-z'],
+    cwd: cwd || repoRoot,
     maxBytes: 1 << 20,
     timeoutMs,
     signal,
@@ -167,7 +169,10 @@ export async function initTargetWorkspace({ subprocess, gitHint = 'git', targetC
   if (!f.GIT || f.NOT_GIT === '1' || !f.REPO_ROOT || !f.GIT_DIR || !f.REPO_OBJECTS) {
     return { paths, scratchDir, gitExe: f.GIT || '', repo: null };
   }
-  if (!await isSafeTargetRepoConfig({ subprocess, gitExe: f.GIT, repoRoot: f.REPO_ROOT, timeoutMs, signal })) {
+  if (!isInside(f.REPO_ROOT, cwd)) {
+    return { paths, scratchDir, gitExe: f.GIT, repo: null };
+  }
+  if (!await isSafeTargetRepoConfig({ subprocess, gitExe: f.GIT, repoRoot: f.REPO_ROOT, gitDir: f.GIT_DIR, cwd, timeoutMs, signal })) {
     return { paths, scratchDir, gitExe: f.GIT, repo: null };
   }
   const excludes = isInside(f.REPO_ROOT, scratchDir) ? posix.relative(f.REPO_ROOT, scratchDir) : '';
@@ -187,7 +192,7 @@ export async function initTargetWorkspace({ subprocess, gitHint = 'git', targetC
 
 export async function snapshotTargetTree({ subprocess, workspace, targetCwd, timeoutMs = 30000, signal }) {
   const { scratchDir, gitExe, repo } = workspace;
-  if (!await isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot: repo.root, timeoutMs, signal })) {
+  if (!await isSafeTargetRepoConfig({ subprocess, gitExe, repoRoot: repo.root, gitDir: repo.gitDir, cwd: targetCwd, timeoutMs, signal })) {
     throw new StudioError('git-unsafe-config', 'refusing automatic git snapshot: unsafe repository git configuration');
   }
   const res = assertOk(

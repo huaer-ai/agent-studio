@@ -4,6 +4,34 @@ import { AgentBackend, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 
 const NON_TERMINAL_FINISH_CODES = new Set(['REPLAY_INCOMPLETE', 'ABORT_UNCONFIRMED']);
+
+export const PROVIDER_TO_BACKEND = Object.freeze({
+  'studio:claude-code': AgentBackend.claudeCode,
+  'studio:codex': AgentBackend.codex,
+  'studio:agy': AgentBackend.agy,
+  'studio:opencode': AgentBackend.opencode,
+});
+
+export const PROVIDER_LABELS = Object.freeze({
+  'studio:claude-code': 'Claude Code (Remote Sandbox)',
+  'studio:codex': 'Codex (Remote Sandbox)',
+  'studio:agy': 'Agy (Remote Sandbox)',
+  'studio:opencode': 'OpenCode (Remote Sandbox)',
+});
+
+export function resolveGapReplayPolicy({
+  maxBufferedGapEvents = 2048,
+  maxStalledGapReplays = 5,
+  gapReplayBaseMs = 25,
+  gapReplayMaxMs = 1000,
+} = {}) {
+  return Object.freeze({
+    maxBuffered: Math.max(1, Number(maxBufferedGapEvents) || 2048),
+    maxStalled: Math.max(1, Number(maxStalledGapReplays) || 5),
+    baseMs: Math.max(1, Number(gapReplayBaseMs) || 25),
+    maxMs: Math.max(1, Number(gapReplayMaxMs) || 1000),
+  });
+}
 const nonEmptyStr = value => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null);
 const stableIdValue = value => nonEmptyStr(value) ?? (typeof value === 'number' && Number.isFinite(value) ? String(value) : null);
 
