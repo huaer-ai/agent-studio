@@ -169,7 +169,7 @@ func readBoundedInRoot(w *workspaceDir, rel string, maxBytes int64) (string, err
 	return string(data), nil
 }
 
-func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMode, prevMod time.Time, createParents bool) (os.FileInfo, error) {
+func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMode, prevMod time.Time, createParents, noReplace bool) (os.FileInfo, error) {
 	if rel == "." || rel == "" {
 		return nil, fsErr("FS_IS_DIRECTORY", "target is a directory")
 	}
@@ -194,10 +194,6 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 	defer func() { _ = parentFD.Close() }()
 
 	tmpBase := ".as-write-" + randHex(8)
-	tmpRel := tmpBase
-	if resolvedParent != "." && resolvedParent != "" {
-		tmpRel = filepath.Join(resolvedParent, tmpBase)
-	}
 	tmp, err := openatNewFile(int(parentFD.Fd()), tmpBase, perm)
 	if err != nil {
 		return nil, mapConfinedErr(err)
@@ -229,24 +225,30 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 			_ = setFileMtime(tmp, prevMod.Add(time.Millisecond))
 		}
 	}
+	fi, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
+		return nil, mapConfinedErr(err)
+	}
 	if err := tmp.Close(); err != nil {
 		cleanupTmp()
 		return nil, mapConfinedErr(err)
 	}
-	if err := syscall.Renameat(int(parentFD.Fd()), tmpBase, int(parentFD.Fd()), base); err != nil {
+	if noReplace {
+		err = renameatNoReplace(int(parentFD.Fd()), tmpBase, int(parentFD.Fd()), base)
+		if errors.Is(err, syscall.EEXIST) {
+			cleanupTmp()
+			return nil, fsErr("FS_ALREADY_EXISTS", "file already exists")
+		}
+	} else {
+		err = syscall.Renameat(int(parentFD.Fd()), tmpBase, int(parentFD.Fd()), base)
+	}
+	if err != nil {
 		cleanupTmp()
 		return nil, mapConfinedErr(err)
 	}
 	cleaned = true
-	_ = tmpRel
-	finalRel := base
-	if resolvedParent != "." && resolvedParent != "" {
-		finalRel = filepath.Join(resolvedParent, base)
-	}
-	fi, err := w.Lstat(finalRel)
-	if err != nil {
-		return nil, mapConfinedErr(err)
-	}
 	return fi, nil
 }
 
@@ -303,8 +305,8 @@ func LstatConfined(root, path, cwd string) (*Info, error) {
 		return nil, err
 	}
 	defer func() { _ = w.Close() }()
-	fi, lerr := w.Lstat(rel)
-	if errors.Is(lerr, os.ErrNotExist) {
+	fi, leafRel, lerr := lstatInRoot(w, rel)
+	if isConfinedNotExist(lerr) {
 		return nil, nil
 	}
 	if lerr != nil {
@@ -312,7 +314,7 @@ func LstatConfined(root, path, cwd string) (*Info, error) {
 	}
 	ver := versionOf(fi)
 	if fi.Mode().IsRegular() {
-		ver = versionInRoot(w, rel, fi)
+		ver = versionInRoot(w, leafRel, fi)
 	}
 	return infoOfWithVersion(fi, false, ver), nil
 }

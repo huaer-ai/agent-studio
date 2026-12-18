@@ -111,9 +111,12 @@ func (w *workspaceDir) stat(path string) (string, os.FileInfo, error) {
 	if !filepath.IsLocal(clean) {
 		return "", nil, fsErr("outside-workspace", "the path resolves outside the workspace")
 	}
-	// Fast path for non-symlink leaves inside the pinned root (preserves directory listing throughput).
-	if lfi, lerr := w.Lstat(clean); lerr == nil && lfi.Mode()&os.ModeSymlink == 0 {
-		return clean, lfi, nil
+	// Fast path for direct non-symlink children of the pinned root; multi-segment paths must walk
+	// intermediate components so relative directory symlinks resolve canonically.
+	if !strings.ContainsRune(clean, filepath.Separator) {
+		if lfi, lerr := w.Lstat(clean); lerr == nil && lfi.Mode()&os.ModeSymlink == 0 {
+			return clean, lfi, nil
+		}
 	}
 	const maxSymlinkHops = 40
 	parts := strings.Split(clean, string(filepath.Separator))

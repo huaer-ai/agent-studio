@@ -93,41 +93,61 @@ func validateCodexMCPTransports(mf syncer.Manifest, hasMF bool) error {
 // so a Profile route literally named "override" can never collide with or leak env_key into explicit overrides.
 const codexOverrideProviderID = "as_explicit_override"
 
+func manifestBackendsInclude(allowed []string, target proto.BackendName) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	want := proto.NormalizeBackend(target)
+	for _, b := range allowed {
+		if proto.NormalizeBackend(proto.BackendName(b)) == want {
+			return true
+		}
+	}
+	return false
+}
+
 // codexProviderFlags selects the mapped Profile provider per-run via `-c model_provider=...`
 // (without mutating shared CODEX_HOME defaults) and honors explicit OPENAI_BASE_URL overrides.
 func codexProviderFlags(managedDir, selectedRoute string, inContainer bool, hostGW HostGatewayFunc, explicitEnv map[string]string) []string {
-	if explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, "openai-responses"); explicitURL != "" {
-		flags := []string{
-			"-c", "model_provider=" + syncer.QuoteTOMLString(codexOverrideProviderID),
-			"-c", "model_providers." + codexOverrideProviderID + `.name="override"`,
-			"-c", "model_providers." + codexOverrideProviderID + ".base_url=" + syncer.QuoteTOMLString(explicitURL),
-			"-c", "model_providers." + codexOverrideProviderID + `.wire_api="responses"`,
+	models := loadManagedModels(managedDir)
+	hasManagedOpenAI := false
+	for _, m := range models {
+		if m.API == "openai-responses" || m.API == "openai-completions" {
+			hasManagedOpenAI = true
+			break
 		}
-		hasKey := explicitKey != ""
-		if !hasKey {
-			if _, explicitlyCleared := explicitEnv["OPENAI_API_KEY"]; !explicitlyCleared {
-				if inContainer {
-					for _, m := range loadManagedModels(managedDir) {
-						if m.API == "openai-responses" || m.API == "openai-completions" {
-							hasKey = true
-							break
-						}
+	}
+	if !inContainer || !hasManagedOpenAI {
+		if explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, "openai-responses"); explicitURL != "" {
+			flags := []string{
+				"-c", "model_provider=" + syncer.QuoteTOMLString(codexOverrideProviderID),
+				"-c", "model_providers." + codexOverrideProviderID + `.name="override"`,
+				"-c", "model_providers." + codexOverrideProviderID + ".base_url=" + syncer.QuoteTOMLString(explicitURL),
+				"-c", "model_providers." + codexOverrideProviderID + `.wire_api="responses"`,
+			}
+			hasKey := explicitKey != ""
+			if !hasKey {
+				if _, explicitlyCleared := explicitEnv["OPENAI_API_KEY"]; !explicitlyCleared {
+					if inContainer {
+						hasKey = hasManagedOpenAI
+					} else {
+						hasKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
 					}
-				} else {
-					hasKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
 				}
 			}
+			if hasKey {
+				flags = append(flags, "-c", "model_providers."+codexOverrideProviderID+`.env_key="OPENAI_API_KEY"`)
+			}
+			return flags
 		}
-		if hasKey {
-			flags = append(flags, "-c", "model_providers."+codexOverrideProviderID+`.env_key="OPENAI_API_KEY"`)
-		}
-		return flags
 	}
 	if managedDir == "" {
 		return nil
 	}
-	if _, customHome := explicitEnv["CODEX_HOME"]; customHome {
-		return nil
+	if !inContainer {
+		if _, customHome := explicitEnv["CODEX_HOME"]; customHome {
+			return nil
+		}
 	}
 	if _, err := os.Stat(filepath.Join(managedDir, "backends", "codex", "config.toml")); err != nil {
 		return nil
@@ -140,7 +160,6 @@ func codexProviderFlags(managedDir, selectedRoute string, inContainer bool, host
 			return nil
 		}
 	}
-	models := loadManagedModels(managedDir)
 	route := selectedRoute
 	if route == "" {
 		route = defaultProtocolRoute(models, proto.BackendCodex)
@@ -278,7 +297,7 @@ func claudeNeedsHostMCPGateway(managedDir string) bool {
 		return false
 	}
 	for _, srv := range mf.MCPServers {
-		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "claude-code") {
+		if !manifestBackendsInclude(srv.Backends, proto.BackendClaudeCode) {
 			continue
 		}
 		if srv.Transport != "stdio" {
@@ -301,7 +320,7 @@ func buildClaudeMCPConfigArg(managedDir string, inContainer bool, hostGW HostGat
 	}
 	for _, name := range sortedMapKeys(mf.MCPServers) {
 		srv := mf.MCPServers[name]
-		if len(srv.Backends) > 0 && !slices.Contains(srv.Backends, "claude-code") {
+		if !manifestBackendsInclude(srv.Backends, proto.BackendClaudeCode) {
 			continue
 		}
 		if srv.Transport == "stdio" {

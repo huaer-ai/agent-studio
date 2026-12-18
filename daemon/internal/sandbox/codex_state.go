@@ -104,7 +104,7 @@ func ensureCodexConfigNoFollow(agentStateDir string, stateMode os.FileMode) erro
 // prepareCodexMountpointNoFollow creates a 0-byte regular file mountpoint at <agentStateDir>/.codex/config.toml
 // using strictly O_NOFOLLOW FD ops so Docker bind-mounts the RO managed file directly onto .codex/config.toml
 // instead of following a symlink (#58).
-func prepareCodexMountpointNoFollow(agentStateDir string, stateMode os.FileMode) error {
+func prepareCodexMountpointNoFollow(agentStateDir string, stateMode os.FileMode, chownUID, chownGID int) error {
 	stateFD, err := syscall.Open(agentStateDir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("unsafe-sandbox-state-dir: open %s without following symlinks: %w", agentStateDir, err)
@@ -112,6 +112,9 @@ func prepareCodexMountpointNoFollow(agentStateDir string, stateMode os.FileMode)
 	defer func() { _ = syscall.Close(stateFD) }()
 	if err := syscall.Fchmod(stateFD, uint32(stateMode)); err != nil {
 		return fmt.Errorf("fchmod sandbox state dir: %w", err)
+	}
+	if chownUID > 0 && chownGID > 0 {
+		_ = syscall.Fchown(stateFD, chownUID, chownGID)
 	}
 	if err := syscall.Mkdirat(stateFD, ".codex", uint32(stateMode)); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return fmt.Errorf("mkdirat .codex: %w", err)
@@ -123,6 +126,9 @@ func prepareCodexMountpointNoFollow(agentStateDir string, stateMode os.FileMode)
 	defer func() { _ = syscall.Close(codexFD) }()
 	if err := syscall.Fchmod(codexFD, uint32(stateMode)); err != nil {
 		return fmt.Errorf("fchmod sandbox .codex dir: %w", err)
+	}
+	if chownUID > 0 && chownGID > 0 {
+		_ = syscall.Fchown(codexFD, chownUID, chownGID)
 	}
 	if _, linkErr := readlinkAt(codexFD, "config.toml"); linkErr == nil {
 		if rmErr := syscall.Unlinkat(codexFD, "config.toml"); rmErr != nil {

@@ -65,7 +65,7 @@ func WorkspaceWrite(root, path, b64 string, maxBytes int64, expectedMtimeMs *flo
 		var fe *FSError
 		if !errors.Is(preErr, os.ErrNotExist) && !(errors.As(preErr, &fe) && fe.Code == "FS_NOT_FOUND") {
 			if errors.As(preErr, &fe) && fe.Code == "outside-workspace" {
-				if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+				if lfi, _, lerr := lstatInRoot(w, rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 					return nil, fsErr("FS_PERMISSION_DENIED", "cannot write through escaping symlink")
 				}
 			}
@@ -122,16 +122,16 @@ func WorkspaceWrite(root, path, b64 string, maxBytes int64, expectedMtimeMs *flo
 			}
 		}
 	} else {
-		if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if lfi, _, lerr := lstatInRoot(w, rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			return nil, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
-		} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+		} else if lerr != nil && !isConfinedNotExist(lerr) {
 			return nil, mapConfinedErr(lerr)
 		}
 		if !createParents {
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
-	nextFi, err := atomicWriteInRoot(w, resolvedRel, outBuf, perm, prevMod, createParents)
+	nextFi, err := atomicWriteInRoot(w, resolvedRel, outBuf, perm, prevMod, createParents, false)
 	if err != nil {
 		return nil, err
 	}

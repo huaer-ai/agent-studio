@@ -70,18 +70,21 @@ func writeTextInRootLockedWithMode(w *workspaceDir, rel, content string, expecte
 	} else if expected != nil && expected.Kind == "replaceIfVersion" {
 		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
 	}
-	// If rel is a dangling symlink pointing outside root, Lstat fails or reveals symlink; reject dangling external symlink.
+	// If rel is a dangling symlink (including under an internal absolute dir symlink), fail closed.
 	if !existed {
-		if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if lfi, _, lerr := lstatInRoot(w, rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			return WriteResult{}, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
+		} else if lerr != nil && !isConfinedNotExist(lerr) {
+			return WriteResult{}, mapConfinedErr(lerr)
 		}
 	}
 	if modeOverride != nil {
 		perm = modeOverride.Perm()
 	}
 	createParents := expected == nil || expected.Kind != "replaceIfVersion"
+	noReplace := expected != nil && expected.Kind == "createIfAbsent"
 	rawBytes := []byte(content)
-	nextFi, err := atomicWriteInRoot(w, resolvedRel, rawBytes, perm, prevMod, createParents)
+	nextFi, err := atomicWriteInRoot(w, resolvedRel, rawBytes, perm, prevMod, createParents, noReplace)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -117,9 +120,9 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 
 	// #46: createFile (overwrite=false) checks Lstat first so dangling symlinks cannot be followed or overwritten.
 	if !overwrite {
-		if _, lerr := w.Lstat(rel); lerr == nil {
+		if _, _, lerr := lstatInRoot(w, rel); lerr == nil {
 			return nil, fsErr("FS_ALREADY_EXISTS", "file already exists")
-		} else if !errors.Is(lerr, os.ErrNotExist) {
+		} else if !isConfinedNotExist(lerr) {
 			return nil, mapConfinedErr(lerr)
 		}
 	}
@@ -144,8 +147,10 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 		perm = fi.Mode().Perm()
 		prevMod = fi.ModTime()
 	} else {
-		if lfi, lerr := w.Lstat(rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if lfi, _, lerr := lstatInRoot(w, rel); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			return nil, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
+		} else if lerr != nil && !isConfinedNotExist(lerr) {
+			return nil, mapConfinedErr(lerr)
 		}
 	}
 	if expectedVersion != "" {
@@ -158,7 +163,7 @@ func WriteBytesConfined(root string, target Target, b64 string, overwrite bool, 
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
-	nextFi, err := atomicWriteInRoot(w, resolvedRel, raw, perm, prevMod, !hasExpected)
+	nextFi, err := atomicWriteInRoot(w, resolvedRel, raw, perm, prevMod, !hasExpected, !overwrite)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +208,7 @@ func EditTextConfined(root string, target Target, edit EditSpec, expectedVersion
 		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
 	}
 	afterBytes := []byte(after)
-	nextFi, err := atomicWriteInRoot(w, resolvedRel, afterBytes, fi.Mode().Perm(), fi.ModTime(), false)
+	nextFi, err := atomicWriteInRoot(w, resolvedRel, afterBytes, fi.Mode().Perm(), fi.ModTime(), false, false)
 	if err != nil {
 		return EditResult{}, err
 	}
@@ -234,7 +239,11 @@ func DeleteFileConfined(root string, target Target, expectedVersion string) (Del
 			before = &s
 		}
 	}
-	if err := w.Remove(rel); err != nil {
+	leafRel, lerr := resolveParentInRoot(w, rel)
+	if lerr != nil {
+		return DeleteResult{}, lerr
+	}
+	if err := w.Remove(leafRel); err != nil {
 		return DeleteResult{}, mapConfinedErr(err)
 	}
 	return DeleteResult{Before: before}, nil
@@ -270,7 +279,11 @@ func MkdirConfined(root, path string, exclusive bool) error {
 	}
 	defer func() { _ = w.Close() }()
 	if exclusive {
-		return mapConfinedErr(w.Mkdir(rel, 0o755))
+		leafRel, lerr := resolveParentInRoot(w, rel)
+		if lerr != nil {
+			return lerr
+		}
+		return mapConfinedErr(w.Mkdir(leafRel, 0o755))
 	}
 	return mkdirAllInRoot(w, rel)
 }
@@ -354,10 +367,17 @@ func RemoveConfined(root, path string, recursive bool) error {
 	if rel == "." || rel == "" {
 		return fsErr("FS_PERMISSION_DENIED", "cannot remove workspace root")
 	}
-	if recursive {
-		return removeAllInRoot(w, rel)
+	leafRel, lerr := resolveParentInRoot(w, rel)
+	if lerr != nil {
+		if recursive && isConfinedNotExist(lerr) {
+			return nil
+		}
+		return lerr
 	}
-	return mapConfinedErr(w.Remove(rel))
+	if recursive {
+		return removeAllInRoot(w, leafRel)
+	}
+	return mapConfinedErr(w.Remove(leafRel))
 }
 
 func SearchNamesConfined(root, query string, excludeNames, excludePaths []string, maxMatches, maxVisited int) (SearchResult, error) {

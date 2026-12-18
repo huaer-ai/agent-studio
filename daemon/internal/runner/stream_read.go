@@ -220,7 +220,14 @@ func wrapContainerPGIDArgv(pgidFile string, argv []string) []string {
 func buildContainerSignalScript(cleanup bool) string {
 	script := `pgid_file=$1
 sig=$2
-p=$(cat "$pgid_file" 2>/dev/null)
+p=""
+for _w in 1 2 3 4; do
+  p=$(cat "$pgid_file" 2>/dev/null)
+  case "$p" in
+    ''|*[!0-9]*|0|1) sleep 0.05 2>/dev/null || break ;;
+    *) break ;;
+  esac
+done
 case "$p" in
   ''|*[!0-9]*|0|1) `
 	if cleanup {
