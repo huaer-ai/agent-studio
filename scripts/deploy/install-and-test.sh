@@ -10,7 +10,7 @@ set -euo pipefail
 
 MODE="local"
 REMOTE_TARGET=""
-REMOTE_DIR="\$HOME/agent-studio"
+REMOTE_DIR='$HOME/agent-studio'
 SSH_ALIAS=""
 INSTALL_DSH_PROFILE=0
 INSTALL_ONLY=0
@@ -64,15 +64,19 @@ if [ "$MODE" = "remote" ]; then
     echo 'ERROR: --install-only is local; run it on the central machine without --remote.' >&2
     exit 2
   fi
+  if [ -z "$REMOTE_TARGET" ] || [[ "$REMOTE_TARGET" == -* ]] || [[ "$REMOTE_TARGET" =~ [[:space:]] ]]; then
+    echo "ERROR: invalid --remote target: ${REMOTE_TARGET}" >&2
+    exit 2
+  fi
   echo "==> Pushing clean git snapshot of $(git rev-parse --short HEAD) to ${REMOTE_TARGET}:${REMOTE_DIR}"
   REMOTE_DIR_Q="$(printf '%q' "$REMOTE_DIR")"
-  if [ "$REMOTE_DIR" = '\$HOME/agent-studio' ]; then
+  if [ "$REMOTE_DIR" = '$HOME/agent-studio' ]; then
     REMOTE_DIR_EXPR='"$HOME/agent-studio"'
   else
     REMOTE_DIR_EXPR="$REMOTE_DIR_Q"
   fi
-  ssh -o BatchMode=yes "$REMOTE_TARGET" "mkdir -p -- ${REMOTE_DIR_EXPR}"
-  git archive --format=tar HEAD | ssh -o BatchMode=yes "$REMOTE_TARGET" "tar -xf - -C ${REMOTE_DIR_EXPR}"
+  ssh -o BatchMode=yes -- "$REMOTE_TARGET" "mkdir -p -- ${REMOTE_DIR_EXPR}"
+  git archive --format=tar HEAD | ssh -o BatchMode=yes -- "$REMOTE_TARGET" "tar -xf - -C ${REMOTE_DIR_EXPR}"
 
   remote_flags="--local --image $(printf '%q' "$SANDBOX_IMAGE")"
   [ "$INSTALL_DSH_PROFILE" -eq 1 ] && remote_flags+=" --install-dsh-profile"
@@ -81,7 +85,7 @@ if [ "$MODE" = "remote" ]; then
   [ -n "$SSH_ALIAS" ] && remote_flags+=" --ssh-alias $(printf '%q' "$SSH_ALIAS")"
 
   echo "==> Running remote deployment & verification on ${REMOTE_TARGET}"
-  exec ssh -t "$REMOTE_TARGET" "cd -- ${REMOTE_DIR_EXPR} && bash scripts/deploy/install-and-test.sh ${remote_flags}"
+  exec ssh -t -- "$REMOTE_TARGET" "cd -- ${REMOTE_DIR_EXPR} && bash scripts/deploy/install-and-test.sh ${remote_flags}"
 fi
 
 # Both modes install from this checkout; never update a shared dependency cache.
@@ -205,7 +209,19 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u AL
   node daemon/sandbox/verify-zero-ssh.mjs
 
 echo "== [5/6] Real OpenSSH end-to-end host check (optional SSH fallback)"
-REPORT_FILE="${TMPDIR:-/tmp}/agent-studio-real-host-report.json"
+REPORT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agent-studio-report.XXXXXX")"
+chmod 700 "$REPORT_DIR"
+REPORT_FILE="${REPORT_DIR}/real-host-report.json"
+FIXTURE_BASE=""
+FIXTURE_STARTED=0
+cleanup_verify() {
+  [ -n "$FIXTURE_BASE" ] && rm -rf -- "$FIXTURE_BASE"
+  [ -n "$REPORT_DIR" ] && rm -rf -- "$REPORT_DIR"
+  if [ "$FIXTURE_STARTED" -eq 1 ]; then
+    bash scripts/ci/ssh-host-fixture.sh stop >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_verify EXIT
 if [ -n "$SSH_ALIAS" ]; then
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
     NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \
@@ -213,14 +229,13 @@ if [ -n "$SSH_ALIAS" ]; then
 else
   SSHD_BIN="$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)"
   if [ -x "$SSHD_BIN" ]; then
-    trap 'bash scripts/ci/ssh-host-fixture.sh stop >/dev/null 2>&1 || true' EXIT
+    FIXTURE_STARTED=1
     bash scripts/ci/ssh-host-fixture.sh start 2 >/dev/null
     FIXTURE_BIN="$(node -p 'JSON.parse(require("node:fs").readFileSync(".fixtures/ssh/fixture.json","utf8")).bin')"
     FIXTURE_ALIAS="$(node -p 'JSON.parse(require("node:fs").readFileSync(".fixtures/ssh/fixture.json","utf8")).hosts[0].alias')"
     FIXTURE_WS="$(node -p 'JSON.parse(require("node:fs").readFileSync(".fixtures/ssh/fixture.json","utf8")).hosts[0].workspace')"
     FIXTURE_HELPER="$(dirname "$FIXTURE_WS")/helper"
     FIXTURE_BASE="$(mktemp -d "${TMPDIR:-/tmp}/agent-studio-check-base.XXXXXX")"
-    trap 'rm -rf "$FIXTURE_BASE"; bash scripts/ci/ssh-host-fixture.sh stop >/dev/null 2>&1 || true' EXIT
     PATH="${FIXTURE_BIN}:${PATH}" \
       env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
       NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost \

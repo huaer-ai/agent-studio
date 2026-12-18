@@ -55,7 +55,9 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const { mode, form, boot, bootStale, copyStatus } = cur;
     const aliveRef = useRef(true);
     const localSeqRef = useRef(cur.seq);
+    const localModeRef = useRef(mode);
     localSeqRef.current = cur.seq;
+    localModeRef.current = mode;
     useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
 
     const name = form.name.trim(), alias = form.alias.trim();
@@ -78,6 +80,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       if (pending) return;
       const gen = ++nextDraftSeq;
       localSeqRef.current = gen;
+      localModeRef.current = nextMode;
       updateDraft(prev => ({ ...prev, seq: gen, mode: nextMode, boot: null, bootStale: false, copyStatus: 'idle' }));
     };
 
@@ -118,6 +121,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       if (!readySsh) return;
       const gen = ++nextDraftSeq;
       localSeqRef.current = gen;
+      localModeRef.current = 'ssh';
       updateDraft(prev => ({ ...prev, seq: gen }));
       run('register', async () => {
         const executables = {
@@ -134,13 +138,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
           ...(Object.keys(executables).length > 0 ? { executables } : {}),
         });
         if (registered?.host_sync) onRegisterSync?.(registered.host_sync);
-        let matched = true;
-        updateDraft(prev => {
-          if (prev.seq !== gen || prev.mode !== 'ssh') { matched = false; return prev; }
-          return { ...initialDraft, seq: ++nextDraftSeq, adding: false };
-        });
         await onDone();
-        if (matched && aliveRef.current && localSeqRef.current === gen) onClose();
+        updateDraft(prev => (prev.seq !== gen || prev.mode !== 'ssh'
+          ? prev
+          : { ...initialDraft, seq: ++nextDraftSeq, adding: false }));
+        if (aliveRef.current && localSeqRef.current === gen && localModeRef.current === 'ssh') onClose();
       });
     };
 

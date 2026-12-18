@@ -22,7 +22,8 @@ test('a mounted file gets a scoped warning after reconcile, without opening, rel
   assert.equal(action.label(),'环境已变更 · 请复制草稿');
   const tab={sessionId:'old',tabType:'editor',path:'note.md',isDir:false};
   assert.equal(action.when(tab),true);
-  for(const props of [{sessionId:'local'},{tabType:'terminal'},{path:''},{isDir:true}]) assert.equal(action.when({...tab,...props}),false);
+  assert.equal(action.when({...tab,tabType:'files'}),true,'#211 merged files+editor tab must also trigger stale warning');
+  for(const props of [{sessionId:'local'},{tabType:'terminal'},{path:''},{isDir:true},{tabType:'files',isDir:true},{tabType:'files',path:''}]) assert.equal(action.when({...tab,...props}),false);
   let strip;action.run({...tab,fail:message=>{strip=message;}});
   assert.match(strip,/工作区已变更.*复制草稿.*新会话/);
   assert.doesNotMatch(strip,/世代|1 → 2/);

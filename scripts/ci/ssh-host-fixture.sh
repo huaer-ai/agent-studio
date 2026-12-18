@@ -35,7 +35,6 @@ chmod 600 "$root/authorized_keys" "$root/client_key" "$root/host_key"
 user=$(id -un)
 : > "$root/known_hosts"
 : > "$root/ssh_config"
-hosts=()
 for index in $(seq 1 "$count"); do
   name=host-$index
   port=$((2221 + index))
@@ -44,9 +43,9 @@ for index in $(seq 1 "$count"); do
   cat > "$dir/sshd_config" <<CONF
 Port $port
 ListenAddress 127.0.0.1
-HostKey $root/host_key
-PidFile $dir/sshd.pid
-AuthorizedKeysFile $root/authorized_keys
+HostKey "$root/host_key"
+PidFile "$dir/sshd.pid"
+AuthorizedKeysFile "$root/authorized_keys"
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
@@ -67,24 +66,42 @@ Host as-$name
   HostName 127.0.0.1
   Port $port
   User $user
-  IdentityFile $root/client_key
+  IdentityFile "$root/client_key"
   IdentitiesOnly yes
-  UserKnownHostsFile $root/known_hosts
+  UserKnownHostsFile "$root/known_hosts"
   StrictHostKeyChecking yes
   BatchMode yes
 CONF
-  hosts+=("{\"name\":\"$name\",\"alias\":\"as-$name\",\"port\":$port,\"workspace\":\"$dir/workspace\"}")
 done
-cat > "$root/bin/ssh" <<WRAP
+cat > "$root/bin/ssh" <<'WRAP'
 #!/bin/sh
-exec /usr/bin/ssh -F "$root/ssh_config" "\$@"
+dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec /usr/bin/ssh -F "$dir/ssh_config" "$@"
 WRAP
 chmod 755 "$root/bin/ssh"
 for index in $(seq 1 "$count"); do
+  ready=0
   for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    "$root/bin/ssh" "as-host-$index" true 2>/dev/null && break
+    if "$root/bin/ssh" "as-host-$index" true 2>/dev/null; then
+      ready=1
+      break
+    fi
     sleep 0.3
   done
+  if [ "$ready" -ne 1 ]; then
+    echo "ERROR: sshd fixture as-host-$index failed readiness probe" >&2
+    stop
+    exit 1
+  fi
 done
-(IFS=,; echo "{\"root\":\"$root\",\"bin\":\"$root/bin\",\"sshConfig\":\"$root/ssh_config\",\"hosts\":[${hosts[*]}]}") > "$root/fixture.json"
+node -e '
+  const [root, countRaw] = process.argv.slice(1);
+  const count = Number(countRaw);
+  const hosts = [];
+  for (let i = 1; i <= count; i++) {
+    const name = `host-${i}`;
+    hosts.push({ name, alias: `as-${name}`, port: 2221 + i, workspace: `${root}/${name}/workspace` });
+  }
+  process.stdout.write(JSON.stringify({ root, bin: `${root}/bin`, sshConfig: `${root}/ssh_config`, hosts }) + "\n");
+' "$root" "$count" > "$root/fixture.json"
 echo "$root/fixture.json"

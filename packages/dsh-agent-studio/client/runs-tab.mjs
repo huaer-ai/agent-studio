@@ -335,7 +335,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const editInput = text => setInputState(current => transitionInputState(current, { type: 'edit', text }));
     const dismissUnconfirmed = op_id => setInputState(current => transitionInputState(current, { type: 'dismiss', op_id }));
     const sendInput = async (asNew = false) => {
-      if (sendingInput.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
+      if (sendingInput.current || actBusyRef.current || actionBusy !== null || !draft.text.trim() || !active || stale || asNew !== needsResend) return;
       // A transport retry reuses the receipt. Only explicit resubmission can supersede an unknown control op (I11).
       const op_id = !asNew && draft.op_id ? draft.op_id : `ui-${requestId()}`;
       const rawText = draft.text;

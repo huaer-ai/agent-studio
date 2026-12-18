@@ -370,3 +370,65 @@ test('#195 (5): CredentialRows avoids duplicate check + aborts stale checks; Pro
   doneGate.resolve();
   await pCreate;
 });
+
+test('#211: RegisterHost SSH awaits onDone before reset/close & fences mode switch; RunRow.sendInput guards actBusyRef same-frame', async () => {
+  const { React, render, find } = makeReact();
+  const regGate = Promise.withResolvers();
+  const doneGate = Promise.withResolvers();
+  let hostDraft = { adding: true, mode: 'ssh', form: { name: 'ssh-box', alias: 'ssh-box' } };
+  const setHostDraft = updater => { hostDraft = typeof updater === 'function' ? updater(hostDraft) : updater; };
+  const HostsTab = createHostsTab(uiDeps(React, async method => (method === 'host.register' ? regGate.promise : {})));
+  const renderHosts = (busy = null) => render({
+    type: HostsTab,
+    props: {
+      t: TEXT.en, busy, run: (_k, fn) => fn(), load: () => doneGate.promise, go: () => {},
+      hostDraft, setHostDraft, openHere: () => {},
+      data: { loaded: true, hosts: [], workspaces: [], profiles: [], checks: {} },
+    },
+  });
+
+  // 1. Submit SSH form: form stays open and populated while onDone() is still pending.
+  let nodes = renderHosts();
+  const pReg = find(nodes, 'register-host')[0].props.onSubmit({ preventDefault() {} });
+  regGate.resolve({ host_id: 'h-ssh' });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(hostDraft.adding, true, 'SSH form must not close before onDone() finishes');
+  assert.equal(hostDraft.form.name, 'ssh-box', 'SSH form must not reset before onDone() finishes');
+  doneGate.resolve();
+  await pReg;
+  assert.equal(hostDraft.adding, false, 'SSH form closes after onDone() resolves');
+
+  // 2. Same-frame race: act('interrupt') sets actBusyRef.current before re-render -> sendInput() must NOT clear draft.delivery!
+  const interruptGate = Promise.withResolvers();
+  let inputCalls = 0;
+  const RunsTab = createRunsTab(uiDeps(React, async (_m, payload) => {
+    if (payload.command === 'interrupt') return interruptGate.promise;
+    if (payload.command === 'input') {
+      inputCalls += 1;
+      if (inputCalls === 1) throw Object.assign(new Error('timeout'), { code: 'timeout' });
+      return { accepted: true };
+    }
+    return {};
+  }));
+  const renderRuns = () => render({
+    type: RunsTab,
+    props: {
+      t: TEXT.en, busy: null, run: (_k, fn) => fn(), load: async () => {}, hostName: id => id,
+      data: { runs: [{ run_id: 'r1', session_id: 's1', state: 'running' }], workspaces: [], egress: {} },
+    },
+  });
+  let rNodes = renderRuns();
+  find(rNodes, 'run-input-text')[0].props.onChange('deploy');
+  rNodes = renderRuns();
+  await find(rNodes, 'run-input-send')[0].props.onClick();
+  rNodes = renderRuns();
+  assert.equal(find(rNodes, 'run-input-delivery').length, 1, 'unconfirmed delivery warning visible');
+  // Click Interrupt then click Send in the SAME render frame (before actionBusy state updates).
+  const pInt = find(rNodes, 'run-interrupt')[0].props.onClick();
+  await find(rNodes, 'run-input-send')[0].props.onClick();
+  rNodes = renderRuns();
+  assert.equal(inputCalls, 1, 'same-frame sendInput while actBusyRef is held must not send');
+  assert.equal(find(rNodes, 'run-input-delivery').length, 1, 'same-frame sendInput must preserve draft.delivery warning');
+  interruptGate.resolve({ ok: true });
+  await pInt;
+});
