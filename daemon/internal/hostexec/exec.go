@@ -417,14 +417,18 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 		}
 		entry.mu.Unlock()
 	}
-	if entry.inContainer && entry.containerPGIDFile != "" {
-		go signalExecContainerTree(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
-	}
-	if fgPgid > 0 && !entry.reaped.Load() {
-		_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
-	}
-	if !entry.reaped.Load() {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	useContainerTree := entry.inContainer && entry.containerPGIDFile != ""
+	if useContainerTree {
+		// Send SIGTERM only inside the container so host `docker exec` stays alive until the
+		// container process exits (or until graceMs elapses and escalates to SIGKILL).
+		go signalExecContainerTreeFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
+	} else {
+		if fgPgid > 0 && !entry.reaped.Load() {
+			_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
+		}
+		if !entry.reaped.Load() {
+			_ = syscall.Kill(-pid, syscall.SIGTERM)
+		}
 	}
 	if graceMs <= 0 {
 		graceMs = 1500
@@ -434,8 +438,8 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 		defer cancel()
 		<-ctx.Done()
 		if !entry.reaped.Load() {
-			if entry.inContainer && entry.containerPGIDFile != "" {
-				signalExecContainerTree(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
+			if useContainerTree {
+				signalExecContainerTreeFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
 			}
 			if fgPgid > 0 && !entry.reaped.Load() {
 				_ = syscall.Kill(-fgPgid, syscall.SIGKILL)

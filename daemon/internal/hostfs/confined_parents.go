@@ -14,6 +14,40 @@ func isConfinedNotExist(err error) bool {
 	return errors.As(err, &fe) && fe.Code == "FS_NOT_FOUND"
 }
 
+// resolveParentInRoot resolves rel's parent directory via w.stat while leaving the leaf
+// unfollowed so os.Root Lstat/Remove/Mkdir succeed across internal absolute dir symlinks.
+func resolveParentInRoot(w *workspaceDir, rel string) (string, error) {
+	clean := filepath.Clean(rel)
+	if clean == "." || clean == "" {
+		return ".", nil
+	}
+	parent := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if parent == "." || parent == "" {
+		return base, nil
+	}
+	resolvedParent, pfi, err := w.stat(parent)
+	if err != nil {
+		return "", mapConfinedErr(err)
+	}
+	if !pfi.IsDir() {
+		return "", fsErr("FS_IO_ERROR", "parent path is not a directory")
+	}
+	if resolvedParent == "." || resolvedParent == "" {
+		return base, nil
+	}
+	return filepath.Join(resolvedParent, base), nil
+}
+
+func lstatInRoot(w *workspaceDir, rel string) (os.FileInfo, string, error) {
+	leafRel, err := resolveParentInRoot(w, rel)
+	if err != nil {
+		return nil, "", err
+	}
+	fi, lerr := w.Lstat(leafRel)
+	return fi, leafRel, lerr
+}
+
 // confinedLockKey computes the cross-process lock key strictly inside the pinned os.Root
 // without ever calling filepath.EvalSymlinks or os.Stat outside the workspace (#197).
 func confinedLockKey(w *workspaceDir, rel string) (string, error) {
@@ -277,11 +311,14 @@ func finishConfinedMove(w *workspaceDir, srcRel, dstRel, s, sResRel string, sfi 
 			SourceDeleted: false,
 		}, nil
 	}
-	srcLfi, _ := w.Lstat(srcRel)
-	dstLfi, dstLstatErr := w.Lstat(dstRel)
+	srcLfi, srcLeafRel, srcLerr := lstatInRoot(w, srcRel)
+	if srcLerr != nil {
+		return MoveResult{}, mapConfinedErr(srcLerr)
+	}
+	dstLfi, _, dstLstatErr := lstatInRoot(w, dstRel)
 	_, dfi, dstStatErr := w.stat(dstRel)
 	dstSymlinkToSrc := dstLstatErr == nil && dstLfi.Mode()&os.ModeSymlink != 0 &&
-		dstStatErr == nil && os.SameFile(sfi, dfi) && (srcLfi == nil || srcLfi.Mode()&os.ModeSymlink == 0)
+		dstStatErr == nil && os.SameFile(sfi, dfi) && srcLfi.Mode()&os.ModeSymlink == 0
 	srcPerm := sfi.Mode().Perm()
 	wr, err := writeTextInRootLockedWithMode(w, dstRel, s, expectedDst, &srcPerm)
 	if err != nil {
@@ -290,7 +327,7 @@ func finishConfinedMove(w *workspaceDir, srcRel, dstRel, s, sResRel string, sfi 
 	if dstSymlinkToSrc {
 		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
 	}
-	if err := w.Remove(srcRel); err != nil {
+	if err := w.Remove(srcLeafRel); err != nil {
 		return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: false}, nil
 	}
 	return MoveResult{SourceBefore: &s, Destination: wr, SourceDeleted: true}, nil

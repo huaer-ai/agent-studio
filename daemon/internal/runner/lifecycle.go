@@ -167,12 +167,18 @@ func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg s
 	}
 }
 
+var (
+	cancelGracePeriod            = 2 * time.Second
+	signalContainerProcessTreeFn = signalContainerProcessTree
+)
+
 func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason error) {
 	errMsg := ""
 	if reason != nil {
 		errMsg = reason.Error()
 	}
 	code := -1
+	var containerKill func()
 	run.mu.Lock()
 	run.handshakePending = false
 	run.closeInputQueue()
@@ -182,13 +188,19 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	}
 	if run.cmd != nil && run.cmd.Process != nil {
 		if run.inContainer {
-			go signalContainerProcessTree(run.dockerHost, run.containerID, run.containerPGIDFile, "KILL", true)
-			_ = run.cmd.Process.Kill()
+			dh, cid, pf, proc, cancelFn := run.dockerHost, run.containerID, run.containerPGIDFile, run.cmd.Process, run.cancel
+			containerKill = func() {
+				signalContainerProcessTreeFn(dh, cid, pf, "KILL", true)
+				_ = proc.Kill()
+				cancelFn()
+			}
 		} else if !run.processWaitDone.Load() {
 			signalHostProcessGroup(run.pid, syscall.SIGKILL)
 		}
 	}
-	run.cancel()
+	if containerKill == nil {
+		run.cancel()
+	}
 	var notify func()
 	if !run.exitedEmitted {
 		run.exitedEmitted = true
@@ -209,6 +221,9 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 		run.errMsg = errMsg
 	}
 	run.mu.Unlock()
+	if containerKill != nil {
+		go containerKill()
+	}
 
 	// Atomically move from active runs to replay-only abortedRuns under s.mu so List stays clean
 	// while disconnected clients can still Attach and replay the terminal failure (I11).
@@ -257,15 +272,30 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 		pgidFile := run.containerPGIDFile
 		if run.cmd != nil && run.cmd.Process != nil && !run.processWaitDone.Load() {
 			if inContainer {
-				sigName := "TERM"
 				if p.Force {
-					sigName = "KILL"
-				}
-				go signalContainerProcessTree(dockerHost, containerID, pgidFile, sigName, p.Force)
-				if p.Force {
-					_ = run.cmd.Process.Kill()
+					proc := run.cmd.Process
+					go func(r *ManagedProcess) {
+						signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "KILL", true)
+						if !r.processWaitDone.Load() {
+							_ = proc.Kill()
+						}
+						r.cancel()
+					}(run)
 				} else {
-					_ = run.cmd.Process.Signal(syscall.SIGTERM)
+					// Send SIGTERM only to the container process tree so host `docker exec` stays alive
+					// until the container process exits (or until the grace timer escalates to SIGKILL).
+					go signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "TERM", false)
+					proc := run.cmd.Process
+					go func(r *ManagedProcess) {
+						time.Sleep(cancelGracePeriod)
+						if !r.processWaitDone.Load() {
+							signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "KILL", true)
+							if !r.processWaitDone.Load() {
+								_ = proc.Kill()
+							}
+							r.cancel()
+						}
+					}(run)
 				}
 			} else {
 				if p.Force {
@@ -273,19 +303,15 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 				} else {
 					signalHostProcessGroup(pid, syscall.SIGTERM)
 				}
+				go func(r *ManagedProcess) {
+					time.Sleep(cancelGracePeriod)
+					if !r.processWaitDone.Load() {
+						signalHostProcessGroup(pid, syscall.SIGKILL)
+						r.cancel()
+					}
+				}(run)
 			}
 		}
-		go func(r *ManagedProcess) {
-			time.Sleep(2 * time.Second)
-			if !r.processWaitDone.Load() {
-				if inContainer {
-					signalContainerProcessTree(dockerHost, containerID, pgidFile, "KILL", true)
-				} else {
-					signalHostProcessGroup(pid, syscall.SIGKILL)
-				}
-				r.cancel()
-			}
-		}(run)
 	}
 	status := run.status
 	run.mu.Unlock()
@@ -346,7 +372,7 @@ func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, sub
 		RunID: runID, State: summary.State,
 		Model: summary.Model, ReasoningEffort: summary.ReasoningEffort,
 		UnappliedReasoningEffort: summary.UnappliedReasoningEffort,
-		NativeSessionID: summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
+		NativeSessionID:          summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
 		ExitCode: summary.ExitCode, Error: summary.Error,
 		LastSeq: currentLast, Truncated: truncated, HasMore: hasMore, NextSeq: nextSeq, Events: events,
 	}, unsub, nil

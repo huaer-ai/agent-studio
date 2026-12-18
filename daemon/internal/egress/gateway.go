@@ -239,6 +239,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway request", http.StatusBadRequest)
 		return
 	}
+	outReq.ContentLength = r.ContentLength
 	copyHeaders(outReq.Header, r.Header)
 	if routeKind == "mcp" && route.Transport == "sse" {
 		outReq.Header.Set("Accept-Encoding", "identity")
@@ -368,6 +369,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad proxy request", http.StatusBadRequest)
 		return
 	}
+	outReq.ContentLength = r.ContentLength
 	copyHeaders(outReq.Header, r.Header)
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")

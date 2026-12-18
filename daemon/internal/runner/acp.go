@@ -197,7 +197,8 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 	if sessAck.hasConfigOpts {
 		r.updateACPConfigOptionsLocked(sessAck.configOptions)
 	}
-	curModel := r.applyACPModelFromAckLocked(managedDir, sessAck)
+	reportedModel := r.extractACPModelFromAckLocked(sessAck)
+	_ = r.applyACPModelFromAckLocked(managedDir, sessAck)
 	curEffort := resolvePostModelACPEffort(sessAck, r.acpEffortConfigID, "", false)
 	r.reasoningEffort = curEffort
 	modelConfigID := r.acpModelConfigID
@@ -209,7 +210,7 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 	if targetModel == "" {
 		targetModel = requestedModel
 	}
-	if requestedModel != "" && targetModel != "" && curModel != "" && curModel != targetModel {
+	if requestedModel != "" && targetModel != "" && reportedModel != targetModel {
 		modAck, _ := r.sendJSONRPCRequest("acp-model", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": modelConfigID, "value": targetModel}, timeout)
 		if !modAck.ok && !modelAdvertised && strings.Contains(modAck.errMsg, "-32601") {
 			modAck, _ = r.sendJSONRPCRequest("acp-model-legacy", "session/set_model", map[string]any{"sessionId": establishedID, "modelId": targetModel}, timeout)

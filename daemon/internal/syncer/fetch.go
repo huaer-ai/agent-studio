@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/fs"
-	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -329,23 +328,6 @@ func parseGitHubOrGitLabSourceURL(raw, sourceKind string) (string, string, error
 	return host, repo, nil
 }
 
-func isPrivateOrLoopbackHost(hostPort string) bool {
-	h := strings.ToLower(strings.TrimSpace(hostPort))
-	if colon := strings.LastIndexByte(h, ':'); colon > 0 && !strings.Contains(h[colon+1:], "]") {
-		h = h[:colon]
-	}
-	h = strings.Trim(h, "[]")
-	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || !addr.IsGlobalUnicast()
-}
-
 func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, fetchHost string, err error) {
 	rawHost := strings.ToLower(strings.TrimSpace(pl.Host))
 	if rawHost != "" && !gitHostRe.MatchString(rawHost) {
@@ -391,6 +373,12 @@ func resolvePluginSpec(pl proto.PluginSpec) (host, repo, gitGateway, cloneURL, f
 			} else {
 				host = "gitlab.com"
 			}
+		}
+		if pl.SourceKind == "github" && isPrivateOrLoopbackHost(host) {
+			return "", "", "", "", "", fmt.Errorf("plugin %q host %q must not target loopback or private IP literals", pl.Name, host)
+		}
+		if pl.SourceKind == "gitlab" && isLoopbackOrMetadataHost(host) {
+			return "", "", "", "", "", fmt.Errorf("plugin %q host %q must not target loopback or metadata IP literals", pl.Name, host)
 		}
 		gitGateway = fmt.Sprintf("http://127.0.0.1:18080/_git/%s/%s.git", host, repo)
 		cloneURL = fmt.Sprintf("https://%s/%s.git", host, repo)

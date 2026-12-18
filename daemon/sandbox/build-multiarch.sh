@@ -9,21 +9,33 @@ MODE="${2:---load}" # pass --push to publish multi-arch manifest list to Docker 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DAEMON_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [[ "${MODE}" == "--push" ]]; then
-  if [[ "${IMAGE}" == "agent-studio-sandbox:local" || "${IMAGE}" == *:latest || "${IMAGE}" != *:* ]]; then
-    echo "Refusing --push with mutable or local tag (${IMAGE}); pass an explicit versioned image tag (e.g. ghcr.io/<org>/agent-studio-sandbox:v0.5)." >&2
+case "${MODE}" in
+  --push)
+    NAME="${IMAGE##*/}"
+    TAG=""
+    if [[ "${NAME}" == *:* ]]; then
+      TAG="${NAME#*:}"
+    fi
+    if [[ "${IMAGE}" == "agent-studio-sandbox:local" || -z "${TAG}" || "${TAG}" == "latest" || "${TAG}" == "local" ]]; then
+      echo "Refusing --push with mutable or local tag (${IMAGE}); pass an explicit versioned image tag (e.g. ghcr.io/<org>/agent-studio-sandbox:v0.5)." >&2
+      exit 2
+    fi
+    docker buildx build \
+      --platform linux/amd64,linux/arm64 \
+      -f "${SCRIPT_DIR}/Dockerfile" \
+      -t "${IMAGE}" \
+      --push \
+      "${DAEMON_DIR}"
+    ;;
+  --load)
+    # Local single-host validation build for current arch.
+    DOCKER_BUILDKIT=1 docker build \
+      -f "${SCRIPT_DIR}/Dockerfile" \
+      -t "${IMAGE}" \
+      "${DAEMON_DIR}"
+    ;;
+  *)
+    echo "Unsupported mode (${MODE}); expected --load or --push." >&2
     exit 2
-  fi
-  docker buildx build \
-    --platform linux/amd64,linux/arm64 \
-    -f "${SCRIPT_DIR}/Dockerfile" \
-    -t "${IMAGE}" \
-    --push \
-    "${DAEMON_DIR}"
-else
-  # Local single-host validation build for current arch.
-  DOCKER_BUILDKIT=1 docker build \
-    -f "${SCRIPT_DIR}/Dockerfile" \
-    -t "${IMAGE}" \
-    "${DAEMON_DIR}"
-fi
+    ;;
+esac

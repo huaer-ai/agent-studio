@@ -145,8 +145,9 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		return nil, err
 	}
 	workspaceMount := resolvedRoot + ":/workspace:rw"
-	if strings.TrimSpace(p.Image) == "" {
-		return nil, errors.New("sandbox image is required")
+	img := strings.TrimSpace(p.Image)
+	if img == "" || strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\r\n\x00") {
+		return nil, errors.New("invalid sandbox image")
 	}
 	uid, gid, err := parseContainerUser(user, rootless)
 	if err != nil {
@@ -233,7 +234,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"-e", "HTTP_PROXY=http://127.0.0.1:18080",
 		"-e", "HTTPS_PROXY=http://127.0.0.1:18080",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
-		p.Image,
+		img,
 	)
 	return args, nil
 }
@@ -268,14 +269,14 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.MkdirAll(agentStateDir, 0o700); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	if err := prepareCodexMountpointNoFollow(agentStateDir, stateMode); err != nil {
+	chownUID, chownGID := 0, 0
+	if os.Geteuid() == 0 && !info.Rootless && uid > 0 && gid > 0 {
+		chownUID, chownGID = uid, gid
+	}
+	if err := prepareCodexMountpointNoFollow(agentStateDir, stateMode, chownUID, chownGID); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
 	_ = os.WriteFile(filepath.Join(filepath.Dir(agentStateDir), codexROMountSentinel), []byte("1\n"), 0o600)
-	if os.Geteuid() == 0 && !info.Rootless && uid > 0 && gid > 0 {
-		_ = os.Chown(agentStateDir, uid, gid)
-		_ = os.Chown(filepath.Join(agentStateDir, ".codex"), uid, gid)
-	}
 	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}

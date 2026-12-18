@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
@@ -195,7 +196,7 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 		return nil
 	}
 	addr, hasAddr := netip.Addr{}, false
-	if parsed, err := netip.ParseAddr(host); err == nil {
+	if parsed, _, ok := parseIPLiteral(host); ok {
 		addr = parsed.WithZone("").Unmap()
 		hasAddr = true
 	}
@@ -206,6 +207,95 @@ func (p *Policy) Match(targetHostPort string) *CompiledRule {
 		}
 	}
 	return nil
+}
+
+// parseLegacyIPv4Part parses one POSIX inet_aton IPv4 component (decimal, 0-octal, or 0x-hex) without signs/underscores.
+func parseLegacyIPv4Part(part string) (uint64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	base := 10
+	digits := part
+	if len(part) >= 2 && (strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X")) {
+		base = 16
+		digits = part[2:]
+	} else if len(part) > 1 && part[0] == '0' {
+		base = 8
+		digits = part[1:]
+	}
+	if digits == "" {
+		return 0, false
+	}
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		valid := (c >= '0' && c <= '9')
+		if base == 8 {
+			valid = (c >= '0' && c <= '7')
+		} else if base == 16 {
+			valid = valid || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		}
+		if !valid {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(digits, base, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// parseLegacyIPv4Literal parses 1-4 part inet_aton IPv4 literals (e.g. 0xa9fea9fe, 2852039166, 127.1, 0177.0.0.1).
+func parseLegacyIPv4Literal(host string) (netip.Addr, bool) {
+	if host == "" || strings.ContainsAny(host, ":/[]%") {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		v, ok := parseLegacyIPv4Part(part)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint64
+	switch len(vals) {
+	case 1:
+		if vals[0] > 0xffffffff {
+			return netip.Addr{}, false
+		}
+		ip = vals[0]
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = (vals[0] << 24) | vals[1]
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = (vals[0] << 24) | (vals[1] << 16) | vals[2]
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+	}
+	return netip.AddrFrom4([4]byte{byte(ip >> 24), byte(ip >> 16), byte(ip >> 8), byte(ip)}), true
+}
+
+func parseIPLiteral(host string) (addr netip.Addr, legacy bool, ok bool) {
+	if parsed, err := netip.ParseAddr(host); err == nil {
+		return parsed, false, true
+	}
+	if parsed, isLegacy := parseLegacyIPv4Literal(host); isLegacy {
+		return parsed, true, true
+	}
+	return netip.Addr{}, false, false
 }
 
 // normalizeHostFQDN strips trailing FQDN root dots (e.g. "blocked.example." -> "blocked.example")
@@ -276,15 +366,20 @@ func (p *Policy) isIPExplicitlyDenied(ip net.IP) bool {
 }
 
 // checkUpstreamProxyTarget enforces SSRF protection before forwarding an upstream_proxy request or CONNECT tunnel.
-// Private/special IP literals, IPv6 zone IDs, and localhost/*.localhost are blocked unless explicitly allowed by a narrow rule.
+// Private/special IP literals, legacy inet_aton IPv4 literals, trailing-dot IPs, IPv6 zone IDs, and localhost/*.localhost
+// are blocked unless explicitly allowed by a narrow rule.
 func (p *Policy) checkUpstreamProxyTarget(targetHostPort string) error {
 	rawHost := extractRawHost(targetHostPort)
 	if rawHost == "" {
 		return nil
 	}
+	if strings.ContainsAny(rawHost, "%[]") {
+		return ErrSSRFBlocked
+	}
 	targetRule := p.Match(targetHostPort)
-	if parsed, err := netip.ParseAddr(rawHost); err == nil {
-		if parsed.Zone() != "" {
+	normHost := normalizeHostFQDN(strings.ToLower(rawHost))
+	if parsed, legacy, ok := parseIPLiteral(normHost); ok {
+		if legacy || parsed.Zone() != "" {
 			return ErrSSRFBlocked
 		}
 		addr := parsed.Unmap()
@@ -302,7 +397,6 @@ func (p *Policy) checkUpstreamProxyTarget(targetHostPort string) error {
 		}
 		return nil
 	}
-	normHost := normalizeHostFQDN(strings.ToLower(rawHost))
 	if normHost == "localhost" || strings.HasSuffix(normHost, ".localhost") {
 		explicitLocalhost := targetRule != nil && targetRule.Raw.Action == "upstream_proxy" && targetRule.MatchLower != "*" &&
 			(targetRule.MatchLower == "localhost" || targetRule.MatchLower == normHost || strings.HasSuffix(targetRule.MatchLower, ".localhost"))

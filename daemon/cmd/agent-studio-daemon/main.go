@@ -284,17 +284,20 @@ func runConnectUDS(args []string) {
 		os.Exit(1)
 	}
 	defer func() { _ = conn.Close() }()
-	done := make(chan struct{}, 2)
+	bridgeUDSStream(conn, os.Stdin, os.Stdout)
+}
+
+func bridgeUDSStream(conn net.Conn, in io.Reader, out io.Writer) {
+	readDone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(conn, os.Stdin)
-		if uc, ok := conn.(*net.UnixConn); ok {
+		_, _ = io.Copy(conn, in)
+		if uc, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = uc.CloseWrite()
 		}
-		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(os.Stdout, conn)
-		done <- struct{}{}
+		_, _ = io.Copy(out, conn)
+		close(readDone)
 	}()
-	<-done
+	<-readDone
 }
