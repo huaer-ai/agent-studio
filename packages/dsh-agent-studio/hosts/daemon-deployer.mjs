@@ -1,190 +1,14 @@
 // Cross-arch (linux/amd64 + linux/arm64) Go Host Daemon binary locator, SHA-256 verifier,
 // persistent DaemonClient pool, and hot Profile syncer (Q10=A, N3, I10, Q1=C).
-import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync } from 'node:fs';
-import { execFile, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
 import { normalizeContent } from '../profiles/schema.mjs';
 import { parseToolsJson, recordIdentityMismatchOnce } from '../providers/host-view.mjs';
 import { DaemonClient } from './daemon-client.mjs';
+import { BINARY_BY_ARCH, binaryDigest, createSshDaemonConnector } from './daemon-ssh-connector.mjs';
 
-const BINARY_BY_ARCH = Object.freeze({
-  [HostArch.amd64]: 'agent-studio-daemon-linux-amd64',
-  [HostArch.arm64]: 'agent-studio-daemon-linux-arm64',
-});
-
-const UNAME_TO_ARCH = Object.freeze({
-  x86_64: HostArch.amd64,
-  amd64: HostArch.amd64,
-  aarch64: HostArch.arm64,
-  arm64: HostArch.arm64,
-});
-
-const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
-const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
-function shExpandHome(path) {
-  const raw = String(path);
-  if (raw === '$HOME' || raw === '~') return '"$HOME"';
-  if (raw.startsWith('$HOME/')) return `"$HOME"/${shQuote(raw.slice(6))}`;
-  if (raw.startsWith('~/')) return `"$HOME"/${shQuote(raw.slice(2))}`;
-  return shQuote(raw);
-}
-
-function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(sshBin, [...SSH_HARDENED_ARGS, alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
-      else resolve(stdout.trim());
-    });
-  });
-}
-
-function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' } = {}) {
-  return new Promise((resolve, reject) => {
-    const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
-    const cmd = `mkdir -p ${shQuote(dir)} && cat > ${shQuote(remoteTmp)} && chmod 0755 ${shQuote(remoteTmp)} && mv -f ${shQuote(remoteTmp)} ${shQuote(remoteBin)}`;
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const stream = createReadStream(localPath);
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    const onStdinError = err => {
-      stream.destroy();
-      if (err?.code !== 'EPIPE') reject(new StudioError('daemon-upload-failed', err.message));
-    };
-    child.stdin.on('error', onStdinError);
-    stream.on('error', err => { child.kill('SIGTERM'); reject(new StudioError('daemon-upload-failed', err.message)); });
-    child.on('error', err => { stream.destroy(); reject(new StudioError('daemon-upload-failed', err.message)); });
-    child.on('exit', code => {
-      stream.destroy();
-      if (code === 0) resolve();
-      else reject(new StudioError('daemon-upload-failed', `${alias}: upload exited ${code}: ${stderr.trim()}`));
-    });
-    stream.pipe(child.stdin);
-  });
-}
-
-/**
- * Create a turnkey SSH transport connector that detects remote Linux arch (amd64/arm64),
- * uploads & SHA-256 verifies the matching static Go Host Daemon binary if needed, and
- * launches `agent-studio-daemon --state-dir ...` over an authenticated SSH stdio tunnel.
- */
-export function createSshDaemonConnector({
-  distDir,
-  sshBin = 'ssh',
-  remoteDir = '$HOME/.agent-studio/daemon',
-  stateDir = '$HOME/.agent-studio/daemon-state',
-} = {}) {
-  const probeRemoteState = async alias => {
-    const cmd = [
-      `dir=${shExpandHome(remoteDir)}; st=${shExpandHome(stateDir)}`,
-      'BIN="$dir/agent-studio-daemon"; SOCK="$st/daemon.sock"; PIDFILE="$st/daemon.pid"',
-      'if [ -x "$BIN" ] && [ -S "$SOCK" ]; then',
-      '  ERR=$("$BIN" connect-uds --socket "$SOCK" </dev/null 2>&1 >/dev/null)',
-      '  if [ "$?" -eq 0 ]; then printf "ALIVE\\t%s\\t%s\\n" "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; exit 0; fi',
-      '  if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
-      '  PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
-      '  if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-socket-error\\n"; exit 0; fi',
-      '  case "$ERR" in *"connection refused"*) printf "STOPPED\\tstale-socket\\n" ;; *) printf "INDETERMINATE\\tsocket-inaccessible\\n" ;; esac',
-      '  exit 0',
-      'fi',
-      'if [ -e "$st" ] && { [ ! -d "$st" ] || [ ! -x "$st" ]; }; then printf "INDETERMINATE\\tstate-dir-inaccessible\\n"; exit 0; fi',
-      'if [ -e "$dir" ] && { [ ! -d "$dir" ] || [ ! -x "$dir" ]; }; then printf "INDETERMINATE\\tbin-dir-inaccessible\\n"; exit 0; fi',
-      'if [ -S "$SOCK" ]; then printf "INDETERMINATE\\tsocket-present-binary-unusable\\n"; exit 0; fi',
-      'if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
-      'PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
-      'if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-no-socket\\n"; exit 0; fi',
-      'printf "STOPPED\\tnot-running\\n"',
-    ].join('\n');
-    const out = await sshExec(alias, cmd, { sshBin });
-    const [status, field1, field2] = out.split('\t').map(s => s.trim());
-    if (status === 'ALIVE' && field1 && field2) return { status: 'ALIVE', remoteBin: field1, remoteSock: field2 };
-    if (status === 'STOPPED') return { status: 'STOPPED', reason: field1 || 'not-running' };
-    return { status: 'INDETERMINATE', reason: field1 || out || 'unknown-probe-output' };
-  };
-
-  const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    child.stderr?.resume();
-    const client = DaemonClient.fromStdio(child);
-    child.once('error', () => { if (!client.closed) client.close(); });
-    client._attachedExisting = attachedExisting;
-    client._verifiedDaemonSha = verifiedSha;
-    const origClose = client.close.bind(client);
-    client.close = () => {
-      origClose();
-      child.kill('SIGTERM');
-    };
-    return client;
-  };
-
-  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false, allowUpgrade = false } = {}) {
-    const alias = hostRow.alias;
-    if (probeOnly || !allowUpgrade) {
-      const probed = await probeRemoteState(alias);
-      if (probed.status === 'ALIVE') {
-        return spawnUdsClient(alias, probed.remoteBin, probed.remoteSock, { attachedExisting: true, verifiedSha: null });
-      }
-      if (probed.status === 'INDETERMINATE') {
-        throw new StudioError('daemon-state-unknown', `cannot determine host daemon state on ${alias} (${probed.reason}); refusing to deploy or restart`);
-      }
-      if (probeOnly) {
-        throw new StudioError('daemon-not-running', `existing host daemon is stopped on ${alias} (${probed.reason})`);
-      }
-    }
-    let arch = hostRow.arch;
-    if (!arch) {
-      const uname = (await sshExec(alias, 'uname -m', { sshBin })).toLowerCase();
-      arch = UNAME_TO_ARCH[uname];
-      requireThat(arch !== undefined, 'unsupported-host-arch', `unsupported remote arch "${uname}" on ${alias}`);
-    }
-    const filename = BINARY_BY_ARCH[arch];
-    const localPath = preselectedArtifact?.path ?? join(distDir, filename);
-    const expectedSha = preselectedArtifact?.sha256 ?? binaryDigest(localPath);
-
-    // Resolve remote $HOME safely on the target host and check existing binary digest.
-    const resolvedDir = await sshExec(alias, `dir=${shExpandHome(remoteDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
-    const resolvedState = await sshExec(alias, `dir=${shExpandHome(stateDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
-    const remoteBin = `${resolvedDir}/agent-studio-daemon`;
-    const remoteSock = `${resolvedState}/daemon.sock`;
-    const currentSha = await sshExec(alias, `if [ -x ${shQuote(remoteBin)} ]; then sha256sum ${shQuote(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
-    let upgraded = false;
-    if (currentSha !== expectedSha) {
-      const randSuffix = randomBytes(6).toString('hex');
-      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}.${randSuffix}`, remoteBin, { sshBin });
-      const verifiedSha = await sshExec(alias, `sha256sum ${shQuote(remoteBin)} | awk '{print $1}'`, { sshBin });
-      requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
-      upgraded = true;
-    }
-
-    // Ensure one persistent host-side Go Host Daemon is listening on daemon.sock serialized via mkdir lock (#72, I11).
-    const ensureCmd = [
-      `SOCK=${shQuote(remoteSock)}; BIN=${shQuote(remoteBin)}; STATE=${shQuote(resolvedState)}; PIDFILE=${shQuote(`${resolvedState}/daemon.pid`)}; LOCKDIR=${shQuote(`${resolvedState}/.start.lock`)}`,
-      'i=0; while ! mkdir "$LOCKDIR" 2>/dev/null; do i=$((i+1)); [ "$i" -ge 100 ] && { echo "daemon-start-lock-timeout" >&2; exit 1; }; sleep 0.05; done',
-      'trap \'rmdir "$LOCKDIR" 2>/dev/null || true\' EXIT',
-      upgraded ? 'if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi; rm -f "$SOCK"' : '',
-      'if ! [ -S "$SOCK" ] || ! "$BIN" connect-uds --socket "$SOCK" </dev/null >/dev/null 2>&1; then',
-      '  if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi',
-      '  rm -f "$SOCK"',
-      '  nohup "$BIN" --state-dir "$STATE" --listen-uds "$SOCK" >"$STATE/daemon.log" 2>&1 </dev/null &',
-      '  echo $! > "$PIDFILE"',
-      '  for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 0.05; done',
-      'fi',
-      '[ -S "$SOCK" ]',
-    ].filter(Boolean).join('\n');
-    await sshExec(alias, ensureCmd, { sshBin });
-
-    return spawnUdsClient(alias, remoteBin, remoteSock, { attachedExisting: false, verifiedSha: expectedSha });
-  };
-}
-
-/** Compute the hex SHA-256 digest of a local static Go Host Daemon binary. */
-export function binaryDigest(filePath) {
-  requireThat(existsSync(filePath), 'daemon-binary-missing', `static Go daemon binary not found: ${filePath}`);
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
-}
+export { binaryDigest, createSshDaemonConnector };
 
 /**
  * Manages Go Host Daemon static artifacts (linux/amd64 + linux/arm64), live per-host DaemonClient
@@ -232,6 +56,7 @@ export class DaemonDeployer {
   /** Close and forget any cached DaemonClient for one host and invalidate in-flight connects (#72). */
   disconnectHost(host_id) {
     this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
+    this.connecting.delete(host_id);
     const client = this.clients.get(host_id);
     if (client) {
       client.close();
@@ -438,6 +263,11 @@ export class DaemonDeployer {
         return { synced: true, ...res };
       }
       const resolved_secrets = await this.profiles.resolveAllSecrets(target.content);
+      // Re-check host readiness & identity after async secret resolution so secrets never reach an unready or replaced host.
+      const liveHost = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(host_id);
+      if (!liveHost || liveHost.state !== HostState.ready || liveHost.error_code === 'host-identity-changed') {
+        return { synced: false, reason: liveHost?.error_code || 'host-not-ready' };
+      }
       // Re-check SQLite after async credential resolution so an update/unbind that landed mid-resolve is pushed instead of stale state.
       const latest = this.#readHostSyncTarget(host_id);
       if (Boolean(latest.missing) !== Boolean(target.missing) || latest.unbound !== target.unbound
@@ -458,6 +288,10 @@ export class DaemonDeployer {
   }
 
   dispose() {
+    for (const host_id of new Set([...this.clients.keys(), ...this.connecting.keys()])) {
+      this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
+    }
+    this.connecting.clear();
     for (const client of this.clients.values()) client.close();
     this.clients.clear();
   }

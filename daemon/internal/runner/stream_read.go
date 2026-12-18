@@ -3,6 +3,7 @@ package runner
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -204,12 +205,14 @@ func applyWhitelistedSecrets(cmd *exec.Cmd, containerID string, secrets map[stri
 
 func containerPGIDFile(runID string) string {
 	sum := sha256.Sum256([]byte(runID))
-	return "/tmp/.as-run-" + hex.EncodeToString(sum[:12]) + ".pgid"
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	return "/tmp/.as-run-" + hex.EncodeToString(sum[:8]) + "-" + hex.EncodeToString(nonce[:]) + ".pgid"
 }
 
 func wrapContainerPGIDArgv(pgidFile string, argv []string) []string {
 	out := make([]string, 0, len(argv)+5)
-	out = append(out, "sh", "-c", `echo "$$" > "$1" 2>/dev/null; shift; exec "$@"`, "--", pgidFile)
+	out = append(out, "sh", "-c", `trap ':' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; "$@"; rc=$?; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
 	out = append(out, argv...)
 	return out
 }

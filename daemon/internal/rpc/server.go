@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
@@ -25,6 +26,8 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
+const defaultConnWriteTimeout = 15 * time.Second
+
 // Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, AgentRun Supervisor, and Zero-Node Data Plane.
 type Server struct {
 	Gateway       *egress.Gateway
@@ -33,6 +36,7 @@ type Server struct {
 	Supervisor    *runner.Supervisor
 	Exec          *hostexec.Manager
 	Uploads       *hostfs.UploadManager
+	WriteTimeout  time.Duration
 	initMu        sync.Mutex
 	profileSyncMu sync.Mutex
 }
@@ -56,9 +60,19 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			return
 		}
 		writeMu.Lock()
+		if dw, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			wt := s.WriteTimeout
+			if wt <= 0 {
+				wt = defaultConnWriteTimeout
+			}
+			_ = dw.SetWriteDeadline(time.Now().Add(wt))
+		}
 		_, werr := w.Write(append(raw, '\n'))
 		writeMu.Unlock()
 		if werr != nil {
+			if wc, ok := w.(io.Closer); ok {
+				_ = wc.Close()
+			}
 			connCancel()
 		}
 	}
@@ -144,6 +158,11 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	defer close(profileSyncCh)
 	defer cleanupSubs()
 
+	stopClose := context.AfterFunc(connCtx, func() {
+		if rc, ok := r.(io.Closer); ok {
+			_ = rc.Close()
+		}
+	})
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024+64)
 	for sc.Scan() {
@@ -239,6 +258,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 		handleReq(req)
 	}
+	stopClose()
 	if err := sc.Err(); err != nil {
 		connCancel()
 		return err
@@ -438,26 +458,4 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	default:
 		return nil, &proto.RPCError{Code: -32601, Message: "method not found: " + req.Method}
 	}
-}
-
-func wrapRPC(res any, err error) (any, *proto.RPCError) {
-	if err != nil {
-		return nil, internalErr(err)
-	}
-	return res, nil
-}
-
-func decodeParams(raw json.RawMessage, dst any) error {
-	if len(raw) == 0 {
-		return errors.New("missing params")
-	}
-	return json.Unmarshal(raw, dst)
-}
-
-func invalidParams(err error) *proto.RPCError {
-	return &proto.RPCError{Code: -32602, Message: err.Error()}
-}
-
-func internalErr(err error) *proto.RPCError {
-	return &proto.RPCError{Code: -32000, Message: err.Error()}
 }

@@ -111,6 +111,17 @@ func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMe
 	ringbuf.Notify(ev, subs)
 }
 
+func isDaemonAuthoritativeEvent(kind string) bool {
+	switch kind {
+	case "started", "exited", "approval_resolved",
+		"model_switched", "model_switch_superseded",
+		"model_switch_rejected", "model_switch_ack":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	sid, newlyCaptured := r.captureSessionID(obj)
 
@@ -124,6 +135,16 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 
 	// 1. Explicit studio envelope protocol (used by shims, fixtures, and custom wrappers).
 	if kind, ok := obj["event"].(string); ok && kind != "" {
+		if kind == "native_session" {
+			if newlyCaptured && sid != "" {
+				r.buf.Append("native_session", map[string]any{"session_id": sid})
+			}
+			return
+		}
+		if isDaemonAuthoritativeEvent(kind) {
+			r.buf.Append("stdout", obj)
+			return
+		}
 		if kind == "approval_request" {
 			aid, rawID := jsonIDToString(obj["approval_id"])
 			if aid == "" {
@@ -390,10 +411,16 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 				if resMap, ok := rawRes.(map[string]any); ok {
 					ack.configOptions, ack.hasConfigOpts = extractACPConfigOptions(resMap)
 					ack.currentModel = extractACPCurrentModel(resMap, ack.configOptions)
-					if sid, _ := resMap["sessionId"].(string); sid != "" {
-						ack.sessionID = sid
-					} else if sid, _ := resMap["session_id"].(string); sid != "" {
-						ack.sessionID = sid
+					rawSID, _ := resMap["sessionId"].(string)
+					if rawSID == "" {
+						rawSID, _ = resMap["session_id"].(string)
+					}
+					if rawSID != "" {
+						if validCLIArgValue(rawSID) {
+							ack.sessionID = rawSID
+						} else {
+							ack.invalidSessionID = true
+						}
 					}
 				}
 				return r.resolvePendingSwitch(reqID, ack)
@@ -401,56 +428,4 @@ func (r *ManagedProcess) tryResolveSwitchResponse(obj map[string]any) bool {
 		}
 	}
 	return false
-}
-
-func formatSwitchModelPayload(backend proto.BackendName, reqID, sessionID, model, effort string) []byte {
-	switch backend {
-	case proto.BackendClaudeCode:
-		b, _ := json.Marshal(map[string]any{
-			"type":       "control_request",
-			"request_id": reqID,
-			"request": map[string]any{
-				"subtype": "set_model",
-				"model":   model,
-			},
-		})
-		return b
-	case proto.BackendAgy, proto.BackendOpencode:
-		return formatACPSetConfigOptionPayload(reqID, sessionID, "model", model)
-	default:
-		b, _ := json.Marshal(map[string]any{
-			"type":             "switch_model",
-			"request_id":       reqID,
-			"model":            model,
-			"reasoning_effort": effort,
-		})
-		return b
-	}
-}
-
-func formatLegacyACPSetModelPayload(reqID, sessionID, model string) []byte {
-	b, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"method":  "session/set_model",
-		"params": map[string]any{
-			"sessionId": sessionID,
-			"modelId":   model,
-		},
-	})
-	return b
-}
-
-func formatACPSetConfigOptionPayload(reqID, sessionID, configID, value string) []byte {
-	b, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"method":  "session/set_config_option",
-		"params": map[string]any{
-			"sessionId": sessionID,
-			"configId":  configID,
-			"value":     value,
-		},
-	})
-	return b
 }

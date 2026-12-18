@@ -4,7 +4,6 @@ package sandbox
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -205,6 +204,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"--tmpfs", "/tmp:rw,nosuid,nodev,size=512m",
 		"--tmpfs", "/var/tmp:rw,nosuid,nodev,size=256m",
 	)
+	codexStateDir := filepath.Join(filepath.Dir(agentStateDir), codexStateDirName)
 	codexManagedFile := filepath.Join(m.managedConfigDir, "backends", "codex", ".live-config.toml")
 	args = append(args,
 		"--cpus", strconv.FormatFloat(cpus, 'f', -1, 64),
@@ -219,6 +219,8 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"-v", m.egressSocketDir+":/run/agent-studio:ro",
 		// Persistent per-sandbox backend native state (e.g. .claude/ session state survives image rebuild without touching host $HOME)
 		"-v", agentStateDir+":/var/lib/agent-studio/state:rw",
+		// #215: bind-mount .codex as its own mountpoint BEFORE config.toml:ro so Linux VFS rejects rename(.codex) with EBUSY.
+		"-v", codexStateDir+":/var/lib/agent-studio/state/.codex:rw",
 		// #58: bind-mount Codex config.toml read-only so container processes cannot unlink/tamper with it.
 		"-v", codexManagedFile+":/var/lib/agent-studio/state/.codex/config.toml:ro",
 		// Synthesized read-only identity files so getpwuid / os.userInfo() / getpass work for any mapped host UID.
@@ -273,10 +275,13 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if os.Geteuid() == 0 && !info.Rootless && uid > 0 && gid > 0 {
 		chownUID, chownGID = uid, gid
 	}
-	if err := prepareCodexMountpointNoFollow(agentStateDir, stateMode, chownUID, chownGID); err != nil {
+	codexStubStat, err := prepareCodexMountpointWithStat(agentStateDir, stateMode, chownUID, chownGID)
+	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	_ = os.WriteFile(filepath.Join(filepath.Dir(agentStateDir), codexROMountSentinel), []byte("1\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(agentStateDir), codexROMountSentinel), []byte(formatCodexMountSentinel(codexStubStat)), 0o600); err != nil {
+		return proto.SandboxCreateResult{}, fmt.Errorf("write codex mount sentinel: %w", err)
+	}
 	if err := os.MkdirAll(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -361,74 +366,6 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		Status:      parts[1],
 		ContainerID: id,
 	}, nil
-}
-
-// List enumerates all Docker containers labeled agent-studio.managed=true using JSON output (#58, Q3=B, E12).
-func (m *Manager) List(ctx context.Context) (proto.SandboxListResult, error) {
-	host, _ := m.resolveDockerHost(ctx)
-	out, stderr, err := m.runner.Run(
-		ctx,
-		m.dockerBin,
-		m.dockerArgs(host, "",
-			"ps", "-a",
-			"--filter", "label=agent-studio.managed=true",
-			"--format", "{{json .}}",
-		)...,
-	)
-	if err != nil {
-		return proto.SandboxListResult{}, fmt.Errorf("docker ps failed: %s (%w)", strings.TrimSpace(stderr), err)
-	}
-	entries := make([]proto.SandboxListEntry, 0)
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "{") {
-			var doc struct {
-				ID     string `json:"ID"`
-				State  string `json:"State"`
-				Labels string `json:"Labels"`
-			}
-			if json.Unmarshal([]byte(line), &doc) == nil && doc.ID != "" {
-				labels := parseDockerLabelsCSV(doc.Labels)
-				status := strings.TrimSpace(doc.State)
-				entry := proto.SandboxListEntry{
-					ContainerID: strings.TrimSpace(doc.ID),
-					EnvID:       labels["agent-studio.env_id"],
-					Running:     strings.EqualFold(status, "running"),
-					Status:      status,
-					Owner:       labels["agent-studio.owner"],
-				}
-				if gen, parseErr := strconv.Atoi(labels["agent-studio.generation"]); parseErr == nil {
-					entry.Generation = gen
-				}
-				entries = append(entries, entry)
-				continue
-			}
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 3 {
-			continue
-		}
-		status := strings.TrimSpace(parts[2])
-		entry := proto.SandboxListEntry{
-			ContainerID: strings.TrimSpace(parts[0]),
-			EnvID:       strings.TrimSpace(parts[1]),
-			Running:     strings.EqualFold(status, "running"),
-			Status:      status,
-		}
-		if len(parts) >= 4 {
-			entry.Owner = strings.TrimSpace(parts[3])
-		}
-		if len(parts) >= 5 {
-			if gen, parseErr := strconv.Atoi(strings.TrimSpace(parts[4])); parseErr == nil {
-				entry.Generation = gen
-			}
-		}
-		entries = append(entries, entry)
-	}
-	return proto.SandboxListResult{Containers: entries}, nil
 }
 
 // Remove stops and deletes a managed sandbox container and reclaims its host <stateRoot>/sandboxes/<env_id> dir (#58, #198).

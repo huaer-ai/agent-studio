@@ -64,7 +64,7 @@ const now=()=>performance.now();
 
 const checks=[],timings={};
 let scratch,redactions=[[alias,'<alias>']];
-let dsh,hostRow,workspace,profile,cleaned=false,control;
+let dsh,hostRow,workspace,profile,cleaned=false,control,stateRoot;
 const redact=text=>redactions.reduce((out,[from,to])=>from?String(out).split(from).join(to):out,String(text)).replace(/\/(?:home|Users|root)\/[^\s'":,;)]*/g,'<path>').slice(0,400);
 function record(name,ok,detail,ms) {
   checks.push({name,ok,...(ms===undefined?{}:{ms:round(ms)}),...(detail===undefined?{}:{detail:redact(detail)})});
@@ -138,7 +138,7 @@ console.log(`  ..   one round trip is about ${rtt} ms${muxed.length>=3?'':' (est
 // ---------------------------------------------------------------------------------------------- scratch directory
 const hex=randomBytes(6).toString('hex');
 const made=ssh(`set -e; umask 077; d=${baseDir?quote(baseDir):'"$HOME"'}/.agent-studio-check-${hex}; mkdir "$d" "$d/bin" "$d/work"; cd "$d" && pwd -P`);
-if(made.status!==0 || !new RegExp(`/\\.agent-studio-check-${hex}$`).test(made.stdout.trim())) {record('create the scratch directory on the host',false,made.stderr);process.exit(3);}
+if(made.status!==0 || !new RegExp(`/\\.agent-studio-check-${hex}$`).test(made.stdout.trim())) {record('create the scratch directory on the host',false,made.stderr);await cleanup();process.exit(3);}
 scratch=made.stdout.trim();redactions.unshift([scratch,'<scratch>']);
 record('create the scratch directory on the host',true,'one directory, removed at the end');
 for(const name of ['claude','codex']) {
@@ -159,10 +159,11 @@ async function cleanup() {
   }
   if(scratch && !keep && /\/\.agent-studio-check-[0-9a-f]{12}$/.test(scratch)) ssh(`rm -rf -- ${quote(scratch)}`);
   if(control) rmSync(join(control,'..'),{recursive:true,force:true});
+  if(stateRoot) rmSync(stateRoot,{recursive:true,force:true});
 }
 process.on('SIGINT',()=>{cleanup().finally(()=>process.exit(130));});
 
-const stateRoot=mkdtempSync(join(tmpdir(),'agent-studio-check-dsh-'));
+stateRoot=mkdtempSync(join(tmpdir(),'agent-studio-check-dsh-'));
 const CENTRAL_SECRET='check-central-secret-not-for-the-host';
 try {
   console.log('Starting a private dsh with the Agent Studio plugin...');

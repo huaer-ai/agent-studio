@@ -15,6 +15,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -54,7 +55,7 @@ func main() {
 		showVersion   bool
 		showArch      bool
 	)
-	defaultState := filepath.Join(os.Getenv("HOME"), ".agent-studio-daemon")
+	defaultState := defaultStateDir()
 	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
 	flag.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for local/SSH persistent RPC mode")
 	flag.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
@@ -76,6 +77,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	var stateErr error
+	stateDir, stateErr = resolveStateDir(stateDir)
+	if stateErr != nil {
+		fmt.Fprintf(os.Stderr, "agent-studio-daemon: %v\n", stateErr)
+		os.Exit(1)
+	}
 
 	managedDir := filepath.Join(stateDir, "managed")
 	egressDir := filepath.Join(stateDir, "egress")
@@ -200,6 +208,58 @@ func gitFetchTimeout() time.Duration {
 	return 60 * time.Second
 }
 
+var udsWriteTimeout = 15 * time.Second
+
+type deadlineConn struct {
+	net.Conn
+	writeTimeout time.Duration
+}
+
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	wt := c.writeTimeout
+	if wt <= 0 {
+		wt = udsWriteTimeout
+	}
+	if wt > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(wt))
+	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.Conn.Close()
+	}
+	return n, err
+}
+
+func defaultStateDir() string {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		if uh, err := os.UserHomeDir(); err == nil {
+			home = strings.TrimSpace(uh)
+		}
+	}
+	if home == "" {
+		if u, err := user.Current(); err == nil {
+			home = strings.TrimSpace(u.HomeDir)
+		}
+	}
+	if home == "" {
+		return ".agent-studio-daemon"
+	}
+	return filepath.Join(home, ".agent-studio-daemon")
+}
+
+func resolveStateDir(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = defaultStateDir()
+	}
+	abs, err := filepath.Abs(s)
+	if err != nil {
+		return "", fmt.Errorf("resolve --state-dir %q: %w", raw, err)
+	}
+	return filepath.Clean(abs), nil
+}
+
 func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -215,18 +275,23 @@ func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 	if err != nil {
 		return err
 	}
+	if ul, ok := ln.(*net.UnixListener); ok {
+		ul.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(path)
 		return err
 	}
 	ownInfo, _ := os.Lstat(path)
+	var connWG sync.WaitGroup
 	defer func() {
 		_ = ln.Close()
 		if curInfo, statErr := os.Lstat(path); statErr == nil && ownInfo != nil && os.SameFile(ownInfo, curInfo) {
 			_ = os.Remove(path)
 		}
 	}()
+	defer connWG.Wait()
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
@@ -248,9 +313,12 @@ func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 			}
 			continue
 		}
+		connWG.Add(1)
 		go func(c net.Conn) {
-			defer func() { _ = c.Close() }()
-			_ = srv.ServeConn(ctx, c, c)
+			defer connWG.Done()
+			dc := &deadlineConn{Conn: c, writeTimeout: udsWriteTimeout}
+			defer func() { _ = dc.Close() }()
+			_ = srv.ServeConn(ctx, dc, dc)
 		}(conn)
 	}
 }

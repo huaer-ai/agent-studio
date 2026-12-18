@@ -59,14 +59,52 @@ export function workspaceAwaitingIdentityConfirmation(hostRow, workspaceId) {
 }
 
 /** Remove one workspace_id from a host's pending_identity_workspaces marker (on explicit reconnect or removal). */
-export function clearPendingIdentityWorkspace(db, hostId, workspaceId) {
-  const row = db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(hostId);
-  if (!row) return;
+export function clearPendingIdentityWorkspace(db, hostId, workspaceId, expectedIdentity) {
+  const row = db.prepare('SELECT identity, tools_json FROM hosts WHERE host_id=?').get(hostId);
+  if (!row) return false;
+  if (expectedIdentity !== undefined && row.identity !== expectedIdentity) return false;
   const tools = parseToolsJson(row.tools_json);
-  if (!tools.pending_identity_workspaces || !Object.hasOwn(tools.pending_identity_workspaces, workspaceId)) return;
+  if (!tools.pending_identity_workspaces || !Object.hasOwn(tools.pending_identity_workspaces, workspaceId)) return true;
   delete tools.pending_identity_workspaces[workspaceId];
   if (Object.keys(tools.pending_identity_workspaces).length === 0) delete tools.pending_identity_workspaces;
   db.prepare('UPDATE hosts SET tools_json=? WHERE host_id=?').run(JSON.stringify(tools), hostId);
+  return true;
+}
+
+/** Partition candidate hosts for rank() before live resource probing (pure read-only helper). */
+export function partitionRankHosts(hosts, needDocker) {
+  const ready = [];
+  const excluded = [];
+  for (const host of hosts) {
+    if (host.state !== HostState.ready) {
+      excluded.push({ host_id: host.host_id, name: host.name, reason: 'not-ready', detail: host.state });
+    } else if (isIdentityUnverified(host)) {
+      excluded.push({ host_id: host.host_id, name: host.name, reason: 'identity-changed', detail: host.error_code });
+    } else if (needDocker && !host.docker_ready) {
+      excluded.push({ host_id: host.host_id, name: host.name, reason: 'docker-unavailable', detail: 'docker not ready' });
+    } else {
+      ready.push(host);
+    }
+  }
+  return { ready, excluded };
+}
+
+/** Score and sort probed host candidates for rank() (pure read-only helper). */
+export function finalizeRankCandidates(probed, load, headroomFn, excluded) {
+  const candidates = [];
+  for (const entry of probed) {
+    if (entry.failure) {
+      excluded.push({ host_id: entry.host.host_id, name: entry.host.name, reason: 'unreachable', detail: String(entry.failure.code ?? entry.failure.message ?? 'ssh failed').slice(0, 120) });
+      continue;
+    }
+    const { score, unknown } = headroomFn(entry.resources);
+    candidates.push({
+      host_id: entry.host.host_id, name: entry.host.name, tags: entry.host.tags,
+      score, unknown, workspaces: load.get(entry.host.host_id) ?? 0, resources: entry.resources,
+    });
+  }
+  candidates.sort((a, b) => (a.unknown - b.unknown) || (b.score - a.score) || (a.workspaces - b.workspaces) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return candidates;
 }
 
 /**

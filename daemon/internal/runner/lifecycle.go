@@ -265,6 +265,7 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 		run.status = proto.RunStatusAt(2)
 		run.pendingApprovalID = ""
 		run.pendingApprovalQueue = nil
+		run.failPendingSwitchesLocked("run canceled")
 		pid := run.pid
 		inContainer := run.inContainer
 		dockerHost := run.dockerHost
@@ -409,4 +410,28 @@ func (s *Supervisor) List(envID string) proto.AgentListResult {
 		entry.run.mu.Unlock()
 	}
 	return proto.AgentListResult{Runs: out}
+}
+
+// WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
+func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
+	s.managedDir = dir
+	return s
+}
+
+// WithHostGateway configures a reachable host-side egress loopback gateway for bare-host AgentRuns.
+func (s *Supervisor) WithHostGateway(fn HostGatewayFunc) *Supervisor {
+	s.hostGateway = fn
+	return s
+}
+
+// WithDockerHost pins container `docker exec` runs to the same Docker engine endpoint as sandbox.Manager.
+func (s *Supervisor) WithDockerHost(fn DockerHostFunc) *Supervisor {
+	s.dockerHost = fn
+	return s
+}
+
+// WithSandboxCodexSetup configures symlink-safe verification/migration of <agentStateDir>/.codex/config.toml on container Codex launches.
+func (s *Supervisor) WithSandboxCodexSetup(fn SandboxCodexSetupFunc) *Supervisor {
+	s.sandboxCodexSetup = fn
+	return s
 }

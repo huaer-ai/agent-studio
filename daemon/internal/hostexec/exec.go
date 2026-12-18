@@ -92,7 +92,6 @@ type procEntry struct {
 	ptyRing       []Event
 	ptyRingBytes  int
 	ptyNextSeq    uint64
-	ptyTruncated  bool
 	ptyFinishedAt time.Time
 }
 
@@ -158,8 +157,12 @@ func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cm
 			}
 		}
 		args = append(args, p.ContainerID)
-		if pgidFile != "" && !p.PTY {
-			args = append(args, wrapExecContainerPGID(pgidFile, p.Argv)...)
+		if pgidFile != "" {
+			if p.PTY {
+				args = append(args, wrapExecContainerPTYPGID(pgidFile, p.Argv)...)
+			} else {
+				args = append(args, wrapExecContainerPGID(pgidFile, p.Argv)...)
+			}
 		} else {
 			args = append(args, p.Argv...)
 		}
@@ -237,7 +240,7 @@ func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, fun
 	}
 
 	pgidFile := ""
-	if p.ContainerID != "" && !p.PTY {
+	if p.ContainerID != "" {
 		pgidFile = execContainerPGIDFile(p.ID)
 	}
 	cmd, resolvedHost, err := m.buildCommandInternal(p, pgidFile)
@@ -246,7 +249,7 @@ func (m *Manager) RunReserved(res *StartReservation, emit func(Event)) (int, fun
 		return 0, nil, err
 	}
 	if p.PTY {
-		return m.startPTY(cmd, p, entry, resolvedHost, emit)
+		return m.startPTY(cmd, p, entry, resolvedHost, pgidFile, emit)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -418,10 +421,11 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 		entry.mu.Unlock()
 	}
 	useContainerTree := entry.inContainer && entry.containerPGIDFile != ""
+	signalFn := signalExecContainerTreeFn
 	if useContainerTree {
 		// Send SIGTERM only inside the container so host `docker exec` stays alive until the
 		// container process exits (or until graceMs elapses and escalates to SIGKILL).
-		go signalExecContainerTreeFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
+		go signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "TERM", false)
 	} else {
 		if fgPgid > 0 && !entry.reaped.Load() {
 			_ = syscall.Kill(-fgPgid, syscall.SIGTERM)
@@ -439,7 +443,7 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 		<-ctx.Done()
 		if !entry.reaped.Load() {
 			if useContainerTree {
-				signalExecContainerTreeFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
+				signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
 			}
 			if fgPgid > 0 && !entry.reaped.Load() {
 				_ = syscall.Kill(-fgPgid, syscall.SIGKILL)
