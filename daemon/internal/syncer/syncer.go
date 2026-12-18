@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -202,6 +203,9 @@ func (s *Syncer) SyncWithSecrets(ctx context.Context, profileID, digest string, 
 
 // SyncDetailed performs the full atomic profile sync and returns structured plugin failures/warnings (#48).
 func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, content proto.ProfileContent, resolveSecret func(ref string) string) (SyncOutcome, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return SyncOutcome{}, ctx.Err()
+	}
 	// Pre-validate all plugin names and sources BEFORE touching disk so collisions or invalid specs never partially overwrite state.
 	planned, err := planPlugins(content.Plugins)
 	if err != nil {
@@ -210,6 +214,9 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return SyncOutcome{}, ctx.Err()
+	}
 
 	dirMode := s.effectiveDirMode()
 	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
@@ -406,7 +413,11 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 		stagedFiles = append(stagedFiles, sf)
 	}
 
-	// Commit point: swap all staged plugin symlinks and staged projection files while keeping
+	// Commit point: abort cleanly before flipping any live symlink/file if the caller already disconnected.
+	if ctx != nil && ctx.Err() != nil {
+		return SyncOutcome{}, ctx.Err()
+	}
+	// Swap all staged plugin symlinks and staged projection files while keeping
 	// backups of EVERY replaced file and legacy plugin directory until ALL swaps succeed.
 	var swapped []swappedEntry
 	if len(stagedPlugins) > 0 {
@@ -443,7 +454,10 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 	cleanupSwappedBackups(swapped)
 	// Mirror committed Codex config in-place into .live-config.toml (preserving inode for container RO bind mounts, #58)
 	// and align managed tree group ownership to unprivileged studio GID 10001 when running as root.
-	_ = mirrorFileInPlace(filepath.Join(s.managedDir, "backends", "codex", "config.toml"), filepath.Join(s.managedDir, "backends", "codex", ".live-config.toml"), 0o640)
+	if mirrorErr := mirrorFileInPlace(filepath.Join(s.managedDir, "backends", "codex", "config.toml"), filepath.Join(s.managedDir, "backends", "codex", ".live-config.toml"), 0o640); mirrorErr != nil {
+		warnings = append(warnings, fmt.Sprintf("codex live config mirror warning: %v", mirrorErr))
+		log.Printf("agent-studio-daemon: mirror live codex config failed: %v", mirrorErr)
+	}
 	chownTreeGroup(s.managedDir, 10001)
 
 	out := SyncOutcome{

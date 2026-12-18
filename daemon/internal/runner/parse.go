@@ -9,6 +9,35 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
 
+func (r *ManagedProcess) canEmitOutput() bool {
+	r.mu.Lock()
+	ok := !r.handshakePending && !r.exitedEmitted
+	r.mu.Unlock()
+	return ok
+}
+
+// appendOutputEvent appends child-originated events strictly after startup completes
+// (handshakePending==false) and before terminal exit (exitedEmitted==false). During ACP
+// handshake, bounded startup output is buffered and flushed after started only on success (#226).
+func (r *ManagedProcess) appendOutputEvent(kind string, data map[string]any) bool {
+	r.mu.Lock()
+	if r.exitedEmitted {
+		r.mu.Unlock()
+		return false
+	}
+	if r.handshakePending {
+		if kind != "native_session" && len(r.preStartEvents) < 64 {
+			r.preStartEvents = append(r.preStartEvents, pendingOutputEvent{kind: kind, data: data})
+		}
+		r.mu.Unlock()
+		return false
+	}
+	ev, subs := r.buf.AppendOnly(kind, data)
+	r.mu.Unlock()
+	ringbuf.Notify(ev, subs)
+	return true
+}
+
 func (r *ManagedProcess) ingestLine(stream, line string) {
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "{") {
@@ -18,7 +47,7 @@ func (r *ManagedProcess) ingestLine(stream, line string) {
 			return
 		}
 	}
-	r.buf.Append(stream, map[string]any{"text": line})
+	r.appendOutputEvent(stream, map[string]any{"text": line})
 }
 
 func validCLIArgValue(s string) bool {
@@ -75,6 +104,10 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 		return "", false
 	}
 	r.mu.Lock()
+	if r.protocol == protocolACP && !r.handshakePending && r.nativeSessionID != "" {
+		r.mu.Unlock()
+		return "", false
+	}
 	changed := r.nativeSessionID != sid
 	if changed {
 		r.nativeSessionID = sid
@@ -91,10 +124,14 @@ func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any)
 
 func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMetaEntry, payload map[string]any) {
 	if aid == "" {
-		r.buf.Append("approval_request", payload)
+		r.appendOutputEvent("approval_request", payload)
 		return
 	}
 	r.mu.Lock()
+	if r.handshakePending || r.exitedEmitted {
+		r.mu.Unlock()
+		return
+	}
 	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" || prev == "resolving" {
 		r.mu.Unlock()
 		return
@@ -128,21 +165,24 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	// 0. Correlate backend confirmations / rejections for pending ACP handshake or live SwitchModel requests.
 	if r.tryResolveSwitchResponse(obj) {
 		if newlyCaptured && sid != "" {
-			r.buf.Append("native_session", map[string]any{"session_id": sid})
+			r.appendOutputEvent("native_session", map[string]any{"session_id": sid})
 		}
+		return
+	}
+	if !r.canEmitOutput() {
 		return
 	}
 
 	// 1. Explicit studio envelope protocol (used by shims, fixtures, and custom wrappers).
 	if kind, ok := obj["event"].(string); ok && kind != "" {
+		if newlyCaptured && sid != "" {
+			r.appendOutputEvent("native_session", map[string]any{"session_id": sid})
+		}
 		if kind == "native_session" {
-			if newlyCaptured && sid != "" {
-				r.buf.Append("native_session", map[string]any{"session_id": sid})
-			}
 			return
 		}
 		if isDaemonAuthoritativeEvent(kind) {
-			r.buf.Append("stdout", obj)
+			r.appendOutputEvent("stdout", obj)
 			return
 		}
 		if kind == "approval_request" {
@@ -154,19 +194,19 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			return
 		}
 		if kind == "tool_call" || kind == "tool_use" {
-			r.buf.Append("tool_call", extractToolSummary(obj, "", "running"))
+			r.appendOutputEvent("tool_call", extractToolSummary(obj, "", "running"))
 			return
 		}
 		if kind == "tool_result" {
-			r.buf.Append("tool_result", extractToolSummary(obj, "", "completed"))
+			r.appendOutputEvent("tool_result", extractToolSummary(obj, "", "completed"))
 			return
 		}
-		r.buf.Append(kind, obj)
+		r.appendOutputEvent(kind, obj)
 		return
 	}
 
 	if newlyCaptured && sid != "" {
-		r.buf.Append("native_session", map[string]any{"session_id": sid})
+		r.appendOutputEvent("native_session", map[string]any{"session_id": sid})
 	}
 
 	// 2. JSON-RPC 2.0 notifications & requests (ACP: opencode/agy; Codex App-Server) (#57.4).
@@ -196,7 +236,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	case "content_block_delta":
 		if delta, ok := obj["delta"].(map[string]any); ok {
 			if txt, ok := delta["text"].(string); ok && txt != "" {
-				r.buf.Append("assistant_delta", map[string]any{"text": txt})
+				r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 				return
 			}
 		}
@@ -220,17 +260,17 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 					switch blk["type"] {
 					case "text":
 						if txt, ok := blk["text"].(string); ok && txt != "" {
-							r.buf.Append("assistant_delta", map[string]any{"text": txt})
+							r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 						}
 					case "tool_use":
-						r.buf.Append("tool_call", extractToolSummary(blk, "", "running"))
+						r.appendOutputEvent("tool_call", extractToolSummary(blk, "", "running"))
 					}
 				}
 				return
 			}
 		}
 		if txt, ok := obj["text"].(string); ok && txt != "" {
-			r.buf.Append("assistant_delta", map[string]any{"text": txt})
+			r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 		}
 		return
 
@@ -240,7 +280,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 				for _, rawBlock := range blocks {
 					blk, ok := rawBlock.(map[string]any)
 					if ok && blk["type"] == "tool_result" {
-						r.buf.Append("tool_result", extractToolSummary(blk, "", "completed"))
+						r.appendOutputEvent("tool_result", extractToolSummary(blk, "", "completed"))
 					}
 				}
 				return
@@ -251,7 +291,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	case "result":
 		if isErr, _ := obj["is_error"].(bool); isErr {
 			msg, _ := obj["result"].(string)
-			r.buf.Append("error", map[string]any{"message": msg, "raw": obj})
+			r.appendOutputEvent("error", map[string]any{"message": msg, "raw": obj})
 		}
 		return
 
@@ -260,7 +300,7 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 
 	case "turn.failed", "error":
 		msg := extractErrorMessage(obj)
-		r.buf.Append("error", map[string]any{"message": msg, "raw": obj})
+		r.appendOutputEvent("error", map[string]any{"message": msg, "raw": obj})
 		return
 
 	case "item.completed", "item.updated", "item.started":
@@ -273,14 +313,14 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		case "agent_message", "message":
 			if typ == "item.completed" {
 				if txt, ok := item["text"].(string); ok && txt != "" {
-					r.buf.Append("assistant_delta", map[string]any{"text": txt})
+					r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 				}
 			}
 		case "command_execution", "mcp_tool_call", "function_call":
 			if typ == "item.started" {
-				r.buf.Append("tool_call", extractToolSummary(item, itemType, "running"))
+				r.appendOutputEvent("tool_call", extractToolSummary(item, itemType, "running"))
 			} else if typ == "item.completed" {
-				r.buf.Append("tool_result", extractToolSummary(item, itemType, "completed"))
+				r.appendOutputEvent("tool_result", extractToolSummary(item, itemType, "completed"))
 			}
 		case "approval_request":
 			aid, rawID := jsonIDToString(item["id"])
@@ -291,26 +331,26 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	case "text", "message", "content_delta":
 		if part, ok := obj["part"].(map[string]any); ok {
 			if txt, ok := part["text"].(string); ok && txt != "" {
-				r.buf.Append("assistant_delta", map[string]any{"text": txt})
+				r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 				return
 			}
 		}
 		if txt, ok := obj["text"].(string); ok && txt != "" {
-			r.buf.Append("assistant_delta", map[string]any{"text": txt})
+			r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 			return
 		}
 		if delta, ok := obj["delta"].(string); ok && delta != "" {
-			r.buf.Append("assistant_delta", map[string]any{"text": delta})
+			r.appendOutputEvent("assistant_delta", map[string]any{"text": delta})
 			return
 		}
 		return
 
 	case "tool_use", "tool_call":
-		r.buf.Append("tool_call", extractToolSummary(obj, "", "running"))
+		r.appendOutputEvent("tool_call", extractToolSummary(obj, "", "running"))
 		return
 
 	case "tool_result":
-		r.buf.Append("tool_result", extractToolSummary(obj, "", "completed"))
+		r.appendOutputEvent("tool_result", extractToolSummary(obj, "", "completed"))
 		return
 
 	case "permission", "approval_request":
@@ -323,10 +363,10 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 	}
 
 	if typ != "" {
-		r.buf.Append("assistant_delta", obj)
+		r.appendOutputEvent("assistant_delta", obj)
 		return
 	}
-	r.buf.Append("stdout", obj)
+	r.appendOutputEvent("stdout", obj)
 }
 
 func extractErrorMessage(obj map[string]any) string {

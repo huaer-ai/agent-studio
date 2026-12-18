@@ -77,16 +77,15 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 	if inContainer && !proto.ValidContainerID(p.ContainerID) {
 		return nil, "", "", errors.New("invalid-container-id")
 	}
-	var sanitizedExplicit map[string]string
-	if inContainer {
-		sanitizedExplicit = make(map[string]string, len(p.Env))
-		for k, v := range p.Env {
-			if !isProtectedContainerEnv(k) {
-				sanitizedExplicit[k] = v
-			}
+	sanitizedExplicit := make(map[string]string, len(p.Env))
+	for k, v := range p.Env {
+		if !validEnvKey(k) {
+			continue
 		}
-	} else {
-		sanitizedExplicit = p.Env
+		if inContainer && isProtectedContainerEnv(k) {
+			continue
+		}
+		sanitizedExplicit[k] = v
 	}
 	managedEnv, err := managedEnvForBackendWithSetup(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, sanitizedExplicit)
 	if err != nil {
@@ -131,7 +130,9 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		}
 		keys := make([]string, 0, len(merged))
 		for k := range merged {
-			keys = append(keys, k)
+			if validEnvKey(k) {
+				keys = append(keys, k)
+			}
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
@@ -161,7 +162,9 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		}
 		keys := make([]string, 0, len(merged))
 		for k := range merged {
-			keys = append(keys, k)
+			if validEnvKey(k) {
+				keys = append(keys, k)
+			}
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
@@ -187,6 +190,9 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	}
 	mf := loadManagedManifest(managedDir)
 	for k, v := range mf.Env {
+		if !validEnvKey(k) {
+			continue
+		}
 		if inContainer && isProtectedContainerEnv(k) {
 			continue
 		}

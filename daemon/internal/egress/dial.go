@@ -14,7 +14,13 @@ import (
 )
 
 func newUpstreamProxyTransport(rule *CompiledRule) *http.Transport {
-	tr := &http.Transport{Proxy: http.ProxyURL(rule.UpstreamURL)}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy:               http.ProxyURL(rule.UpstreamURL),
+		DialContext:         dialer.DialContext,
+		TLSHandshakeTimeout: 15 * time.Second,
+		IdleConnTimeout:     15 * time.Second,
+	}
 	if rule.ProxyAuthHdr != "" {
 		tr.ProxyConnectHeader = http.Header{"Proxy-Authorization": []string{rule.ProxyAuthHdr}}
 	}
@@ -100,6 +106,35 @@ func (g *Gateway) dialRule(ctx context.Context, pol *Policy, rule *CompiledRule,
 		return conn, nil
 	}
 	return safeDialContextPolicy(ctx, dialer, pol, "tcp", targetHostPort)
+}
+
+var standardHopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Connection",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"TE",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+// removeHopByHopHeaders strips RFC 9110 §7.6.1 Connection-nominated and standard hop-by-hop headers.
+func removeHopByHopHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, raw := range h.Values("Connection") {
+		for _, tok := range strings.Split(raw, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range standardHopByHopHeaders {
+		h.Del(name)
+	}
 }
 
 func copyHeaders(dst, src http.Header) {

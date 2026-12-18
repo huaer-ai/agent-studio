@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,7 +289,9 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := os.Chmod(m.managedConfigDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
-	prepareLiveCodexConfig(m.managedConfigDir, sharedDirMode)
+	if err := prepareLiveCodexConfig(m.managedConfigDir, sharedDirMode); err != nil {
+		return proto.SandboxCreateResult{}, err
+	}
 	if err := os.MkdirAll(m.egressSocketDir, sharedDirMode); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -397,8 +400,26 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 		sandboxesBase := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
 		target := filepath.Clean(filepath.Join(sandboxesBase, strings.TrimSpace(parts[1])))
 		if strings.HasPrefix(target, sandboxesBase+string(filepath.Separator)) {
-			_ = os.RemoveAll(target)
+			removeSandboxStateDir(target)
 		}
 	}
 	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil
+}
+
+// removeSandboxStateDir relaxes read-only directory modes (such as 0555/0500 Go module caches)
+// without ever following symlinks so non-root daemons can cleanly reclaim sandbox state trees (#225).
+func removeSandboxStateDir(target string) {
+	_ = filepath.WalkDir(target, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(target)
 }

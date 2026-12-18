@@ -188,6 +188,7 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 	if killNow {
 		m.killEntry(entry, graceMs)
 	}
+	cleanupPGIDFn := cleanupExecContainerPGIDFn
 
 	go func() {
 		buf := make([]byte, 32*1024)
@@ -222,6 +223,9 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 		}
 		m.archivePTYLocked(p.ID, entry)
 		m.mu.Unlock()
+		if entry.inContainer && entry.containerPGIDFile != "" && cleanupPGIDFn != nil {
+			go cleanupPGIDFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile)
+		}
 	}()
 	return entry.pid, unsub, nil
 }

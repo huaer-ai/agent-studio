@@ -74,23 +74,74 @@ func readStreamLines(r io.Reader, maxLineBytes int, onLine func(string), onOvers
 	}
 }
 
-// isProtectedContainerEnv identifies sandbox isolation, egress proxy, Docker, and managed config variables
-// that caller-supplied p.Env MUST NOT override inside a container (#52).
+// validEnvKey strictly enforces POSIX ASCII env names (^[A-Za-z_][A-Za-z0-9_]*$) so keys
+// containing '=', whitespace, NUL, or control chars can never inject docker exec -e / cmd.Env entries (#225).
+func validEnvKey(k string) bool {
+	if len(k) == 0 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// isProtectedContainerEnv identifies sandbox isolation, egress proxy, Docker, Git, loader/shell, and managed config
+// variables that caller-supplied p.Env or Profile.env MUST NOT override inside a container (#52, #225).
 func isProtectedContainerEnv(key string) bool {
 	u := strings.ToUpper(strings.TrimSpace(key))
-	if strings.HasPrefix(u, "DOCKER_") || strings.HasPrefix(u, "OPENCODE_CONFIG") {
+	if strings.HasPrefix(u, "DOCKER_") ||
+		strings.HasPrefix(u, "OPENCODE_CONFIG") ||
+		strings.HasPrefix(u, "GIT_CONFIG") ||
+		strings.HasPrefix(u, "AGENT_STUDIO_") ||
+		strings.HasPrefix(u, "LD_") {
 		return true
 	}
 	switch u {
 	case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
 		"CLAUDE_CONFIG_DIR", "CLAUDE_SETTINGS_PATH", "CODEX_HOME",
-		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_SSH_COMMAND",
-		"GIT_PROXY_COMMAND", "GIT_ASKPASS", "XDG_CONFIG_HOME",
-		"AGENT_STUDIO_MANAGED_DIR":
+		"GIT_SSH_COMMAND", "GIT_PROXY_COMMAND", "GIT_ASKPASS",
+		"GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_EXTERNAL_DIFF",
+		"XDG_CONFIG_HOME",
+		"BASH_ENV", "ENV", "NODE_OPTIONS":
 		return true
 	default:
 		return false
 	}
+}
+
+func isProtectedAgentStudioStructuralEnv(u string) bool {
+	switch u {
+	case "AGENT_STUDIO_EGRESS_SOCK", "AGENT_STUDIO_MANAGED_DIR", "AGENT_STUDIO_STATE_DIR",
+		"AGENT_STUDIO_HOST_GATEWAY_TOKEN", "AGENT_STUDIO_AGY_CONFIG", "AGENT_STUDIO_DSH_CONFIG",
+		"AGENT_STUDIO_CONNECT_URL", "AGENT_STUDIO_HOST_ID", "AGENT_STUDIO_TOKEN_FILE",
+		"AGENT_STUDIO_HOST_TOKEN", "AGENT_STUDIO_ALLOW_INSECURE", "AGENT_STUDIO_GIT_FETCH_TIMEOUT_SEC":
+		return true
+	default:
+		return false
+	}
+}
+
+// isProtectedWhitelistedSecretKey blocks structural AGENT_STUDIO_* and all non-AGENT_STUDIO_ protected vars
+// while permitting valid non-HTTP business CredentialRef keys (AGENT_STUDIO_*) declared in Profile.secrets (Q9=A, #59).
+func isProtectedWhitelistedSecretKey(key string) bool {
+	u := strings.ToUpper(strings.TrimSpace(key))
+	if isProtectedAgentStudioStructuralEnv(u) || isProtectedBareHostManagedKey(u) {
+		return true
+	}
+	if strings.HasPrefix(u, "AGENT_STUDIO_") {
+		return false
+	}
+	return isProtectedContainerEnv(u)
 }
 
 // isProtectedBareHostManagedKey identifies Studio-managed config/token keys that caller p.Env
@@ -113,7 +164,7 @@ func (s *Supervisor) SetWhitelistedSecrets(secrets map[string]string) {
 	}
 	cp := make(map[string]string, len(secrets))
 	for k, v := range secrets {
-		if k != "" && v != "" {
+		if validEnvKey(k) && v != "" {
 			cp[k] = v
 		}
 	}
@@ -146,7 +197,7 @@ func applyWhitelistedSecrets(cmd *exec.Cmd, containerID string, secrets map[stri
 	}
 	keys := make([]string, 0, len(secrets))
 	for k, v := range secrets {
-		if k == "" || v == "" || isProtectedContainerEnv(k) || isProtectedBareHostManagedKey(k) {
+		if !validEnvKey(k) || v == "" || isProtectedWhitelistedSecretKey(k) {
 			continue
 		}
 		keys = append(keys, k)
@@ -212,7 +263,7 @@ func containerPGIDFile(runID string) string {
 
 func wrapContainerPGIDArgv(pgidFile string, argv []string) []string {
 	out := make([]string, 0, len(argv)+5)
-	out = append(out, "sh", "-c", `trap ':' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; "$@"; rc=$?; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
+	out = append(out, "sh", "-c", `term=0; trap 'term=1' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; if [ "$term" -eq 0 ]; then (trap - TERM; case "$1" in -*) exec env -- "$@" ;; *) exec "$@" ;; esac); rc=$?; else rc=143; fi; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
 	out = append(out, argv...)
 	return out
 }
@@ -295,7 +346,7 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 		readStreamLines(stdout, stdoutMaxLineBytes,
 			func(line string) { run.ingestLine("stdout", line) },
 			func(total int) {
-				run.buf.Append("error", map[string]any{
+				run.appendOutputEvent("error", map[string]any{
 					"code":    "output-line-too-large",
 					"stream":  "stdout",
 					"bytes":   total,
@@ -307,9 +358,9 @@ func (s *Supervisor) monitor(run *ManagedProcess, stdout, stderr io.ReadCloser) 
 	go func() {
 		defer wg.Done()
 		readStreamLines(stderr, stderrMaxLineBytes,
-			func(line string) { run.buf.Append("stderr", map[string]any{"text": line}) },
+			func(line string) { run.appendOutputEvent("stderr", map[string]any{"text": line}) },
 			func(total int) {
-				run.buf.Append("error", map[string]any{
+				run.appendOutputEvent("error", map[string]any{
 					"code":    "output-line-too-large",
 					"stream":  "stderr",
 					"bytes":   total,

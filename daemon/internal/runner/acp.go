@@ -184,20 +184,40 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		}
 		return nil
 	}
-	effAck, _ := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": effortConfigID, "value": desiredEffort}, timeout)
+	effAck, effTimedOut := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": effortConfigID, "value": desiredEffort}, timeout)
 	r.mu.Lock()
 	if r.status.IsTerminal() {
 		r.mu.Unlock()
 		return errors.New("run-canceled-during-startup")
 	}
+	if effTimedOut || effAck.processExited || r.processExited || r.stdinClosed {
+		errMsg := effAck.errMsg
+		if errMsg == "" {
+			if effTimedOut {
+				errMsg = "acp handshake timeout"
+			} else if r.processExitErr != "" {
+				errMsg = r.processExitErr
+			} else {
+				errMsg = "process exited"
+			}
+		}
+		r.mu.Unlock()
+		return fmt.Errorf("acp-effort-override-failed: %s", errMsg)
+	}
 	if effAck.ok {
+		normDesired := normalizeACPEffortValue(desiredEffort)
 		if effAck.hasConfigOpts {
 			r.updateACPConfigOptionsLocked(effAck.configOptions)
-			r.reasoningEffort = resolvePostModelACPEffort(effAck, r.acpEffortConfigID, normalizeACPEffortValue(desiredEffort), false)
+			r.reasoningEffort = resolvePostModelACPEffort(effAck, r.acpEffortConfigID, normDesired, false)
+			if r.reasoningEffort != normDesired {
+				r.unappliedReasoningEffort = desiredEffort
+			} else {
+				r.unappliedReasoningEffort = ""
+			}
 		} else {
-			r.reasoningEffort = normalizeACPEffortValue(desiredEffort)
+			r.reasoningEffort = normDesired
+			r.unappliedReasoningEffort = ""
 		}
-		r.unappliedReasoningEffort = ""
 	} else {
 		r.reasoningEffort = curEffort
 		r.unappliedReasoningEffort = desiredEffort

@@ -122,14 +122,75 @@ func (g *Gateway) rewriteMCPSSEEndpoint(routeName string, routeGen uint64, upstr
 	return rewritten, ""
 }
 
-// serveMCPSSEStream handles identity or gzip-encoded MCP SSE streams, stripping Content-Encoding
-// when decoded so downstream clients receive clean rewritten `event: endpoint` lines immediately.
+const (
+	maxMCPSSELineBytes  = 1 * 1024 * 1024
+	maxMCPSSEBlockBytes = 4 * 1024 * 1024
+)
+
+func stripSingleUTF8BOM(br *bufio.Reader) {
+	b0, err := br.Peek(1)
+	if err != nil || len(b0) == 0 || b0[0] != 0xEF {
+		return
+	}
+	b3, _ := br.Peek(3)
+	if len(b3) == 3 && b3[0] == 0xEF && b3[1] == 0xBB && b3[2] == 0xBF {
+		_, _ = br.Discard(3)
+	}
+}
+
+type sseLineReader struct {
+	br        *bufio.Reader
+	pendingLF bool
+}
+
+// readLine reads one SSE line delimited by \r\n, \n, or standalone \r without peeking past \r
+// (preventing stream stalls when an upstream flushes a CR-terminated event and keeps the stream open).
+func (sr *sseLineReader) readLine(maxBytes int) (line string, hasTerm bool, tooLarge bool, err error) {
+	var buf []byte
+	for {
+		b, rErr := sr.br.ReadByte()
+		if rErr != nil {
+			return string(buf), false, false, rErr
+		}
+		if sr.pendingLF {
+			sr.pendingLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if b == '\n' {
+			return string(buf), true, false, nil
+		}
+		if b == '\r' {
+			sr.pendingLF = true
+			return string(buf), true, false, nil
+		}
+		if len(buf) >= maxBytes {
+			return "", false, true, nil
+		}
+		buf = append(buf, b)
+	}
+}
+
+// serveMCPSSEStream handles identity or single-gzip MCP SSE streams, validating ALL Content-Encoding
+// header values and stripping Content-Encoding / Content-Length so downstream clients receive clean
+// rewritten `event: endpoint` lines immediately without encoding smuggling bypasses.
 func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, upstreamTarget url.URL, routeName string, routeGen uint64, sessCtx context.Context) {
+	var encodings []string
+	for _, raw := range resp.Header.Values("Content-Encoding") {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" || tok == "identity" {
+				continue
+			}
+			encodings = append(encodings, tok)
+		}
+	}
 	var reader io.Reader = resp.Body
-	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	switch ce {
-	case "", "identity":
-	case "gzip":
+	switch {
+	case len(encodings) == 0:
+		w.Header().Del("Content-Encoding")
+	case len(encodings) == 1 && encodings[0] == "gzip":
 		gzr, err := gzip.NewReader(resp.Body)
 		if err != nil {
 			w.Header().Del("Content-Encoding")
@@ -143,7 +204,7 @@ func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, 
 	default:
 		w.Header().Del("Content-Encoding")
 		w.Header().Del("Content-Length")
-		http.Error(w, "unsupported SSE content-encoding: "+ce, http.StatusBadGateway)
+		http.Error(w, "unsupported SSE content-encoding: "+strings.Join(encodings, ","), http.StatusBadGateway)
 		return
 	}
 	w.Header().Del("Content-Length")
@@ -163,9 +224,20 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 		flusher.Flush()
 	}
 	br := bufio.NewReaderSize(body, 32*1024)
+	stripSingleUTF8BOM(br)
+	lr := &sseLineReader{br: br}
 	var rawBlock []string
+	var rawBlockBytes int
 	var eventType string
 	var dataLines []string
+
+	emitTooLarge := func() {
+		g.deniedCount.Add(1)
+		_, _ = io.WriteString(w, "event: error\ndata: sse-event-too-large\n\n")
+		if canFlush {
+			flusher.Flush()
+		}
+	}
 
 	flushBlock := func() bool {
 		if len(rawBlock) == 0 {
@@ -179,7 +251,7 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 				if canFlush {
 					flusher.Flush()
 				}
-				rawBlock, eventType, dataLines = rawBlock[:0], "", dataLines[:0]
+				rawBlock, rawBlockBytes, eventType, dataLines = rawBlock[:0], 0, "", dataLines[:0]
 				return false
 			}
 			if _, err := io.WriteString(w, "event: endpoint\ndata: "+rewritten+"\n\n"); err != nil {
@@ -188,7 +260,7 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 			if canFlush {
 				flusher.Flush()
 			}
-			rawBlock, eventType, dataLines = rawBlock[:0], "", dataLines[:0]
+			rawBlock, rawBlockBytes, eventType, dataLines = rawBlock[:0], 0, "", dataLines[:0]
 			return true
 		}
 		for _, ln := range rawBlock {
@@ -202,45 +274,58 @@ func (g *Gateway) copyMCPSSEStream(w http.ResponseWriter, body io.Reader, upstre
 		if canFlush {
 			flusher.Flush()
 		}
-		rawBlock, eventType, dataLines = rawBlock[:0], "", dataLines[:0]
+		rawBlock, rawBlockBytes, eventType, dataLines = rawBlock[:0], 0, "", dataLines[:0]
 		return true
 	}
 
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if trimmed == "" {
+		line, hasTerm, tooLarge, err := lr.readLine(maxMCPSSELineBytes)
+		if tooLarge {
+			emitTooLarge()
+			return
+		}
+		if line == "" {
+			if hasTerm {
 				if len(rawBlock) > 0 {
 					if !flushBlock() {
 						return
 					}
 				} else {
-					if _, wErr := io.WriteString(w, line); wErr != nil {
+					if _, wErr := io.WriteString(w, "\n"); wErr != nil {
 						return
 					}
 					if canFlush {
 						flusher.Flush()
 					}
 				}
-			} else if len(rawBlock) == 0 && strings.HasPrefix(trimmed, ":") {
-				if _, wErr := io.WriteString(w, line); wErr != nil {
-					return
-				}
-				if canFlush {
-					flusher.Flush()
-				}
-			} else {
-				rawBlock = append(rawBlock, line)
-				field, val, hasColon := strings.Cut(trimmed, ":")
+			}
+		} else if len(rawBlock) == 0 && strings.HasPrefix(line, ":") {
+			if _, wErr := io.WriteString(w, line+"\n"); wErr != nil {
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		} else {
+			normLine := line + "\n"
+			if rawBlockBytes+len(normLine) > maxMCPSSEBlockBytes {
+				emitTooLarge()
+				return
+			}
+			rawBlock = append(rawBlock, normLine)
+			rawBlockBytes += len(normLine)
+			if !strings.HasPrefix(line, ":") {
+				field, val, hasColon := strings.Cut(line, ":")
 				if hasColon {
 					val = strings.TrimPrefix(val, " ")
-					switch field {
-					case "event":
-						eventType = val
-					case "data":
-						dataLines = append(dataLines, val)
-					}
+				} else {
+					val = ""
+				}
+				switch field {
+				case "event":
+					eventType = val
+				case "data":
+					dataLines = append(dataLines, val)
 				}
 			}
 		}

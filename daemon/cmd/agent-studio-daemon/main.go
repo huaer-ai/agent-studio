@@ -36,13 +36,15 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "uds-bridge" {
-		runUDSBridge(os.Args[2:])
-		return
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) > 0 && args[0] == "uds-bridge" {
+		return runUDSBridge(args[1:])
 	}
-	if len(os.Args) > 1 && os.Args[1] == "connect-uds" {
-		runConnectUDS(os.Args[2:])
-		return
+	if len(args) > 0 && args[0] == "connect-uds" {
+		return runConnectUDS(args[1:])
 	}
 
 	var (
@@ -56,23 +58,40 @@ func main() {
 		showArch      bool
 	)
 	defaultState := defaultStateDir()
-	flag.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
-	flag.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for local/SSH persistent RPC mode")
-	flag.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
-	flag.StringVar(&hostID, "host-id", os.Getenv("AGENT_STUDIO_HOST_ID"), "registered host_id sent in Reverse WebSocket handshake")
-	flag.StringVar(&tokenFile, "token-file", os.Getenv("AGENT_STUDIO_TOKEN_FILE"), "path to 0600 file holding persistent Bearer host token")
-	flag.BoolVar(&allowInsecure, "allow-insecure", os.Getenv("AGENT_STUDIO_ALLOW_INSECURE") == "1", "explicitly allow non-loopback plaintext ws:// (unsafe; use wss:// in production)")
-	flag.BoolVar(&showVersion, "version", false, "print version and exit")
-	flag.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
-	flag.Parse()
+	fs := flag.NewFlagSet("agent-studio-daemon", flag.ContinueOnError)
+	fs.StringVar(&stateDir, "state-dir", defaultState, "host daemon isolated state directory")
+	fs.StringVar(&listenUDS, "listen-uds", "", "optional Unix Domain Socket path for local/SSH persistent RPC mode")
+	fs.StringVar(&connectURL, "connect-url", os.Getenv("AGENT_STUDIO_CONNECT_URL"), "outbound Reverse WebSocket URL of central dsh (/agent-studio/daemon-ws)")
+	fs.StringVar(&hostID, "host-id", os.Getenv("AGENT_STUDIO_HOST_ID"), "registered host_id sent in Reverse WebSocket handshake")
+	fs.StringVar(&tokenFile, "token-file", os.Getenv("AGENT_STUDIO_TOKEN_FILE"), "path to 0600 file holding persistent Bearer host token")
+	fs.BoolVar(&allowInsecure, "allow-insecure", os.Getenv("AGENT_STUDIO_ALLOW_INSECURE") == "1", "explicitly allow non-loopback plaintext ws:// (unsafe; use wss:// in production)")
+	fs.BoolVar(&showVersion, "version", false, "print version and exit")
+	fs.BoolVar(&showArch, "print-arch", false, "print os/arch and exit")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if showVersion {
 		fmt.Printf("agent-studio-daemon %s (protocol %s, %s/%s)\n", proto.DaemonVersion, proto.ProtocolVersion, runtime.GOOS, runtime.GOARCH)
-		return
+		return 0
 	}
 	if showArch {
 		fmt.Printf("%s/%s\n", runtime.GOOS, runtime.GOARCH)
-		return
+		return 0
+	}
+
+	// Validate --connect-url token BEFORE touching stateDir or egress.sock so a misconfigured
+	// invocation never unlinks or disrupts an active daemon's socket (#225).
+	var connectToken string
+	if connectURL != "" {
+		connectToken = readToken(tokenFile)
+		if connectToken == "" {
+			fmt.Fprintln(os.Stderr, "agent-studio-daemon: --connect-url requires --token-file (or AGENT_STUDIO_TOKEN_FILE / AGENT_STUDIO_HOST_TOKEN)")
+			return 2
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -82,7 +101,7 @@ func main() {
 	stateDir, stateErr = resolveStateDir(stateDir)
 	if stateErr != nil {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: %v\n", stateErr)
-		os.Exit(1)
+		return 1
 	}
 
 	managedDir := filepath.Join(stateDir, "managed")
@@ -92,7 +111,7 @@ func main() {
 	gw := egress.NewGateway(egressSock)
 	if err := gw.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: start egress gateway failed: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -136,15 +155,10 @@ func main() {
 			}()
 		}
 		if connectURL != "" {
-			token := readToken(tokenFile)
-			if token == "" {
-				fmt.Fprintln(os.Stderr, "agent-studio-daemon: --connect-url requires --token-file (or AGENT_STUDIO_TOKEN_FILE / AGENT_STUDIO_HOST_TOKEN)")
-				os.Exit(2)
-			}
 			cfg := rws.Config{
 				URL:           connectURL,
 				HostID:        hostID,
-				Token:         token,
+				Token:         connectToken,
 				Arch:          runtime.GOOS + "/" + runtime.GOARCH,
 				DaemonSHA:     selfSHA256(),
 				AllowInsecure: allowInsecure,
@@ -159,16 +173,17 @@ func main() {
 		select {
 		case err := <-errCh:
 			fmt.Fprintf(os.Stderr, "agent-studio-daemon: %v\n", err)
-			os.Exit(1)
+			return 1
 		default:
 		}
-		return
+		return 0
 	}
 
 	if err := srv.ServeConn(ctx, os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: stdio rpc error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func readToken(path string) string {
@@ -323,36 +338,48 @@ func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 	}
 }
 
-func runUDSBridge(args []string) {
-	fs := flag.NewFlagSet("uds-bridge", flag.ExitOnError)
+func runUDSBridge(args []string) int {
+	fs := flag.NewFlagSet("uds-bridge", flag.ContinueOnError)
 	listen := fs.String("listen", "127.0.0.1:18080", "container loopback TCP address")
 	sock := fs.String("socket", "/run/agent-studio/egress.sock", "host-mounted Egress Gateway UDS")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if err := egress.RunUDSBridge(ctx, *listen, *sock); err != nil {
 		fmt.Fprintf(os.Stderr, "uds-bridge error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // runConnectUDS bridges SSH stdin/stdout to a persistent host-side agent-studio-daemon Unix socket
 // so disconnecting SSH closes only this tunnel while the host daemon & AgentRuns survive (I11).
-func runConnectUDS(args []string) {
-	fs := flag.NewFlagSet("connect-uds", flag.ExitOnError)
+func runConnectUDS(args []string) int {
+	fs := flag.NewFlagSet("connect-uds", flag.ContinueOnError)
 	sock := fs.String("socket", "", "path to persistent daemon.sock")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	if *sock == "" {
 		fmt.Fprintln(os.Stderr, "connect-uds: --socket is required")
-		os.Exit(2)
+		return 2
 	}
 	conn, err := net.DialTimeout("unix", *sock, 5*time.Second)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect-uds: dial %s failed: %v\n", *sock, err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() { _ = conn.Close() }()
 	bridgeUDSStream(conn, os.Stdin, os.Stdout)
+	return 0
 }
 
 func bridgeUDSStream(conn net.Conn, in io.Reader, out io.Writer) {

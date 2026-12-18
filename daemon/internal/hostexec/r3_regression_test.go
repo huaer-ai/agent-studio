@@ -45,6 +45,10 @@ func TestR3ContainerPTYTracksPGIDAndKillSignalsContainerTree(t *testing.T) {
 	}
 	t.Cleanup(func() { signalExecContainerTreeFn = prevFn })
 
+	prevCleanupFn := cleanupExecContainerPGIDFn
+	cleanupExecContainerPGIDFn = func(string, string, string) {}
+	t.Cleanup(func() { cleanupExecContainerPGIDFn = prevCleanupFn })
+
 	mgr := NewManager()
 	exitCh := make(chan struct{}, 1)
 	pid, err := mgr.Start(StartParams{
@@ -81,7 +85,7 @@ func TestR3ContainerPTYTracksPGIDAndKillSignalsContainerTree(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !strings.Contains(logged, "exec -i -t cid-pty-1 sh -c") || !strings.Contains(logged, "/tmp/.as-exec-") || !strings.Contains(logged, `exec "$@"`) {
+	if !strings.Contains(logged, "exec -i -t cid-pty-1 sh -c") || !strings.Contains(logged, "/tmp/.as-exec-") || !strings.Contains(logged, `exec "$@"`) || !strings.Contains(logged, `exec env -- "$@"`) {
 		t.Fatalf("expected container PTY to be wrapped with PTY pgid recorder, got docker args: %q", logged)
 	}
 
