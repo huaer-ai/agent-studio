@@ -9,7 +9,7 @@ import { SSH_ALIAS, browseDirectory, headroom, localHelperDigest, openSshEnviron
 import { openDaemonEnvironment } from '../hosts/daemon-environment.mjs';
 import {
   HOST_IDENTITY_CHANGED, HOST_NAME, HOST_TAG, detectArch, hostView, isIdentityUnverified,
-  isReverseWs, mergeDaemonTools, nextPendingIdentityWorkspaces, normalizeTags, parseToolsJson, recordIdentityMismatchOnce,
+  isReverseWs, mergeDaemonTools, mergeSshTools, nextPendingIdentityWorkspaces, normalizeTags, parseToolsJson, recordIdentityMismatchOnce,
 } from './host-view.mjs';
 
 export { HOST_NAME, HOST_TAG, isReverseWs };
@@ -176,44 +176,50 @@ export class HostProvider {
       const info = await daemon.info();
       const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
       requireThat(liveId !== null, 'invalid-host-identity', 'host daemon did not report a valid 64-hex machine identity');
-      const changed = row.identity !== null && row.identity !== liveId;
-      const arch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-      const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : row.hostname;
+      let changed = false, nextGen = row.generation;
       this.store.transaction(() => {
-        const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
-        const mergedTools = mergeDaemonTools(freshTools, info.tools, info.docker?.rootless === true);
-        const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, freshTools, row.identity, liveId);
+        const fresh = this.store.db.prepare('SELECT identity,generation,hostname,arch,managed_config_dir,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+        requireThat(fresh !== undefined, 'host-not-found');
+        changed = fresh.identity !== null && fresh.identity !== liveId;
+        nextGen = (fresh.generation ?? 1) + (changed ? 1 : 0);
+        const arch = Object.values(HostArch).includes(info.arch) ? info.arch : fresh.arch;
+        const nextHost = typeof info.hostname === 'string' && info.hostname ? info.hostname.slice(0, 255) : fresh.hostname;
+        const mergedTools = mergeDaemonTools(fresh.tools_json, info.tools, info.docker?.rootless === true);
+        const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, fresh.tools_json, fresh.identity, liveId);
         if (pendingWs) mergedTools.pending_identity_workspaces = pendingWs; else delete mergedTools.pending_identity_workspaces;
-        this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,arch=?,
+        this.store.db.prepare(`UPDATE hosts SET state=?,generation=?,identity=?,hostname=?,arch=?,
           docker_ready=?,managed_config_dir=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
-          .run(HostState.ready, changed ? 1 : 0, liveId, nextHost, arch ?? null,
-            info.docker?.available ? 1 : 0, info.managed_config_dir ?? row.managed_config_dir, JSON.stringify(mergedTools), now(), host_id);
+          .run(HostState.ready, nextGen, liveId, nextHost, arch ?? null,
+            info.docker?.available ? 1 : 0, info.managed_config_dir ?? fresh.managed_config_dir, JSON.stringify(mergedTools), now(), host_id);
         this.store.audit(principal, 'host.refresh', host_id, changed ? 'identity-changed' : HostState.ready, {
           transport: 'daemon', identity: liveId, arch, docker_ready: Boolean(info.docker?.available),
         });
       });
       if (changed) {
         await this.closeHost(host_id);
-        this.emit({ type: 'generation', host_id, generation: row.generation + 1 });
+        this.emit({ type: 'generation', host_id, generation: nextGen });
       }
       return this.get(principal, host_id);
     }
-    const pinned = executables ?? JSON.parse(row.tools_json).pinned ?? {};
+    const pinned = executables ?? parseToolsJson(row.tools_json).pinned ?? {};
     const facts = await this.verify(row.alias, { node: node ?? row.node_path ?? undefined, installRoot, npm, source, executables: pinned });
-    const changed = row.identity !== null && row.identity !== facts.identity;
     const arch = detectArch(facts.platform);
+    let changed = false, nextGen = row.generation;
     this.store.transaction(() => {
-      const freshTools = this.store.db.prepare('SELECT tools_json FROM hosts WHERE host_id=?').get(host_id)?.tools_json ?? row.tools_json;
-      const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, freshTools, row.identity, facts.identity);
-      const nextTools = pendingWs ? { ...facts.tools, pending_identity_workspaces: pendingWs } : facts.tools;
-      this.store.db.prepare(`UPDATE hosts SET state=?,generation=generation+?,identity=?,hostname=?,platform=?,arch=?,helper_version=?,helper_path=?,
+      const fresh = this.store.db.prepare('SELECT identity,generation,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+      requireThat(fresh !== undefined, 'host-not-found');
+      changed = fresh.identity !== null && fresh.identity !== facts.identity;
+      nextGen = (fresh.generation ?? 1) + (changed ? 1 : 0);
+      const pendingWs = nextPendingIdentityWorkspaces(this.store.db, host_id, fresh.tools_json, fresh.identity, facts.identity);
+      const nextTools = mergeSshTools(fresh.tools_json, facts.tools, pendingWs);
+      this.store.db.prepare(`UPDATE hosts SET state=?,generation=?,identity=?,hostname=?,platform=?,arch=?,helper_version=?,helper_path=?,
         helper_sha256=?,node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
-        .run(HostState.ready, changed ? 1 : 0, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(nextTools), now(), host_id);
+        .run(HostState.ready, nextGen, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(nextTools), now(), host_id);
       this.store.audit(principal, 'host.refresh', host_id, changed ? 'identity-changed' : HostState.ready, { identity: facts.identity, arch });
     });
     if (changed) {
       await this.closeHost(host_id);
-      this.emit({ type: 'generation', host_id, generation: row.generation + 1 });
+      this.emit({ type: 'generation', host_id, generation: nextGen });
     }
     return this.get(principal, host_id);
   }

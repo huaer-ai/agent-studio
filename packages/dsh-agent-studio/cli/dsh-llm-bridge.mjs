@@ -58,7 +58,10 @@ export class DshLlmBridgeAdapter {
   providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
   providerRetryPolicy() { return undefined; }
   imageRequestPricing() { return undefined; }
-  imageRequestTarget() { return undefined; }
+  imageRequestTarget(_provider, _model, image) {
+    if (!image || typeof image !== 'object') return { width: 0, height: 0, maxImageBytes: 0, imageTargetBytes: 0 };
+    return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes };
+  }
 
   async listModels(provider) {
     const backend = PROVIDER_TO_BACKEND[provider];

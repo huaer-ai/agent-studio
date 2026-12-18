@@ -3,6 +3,8 @@ import { ONBOARDING } from './onboarding-text.mjs';
 export { ONBOARDING };
 import { RUN_TEXT } from './run-text.mjs';
 export { RUN_TEXT };
+import { EXTRA_ERRORS } from './error-text.mjs';
+export { EXTRA_ERRORS };
 
 const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
@@ -95,6 +97,7 @@ export const TEXT = {
     jsonInvalid: 'Not valid JSON:', startFrom: 'Start from', templateClaude: 'Claude Code', templateCodex: 'Codex', templateBoth: 'Both', templateGit: 'Git push and pull', templateEnterprise: 'Sandbox + 5 Backends',
     nameRule: 'Lower-case letters, digits and hyphens.', tagsHelp: 'Lower-case words, for example gpu, linux.',
     errors: {
+      ...EXTRA_ERRORS.en,
       'invalid-origin': 'Enter the central server address including http:// or https://, without a path, query, or fragment.',
       'invalid-environment-root': 'Enter an absolute path on the host, such as /srv/app. Do not use ~ or relative segments.',
       'environment-root-not-directory': 'Choose an existing directory on this host, not a file.',
@@ -305,6 +308,7 @@ export const TEXT = {
     jsonInvalid: '不是有效的 JSON：', startFrom: '从模板开始', templateClaude: 'Claude Code', templateCodex: 'Codex', templateBoth: '两者', templateGit: 'Git 推送与拉取', templateEnterprise: '沙箱全功能（5后端/分流/插件）',
     nameRule: '小写字母、数字和连字符。', tagsHelp: '小写单词，例如 gpu、linux。',
     errors: {
+      ...EXTRA_ERRORS.zh,
       'invalid-origin': '请填写带 http:// 或 https:// 的中央服务地址，不要包含路径、查询参数或片段。',
       'invalid-environment-root': '请填写主机上的绝对路径，例如 /srv/app。不要使用 ~ 或相对路径片段。',
       'environment-root-not-directory': '请选择这台主机上已有的目录，不能选择文件。',

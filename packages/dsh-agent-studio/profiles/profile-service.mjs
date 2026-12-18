@@ -436,18 +436,27 @@ export class ProfileService {
   backendEnv(host_id, backend) {
     const snapshot = this.#requireSnapshot(host_id);
     if (!snapshot) return {};
-    const missing = snapshot.missing.filter(entry => entry.backend === backend);
+    const aliases = backend === 'claude' ? ['claude', 'claude-code'] : backend === 'claude-code' ? ['claude-code', 'claude'] : [backend];
+    const missing = snapshot.missing.filter(entry => aliases.includes(entry.backend));
     if (missing.length > 0) throw new StudioError('credential-not-configured', `the host's profile needs ${[...new Set(missing.map(entry => entry.ref))].join(', ')}, which is not set`);
-    return snapshot.backends[backend] ?? snapshot.topEnv ?? {};
+    let merged = snapshot.topEnv ?? {};
+    for (const key of [...aliases].reverse()) {
+      if (snapshot.backends[key]) merged = { ...merged, ...snapshot.backends[key] };
+    }
+    return Object.freeze(merged);
   }
 
   /** Sandbox-safe env projection (I10 / #36): never injects resolved backends.<name>.credentials into Docker containers. */
   sandboxBackendEnv(host_id, backend) {
     const snapshot = this.#requireSnapshot(host_id);
     if (!snapshot) return {};
-    const aliases = backend === 'claude' || backend === 'claude-code' ? ['claude', 'claude-code'] : [backend];
+    const aliases = backend === 'claude' ? ['claude', 'claude-code'] : backend === 'claude-code' ? ['claude-code', 'claude'] : [backend];
     const forbidden = aliases.find(key => snapshot.backendCredRefs?.[key]?.length > 0);
     if (forbidden) throw new StudioError('sandbox-backend-credentials-forbidden', `sandbox cannot inject backends.${forbidden}.credentials into container; use model_config + Egress Gateway (I10)`);
-    return snapshot.backendsPlain?.[backend] ?? snapshot.topEnv ?? {};
+    let merged = snapshot.topEnv ?? {};
+    for (const key of [...aliases].reverse()) {
+      if (snapshot.backendsPlain?.[key]) merged = { ...merged, ...snapshot.backendsPlain[key] };
+    }
+    return Object.freeze(merged);
   }
 }

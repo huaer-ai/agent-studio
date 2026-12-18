@@ -1,6 +1,7 @@
 // Layer 2 Central Orchestrator `studio_*` tools (zero collision with ds-harness-remote's `remote_*`)
 // and T3 Code-style intra-backend live model switching (`switchSessionModel`).
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { auditRpcFailure } from './audit-hygiene.mjs';
 import {
   VALID_BACKENDS, assertExpectedRun, checkRouteCredential, latestHistoricalSessionRun,
   normalizeBackend, resolveModelRoute, validateBackendModel,
@@ -164,7 +165,7 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   parameters: { type: 'object', additionalProperties: false, ...parameters },
   output: jsonOutput,
   async execute(args, exec) {
-    assertAllowed?.(exec);
+    assertAllowed?.(exec, { name, method });
     const payload = map(args ?? {});
     const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
     return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
@@ -335,20 +336,25 @@ export function createOrchestratorTools({ invoke, assertAllowed }) {
 }
 
 /** Register all `studio_*` Layer 2 orchestrator tools on dsh's ctx.tools (zero core fork, N4). */
-export function installOrchestratorTools(ctx, { invoke, router, acts, assertAllowed } = {}) {
+export function installOrchestratorTools(ctx, { invoke, router, acts, assertAllowed, store, principal, onDenied } = {}) {
   if (!ctx?.tools?.register) {
     throw new StudioError('dsh-tools-unavailable', 'ctx.tools.register is not mounted');
   }
-  const guard = exec => {
-    assertAllowed?.(exec);
-    if (acts?.current?.() !== undefined) {
-      throw new StudioError('forbidden-in-workspace-session', 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
+  const denyWorkspaceSession = meta => {
+    const code = 'forbidden-in-workspace-session';
+    if (typeof onDenied === 'function') {
+      onDenied({ method: meta?.method ?? meta?.name, tool: meta?.name, code });
+    } else if (store) {
+      auditRpcFailure(store, { method: meta?.method ?? meta?.name ?? 'orchestrator.tool', principal: principal ?? store.principal, code });
     }
+    throw new StudioError(code, 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
+  };
+  const guard = (exec, meta) => {
+    assertAllowed?.(exec, meta);
+    if (acts?.current?.() !== undefined) denyWorkspaceSession(meta);
     const agent = exec?.agent;
     const cwd = agent ? (ctx.workingDirectory?.get?.(agent.session) ?? agent.session?.header?.cwd) : undefined;
-    if (typeof cwd === 'string' && router?.locate?.(cwd) !== undefined) {
-      throw new StudioError('forbidden-in-workspace-session', 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
-    }
+    if (typeof cwd === 'string' && router?.locate?.(cwd) !== undefined) denyWorkspaceSession(meta);
   };
   const definitions = createOrchestratorTools({ invoke, assertAllowed: guard });
   const disposers = definitions.map(def => ctx.tools.register(def));

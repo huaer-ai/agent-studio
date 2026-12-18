@@ -111,6 +111,22 @@ export function isReverseWs(row) {
   catch { return false; }
 }
 
+const PRESERVED_SSH_TOOL_KEYS = Object.freeze([
+  'daemon_managed', 'docker_rootless', 'daemon_token_hash', 'reverse_ws', 'persistence_mode', 'registration_id',
+]);
+
+/** Merge newly probed SSH helper tools while preserving internal daemon/bootstrap markers (#199). */
+export function mergeSshTools(existingJson, probedTools, pendingWs) {
+  const prev = parseToolsJson(existingJson);
+  const next = { ...(probedTools && typeof probedTools === 'object' ? probedTools : {}) };
+  for (const key of PRESERVED_SSH_TOOL_KEYS) {
+    if (Object.hasOwn(prev, key)) next[key] = prev[key];
+  }
+  if (pendingWs) next.pending_identity_workspaces = pendingWs;
+  else delete next.pending_identity_workspaces;
+  return next;
+}
+
 /** Merge newly probed daemon CLI paths while keeping internal markers intact. */
 export function mergeDaemonTools(existingJson, probed, dockerRootless = false) {
   let base = {};

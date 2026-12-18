@@ -29,7 +29,7 @@ import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mj
 import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
-import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, READ_ONLY_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
+import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -328,7 +328,7 @@ export async function apply(ctx, config = {}) {
         input = Object.fromEntries(Object.entries(input).filter(([key]) => key !== '_via'));
       }
       const value = await dispatch(method, input, signal, principal);
-      if (via !== undefined && !READ_ONLY_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
+      if (via !== undefined && !SKIP_EXTERNAL_AUDIT_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';
@@ -343,6 +343,8 @@ export async function apply(ctx, config = {}) {
     const installed = installOrchestratorTools(scope, {
       router,
       acts,
+      store,
+      principal: store.principal,
       invoke: async (method, payload, signal) => {
         const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
         if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);

@@ -6,7 +6,7 @@ import { execFile, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { HostArch, HostState, ProfileState, StudioError, now, requireThat } from '../store.mjs';
 import { normalizeContent } from '../profiles/schema.mjs';
-import { recordIdentityMismatchOnce } from '../providers/host-view.mjs';
+import { parseToolsJson, recordIdentityMismatchOnce } from '../providers/host-view.mjs';
 import { DaemonClient } from './daemon-client.mjs';
 
 const BINARY_BY_ARCH = Object.freeze({
@@ -22,6 +22,14 @@ const UNAME_TO_ARCH = Object.freeze({
 });
 
 const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
+const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
+function shExpandHome(path) {
+  const raw = String(path);
+  if (raw === '$HOME' || raw === '~') return '"$HOME"';
+  if (raw.startsWith('$HOME/')) return `"$HOME"/${shQuote(raw.slice(6))}`;
+  if (raw.startsWith('~/')) return `"$HOME"/${shQuote(raw.slice(2))}`;
+  return shQuote(raw);
+}
 
 function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
   return new Promise((resolve, reject) => {
@@ -35,7 +43,7 @@ function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
 function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' } = {}) {
   return new Promise((resolve, reject) => {
     const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
-    const cmd = `mkdir -p ${JSON.stringify(dir)} && cat > ${JSON.stringify(remoteTmp)} && chmod 0755 ${JSON.stringify(remoteTmp)} && mv -f ${JSON.stringify(remoteTmp)} ${JSON.stringify(remoteBin)}`;
+    const cmd = `mkdir -p ${shQuote(dir)} && cat > ${shQuote(remoteTmp)} && chmod 0755 ${shQuote(remoteTmp)} && mv -f ${shQuote(remoteTmp)} ${shQuote(remoteBin)}`;
     const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = createReadStream(localPath);
     let stderr = '';
@@ -69,7 +77,7 @@ export function createSshDaemonConnector({
 } = {}) {
   const probeRemoteState = async alias => {
     const cmd = [
-      `dir="${remoteDir}"; st="${stateDir}"`,
+      `dir=${shExpandHome(remoteDir)}; st=${shExpandHome(stateDir)}`,
       'BIN="$dir/agent-studio-daemon"; SOCK="$st/daemon.sock"; PIDFILE="$st/daemon.pid"',
       'if [ -x "$BIN" ] && [ -S "$SOCK" ]; then',
       '  ERR=$("$BIN" connect-uds --socket "$SOCK" </dev/null 2>&1 >/dev/null)',
@@ -96,7 +104,7 @@ export function createSshDaemonConnector({
   };
 
   const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
-    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${remoteBin} connect-uds --socket ${JSON.stringify(remoteSock)}`], {
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     const client = DaemonClient.fromStdio(child);
@@ -135,23 +143,23 @@ export function createSshDaemonConnector({
     const expectedSha = preselectedArtifact?.sha256 ?? binaryDigest(localPath);
 
     // Resolve remote $HOME safely on the target host and check existing binary digest.
-    const resolvedDir = await sshExec(alias, `dir="${remoteDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
-    const resolvedState = await sshExec(alias, `dir="${stateDir}"; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedDir = await sshExec(alias, `dir=${shExpandHome(remoteDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedState = await sshExec(alias, `dir=${shExpandHome(stateDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
     const remoteBin = `${resolvedDir}/agent-studio-daemon`;
     const remoteSock = `${resolvedState}/daemon.sock`;
-    const currentSha = await sshExec(alias, `if [ -x ${JSON.stringify(remoteBin)} ]; then sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
+    const currentSha = await sshExec(alias, `if [ -x ${shQuote(remoteBin)} ]; then sha256sum ${shQuote(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
     let upgraded = false;
     if (currentSha !== expectedSha) {
       const randSuffix = randomBytes(6).toString('hex');
       await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}.${randSuffix}`, remoteBin, { sshBin });
-      const verifiedSha = await sshExec(alias, `sha256sum ${JSON.stringify(remoteBin)} | awk '{print $1}'`, { sshBin });
+      const verifiedSha = await sshExec(alias, `sha256sum ${shQuote(remoteBin)} | awk '{print $1}'`, { sshBin });
       requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
       upgraded = true;
     }
 
     // Ensure one persistent host-side Go Host Daemon is listening on daemon.sock serialized via mkdir lock (#72, I11).
     const ensureCmd = [
-      `SOCK=${JSON.stringify(remoteSock)}; BIN=${JSON.stringify(remoteBin)}; STATE=${JSON.stringify(resolvedState)}; PIDFILE=${JSON.stringify(`${resolvedState}/daemon.pid`)}; LOCKDIR=${JSON.stringify(`${resolvedState}/.start.lock`)}`,
+      `SOCK=${shQuote(remoteSock)}; BIN=${shQuote(remoteBin)}; STATE=${shQuote(resolvedState)}; PIDFILE=${shQuote(`${resolvedState}/daemon.pid`)}; LOCKDIR=${shQuote(`${resolvedState}/.start.lock`)}`,
       'i=0; while ! mkdir "$LOCKDIR" 2>/dev/null; do i=$((i+1)); [ "$i" -ge 100 ] && { echo "daemon-start-lock-timeout" >&2; exit 1; }; sleep 0.05; done',
       'trap \'rmdir "$LOCKDIR" 2>/dev/null || true\' EXIT',
       upgraded ? 'if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" >/dev/null 2>&1 || true; rm -f "$PIDFILE"; fi; rm -f "$SOCK"' : '',
@@ -253,11 +261,32 @@ export class DaemonDeployer {
     return work;
   }
 
+  async #verifyDaemonIdentity(row, client, info) {
+    const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+    if (row.identity) {
+      if (!liveId || liveId !== row.identity) {
+        // K4 (B3/#53/#172): HostState is owned by host-provider.mjs; record mismatch once per episode and notify suspension.
+        const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
+          host_id: row.host_id, principal_id: row.principal_id, expected: row.identity, found: liveId, transport: 'ssh-daemon', auditRepeated: true,
+        });
+        try { client.close(); } catch (closeErr) { void closeErr; }
+        if (!repeated && nextGen !== null) {
+          try { await this.onIdentityMismatch(row.host_id, nextGen); }
+          catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
+        }
+        throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${row.host_id}`);
+      }
+      client._verifiedIdentity = liveId;
+    } else if (liveId) {
+      client._verifiedIdentity = liveId;
+    }
+  }
+
   async #doEnsureConnected(host_id, { allowUpgrade, genAtStart }) {
     const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
     requireThat(row !== undefined, 'host-not-found');
     requireThat(row.state === HostState.ready, 'host-not-ready', `host ${host_id} is in state ${row.state}`);
-    requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+    requireThat(!parseToolsJson(row.tools_json).reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
     requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
     const artifact = (row.arch && this.hasBinaryFor(row.arch)) ? this.artifactForArch(row.arch) : undefined;
     const client = await this.connectFn(row, artifact, { allowUpgrade });
@@ -269,40 +298,30 @@ export class DaemonDeployer {
       if ((this.disconnectGen.get(host_id) ?? 0) !== genAtStart) {
         throw new StudioError('daemon-disconnected', 'host disconnected during daemon handshake');
       }
-      if (row.identity) {
-        const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
-        if (!liveId || liveId !== row.identity) {
-          // K4 (B3/#53/#172): HostState is owned by host-provider.mjs; record mismatch once per episode and notify suspension.
-          const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
-            host_id, principal_id: row.principal_id, expected: row.identity, found: liveId, transport: 'ssh-daemon', auditRepeated: true,
-          });
-          try { client.close(); } catch (closeErr) { void closeErr; }
-          if (!repeated && nextGen !== null) {
-            try { await this.onIdentityMismatch(host_id, nextGen); }
-            catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
-          }
-          throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${host_id}`);
-        }
-        client._verifiedIdentity = liveId;
-      } else if (typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity)) {
-        client._verifiedIdentity = info.identity;
-      }
-      const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : row.arch;
-      let toolsObj = {};
-      try { toolsObj = JSON.parse(row.tools_json ?? '{}') ?? {}; } catch (err) { console.warn('tools_json parse warning:', err?.message ?? err); }
-      toolsObj.docker_rootless = Boolean(info.docker?.rootless);
-      toolsObj.daemon_managed = true;
-      // Finding 6: never overwrite remote hosts.daemon_sha256 with unverified local artifact digest on pure attach.
+      await this.#verifyDaemonIdentity(row, client, info);
+      // Finding 6 / #199: merge against fresh SQLite row inside a transaction so concurrent refresh/tag/token updates are never clobbered.
       const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
-      const resolvedSha = typeof client._verifiedDaemonSha === 'string'
-        ? client._verifiedDaemonSha
-        : (reportedSha ?? row.daemon_sha256 ?? null);
-      this.store.db.prepare(
-        `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
-      ).run(
-        detectedArch ?? null, resolvedSha, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
-        JSON.stringify(toolsObj), now(), host_id,
-      );
+      this.store.transaction(() => {
+        const fresh = this.store.db.prepare('SELECT state,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+        requireThat(fresh !== undefined, 'host-not-found');
+        requireThat(fresh.state === HostState.ready, 'host-not-ready', `host ${host_id} is in state ${fresh.state}`);
+        if (fresh.identity && fresh.identity !== client._verifiedIdentity) {
+          throw new StudioError('host-identity-changed', `daemon identity changed during handshake for host ${host_id}`);
+        }
+        const detectedArch = Object.values(HostArch).includes(info.arch) ? info.arch : fresh.arch;
+        const toolsObj = parseToolsJson(fresh.tools_json);
+        toolsObj.docker_rootless = Boolean(info.docker?.rootless);
+        toolsObj.daemon_managed = true;
+        const resolvedSha = typeof client._verifiedDaemonSha === 'string'
+          ? client._verifiedDaemonSha
+          : (reportedSha ?? fresh.daemon_sha256 ?? null);
+        this.store.db.prepare(
+          `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
+        ).run(
+          detectedArch ?? null, resolvedSha, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
+          JSON.stringify(toolsObj), now(), host_id,
+        );
+      });
       this.clients.set(host_id, client);
       return client;
     } catch (err) {
@@ -315,7 +334,7 @@ export class DaemonDeployer {
 
   /**
    * Obtain a read-only DaemonClient to query surviving runs without deploying, upgrading, or restarting
-   * any host daemon process (F5/I11). Single-flight per host (#72).
+   * any host daemon process (F5/I11). Verifies machine identity (I4, #199) before returning. Single-flight per host (#72).
    */
   probeOccupancyClient(host_id) {
     const existing = this.getClient(host_id);
@@ -324,10 +343,22 @@ export class DaemonDeployer {
     const work = (async () => {
       const row = this.store.db.prepare('SELECT * FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
       requireThat(row !== undefined, 'host-not-found');
-      requireThat(!JSON.parse(row.tools_json ?? '{}').reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
+      requireThat(!parseToolsJson(row.tools_json).reverse_ws, 'daemon-offline', 'host daemon is not connected; it dials in over Reverse WebSocket and reconnects automatically');
       requireThat(typeof this.connectFn === 'function', 'daemon-connector-unavailable', 'no daemon transport connector configured');
       const client = await this.connectFn(row, undefined, { probeOnly: true });
-      return { client, ephemeral: true };
+      try {
+        if (row.identity) {
+          requireThat(typeof client.info === 'function', 'host-identity-changed', `daemon client for host ${host_id} cannot verify identity`);
+          const info = await client.info();
+          await this.#verifyDaemonIdentity(row, client, info);
+        }
+        return { client, ephemeral: true };
+      } catch (err) {
+        if (!client.closed) {
+          try { client.close(); } catch (closeErr) { void closeErr; }
+        }
+        throw err;
+      }
     })().finally(() => {
       if (this.probing.get(host_id) === work) this.probing.delete(host_id);
     });

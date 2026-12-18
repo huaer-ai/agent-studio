@@ -322,8 +322,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const empty = data.loaded && data.hosts.length === 0;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),
-      regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note' },
-        `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => `${e.host_id}: ${e.status}`).join(', ')})`) : null,
+      regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
+        h('span', { className: 'as-grow' }, `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => {
+          const label = data.hosts.find(item => item.host_id === e.host_id)?.name || e.host_id;
+          const status = t.profileSync?.status?.[e.status] ?? t.profileSync?.unreported ?? e.status;
+          return `${label}: ${status}`;
+        }).join(', ')})`),
+        h(Button, { label: t.dismiss, small: true, variant: 'ghost', onClick: () => setRegSync(null), testId: 'register-sync-dismiss' })) : null,
       adding ? h(RegisterHost, { t, hosts: data.hosts, workspaces: data.workspaces, profiles: data.profiles, openHere, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))

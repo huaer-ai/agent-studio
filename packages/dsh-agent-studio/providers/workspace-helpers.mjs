@@ -223,10 +223,33 @@ export async function ensureSandboxRunning({ daemons, row, provider, startStoppe
   return daemonClient;
 }
 
+export function coalesceConnect(connecting, id, opts, open) {
+  const startStopped = opts?.startStopped === true;
+  const allowReplacedIdentity = opts?.allowReplacedIdentity === true;
+  const inflight = connecting.get(id);
+  if (inflight) {
+    if ((!startStopped || inflight.startStopped) && (!allowReplacedIdentity || inflight.allowReplacedIdentity)) {
+      return inflight.promise;
+    }
+    const upgraded = {
+      startStopped: inflight.startStopped || startStopped,
+      allowReplacedIdentity: inflight.allowReplacedIdentity || allowReplacedIdentity,
+    };
+    return inflight.promise.catch(() => coalesceConnect(connecting, id, upgraded, open));
+  }
+  const entry = { startStopped, allowReplacedIdentity, promise: null };
+  entry.promise = open({ startStopped, allowReplacedIdentity }).finally(() => {
+    if (connecting.get(id) === entry) connecting.delete(id);
+  });
+  connecting.set(id, entry);
+  return entry.promise;
+}
+
 export function buildRouterEntry({ environment, row, watch, activeDaemon, profiles }) {
   const isSandbox = row.kind === EnvironmentKind.sandbox;
   return {
     key: `${environment.key}#${environment.generation}`,
+    generation: row.generation ?? environment.generation,
     root: isSandbox ? '/workspace' : row.remote_root,
     hostRoot: row.remote_root,
     isolation: environment.isolation ?? (isSandbox ? 'docker-sandbox' : 'none'),

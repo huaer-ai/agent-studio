@@ -8,7 +8,7 @@ import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError
 import { HOST_IDENTITY_CHANGED, clearPendingIdentityWorkspace, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
   AMBIGUOUS_DAEMON_ERRORS, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
-  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, canonicalWorkspaceRoot, ensureSandboxRunning, folderName, groupRowsByHost,
+  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, canonicalWorkspaceRoot, coalesceConnect, ensureSandboxRunning, folderName, groupRowsByHost,
   connectedSandboxError, isDeterministicRemoveConflict, isMatchingReconcileContainer, listHostSandboxes,
   removeSandboxOnDaemon, requireWorkspaceSlot, runAuditedCleanup, validateWorkspaceCreate, viewWorkspace as view,
 } from './workspace-helpers.mjs';
@@ -139,10 +139,7 @@ export class WorkspaceProvider {
     return view(this.anyLiveRow(principal, workspace_id), this.state.get(workspace_id));
   }
 
-  connect(workspace_id, opts = {}) {
-    if (!this.connecting.has(workspace_id)) this.connecting.set(workspace_id, this.openAndBind(workspace_id, opts).finally(() => this.connecting.delete(workspace_id)));
-    return this.connecting.get(workspace_id);
-  }
+  connect(workspace_id, opts = {}) { return coalesceConnect(this.connecting, workspace_id, opts, next => this.openAndBind(workspace_id, next)); }
 
   #markContainerDestroyed(row) {
     // Commit only the inspected generation and container, never a concurrent
