@@ -1,53 +1,31 @@
 // Compliant dsh-llm LlmAdapter bridge (N4) connecting real @deepseek-ai/dsh-llm LlmRuntime & BlockAssembler
 // to Go Host Daemon's 4 external Code Agent backends (claude-code, codex, agy, opencode).
 import { randomUUID } from 'node:crypto';
-import { AgentBackend, StudioError, requireThat } from '../store.mjs';
+import { StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import {
-  buildAbortedFinish, buildAbortUnconfirmedFinish, buildProviderErrorFinish, buildReplayIncompleteFinish,
-  buildTerminalFinishChunk, dispatchParamsMatch, extractLatestUserTurn, formatEventObservation,
-  hasAttachGap, isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
-  normalizeModelMetadata, resolveTurnIdentity,
+  PROVIDER_LABELS, PROVIDER_TO_BACKEND, buildAbortedFinish, buildAbortUnconfirmedFinish,
+  buildProviderErrorFinish, buildReplayIncompleteFinish, buildTerminalFinishChunk,
+  dispatchParamsMatch, extractLatestUserTurn, formatEventObservation, hasAttachGap,
+  isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
+  normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
-import {
-  createInterruptController, createNativeCursorTracker,
-  resolveInitialNativeId, resolveRunOrderSeq,
-} from './dsh-llm-bridge-state.mjs';
+import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq } from './dsh-llm-bridge-state.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
-const PROVIDER_TO_BACKEND = Object.freeze({
-  'studio:claude-code': AgentBackend.claudeCode,
-  'studio:codex': AgentBackend.codex,
-  'studio:agy': AgentBackend.agy,
-  'studio:opencode': AgentBackend.opencode,
-});
-
-const PROVIDER_LABELS = Object.freeze({
-  'studio:claude-code': 'Claude Code (Remote Sandbox)',
-  'studio:codex': 'Codex (Remote Sandbox)',
-  'studio:agy': 'Agy (Remote Sandbox)',
-  'studio:opencode': 'OpenCode (Remote Sandbox)',
-});
-
-/**
- * Full @deepseek-ai/dsh-llm LlmAdapter implementation:
- * - Implements providerInfo, providerRetryPolicy, imageRequestPricing, imageRequestTarget,
- *   listModels, resolveModel, prepareCall, stream;
- * - Emits BlockAssembler-compliant indexed chunks (block-start, text-delta, finish) and renders
- *   remote-executed tool calls/results strictly as paired observational text (never local tool-call requests);
- * - Deduplicates attach replay + live subscribe by monotonic seq;
- * - Persists native_session_id per (dsh session, backend) across turns and respects session model defaults.
- */
+/** Full @deepseek-ai/dsh-llm LlmAdapter bridging Go Host Daemon's 4 external Code Agent backends. */
 export class DshLlmBridgeAdapter {
-  constructor({ coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults = new Map() }) {
+  constructor({ coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults = new Map(),
+    maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
     this.coordinator = coordinator;
     this.principal = principal;
     this.modelsForBackend = modelsForBackend;
     this.resolveSessionEnv = resolveSessionEnv;
     this.sessionDefaults = sessionDefaults;
+    this.gapPolicy = resolveGapReplayPolicy({ maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs });
     this.nativeSessions = new Map();
     this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
     this.runOrderByRunId = new Map();
@@ -230,11 +208,20 @@ export class DshLlmBridgeAdapter {
 
       const queue = [];
       let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
-      let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null;
+      let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null, stalledGapReplays = 0;
       const bufferedEvents = new Map();
       let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
       const observedTools = new Map();
       const clearGapTimer = () => { if (gapReplayTimer !== null) { clearTimeout(gapReplayTimer); gapReplayTimer = null; } };
+      const scheduleGapReplay = () => {
+        if (finished || !replayedDone || tailReplayRunning || gapReplayTimer !== null || bufferedEvents.size === 0) return;
+        const delay = Math.min(this.gapPolicy.maxMs, this.gapPolicy.baseMs * (2 ** stalledGapReplays));
+        gapReplayTimer = setTimeout(() => {
+          gapReplayTimer = null;
+          if (!finished && !tailReplayRunning && bufferedEvents.size > 0) void replayCompletedTail();
+        }, delay);
+        gapReplayTimer.unref?.();
+      };
       const wakeConsumer = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
       const finishStream = chunk => { if (!finished) { finished = true; clearGapTimer(); queue.push(interrupt.decorateFinish(chunk, run.run_id)); wakeConsumer(); } };
       const lockIncompleteAt = (seq, detail) => { if (incompleteAtSeq === null) incompleteAtSeq = seq; gapDetected = true; if (detail && !gapDetail) gapDetail = detail; };
@@ -345,6 +332,7 @@ export class DshLlmBridgeAdapter {
         clearGapTimer();
         tailReplayRunning = true;
         const fromSeq = deliveredSeq;
+        let shouldReschedule = false;
         try {
           const tail = await this.coordinator.controlAgentRun(this.principal, {
             op_id: `attach-completed:${run.run_id}:${fromSeq}`, run_id: run.run_id, command: 'attach', last_seq: fromSeq,
@@ -356,11 +344,24 @@ export class DshLlmBridgeAdapter {
             truncated: tail?.truncated === true, fromSeq, runState: tail?.run?.state, runExitCode: tail?.run?.exit_code,
             runLastSeq: typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0, fallbackState: finalState, fallbackExitCode: finalExitCode,
           });
+          if (!finished && bufferedEvents.size > 0) {
+            if (deliveredSeq > fromSeq) {
+              stalledGapReplays = 0;
+              shouldReschedule = true;
+            } else {
+              stalledGapReplays += 1;
+              if (stalledGapReplays >= this.gapPolicy.maxStalled) {
+                lockIncompleteAt(deliveredSeq, `unclosable event gap after seq ${deliveredSeq} (${stalledGapReplays} stalled replays)`);
+                finishWithIncompleteGap(gapDetail);
+              } else shouldReschedule = true;
+            }
+          }
         } catch (replayErr) {
           console.warn('dsh-llm-bridge completed-race replay attach failed', replayErr);
           finishWithIncompleteGap(replayErr);
         } finally {
           tailReplayRunning = false;
+          if (shouldReschedule) scheduleGapReplay();
         }
       };
 
@@ -369,21 +370,22 @@ export class DshLlmBridgeAdapter {
         if (typeof ev.seq !== 'number') { deliverInOrderEvent(ev); wakeConsumer(); return; }
         if (ev.seq <= deliveredSeq || bufferedEvents.has(ev.seq)) return;
         bufferedEvents.set(ev.seq, ev);
+        const beforeSeq = deliveredSeq;
         drainContiguous();
+        if (deliveredSeq > beforeSeq) stalledGapReplays = 0;
         if (bufferedEvents.size === 0) clearGapTimer();
+        else if (!finished && bufferedEvents.size > this.gapPolicy.maxBuffered) {
+          lockIncompleteAt(deliveredSeq, `buffered out-of-order events exceeded cap (${this.gapPolicy.maxBuffered}) after seq ${deliveredSeq}`);
+          finishWithIncompleteGap(gapDetail);
+          return;
+        }
         if (!finished && !deferGap && !tailReplayRunning && bufferedEvents.size > 0) {
           const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
           if (exitEv) {
             const st = exitEv.data?.state, ec = exitEv.data?.exit_code;
             if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
             else void replayCompletedTail({ finalState: st, finalExitCode: ec });
-          } else if (replayedDone && gapReplayTimer === null) {
-            // #59: Live gap while running (e.g., reconnect after ring buffer eviction): trigger bounded attach replay.
-            gapReplayTimer = setTimeout(() => {
-              gapReplayTimer = null;
-              if (!finished && !tailReplayRunning && bufferedEvents.size > 0) void replayCompletedTail();
-            }, 25);
-          }
+          } else scheduleGapReplay();
         }
         wakeConsumer();
       };

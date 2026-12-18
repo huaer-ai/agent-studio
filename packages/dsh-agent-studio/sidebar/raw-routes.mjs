@@ -9,7 +9,8 @@
 // not matter. It relies on `webServer.exact` (the route table) and on route records being plain objects; both are checked at
 // install, and a route that cannot be wrapped is left alone and logged.
 import {posix} from 'node:path';
-import {WireError,clientPath,clientRelative,describe,fail,readBody,send} from './wire.mjs';
+import {LIMITS} from '../transfer/file-transfer.mjs';
+import {WireError,clientPath,clientRelative,describe,fail,pathUnderAnchors,readBody,send} from './wire.mjs';
 import {acceptWebSocket} from './ws.mjs';
 
 export const WRITE_BODY_MAX=8*1024*1024;
@@ -17,13 +18,13 @@ const WINDOW=512*1024;
 
 const UPLOAD_BODY_MAX=100*1024*1024;
 const UPLOAD_MAX_DEPTH=32;
-const MEDIA_TYPES=Object.freeze({
+const MEDIA_TYPES=Object.freeze(Object.assign(Object.create(null),{
   txt:'text/plain; charset=utf-8',md:'text/markdown; charset=utf-8',json:'application/json; charset=utf-8',js:'text/javascript; charset=utf-8',mjs:'text/javascript; charset=utf-8',
   css:'text/css; charset=utf-8',html:'text/html; charset=utf-8',htm:'text/html; charset=utf-8',csv:'text/csv; charset=utf-8',svg:'image/svg+xml',
   png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',gif:'image/gif',webp:'image/webp',avif:'image/avif',ico:'image/x-icon',bmp:'image/bmp',
   pdf:'application/pdf',zip:'application/zip',gz:'application/gzip',wasm:'application/wasm',
   mp3:'audio/mpeg',wav:'audio/wav',ogg:'audio/ogg',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',woff:'font/woff',woff2:'font/woff2',ttf:'font/ttf',
-});
+}));
 export const mediaTypeOf=path=>MEDIA_TYPES[posix.extname(path).slice(1).toLowerCase()] ?? 'application/octet-stream';
 
 /** One `bytes=a-b` range of a file of `size` bytes, `'unsatisfiable'`, or undefined when the header names no usable range. */
@@ -139,22 +140,30 @@ const POLL_MS=2000;
 const queryOf=req=>new URL(req.url ?? '/','http://dsh.internal').searchParams;
 
 /**
- * `/sidebar/html/<session id>/<segment>/<segment>…` as the Sidebar's own route reads it: percent-decoded segments, the first one
- * the session, the rest an absolute path. Undefined for anything it would refuse, so that its own handler gives the refusal.
+ * Parse `/sidebar/html/<session id>/<segment>…`, extracting `sessionId` BEFORE rejecting empty tail segments
+ * so malformed/UNC-form (`//...`) paths for managed sessions never fall through to native Sidebar (#217).
  */
-export function decodeHtmlPath(pathname) {
+function parseHtmlRoute(pathname) {
   if(!pathname.startsWith('/sidebar/html/')) return undefined;
-  let segments;
-  try {segments=pathname.slice('/sidebar/html/'.length).split('/').map(segment=>decodeURIComponent(segment));} catch {return undefined;}
-  const [sessionId,...tail]=segments;
-  if(sessionId===undefined || sessionId==='' || tail.length===0 || tail.some(segment=>segment==='')) return undefined;
-  return {sessionId,path:`/${tail.join('/')}`};
+  const rawSegments=pathname.slice('/sidebar/html/'.length).split('/');
+  if(rawSegments.length<2) return undefined;
+  const rawTail=rawSegments.slice(1);
+  if(rawSegments[0]==='') return {sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
+  let sessionId;
+  try {sessionId=decodeURIComponent(rawSegments[0]);} catch {return undefined;}
+  if(sessionId==='') return {sessionId:undefined,path:undefined,candidatePath:`/${rawTail.join('/')}`};
+  let tail;
+  try {tail=rawTail.map(segment=>decodeURIComponent(segment));}
+  catch {return {sessionId,path:undefined,candidatePath:`/${rawTail.join('/')}`};}
+  const rawPath=`/${tail.join('/')}`;
+  const hasEmpty=tail.some(segment=>segment==='');
+  return {sessionId,path:hasEmpty?undefined:rawPath,candidatePath:rawPath};
 }
 
-function pathUnderAnchors(anchorsRoot,raw) {
-  if(typeof anchorsRoot!=='string' || anchorsRoot==='' || typeof raw!=='string' || !raw.startsWith('/')) return false;
-  const norm=posix.normalize(raw),prefix=anchorsRoot.endsWith('/')?anchorsRoot:`${anchorsRoot}/`;
-  return norm===anchorsRoot || norm.startsWith(prefix);
+export function decodeHtmlPath(pathname) {
+  const parsed=parseHtmlRoute(pathname);
+  if(!parsed || parsed.sessionId===undefined || parsed.path===undefined) return undefined;
+  return {sessionId:parsed.sessionId,path:parsed.path};
 }
 
 export function installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,log=()=>{}}) {
@@ -165,7 +174,16 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   };
   const queryTouchesAnchor=req=>{
     const params=queryOf(req);
-    return pathUnderAnchors(anchorsRoot,params.get('path')) || pathUnderAnchors(anchorsRoot,params.get('dir'));
+    return pathUnderAnchors(anchorsRoot,params.get('path'))
+      || pathUnderAnchors(anchorsRoot,params.get('dir'))
+      || pathUnderAnchors(anchorsRoot,params.get('cwd'));
+  };
+  const requireTransfer=current=>{
+    const transfer=files(current.anchor);
+    if(current.workspace?.tombstone===true || current.workspace?.state==='removed') {
+      throw new WireError('workspace-removed','The workspace has been removed.',410);
+    }
+    return transfer;
   };
   /** Require the method, then run `work`; whatever fails becomes the Sidebar's error envelope. */
   const guarded=(method,work)=>async(req,res)=>{
@@ -200,6 +218,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   // The editor's save: the document is the body.
   const write=wrap('POST',async(req,res,signal,current)=>{
     editorGuard?.checkWrite(current,current);
+    const transfer=requireTransfer(current);
     const params=queryOf(req);
     const path=clientRelative(current,required(params,'path'));
     const raw=params.get('expectedMtimeMs'),parsed=raw===null?Number.NaN:Number(raw);
@@ -209,14 +228,14 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
     const body=await readBody(req,WRITE_BODY_MAX);
     // Reconcile may have advanced the generation while the request streamed in.
     if(current.workspace.kind==='sandbox') editorGuard?.checkWrite(current,await session(current.sessionId));
-    const result=await files(current.anchor).operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{}),...(expectedVersion?{expectedVersion}:{})},{input:body,signal});
+    const result=await transfer.operate({op:'write',path,maxBytes:WRITE_BODY_MAX,...(Number.isFinite(parsed)?{expectedMtimeMs:parsed}:{}),...(expectedVersion?{expectedVersion}:{})},{input:body,signal});
     editorGuard?.rememberVersion?.(current,path,result.mtimeMs,result.version);
     send(res,200,{ok:true,value:{ok:true,mtimeMs:result.mtimeMs,...(result.version?{version:result.version}:{})}});
   });
 
   // Dropped or chosen files: streamed through WorkspaceTransfers (N2) so caps, timeouts, and suspension gates apply.
   const upload=wrap('POST',async(req,res,signal,current)=>{
-    const params=queryOf(req),transfer=files(current.anchor);
+    const params=queryOf(req),transfer=requireTransfer(current);
     const directory=clientRelative(current,required(params,'dir'));
     const parts=required(params,'relativePath').split('/').filter(part=>part!=='' && part!=='.');
     if(parts.length===0 || parts.includes('..') || parts.length>UPLOAD_MAX_DEPTH) throw new WireError('bad-request','relativePath is not usable');
@@ -275,6 +294,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
 
   /** The host file `rel` (which is `info`), or the bytes `range` asks for, read from the host a window at a time. */
   async function streamFile(res,signal,transfer,rel,info,headers,range) {
+    if(info.size>LIMITS.file) throw new WireError('too-large',`larger than the ${LIMITS.file} byte limit`,413);
     const start=range?.start ?? 0,end=range?.end ?? info.size-1,length=info.size===0?0:end-start+1;
     res.writeHead(range?206:200,{...headers,'content-length':String(length),...(range?{'content-range':`bytes ${start}-${end}/${info.size}`}:{})});
     let offset=start,version;
@@ -283,7 +303,10 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
       const window=await transfer.download({path:rel,offset,length:Math.min(WINDOW,end-offset+1),version},signal);
       version=window.version;
       const bytes=Buffer.from(window.data,'base64');
-      if(bytes.length===0) break;
+      if(bytes.length===0) {
+        if(offset<=end) {res.destroy?.();return;}
+        break;
+      }
       if(!res.write(bytes)) await new Promise(resolve=>{res.once('drain',resolve);res.once('close',resolve);});
       offset+=bytes.length;
     }
@@ -294,10 +317,11 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
 
   // A file's bytes, with ranges, for images, media and downloads.
   const file=wrap('GET',async(req,res,signal,current)=>{
-    const params=queryOf(req),transfer=files(current.anchor);
+    const params=queryOf(req),transfer=requireTransfer(current);
     const rel=clientRelative(current,required(params,'path'));
     const info=await transfer.operate({op:'stat',path:rel},{signal});
     if(!info.isFile) throw new WireError('fs-error','not a file');
+    if(info.size>LIMITS.file) throw new WireError('too-large',`larger than the ${LIMITS.file} byte limit`,413);
     const type=mediaTypeOf(rel);
     const headers={
       'content-type':type,'cache-control':'no-cache','accept-ranges':'bytes',
@@ -314,21 +338,25 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   // The page the HTML viewer shows, and what that page loads next to it (`/sidebar/html/<session>/<absolute path>`): the same bytes
   // under the Sidebar's own headers, which keep a page from a host away from the application's origin.
   const html=async(req,res,signal,{session:current,path})=>{
-    const transfer=files(current.anchor),rel=clientRelative(current,path);
+    const transfer=requireTransfer(current);
+    if(path===undefined) throw new WireError('bad-request','invalid html path');
+    const rel=clientRelative(current,path);
     const info=await transfer.operate({op:'stat',path:rel},{signal});
     if(!info.isFile) throw new WireError('fs-error','not a file');
     await streamFile(res,signal,transfer,rel,info,{'content-type':mediaTypeOf(rel),'cache-control':'no-cache','x-content-type-options':'nosniff','referrer-policy':'no-referrer','content-security-policy':SANDBOX});
   };
   const htmlTarget=async req=>{
-    const target=decodeHtmlPath(new URL(req.url ?? '/','http://dsh.internal').pathname);
-    const current=target===undefined?undefined:await session(target.sessionId);
+    const target=parseHtmlRoute(new URL(req.url ?? '/','http://dsh.internal').pathname);
+    const current=target?.sessionId===undefined?undefined:await session(target.sessionId);
     return current===undefined?{target,session:undefined}:{session:current,path:target.path};
   };
   const wrapHtml=original=>async(req,res)=>{
     if(!admit(req)) return fail(res,403,'forbidden','forbidden');
     const resolved=await htmlTarget(req);
     if(resolved.session===undefined) {
-      if(resolved.target && pathUnderAnchors(anchorsRoot,resolved.target.path)) return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
+      if(resolved.target && pathUnderAnchors(anchorsRoot,resolved.target.candidatePath)) {
+        return fail(res,503,'unavailable','The host workspace is not connected (workspace-not-found). Reconnect it in Hosts.');
+      }
       return original(req,res);
     }
     return guarded('GET',(request,response,signal)=>html(request,response,signal,resolved))(req,res);
@@ -336,16 +364,25 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
 
   // The tree's live refresh: a WebSocket the client opens per session and tells which folders it has expanded.
   const activeWatches=new Set();
-  const startWatch=(current,original,req,socket,head)=>{
-    if(current===undefined) return original(req,socket,head);
-    try {files(current.anchor);} catch(failure) {
+  const startWatch=(current,original,req,socket,head,preError)=>{
+    if(preError) socket.removeListener?.('error',preError);
+    if(socket.destroyed===true || socket.writable===false) {try {socket.destroy?.();} catch(err) {void err;} return;}
+    if(current===undefined) {
+      if(queryTouchesAnchor(req)) {
+        socket.end('HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      return original(req,socket,head);
+    }
+    try {requireTransfer(current);} catch(failure) {
       const {status}=describe(failure);
       socket.end(`HTTP/1.1 ${status} Unavailable\r\nConnection: close\r\n\r\n`);
       socket.destroy();
       return;
     }
     const connection=acceptWebSocket(req,socket,head);
-    if(connection===undefined) return;
+    if(connection===undefined || connection.closed) return;
     let entry;
     const watcher=createPollingWatcher({
       list:relative=>files(current.anchor).list(relative),
@@ -373,12 +410,17 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
   };
   const watch=original=>(req,socket,head)=>{
     if(!admit(req)) {socket.destroy();return;}
+    const onPreError=()=>{try {socket.destroy?.();} catch(err) {void err;}};
+    socket.on?.('error',onPreError);
     const maybe=hostSession(req);
     if(maybe && typeof maybe.then==='function') {
-      maybe.then(current=>startWatch(current,original,req,socket,head),()=>socket.destroy());
+      maybe.then(
+        current=>startWatch(current,original,req,socket,head,onPreError),
+        ()=>{socket.removeListener?.('error',onPreError);try {socket.destroy?.();} catch(err) {void err;}},
+      );
       return;
     }
-    return startWatch(maybe,original,req,socket,head);
+    return startWatch(maybe,original,req,socket,head,onPreError);
   };
 
   const releaseRoutes=interceptRoutes(webServer,new Map([

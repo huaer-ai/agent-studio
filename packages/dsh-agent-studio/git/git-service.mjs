@@ -124,7 +124,7 @@ export class GitService {
   async status(signal,{trusted=false}={}) {
     const where=await this.repository(signal,{trusted});
     if(!where.repository) return {repository:false};
-    const {stdout,truncated}=await this.#git(['status','--porcelain=v2','--branch','-z','--untracked-files=normal','--no-renames','--','.'],{readOnly:true,signal});
+    const {stdout,truncated}=await this.#git(['status','--porcelain=v2','--branch','-z','--untracked-files=normal','--no-renames','--ignore-submodules=dirty','--','.'],{readOnly:true,signal});
     return {repository:true,toplevel:where.toplevel,truncated,...parseStatus(String(stdout),where.prefix)};
   }
 
@@ -135,7 +135,7 @@ export class GitService {
     const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3'];
     const result=untracked
       ?await this.#git(['diff','--no-index',...flags,'--','/dev/null',target],{ok:[0,1],maxBytes:LIMITS.diff,readOnly:true,signal})
-      :await this.#git(['diff',...(staged?['--cached']:[]),...flags,'--',target],{maxBytes:LIMITS.diff,readOnly:true,signal});
+      :await this.#git(['diff',...(staged?['--cached']:[]),'--ignore-submodules=dirty',...flags,'--',target],{maxBytes:LIMITS.diff,readOnly:true,signal});
     return {path:target,staged,text:String(result.stdout),truncated:result.truncated===true};
   }
 
@@ -172,7 +172,7 @@ export class GitService {
       requireThat(current.repository,'not-a-repository');
       const byPath=new Map(current.entries.map(entry=>[entry.path,entry]));
       const untracked=list.filter(path=>byPath.get(path)?.kind==='untracked'),tracked=list.filter(path=>!untracked.includes(path));
-      if(tracked.length) await this.#git(['restore','--worktree','--',...tracked],{signal});
+      if(tracked.length) await this.#git(['restore','--worktree','--no-recurse-submodules','--',...tracked],{signal});
       if(untracked.length) await this.#git(['clean','-f','-q','-d','--',...untracked],{signal});
       return this.status(signal,{trusted:true});
     },{signal});
@@ -205,7 +205,7 @@ export class GitService {
     requireThat(typeof branch==='string' && BRANCH.test(branch),'invalid-git-ref');
     return this.#write(async()=>{
       await this.#git(['check-ref-format','--branch',branch],{signal});
-      await this.#git(['switch','-q',...(create?['-c']:[]),branch],{signal});
+      await this.#git(['switch','-q','--no-recurse-submodules',...(create?['-c']:[]),branch],{signal});
       return this.status(signal,{trusted:true});
     },{signal});
   }
@@ -213,7 +213,7 @@ export class GitService {
   /** Line counts of every changed path, kept apart for the two sides: `{staged, unstaged}`, each `{path: counts}`. */
   async numstat(signal) {
     await this.guard(signal);
-    const flags=['diff','--numstat','-z','--no-renames','--no-ext-diff','--no-textconv','--relative'];
+    const flags=['diff','--numstat','-z','--no-renames','--no-ext-diff','--no-textconv','--ignore-submodules=dirty','--relative'];
     const [unstaged,staged]=await Promise.all([
       this.#git([...flags,'--','.'],{ok:[0,1],readOnly:true,signal}),
       this.#git([...flags,'--cached','--','.'],{ok:[0,1,128],readOnly:true,signal}),
@@ -225,7 +225,7 @@ export class GitService {
   async diffHead({path},signal) {
     const target=literalPath(path);
     await this.guard(signal);
-    const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3'];
+    const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=dirty','-U3'];
     let result=await this.#git(['diff','HEAD',...flags,'--',target],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
     // Before the first commit there is no HEAD: the question is then what the index would commit.
     if(result.exitCode===128) result=await this.#git(['diff','--cached',...flags,'--',target],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
@@ -235,7 +235,7 @@ export class GitService {
   /** The diff of the whole workspace, unstaged or staged; untracked files are not in it (the status lists them). */
   async diffAll({staged=false}={},signal) {
     await this.guard(signal);
-    const result=await this.#git(['diff',...(staged?['--cached']:[]),'--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3','--','.'],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    const result=await this.#git(['diff',...(staged?['--cached']:[]),'--no-color','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=dirty','-U3','--','.'],{ok:[0,1,128],maxBytes:LIMITS.diff,readOnly:true,signal});
     return {diff:result.exitCode===0?String(result.stdout):'',truncated:result.truncated===true};
   }
 

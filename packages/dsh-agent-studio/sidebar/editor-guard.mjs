@@ -2,26 +2,45 @@
 // or content-hashed file version. Resolve the actual session (including cold persisted sessions after restart),
 // never a browser-selected workspace. Persist only an integer generation in SQLite; keep bounded per-session
 // read-time file version fingerprints in memory so even mtime-only Save rejects in-place same-length edits.
-import { WireError } from './wire.mjs';
+import { posix } from 'node:path';
+import { WireError, normalizeAnchorPath, pathUnderAnchors } from './wire.mjs';
 
 const MAX_VERSION_ENTRIES = 2048;
 
-export function resolveSidebarSession({ctx, router, workspaces, sessionPersistence}, principal, sessionId) {
+export function resolveSidebarSession({ctx, router, workspaces, sessionPersistence, anchorsRoot}, principal, sessionId) {
   const live = ctx.sessions.get(sessionId);
-  const liveCwd = live ? (ctx.workingDirectory?.get(live) ?? live.header?.cwd) : undefined;
+  const liveWorkdir = live ? ctx.workingDirectory?.get(live) : undefined;
+  const liveHeader = live?.header?.cwd;
+  const effectiveAnchorsRoot = anchorsRoot ?? workspaces?.anchorsRoot;
   const resolveFromCwd = cwd => {
     const hit = cwd ? router.locate(cwd) : undefined;
-    if (!hit) return undefined;
+    if (!hit) {
+      if (effectiveAnchorsRoot && pathUnderAnchors(effectiveAnchorsRoot, cwd)) {
+        const normRoot = posix.normalize(effectiveAnchorsRoot.replace(/^\/+/, '/')).replace(/\/+$/, '') || '/';
+        const normCwd = normalizeAnchorPath(cwd) ?? posix.normalize(String(cwd).replace(/^\/+/, '/'));
+        const rel = posix.relative(normRoot, normCwd);
+        const firstSeg = rel && !rel.startsWith('..') ? rel.split('/')[0] : '';
+        const anchor = firstSeg ? posix.join(normRoot, firstSeg) : normCwd;
+        return {sessionId, cwd, anchor, workspace: {anchor_path: anchor, host_id: null, state: 'removed', tombstone: true}};
+      }
+      return undefined;
+    }
     const workspace = workspaces.byAnchor(principal, hit.anchor)
       ?? {anchor_path: hit.anchor, host_id: null, state: 'removed'};
     return {sessionId, cwd, anchor: hit.anchor, workspace};
   };
-  if (liveCwd) return resolveFromCwd(liveCwd);
+  if (liveWorkdir || liveHeader) {
+    const primary = liveWorkdir ?? liveHeader;
+    const resolved = resolveFromCwd(primary);
+    if (resolved !== undefined) return resolved;
+    if (liveHeader && liveHeader !== primary) return resolveFromCwd(liveHeader);
+    return undefined;
+  }
   const persistence = typeof sessionPersistence === 'function' ? sessionPersistence() : sessionPersistence;
   if (persistence && typeof persistence.stat === 'function') {
     return Promise.resolve(persistence.stat(sessionId)).then(
       stat => resolveFromCwd(stat?.header?.cwd ?? stat?.cwd),
-      () => undefined,
+      err => { void err; return undefined; },
     );
   }
   return undefined;

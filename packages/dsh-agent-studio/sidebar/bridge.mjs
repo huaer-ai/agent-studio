@@ -17,7 +17,7 @@
 // Paths the client sees are in the namespace of the session's own working directory (the anchor), the same one it
 // sends back; the host's real path never reaches the page through this route.
 import {posix} from 'node:path';
-import {WireError,clientPath,clientRelative,describe,fail,isChannelFailure,readBody,relativeToWorkspace,replayable,send,sendListing} from './wire.mjs';
+import {WireError,clientPath,clientRelative,describe,fail,isChannelFailure,pathUnderAnchors,readBody,relativeToWorkspace,replayable,send,sendListing} from './wire.mjs';
 import {installRawRoutes} from './raw-routes.mjs';
 import {relayWithHostPaths} from './relay.mjs';
 
@@ -79,7 +79,8 @@ function listing(session,requested,relative,result,excluded) {
 
 export function statusEntry(entry,counts={}) {
   const letter=character=>character==='.'?' ':character;
-  const staged=counts.staged?.[entry.path],unstaged=counts.unstaged?.[entry.path];
+  const staged=counts.staged && Object.hasOwn(counts.staged,entry.path)?counts.staged[entry.path]:undefined;
+  const unstaged=counts.unstaged && Object.hasOwn(counts.unstaged,entry.path)?counts.unstaged[entry.path]:undefined;
   return {path:entry.path,xy:entry.kind==='untracked'?'??':`${letter(entry.index)}${letter(entry.worktree)}`,
     ...(staged?{staged}:{}),...(unstaged?{unstaged}:{})};
 }
@@ -88,6 +89,13 @@ const optionalPath=(session,payload)=>payload.path===undefined?undefined:clientR
 const requiredPath=(session,payload)=>{
   if(typeof payload.path!=='string' || payload.path==='') throw new WireError('bad-request','"path" is required');
   return clientRelative(session,payload.path);
+};
+// Git paths reported by `git.status` are workspace-root relative (never relative to a nested session.cwd).
+const workspaceRelative=(session,raw)=>clientRelative({...session,cwd:session.anchor},raw);
+const optionalGitPath=(session,payload)=>payload.path===undefined?undefined:workspaceRelative(session,payload.path);
+const requiredGitPath=(session,payload)=>{
+  if(typeof payload.path!=='string' || payload.path==='') throw new WireError('bad-request','"path" is required');
+  return workspaceRelative(session,payload.path);
 };
 const text=(payload,key)=>{
   if(typeof payload[key]!=='string' || payload[key]==='') throw new WireError('bad-request',`"${key}" is required`);
@@ -170,28 +178,28 @@ export const HANDLERS=Object.freeze({
   },
 
   'git.diff':async({payload,session,git,signal})=>{
-    const path=optionalPath(session,payload),staged=payload.staged===true;
+    const path=optionalGitPath(session,payload),staged=payload.staged===true;
     return {diff:path===undefined?(await git.diffAll({staged},signal)).diff:(await git.diff({path,staged},signal)).text};
   },
-  'git.diff-head':async({payload,session,git,signal})=>({diff:(await git.diffHead({path:requiredPath(session,payload)},signal)).diff}),
+  'git.diff-head':async({payload,session,git,signal})=>({diff:(await git.diffHead({path:requiredGitPath(session,payload)},signal)).diff}),
   'git.commit-diff':async({payload,git,signal})=>({diff:(await git.commitDiff({hash:text(payload,'hash')},signal)).diff}),
   'git.show':async({payload,git,signal})=>({content:(await git.show({rev:text(payload,'rev'),path:text(payload,'path')},signal)).content}),
   // The editor's hover blame: an empty list is the documented answer when there is nothing to say.
   'git.blame':()=>({lines:[]}),
 
   'git.stage':async({payload,session,git,signal})=>{
-    const path=optionalPath(session,payload);
+    const path=optionalGitPath(session,payload);
     if(path===undefined) await git.stageAll(signal);else await git.stage([path],signal);
     return done();
   },
   'git.unstage':async({payload,session,git,signal})=>{
-    const path=optionalPath(session,payload);
+    const path=optionalGitPath(session,payload);
     if(path===undefined) await git.unstageAll(signal);else await git.unstage([path],signal);
     return done();
   },
   'git.commit':async({payload,git,signal})=>{await git.commit({message:text(payload,'message')},signal);return done();},
   'git.discard':async({payload,session,git,signal})=>{
-    const path=requiredPath(session,payload);
+    const path=requiredGitPath(session,payload);
     // The Sidebar restores tracked files only (`git checkout -- path`); an untracked file is not "discarded" here, never deleted.
     const current=await git.status(signal);
     if(current.entries?.some(entry=>entry.path===path && entry.kind==='untracked')) throw Object.assign(new Error(`error: pathspec '${path}' did not match any file(s) known to git`),{code:'git-failed'});
@@ -229,12 +237,7 @@ export const HANDLERS=Object.freeze({
  */
 function touchesAnchorRoot(anchorsRoot,payload) {
   if(typeof anchorsRoot!=='string' || anchorsRoot==='') return false;
-  const prefix=anchorsRoot.endsWith('/')?anchorsRoot:`${anchorsRoot}/`;
-  const hits=raw=>{
-    if(typeof raw!=='string' || !raw.startsWith('/')) return false;
-    const norm=posix.normalize(raw);
-    return norm===anchorsRoot || norm.startsWith(prefix);
-  };
+  const hits=raw=>pathUnderAnchors(anchorsRoot,raw);
   if(hits(payload.path) || hits(payload.dir) || hits(payload.cwd)) return true;
   if(Array.isArray(payload.paths) && payload.paths.some(hits)) return true;
   return false;
@@ -261,7 +264,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       if(RELAYED_METHODS.includes(method)) {
         // I3: enforce fail-closed serving check before relaying changes.ops (never leak central anchor_path on removed/suspended workspace).
         files(current.anchor);
-        if(typeof current.workspace?.remote_root!=='string') return fail(res,410,'workspace-removed','The workspace has been removed.');
+        if(current.workspace?.tombstone===true || current.workspace?.state==='removed' || typeof current.workspace?.remote_root!=='string') return fail(res,410,'workspace-removed','The workspace has been removed.');
         const target=original();
         if(target===undefined) return fail(res,404,'not-found',`unknown sidebar API method "${method}"`);
         return await relayWithHostPaths(target,replayable(req,body),res,current);
@@ -269,6 +272,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
       const handler=handlers[method];
       if(handler===undefined) return fail(res,503,'unavailable',`${method} is not available for host workspaces yet`);
       const transfer=files(current.anchor);
+      if(current.workspace?.tombstone===true || current.workspace?.state==='removed') return fail(res,410,'workspace-removed','The workspace has been removed.');
       if(method==='fs.read' || method==='fs.readPage') editorGuard?.bindRead(current);
       const value=await handler({payload,session:current,files:transfer,git:git(current.anchor),credentials:()=>credentials(current),signal:controller.signal});
       if(method==='fs.read' && typeof payload.path==='string' && value && typeof value==='object') {

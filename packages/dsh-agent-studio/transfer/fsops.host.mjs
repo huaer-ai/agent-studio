@@ -133,13 +133,17 @@ function readLockFile(lockPath) {
   } catch(err) {void err;return null;}
   finally {if(fd!==undefined) {try {closeSync(fd);} catch(err) {void err;}}}
 }
+function writeAllSync(fd,data) {
+  const buf=Buffer.isBuffer(data)?data:Buffer.from(String(data),'utf8');
+  for(let off=0;off<buf.length;) {const n=writeSync(fd,buf,off,buf.length-off);if(n<=0) refuse('fs-error','short write to file');off+=n;}
+}
 function createClaimFile(dir,prefix) {
   const token=randomBytes(16).toString('hex'),start=processStartInfo(process.pid),claimPath=join(dir,`${prefix}.claim-${token}`);
   const payload=JSON.stringify({token,pid:process.pid,startTime:start && !start.missing?start.startTime:null})+'\n';
   let fd;
   try {
     fd=openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o600);
-    writeSync(fd,payload);
+    writeAllSync(fd,payload);
     const ino=fstatSync(fd,{bigint:true}).ino;
     closeSync(fd);fd=undefined;
     return {claimPath,token,ino};
@@ -258,11 +262,16 @@ function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
   }
   const bytes=Buffer.concat([bom?Buffer.from([0xEF,0xBB,0xBF]):Buffer.alloc(0),Buffer.from(text,'utf8')]);
   const directoryReal=dirname(target);
+  if(existing===undefined) {
+    let curDir,liveParent;
+    try {curDir=realpathSync(directoryReal);liveParent=realpathSync(join(rootReal,found.dir));} catch(error) {throw failed(error,'cannot reach the directory');}
+    if(curDir!==found.parentReal || liveParent!==found.parentReal || !inside(curDir)) refuse('outside-workspace','the parent directory changed before writing');
+  } else if(!inside(realpathSync(directoryReal))) refuse('outside-workspace','the file directory resolves outside the workspace');
   const temporary=join(directoryReal,`.${found.name.slice(0,100)}.${randomBytes(6).toString('hex')}.write`);
   let fd;
   try {
     fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
-    writeSync(fd,bytes);
+    writeAllSync(fd,bytes);
     if(prevInfo!==undefined) fchmodSync(fd,prevInfo.mode & 0o7777);
     fsyncSync(fd);closeSync(fd);fd=undefined;
     renameSync(temporary,target);
@@ -280,11 +289,13 @@ function performLockedWrite(found,{existing,target,prevInfo,prevStatBig}) {
 }
 
 function readBytes(real,offset,length) {
-  const fd=openSync(real,'r');
+  const fd=openSync(real,constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
+    if(!fstatSync(fd).isFile()) refuse('not-a-file','that is not a regular file');
     const buffer=Buffer.alloc(length);
-    const count=readSync(fd,buffer,0,length,offset);
-    return buffer.subarray(0,count);
+    let total=0;
+    while(total<length) {const count=readSync(fd,buffer,total,length-total,offset+total);if(count<=0) break;total+=count;}
+    return buffer.subarray(0,total);
   } finally {closeSync(fd);}
 }
 const utf8=bytes=>{try {return new TextDecoder('utf-8',{fatal:true,ignoreBOM:false}).decode(bytes);} catch {return undefined;}};
@@ -306,6 +317,7 @@ const OPERATIONS={
   read() {
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
+    if(!found.info.isFile()) refuse('not-a-file','that is not a regular file');
     const {size,mtimeMs}=found.info,version=versionOf(found.real),head=bytes=>bytes.subarray(0,spec.head).toString('base64');
     if(size>spec.maxEditable) return {kind:'too-large',size,mtimeMs,version,head:head(readBytes(found.real,0,spec.head)),reason:'size'};
     const bytes=readBytes(found.real,0,size);
@@ -322,6 +334,7 @@ const OPERATIONS={
   readPage() {
     const found=file(spec.path);
     if(found.info.isDirectory()) refuse('fs-directory',`"${spec.path}" is a directory`);
+    if(!found.info.isFile()) refuse('not-a-file','that is not a regular file');
     const {size,mtimeMs}=found.info,offset=Math.max(0,Math.floor(Number(spec.offset) || 0));
     if(offset>=size) return {kind:'text',text:'',offset,nextOffset:size,eof:true,size,mtimeMs,encoding:'utf8'};
     let window=readBytes(found.real,offset,Math.min(spec.pageBytes,size-offset));

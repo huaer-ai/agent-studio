@@ -259,15 +259,22 @@ export function backupState({state,out,clock=()=>new Date()}) {
   state=resolve(state);out=resolve(out);
   const database=join(state,DATABASE);
   if(!existsSync(database)) fail('no-state',`no ${DATABASE} in ${state}`);
-  if(existsSync(out) && readdirSync(out).length>0) fail('backup-target-not-empty',`${out} already holds files: choose a new directory`);
+  const existed=existsSync(out);
+  if(existed && readdirSync(out).length>0) fail('backup-target-not-empty',`${out} already holds files: choose a new directory`);
+  const created=[];
+  const cleanup=()=>{
+    if(!existed) {rmSync(out,{recursive:true,force:true});return;}
+    for(const file of created) rmSync(file,{recursive:true,force:true});
+  };
   mkdirSync(out,{recursive:true,mode:0o700});chmodSync(out,0o700);
   const target=join(out,DATABASE);
+  created.push(target,`${target}-wal`,`${target}-shm`,`${target}-journal`);
   const source=open(database);
   let manifest;
   try {
     source.prepare('VACUUM INTO ?').run(target);
   } catch(error) {
-    rmSync(out,{recursive:true,force:true});
+    cleanup();
     fail('backup-failed',`could not snapshot the database: ${error.message}`);
   } finally {source.close();}
   chmodSync(target,0o600);
@@ -275,10 +282,10 @@ export function backupState({state,out,clock=()=>new Date()}) {
   const preCheck=open(target,{readOnly:true});
   let preVersion;
   try { preVersion=preCheck.prepare('PRAGMA user_version').get().user_version; }
-  catch(error) { preCheck.close(); rmSync(out,{recursive:true,force:true}); fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`); }
+  catch(error) { preCheck.close(); cleanup(); fail('backup-corrupt',`the snapshot cannot be read as a database: ${error.message}`); }
   preCheck.close();
   if(Number.isInteger(preVersion) && preVersion>CURRENT_SCHEMA_VERSION) {
-    rmSync(out,{recursive:true,force:true});
+    cleanup();
     fail('newer-database',`this database has schema ${preVersion}; this version understands up to ${CURRENT_SCHEMA_VERSION}`);
   }
   const snapRw=open(target);
@@ -288,7 +295,7 @@ export function backupState({state,out,clock=()=>new Date()}) {
   } catch(error) { migrateErr=error; }
   finally { snapRw.close(); }
   if(migrateErr) {
-    rmSync(out,{recursive:true,force:true});
+    cleanup();
     fail('backup-failed',`could not migrate snapshot fingerprints: ${migrateErr.message}`);
   }
   const snapshot=open(target,{readOnly:true});
@@ -304,6 +311,7 @@ export function backupState({state,out,clock=()=>new Date()}) {
     const srcTokens=join(state,DAEMON_TOKENS);
     if(existsSync(srcTokens)) {
       const dstTokens=join(out,DAEMON_TOKENS);
+      created.push(dstTokens);
       copyFileSync(srcTokens,dstTokens);
       chmodSync(dstTokens,0o600);
       tokenMap=validateDaemonTokensFile(dstTokens);
@@ -314,9 +322,12 @@ export function backupState({state,out,clock=()=>new Date()}) {
       database:DATABASE,sha256:sha256(target),...(daemonTokensSha?{daemon_tokens:DAEMON_TOKENS,daemon_tokens_sha256:daemonTokensSha}:{}),rows:counts(snapshot),
       ...(incompatible.length>0?{incompatible_profiles:incompatible}:{}),
       not_included:['dsh home (sessions, workspaces, credential values)','hosts\' helper installs','readiness and login files']};
-  } catch(error) {rmSync(out,{recursive:true,force:true});throw error;}
+  } catch(error) {cleanup();throw error;}
   finally {snapshot.close();}
-  writeFileSync(join(out,'manifest.json'),`${JSON.stringify(manifest,null,2)}\n`,{mode:0o600});
+  const manifestPath=join(out,'manifest.json');
+  created.push(manifestPath);
+  try {writeFileSync(manifestPath,`${JSON.stringify(manifest,null,2)}\n`,{mode:0o600});}
+  catch(error) {cleanup();throw error;}
   return manifest;
 }
 

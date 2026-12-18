@@ -57,7 +57,7 @@ export async function apply(ctx, config = {}) {
   const anchorsRoot = join(root, 'anchors');
   privateDirectory(anchorsRoot);
   const shims = installShims(root);
-  for (const stale of ['ready.json', 'login.url']) rmSync(join(root, stale), { force: true });
+  for (const stale of ['ready.json', 'ready.json.tmp', 'login.url', 'login.url.tmp']) rmSync(join(root, stale), { force: true });
 
   const store = new Store(root);
   const auditRetentionDays = config.auditRetentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS;
@@ -187,7 +187,7 @@ export async function apply(ctx, config = {}) {
   const markerProbes = routeProjectMarkerProbes(ctx.fs, router, acts, FsError);
   const workingDirectory = routeWorkingDirectory(ctx.workingDirectory, router, acts);
   routeToolCalls(ctx, acts);
-  guardCommandWorkdir(ctx, router);
+  guardCommandWorkdir(ctx, router, { anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot });
   routePresentation(ctx, router);
   workspaceChanges = installWorkspaceChangesBridge({ ctx, router, anchorsRoot });
 
@@ -263,6 +263,13 @@ export async function apply(ctx, config = {}) {
   ctx.logger.info('agent-studio: %d workspace(s) reconnecting', started.workspaces);
 
   const diagnosticSessions = new Map(), diagnosticWatches = new Map();
+  ctx.effect(() => async () => {
+    for (const watch of diagnosticWatches.values()) watch?.controller?.abort();
+    diagnosticWatches.clear();
+    const sessions = [...diagnosticSessions.values()];
+    diagnosticSessions.clear();
+    await Promise.allSettled(sessions.map(session => session?.dispose?.()));
+  }, 'agent-studio: diagnostic sessions and watches');
   git = new WorkspaceGit(router);
   transfers = new WorkspaceTransfers(router);
   ctx.effect(() => () => transfers.dispose(), 'agent-studio: running uploads');
@@ -286,7 +293,7 @@ export async function apply(ctx, config = {}) {
 
   const editorGuard = createSandboxEditorGuard(store);
   const sidebarSession = (principal, sessionId) => resolveSidebarSession({
-    ctx, router, workspaces, sessionPersistence: () => sessionPersistence,
+    ctx, router, workspaces, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot, sessionPersistence: () => sessionPersistence,
   }, principal, sessionId);
   ctx.effect(() => installSidebarBridge({
     webServer: ctx.webServer,
@@ -343,6 +350,7 @@ export async function apply(ctx, config = {}) {
     const installed = installOrchestratorTools(scope, {
       router,
       acts,
+      anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
       store,
       principal: store.principal,
       invoke: async (method, payload, signal) => {
@@ -365,10 +373,13 @@ export async function apply(ctx, config = {}) {
   void ctx.loader.await().then(() => {
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
-    writeFileSync(loginFile, `${studioLoginUrl(ctx, origin)}\n`, { mode: 0o600 });
-    chmodSync(loginFile, 0o600);
+    const loginTemp = join(root, 'login.url.tmp');
+    writeFileSync(loginTemp, `${studioLoginUrl(ctx, origin)}\n`, { mode: 0o600 });
+    chmodSync(loginTemp, 0o600);
+    renameSync(loginTemp, loginFile);
     const readyTemp = join(root, 'ready.json.tmp');
     writeFileSync(readyTemp, JSON.stringify({ pid: process.pid, origin, login_file: loginFile, root, shims }, null, 2), { mode: 0o600 });
+    chmodSync(readyTemp, 0o600);
     renameSync(readyTemp, join(root, 'ready.json'));
   }).catch(error => { ctx.logger.error('agent-studio readiness failed: %s', error); process.exitCode = 1; });
 }

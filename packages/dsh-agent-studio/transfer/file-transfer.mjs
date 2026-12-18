@@ -14,6 +14,7 @@
 import {readFileSync} from 'node:fs';
 import {posix} from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {StringDecoder} from 'node:string_decoder';
 import {StudioError,requireThat} from '../store.mjs';
 import {DaemonUpload,operateViaDaemon,tryDaemonWorkspaceList} from './daemon-fsops.mjs';
 
@@ -55,23 +56,54 @@ export class FileTransfer {
       return res;
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'fs-unavailable','this host has no registered node');
+    signal?.throwIfAborted();
     const handle=this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',OPERATIONS_SOURCE,JSON.stringify({...operation,root:this.root})],cwd:this.root,
       stdio:{stdin:'pipe',stdout:'pipe',stderr:{maxBytes:4096}},graceMs:2000,env:{}});
     const answer=Promise.withResolvers();
-    let buffer='';
-    handle.stdout.on('data',chunk=>{
-      buffer+=chunk.toString('utf8');
+    const decoder=new StringDecoder('utf8');
+    let buffer='',settled=false;
+    const resolveAnswer=value=>{if(!settled){settled=true;answer.resolve(value);}};
+    const rejectAnswer=error=>{if(!settled){settled=true;answer.reject(error);}};
+    const tryParseLine=()=>{
       const newline=buffer.indexOf('\n');
-      if(newline<0) return;
-      try {answer.resolve(JSON.parse(buffer.slice(0,newline)));} catch {answer.reject(new StudioError('fs-failed','the host program answered something unreadable'));}
+      if(newline<0) return false;
+      try {resolveAnswer(JSON.parse(buffer.slice(0,newline)));}
+      catch {rejectAnswer(new StudioError('fs-failed','the host program answered something unreadable'));}
+      return true;
+    };
+    const stdoutEnded=(handle.stdout.readableEnded || handle.stdout.destroyed)?Promise.resolve():new Promise(resolve=>{
+      let closed=false;
+      const done=()=>{
+        if(closed) return;
+        closed=true;
+        buffer+=decoder.end();
+        if(!settled && !tryParseLine() && buffer.trim().length>0) {
+          try {resolveAnswer(JSON.parse(buffer.trim()));}
+          catch {rejectAnswer(new StudioError('fs-failed','the host program answered something unreadable'));}
+        }
+        resolve();
+      };
+      handle.stdout.once('end',done);
+      handle.stdout.once('close',done);
+      handle.stdout.on('error',err=>{void err;done();});
     });
-    handle.stdout.on('error',()=>{});handle.stdin.on('error',()=>{});
+    handle.stdout.on('data',chunk=>{
+      if(settled) return;
+      buffer+=typeof chunk==='string'?chunk:decoder.write(chunk);
+      tryParseLine();
+    });
+    handle.stdin.on('error',err=>{void err;});
     const stderr=()=>handle.collected?.stderr?.readFrom(0).text.trim().slice(0,400) ?? '';
-    handle.done.then(()=>answer.reject(new StudioError('fs-failed',stderr() || 'the host program ended without an answer')),
-      error=>answer.reject(new StudioError(error?.code ?? 'fs-failed',`the host program could not run: ${error?.message ?? error}`)));
-    const timer=setTimeout(()=>{answer.reject(new StudioError('fs-timeout','the host did not answer in time'));handle.terminate();},timeoutMs);
+    handle.done.then(
+      async()=>{
+        await stdoutEnded;
+        rejectAnswer(new StudioError('fs-failed',stderr() || 'the host program ended without an answer'));
+      },
+      error=>rejectAnswer(new StudioError(error?.code ?? 'fs-failed',`the host program could not run: ${error?.message ?? error}`)),
+    );
+    const timer=setTimeout(()=>{rejectAnswer(new StudioError('fs-timeout','the host did not answer in time'));handle.terminate();},timeoutMs);
     timer.unref?.();
-    const cancel=()=>{answer.reject(signal.reason ?? new StudioError('cancelled','the request was cancelled'));handle.terminate();};
+    const cancel=()=>{rejectAnswer(signal.reason ?? new StudioError('cancelled','the request was cancelled'));handle.terminate();};
     signal?.addEventListener('abort',cancel,{once:true});
     try {
       handle.stdin.end(input);
@@ -142,6 +174,7 @@ export class FileTransfer {
     requireThat(Number.isSafeInteger(size) && size>=0,'invalid-size');
     requireThat(size<=this.limits.file,'file-too-large',`larger than the ${this.limits.file} byte limit`);
     if(this.daemon && !(typeof this.node==='string' && this.node.startsWith('/'))) {
+      signal?.throwIfAborted();
       requireThat(!this.daemon.closed,'daemon-disconnected','host daemon disconnected; reconnect the workspace before uploading');
       try {
         const strictRoot=this.fs?.sandboxMode==='workspace-write';
@@ -155,34 +188,37 @@ export class FileTransfer {
       }
     }
     requireThat(typeof this.node==='string' && this.node.startsWith('/'),'upload-unavailable','this host has no registered node');
+    signal?.throwIfAborted();
     const spec={root:this.root,dir,name,size,max:this.limits.file,overwrite:overwrite===true};
     // The request's own signal only covers waiting for the host's answer: the program outlives this call.
     const upload=new Upload({handle:this.subprocess.spawn({argv:[this.node,'--input-type=module','-e',UPLOAD_SOURCE,JSON.stringify(spec)],cwd:this.root,
       stdio:{stdin:'pipe',stdout:'pipe',stderr:{maxBytes:4096}},graceMs:2000,env:{}}),size,limits:this.limits});
     const cancel=()=>upload.abort();
     signal?.addEventListener('abort',cancel,{once:true});
-    try {await upload.ready;}
+    try {
+      await upload.ready;
+      signal?.throwIfAborted();
+    }
     catch(error) {upload.abort();throw error;}
     finally {signal?.removeEventListener('abort',cancel);}
-    signal?.throwIfAborted();
     return upload;
   }
 }
 
 /** One running host program, written to in order and finished once. */
 export class Upload {
-  #handle;#written=0;#closed=false;#failure;#size;#buffer='';#limits;
+  #handle;#written=0;#closed=false;#busy=false;#failure;#size;#buffer='';#limits;
   constructor({handle,size,limits}) {
     this.#handle=handle;this.#size=size;this.#limits=limits;
     const ready=Promise.withResolvers(),finished=Promise.withResolvers();
     this.ready=ready.promise;this.finished=finished.promise;
-    for(const promise of [this.ready,this.finished]) promise.catch(()=>{});
+    for(const promise of [this.ready,this.finished]) promise.catch(err=>{void err;});
     const failWith=error=>{
       this.#failure??=error;this.#closed=true;
       ready.reject(this.#failure);finished.reject(this.#failure);
     };
-    handle.stdout.on('data',chunk=>{
-      this.#buffer+=chunk.toString('utf8');
+    const decoder=new StringDecoder('utf8');
+    const consume=()=>{
       for(let newline=this.#buffer.indexOf('\n');newline>=0;newline=this.#buffer.indexOf('\n')) {
         const line=this.#buffer.slice(0,newline);this.#buffer=this.#buffer.slice(newline+1);
         let event;
@@ -191,10 +227,32 @@ export class Upload {
         else if(event.event==='done') finished.resolve({size:event.size});
         else if(event.event==='error') failWith(new StudioError(String(event.code ?? 'upload-failed'),String(event.message ?? 'the upload failed')));
       }
+    };
+    const stdoutEnded=(handle.stdout.readableEnded || handle.stdout.destroyed)?Promise.resolve():new Promise(resolve=>{
+      let closed=false;
+      const done=()=>{
+        if(closed) return;
+        closed=true;
+        this.#buffer+=decoder.end();
+        consume();
+        resolve();
+      };
+      handle.stdout.once('end',done);
+      handle.stdout.once('close',done);
+      handle.stdout.on('error',err=>{void err;done();});
     });
-    handle.stdout.on('error',()=>{});handle.stdin.on('error',()=>{});
-    handle.done.then(()=>failWith(new StudioError('upload-failed',this.#stderr() || 'the host program ended without finishing the upload')),
-      error=>failWith(new StudioError(error?.code ?? 'upload-failed',`the host program could not run: ${error?.message ?? error}`)));
+    handle.stdout.on('data',chunk=>{
+      this.#buffer+=typeof chunk==='string'?chunk:decoder.write(chunk);
+      consume();
+    });
+    handle.stdin.on('error',err=>{void err;});
+    handle.done.then(
+      async()=>{
+        await stdoutEnded;
+        failWith(new StudioError('upload-failed',this.#stderr() || 'the host program ended without finishing the upload'));
+      },
+      error=>failWith(new StudioError(error?.code ?? 'upload-failed',`the host program could not run: ${error?.message ?? error}`)),
+    );
   }
   #stderr() {return this.#handle.collected?.stderr?.readFrom(0).text.trim().slice(0,400) ?? '';}
   get written() {return this.#written;}
@@ -204,24 +262,32 @@ export class Upload {
   async write(offset,bytes) {
     if(this.#failure) throw this.#failure;
     requireThat(!this.#closed,'upload-closed');
+    requireThat(!this.#busy,'upload-busy','another upload operation is already in progress');
     requireThat(offset===this.#written,'upload-out-of-order',`expected offset ${this.#written}`);
     requireThat(bytes.length>=1 && bytes.length<=this.#limits.chunk,'invalid-chunk');
     requireThat(this.#written+bytes.length<=this.#size,'size-mismatch','more data than was announced');
+    this.#busy=true;
     try {
-      await new Promise((resolve,reject)=>this.#handle.stdin.write(bytes,error=>error?reject(error):resolve()));
-    } catch(error) {
-      // The host program ended first and said why; that reason is the useful one.
-      await new Promise(resolve=>setTimeout(resolve,20));
-      throw this.#failure ?? new StudioError('upload-failed',`the connection to the host failed: ${error?.message ?? error}`);
-    }
-    this.#written+=bytes.length;
+      try {
+        await new Promise((resolve,reject)=>this.#handle.stdin.write(bytes,error=>error?reject(error):resolve()));
+      } catch(error) {
+        // The host program ended first and said why; that reason is the useful one.
+        await new Promise(resolve=>setTimeout(resolve,20));
+        throw this.#failure ?? new StudioError('upload-failed',`the connection to the host failed: ${error?.message ?? error}`);
+      }
+      if(this.#closed) throw this.#failure ?? new StudioError('upload-closed');
+      this.#written+=bytes.length;
+    } finally {this.#busy=false;}
   }
 
   /** All data sent: let the host program publish the file and report. Whatever goes wrong, the program is stopped. */
   async finish() {
     let timer;
+    requireThat(!this.#busy,'upload-busy','another upload operation is already in progress');
+    this.#busy=true;
     try {
       if(this.#failure) throw this.#failure;
+      requireThat(!this.#closed,'upload-closed');
       requireThat(this.#written===this.#size,'size-mismatch',`${this.#written} of ${this.#size} bytes were sent`);
       this.#handle.stdin.end();
       timer=setTimeout(()=>{this.#failure??=new StudioError('upload-timeout','the host did not finish the upload in time');this.#handle.terminate();},this.#limits.finishMs);
@@ -232,7 +298,7 @@ export class Upload {
     } catch(error) {
       this.abort();
       throw error;
-    } finally {clearTimeout(timer);}
+    } finally {clearTimeout(timer);this.#busy=false;}
   }
 
   /** Stop and clean up: the host program removes its temporary file. */
@@ -245,8 +311,9 @@ export class Upload {
 
 /** Upload sessions across workspaces: each belongs to one principal and one workspace, and expires when idle. */
 export class WorkspaceTransfers {
+  #epoch=0;
   constructor(router,{limits=LIMITS,timers={set:setTimeout,clear:clearTimeout}}={}) {
-    this.router=router;this.limits=limits;this.timers=timers;this.uploads=new Map();this.transfers=new Map();
+    this.router=router;this.limits=limits;this.timers=timers;this.uploads=new Map();this.pending=new Set();this.transfers=new Map();
   }
   /** The transfer for a workspace anchor; throws (fail closed) while the workspace is not serving. */
   for(anchor) {
@@ -258,14 +325,34 @@ export class WorkspaceTransfers {
     return transfer;
   }
   async begin(principal,workspace,anchor,request,signal) {
-    requireThat(this.uploads.size<this.limits.uploads,'too-many-uploads');
+    requireThat(this.uploads.size+this.pending.size<this.limits.uploads,'too-many-uploads');
     const serving=this.router.serving(anchor);
-    const upload=await this.for(anchor).openUpload(request,signal);
-    const id=randomUUID();
-    const entry={principal,workspace,anchor,generation:serving.generation,upload,timer:undefined};
-    this.uploads.set(id,entry);
-    this.#arm(id,entry);
-    return {upload_id:id,chunk_bytes:this.limits.chunk};
+    const transfer=this.for(anchor);
+    const controller=new AbortController();
+    const slot={anchor,workspace,epoch:this.#epoch,invalidated:false,controller};
+    this.pending.add(slot);
+    const combined=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
+    let upload;
+    try {
+      upload=await transfer.openUpload(request,combined);
+      if(slot.invalidated || slot.epoch!==this.#epoch) {
+        upload.abort();
+        throw new StudioError('workspace-unavailable','workspace invalidated while starting upload');
+      }
+      const current=this.router.serving(anchor);
+      if(serving.generation!==undefined && current.generation!==serving.generation) {
+        upload.abort();
+        throw new StudioError('environment-generation-changed','workspace generation changed during upload');
+      }
+      const id=randomUUID();
+      const entry={principal,workspace,anchor,generation:serving.generation,upload,timer:undefined,busy:false};
+      this.uploads.set(id,entry);
+      this.#arm(id,entry);
+      return {upload_id:id,chunk_bytes:this.limits.chunk};
+    } catch(error) {
+      if(upload && !upload.closed) upload.abort();
+      throw error;
+    } finally {this.pending.delete(slot);}
   }
   #assertUploadLive(id,entry) {
     try {
@@ -297,17 +384,23 @@ export class WorkspaceTransfers {
   }
   async chunk(principal,id,{offset,data}) {
     const entry=this.#owned(principal,id);
+    requireThat(!entry.busy,'upload-busy','another upload operation is already in progress');
     this.#assertUploadLive(id,entry);
     requireThat(typeof data==='string' && data.length<=Math.ceil(this.limits.chunk/3)*4+4 && BASE64.test(data),'invalid-chunk');
     this.#arm(id,entry);
+    entry.busy=true;
     try {await entry.upload.write(offset,Buffer.from(data,'base64'));}
     catch(error) {this.#drop(id,true);throw error;}
+    finally {entry.busy=false;}
+    if(this.uploads.get(id)!==entry) throw new StudioError('upload-closed','upload was aborted during chunk');
     return {written:entry.upload.written};
   }
   async commit(principal,id) {
     const entry=this.#owned(principal,id);
+    requireThat(!entry.busy,'upload-busy','another upload operation is already in progress');
     this.#assertUploadLive(id,entry);
     this.timers.clear(entry.timer);
+    entry.busy=true;
     try {
       const done=await entry.upload.finish();
       this.#drop(id,false);
@@ -316,7 +409,7 @@ export class WorkspaceTransfers {
     } catch(error) {
       this.#drop(id,true);
       throw error;
-    }
+    } finally {entry.busy=false;}
   }
   abort(principal,id) {
     const entry=this.uploads.get(id);
@@ -328,9 +421,23 @@ export class WorkspaceTransfers {
   /** A workspace went away or was replaced: only its uploads are aborted (#55). */
   forget(anchor,workspace) {
     this.transfers.delete(anchor);
-    for(const [id,entry] of this.uploads) {
+    for(const slot of this.pending) {
+      if(slot.anchor===anchor || (workspace!==undefined && slot.workspace===workspace)) {
+        slot.invalidated=true;
+        slot.controller.abort(new StudioError('workspace-unavailable','workspace invalidated during upload'));
+      }
+    }
+    for(const [id,entry] of [...this.uploads]) {
       if(entry.anchor===anchor || (workspace!==undefined && entry.workspace===workspace)) this.#drop(id,true);
     }
   }
-  dispose() {for(const id of [...this.uploads.keys()]) this.#drop(id,true);this.transfers.clear();}
+  dispose() {
+    this.#epoch++;
+    for(const slot of this.pending) {
+      slot.invalidated=true;
+      slot.controller.abort(new StudioError('workspace-unavailable','transfers disposed'));
+    }
+    for(const id of [...this.uploads.keys()]) this.#drop(id,true);
+    this.transfers.clear();
+  }
 }

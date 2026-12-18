@@ -143,6 +143,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       const info = (await daemon.fsStat(target, { ...rootOpt, signal }))?.info;
       requireThat(info != null, 'not-found');
       if (info.type === 'directory') throw new StudioError('fs-directory', `"${rel}" is a directory`);
+      requireThat(info.type === 'file', 'not-a-file', 'expected a regular file');
       const size = info.size ?? 0, mtimeMs = info.mtimeMs ?? 0;
       const offset = Math.max(0, Math.floor(Number(operation.offset) || 0));
       if (offset >= size) return { kind: 'text', text: '', offset, nextOffset: size, eof: true, size, mtimeMs, encoding: 'utf8' };
@@ -261,7 +262,7 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
  * Streaming atomic upload session backed directly by Go Host Daemon `fs.upload*` RPCs (zero Node on host).
  */
 export class DaemonUpload {
-  #daemon; #id; #size; #written = 0; #closed = false; #aborted = false; #committed = false; #limits;
+  #daemon; #id; #size; #written = 0; #closed = false; #busy = false; #aborted = false; #committed = false; #limits;
   constructor({ daemon, id, size, limits }) {
     this.#daemon = daemon;
     this.#id = id;
@@ -280,33 +281,43 @@ export class DaemonUpload {
 
   async write(offset, bytes) {
     requireThat(!this.#closed, 'upload-closed');
+    requireThat(!this.#busy, 'upload-busy', 'another upload operation is already in progress');
     requireThat(offset === this.#written, 'upload-out-of-order', `expected offset ${this.#written}`);
     requireThat(bytes.length >= 1 && bytes.length <= this.#limits.chunk, 'invalid-chunk');
     requireThat(this.#written + bytes.length <= this.#size, 'size-mismatch', 'more data than was announced');
+    this.#busy = true;
     try {
       const res = await this.#daemon.fsUploadChunk({
         upload_id: this.#id,
         offset,
         data_b64: Buffer.from(bytes).toString('base64'),
       });
+      if (this.#closed) throw new StudioError('upload-closed', 'upload was closed while writing');
       this.#written = res.written ?? (this.#written + bytes.length);
     } catch (err) {
       await this.#sendAbortOnce();
       throw mapDaemonFsError(err, 'upload-failed');
+    } finally {
+      this.#busy = false;
     }
   }
 
   async finish() {
     requireThat(!this.#closed, 'upload-closed');
+    requireThat(!this.#busy, 'upload-busy', 'another upload operation is already in progress');
     requireThat(this.#written === this.#size, 'size-mismatch', `${this.#written} of ${this.#size} bytes were sent`);
+    this.#busy = true;
     try {
       const res = await this.#daemon.fsUploadCommit(this.#id);
+      if (this.#aborted) throw new StudioError('upload-closed', 'upload was aborted while committing');
       this.#committed = true;
       this.#closed = true;
       return { size: res.size };
     } catch (err) {
       await this.#sendAbortOnce();
       throw mapDaemonFsError(err, 'upload-failed');
+    } finally {
+      this.#busy = false;
     }
   }
 

@@ -184,10 +184,11 @@ export function createServer({call,allowWrite=false,allowDestructive=false,allow
       case 'tools/call': {
         if(!initialized) return failure(id,-32002,'initialize first');
         if(params===null || typeof params!=='object' || typeof params.name!=='string') return failure(id,-32602,'a tool name is required');
+        if(inflight.has(id)) return failure(id,-32600,`duplicate active request id: ${String(id).slice(0,60)}`);
         const controller=new AbortController();
         inflight.set(id,controller);
         try {return reply(id,await callTool(params,controller.signal));}
-        finally {inflight.delete(id);}
+        finally {if(inflight.get(id)===controller) inflight.delete(id);}
       }
       default: return failure(id,-32601,`method not found: ${method.slice(0,60)}`);
     }
