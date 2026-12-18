@@ -141,14 +141,15 @@ export class HostProvider {
       const facts = await this.verify(alias, { node, installRoot, npm, source, executables });
       const arch = detectArch(facts.platform);
       this.store.transaction(() => {
-        this.store.db.prepare(`UPDATE hosts SET state=?,identity=?,hostname=?,platform=?,arch=?,helper_version=?,helper_path=?,helper_sha256=?,
-          node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=?`)
-          .run(HostState.ready, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(facts.tools), now(), host_id);
+        const upd = this.store.db.prepare(`UPDATE hosts SET state=?,identity=?,hostname=?,platform=?,arch=?,helper_version=?,helper_path=?,helper_sha256=?,
+          node_path=?,node_version=?,tools_json=?,error_code=NULL,updated_at=? WHERE host_id=? AND state=?`)
+          .run(HostState.ready, facts.identity, facts.hostname, facts.platform, arch, facts.version, facts.helper, facts.sha256, facts.node, facts.nodeVersion, JSON.stringify(facts.tools), now(), host_id, HostState.registering);
+        requireThat(upd.changes === 1, 'host-not-found');
         this.store.audit(principal, 'host.register', host_id, HostState.ready, { helper_version: facts.version, identity: facts.identity, arch });
       });
     } catch (error) {
-      this.store.db.prepare('UPDATE hosts SET state=?,error_code=?,updated_at=? WHERE host_id=?').run(HostState.failed, error.code ?? 'host-register-failed', now(), host_id);
-      this.store.audit(principal, 'host.register', host_id, HostState.failed, { code: error.code ?? 'host-register-failed' });
+      const upd = this.store.db.prepare('UPDATE hosts SET state=?,error_code=?,updated_at=? WHERE host_id=? AND state=?').run(HostState.failed, error.code ?? 'host-register-failed', now(), host_id, HostState.registering);
+      if (upd.changes === 1) this.store.audit(principal, 'host.register', host_id, HostState.failed, { code: error.code ?? 'host-register-failed' });
       throw error;
     }
     return this.get(principal, host_id);

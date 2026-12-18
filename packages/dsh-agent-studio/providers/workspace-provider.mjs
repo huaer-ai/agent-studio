@@ -20,8 +20,7 @@ export class WorkspaceProvider {
     Object.assign(this, { store, hosts, router, registry, anchorsRoot, dshHome, privateRoots, retry, watch, profiles, daemons, inUse, getCoordinator, onSuspend, timers });
     this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
-    this.reconcileChain = Promise.resolve();
-    this.disposed = false;
+    this.reconcileChain = Promise.resolve(); this.disposed = false;
     this.unsubscribe = hosts.onEvent(event => this.onHostEvent(event));
   }
 
@@ -172,6 +171,7 @@ export class WorkspaceProvider {
       environment = await this.hosts.openEnvironment(row.principal_id, {
         host_id: row.host_id, root: row.remote_root, key: `ws:${workspace_id}`, container_id: row.container_id ?? undefined,
       });
+      const tracked = this.hosts.environments?.get(`ws:${workspace_id}`) === environment;
       await this.profiles?.refresh(row.host_id);
       const target = await environment.fs.resolve('.', { cwd: row.kind === EnvironmentKind.sandbox ? '/workspace' : row.remote_root });
       const info = await environment.fs.stat(target);
@@ -181,23 +181,24 @@ export class WorkspaceProvider {
       if (this.disposed || !curRow || curRow.state === EnvironmentState.removed || curRow.error_code === REMOVE_PENDING_CODE) throw new StudioError('workspace-not-found');
       if (hostNow?.error_code === HOST_IDENTITY_CHANGED || curRow.generation !== row.generation) throw new StudioError(HOST_IDENTITY_CHANGED, 'workspace generation or host identity changed while connecting');
       if (hostNow && hostNow.state !== HostState.ready) throw new StudioError('host-not-ready');
+      const ensureLive = () => { if (this.disposed || (tracked && this.hosts.environments.get(`ws:${workspace_id}`) !== environment)) throw new StudioError('channel-disconnected', 'environment closed while connecting'); };
+      ensureLive();
       const activeDaemon = environment.daemon ?? daemonClient ?? this.daemons?.getClient(row.host_id);
       this.router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment, row, watch: this.watch, activeDaemon, profiles: this.profiles }));
       environment.search?.warm();
       // I11: if a Go Host Daemon client is bound to this environment, hook & reattach surviving runs with last_seq.
       if (activeDaemon) await (this.getCoordinator?.()?.reconcileEnvironment?.(workspace_id, activeDaemon) ?? activeDaemon.attachActiveRuns(workspace_id));
+      ensureLive();
       clearPendingIdentityWorkspace(this.store.db, row.host_id, workspace_id);
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
       environment.lost.then(error => this.onLost(workspace_id, environment, error));
       return environment;
     } catch (error) {
-      if (environment) {
-        try { await environment.close(); } catch (closeError) {
-          this.store.audit(row.principal_id, 'workspace.close_cleanup', workspace_id, 'error', { message: closeError?.message ?? String(closeError) });
-        }
-      }
-      this.#suspend(workspace_id, row.anchor_path, error.code ?? 'environment-unavailable');
+      if (environment) { try { await environment.close(); } catch (closeError) { this.store.audit(row.principal_id, 'workspace.close_cleanup', workspace_id, 'error', { message: closeError?.message ?? String(closeError) }); } }
+      const replaced = this.hosts.environments?.has(`ws:${workspace_id}`) && this.hosts.environments.get(`ws:${workspace_id}`) !== environment;
+      const cur = this.store.db.prepare('SELECT state,error_code FROM workspaces WHERE workspace_id=?').get(workspace_id);
+      if (!replaced && cur && cur.state !== EnvironmentState.removed && cur.error_code !== REMOVE_PENDING_CODE) this.#suspend(workspace_id, row.anchor_path, error.code ?? 'environment-unavailable');
       throw error;
     }
   }
@@ -241,6 +242,8 @@ export class WorkspaceProvider {
   async reconnect(principal, workspace_id) {
     const row = this.row(principal, workspace_id);
     requireThat(row.state === EnvironmentState.ready, 'workspace-not-ready');
+    const inflight = this.connecting.get(workspace_id)?.promise;
+    if (inflight) await Promise.allSettled([inflight]);
     await this.close(workspace_id, { preserveProcesses: true });
     await this.connect(workspace_id, { startStopped: true, allowReplacedIdentity: true });
     this.store.audit(principal, 'workspace.reconnect', workspace_id, ChannelState.connected, {});
@@ -260,6 +263,8 @@ export class WorkspaceProvider {
         const rebind = () => this.router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment: env, row, watch: this.watch, activeDaemon: env.daemon, profiles: this.profiles }));
         return row.kind === EnvironmentKind.sandbox ? this.#recheckSandbox(row, rebind) : rebind();
       }
+      const inflight = this.connecting.get(row.workspace_id)?.promise;
+      if (inflight) await Promise.allSettled([inflight]);
       await this.close(row.workspace_id, { preserveProcesses: true });
       await this.connect(row.workspace_id).catch(() => this.schedule(row.workspace_id));
     }));
@@ -346,7 +351,7 @@ export class WorkspaceProvider {
           continue;
         }
         if (cur?.state === ChannelState.suspended && (cur.code === 'container-destroyed-externally' || cur.code === HOST_IDENTITY_CHANGED)) continue;
-        if (this.connecting.has(id)) { settled.push(this.connecting.get(id)); continue; }
+        if (this.connecting.has(id)) { settled.push(this.connecting.get(id).promise); continue; }
         this.#suspend(id, row.anchor_path, 'environment-connecting');
         settled.push(this.hosts.environments?.has(openKey) ? this.close(id, { preserveProcesses: true }).then(() => this.connect(id)).catch(() => this.schedule(id)) : this.connect(id).catch(() => this.schedule(id)));
       }
@@ -468,6 +473,6 @@ export class WorkspaceProvider {
     this.disposed = true;
     this.unsubscribe();
     for (const timer of this.pending) this.timers.clear(timer);
-    await Promise.allSettled([...this.connecting.values()]);
+    await Promise.allSettled([...this.connecting.values()].map(e => e?.promise ?? e));
   }
 }

@@ -324,6 +324,7 @@ export function installBootstrapRoutes({ webServer, bootstrap }) {
           if (req.method === 'HEAD') { res.end(); return; }
           const stream = createReadStream(fullPath);
           stream.on('error', err => { if (!res.headersSent) respondError(res, err); else res.destroy(err); });
+          res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
           stream.pipe(res);
         } catch (err) { respondError(res, err); }
       },

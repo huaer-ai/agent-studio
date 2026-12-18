@@ -3,6 +3,7 @@
 // global skills, mcp_servers, plugins, secrets refs, controlled env, git, and sandbox_spec.
 import { createHash } from 'node:crypto';
 import { StudioError, fields, requireThat } from '../store.mjs';
+import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './host-guard.mjs';
 
 export const BACKENDS = Object.freeze(['dsh', 'claude', 'claude-code', 'codex', 'agy', 'opencode']);
 export const DOCUMENT_FORMAT = 'agent-studio-profiles/1';
@@ -16,7 +17,6 @@ const PLAIN_VALUE = /^[^\u0000-\u0008\u000a-\u001f\u007f]*$/;
 const SECRET_NAME = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|AUTH|CREDENTIALS?|PRIVATE_?KEY|ACCESS_?KEY)(?:_|$)/i;
 const SECRET_HEADER = /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:^|[_-])(?:token|secret|password|passwd|passphrase|api[-_]?key|auth|credentials?|private[-_]?key|access[-_]?key)(?:$|[_-])/i;
 const SECRET_VALUE = /^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
-const PRIVATE_HOST_LITERAL = /^(?:localhost|.*\.localhost|127\.\d+\.\d+\.\d+|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|0\.\d+\.\d+\.\d+|\[?::1\]?|\[?fe80:.*|\[?fc[0-9a-f]{2}:.*|\[?fd[0-9a-f]{2}:.*|\[?::ffff:.*|0\.0\.0\.0)$/i;
 const OWN_CONFIGURATION = /^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
 const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
 export const PROVIDER_ROUTE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -382,6 +382,12 @@ function normalizePlugins(plugins) {
           resolvedRepo = parsed.repo;
         }
         checkPlainString(resolvedRepo, `plugins[${idx}].repo`, 512);
+        const effectiveHost = resolvedHost || (item.source_kind === 'github' ? 'github.com' : 'gitlab.com');
+        if (item.source_kind === 'github') {
+          requireThat(!isPrivateOrLoopbackPluginHost(effectiveHost), 'invalid-profile', `plugins[${idx}] host "${effectiveHost}" must not target loopback or private IP literals`);
+        } else {
+          requireThat(!isLoopbackOrMetadataPluginHost(effectiveHost), 'invalid-profile', `plugins[${idx}] host "${effectiveHost}" must not target loopback or metadata IP literals`);
+        }
         if (resolvedHost) out.host = resolvedHost;
         out.repo = resolvedRepo;
       } else if (item.source_kind === 'git') {
@@ -389,8 +395,7 @@ function normalizePlugins(plugins) {
         const trimmed = item.source.trim();
         requireThat(!trimmed.startsWith('-'), 'invalid-profile', `plugins[${idx}].source must not start with "-"`);
         const parsed = parseGitHubOrGitLabSourceURL(trimmed, `plugins[${idx}].source`, 'git');
-        const hostOnly = parsed.host.replace(/:\d+$/, '');
-        requireThat(!PRIVATE_HOST_LITERAL.test(hostOnly), 'invalid-profile', `plugins[${idx}].source host "${parsed.host}" must not target loopback or private IP literals`);
+        requireThat(!isPrivateOrLoopbackPluginHost(parsed.host), 'invalid-profile', `plugins[${idx}].source host "${parsed.host}" must not target loopback or private IP literals`);
         out.source = `https://${parsed.host}/${parsed.repo}.git`;
       }
     }

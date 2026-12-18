@@ -70,7 +70,7 @@ function begin() {
     fd=openSync(temporary,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666);
     if(existing!==undefined) fchmodSync(fd,existing.mode & 0o7777);
   } catch(error) {temporary=undefined;return fail(codeOf(error),`cannot create the temporary file (${error.code})`);}
-  spec.destination=destination;spec.parentReal=parentReal;spec.replace=existing!==undefined;
+  spec.destination=destination;spec.rootReal=rootReal;spec.parentReal=parentReal;spec.replace=existing!==undefined;
   process.stdout.write('{"event":"ready"}\n');
   process.stdin.on('data',receive);
   process.stdin.on('end',complete);
@@ -98,9 +98,11 @@ function complete() {
     if(size!==spec.size) return fail('size-mismatch','the file on the host has an unexpected size');
     // Not atomic with the publishing below (node has no openat), but it closes the realistic window: whatever was
     // swapped in while the data was being sent is found here.
-    if(realpathSync(dirname(spec.destination))!==spec.parentReal) return fail('outside-workspace','the destination directory changed while the file was being sent');
-    if(spec.replace) {
-      // Atomic replacement; the destination was a regular file when checked, and rename never follows a link.
+    if(realpathSync(dirname(spec.destination))!==spec.parentReal || realpathSync(join(spec.rootReal,spec.dir))!==spec.parentReal) return fail('outside-workspace','the destination directory changed while the file was being sent');
+    if(spec.replace || spec.overwrite) {
+      let cur;
+      try {cur=lstatSync(spec.destination);} catch(error) {if(error.code!=='ENOENT') throw error;}
+      if(cur!==undefined && !cur.isFile()) return fail('not-a-file','the destination exists and is not a regular file');
       renameSync(temporary,spec.destination);temporary=undefined;
     } else {
       try {
