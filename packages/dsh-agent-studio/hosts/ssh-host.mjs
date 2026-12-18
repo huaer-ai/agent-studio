@@ -49,7 +49,7 @@ export function sshFailureCode(line) {
   return 'ssh-connect-failed';
 }
 const quote=value=>`'${value}'`;
-function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.test(value) && !value.includes('/../'),code);return value;}
+function safePath(value,code) {requireThat(typeof value==='string' && SAFE_PATH.test(value) && !/(?:^|\/)\.\.(?:\/|$)/.test(value),code);return value;}
 
 /** Run a POSIX sh script on the host over the deployment's OpenSSH alias (script on stdin, no quoting round trip). */
 export function sshScript(alias,script,{timeoutMs=120000,ssh='ssh'}={}) {
@@ -188,21 +188,30 @@ mv "$tmp" "$root"`;
   return new Promise((resolve,reject)=>{
     const pack=spawn('tar',['-czf','-','-C',dirname(modules),'node_modules'],{stdio:['ignore','pipe','pipe']});
     const child=spawn(ssh,['-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ForwardAgent=no',alias,remote],{stdio:['pipe','ignore','pipe']});
-    let stderr='',settled=false;
-    const timer=setTimeout(()=>{child.kill('SIGKILL');pack.kill('SIGKILL');finish(new StudioError('ssh-timeout','helper upload timed out'));},timeoutMs);
+    let stderr='',packStderr='',pipeAborted=false,settled=false;
+    const timer=setTimeout(()=>{pipeAborted=true;child.kill('SIGKILL');pack.kill('SIGKILL');finish(new StudioError('ssh-timeout','helper upload timed out'));},timeoutMs);
     const finish=error=>{if(settled) return;settled=true;clearTimeout(timer);error?reject(error):resolve();};
     const onPipeError=error=>{
+      pipeAborted=true;
       pack.kill('SIGTERM');
       if(error?.code!=='EPIPE') stderr=`${stderr}\n${error?.message ?? error}`.slice(-4096);
     };
     child.stderr.on('data',chunk=>{stderr=(stderr+chunk).slice(-4096);});
+    pack.stderr.on('data',chunk=>{packStderr=(packStderr+chunk).slice(-4096);});
     child.stdin.on('error',onPipeError);
     pack.stdout.on('error',onPipeError);
     pack.stdout.pipe(child.stdin);
-    pack.on('error',error=>finish(new StudioError('helper-pack-failed',error.message)));
-    child.on('error',error=>finish(new StudioError('ssh-connect-failed',error.message)));
-    pack.on('close',code=>{if(code!==0 && !settled) finish(new StudioError('helper-pack-failed',`tar exited ${code}`));});
+    pack.on('error',error=>{child.kill('SIGTERM');finish(new StudioError('helper-pack-failed',error.message));});
+    child.on('error',error=>{pipeAborted=true;pack.kill('SIGTERM');finish(new StudioError('ssh-connect-failed',error.message));});
+    pack.on('close',(code,signal)=>{
+      if(code!==0 && !pipeAborted && signal!=='SIGPIPE' && !settled) {
+        child.kill('SIGTERM');
+        const detail=packStderr.trim().split('\n').slice(-1)[0];
+        finish(new StudioError('helper-pack-failed',detail?`tar exited ${code}: ${detail}`:`tar exited ${code}`));
+      }
+    });
     child.on('close',code=>{
+      pipeAborted=true;
       pack.kill('SIGTERM');
       const last=stderr.trim().split('\n').slice(-1)[0];
       code===0?finish():finish(new StudioError(code===255?sshFailureCode(last):'helper-upload-failed',`ssh ${alias}: ${last || `exit ${code}`}`));

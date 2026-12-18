@@ -1,8 +1,60 @@
 // IP-literal & hostname SSRF guard for Profile plugin sources (aligned with daemon/internal/syncer/net_guard.go).
 
 const LOOPBACK_HOSTNAME = /^(?:localhost|.*\.localhost)$/i;
-const IPV6_LOOPBACK_OR_META = /^\[?(?:::1|::|0:0:0:0:0:0:0:[01]|fe[89ab][0-9a-f]:|ff[0-9a-f]{2}:)/i;
-const IPV6_NON_PUBLIC = /^\[?(?:::1|::|0:0:0:0:0:0:0:[01]|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|ff[0-9a-f]{2}:|::ffff:)/i;
+
+function parseStrictIPv4(raw) {
+  const parts = raw.split('.');
+  if (parts.length !== 4) return null;
+  let ip = 0;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n > 255) return null;
+    ip = ((ip << 8) | n) >>> 0;
+  }
+  return ip;
+}
+
+export function parseIPv6(rawHost) {
+  let h = String(rawHost ?? '').toLowerCase().trim();
+  const zoneIdx = h.indexOf('%');
+  if (zoneIdx >= 0) h = h.slice(0, zoneIdx);
+  if (!h || !h.includes(':')) return null;
+  let tailGroups = [];
+  if (h.includes('.')) {
+    const lastColon = h.lastIndexOf(':');
+    if (lastColon < 0) return null;
+    const v4 = parseStrictIPv4(h.slice(lastColon + 1));
+    if (v4 === null) return null;
+    tailGroups = [(v4 >>> 16) & 0xffff, v4 & 0xffff];
+    h = h.slice(0, lastColon);
+    if (h === ':') h = '::';
+    else if (h.endsWith(':')) h = `${h}:`;
+    else if (!h) return null;
+  }
+  const dbl = h.split('::');
+  if (dbl.length > 2) return null;
+  const parsePart = s => {
+    if (!s) return [];
+    const out = [];
+    for (const seg of s.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+  const left = parsePart(dbl[0]);
+  if (left === null) return null;
+  if (dbl.length === 1) {
+    const full = [...left, ...tailGroups];
+    return full.length === 8 ? full : null;
+  }
+  const right = parsePart(dbl[1]);
+  if (right === null) return null;
+  const total = left.length + right.length + tailGroups.length;
+  if (total >= 8) return null;
+  return [...left, ...new Array(8 - total).fill(0), ...right, ...tailGroups];
+}
 
 function parseLegacyIPv4Part(part) {
   if (!part) return null;
@@ -50,9 +102,14 @@ export function parseIPv4OrLegacy(rawHost) {
 
 function stripPortNormalized(hostPort) {
   let h = String(hostPort ?? '').toLowerCase().trim();
-  const colon = h.lastIndexOf(':');
-  if (colon > 0 && !h.slice(colon + 1).includes(']')) h = h.slice(0, colon);
-  return h.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(h);
+  if (bracketed) {
+    h = bracketed[1];
+  } else {
+    const first = h.indexOf(':');
+    if (first > 0 && first === h.lastIndexOf(':')) h = h.slice(0, first);
+  }
+  return h.replace(/\.+$/, '');
 }
 
 function isIPv4LoopbackOrMeta(ip) {
@@ -74,9 +131,38 @@ function isIPv4NonPublic(ip) {
     || (a === 198 && (b === 18 || b === 19));
 }
 
+function isIPv6UnspecifiedOrLoopback(g) {
+  return g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1);
+}
+function isIPv6MappedV4(g) { return g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff; }
+function isIPv6CompatV4(g) { return g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0; }
+function isIPv6LinkLocal(g) { return (g[0] & 0xffc0) === 0xfe80; }
+function isIPv6ULA(g) { return (g[0] & 0xfe00) === 0xfc00; }
+function isIPv6Multicast(g) { return (g[0] & 0xff00) === 0xff00; }
+function isIPv6Discard(g) { return g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0; }
+function isIPv6Nat64(g) {
+  return g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001);
+}
+
+function isIPv6LoopbackOrMeta(g) {
+  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
+  if (isIPv6MappedV4(g)) return isIPv4LoopbackOrMeta(((g[6] << 16) | g[7]) >>> 0);
+  return isIPv6CompatV4(g) || isIPv6Nat64(g);
+}
+
+function isIPv6NonPublic(g) {
+  if (isIPv6UnspecifiedOrLoopback(g) || isIPv6LinkLocal(g) || isIPv6ULA(g) || isIPv6Multicast(g) || isIPv6Discard(g)) return true;
+  if (isIPv6MappedV4(g)) return isIPv4NonPublic(((g[6] << 16) | g[7]) >>> 0);
+  return isIPv6CompatV4(g) || isIPv6Nat64(g);
+}
+
 export function isPrivateOrLoopbackPluginHost(hostPort) {
   const h = stripPortNormalized(hostPort);
-  if (!h || LOOPBACK_HOSTNAME.test(h) || IPV6_NON_PUBLIC.test(h)) return true;
+  if (!h || LOOPBACK_HOSTNAME.test(h)) return true;
+  if (/[:[\]]/.test(h)) {
+    const v6 = parseIPv6(h);
+    return v6 === null ? true : isIPv6NonPublic(v6);
+  }
   const parsed = parseIPv4OrLegacy(h);
   if (!parsed) return false;
   return parsed.legacy || isIPv4NonPublic(parsed.ip);
@@ -84,7 +170,11 @@ export function isPrivateOrLoopbackPluginHost(hostPort) {
 
 export function isLoopbackOrMetadataPluginHost(hostPort) {
   const h = stripPortNormalized(hostPort);
-  if (!h || LOOPBACK_HOSTNAME.test(h) || IPV6_LOOPBACK_OR_META.test(h)) return true;
+  if (!h || LOOPBACK_HOSTNAME.test(h)) return true;
+  if (/[:[\]]/.test(h)) {
+    const v6 = parseIPv6(h);
+    return v6 === null ? true : isIPv6LoopbackOrMeta(v6);
+  }
   const parsed = parseIPv4OrLegacy(h);
   if (!parsed) return false;
   return parsed.legacy || isIPv4LoopbackOrMeta(parsed.ip);

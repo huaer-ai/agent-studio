@@ -233,9 +233,12 @@ export class BootstrapService {
           });
         } catch (err) { staged?.rollback(); throw err; }
         staged?.commit();
-        if (entry.profile_id && this.profiles) await this.profiles.refresh(host.host_id);
         if (changed) { try { await this.hosts.finalizeIdentityChange?.(host.host_id, nextGen); } catch (finErr) { console.warn('bootstrap identity finalize failed', finErr); } }
-        if (entry.profile_id && this.profiles) { try { await this.profiles.onChange?.([host.host_id]); } catch (chErr) { console.warn('bootstrap profile onChange failed', chErr); } }
+        if (entry.profile_id && this.profiles) {
+          try { this.profiles.notifyAssignmentChange?.(prevSnapshot?.profile?.profile_id ?? null, entry.profile_id); } catch (catErr) { console.warn('bootstrap catalog notify failed', catErr); }
+          await this.profiles.refresh(host.host_id);
+          try { await this.profiles.onChange?.([host.host_id]); } catch (chErr) { console.warn('bootstrap profile onChange failed', chErr); }
+        }
         return { ...host, host_token: staged?.token ?? null, ws_url, ...(persistenceMode ? { persistence_mode: persistenceMode } : {}) };
       }
       const prevSnapshot = this.hosts.captureBootstrapSnapshot?.(entry.principal, entry.name) ?? null;
@@ -262,7 +265,10 @@ export class BootstrapService {
           if (!prevSnapshot) this.profiles?.dropHost?.(host.host_id);
           else {
             await this.profiles?.refresh?.(host.host_id);
-            if (entry.profile_id && prevSnapshot.profile?.profile_id !== entry.profile_id) await this.profiles?.onChange?.([host.host_id]);
+            if (entry.profile_id && prevSnapshot.profile?.profile_id !== entry.profile_id) {
+              this.profiles?.notifyAssignmentChange?.(entry.profile_id, prevSnapshot.profile?.profile_id ?? null);
+              await this.profiles?.onChange?.([host.host_id]);
+            }
           }
         } catch (profErr) { console.warn('bootstrap rollback profile restore failed', profErr); }
         throw err;

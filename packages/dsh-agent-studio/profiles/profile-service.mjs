@@ -4,8 +4,9 @@
 // never live in SQLite or host plaintext config: profiles hold AGENT_STUDIO_* refs,
 // resolved into memory / external Egress Gateway only.
 import { HostState, ProfileState, StudioError, fields, id, now, requireThat, text } from '../store.mjs';
-import { parseImageRegistry, parseRegistryServer } from './registry.mjs';
-import { collectCatalogChanges, collectCredentialRefs } from './profile-helpers.mjs';
+import {
+  collectAssignmentCatalogChanges, collectCatalogChanges, collectCredentialRefs, resolveAllProfileSecrets, resolveBoundRegistryAuth,
+} from './profile-helpers.mjs';
 import {
   BACKENDS, BACKEND_PROTOCOLS, CREDENTIAL_REF, DOCUMENT_FORMAT, GIT_DEFAULT_USERNAME,
   LIMITS, MODEL_PROTOCOLS, PLUGIN_SOURCES, credentialRef, credentialValue, digestOf, normalizeContent,
@@ -43,14 +44,29 @@ export class ProfileService {
     this.store = store;
     this.credentials = credentials;
     this.onChange = onChange;
-    // Resolved backend/gateway secrets per host, in memory only.
     this.snapshots = new Map();
-    // Per-host monotonic generation fence preventing stale async refresh() writes from clobbering newer state.
     this.refreshSeq = new Map();
+    const boundRows = store?.db ? (store.db.prepare('SELECT host_id, profile_id FROM host_profiles').all() ?? []) : [];
+    this.boundProfiles = new Map(boundRows.map(r => [r.host_id, r.profile_id]));
   }
 
   #notifyCatalog(protocols) {
     if (protocols.size) this.onCatalogChange(protocols);
+  }
+
+  #contentOf(profile_id) {
+    if (!profile_id) return null;
+    const row = this.store.db.prepare('SELECT content_json FROM environment_profiles WHERE profile_id=?').get(profile_id);
+    if (!row?.content_json) return null;
+    try { return JSON.parse(row.content_json); }
+    catch (err) { console.warn('profile content parse warning:', err?.message ?? err); return null; }
+  }
+
+  notifyAssignmentChange(prevProfileId, nextProfileId) {
+    const prev = prevProfileId ?? null;
+    const next = nextProfileId ?? null;
+    if (prev === next) return;
+    this.#notifyCatalog(collectAssignmentCatalogChanges(this.#contentOf(prev), this.#contentOf(next)));
   }
 
   #row(principal, profile_id) {
@@ -257,14 +273,18 @@ export class ProfileService {
 
   async assign(principal, host_id, profile_id) {
     requireThat(this.store.db.prepare('SELECT 1 FROM hosts WHERE host_id=? AND principal_id=? AND state!=?').get(host_id, principal, HostState.removed), 'host-not-found');
+    const prevProfileId = this.assigned(host_id);
     if (profile_id === null) {
       this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+      this.boundProfiles.delete(host_id);
     } else {
       const row = this.#row(principal, profile_id);
       assertCompatibleProfile(row, JSON.parse(row.content_json));
       this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
+      this.boundProfiles.set(host_id, profile_id);
     }
     this.store.audit(principal, 'host.profile', host_id, profile_id === null ? 'cleared' : 'assigned', { profile_id });
+    this.notifyAssignmentChange(prevProfileId, profile_id);
     await this.refresh(host_id);
     await this.onChange([host_id]);
     return { host_id, profile_id };
@@ -345,7 +365,8 @@ export class ProfileService {
     const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
     this.refreshSeq.set(host_id, seq);
     const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) { this.snapshots.delete(host_id); return; }
+    if (!assignment) { this.boundProfiles.delete(host_id); this.snapshots.delete(host_id); return; }
+    this.boundProfiles.set(host_id, assignment.profile_id);
     const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) { this.snapshots.delete(host_id); return; }
     let content;
@@ -367,9 +388,12 @@ export class ProfileService {
   }
 
   dropHost(host_id) {
+    const prevProfileId = this.assigned(host_id) ?? this.boundProfiles.get(host_id) ?? null;
     this.refreshSeq.set(host_id, (this.refreshSeq.get(host_id) ?? 0) + 1);
     this.store.db.prepare('DELETE FROM host_profiles WHERE host_id=?').run(host_id);
+    this.boundProfiles.delete(host_id);
     this.snapshots.delete(host_id);
+    this.notifyAssignmentChange(prevProfileId, null);
   }
 
   #requireSnapshot(host_id) {
@@ -400,38 +424,10 @@ export class ProfileService {
   }
 
   /** Resolve every declared AGENT_STUDIO_* ref in a Profile into memory only (shared by DaemonDeployer & sandbox registry login). */
-  async resolveAllSecrets(content) {
-    const provider = this.credentials?.();
-    if (!provider || !content) return {};
-    const refs = new Set(collectCredentialRefs(content).map(item => item.ref));
-    const out = {};
-    for (const ref of refs) {
-      try { const hit = await provider.resolve(ref); if (hit?.value) out[ref] = hit.value; }
-      catch (err) { console.warn(`credential resolve failed for ${ref}:`, err?.message ?? err); }
-    }
-    return out;
-  }
+  resolveAllSecrets(content) { return resolveAllProfileSecrets(this.credentials?.(), content); }
 
   /** Resolve optional private registry credentials strictly for the Profile's bound registry host (never sent to an overridden registry). */
-  async resolveRegistryAuth(principal, host_id, image) {
-    const execProfile = this.assignedForExecution(principal, host_id);
-    if (!execProfile) return undefined;
-    const spec = execProfile.content?.sandbox_spec;
-    const ref = spec?.registry_credential_ref;
-    if (!ref) return undefined;
-    const bound = spec.registry_server ? parseRegistryServer(spec.registry_server) : parseImageRegistry(spec.image);
-    const target = parseImageRegistry(image || spec.image);
-    if (!bound || !target || target.canonical !== bound.canonical) return undefined;
-    const provider = this.credentials?.();
-    requireThat(provider !== undefined, 'credentials-unavailable', 'credential provider required for private registry');
-    const hit = await provider.resolve(ref);
-    requireThat(Boolean(hit?.value), 'credential-not-configured', `registry credential ${ref} is not set`);
-    const raw = String(hit.value);
-    const sep = raw.indexOf(':');
-    const username = sep > 0 ? raw.slice(0, sep) : 'token';
-    const password = sep > 0 ? raw.slice(sep + 1) : raw;
-    return { server: target.authKey, username, password };
-  }
+  resolveRegistryAuth(principal, host_id, image) { return resolveBoundRegistryAuth(this.assignedForExecution(principal, host_id), this.credentials?.(), image); }
 
   backendEnv(host_id, backend) {
     const snapshot = this.#requireSnapshot(host_id);

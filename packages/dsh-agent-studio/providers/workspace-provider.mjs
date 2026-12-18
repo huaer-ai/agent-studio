@@ -7,9 +7,14 @@ import { localHostIdentity } from '../hosts/ssh-host.mjs';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
 import { HOST_IDENTITY_CHANGED, clearPendingIdentityWorkspace, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
+  cleanupUnpromotedReconcile, isPendingSandboxRow, isRemovePendingRow, openAndVerifyEnvironment,
+  prepareRemoveRegistry, readOpenHost, runCreateFailureCleanup, selectPostReconcileRows, selectReconcileWork,
+  shouldSkipAutoReconnect, verifyOpenBindingLive,
+} from './workspace-guards.mjs';
+import {
   AMBIGUOUS_DAEMON_ERRORS, PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE,
-  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, canonicalWorkspaceRoot, coalesceConnect, ensureSandboxRunning, folderName, groupRowsByHost,
-  connectedSandboxError, isDeterministicRemoveConflict, isMatchingReconcileContainer, listHostSandboxes,
+  WORKSPACE_NAME, anchorHomeOf, buildRouterEntry, buildSandboxPayload, canonicalWorkspaceRoot, coalesceConnect, folderName, groupRowsByHost,
+  connectedSandboxError, isMatchingReconcileContainer, listHostSandboxes,
   removeSandboxOnDaemon, requireWorkspaceSlot, runAuditedCleanup, validateWorkspaceCreate, viewWorkspace as view,
 } from './workspace-helpers.mjs';
 
@@ -33,41 +38,40 @@ export class WorkspaceProvider {
     requireThat(row && row.state === EnvironmentState.ready, 'workspace-not-found');
     return row;
   }
-
   anyLiveRow(principal, workspace_id) {
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=? AND principal_id=?').get(workspace_id, principal);
     requireThat(row && row.state !== EnvironmentState.removed, 'workspace-not-found');
     return row;
   }
-
   get(principal, workspace_id) { return view(this.row(principal, workspace_id), this.state.get(workspace_id)); }
-
   /** Resolve one router-owned anchor, including failed workspaces but never a different owner or a tombstoned removal state. */
   byAnchor(principal, anchor) {
-    const row = this.store.db.prepare('SELECT * FROM workspaces WHERE anchor_path=? AND principal_id=? AND state!=?')
-      .get(anchor, principal, EnvironmentState.removed);
+    const row = this.store.db.prepare('SELECT * FROM workspaces WHERE anchor_path=? AND principal_id=? AND state!=?').get(anchor, principal, EnvironmentState.removed);
     return row ? view(row, this.state.get(row.workspace_id)) : undefined;
   }
-
   list(principal, { host_id, include_failed = false } = {}) {
     const rows = include_failed
       ? this.store.db.prepare('SELECT * FROM workspaces WHERE principal_id=? AND state!=? ORDER BY name').all(principal, EnvironmentState.removed)
       : this.store.db.prepare('SELECT * FROM workspaces WHERE principal_id=? AND state=? ORDER BY name').all(principal, EnvironmentState.ready);
     return rows.filter(row => host_id === undefined || row.host_id === host_id).map(row => view(row, this.state.get(row.workspace_id)));
   }
-
   setConnection(workspace_id, state, code) { this.state.set(workspace_id, code === undefined ? { state } : { state, code }); }
   anchorHome(anchor) { return anchorHomeOf(this.anchorsRoot, anchor); }
-
   #isCreating(workspace_id) {
     const cur = this.store.db.prepare('SELECT state,tombstone FROM workspaces WHERE workspace_id=?').get(workspace_id);
     return cur?.state === EnvironmentState.creating && cur.tombstone === 0;
   }
 
-  #persistPendingCleanup(workspace_id, anchor, { containerId = null, dshId = null } = {}) {
-    this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,tombstone=0,container_id=COALESCE(?,container_id),dsh_workspace_id=COALESCE(?,dsh_workspace_id),updated_at=? WHERE workspace_id=?')
-      .run(EnvironmentState.unknown, REMOVE_PENDING_CODE, containerId, dshId, now(), workspace_id);
-    this.#suspend(workspace_id, anchor, REMOVE_PENDING_CODE);
+  #persistPendingCleanup(workspace_id, anchor, { containerId = null, dshId = null, allowFromRemoved = false } = {}) {
+    const suffix = allowFromRemoved ? 'WHERE workspace_id=?' : 'WHERE workspace_id=? AND state!=? AND tombstone=0';
+    const args = allowFromRemoved
+      ? [EnvironmentState.unknown, REMOVE_PENDING_CODE, containerId, dshId, now(), workspace_id]
+      : [EnvironmentState.unknown, REMOVE_PENDING_CODE, containerId, dshId, now(), workspace_id, EnvironmentState.removed];
+    let changes = 0;
+    try { changes = this.store.db.prepare(`UPDATE workspaces SET state=?,error_code=?,tombstone=0,container_id=COALESCE(?,container_id),dsh_workspace_id=COALESCE(?,dsh_workspace_id),updated_at=? ${suffix}`).run(...args).changes; } catch { changes = 0; }
+    if (changes === 1) { this.#suspend(workspace_id, anchor, REMOVE_PENDING_CODE); return true; }
+    this.router.suspendWorkspace(anchor, 'workspace-removed'); this.#notifySuspend(anchor, 'workspace-removed'); this.state.delete(workspace_id);
+    return false;
   }
 
   async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image }) {
@@ -91,9 +95,9 @@ export class WorkspaceProvider {
         requireThat(Boolean(this.daemons), 'daemon-unavailable', 'Go Host Daemon is required to create Docker sandboxes');
         const registryAuth = this.profiles?.resolveRegistryAuth ? await this.profiles.resolveRegistryAuth(principal, host_id, resolvedImage) : undefined;
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
-        creatingContainer = true;
         daemonClient = this.daemons.getClient(host_id) ?? await this.daemons.ensureConnected(host_id);
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
+        creatingContainer = true;
         const created = await daemonClient.createSandbox(buildSandboxPayload({ workspace_id, principal, name, root, registryAuth, ...validated }));
         creatingContainer = false;
         containerId = created.container_id;
@@ -114,20 +118,30 @@ export class WorkspaceProvider {
     } catch (error) {
       const code = error.code ?? 'workspace-create-failed';
       const ambiguous = creatingContainer && AMBIGUOUS_DAEMON_ERRORS.has(code);
-      const cur = this.store.db.prepare('SELECT state,tombstone,error_code,dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(workspace_id);
-      const regCleanupFailed = Boolean(dshId && cur?.dsh_workspace_id !== dshId) && !(await runAuditedCleanup(this.store, principal, 'workspace.registry_cleanup', workspace_id, { dsh_workspace_id: dshId }, () => this.registry.delete(dshId)));
-      const cleanupFailed = Boolean(containerId && daemonClient && !ambiguous && cur?.state !== EnvironmentState.ready) && !(await runAuditedCleanup(this.store, principal, 'workspace.sandbox_cleanup', workspace_id, { container_id: containerId }, () => daemonClient.removeSandbox(containerId, true)));
-      if (cur?.state !== EnvironmentState.ready) { await this.close(workspace_id); await rm(this.anchorHome(anchor), { recursive: true, force: true }); }
-      if (cur && (cur.state === EnvironmentState.removed || cur.tombstone === 1 || cur.error_code === REMOVE_PENDING_CODE)) {
+      const { cur, regCleanupFailed, cleanupFailed } = await runCreateFailureCleanup({
+        store: this.store, registry: this.registry, daemons: this.daemons, daemonClient, principal, host_id, workspace_id,
+        anchorHome: this.anchorHome(anchor), dshId, containerId, ambiguous, closeWorkspace: () => this.close(workspace_id),
+      });
+      if (cur && (cur.state === EnvironmentState.removed || cur.tombstone === 1)) {
+        const persisted = (ambiguous || (regCleanupFailed && dshId))
+          && this.#persistPendingCleanup(workspace_id, anchor, { containerId: ambiguous ? containerId : null, dshId: regCleanupFailed ? dshId : null, allowFromRemoved: true });
+        if (!persisted) {
+          if ((cleanupFailed && containerId) || ambiguous || regCleanupFailed) {
+            this.store.audit(principal, 'workspace.create_cleanup_orphaned', workspace_id, EnvironmentState.removed, {
+              container_id: containerId, dsh_workspace_id: regCleanupFailed ? dshId : null, ambiguous, cleanup_failed: cleanupFailed, registry_cleanup_failed: regCleanupFailed,
+            });
+          }
+          this.router.suspendWorkspace(anchor, 'workspace-removed'); this.#notifySuspend(anchor, 'workspace-removed'); this.state.delete(workspace_id);
+        }
+      } else if (cur && cur.error_code === REMOVE_PENDING_CODE) {
         if ((cleanupFailed && containerId) || ambiguous || regCleanupFailed) this.#persistPendingCleanup(workspace_id, anchor, { containerId, dshId: regCleanupFailed ? dshId : null });
-        else { const sc = cur.state === EnvironmentState.removed ? 'workspace-removed' : REMOVE_PENDING_CODE; this.router.suspendWorkspace(anchor, sc); this.#notifySuspend(anchor, sc); }
-      } else if (cur?.state !== EnvironmentState.ready) {
+        else { this.router.suspendWorkspace(anchor, REMOVE_PENDING_CODE); this.#notifySuspend(anchor, REMOVE_PENDING_CODE); }
+      } else if (cur && cur.state !== EnvironmentState.ready) {
         if (cleanupFailed || regCleanupFailed) {
           this.#persistPendingCleanup(workspace_id, anchor, { containerId: cleanupFailed ? containerId : null, dshId: regCleanupFailed ? dshId : null });
           this.store.audit(principal, 'workspace.create', workspace_id, EnvironmentState.unknown, { code: REMOVE_PENDING_CODE });
         } else {
-          this.router.suspendWorkspace(anchor, code);
-          this.#notifySuspend(anchor, code);
+          this.router.suspendWorkspace(anchor, code); this.#notifySuspend(anchor, code);
           const nextState = ambiguous ? EnvironmentState.unknown : EnvironmentState.failed;
           this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=? AND state=? AND tombstone=0').run(nextState, code, now(), workspace_id, EnvironmentState.creating);
           this.store.audit(principal, 'workspace.create', workspace_id, nextState, { code });
@@ -162,34 +176,28 @@ export class WorkspaceProvider {
       // known-deleted sandbox, even on an explicit reconnect (E6).
       requireThat(row.error_code !== 'container-destroyed-externally', 'container-destroyed-externally', 'sandbox was deleted; remove the workspace and open a new sandbox');
       // #173: never auto-connect an existing workspace onto a host replaced with a different machine identity.
-      const hostInit = this.store.db.prepare('SELECT state,error_code,identity,tools_json FROM hosts WHERE host_id=?').get(row.host_id);
+      const hostInit = readOpenHost(this.store.db, row.host_id);
       requireThat(allowReplacedIdentity || !workspaceAwaitingIdentityConfirmation(hostInit, workspace_id), HOST_IDENTITY_CHANGED, 'host was replaced by a different machine; verify and reconnect or remove this workspace explicitly');
-      const daemonClient = await ensureSandboxRunning({
-        daemons: this.daemons, provider: this, row, startStopped,
+      const { daemonClient, tracked } = await openAndVerifyEnvironment({
+        hosts: this.hosts, daemons: this.daemons, profiles: this.profiles, provider: this, row, workspace_id, startStopped,
         onDestroyed: targetRow => this.#markContainerDestroyed(targetRow),
+        onOpened: env => { environment = env; },
       });
-      environment = await this.hosts.openEnvironment(row.principal_id, {
-        host_id: row.host_id, root: row.remote_root, key: `ws:${workspace_id}`, container_id: row.container_id ?? undefined,
+      const ensureLive = () => verifyOpenBindingLive({
+        db: this.store.db, row, hostInit, allowReplacedIdentity, removingIds: this.removingIds,
+        disposed: this.disposed, tracked, environments: this.hosts.environments, environment,
       });
-      const tracked = this.hosts.environments?.get(`ws:${workspace_id}`) === environment;
-      await this.profiles?.refresh(row.host_id);
-      const target = await environment.fs.resolve('.', { cwd: row.kind === EnvironmentKind.sandbox ? '/workspace' : row.remote_root });
-      const info = await environment.fs.stat(target);
-      requireThat(info?.type === 'directory', 'environment-root-not-directory');
-      const curRow = this.store.db.prepare('SELECT state,error_code,generation FROM workspaces WHERE workspace_id=?').get(workspace_id);
-      const hostNow = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(row.host_id);
-      if (this.disposed || !curRow || curRow.state === EnvironmentState.removed || curRow.error_code === REMOVE_PENDING_CODE) throw new StudioError('workspace-not-found');
-      if (hostNow?.error_code === HOST_IDENTITY_CHANGED || curRow.generation !== row.generation) throw new StudioError(HOST_IDENTITY_CHANGED, 'workspace generation or host identity changed while connecting');
-      if (hostNow && hostNow.state !== HostState.ready) throw new StudioError('host-not-ready');
-      const ensureLive = () => { if (this.disposed || (tracked && this.hosts.environments.get(`ws:${workspace_id}`) !== environment)) throw new StudioError('channel-disconnected', 'environment closed while connecting'); };
-      ensureLive();
+      const hostNow = ensureLive();
       const activeDaemon = environment.daemon ?? daemonClient ?? this.daemons?.getClient(row.host_id);
       this.router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment, row, watch: this.watch, activeDaemon, profiles: this.profiles }));
       environment.search?.warm();
       // I11: if a Go Host Daemon client is bound to this environment, hook & reattach surviving runs with last_seq.
       if (activeDaemon) await (this.getCoordinator?.()?.reconcileEnvironment?.(workspace_id, activeDaemon) ?? activeDaemon.attachActiveRuns(workspace_id));
-      ensureLive();
-      clearPendingIdentityWorkspace(this.store.db, row.host_id, workspace_id);
+      const latestHost = ensureLive();
+      if (allowReplacedIdentity) {
+        if (hostNow && latestHost && latestHost.identity !== hostNow.identity) throw new StudioError(HOST_IDENTITY_CHANGED, 'host identity changed while connecting');
+        clearPendingIdentityWorkspace(this.store.db, row.host_id, workspace_id, latestHost?.identity);
+      }
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
       environment.lost.then(error => this.onLost(workspace_id, environment, error));
@@ -198,7 +206,13 @@ export class WorkspaceProvider {
       if (environment) { try { await environment.close(); } catch (closeError) { this.store.audit(row.principal_id, 'workspace.close_cleanup', workspace_id, 'error', { message: closeError?.message ?? String(closeError) }); } }
       const replaced = this.hosts.environments?.has(`ws:${workspace_id}`) && this.hosts.environments.get(`ws:${workspace_id}`) !== environment;
       const cur = this.store.db.prepare('SELECT state,error_code FROM workspaces WHERE workspace_id=?').get(workspace_id);
-      if (!replaced && cur && cur.state !== EnvironmentState.removed && cur.error_code !== REMOVE_PENDING_CODE) this.#suspend(workspace_id, row.anchor_path, error.code ?? 'environment-unavailable');
+      if (!replaced) {
+        if (!cur || cur.state === EnvironmentState.removed) {
+          this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed'); this.state.delete(workspace_id);
+        } else {
+          this.#suspend(workspace_id, row.anchor_path, cur.error_code === REMOVE_PENDING_CODE ? REMOVE_PENDING_CODE : (error.code ?? 'environment-unavailable'));
+        }
+      }
       throw error;
     }
   }
@@ -214,28 +228,25 @@ export class WorkspaceProvider {
   }
 
   schedule(workspace_id) {
-    if (this.disposed) return;
-    const currentNow = this.state.get(workspace_id);
-    if (currentNow && PERMANENT_RETRY_STOP.has(currentNow.code)) return;
+    if (this.disposed || PERMANENT_RETRY_STOP.has(this.state.get(workspace_id)?.code)) return;
     const attempt = (this.attempts.get(workspace_id) ?? 0) + 1;
     this.attempts.set(workspace_id, attempt);
     const delay = Math.min(this.retry.maxMs, this.retry.minMs * 2 ** (attempt - 1));
     const timer = this.timers.set(() => {
       this.pending.delete(timer);
-      const current = this.state.get(workspace_id);
-      if (this.disposed || current?.state !== ChannelState.suspended || PERMANENT_RETRY_STOP.has(current.code)) return;
+      const cur = this.state.get(workspace_id);
+      if (this.disposed || cur?.state !== ChannelState.suspended || PERMANENT_RETRY_STOP.has(cur.code)) return;
       this.connect(workspace_id).catch(() => this.schedule(workspace_id));
     }, delay);
-    timer.unref?.();
-    this.pending.add(timer);
+    timer.unref?.(); this.pending.add(timer);
   }
 
   onHostEvent(event) {
     if (event.type !== 'generation') return;
-    for (const row of this.store.db.prepare('SELECT * FROM workspaces WHERE host_id=? AND state=?').all(event.host_id, EnvironmentState.ready)) {
+    for (const row of this.store.db.prepare('SELECT * FROM workspaces WHERE host_id=? AND state!=?').all(event.host_id, EnvironmentState.removed)) {
       const nextGen = Math.max(row.generation ?? 1, event.generation ?? 1) + 1;
       this.store.db.prepare('UPDATE workspaces SET generation=?,updated_at=? WHERE workspace_id=?').run(nextGen, now(), row.workspace_id);
-      this.#suspend(row.workspace_id, row.anchor_path, HOST_IDENTITY_CHANGED);
+      this.#suspend(row.workspace_id, row.anchor_path, row.error_code === REMOVE_PENDING_CODE ? REMOVE_PENDING_CODE : HOST_IDENTITY_CHANGED);
     }
   }
 
@@ -252,12 +263,11 @@ export class WorkspaceProvider {
 
   /** Rebind or reconnect ready environments on a host after Profile change without killing live PTY/exec processes (#70, Q1=C). */
   async reconnectHost(host_id) {
-    const hostRow = this.store.db.prepare('SELECT state,error_code,identity,tools_json FROM hosts WHERE host_id=?').get(host_id);
+    const hostRow = readOpenHost(this.store.db, host_id);
     const rows = this.store.db.prepare('SELECT * FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
     await this.profiles?.refresh(host_id);
     await Promise.allSettled(rows.map(async row => {
-      const env = this.hosts.environments?.get(`ws:${row.workspace_id}`);
-      const cur = this.state.get(row.workspace_id);
+      const env = this.hosts.environments?.get(`ws:${row.workspace_id}`), cur = this.state.get(row.workspace_id);
       if (cur?.code === HOST_IDENTITY_CHANGED || workspaceAwaitingIdentityConfirmation(hostRow, row.workspace_id)) return;
       if (env && cur?.state === ChannelState.connected && env.daemon && !env.daemon.closed) {
         const rebind = () => this.router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment: env, row, watch: this.watch, activeDaemon: env.daemon, profiles: this.profiles }));
@@ -271,8 +281,7 @@ export class WorkspaceProvider {
   }
 
   async #recheckSandbox(row, rebind) {
-    const id = row.workspace_id, key = `ws:${id}`;
-    const environment = this.hosts.environments?.get(key), channel = this.state.get(id);
+    const id = row.workspace_id, key = `ws:${id}`, environment = this.hosts.environments?.get(key), channel = this.state.get(id);
     const code = await connectedSandboxError({ daemons: this.daemons, provider: this, row, environment });
     if (this.disposed || this.removingIds.has(id) || this.state.get(id) !== channel || this.hosts.environments?.get(key) !== environment) return 0;
     const current = this.store.db.prepare('SELECT generation,container_id FROM workspaces WHERE workspace_id=? AND state=? AND tombstone=0').get(id, EnvironmentState.ready);
@@ -284,17 +293,15 @@ export class WorkspaceProvider {
     return code === 'container-stopped' || code === 'container-destroyed-externally' ? 1 : 0;
   }
 
-  /** Reconnect suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a; #37/#60: auto-recovers host-identity-changed ONLY when original identity returns; #173: keeps workspaces on replaced hosts suspended). */
+  /** Reconnect suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a; #37/#60/#173). */
   async reconnectSuspendedOnHost(host_id) {
-    const hostRow = this.store.db.prepare('SELECT state,error_code,identity,tools_json FROM hosts WHERE host_id=?').get(host_id);
+    const hostRow = readOpenHost(this.store.db, host_id);
     const identityVerified = hostRow?.state === HostState.ready && hostRow.error_code !== HOST_IDENTITY_CHANGED;
     const rows = this.store.db.prepare('SELECT workspace_id,anchor_path FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
     await Promise.allSettled(rows.map(async row => {
       if (workspaceAwaitingIdentityConfirmation(hostRow, row.workspace_id)) { this.#suspend(row.workspace_id, row.anchor_path, HOST_IDENTITY_CHANGED); return; }
       const cur = this.state.get(row.workspace_id);
-      if (cur?.state === ChannelState.connected) return;
-      const recoverableIdentity = identityVerified && cur?.code === HOST_IDENTITY_CHANGED;
-      if (cur?.code && cur.code !== 'container-stopped' && !recoverableIdentity && PERMANENT_RETRY_STOP.has(cur.code)) return;
+      if (cur?.state === ChannelState.connected || shouldSkipAutoReconnect(cur, identityVerified)) return;
       await this.connect(row.workspace_id, { startStopped: true }).catch(() => this.schedule(row.workspace_id));
     }));
   }
@@ -306,45 +313,42 @@ export class WorkspaceProvider {
     this.reconcileChain = new Promise(resolve => { release = resolve; });
     await prev;
     try {
-      const tombstones = this.store.db.prepare('SELECT anchor_path, host_id FROM workspaces WHERE tombstone=1 OR state=?').all(EnvironmentState.removed).filter(r => !filterHostId || r.host_id === filterHostId);
+      const { tombstones, stuckHosts, removePending, pendingSandboxes } = selectReconcileWork(this.store.db, { filterHostId, creatingIds: this.creatingIds, removingIds: this.removingIds });
       for (const dead of tombstones) { this.router.suspendWorkspace(dead.anchor_path, 'workspace-removed'); this.#notifySuspend(dead.anchor_path, 'workspace-removed'); }
       let reconciled = 0;
-      const stuckHosts = this.store.db.prepare('SELECT * FROM workspaces WHERE kind=? AND state=?').all(EnvironmentKind.host, EnvironmentState.creating).filter(r => (!filterHostId || r.host_id === filterHostId) && !this.creatingIds.has(r.workspace_id));
       for (const row of stuckHosts) {
         if (this.store.db.prepare('UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=? AND state=? AND tombstone=0').run(EnvironmentState.failed, 'host-create-interrupted', now(), row.workspace_id, EnvironmentState.creating).changes === 1) {
           this.store.audit(row.principal_id, 'workspace.reconcile', row.workspace_id, EnvironmentState.failed, { reason: 'host-create-interrupted' }); reconciled += 1;
         }
       }
-      for (const row of this.store.db.prepare('SELECT * FROM workspaces WHERE state=? AND error_code=?').all(EnvironmentState.unknown, REMOVE_PENDING_CODE)) {
-        if ((filterHostId && row.host_id !== filterHostId) || this.removingIds.has(row.workspace_id)) continue;
+      for (const row of removePending) {
+        if (this.removingIds.has(row.workspace_id)) continue;
         this.#suspend(row.workspace_id, row.anchor_path, REMOVE_PENDING_CODE);
         if (row.kind === EnvironmentKind.host && !this.reconcilingIds.has(row.workspace_id)) {
           this.reconcilingIds.add(row.workspace_id);
           try { reconciled += await this.#drainRemovePending(row); } finally { this.reconcilingIds.delete(row.workspace_id); }
         }
       }
-      const pendingSandboxes = this.store.db.prepare('SELECT * FROM workspaces WHERE kind=? AND state IN (?,?,?)').all(EnvironmentKind.sandbox, EnvironmentState.unknown, EnvironmentState.creating, EnvironmentState.failed).filter(r => (!filterHostId || r.host_id === filterHostId) && !this.creatingIds.has(r.workspace_id) && !this.removingIds.has(r.workspace_id));
       if (pendingSandboxes.length > 0 && this.daemons) {
         for (const [host_id, list] of groupRowsByHost(pendingSandboxes)) {
           const byEnv = await listHostSandboxes({ daemons: this.daemons, store: this.store, host_id, principal_id: list[0].principal_id, allowStart: list.some(r => r.error_code !== REMOVE_PENDING_CODE) });
           if (!byEnv) continue;
-          for (const row of list) {
-            if (this.reconcilingIds.has(row.workspace_id)) continue;
+          for (const staleRow of list) {
+            if (this.reconcilingIds.has(staleRow.workspace_id) || this.removingIds.has(staleRow.workspace_id) || this.creatingIds.has(staleRow.workspace_id)) continue;
+            const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(staleRow.workspace_id);
+            if (!isPendingSandboxRow(row)) continue;
             this.reconcilingIds.add(row.workspace_id);
             try { reconciled += await this.#reconcileSandboxRow(row, byEnv.get(row.workspace_id)); } finally { this.reconcilingIds.delete(row.workspace_id); }
           }
         }
       }
-      for (const bad of this.store.db.prepare('SELECT workspace_id,anchor_path,host_id,error_code FROM workspaces WHERE state IN (?,?)').all(EnvironmentState.failed, EnvironmentState.unknown)) {
-        if (filterHostId && bad.host_id !== filterHostId) continue;
-        const bc = bad.error_code || 'workspace-unavailable';
-        this.router.suspendWorkspace(bad.anchor_path, bc); this.#notifySuspend(bad.anchor_path, bc);
-      }
-      const rows = this.store.db.prepare('SELECT * FROM workspaces WHERE state=?').all(EnvironmentState.ready).filter(r => !filterHostId || r.host_id === filterHostId);
+      const { bad, ready: rows } = selectPostReconcileRows(this.store.db, filterHostId);
+      for (const item of bad) { const bc = item.error_code || 'workspace-unavailable'; this.router.suspendWorkspace(item.anchor_path, bc); this.#notifySuspend(item.anchor_path, bc); }
       const settled = [], hostMeta = new Map();
-      const hostOf = hid => { if (!hostMeta.has(hid)) hostMeta.set(hid, this.store.db.prepare('SELECT state,error_code,identity,tools_json FROM hosts WHERE host_id=?').get(hid)); return hostMeta.get(hid); };
+      const hostOf = hid => { if (!hostMeta.has(hid)) hostMeta.set(hid, readOpenHost(this.store.db, hid)); return hostMeta.get(hid); };
       for (const row of rows) {
         const id = row.workspace_id, openKey = `ws:${id}`, cur = this.state.get(id);
+        if (this.removingIds.has(id)) continue;
         if (workspaceAwaitingIdentityConfirmation(hostOf(row.host_id), id)) { this.#suspend(id, row.anchor_path, HOST_IDENTITY_CHANGED); continue; }
         if (cur?.state === ChannelState.connected && (!this.hosts.environments || this.hosts.environments.has(openKey))) {
           if (row.kind === EnvironmentKind.sandbox) reconciled += await this.#recheckSandbox(row);
@@ -359,13 +363,19 @@ export class WorkspaceProvider {
     } finally { release(); }
   }
 
-  async #drainRemovePending(row) {
+  async #drainRemovePending(staleRow) {
+    if (this.removingIds.has(staleRow.workspace_id)) return 0;
+    const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(staleRow.workspace_id);
+    if (!isRemovePendingRow(row)) return 0;
     if (row.dsh_workspace_id) {
       const ok = await runAuditedCleanup(this.store, row.principal_id, 'workspace.reconcile', row.workspace_id, { dsh_workspace_id: row.dsh_workspace_id }, () => this.registry.delete(row.dsh_workspace_id));
-      if (!ok) return 0;
-      this.store.db.prepare('UPDATE workspaces SET dsh_workspace_id=NULL,updated_at=? WHERE workspace_id=?').run(now(), row.workspace_id);
+      if (!ok || this.removingIds.has(row.workspace_id)) return 0;
+      this.store.db.prepare('UPDATE workspaces SET dsh_workspace_id=NULL,updated_at=? WHERE workspace_id=? AND state=? AND error_code=?').run(now(), row.workspace_id, EnvironmentState.unknown, REMOVE_PENDING_CODE);
     }
-    await this.#finalizeRemoved(row.principal_id, row);
+    if (this.removingIds.has(row.workspace_id)) return 0;
+    const fresh = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(row.workspace_id);
+    if (!isRemovePendingRow(fresh)) return 0;
+    await this.#finalizeRemoved(fresh.principal_id, fresh);
     return 1;
   }
 
@@ -387,12 +397,9 @@ export class WorkspaceProvider {
         });
       } catch (txError) { this.store.audit(row.principal_id, 'workspace.reconcile', row.workspace_id, 'error', { message: txError?.message ?? String(txError) }); }
       if (!promoted) {
-        const after = this.store.db.prepare('SELECT state,tombstone,error_code,dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(row.workspace_id);
-        if (createdDshId && after?.dsh_workspace_id !== createdDshId) {
-          const ok = await runAuditedCleanup(this.store, row.principal_id, 'workspace.reconcile', row.workspace_id, { dsh_workspace_id: createdDshId }, () => this.registry.delete(createdDshId));
-          if (!ok && (!after || after.state === EnvironmentState.removed || after.tombstone === 1 || after.error_code === REMOVE_PENDING_CODE)) this.#persistPendingCleanup(row.workspace_id, row.anchor_path, { dshId: createdDshId });
+        if (await cleanupUnpromotedReconcile({ store: this.store, registry: this.registry, anchorHome: this.anchorHome(row.anchor_path), row, createdDshId })) {
+          this.#persistPendingCleanup(row.workspace_id, row.anchor_path, { dshId: createdDshId });
         }
-        if (!after || after.state === EnvironmentState.removed || after.tombstone === 1) await rm(this.anchorHome(row.anchor_path), { recursive: true, force: true });
         return 0;
       }
       return 1;
@@ -426,26 +433,9 @@ export class WorkspaceProvider {
       let row;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         row = this.anyLiveRow(principal, workspace_id);
-        const busy = this.inUse ? await this.inUse(principal, row, { retireOfflineHost: retire_offline_host === true }) : null;
-        if (busy) {
-          this.store.audit(principal, 'workspace.remove', workspace_id, 'conflict', { code: 'workspace-in-use', ...busy });
-          throw new StudioError('workspace-in-use', `workspace ${row.name} is in use (${busy.reason})`);
-        }
-        // F5 / #56: confirm registry.delete before transitioning DB to unknown so deterministic 409 leaves state untouched.
-        if (row.dsh_workspace_id) {
-          try {
-            await this.registry.delete(row.dsh_workspace_id);
-            this.store.db.prepare('UPDATE workspaces SET dsh_workspace_id=NULL,updated_at=? WHERE workspace_id=?').run(now(), workspace_id);
-            row = this.anyLiveRow(principal, workspace_id);
-          } catch (regErr) {
-            if (isDeterministicRemoveConflict(regErr)) {
-              this.store.audit(principal, 'workspace.remove', workspace_id, 'conflict', { code: regErr.code ?? 'workspace-in-use' });
-            } else {
-              this.#persistPendingCleanup(workspace_id, row.anchor_path);
-            }
-            throw regErr;
-          }
-        }
+        const reg = await prepareRemoveRegistry({ store: this.store, inUse: this.inUse, registry: this.registry, principal, row, workspace_id, retireOfflineHost: retire_offline_host === true, nowFn: now });
+        if (reg.pendingCleanup) { this.#persistPendingCleanup(workspace_id, row.anchor_path); await this.close(workspace_id); throw reg.error; }
+        if (reg.refreshed) row = this.anyLiveRow(principal, workspace_id);
         const claim = this.store.db.prepare(
           `UPDATE workspaces SET state=?,error_code=?,updated_at=? WHERE workspace_id=? AND principal_id=? AND state=? AND tombstone=0 AND COALESCE(error_code,'')=? AND COALESCE(dsh_workspace_id,'')=? AND COALESCE(container_id,'')=? AND updated_at=?`,
         ).run(EnvironmentState.unknown, REMOVE_PENDING_CODE, now(), workspace_id, principal, row.state, row.error_code ?? '', row.dsh_workspace_id ?? '', row.container_id ?? '', row.updated_at);
@@ -453,6 +443,7 @@ export class WorkspaceProvider {
         if (attempt === 4) throw new StudioError('workspace-remove-conflict', 'workspace changed concurrently during remove; retry');
       }
       this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE); this.#notifySuspend(row.anchor_path, REMOVE_PENDING_CODE); this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
+      await this.close(workspace_id);
       if (row.kind === EnvironmentKind.sandbox && retire_offline_host !== true) {
         let containerId = row.container_id;
         try {
@@ -460,6 +451,7 @@ export class WorkspaceProvider {
         } catch (cleanupError) {
           const code = cleanupError?.code || 'sandbox-remove-failed';
           await this.close(workspace_id);
+          this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE); this.#notifySuspend(row.anchor_path, REMOVE_PENDING_CODE); this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
           this.store.audit(principal, 'workspace.remove', workspace_id, EnvironmentState.unknown, { container_id: containerId ?? null, code });
           throw new StudioError('environment-result-unknown', `sandbox removal unconfirmed (${code}); retry workspace.remove or reconcile once host reconnects`);
         }

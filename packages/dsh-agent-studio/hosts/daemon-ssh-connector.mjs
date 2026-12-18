@@ -1,0 +1,237 @@
+// Turnkey SSH fallback connector for Go Host Daemon: cross-arch binary upload/SHA-256 verify,
+// stale-safe .start.lock serialization, and graceful-wait PID replacement before UDS attach (#72, #219, I11).
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { join } from 'node:path';
+import { HostArch, StudioError, requireThat } from '../store.mjs';
+import { DaemonClient } from './daemon-client.mjs';
+
+export const BINARY_BY_ARCH = Object.freeze({
+  [HostArch.amd64]: 'agent-studio-daemon-linux-amd64',
+  [HostArch.arm64]: 'agent-studio-daemon-linux-arm64',
+});
+
+const UNAME_TO_ARCH = Object.freeze({
+  x86_64: HostArch.amd64,
+  amd64: HostArch.amd64,
+  aarch64: HostArch.arm64,
+  arm64: HostArch.arm64,
+});
+
+const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
+const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
+
+function shExpandHome(path) {
+  const raw = String(path);
+  if (raw === '$HOME' || raw === '~') return '"$HOME"';
+  if (raw.startsWith('$HOME/')) return `"$HOME"/${shQuote(raw.slice(6))}`;
+  if (raw.startsWith('~/')) return `"$HOME"/${shQuote(raw.slice(2))}`;
+  return shQuote(raw);
+}
+
+/** Compute the hex SHA-256 digest of a local static Go Host Daemon binary. */
+export function binaryDigest(filePath) {
+  requireThat(existsSync(filePath), 'daemon-binary-missing', `static Go daemon binary not found: ${filePath}`);
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(sshBin, [...SSH_HARDENED_ARGS, alias, remoteCmd], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new StudioError('ssh-daemon-command-failed', `${alias}: ${stderr?.trim() || err.message}`));
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' } = {}) {
+  return new Promise((resolve, reject) => {
+    const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
+    const cmd = `mkdir -p ${shQuote(dir)} && cat > ${shQuote(remoteTmp)} && chmod 0755 ${shQuote(remoteTmp)} && mv -f ${shQuote(remoteTmp)} ${shQuote(remoteBin)}`;
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const stream = createReadStream(localPath);
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const onStdinError = err => {
+      stream.destroy();
+      if (err?.code !== 'EPIPE') reject(new StudioError('daemon-upload-failed', err.message));
+    };
+    child.stdin.on('error', onStdinError);
+    stream.on('error', err => { child.kill('SIGTERM'); reject(new StudioError('daemon-upload-failed', err.message)); });
+    child.on('error', err => { stream.destroy(); reject(new StudioError('daemon-upload-failed', err.message)); });
+    child.on('exit', code => {
+      stream.destroy();
+      if (code === 0) resolve();
+      else reject(new StudioError('daemon-upload-failed', `${alias}: upload exited ${code}: ${stderr.trim()}`));
+    });
+    stream.pipe(child.stdin);
+  });
+}
+
+/** Build POSIX sh command to acquire stale-reclaiming .start.lock, wait for old daemon exit, and start/verify UDS daemon. */
+export function buildEnsureDaemonCmd({ remoteSock, remoteBin, resolvedState, upgraded = false }) {
+  return [
+    `SOCK=${shQuote(remoteSock)}; BIN=${shQuote(remoteBin)}; STATE=${shQuote(resolvedState)}; PIDFILE=${shQuote(`${resolvedState}/daemon.pid`)}; LOCKDIR=${shQuote(`${resolvedState}/.start.lock`)}`,
+    'LOCK_HELD=0',
+    'release_lock() { if [ "$LOCK_HELD" -eq 1 ]; then LOCK_HELD=0; rm -rf "$LOCKDIR" 2>/dev/null || true; fi; }',
+    'trap \'release_lock\' EXIT',
+    'trap \'release_lock; exit 129\' HUP',
+    'trap \'release_lock; exit 130\' INT',
+    'trap \'release_lock; exit 143\' TERM',
+    'stop_old_daemon() {',
+    '  [ -f "$PIDFILE" ] || return 0',
+    '  OLD_PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null || true)',
+    '  case "$OLD_PID" in ""|*[!0-9]*) rm -f "$PIDFILE"; return 0 ;; esac',
+    '  if kill -0 "$OLD_PID" 2>/dev/null; then',
+    '    COMM=""',
+    '    if [ -r "/proc/$OLD_PID/cmdline" ]; then COMM=$(tr \'\\0\' \' \' < "/proc/$OLD_PID/cmdline" 2>/dev/null || true)',
+    '    elif command -v ps >/dev/null 2>&1; then COMM=$(ps -p "$OLD_PID" -o args= 2>/dev/null || true); fi',
+    '    case "$COMM" in',
+    '      ""|*agent-studio-daemon*|*"$BIN"*|*"$STATE"*)',
+    '        kill "$OLD_PID" >/dev/null 2>&1 || true',
+    '        _w=0; while [ "$_w" -lt 40 ] && kill -0 "$OLD_PID" 2>/dev/null; do _w=$((_w + 1)); sleep 0.1; done',
+    '        if kill -0 "$OLD_PID" 2>/dev/null; then',
+    '          kill -9 "$OLD_PID" >/dev/null 2>&1 || true',
+    '          _w=0; while [ "$_w" -lt 10 ] && kill -0 "$OLD_PID" 2>/dev/null; do _w=$((_w + 1)); sleep 0.1; done',
+    '        fi ;;',
+    '    esac',
+    '  fi',
+    '  rm -f "$PIDFILE"',
+    '}',
+    'i=0',
+    'while ! mkdir "$LOCKDIR" 2>/dev/null; do',
+    '  NOW_TS=$(date +%s 2>/dev/null || echo 0); case "$NOW_TS" in ""|*[!0-9]*) NOW_TS=0 ;; esac',
+    '  STALE=0',
+    '  if [ -f "$LOCKDIR/pid" ]; then',
+    '    LPID=""; LTS=0; read -r LPID LTS _ < "$LOCKDIR/pid" 2>/dev/null || true',
+    '    case "$LTS" in ""|*[!0-9]*) LTS=0 ;; esac',
+    '    case "$LPID" in',
+    '      ""|*[!0-9]*) [ "$i" -ge 2 ] && STALE=1 ;;',
+    '      *) if ! kill -0 "$LPID" 2>/dev/null && [ ! -d "/proc/$LPID" ]; then STALE=1',
+    '         elif [ "$NOW_TS" -gt 0 ] && [ "$LTS" -gt 0 ] && [ $((NOW_TS - LTS)) -ge 35 ]; then STALE=1; fi ;;',
+    '    esac',
+    '  else',
+    '    DM=$(stat -c %Y "$LOCKDIR" 2>/dev/null || echo 0); case "$DM" in ""|*[!0-9]*) DM=0 ;; esac',
+    '    if [ "$NOW_TS" -gt 0 ] && [ "$DM" -gt 0 ] && [ $((NOW_TS - DM)) -ge 35 ]; then STALE=1; elif [ "$i" -ge 20 ]; then STALE=1; fi',
+    '  fi',
+    '  if [ "$STALE" -eq 1 ] && mv "$LOCKDIR" "$LOCKDIR.stale.$$" 2>/dev/null; then',
+    '    rm -rf "$LOCKDIR.stale.$$" 2>/dev/null || true',
+    '    i=$((i+1)); [ "$i" -ge 100 ] && { echo "daemon-start-lock-timeout" >&2; exit 1; }',
+    '    continue',
+    '  fi',
+    '  i=$((i+1)); [ "$i" -ge 100 ] && { echo "daemon-start-lock-timeout" >&2; exit 1; }',
+    '  sleep 0.05',
+    'done',
+    'LOCK_HELD=1',
+    'printf \'%s %s\\n\' "$$" "$(date +%s 2>/dev/null || echo 0)" > "$LOCKDIR/pid.$$" 2>/dev/null && mv -f "$LOCKDIR/pid.$$" "$LOCKDIR/pid" 2>/dev/null || true',
+    upgraded ? 'stop_old_daemon; rm -f "$SOCK"' : '',
+    'if ! [ -S "$SOCK" ] || ! "$BIN" connect-uds --socket "$SOCK" </dev/null >/dev/null 2>&1; then',
+    '  stop_old_daemon',
+    '  rm -f "$SOCK"',
+    '  nohup "$BIN" --state-dir "$STATE" --listen-uds "$SOCK" >"$STATE/daemon.log" 2>&1 </dev/null &',
+    '  echo $! > "$PIDFILE"',
+    '  for _ in $(seq 1 40); do [ -S "$SOCK" ] && break; sleep 0.05; done',
+    'fi',
+    '[ -S "$SOCK" ]',
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * Create a turnkey SSH transport connector that detects remote Linux arch (amd64/arm64),
+ * uploads & SHA-256 verifies the matching static Go Host Daemon binary if needed, and
+ * launches `agent-studio-daemon --state-dir ...` over an authenticated SSH stdio tunnel.
+ */
+export function createSshDaemonConnector({
+  distDir,
+  sshBin = 'ssh',
+  remoteDir = '$HOME/.agent-studio/daemon',
+  stateDir = '$HOME/.agent-studio/daemon-state',
+} = {}) {
+  const probeRemoteState = async alias => {
+    const cmd = [
+      `dir=${shExpandHome(remoteDir)}; st=${shExpandHome(stateDir)}`,
+      'BIN="$dir/agent-studio-daemon"; SOCK="$st/daemon.sock"; PIDFILE="$st/daemon.pid"',
+      'if [ -x "$BIN" ] && [ -S "$SOCK" ]; then',
+      '  ERR=$("$BIN" connect-uds --socket "$SOCK" </dev/null 2>&1 >/dev/null)',
+      '  if [ "$?" -eq 0 ]; then printf "ALIVE\\t%s\\t%s\\n" "$(cd "$dir" && pwd)/agent-studio-daemon" "$(cd "$st" && pwd)/daemon.sock"; exit 0; fi',
+      '  if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
+      '  PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
+      '  if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-socket-error\\n"; exit 0; fi',
+      '  case "$ERR" in *"connection refused"*) printf "STOPPED\\tstale-socket\\n" ;; *) printf "INDETERMINATE\\tsocket-inaccessible\\n" ;; esac',
+      '  exit 0',
+      'fi',
+      'if [ -e "$st" ] && { [ ! -d "$st" ] || [ ! -x "$st" ]; }; then printf "INDETERMINATE\\tstate-dir-inaccessible\\n"; exit 0; fi',
+      'if [ -e "$dir" ] && { [ ! -d "$dir" ] || [ ! -x "$dir" ]; }; then printf "INDETERMINATE\\tbin-dir-inaccessible\\n"; exit 0; fi',
+      'if [ -S "$SOCK" ]; then printf "INDETERMINATE\\tsocket-present-binary-unusable\\n"; exit 0; fi',
+      'if [ -e "$PIDFILE" ] && [ ! -r "$PIDFILE" ]; then printf "INDETERMINATE\\tpidfile-unreadable\\n"; exit 0; fi',
+      'PID=""; if [ -f "$PIDFILE" ]; then PID=$(tr -d \'[:space:]\' < "$PIDFILE" 2>/dev/null); case "$PID" in ""|*[!0-9]*) PID="" ;; esac; fi',
+      'if [ -n "$PID" ] && { [ -d "/proc/$PID" ] || ps -p "$PID" >/dev/null 2>&1; }; then printf "INDETERMINATE\\tpid-alive-no-socket\\n"; exit 0; fi',
+      'printf "STOPPED\\tnot-running\\n"',
+    ].join('\n');
+    const out = await sshExec(alias, cmd, { sshBin });
+    const [status, field1, field2] = out.split('\t').map(s => s.trim());
+    if (status === 'ALIVE' && field1 && field2) return { status: 'ALIVE', remoteBin: field1, remoteSock: field2 };
+    if (status === 'STOPPED') return { status: 'STOPPED', reason: field1 || 'not-running' };
+    return { status: 'INDETERMINATE', reason: field1 || out || 'unknown-probe-output' };
+  };
+
+  const spawnUdsClient = (alias, remoteBin, remoteSock, { attachedExisting = false, verifiedSha = null } = {}) => {
+    const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, `${shQuote(remoteBin)} connect-uds --socket ${shQuote(remoteSock)}`], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child.stderr?.resume();
+    const client = DaemonClient.fromStdio(child);
+    child.once('error', () => { if (!client.closed) client.close(); });
+    client._attachedExisting = attachedExisting;
+    client._verifiedDaemonSha = verifiedSha;
+    const origClose = client.close.bind(client);
+    client.close = () => {
+      origClose();
+      child.kill('SIGTERM');
+    };
+    return client;
+  };
+
+  return async function connectOverSsh(hostRow, preselectedArtifact, { probeOnly = false, allowUpgrade = false } = {}) {
+    const alias = hostRow.alias;
+    if (probeOnly || !allowUpgrade) {
+      const probed = await probeRemoteState(alias);
+      if (probed.status === 'ALIVE') {
+        return spawnUdsClient(alias, probed.remoteBin, probed.remoteSock, { attachedExisting: true, verifiedSha: null });
+      }
+      if (probed.status === 'INDETERMINATE') {
+        throw new StudioError('daemon-state-unknown', `cannot determine host daemon state on ${alias} (${probed.reason}); refusing to deploy or restart`);
+      }
+      if (probeOnly) {
+        throw new StudioError('daemon-not-running', `existing host daemon is stopped on ${alias} (${probed.reason})`);
+      }
+    }
+    let arch = hostRow.arch;
+    if (!arch) {
+      const uname = (await sshExec(alias, 'uname -m', { sshBin })).toLowerCase();
+      arch = UNAME_TO_ARCH[uname];
+      requireThat(arch !== undefined, 'unsupported-host-arch', `unsupported remote arch "${uname}" on ${alias}`);
+    }
+    const filename = BINARY_BY_ARCH[arch];
+    const localPath = preselectedArtifact?.path ?? join(distDir, filename);
+    const expectedSha = preselectedArtifact?.sha256 ?? binaryDigest(localPath);
+
+    const resolvedDir = await sshExec(alias, `dir=${shExpandHome(remoteDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const resolvedState = await sshExec(alias, `dir=${shExpandHome(stateDir)}; mkdir -p "$dir" && cd "$dir" && pwd`, { sshBin });
+    const remoteBin = `${resolvedDir}/agent-studio-daemon`;
+    const remoteSock = `${resolvedState}/daemon.sock`;
+    const currentSha = await sshExec(alias, `if [ -x ${shQuote(remoteBin)} ]; then sha256sum ${shQuote(remoteBin)} | awk '{print $1}'; fi`, { sshBin });
+    let upgraded = false;
+    if (currentSha !== expectedSha) {
+      const randSuffix = randomBytes(6).toString('hex');
+      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}.${randSuffix}`, remoteBin, { sshBin });
+      const verifiedSha = await sshExec(alias, `sha256sum ${shQuote(remoteBin)} | awk '{print $1}'`, { sshBin });
+      requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
+      upgraded = true;
+    }
+
+    await sshExec(alias, buildEnsureDaemonCmd({ remoteSock, remoteBin, resolvedState, upgraded }), { sshBin });
+    return spawnUdsClient(alias, remoteBin, remoteSock, { attachedExisting: false, verifiedSha: expectedSha });
+  };
+}

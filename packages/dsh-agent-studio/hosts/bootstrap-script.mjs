@@ -206,6 +206,44 @@ case "$PERSIST_MODE" in
   *) LOG_HINT="$STATE_DIR/daemon.log" ;;
 esac
 trap 'fail "Local daemon startup failed; check $LOG_HINT"' ERR
+PIDFILE="$STATE_DIR/daemon.pid"
+stop_old_daemon() {
+  if [ ! -f "$PIDFILE" ]; then return 0; fi
+  local old_pid="" comm="" w=0
+  old_pid="$(tr -d '[:space:]' < "$PIDFILE" 2>/dev/null || true)"
+  case "$old_pid" in
+    ""|*[!0-9]*) rm -f "$PIDFILE"; return 0 ;;
+  esac
+  if kill -0 "$old_pid" 2>/dev/null; then
+    if [ -r "/proc/$old_pid/cmdline" ]; then
+      comm="$(tr '\\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
+    elif command -v ps >/dev/null 2>&1; then
+      comm="$(ps -p "$old_pid" -o args= 2>/dev/null || true)"
+    fi
+    case "$comm" in
+      ""|*agent-studio-daemon*|*"$BIN_PATH"*|*"$STATE_DIR"*)
+        kill "$old_pid" >/dev/null 2>&1 || true
+        while [ "$w" -lt 40 ] && kill -0 "$old_pid" 2>/dev/null; do
+          w=$((w + 1))
+          sleep 0.1
+        done
+        if kill -0 "$old_pid" 2>/dev/null; then
+          kill -9 "$old_pid" >/dev/null 2>&1 || true
+          w=0
+          while [ "$w" -lt 10 ] && kill -0 "$old_pid" 2>/dev/null; do
+            w=$((w + 1))
+            sleep 0.1
+          done
+        fi
+        ;;
+    esac
+  fi
+  rm -f "$PIDFILE"
+}
+if [ -f "$PIDFILE" ]; then
+  stop_old_daemon
+  rm -f "$SOCK_PATH"
+fi
 echo "==> Starting persistent Go Host Daemon (mode=$PERSIST_MODE, Reverse WS -> $WS_URL, UDS: $SOCK_PATH)"
 if [ "$PERSIST_MODE" = "systemd-system" ]; then
   cat > /etc/systemd/system/agent-studio-daemon.service <<UNIT
@@ -252,10 +290,10 @@ UNIT
   fi
 else
   echo "WARNING: systemd unavailable; daemon started with nohup and will NOT automatically survive host reboot or KillUserProcesses logout (#71)." >&2
-  if [ -f "$STATE_DIR/daemon.pid" ]; then kill "$(cat "$STATE_DIR/daemon.pid")" >/dev/null 2>&1 || true; rm -f "$STATE_DIR/daemon.pid"; fi
+  stop_old_daemon
   rm -f "$SOCK_PATH"
   nohup "$BIN_PATH" --state-dir "$STATE_DIR" --listen-uds "$SOCK_PATH" --connect-url "$WS_URL" --host-id "$HOST_ID" --token-file "$TOKEN_FILE"${insecureFlag} >"$STATE_DIR/daemon.log" 2>&1 </dev/null &
-  echo $! > "$STATE_DIR/daemon.pid"
+  echo $! > "$PIDFILE"
 fi
 
 for _ in {1..40}; do [ -S "$SOCK_PATH" ] && break; sleep 0.1; done
