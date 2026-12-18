@@ -76,8 +76,13 @@ export function workspaceFileScopes(sessions, router) {
 }
 
 export async function storedSessionCwd(persistence, sessionId) {
-  const stat = await persistence?.stat?.(sessionId);
-  return stat?.header?.cwd ?? stat?.cwd;
+  try {
+    const stat = await persistence?.stat?.(sessionId);
+    return stat?.header?.cwd ?? stat?.cwd;
+  } catch (err) {
+    void err;
+    return undefined;
+  }
 }
 
 function assertWorkspaceVerifiedForDispatch(ws, environment_id) {

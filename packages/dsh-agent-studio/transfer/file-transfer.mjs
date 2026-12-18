@@ -207,7 +207,7 @@ export class FileTransfer {
 
 /** One running host program, written to in order and finished once. */
 export class Upload {
-  #handle;#written=0;#closed=false;#busy=false;#failure;#size;#buffer='';#limits;
+  #handle;#written=0;#closed=false;#done=false;#busy=false;#failure;#size;#buffer='';#limits;
   constructor({handle,size,limits}) {
     this.#handle=handle;this.#size=size;this.#limits=limits;
     const ready=Promise.withResolvers(),finished=Promise.withResolvers();
@@ -224,7 +224,7 @@ export class Upload {
         let event;
         try {event=JSON.parse(line);} catch {continue;}
         if(event.event==='ready') ready.resolve();
-        else if(event.event==='done') finished.resolve({size:event.size});
+        else if(event.event==='done') {if(!this.#closed) this.#done=true;finished.resolve({size:event.size});}
         else if(event.event==='error') failWith(new StudioError(String(event.code ?? 'upload-failed'),String(event.message ?? 'the upload failed')));
       }
     };
@@ -249,9 +249,9 @@ export class Upload {
     handle.done.then(
       async()=>{
         await stdoutEnded;
-        failWith(new StudioError('upload-failed',this.#stderr() || 'the host program ended without finishing the upload'));
+        if(!this.#done) failWith(new StudioError('upload-failed',this.#stderr() || 'the host program ended without finishing the upload'));
       },
-      error=>failWith(new StudioError(error?.code ?? 'upload-failed',`the host program could not run: ${error?.message ?? error}`)),
+      error=>{if(!this.#done) failWith(new StudioError(error?.code ?? 'upload-failed',`the host program could not run: ${error?.message ?? error}`));},
     );
   }
   #stderr() {return this.#handle.collected?.stderr?.readFrom(0).text.trim().slice(0,400) ?? '';}
@@ -290,9 +290,10 @@ export class Upload {
       requireThat(!this.#closed,'upload-closed');
       requireThat(this.#written===this.#size,'size-mismatch',`${this.#written} of ${this.#size} bytes were sent`);
       this.#handle.stdin.end();
-      timer=setTimeout(()=>{this.#failure??=new StudioError('upload-timeout','the host did not finish the upload in time');this.#handle.terminate();},this.#limits.finishMs);
+      timer=setTimeout(()=>{this.#failure??=new StudioError('upload-timeout','the host did not finish the upload in time');this.#closed=true;this.#handle.terminate();},this.#limits.finishMs);
       timer.unref?.();
       const result=await this.finished;
+      if(this.#closed) throw this.#failure ?? new StudioError('upload-closed','upload was aborted while committing');
       this.#closed=true;
       return result;
     } catch(error) {
@@ -403,6 +404,7 @@ export class WorkspaceTransfers {
     entry.busy=true;
     try {
       const done=await entry.upload.finish();
+      if(this.uploads.get(id)!==entry) throw new StudioError('upload-closed','upload was aborted during commit');
       this.#drop(id,false);
       this.router.workspaces?.get?.(entry.anchor)?.fs?.invalidate?.();
       return done;

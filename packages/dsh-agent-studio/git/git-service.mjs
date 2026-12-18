@@ -143,7 +143,7 @@ export class GitService {
     requireThat(Number.isInteger(limit) && limit>=1 && limit<=LIMITS.log,'invalid-git-limit');
     if(ref!==undefined) requireThat(typeof ref==='string' && BRANCH.test(ref),'invalid-git-ref');
     await this.guard(signal);
-    const result=await this.#git(['log','-n',String(limit),'--no-color','--no-show-signature','--no-notes',`--format=${LOG_FORMAT}`,...(ref?[ref]:[]),'--'],{ok:[0,128],readOnly:true,signal});
+    const result=await this.#git(['log','-n',String(limit),'--no-color','--no-ext-diff','--no-textconv','--no-show-signature','--no-notes',`--format=${LOG_FORMAT}`,...(ref?[ref]:[]),'--'],{ok:[0,128],readOnly:true,signal});
     if(result.exitCode===0) return {commits:parseLog(String(result.stdout))};
     // A branch with no commits yet is an empty history; any other failure (an unknown ref) is an error.
     if(/does not have any commits yet/i.test(result.stderr)) return {commits:[]};
@@ -163,15 +163,28 @@ export class GitService {
   async stage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['add','--',...list],{signal});return this.status(signal,{trusted:true});},{signal});}
   async unstage(paths,signal) {const list=literalPaths(paths);return this.#write(async()=>{await this.#git(['reset','-q','--',...list],{ok:[0,1],signal});return this.status(signal,{trusted:true});},{signal});}
 
-  /** Throw away changes to paths: tracked files go back to the index, untracked ones are deleted. Needs `confirm: true`. */
-  async discard({paths,confirm},signal) {
+  /** Throw away changes to paths: tracked files go back to the index, untracked ones are deleted (unless `trackedOnly`). Needs `confirm: true`. */
+  async discard({paths,confirm,trackedOnly=false},signal) {
     requireThat(confirm===true,'confirmation-required','discarding cannot be undone: pass confirm: true');
     const list=literalPaths(paths);
     return this.#write(async()=>{
       const current=await this.status(signal,{trusted:true});
       requireThat(current.repository,'not-a-repository');
-      const byPath=new Map(current.entries.map(entry=>[entry.path,entry]));
-      const untracked=list.filter(path=>byPath.get(path)?.kind==='untracked'),tracked=list.filter(path=>!untracked.includes(path));
+      const stripSlash=p=>p.replace(/\/+$/,'');
+      const untrackedSet=new Set(),untrackedDirs=[];
+      for(const entry of current.entries) {
+        if(entry.kind!=='untracked') continue;
+        untrackedSet.add(entry.path);
+        untrackedSet.add(stripSlash(entry.path));
+        if(entry.path.endsWith('/')) untrackedDirs.push(entry.path);
+      }
+      const isUntracked=path=>untrackedSet.has(path) || untrackedSet.has(stripSlash(path)) || untrackedDirs.some(dir=>path.startsWith(dir));
+      const untracked=list.filter(isUntracked),tracked=list.filter(path=>!untracked.includes(path));
+      if(trackedOnly) {
+        if(untracked.length) throw new StudioError('git-failed','Cannot discard an untracked file from the Sidebar');
+        await this.#git(['restore','--worktree','--no-recurse-submodules','--',...list],{signal});
+        return this.status(signal,{trusted:true});
+      }
       if(tracked.length) await this.#git(['restore','--worktree','--no-recurse-submodules','--',...tracked],{signal});
       if(untracked.length) await this.#git(['clean','-f','-q','-d','--',...untracked],{signal});
       return this.status(signal,{trusted:true});
@@ -190,7 +203,7 @@ export class GitService {
     return this.#write(async()=>{
       const where=await this.repository(signal,{trusted:true});
       if(where.repository && where.prefix) {
-        const staged=await this.#git(['diff','--cached','--name-only','-z'],{ok:[0,1],readOnly:true,signal});
+        const staged=await this.#git(['diff','--cached','--name-only','--no-ext-diff','--no-textconv','-z'],{ok:[0,1],readOnly:true,signal});
         const outside=String(staged.stdout).split('\0').filter(Boolean).filter(p=>!p.startsWith(where.prefix));
         requireThat(outside.length===0,'git-outside-workspace',`staged changes outside this workspace (${outside.slice(0,3).join(', ')}) cannot be committed from a subdirectory workspace`);
       }
@@ -252,7 +265,7 @@ export class GitService {
     requireThat(typeof rev==='string' && (rev==='HEAD' || rev===':' || SHORT_OID.test(rev)),'invalid-git-ref');
     const target=literalPath(path);
     await this.guard(signal);
-    const result=await this.#git(['show',rev===':'?`:./${target}`:`${rev}:./${target}`],{ok:[0,128],maxBytes:LIMITS.diff,readOnly:true,signal});
+    const result=await this.#git(['show','--no-textconv','--no-ext-diff',rev===':'?`:./${target}`:`${rev}:./${target}`],{ok:[0,128],maxBytes:LIMITS.diff,readOnly:true,signal});
     return {content:result.exitCode===0?String(result.stdout):null};
   }
 
@@ -260,7 +273,7 @@ export class GitService {
   async logAll({count=30,skip=0}={},signal) {
     requireThat(Number.isInteger(count) && count>=1 && count<=LIMITS.log && Number.isInteger(skip) && skip>=0 && skip<=GRAPH_MAX_OFFSET,'invalid-git-limit');
     await this.guard(signal);
-    const result=await this.#git(['log','--all','--topo-order','-n',String(count),'--skip',String(skip),'--decorate=short','--no-color','--no-show-signature','--no-notes',
+    const result=await this.#git(['log','--all','--topo-order','-n',String(count),'--skip',String(skip),'--decorate=short','--no-color','--no-ext-diff','--no-textconv','--no-show-signature','--no-notes',
       '--pretty=format:%h%x1f%s%x1f%an%x1f%ai%x1f%H%x1f%D%x1f%P%x1e','--'],{ok:[0,128],maxBytes:HISTORY_BYTES,readOnly:true,signal});
     if(result.exitCode!==0) return [];
     return String(result.stdout).split('\x1e').map(record=>record.replace(/^\n/,'')).filter(Boolean).map(record=>{
@@ -317,7 +330,7 @@ export class GitService {
     const offset=position?.offset ?? 0;
     let entries=[];
     if(before.tips.length) {
-      const result=await this.#git(['log','--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+      const result=await this.#git(['log','--topo-order','--no-decorate','--no-ext-diff','--no-textconv','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
         '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00',...before.tips,'--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
       entries=parseGraphRecords(result.stdout,before.decorations);
     }
@@ -341,7 +354,7 @@ export class GitService {
     if(position && position.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','History changed; refresh');
     const offset=position?.offset ?? 0;
     const revArgs=['--branches','--remotes',...(before.head?['HEAD']:[])];
-    const result=await this.#git(['log',...revArgs,'--topo-order','--no-decorate','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+    const result=await this.#git(['log',...revArgs,'--topo-order','--no-decorate','--no-ext-diff','--no-textconv','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
       '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00','--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
     const entries=parseGraphRecords(result.stdout,before.decorations);
     const after=await this.#snapshot({toplevel:where.toplevel,enforceBranchLimit:false,kind:'history'},signal);

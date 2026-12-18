@@ -291,8 +291,9 @@ export class DshLlmBridgeAdapter {
       const finalizeBatch = ({ truncated, fromSeq, runState, runExitCode, runLastSeq, fallbackState, fallbackExitCode, isInitialAttach = false }) => {
         if (finished) return null;
         const bufferedExit = [...bufferedEvents.values()].find(e => e.kind === 'exited');
-        if (isInitialAttach && !truncated && runState === RunState.running && bufferedExit && bufferedEvents.size > 0) {
-          const st = bufferedExit.data?.state, ec = bufferedExit.data?.exit_code;
+        if (!truncated && runState === RunState.running && bufferedExit && bufferedEvents.size > 0 && !fallbackState) {
+          const ec = bufferedExit.data?.exit_code;
+          const st = bufferedExit.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
           if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); return null; }
           return { replayTail: { finalState: st, finalExitCode: ec } };
         }
@@ -332,7 +333,7 @@ export class DshLlmBridgeAdapter {
         clearGapTimer();
         tailReplayRunning = true;
         const fromSeq = deliveredSeq;
-        let shouldReschedule = false;
+        let shouldReschedule = false, followUpTail = null;
         try {
           const tail = await this.coordinator.controlAgentRun(this.principal, {
             op_id: `attach-completed:${run.run_id}:${fromSeq}`, run_id: run.run_id, command: 'attach', last_seq: fromSeq,
@@ -340,11 +341,13 @@ export class DshLlmBridgeAdapter {
           if (finished) return;
           if (tail?.run?.native_session_id) recordNative(tail.run.native_session_id);
           for (const ev of mergeAndSortEvents(tail?.events ?? [])) ingestEvent(ev, { deferGap: true });
-          finalizeBatch({
+          const outcome = finalizeBatch({
             truncated: tail?.truncated === true, fromSeq, runState: tail?.run?.state, runExitCode: tail?.run?.exit_code,
             runLastSeq: typeof tail?.run?.last_seq === 'number' ? tail.run.last_seq : 0, fallbackState: finalState, fallbackExitCode: finalExitCode,
           });
-          if (!finished && bufferedEvents.size > 0) {
+          if (!finished && outcome?.replayTail) {
+            followUpTail = outcome.replayTail;
+          } else if (!finished && bufferedEvents.size > 0) {
             if (deliveredSeq > fromSeq) {
               stalledGapReplays = 0;
               shouldReschedule = true;
@@ -361,8 +364,9 @@ export class DshLlmBridgeAdapter {
           finishWithIncompleteGap(replayErr);
         } finally {
           tailReplayRunning = false;
-          if (shouldReschedule) scheduleGapReplay();
         }
+        if (!finished && followUpTail) await replayCompletedTail(followUpTail);
+        else if (!finished && shouldReschedule) scheduleGapReplay();
       };
 
       const ingestEvent = (ev, { deferGap = false } = {}) => {
@@ -382,7 +386,8 @@ export class DshLlmBridgeAdapter {
         if (!finished && !deferGap && !tailReplayRunning && bufferedEvents.size > 0) {
           const exitEv = ev.kind === 'exited' ? ev : [...bufferedEvents.values()].find(e => e.kind === 'exited');
           if (exitEv) {
-            const st = exitEv.data?.state, ec = exitEv.data?.exit_code;
+            const ec = exitEv.data?.exit_code;
+            const st = exitEv.data?.state ?? (ec === 0 ? RunState.completed : RunState.failed);
             if (st === RunState.interrupted) { flushBufferedNonExit(); finishStream(finishChunk(st, ec)); }
             else void replayCompletedTail({ finalState: st, finalExitCode: ec });
           } else scheduleGapReplay();
@@ -429,6 +434,8 @@ export class DshLlmBridgeAdapter {
           await replayCompletedTail(initOutcome.replayTail);
         } else if (!finished && interrupt.state.confirmed && interrupt.state.cancelState === RunState.completed) {
           await replayCompletedTail();
+        } else if (!finished && bufferedEvents.size > 0) {
+          scheduleGapReplay();
         }
 
         while (true) {

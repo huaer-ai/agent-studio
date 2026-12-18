@@ -39,6 +39,19 @@ export function isAnchorServing(router, anchor) {
   }
 }
 
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+export function cliPaths(value) {
+  if (value === undefined) return undefined;
+  requireThat(
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+      && Object.keys(value).every(key => ['claude', 'codex', 'agy', 'opencode'].includes(key)),
+    'invalid-executables',
+    'executables may only name claude, codex, agy, or opencode',
+  );
+  return value;
+}
+
 export function validateDispatchArgs(input) {
   if (input.argv !== undefined) {
     requireThat(
@@ -51,9 +64,9 @@ export function validateDispatchArgs(input) {
   if (input.env !== undefined) {
     requireThat(
       isPlainObject(input.env)
-        && Object.entries(input.env).every(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string' && !v.includes('\0')),
+        && Object.entries(input.env).every(([k, v]) => ENV_KEY.test(k) && typeof v === 'string' && !v.includes('\0')),
       'invalid-input',
-      'env must be a plain object whose values are all strings',
+      'env must be a plain object with valid POSIX variable names and NUL-free string values',
     );
   }
 }

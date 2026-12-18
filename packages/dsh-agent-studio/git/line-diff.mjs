@@ -6,7 +6,7 @@ const MAX_MYERS_CELLS = 1_500_000;
 
 export function isInside(root, target) {
   const rel = posix.relative(root, target);
-  return rel === '' || (!rel.startsWith('..') && !posix.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !posix.isAbsolute(rel));
 }
 
 export function isTemporaryPath(path, roots) {

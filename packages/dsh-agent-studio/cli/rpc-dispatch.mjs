@@ -4,21 +4,10 @@ import { credentialRef, credentialValue } from '../profiles/profile-service.mjs'
 import { switchSessionModel } from './orchestrator-tools.mjs';
 import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
 import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
-import { isAnchorServing, isUnderAnchorsRoot, validateDispatchArgs } from './rpc-validators.mjs';
+import { cliPaths, isAnchorServing, isUnderAnchorsRoot, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
-
-function cliPaths(value) {
-  if (value === undefined) return undefined;
-  requireThat(
-    value !== null && typeof value === 'object' && !Array.isArray(value)
-      && Object.keys(value).every(key => ['claude', 'codex', 'agy', 'opencode'].includes(key)),
-    'invalid-executables',
-    'executables may only name claude, codex, agy, or opencode',
-  );
-  return value;
-}
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
@@ -148,19 +137,27 @@ export function createRpcDispatcher({
         const retireOffline = input.retire_offline_host === true;
         const hostRow = hosts.get(principal, host_id);
         const hostWorkspaces = workspaces.list(principal, { host_id, include_failed: true });
-        if (retireOffline) {
-          // B4: verify server-side that the host is genuinely offline & has no serving environments before allowing retirement.
+        const checkHostOffline = () => {
           const isOnline = Boolean(daemonHub?.isOnline?.(host_id))
             || Boolean(daemons?.getClient?.(host_id))
             || (hostRow.open_environments ?? 0) > 0
-            || hostWorkspaces.some(ws => ws.connection?.state === 'connected' || ws.connection?.state === 'connecting' || isAnchorServing(router, ws.anchor_path));
+            || hostWorkspaces.some(ws => ws.connection?.state === ChannelState.connected || ws.connection?.state === ChannelState.connecting || isAnchorServing(router, ws.anchor_path));
           requireThat(!isOnline, 'host-online-cannot-retire', 'host is online or serving workspaces; remove its workspaces normally instead of retiring offline');
-        }
+        };
+        if (retireOffline) checkHostOffline();
         if (retireOffline && hostWorkspaces.length > 0) {
-          // #56: revoke host token first so a retired offline host can never reconnect, then tombstone its workspaces.
-          daemonHub?.revokeHostToken(host_id);
+          // Verify occupancy of every workspace before removing any workspace or revoking durable host tokens (#228).
+          if (typeof workspaces.inUse === 'function') {
+            for (const ws of hostWorkspaces) {
+              const busy = await workspaces.inUse(principal, ws, { retireOfflineHost: true });
+              if (busy) {
+                store.audit(principal, 'workspace.remove', ws.workspace_id, 'conflict', { code: 'workspace-in-use', ...busy });
+                throw new StudioError('workspace-in-use', `workspace ${ws.name} is in use (${busy.reason})`);
+              }
+            }
+            checkHostOffline();
+          }
           daemons?.disconnectHost(host_id);
-          bootstrap?.revokeForHost?.(hostRow.name, principal);
           for (const ws of hostWorkspaces) {
             await workspaces.remove(principal, ws.workspace_id, { retire_offline_host: true });
             git.forget(ws.anchor_path);
@@ -243,11 +240,7 @@ export function createRpcDispatcher({
         // a browser-provided path. locate() also sees suspended bindings.
         fields(input, ['session_id'], ['session_id']);
         const id = text(input.session_id, 'session_id');
-        let cwd = ctx.sessions.get(id)?.header?.cwd;
-        if (cwd == null) {
-          const stored = await getSessionPersistence?.()?.stat?.(id);
-          cwd = stored?.header?.cwd ?? stored?.cwd;
-        }
+        const cwd = ctx.sessions.get(id)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), id);
         const hit = cwd && router.locate(cwd);
         if (!hit) {
           if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };

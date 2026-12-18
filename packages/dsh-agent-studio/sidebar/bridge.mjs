@@ -200,10 +200,14 @@ export const HANDLERS=Object.freeze({
   'git.commit':async({payload,git,signal})=>{await git.commit({message:text(payload,'message')},signal);return done();},
   'git.discard':async({payload,session,git,signal})=>{
     const path=requiredGitPath(session,payload);
-    // The Sidebar restores tracked files only (`git checkout -- path`); an untracked file is not "discarded" here, never deleted.
-    const current=await git.status(signal);
-    if(current.entries?.some(entry=>entry.path===path && entry.kind==='untracked')) throw Object.assign(new Error(`error: pathspec '${path}' did not match any file(s) known to git`),{code:'git-failed'});
-    await git.discard({paths:[path],confirm:true},signal);
+    // The Sidebar restores tracked files only; fast pre-check preserves mock-git callers while trackedOnly enforces atomicity inside GitService.#write.
+    if(typeof git.status==='function') {
+      const status=await git.status(signal);
+      if(status.entries.some(entry=>entry.path===path && entry.kind==='untracked')) {
+        throw new WireError('git-error',`error: pathspec '${path}' did not match any file(s) known to git`);
+      }
+    }
+    await git.discard({paths:[path],confirm:true,trackedOnly:true},signal);
     return done();
   },
   // Network: the host's own ssh keys for ssh remotes; for https remotes, the token of the host's profile for the hosts it lists.
@@ -243,7 +247,7 @@ function touchesAnchorRoot(anchorsRoot,payload) {
   return false;
 }
 
-export function installSidebarBridge({webServer,admit,session,files,git,original,editorGuard,uploads,anchorsRoot,credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
+export function installSidebarBridge({webServer,admit,session,files,git,original,editorGuard,uploads,anchorsRoot,principal='owner',credentials=()=>[],handlers=HANDLERS,log=()=>{},rawRoutes=true}) {
   async function serve(method,req,res) {
     const controller=new AbortController();
     res.once?.('close',()=>controller.abort());
@@ -289,7 +293,7 @@ export function installSidebarBridge({webServer,admit,session,files,git,original
     }
   }
   const disposers=[...SESSION_METHODS,...RELAYED_METHODS].map(method=>webServer.register({kind:'exact',path:SIDEBAR_API+method,handler:(req,res)=>serve(method,req,res)}));
-  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,log}));
+  if(rawRoutes) disposers.push(installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,principal,log}));
   return ()=>{for(const dispose of disposers) dispose();};
 }
 

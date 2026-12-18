@@ -166,7 +166,7 @@ export function decodeHtmlPath(pathname) {
   return {sessionId:parsed.sessionId,path:parsed.path};
 }
 
-export function installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,log=()=>{}}) {
+export function installRawRoutes({webServer,admit,session,files,editorGuard,uploads,anchorsRoot,principal='owner',log=()=>{}}) {
   /** For a request whose query names a session in a host workspace: the session; otherwise undefined and the original answers. */
   const hostSession=req=>{
     const id=queryOf(req).get('sessionId');
@@ -253,22 +253,22 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
     const overwriteFlag=params.get('overwrite');
     const overwrite=overwriteFlag==='1' || overwriteFlag==='true';
     if(uploads && current.workspace?.workspace_id) {
-      const principal=current.workspace.principal_id ?? 'owner';
-      const begun=await uploads.begin(principal,current.workspace.workspace_id,current.anchor,{path:at,name,size,overwrite},signal);
+      const uploadPrincipal=current.workspace.principal_id ?? principal;
+      const begun=await uploads.begin(uploadPrincipal,current.workspace.workspace_id,current.anchor,{path:at,name,size,overwrite},signal);
       try {
         let offset=0;
         for await (const chunk of req) {
           const bytes=typeof chunk==='string'?Buffer.from(chunk):chunk;
           for(let from=0;from<bytes.length;from+=WINDOW) {
             const piece=bytes.subarray(from,from+WINDOW);
-            await uploads.chunk(principal,begun.upload_id,{offset,data:piece.toString('base64')});
+            await uploads.chunk(uploadPrincipal,begun.upload_id,{offset,data:piece.toString('base64')});
             offset+=piece.length;
           }
         }
-        const done=await uploads.commit(principal,begun.upload_id);
+        const done=await uploads.commit(uploadPrincipal,begun.upload_id);
         send(res,200,{ok:true,value:{path:clientPath(current,posix.join(at,name)),size:done.size}});
       } catch(failure) {
-        uploads.abort(principal,begun.upload_id);
+        uploads.abort(uploadPrincipal,begun.upload_id);
         throw failure;
       }
       return;
