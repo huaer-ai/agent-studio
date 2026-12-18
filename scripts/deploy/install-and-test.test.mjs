@@ -248,3 +248,50 @@ test('reject remote execution, path traversal, unmanaged profiles and redirected
   assert.match(install().stderr, /Refusing profile symlink/);
   assert.equal(existsSync(join(dir, 'bin')), false);
 });
+
+test('#210: --remote expands default $HOME/agent-studio, rejects leading-dash target, and passes -- to ssh', t => {
+  const { repo, env } = fixture(t);
+  const script = join(repo, 'scripts/deploy/install-and-test.sh');
+  const tools = join(repo, '../tools');
+  write(join(tools, 'git'), '#!/bin/sh\necho "git $*" >> "$TRACE"\nif [ "$1" = "rev-parse" ]; then echo "deadbee"; exit 0; fi\nexit 0\n', 0o755);
+  write(join(tools, 'ssh'), '#!/bin/sh\nprintf "ssh:" >> "$TRACE"\nfor a in "$@"; do printf " [%s]" "$a" >> "$TRACE"; done\nprintf "\\n" >> "$TRACE"\nexit 0\n', 0o755);
+  const runRemote = (...args) => spawnSync('/bin/bash', [script, ...args], { cwd: repo, env, encoding: 'utf8' });
+
+  const bad = runRemote('--remote', '-oProxyCommand=id');
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /invalid --remote target/);
+  assert.equal(existsSync(env.TRACE), false);
+
+  const ok = runRemote('--remote', 'alice@box.example');
+  assert.equal(ok.status, 0, ok.stderr);
+  const trace = read(env.TRACE);
+  assert.match(trace, /ssh: \[-o\] \[BatchMode=yes\] \[--\] \[alice@box\.example\] \[mkdir -p -- "\$HOME\/agent-studio"\]/);
+  assert.match(trace, /ssh: \[-t\] \[--\] \[alice@box\.example\] \[cd -- "\$HOME\/agent-studio" && bash scripts\/deploy\/install-and-test\.sh/);
+  assert.doesNotMatch(trace, /\\\$HOME/);
+});
+
+test('#210: ssh-host-fixture.sh emits literal wrapper without root expansion and exits non-zero when sshd never becomes ready', t => {
+  const base = realpathSync(tmpdir()), root = mkdtempSync(join(base, 'as-ssh-fix-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const work = join(root, 'repo $(id) dir');
+  const script = join(work, 'scripts/ci/ssh-host-fixture.sh');
+  mkdirSync(dirname(script), { recursive: true });
+  copyFileSync(new URL('../ci/ssh-host-fixture.sh', import.meta.url), script);
+  const fakeBin = join(root, 'fakebin');
+  mkdirSync(fakeBin, { recursive: true });
+  // Fake sshd exits cleanly without listening; fake sleep exits immediately so readiness probes fail fast.
+  write(join(fakeBin, 'sshd'), '#!/bin/sh\nexit 0\n', 0o755);
+  write(join(fakeBin, 'sleep'), '#!/bin/sh\nexit 0\n', 0o755);
+  const res = spawnSync('/bin/bash', [script, 'start', '1'], {
+    cwd: work,
+    env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` },
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 1, `expected readiness failure exit 1, got ${res.status}: ${res.stderr}`);
+  assert.match(res.stderr, /failed readiness probe/);
+  const wrap = read(join(work, '.fixtures/ssh/bin/ssh'));
+  assert.doesNotMatch(wrap, /\$\(id\)/, 'wrapper must never interpolate $root');
+  assert.match(wrap, /dirname -- "\$0"/);
+  const sshdCfg = read(join(work, '.fixtures/ssh/host-1/sshd_config'));
+  assert.match(sshdCfg, /HostKey ".*repo \$\(id\) dir\/\.fixtures\/ssh\/host_key"/);
+});

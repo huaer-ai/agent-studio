@@ -24,7 +24,7 @@ export function watchEditorGeneration({sidebar, seat, call, isZh, page=globalThi
     const stale=new Map([...scopes].filter(([,scope])=>scope.pair).map(([id,scope])=>[id,scope.pair]));
     if (!stale.size) return;
     remove=sidebar.registerTabAction({id:'agent-studio:stale-editor',label,order:-50,
-      when:tab=>stale.has(tab.sessionId) && tab.tabType==='editor' && !tab.isDir && !!tab.path,
+      when:tab=>stale.has(tab.sessionId) && ['editor','files'].includes(tab.tabType) && !tab.isDir && !!tab.path,
       run:tab=>{
         if (!stale.has(tab.sessionId)) return;
         tab.fail(isZh()
