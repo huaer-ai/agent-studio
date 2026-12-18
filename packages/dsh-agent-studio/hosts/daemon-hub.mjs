@@ -11,6 +11,7 @@ import { DaemonClient } from './daemon-client.mjs';
 export const DAEMON_WS_PATH = '/agent-studio/daemon-ws';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+const MAX_FRAGMENTS = 1024;
 const PING_INTERVAL_MS = 20_000;
 const VALID_OPCODES = new Set([0x0, 0x1, 0x2, 0x8, 0x9, 0xA]);
 
@@ -101,6 +102,7 @@ export function acceptWebSocket(req, socket, head) {
   const queue = new ByteQueue(head);
   let fragments = [];
   let fragBytes = 0;
+  let inFragment = false;
   let closed = false;
   let lineHandler = null;
   let closeHandler = null;
@@ -128,9 +130,10 @@ export function acceptWebSocket(req, socket, head) {
       const b0 = h2[0], b1 = h2[1];
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
-      if (!VALID_OPCODES.has(opcode)) { socket.destroy(); finish('protocol-error'); return; }
+      if (!VALID_OPCODES.has(opcode)) { finish('protocol-error'); socket.destroy(); return; }
       const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
+      if (opcode >= 0x8 && (!fin || len > 125)) { finish('protocol-error'); socket.destroy(); return; }
       let offset = 2;
 
       if (len === 126) {
@@ -142,11 +145,11 @@ export function acceptWebSocket(req, socket, head) {
         const h10 = queue.peekHeader(10);
         if (!h10) return;
         const big = h10.readBigUInt64BE(2);
-        if (big > BigInt(MAX_FRAME_BYTES)) { socket.destroy(); finish('frame-too-large'); return; }
+        if (big > BigInt(MAX_FRAME_BYTES)) { finish('frame-too-large'); socket.destroy(); return; }
         len = Number(big);
         offset = 10;
       }
-      if (len > MAX_FRAME_BYTES) { socket.destroy(); finish('frame-too-large'); return; }
+      if (len > MAX_FRAME_BYTES) { finish('frame-too-large'); socket.destroy(); return; }
       const maskLen = masked ? 4 : 0;
       if (queue.length < offset + maskLen + len) return;
 
@@ -158,19 +161,26 @@ export function acceptWebSocket(req, socket, head) {
       }
 
       if (opcode === 0x8) {
-        if (!socket.destroyed) socket.end(encodeServerFrame(0x8, Buffer.alloc(0)));
-        socket.destroy(); finish('peer-closed'); return;
+        const open = !socket.destroyed;
+        finish('peer-closed');
+        if (open) socket.end(encodeServerFrame(0x8, Buffer.alloc(0)));
+        socket.destroy(); return;
       }
       if (opcode === 0x9) { if (!socket.destroyed) socket.write(encodeServerFrame(0xA, payload)); continue; }
       if (opcode === 0xA) continue;
+      if (opcode === 0x0 ? !inFragment : inFragment) { finish('protocol-error'); socket.destroy(); return; }
+      if (fragments.length >= MAX_FRAGMENTS) { finish('too-many-fragments'); socket.destroy(); return; }
       fragments.push(payload);
       fragBytes += payload.length;
-      if (fragBytes > MAX_FRAME_BYTES) { socket.destroy(); finish('message-too-large'); return; }
+      if (fragBytes > MAX_FRAME_BYTES) { finish('message-too-large'); socket.destroy(); return; }
       if (fin) {
         const full = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, fragBytes);
         fragments = [];
         fragBytes = 0;
+        inFragment = false;
         emitMessage(full.toString('utf8'));
+      } else {
+        inFragment = true;
       }
     }
   };

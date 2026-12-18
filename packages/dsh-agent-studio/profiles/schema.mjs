@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { StudioError, fields, requireThat } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './host-guard.mjs';
+import { GIT_HOST, canonicalHttpsHost, normalizeGitRepoPath, parseGitHubOrGitLabSourceURL } from './profile-helpers.mjs';
 
 export const BACKENDS = Object.freeze(['dsh', 'claude', 'claude-code', 'codex', 'agy', 'opencode']);
 export const DOCUMENT_FORMAT = 'agent-studio-profiles/1';
@@ -11,6 +12,7 @@ export const CREDENTIAL_REF = /^AGENT_STUDIO_[A-Z0-9_]{1,100}$/;
 export const LIMITS = Object.freeze({ variables: 32, value: 4096, secret: 16384, name: 100, profiles: 100, rules: 128, skills: 64, mcp: 64, plugins: 64 });
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,99}$/;
+export const HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,100}$/;
 const FORBIDDEN_ENV = /^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|PS[1-4]|PROMPT_COMMAND|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|GLOBIGNORE|LD_[A-Z0-9_]*|DYLD_[A-Z0-9_]*|GCONV_PATH|LOCPATH|NLSPATH|TZDIR|HOSTALIASES|MALLOC_[A-Z0-9_]*|SSLKEYLOGFILE|NODE_OPTIONS|NODE_PATH|NODE_TLS_REJECT_UNAUTHORIZED|PYTHON[A-Z0-9_]*|PERL5?[A-Z0-9_]*|RUBY[A-Z0-9_]*|GIT_[A-Z0-9_]*|SSH_[A-Z0-9_]*|DSH_[A-Z0-9_]*|AGENT_STUDIO_[A-Z0-9_]*|DOCKER_[A-Z0-9_]*|CLAUDE_CONFIG_DIR|CLAUDE_SETTINGS_PATH|CODEX_HOME|OPENCODE_CONFIG|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG_DIR|XDG_CONFIG_HOME)$/i;
 const FORBIDDEN_PROXY_ENV = /^(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|FTP_PROXY)$/i;
 const PLAIN_VALUE = /^[^\u0000-\u0008\u000a-\u001f\u007f]*$/;
@@ -18,7 +20,6 @@ const SECRET_NAME = /(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|
 const SECRET_HEADER = /^(?:authorization|proxy-authorization|cookie|set-cookie)$|(?:^|[_-])(?:token|secret|password|passwd|passphrase|api[-_]?key|auth|credentials?|private[-_]?key|access[-_]?key)(?:$|[_-])/i;
 const SECRET_VALUE = /^(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,})|:\/\/[^/\s:@]+:[^/\s@]+@/;
 const OWN_CONFIGURATION = /^AGENT_STUDIO_(?:ROOT|SSH_[A-Z0-9_]*|DIAGNOSTICS|SDK|SIDEBAR|HELPER_[A-Z0-9_]*|PLAYWRIGHT|STATE[A-Z0-9_]*)$/;
-const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
 export const PROVIDER_ROUTE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const GIT_DEFAULT_USERNAME = 'x-access-token';
 
@@ -153,6 +154,30 @@ function checkReasoningEfforts(arr, label) {
   }
 }
 
+function checkPlainHeaders(headers, label) {
+  requireThat(headers !== null && typeof headers === 'object' && !Array.isArray(headers), 'invalid-profile', `${label} must be an object`);
+  for (const [k, v] of Object.entries(headers)) {
+    requireThat(HTTP_HEADER_NAME.test(k), 'invalid-profile', `${label}.${k}: invalid HTTP header name`);
+    requireThat(!SECRET_NAME.test(k) && !SECRET_HEADER.test(k), 'secret-in-plain-value', `${label}.${k} looks like a secret`);
+    checkPlainString(v, `${label}.${k}`);
+  }
+}
+
+function checkHttpMcpCredentials(name, env = {}, credentials = {}, headers = {}) {
+  requireThat(credentials !== null && typeof credentials === 'object' && !Array.isArray(credentials), 'invalid-profile', `mcp_servers.${name}.credentials must be an object`);
+  requireThat(Object.keys(env).length + Object.keys(credentials).length <= LIMITS.variables, 'invalid-profile', `at most ${LIMITS.variables} variables in mcp_servers.${name}`);
+  const plainLower = new Set(Object.keys(headers).map(h => h.toLowerCase()));
+  const seenLower = new Set();
+  for (const [header, ref] of Object.entries(credentials)) {
+    requireThat(HTTP_HEADER_NAME.test(header), 'invalid-profile', `mcp_servers.${name}.credentials.${header}: invalid HTTP header name`);
+    const lower = header.toLowerCase();
+    requireThat(!plainLower.has(lower), 'invalid-profile', `mcp_servers.${name}.${header} is both a plain header and a credential`);
+    requireThat(!seenLower.has(lower), 'invalid-profile', `mcp_servers.${name}.credentials duplicates header ${header}`);
+    seenLower.add(lower);
+    credentialRef(ref);
+  }
+}
+
 function normalizeModelConfig(modelConfig) {
   fields(modelConfig, ['providers', 'backend_bindings'], []);
   const providers = modelConfig.providers ?? {};
@@ -172,11 +197,7 @@ function normalizeModelConfig(modelConfig) {
     if (spec.defaultContextWindow !== undefined) requireThat(Number.isInteger(spec.defaultContextWindow) && spec.defaultContextWindow > 0, 'invalid-profile', `model_config.providers.${route}.defaultContextWindow must be a positive integer`);
     if (spec.defaultMaxTokens !== undefined) requireThat(Number.isInteger(spec.defaultMaxTokens) && spec.defaultMaxTokens > 0, 'invalid-profile', `model_config.providers.${route}.defaultMaxTokens must be a positive integer`);
     if (spec.headers !== undefined) {
-      requireThat(spec.headers !== null && typeof spec.headers === 'object' && !Array.isArray(spec.headers), 'invalid-profile', `model_config.providers.${route}.headers must be an object`);
-      for (const [k, v] of Object.entries(spec.headers)) {
-        requireThat(!SECRET_NAME.test(k) && !SECRET_HEADER.test(k), 'secret-in-plain-value', `model_config.providers.${route}.headers.${k} looks like a secret`);
-        checkPlainString(v, `model_config.providers.${route}.headers.${k}`);
-      }
+      checkPlainHeaders(spec.headers, `model_config.providers.${route}.headers`);
     }
     if (spec.models !== undefined) {
       requireThat(Array.isArray(spec.models) && spec.models.length <= 256, 'invalid-profile', `model_config.providers.${route}.models must be an array`);
@@ -246,8 +267,16 @@ function normalizeMcpServers(servers) {
         throw new StudioError('incompatible-backend-protocol', `mcp_servers.${name}: codex does not support legacy sse MCP transport; use http or exclude codex from backends`);
       }
     }
-    if (entry.env !== undefined || entry.credentials !== undefined) {
-      normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});
+    if (entry.headers !== undefined) {
+      checkPlainHeaders(entry.headers, `mcp_servers.${name}.headers`);
+    }
+    if (entry.transport === 'stdio') {
+      if (entry.env !== undefined || entry.credentials !== undefined) {
+        normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env ?? {}, entry.credentials ?? {});
+      }
+    } else {
+      if (entry.env !== undefined) normalizeEnvAndCreds(`mcp_servers.${name}`, entry.env, {});
+      if (entry.credentials !== undefined) checkHttpMcpCredentials(name, entry.env ?? {}, entry.credentials, entry.headers ?? {});
     }
     if (entry.args !== undefined) {
       requireThat(Array.isArray(entry.args), 'invalid-profile', `mcp_servers.${name}.args must be an array`);
@@ -255,13 +284,6 @@ function normalizeMcpServers(servers) {
     }
     if (entry.backends !== undefined) {
       requireThat(Array.isArray(entry.backends) && entry.backends.every(b => typeof b === 'string' && BACKENDS.includes(b)), 'invalid-profile', `mcp_servers.${name}.backends must be an array of known backends`);
-    }
-    if (entry.headers !== undefined) {
-      requireThat(entry.headers !== null && typeof entry.headers === 'object' && !Array.isArray(entry.headers), 'invalid-profile', `mcp_servers.${name}.headers must be an object`);
-      for (const [k, v] of Object.entries(entry.headers)) {
-        requireThat(!SECRET_NAME.test(k) && !SECRET_HEADER.test(k), 'secret-in-plain-value', `mcp_servers.${name}.headers.${k} looks like a secret`);
-        checkPlainString(v, `mcp_servers.${name}.headers.${k}`);
-      }
     }
     out[name] = entry;
   }
@@ -284,52 +306,6 @@ export function pluginAssetName(raw) {
   }
   const trimmed = out.replace(/^[._]+|[._]+$/g, '');
   return trimmed || 'asset';
-}
-
-function canonicalHttpsHost(raw, label = 'host') {
-  const lower = String(raw ?? '').trim().toLowerCase();
-  const colon = lower.lastIndexOf(':');
-  if (colon === -1) return lower;
-  const hostPart = lower.slice(0, colon);
-  const portNum = Number(lower.slice(colon + 1));
-  requireThat(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid-profile', `${label} has invalid port in "${raw}"`);
-  return portNum === 443 ? hostPart : `${hostPart}:${portNum}`;
-}
-
-function normalizeGitRepoPath(raw, label, sourceKind = '') {
-  requireThat(typeof raw === 'string', 'invalid-profile', `${label} must be a string`);
-  const cleaned = raw.trim().replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-  const parts = cleaned.split('/');
-  requireThat(
-    parts.length >= 2 && parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !/[\s?#:\\@%]/.test(seg)),
-    'invalid-profile',
-    `${label} must be a valid owner/repo path`,
-  );
-  if (sourceKind === 'github') {
-    requireThat(parts.length === 2, 'invalid-profile', `${label} must be an owner/repo path for github`);
-  } else if (sourceKind === 'gitlab') {
-    requireThat(!parts.includes('-'), 'invalid-profile', `${label} must be a repository path, not a GitLab web UI URL`);
-  }
-  return parts.join('/');
-}
-
-function parseGitHubOrGitLabSourceURL(raw, label, sourceKind) {
-  requireThat(typeof raw === 'string' && /^https:\/\//i.test(raw.trim()), 'invalid-profile', `${label} must be an https://<host>/<owner>/<repo>[.git] URL`);
-  const trimmed = raw.trim();
-  const pathStart = trimmed.indexOf('/', 8);
-  requireThat(pathStart > 8, 'invalid-profile', `${label} must include /<owner>/<repo> path`);
-  requireThat(!/(?:^|\/)\.\.?(?:\/|$)/.test(trimmed.slice(pathStart)), 'invalid-profile', `${label} must not contain dot path segments`);
-  let u;
-  try { u = new URL(trimmed); } catch {
-    requireThat(false, 'invalid-profile', `${label} is not a valid https URL`);
-  }
-  requireThat(u.protocol === 'https:', 'invalid-profile', `${label} must use https://`);
-  requireThat(!u.username && !u.password, 'secret-in-plain-value', `${label} must not embed credentials; use credential_ref`);
-  requireThat(!u.search && !u.hash, 'invalid-profile', `${label} must not include query string or fragment`);
-  const host = canonicalHttpsHost(u.host);
-  requireThat(GIT_HOST.test(host), 'invalid-profile', `${label} host "${host}" is not a valid git host`);
-  const repo = normalizeGitRepoPath(u.pathname, label, sourceKind);
-  return { host, repo };
 }
 
 function normalizePlugins(plugins) {

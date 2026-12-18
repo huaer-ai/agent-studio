@@ -4,16 +4,9 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { StudioError } from '../store.mjs';
 import { localHostIdentity } from './ssh-host.mjs';
+import { createSubState, ingestAttachEvents, isRangeTruncated, prepareReattachCommit } from './daemon-replay-helpers.mjs';
 
 export const DAEMON_RPC_PROTOCOL = '1.0.0';
-
-function isRangeTruncated(attached, reqFromSeq, wireFromSeq) {
-  if (attached?.truncated !== true) return false;
-  if (reqFromSeq <= wireFromSeq) return true;
-  const seqs = (attached.events ?? []).map(e => e?.seq).filter(s => typeof s === 'number' && s > 0);
-  if (seqs.length > 0) return Math.min(...seqs) > reqFromSeq + 1;
-  return typeof attached.last_seq === 'number' ? reqFromSeq < attached.last_seq : true;
-}
 
 const withRoot = (params, opts) => (typeof opts?.root === 'string' && opts.root ? { ...params, root: opts.root } : params);
 
@@ -243,20 +236,10 @@ export class DaemonClient {
   #sub(run_id) {
     let sub = this.subState.get(run_id);
     if (!sub) {
-      sub = {
-        initialized: false, cursor: 0, holdback: new Map(),
-        active: 0, minFromSeq: Infinity, succeededFromSeq: Infinity, maxLastSeq: 0,
-        truncated: false, hasBatchSeqs: false, batchBySeq: new Map(), noSeq: [], onAttachedHooks: [], onFlushedHooks: [],
-      };
+      sub = createSubState();
       this.subState.set(run_id, sub);
     }
     return sub;
-  }
-
-  #resetBatch(sub) {
-    sub.minFromSeq = Infinity; sub.succeededFromSeq = Infinity; sub.maxLastSeq = 0;
-    sub.truncated = false; sub.hasBatchSeqs = false;
-    sub.batchBySeq.clear(); sub.noSeq = []; sub.onAttachedHooks = []; sub.onFlushedHooks = [];
   }
 
   #emitAgentEvent(ev, sub) {
@@ -313,30 +296,21 @@ export class DaemonClient {
   async attachAndReplay(run_id, fromSeq = this.lastSeqOf(run_id), { onAttached, onFlushed, timeoutMs, signal } = {}) {
     const sub = this.#sub(run_id);
     const wireFromSeq = sub.initialized ? Math.min(fromSeq, sub.cursor) : fromSeq;
+    const caller = { wireFromSeq, succeeded: false };
     sub.active += 1;
-    if (wireFromSeq < sub.minFromSeq) sub.minFromSeq = wireFromSeq;
+    sub.callers.add(caller);
     let attached;
     try {
       const rpcOpts = timeoutMs !== undefined || signal !== undefined ? { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(signal !== undefined ? { signal } : {}) } : undefined;
       attached = await this.#attachPaged(run_id, wireFromSeq, rpcOpts);
     } catch (err) {
+      sub.callers.delete(caller);
       sub.active -= 1;
       if (sub.active === 0) this.#finishReattach(run_id, sub);
       throw err;
     }
-    if (attached?.truncated === true) sub.truncated = true;
-    if (typeof attached?.last_seq === 'number' && attached.last_seq > sub.maxLastSeq) sub.maxLastSeq = attached.last_seq;
-    for (const raw of attached?.events ?? []) {
-      if (!raw || typeof raw !== 'object') continue;
-      const ev = raw.run_id ? raw : { ...raw, run_id };
-      if (typeof ev.seq === 'number') {
-        sub.hasBatchSeqs = true;
-        if (!sub.batchBySeq.has(ev.seq)) sub.batchBySeq.set(ev.seq, ev);
-      } else {
-        sub.noSeq.push(ev);
-      }
-    }
-    if (wireFromSeq < sub.succeededFromSeq) sub.succeededFromSeq = wireFromSeq;
+    ingestAttachEvents(sub, run_id, attached);
+    caller.succeeded = true;
     if (onAttached) sub.onAttachedHooks.push(ordered => onAttached(attached, ordered));
     if (onFlushed) sub.onFlushedHooks.push(() => onFlushed(attached));
     sub.active -= 1;
@@ -352,45 +326,12 @@ export class DaemonClient {
   }
 
   #finishReattach(run_id, sub) {
-    const requiredFromSeq = sub.initialized ? sub.cursor : sub.minFromSeq;
-    const canCommit = Number.isFinite(sub.succeededFromSeq) && (sub.succeededFromSeq <= requiredFromSeq || sub.truncated);
-    if (!canCommit) {
-      this.#resetBatch(sub);
-      return;
-    }
-    let maxKnown = sub.maxLastSeq;
-    for (const [seq, ev] of sub.batchBySeq) {
-      if (seq > maxKnown) maxKnown = seq;
-      if (!sub.holdback.has(seq)) sub.holdback.set(seq, ev);
-    }
-    if (!sub.initialized) {
-      sub.initialized = true;
-      sub.cursor = maxKnown > 0 ? Math.min(sub.succeededFromSeq, maxKnown) : 0;
-    }
-    if (sub.truncated) {
-      const batchSeqs = [...sub.batchBySeq.keys()].filter(s => s > 0);
-      let base = batchSeqs.length > 0 ? Math.min(...batchSeqs) - 1 : sub.maxLastSeq;
-      while (base > sub.cursor && sub.holdback.has(base)) base -= 1;
-      if (base > sub.cursor) sub.cursor = base;
-    } else if (!sub.hasBatchSeqs && sub.maxLastSeq > sub.cursor) {
-      sub.cursor = sub.maxLastSeq;
-    }
-    for (const s of [...sub.holdback.keys()]) { if (s <= sub.cursor) sub.holdback.delete(s); }
-    const ordered = [];
-    let probe = sub.cursor + 1;
-    while (sub.holdback.has(probe)) {
-      ordered.push(sub.holdback.get(probe));
-      sub.holdback.delete(probe);
-      probe += 1;
-    }
-    ordered.push(...sub.noSeq);
+    const committed = prepareReattachCommit(sub);
+    if (!committed) return;
     if (sub.cursor > this.lastSeqOf(run_id)) this.lastSeqByRun.set(run_id, sub.cursor);
-    const onAttachedHooks = sub.onAttachedHooks;
-    const onFlushedHooks = sub.onFlushedHooks;
-    this.#resetBatch(sub);
-    for (const hook of onAttachedHooks) hook(ordered);
-    for (const ev of ordered) this.#emitAgentEvent(ev, sub);
-    for (const hook of onFlushedHooks) hook();
+    for (const hook of committed.onAttachedHooks) hook(committed.ordered);
+    for (const ev of committed.ordered) this.#emitAgentEvent(ev, sub);
+    for (const hook of committed.onFlushedHooks) hook();
   }
 
   /** Reattach surviving runs for an environment after reconnect, gating discovery via optional onDiscovered (I11). */
