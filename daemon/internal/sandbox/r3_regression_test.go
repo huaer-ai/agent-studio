@@ -50,10 +50,12 @@ func TestR3CodexMountpointSeparateDirAndSentinelVerification(t *testing.T) {
 	}
 
 	// Replacing stub with a different inode (even 0-byte 0444!) fails closed due to sentinel inode check.
-	if err := os.Remove(stubPath); err != nil {
+	// Create the replacement before unlinking stubPath so ext4 cannot immediately reuse the freed inode.
+	altPath := filepath.Join(codexStateDir, "config.toml.new")
+	if err := os.WriteFile(altPath, nil, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(stubPath, nil, 0o444); err != nil {
+	if err := os.Rename(altPath, stubPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := mgr.EnsureCodexConfig(context.Background(), "ws-r3"); err == nil || !strings.Contains(err.Error(), "unsafe-sandbox-codex-config") {
