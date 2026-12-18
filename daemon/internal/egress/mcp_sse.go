@@ -132,6 +132,8 @@ func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, 
 	case "gzip":
 		gzr, err := gzip.NewReader(resp.Body)
 		if err != nil {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Content-Length")
 			http.Error(w, "invalid gzip SSE stream from upstream", http.StatusBadGateway)
 			return
 		}
@@ -139,6 +141,8 @@ func (g *Gateway) serveMCPSSEStream(w http.ResponseWriter, resp *http.Response, 
 		w.Header().Del("Content-Encoding")
 		reader = gzr
 	default:
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
 		http.Error(w, "unsupported SSE content-encoding: "+ce, http.StatusBadGateway)
 		return
 	}

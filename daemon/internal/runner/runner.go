@@ -114,30 +114,6 @@ func NewSupervisor() *Supervisor {
 	}
 }
 
-// WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
-func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
-	s.managedDir = dir
-	return s
-}
-
-// WithHostGateway configures a reachable host-side egress loopback gateway for bare-host AgentRuns.
-func (s *Supervisor) WithHostGateway(fn HostGatewayFunc) *Supervisor {
-	s.hostGateway = fn
-	return s
-}
-
-// WithDockerHost pins container `docker exec` runs to the same Docker engine endpoint as sandbox.Manager.
-func (s *Supervisor) WithDockerHost(fn DockerHostFunc) *Supervisor {
-	s.dockerHost = fn
-	return s
-}
-
-// WithSandboxCodexSetup configures symlink-safe verification/migration of <agentStateDir>/.codex/config.toml on container Codex launches.
-func (s *Supervisor) WithSandboxCodexSetup(fn SandboxCodexSetupFunc) *Supervisor {
-	s.sandboxCodexSetup = fn
-	return s
-}
-
 // BuildCommand constructs the exact exec.Cmd that Start will execute (shared for cross-package engine tests).
 func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams) (*exec.Cmd, error) {
 	if !proto.ValidBackend(p.Backend) {
@@ -314,6 +290,12 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 			return proto.AgentRunSummary{}, hsErr
 		}
 		run.mu.Lock()
+		if run.status.IsTerminal() {
+			run.mu.Unlock()
+			hsErr := errors.New("run-canceled-during-startup")
+			s.abortFailedStart(run, p.RunID, hsErr)
+			return proto.AgentRunSummary{}, hsErr
+		}
 		run.handshakePending = false
 		if !run.stdinClosed && !run.oneShot {
 			run.startInputWriter(run.stdin)
@@ -450,6 +432,10 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 	}
 	run.approvals[p.ApprovalID] = p.Decision
 	run.removePendingApprovalLocked(p.ApprovalID)
+	if run.exitedEmitted {
+		run.mu.Unlock()
+		return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: p.Decision, Applied: true}, nil
+	}
 	ev, subs := run.buf.AppendOnly("approval_resolved", map[string]any{"approval_id": p.ApprovalID, "decision": p.Decision, "reason": p.Reason})
 	run.mu.Unlock()
 	ringbuf.Notify(ev, subs)

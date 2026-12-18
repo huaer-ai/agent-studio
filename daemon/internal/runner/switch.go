@@ -11,13 +11,14 @@ import (
 )
 
 type switchAck struct {
-	ok            bool
-	processExited bool
-	errMsg        string
-	hasConfigOpts bool
-	configOptions []acpConfigOption
-	currentModel  string
-	sessionID     string
+	ok               bool
+	processExited    bool
+	errMsg           string
+	hasConfigOpts    bool
+	configOptions    []acpConfigOption
+	currentModel     string
+	sessionID        string
+	invalidSessionID bool
 }
 
 type pendingSwitch struct {
@@ -144,7 +145,7 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 				if ack.hasConfigOpts {
 					r.updateACPConfigOptionsLocked(ack.configOptions)
 				}
-				if resolved, confirmedRoute, _ := resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel); resolved != "" {
+				if resolved, confirmedRoute, _ := resolveConfirmedACPModel(r.extractACPModelFromAckLocked(ack), p.newRoute, p.upstreamModel, p.effectiveModel); resolved != "" {
 					actualModel = resolved
 					if confirmedRoute != "" {
 						actualRoute = confirmedRoute
@@ -170,7 +171,7 @@ func (r *ManagedProcess) resolvePendingSwitch(reqID string, ack switchAck) bool 
 						unapplied = p.requestedEffort
 					}
 				}
-				confirmedModel, confirmedRoute, _ = resolveConfirmedACPModel(ack.currentModel, p.newRoute, p.upstreamModel, p.effectiveModel)
+				confirmedModel, confirmedRoute, _ = resolveConfirmedACPModel(r.extractACPModelFromAckLocked(ack), p.newRoute, p.upstreamModel, p.effectiveModel)
 			}
 			evKind, evData, _, _ := r.tryCommitEffortLocked(reqID, confirmedModel, confirmedRoute, nextEffort, unapplied, p.modelGen, p.opGen, true)
 			ev, cbs := r.buf.AppendOnly(evKind, evData)

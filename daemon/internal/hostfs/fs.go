@@ -300,14 +300,25 @@ func writeTextLockedWithMode(writePath string, content string, expected *WriteIn
 				before = &s
 			}
 		}
-	} else if expected != nil && expected.Kind == "replaceIfVersion" {
-		return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
+	} else {
+		if expected != nil && expected.Kind == "replaceIfVersion" {
+			return WriteResult{}, fsErr("FS_NOT_FOUND", "file no longer exists")
+		}
+		if lfi, lerr := os.Lstat(writePath); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			if expected != nil && expected.Kind == "createIfAbsent" {
+				return WriteResult{}, fsErr("FS_ALREADY_EXISTS", "file already exists")
+			}
+			return WriteResult{}, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
+		} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return WriteResult{}, mapOS(lerr)
+		}
 	}
 	if modeOverride != nil {
 		perm = modeOverride.Perm()
 	}
+	noReplace := expected != nil && expected.Kind == "createIfAbsent"
 	rawBytes := []byte(content)
-	nextFi, err := atomicWriteFile(writePath, rawBytes, perm, prevMod)
+	nextFi, err := atomicWriteFile(writePath, rawBytes, perm, prevMod, noReplace)
 	if err != nil {
 		return WriteResult{}, err
 	}
@@ -359,6 +370,12 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 		}
 		perm = fi.Mode().Perm()
 		prevMod = fi.ModTime()
+	} else {
+		if lfi, lerr := os.Lstat(writePath); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			return nil, fsErr("FS_PERMISSION_DENIED", "cannot write through dangling symlink")
+		} else if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			return nil, mapOS(lerr)
+		}
 	}
 	if expectedVersion != "" {
 		if !existed || versionOfPath(writePath, fi) != expectedVersion {
@@ -370,7 +387,7 @@ func WriteBytesBase64(target Target, b64 string, overwrite bool, expectedMtimeMs
 			return nil, fsErr("FS_CONFLICT", "the file changed on the host since it was opened")
 		}
 	}
-	nextFi, err := atomicWriteFile(writePath, raw, perm, prevMod)
+	nextFi, err := atomicWriteFile(writePath, raw, perm, prevMod, !overwrite)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +427,7 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
 	}
 	afterBytes := []byte(after)
-	nextFi, err := atomicWriteFile(writePath, afterBytes, fi.Mode().Perm(), fi.ModTime())
+	nextFi, err := atomicWriteFile(writePath, afterBytes, fi.Mode().Perm(), fi.ModTime(), false)
 	if err != nil {
 		return EditResult{}, err
 	}

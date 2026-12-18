@@ -126,9 +126,7 @@ func (b *Buffer) Replay(lastSeq uint64) (events []proto.AgentEvent, currentLast 
 		return []proto.AgentEvent{}, currentLast, false
 	}
 	oldest := b.items[0].Seq
-	if lastSeq > 0 && lastSeq+1 < oldest {
-		truncated = true
-	} else if lastSeq == 0 && oldest > 1 {
+	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
 	out := make([]proto.AgentEvent, 0, len(b.items))
@@ -156,9 +154,7 @@ func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.Age
 		return []proto.AgentEvent{}, currentLast, false, false, currentLast
 	}
 	oldest := b.items[0].Seq
-	if lastSeq > 0 && lastSeq+1 < oldest {
-		truncated = true
-	} else if lastSeq == 0 && oldest > 1 {
+	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
 	out := make([]proto.AgentEvent, 0, min(len(b.items), 64))

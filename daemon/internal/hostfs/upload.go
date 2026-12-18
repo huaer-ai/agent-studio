@@ -207,7 +207,8 @@ func (u *UploadManager) WriteChunk(id string, offset int64, b64 string) (int64, 
 	if up.written+int64(len(raw)) > up.size {
 		return 0, fsErr("size-mismatch", "more data than announced")
 	}
-	if _, err := up.file.Write(raw); err != nil {
+	if _, err := up.file.WriteAt(raw, up.written); err != nil {
+		_ = up.file.Truncate(up.written)
 		return 0, mapOS(err)
 	}
 	up.written += int64(len(raw))

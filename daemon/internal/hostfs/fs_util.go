@@ -63,11 +63,7 @@ func versionOfPath(path string, fi os.FileInfo) string {
 	if err != nil || !st.Mode().IsRegular() || st.Size() > maxVersionHashBytes {
 		return base
 	}
-	h := sha256.New()
-	if _, err := io.CopyN(h, f, st.Size()); err != nil && !errors.Is(err, io.EOF) {
-		return base
-	}
-	return base + ":" + hex.EncodeToString(h.Sum(nil)[:8])
+	return versionOfOpenFile(f, st)
 }
 
 func mtimeMsOf(fi os.FileInfo) float64 {
@@ -169,56 +165,77 @@ func readBoundedText(path string, maxBytes int64) (string, error) {
 }
 
 // atomicWriteFile replaces path via a same-directory temp file, fsync, and atomic rename.
-// Callers must hold lockPath(path). On coarse-tick Linux filesystems, back-to-back writes
-// within the same clock jiffy can receive an identical mtime; bump mtime by 1ms when needed
-// so both full version tokens and mtimeMs CAS advance strictly monotonically (#7).
-func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime time.Time) (os.FileInfo, error) {
-	dir := filepath.Dir(path)
+// Callers must hold lockPath(path). When noReplace is true, atomic RENAME_NOREPLACE maps EEXIST
+// to FS_ALREADY_EXISTS; mtime and FileInfo are captured on the temp FD prior to rename (#7, #216).
+func atomicWriteFile(path string, data []byte, perm os.FileMode, prevModTime time.Time, noReplace bool) (os.FileInfo, error) {
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, mapOS(err)
 	}
-	tmp, err := os.CreateTemp(dir, ".as-write-*")
+	parentFD, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, mapOS(err)
 	}
-	tmpName := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmpName)
+	defer func() { _ = parentFD.Close() }()
+
+	tmpBase := ".as-write-" + randHex(8)
+	tmp, err := openatNewFile(int(parentFD.Fd()), tmpBase, perm)
+	if err != nil {
+		return nil, mapOS(err)
+	}
+	cleaned := false
+	cleanupTmp := func() {
+		if !cleaned {
+			cleaned = true
+			_ = unlinkatFile(int(parentFD.Fd()), tmpBase)
 		}
-	}()
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
+		cleanupTmp()
 		return nil, mapOS(err)
 	}
 	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
+		cleanupTmp()
 		return nil, mapOS(err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
+		cleanupTmp()
+		return nil, mapOS(err)
+	}
+	if !prevModTime.IsZero() {
+		if st, serr := tmp.Stat(); serr == nil && st.ModTime().UnixNano() <= prevModTime.UnixNano() {
+			_ = setFileMtime(tmp, prevModTime.Add(time.Millisecond))
+		}
+	}
+	fi, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		cleanupTmp()
 		return nil, mapOS(err)
 	}
 	if err := tmp.Close(); err != nil {
+		cleanupTmp()
 		return nil, mapOS(err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return nil, mapOS(err)
-	}
-	ok = true
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, mapOS(err)
-	}
-	if !prevModTime.IsZero() && fi.ModTime().UnixNano() <= prevModTime.UnixNano() {
-		bumped := prevModTime.Add(time.Millisecond)
-		if cerr := os.Chtimes(path, bumped, bumped); cerr == nil {
-			if refreshed, serr := os.Stat(path); serr == nil {
-				fi = refreshed
-			}
+	if noReplace {
+		err = renameatNoReplace(int(parentFD.Fd()), tmpBase, int(parentFD.Fd()), base)
+		if errors.Is(err, syscall.EEXIST) {
+			cleanupTmp()
+			return nil, fsErr("FS_ALREADY_EXISTS", "file already exists")
 		}
+	} else {
+		err = syscall.Renameat(int(parentFD.Fd()), tmpBase, int(parentFD.Fd()), base)
 	}
+	if err != nil {
+		cleanupTmp()
+		return nil, mapOS(err)
+	}
+	cleaned = true
 	return fi, nil
 }
 

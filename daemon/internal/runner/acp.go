@@ -13,96 +13,6 @@ import (
 
 const defaultACPInitTimeout = 8 * time.Second
 
-type acpConfigOption struct {
-	ID           string
-	Category     string
-	CurrentValue string
-}
-
-func normalizeACPEffortValue(v string) string {
-	s := strings.TrimSpace(v)
-	if strings.EqualFold(s, "default") {
-		return ""
-	}
-	return s
-}
-
-func findACPConfigOption(opts []acpConfigOption, id, category string) (acpConfigOption, bool) {
-	for _, opt := range opts {
-		if (id != "" && opt.ID == id) || (category != "" && opt.Category == category) {
-			return opt, true
-		}
-	}
-	return acpConfigOption{}, false
-}
-
-func (r *ManagedProcess) updateACPConfigOptionsLocked(opts []acpConfigOption) {
-	if opt, ok := findACPConfigOption(opts, "model", "model"); ok && opt.ID != "" {
-		r.acpModelConfigID = opt.ID
-		r.acpModelAdvertised = true
-	}
-	if opt, ok := findACPConfigOption(opts, "effort", "thought_level"); ok && opt.ID != "" {
-		r.acpEffortConfigID = opt.ID
-	}
-}
-
-func (r *ManagedProcess) applyACPModelValueLocked(managedDir, curModel string) string {
-	if curModel == "" {
-		return r.model
-	}
-	r.model = curModel
-	if managedDir != "" {
-		models := loadManagedModels(managedDir)
-		if r.backend != proto.BackendOpencode && r.providerRoute != "" {
-			if entry, ok := models[r.providerRoute]; ok && modelEntryHasID(entry.Models, curModel) {
-				return r.model
-			}
-		}
-		if prefix, bare, hasSlash := strings.Cut(curModel, "/"); hasSlash && prefix != "" && bare != "" {
-			if entry, ok := models[prefix]; ok && backendCompatibleAPI(r.backend, entry.API) {
-				r.providerRoute = prefix
-				return r.model
-			}
-			// OpenCode qualifies every model with "<provider>/": an unknown provider prefix (e.g. "local-native/third")
-			// means the session is on an unmanaged external provider, NOT the profile's default managed route.
-			if r.backend == proto.BackendOpencode {
-				r.providerRoute = ""
-				return r.model
-			}
-		}
-		if r.providerRoute != "" {
-			return r.model
-		}
-		if resolvedRoute, _, _, _, err := selectModelRoute(managedDir, r.backend, curModel, ""); err == nil && resolvedRoute != "" {
-			r.providerRoute = resolvedRoute
-			return r.model
-		}
-		if len(models) > 0 {
-			return r.model
-		}
-	}
-	if idx := strings.IndexByte(curModel, '/'); idx > 0 {
-		r.providerRoute = curModel[:idx]
-	}
-	return r.model
-}
-
-func (r *ManagedProcess) extractACPModelFromAckLocked(ack switchAck) string {
-	if ack.currentModel != "" {
-		return ack.currentModel
-	}
-	if ack.hasConfigOpts {
-		if opt, ok := findACPConfigOption(ack.configOptions, r.acpModelConfigID, "model"); ok && opt.CurrentValue != "" {
-			return opt.CurrentValue
-		}
-	}
-	return ""
-}
-
-func (r *ManagedProcess) applyACPModelFromAckLocked(managedDir string, ack switchAck) string {
-	return r.applyACPModelValueLocked(managedDir, r.extractACPModelFromAckLocked(ack))
-}
-
 // sendJSONRPCRequest sends one correlated JSON-RPC 2.0 request during ACP startup handshake.
 func (r *ManagedProcess) sendJSONRPCRequest(reqID, method string, params map[string]any, timeout time.Duration) (switchAck, bool) {
 	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": reqID, "method": method, "params": params})
@@ -170,14 +80,23 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		if !sessAck.ok {
 			return fmt.Errorf("acp-session-resume-failed: %s", sessAck.errMsg)
 		}
+		if sessAck.invalidSessionID {
+			return errors.New("acp-session-resume-failed: backend returned invalid sessionId")
+		}
 		establishedID = sessAck.sessionID
 		if establishedID == "" {
 			establishedID = requestedSessionID
+		}
+		if !validCLIArgValue(establishedID) {
+			return errors.New("acp-session-resume-failed: invalid sessionId")
 		}
 	} else {
 		sessAck, _ = r.sendJSONRPCRequest("acp-sess-new", "session/new", map[string]any{"cwd": workdir, "mcpServers": []any{}}, timeout)
 		if !sessAck.ok {
 			return fmt.Errorf("acp-session-new-failed: %s", sessAck.errMsg)
+		}
+		if sessAck.invalidSessionID {
+			return errors.New("acp-session-new-failed: backend returned invalid sessionId")
 		}
 		establishedID = sessAck.sessionID
 		if establishedID == "" {
@@ -185,8 +104,8 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 			establishedID = r.nativeSessionID
 			r.mu.Unlock()
 		}
-		if establishedID == "" {
-			return errors.New("acp-session-new-failed: backend did not return sessionId")
+		if !validCLIArgValue(establishedID) {
+			return errors.New("acp-session-new-failed: backend did not return valid sessionId")
 		}
 	}
 
@@ -257,10 +176,20 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		desiredEffort = profileEffort
 	}
 	if desiredEffort == "" || normalizeACPEffortValue(desiredEffort) == curEffort {
+		r.mu.Lock()
+		canceled := r.status.IsTerminal()
+		r.mu.Unlock()
+		if canceled {
+			return errors.New("run-canceled-during-startup")
+		}
 		return nil
 	}
 	effAck, _ := r.sendJSONRPCRequest("acp-effort", "session/set_config_option", map[string]any{"sessionId": establishedID, "configId": effortConfigID, "value": desiredEffort}, timeout)
 	r.mu.Lock()
+	if r.status.IsTerminal() {
+		r.mu.Unlock()
+		return errors.New("run-canceled-during-startup")
+	}
 	if effAck.ok {
 		if effAck.hasConfigOpts {
 			r.updateACPConfigOptionsLocked(effAck.configOptions)
@@ -275,19 +204,6 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 	}
 	r.mu.Unlock()
 	return nil
-}
-
-func resolvePostModelACPEffort(ack switchAck, effortConfigID, prevEffort string, modelChanged bool) string {
-	if ack.hasConfigOpts {
-		if opt, ok := findACPConfigOption(ack.configOptions, effortConfigID, "thought_level"); ok {
-			return normalizeACPEffortValue(opt.CurrentValue)
-		}
-		return ""
-	}
-	if modelChanged {
-		return ""
-	}
-	return normalizeACPEffortValue(prevEffort)
 }
 
 func (s *Supervisor) switchModelACP(
@@ -339,19 +255,20 @@ func (s *Supervisor) switchModelACP(
 			}
 			return proto.AgentSwitchModelResult{}, fmt.Errorf("model-switch-rejected: %s", ack.errMsg)
 		}
+		run.mu.Lock()
+		if ack.hasConfigOpts {
+			run.updateACPConfigOptionsLocked(ack.configOptions)
+			effortConfigID = run.acpEffortConfigID
+		}
+		ackModel := run.extractACPModelFromAckLocked(ack)
+		run.mu.Unlock()
 		modelMismatch := false
-		if resolved, confirmedRoute, mismatch := resolveConfirmedACPModel(ack.currentModel, newRoute, upstreamModel, effectiveModel); resolved != "" {
+		if resolved, confirmedRoute, mismatch := resolveConfirmedACPModel(ackModel, newRoute, upstreamModel, effectiveModel); resolved != "" {
 			actualModel = resolved
 			if confirmedRoute != "" {
 				actualRoute = confirmedRoute
 			}
 			modelMismatch = mismatch
-		}
-		if ack.hasConfigOpts {
-			run.mu.Lock()
-			run.updateACPConfigOptionsLocked(ack.configOptions)
-			effortConfigID = run.acpEffortConfigID
-			run.mu.Unlock()
 		}
 		postModelEffort = resolvePostModelACPEffort(ack, effortConfigID, prevEffort, modelChanged)
 		needPhase2 := !modelMismatch && p.ReasoningEffort != "" && (desiredEffort != postModelEffort || effortUnknown)
@@ -428,17 +345,20 @@ func (s *Supervisor) switchModelACP(
 		}, nil
 	}
 	appliedEffort, unappliedEffort := desiredEffort, ""
+	run.mu.Lock()
 	if effAck.hasConfigOpts {
-		run.mu.Lock()
 		run.updateACPConfigOptionsLocked(effAck.configOptions)
 		effortConfigID = run.acpEffortConfigID
-		run.mu.Unlock()
+	}
+	effAckModel := run.extractACPModelFromAckLocked(effAck)
+	run.mu.Unlock()
+	if effAck.hasConfigOpts {
 		appliedEffort = resolvePostModelACPEffort(effAck, effortConfigID, desiredEffort, false)
 		if p.ReasoningEffort != "" && appliedEffort != desiredEffort {
 			unappliedEffort = p.ReasoningEffort
 		}
 	}
-	confirmedModel, confirmedRoute, p2Mismatch := resolveConfirmedACPModel(effAck.currentModel, actualRoute, upstreamModel, actualModel)
+	confirmedModel, confirmedRoute, p2Mismatch := resolveConfirmedACPModel(effAckModel, actualRoute, upstreamModel, actualModel)
 	if p2Mismatch {
 		run.mu.Lock()
 		run.modelSwitchGen++

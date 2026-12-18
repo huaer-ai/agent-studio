@@ -281,3 +281,25 @@ func (s *Server) dispatchDataPlane(connID string, req proto.Request, emitExec fu
 		return s.dispatchExecPlane(req, emitExec, setExecSub)
 	}
 }
+
+func wrapRPC(res any, err error) (any, *proto.RPCError) {
+	if err != nil {
+		return nil, internalErr(err)
+	}
+	return res, nil
+}
+
+func decodeParams(raw json.RawMessage, dst any) error {
+	if len(raw) == 0 {
+		return errors.New("missing params")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func invalidParams(err error) *proto.RPCError {
+	return &proto.RPCError{Code: -32602, Message: err.Error()}
+}
+
+func internalErr(err error) *proto.RPCError {
+	return &proto.RPCError{Code: -32000, Message: err.Error()}
+}
