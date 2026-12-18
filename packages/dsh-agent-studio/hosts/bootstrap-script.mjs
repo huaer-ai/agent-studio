@@ -212,8 +212,9 @@ stop_old_daemon() {
   local old_pid="" comm="" w=0
   old_pid="$(tr -d '[:space:]' < "$PIDFILE" 2>/dev/null || true)"
   case "$old_pid" in
-    ""|*[!0-9]*) rm -f "$PIDFILE"; return 0 ;;
+    ""|0*|*[!0-9]*) rm -f "$PIDFILE"; return 0 ;;
   esac
+  if [ "$old_pid" -le 1 ] 2>/dev/null; then rm -f "$PIDFILE"; return 0; fi
   if kill -0 "$old_pid" 2>/dev/null; then
     if [ -r "/proc/$old_pid/cmdline" ]; then
       comm="$(tr '\\0' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null || true)"
@@ -221,7 +222,7 @@ stop_old_daemon() {
       comm="$(ps -p "$old_pid" -o args= 2>/dev/null || true)"
     fi
     case "$comm" in
-      ""|*agent-studio-daemon*|*"$BIN_PATH"*|*"$STATE_DIR"*)
+      *agent-studio-daemon*|*"$BIN_PATH"*|*"$STATE_DIR"*)
         kill "$old_pid" >/dev/null 2>&1 || true
         while [ "$w" -lt 40 ] && kill -0 "$old_pid" 2>/dev/null; do
           w=$((w + 1))

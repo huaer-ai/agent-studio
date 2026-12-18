@@ -118,13 +118,16 @@ function normalizeEnvAndCreds(scope, env = {}, credentials = {}, { allowLegacyPr
 function normalizeGit(git) {
   fields(git, ['hosts', 'username', 'credentials'], ['hosts', 'credentials']);
   requireThat(Array.isArray(git.hosts) && git.hosts.length >= 1 && git.hosts.length <= 16, 'invalid-profile', 'git.hosts lists 1 to 16 hosts');
-  for (const host of git.hosts) requireThat(typeof host === 'string' && GIT_HOST.test(host), 'invalid-profile', `git.hosts: "${String(host).slice(0, 60)}" is not a host name like github.com (no wildcards, no scheme)`);
-  requireThat(new Set(git.hosts).size === git.hosts.length, 'invalid-profile', 'git.hosts lists a host twice');
+  const hosts = git.hosts.map(host => {
+    requireThat(typeof host === 'string' && GIT_HOST.test(host), 'invalid-profile', `git.hosts: "${String(host).slice(0, 60)}" is not a host name like github.com (no wildcards, no scheme)`);
+    return canonicalHttpsHost(host, 'git.hosts');
+  });
+  requireThat(new Set(hosts).size === hosts.length, 'invalid-profile', 'git.hosts lists a host twice');
   const username = git.username ?? GIT_DEFAULT_USERNAME;
   requireThat(typeof username === 'string' && username.length >= 1 && username.length <= 200 && PLAIN_VALUE.test(username) && !SECRET_VALUE.test(username), 'invalid-profile', 'git.username must be a short single-line string');
   fields(git.credentials, ['token'], ['token']);
   credentialRef(git.credentials.token);
-  return { hosts: [...git.hosts].sort(), username, credentials: { token: git.credentials.token } };
+  return { hosts: [...hosts].sort(), username, credentials: { token: git.credentials.token } };
 }
 
 function normalizeEgressRules(rules) {
@@ -156,8 +159,14 @@ function checkReasoningEfforts(arr, label) {
 
 function checkPlainHeaders(headers, label) {
   requireThat(headers !== null && typeof headers === 'object' && !Array.isArray(headers), 'invalid-profile', `${label} must be an object`);
-  for (const [k, v] of Object.entries(headers)) {
+  const entries = Object.entries(headers);
+  requireThat(entries.length <= LIMITS.variables, 'invalid-profile', `at most ${LIMITS.variables} headers in ${label}`);
+  const seenLower = new Set();
+  for (const [k, v] of entries) {
     requireThat(HTTP_HEADER_NAME.test(k), 'invalid-profile', `${label}.${k}: invalid HTTP header name`);
+    const lower = k.toLowerCase();
+    requireThat(!seenLower.has(lower), 'invalid-profile', `${label} duplicates header ${k}`);
+    seenLower.add(lower);
     requireThat(!SECRET_NAME.test(k) && !SECRET_HEADER.test(k), 'secret-in-plain-value', `${label}.${k} looks like a secret`);
     checkPlainString(v, `${label}.${k}`);
   }

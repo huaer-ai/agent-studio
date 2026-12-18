@@ -14,6 +14,8 @@ import {
 
 export { HOST_NAME, HOST_TAG, isReverseWs };
 
+const HELPER_SUFFIX = /\/[^/]+\/node_modules\/@deepseek-ai\/dsh-ssh\/lib\/helper\.js$/;
+
 export class HostProvider {
   constructor({
     store, modules, provision = provisionHelper, open = openSshEnvironment, browse = browseDirectory,
@@ -180,7 +182,9 @@ export class HostProvider {
       return this.get(principal, host_id);
     }
     const pinned = executables ?? parseToolsJson(row.tools_json).pinned ?? {};
-    const facts = await this.verify(row.alias, { node: node ?? row.node_path ?? undefined, installRoot, npm, source, executables: pinned });
+    const derivedInstallRoot = installRoot !== undefined ? installRoot
+      : (typeof row.helper_path === 'string' && HELPER_SUFFIX.test(row.helper_path) ? (row.helper_path.replace(HELPER_SUFFIX, '') || undefined) : undefined);
+    const facts = await this.verify(row.alias, { node: node ?? row.node_path ?? undefined, installRoot: derivedInstallRoot, npm, source, executables: pinned });
     const arch = detectArch(facts.platform);
     let changed = false, nextGen = row.generation;
     this.store.transaction(() => {

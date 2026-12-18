@@ -269,7 +269,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
         persistenceLabel ? h('span', { className: 'as-chip as-persistence', title: host.persistence_mode, 'data-testid': 'host-persistence-label' }, persistenceLabel) : null,
         h('span', { className: 'as-sub as-grow', title: facts }, facts),
         h('div', { className: 'as-actions' },
-          h(Button, { label: t.refresh, small: true, disabled: busy !== null, onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
+          h(Button, { label: t.refresh, small: true, disabled: busy !== null || host.state === 'registering', onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
           h(Menu, { label: t.moreActions, testId: 'host-menu', items: menuItems }))),
       host.generation || host.persistence_mode ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
         host.generation ? h('div', { className: 'as-mono', 'data-testid': 'host-generation' }, t.hostGeneration(host.generation)) : null,
