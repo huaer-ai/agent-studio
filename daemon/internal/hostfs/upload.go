@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,11 +28,9 @@ type activeUpload struct {
 	ws         *workspaceDir
 	parentFD   *os.File
 	file       *os.File
-	tmpRel     string
 	tmpBase    string
-	dstRel     string
 	dstBase    string
-	lockTarget string
+	lockKey    string
 	size       int64
 	written    int64
 	overwrite  bool
@@ -54,16 +51,17 @@ func (up *activeUpload) cleanupLocked() {
 		_ = up.file.Close()
 		up.file = nil
 	}
-	if up.ws != nil {
-		if up.tmpRel != "" {
-			_ = up.ws.Remove(up.tmpRel)
-		}
-		_ = up.ws.Close()
-		up.ws = nil
-	}
 	if up.parentFD != nil {
+		if up.tmpBase != "" {
+			_ = unlinkatFile(int(up.parentFD.Fd()), up.tmpBase)
+			up.tmpBase = ""
+		}
 		_ = up.parentFD.Close()
 		up.parentFD = nil
+	}
+	if up.ws != nil {
+		_ = up.ws.Close()
+		up.ws = nil
 	}
 }
 
@@ -132,37 +130,35 @@ func (u *UploadManager) BeginStrict(owner, root, dir, name string, size, maxByte
 	if err != nil {
 		return "", err
 	}
-	parentFD, _, parentRel, err := w.open(rel, true)
+	parentFD, parentFI, _, err := w.open(rel, true)
 	if err != nil {
 		_ = w.Close()
 		return "", err
 	}
-	dstRel := name
-	if parentRel != "." && parentRel != "" {
-		dstRel = filepath.Join(parentRel, name)
-	}
-	if fi, serr := w.Lstat(dstRel); serr == nil {
+	if st, serr := fstatatNoFollow(int(parentFD.Fd()), name); serr == nil {
 		if !overwrite {
 			_ = parentFD.Close()
 			_ = w.Close()
 			return "", fsErr("already-exists", "file already exists")
 		}
-		if fi.IsDir() || !fi.Mode().IsRegular() {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			_ = parentFD.Close()
 			_ = w.Close()
 			return "", fsErr("not-a-file", "destination is not a regular file")
 		}
-	} else if !errors.Is(serr, os.ErrNotExist) {
+	} else if !errors.Is(serr, syscall.ENOENT) {
 		_ = parentFD.Close()
 		_ = w.Close()
 		return "", mapOS(serr)
 	}
-	tmpBase := ".as-upload-" + randHex(8)
-	tmpRel := tmpBase
-	if parentRel != "." && parentRel != "" {
-		tmpRel = filepath.Join(parentRel, tmpBase)
+	lockKey, err := lockKeyFromParentInfo(parentFI, name)
+	if err != nil {
+		_ = parentFD.Close()
+		_ = w.Close()
+		return "", err
 	}
-	tmp, err := w.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	tmpBase := ".as-upload-" + randHex(8)
+	tmp, err := openatNewFile(int(parentFD.Fd()), tmpBase, 0o600)
 	if err != nil {
 		_ = parentFD.Close()
 		_ = w.Close()
@@ -177,11 +173,9 @@ func (u *UploadManager) BeginStrict(owner, root, dir, name string, size, maxByte
 		ws:         w,
 		parentFD:   parentFD,
 		file:       tmp,
-		tmpRel:     tmpRel,
 		tmpBase:    tmpBase,
-		dstRel:     dstRel,
 		dstBase:    name,
-		lockTarget: filepath.Join(w.canonical, dstRel),
+		lockKey:    lockKey,
 		size:       size,
 		overwrite:  overwrite,
 		lastActive: time.Now(),
@@ -239,26 +233,26 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 		up.cleanupLocked()
 		return 0, fsErr("size-mismatch", "incomplete upload")
 	}
-	unlockPath, lockErr := lockPath(up.lockTarget)
+	unlockPath, lockErr := acquirePathKey(up.lockKey)
 	if lockErr != nil {
 		up.cleanupLocked()
 		return 0, lockErr
 	}
 	defer unlockPath()
 	mode := defaultNewFileMode()
-	if existingFi, lerr := up.ws.Lstat(up.dstRel); lerr == nil {
+	if st, lerr := fstatatNoFollow(int(up.parentFD.Fd()), up.dstBase); lerr == nil {
 		if !up.overwrite {
 			up.cleanupLocked()
 			return 0, fsErr("already-exists", "file already exists")
 		}
-		if existingFi.IsDir() || !existingFi.Mode().IsRegular() {
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			up.cleanupLocked()
 			return 0, fsErr("not-a-file", "destination is not a regular file")
 		}
-		mode = existingFi.Mode().Perm()
-	} else if !errors.Is(lerr, os.ErrNotExist) {
+		mode = os.FileMode(st.Mode & 0o777)
+	} else if !errors.Is(lerr, syscall.ENOENT) {
 		up.cleanupLocked()
-		return 0, mapConfinedErr(lerr)
+		return 0, mapOS(lerr)
 	}
 	if err := up.file.Chmod(mode); err != nil {
 		up.cleanupLocked()
@@ -274,12 +268,25 @@ func (u *UploadManager) Commit(id string) (int64, error) {
 		return 0, mapOS(err)
 	}
 	up.file = nil
-	renameErr := syscall.Renameat(int(up.parentFD.Fd()), up.tmpBase, int(up.parentFD.Fd()), up.dstBase)
+	var renameErr error
+	if !up.overwrite {
+		// #197: atomic kernel RENAME_NOREPLACE eliminates overwrite=false TOCTOU race.
+		renameErr = renameatNoReplace(int(up.parentFD.Fd()), up.tmpBase, int(up.parentFD.Fd()), up.dstBase)
+		if errors.Is(renameErr, syscall.EEXIST) {
+			up.cleanupLocked()
+			return 0, fsErr("already-exists", "file already exists")
+		}
+	} else {
+		renameErr = syscall.Renameat(int(up.parentFD.Fd()), up.tmpBase, int(up.parentFD.Fd()), up.dstBase)
+	}
 	if renameErr != nil {
 		up.cleanupLocked()
+		if errors.Is(renameErr, syscall.EISDIR) {
+			return 0, fsErr("not-a-file", "destination is not a regular file")
+		}
 		return 0, mapOS(renameErr)
 	}
-	up.tmpRel = ""
+	up.tmpBase = ""
 	up.closed = true
 	_ = up.parentFD.Close()
 	up.parentFD = nil

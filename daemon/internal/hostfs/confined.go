@@ -108,16 +108,27 @@ func mkdirAllInRoot(w *workspaceDir, rel string) error {
 		} else {
 			cur = filepath.Join(cur, part)
 		}
+		// Resolve existing internal dir/symlink first so internal absolute dir symlinks succeed (#197).
+		if resolved, fi, serr := w.stat(cur); serr == nil {
+			if !fi.IsDir() {
+				return fsErr("FS_IO_ERROR", "parent path is not a directory")
+			}
+			cur = resolved
+			continue
+		} else if !isConfinedNotExist(serr) {
+			return mapConfinedErr(serr)
+		}
 		if err := w.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 			return mapConfinedErr(err)
 		}
-		fi, err := w.Stat(cur)
+		resolved, fi, err := w.stat(cur)
 		if err != nil {
 			return mapConfinedErr(err)
 		}
 		if !fi.IsDir() {
 			return fsErr("FS_IO_ERROR", "parent path is not a directory")
 		}
+		cur = resolved
 	}
 	return nil
 }
@@ -169,7 +180,14 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 			return nil, err
 		}
 	}
-	parentFD, err := w.OpenFile(parent, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	resolvedParent, parentFI, err := w.stat(parent)
+	if err != nil {
+		return nil, mapConfinedErr(err)
+	}
+	if !parentFI.IsDir() {
+		return nil, fsErr("FS_IO_ERROR", "parent path is not a directory")
+	}
+	parentFD, err := w.OpenFile(resolvedParent, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, mapConfinedErr(err)
 	}
@@ -177,10 +195,10 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 
 	tmpBase := ".as-write-" + randHex(8)
 	tmpRel := tmpBase
-	if parent != "." {
-		tmpRel = filepath.Join(parent, tmpBase)
+	if resolvedParent != "." && resolvedParent != "" {
+		tmpRel = filepath.Join(resolvedParent, tmpBase)
 	}
-	tmp, err := w.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+	tmp, err := openatNewFile(int(parentFD.Fd()), tmpBase, perm)
 	if err != nil {
 		return nil, mapConfinedErr(err)
 	}
@@ -188,7 +206,7 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 	cleanupTmp := func() {
 		if !cleaned {
 			cleaned = true
-			_ = w.Remove(tmpRel)
+			_ = unlinkatFile(int(parentFD.Fd()), tmpBase)
 		}
 	}
 	if _, err := tmp.Write(data); err != nil {
@@ -220,7 +238,12 @@ func atomicWriteInRoot(w *workspaceDir, rel string, data []byte, perm os.FileMod
 		return nil, mapConfinedErr(err)
 	}
 	cleaned = true
-	fi, err := w.Lstat(rel)
+	_ = tmpRel
+	finalRel := base
+	if resolvedParent != "." && resolvedParent != "" {
+		finalRel = filepath.Join(resolvedParent, base)
+	}
+	fi, err := w.Lstat(finalRel)
 	if err != nil {
 		return nil, mapConfinedErr(err)
 	}

@@ -21,6 +21,31 @@ func (r *ManagedProcess) ingestLine(stream, line string) {
 	r.buf.Append(stream, map[string]any{"text": line})
 }
 
+func validCLIArgValue(s string) bool {
+	if s == "" || len(s) > 256 || s[0] == '-' {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func validateStartArgValues(p proto.AgentStartParams) error {
+	if p.NativeSessionID != "" && !validCLIArgValue(p.NativeSessionID) {
+		return fmt.Errorf("invalid-session-id: unsafe native_session_id")
+	}
+	if p.Model != "" && !validCLIArgValue(p.Model) {
+		return fmt.Errorf("invalid-model: unsafe model value")
+	}
+	if p.ReasoningEffort != "" && !validCLIArgValue(p.ReasoningEffort) {
+		return fmt.Errorf("invalid-reasoning-effort: unsafe reasoning_effort value")
+	}
+	return nil
+}
+
 func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 	var sid string
 	for _, key := range []string{"session_id", "sessionID", "thread_id", "conversation_id"} {
@@ -46,7 +71,7 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 			}
 		}
 	}
-	if sid == "" {
+	if !validCLIArgValue(sid) {
 		return "", false
 	}
 	r.mu.Lock()

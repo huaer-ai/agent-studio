@@ -27,11 +27,11 @@ import (
 
 // Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, AgentRun Supervisor, and Zero-Node Data Plane.
 type Server struct {
-	Gateway    *egress.Gateway
-	Syncer     *syncer.Syncer
-	Sandbox    *sandbox.Manager
-	Supervisor *runner.Supervisor
-	Exec       *hostexec.Manager
+	Gateway       *egress.Gateway
+	Syncer        *syncer.Syncer
+	Sandbox       *sandbox.Manager
+	Supervisor    *runner.Supervisor
+	Exec          *hostexec.Manager
 	Uploads       *hostfs.UploadManager
 	initMu        sync.Mutex
 	profileSyncMu sync.Mutex
@@ -44,6 +44,11 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	connID := hex.EncodeToString(idBytes[:])
 	defer s.uploadManager().AbortOwner(connID)
 
+	// #196: per-connection ctx cancels immediately on reader/writer I/O error (or parent ctx cancel)
+	// while still letting clean EOF batch/stdio callers drain queued requests before returning.
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
 	var writeMu sync.Mutex
 	send := func(v any) {
 		raw, err := json.Marshal(v)
@@ -51,14 +56,17 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 			return
 		}
 		writeMu.Lock()
-		_, _ = w.Write(append(raw, '\n'))
+		_, werr := w.Write(append(raw, '\n'))
 		writeMu.Unlock()
+		if werr != nil {
+			connCancel()
+		}
 	}
 
 	var subMu sync.Mutex
 	runUnsubs := make(map[string]func())
 	execUnsubs := make(map[string]func())
-	defer func() {
+	cleanupSubs := func() {
 		subMu.Lock()
 		for _, fn := range runUnsubs {
 			fn()
@@ -66,10 +74,9 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		for _, fn := range execUnsubs {
 			fn()
 		}
-		runUnsubs = nil
-		execUnsubs = nil
+		runUnsubs, execUnsubs = nil, nil
 		subMu.Unlock()
-	}()
+	}
 	hasRunSub := func(runID string) bool {
 		subMu.Lock()
 		defer subMu.Unlock()
@@ -118,7 +125,7 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		send(proto.Notification{JSONRPC: "2.0", Method: "exec.event", Params: ev})
 	}
 	handleReq := func(req proto.Request) {
-		result, rpcErr := s.dispatch(ctx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub, setExecSub)
+		result, rpcErr := s.dispatch(connCtx, connID, req, emitAgent, emitExec, hasRunSub, setRunSub, setExecSub)
 		sendResp(req.ID, result, rpcErr)
 	}
 
@@ -135,9 +142,10 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 	}()
 	defer close(profileSyncCh)
+	defer cleanupSubs()
 
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024+64)
 	for sc.Scan() {
 		line := bytes.Clone(sc.Bytes())
 		if len(line) == 0 {
@@ -231,7 +239,11 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 		}
 		handleReq(req)
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		connCancel()
+		return err
+	}
+	return nil
 }
 
 // isAsyncRPCMethod identifies slow/external-I/O control RPCs (excluding agent.start and profile.sync,
@@ -347,40 +359,24 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Sandbox.StartWithGuard(ctx, p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Sandbox.StartWithGuard(ctx, p))
 
 	case "sandbox.list":
-		res, err := s.Sandbox.List(ctx)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Sandbox.List(ctx))
 
 	case "sandbox.remove":
 		var p proto.SandboxRemoveParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Sandbox.Remove(ctx, p.ContainerID, p.Force)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Sandbox.Remove(ctx, p.ContainerID, p.Force))
 
 	case "agent.start":
 		var p proto.AgentStartParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Supervisor.Start(p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Supervisor.Start(p))
 
 	case "agent.attach":
 		var p proto.AgentAttachParams
@@ -407,44 +403,28 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Supervisor.SendInput(p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Supervisor.SendInput(p))
 
 	case "agent.approve":
 		var p proto.AgentApproveParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Supervisor.Approve(p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Supervisor.Approve(p))
 
 	case "agent.switch_model":
 		var p proto.AgentSwitchModelParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Supervisor.SwitchModel(p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Supervisor.SwitchModel(p))
 
 	case "agent.cancel":
 		var p proto.AgentCancelParams
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Supervisor.Cancel(p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Supervisor.Cancel(p))
 
 	case "agent.list":
 		var p proto.AgentListParams
@@ -458,6 +438,13 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	default:
 		return nil, &proto.RPCError{Code: -32601, Message: "method not found: " + req.Method}
 	}
+}
+
+func wrapRPC(res any, err error) (any, *proto.RPCError) {
+	if err != nil {
+		return nil, internalErr(err)
+	}
+	return res, nil
 }
 
 func decodeParams(raw json.RawMessage, dst any) error {

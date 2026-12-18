@@ -9,6 +9,11 @@ import (
 	"path/filepath"
 )
 
+func lockKeyFromParentInfo(_ os.FileInfo, base string) (string, error) {
+	sum := sha256.Sum256([]byte(base))
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func targetLockKey(canonicalPath string) (string, error) {
 	if _, err := os.Stat(filepath.Dir(canonicalPath)); err != nil {
 		return "", mapOS(err)

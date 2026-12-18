@@ -26,6 +26,9 @@ func (e *procEntry) appendPTYEvent(ev Event) {
 		e.ptyRingBytes -= len(dropped.DataB64) + 64
 		e.ptyTruncated = true
 	}
+	if ev.Kind == "exit" {
+		e.exited.Store(true)
+	}
 	subs := make([]func(Event), 0, len(e.ptySubs))
 	for _, fn := range e.ptySubs {
 		subs = append(subs, fn)
@@ -187,7 +190,6 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 		}
 		werr := cmd.Wait()
 		entry.reaped.Store(true)
-		entry.exited.Store(true)
 		entry.closeStdinQueue()
 		code, sigStr := waitResult(werr)
 		entry.mu.Lock()
@@ -200,6 +202,7 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 		if sigStr == nil {
 			exitPtr = &code
 		}
+		// #198: appendPTYEvent atomically sets exited=true under ptySubMu alongside appending "exit" so snapshotPTY never misses it.
 		entry.appendPTYEvent(Event{ID: p.ID, Kind: "exit", ExitCode: exitPtr, Signal: sigStr})
 		m.mu.Lock()
 		if m.procs[p.ID] == entry {
@@ -211,18 +214,20 @@ func (m *Manager) startPTY(cmd *exec.Cmd, p StartParams, entry *procEntry, resol
 	return entry.pid, unsub, nil
 }
 
-// AttachPTY replays buffered PTY output/exit events after lastSeq and subscribes emit to live output (#57.3).
+// AttachPTY replays buffered PTY output/exit events after lastSeq and subscribes emit to live output (#57.3, #198).
 func (m *Manager) AttachPTY(id string, lastSeq uint64, emit func(Event)) (PTYAttachResult, func(), error) {
 	m.mu.Lock()
 	entry := m.procs[id]
 	if entry == nil {
 		entry = m.ptyArchive[id]
 	}
-	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil {
+	if entry == nil || entry.starting || entry.cmd == nil {
+		m.mu.Unlock()
 		return PTYAttachResult{}, nil, errors.New("process not found")
 	}
-	if entry.ptySubs == nil {
+	hasPTY := entry.isPTY && entry.ptySubs != nil
+	m.mu.Unlock()
+	if !hasPTY {
 		return PTYAttachResult{}, nil, errors.New("pty-not-supported: process was not started with a PTY")
 	}
 	res, unsub := entry.snapshotPTY(lastSeq, emit)
@@ -235,7 +240,7 @@ func (m *Manager) ListPTY() []PTYSessionSummary {
 	defer m.mu.Unlock()
 	out := make([]PTYSessionSummary, 0, len(m.procs)+len(m.ptyArchive))
 	for _, entry := range m.procs {
-		if entry == nil || entry.cmd == nil || entry.ptySubs == nil {
+		if entry == nil || entry.starting || entry.cmd == nil || entry.ptySubs == nil {
 			continue
 		}
 		entry.ptySubMu.Lock()
@@ -271,17 +276,25 @@ func waitResult(werr error) (int, *string) {
 	return -1, nil
 }
 
-// Resize updates the kernel PTY window dimensions (TIOCSWINSZ) and delivers SIGWINCH (#14).
-func (m *Manager) Resize(id string, cols, rows int) error {
+func (m *Manager) lookupStartedProc(id string) *procEntry {
 	m.mu.Lock()
 	entry := m.procs[id]
+	if entry == nil || entry.starting || entry.cmd == nil {
+		entry = nil
+	}
 	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil {
+	return entry
+}
+
+// Resize updates the kernel PTY window dimensions (TIOCSWINSZ) and delivers SIGWINCH (#14, #198).
+func (m *Manager) Resize(id string, cols, rows int) error {
+	entry := m.lookupStartedProc(id)
+	if entry == nil {
 		return errors.New("process not found")
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if entry.exited.Load() {
+	if entry.reaped.Load() || entry.exited.Load() {
 		return errors.New("process already exited")
 	}
 	if entry.ptyMaster == nil {
@@ -290,21 +303,19 @@ func (m *Manager) Resize(id string, cols, rows int) error {
 	return setPTYSize(entry.ptyMaster, cols, rows)
 }
 
-// SignalForeground sends signalName to the PTY's foreground process group (TIOCGPGRP) (#14).
+// SignalForeground sends signalName to the PTY's foreground process group (TIOCGPGRP) (#14, #198).
 func (m *Manager) SignalForeground(id, signalName string) (int, string, error) {
 	sig, canon, err := parseSignalName(signalName)
 	if err != nil {
 		return 0, "", err
 	}
-	m.mu.Lock()
-	entry := m.procs[id]
-	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil {
+	entry := m.lookupStartedProc(id)
+	if entry == nil {
 		return 0, "", errors.New("process not found")
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if entry.exited.Load() {
+	if entry.reaped.Load() || entry.exited.Load() {
 		return 0, "", errors.New("process already exited")
 	}
 	if entry.ptyMaster == nil {
@@ -325,15 +336,13 @@ func (m *Manager) SignalForeground(id, signalName string) (int, string, error) {
 
 // InspectForeground returns the PTY's current foreground process group PID and command name.
 func (m *Manager) InspectForeground(id string) (*ForegroundInfo, error) {
-	m.mu.Lock()
-	entry := m.procs[id]
-	m.mu.Unlock()
-	if entry == nil || entry.cmd == nil {
+	entry := m.lookupStartedProc(id)
+	if entry == nil {
 		return nil, errors.New("process not found")
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if entry.exited.Load() {
+	if entry.reaped.Load() || entry.exited.Load() {
 		return nil, errors.New("process already exited")
 	}
 	if entry.ptyMaster == nil {

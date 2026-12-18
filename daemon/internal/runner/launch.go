@@ -79,11 +79,13 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 	if len(p.Argv) > 0 {
 		return p.Argv, nil
 	}
+	if err := validateStartArgValues(p); err != nil {
+		return nil, err
+	}
 	largePrompt := promptExceedsArgvLimit(p)
 	switch backend {
 	case proto.BackendClaudeCode:
-		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose,
-		// and managed MCP/settings/local Git plugins must be passed explicitly via --mcp-config, --settings, and --plugin-dir.
+		// Verified against real claude 2.1.x: --output-format stream-json requires --print (-p) + --verbose.
 		args := []string{"claude", "-p", "--output-format", "stream-json", "--verbose"}
 		managedFlags, _, _, err := claudeManagedFlags(managedDir, p.ContainerID != "", hostGW)
 		if err != nil {
@@ -102,19 +104,15 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "--resume", p.NativeSessionID)
 		}
-		// Always separate prompt with "--" so leading "-" prompts are never parsed as flags (#39);
-		// oversized prompts (>64 KiB) are omitted from argv and streamed via stdin instead.
 		if p.Prompt != "" && !largePrompt {
 			args = append(args, "--", p.Prompt)
 		}
 		return args, nil
 
 	case proto.BackendCodex:
-		// Verified against real codex-cli 0.173.x: non-interactive turns use `codex exec [--json]`, interactive uses `codex app-server [-c model=...]`.
 		providerFlags := codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
 		if p.Prompt == "" {
-			args := []string{"codex", "app-server"}
-			args = append(args, providerFlags...)
+			args := append([]string{"codex", "app-server"}, providerFlags...)
 			if p.Model != "" {
 				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
 			}
@@ -127,8 +125,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "resume")
 		}
-		args = append(args, "--skip-git-repo-check", "--json")
-		args = append(args, providerFlags...)
+		args = append(append(args, "--skip-git-repo-check", "--json"), providerFlags...)
 		if p.Model != "" {
 			args = append(args, "-m", p.Model)
 		}
