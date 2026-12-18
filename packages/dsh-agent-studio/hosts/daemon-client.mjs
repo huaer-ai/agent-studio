@@ -206,7 +206,10 @@ export class DaemonClient {
       const res = await this.call('agent.attach', { run_id, last_seq: cursor }, rpcOpts);
       if (!first) first = res;
       last = res;
-      if (res?.truncated === true) truncated = true;
+      if (res?.truncated === true) {
+        if (page > 0) allEvents.length = 0;
+        truncated = true;
+      }
       const batch = Array.isArray(res?.events) ? res.events : [];
       for (const ev of batch) allEvents.push(ev);
       if (res?.has_more !== true) break;

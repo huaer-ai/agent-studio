@@ -66,8 +66,35 @@ export async function runCreateFailureCleanup({
     await closeWorkspace();
     await rm(anchorHome, { recursive: true, force: true });
   }
-  const cur = store.db.prepare('SELECT state,tombstone,error_code,dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(workspace_id);
+  const cur = store.db.prepare('SELECT state,tombstone,error_code,container_id,dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(workspace_id);
   return { cur, regCleanupFailed, cleanupFailed };
+}
+
+export function isCreatingRow(db, workspace_id) {
+  const cur = db.prepare('SELECT state,tombstone FROM workspaces WHERE workspace_id=?').get(workspace_id);
+  return cur?.state === EnvironmentState.creating && cur.tombstone === 0;
+}
+
+export function listWorkspaceRows(db, principal, { host_id, include_failed = false } = {}) {
+  const rows = include_failed
+    ? db.prepare('SELECT * FROM workspaces WHERE principal_id=? AND state!=? ORDER BY name').all(principal, EnvironmentState.removed)
+    : db.prepare('SELECT * FROM workspaces WHERE principal_id=? AND state=? ORDER BY name').all(principal, EnvironmentState.ready);
+  return rows.filter(row => host_id === undefined || row.host_id === host_id);
+}
+
+/** Decide whether a failed create() whose row is already removed/tombstoned must persist pending cleanup (I6/E8/#229). */
+export function planRemovedCreateCleanup({ cur, containerId, dshId, ambiguous, cleanupFailed, regCleanupFailed }) {
+  const unseenContainerFailed = Boolean(cleanupFailed && containerId && cur.container_id !== containerId);
+  const shouldPersist = Boolean(ambiguous || unseenContainerFailed || (regCleanupFailed && dshId));
+  return {
+    shouldPersist,
+    persistOpts: {
+      containerId: (ambiguous || unseenContainerFailed) ? containerId : null,
+      dshId: regCleanupFailed ? dshId : null,
+      allowFromRemoved: true,
+    },
+    shouldAuditOrphan: Boolean((cleanupFailed && containerId) || ambiguous || regCleanupFailed),
+  };
 }
 
 /** Check in-use occupancy and delete dsh registry entry before remove() claims DB state (F5, #56). */

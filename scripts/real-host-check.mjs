@@ -271,7 +271,7 @@ try {
   await step('reconnect keeps the same machine identity',async()=>{
     const before=(await dsh.rpc('host.get',{host_id:hostRow.host_id})).identity;
     await dsh.rpc('workspace.reconnect',{workspace_id:id});
-    const after=await dsh.rpc('host.refresh',{host_id:hostRow.host_id,...(nodeOnHost?{node:nodeOnHost}:{})});
+    const after=await dsh.rpc('host.refresh',{host_id:hostRow.host_id,...(nodeOnHost?{node:nodeOnHost}:{}),...(installRoot?{install_root:installRoot}:{})});
     if(after.identity!==before) throw new Error('the identity changed');
     const state=(await dsh.rpc('workspace.get',{workspace_id:id})).connection.state;
     if(state!=='connected') throw new Error(`workspace ${state}`);

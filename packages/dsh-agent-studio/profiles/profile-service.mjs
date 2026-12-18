@@ -365,7 +365,13 @@ export class ProfileService {
     const seq = (this.refreshSeq.get(host_id) ?? 0) + 1;
     this.refreshSeq.set(host_id, seq);
     const assignment = this.store.db.prepare('SELECT profile_id FROM host_profiles WHERE host_id=?').get(host_id);
-    if (!assignment) { this.boundProfiles.delete(host_id); this.snapshots.delete(host_id); return; }
+    if (!assignment) {
+      const prev = this.boundProfiles.get(host_id) ?? null;
+      this.boundProfiles.delete(host_id);
+      this.snapshots.delete(host_id);
+      if (prev !== null) this.notifyAssignmentChange(prev, null);
+      return;
+    }
     this.boundProfiles.set(host_id, assignment.profile_id);
     const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) { this.snapshots.delete(host_id); return; }

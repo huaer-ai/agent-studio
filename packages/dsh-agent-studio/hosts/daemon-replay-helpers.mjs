@@ -3,8 +3,11 @@
 export function isRangeTruncated(attached, reqFromSeq, wireFromSeq) {
   if (attached?.truncated !== true) return false;
   if (reqFromSeq <= wireFromSeq) return true;
-  const seqs = (attached.events ?? []).map(e => e?.seq).filter(s => typeof s === 'number' && s > 0);
-  if (seqs.length > 0) return Math.min(...seqs) > reqFromSeq + 1;
+  let minSeq = Infinity;
+  for (const e of attached.events ?? []) {
+    if (typeof e?.seq === 'number' && e.seq > 0 && e.seq < minSeq) minSeq = e.seq;
+  }
+  if (Number.isFinite(minSeq)) return minSeq > reqFromSeq + 1;
   return typeof attached.last_seq === 'number' ? reqFromSeq < attached.last_seq : true;
 }
 
@@ -58,8 +61,11 @@ export function prepareReattachCommit(sub) {
     sub.cursor = maxKnown > 0 ? Math.min(succeededFromSeq, maxKnown) : 0;
   }
   if (sub.truncated) {
-    const batchSeqs = [...sub.batchBySeq.keys()].filter(s => s > 0);
-    let base = batchSeqs.length > 0 ? Math.min(...batchSeqs) - 1 : sub.maxLastSeq;
+    let maxBatchSeq = 0;
+    for (const s of sub.batchBySeq.keys()) {
+      if (s > maxBatchSeq) maxBatchSeq = s;
+    }
+    let base = maxBatchSeq > 0 ? maxBatchSeq : sub.maxLastSeq;
     while (base > sub.cursor && sub.holdback.has(base)) base -= 1;
     if (base > sub.cursor) sub.cursor = base;
   } else if (!sub.hasBatchSeqs && sub.maxLastSeq > sub.cursor) {
