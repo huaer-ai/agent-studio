@@ -132,6 +132,10 @@ export const EXTRA_ERRORS = {
     'autopilot-approval-timeout': 'An unattended Autopilot approval timed out and was Fail-Closed; review it in Runs.',
     'autopilot-circuit-open': 'This Autopilot rule was automatically paused after repeated infrastructure failures; fix the host and resume it.',
     'duplicate-autopilot-name': 'An active Autopilot rule with that name already exists.',
+    'notify-endpoint-forbidden': 'That push or IM endpoint URL is forbidden (only public HTTPS endpoints are allowed; private/loopback/metadata addresses are blocked).',
+    'notify-quota-exceeded': 'Maximum number of push subscriptions or notification channels reached.',
+    'notify-channel-not-found': 'That mobile notification channel no longer exists.',
+    'nonce-expired-or-replayed': 'This mobile approval action has already been used or has expired; review the latest status in the PWA.',
   },
   zh: {
     internal: '服务端发生未预期错误，请查看中央 dsh 日志后重试。',
@@ -265,5 +269,9 @@ export const EXTRA_ERRORS = {
     'autopilot-approval-timeout': '无人值守 Autopilot 审批超时并已自动 Fail-Closed 拒止，请在 Runs 收件箱复核。',
     'autopilot-circuit-open': '该 Autopilot 规则因连续多次基础架构故障已自动熔断暂停，请排查主机后恢复。',
     'duplicate-autopilot-name': '已存在同名的活跃 Autopilot 规则。',
+    'notify-endpoint-forbidden': '该推送或 IM 回调地址被安全策略禁止（仅允许公网 HTTPS 地址，禁止回环、私网与云元数据地址）。',
+    'notify-quota-exceeded': '已达到推送订阅设备或通知通道的数量上限。',
+    'notify-channel-not-found': '找不到该移动端通知通道。',
+    'nonce-expired-or-replayed': '该移动审批按钮已过期或已被使用，请打开 PWA 查看最新审批状态。',
   },
 };

@@ -31,7 +31,7 @@ import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
-import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
+import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -360,13 +360,13 @@ export async function apply(ctx, config = {}) {
   const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
-    loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
-    diagnosticSessions, diagnosticWatches,
+    loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
   });
 
   ownerEvents = new OwnerEventHub({
@@ -428,7 +428,7 @@ export async function apply(ctx, config = {}) {
     admit: admitRequest,
   }), 'agent-studio: client assets');
   ctx.effect(() => installBootstrapRoutes({ webServer: ctx.webServer, bootstrap }), 'agent-studio: one-liner host bootstrap endpoints');
-  ctx.effect(() => { const d = daemonHub.mount(ctx.webServer), p = previewRuntime.mount(ctx.webServer), a = autopilotRuntime.mount(ctx.webServer); return () => { autopilotRuntime.dispose(); a?.(); previewRuntime.dispose(); p?.(); d?.(); }; }, 'agent-studio: Reverse WebSocket daemon, preview & autopilot webhooks');
+  ctx.effect(() => { const d = daemonHub.mount(ctx.webServer), p = previewRuntime.mount(ctx.webServer), a = autopilotRuntime.mount(ctx.webServer), n = notifyRuntime.mount(ctx.webServer); return () => { notifyRuntime.dispose(); n?.(); autopilotRuntime.dispose(); a?.(); previewRuntime.dispose(); p?.(); d?.(); }; }, 'agent-studio: Reverse WebSocket daemon, preview, autopilot & mobile approval');
 
   void ctx.loader.await().then(() => {
     if (disposed) return;

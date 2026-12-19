@@ -7,6 +7,8 @@ import { createPreviewProxy } from '../preview/preview-proxy.mjs';
 import { AutopilotService } from '../automation/autopilot-service.mjs';
 import { createWebhookHttpHandler } from '../automation/webhook-guard.mjs';
 import { AutopilotRuleState, AutopilotRunState } from '../automation/constants.mjs';
+import { NotifyService } from '../notify/notify-service.mjs';
+import { createMobileApprovalHttp } from '../notify/mobile-pwa.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 
@@ -32,6 +34,43 @@ export function createAutopilotRuntime({ store, hosts, workspaces, profiles, dae
     dispose() {
       for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
       service.stop();
+    },
+  };
+}
+
+export function createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
+  const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, logger });
+  const http = createMobileApprovalHttp({ notifyService: service, admit });
+  const unsubs = [];
+  if (typeof coordinator?.subscribeAll === 'function') {
+    unsubs.push(coordinator.subscribeAll(change => {
+      if (!change) return;
+      if (change.kind === 'approval_request' && change.approval_id) {
+        const envId = change.run?.environment_id ?? change.environment_id;
+        const ws = envId ? workspaces?.list?.(store.principal, { include_failed: true })?.find(w => w.workspace_id === envId) : null;
+        const host = ws ? hosts?.list?.(store.principal)?.find(h => h.host_id === ws.host_id) : null;
+        void service.notifyApproval(store.principal, {
+          type: 'approval_required',
+          run_id: change.run?.run_id ?? change.run_id,
+          environment_id: envId,
+          approval_id: change.approval_id,
+          workspace_name: ws?.name ?? '',
+          host_name: host?.name ?? '',
+          tool_name: change.detail?.tool ?? change.detail?.tool_name ?? '',
+          command: change.detail?.command ?? '',
+          summary: change.detail?.summary ?? change.detail?.command ?? '',
+        }).catch(err => logger?.warn?.('mobile approval notify failed: %s', err?.message ?? err));
+      } else if (change.kind === 'approval_resolved' && change.approval_id) {
+        service.cancelPendingApproval(change.approval_id);
+      }
+    }));
+  }
+  return {
+    service, http,
+    mount(webServer) { return http.mount(webServer); },
+    dispose() {
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
+      service.dispose();
     },
   };
 }
