@@ -206,7 +206,18 @@ test('M3 D6-A: lineage propagates through DaemonClient.startAgent, recovers on a
   const fakeStore = {
     principal: 'owner-1',
     audit: (...args) => auditLogs.push(args),
-    db: { prepare: () => ({ get: () => ({ principal_id: 'owner-1' }) }) },
+    db: {
+      prepare: sql => ({
+        get: key => {
+          if (sql.includes('deployment')) {
+            if (key === 'agent_run_binding:run-parent-durable') return { value: JSON.stringify({ principal_id: 'owner-1', environment_id: 'env-1' }) };
+            if (key === 'agent_run_binding:run-reattached') return { value: JSON.stringify({ principal_id: 'owner-1', environment_id: 'env-1' }) };
+            return undefined;
+          }
+          return { principal_id: 'owner-1' };
+        },
+      }),
+    },
   };
   const coord = makeFakeCoordinator();
   const lineage = new RunLineageStore({ coordinator: coord, store: fakeStore, verifySessionOwner });
@@ -284,6 +295,15 @@ test('M3 D6-A: lineage propagates through DaemonClient.startAgent, recovers on a
   assert.equal(rForged.rejected_parent_session, true);
   assert.equal(recoveredLineage.decorateRun({ run_id: 'run-forged' }).parent_session_id, undefined);
   assert.ok(auditLogs.some(row => row[1] === 'agent.lineage_reject' && row[2] === 'run-forged'));
+
+  // Direct attachAgent recovery path (persisted binding lookup + order-independent parent_run_id verification).
+  const rDirect = await recoveredLineage.ingestDaemonSummary({
+    attached: { run_id: 'run-reattached', parent_session_id: 'sess-orch-1', parent_run_id: 'run-parent-durable', label: 'rebound', approval_seq: 4, exit_seq: 8, last_seq: 8, events: [] },
+  });
+  assert.equal(rDirect.accepted, true);
+  assert.equal(recoveredLineage.decorateRun({ run_id: 'run-reattached' }).parent_run_id, 'run-parent-durable');
+  assert.equal(recoveredLineage.seqStateOf('run-reattached').approval_seq, 4);
+  assert.equal(recoveredLineage.seqStateOf('run-reattached').exit_seq, 8);
 
   // 3) UI parent-child tree grouping collapses children under parent_session_id while preserving standalone runs.
   const items = groupRunsByParentSession([

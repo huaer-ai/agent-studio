@@ -170,20 +170,31 @@ export class RunLineageStore {
     const runId = summary?.run_id ?? attached?.run_id;
     if (!runId) return { accepted: false, rejected_parent_session: false };
 
+    let resolvedEnvId = env_id ?? summary?.env_id ?? (this.coordinator?.runs instanceof Map ? this.coordinator.runs.get(runId)?.environment_id : null) ?? null;
     let authoritativePrincipal = principalOverride ?? null;
-    if (!authoritativePrincipal && env_id && this.store?.db) {
-      const row = this.store.db.prepare('SELECT principal_id FROM workspaces WHERE workspace_id=?').get(env_id);
+    if ((!authoritativePrincipal || !resolvedEnvId) && this.store?.db) {
+      const bindRow = this.store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`agent_run_binding:${runId}`);
+      if (bindRow?.value) {
+        try {
+          const parsed = JSON.parse(bindRow.value);
+          if (!resolvedEnvId && typeof parsed?.environment_id === 'string') resolvedEnvId = parsed.environment_id;
+          if (!authoritativePrincipal && typeof parsed?.principal_id === 'string') authoritativePrincipal = parsed.principal_id;
+        } catch { /* ignore corrupt binding */ }
+      }
+    }
+    if (!authoritativePrincipal && resolvedEnvId && this.store?.db) {
+      const row = this.store.db.prepare('SELECT principal_id FROM workspaces WHERE workspace_id=?').get(resolvedEnvId);
       authoritativePrincipal = row?.principal_id ?? null;
     }
-    if (!authoritativePrincipal && env_id && this.workspaces && this.store?.principal) {
+    if (!authoritativePrincipal && resolvedEnvId && this.workspaces && this.store?.principal) {
       try {
-        const ws = this.workspaces.get(this.store.principal, env_id);
+        const ws = this.workspaces.get(this.store.principal, resolvedEnvId);
         if (ws) authoritativePrincipal = this.store.principal;
       } catch { /* ignore */ }
     }
     if (!authoritativePrincipal) return { accepted: false, rejected_parent_session: false };
 
-    const rec = this.trackRun(runId, authoritativePrincipal, env_id);
+    const rec = this.trackRun(runId, authoritativePrincipal, resolvedEnvId);
 
     const hintSession = sanitizeUntrustedMeta(summary?.parent_session_id ?? attached?.parent_session_id);
     let rejectedParentSession = false;
@@ -229,7 +240,14 @@ export class RunLineageStore {
     if (existing && existing.principal === principal) return true;
     if (this.coordinator && typeof this.coordinator.get === 'function') {
       try { return Boolean(this.coordinator.get(principal, runId)); }
-      catch { return false; }
+      catch { /* check durable binding below */ }
+    }
+    if (this.store?.db) {
+      const row = this.store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`agent_run_binding:${runId}`);
+      if (row?.value) {
+        try { return JSON.parse(row.value)?.principal_id === principal; }
+        catch { return false; }
+      }
     }
     return false;
   }
@@ -241,11 +259,7 @@ export class RunLineageStore {
       if (!client || this.clientHooks.has(client)) return;
       this.clientHooks.add(client);
       client.getStartMeta = () => this.currentDispatchMeta();
-      client.onAttachedRun = (env_id, summary, attached) => {
-        void this.ingestDaemonSummary({ env_id, summary, attached }).catch(err => {
-          console.warn('agent-studio: lineage replay failed', err);
-        });
-      };
+      client.onAttachedRun = (env_id, summary, attached) => this.ingestDaemonSummary({ env_id, summary, attached });
     };
     for (const client of daemons.clients?.values?.() ?? []) attachClient(client);
     const unsub = typeof daemons.onClient === 'function' ? daemons.onClient((_hostId, client) => attachClient(client)) : null;

@@ -240,6 +240,10 @@ export class DaemonClient {
         this.#drainHoldback(sub);
       }
     }
+    if (typeof this.onAttachedRun === 'function') {
+      try { await this.onAttachedRun(null, null, res); }
+      catch (err) { console.warn('daemon attachAgent lineage hook error', err); }
+    }
     return res;
   }
 
@@ -355,7 +359,10 @@ export class DaemonClient {
         onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
         onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
       });
-      if (typeof this.onAttachedRun === 'function') this.onAttachedRun(env_id, run, attached);
+      if (typeof this.onAttachedRun === 'function') {
+        try { await this.onAttachedRun(env_id, run, attached); }
+        catch (err) { console.warn('daemon attachActiveRuns lineage hook error', err); }
+      }
       replayed.push({ ...attached, summary: run });
     }
     return replayed;
