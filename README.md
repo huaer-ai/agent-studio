@@ -76,8 +76,10 @@ agent-studio status
 | [真机验收清单](docs/11-real-host-acceptance.md) | 一条命令的真机检查（`scripts/real-host-check.mjs`）与手工验收步骤 |
 | [升级与回滚](docs/12-upgrade-and-rollback.md) | 状态备份与恢复、Schema 迁移与升级回滚步骤（CK-03） |
 | [管理体验演进方案（v0.6 提案）](docs/14-management-ux-roadmap.md) | Phase A 管理体验演进设计（SSE 收件箱、安全 Worktree、电平触发等待）与 Phase B/C 方向性规划（Phase A 已落地） |
-| [Phase B · M4 设计提案（PR/CI 自动反应）](docs/15-m4-pr-reactions-proposal.md) | PR / CI / Review Comment 自动反应循环设计（执行机 EgressGateway 代理、防注入隔离、累计预算、GitHub→GitLab 双平台；已拍板默认方案） |
-| [Phase B · M5 设计提案（零打洞沙箱端口预览）](docs/16-m5-sandbox-preview-proposal.md) | 零打洞沙箱端口预览隧道设计（每环境 UDS 反向多路复用、独立预览 WS 防队头阻塞、Mode 5A/5B Origin 隔离；已拍板默认方案） |
+| [Phase B · M4 设计提案（PR/CI 自动反应）](docs/15-m4-pr-reactions-proposal.md) | PR / CI / Review Comment 自动反应循环设计（执行机 EgressGateway 代理、防注入隔离、累计预算、GitHub + 自建 GitLab 双平台；已落地） |
+| [Phase B · M5 设计提案（零打洞沙箱端口预览）](docs/16-m5-sandbox-preview-proposal.md) | 零打洞沙箱端口预览隧道设计（每环境 UDS 反向多路复用、独立预览 WS 防队头阻塞、Mode 5A/5B Origin 隔离；已落地） |
+| [Phase B · M6 设计提案（Autopilot 与只读 Verifier）](docs/17-m6-autopilot-verifier-proposal.md) | Cron 定时与验签 Webhook 无人值守触发、审批超时 Fail-Closed 拒止、Linux VFS `:ro` 物理只读 Verifier 沙箱与 Coder→Verifier 编排（方案评审中） |
+| [Phase C · M7 设计提案（移动端随身审批）](docs/18-m7-mobile-approval-proposal.md) | 纯 Node 零依赖 WebPush PWA 移动端审批与可选 IM 交互卡片（飞书 / Telegram / Slack / 钉钉、零密文推送、一次性 Nonce 防重放；方案评审中） |
 | [前期调研档案](docs/research/README.md) | 平台、插件、IDE 调研与容器实验快照 |
 
 ## 开发与验证
