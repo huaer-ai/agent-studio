@@ -124,3 +124,36 @@ func parseDockerLabelsCSV(raw string) map[string]string {
 	}
 	return out
 }
+
+// HasRunningContainerForEnv reports whether any managed sandbox container for envID is currently running (M2 §3.3/§3.5).
+func (m *Manager) HasRunningContainerForEnv(ctx context.Context, envID string) (string, bool, error) {
+	if !safeIDRe.MatchString(envID) {
+		return "", false, fmt.Errorf("invalid env_id %q", envID)
+	}
+	listed, err := m.List(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	for _, c := range listed.Containers {
+		if c.EnvID == envID && c.Running {
+			return c.ContainerID, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ExecInContainer runs argv inside a running managed sandbox container's /workspace using the pinned Docker host (M2 §3.3).
+func (m *Manager) ExecInContainer(ctx context.Context, containerID string, env []string, argv ...string) (string, string, error) {
+	id, err := validateContainerID(containerID)
+	if err != nil {
+		return "", "", err
+	}
+	host, _ := m.resolveDockerHost(ctx)
+	args := []string{"exec", "-w", "/workspace"}
+	for _, kv := range env {
+		args = append(args, "-e", kv)
+	}
+	args = append(args, id)
+	args = append(args, argv...)
+	return m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
+}

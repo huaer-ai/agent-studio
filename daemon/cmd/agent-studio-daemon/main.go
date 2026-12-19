@@ -33,6 +33,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/rws"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/worktree"
 )
 
 func main() {
@@ -137,10 +138,13 @@ func run(args []string) int {
 	if len(protected) > 0 {
 		sb.WithProtectedPaths(protected...)
 	}
+	wt := worktree.NewManager(stateDir, sb).WithWorktreesRoot(os.Getenv("AGENT_STUDIO_WORKTREES_ROOT"))
+	sb.WithManagedWorktreeLookup(wt.ManagedPathFor)
 	srv := &rpc.Server{
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
 		Sandbox:    sb,
+		Worktree:   wt,
 		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
 		Uploads:    hostfs.NewUploadManager(),

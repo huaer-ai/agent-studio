@@ -151,6 +151,48 @@
       },
       "result": { "required": ["container_id", "removed"] }
     },
+    "worktree.create": {
+      "description": "Create a task-isolated Git copy under ~/.agent-studio/worktrees/<env_id> (sandbox-clone self-contained clone with canonical https:// upstream, or host-worktree native git worktree) with hardened git config pre-scan (M2).",
+      "params": {
+        "required": ["env_id", "repo_root", "branch", "mode"],
+        "properties": {
+          "env_id": { "type": "string" },
+          "repo_root": { "type": "string" },
+          "branch": { "type": "string" },
+          "base_ref": { "type": "string" },
+          "mode": { "enum": ["sandbox-clone", "host-worktree"] },
+          "allowed_git_hosts": { "type": "array", "items": { "type": "string" } },
+          "enforce_allowed_hosts": { "type": "boolean" },
+          "protected_dsh_home": { "type": "string" },
+          "protected_roots": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "result": { "required": ["env_id", "path", "mode", "parent_repo_root", "base_ref", "branch", "head", "has_upstream"] }
+    },
+    "worktree.status": {
+      "description": "Inspect managed worktree dirty/ahead/behind/commits; running sandbox-clone executes strictly inside container via docker exec, stopped sandbox-clone runs Second-Line-of-Defense .git checks (M2).",
+      "params": {
+        "required": ["env_id"],
+        "properties": { "env_id": { "type": "string" } }
+      },
+      "result": { "required": ["env_id", "path", "mode", "dirty", "ahead", "behind", "commits", "execution_location"] }
+    },
+    "worktree.remove": {
+      "description": "Remove a managed worktree or orphan copy; refuses while sandbox container is running (sandbox-still-running) or dirty/unpushed without force=true; sandbox-clone removal never invokes git or follows symlinks (M2).",
+      "params": {
+        "required": ["env_id"],
+        "properties": {
+          "env_id": { "type": "string" },
+          "force": { "type": "boolean" }
+        }
+      },
+      "result": { "required": ["env_id", "removed", "git_invoked"] }
+    },
+    "worktree.list": {
+      "description": "List tracked managed worktree records and untracked orphan directories under worktrees_root for reconcile (M2).",
+      "params": {},
+      "result": { "required": ["worktrees_root", "records", "orphans"] }
+    },
     "agent.start": {
       "description": "Start a persistent managed AgentRun (5 backends) inside a host workspace or sandbox container; survives central disconnect (I11).",
       "params": {

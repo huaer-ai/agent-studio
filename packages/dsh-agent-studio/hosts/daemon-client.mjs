@@ -197,6 +197,10 @@ export class DaemonClient {
   execAttach(id, last_seq = 0, opts) { return this.call('exec.attach', { id, last_seq }, opts); }
   execList(opts) { return this.call('exec.list', {}, opts); }
   execWhich(command, env, opts) { return this.call('exec.which', { command, env }, opts); }
+  createWorktree(params, opts) { return this.call('worktree.create', params, { timeoutMs: 180_000, ...opts }); }
+  worktreeStatus(env_id, opts) { return this.call('worktree.status', { env_id }, opts); }
+  removeWorktree(env_id, force = false, opts) { return this.call('worktree.remove', { env_id, force }, opts); }
+  listWorktrees(opts) { return this.call('worktree.list', {}, opts); }
 
   async #attachPaged(run_id, startSeq, rpcOpts) {
     let cursor = startSeq;
@@ -384,10 +388,12 @@ export class DaemonClient {
       this.pending.delete(msg.id);
       entry.cleanup();
       if (msg.error) {
-        const err = new StudioError('daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
+        const worktreeCode = typeof msg.error.data?.worktree_code === 'string' ? msg.error.data.worktree_code : null;
+        const err = new StudioError(worktreeCode ?? 'daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
         err.rpcCode = msg.error.code;
         err.data = msg.error.data;
         if (typeof msg.error.data?.fs_code === 'string') err.fsCode = msg.error.data.fs_code;
+        if (worktreeCode) err.worktreeCode = worktreeCode;
         entry.reject(err);
       } else {
         entry.resolve(msg.result);

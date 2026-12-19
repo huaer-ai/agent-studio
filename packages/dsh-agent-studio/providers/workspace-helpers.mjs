@@ -116,9 +116,13 @@ export function requireWorkspaceSlot(db, { principal, host_id, root }) {
   requireThat(!taken, 'workspace-already-exists');
 }
 
+const MANAGED_WORKTREE_PATH = /(?:^|\/)\.agent-studio\/worktrees(?:\/|$)/;
+export const isManagedWorktreePath = root => typeof root === 'string' && MANAGED_WORKTREE_PATH.test(root);
+
 export function validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts, profiles, dshHome, centralIdentity, privateRoots }) {
   requireThat(typeof name === 'string' && WORKSPACE_NAME.test(name), 'invalid-workspace-name');
   requireThat(posix.isAbsolute(root) && posix.normalize(root) === root, 'invalid-environment-root', 'Enter an absolute path without . or .. components.');
+  requireThat(!isManagedWorktreePath(root), 'unsafe-sandbox-root', 'Managed worktree paths under .agent-studio/worktrees cannot be registered manually as regular workspaces.');
   requireThat(kind === EnvironmentKind.host || kind === EnvironmentKind.sandbox, 'invalid-environment-kind');
   const host = hosts.get(principal, host_id);
   requireThat(host.state === HostState.ready, 'host-not-ready');
