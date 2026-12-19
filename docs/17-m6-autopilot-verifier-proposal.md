@@ -94,7 +94,7 @@ flowchart LR
    - **触发过滤与可信发送者白名单（`M6-D2`）**：
      - 对 `github` / `gitlab` Webhook，规则支持显式配置 `allowed_events`（如 `['issues.labeled']`）、`required_labels`（如 `['agent-ready']`）与 `allowed_senders`（小写登录名精确白名单）；
      - **默认安全策略**：`github` / `gitlab` Webhook 若 `allowed_senders` 为空，仅允许**入收件箱待人工确认（`awaiting_human`）**而不自动启动沙箱，防止公开/内部仓库任意成员贴标签即可驱使沙箱消耗算力；`generic_signed` 因签名密钥仅由 owner 掌控，默认允许直接按预算触发；
-   - **不可信载荷隔离（复用 M4 [forge-sanitize.mjs](../packages/dsh-agent-studio/forge/forge-sanitize.mjs)）**：
+   - **不可信载荷隔离（复用 M4 [forge-sanitize.mjs](../packages/agent-studio-extensions/forge/forge-sanitize.mjs)）**：
      - Webhook 载荷中抽取的标题、正文、评论、标签等外部文本，全部执行字节截断（总计 `<= 16 KiB`）、剥离 ANSI / BiDi / HTML 注释、二次密文脱敏，并封装于随机 16-hex Nonce 的 `<untrusted_webhook_payload nonce="...">...</untrusted_webhook_payload>` 数据信封中。
 
 ### 2.4 Cron 调度、并发限制、日预算与熔断（`I16`）

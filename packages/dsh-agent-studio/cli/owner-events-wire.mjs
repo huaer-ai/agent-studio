@@ -1,14 +1,17 @@
 // Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
 import { ChannelState, EnvironmentState, HostState, PrBindingState } from '../store.mjs';
-import { PrReactionService } from '../forge/pr-reactions.mjs';
-import { PreviewWsHub } from '../preview/preview-ws-hub.mjs';
-import { PreviewService } from '../preview/preview-service.mjs';
-import { createPreviewProxy } from '../preview/preview-proxy.mjs';
-import { AutopilotService } from '../automation/autopilot-service.mjs';
-import { createWebhookHttpHandler } from '../automation/webhook-guard.mjs';
-import { AutopilotRuleState, AutopilotRunState } from '../automation/constants.mjs';
-import { NotifyService } from '../notify/notify-service.mjs';
-import { createMobileApprovalHttp } from '../notify/mobile-pwa.mjs';
+import {
+  PrReactionService,
+  PreviewWsHub,
+  PreviewService,
+  createPreviewProxy,
+  AutopilotService,
+  createWebhookHttpHandler,
+  AutopilotRuleState,
+  AutopilotRunState,
+  NotifyService,
+  createMobileApprovalHttp,
+} from '../../agent-studio-extensions/index.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 

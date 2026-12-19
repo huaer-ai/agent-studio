@@ -106,3 +106,32 @@ test('#191: generated host profile explicitly disables ui-cua and cua-runtime on
   assert.deepEqual(overlay.find(row => row.id === 'ui-cua'), { id: 'ui-cua', disabled: true });
   assert.deepEqual(overlay.find(row => row.id === 'cua-runtime'), { id: 'cua-runtime', disabled: true });
 });
+
+test('deploys sibling agent-studio-extensions with ext-sdk shim and enforces preflight symlink guards', async t => {
+  const { options, dir, put } = fixture(t);
+  const extSrc = join(options.repo, 'packages/agent-studio-extensions');
+  const studioSrc = join(options.repo, 'packages/dsh-agent-studio');
+  put(join(extSrc, 'package.json'), { name: 'agent-studio-extensions', type: 'module' });
+  writeFileSync(join(studioSrc, 'ext-sdk.mjs'), 'export const CORE_TOKEN = "ok-from-studio";\n');
+  mkdirSync(join(extSrc, 'sub'), { recursive: true });
+  writeFileSync(join(extSrc, 'sub/mod.mjs'), 'export { CORE_TOKEN } from "../../dsh-agent-studio/ext-sdk.mjs";\n');
+  writeFileSync(join(extSrc, 'index.mjs'), 'export { CORE_TOKEN } from "./sub/mod.mjs";\n');
+
+  // Preflight symlink guard rejects redirected extensions target before creating profile files.
+  const foreign = join(options.home, 'foreign-ext');
+  mkdirSync(foreign, { recursive: true });
+  put(join(dir, 'package.json'), { name: 'agent-studio-host-profile' });
+  symlinkSync(foreign, join(dir, 'agent-studio-extensions'));
+  assert.throws(() => installProfile({ ...options, checkOnly: true }), /Refusing profile symlink/);
+  assert.equal(existsSync(join(dir, 'node_modules')), false);
+
+  // Clean install copies extensions + writes ext-sdk shim so relative ESM imports resolve identically.
+  const { rmSync } = await import('node:fs');
+  rmSync(join(dir, 'agent-studio-extensions'));
+  installProfile(options);
+  assert.equal(existsSync(join(dir, 'agent-studio-extensions/index.mjs')), true);
+  assert.equal(existsSync(join(dir, 'dsh-agent-studio/ext-sdk.mjs')), true);
+  const { pathToFileURL } = await import('node:url');
+  const mod = await import(pathToFileURL(join(dir, 'agent-studio-extensions/index.mjs')).href);
+  assert.equal(mod.CORE_TOKEN, 'ok-from-studio');
+});

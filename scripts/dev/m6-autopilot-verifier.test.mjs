@@ -11,8 +11,8 @@ import { DaemonClient } from '../../packages/dsh-agent-studio/hosts/daemon-clien
 import {
   ApprovalOnTimeout, AutopilotRuleState, AutopilotRunState,
   AutopilotTemplateKind, AutopilotTriggerKind, VerifierVerdict, WebhookProvider,
-} from '../../packages/dsh-agent-studio/automation/constants.mjs';
-import { AutopilotService } from '../../packages/dsh-agent-studio/automation/autopilot-service.mjs';
+} from '../../packages/agent-studio-extensions/automation/constants.mjs';
+import { AutopilotService } from '../../packages/agent-studio-extensions/automation/autopilot-service.mjs';
 
 function findDaemonBinary() {
   const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';

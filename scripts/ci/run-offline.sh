@@ -35,4 +35,4 @@ deploy_tests=(scripts/deploy/*.test.mjs)
 shopt -u nullglob
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
   NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost" \
-  node --test --test-concurrency=1 scripts/dev/*.test.mjs daemon/sandbox/bridge-ready.test.mjs packages/dsh-agent-studio/*/*.test.mjs "${deploy_tests[@]}"
+  node --test --test-concurrency=1 scripts/dev/*.test.mjs daemon/sandbox/bridge-ready.test.mjs packages/dsh-agent-studio/*/*.test.mjs packages/agent-studio-extensions/*/*.test.mjs "${deploy_tests[@]}"
