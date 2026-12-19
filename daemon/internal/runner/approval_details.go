@@ -133,6 +133,7 @@ func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMe
 	r.pendingApprovalQueue = append(r.pendingApprovalQueue, aid)
 	r.pendingApprovalID = r.pendingApprovalQueue[0]
 	ev, subs := r.buf.AppendOnly("approval_request", bounded)
+	r.approvalSeq = ev.Seq
 	r.mu.Unlock()
 	ringbuf.Notify(ev, subs)
 }

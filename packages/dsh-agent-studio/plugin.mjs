@@ -31,7 +31,7 @@ import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
-import { OwnerEventHub, buildStudioEventSnapshot, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
+import { OwnerEventHub, buildStudioEventSnapshot, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -218,6 +218,7 @@ export async function apply(ctx, config = {}) {
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
     resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles }),
   });
+  const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
   const spawning = routeHostSubprocess(ctx.subprocess, router);
@@ -292,7 +293,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => async () => {
     disposed = true;
-    ownerEvents?.dispose();
+    ownerEvents?.dispose(); runLineage.dispose();
     clearInterval(auditPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
@@ -359,7 +360,7 @@ export async function apply(ctx, config = {}) {
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     getSessionPersistence: () => sessionPersistence,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
@@ -367,7 +368,7 @@ export async function apply(ctx, config = {}) {
   });
 
   ownerEvents = new OwnerEventHub({
-    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons }),
+    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
   const unhookEvents = wireOwnerEvents({ principal: store.principal, hosts, workspaces, coordinator, daemons, hub: ownerEvents, isDisposed: () => disposed });

@@ -94,3 +94,6 @@ textarea.as-input{resize:vertical}
   .as-actions-end{width:100%}
   .as-card{padding:12px}
   .as-seg .as-btn{flex:1}}
+.as-parent-group{border:1px solid var(--as-line);border-radius:10px;padding:8px 10px;background:var(--as-surface-alt,transparent)}
+.as-parent-group-head{display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;font-size:13px}
+.as-parent-group-children{display:flex;flex-direction:column;gap:8px;margin-top:8px;padding-left:12px;border-left:2px solid var(--as-line)}

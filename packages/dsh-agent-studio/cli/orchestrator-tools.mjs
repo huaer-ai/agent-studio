@@ -290,16 +290,31 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_agent_dispatch',
-    description: 'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
+    description: 'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming, op_id idempotency, and optional D6-A parent-child lineage.',
     parameters: {
       required: ['op_id', 'environment_id', 'session_id', 'backend'],
       properties: {
         op_id: { type: 'string' }, environment_id: { type: 'string' }, session_id: { type: 'string' },
         backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
         prompt: { type: 'string' }, native_session_id: { type: 'string' },
+        parent_session_id: { type: 'string' }, parent_run_id: { type: 'string' }, label: { type: 'string' },
       },
     },
     method: 'agent.dispatch',
+  },
+  {
+    name: 'studio_agent_wait',
+    description: 'Event-driven level-triggered wait across one or more managed AgentRuns; returns immediately on any subscribed event (`approval_request` | `exited`) beyond `since[run_id]`, or returns a `still_running` snapshot with `observed_seq` on timeout without spinning.',
+    parameters: {
+      required: ['run_ids'],
+      properties: {
+        run_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 64 },
+        events: { type: 'array', items: { type: 'string', enum: ['approval_request', 'exited'] } },
+        since: { type: 'object', additionalProperties: { type: 'integer', minimum: 0 } },
+        timeout_ms: { type: 'number', minimum: 50 },
+      },
+    },
+    method: 'agent.wait',
   },
   {
     name: 'studio_agent_control',
@@ -322,8 +337,8 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_agent_list',
-    description: 'List active and completed AgentRuns across hosts/sandboxes.',
-    parameters: { properties: { environment_id: { type: 'string' }, session_id: { type: 'string' } } },
+    description: 'List active and completed AgentRuns across hosts/sandboxes (optionally filtered by environment_id, session_id, or parent_session_id).',
+    parameters: { properties: { environment_id: { type: 'string' }, session_id: { type: 'string' }, parent_session_id: { type: 'string' } } },
     method: 'agent.list',
   },
   {

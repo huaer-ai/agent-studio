@@ -1,9 +1,9 @@
 // Agents & Egress tab components: attention-grouped Runs Inbox, managed AgentRuns, structured approvals, and Egress Gateways (M1, #61, #67).
 import {
-  RUN_BUCKETS, classifyRunBucket, createApprovalCard, extractApprovalDetails,
+  RUN_BUCKETS, classifyRunBucket, createApprovalCard, extractApprovalDetails, groupRunsByParentSession,
   inputSnippet, loadReadRunIds, mergeAttachLogState, saveReadRunIds, transitionInputState,
 } from './run-inbox-helpers.mjs';
-export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, mergeAttachLogState, transitionInputState };
+export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByParentSession, mergeAttachLogState, transitionInputState };
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -153,6 +153,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     return h('div', { className: 'as-card', 'data-tone': cardTone, 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, `${entry.backend} · ${entry.model || 'default'}`),
+        entry.label ? h('span', { className: 'as-chip', 'data-testid': 'run-label' }, entry.label) : null,
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
         isSessionTarget ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'run-session-target' }, t.runSessionTarget) : null,
         hasExitCode ? h('span', { className: 'as-chip', 'data-tone': entry.exit_code === 0 ? 'ok' : 'warn', 'data-testid': 'run-exit-code' }, t.runExitCode ? t.runExitCode(entry.exit_code) : `exit ${entry.exit_code}`) : null,
@@ -275,7 +276,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       if (hostFilter && ws?.host_id !== hostFilter) return false;
       if (workspaceFilter && entry.environment_id !== workspaceFilter) return false;
       if (queryLower) {
-        const hay = `${entry.run_id ?? ''} ${entry.session_id ?? ''} ${entry.backend ?? ''} ${entry.model ?? ''} ${ws?.name ?? ''}`.toLowerCase();
+        const hay = `${entry.run_id ?? ''} ${entry.session_id ?? ''} ${entry.parent_session_id ?? ''} ${entry.label ?? ''} ${entry.backend ?? ''} ${entry.model ?? ''} ${ws?.name ?? ''}`.toLowerCase();
         if (!hay.includes(queryLower)) return false;
       }
       return true;
@@ -390,21 +391,36 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             bucketName === 'completed' && t.runsCompletedBoundedNote
               ? h('div', { className: 'as-muted', 'data-testid': 'runs-completed-bounded-note' }, t.runsCompletedBoundedNote)
               : null,
-            ...grouped[bucketName].map(entry => h(RunRow, {
-              key: entry.run_id, t, entry,
-              workspaceLabel: workspaceLabelFor(entry.environment_id),
-              sessionTargetId: targetBySession.get(entry.session_id) ?? null,
-              run, busy, onDone: load, stale: staleRuns,
-              canOpenSession: canOpenFor(entry),
-              onOpenSession: openRunSession,
-              acknowledged: readSet.has(entry.run_id),
-              onToggleRead: toggleRead,
-              inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
-              setInputState: updater => updateInputState(entry.run_id, updater),
-              logState: logStateByRun[entry.run_id] ?? null,
-              setLogState: updater => updateLogState(entry.run_id, updater),
-              tabAliveRef,
-            })))),
+            ...groupRunsByParentSession(grouped[bucketName]).map(item => {
+              const renderRow = entry => h(RunRow, {
+                key: entry.run_id, t, entry,
+                workspaceLabel: workspaceLabelFor(entry.environment_id),
+                sessionTargetId: targetBySession.get(entry.session_id) ?? null,
+                run, busy, onDone: load, stale: staleRuns,
+                canOpenSession: canOpenFor(entry),
+                onOpenSession: openRunSession,
+                acknowledged: readSet.has(entry.run_id),
+                onToggleRead: toggleRead,
+                inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
+                setInputState: updater => updateInputState(entry.run_id, updater),
+                logState: logStateByRun[entry.run_id] ?? null,
+                setLogState: updater => updateLogState(entry.run_id, updater),
+                tabAliveRef,
+              });
+              if (item.kind === 'single') return renderRow(item.run);
+              const { parent_session_id, runs: children, summary } = item;
+              return h('details', {
+                key: `parent:${parent_session_id}`, open: true, className: 'as-parent-group',
+                'data-testid': 'run-parent-group', 'data-parent-session': parent_session_id,
+              },
+                h('summary', { className: 'as-parent-group-head' },
+                  h('span', { className: 'as-title' }, t.runsParentGroup ? t.runsParentGroup(parent_session_id) : `Orchestrator · ${parent_session_id}`),
+                  h('span', { className: 'as-count', 'data-testid': 'run-parent-count' }, String(summary.total)),
+                  summary.attention > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, `${summary.attention} !`) : null,
+                  summary.running > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${summary.running} ${t.state?.running ?? 'running'}`) : null,
+                  summary.completed > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${summary.completed} ${t.state?.completed ?? 'done'}`) : null),
+                h('div', { className: 'as-parent-group-children' }, ...children.map(renderRow)));
+            }))),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0
         ? (Object.keys(staleEgress).length > 0
