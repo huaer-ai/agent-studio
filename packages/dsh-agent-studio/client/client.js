@@ -234,10 +234,8 @@ function Panel({useWorkspaces}={}) {
     const onSnap=next=>{eventsModeRef.current=next.mode;setEventsState(next);};
     const onChange=(kind,ev)=>{
       if(!alive.current||kind===`auth_revoked`) return;
-      const p=ev?.payload;
-      const delay=p?.topic===`workspace`&&p?.action===`connection`
-        ?(p?.detail?.state===`connecting`?600:p?.detail?.code===`channel-disconnected`?400:EVENT_REFRESH_DEBOUNCE_MS)
-        :EVENT_REFRESH_DEBOUNCE_MS;
+      const d=ev?.payload?.detail;
+      const delay=d?.state===`connecting`?600:d?.code===`channel-disconnected`?400:EVENT_REFRESH_DEBOUNCE_MS;
       if(refreshTimer!==null) clearTimeout(refreshTimer);
       refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},delay);
     };

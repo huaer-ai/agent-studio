@@ -99,7 +99,10 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
   const unsubs = [];
   if (typeof hosts?.onEvent === 'function') {
     unsubs.push(hosts.onEvent(ev => {
-      if (!isDisposed()) hub.publish({ topic: 'host', action: ev?.type ?? 'changed', resource_id: ev?.host_id ?? null, detail: ev });
+      if (isDisposed()) return;
+      const type = String(ev?.type ?? 'changed');
+      if (type.startsWith('search-') || (type === 'lost' && ev?.code === 'channel-disconnected')) return;
+      hub.publish({ topic: 'host', action: type, resource_id: ev?.host_id ?? null, detail: ev });
     }));
   }
   if (typeof workspaces?.onEvent === 'function') {

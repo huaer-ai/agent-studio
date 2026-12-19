@@ -315,6 +315,8 @@ describe('owner_events: OwnerEventHub auth, streaming, replay, overflow resync &
     const published = [];
     const hub = { publish: ev => published.push(ev) };
     let onClientCb = null;
+    let onHostCb = null;
+    const hosts = { onEvent: fn => { onHostCb = fn; return () => { onHostCb = null; }; } };
     const daemons = {
       clients: new Map(),
       onClient: fn => { onClientCb = fn; return () => { onClientCb = null; }; },
@@ -325,7 +327,13 @@ describe('owner_events: OwnerEventHub auth, streaming, replay, overflow resync &
     const listeners2 = new Set();
     const client2 = { onEvent: fn => { listeners2.add(fn); return () => { listeners2.delete(fn); }; } };
 
-    const dispose = wireOwnerEvents({ principal: 'owner', daemons, hub });
+    const dispose = wireOwnerEvents({ principal: 'owner', hosts, daemons, hub });
+    // Internal search-* and duplicate transient lost/channel-disconnected host events must be suppressed
+    onHostCb({ type: 'search-stopped', host_id: 'h1' });
+    onHostCb({ type: 'lost', host_id: 'h1', code: 'channel-disconnected' });
+    onHostCb({ type: 'generation', host_id: 'h1', generation: 2 });
+    assert.equal(published.length, 1);
+    assert.equal(published[0].action, 'generation');
     onClientCb('h1', client1);
     assert.equal(listeners1.size, 1);
     onClientCb('h1', client2);
@@ -335,8 +343,8 @@ describe('owner_events: OwnerEventHub auth, streaming, replay, overflow resync &
     for (const fn of listeners2) fn({ kind: 'stdout', run_id: 'r1' });
     for (const fn of listeners2) fn({ kind: 'approval_request', run_id: 'r1' });
     await new Promise(r => setImmediate(r));
-    assert.equal(published.length, 1);
-    assert.equal(published[0].action, 'approval_request');
+    assert.equal(published.length, 2);
+    assert.equal(published[1].action, 'approval_request');
     dispose();
     assert.equal(listeners2.size, 0);
   });
