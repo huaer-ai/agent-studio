@@ -160,6 +160,8 @@ export class DaemonClient {
   switchModel(params, opts) { return this.call('agent.switch_model', params, opts); }
   cancelAgent(run_id, force = false, opts) { return this.call('agent.cancel', { run_id, force }, opts); }
   listAgents(env_id, opts) { return this.call('agent.list', env_id ? { env_id } : {}, opts); }
+  /** Host-side read-only code-forge API request routed via Egress Gateway policy (M4-D1, I10). */
+  forgeRequest(params, opts) { return this.call('forge.request', params, opts); }
 
   // ---- Zero-Node Data Plane RPCs (FS, Browse, Resources, Exec)
   fsWorkspaceRead(params, opts) { return this.call('fs.workspaceRead', params, opts); }
@@ -400,11 +402,13 @@ export class DaemonClient {
       entry.cleanup();
       if (msg.error) {
         const worktreeCode = typeof msg.error.data?.worktree_code === 'string' ? msg.error.data.worktree_code : null;
-        const err = new StudioError(worktreeCode ?? 'daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
+        const forgeCode = typeof msg.error.data?.forge_code === 'string' ? msg.error.data.forge_code : null;
+        const err = new StudioError(worktreeCode ?? forgeCode ?? 'daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
         err.rpcCode = msg.error.code;
         err.data = msg.error.data;
         if (typeof msg.error.data?.fs_code === 'string') err.fsCode = msg.error.data.fs_code;
         if (worktreeCode) err.worktreeCode = worktreeCode;
+        if (forgeCode) err.forgeCode = forgeCode;
         entry.reject(err);
       } else {
         entry.resolve(msg.result);

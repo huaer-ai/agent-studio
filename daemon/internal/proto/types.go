@@ -176,6 +176,7 @@ type ProfileContent struct {
 	EgressRules []EgressRule               `json:"egress_rules,omitempty"`
 	ModelConfig *ModelConfig               `json:"model_config,omitempty"`
 	Git         *GitConfig                 `json:"git,omitempty"`
+	Forge       *ForgeConfig               `json:"forge,omitempty"`
 	Skills      []string                   `json:"skills,omitempty"`
 	MCPServers  map[string]MCPServerSpec   `json:"mcp_servers,omitempty"`
 	Plugins     []PluginSpec               `json:"plugins,omitempty"`

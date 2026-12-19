@@ -41,20 +41,22 @@ type GatewayRoute struct {
 
 // Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
 type Policy struct {
-	Rules     []CompiledRule
-	LLMRoutes map[string]GatewayRoute
-	MCPRoutes map[string]GatewayRoute
-	GitRoutes map[string]GatewayRoute
+	Rules       []CompiledRule
+	LLMRoutes   map[string]GatewayRoute
+	MCPRoutes   map[string]GatewayRoute
+	GitRoutes   map[string]GatewayRoute
+	ForgeRoutes map[string]ForgeRoute
 }
 
 // BuildPolicy compiles ProfileContent + resolved in-memory secrets into a Policy.
 // Secrets live strictly in host RAM and are never serialized to disk or passed into containers.
 func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Policy {
 	p := &Policy{
-		Rules:     make([]CompiledRule, 0, len(content.EgressRules)),
-		LLMRoutes: make(map[string]GatewayRoute),
-		MCPRoutes: make(map[string]GatewayRoute),
-		GitRoutes: make(map[string]GatewayRoute),
+		Rules:       make([]CompiledRule, 0, len(content.EgressRules)),
+		LLMRoutes:   make(map[string]GatewayRoute),
+		MCPRoutes:   make(map[string]GatewayRoute),
+		GitRoutes:   make(map[string]GatewayRoute),
+		ForgeRoutes: make(map[string]ForgeRoute),
 	}
 	for _, rule := range content.EgressRules {
 		matchLower := strings.ToLower(strings.TrimSpace(rule.Match))
@@ -183,6 +185,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 			p.GitRoutes[clean] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
 		}
 	}
+	buildForgeRoutes(p, content, secrets)
 	return p
 }
 

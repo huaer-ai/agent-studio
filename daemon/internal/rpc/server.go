@@ -316,6 +316,9 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	if handled, res, rpcErr := s.dispatchWorktree(ctx, req); handled {
 		return res, rpcErr
 	}
+	if handled, res, rpcErr := s.dispatchForge(ctx, req); handled {
+		return res, rpcErr
+	}
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH

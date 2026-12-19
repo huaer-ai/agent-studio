@@ -1,6 +1,7 @@
 // Helper functions for ProfileService & schema: catalog diffing, credential resolution, and git plugin URL parsing.
 import { requireThat } from '../store.mjs';
 import { parseImageRegistry, parseRegistryServer } from './registry.mjs';
+import { collectForgeCredentialRefs } from './forge-schema.mjs';
 
 const isPlainObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 export const GIT_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*(?::\d{1,5})?$/;
@@ -96,6 +97,7 @@ export function collectCredentialRefs(content) {
     for (const plugin of content.plugins) if (isPlainObj(plugin)) pushRef(`plugin:${plugin.name ?? 'unnamed'}`, 'credential_ref', plugin.credential_ref);
   }
   if (isPlainObj(content.sandbox_spec)) pushRef('sandbox', 'registry_credential_ref', content.sandbox_spec.registry_credential_ref);
+  for (const item of collectForgeCredentialRefs(content)) entries.push(item);
   if (Array.isArray(content.secrets)) for (const ref of content.secrets) pushRef('secret', ref, ref);
   return entries;
 }
