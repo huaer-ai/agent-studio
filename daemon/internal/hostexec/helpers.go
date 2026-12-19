@@ -36,6 +36,27 @@ func Which(command string, env map[string]*string) (string, error) {
 	return exec.LookPath(command)
 }
 
+// validEnvKey strictly enforces POSIX ASCII env names (^[A-Za-z_][A-Za-z0-9_]*$) so keys
+// containing '=', whitespace, NUL, or control chars can never inject docker exec -e / cmd.Env entries (#225).
+func validEnvKey(k string) bool {
+	if len(k) == 0 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 func buildEnv(overrides map[string]*string) []string {
 	merged := make(map[string]string)
 	for _, kv := range os.Environ() {
@@ -44,6 +65,9 @@ func buildEnv(overrides map[string]*string) []string {
 		}
 	}
 	for k, v := range overrides {
+		if !validEnvKey(k) {
+			continue
+		}
 		if v == nil {
 			delete(merged, k)
 		} else {
@@ -66,19 +90,39 @@ func execContainerPGIDFile(id string) string {
 
 func wrapExecContainerPGID(pgidFile string, argv []string) []string {
 	out := make([]string, 0, len(argv)+5)
-	out = append(out, "sh", "-c", `trap ':' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; "$@"; rc=$?; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
+	out = append(out, "sh", "-c", `term=0; trap 'term=1' TERM; f=$1; shift; echo "$$" > "$f" 2>/dev/null; if [ "$term" -eq 0 ]; then (trap - TERM; case "$1" in -*) exec env -- "$@" ;; *) exec "$@" ;; esac); rc=$?; else rc=143; fi; rm -f -- "$f" 2>/dev/null || true; exit "$rc"`, "--", pgidFile)
 	out = append(out, argv...)
 	return out
 }
 
 func wrapExecContainerPTYPGID(pgidFile string, argv []string) []string {
 	out := make([]string, 0, len(argv)+5)
-	out = append(out, "sh", "-c", `echo "$$" > "$1" 2>/dev/null; shift; exec "$@"`, "--", pgidFile)
+	out = append(out, "sh", "-c", `echo "$$" > "$1" 2>/dev/null; shift; case "$1" in -*) exec env -- "$@" ;; *) exec "$@" ;; esac`, "--", pgidFile)
 	out = append(out, argv...)
 	return out
 }
 
-var signalExecContainerTreeFn = signalExecContainerTree
+var (
+	signalExecContainerTreeFn  = signalExecContainerTree
+	cleanupExecContainerPGIDFn = cleanupExecContainerPGID
+	getPTYForegroundPgidFn     = getPTYForegroundPgid
+)
+
+func cleanupExecContainerPGID(dockerHost, containerID, pgidFile string) {
+	if containerID == "" || pgidFile == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	args := make([]string, 0, 8)
+	if dockerHost != "" {
+		args = append(args, "-H", dockerHost)
+	}
+	args = append(args, "exec", containerID, "rm", "-f", "--", pgidFile)
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.Stdin = nil
+	_ = cmd.Run()
+}
 
 func buildExecContainerSignalScript(cleanup bool) string {
 	script := `pgid_file=$1

@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -152,6 +151,9 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	go func() {
 		defer wg.Done()
 		for r := range profileSyncCh {
+			if connCtx.Err() != nil {
+				break
+			}
 			handleReq(r)
 		}
 	}()
@@ -266,29 +268,43 @@ func (s *Server) ServeConn(ctx context.Context, r io.Reader, w io.Writer) error 
 	return nil
 }
 
-// isAsyncRPCMethod identifies slow/external-I/O control RPCs (excluding agent.start and profile.sync,
-// which have dedicated non-blocking reservation/FIFO paths above) that must not block fast queries/cancels.
-func isAsyncRPCMethod(method string) bool {
-	switch method {
-	case "agent.switch_model", "agent.approve",
-		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
-		"daemon.info":
-		return true
-	default:
-		return false
+func (s *Server) handleProfileSync(ctx context.Context, rawParams json.RawMessage) (any, *proto.RPCError) {
+	var p proto.ProfileSyncParams
+	if err := decodeParams(rawParams, &p); err != nil {
+		return nil, invalidParams(err)
 	}
-}
-
-// isDataPlaneAsyncMethod isolates blocking fs.*/host.*/exec.* RPCs into a bounded worker pool so blocking
-// syscalls never freeze the host connection (#65), while preserving strict wire order for non-blocking
-// FIFO-queued exec.stdin and agent.input as well as fast-lane exec.kill/exec.signal (B1, B2).
-func isDataPlaneAsyncMethod(method string) bool {
-	if method == "exec.kill" || method == "exec.signal" || method == "exec.stdin" || method == "exec.start" {
-		return false
+	// Serialize disk commit and Gateway policy installation across all concurrent connections
+	// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
+	s.profileSyncMu.Lock()
+	defer s.profileSyncMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, internalErr(err)
 	}
-	return strings.HasPrefix(method, "fs.") ||
-		strings.HasPrefix(method, "host.") ||
-		strings.HasPrefix(method, "exec.")
+	syncOut, err := s.Syncer.SyncDetailed(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
+		return p.ResolvedSecrets[ref]
+	})
+	if err != nil {
+		// If the new Profile already committed to disk and only post-commit plugin revocation cleanup
+		// failed, immediately tighten the Egress Gateway policy so disk and gateway never drift on v1/v2.
+		if errors.Is(err, syncer.ErrRevocationIncomplete) {
+			pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
+			s.Gateway.UpdatePolicy(pol)
+			s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
+		}
+		return nil, internalErr(err)
+	}
+	pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
+	s.Gateway.UpdatePolicy(pol)
+	s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
+	return proto.ProfileSyncResult{
+		Digest:           p.Digest,
+		ManagedDir:       s.Syncer.ManagedDir(),
+		EgressRulesCount: len(pol.Rules),
+		PluginsSynced:    syncOut.PluginsSynced,
+		PluginsProjected: syncOut.PluginsProjected,
+		Warnings:         syncOut.Warnings,
+		PluginFailures:   syncOut.PluginFailures,
+	}, nil
 }
 
 func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request, emit func(proto.AgentEvent), emitExec func(hostexec.Event), hasRunSub func(string) bool, setRunSub func(string, func()), setExecSub func(string, func())) (any, *proto.RPCError) {
@@ -315,39 +331,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		}, nil
 
 	case "profile.sync":
-		var p proto.ProfileSyncParams
-		if err := decodeParams(req.Params, &p); err != nil {
-			return nil, invalidParams(err)
-		}
-		// Serialize disk commit and Gateway policy installation across all concurrent connections
-		// so an older profile.sync can never overwrite a newer Gateway policy after releasing syncer lock.
-		s.profileSyncMu.Lock()
-		defer s.profileSyncMu.Unlock()
-		syncOut, err := s.Syncer.SyncDetailed(ctx, p.ProfileID, p.Digest, p.Content, func(ref string) string {
-			return p.ResolvedSecrets[ref]
-		})
-		if err != nil {
-			// If the new Profile already committed to disk and only post-commit plugin revocation cleanup
-			// failed, immediately tighten the Egress Gateway policy so disk and gateway never drift on v1/v2.
-			if errors.Is(err, syncer.ErrRevocationIncomplete) {
-				pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
-				s.Gateway.UpdatePolicy(pol)
-				s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
-			}
-			return nil, internalErr(err)
-		}
-		pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
-		s.Gateway.UpdatePolicy(pol)
-		s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
-		return proto.ProfileSyncResult{
-			Digest:           p.Digest,
-			ManagedDir:       s.Syncer.ManagedDir(),
-			EgressRulesCount: len(pol.Rules),
-			PluginsSynced:    syncOut.PluginsSynced,
-			PluginsProjected: syncOut.PluginsProjected,
-			Warnings:         syncOut.Warnings,
-			PluginFailures:   syncOut.PluginFailures,
-		}, nil
+		return s.handleProfileSync(ctx, req.Params)
 
 	case "egress.status":
 		return s.Gateway.Status(), nil

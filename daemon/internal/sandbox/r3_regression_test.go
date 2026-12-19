@@ -219,7 +219,9 @@ func TestR3PrepareLiveCodexConfigAtomicExclusiveDoesNotClobber(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			prepareLiveCodexConfig(managedDir, 0o700)
+			if err := prepareLiveCodexConfig(managedDir, 0o700); err != nil {
+				t.Errorf("prepareLiveCodexConfig(existing) failed: %v", err)
+			}
 		}()
 	}
 	wg.Wait()
@@ -249,7 +251,9 @@ func TestR3PrepareLiveCodexConfigAtomicExclusiveDoesNotClobber(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			prepareLiveCodexConfig(freshManaged, 0o700)
+			if err := prepareLiveCodexConfig(freshManaged, 0o700); err != nil {
+				t.Errorf("prepareLiveCodexConfig(fresh) failed: %v", err)
+			}
 		}()
 	}
 	wg.Wait()

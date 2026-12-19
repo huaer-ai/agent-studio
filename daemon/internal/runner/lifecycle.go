@@ -181,16 +181,19 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	var containerKill func()
 	run.mu.Lock()
 	run.handshakePending = false
+	run.preStartEvents = nil
 	run.closeInputQueue()
 	if run.stdin != nil {
 		_ = run.stdin.Close()
 		run.stdinClosed = true
 	}
 	if run.cmd != nil && run.cmd.Process != nil {
+		run.forceKillSent = true
 		if run.inContainer {
+			sigFn := signalContainerProcessTreeFn
 			dh, cid, pf, proc, cancelFn := run.dockerHost, run.containerID, run.containerPGIDFile, run.cmd.Process, run.cancel
 			containerKill = func() {
-				signalContainerProcessTreeFn(dh, cid, pf, "KILL", true)
+				sigFn(dh, cid, pf, "KILL", true)
 				_ = proc.Kill()
 				cancelFn()
 			}
@@ -238,6 +241,26 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 	}
 }
 
+func (r *ManagedProcess) dispatchForceKillLocked(sigFn func(string, string, string, string, bool)) {
+	r.forceKillSent = true
+	if r.cmd == nil || r.cmd.Process == nil || r.processWaitDone.Load() {
+		return
+	}
+	if r.inContainer {
+		dh, cid, pf, proc := r.dockerHost, r.containerID, r.containerPGIDFile, r.cmd.Process
+		go func() {
+			sigFn(dh, cid, pf, "KILL", true)
+			if !r.processWaitDone.Load() {
+				_ = proc.Kill()
+			}
+			r.cancel()
+		}()
+		return
+	}
+	signalHostProcessGroup(r.pid, syscall.SIGKILL)
+	r.cancel()
+}
+
 // Cancel stops a running or still-starting process cleanly without spawning canceled startups.
 func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult, error) {
 	s.mu.Lock()
@@ -260,59 +283,43 @@ func (s *Supervisor) Cancel(p proto.AgentCancelParams) (proto.AgentCancelResult,
 		return proto.AgentCancelResult{}, errors.New("run-not-found")
 	}
 	s.mu.Unlock()
+	sigFn := signalContainerProcessTreeFn
+	grace := cancelGracePeriod
 	run.mu.Lock()
 	if !run.status.IsTerminal() {
 		run.status = proto.RunStatusAt(2)
 		run.pendingApprovalID = ""
 		run.pendingApprovalQueue = nil
 		run.failPendingSwitchesLocked("run canceled")
-		pid := run.pid
-		inContainer := run.inContainer
-		dockerHost := run.dockerHost
-		containerID := run.containerID
-		pgidFile := run.containerPGIDFile
 		if run.cmd != nil && run.cmd.Process != nil && !run.processWaitDone.Load() {
-			if inContainer {
-				if p.Force {
-					proc := run.cmd.Process
-					go func(r *ManagedProcess) {
-						signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "KILL", true)
-						if !r.processWaitDone.Load() {
-							_ = proc.Kill()
-						}
-						r.cancel()
-					}(run)
-				} else {
-					// Send SIGTERM only to the container process tree so host `docker exec` stays alive
-					// until the container process exits (or until the grace timer escalates to SIGKILL).
-					go signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "TERM", false)
-					proc := run.cmd.Process
-					go func(r *ManagedProcess) {
-						time.Sleep(cancelGracePeriod)
-						if !r.processWaitDone.Load() {
-							signalContainerProcessTreeFn(dockerHost, containerID, pgidFile, "KILL", true)
-							if !r.processWaitDone.Load() {
-								_ = proc.Kill()
-							}
-							r.cancel()
-						}
-					}(run)
-				}
-			} else {
-				if p.Force {
-					signalHostProcessGroup(pid, syscall.SIGKILL)
-				} else {
-					signalHostProcessGroup(pid, syscall.SIGTERM)
-				}
+			if p.Force {
+				run.dispatchForceKillLocked(sigFn)
+			} else if run.inContainer {
+				// Send SIGTERM only to the container process tree so host `docker exec` stays alive
+				// until the container process exits (or until the grace timer escalates to SIGKILL).
+				go sigFn(run.dockerHost, run.containerID, run.containerPGIDFile, "TERM", false)
 				go func(r *ManagedProcess) {
-					time.Sleep(cancelGracePeriod)
-					if !r.processWaitDone.Load() {
-						signalHostProcessGroup(pid, syscall.SIGKILL)
-						r.cancel()
+					time.Sleep(grace)
+					r.mu.Lock()
+					if !r.forceKillSent && !r.processWaitDone.Load() {
+						r.dispatchForceKillLocked(sigFn)
 					}
+					r.mu.Unlock()
+				}(run)
+			} else {
+				signalHostProcessGroup(run.pid, syscall.SIGTERM)
+				go func(r *ManagedProcess) {
+					time.Sleep(grace)
+					r.mu.Lock()
+					if !r.forceKillSent && !r.processWaitDone.Load() {
+						r.dispatchForceKillLocked(sigFn)
+					}
+					r.mu.Unlock()
 				}(run)
 			}
 		}
+	} else if p.Force && run.status == proto.RunStatusAt(2) && !run.forceKillSent && !run.processWaitDone.Load() {
+		run.dispatchForceKillLocked(sigFn)
 	}
 	status := run.status
 	run.mu.Unlock()

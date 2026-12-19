@@ -3,11 +3,37 @@ package rpc
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
+
+// isAsyncRPCMethod identifies slow/external-I/O control RPCs (excluding agent.start and profile.sync,
+// which have dedicated non-blocking reservation/FIFO paths) that must not block fast queries/cancels.
+func isAsyncRPCMethod(method string) bool {
+	switch method {
+	case "agent.switch_model", "agent.approve",
+		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
+		"daemon.info":
+		return true
+	default:
+		return false
+	}
+}
+
+// isDataPlaneAsyncMethod isolates blocking fs.*/host.*/exec.* RPCs into a bounded worker pool so blocking
+// syscalls never freeze the host connection (#65), while preserving strict wire order for non-blocking
+// FIFO-queued exec.stdin and agent.input as well as fast-lane exec.kill/exec.signal (B1, B2).
+func isDataPlaneAsyncMethod(method string) bool {
+	if method == "exec.kill" || method == "exec.signal" || method == "exec.stdin" || method == "exec.start" {
+		return false
+	}
+	return strings.HasPrefix(method, "fs.") ||
+		strings.HasPrefix(method, "host.") ||
+		strings.HasPrefix(method, "exec.")
+}
 
 func fsRPCError(err error) *proto.RPCError {
 	var fe *hostfs.FSError

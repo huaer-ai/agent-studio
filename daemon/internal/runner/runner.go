@@ -17,6 +17,11 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
 
+type pendingOutputEvent struct {
+	kind string
+	data map[string]any
+}
+
 // ManagedProcess owns one daemon-supervised process lifecycle, ring buffer, and approval deduplication table.
 type ManagedProcess struct {
 	mu                       sync.Mutex
@@ -43,7 +48,9 @@ type ManagedProcess struct {
 	exitCode                 *int
 	errMsg                   string
 	exitedEmitted            bool
+	forceKillSent            bool
 	handshakePending         bool
+	preStartEvents           []pendingOutputEvent
 	processExited            bool
 	processWaitDone          atomic.Bool
 	processExitCode          int
@@ -305,6 +312,17 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 			startedData["unapplied_reasoning_effort"] = run.unappliedReasoningEffort
 		}
 		ev, cbs := run.buf.AppendOnly("started", startedData)
+		var notifyNative func()
+		if run.nativeSessionID != "" {
+			nsEv, nsCbs := run.buf.AppendOnly("native_session", map[string]any{"session_id": run.nativeSessionID})
+			notifyNative = func() { ringbuf.Notify(nsEv, nsCbs) }
+		}
+		var notifyPre []func()
+		for _, pe := range run.preStartEvents {
+			pEv, pCbs := run.buf.AppendOnly(pe.kind, pe.data)
+			notifyPre = append(notifyPre, func() { ringbuf.Notify(pEv, pCbs) })
+		}
+		run.preStartEvents = nil
 		var notifyExit func()
 		if run.processExited && !run.exitedEmitted {
 			notifyExit = s.finishProcessLocked(run, run.processExitCode, run.processExitErr)
@@ -312,6 +330,12 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		summary = run.summaryLocked()
 		run.mu.Unlock()
 		ringbuf.Notify(ev, cbs)
+		if notifyNative != nil {
+			notifyNative()
+		}
+		for _, fn := range notifyPre {
+			fn()
+		}
 		if notifyExit != nil {
 			notifyExit()
 		}

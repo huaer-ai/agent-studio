@@ -5,11 +5,14 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/rpc"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/testutil"
@@ -136,5 +139,61 @@ func TestR3DeadlineConnWriteTimeoutClosesPeerAndServeUDSCancelUnblocks(t *testin
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("serveUDS hung waiting for idle UDS client during shutdown")
+	}
+}
+
+func TestR4RunValidatesTokenBeforeTouchingActiveEgressSocket(t *testing.T) {
+	t.Setenv("AGENT_STUDIO_HOST_TOKEN", "")
+	t.Setenv("AGENT_STUDIO_TOKEN_FILE", "")
+	t.Setenv("AGENT_STUDIO_CONNECT_URL", "")
+
+	stateDir := testutil.SocketDir(t)
+	egressSock := filepath.Join(stateDir, "egress", "egress.sock")
+	gw := egress.NewGateway(egressSock)
+	if err := gw.Start(); err != nil {
+		t.Fatalf("gw.Start failed: %v", err)
+	}
+	defer func() { _ = gw.Close(context.Background()) }()
+
+	origInfo, err := os.Lstat(egressSock)
+	if err != nil {
+		t.Fatalf("stat active egress.sock: %v", err)
+	}
+
+	// 1. Misconfigured --connect-url without token MUST exit 2 BEFORE calling gw.Start or touching egress.sock.
+	code := run([]string{"--state-dir", stateDir, "--connect-url", "wss://central.example/agent-studio/daemon-ws"})
+	if code != 2 {
+		t.Fatalf("expected exit code 2 for missing connect token, got %d", code)
+	}
+	afterInfo, err := os.Lstat(egressSock)
+	if err != nil || !os.SameFile(origInfo, afterInfo) {
+		t.Fatalf("misconfigured run() unlinked or replaced active egress.sock: err=%v", err)
+	}
+
+	// 2. Duplicate daemon pointing at the same --state-dir MUST fail with code 1 without unlinking active egress.sock.
+	dupCode := run([]string{"--state-dir", stateDir, "--listen-uds", filepath.Join(stateDir, "dup.sock")})
+	if dupCode != 1 {
+		t.Fatalf("expected exit code 1 when egress.sock is already active, got %d", dupCode)
+	}
+	afterDupInfo, err := os.Lstat(egressSock)
+	if err != nil || !os.SameFile(origInfo, afterDupInfo) {
+		t.Fatalf("duplicate daemon run() unlinked active egress.sock: err=%v", err)
+	}
+
+	// Verify active gateway still serves requests over egress.sock.
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", egressSock)
+			},
+		},
+	}
+	resp, err := client.Get("http://" + egress.GatewayHost + "/_llm/missing/check")
+	if err != nil {
+		t.Fatalf("active egress gateway unreachable after rejected duplicate invocations: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 from live gateway, got %d", resp.StatusCode)
 	}
 }

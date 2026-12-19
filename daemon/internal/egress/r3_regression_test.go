@@ -23,7 +23,12 @@ func TestR3GatewayCloseInodeGuardPreservesReplacedSocket(t *testing.T) {
 		t.Fatalf("gw1.Start failed: %v", err)
 	}
 
-	// Simulate newer daemon taking over socket path during zero-downtime upgrade.
+	// Simulate an external replacement of the socket path (e.g. orchestrated upgrade unlinking/rebinding)
+	// while gw1 still holds its old socketInfo inode.
+	if err := os.Remove(sock); err != nil {
+		_ = gw1.Close(context.Background())
+		t.Fatalf("remove old socket path: %v", err)
+	}
 	gw2 := NewGateway(sock)
 	if err := gw2.Start(); err != nil {
 		_ = gw1.Close(context.Background())

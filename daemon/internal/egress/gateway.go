@@ -102,7 +102,13 @@ func (g *Gateway) Start() error {
 	if os.Geteuid() == 0 {
 		_ = os.Chown(sockDir, 0, 10001)
 	}
-	_ = os.Remove(g.socketPath)
+	if _, statErr := os.Lstat(g.socketPath); statErr == nil {
+		if probe, dialErr := net.DialTimeout("unix", g.socketPath, 500*time.Millisecond); dialErr == nil {
+			_ = probe.Close()
+			return fmt.Errorf("egress gateway socket already active: %s", g.socketPath)
+		}
+		_ = os.Remove(g.socketPath)
+	}
 	ln, err := net.Listen("unix", g.socketPath)
 	if err != nil {
 		return err
@@ -265,6 +271,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq.ContentLength = r.ContentLength
 	copyHeaders(outReq.Header, r.Header)
+	removeHopByHopHeaders(outReq.Header)
 	if routeKind == "mcp" && route.Transport == "sse" {
 		outReq.Header.Set("Accept-Encoding", "identity")
 	}
@@ -272,7 +279,6 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("x-api-key")
 	outReq.Header.Del("x-goog-api-key")
-	outReq.Header.Del("Proxy-Authorization")
 	for k, v := range route.Headers {
 		outReq.Header.Set(k, v)
 	}
@@ -319,8 +325,14 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		g.deniedCount.Add(1)
+		http.Error(w, "protocol upgrade is not supported by egress gateway", http.StatusBadGateway)
+		return
+	}
 	g.proxiedCount.Add(1)
 	copyHeaders(w.Header(), resp.Header)
+	removeHopByHopHeaders(w.Header())
 	if isMCPSSEStream(routeKind, route, resp) {
 		g.serveMCPSSEStream(w, resp, target, routeName, sseRouteGen, snap.sseCtx)
 		return
@@ -359,8 +371,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	outReq.ContentLength = r.ContentLength
 	copyHeaders(outReq.Header, r.Header)
-	outReq.Header.Del("Proxy-Authorization")
-	outReq.Header.Del("Proxy-Connection")
+	removeHopByHopHeaders(outReq.Header)
 
 	var tr *http.Transport
 	if rule.Raw.Action == "upstream_proxy" {
@@ -391,8 +402,14 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		g.deniedCount.Add(1)
+		http.Error(w, "protocol upgrade is not supported by egress proxy", http.StatusBadGateway)
+		return
+	}
 	g.proxiedCount.Add(1)
 	copyHeaders(w.Header(), resp.Header)
+	removeHopByHopHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 }

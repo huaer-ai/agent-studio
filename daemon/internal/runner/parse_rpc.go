@@ -179,7 +179,7 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		params = map[string]any{}
 	}
 	if sid, changed := r.captureSessionID(params); changed && sid != "" {
-		r.buf.Append("native_session", map[string]any{"session_id": sid})
+		r.appendOutputEvent("native_session", map[string]any{"session_id": sid})
 	}
 
 	switch {
@@ -215,17 +215,17 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		case "agent_message_chunk", "agent_thought_chunk":
 			if content, ok := upd["content"].(map[string]any); ok {
 				if txt, ok := content["text"].(string); ok && txt != "" {
-					r.buf.Append("assistant_delta", map[string]any{"text": txt})
+					r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 					return true
 				}
 			}
 			if txt, ok := upd["text"].(string); ok && txt != "" {
-				r.buf.Append("assistant_delta", map[string]any{"text": txt})
+				r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 			}
 			return true
 		case "tool_call":
 			r.trackApprovalItem(approvalKey(params, "acp", firstNonEmptyStr(upd, "toolCallId", "id")), upd, true, false)
-			r.buf.Append("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
+			r.appendOutputEvent("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
 			return true
 		case "tool_call_update":
 			st := strings.ToLower(firstNonEmptyStr(upd, "status"))
@@ -235,9 +235,9 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 				if st == "failed" {
 					st = "error"
 				}
-				r.buf.Append("tool_result", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), st))
+				r.appendOutputEvent("tool_result", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), st))
 			} else {
-				r.buf.Append("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
+				r.appendOutputEvent("tool_call", extractToolSummary(upd, firstNonEmptyStr(upd, "kind", "tool"), "running"))
 			}
 			return true
 		}
@@ -245,7 +245,7 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 
 	case method == "item/agentMessage/delta" || method == "agentMessage/delta":
 		if txt := firstNonEmptyStr(params, "delta", "text"); txt != "" {
-			r.buf.Append("assistant_delta", map[string]any{"text": txt})
+			r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 		}
 		return true
 
@@ -266,14 +266,14 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		case "agentMessage", "agent_message", "message":
 			if method == "item/completed" {
 				if txt := firstNonEmptyStr(item, "text"); txt != "" {
-					r.buf.Append("assistant_delta", map[string]any{"text": txt})
+					r.appendOutputEvent("assistant_delta", map[string]any{"text": txt})
 				}
 			}
 		case "commandExecution", "command_execution", "fileChange", "file_change", "mcpToolCall", "mcp_tool_call", "function_call":
 			if method == "item/started" {
-				r.buf.Append("tool_call", extractToolSummary(item, itemType, "running"))
+				r.appendOutputEvent("tool_call", extractToolSummary(item, itemType, "running"))
 			} else if method == "item/completed" {
-				r.buf.Append("tool_result", extractToolSummary(item, itemType, "completed"))
+				r.appendOutputEvent("tool_result", extractToolSummary(item, itemType, "completed"))
 			}
 		}
 		return true
@@ -282,7 +282,7 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 		return true
 
 	case method == "turn/failed" || method == "error":
-		r.buf.Append("error", map[string]any{"message": extractErrorMessage(params)})
+		r.appendOutputEvent("error", map[string]any{"message": extractErrorMessage(params)})
 		return true
 	}
 	return false

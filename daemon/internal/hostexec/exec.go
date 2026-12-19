@@ -152,7 +152,7 @@ func (m *Manager) buildCommandInternal(p StartParams, pgidFile string) (*exec.Cm
 			args = append(args, "-w", p.Cwd)
 		}
 		for k, v := range p.Env {
-			if v != nil {
+			if v != nil && validEnvKey(k) {
 				args = append(args, "-e", k+"="+*v)
 			}
 		}
@@ -410,16 +410,21 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 		return
 	}
 	pid := entry.pid
-	var fgPgid int
-	if !entry.inContainer {
+	fgPgidFn := getPTYForegroundPgidFn
+	readFGPgid := func() int {
+		if entry.inContainer || fgPgidFn == nil {
+			return 0
+		}
 		entry.mu.Lock()
+		defer entry.mu.Unlock()
 		if entry.ptyMaster != nil && !entry.exited.Load() {
-			if g, err := getPTYForegroundPgid(entry.ptyMaster); err == nil && g > 0 && g != pid {
-				fgPgid = g
+			if g, err := fgPgidFn(entry.ptyMaster); err == nil && g > 0 && g != pid {
+				return g
 			}
 		}
-		entry.mu.Unlock()
+		return 0
 	}
+	fgPgid := readFGPgid()
 	useContainerTree := entry.inContainer && entry.containerPGIDFile != ""
 	signalFn := signalExecContainerTreeFn
 	if useContainerTree {
@@ -445,8 +450,10 @@ func (m *Manager) killEntry(entry *procEntry, graceMs int) {
 			if useContainerTree {
 				signalFn(entry.dockerHost, entry.containerID, entry.containerPGIDFile, "KILL", true)
 			}
-			if fgPgid > 0 && !entry.reaped.Load() {
-				_ = syscall.Kill(-fgPgid, syscall.SIGKILL)
+			// Re-query the current PTY foreground pgid at SIGKILL time instead of signaling a stale t=0 pgid (#226).
+			curFGPgid := readFGPgid()
+			if curFGPgid > 0 && !entry.reaped.Load() {
+				_ = syscall.Kill(-curFGPgid, syscall.SIGKILL)
 			}
 			if !entry.reaped.Load() {
 				_ = syscall.Kill(-pid, syscall.SIGKILL)

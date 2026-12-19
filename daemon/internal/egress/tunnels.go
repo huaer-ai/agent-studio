@@ -19,7 +19,8 @@ type activeTunnel struct {
 func newPolicyTransport(pol *Policy) *http.Transport {
 	baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Transport{
-		IdleConnTimeout: 15 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		IdleConnTimeout:     15 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return safeDialContextPolicy(ctx, baseDialer, pol, network, addr)
 		},
