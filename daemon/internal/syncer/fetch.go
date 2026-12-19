@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/deepseek-ai/agent-studio-daemon/internal/gitguard"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
@@ -71,21 +72,7 @@ func (f GitFetcher) SyncGit(ctx context.Context, destDir, cloneURL, ref, authHea
 	defer func() { _ = os.RemoveAll(tmpRoot) }()
 	stage := filepath.Join(tmpRoot, "tree")
 
-	args := []string{
-		"-c", "protocol.allow=never",
-		"-c", "protocol.https.allow=always",
-		"-c", "protocol.ext.allow=never",
-		"-c", "http.followRedirects=false",
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "submodule.recurse=false",
-		"-c", "core.symlinks=false",
-	}
-	if f.AllowFileProtocol {
-		args = append(args, "-c", "protocol.file.allow=always", "-c", "protocol.http.allow=always")
-	} else {
-		args = append(args, "-c", "protocol.file.allow=never", "-c", "protocol.http.allow=never")
-	}
+	args := gitguard.HardenedHTTPSFetchArgs(f.AllowFileProtocol)
 	args = append(args, "clone", "--depth", "1", "--single-branch")
 	if ref != "" {
 		args = append(args, "--branch", ref)

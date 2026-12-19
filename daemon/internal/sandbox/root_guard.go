@@ -61,6 +61,32 @@ func (m *Manager) WithInstallDir(dir string) *Manager {
 	return m
 }
 
+// WithManagedWorktreeLookup registers the daemon's authoritative env_id -> managed worktree directory lookup (M2).
+// Only the exact directory registered for the container's own env_id may bypass the .agent-studio block;
+// all user-supplied paths under ~/.agent-studio/worktrees remain rejected.
+func (m *Manager) WithManagedWorktreeLookup(fn func(envID string) (string, bool)) *Manager {
+	m.managedWorktreeLookup = fn
+	return m
+}
+
+// ValidateWorkspaceRootForEnv allows an env's own daemon-managed worktree copy while keeping ValidateWorkspaceRoot
+// fail-closed for all regular workspaces and cross-env mounts (M2, I10).
+func (m *Manager) ValidateWorkspaceRootForEnv(envID, rawRoot, agentStateDir string, protectedHomes ...string) (string, error) {
+	if envID != "" && m.managedWorktreeLookup != nil && rawRoot != "" && filepath.IsAbs(rawRoot) {
+		cleanRaw := filepath.Clean(rawRoot)
+		if rawInfo, rawErr := os.Lstat(cleanRaw); rawErr == nil && rawInfo.IsDir() && rawInfo.Mode()&os.ModeSymlink == 0 {
+			if managedPath, ok := m.managedWorktreeLookup(envID); ok && managedPath != "" {
+				if realRoot, err := evalExistingPrefix(cleanRaw); err == nil && realRoot == managedPath {
+					if fi, lerr := os.Lstat(realRoot); lerr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+						return realRoot, nil
+					}
+				}
+			}
+		}
+	}
+	return m.ValidateWorkspaceRoot(rawRoot, agentStateDir, protectedHomes...)
+}
+
 func evalExistingPrefix(absPath string) (string, error) {
 	clean := filepath.Clean(absPath)
 	var tail []string

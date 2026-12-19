@@ -42,9 +42,10 @@ type Manager struct {
 	managedConfigDir string
 	egressSocketDir  string
 	stateRoot        string
-	installDir       string
-	protectedPaths   []string
-	runner           CommandRunner
+	installDir            string
+	protectedPaths        []string
+	managedWorktreeLookup func(envID string) (string, bool)
+	runner                CommandRunner
 	mu               sync.Mutex
 	dockerHost       string
 	hostResolved     bool
@@ -140,7 +141,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
 		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
+	resolvedRoot, err := m.ValidateWorkspaceRootForEnv(p.EnvID, p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +251,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	resolvedRoot, err := m.ValidateWorkspaceRoot(p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
+	resolvedRoot, err := m.ValidateWorkspaceRootForEnv(p.EnvID, p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -343,7 +344,7 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{json .Mounts}}`
+	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{json .Mounts}}|{{index .Config.Labels "agent-studio.env_id"}}`
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", format, "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
@@ -356,11 +357,15 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 4)
-	if len(parts) != 4 || parts[2] != "true" {
+	parts := strings.SplitN(strings.TrimSpace(out), "|", 5)
+	if len(parts) < 4 || parts[2] != "true" {
 		return proto.SandboxInspectResult{}, errors.New("container-not-managed: expected agent-studio.managed=true")
 	}
-	if err := m.validateWorkspaceMount(parts[3], params); err != nil {
+	containerEnvID := ""
+	if len(parts) == 5 {
+		containerEnvID = strings.TrimSpace(parts[4])
+	}
+	if err := m.validateWorkspaceMount(parts[3], params, containerEnvID); err != nil {
 		return proto.SandboxInspectResult{}, err
 	}
 	return proto.SandboxInspectResult{

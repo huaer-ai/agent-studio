@@ -23,15 +23,17 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/worktree"
 )
 
 const defaultConnWriteTimeout = 15 * time.Second
 
-// Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, AgentRun Supervisor, and Zero-Node Data Plane.
+// Server wires daemon_rpc methods onto Egress Gateway, Profile Syncer, Docker Sandbox Manager, Worktree Engine, AgentRun Supervisor, and Zero-Node Data Plane.
 type Server struct {
 	Gateway       *egress.Gateway
 	Syncer        *syncer.Syncer
 	Sandbox       *sandbox.Manager
+	Worktree      *worktree.Manager
 	Supervisor    *runner.Supervisor
 	Exec          *hostexec.Manager
 	Uploads       *hostfs.UploadManager
@@ -311,6 +313,9 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	if handled, res, rpcErr := s.dispatchDataPlane(connID, req, emitExec, setExecSub); handled {
 		return res, rpcErr
 	}
+	if handled, res, rpcErr := s.dispatchWorktree(ctx, req); handled {
+		return res, rpcErr
+	}
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH
@@ -352,11 +357,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 		if err := decodeParams(req.Params, &p); err != nil {
 			return nil, invalidParams(err)
 		}
-		res, err := s.Sandbox.InspectWithGuard(ctx, p)
-		if err != nil {
-			return nil, internalErr(err)
-		}
-		return res, nil
+		return wrapRPC(s.Sandbox.InspectWithGuard(ctx, p))
 
 	case "sandbox.start":
 		var p proto.SandboxInspectParams
