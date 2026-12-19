@@ -75,7 +75,7 @@ agent-studio status
 | [沙箱与 Go Daemon 执行架构](docs/10-sandbox-design.md) | 静态 Go `Host Daemon`、容器外 `Egress Gateway`、`--network none` 沙箱与双层控制面 |
 | [真机验收清单](docs/11-real-host-acceptance.md) | 一条命令的真机检查（`scripts/real-host-check.mjs`）与手工验收步骤 |
 | [升级与回滚](docs/12-upgrade-and-rollback.md) | 状态备份与恢复、Schema 迁移与升级回滚步骤（CK-03） |
-| [管理体验演进方案（v0.6 提案）](docs/14-management-ux-roadmap.md) | 对标 T3 Code / Multica / Agent-Orchestrator 的管理体验演进路线与待评审决策（草案，暂不实施） |
+| [管理体验演进方案（v0.6 提案）](docs/14-management-ux-roadmap.md) | Phase A 管理体验演进设计（SSE 收件箱、安全 Worktree、电平触发等待）与 Phase B/C 方向性规划（草案，暂不实施） |
 | [前期调研档案](docs/research/README.md) | 平台、插件、IDE 调研与容器实验快照 |
 
 ## 开发与验证

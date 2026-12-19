@@ -1,212 +1,224 @@
 # 管理体验演进方案（v0.6 提案）
 
-> **状态**：方案评审草案（暂不实施） · **基线**：`v0.5+`（内核已确认，见 [kernel.yaml](../kernel.yaml) 与 [KERNEL.md](../KERNEL.md)） · **日期**：2026-12-19
+> **状态**：方案评审草案（暂不实施） · **范围界定**：本提案聚焦 **Phase A（M1 / M2 / M3）设计共识**；Phase B（M4–M6）与 Phase C（M7–M8）作为方向性规划与前置风险备忘，后续按单项另起独立设计提案与内核修订 PR · **基线**：`v0.5+`（[kernel.yaml](../kernel.yaml) / [KERNEL.md](../KERNEL.md)） · **日期**：2026-12-19
 >
-> **阅读说明**：本文只定义演进目标、架构落点、安全边界与待确认决策，不修改 [kernel.yaml](../kernel.yaml) 或任何运行时代码。经评审确认优先级与内核决策后，再按阶段单独提交内核变更与实现 PR。
+> **阅读说明**：本文仅定义演进方案、安全护栏、内核影响矩阵与待拍板决策，不修改 [kernel.yaml](../kernel.yaml) 或任何运行时代码。评审达成共识后，再按阶段单独提交内核修订与实现 PR。
 
 ## 1. 背景与现状诊断
 
-### 1.1 我们已建立的不可退让护城河
+### 1.1 不可退让的架构护城河
 
-经过 v0.5 内核收敛与多轮安全、并发、协议加固，Agent Studio 在**安全执行平面与多机统一治理**上已形成明确优势：
+经过 v0.5 内核收敛与多轮安全、并发、协议加固，Agent Studio 在**安全执行平面与多机统一治理**上已建立明确优势：
 
-1. **物理级隔离与零密钥入容器（`I10`）**：Docker 沙箱强制 `--network none`、`--cap-drop ALL`、`no-new-privileges`，仅通过容器外宿主机 UDS `EgressGateway` 出网；上游代理账密、分流规则、LLM/Git/远程 MCP 凭据均在容器外宿主机内存注入，永不落入容器磁盘或环境变量（见[沙箱与 Go Daemon 执行架构](10-sandbox-design.md)）。
+1. **物理级隔离与零密钥入容器（`I10`）**：Docker 沙箱强制 `--network none`、`--cap-drop ALL`、`no-new-privileges`，仅通过容器外宿主机 UDS `EgressGateway` 出网；上游代理账密、分流规则、LLM / Git / 远程 MCP 凭据仅在宿主机内存注入，永不落入容器磁盘或环境变量（见[沙箱与 Go Daemon 执行架构](10-sandbox-design.md)）。
 2. **零 SSH、零 Node 的多机纳管（`N3`）**：单文件静态 Go `Host Daemon`（`linux/amd64` + `linux/arm64`）主动反向 WebSocket 外连中央控制面，支持一键引导接入、机器身份与容器世代防顶替（`I4`）、跨重启 fail-closed 墓碑（`I3`）以及断线保活 + `last_seq` 续播与幂等审批（`I11`）。
-3. **统一配置下发与零 Core Fork（`N4`）**：单版本 `Profile` 覆盖分流规则、多协议模型目录、Skills、MCP Servers、GitHub / 自建 GitLab 插件与凭据引用，投影至 5 大后端，且以纯 `dsh` 插件形式运行，保持随上游 `dsh` 平滑升级。
+3. **统一配置下发与零 Core Fork（`N4`）**：单版本 `Profile` 覆盖分流规则、多协议模型目录、Skills、MCP Servers、GitHub / 自建 GitLab 插件与凭据引用，投影至 5 大后端，且全程以纯 `dsh` 插件形式运行，保持随上游 `dsh` 平滑升级。
 
 ### 1.2 横向对比：距离 T3 Code / Multica / Agent-Orchestrator 的核心差距
 
-与聚焦“个人高频并发流”的 T3 Code、聚焦“任务看板与角色自动化”的 [Multica](https://github.com/multica-ai/multica)、以及聚焦“注意力泳道与 PR 自动闭环”的 [Agent-Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator) 相比，Agent Studio 当前呈现典型的**“底座极硬、上层仍是运维控制台”**特征：
+> 竞品事实均于 **2026-12-19** 核对公开仓库与文档快照，后续迭代以各项目上游为准：
+> - **T3 Code**：[pingdotgg/t3code](https://github.com/pingdotgg/t3code)（线程收件箱、单仓库 Worktree、Diff/PR 集成、异步委派与预览工具流）
+> - **Multica**：[multica-ai/multica](https://github.com/multica-ai/multica)（任务看板、BYOR Daemon、`.multica/worktree.toml`、Squads / Verifier / Autopilots）
+> - **Agent-Orchestrator**：[OrchestratorInc/agent-orchestrator](https://github.com/OrchestratorInc/agent-orchestrator)（注意力泳道三栏工作台、PR/CI 自动反应、iOS/Android 移动端伴侣、35+ Harness 适配）
 
-| 维度 | Agent Studio 现状 | 标杆参照 | 当前核心痛点 |
+| 维度 | Agent Studio 现状 | 标杆参照（核对日期 2026-12-19） | 当前核心痛点 |
 | --- | --- | --- | --- |
 | **任务与注意力视图** | `workspaces / hosts / profiles / runs` 4-Tab 平铺列表，每 3 秒轮询全量 RPC（[client.js](../packages/dsh-agent-studio/client/client.js)） | T3 Code（Thread Inbox）、Agent-Orchestrator（Working / Needs you / In review / Merge 泳道 + SSE/CDC） | 并发 5～15 个任务时，审批请求淹没在平铺 Run 列表与多会话间，缺少跨工作区全局待审批提醒与实时刷新 |
-| **同仓库并发隔离** | `Environment` 绑定固定 `remote_root`（`I1` 唯一约束），无内建任务级分支/Worktree 管理 | T3 Code（每线程自动 Worktree + 基线选择 + 收尾清理）、Multica（`.multica/worktree.toml` 声明式初始化） | 同一仓库并行派发多个 Agent 需人工准备多目录或手动执行 `git worktree`，收尾清理繁琐 |
-| **总控异步编排** | 层 2 提供 `studio_agent_dispatch` / `studio_agent_control` / `studio_agent_list`（[orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs)），但无事件唤醒 | T3 Code（`delegate_task` 自动唤醒 + 父子层级）、Multica（Squads 角色模板 + Verifier 审核层） | 总控派发子 Run 后必须轮询状态；UI 无法直观查看“总控 → 并行子 Run”的父子归属树 |
-| **交付与 CI 闭环** | 止步于侧栏 Git commit / push 与 `AgentRun` 退出 | Agent-Orchestrator（PR / CI 失败 / Review Comment 自动回流修复）、T3 Code（Diff / PR 追踪 / `watch_pull_request`） | 提 PR 后盯 CI 失败、拉评审意见、触发二次修复仍需人工来回粘贴上下文 |
-| **沙箱 Web 应用预览** | `--network none` 沙箱内本地端口无受控预览通道 | T3 Code（`preview_*`）、Agent-Orchestrator（本地 App Preview） | 在强隔离沙箱中开发前端或 Web 服务时，无法在浏览器直接预览 `127.0.0.1:<port>` |
-| **无人值守与定时触发** | 仅支持人或会话手动触发 | Multica（Autopilots：Cron + Webhook）、T3 Code（`schedule_task`） | 无法配置定期巡检、依赖更新或仓库事件驱动的沙箱任务 |
+| **同仓库并发隔离** | `Environment` 绑定固定 `remote_root`（`I1` 唯一约束），无内建任务级隔离副本/Worktree 管理 | T3 Code（每线程自动 Worktree + 基线选择 + 收尾清理）、Multica（`.multica/worktree.toml` 声明式初始化） | 同一仓库并行派发多个 Agent 需人工准备多目录或手动执行 `git worktree`，收尾清理繁琐 |
+| **总控异步编排** | 层 2 提供 `studio_agent_dispatch` / `studio_agent_control` / `studio_agent_list`（[orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs)），但无事件等待/唤醒 | T3 Code（异步委派自动唤醒 + 父子层级）、Multica（Squads 角色模板 + Verifier 审核层） | 总控派发子 Run 后必须轮询状态；UI 无法直观查看“总控 → 并行子 Run”的父子归属树 |
+| **交付与 CI 闭环** | 止步于侧栏 Git commit / push 与 `AgentRun` 退出 | Agent-Orchestrator（PR / CI 失败 / Review Comment 自动回流修复）、T3 Code（Diff / PR 追踪） | 提 PR 后盯 CI 失败、拉评审意见、触发二次修复仍需人工来回切换 |
+| **沙箱 Web 应用预览** | `--network none` 沙箱内本地端口无受控预览通道 | T3 Code（内建预览）、Agent-Orchestrator（本地 App Preview） | 在强隔离沙箱中开发前端或 Web 服务时，无法在浏览器安全预览 `127.0.0.1:<port>` |
+| **无人值守与定时触发** | 仅支持人或会话手动触发 | Multica（Autopilots：Cron + Webhook）、T3 Code（定时任务） | 无法配置定期巡检、依赖更新或仓库事件驱动的沙箱任务 |
 | **离桌移动端审批** | 首期刻意延后（见 [KERNEL.md](../KERNEL.md) 非目标说明） | Agent-Orchestrator（iOS/Android 扫码伴侣 + 推送审批） | 长任务触发权限审批时，离桌无法第一时间收到通知并裁决 |
-| **CLI 后端广度** | 5 个深度适配枚举后端（`dsh` / `claude-code` / `codex` / `agy` / `opencode`） | Agent-Orchestrator（35+ Harness）、Multica（10+ CLI） | 接入新的 Coding CLI 需要同步改 Go 与 Node 多处硬编码 |
+| **CLI 后端广度** | 5 个深度适配枚举后端（`dsh` / `claude-code` / `codex` / `agy` / `opencode`） | Agent-Orchestrator（35+ Harness）、Multica（多 CLI 矩阵） | 接入新的 Coding CLI 需要同步改 Go 与 Node 多处硬编码 |
 
 ### 1.3 演进原则与明确不做
 
-所有改进必须同时满足以下红线：
-
-1. **绝不削弱 `I10` 安全隔离**：不取消沙箱 `--network none`，不将任何上游代理账密、LLM/Git/MCP 真实凭据送入容器，不将宿主机父仓 `.git` 目录直接读写暴露给沙箱。
-2. **坚持零 Core Fork（`N4`）**：控制面全部能力继续通过 `dsh` 官方插件接口、HTTP 路由、UI Slots 与 `studio_*` 工具实现；若个别能力（如主动唤醒空闲 `dsh` 会话）受限于 `dsh` 扩展点，先以兼容降级方案落地并同步向上游提交扩展点需求。
+1. **绝不削弱 `I10` 安全隔离**：不取消沙箱 `--network none`；不将上游代理账密、LLM / Git / MCP 真实凭据送入容器；不将宿主机父仓 `.git` 目录读写暴露给沙箱；宿主侧读取沙箱可写目录中的 Git 元数据时必须全量硬化防反向 RCE。
+2. **坚持零 Core Fork（`N4`）**：控制面全部能力继续通过 `dsh` 官方插件接口、HTTP 路由、UI Slots 与 `studio_*` 工具实现；依赖上游新扩展点的能力（如主动唤醒空闲 `dsh` 会话）先以兼容方案落地并向上游提需求。
 3. **坚持单所有者受控基础设施定位**：不引入多租户团队 SaaS、组织计费或重做独立 Electron 桌面壳；不做静默跨主机迁移。
-4. **演进增量可回滚**：所有新增 `daemon_rpc`、`owner_rpc`、`sqlite_schema` 遵循 [KERNEL.md](../KERNEL.md) K9 “只增不改 / 版本化迁移”兼容契约，不破坏现有离线 CI、零 SSH E2E 与工作区时延基准。
+4. **演进增量可回滚**：所有新增契约遵循 [KERNEL.md](../KERNEL.md) K9 “只增不改 / 版本化迁移”原则，不破坏现有离线 CI、零 SSH E2E 与 `N2` 工作区时延基线（`workspace-latency.mjs --check-round-trips`）。
 
 ---
 
-## 2. 总体演进路线（Phase A / B / C）
+## 2. 总体演进路线与范围划分
 
-| 阶段 | 优先级 | 编号 | 能力主题 | 对标价值 | 对 `kernel.yaml` 影响 |
+- **本次评审达成共识（Phase A · P0）**：M1、M2、M3，按 **M1 → M2 → M3** 分独立小 PR 顺序推进。
+- **方向性规划（Phase B · P1 / Phase C · P2）**：M4–M8 仅确立安全底线、内核影响边界与后续提案前提，实施前须按单项另起详细设计提案。
+
+| 阶段 | 状态 | 优先级 | 编号 | 能力主题 | 核心目标 |
 | --- | --- | --- | --- | --- | --- |
-| **Phase A** | **P0** | **M1** | 实时事件推送（SSE）+ 注意力驱动的 Runs 收件箱 | 消除 3s 轮询延迟，秒级定位待审批/阻塞任务 | 纯实现增强（仅增只读 SSE 通道与 UI 视图） |
-| **Phase A** | **P0** | **M2** | 任务级 Git 隔离副本与 Worktree 生命周期 | 单仓库零摩擦并发跑多个 Agent 并一键收尾 | 需小幅修订（`Environment` 可选派生元数据 + `daemon_rpc` 增量方法） |
-| **Phase A** | **P0** | **M3** | 总控委派事件唤醒与父子 Run 追踪树 | 消除总控轮询，清晰可视化并行派发层级 | 需小幅修订（`AgentRun` 可选父关联字段 + `owner_rpc` 增量事件/等待接口） |
-| **Phase B** | **P1** | **M4** | PR / CI / Review Comment 自动反应循环（Reactions） | 打通“编码 → 提 PR → 盯 CI / 修评审 → 可合并”闭环 | 需评审新增对象/动作（如 `ReactionRule` 或扩展总控编排契约） |
-| **Phase B** | **P1** | **M5** | 零打洞沙箱端口预览隧道（Reverse WS HTTP Proxy） | 不打破 `--network none` 预览沙箱内 Web 应用 | 需小幅修订（`daemon_rpc` 新增隧道方法 + 独立安全约束） |
-| **Phase B** | **P1** | **M6** | 轻量 Autopilot（定时 / Webhook）+ Coder/Verifier 模板 | 将“编码 + 独立只读评审”与定期巡检产品化 | 需评审新增持久化调度实体与自动化触发约束 |
-| **Phase C** | **P2** | **M7** | 移动端随身审批（WebPush PWA + IM 交互卡片） | 补齐二期离桌审批体验，避免重造原生 App | 需显式更新 [kernel.yaml](../kernel.yaml) 非目标中“延后移动审批”的阶段边界 |
-| **Phase C** | **P2** | **M8** | 声明式外部 CLI Harness 描述符 | 在保留 5 大深度后端基础上低成本扩展新 CLI | 需评估 `AgentBackend` 枚举与 `Profile` 校验扩展方式 |
+| **Phase A** | **本 PR 评审范围** | **P0** | **M1** | 实时事件推送（SSE）+ 注意力驱动的 Runs 收件箱 | 消除 3s 轮询延迟，秒级定位跨主机待审批/阻塞任务 |
+| **Phase A** | **本 PR 评审范围** | **P0** | **M2** | 任务级 Git 隔离副本与 Worktree 生命周期 | 单仓库安全并发跑多个 Agent 并一键安全收尾 |
+| **Phase A** | **本 PR 评审范围** | **P0** | **M3** | 总控委派电平触发等待与父子 Run 追踪树 | 消除总控轮询，清晰可视化并行派发层级 |
+| **Phase B** | 方向性（另起提案） | P1 | M4 | PR / CI / Review Comment 自动反应循环（Reactions） | 打通“编码 → 提 PR → 盯 CI / 修评审 → 可合并”闭环 |
+| **Phase B** | 方向性（另起提案） | P1 | M5 | 零打洞沙箱端口预览隧道（独立域隔离） | 不打破 `--network none` 与主站会话隔离下预览沙箱 Web 应用 |
+| **Phase B** | 方向性（另起提案） | P1 | M6 | 轻量 Autopilot（定时 / Webhook）+ 机械只读 Verifier 模板 | 将定期巡检与“编码 + 独立只读评审”流水线产品化 |
+| **Phase C** | 方向性（另起提案） | P2 | M7 | 移动端随身审批（WebPush PWA + IM 交互卡片） | 补齐二期离桌审批体验，避免维护独立原生 App |
+| **Phase C** | 方向性（另起提案） | P2 | M8 | 声明式外部 CLI Harness 描述符（PTY 降级模式） | 在保留 5 大深度后端基础上低成本接入其他 CLI |
 
 ---
 
-## 3. 详细方案设计
+## 3. Phase A（本 PR 评审范围）详细方案
 
-### Phase A（P0）：日常并发体验跃迁
-
-#### M1：实时事件推送（SSE）+ 注意力驱动的 Runs 收件箱
+### M1：实时事件推送（SSE）+ 注意力驱动的 Runs 收件箱
 
 - **现状问题**：
-  - 管理面板在 [client.js](../packages/dsh-agent-studio/client/client.js) 中以 `POLL_MS = 3000` 定时并发拉取 `host.list`、`workspace.list`、`profile.list`、`agent.list`、`profile.check`、`egress.status`。
-  - [runs-tab.mjs](../packages/dsh-agent-studio/client/runs-tab.mjs) 虽然已具备单调 `seq` 增量补播、未确认输入状态机与结构化审批卡片，但列表本身没有按“是否需要人介入”分桶，且在普通 `dsh` 对话页面无法看到其他主机/沙箱是否有挂起审批。
+  - 管理面板在 [client.js](../packages/dsh-agent-studio/client/client.js) 中以 `POLL_MS = 3000` 轮询 6 类 RPC；[runs-tab.mjs](../packages/dsh-agent-studio/client/runs-tab.mjs) 虽已具备单调 `seq` 补播、未确认输入状态机与结构化审批卡片，但仍按时间平铺展示，且普通对话页看不到其他主机/沙箱的挂起审批。
+  - 当前 `AgentRunCoordinator.subscribe(run_id, fn)`（[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs)）仅支持按单个 `run_id` 订阅，尚无全局事件广播。
 - **目标体验**：
-  - 面板与全局红点在审批到达、Run 完成或主机失联后 **< 500ms** 实时更新；断网或服务重启时自动带游标重连，不可用时退回安全轮询。
-  - `Runs` 页签默认以**注意力泳道/分组**呈现：`待我处理（待审批 / 输入未确认 / 报错）` → `运行中` → `已完成待验收` → `已中断 / 已归档`，支持按主机、工作区、父会话过滤，以及“一键跳回对应 `dsh` 会话”和“标记已阅”。
-  - 在 `dsh` 官方 UI Slots（`sidebar.panellist` 图标角标及 `conversation.input.dock` 轻量提示条）聚合展示全局待审批数量；用户手动授权后支持浏览器桌面通知（Notification API）。
-- **技术落点**：
-  - **控制面事件总线**：在 [plugin.mjs](../packages/dsh-agent-studio/plugin.mjs) 挂载仅 owner 可访问的 `GET /agent-studio-events`（Server-Sent Events），订阅 `AgentRunCoordinator`（[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs)）、`WorkspaceProvider`、`HostProvider` 与 `DaemonHub` 的状态变更，发送轻量事件包（`event_id`、`topic`、`resource_id`、`summary`），附带 25s 心跳与有界环形重放缓冲支持 `Last-Event-ID`。
-  - **前端订阅层**：浏览器在面板外也维护单例轻连接（页面隐藏时降低频率或按 `visibilitychange` 同步），401/403 立即断开并清空状态，延续 `SessionEnvironment` 的 fail-closed 纪律。
-  - **渐进降级**：若反向代理缓冲 SSE 或连接失败，客户端自动回退既有 3s 轮询并显示降级提示。
-- **安全护栏**：严格复用 `I5` owner 认证；事件载荷只携带状态摘要与已脱敏审批预览，绝不推送密文值、宿主路径泄漏或原始环境变量。
-- **验收标准**：审批产生到 UI 角标亮起端到端时延 `< 500ms`；模拟 SSE 断流后自动重连且不丢待审批计数；401 后立即停止重连并清空未授权缓存。
+  - 审批到达、Run 状态变更或主机断连后 **< 500ms** 推送到界面；`Runs` 页签默认按注意力分组：**待我处理（待审批 / 输入未确认 / 报错）** → **运行中** → **已完成待验收** → **已中断 / 已归档**，支持按主机、工作区、父会话筛选，以及“一键跳回所属 `dsh` 会话”和“标记已阅”。
+  - 在 `dsh` 官方 UI Slots（`sidebar.panellist` 图标角标及 `conversation.input.dock` 轻量提示条）聚合展示全局待审批计数；经用户授权后支持浏览器桌面通知（Notification API）。
+- **关键工程设计**：
+  1. **版本化 SSE 契约（纳入 K9）**：在 [plugin.mjs](../packages/dsh-agent-studio/plugin.mjs) 注册仅 owner 可访问的 `GET /agent-studio-events`（显式响应头 `Content-Type: text/event-stream`、`Cache-Control: no-cache, no-transform`、`X-Accel-Buffering: no`）。事件载荷自带版本字段（`schema_version: 1`、`event_id`、`topic`、`resource_id`、`summary`），发送 25s 心跳。实施前须先实测确认 `dsh` `webServer` 路由层不会缓冲或 gzip 压缩流式响应，并写入集成回归。
+  2. **全局 Fan-Out 与快照对齐（防计数漂移）**：在 `AgentRunCoordinator` 新增全局 `subscribeAll(listener)`，连同 `WorkspaceProvider`、`HostProvider`、`DaemonHub` 变更汇入有界环形事件缓冲。客户端建连/重连时采用 **“snapshot + 增量游标”** 模式：首次建连先下发带当前 `cursor` 的全量汇总快照，再按序应用 `event_id > cursor` 的增量事件；若重连携带的 `Last-Event-ID` 已被环形缓冲淘汰，服务端显式推送 `resync_required` 事件触发客户端全量刷新，避免待审批计数永久漂移。
+  3. **多标签页连接复用（防 HTTP/1.1 6 连接饿死）**：浏览器在 HTTP/1.1 下对同一 Origin 仅有 6 个并发连接上限；若用户打开多个 `dsh` 标签页各自保持 SSE 长连接，将直接阻塞 `/agent-studio-rpc/*` 请求。前端必须通过 `BroadcastChannel` 选主（或 `SharedWorker`，旧环境降级为仅可见页建连）保证同一浏览器实例仅由 **1 个主标签页**持有 SSE 连接，并把事件广播给其余同源标签页；主标签页关闭时自动重新选主。
+  4. **Fail-Closed 与渐进降级**：401 / 403 立即关闭连接、通知所有同源标签页停止重试并清零本地缓存（与现有 `SessionEnvironment` 策略一致）；若外层代理破坏 SSE 流，退回安全轮询并在面板显示降级提示。
+- **安全护栏**：严格执行 `I5` owner 认证；事件载荷仅包含状态摘要与已脱敏审批预览，绝不推送密文值或原始环境变量。
+- **验收标准**：
+  - 审批到达至角标更新端到端时延 `< 500ms`；
+  - 确认 `dsh` `webServer` 流式直出不被缓冲/压缩；
+  - 并发打开 8 个标签页仅建立 1 条 SSE 连接，`/agent-studio-rpc/*` 无队头阻塞；
+  - 模拟环形缓冲溢出触发 `resync_required` 后待审批计数与服务端一致；401 后立即断连并清零状态。
 
 ---
 
-#### M2：任务级 Git 隔离副本与 Worktree 生命周期
+### M2：任务级 Git 隔离副本与 Worktree 生命周期
 
 - **现状问题**：
-  - 当前每次并行开发同一仓库的不同分支，用户必须在宿主机手工准备多个目录并分别注册为 `Environment`，完成合并后再手动清理目录与沙箱。
+  - `Environment` 锚定固定 `remote_root`（受 `I1` 唯一约束），同仓并发多个 Agent 需人工准备多份目录并手工清理。
 - **目标体验**：
-  - 在「创建工作区」或总控派发任务时，可基于已有仓库一键选择**“创建隔离分支工作副本”**（指定 `base_ref`、自动或自定义 `branch` 名、是否自动应用仓库声明式初始化脚本）。
-  - 任务结束后提供**一键收尾（Settle）**：展示相对基线分支的提交/文件摘要、一键推送或清理；移除环境时按托管标记自动安全清理该派生副本，绝不误删源仓库。
-- **关键架构与安全设计（沙箱与裸机分治）**：
-  - 标准 `git worktree add` 会在派生目录写入 `.git` 指针文件，指向源仓库的 `.git/worktrees/<name>`。**如果直接把标准 Worktree 挂载进 `--network none` Docker 沙箱，会触发两难陷阱**：不挂载源仓 `.git` 则容器内所有 `git` 命令不可用；把源仓 `.git` 读写挂载进容器则沙箱内 Agent 可修改源仓 `hooks` / `config` / 其他分支 refs，直接击穿沙箱隔离边界。
-  - 因此必须按 `EnvironmentKind` 严格区分隔离实现：
-    1. **Docker 沙箱（`kind = sandbox`，默认推荐）**：由 Go `Host Daemon` 在宿主机托管目录（`~/.agent-studio/worktrees/<env-id>`）执行**独立自包含本地克隆**（`git clone --local --no-hardlinks --branch <base>`，或使用只读共享对象目录方案并确保容器内 `.git` 完全可写且与源仓 `hooks`/`config`/`refs` 物理隔离），仅把派生副本作为 `/workspace` 挂载入容器。容器内 `git status/commit/diff/push` 完全原生工作，且无法触碰源仓任何文件。
-    2. **主机裸机（`kind = host`）**：本身已明标不隔离，直接使用原生 `git worktree add` 共享对象库，兼顾大仓库零复制开销。
-- **技术落点**：
-  - **Daemon RPC 增量（[daemon-rpc.v1.json](../daemon/proto/daemon-rpc.v1.json)）**：新增 `worktree.create`、`worktree.status`、`worktree.remove`；严格校验源目录是合法 Git 仓库、校验分支名与 ref（`git check-ref-format`，禁止 `-` 开头参数注入）、拒绝路径穿越与受保护根目录（复用现有 `#169` `sandbox_root_guard` 逻辑）。
-  - **仓库初始化钩子**：可选读取源仓声明的 `.agent-studio/worktree.json`（仅允许白名单声明：缓存目录映射、创建后在目标环境/沙箱内运行的依赖准备命令），**严禁在宿主机特权上下文静默执行仓库内任意脚本**——沙箱模式的初始化命令只能在已创建好的 `--network none` 容器内（受 `EgressGateway` 规则约束）执行。
-  - **控制面与存储**：`Environment` 增加可选派生元数据（`parent_repo_root`、`base_ref`、`branch`、`isolation_mode`、`managed_worktree`），其 `remote_root` 仍为独立绝对路径，完全兼容 `I1`、`I3`、`I4` 与现有侧栏/Git 路由。
-- **验收标准**：对同一仓库并发拉起 3 个沙箱，分别提交不同分支且互不干扰；确认容器内修改 `.git/hooks` 不会影响宿主机源仓；移除派生环境后自动清理容器与托管工作副本并保留源仓完好，同时持久化删除墓碑（`I3`）。
+  - 创建工作区或派发任务时，可基于主机上已有 Git 仓库一键选择**“创建隔离分支工作副本”**（指定 `base_ref` 与新 `branch` 名）。
+  - 任务结束后提供**安全收尾（Settle）**：查看相对基线分支的提交与变更摘要、按安全路径推送，并一键安全移除该托管副本与关联沙箱。
+- **关键架构与安全设计（沙箱 / 裸机分治 + 双向防逃逸）**：
+  1. **沙箱（`kind = sandbox`，默认强隔离）**：
+     - 严禁将宿主机源仓 `.git` 目录读写挂载进容器（否则容器内 Agent 可修改源仓 `hooks` / `config` / 其他分支 refs 突破隔离）。
+     - 由 Go `Host Daemon` 在宿主机受控托管目录（`~/.agent-studio/worktrees/<env-id>`）创建**完全自包含的本地克隆**（`git clone --local --no-hardlinks`），仅将派生副本挂载为容器 `/workspace`。
+     - **`origin` 重写与零宿主凭据推送**：`git clone --local` 后的 `origin` 默认指向宿主机源仓本地路径（容器内不可见，会导致 `git push` 失败）。创建完成后，Daemon 必须将派生副本的 `origin` 改写为源仓的上游远端 URL，使容器内 `push` / `fetch` 经容器外 `EgressGateway` `/_git/<host>` 执行（遵循 `E19` 路径）；Settle 的“一键推送”同样必须在容器内或经外置网关执行，**严禁使用宿主机自身的 git 凭据**。
+     - **关于共享只读对象目录备选的保密取舍**：若未来考虑 `--reference` 共享对象库以节省超大仓库磁盘，其 `.git/objects/info/alternates` 依赖绝对路径并要求按同路径 `:ro` 挂载源仓 `.git/objects`，这会使沙箱可读源仓**全部分支与历史提交对象**。因此默认仅采用完全自包含克隆；共享对象目录仅可作为显式关闭保密隔离的未来可选项。
+     - **Rootless / Rootful 属主对齐**：派生副本目录在创建时必须沿用既有 `#242` pre-chown / 属主对齐策略，确保容器运行身份对 `/workspace` 与派生 `.git` 合法读写且不要求改动宿主机源仓属主。
+  2. **裸机（`kind = host`，明标不隔离）**：
+     - 直接使用原生 `git worktree add` 共享源仓对象库，兼顾大仓库零复制开销。
+  3. **宿主侧执行 Git 的反向 RCE 防护（核心红线）**：
+     - `worktree.status`、`worktree.remove` 与 Settle 摘要均由 Go `Host Daemon` 在**宿主机**读取派生副本，而该副本的 `.git/config` 对沙箱完全可写——恶意写入 `core.fsmonitor`、`core.hooksPath`、`filter.*`、`core.sshCommand`、`include.path` 均可造成**沙箱对宿主机的反向 RCE**。
+     - 方案强制要求：Go 侧新增的 `worktree.*` 与现有 [fetch.go](../daemon/internal/syncer/fetch.go) 抽取统一的**共享硬化 Git 执行封装**（禁用系统/全局非预期钩子：`GIT_CONFIG_NOSYSTEM=1`、`-c core.hooksPath=/dev/null`、`-c core.fsmonitor=false`、`-c protocol.ext.allow=never`、`diff.external` / `textconv` / `sshCommand` 禁用，并在执行前按 [git-service.mjs](../packages/dsh-agent-studio/git/git-service.mjs) 与 [workspace-changes-target.mjs](../packages/dsh-agent-studio/git/workspace-changes-target.mjs) 的 `BASE_CONFIG` / `unsafeConfigKeys` 语义拒绝含恶意配置的仓库）。
+  4. **仓库声明式初始化 `.agent-studio/worktree.json` 的执行边界**：
+     - 仅允许声明白名单字段（依赖准备命令、允许的只读缓存卷声明）。
+     - **沙箱模式**：准备命令只能在已创建好的 `--network none` 容器内（受 `EgressGateway` 约束）运行，绝不在宿主机运行。
+     - **裸机模式**：自动执行仓库声明的准备命令等同于自动执行不可信仓库代码，**首次执行及命令摘要变更时必须要求人工显式确认**，默认关闭静默自动执行。
+  5. **`removeEnvironment` 内核语义扩展与防数据丢失守卫**：
+     - 既有 `E8` 明确承诺 `removeEnvironment` 仅销毁容器、**不动宿主机项目文件**；自动清理托管派生副本属于对 `removeEnvironment` 动作效果的正式内核变更，实施前须先更新 [kernel.yaml](../kernel.yaml)（显式区分“用户自有目录：永不删除”与“Studio 托管派生副本：按守卫清理”）。
+     - **防误删守卫**：移除托管派生副本前，必须经硬化 Git 检查是否存在未提交改动或相对 `base_ref` / 上游的未推送提交；若有，返回 typed error（`worktree-dirty-or-unpushed`）拒绝删除，除非调用方显式传 `force: true`。
+     - **孤儿对账（对齐 `F4`）**：宿主机状态目录（而非容器可写目录内）记录 `env_id → managed_worktree_path` 归属索引；创建/删除途中失联落入 `EnvironmentState.unknown` 时，由 `reconcileEnvironments` 按 `env_id` 对账并支持安全清理孤儿副本，同时继续为已移除环境写入跨重启持久化墓碑（`I3`）。
+- **契约增量**：
+  - `daemon_rpc`（[daemon-rpc.v1.json](../daemon/proto/daemon-rpc.v1.json)）：新增 `worktree.create`、`worktree.status`、`worktree.remove`（校验合法 Git 仓库、`git check-ref-format`、防 `-` 参数注入、复用 `#169` `sandbox_root_guard` 路径防护）。
+  - `sqlite_schema`：`workspaces` 表版本化新增可选列 `worktree_meta`（`parent_repo_root`、`base_ref`、`branch`、`isolation_mode`、`managed_worktree`）。
+- **验收标准**：
+  - 同仓库并发拉起 3 个沙箱分别提交不同分支且经网关正常推送，互不干扰；
+  - 容器内篡改 `.git/hooks` / `.git/config` 不会影响宿主机源仓，且复用 [security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) 与 [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) 的恶意配置回归验证宿主侧 `worktree.status/remove` 零代码执行；
+  - 存在未提交或未推送提交时 `removeEnvironment` 返回 `worktree-dirty-or-unpushed` 拒绝，`force: true` 后彻底清理容器与托管副本并保留源仓完好；
+  - 模拟创建/删除中断后 `reconcileEnvironments` 正确识别并回收孤儿副本。
 
 ---
 
-#### M3：总控委派事件唤醒与父子 Run 追踪树
+### M3：总控委派电平触发等待与父子 Run 追踪树
 
 - **现状问题**：
-  - 中央总控 Agent 调用 `studio_agent_dispatch` 启动多个远端沙箱任务后，必须反复调用 `studio_agent_list` / `studio_agent_control(attach)` 轮询进度，既浪费 Token 也拉高响应延迟；UI 中所有 `AgentRun` 扁平混排，难以区分哪些是同一总控会话派发的子任务。
+  - [orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs) 提供的 `studio_agent_dispatch` / `studio_agent_control` / `studio_agent_list` 缺少聚合等待与父子归属字段；[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs) 中的 `AgentRun` 目前仅保存在中央内存 `Map` 中，中央重启后会丢失仅存内存的父子关系。
 - **目标体验**：
-  - 总控派发子 Run 时可声明归属关系与订阅事件（如 `approval_request`、`exited`）；子 Run 结束或阻塞在审批时，控制面主动汇总结构化结果（退出码、最后输出摘要、待审批详情、改动文件统计）并唤醒/通知总控或直接推送到人类收件箱。
-  - 在 `Runs` 收件箱中，同一 `parent_session_id` 派发的子 Run 可按树状分组折叠展示（例如 `总控会话 #12：2 运行中 · 1 待审批 · 1 已完成`）。
-- **技术落点**：
-  - **关联元数据**：`dispatchAgentRun`（[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs)）与 `studio_agent_dispatch`（[orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs)）增加可选参数 `parent_session_id`、`parent_run_id`、`label`、`notify_on`。
-  - **唤醒机制（双轨兼容 `N4`）**：
-    - **近期立即可用（无上游依赖）**：新增 `studio_agent_wait(run_ids, timeout_ms, events)` 阻塞聚合等待工具，底层直接监听 `AgentRunCoordinator.subscribe(...)`，任一子 Run 触发 `approval_request` 或 `exited` 立即返回结构化事件，彻底替代高频轮询。
-    - **理想形态（依赖 `dsh` 官方扩展点核验）**：若 `dsh` 提供受控会话消息注入 / 异步唤醒 API，则在子 Run 状态跃迁时按 `(run_id, seq)` 幂等向父会话投递系统通知并自动触发下一轮编排（带并发锁与防唤醒风暴限流）。
-- **安全护栏**：延续 [orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs) 的隔离守卫——工作区/沙箱子会话内绝对禁止反向调用 `studio_*` 总控工具（`forbidden-in-workspace-session`），避免递归失控派发。
-- **验收标准**：总控并发派发 3 个跨主机沙箱 Run，`studio_agent_wait` 在首个子 Run 触发审批或结束时 200ms 内返回；UI 父子分组实时更新且断线重连后归属关系不丢失。
+  - 总控派发多个远端沙箱子 Run 时可声明 `parent_session_id` / `parent_run_id` / `label`，并调用单次聚合等待工具在首个子 Run 阻塞审批或结束时立刻收回结构化结果，彻底取代轮询。
+  - `Runs` 收件箱按 `parent_session_id` 折叠展示“总控会话 → N 个并行子 Run”树状进度，中央重启重连后不丢失活 Run 的父子归属。
+- **关键工程设计**：
+  1. **电平触发（Level-Triggered）的 `studio_agent_wait`**：
+     - 入参：`run_ids: string[]`、`events?: ("approval_request" | "exited")[]`、`since?: Record<run_id, number>`（各 Run 上次已观察到的 `seq` 游标）、`timeout_ms?: number`。
+     - **绝不漏事件**：调用时先原子检查所有目标 Run 的当前状态——只要任一 Run 已处于终态、存在未决审批、或 `last_seq > since[run_id]` 且期间出现目标事件，**立即同步返回**，不进入阻塞等待，从根本上消除 `dispatch` 与 `wait` 之间竞态漏掉审批的隐患。
+     - **严格超时上限**：服务端强制 `timeout_ms` 上限（如默认 `25_000ms`、硬上限 `55_000ms`，确保低于 `dsh` 工具调用超时），超时不报错，返回 `status: "still_running"` 与各 Run 当前状态/`last_seq` 快照，供总控决定继续等待或介入。
+     - **Abort 释放**：接入总控工具调用的 `AbortSignal`，当总控会话被打断或关闭时立即注销 `AgentRunCoordinator` 订阅器并释放挂起 Promise，零内存泄漏。
+  2. **重启不丢父子归属的持久化选型（对应决策 D6）**：
+     - 方案 A（推荐）：`agent.dispatch` 将 `parent_session_id`、`parent_run_id`、`label` 一并下发给 Go `Host Daemon` 保存在托管 Run 元数据中，中央重启后通过 `attachActiveRuns`（[daemon-client.mjs](../packages/dsh-agent-studio/hosts/daemon-client.mjs)）随运行态一并回传重建（仅需 `daemon_rpc` 增量字段，不增加中央 `sqlite_schema` 迁移负担，与 `I11` 一致；已退出 Run 在 Daemon 内存/环缓回收前仍可查）。
+     - 方案 B：在中央 SQLite 新增 `agent_run_links` 轻表（需同步更新 `K2`、`K9 sqlite_schema`、`K11` 保留与清理周期），支持在 Daemon 回收后继续保留历史父子关系。
+  3. **上游 `dsh` 主动唤醒演进**：待核验 `dsh` 后续版本提供受控的跨会话系统通知注入扩展点后，再叠加异步唤醒（按 `run_id + seq` 幂等去重 + 防唤醒风暴限流），坚持 `N4` 零 Core Fork。
+- **安全护栏**：延续 [orchestrator-tools.mjs](../packages/dsh-agent-studio/cli/orchestrator-tools.mjs) 的 `forbidden-in-workspace-session` 守卫，严禁沙箱/工作区子会话反向调用 `studio_*` 工具。
+- **验收标准**：
+  - 模拟“子 Run 在 `wait` 调用前已触发审批”场景，`studio_agent_wait` 零延迟立即返回审批详情（验证电平触发）；
+  - 并发派发 3 个子 Run，任一结束或审批在 200ms 内返回；超时返回 `still_running` 快照；`AbortSignal` 触发时监听器计数立即归零；
+  - 中央重启重连后，运行中子 Run 的父子归属树完整恢复。
 
 ---
 
-### Phase B（P1）：交付闭环与安全自动化
+## 4. Phase B / C 方向性规划（另起提案，此处锁定安全与架构底线）
 
-#### M4：PR / CI / Review Comment 自动反应循环（Reactions）
+> 以下 5 项不纳入本 PR 实施承诺，待 Phase A 落地后分别提交独立设计提案与 `kernel.yaml` 修订 PR；以下结论作为后续提案必须遵守的前置约束：
 
-- **现状问题**：
-  - Agent 写完代码并 `git push` 后，开发流程中最耗精力的“创建 PR → 等 CI → 看失败日志 → 修 Review 意见 → 再推”仍全部依赖人工在浏览器与终端间来回切换。
-- **目标体验**：
-  - 工作区或任务单关联 PR（支持 GitHub 与自建 GitLab）后，控制面实时追踪 PR 状态、Check Runs 与未解决评审评论。
-  - 用户可按任务显式开启 **Reaction 自动修复模式**（如 `on_ci_failed`、`on_review_comment`）：CI 失败或白名单评审人提出修改意见时，自动收集脱敏失败摘要并唤醒所属 `AgentRun` 修复推送；全部检查通过且无未解决评审时，在收件箱自动推进到 **Ready to merge** 等待人最终确认合并。
-- **技术落点**：
-  - **零密钥外泄调用**：PR/CI API 请求完全在中央控制面发起，直接解析中央 `dsh` 凭据库中的 `AGENT_STUDIO_*` GitHub/GitLab Token（与外置 `EgressGateway` `/_git/<host>` 复用同一凭据体系，Token 仍永不进沙箱）。
-  - **控制面状态机与预算闸门**：按 `(repo, pr_number, head_sha)` 记录已处理的检查失败与评论 ID，内置严格上限：`max_auto_rounds`（默认 3）、冷却窗口、单轮超时与人工一键暂停。
-  - **新增总控工具**：`studio_pr_bind`、`studio_pr_status`、`studio_pr_watch`（或并入 Reaction 策略配置）。
-- **安全护栏（关键：防 Prompt Injection）**：
-  - **仅信任白名单作者**：只响应 PR 所有者、明确配置的仓库维护者或指定代码审查机器人（如 CI checks 日志）的反馈，忽略公开仓库陌生人评论，防止外部评论向沙箱 Agent 注入恶意指令。
-  - **绝不默认自动合并**：Reaction 引擎负责把 PR 推到“绿灯可合并”，最终 `merge` 操作默认留给人类确认；高危命令审批依然走现有 `approval_request` 闸门。
+### M4：PR / CI / Review Comment 自动反应循环（Reactions）
+- **不可信输入边界**：**CI 日志、Check 摘要、第三方 PR 评论全部属于不可信外部输入**（代码、依赖与 fork PR 均可向 CI 输出注入 Prompt Injection）。所有回流给 Agent 的内容必须以隔离数据块形式传入，并强制长度截断与脱敏。
+- **信任白名单**：**不将“PR 作者 / 所有者”默认视为可信**（防外部贡献者提 PR）；必须使用仓库级显式配置的评审者身份白名单。
+- **预算键防死循环**：事件去重按 `(repo, pr_number, head_sha, source_id)` 执行，但自动修复轮次上限 `max_auto_rounds`（如默认 3）必须按 **PR / binding 累计**（而非按 `head_sha`，否则每次推送新 commit 都会重置计数形成无限循环）；绝不默认自动 `merge`。
+- **出网与外部依赖（`K10`）**：中央直接调用 GitHub / 自建 GitLab API 会绕过 `Profile.egress_rules`（自建 GitLab 常仅对执行主机经上游代理可达），且当前 `K10` 未声明该依赖。后续独立提案须在“经执行主机 `EgressGateway` 反代调用”与“在 `K10` 新增中央代码托管平台外部依赖并声明可达性假设”之间明确裁决；接口按双平台抽象，首版先落地 GitHub、下个 PR 跟进 GitLab（见 D5）。
 
----
+### M5：零打洞沙箱端口预览隧道
+- **Cookie 与 Origin 隔离（修正安全前提）**：
+  - RFC 6265 下 Cookie 不按端口隔离，同主域下的子域也属于 *same-site*（`SameSite` 失效且存在子域向 `.studio.example.com` 的 cookie tossing 风险）。因此**不能将“独立端口”或“同主域子域”当作等价隔离方案**。
+  - 强制组合防线：
+    1. **代理头清洗**：预览代理在转发给沙箱前**强制剥离 `Cookie` 与 `Authorization` 请求头**，仅放行预览专用 Cookie（采用 `__Host-` 前缀）；
+    2. **5A 首选独立注册域**：使用与中央 `dsh` 完全不同 eTLD+1 的独立注册域（参考 `googleusercontent.com` 模式）；独立端口仅在确认全部 `dsh` 登录 Cookie 均为 `HttpOnly` 且已实施第 1 条强清洗的受限环境下作为折中备选；
+    3. **5B 受限降级必须用响应头**：绝不依赖 `<iframe sandbox>`（新标签直开即绕过），改为对**所有预览响应**强制注入 `Content-Security-Policy: sandbox allow-scripts allow-forms` 响应头，并对 `/agent-studio-rpc/*` 强制校验 `Origin` 防 CSRF。
+- **双向隧道与 Per-Env 身份隔离**：
+  - 现有 [bridge.go](../daemon/internal/egress/bridge.go) 中的 `RunUDSBridge` 为单向转发（容器监听回环并 dial 宿主机共享 `egress.sock`），宿主机无法主动 dial 进入 `--network none` 容器网络命名空间，且共享 `egress.sock` 无法区分来源容器身份。
+  - 后续提案须设计容器侧 bridge 主动建立的**多路复用持久回连**，且采用 **per-env 独立预览 UDS 挂载**（每个沙箱挂载独立只读/专用套接字，既防止沙箱 A 冒领沙箱 B 预览流，又避免向容器注入额外认证令牌引发 `I10` 边界争议）。
+- **防队头阻塞（守住 `N2` / `I11`）**：预览 HTTP / WebSocket 数据流不得与控制面 RPC 及 `AgentRun` 事件流共享无隔离通道，须使用独立预览连接或独立流控通道，并将“预览高负载下 `workspace-latency.mjs --check-round-trips` 与 `I11` 事件续播零退化”写入 M5 验收门槛。
 
-#### M5：零打洞沙箱端口预览隧道（Reverse WS HTTP Proxy）
+### M6：轻量 Autopilot（定时 / Webhook）与机械只读 Verifier 模板
+- **机械只读保证**：Verifier 阶段的“只读”绝不依赖提示词约束，须通过独立沙箱以 **`:ro` 只读挂载** Coder 派生副本实现物理只读。
+- **审批超时语义**：无人值守运行触发审批请求时必须定义超时策略（默认超时自动拒绝并将摘要转入收件箱），避免 Run 无限挂起占用资源。
+- **Webhook 安全与权限模型**：Webhook 签名密钥必须走 `CredentialRef`（`AGENT_STUDIO_*`）；Issue / Label 载荷遵循 M4 不可信内容隔离规则；入站 Webhook 作为首个不经 owner 会话认证的外部入口，须在 `I5` / `K6` 正式定义角色归属（新增 `automation` 角色或显式归属 `orchestrator` 并固化审计字段）。
 
-- **现状问题**：
-  - `--network none` 保证了极强隔离，但也导致沙箱内启动的 Vite / Next.js / FastAPI 等本地开发服务无法从中央浏览器访问，削弱了全栈与前端开发体验。
-- **目标体验**：
-  - 用户或 Agent 在工作区面板声明“预览端口 `127.0.0.1:3000`”，控制面生成临时受控预览链接，一键在浏览器打开正在沙箱内运行的 Web 应用（支持 HTTP 与热更新 WebSocket），停止环境或超时后自动关闭隧道。
-- **技术落点**：
-  - **复用现有零打洞链路**：容器内已有 PID 1 `agent-studio-daemon uds-bridge` 通过宿主机只读 UDS 与容器外 Go `Host Daemon` 通信。新增受控反向数据流（宿主机 Daemon → 容器 `uds-bridge` → 容器 `127.0.0.1:<port>`），再复用主机的反向 WebSocket 隧道回传中央控制面（或按需复用多路复用流），全程**不给容器分配任何网卡、不暴露宿主机监听端口**。
-  - **Daemon RPC 增量**：新增 `preview.open(env_id, port, ttl_sec)`、`preview.close(preview_id)`、`preview.list(env_id)`。
-- **安全护栏（关键：防同源 XSS 窃取中央 `dsh` 登录态）**：
-  - **严格禁止与中央 `dsh` 管理面同源运行沙箱页面**：沙箱内运行的页面属于不可信前端代码，若直接挂在中央 `dsh` 同一 Origin（相同 host:port）的子路径下，页面脚本可能同源访问 `/agent-studio-rpc/*` 或窃取 `dsh` 登录态。
-  - 因此设计必须强制采用**源隔离方案**（在评审阶段二选一拍板）：
-    - **方案 5A（推荐）**：中央插件按需绑定**独立回环/监听端口**或**独立通配子域**（如 `preview-<token>.studio.example.com`），配合一次性短生命周期预览鉴权 Cookie（`HttpOnly; SameSite=Lax; Path=/`），与主 `dsh` Origin 完全物理隔离；
-    - **方案 5B（受限回退）**：在仅单端口反代环境下，强制通过 `sandbox="allow-scripts allow-forms"`（**严禁** `allow-same-origin`）独立沙箱页渲染静态预览，并禁用同源 Cookie 携带。
-  - 仅允许转发容器内回环 `127.0.0.1:<port>`（拒绝任意目标 IP/域名，杜绝变为通用内网穿透跳板）；默认 30 分钟空闲自动回收，限制并发流数量与带宽速率。
+### M7：移动端随身审批（WebPush PWA + IM 交互卡片）
+- 衔接 [KERNEL.md](../KERNEL.md) 二期规划：以 M1 事件总线为统一出口，先提供 PWA 移动审批视图 + WebPush 及可选 IM 交互卡片（验签 + 一次性 `nonce` + 复用 `controlAgentRun` 幂等 `op_id`）；IM 入站回调同样须在 `I5` / `K6` 明确鉴权边界，不重造原生 App。
+
+### M8：声明式外部 CLI Harness 描述符
+- `AgentBackend` 当前为封闭枚举并由 `I2` 逐后端校验协议兼容性。通用外部 Harness 只有在 CLI 支持 `baseURL` 覆写时才能复用外置 `EgressGateway` 凭据注入；无法通用映射工具卡/审批卡的 CLI 必须显式声明降级为 PTY 模式；自定义启动命令在 `kind = host` 裸机模式下属于新执行入口，必须限制路径白名单或要求人工显式确认。
 
 ---
 
-#### M6：轻量 Autopilot（定时 / Webhook）与 Coder+Verifier 派发模板
+## 5. 逐项内核影响矩阵（M1–M8 × K1–K12 / I 规则）
 
-- **现状问题**：
-  - 定期安全巡检、依赖升级、每日测试回归以及“写代码 → 独立只读评审 → 修复”这类高频多步流程目前全靠人工重复发起。
-- **目标体验**：
-  - **声明式工作流模板（Templates）**：内置并支持自定义多角色模板，首选落地 **Coder + Verifier 两段式模板**：
-    1. 阶段 1（`coder`）：在可写沙箱（配合 M2 隔离分支）完成实现与自测；
-    2. 阶段 2（`verifier`）：自动拉起独立只读视角（可指定不同模型/后端，如 Claude 编码 + Codex 审查）核对 Diff、测试与 `kernel.yaml` 对齐，输出结构化发现；
-    3. 阶段 3（可选）：若有阻断级发现，自动打回 `coder` 修正（受 `max_rounds` 上限约束），通过后进入人工验收收件箱。
-  - **轻量 Autopilot**：支持按 Cron 表达式或受控 Webhook（GitHub/GitLab Push / Issue / Label 事件）自动触发指定 Profile + 仓库 + 模板任务。
-- **技术落点**：
-  - 控制面 SQLite 新增版本化表（`autopilots`、`autopilot_runs`），复用现有 `AgentRunCoordinator` 与 `WorkspaceProvider` 执行，无需引入外部消息队列或独立调度集群。
-  - Webhook 入口强制校验签名（HMAC-SHA256）、时间戳防重放、按规则限流与并发数上限（默认 `max_concurrency = 1`）。
-- **安全护栏**：所有自动触发任务严格以单所有者 `principal_id` 审计落库（`I5`）；破坏性动作与对外推送仍服从审批策略，防止无人值守误操作。
+下表客观标注每项演进对 [kernel.yaml](../kernel.yaml) 各维度的实际影响（`—` 表示无内核变更）：
 
----
-
-### Phase C（P2）：离桌控制与生态延展
-
-#### M7：移动端随身审批（WebPush PWA + IM 交互卡片）
-
-- **定位衔接**：[KERNEL.md](../KERNEL.md) 已明确“手机端查看审批与推送通知不在首期范围，延后至后续里程碑”。待 Phase A/B 成熟进入二期时，无需像 Agent-Orchestrator 那样维护独立 iOS/Android 原生 App，可用极低维护成本拿到核心离桌体验：
-  1. **事件出口插件化**：在 M1 事件总线上暴露统一的审批通知适配接口（`approval_request`、`run_failed`、`run_ready_to_merge`）。
-  2. **PWA + WebPush**：为现有 Web 控制面板补充窄屏移动审批视图（仅聚焦“待审批队列 + 日志摘录 + 允许/拒绝/回复一句”），通过标准 WebPush 推送到手机浏览器。
-  3. **可选 IM Bot / Webhook 交互卡片**：支持对接企业微信、飞书、Slack 或 Telegram，回调请求强制校验签名与一次性 `nonce`，复用 `controlAgentRun` 的幂等 `op_id` 防止网络重试重复裁决。
-
-#### M8：声明式外部 CLI Harness 扩展描述
-
-- **定位衔接**：继续保持 `dsh`、`claude-code`、`codex`、`agy`、`opencode` 5 个核心后端的深度协议投影与实时切模型体验（`switchSessionModel`），同时在 `Profile` 中提供可选的声明式外部 Harness 规范（启动命令、非交互/流式输出格式适配器、状态目录路径、协议映射声明），允许用户无需改 Go/Node 源码即可将其他兼容 CLI 纳入托管沙箱运行，且依然严格受限于 `I10` 零密钥入容器与 `EgressGateway` 代理路由。
+| 编号 | K2 对象/值类型 | K4 状态/动作 | K5/K6 规则与角色 | K8 失败语义 | K9 对外契约 | K10 外部依赖 | K11 生命周期 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **M1** | — | — | 复用 `I5` | — | **新增** `GET /agent-studio-events`（版本化 SSE 契约，扩展 K9 或 `owner_rpc`） | — | 有界内存缓冲 |
+| **M2** | `Environment` 增派生元数据 | **改** `createEnvironment`、`removeEnvironment`（修订 `E8`）、`reconcileEnvironments` | 强化 `I10`（宿主硬化 git + 沙箱独立克隆） | 增 `worktree-dirty-or-unpushed`；孤儿副本对齐 `F4` | **增** `daemon_rpc`（`worktree.*`）、`owner_rpc`、`sqlite_schema` 迁移 | — | 托管副本随环境清理与对账 |
+| **M3** | `AgentRun` 增可选父关联字段（若选 D6-B 须持久化） | 增 `studio_agent_wait` 只读阻塞等待；扩 `dispatchAgentRun` | 延续 `I5` 与子会话禁调 `studio_*` | — | **增** `owner_rpc`；D6-A 扩 `daemon_rpc`，D6-B 扩 `sqlite_schema` | — | D6-B 需定义历史保留与清理策略 |
+| **M4** | 新增 PR Binding 对象 | 新增绑定/反应编排动作 | 增不可信外部内容与预算不变量 | 新增 API 不可达/超预算降级 | 扩 `owner_rpc` / `sqlite_schema` | **新增** GitHub/GitLab API（或经主机网关） | 绑定与反应历史清理 |
+| **M5** | 运行时预览隧道态 | 新增 `open/closePreview` | 增跨 Origin 隔离、每环境 UDS 归属与防队头阻塞约束（`N2`/`I11`） | 隧道断开/超限拒绝 | **增** `daemon_rpc`（`preview.*`）及独立预览 HTTP 契约 | — | 默认 TTL 与环境销毁回收 |
+| **M6** | 新增 `Autopilot` / 模板持久化对象 | 新增定时/Webhook 触发与模板编排 | **修订 `I5`/`K6`**：新增非 owner 入站验签与自动化角色审计约定 | Webhook 验签失败/审批超时拒止 | 扩 `owner_rpc` / `sqlite_schema` / Webhook 入站契约 | 可选上游 Webhook 源 | 调度与运行记录保留周期 |
+| **M7** | 订阅/回调令牌态 | 新增外部通知派发与回调裁决 | **修订 `I5`/`K6`** 与非目标边界（进入二期移动审批） | 验签/nonce 失效拒绝 | 新增推送与 IM 回调契约 | 推送服务 / IM 平台 | 订阅与 nonce 过期清理 |
+| **M8** | 扩展 `AgentBackend` 或新增通用 Harness 声明 | 扩 `applyProfile`、`dispatchAgentRun` | 修订 `I2`（显式区分深度协议后端与 PTY 降级 Harness）；裸机命令确认 | 不支持 baseURL 时显式拒绝注入 | 扩 `Profile` schema / `daemon_rpc` | — | — |
 
 ---
 
-## 4. 内核影响评估与待评审决策点
+## 6. 评审决策清单（D1–D6）
 
-在进入实施前，建议评审团队重点确认以下 5 项决策（均为设计取舍，确认后再同步更新 [kernel.yaml](../kernel.yaml)）：
-
-| 编号 | 决策主题 | 备选方案 | 建议倾向 | 原因说明 |
-| --- | --- | --- | --- | --- |
-| **D1** | **Phase A 首期范围** | A：M1 + M2 + M3 一起推进；B：先落 M1（SSE + 收件箱），再分 PR 落 M2、M3 | **B（分阶段小 PR）** | M1 几乎不碰 `kernel.yaml` 与 Go Daemon，最快见效且回归面最小；M2/M3 随后独立评审落地 |
-| **D2** | **M2 沙箱 Worktree 隔离方式** | A：沙箱用自包含独立本地克隆（裸机用原生 `git worktree`）；B：沙箱也挂载宿主机父仓 `.git` | **A（强推荐）** | 彻底避免沙箱内 Agent 经 `.git/hooks` 或 `config` 逃逸污染宿主机源仓库，守住 `I10` 边界 |
-| **D3** | **M3 总控唤醒实现路径** | A：先落 `studio_agent_wait` 长连接等待工具 + 面板树视图，同时评估 `dsh` 会话注入扩展点；B：等待 `dsh` 上游新增会话唤醒接口后再做 | **A** | 不阻塞当前交付，同时坚持 `N4` 零 core fork 原则 |
-| **D4** | **M5 沙箱预览域隔离策略** | A：独立端口 / 独立通配子域 Origin 隔离；B：仅单端口反代 + 无 `allow-same-origin` 受限 iframe | **A 为首选，B 作受限降级** | 杜绝不可信沙箱前端代码与中央 `dsh` 同源执行导致窃取登录态或调 owner RPC |
-| **D5** | **M4 PR/CI 反应循环平台支持** | A：首版仅支持 GitHub；B：从一开始用统一抽象同时支持 GitHub 与自建 GitLab | **B** | 与我们现有 `Profile.plugins`（原生支持 GitHub 与自建 GitLab）保持同一产品心智 |
+| 编号 | 决策主题 | 共识 / 建议方案 | 适用范围 |
+| --- | --- | --- | --- |
+| **D1** | **本 PR 范围与交付节奏** | **本 PR 仅就 Phase A 达成共识**，按 **M1 → M2 → M3** 分独立小 PR 实施；Phase B / C 作为方向性规划，后续逐项另起提案 | 全局 |
+| **D2** | **M2 沙箱与裸机隔离策略** | 沙箱默认采用**自包含本地克隆**（改写 `origin` 经网关推送 + 宿主硬化 Git 防反向 RCE + 脏改动守卫 + `removeEnvironment` 内核修订 + rootless/rootful 属主对齐），裸机使用原生 `git worktree` | **Phase A（M2）** |
+| **D3** | **M3 总控等待与唤醒路径** | 先落**电平触发（带游标 `since` / 已满足即返）+ 严格超时上限 + AbortSignal 释放**的 `studio_agent_wait`；同步评估 `dsh` 上游跨会话唤醒扩展点（坚持 `N4` 零 Core Fork） | **Phase A（M3）** |
+| **D4** | **M5 沙箱预览隔离策略** | 首选**独立注册域（不同 eTLD+1）+ 代理强制剥离主站 `Cookie`/`Authorization`（预览专用 `__Host-` Cookie）+ 全量预览响应 `CSP: sandbox allow-scripts allow-forms` 响应头 + `/agent-studio-rpc` Origin 校验**；不再将独立端口作为首选隔离手段 | Phase B 备忘（M5） |
+| **D5** | **M4 代码托管平台实现顺序** | 接口层按 **GitHub + 自建 GitLab** 双平台抽象，首版先落地 GitHub 以缩短首个闭环周期，下个 PR 跟进自建 GitLab | Phase B 备忘（M4） |
+| **D6** | **M3 重启后父子归属持久化路径** | **倾向选项 A**：随 `agent.dispatch` 将父关联元数据保存在 Go Host Daemon，重启由 `attachActiveRuns` 回传（仅 `daemon_rpc` 增量，不改 `sqlite_schema`）；若需长期保留历史树再选选项 B（中央 SQLite 轻表） | **Phase A（M3，待确认）** |
 
 ---
 
-## 5. 分阶段验证门槛与风险控制
+## 7. Phase A 实施验证门槛
 
-无论未来实施哪一阶段，每个 PR 均须守住既有质量基线并补充对应自动化验证：
+后续每个 Phase A 实现 PR 均须通过既有全量质量门槛与对应专项回归：
 
 1. **既有基线零退化**：
-   - `scripts/ci/run-offline.sh`（文档校验、Python 单测、Go `-race` + `linux/amd64` & `linux/arm64` 静态构建、内核对齐检查 `check_alignment.py`、全量 Node 单元与集成测试）全绿；
-   - `node daemon/sandbox/verify-zero-ssh.mjs`（零 SSH / 零 Node 反向 WebSocket E2E）与 `scripts/bench/workspace-latency.mjs --check-round-trips`（工作区往返时延天花板）全绿；
-   - `node daemon/sandbox/verify-docker-sandbox.mjs` 验证 `I10` 零明文密钥落盘与默认拒绝出网规则不退化。
-2. **新增阶段专属回归**：
-   - **M1**：SSE 断流重连、401 清态、高并发审批到达排序与浏览器桌面通知降级单测 + Playwright 面板验收；
-   - **M2**：同仓 3 并发沙箱提交隔离、`unsafe-sandbox-root` 防逃逸、容器内篡改 `.git/hooks` 不影响宿主机源仓、异常中断后孤儿 Worktree 对账清理；
-   - **M3**：`studio_agent_wait` 多 Run 竞态唤醒、子会话调用 `studio_*` 持续拒绝、断线重连后父子关系保留；
-   - **M4 / M5 / M6**：非白名单 PR 评论防 Prompt Injection 阻断测试、预览隧道跨 Origin 隔离与回环外地址拒绝测试、Webhook 伪造签名与并发上限压测。
+   - `scripts/ci/run-offline.sh`（文档校验、Python 单测、Go `-race` + `linux/amd64` & `linux/arm64` 静态构建、`check_alignment.py` 内核对齐、全量 Node 单元与集成测试）全绿；
+   - `node daemon/sandbox/verify-zero-ssh.mjs`、`node daemon/sandbox/verify-docker-sandbox.mjs` 与 `scripts/bench/workspace-latency.mjs --check-round-trips` 全绿。
+2. **Phase A 专项验收**：
+   - **M1**：`dsh` `webServer` 流式非缓冲实测、多标签页单 SSE 选主回归、缓冲溢出 `resync_required` 计数校准、401 断连清态与 Playwright 面板收件箱交互测试；
+   - **M2**：同仓 3 并发沙箱经网关推送隔离、宿主侧硬化 Git 复用 [security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) / [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) 防反向 RCE、脏工作区拒绝删除守卫、孤儿目录 `reconcileEnvironments` 回收与裸机 `.agent-studio/worktree.json` 首次确认回归；
+   - **M3**：`studio_agent_wait` 电平触发（先到达事件零漏检）、超时返回快照、`AbortSignal` 释放零泄漏、子会话禁调 `studio_*` 以及重启后运行中子 Run 父子树恢复回归。
