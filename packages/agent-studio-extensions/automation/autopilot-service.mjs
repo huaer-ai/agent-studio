@@ -14,6 +14,7 @@ export class AutopilotService {
   #listeners = new Set();
   #activeTasks = new Map();
   #cronTimer = null;
+  #pruneTimer = null;
   #maxGlobalConcurrent;
   #tickMs;
   #disposed = false;
@@ -49,6 +50,14 @@ export class AutopilotService {
   start() {
     if (this.#disposed || this.#cronTimer) return;
     const onErr = err => this.#logger?.warn?.('autopilot cron tick failed: %s', err?.message ?? err);
+    const runPrune = () => {
+      if (this.#disposed) return;
+      try { this.pruneOldRuns(); }
+      catch (err) { this.#logger?.warn?.('autopilot pruneOldRuns failed: %s', err?.message ?? err); }
+    };
+    runPrune();
+    this.#pruneTimer = setInterval(runPrune, 6 * 3_600_000);
+    this.#pruneTimer.unref?.();
     void this.tickCron(Date.now()).catch(onErr);
     this.#cronTimer = setInterval(() => { void this.tickCron(Date.now()).catch(onErr); }, this.#tickMs);
     this.#cronTimer.unref?.();
@@ -57,6 +66,7 @@ export class AutopilotService {
   stop() {
     this.#disposed = true;
     if (this.#cronTimer) { clearInterval(this.#cronTimer); this.#cronTimer = null; }
+    if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     for (const ctrl of this.#activeTasks.values()) { try { ctrl.abort(); } catch { /* ignore */ } }
     this.#activeTasks.clear();
   }
@@ -416,9 +426,10 @@ export class AutopilotService {
     }, apRunId, opts);
   }
 
-  pruneOldRuns(days = AUTOPILOT_LIMITS.runRetentionDays) {
-    const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+  pruneOldRuns(days = AUTOPILOT_LIMITS.runRetentionDays, nowMs = Date.now()) {
+    const retentionDays = Number.isFinite(days) && days > 0 ? days : AUTOPILOT_LIMITS.runRetentionDays;
+    const cutoff = new Date(nowMs - retentionDays * 86_400_000).toISOString();
     const [q1, q2, q3] = ACTIVE_AUTOPILOT_RUN_STATES;
-    this.#store.db.prepare('DELETE FROM autopilot_runs WHERE state NOT IN (?,?,?) AND created_at < ?').run(q1, q2, q3, cutoff);
+    return this.#store.db.prepare('DELETE FROM autopilot_runs WHERE state NOT IN (?,?,?) AND created_at < ?').run(q1, q2, q3, cutoff).changes;
   }
 }

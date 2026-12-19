@@ -124,8 +124,8 @@ async function load() {
       let detailText = 'Fetching reviewed preview…';
       try {
         const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
-        const reqEv = (attached?.events ?? []).reverse().find(e => e.kind === 'approval_request' && e.approval_id === run.pending_approval_id);
-        detailText = reqEv ? JSON.stringify(reqEv.detail ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
+        const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
+        detailText = reqEv ? JSON.stringify(reqEv.detail ?? reqEv.data ?? reqEv, null, 2) : ('Approval ID: ' + run.pending_approval_id);
       } catch (e) { detailText = 'Unable to load full preview: ' + e.message; }
       card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(run.environment_id) + ' · ' + esc(run.pending_approval_id) + '</div>'
         + '<pre>' + esc(detailText) + '</pre>'
@@ -252,9 +252,10 @@ export function createMobileApprovalHttp({ notifyService, admit }) {
   }
 
   function mount(webServer) {
+    const d0 = webServer.register({ kind: 'exact', path: `${MOBILE_PWA_PREFIX}/manifest.json`, auth: 'anonymous', handler: handlePwa });
     const d1 = webServer.register({ kind: 'prefix', path: MOBILE_PWA_PREFIX, handler: handlePwa });
     const d2 = webServer.register({ kind: 'prefix', path: IM_CALLBACK_PREFIX, auth: 'anonymous', handler: handleImCallback });
-    return () => { d2?.(); d1?.(); };
+    return () => { d2?.(); d1?.(); d0?.(); };
   }
 
   return { handlePwa, handleImCallback, mount };

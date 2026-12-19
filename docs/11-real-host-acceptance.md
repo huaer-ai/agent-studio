@@ -100,11 +100,20 @@ node scripts/real-host-check.mjs --alias <你的SSH别名>
 
 在真实往返时延下，展开目录、打开文件、搜索、Git 面板、上传下载，各自觉得慢不慢。把一次往返估计和第 1 部分的毫秒数一起记下来。
 
-### 2.5 手机（SC-08）
+### 2.5 手机与随身审批（SC-08 · M7）
 
-1. 用 Tailscale 或 HTTPS 反向代理加认证，让手机访问 dsh 入口（这部分入口与通知本仓库还没有实现，只验证 dsh 自带的能力）。
-2. 用 Android 上的 DSH Go（或手机浏览器）看会话、批准一个审批、回答一个追问。
-3. 记录：能不能连、审批是否可用、各步是否顺畅。推送通知目前没有做。
+1. 在中央机前配置 HTTPS 反向代理（或 Tailscale Serve），在手机浏览器登录 dsh 后访问 `https://<你的中央域名>/agent-studio-mobile/`（iOS 先「添加到主屏幕」），点击 **Enable Push** 注册纯 Node WebPush。
+2. 在桌面「通知 / 审批」Tab 另可配置一条 IM 通道（飞书 / Slack / Telegram / 钉钉），触发一次普通命令审批与一次高危命令（如 `sudo` / `rm -rf`）审批。
+3. 预期：锁屏推送仅含最小元数据（无明文命令/密文）；手机 PWA 在 `390×844` 窄屏可查看全文并一键 Allow/Deny；Mode 7B IM 卡片高危命令自动隐藏 Allow 按钮并回跳 PWA，重复点击同一按钮返回 `410` 防重放。
+4. 记录：iOS/Android WebPush 到达延迟、IM 回调验签与白名单是否正常、PWA 审阅体验。
+
+### 2.6 v0.6 扩展链路（M4–M6 实战核对）
+
+1. **零 SSH 反向 WS 接入**：在无 Node.js / 无 SSH 入站的 Linux 执行机（优先同时测 `amd64` 与 `arm64`）粘贴一键 Bash 接入命令，验证主机在线、断网 fail-closed 与网络恢复自动重连。
+2. **Docker `--network none` 沙箱 + 外置 Egress Gateway**：在执行机构建 `agent-studio-sandbox:local`，开一个沙箱工作区；在容器内确认 `env` 无真实 API Key、直连未放行域名被拒绝，同时 5 后端经外置网关调用真实模型成功。
+3. **M4 PR 自动反应**：对一个真实测试仓库的 Worktree 绑定 GitHub / 自建 GitLab PR，故意推一个测试失败提交，核对自动修复在累计预算内执行、受保护路径不会自动推送、永不自动合并。
+4. **M5 零打洞端口预览**：在沙箱内起一个本地 dev server（如 `3000`），通过 `preview open` 预览页面，同时确认尝试预览 `18080` 被立即拒绝、挂起工作区后预览立即返回 `410`。
+5. **M6 Autopilot + `:ro` Verifier**：用 `coder_verifier` 模板或独立 `agent-studio verifier run` 触发一次审查，核对 Verifier 容器挂载为只读（容器内尝试写 `/workspace` 报 `Read-only file system`），结束后临时容器自动清理。
 
 ## 3. 贴回来什么
 

@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { dismissPreviewNotice } from './panel-browser.mjs';
 import { startDsh } from '../../../scripts/dev/dsh-process.mjs';
 import { REPO } from '../../../scripts/dev/test-env.mjs';
 
@@ -58,8 +59,7 @@ test('#151: one RC2 project row follows the session without exposing a managed p
     return route.fulfill({json: {result: {ok: true, value}}});
   });
   await page.goto(dsh.origin, {waitUntil: 'networkidle'});
-  const start = page.getByRole('button', {name: 'Continue', exact: true});
-  await start.click({ timeout: 20000 });
+  await dismissPreviewNotice(page, 'Continue');
   const row = page.locator('[data-session-panel-project]');
   const open = async title => {
     await page.getByText(title, {exact: true}).first().click();

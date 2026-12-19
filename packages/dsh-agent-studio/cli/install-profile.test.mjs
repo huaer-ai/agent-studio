@@ -135,3 +135,28 @@ test('deploys sibling agent-studio-extensions with ext-sdk shim and enforces pre
   const mod = await import(pathToFileURL(join(dir, 'agent-studio-extensions/index.mjs')).href);
   assert.equal(mod.CORE_TOKEN, 'ok-from-studio');
 });
+
+test('upgrades an existing v0.5 profile without extensions cleanly to v0.6 sibling layout', async t => {
+  const { options, dir, put } = fixture(t);
+  // 1) Initial v0.5 install before packages/agent-studio-extensions existed.
+  installProfile(options);
+  assert.equal(existsSync(join(dir, 'agent-studio-extensions')), false);
+  assert.equal(existsSync(join(dir, 'dsh-agent-studio')), false);
+
+  // 2) Add v0.6 sibling extensions package + ext-sdk and reinstall in place.
+  const extSrc = join(options.repo, 'packages/agent-studio-extensions');
+  const studioSrc = join(options.repo, 'packages/dsh-agent-studio');
+  put(join(extSrc, 'package.json'), { name: 'agent-studio-extensions', type: 'module' });
+  writeFileSync(join(studioSrc, 'ext-sdk.mjs'), 'export const UPGRADE_VER = "v0.6";\n');
+  writeFileSync(join(extSrc, 'schema.mjs'), 'export const EXT_SCHEMA_VER = 18;\n');
+  writeFileSync(join(extSrc, 'index.mjs'), 'export { UPGRADE_VER } from "../dsh-agent-studio/ext-sdk.mjs";\nexport { EXT_SCHEMA_VER } from "./schema.mjs";\n');
+  writeFileSync(join(studioSrc, 'store-migrations.mjs'), 'export { EXT_SCHEMA_VER } from "../agent-studio-extensions/schema.mjs";\n');
+
+  const upgraded = installProfile(options);
+  assert.equal(upgraded.dir, dir);
+  const { pathToFileURL } = await import('node:url');
+  const mig = await import(pathToFileURL(join(dir, 'studio/store-migrations.mjs')).href);
+  const ext = await import(pathToFileURL(join(dir, 'agent-studio-extensions/index.mjs')).href);
+  assert.equal(mig.EXT_SCHEMA_VER, 18);
+  assert.equal(ext.UPGRADE_VER, 'v0.6');
+});

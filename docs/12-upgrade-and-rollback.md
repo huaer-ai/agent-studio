@@ -45,7 +45,16 @@ agent-studio --state <状态目录> state restore --from <备份目录> --yes   
 4. **启动与核对**。用新安装输出的 `Launch command` 启动，另开终端按输出设置 CLI。核对 `agent-studio host list`、`agent-studio workspace list` 和 `agent-studio files list <工作区 ID>`；等连接回到 `connected`，确认档案绑定不变。在**原会话**打开已知的非空文件，再在**新会话**用 `pwd` 核对项目位置。若不符，停止写入并检查启动路径，不要靠删除、重建工作区来修复。
 5. **仅 SSH 回退主机**：用 `agent-studio host refresh <主机 ID>` 校验并安装同版 helper；使用自定义 Node 或安装根时沿用 `--node`、`--install-root`。执行 `agent-studio workspace reconnect <工作区 ID>` 后复查原文件。新旧 helper 分目录保留。反向连接的 Go Daemon 不需要 SSH helper。
 
-新版本如需迁移旧数据库，会在启动时逐步执行事务。**本次两个 SDK 对应的 Studio 状态库都是 schema 14**；相同 schema 不代表可以混用 Web Profile、依赖和会话数据。
+新版本如需迁移旧数据库，会在启动时逐步执行事务。**当前完整版（含 M4–M7）对应 Studio Schema v18**（从旧版 Schema 14–17 升级时自动向前执行增量事务迁移）；相同或相邻 schema 均不可混用 Web Profile、依赖和会话数据。
+
+### 从 v0.5 单包插件升级到 v0.6 三子系统布局（含 `agent-studio-extensions`）
+
+自 v0.6 起，Phase B/C 扩展模块拆分为同级目录 `packages/agent-studio-extensions/`。重新执行 `bash scripts/deploy/install-and-test.sh --install-only`（或 `node packages/dsh-agent-studio/cli/install-profile.mjs`）时，安装器会在受管 Profile（如 `~/.dsh/profiles/agent-studio/`）内自动完成：
+1. 同步更新 `studio/`（核心控制面插件）与同级 `agent-studio-extensions/`（M4–M7 扩展包）；
+2. 生成非符号链接转发入口 `dsh-agent-studio/ext-sdk.mjs`，保持部署态与源码检出态 ESM 相对导入完全一致；
+3. `--check` 预检会先核验 `agent-studio-extensions/` 与 `dsh-agent-studio/` 无符号链接重定向或目录归属异常，再做任何写入。
+
+回滚到 v0.5 时，只需按第 4 节停服并恢复旧版备份与旧检出目录，重新运行旧版安装脚本即可（旧版不读 `agent-studio-extensions/`，也不会打开 Schema 18 数据库）。
 
 ## 4. 回滚
 

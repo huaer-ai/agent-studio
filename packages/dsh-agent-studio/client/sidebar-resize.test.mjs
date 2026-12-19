@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { panelBrowser, skip } from './panel-browser.mjs';
+import { dismissPreviewNotice, panelBrowser, skip } from './panel-browser.mjs';
 import { watchSidebarResize } from './sidebar-resize.mjs';
 
 test('#114: only distinct tabs in the same dock pane are realigned; disposal cancels queued work', () => {
@@ -79,7 +79,7 @@ test('#114: resizing keeps the selected document clickable without undoing manua
   await dsh.rpc('diag.native', { namespace: 'workspace', method: 'create', args: { request: { path } } });
   await page.setViewportSize({ width: 1360, height: 860 });
   await page.goto(dsh.origin, { waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  await dismissPreviewNotice(page, 'Continue');
   await page.getByText('cwd', { exact: true }).first().click();
   await page.getByText('New Session', { exact: true }).last().click();
   await page.getByRole('button', { name: 'Open right sidebar' }).click();

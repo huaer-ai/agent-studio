@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ok, panelBrowser, skip } from './panel-browser.mjs';
+import { dismissPreviewNotice, ok, panelBrowser, skip } from './panel-browser.mjs';
 
 async function openRuns(t, entry, control) {
   const { dsh, page, pageErrors } = await panelBrowser(t, 'zh-CN');
   await page.route('**/agent-studio-rpc/agent.list', route => ok(route, { runs: [entry] }));
   await page.route('**/agent-studio-rpc/agent.control', route => control(route, route.request().postDataJSON().payload));
   await page.goto(dsh.origin, { waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: '继续', exact: true }).click();
+  await dismissPreviewNotice(page, '继续');
   await page.getByRole('button', { name: '主机', exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId('tab-runs').click();
