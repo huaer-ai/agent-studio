@@ -1,7 +1,10 @@
 // Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
-import { ChannelState, EnvironmentState, HostState } from '../store.mjs';
+import { ChannelState, EnvironmentState, HostState, PrBindingState } from '../store.mjs';
+import { PrReactionService } from '../forge/pr-reactions.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
+
+export function createPrReactions(opts = {}) { return new PrReactionService(opts); }
 
 export function createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence } = {}) {
   const lineage = new RunLineageStore({
@@ -21,13 +24,14 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.delete', 'profile'],
   ['agent.dispatch', 'run'], ['agent.control', 'run'], ['session.switch_model', 'run'],
+  ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
 ]));
 
 /**
  * Build a strictly sanitized control-plane summary snapshot (zero secrets, zero raw env,
  * zero host private paths such as anchor_path or remote_root).
  */
-export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage } = {}) {
+export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions } = {}) {
   const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
   const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
@@ -92,6 +96,16 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
     else if (run.state === 'failed' || run.state === 'interrupted') failedOrInterrupted += 1;
   }
 
+  const prList = typeof prReactions?.list === 'function' ? prReactions.list(principal) : [];
+  const prs = { total: prList.length, watching: 0, reacting: 0, awaiting_human: 0, ready_to_merge: 0, paused: 0 };
+  for (const b of prList) {
+    if (b.state === PrBindingState.watching) prs.watching += 1;
+    else if (b.state === PrBindingState.reacting) prs.reacting += 1;
+    else if (b.state === PrBindingState.awaitingHuman) prs.awaiting_human += 1;
+    else if (b.state === PrBindingState.readyToMerge) prs.ready_to_merge += 1;
+    else if (b.state === PrBindingState.paused) prs.paused += 1;
+  }
+
   return {
     summary: {
       hosts: { total: hostList.length, ready: hostsReady, attention: hostsAttention },
@@ -104,14 +118,22 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
         completed: completedCount,
         failed_or_interrupted: failedOrInterrupted,
       },
+      prs,
     },
     pending_approvals: pendingApprovals,
   };
 }
 
-/** Wire hosts, workspaces, coordinator (or daemon client fallback) into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, hub, isDisposed = () => false }) {
+/** Wire hosts, workspaces, coordinator (or daemon client fallback), and prReactions into an OwnerEventHub. */
+export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, prReactions, hub, isDisposed = () => false }) {
   const unsubs = [];
+  if (typeof prReactions?.onEvent === 'function') {
+    unsubs.push(prReactions.onEvent(ev => {
+      if (!isDisposed()) hub.publish({ topic: 'pr', action: ev?.type ?? 'updated', resource_id: ev?.binding_id ?? null, detail: ev?.binding ?? ev });
+    }));
+    prReactions.start?.();
+    unsubs.push(() => { prReactions.stop?.(); });
+  }
   if (typeof hosts?.onEvent === 'function') {
     unsubs.push(hosts.onEvent(ev => {
       if (isDisposed()) return;
@@ -173,8 +195,8 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
   if (!hub || typeof hub.publish !== 'function') return;
   const topic = MUTATING_RPC_TOPIC.get(String(method));
   if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
-    ?? input?.run_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
+  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
+    ?? input?.run_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
   try {
     hub.publish({
       topic,

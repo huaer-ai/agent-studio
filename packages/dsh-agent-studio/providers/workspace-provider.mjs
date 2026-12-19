@@ -4,7 +4,7 @@ import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { localHostIdentity } from '../hosts/ssh-host.mjs';
-import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError, now, requireThat } from '../store.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, PrBindingState, StudioError, now, requireThat } from '../store.mjs';
 import { HOST_IDENTITY_CHANGED, clearPendingIdentityWorkspace, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
   cleanupUnpromotedReconcile, disposeProviderWork, isCreatingRow, isPendingSandboxRow, listWorkspaceRows, notifyListeners, openAndVerifyEnvironment,
@@ -383,7 +383,9 @@ export class WorkspaceProvider {
   async close(workspace_id, opts) { const env = this.hosts.environments.get(`ws:${workspace_id}`); if (env) await env.close(opts); }
 
   async #finalizeRemoved(principal, row) {
-    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,error_code=NULL,updated_at=? WHERE workspace_id=?').run(EnvironmentState.removed, now(), row.workspace_id);
+    const at = now();
+    this.store.db.prepare('UPDATE workspaces SET state=?,tombstone=1,error_code=NULL,updated_at=? WHERE workspace_id=?').run(EnvironmentState.removed, at, row.workspace_id);
+    try { this.store.db.prepare('UPDATE pr_bindings SET state=?,error_code=?,active_run_id=NULL,updated_at=? WHERE environment_id=? AND state!=?').run(PrBindingState.closed, 'workspace-removed', at, row.workspace_id, PrBindingState.closed); } catch (err) { console.warn('pr_bindings cascade close skipped:', err?.message ?? err); }
     clearPendingIdentityWorkspace(this.store.db, row.host_id, row.workspace_id);
     this.router.suspendWorkspace(row.anchor_path, 'workspace-removed'); this.#notifySuspend(row.anchor_path, 'workspace-removed');
     await this.close(row.workspace_id);

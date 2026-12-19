@@ -31,7 +31,7 @@ import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
-import { OwnerEventHub, buildStudioEventSnapshot, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
+import { OwnerEventHub, buildStudioEventSnapshot, createPrReactions, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -357,10 +357,11 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
+  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, credentials: () => credentialProvider });
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
-    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, syncBoundHosts,
+    daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, syncBoundHosts,
     getCredentialProvider: () => credentialProvider,
     getSessionPersistence: () => sessionPersistence,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]),
@@ -368,10 +369,10 @@ export async function apply(ctx, config = {}) {
   });
 
   ownerEvents = new OwnerEventHub({
-    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage }),
+    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
-  const unhookEvents = wireOwnerEvents({ principal: store.principal, hosts, workspaces, coordinator, daemons, hub: ownerEvents, isDisposed: () => disposed });
+  const unhookEvents = wireOwnerEvents({ principal: store.principal, hosts, workspaces, coordinator, daemons, prReactions, hub: ownerEvents, isDisposed: () => disposed });
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };

@@ -183,6 +183,7 @@ function validateStudioSnapshotSchema(db,version) {
   if(version>=11) required.push('hosts');
   if(version>=12) required.push('workspaces');
   if(version>=13) required.push('environment_profiles','host_profiles');
+  if(version>=16) required.push('pr_bindings','pr_reaction_events');
   const missing=required.filter(name=>!present.has(name));
   if(missing.length>0) fail('backup-corrupt',`the snapshot is missing required Agent Studio tables: ${missing.join(', ')}`);
   let principal;

@@ -371,6 +371,38 @@ const ORCHESTRATOR_SPECS = Object.freeze([
     },
     method: 'session.switch_model',
   },
+  {
+    name: 'studio_pr_bind',
+    description: 'Bind a ready workspace/worktree to a GitHub PR or GitLab MR for bounded, sanitized CI & whitelisted-reviewer reactions (never auto-merges, I12/I13).',
+    parameters: {
+      required: ['environment_id'],
+      properties: {
+        environment_id: { type: 'string' }, pr_url: { type: 'string' }, pr_number: { type: 'integer', minimum: 1 },
+        provider: { type: 'string', enum: ['github', 'gitlab'] }, host: { type: 'string' }, repo: { type: 'string' },
+        branch: { type: 'string' }, policy: { type: 'object', additionalProperties: true },
+      },
+    },
+    method: 'pr.bind',
+  },
+  {
+    name: 'studio_pr_status',
+    description: 'List active PR/MR reaction bindings (optionally filtered by environment_id) with CI/review/budget state.',
+    parameters: { properties: { environment_id: { type: 'string' }, include_closed: { type: 'boolean' } } },
+    method: 'pr.list',
+  },
+  {
+    name: 'studio_pr_control',
+    description: 'Control a PR reaction binding: pause, resume, reset_budget, trigger_fix (human-approved dispatch), sync_now, or unbind.',
+    parameters: {
+      required: ['binding_id', 'command'],
+      properties: {
+        binding_id: { type: 'string' },
+        command: { type: 'string', enum: ['pause', 'resume', 'reset_budget', 'trigger_fix', 'sync_now', 'unbind'] },
+        max_auto_rounds: { type: 'integer', minimum: 0, maximum: 10 },
+      },
+    },
+    method: 'pr.control',
+  },
 ]);
 
 /** Build the array of dsh-tools compatible ToolDefinitions prefixed with `studio_`. */

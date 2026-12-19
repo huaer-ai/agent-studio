@@ -228,6 +228,7 @@ describe('owner_events: OwnerEventHub auth, streaming, replay, overflow resync &
       hosts: { total: 2, ready: 1, attention: 1 },
       workspaces: { total: 2, connected: 1, attention: 1 },
       runs: { total: 4, needs_attention: 2, pending_approvals: 1, running: 2, completed: 1, failed_or_interrupted: 1 },
+      prs: { total: 0, watching: 0, reacting: 0, awaiting_human: 0, ready_to_merge: 0, paused: 0 },
     });
     assert.equal(snap.pending_approvals.length, 1);
     assert.equal(snap.pending_approvals[0].workspace_name, 'app');

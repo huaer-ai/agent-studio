@@ -1,0 +1,71 @@
+// Owner RPC & Layer 2 orchestrator handlers for Phase B M4 PR / CI / Review Comment Reactions (`pr.*`).
+import { fields, requireThat, text } from '../store.mjs';
+
+const CONTROL_ALIASES = new Map([
+  ['pr.pause', 'pause'],
+  ['pr.resume', 'resume'],
+  ['pr.reset_budget', 'reset_budget'],
+  ['pr.trigger_fix', 'trigger_fix'],
+  ['pr.sync_now', 'sync_now'],
+  ['pr.unbind', 'unbind'],
+]);
+
+export async function dispatchPrRpc(method, input, signal, principal, { prReactions }) {
+  if (!method.startsWith('pr.')) return undefined;
+  requireThat(Boolean(prReactions), 'pr-reactions-unavailable', 'PR reaction service is not mounted');
+
+  if (method === 'pr.bind') {
+    fields(input, ['environment_id', 'workspace_id', 'provider', 'host', 'repo', 'pr_number', 'pr_url', 'branch', 'policy'], []);
+    const envId = text(input.environment_id ?? input.workspace_id, 'environment_id');
+    return prReactions.bind(principal, {
+      environment_id: envId,
+      ...(input.provider !== undefined ? { provider: text(input.provider, 'provider', 20) } : {}),
+      ...(input.host !== undefined ? { host: text(input.host, 'host', 256) } : {}),
+      ...(input.repo !== undefined ? { repo: text(input.repo, 'repo', 300) } : {}),
+      ...(input.pr_number !== undefined ? { pr_number: input.pr_number } : {}),
+      ...(input.pr_url !== undefined ? { pr_url: text(input.pr_url, 'pr_url', 512) } : {}),
+      ...(input.branch !== undefined ? { branch: text(input.branch, 'branch', 200) } : {}),
+      ...(input.policy !== undefined ? { policy: input.policy } : {}),
+    }, { signal });
+  }
+
+  if (method === 'pr.list') {
+    fields(input ?? {}, ['environment_id', 'workspace_id', 'include_closed']);
+    const envId = input?.environment_id ?? input?.workspace_id;
+    return prReactions.list(principal, {
+      ...(envId !== undefined ? { environment_id: text(envId, 'environment_id') } : {}),
+      include_closed: input?.include_closed === true,
+    });
+  }
+
+  if (method === 'pr.get') {
+    fields(input, ['binding_id'], ['binding_id']);
+    return prReactions.get(principal, text(input.binding_id, 'binding_id'));
+  }
+
+  if (method === 'pr.events') {
+    fields(input, ['binding_id', 'limit'], ['binding_id']);
+    return prReactions.listEvents(principal, text(input.binding_id, 'binding_id'), {
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    });
+  }
+
+  if (method === 'pr.control') {
+    fields(input, ['binding_id', 'command', 'max_auto_rounds'], ['binding_id', 'command']);
+    return prReactions.control(principal, text(input.binding_id, 'binding_id'), {
+      command: text(input.command, 'command', 40),
+      ...(input.max_auto_rounds !== undefined ? { max_auto_rounds: input.max_auto_rounds } : {}),
+    }, { signal });
+  }
+
+  if (CONTROL_ALIASES.has(method)) {
+    const command = CONTROL_ALIASES.get(method);
+    fields(input, ['binding_id', 'max_auto_rounds'], ['binding_id']);
+    return prReactions.control(principal, text(input.binding_id, 'binding_id'), {
+      command,
+      ...(input.max_auto_rounds !== undefined ? { max_auto_rounds: input.max_auto_rounds } : {}),
+    }, { signal });
+  }
+
+  return undefined;
+}
