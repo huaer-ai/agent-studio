@@ -19,7 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git ripgrep jq python3 python3-venv nodejs npm bash tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -m -u 10001 -s /bin/bash agent \
-    && mkdir -p /workspace /etc/agent-studio/managed /run/agent-studio /var/lib/agent-studio/state \
+    && mkdir -p /workspace /etc/agent-studio/managed /run/agent-studio /run/agent-studio-preview /var/lib/agent-studio/state \
     && chown -R agent:agent /workspace /var/lib/agent-studio/state
 
 COPY --from=daemon-builder /out/agent-studio-daemon /usr/local/bin/agent-studio-daemon
@@ -31,10 +31,11 @@ ENV HOME=/var/lib/agent-studio/state \
     USER=agent \
     LOGNAME=agent \
     AGENT_STUDIO_EGRESS_SOCK=/run/agent-studio/egress.sock \
+    AGENT_STUDIO_PREVIEW_SOCK=/run/agent-studio-preview/preview.sock \
     AGENT_STUDIO_MANAGED_DIR=/etc/agent-studio/managed \
     AGENT_STUDIO_STATE_DIR=/var/lib/agent-studio/state \
     HTTP_PROXY=http://127.0.0.1:18080 \
     HTTPS_PROXY=http://127.0.0.1:18080 \
     NO_PROXY=127.0.0.1,localhost
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agent-studio-daemon", "uds-bridge", "--listen", "127.0.0.1:18080", "--socket", "/run/agent-studio/egress.sock"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agent-studio-daemon", "uds-bridge", "--listen", "127.0.0.1:18080", "--socket", "/run/agent-studio/egress.sock", "--preview-socket", "/run/agent-studio-preview/preview.sock"]

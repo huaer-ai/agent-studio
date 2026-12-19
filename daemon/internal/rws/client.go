@@ -203,14 +203,16 @@ func computeAccept(key string) string {
 }
 
 // WriteText sends one masked RFC 6455 text frame (safe for concurrent callers).
-func (c *Conn) WriteText(payload []byte) error {
-	return c.writeFrame(0x1, payload)
-}
+func (c *Conn) WriteText(payload []byte) error { return c.writeFrame(0x1, payload) }
+
+// WriteBinary sends one masked RFC 6455 binary frame (used by dedicated /agent-studio/preview-ws).
+func (c *Conn) WriteBinary(payload []byte) error { return c.writeFrame(0x2, payload) }
+
+// ReadMessage reads the next complete RFC 6455 text or binary message, replying to Ping frames automatically.
+func (c *Conn) ReadMessage() ([]byte, error) { return c.ReadText() }
 
 // WritePing sends a masked RFC 6455 ping frame.
-func (c *Conn) WritePing(payload []byte) error {
-	return c.writeFrame(0x9, payload)
-}
+func (c *Conn) WritePing(payload []byte) error { return c.writeFrame(0x9, payload) }
 
 func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	if c.closed.Load() {

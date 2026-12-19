@@ -17,6 +17,7 @@ func isAsyncRPCMethod(method string) bool {
 	case "agent.switch_model", "agent.approve",
 		"sandbox.create", "sandbox.inspect", "sandbox.start", "sandbox.list", "sandbox.remove",
 		"worktree.create", "worktree.status", "worktree.remove", "worktree.list",
+		"preview.channel_open",
 		"daemon.info":
 		return true
 	default:

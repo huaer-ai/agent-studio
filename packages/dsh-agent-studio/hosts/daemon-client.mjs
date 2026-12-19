@@ -206,6 +206,9 @@ export class DaemonClient {
   worktreeStatus(env_id, opts) { return this.call('worktree.status', { env_id }, opts); }
   removeWorktree(env_id, force = false, opts) { return this.call('worktree.remove', { env_id, force }, opts); }
   listWorktrees(opts) { return this.call('worktree.list', {}, opts); }
+  previewChannelOpen(params = {}, opts) { return this.call('preview.channel_open', params, opts); }
+  previewStatus(opts) { return this.call('preview.status', {}, opts); }
+  previewCloseEnv(env_id, opts) { return this.call('preview.close_env', { env_id }, opts); }
 
   async #attachPaged(run_id, startSeq, rpcOpts) {
     let cursor = startSeq;
@@ -403,12 +406,14 @@ export class DaemonClient {
       if (msg.error) {
         const worktreeCode = typeof msg.error.data?.worktree_code === 'string' ? msg.error.data.worktree_code : null;
         const forgeCode = typeof msg.error.data?.forge_code === 'string' ? msg.error.data.forge_code : null;
-        const err = new StudioError(worktreeCode ?? forgeCode ?? 'daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
+        const previewCode = typeof msg.error.data?.preview_code === 'string' ? msg.error.data.preview_code : null;
+        const err = new StudioError(worktreeCode ?? forgeCode ?? previewCode ?? 'daemon-rpc-error', `${entry.method}: ${msg.error.message}`);
         err.rpcCode = msg.error.code;
         err.data = msg.error.data;
         if (typeof msg.error.data?.fs_code === 'string') err.fsCode = msg.error.data.fs_code;
         if (worktreeCode) err.worktreeCode = worktreeCode;
         if (forgeCode) err.forgeCode = forgeCode;
+        if (previewCode) err.previewCode = previewCode;
         entry.reject(err);
       } else {
         entry.resolve(msg.result);

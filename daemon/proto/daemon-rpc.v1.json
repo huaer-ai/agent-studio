@@ -341,6 +341,9 @@
     "exec.foreground": { "description": "Inspect a PTY's current foreground process group PID and command name." },
     "exec.attach": { "description": "Re-attach to a surviving PTY exec session after reconnect and replay buffered stdout/exit events after last_seq (I11)." },
     "exec.list": { "description": "List surviving active or recently exited PTY exec sessions." },
-    "exec.which": { "description": "Resolve an executable on the host PATH." }
+    "exec.which": { "description": "Resolve an executable on the host PATH." },
+    "preview.channel_open": { "description": "Dial the dedicated outbound /agent-studio/preview-ws binary WebSocket tunnel on demand (M5-D3, zero HoL blocking on daemon-ws)." },
+    "preview.status": { "description": "Inspect live preview channel connectivity, active stream count, and per-sandbox preview.sock bridge readiness." },
+    "preview.close_env": { "description": "Immediately close a sandbox/host environment preview listener and revoke all active preview streams (Fail-Closed)." }
   }
 }
