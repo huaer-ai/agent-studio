@@ -57,7 +57,11 @@ export async function apply(ctx, config = {}) {
   const anchorsRoot = join(root, 'anchors');
   privateDirectory(anchorsRoot);
   const shims = installShims(root);
-  for (const stale of ['ready.json', 'ready.json.tmp', 'login.url', 'login.url.tmp']) rmSync(join(root, stale), { force: true });
+  const STALE_READY_FILES = ['ready.json', 'ready.json.tmp', 'login.url', 'login.url.tmp'];
+  const clearReadinessFiles = () => {
+    for (const stale of STALE_READY_FILES) rmSync(join(root, stale), { force: true });
+  };
+  clearReadinessFiles();
 
   const store = new Store(root);
   const auditRetentionDays = config.auditRetentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS;
@@ -73,6 +77,8 @@ export async function apply(ctx, config = {}) {
   let daemons;
   let daemonHub;
   let bootstrap;
+  let profiles;
+  let disposed = false;
   const hosts = new HostProvider({
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
@@ -80,6 +86,7 @@ export async function apply(ctx, config = {}) {
       daemons?.disconnectHost(host_id);
       daemonHub?.revokeHostToken(host_id);
       bootstrap?.revokeForHost?.(hostName, principal);
+      profiles?.dropHost?.(host_id);
     },
     applyPatchHunks: applyHunks,
     // The isolated SSH package tree's error is not an instance of the central SDK's HarnessError.
@@ -87,7 +94,7 @@ export async function apply(ctx, config = {}) {
   });
   const router = new SessionRouter();
 
-  const profiles = new ProfileService({
+  profiles = new ProfileService({
     store,
     credentials: () => credentialProvider,
     onCatalogChange: protocols => {
@@ -252,7 +259,9 @@ export async function apply(ctx, config = {}) {
   });
 
   ctx.effect(() => async () => {
+    disposed = true;
     clearInterval(auditPruneTimer);
+    clearReadinessFiles();
     terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
     spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaceChanges?.dispose();
@@ -298,6 +307,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => installSidebarBridge({
     webServer: ctx.webServer,
     admit: isOwnerAdmitted,
+    principal: store.principal,
     session: sessionId => sidebarSession(store.principal, sessionId),
     editorGuard,
     uploads: transfers,
@@ -371,6 +381,7 @@ export async function apply(ctx, config = {}) {
   ctx.effect(() => daemonHub.mount(ctx.webServer), 'agent-studio: Reverse WebSocket daemon hub');
 
   void ctx.loader.await().then(() => {
+    if (disposed) return;
     const origin = ctx.webServer.getOrigin();
     const loginFile = join(root, 'login.url');
     const loginTemp = join(root, 'login.url.tmp');
@@ -381,5 +392,9 @@ export async function apply(ctx, config = {}) {
     writeFileSync(readyTemp, JSON.stringify({ pid: process.pid, origin, login_file: loginFile, root, shims }, null, 2), { mode: 0o600 });
     chmodSync(readyTemp, 0o600);
     renameSync(readyTemp, join(root, 'ready.json'));
-  }).catch(error => { ctx.logger.error('agent-studio readiness failed: %s', error); process.exitCode = 1; });
+  }).catch(error => {
+    if (disposed) return;
+    ctx.logger.error('agent-studio readiness failed: %s', error);
+    process.exitCode = 1;
+  });
 }

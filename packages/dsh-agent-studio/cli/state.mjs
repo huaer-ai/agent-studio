@@ -44,6 +44,7 @@ function counts(db) {
 function running(state) {
   try {
     const ready=JSON.parse(readFileSync(join(state,'ready.json'),'utf8'));
+    if(!Number.isInteger(ready?.pid) || ready.pid<=0) return false;
     process.kill(ready.pid,0);
     return ready.pid;
   } catch(error) {
@@ -413,7 +414,7 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   const stamp=clock().toISOString().replace(/[:.]/g,'-');
   let previous;
   const existing=[
-    ...['','-wal','-shm'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
+    ...['','-wal','-shm','-journal'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
     join(state,DAEMON_TOKENS),
   ].filter(path=>existsSync(path));
   if(existing.length>0) {

@@ -9,6 +9,7 @@ export const BASE_CONFIG = [
   '-c', 'credential.helper=', '-c', 'advice.detachedHead=false', '-c', 'color.ui=false',
   '-c', 'gpg.program=false', '-c', 'gpg.openpgp.program=false', '-c', 'gpg.x509.program=false',
   '-c', 'gpg.ssh.program=false', '-c', 'log.showSignature=false', '-c', 'submodule.recurse=false',
+  '-c', 'diff.external=',
 ];
 // The only filter commands accepted from a repository's own configuration: git-lfs as it installs itself.
 const LFS_FILTERS = new Set([

@@ -20,6 +20,9 @@ const FORBIDDEN_CENTRAL_TOOLS = new Set([
   'load_workspace_dependencies',
   'enter_worktree',
   'exit_worktree',
+  'document_render',
+  'document_convert',
+  'document_recalculate',
 ]);
 
 const CENTRAL_MCP_TOOLS = new Set([
@@ -66,17 +69,21 @@ export function guardCommandWorkdir(ctx, router, { anchorsRoot } = {}) {
       requireThat(live?.isolation === 'none', 'forbidden-in-workspace-session',
         `tool ${exec.name} is forbidden inside a managed sandbox or disconnected workspace session`);
     }
-    const workdir = exec.arguments?.workdir;
-    if ((exec.name !== 'bash' && exec.name !== 'pwsh') || typeof workdir !== 'string') return next();
+    const requestedDir = (exec.name === 'bash' || exec.name === 'pwsh')
+      ? exec.arguments?.workdir
+      : exec.name === 'terminal_open'
+        ? exec.arguments?.cwd
+        : undefined;
+    if (typeof requestedDir !== 'string') return next();
 
     const { agent, signal } = exec;
     const entry = router.serving(hit.anchor);
-    let path = workdir;
+    let path = requestedDir;
     if (!posix.isAbsolute(path)) {
       // Match the native shell, including recovery of a vanished session cwd.
       const cwd = await ctx.workingDirectory.ensure(agent, signal);
       requireThat(router.locate(cwd)?.anchor === hit.anchor, 'working-directory-outside-workspace');
-      path = `${cwd}/${workdir}`;
+      path = `${cwd}/${requestedDir}`;
     }
     // Check the requested location before any provider can default an invalid
     // Docker cwd to /workspace. Then compare actual, uncached provider targets

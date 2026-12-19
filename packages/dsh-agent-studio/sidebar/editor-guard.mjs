@@ -19,7 +19,7 @@ export function resolveSidebarSession({ctx, router, workspaces, sessionPersisten
         const normRoot = posix.normalize(effectiveAnchorsRoot.replace(/^\/+/, '/')).replace(/\/+$/, '') || '/';
         const normCwd = normalizeAnchorPath(cwd) ?? posix.normalize(String(cwd).replace(/^\/+/, '/'));
         const rel = posix.relative(normRoot, normCwd);
-        const firstSeg = rel && !rel.startsWith('..') ? rel.split('/')[0] : '';
+        const firstSeg = rel && rel !== '..' && !rel.startsWith('../') ? rel.split('/')[0] : '';
         const anchor = firstSeg ? posix.join(normRoot, firstSeg) : normCwd;
         return {sessionId, cwd, anchor, workspace: {anchor_path: anchor, host_id: null, state: 'removed', tombstone: true}};
       }

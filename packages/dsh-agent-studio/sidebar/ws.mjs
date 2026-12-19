@@ -26,24 +26,38 @@ export function frame(opcode,payload=Buffer.alloc(0)) {
  */
 export function acceptWebSocket(req,socket,head) {
   if(socket.destroyed===true || socket.writable===false) return undefined;
+  const destroyQuietly=()=>{try {socket.destroy?.();} catch(err) {void err;}};
   const key=req.headers['sec-websocket-key'];
   if(String(req.headers.upgrade ?? '').toLowerCase()!=='websocket' || typeof key!=='string' || key.length<16 || req.headers['sec-websocket-version']!=='13') {
-    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    if(!socket.destroyed && socket.writable!==false) {
+      try {socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');} catch(err) {void err;destroyQuietly();}
+    }
     return undefined;
   }
-  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`);
+  try {
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`);
+  } catch(err) {void err;destroyQuietly();return undefined;}
   const messages=[],closes=[];
   let buffer=Buffer.alloc(0),closed=false,fragments;
-  const finish=()=>{if(closed) return;closed=true;for(const callback of closes) callback();};
+  const finish=()=>{if(closed) return;closed=true;buffer=Buffer.alloc(0);fragments=undefined;for(const callback of closes) callback();};
+  const safeWrite=data=>{
+    if(closed || socket.destroyed===true || socket.writable===false) return;
+    try {socket.write(data);} catch(err) {void err;destroyQuietly();finish();}
+  };
+  const safeEnd=cb=>{
+    if(socket.destroyed===true || socket.writable===false) {destroyQuietly();return;}
+    try {if(cb) socket.end(cb); else socket.end();} catch(err) {void err;destroyQuietly();}
+  };
   const close=(code=1000,reason='')=>{
     if(closed) return;
     closed=true;
     buffer=Buffer.alloc(0);
     fragments=undefined;
     const text=Buffer.from(reason).subarray(0,100);
-    try {socket.write(frame(0x8,Buffer.concat([Buffer.from([code>>8,code&0xFF]),text])));} catch { /* already gone */ }
-    if(code!==1000) socket.end(()=>socket.destroy());
-    else socket.end();
+    if(socket.destroyed!==true && socket.writable!==false) {
+      try {socket.write(frame(0x8,Buffer.concat([Buffer.from([code>>8,code&0xFF]),text])));} catch(err) {void err;destroyQuietly();}
+    }
+    safeEnd(code!==1000?destroyQuietly:undefined);
     for(const callback of closes) callback();
   };
   const deliver=payload=>{for(const callback of messages) callback(payload.toString('utf8'));};
@@ -65,7 +79,7 @@ export function acceptWebSocket(req,socket,head) {
       if(opcode>=0x8) {
         if(!fin || length>125) return close(1002,'protocol error');
         if(opcode===0x8) return close(1000);
-        if(opcode===0x9) socket.write(frame(0xA,payload));
+        if(opcode===0x9) safeWrite(frame(0xA,payload));
         continue; // pong and anything else
       }
       if(opcode===0x1 || opcode===0x0) {
@@ -80,11 +94,11 @@ export function acceptWebSocket(req,socket,head) {
   };
   socket.on('data',chunk=>{if(closed) return;buffer=Buffer.concat([buffer,chunk]);consume();});
   socket.on('close',finish);
-  socket.once('end',()=>{try {socket.destroy?.();} catch(err) {void err;} finish();});
-  socket.on('error',()=>{try {socket.destroy?.();} catch(err) {void err;} finish();});
+  socket.once('end',()=>{destroyQuietly();finish();});
+  socket.on('error',()=>{destroyQuietly();finish();});
   if(head?.length) {buffer=Buffer.from(head);consume();}
   return {
-    send:text=>{if(!closed) socket.write(frame(0x1,Buffer.from(String(text),'utf8')));},
+    send:text=>safeWrite(frame(0x1,Buffer.from(String(text),'utf8'))),
     close,
     onMessage:callback=>{messages.push(callback);},
     onClose:callback=>{if(closed) callback(); else closes.push(callback);},
