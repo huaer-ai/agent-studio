@@ -57,4 +57,41 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     parameters: { required: ['preview_id'], properties: { preview_id: { type: 'string' } } },
     method: 'preview.close',
   },
+  {
+    name: 'studio_autopilot_list',
+    description: 'List configured Cron/Webhook/Manual Autopilot rules and their enabled/paused/circuit state (M6).',
+    parameters: { properties: {} },
+    method: 'autopilot.list',
+  },
+  {
+    name: 'studio_autopilot_trigger',
+    description: 'Manually trigger an Autopilot rule or release a held awaiting_human webhook run (M6).',
+    parameters: {
+      properties: {
+        rule_id: { type: 'string' },
+        ap_run_id: { type: 'string' },
+        context: { type: 'string' },
+      },
+    },
+    method: 'autopilot.trigger',
+  },
+  {
+    name: 'studio_verifier_run',
+    description: 'Run an independent physically read-only (:ro) Docker Verifier sandbox against a workspace and return a structured verdict (M6, I15).',
+    parameters: {
+      properties: {
+        workspace_id: { type: 'string' },
+        host_id: { type: 'string' },
+        workspace_root: { type: 'string' },
+        image: { type: 'string' },
+        backend: { type: 'string', enum: ['dsh', 'claude-code', 'codex', 'agy', 'opencode'] },
+        model: { type: 'string' },
+        prompt: { type: 'string' },
+        approval_timeout_sec: { type: 'integer', minimum: 30, maximum: 3600 },
+        approval_on_timeout: { type: 'string', enum: ['deny', 'interrupt'] },
+        retain_on_fail: { type: 'boolean' },
+      },
+    },
+    method: 'verifier.run',
+  },
 ]);

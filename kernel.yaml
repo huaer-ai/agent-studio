@@ -84,7 +84,7 @@ module:
   store:
     def: 持久化内核表结构（hosts、environments、profiles、tombstones、audit）、SQLite 迁移链与统一错误校验原语
     kind: kernel
-    paths: [packages/dsh-agent-studio/store.mjs]
+    paths: [packages/dsh-agent-studio/store.mjs, packages/dsh-agent-studio/store-migrations.mjs]
     depends_on: []
     source: human
 
@@ -140,6 +140,13 @@ module:
     depends_on: [store, router, providers, daemon]
     source: human
 
+  autopilot:
+    def: Phase B M6 轻量 Autopilot（Cron 定时与验签入站 Webhook 触发、并发与日预算、熔断）与物理只读（:ro）Verifier 沙箱及审批超时 Fail-Closed 引擎（I15、I16、F13）
+    kind: branch
+    paths: [packages/dsh-agent-studio/automation/]
+    depends_on: [store, router, profiles, providers, data_plane, forge, daemon]
+    source: human
+
   entry:
     def: 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具
     kind: branch
@@ -148,7 +155,7 @@ module:
       - packages/dsh-agent-studio/shims.mjs
       - packages/dsh-agent-studio/cli/
       - packages/dsh-agent-studio/client/
-    depends_on: [store, router, profiles, providers, data_plane, forge, preview, daemon]
+    depends_on: [store, router, profiles, providers, data_plane, forge, preview, autopilot, daemon]
     source: human
 
 # 术语（K1）：术语表里单独的一条，编号就是这个词。只为“不是任何元素、但必须说清”的词而设；对象、动作等元素自己的 term 字段已经进了术语表，不必重复。
@@ -208,6 +215,20 @@ value:
     base: enum
     values: [isolated_domain, csp_sandbox]
     anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewIsolationMode
+    source: human
+
+  AutopilotTriggerKind:
+    def: M6 Autopilot 触发来源类型（cron 定时、webhook 验签入站、manual 手动试跑或人工放行）
+    base: enum
+    values: [cron, webhook, manual]
+    anchor: packages/dsh-agent-studio/automation/constants.mjs::AutopilotTriggerKind
+    source: human
+
+  AutopilotTemplateKind:
+    def: M6 Autopilot 执行模板类型（single_sandbox 单沙箱、coder_verifier 编码加物理只读验证闭环、verifier_only 独立物理只读验证）
+    base: enum
+    values: [single_sandbox, coder_verifier, verifier_only]
+    anchor: packages/dsh-agent-studio/automation/constants.mjs::AutopilotTemplateKind
     source: human
 
 # 对象（K2、K6、K11）：系统里的东西（实体），有自己的标识。属性的类型只能是基础类型、值类型、对象或状态机；类型是对象的属性表示组合：被包含的对象随它一起存在。
@@ -409,6 +430,58 @@ object:
     anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewService
     source: human
 
+  AutopilotRule:
+    term: 自动化规则
+    def: 受单所有者治理的定时或验签入站 Webhook 无人值守触发规则，绑定目标主机/环境、执行模板、审批超时拒止策略、并发与日预算及熔断状态（M6）
+    not: 多租户公网匿名 Webhook；默认自动放行审批的无人值守脚本
+    module: store
+    key: id
+    props:
+      id: {type: string, def: 持久化主键 rule_id, immutable: true}
+      principal_id: {type: string, immutable: true}
+      name: {type: string, def: 同一所有者下未删除规则唯一名称}
+      trigger_kind: AutopilotTriggerKind
+      template_kind: AutopilotTemplateKind
+      approval_timeout_sec: {type: int, def: 无人值守审批超时秒数（30..3600，默认 300）}
+      approval_on_timeout: {type: string, def: 审批超时动作（仅允许 deny 或 interrupt，硬禁 auto_allow）}
+      daily_run_cap: {type: int, def: UTC 自然日触发次数上限（1..50）}
+      state: AutopilotRuleState
+      error_code: string?
+    persisted: true
+    lifecycle:
+      retain: 永久保留直至所有者软删除
+      delete: soft
+    owner: principal_id
+    readers: [owner, orchestrator, automation]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::autopilot_rules
+    source: human
+
+  AutopilotRun:
+    term: 自动化运行记录
+    def: 单次 Autopilot 触发生成的幂等执行记录（按 rule_id + trigger_key 防重放），追踪 Coder 与物理只读 Verifier 两阶段运行态与结构化结论（M6）
+    not: 通用聊天消息历史
+    module: store
+    key: id
+    props:
+      id: {type: string, def: 持久化主键 ap_run_id, immutable: true}
+      rule_id: {type: string, immutable: true}
+      principal_id: {type: string, immutable: true}
+      trigger_kind: {type: AutopilotTriggerKind, immutable: true}
+      trigger_key: {type: string, def: 幂等去重键（cron:<minute> 或 delivery:<id>）, immutable: true}
+      state: AutopilotRunState
+      coder_env_id: string?
+      verifier_env_id: string?
+      verdict: string?
+      error_code: string?
+    persisted: true
+    lifecycle:
+      retain: 保留 30 天后定期清理
+      delete: hard
+    owner: principal_id
+    readers: [owner, orchestrator, automation]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::autopilot_runs
+    source: human
+
 # 关系（K2）：两个各有标识的对象之间的引用（外键、引用字段）。对象属性里直接嵌套的对象（如 [OrderLine]）是组合，已经隐含一条关系，不必再写；要给组合补基数或删除策略时才写，via 指向那个属性。
 link:
   host_environments:
@@ -457,6 +530,14 @@ link:
     to: Environment
     card: "n:1"
     via: environment_id
+    source: human
+
+  rule_autopilot_runs:
+    def: 一条自动化规则按 (rule_id, trigger_key) 幂等产生零到多条有界保留的自动化运行记录
+    from: AutopilotRun
+    to: AutopilotRule
+    card: "n:1"
+    via: rule_id
     source: human
 
 # ═══════════ 动词：系统怎么变 ═══════════
@@ -626,6 +707,62 @@ machine:
     writes_in: [packages/dsh-agent-studio/preview/preview-service.mjs]
     scope: [packages/dsh-agent-studio/preview/]
     anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewState
+    source: human
+
+  AutopilotRuleState:
+    object: AutopilotRule
+    field: state
+    states:
+      enabled: 规则已启用，接受 Cron 调度与验签入站 Webhook 触发
+      paused: 规则已暂停（人工暂停、目标主机/环境被移除或连续 3 次基础架构故障触发熔断）
+      removed: 规则已软删除，释放名称唯一性且不再受理触发
+    initial: enabled
+    terminal: [removed]
+    transitions:
+      - {from: enabled, to: paused, by: manageAutopilotRule}
+      - {from: paused, to: enabled, by: manageAutopilotRule}
+      - {from: enabled, to: removed, by: manageAutopilotRule}
+      - {from: paused, to: removed, by: manageAutopilotRule}
+    writes_in: [packages/dsh-agent-studio/automation/autopilot-service.mjs]
+    scope: [packages/dsh-agent-studio/automation/]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::AutopilotRuleState
+    source: human
+
+  AutopilotRunState:
+    object: AutopilotRun
+    field: state
+    states:
+      queued: 已通过验签、去重与配额校验，等待启动执行
+      coding: 正在隔离沙箱中执行 Stage 1 Coder 受管 AgentRun（挂载审批超时看门狗）
+      verifying: 正在独立物理只读（:ro）Docker 沙箱中执行 Stage 2 Verifier 验证
+      awaiting_human: 外部 Webhook 发送者不在白名单、审批超时拒止或 Verifier 给出 fail/needs_human，等待人工复核
+      completed: 本轮执行与 Verifier 验证全部通过
+      failed: 因基础架构故障异常失败（计入连续失败熔断计数）
+      cancelled: 被所有者显式取消终止
+    initial: queued
+    terminal: [completed, failed, cancelled]
+    transitions:
+      - {from: queued, to: coding, by: triggerAutopilot}
+      - {from: queued, to: verifying, by: triggerAutopilot}
+      - {from: queued, to: awaiting_human, by: triggerAutopilot}
+      - {from: coding, to: verifying, by: triggerAutopilot}
+      - {from: coding, to: awaiting_human, by: triggerAutopilot}
+      - {from: coding, to: completed, by: triggerAutopilot}
+      - {from: coding, to: failed, by: triggerAutopilot}
+      - {from: verifying, to: coding, by: triggerAutopilot}
+      - {from: verifying, to: completed, by: triggerAutopilot}
+      - {from: verifying, to: awaiting_human, by: triggerAutopilot}
+      - {from: verifying, to: failed, by: triggerAutopilot}
+      - {from: awaiting_human, to: queued, by: triggerAutopilot}
+      - {from: queued, to: cancelled, by: manageAutopilotRule}
+      - {from: coding, to: cancelled, by: manageAutopilotRule}
+      - {from: verifying, to: cancelled, by: manageAutopilotRule}
+      - {from: awaiting_human, to: cancelled, by: manageAutopilotRule}
+    writes_in:
+      - packages/dsh-agent-studio/automation/autopilot-service.mjs
+      - packages/dsh-agent-studio/automation/autopilot-executor.mjs
+    scope: [packages/dsh-agent-studio/automation/]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::AutopilotRunState
     source: human
 
 # 动作（K4、K6、K7、K10）：系统里的核心操作：既可以是改变对象的写动作（默认 mutate：创建 creates、删除 deletes、状态迁移、改属性 writes），也可以是只读查询/决策（read）、路由/转发/代理（route）、或编排多个下级动作的主干动作（orchestrate，下级动作写 invokes）。写清谁能做（actors）、前提（requires）、一致性、调用的外部依赖。
@@ -1066,6 +1203,60 @@ action:
     anchor: packages/dsh-agent-studio/preview/preview-service.mjs::close
     source: human
 
+  manageAutopilotRule:
+    term: 管理自动化规则与取消运行
+    def: 创建、更新、暂停、恢复或软删除 AutopilotRule，校验 Cron 频次下限（>=5 分钟）、审批超时硬禁 auto_allow 及凭据引用格式，或取消进行中的 AutopilotRun
+    module: autopilot
+    on: [AutopilotRule, AutopilotRun]
+    params:
+      rule_id: string?
+      name: string?
+    creates: [AutopilotRule]
+    writes: [AutopilotRule.error_code]
+    requires: [I5]
+    actors: [owner, orchestrator, runtime]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: packages/dsh-agent-studio/automation/autopilot-service.mjs::createRule
+    source: human
+
+  triggerAutopilot:
+    term: 触发 Autopilot 执行（Cron / 验签 Webhook / 手动）
+    def: 经 Cron skip-misfire、验签 Webhook（先验签后解析、不可信 Nonce 封装、发送者白名单守卫）或人工放行触发，在单事务内原子校验去重键、并发上限与日预算后推进 Coder->物理只读 Verifier 编排与审批超时拒止
+    module: autopilot
+    on: [AutopilotRule, AutopilotRun]
+    params:
+      rule_id: string
+      trigger_key: string
+    creates: [AutopilotRun]
+    writes: [AutopilotRun.verdict, AutopilotRun.error_code]
+    requires: [I5]
+    actors: [owner, orchestrator, automation]
+    atomic: true
+    idempotent_by: trigger_key
+    concurrency: none
+    anchor: packages/dsh-agent-studio/automation/autopilot-service.mjs::handleWebhook
+    source: human
+
+  runReadOnlyVerifier:
+    term: 运行独立物理只读 Verifier 沙箱
+    def: 在目标执行主机拉起挂载 /workspace:ro 的临时 --network none Docker 沙箱（经 Go Daemon 与 DaemonClient 能力协商 Fail-Closed 校验），执行独立模型/后端审查并解析结构化结论，退出后自动销毁临时容器
+    kind: orchestrate
+    module: autopilot
+    on: [Environment, Host]
+    params:
+      workspace_id: string
+      backend: string?
+    invokes: [dispatchAgentRun, controlAgentRun]
+    requires: [I5]
+    actors: [owner, orchestrator, automation]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: packages/dsh-agent-studio/automation/verifier-runner.mjs::runReadOnlyVerifier
+    source: human
+
 # 规则（K5、K6）：invariant 永远为真；guard 是动作的前提；authz 是授权条件。每条都要写由什么强制。“处于某状态时某属性必须有值/为空”用 when + present/absent 写成结构，不写在 def 里。
 rule:
   I1:
@@ -1255,6 +1446,33 @@ rule:
     why: 在维持 --network none 与 I10 零凭据入容器底线的前提下，防止回环反弹访问网关凭据路由、防止主站 Cookie 泄漏与 cookie tossing，并隔离重负载流量保护控制面时延
     source: human
 
+  I15:
+    def: 机械只读 Verifier 与无人值守审批超时 Fail-Closed 守卫：Verifier 沙箱必须在 Linux 挂载层强制 /workspace:ro 与 agent-studio.read_only=true（且 DaemonClient 校验 daemon.info.sandbox_read_only_support 与创建回执，旧守护进程立拒）；跨环境验证源 verify_source_env_id 仅在 workspace_read_only=true 且严格匹配目标托管 worktree 非符号链接目录时放行；无人值守审批超时仅允许 deny 或 interrupt（Schema 硬禁 auto_allow），缺失或非法 Verifier 结论一律降级 needs_human
+    kind: invariant
+    on: [AutopilotRule.approval_on_timeout, AutopilotRun.verdict]
+    enforced_by:
+      - daemon/internal/sandbox/verifier_mount.go
+      - packages/dsh-agent-studio/hosts/daemon-client.mjs
+      - packages/dsh-agent-studio/automation/verifier-runner.mjs
+      - packages/dsh-agent-studio/automation/autopilot-helpers.mjs
+      - packages/dsh-agent-studio/automation/autopilot.test.mjs
+      - scripts/dev/m6-autopilot-verifier.test.mjs
+    why: 确保 Verifier 物理级不可篡改代码或测试凑绿，并杜绝无人值守任务无限挂起或静默自动批准危险命令
+    source: human
+
+  I16:
+    def: 验签入站 Webhook 防重放、不可信载荷隔离与 Autopilot 有界预算：Webhook 必须在解析 JSON 前完成基于 CredentialRef 的恒定时间加密验签（含时间戳偏斜校验），以 UNIQUE(rule_id, trigger_key) 幂等防重放，外部载荷经清洗脱敏封装于随机 Nonce 信封；GitHub/GitLab 未命中发送者白名单一律挂起 awaiting_human；Cron 强制 >=5 分钟间隔且重启 skip-misfire；严格执行单规则/全局并发上限、UTC 日预算、冷却间隔与连续 3 次基础故障熔断
+    kind: invariant
+    on: [AutopilotRule.daily_run_cap, AutopilotRun.trigger_key]
+    enforced_by:
+      - packages/dsh-agent-studio/automation/cron-parser.mjs
+      - packages/dsh-agent-studio/automation/webhook-guard.mjs
+      - packages/dsh-agent-studio/automation/autopilot-service.mjs
+      - packages/dsh-agent-studio/automation/autopilot.test.mjs
+      - scripts/dev/m6-autopilot-verifier.test.mjs
+    why: 防止未认证入站滥用、Webhook 重放风暴、Prompt Injection 与失控算力消耗
+    source: human
+
 # 角色（K6）：谁：人、系统内部的执行者、外部系统。
 role:
   owner:
@@ -1279,6 +1497,13 @@ role:
     anchor: packages/dsh-agent-studio/providers/workspace-provider.mjs::WorkspaceProvider
     source: human
     at: [packages/dsh-agent-studio/providers/workspace-provider.mjs:45]
+
+  automation:
+    term: 自动化触发器
+    def: 绑定于唯一部署所有者 principal_id 的受控系统角色，仅能通过 Cron 调度或经加密签名验证的 POST /agent-studio/webhooks/:rule_id 触发已启用的 AutopilotRule 并全量审计，绝不可访问通用 owner_rpc 或任意主机接口（M6）
+    kind: system
+    anchor: packages/dsh-agent-studio/automation/autopilot-service.mjs::AutopilotService
+    source: human
 
 # 失败（K8）：某个动作在某种原因下失败时，系统怎么做、对象停在哪个状态、用户看到什么。
 failure:
@@ -1417,6 +1642,17 @@ failure:
     error: packages/dsh-agent-studio/store.mjs::StudioError
     source: human
 
+  F13:
+    def: 入站 Webhook 验签或时间戳校验失败、触发超出并发/冷却/日预算配额、无人值守审批超时、或连续基础架构故障触发熔断
+    during: [triggerAutopilot, runReadOnlyVerifier]
+    cause: rejected
+    rule: I16
+    response: fail
+    leaves: AutopilotRunState.awaiting_human
+    user_sees: 401 unauthorized / 429 autopilot-quota-exceeded / autopilot-approval-timeout / autopilot-circuit-open / sandbox-read-only-unsupported（绝不静默降级为 :rw 或自动放行审批）
+    error: packages/dsh-agent-studio/store.mjs::StudioError
+    source: human
+
 # ═══════════ 承诺：对外承诺了什么（不可逆） ═══════════
 # 契约（K9）：别人依赖的形状：API、事件、文件格式、持久化 schema。
 contract:
@@ -1472,6 +1708,9 @@ contract:
       - bindPullRequest
       - reactToPullRequest
       - controlPullRequestBinding
+      - manageAutopilotRule
+      - triggerAutopilot
+      - runReadOnlyVerifier
     spec: packages/dsh-agent-studio/plugin.mjs
     compat: additive
     consumers: [Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP)]
@@ -1480,7 +1719,7 @@ contract:
   owner_events:
     def: 中央控制面只读 SSE 事件流契约（GET /agent-studio-events，与 sidebar_bridge 同属受控 HTTP 契约），执行 I5 owner 认证与同源 Origin/Fetch-Metadata 校验，提供版本化快照、有界缓冲按 Last-Event-ID 补播与溢出 resync_required 信号（M1）
     kind: http
-    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest, openPreview, closePreview]
+    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier]
     spec: packages/dsh-agent-studio/cli/owner-events.mjs
     compat: additive
     consumers: [Web 控制面板, 全局侧栏徽章与会话审批条]
@@ -1504,10 +1743,19 @@ contract:
     consumers: [dsh-better-sidebar]
     source: human
 
+  autopilot_webhook:
+    def: 受控签名入站 Webhook 契约（POST /agent-studio/webhooks/:rule_id），绑定 role.automation 执行先验签后解析、防重放与不可信载荷 Nonce 封装（M6、I16）
+    kind: http
+    exposes: [triggerAutopilot]
+    spec: packages/dsh-agent-studio/automation/webhook-guard.mjs
+    compat: additive
+    consumers: [GitHub Webhooks, GitLab Webhooks, 自有签名 CI 回调]
+    source: human
+
   sqlite_schema:
     def: 中央 Agent Studio SQLite 持久化契约（向前迁移、拒开高版本、单版本 Profile、持久化墓碑，并按 Q5=C 解耦旧 v0.4 表）
     kind: db
-    exposes: [Host, Profile, Environment, PrBinding]
+    exposes: [Host, Profile, Environment, PrBinding, AutopilotRule, AutopilotRun]
     spec: packages/dsh-agent-studio/store.mjs
     compat: versioned
     consumers: [中央 Studio 插件, CLI state 备份恢复]
@@ -1787,6 +2035,36 @@ example:
     starts_in: PreviewState.active
     ends_in: PreviewState.closed
     verifies: [I3, I5, I14]
+    source: human
+
+  E26:
+    given: 一条已启用的 Cron 规则与一条配置了签名 CredentialRef 与日预算上限的 Webhook 规则
+    when: triggerAutopilot
+    then: 重启积压的 Cron 刻度执行 skip-misfire 绝不补发风暴；非法签名 Webhook 返 401，合法 Webhook 经随机 Nonce 不可信信封封装并按 (rule_id, trigger_key) 幂等去重，超日预算返 429 autopilot-quota-exceeded
+    verifies: [I5, I16]
+    source: human
+
+  E27:
+    given: 真实编译的静态 Go Host Daemon 与已启用审批超时自动拒止的 Coder->Verifier 规则
+    when: triggerAutopilot
+    then: Go Host Daemon 在 daemon.info 声明 sandbox_read_only_support=true；物理只读 Verifier 强制挂载 /workspace:ro（跨环境 :rw 必被拒）；无人值守审批超时后以确定性 op_id 自动下发 deny 并将任务转入 awaiting_human
+    ends_in: AutopilotRunState.awaiting_human
+    verifies: [I5, I10, I11, I15]
+    source: human
+
+  E28:
+    given: 所有者通过 manageAutopilotRule 创建并维护 Cron/Webhook 自动化规则
+    when: manageAutopilotRule
+    then: 小于 5 分钟的高频 Cron 与 approval_on_timeout=allow 均在入库前被拒绝；合法规则落库为 enabled，目标环境移除时自动转 paused
+    ends_in: AutopilotRuleState.enabled
+    verifies: [I5, I15, I16]
+    source: human
+
+  E29:
+    given: 一个就绪的 Docker 沙箱工作区与在线 Go Host Daemon
+    when: runReadOnlyVerifier
+    then: 拉起挂载 /workspace:ro 的独立只读 Verifier 容器执行审查，解析结构化 <verifier_verdict>（缺失或畸形降级 needs_human），并在结束后自动回收临时容器
+    verifies: [I5, I10, I15]
     source: human
 
 # ═══════════ 治理：谁决定、还缺什么 ═══════════

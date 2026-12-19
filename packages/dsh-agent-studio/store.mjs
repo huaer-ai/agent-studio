@@ -2,9 +2,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { applyPhaseBMigrations } from './store-migrations.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 16;
+export const CURRENT_SCHEMA_VERSION = 17;
 
 export const HostState = Object.freeze({
   registering: 'registering',
@@ -392,6 +393,8 @@ export class Store {
       this.db.exec('PRAGMA user_version=16;');
       this.db.prepare('INSERT INTO schema_migrations VALUES(16,?)').run(now());
     });
+
+    applyPhaseBMigrations(this, version, now);
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;

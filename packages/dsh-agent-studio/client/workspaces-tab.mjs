@@ -2,6 +2,7 @@
 import { hostAvailability } from './hosts-tab.mjs';
 import { createWorktreeSettleDrawer } from './worktree-ui.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
+import { createVerifierDrawer } from './verifier-ui.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
@@ -36,10 +37,12 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const { useState, useEffect, useRef } = React;
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
+  const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const [settleOpen, setSettleOpen] = useState(false);
     const [previewOpen, setPreviewOpen] = useState(false);
+    const [verifierOpen, setVerifierOpen] = useState(false);
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
@@ -77,6 +80,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
             label: t.preview ?? 'Preview', small: true, pressed: previewOpen,
             onClick: () => setPreviewOpen(v => !v), testId: 'workspace-preview',
           }) : null,
+          connected && workspace.kind === 'sandbox' ? h(Button, {
+            label: t.verifyRo ?? 'Verify :ro', small: true, pressed: verifierOpen,
+            onClick: () => setVerifierOpen(v => !v), testId: 'workspace-verify-ro',
+          }) : null,
           workspace.worktree ? h(Button, {
             label: t.worktreeSettle ?? 'Settle', small: true, pressed: settleOpen,
             onClick: () => setSettleOpen(v => !v), testId: 'workspace-worktree-settle',
@@ -92,6 +99,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: menuItems }))),
       previewOpen && connected ? h(PreviewDrawer, { t, workspace, onClose: () => setPreviewOpen(false) }) : null,
+      verifierOpen && connected && workspace.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace, onClose: () => setVerifierOpen(false) }) : null,
       settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,
