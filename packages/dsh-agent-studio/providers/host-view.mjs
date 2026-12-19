@@ -114,18 +114,20 @@ export function finalizeRankCandidates(probed, load, headroomFn, excluded) {
 export function recordIdentityMismatchOnce(store, { host_id, principal_id, expected, found, transport, auditRepeated = true }) {
   const details = { expected: String(expected ?? '').slice(0, 12), found: String(found ?? '').slice(0, 12), ...(transport ? { transport } : {}) };
   return store.transaction(() => {
-    const current = store.db.prepare('SELECT generation, error_code FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
-    if (!current) return { nextGen: null, repeated: true };
+    const current = store.db.prepare('SELECT identity, generation, error_code FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+    if (!current || current.identity !== expected || (found && current.identity === found)) {
+      return { nextGen: null, repeated: true, stale: true };
+    }
     const repeated = current.error_code === HOST_IDENTITY_CHANGED;
     if (repeated) {
       if (auditRepeated) store.audit(principal_id, 'host.identity', host_id, 'mismatch', details);
-      return { nextGen: current.generation ?? 1, repeated: true };
+      return { nextGen: current.generation ?? 1, repeated: true, stale: false };
     }
     const nextGen = (current.generation ?? 1) + 1;
     store.db.prepare('UPDATE hosts SET generation=?,error_code=?,updated_at=? WHERE host_id=?')
       .run(nextGen, HOST_IDENTITY_CHANGED, now(), host_id);
     store.audit(principal_id, 'host.identity', host_id, 'mismatch', details);
-    return { nextGen, repeated: false };
+    return { nextGen, repeated: false, stale: false };
   });
 }
 
