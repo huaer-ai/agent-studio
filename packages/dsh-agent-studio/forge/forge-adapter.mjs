@@ -3,6 +3,7 @@
 import { ForgeProvider, StudioError, requireThat } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from '../profiles/host-guard.mjs';
 import { FORGE_SANITIZE_LIMITS } from './forge-sanitize.mjs';
+import { GitLabForgeAdapter } from './gitlab-adapter.mjs';
 
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'action_required', 'startup_failure', 'cancelled']);
 const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -275,8 +276,6 @@ export class GitHubForgeAdapter {
 
 export function getForgeAdapter(provider, requester) {
   if (provider === ForgeProvider.github) return new GitHubForgeAdapter(requester);
-  if (provider === ForgeProvider.gitlab) {
-    throw new StudioError('forge-provider-not-yet-implemented', 'Self-hosted GitLab REST v4 adapter lands in M4.2 (schema & Egress proxy are ready)');
-  }
+  if (provider === ForgeProvider.gitlab) return new GitLabForgeAdapter(requester);
   throw new StudioError('invalid-input', `unsupported forge provider: ${provider}`);
 }
