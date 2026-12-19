@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { StudioError, fields, requireThat } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './host-guard.mjs';
 import { GIT_HOST, canonicalHttpsHost, normalizeGitRepoPath, parseGitHubOrGitLabSourceURL } from './profile-helpers.mjs';
+import { normalizeForge } from './forge-schema.mjs';
 
 export const BACKENDS = Object.freeze(['dsh', 'claude', 'claude-code', 'codex', 'agy', 'opencode']);
 export const DOCUMENT_FORMAT = 'agent-studio-profiles/1';
@@ -407,7 +408,7 @@ function normalizeSandboxSpec(spec) {
 
 /** Validate and normalize a single-version profile's content. */
 export function normalizeContent(input) {
-  fields(input, ['backends', 'git', 'env', 'secrets', 'egress_rules', 'model_config', 'skills', 'mcp_servers', 'plugins', 'sandbox_spec'], []);
+  fields(input, ['backends', 'git', 'forge', 'env', 'secrets', 'egress_rules', 'model_config', 'skills', 'mcp_servers', 'plugins', 'sandbox_spec'], []);
   const backends = input.backends ?? {};
   requireThat(backends !== null && typeof backends === 'object' && !Array.isArray(backends), 'invalid-profile', 'backends must be an object');
   const resultBackends = {};
@@ -420,6 +421,7 @@ export function normalizeContent(input) {
   }
   const out = { backends: resultBackends };
   if (input.git !== undefined) out.git = normalizeGit(input.git);
+  if (input.forge !== undefined) out.forge = normalizeForge(input.forge, { credentialRef });
   if (input.env !== undefined) {
     out.env = normalizeEnvAndCreds('env', input.env, {}).env;
   }

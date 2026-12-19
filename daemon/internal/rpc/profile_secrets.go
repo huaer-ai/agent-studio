@@ -44,6 +44,13 @@ func extractWhitelistedBusinessSecrets(content proto.ProfileContent, resolved ma
 			}
 		}
 	}
+	if content.Forge != nil {
+		for _, spec := range content.Forge.Hosts {
+			if ref := strings.TrimSpace(spec.TokenRef); ref != "" {
+				externalOnly[ref] = struct{}{}
+			}
+		}
+	}
 	for _, pl := range content.Plugins {
 		if ref := strings.TrimSpace(pl.CredentialRef); ref != "" {
 			externalOnly[ref] = struct{}{}

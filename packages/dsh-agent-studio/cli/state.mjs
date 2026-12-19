@@ -17,10 +17,9 @@ import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {CURRENT_SCHEMA_VERSION,Store,migrateLegacyOpFingerprintsDb} from '../store.mjs';
 import {BACKENDS,canonical,digestOf,normalizeContent} from '../profiles/schema.mjs';
+import {validateStoredForgeShape} from '../profiles/forge-schema.mjs';
 
-export class StateError extends Error {
-  constructor(code,message) {super(message);this.code=code;}
-}
+export class StateError extends Error { constructor(code,message) {super(message);this.code=code;} }
 const fail=(code,message)=>{throw new StateError(code,message);};
 
 export const MANIFEST_FORMAT=1;
@@ -55,7 +54,7 @@ function running(state) {
 
 const MIN_STUDIO_SCHEMA_VERSION=10;
 const TOKEN_HASH_RE=/^[a-f0-9]{64}$/;
-const PROFILE_TOP_KEYS=new Set(['backends','git','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec']);
+const PROFILE_TOP_KEYS=new Set(['backends','git','forge','env','secrets','egress_rules','model_config','skills','mcp_servers','plugins','sandbox_spec']);
 const VALID_PROFILE_BACKENDS=new Set(BACKENDS);
 const PROFILE_MIGRATION_HINT='Update this profile via `profile.apply` or `profile.update` to migrate it to the current runtime schema before activating it on a host.';
 const isPlainObj=v=>v!==null && typeof v==='object' && !Array.isArray(v);
@@ -108,6 +107,7 @@ function validateStoredProfileShape(parsed,descriptor) {
   }
   if(parsed.plugins!==undefined && (!Array.isArray(parsed.plugins) || parsed.plugins.some(p=>!isPlainObj(p)))) fail('backup-corrupt',`${descriptor} plugins must be an array of objects`);
   if(parsed.sandbox_spec!==undefined && !isPlainObj(parsed.sandbox_spec)) fail('backup-corrupt',`${descriptor} sandbox_spec must be an object`);
+  validateStoredForgeShape(parsed,descriptor,fail);
 }
 
 function validateProfileRowContent(raw,digest,descriptor,profileId) {

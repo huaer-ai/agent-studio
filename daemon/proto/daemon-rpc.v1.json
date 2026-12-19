@@ -193,6 +193,23 @@
       "params": {},
       "result": { "required": ["worktrees_root", "records", "orphans"] }
     },
+    "forge.request": {
+      "description": "Host-side read-only code-forge REST API request routed through Egress Gateway policy and memory-only CredentialRef injection (M4-D1, I10). Never exposed on container egress.sock.",
+      "params": {
+        "required": ["provider", "host", "path"],
+        "properties": {
+          "provider": { "enum": ["github", "gitlab"] },
+          "host": { "type": "string" },
+          "method": { "enum": ["GET", "HEAD"] },
+          "path": { "type": "string" },
+          "query": { "type": "string" },
+          "if_none_match": { "type": "string" },
+          "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 30 },
+          "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 524288 }
+        }
+      },
+      "result": { "required": ["status", "body"] }
+    },
     "agent.start": {
       "description": "Start a persistent managed AgentRun (5 backends) inside a host workspace or sandbox container; survives central disconnect (I11).",
       "params": {
