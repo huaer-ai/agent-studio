@@ -11,8 +11,8 @@ const POLL_MS=3000;
 const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
-const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
-const TONE={ready:`ok`,connected:`ok`,completed:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`};
+const TABS=[`workspaces`,`hosts`,`profiles`,`runs`,`autopilot`,`notify`];
+const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
 let activeUiWorkspace=null,activeLayout=null,activeEventRuntime=null;
@@ -105,6 +105,8 @@ function loadModules() {
         WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
         RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
         ProfilesTab:profilesMod.createProfilesTab(deps),
+        AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),
+        NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
       };
     }).catch(err=>{
       // #62: Clear cached rejected promise so transient import failures can retry without full reload.
@@ -321,7 +323,7 @@ function Panel({useWorkspaces}={}) {
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const pendingApprovalsCount=(data.runs??[]).filter(item=>item.state===`running`&&Boolean(item.pending_approval_id)).length;
-  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length};
+  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.rules_enabled};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
 
@@ -340,7 +342,7 @@ function Panel({useWorkspaces}={}) {
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
       h(`div`,{className:`as-tabs`,role:`tablist`,'aria-label':t.title,onKeyDown:onTabKeyDown},
         ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,id:`${tabId}-tab-${name}`,'aria-controls':`${tabId}-panel-${name}`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
-          t[name],h(`span`,{className:`as-count`},String(counts[name]))))),
+          t[name],counts[name]===undefined?null:h(`span`,{className:`as-count`},String(counts[name]))))),
       ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
         hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
         tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
@@ -349,6 +351,8 @@ function Panel({useWorkspaces}={}) {
           ...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,
           openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify,
         })
+        :tab===`autopilot`?h(mods.AutopilotTab,{...common})
+        :tab===`notify`?h(mods.NotifyTab,{...common})
         :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
 }
 

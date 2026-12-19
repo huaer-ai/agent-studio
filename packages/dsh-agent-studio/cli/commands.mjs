@@ -14,6 +14,7 @@ import {isLoopbackHost} from '../hosts/bootstrap-script.mjs';
 import {UsageError,commandKey,parseArgs} from './args.mjs';
 import {ClientError} from './client.mjs';
 import {StateError,backupState,restoreState,verifyBackup} from './state.mjs';
+import {PHASE_B_COMMANDS} from './phase-b-commands.mjs';
 
 export const CHUNK=512*1024;
 const need=(args,count,usage)=>{if(args.positional.length<count) throw new UsageError(`usage: agent-studio ${usage}`);};
@@ -237,6 +238,8 @@ export const COMMANDS={
       if(!o.backend || !o.model) throw new UsageError('--backend and --model are required');
       return io.call('session.switch_model',present({session_id:args.positional[0],backend:o.backend,model:o.model,reasoning_effort:o.effort,expected_run_id:o['expected-run-id']}));
     }},
+
+  ...PHASE_B_COMMANDS,
 
   // Any method of the RPC, for what has no command of its own.
   'rpc':{usage:'rpc METHOD [JSON|-]',
