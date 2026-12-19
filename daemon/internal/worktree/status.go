@@ -74,7 +74,7 @@ func (m *Manager) statusSandboxInContainer(ctx context.Context, rec proto.Worktr
 		args := append(gitguard.HardenedBaseArgs(), subArgs...)
 		return m.sandbox.ExecInContainer(ctx, containerID, containerGitEnv, append([]string{"git"}, args...)...)
 	}
-	return m.collectGitStatus(res, rec, runInBox)
+	return m.collectGitStatus(ctx, res, rec, runInBox, true)
 }
 
 func (m *Manager) statusSandboxStopped(ctx context.Context, rec proto.WorktreeRecord) (proto.WorktreeStatusResult, error) {
@@ -96,7 +96,7 @@ func (m *Manager) statusSandboxStopped(ctx context.Context, rec proto.WorktreeRe
 	runLocked := func(subArgs ...string) (string, string, error) {
 		return gitguard.RunGit(ctx, "", false, lockedEnv, subArgs...)
 	}
-	return m.collectGitStatus(res, rec, runLocked)
+	return m.collectGitStatus(ctx, res, rec, runLocked, false)
 }
 
 func (m *Manager) statusHostWorktree(ctx context.Context, rec proto.WorktreeRecord) (proto.WorktreeStatusResult, error) {
@@ -123,14 +123,28 @@ func (m *Manager) statusHostWorktree(ctx context.Context, rec proto.WorktreeReco
 	runLocked := func(subArgs ...string) (string, string, error) {
 		return gitguard.RunGit(ctx, "", false, lockedEnv, subArgs...)
 	}
-	return m.collectGitStatus(res, rec, runLocked)
+	return m.collectGitStatus(ctx, res, rec, runLocked, false)
 }
 
 type gitExecFn func(subArgs ...string) (stdout, stderr string, err error)
 
-func (m *Manager) collectGitStatus(res proto.WorktreeStatusResult, rec proto.WorktreeRecord, run gitExecFn) (proto.WorktreeStatusResult, error) {
+func isDockerExecTransportError(ctx context.Context, stderr string) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "cannot connect to the docker daemon") ||
+		strings.Contains(lower, "no such container") ||
+		strings.Contains(lower, "is not running") ||
+		strings.Contains(lower, "permission denied while trying to connect")
+}
+
+func (m *Manager) collectGitStatus(ctx context.Context, res proto.WorktreeStatusResult, rec proto.WorktreeRecord, run gitExecFn, inContainer bool) (proto.WorktreeStatusResult, error) {
 	stOut, stErr, err := run("status", "--porcelain=v2", "--branch", "-z")
 	if err != nil {
+		if inContainer && isDockerExecTransportError(ctx, stErr) {
+			return proto.WorktreeStatusResult{}, fmt.Errorf("container git status transport error: %s (%w)", strings.TrimSpace(stErr), err)
+		}
 		res.Dirty = true
 		res.Tampered = true
 		msg := strings.TrimSpace(stErr)

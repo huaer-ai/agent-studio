@@ -344,7 +344,7 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{json .Mounts}}|{{index .Config.Labels "agent-studio.env_id"}}`
+	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{json .Mounts}}`
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", format, "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
@@ -362,10 +362,14 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		return proto.SandboxInspectResult{}, errors.New("container-not-managed: expected agent-studio.managed=true")
 	}
 	containerEnvID := ""
-	if len(parts) == 5 {
-		containerEnvID = strings.TrimSpace(parts[4])
+	mountsJSON := parts[3]
+	if len(parts) == 5 && !strings.HasPrefix(strings.TrimSpace(parts[3]), "[") {
+		containerEnvID = strings.TrimSpace(parts[3])
+		mountsJSON = parts[4]
+	} else if len(parts) == 5 {
+		mountsJSON = parts[3] + "|" + parts[4]
 	}
-	if err := m.validateWorkspaceMount(parts[3], params, containerEnvID); err != nil {
+	if err := m.validateWorkspaceMount(mountsJSON, params, containerEnvID); err != nil {
 		return proto.SandboxInspectResult{}, err
 	}
 	return proto.SandboxInspectResult{

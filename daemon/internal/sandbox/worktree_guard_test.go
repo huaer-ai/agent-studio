@@ -136,7 +136,7 @@ func TestHasRunningContainerForEnvAndExecInContainer(t *testing.T) {
 		t.Fatalf("ExecInContainer failed: out=%q err=%v", out, err)
 	}
 	joined := strings.Join(runner.lastArgs, " ")
-	if !strings.Contains(joined, "exec -w /workspace -e GIT_TERMINAL_PROMPT=0 -- abc123def456 git status") {
+	if !strings.Contains(joined, "exec -w /workspace -e GIT_TERMINAL_PROMPT=0 abc123def456 git status") {
 		t.Fatalf("unexpected docker exec args: %s", joined)
 	}
 }

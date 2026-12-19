@@ -114,49 +114,60 @@ export async function worktreeSettlePush(gitService, {
   if (hasUpstream !== true) {
     throw new StudioError('worktree-no-upstream', 'This worktree was created from a local repository without a remote upstream; configure a remote or export patches manually.');
   }
-  requireThat(typeof branch === 'string' && BRANCH.test(branch) && !branch.startsWith('-') && !branch.includes('..') && !branch.includes('@{'), 'invalid-git-ref', 'invalid branch name');
+  requireThat(typeof branch === 'string' && branch !== 'HEAD' && BRANCH.test(branch) && !branch.startsWith('-') && !branch.includes('..') && !branch.includes('@{'), 'invalid-git-ref', 'invalid branch name');
   requireThat(typeof remote === 'string' && REMOTE_NAME.test(remote), 'invalid-git-ref', 'invalid remote name');
 
-  await gitService.guard(signal, { fresh: true, network: true });
+  const execPush = async () => {
+    signal?.throwIfAborted();
+    await gitService.guard(signal, { fresh: true, network: true });
+    signal?.throwIfAborted();
 
-  const useGateway = gitService.sandbox === true || Array.isArray(gatewayHosts);
-  const scheme = gitService.credentialScheme ?? 'https';
-  let auth;
-  if (useGateway) {
-    const hosts = Array.isArray(gatewayHosts)
-      ? gatewayHosts.map(h => (typeof h === 'string' ? h : h?.host)).filter(Boolean)
-      : (Array.isArray(credentials) ? credentials.map(c => c?.host).filter(Boolean) : []);
-    auth = gatewayGitConfig(hosts, { scheme });
-  } else {
-    auth = credentialConfig(credentials, scheme);
-  }
+    const useGateway = gitService.sandbox === true || Array.isArray(gatewayHosts);
+    const scheme = gitService.credentialScheme ?? 'https';
+    let auth;
+    if (useGateway) {
+      const hosts = Array.isArray(gatewayHosts)
+        ? gatewayHosts.map(h => (typeof h === 'string' ? h : h?.host)).filter(Boolean)
+        : (Array.isArray(credentials) ? credentials.map(c => c?.host).filter(Boolean) : []);
+      auth = gatewayGitConfig(hosts, { scheme });
+    } else {
+      auth = credentialConfig(credentials, scheme);
+    }
 
-  const allowProtocol = gitService.protocols ?? (useGateway ? 'http:https' : NETWORK_ENV.GIT_ALLOW_PROTOCOL);
-  const refspec = `refs/heads/${branch}:refs/heads/${branch}`;
-  const pushArgs = [
-    ...auth.config,
-    'push',
-    ...(setUpstream ? ['--set-upstream'] : []),
-    '--no-recurse-submodules',
-    '--',
-    remote,
-    refspec,
-  ];
-  const result = await gitService.run([gitService.git, ...BASE_CONFIG, ...pushArgs], {
-    cwd: gitService.root,
-    env: { ...BASE_ENV, ...NETWORK_ENV, GIT_ALLOW_PROTOCOL: allowProtocol, ...auth.env },
-    maxBytes: LIMITS.output,
-    timeoutMs: NETWORK_TIMEOUT_MS,
-    signal,
-  });
-  const output = redact(String(result.stderr || result.stdout || '').trim().slice(-2000), auth.secrets);
-  if (result.exitCode !== 0) {
-    throw Object.assign(new StudioError('git-failed', output || `git push exited ${result.exitCode}`), {
-      exitCode: result.exitCode,
-      stderr: redact(String(result.stderr ?? ''), auth.secrets),
+    const allowProtocol = gitService.protocols ?? (useGateway ? 'http:https' : NETWORK_ENV.GIT_ALLOW_PROTOCOL);
+    const refspec = `refs/heads/${branch}:refs/heads/${branch}`;
+    const pushArgs = [
+      ...auth.config,
+      'push',
+      ...(setUpstream ? ['--set-upstream'] : []),
+      '--no-recurse-submodules',
+      '--',
+      remote,
+      refspec,
+    ];
+    const result = await gitService.run([gitService.git, ...BASE_CONFIG, ...pushArgs], {
+      cwd: gitService.root,
+      env: { ...BASE_ENV, ...NETWORK_ENV, GIT_ALLOW_PROTOCOL: allowProtocol, ...auth.env },
+      maxBytes: LIMITS.output,
+      timeoutMs: NETWORK_TIMEOUT_MS,
+      signal,
     });
+    const output = redact(String(result.stderr || result.stdout || '').trim().slice(-2000), auth.secrets);
+    if (result.exitCode !== 0) {
+      throw Object.assign(new StudioError('git-failed', output || `git push exited ${result.exitCode}`), {
+        exitCode: result.exitCode,
+        stderr: redact(String(result.stderr ?? ''), auth.secrets),
+      });
+    }
+    return { pushed: true, remote, branch, output };
+  };
+
+  if (gitService.queue && typeof gitService.queue.then === 'function') {
+    const queued = gitService.queue.then(execPush);
+    gitService.queue = queued.then(() => undefined, () => undefined);
+    return queued;
   }
-  return { pushed: true, remote, branch, output };
+  return execPush();
 }
 
 /**

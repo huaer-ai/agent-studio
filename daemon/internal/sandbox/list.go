@@ -153,7 +153,7 @@ func (m *Manager) ExecInContainer(ctx context.Context, containerID string, env [
 	for _, kv := range env {
 		args = append(args, "-e", kv)
 	}
-	args = append(args, "--", id)
+	args = append(args, id)
 	args = append(args, argv...)
 	return m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", args...)...)
 }

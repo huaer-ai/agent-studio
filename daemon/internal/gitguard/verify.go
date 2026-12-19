@@ -78,6 +78,12 @@ func VerifyCopyGitDir(worktreesRoot, copyDir string) ([]string, error) {
 		filepath.Join(gitDir, "objects"),
 		filepath.Join(gitDir, "objects", "info"),
 		filepath.Join(gitDir, "refs"),
+		filepath.Join(gitDir, "refs", "heads"),
+		filepath.Join(gitDir, "refs", "tags"),
+		filepath.Join(gitDir, "info"),
+		filepath.Join(gitDir, "logs"),
+		filepath.Join(gitDir, "packed-refs"),
+		filepath.Join(gitDir, "index"),
 		filepath.Join(gitDir, "config"),
 		filepath.Join(gitDir, "HEAD"),
 	} {

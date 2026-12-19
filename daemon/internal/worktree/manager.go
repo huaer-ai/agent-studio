@@ -112,6 +112,11 @@ func (m *Manager) ManagedPathFor(envID string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
+	if realState, serr := filepath.EvalSymlinks(m.stateRoot); serr == nil && pathOverlaps(realRoot, realState) {
+		return "", false
+	} else if pathOverlaps(realRoot, m.stateRoot) {
+		return "", false
+	}
 	expected := filepath.Join(realRoot, envID)
 	fi, err := os.Lstat(expected)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
@@ -199,6 +204,13 @@ func (m *Manager) ensureWorktreesRoot() (string, error) {
 	realRoot, err := filepath.EvalSymlinks(m.worktreesRoot)
 	if err != nil {
 		return "", err
+	}
+	realState := m.stateRoot
+	if resolved, serr := filepath.EvalSymlinks(m.stateRoot); serr == nil {
+		realState = resolved
+	}
+	if pathOverlaps(realRoot, realState) {
+		return "", fmt.Errorf("%w: worktrees root %s cannot overlap daemon state dir %s", ErrInvalidWorktreeParam, realRoot, realState)
 	}
 	return realRoot, nil
 }
