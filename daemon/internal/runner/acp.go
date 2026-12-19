@@ -190,7 +190,7 @@ func (r *ManagedProcess) handshakeACP(managedDir, workdir, requestedSessionID, r
 		r.mu.Unlock()
 		return errors.New("run-canceled-during-startup")
 	}
-	if effTimedOut || effAck.processExited || r.processExited || r.stdinClosed {
+	if effTimedOut || effAck.processExited || (r.processExited && r.processExitCode != 0) || r.stdinClosed {
 		errMsg := effAck.errMsg
 		if errMsg == "" {
 			if effTimedOut {

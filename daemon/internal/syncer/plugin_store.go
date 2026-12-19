@@ -132,6 +132,7 @@ func (s *Syncer) placeGenerationInStore(srcGenDir, assetName string, meta plugin
 		_ = os.RemoveAll(genDir)
 		return stagedPluginPublish{}, err
 	}
+	chownTreeGroup(genDir, managedGroupID)
 	return stagedPluginPublish{
 		assetName: assetName,
 		genID:     genID,
@@ -215,6 +216,7 @@ func readVerifiedPublishedGen(managedDir, assetName, sourceKind, cloneURL, ref s
 	if err := normalizePluginTreePermissions(filepath.Join(genDir, "tree"), dirMode); err != nil {
 		return "", pluginCacheMeta{}, false
 	}
+	chownTreeGroup(genDir, managedGroupID)
 	return genID, meta, true
 }
 

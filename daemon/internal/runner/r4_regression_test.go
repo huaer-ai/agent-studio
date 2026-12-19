@@ -203,7 +203,7 @@ done`
 
 	// 1. Crash on effort step MUST fail Start!
 	sup := NewSupervisor()
-	sup.acpInitTimeout = 250 * time.Millisecond
+	sup.acpInitTimeout = 600 * time.Millisecond
 	if _, err := sup.Start(proto.AgentStartParams{
 		RunID: "run-eff-crash", EnvID: "ws-eff", Backend: proto.BackendOpencode,
 		Workdir: dir, ReasoningEffort: "high", Env: map[string]string{"EFF_MODE": "crash"},

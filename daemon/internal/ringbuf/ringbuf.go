@@ -10,7 +10,73 @@ import (
 )
 
 // DefaultAttachMaxBytes caps a single agent.attach JSON payload well below the 16 MiB transport frame limit (#67).
-const DefaultAttachMaxBytes = 4 * 1024 * 1024
+const (
+	DefaultAttachMaxBytes = 4 * 1024 * 1024
+	defaultMaxRingBytes   = 32 * 1024 * 1024
+	maxEstimateDepth      = 16
+	eventOverheadBytes    = 128
+)
+
+type ringItem struct {
+	ev    proto.AgentEvent
+	bytes int
+}
+
+func estimateEventBytes(ev proto.AgentEvent) int {
+	n := eventOverheadBytes + len(ev.RunID) + len(ev.Timestamp) + len(ev.Kind)
+	if len(ev.Data) > 0 {
+		n += estimateAnyBytes(ev.Data, 0)
+	}
+	return n
+}
+
+func estimateAnyBytes(v any, depth int) int {
+	if v == nil || depth >= maxEstimateDepth {
+		return 16
+	}
+	switch x := v.(type) {
+	case string:
+		return 16 + len(x)
+	case []byte:
+		return 24 + len(x)
+	case json.RawMessage:
+		return 24 + len(x)
+	case json.Number:
+		return 16 + len(x)
+	case map[string]any:
+		n := 48
+		for k, val := range x {
+			n += 16 + len(k) + estimateAnyBytes(val, depth+1)
+		}
+		return n
+	case map[string]string:
+		n := 48
+		for k, val := range x {
+			n += 32 + len(k) + len(val)
+		}
+		return n
+	case []any:
+		n := 24
+		for _, elem := range x {
+			n += estimateAnyBytes(elem, depth+1)
+		}
+		return n
+	case []string:
+		n := 24
+		for _, s := range x {
+			n += 16 + len(s)
+		}
+		return n
+	case []map[string]any:
+		n := 24
+		for _, elem := range x {
+			n += estimateAnyBytes(elem, depth+1)
+		}
+		return n
+	default:
+		return 16
+	}
+}
 
 type subscriber struct {
 	mu     sync.Mutex // serializes callback invocation per subscriber
@@ -38,32 +104,47 @@ func (s *subscriber) drain() {
 			return
 		}
 		ev := s.queue[0]
+		s.queue[0] = proto.AgentEvent{}
 		s.queue = s.queue[1:]
+		if len(s.queue) == 0 {
+			s.queue = nil
+		}
 		s.qmu.Unlock()
 		s.fn(ev)
 	}
 }
 
-// Buffer stores up to capacity recent events with strictly monotonic seq numbers starting at 1.
+// Buffer stores up to capacity recent events (and maxBytes estimated RAM) with strictly monotonic seq numbers starting at 1.
 type Buffer struct {
-	mu       sync.RWMutex
-	runID    string
-	capacity int
-	items    []proto.AgentEvent
-	nextSeq  uint64
-	subs     map[uint64]*subscriber
-	nextSub  uint64
+	mu         sync.RWMutex
+	runID      string
+	capacity   int
+	maxBytes   int
+	totalBytes int
+	items      []ringItem
+	nextSeq    uint64
+	subs       map[uint64]*subscriber
+	nextSub    uint64
 }
 
-// New creates a ring buffer for one AgentRun.
+// New creates a ring buffer for one AgentRun bounded by both event count and defaultMaxRingBytes.
 func New(runID string, capacity int) *Buffer {
+	return NewWithMaxBytes(runID, capacity, defaultMaxRingBytes)
+}
+
+// NewWithMaxBytes creates a ring buffer bounded by both event count and an explicit byte budget.
+func NewWithMaxBytes(runID string, capacity, maxBytes int) *Buffer {
 	if capacity <= 0 {
 		capacity = 1024
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxRingBytes
 	}
 	return &Buffer{
 		runID:    runID,
 		capacity: capacity,
-		items:    make([]proto.AgentEvent, 0, min(capacity, 64)),
+		maxBytes: maxBytes,
+		items:    make([]ringItem, 0, min(capacity, 64)),
 		nextSeq:  1,
 		subs:     make(map[uint64]*subscriber),
 	}
@@ -81,11 +162,28 @@ func (b *Buffer) AppendOnly(kind string, data map[string]any) (proto.AgentEvent,
 		Data:      data,
 	}
 	b.nextSeq++
+	sz := estimateEventBytes(ev)
+	entry := ringItem{ev: ev, bytes: sz}
 	if len(b.items) >= b.capacity {
+		b.totalBytes -= b.items[0].bytes
 		copy(b.items, b.items[1:])
-		b.items[len(b.items)-1] = ev
+		b.items[len(b.items)-1] = entry
 	} else {
-		b.items = append(b.items, ev)
+		b.items = append(b.items, entry)
+	}
+	b.totalBytes += sz
+	if b.maxBytes > 0 && b.totalBytes > b.maxBytes && len(b.items) > 1 {
+		drop := 0
+		for len(b.items)-drop > 1 && b.totalBytes > b.maxBytes {
+			b.totalBytes -= b.items[drop].bytes
+			drop++
+		}
+		if drop > 0 {
+			remain := len(b.items) - drop
+			copy(b.items, b.items[drop:])
+			clear(b.items[remain:])
+			b.items = b.items[:remain]
+		}
 	}
 	subs := make([]*subscriber, 0, len(b.subs))
 	for _, sub := range b.subs {
@@ -125,14 +223,14 @@ func (b *Buffer) Replay(lastSeq uint64) (events []proto.AgentEvent, currentLast 
 	if len(b.items) == 0 {
 		return []proto.AgentEvent{}, currentLast, false
 	}
-	oldest := b.items[0].Seq
+	oldest := b.items[0].ev.Seq
 	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
 	out := make([]proto.AgentEvent, 0, len(b.items))
-	for _, ev := range b.items {
-		if ev.Seq > lastSeq {
-			out = append(out, ev)
+	for _, item := range b.items {
+		if item.ev.Seq > lastSeq {
+			out = append(out, item.ev)
 		}
 	}
 	return out, currentLast, truncated
@@ -153,13 +251,14 @@ func (b *Buffer) ReplayBounded(lastSeq uint64, maxBytes int) (events []proto.Age
 	if len(b.items) == 0 {
 		return []proto.AgentEvent{}, currentLast, false, false, currentLast
 	}
-	oldest := b.items[0].Seq
+	oldest := b.items[0].ev.Seq
 	if oldest > 1 && lastSeq < oldest-1 {
 		truncated = true
 	}
 	out := make([]proto.AgentEvent, 0, min(len(b.items), 64))
 	used := 2 // JSON array brackets
-	for i, ev := range b.items {
+	for i, item := range b.items {
+		ev := item.ev
 		if ev.Seq <= lastSeq {
 			continue
 		}

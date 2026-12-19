@@ -85,8 +85,27 @@ func dialTargetAddr(u *url.URL, secure bool) (string, error) {
 	return net.JoinHostPort(hostname, port), nil
 }
 
+func validateHeaderValue(name, val string) error {
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] == 0x7f {
+			return fmt.Errorf("invalid ws header %s: contains control character", name)
+		}
+	}
+	return nil
+}
+
 // Dial performs an RFC 6455 HTTP 101 WebSocket upgrade with Bearer authentication.
 func Dial(ctx context.Context, cfg Config) (*Conn, error) {
+	for _, field := range [][2]string{
+		{"Authorization", cfg.Token},
+		{"X-Agent-Studio-Host-Id", cfg.HostID},
+		{"X-Agent-Studio-Arch", cfg.Arch},
+		{"X-Agent-Studio-Daemon-Sha", cfg.DaemonSHA},
+	} {
+		if err := validateHeaderValue(field[0], field[1]); err != nil {
+			return nil, err
+		}
+	}
 	u, err := url.Parse(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ws url: %w", err)

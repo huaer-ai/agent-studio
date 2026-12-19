@@ -23,6 +23,9 @@ func jsonIDToString(raw any) (string, json.RawMessage) {
 		if v == "" {
 			return "", nil
 		}
+		if len(v) > maxApprovalFieldBytes {
+			return v, nil
+		}
 		b, _ := json.Marshal(v)
 		return v, b
 	case float64:
@@ -138,7 +141,7 @@ func extractACPPermissionOptions(params map[string]any) (allowID, denyID string)
 		}
 		oid := firstNonEmptyStr(opt, "optionId", "id")
 		kind := strings.ToLower(firstNonEmptyStr(opt, "kind"))
-		if oid == "" {
+		if oid == "" || len(oid) > maxApprovalFieldBytes {
 			continue
 		}
 		switch kind {
@@ -186,12 +189,18 @@ func (r *ManagedProcess) ingestJSONRPCMethod(obj map[string]any) bool {
 	case method == "session/request_permission" ||
 		strings.HasSuffix(method, "/requestApproval") ||
 		strings.HasSuffix(method, "/request_permission"):
+		if len(method) > maxApprovalFieldBytes {
+			return true
+		}
 		aid, rawID := jsonIDToString(obj["id"])
 		if aid == "" {
 			aid = firstNonEmptyStr(params, "approvalId", "approval_id", "requestId", "itemId", "id")
-			if aid != "" {
+			if validApprovalID(aid) {
 				rawID, _ = json.Marshal(aid)
 			}
+		}
+		if !validApprovalID(aid) {
+			return true
 		}
 		allowOpt, denyOpt := extractACPPermissionOptions(params)
 		payload := r.approvalDetails(method, params)

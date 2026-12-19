@@ -4,7 +4,138 @@ import (
 	"encoding/json"
 	"maps"
 	"strings"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 )
+
+const (
+	maxApprovalFieldBytes = 256
+	maxPendingApprovals   = 64
+	maxApprovalHistory    = 512
+)
+
+func validApprovalID(aid string) bool {
+	return aid != "" && len(aid) <= maxApprovalFieldBytes
+}
+
+func sanitizeApprovalMeta(meta approvalMetaEntry) (approvalMetaEntry, bool) {
+	if len(meta.method) > maxApprovalFieldBytes {
+		return approvalMetaEntry{}, false
+	}
+	if len(meta.rawID) > maxApprovalFieldBytes {
+		meta.rawID = nil
+	}
+	if len(meta.allowOptionID) > maxApprovalFieldBytes {
+		meta.allowOptionID = ""
+	}
+	if len(meta.denyOptionID) > maxApprovalFieldBytes {
+		meta.denyOptionID = ""
+	}
+	return meta, true
+}
+
+func ensureBoundedApprovalPayload(aid, method string, payload map[string]any) map[string]any {
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	out := boundedDetails(payload)
+	out["approval_id"] = aid
+	if method != "" {
+		out["method"] = method
+	}
+	return out
+}
+
+func (r *ManagedProcess) markApprovalResolvedLocked(aid, decision string) {
+	r.approvals[aid] = decision
+	delete(r.approvalMeta, aid)
+	r.approvalResolvedOrder = append(r.approvalResolvedOrder, aid)
+	r.removePendingApprovalLocked(aid)
+}
+
+func (r *ManagedProcess) evictResolvedApprovalsLocked() {
+	for len(r.approvals) >= maxApprovalHistory && len(r.approvalResolvedOrder) > 0 {
+		oldest := r.approvalResolvedOrder[0]
+		r.approvalResolvedOrder[0] = ""
+		r.approvalResolvedOrder = r.approvalResolvedOrder[1:]
+		if st := r.approvals[oldest]; st == "allow" || st == "deny" {
+			delete(r.approvals, oldest)
+			delete(r.approvalMeta, oldest)
+		}
+	}
+	if len(r.approvalResolvedOrder) == 0 {
+		r.approvalResolvedOrder = nil
+	} else if cap(r.approvalResolvedOrder) > maxApprovalHistory*2 && len(r.approvalResolvedOrder) <= maxApprovalHistory {
+		r.approvalResolvedOrder = append([]string(nil), r.approvalResolvedOrder...)
+	}
+	for id, st := range r.approvals {
+		if len(r.approvals) < maxApprovalHistory {
+			break
+		}
+		if st == "allow" || st == "deny" {
+			delete(r.approvals, id)
+			delete(r.approvalMeta, id)
+		}
+	}
+}
+
+// emitApprovalRequest records a newly discovered approval_id and appends approval_request once;
+// duplicate announcements for already-pending or already-decided IDs never reset state or reopen UI cards.
+func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any) {
+	r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{}, payload)
+}
+
+func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMetaEntry, payload map[string]any) {
+	if !validApprovalID(aid) {
+		return
+	}
+	sanitizedMeta, ok := sanitizeApprovalMeta(meta)
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	if r.handshakePending || r.exitedEmitted || len(r.pendingApprovalQueue) >= maxPendingApprovals {
+		r.mu.Unlock()
+		return
+	}
+	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" || prev == "resolving" {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	bounded := ensureBoundedApprovalPayload(aid, sanitizedMeta.method, payload)
+
+	r.mu.Lock()
+	if r.handshakePending || r.exitedEmitted || len(r.pendingApprovalQueue) >= maxPendingApprovals {
+		r.mu.Unlock()
+		return
+	}
+	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" || prev == "resolving" {
+		r.mu.Unlock()
+		return
+	}
+	if r.approvals == nil {
+		r.approvals = make(map[string]string)
+	}
+	if len(r.approvals) >= maxApprovalHistory {
+		r.evictResolvedApprovalsLocked()
+		if len(r.approvals) >= maxApprovalHistory {
+			r.mu.Unlock()
+			return
+		}
+	}
+	r.approvals[aid] = "pending"
+	if r.approvalMeta == nil {
+		r.approvalMeta = make(map[string]approvalMetaEntry)
+	}
+	r.approvalMeta[aid] = sanitizedMeta
+	r.pendingApprovalQueue = append(r.pendingApprovalQueue, aid)
+	r.pendingApprovalID = r.pendingApprovalQueue[0]
+	ev, subs := r.buf.AppendOnly("approval_request", bounded)
+	r.mu.Unlock()
+	ringbuf.Notify(ev, subs)
+}
 
 type approvalItemKey struct {
 	kind, session, turn, item string

@@ -123,7 +123,7 @@ func managedDirModeForUID(uid int) os.FileMode {
 }
 
 func managedDirMode() os.FileMode {
-	return managedDirModeForUID(os.Geteuid())
+	return managedDirModeForUID(syncerEffectiveUID())
 }
 
 type plannedPlugin struct {
@@ -219,10 +219,7 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 	}
 
 	dirMode := s.effectiveDirMode()
-	if err := os.MkdirAll(s.managedDir, dirMode); err != nil {
-		return SyncOutcome{}, err
-	}
-	if err := os.Chmod(s.managedDir, dirMode); err != nil {
+	if err := ensureDirMode(s.managedDir, dirMode); err != nil {
 		return SyncOutcome{}, err
 	}
 
@@ -458,7 +455,7 @@ func (s *Syncer) SyncDetailed(ctx context.Context, profileID, digest string, con
 		warnings = append(warnings, fmt.Sprintf("codex live config mirror warning: %v", mirrorErr))
 		log.Printf("agent-studio-daemon: mirror live codex config failed: %v", mirrorErr)
 	}
-	chownTreeGroup(s.managedDir, 10001)
+	chownTreeGroup(s.managedDir, managedGroupID)
 
 	out := SyncOutcome{
 		PluginsSynced:    len(manifest.Plugins),

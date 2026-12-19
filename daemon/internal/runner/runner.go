@@ -44,6 +44,7 @@ type ManagedProcess struct {
 	nativeSessionID          string
 	pendingApprovalID        string
 	pendingApprovalQueue     []string
+	approvalResolvedOrder    []string
 	pid                      int
 	exitCode                 *int
 	errMsg                   string
@@ -454,8 +455,7 @@ func (s *Supervisor) Approve(p proto.AgentApproveParams) (proto.AgentApproveResu
 		run.mu.Unlock()
 		return proto.AgentApproveResult{}, fmt.Errorf("approval-write-failed: %w", werr)
 	}
-	run.approvals[p.ApprovalID] = p.Decision
-	run.removePendingApprovalLocked(p.ApprovalID)
+	run.markApprovalResolvedLocked(p.ApprovalID, p.Decision)
 	if run.exitedEmitted {
 		run.mu.Unlock()
 		return proto.AgentApproveResult{RunID: p.RunID, ApprovalID: p.ApprovalID, Decision: p.Decision, Applied: true}, nil
