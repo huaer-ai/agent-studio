@@ -1,0 +1,58 @@
+// Additive SQLite schema migrations v17+ & kernel state enums for Agent Studio Store (K9 sqlite_schema).
+
+export const AutopilotRuleState = Object.freeze({
+  enabled: 'enabled',
+  paused: 'paused',
+  removed: 'removed',
+});
+
+export const AutopilotRunState = Object.freeze({
+  queued: 'queued',
+  coding: 'coding',
+  verifying: 'verifying',
+  awaitingHuman: 'awaiting_human',
+  completed: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+});
+
+export function applyPhaseBMigrations(store, version, now) {
+  if (version < 17) store.transaction(() => {
+    // Phase B M6: Autopilot rules (Cron / signed Webhook / Manual) & bounded execution runs (I15, I16, F13).
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS autopilot_rules(
+        rule_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, name TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('cron','webhook','manual')),
+        schedule_expr TEXT, timezone TEXT NOT NULL DEFAULT 'UTC',
+        webhook_provider TEXT CHECK(webhook_provider IS NULL OR webhook_provider IN ('github','gitlab','generic_signed')),
+        webhook_secret_ref TEXT, filter_json TEXT NOT NULL DEFAULT '{}',
+        target_host_id TEXT, target_repo_root TEXT, target_env_id TEXT,
+        template_kind TEXT NOT NULL CHECK(template_kind IN ('single_sandbox','coder_verifier','verifier_only')),
+        template_json TEXT NOT NULL DEFAULT '{}',
+        approval_timeout_sec INTEGER NOT NULL DEFAULT 300,
+        approval_on_timeout TEXT NOT NULL DEFAULT 'deny' CHECK(approval_on_timeout IN ('deny','interrupt')),
+        max_concurrent_runs INTEGER NOT NULL DEFAULT 1,
+        daily_run_cap INTEGER NOT NULL DEFAULT 10,
+        min_interval_sec INTEGER NOT NULL DEFAULT 60,
+        state TEXT NOT NULL CHECK(state IN ('enabled','paused','removed')),
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        next_run_at INTEGER, last_run_at TEXT, error_code TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE UNIQUE INDEX IF NOT EXISTS autopilot_rules_name ON autopilot_rules(principal_id,name) WHERE state!='removed';
+      CREATE TABLE IF NOT EXISTS autopilot_runs(
+        ap_run_id TEXT PRIMARY KEY,
+        rule_id TEXT NOT NULL REFERENCES autopilot_rules(rule_id),
+        principal_id TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('cron','webhook','manual')),
+        trigger_key TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('queued','coding','verifying','awaiting_human','completed','failed','cancelled')),
+        coder_env_id TEXT, coder_run_id TEXT, verifier_env_id TEXT, verifier_run_id TEXT,
+        verify_round INTEGER NOT NULL DEFAULT 0, max_verify_rounds INTEGER NOT NULL DEFAULT 1,
+        verdict TEXT, summary TEXT, error_code TEXT,
+        started_at TEXT, finished_at TEXT, created_at TEXT NOT NULL,
+        UNIQUE(rule_id,trigger_key));
+    `);
+    store.db.exec('PRAGMA user_version=17;');
+    store.db.prepare('INSERT INTO schema_migrations VALUES(17,?)').run(now());
+  });
+}

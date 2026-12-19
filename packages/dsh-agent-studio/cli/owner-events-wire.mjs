@@ -4,10 +4,37 @@ import { PrReactionService } from '../forge/pr-reactions.mjs';
 import { PreviewWsHub } from '../preview/preview-ws-hub.mjs';
 import { PreviewService } from '../preview/preview-service.mjs';
 import { createPreviewProxy } from '../preview/preview-proxy.mjs';
+import { AutopilotService } from '../automation/autopilot-service.mjs';
+import { createWebhookHttpHandler } from '../automation/webhook-guard.mjs';
+import { AutopilotRuleState, AutopilotRunState } from '../automation/constants.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 
 export function createPrReactions(opts = {}) { return new PrReactionService(opts); }
+
+export function createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger } = {}) {
+  const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger });
+  const webhook = createWebhookHttpHandler({ autopilotService: service });
+  const unsubs = [];
+  if (typeof hosts?.onEvent === 'function') {
+    unsubs.push(hosts.onEvent(ev => { if (ev?.type === 'removed' && ev.host_id) service.pauseForTargetRemoval({ hostId: ev.host_id }); }));
+  }
+  if (typeof workspaces?.onEvent === 'function') {
+    unsubs.push(workspaces.onEvent(ev => { if (ev?.type === 'removed' && ev.workspace_id) service.pauseForTargetRemoval({ environmentId: ev.workspace_id }); }));
+  }
+  return {
+    service, webhook,
+    mount(webServer) {
+      service.start();
+      const disposeRoute = webhook.mount(webServer);
+      return () => { disposeRoute?.(); service.stop(); };
+    },
+    dispose() {
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
+      service.stop();
+    },
+  };
+}
 
 export function createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain, getCentralOrigin, admit, logger } = {}) {
   const wsHub = new PreviewWsHub({ store, daemonHub, logger });
@@ -64,13 +91,16 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['agent.dispatch', 'run'], ['agent.control', 'run'], ['session.switch_model', 'run'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
   ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
+  ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],
+  ['autopilot.resume', 'autopilot'], ['autopilot.remove', 'autopilot'], ['autopilot.trigger', 'autopilot'],
+  ['autopilot.cancel_run', 'autopilot'], ['verifier.run', 'autopilot'],
 ]));
 
 /**
  * Build a strictly sanitized control-plane summary snapshot (zero secrets, zero raw env,
  * zero host private paths such as anchor_path or remote_root).
  */
-export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews } = {}) {
+export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot } = {}) {
   const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
   const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
@@ -146,6 +176,13 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
   }
 
   const previewList = typeof previews?.list === 'function' ? previews.list(principal) : [];
+  const apRules = typeof autopilot?.listRules === 'function' ? autopilot.listRules(principal) : [];
+  const apRuns = typeof autopilot?.listRuns === 'function' ? autopilot.listRuns(principal, { limit: 100 }) : [];
+  const autopilots = {
+    enabled: apRules.filter(r => r.state === AutopilotRuleState.enabled).length,
+    running: apRuns.filter(r => r.state === AutopilotRunState.queued || r.state === AutopilotRunState.coding || r.state === AutopilotRunState.verifying).length,
+    awaiting_human: apRuns.filter(r => r.state === AutopilotRunState.awaitingHuman).length,
+  };
 
   return {
     summary: {
@@ -161,14 +198,20 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
       },
       prs,
       previews: { active: previewList.length },
+      autopilots,
     },
     pending_approvals: pendingApprovals,
   };
 }
 
-/** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, and previews into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, prReactions, previews, hub, isDisposed = () => false }) {
+/** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
+export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
   const unsubs = [];
+  if (typeof autopilot?.onEvent === 'function') {
+    unsubs.push(autopilot.onEvent(ev => {
+      if (!isDisposed()) hub.publish({ topic: 'autopilot', action: ev?.type ?? 'updated', resource_id: ev?.ap_run_id ?? ev?.rule_id ?? ev?.verifier_env_id ?? null, detail: ev?.run ?? ev });
+    }));
+  }
   if (typeof previews?.onEvent === 'function') {
     unsubs.push(previews.onEvent(ev => {
       if (!isDisposed()) hub.publish({ topic: 'preview', action: ev?.type ?? 'updated', resource_id: ev?.preview_id ?? ev?.environment_id ?? null, detail: ev?.preview ?? ev });
@@ -242,8 +285,8 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
   if (!hub || typeof hub.publish !== 'function') return;
   const topic = MUTATING_RPC_TOPIC.get(String(method));
   if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
-    ?? input?.run_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
+  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
+    ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
   try {
     hub.publish({
       topic,

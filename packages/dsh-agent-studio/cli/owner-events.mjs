@@ -1,6 +1,6 @@
 // K9 HTTP contract `owner_events`: versioned read-only SSE stream (`GET /agent-studio-events`)
 // for central Web panel real-time updates, bounded replay, overflow resync_required, and I5 owner auth.
-export { buildStudioEventSnapshot, createPrReactions, createPreviewRuntime, createRunLineage, MUTATING_RPC_TOPIC, publishMutatingRpcEvent, wireOwnerEvents } from './owner-events-wire.mjs';
+export { buildStudioEventSnapshot, createAutopilotRuntime, createPrReactions, createPreviewRuntime, createRunLineage, MUTATING_RPC_TOPIC, publishMutatingRpcEvent, wireOwnerEvents } from './owner-events-wire.mjs';
 
 export const EVENT_SCHEMA_VERSION = 1;
 export const OWNER_EVENTS_PATH = '/agent-studio-events';
