@@ -76,7 +76,8 @@ agent-studio status
 | [真机验收清单](docs/11-real-host-acceptance.md) | 一条命令的真机检查（`scripts/real-host-check.mjs`）与手工验收步骤 |
 | [升级与回滚](docs/12-upgrade-and-rollback.md) | 状态备份与恢复、Schema 迁移与升级回滚步骤（CK-03） |
 | [管理体验演进方案（v0.6 提案）](docs/14-management-ux-roadmap.md) | Phase A 管理体验演进设计（SSE 收件箱、安全 Worktree、电平触发等待）与 Phase B/C 方向性规划（Phase A 已落地） |
-| [Phase B · M4 设计提案（PR/CI 自动反应）](docs/15-m4-pr-reactions-proposal.md) | PR / CI / Review Comment 自动反应循环设计（执行机 EgressGateway 代理、防注入隔离、累计预算、GitHub→GitLab 双平台；草案，暂不实施） |
+| [Phase B · M4 设计提案（PR/CI 自动反应）](docs/15-m4-pr-reactions-proposal.md) | PR / CI / Review Comment 自动反应循环设计（执行机 EgressGateway 代理、防注入隔离、累计预算、GitHub→GitLab 双平台；已拍板默认方案） |
+| [Phase B · M5 设计提案（零打洞沙箱端口预览）](docs/16-m5-sandbox-preview-proposal.md) | 零打洞沙箱端口预览隧道设计（每环境 UDS 反向多路复用、独立预览 WS 防队头阻塞、Mode 5A/5B Origin 隔离；已拍板默认方案） |
 | [前期调研档案](docs/research/README.md) | 平台、插件、IDE 调研与容器实验快照 |
 
 ## 开发与验证
