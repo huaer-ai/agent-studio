@@ -4,6 +4,7 @@ import { ChannelState, EnvironmentKind, EnvironmentState, HostState, StudioError
 import { RunState } from '../router/agent-run.mjs';
 import { HOST_IDENTITY_CHANGED, isIdentityUnverified } from './host-view.mjs';
 import { sandboxProtection, existingSandboxGuard } from './sandbox-root.mjs';
+import { parseStoredWorktreeMeta } from './workspace-worktree.mjs';
 export { validateSandboxRoot } from './sandbox-root.mjs';
 
 export const WORKSPACE_NAME = /^[^\u0000-\u001f]{1,100}$/;
@@ -19,6 +20,7 @@ export const folderName = name => {
 
 export function viewWorkspace(row, state) {
   if (!row) return row;
+  const worktree = parseStoredWorktreeMeta(row.worktree_meta);
   return {
     workspace_id: row.workspace_id,
     name: row.name,
@@ -32,6 +34,7 @@ export function viewWorkspace(row, state) {
     state: row.state,
     tombstone: row.tombstone === 1,
     error_code: row.error_code,
+    ...(worktree ? { worktree } : {}),
     connection: state ?? { state: ChannelState.disconnected },
     created_at: row.created_at,
     updated_at: row.updated_at,

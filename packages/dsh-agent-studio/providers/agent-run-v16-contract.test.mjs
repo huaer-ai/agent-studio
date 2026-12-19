@@ -13,7 +13,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AgentBackend, Store, StudioError } from '../store.mjs';
+import { AgentBackend, CURRENT_SCHEMA_VERSION, Store, StudioError } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { switchSessionModel } from '../cli/orchestrator-tools.mjs';
@@ -191,7 +191,7 @@ describe('Bridge, state, validation, UI & MCP v16 contract regressions (PR #3 re
       writeFileSync(fkDb, readFileSync(join(fkState, 'bindings.sqlite')));
       writeFileSync(join(fkForged, 'manifest.json'), JSON.stringify({
         format: 1, created_at: '2026-12-06T00:00:00.000Z', plugin_version: '0.5.0',
-        schema_version: 14, database: 'bindings.sqlite', sha256: sha256File(fkDb), rows: { hosts: 0, workspaces: 1 },
+        schema_version: CURRENT_SCHEMA_VERSION, database: 'bindings.sqlite', sha256: sha256File(fkDb), rows: { hosts: 0, workspaces: 1 },
       }));
       env.store.close();
       assert.throws(() => verifyBackup(fkForged), err => err instanceof StateError && err.code === 'backup-corrupt');

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgentBackend, HostState, Store, StudioError } from '../store.mjs';
+import { AgentBackend, CURRENT_SCHEMA_VERSION, HostState, Store, StudioError } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { StateError, backupState, restoreState, verifyBackup } from '../cli/state.mjs';
@@ -243,7 +243,7 @@ describe('Control vs dispatch guard, active-backend queue order, model catalog &
         writeFileSync(forgedDb, readFileSync(join(badDir, 'bindings.sqlite')));
         writeFileSync(join(forged, 'manifest.json'), JSON.stringify({
           format: 1, created_at: '2026-12-06T00:00:00.000Z', plugin_version: '0.5.0',
-          schema_version: 14, database: 'bindings.sqlite', sha256: sha256File(forgedDb), rows: { environment_profiles: 1 },
+          schema_version: CURRENT_SCHEMA_VERSION, database: 'bindings.sqlite', sha256: sha256File(forgedDb), rows: { environment_profiles: 1 },
         }));
         assert.throws(() => verifyBackup(forged), err => err instanceof StateError && err.code === 'backup-corrupt', `${label} verifyBackup must fail backup-corrupt`);
         assert.throws(() => restoreState({ from: forged, state: env.stateDir }), err => err instanceof StateError && err.code === 'backup-corrupt', `${label} restoreState must fail backup-corrupt`);

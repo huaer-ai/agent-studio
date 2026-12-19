@@ -18,6 +18,10 @@ import {
   connectedSandboxError, isMatchingReconcileContainer, listHostSandboxes,
   removeSandboxOnDaemon, requireWorkspaceSlot, validateWorkspaceCreate, viewWorkspace as view,
 } from './workspace-helpers.mjs';
+import {
+  assertWorktreeCleanBeforeRemove, cleanupFailedCreateWorktree, parseWorktreeInput,
+  provisionWorktreeOnDaemon, reconcileOrphanWorktrees, removeWorktreeOnDaemon,
+} from './workspace-worktree.mjs';
 
 export { WORKSPACE_NAME, folderName };
 
@@ -27,15 +31,10 @@ export class WorkspaceProvider {
     this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
     this.reconcileChain = Promise.resolve(); this.reconcilePending = new Set(); this.disposed = false;
-    this.listeners = new Set();
-    this.unsubscribe = hosts.onEvent(event => this.onHostEvent(event));
+    this.listeners = new Set(); this.unsubscribe = hosts.onEvent(event => this.onHostEvent(event));
   }
 
-  onEvent(listener) {
-    if (typeof listener !== 'function') return () => {};
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
-  }
+  onEvent(listener) { if (typeof listener !== 'function') return () => {}; this.listeners.add(listener); return () => { this.listeners.delete(listener); }; }
   #emit(event) { notifyListeners(this.listeners, event); }
 
   #notifySuspend(anchor, code) { try { this.onSuspend?.(anchor, code); } catch (err) { console.warn('onSuspend error:', err?.message ?? err); } }
@@ -82,28 +81,40 @@ export class WorkspaceProvider {
     return false;
   }
 
-  async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image }) {
-    const root = canonicalWorkspaceRoot(inputRoot);
+  async create(principal, { host_id, root: inputRoot, name, kind = EnvironmentKind.host, image, worktree }) {
+    const repoRoot = canonicalWorkspaceRoot(inputRoot);
+    const worktreeSpec = parseWorktreeInput(worktree, kind, name);
     const centralIdentity = kind === EnvironmentKind.sandbox ? await localHostIdentity() : undefined;
-    const validated = validateWorkspaceCreate({ principal, host_id, root, name, kind, image, hosts: this.hosts, profiles: this.profiles, dshHome: this.dshHome, privateRoots: this.privateRoots, centralIdentity });
+    const validated = validateWorkspaceCreate({ principal, host_id, root: repoRoot, name, kind, image, hosts: this.hosts, profiles: this.profiles, dshHome: this.dshHome, privateRoots: this.privateRoots, centralIdentity });
     const { host, resolvedImage } = validated;
     const workspace_id = `ws-${randomUUID()}`;
     const anchor = join(this.anchorsRoot, workspace_id, folderName(name));
     const at = now();
-    this.store.transaction(() => {
-      requireWorkspaceSlot(this.store.db, { principal, host_id, root });
-      this.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,anchor_path,generation,state,tombstone,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,0,?,?)`).run(workspace_id, principal, name, host_id, kind, root, anchor, host.generation ?? 1, EnvironmentState.creating, at, at);
-      this.store.audit(principal, 'workspace.create', workspace_id, EnvironmentState.creating, { host_id, kind, root });
-    });
-    let containerId = null, dshId = null, daemonClient = null, creatingContainer = false;
+    let root = repoRoot, worktreeMeta = null, worktreeCreated = false, daemonClient = null;
     this.creatingIds.add(workspace_id);
+    try {
+      if (worktreeSpec) {
+        const prov = await provisionWorktreeOnDaemon({ daemons: this.daemons, profiles: this.profiles, host_id, workspace_id, repoRoot, worktreeSpec, validated });
+        daemonClient = prov.daemonClient; root = prov.worktreeRoot; worktreeMeta = prov.worktreeMeta; worktreeCreated = true;
+      }
+      this.store.transaction(() => {
+        requireWorkspaceSlot(this.store.db, { principal, host_id, root });
+        this.store.db.prepare(`INSERT INTO workspaces(workspace_id,principal_id,name,host_id,kind,remote_root,anchor_path,generation,state,tombstone,created_at,updated_at,worktree_meta)
+          VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?)`).run(workspace_id, principal, name, host_id, kind, root, anchor, host.generation ?? 1, EnvironmentState.creating, at, at, worktreeMeta ? JSON.stringify(worktreeMeta) : null);
+        this.store.audit(principal, 'workspace.create', workspace_id, EnvironmentState.creating, { host_id, kind, root, ...(worktreeMeta ? { worktree_branch: worktreeMeta.branch, worktree_mode: worktreeMeta.mode } : {}) });
+      });
+    } catch (preErr) {
+      this.creatingIds.delete(workspace_id);
+      if (worktreeCreated) await cleanupFailedCreateWorktree({ daemons: this.daemons, daemonClient, host_id, workspace_id, store: this.store, principal });
+      throw preErr;
+    }
+    let containerId = null, dshId = null, creatingContainer = false;
     try {
       if (kind === EnvironmentKind.sandbox) {
         requireThat(Boolean(this.daemons), 'daemon-unavailable', 'Go Host Daemon is required to create Docker sandboxes');
         const registryAuth = this.profiles?.resolveRegistryAuth ? await this.profiles.resolveRegistryAuth(principal, host_id, resolvedImage) : undefined;
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
-        daemonClient = this.daemons.getClient(host_id) ?? await this.daemons.ensureConnected(host_id);
+        daemonClient = daemonClient ?? this.daemons.getClient(host_id) ?? await this.daemons.ensureConnected(host_id);
         requireThat(this.#isCreating(workspace_id), 'workspace-removed');
         creatingContainer = true;
         const created = await daemonClient.createSandbox(buildSandboxPayload({ workspace_id, principal, name, root, registryAuth, ...validated }));
@@ -113,8 +124,7 @@ export class WorkspaceProvider {
       }
       requireThat(this.#isCreating(workspace_id), 'workspace-removed');
       await mkdir(anchor, { recursive: true, mode: 0o700 });
-      this.router.suspendWorkspace(anchor, 'environment-connecting');
-      this.#notifySuspend(anchor, 'environment-connecting');
+      this.router.suspendWorkspace(anchor, 'environment-connecting'); this.#notifySuspend(anchor, 'environment-connecting');
       await this.connect(workspace_id);
       requireThat(this.#isCreating(workspace_id), 'workspace-removed');
       dshId = (await this.registry.create(anchor, name)).id;
@@ -130,6 +140,7 @@ export class WorkspaceProvider {
         store: this.store, registry: this.registry, daemons: this.daemons, daemonClient, principal, host_id, workspace_id,
         anchorHome: this.anchorHome(anchor), dshId, containerId, ambiguous, closeWorkspace: () => this.close(workspace_id),
       });
+      if (worktreeCreated && !ambiguous && !cleanupFailed) await cleanupFailedCreateWorktree({ daemons: this.daemons, daemonClient, host_id, workspace_id, store: this.store, principal });
       if (cur && (cur.state === EnvironmentState.removed || cur.tombstone === 1)) {
         const plan = planRemovedCreateCleanup({ cur, containerId, dshId, ambiguous, cleanupFailed, regCleanupFailed });
         const persisted = plan.shouldPersist && this.#persistPendingCleanup(workspace_id, anchor, plan.persistOpts);
@@ -235,16 +246,8 @@ export class WorkspaceProvider {
     if (!PERMANENT_RETRY_STOP.has(code)) this.schedule(workspace_id);
   }
 
-  schedule(workspace_id) {
-    scheduleReconnect({
-      workspace_id, isDisposed: () => this.disposed, removingIds: this.removingIds, state: this.state,
-      attempts: this.attempts, retry: this.retry, timers: this.timers, pending: this.pending, connectFn: id => this.connect(id),
-    });
-  }
-
-  onHostEvent(event) {
-    if (event.type === 'generation') propagateHostGeneration({ db: this.store.db, host_id: event.host_id, generation: event.generation, nowFn: now, suspend: (id, anchor, code) => this.#suspend(id, anchor, code) });
-  }
+  schedule(workspace_id) { scheduleReconnect({ workspace_id, isDisposed: () => this.disposed, removingIds: this.removingIds, state: this.state, attempts: this.attempts, retry: this.retry, timers: this.timers, pending: this.pending, connectFn: id => this.connect(id) }); }
+  onHostEvent(event) { if (event.type === 'generation') propagateHostGeneration({ db: this.store.db, host_id: event.host_id, generation: event.generation, nowFn: now, suspend: (id, anchor, code) => this.#suspend(id, anchor, code) }); }
 
   async reconnect(principal, workspace_id) {
     const row = this.row(principal, workspace_id);
@@ -260,12 +263,7 @@ export class WorkspaceProvider {
 
   /** Rebind or reconnect ready environments on a host after Profile change without killing live PTY/exec processes (#70, Q1=C). */
   reconnectHost(host_id) {
-    return runReconnectHost({
-      db: this.store.db, hosts: this.hosts, profiles: this.profiles, router: this.router, watch: this.watch,
-      state: this.state, connecting: this.connecting, removingIds: this.removingIds, isDisposed: () => this.disposed,
-      recheckSandbox: (row, rebind) => this.#recheckSandbox(row, rebind),
-      close: (id, opts) => this.close(id, opts), connectFn: (id, opts) => this.connect(id, opts), schedule: id => this.schedule(id), host_id,
-    });
+    return runReconnectHost({ db: this.store.db, hosts: this.hosts, profiles: this.profiles, router: this.router, watch: this.watch, state: this.state, connecting: this.connecting, removingIds: this.removingIds, isDisposed: () => this.disposed, recheckSandbox: (row, rebind) => this.#recheckSandbox(row, rebind), close: (id, opts) => this.close(id, opts), connectFn: (id, opts) => this.connect(id, opts), schedule: id => this.schedule(id), host_id });
   }
 
   async #recheckSandbox(row, rebind) {
@@ -283,11 +281,7 @@ export class WorkspaceProvider {
 
   /** Reconnect suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a; #37/#60/#173). */
   reconnectSuspendedOnHost(host_id) {
-    return runReconnectSuspendedOnHost({
-      db: this.store.db, state: this.state, removingIds: this.removingIds, isDisposed: () => this.disposed,
-      suspend: (id, anchor, code) => this.#suspend(id, anchor, code),
-      connectFn: (id, opts) => this.connect(id, opts), schedule: id => this.schedule(id), host_id,
-    });
+    return runReconnectSuspendedOnHost({ db: this.store.db, state: this.state, removingIds: this.removingIds, isDisposed: () => this.disposed, suspend: (id, anchor, code) => this.#suspend(id, anchor, code), connectFn: (id, opts) => this.connect(id, opts), schedule: id => this.schedule(id), host_id });
   }
 
   /** Startup or explicit reconcile (Q2=B, Q3=B, E12, K7 serialized). */
@@ -329,6 +323,9 @@ export class WorkspaceProvider {
           }
         }
       }
+      if (!this.disposed && this.daemons) {
+        reconciled += await reconcileOrphanWorktrees({ daemons: this.daemons, store: this.store, filterHostId, creatingIds: this.creatingIds, removingIds: this.removingIds });
+      }
       if (this.disposed) return { workspaces: 0, tombstones: tombstones.length, reconciled, settled: Promise.resolve([]) };
       const { bad, ready: rows } = selectPostReconcileRows(this.store.db, filterHostId);
       for (const item of bad) { const bc = item.error_code || 'workspace-unavailable'; this.router.suspendWorkspace(item.anchor_path, bc); this.#notifySuspend(item.anchor_path, bc); }
@@ -352,12 +349,7 @@ export class WorkspaceProvider {
     } finally { release(); }
   }
 
-  #drainRemovePending(staleRow) {
-    return runDrainRemovePending({
-      store: this.store, registry: this.registry, removingIds: this.removingIds,
-      finalizeRemoved: (principal, row) => this.#finalizeRemoved(principal, row), staleRow,
-    });
-  }
+  #drainRemovePending(staleRow) { return runDrainRemovePending({ store: this.store, registry: this.registry, removingIds: this.removingIds, finalizeRemoved: (principal, row) => this.#finalizeRemoved(principal, row), staleRow }); }
 
   async #reconcileSandboxRow(row, match) {
     if (row.state === EnvironmentState.unknown && row.error_code === REMOVE_PENDING_CODE) return match ? 0 : this.#drainRemovePending(row);
@@ -401,14 +393,15 @@ export class WorkspaceProvider {
     this.#emit({ type: 'removed', workspace_id: row.workspace_id, host_id: row.host_id });
   }
 
-  /** Remove an environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4, F5, #56). */
-  async remove(principal, workspace_id, { retire_offline_host = false } = {}) {
+  /** Remove an environment and persist a cross-restart tombstone (Q2=B, Q3=B, E8, F4, F5, M2, #56). */
+  async remove(principal, workspace_id, { retire_offline_host = false, force = false } = {}) {
     requireThat(!this.removingIds.has(workspace_id), 'workspace-remove-in-progress', 'workspace removal already in progress');
     this.removingIds.add(workspace_id);
     try {
       let row;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         row = this.anyLiveRow(principal, workspace_id);
+        if (retire_offline_host !== true) await assertWorktreeCleanBeforeRemove({ daemons: this.daemons, row, force: force === true });
         const reg = await prepareRemoveRegistry({ store: this.store, inUse: this.inUse, registry: this.registry, principal, row, workspace_id, retireOfflineHost: retire_offline_host === true, nowFn: now });
         if (reg.pendingCleanup) { this.#persistPendingCleanup(workspace_id, row.anchor_path); await this.close(workspace_id); throw reg.error; }
         if (reg.refreshed) row = this.anyLiveRow(principal, workspace_id);
@@ -422,9 +415,7 @@ export class WorkspaceProvider {
       await this.close(workspace_id);
       if (row.kind === EnvironmentKind.sandbox && retire_offline_host !== true) {
         let containerId = row.container_id;
-        try {
-          containerId = await removeSandboxOnDaemon({ daemons: this.daemons, store: this.store, row, workspace_id, nowFn: now });
-        } catch (cleanupError) {
+        try { containerId = await removeSandboxOnDaemon({ daemons: this.daemons, store: this.store, row, workspace_id, nowFn: now }); } catch (cleanupError) {
           const code = cleanupError?.code || 'sandbox-remove-failed';
           await this.close(workspace_id);
           this.router.suspendWorkspace(row.anchor_path, REMOVE_PENDING_CODE); this.#notifySuspend(row.anchor_path, REMOVE_PENDING_CODE); this.setConnection(workspace_id, ChannelState.suspended, REMOVE_PENDING_CODE);
@@ -433,12 +424,12 @@ export class WorkspaceProvider {
         }
         row.container_id = containerId;
       }
+      if (row.worktree_meta && retire_offline_host !== true) {
+        await removeWorktreeOnDaemon({ daemons: this.daemons, row, workspace_id, force: force === true, store: this.store, principal });
+      }
       await this.#finalizeRemoved(principal, row);
     } finally { this.removingIds.delete(workspace_id); }
   }
 
-  async dispose() {
-    this.disposed = true;
-    await disposeProviderWork({ unsubscribe: this.unsubscribe, pending: this.pending, timers: this.timers, reconcileChain: this.reconcileChain, reconcilePending: this.reconcilePending, connecting: this.connecting });
-  }
+  async dispose() { this.disposed = true; await disposeProviderWork({ unsubscribe: this.unsubscribe, pending: this.pending, timers: this.timers, reconcileChain: this.reconcileChain, reconcilePending: this.reconcilePending, connecting: this.connecting }); }
 }

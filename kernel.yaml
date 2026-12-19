@@ -277,6 +277,9 @@ object:
       state: EnvironmentState
       tombstone: {type: bool, def: 跨重启持久化移除墓碑标记（见 Q2=B），确保旧会话重启后仍 fail-closed}
       error_code: string?
+      worktree_meta:
+        type: string?
+        def: 可选受管任务隔离副本元数据 JSON（mode/parent_repo_root/base_ref/base_commit/branch/has_upstream/upstream_url，见 M2）
     persisted: true
     owner: principal_id
     readers: [owner, orchestrator]
@@ -319,6 +322,10 @@ object:
       state: RunState
       last_seq: {type: int, def: Host Daemon 产出的最新单调事件序号，用于实时回显与断线补播}
       pending_approval_id: {type: string?, def: 当前阻塞等待人或策略裁决的审批/提问 ID}
+      exit_seq: {type: int?, def: 终态 exited 事件的单调序号，供 studio_agent_wait 防空转判定（见 M3）}
+      parent_session_id: {type: string?, def: 可选总控父会话 ID（D6-A 由执行端回传并经中央权威主体校核，见 M3）}
+      parent_run_id: {type: string?, def: 可选父 Run ID（D6-A，见 M3）}
+      label: {type: string?, def: 可选并行子任务展示标签（D6-A，见 M3）}
     persisted: false
     anchor: packages/dsh-agent-studio/router/agent-run.mjs::AgentRun
     source: human
@@ -926,7 +933,7 @@ rule:
     at: [packages/dsh-agent-studio/store.mjs:11]
 
   I10:
-    def: 隔离下发、外置代理防绕过与零明文密钥入容器：非密文配置与预装 skills/MCP/plugins 仅落主机只读托管隔离目录不污染宿主；沙箱强制 --network none + 挂载容器外 Egress Gateway UDS，目标分流规则、上游代理账密与模型/Git/远程 MCP 真实凭据永不进容器（仅外置网关注入，非 HTTP 业务密文按白名单仅内存注入）；改档案立即同步并重建连接（Q1=C、Q9=A）
+    def: 隔离下发、外置代理防绕过与零明文密钥入容器：非密文配置与预装 skills/MCP/plugins 仅落主机只读托管隔离目录不污染宿主；沙箱强制 --network none + 挂载容器外 Egress Gateway UDS，目标分流规则、上游代理账密与模型/Git/远程 MCP 真实凭据永不进容器（仅外置网关注入，非 HTTP 业务密文按白名单仅内存注入）；改档案立即同步并重建连接（Q1=C、Q9=A）；托管工作区副本（~/.agent-studio/worktrees/<env_id>）仅授权对应 env_id 沙箱挂载且禁止手动注册，运行期仅在容器内检查，停止后宿主机执行 .git 结构与配置预检
     kind: invariant
     on:
       - Profile.egress_rules
@@ -1159,6 +1166,15 @@ contract:
     consumers: [Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP)]
     source: human
 
+  owner_events:
+    def: 中央控制面只读 SSE 事件流契约（GET /agent-studio-events，与 sidebar_bridge 同属受控 HTTP 契约），执行 I5 owner 认证与同源 Origin/Fetch-Metadata 校验，提供版本化快照、有界缓冲按 Last-Event-ID 补播与溢出 resync_required 信号（M1）
+    kind: http
+    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun]
+    spec: packages/dsh-agent-studio/cli/owner-events.mjs
+    compat: additive
+    consumers: [Web 控制面板, 全局侧栏徽章与会话审批条]
+    source: human
+
   sidebar_bridge:
     def: dsh-better-sidebar HTTP 桥接契约，强制经路由器与跨重启墓碑检查访问目标主机或沙箱，交互编辑强 CAS、批量上传原子覆写（Q4=B）
     kind: http
@@ -1302,7 +1318,7 @@ example:
   E8:
     given: 一个无活跃会话的 ready 环境，或处于 failed/unknown 的残余环境
     when: removeEnvironment
-    then: 确认删 dsh 登记后销毁沙箱容器（不动裸机代码）、写入跨重启持久化墓碑并删锚点，重启后旧会话与 Sidebar 桥接仍返回 fail-closed 错误
+    then: 确认删 dsh 登记后销毁沙箱容器；普通裸机目录不动用户代码，若带受管 worktree_meta 则在脏/未推保护校验（或显式 force）后清理托管副本（不碰父仓库）；写入跨重启持久化墓碑并删锚点，重启后旧会话与 Sidebar 桥接仍返回 fail-closed 错误
     starts_in: EnvironmentState.ready
     ends_in: EnvironmentState.removed
     verifies: [I3]

@@ -7,6 +7,7 @@ import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
 import { cliPaths, isAnchorServing, isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
+import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -265,14 +266,16 @@ export function createRpcDispatcher({
         fields(input, ['session_id'], ['session_id']);
         return editorStatus(principal, text(input.session_id, 'session_id'));
       case 'workspace.create':
-        fields(input, ['host_id', 'root', 'name', 'kind', 'image'], ['host_id', 'root', 'name']);
+        fields(input, ['host_id', 'root', 'name', 'kind', 'image', 'worktree'], ['host_id', 'root', 'name']);
         return workspaces.create(principal, {
-          host_id: text(input.host_id, 'host_id'),
-          root: text(input.root, 'root', 4096),
-          name: text(input.name, 'name', 100),
+          host_id: text(input.host_id, 'host_id'), root: text(input.root, 'root', 4096), name: text(input.name, 'name', 100),
           ...(input.kind !== undefined ? { kind: input.kind } : {}),
           ...(input.image !== undefined ? { image: text(input.image, 'image', 500) } : {}),
+          ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         });
+      case 'workspace.worktree.status':
+      case 'workspace.worktree.settle':
+        return dispatchWorkspaceWorktreeRpc(method, input, signal, principal, { workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store });
       case 'workspace.reconcile': {
         fields(input, ['host_id']);
         const rec = await workspaces.reconcile(input.host_id !== undefined ? { host_id: text(input.host_id, 'host_id') } : {});
@@ -283,10 +286,10 @@ export function createRpcDispatcher({
       case 'workspace.get': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
       case 'workspace.reconnect': fields(input, ['workspace_id'], ['workspace_id']); return workspaces.reconnect(principal, text(input.workspace_id, 'workspace_id'));
       case 'workspace.remove': {
-        fields(input, ['workspace_id'], ['workspace_id']);
+        fields(input, ['workspace_id', 'force'], ['workspace_id']);
         const wsId = text(input.workspace_id, 'workspace_id');
         const anchor = workspaces.anyLiveRow(principal, wsId).anchor_path;
-        await workspaces.remove(principal, wsId);
+        await workspaces.remove(principal, wsId, { force: input.force === true });
         git.forget(anchor);
         transfers.forget(anchor, wsId);
         coordinator?.pruneWorkspace?.(wsId);

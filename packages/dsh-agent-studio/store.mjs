@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 14;
+export const CURRENT_SCHEMA_VERSION = 15;
 
 export const HostState = Object.freeze({
   registering: 'registering',
@@ -343,6 +343,14 @@ export class Store {
 
       this.db.exec('PRAGMA user_version=14;');
       this.db.prepare('INSERT INTO schema_migrations VALUES(14,?)').run(now());
+    });
+
+    if (version < 15) this.transaction(() => {
+      // Phase A M2: persist optional managed worktree metadata JSON on workspaces.
+      const cols = new Set(this.db.prepare('PRAGMA table_info(workspaces)').all().map(col => col.name));
+      if (!cols.has('worktree_meta')) this.db.exec('ALTER TABLE workspaces ADD COLUMN worktree_meta TEXT');
+      this.db.exec('PRAGMA user_version=15;');
+      this.db.prepare('INSERT INTO schema_migrations VALUES(15,?)').run(now());
     });
 
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
