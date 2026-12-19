@@ -2,6 +2,7 @@
 import { fields, requireThat, text } from '../store.mjs';
 import { dispatchPrRpc } from './pr-rpc.mjs';
 import { dispatchPreviewRpc } from './preview-rpc.mjs';
+import { dispatchNotifyRpc } from './notify-rpc.mjs';
 
 const RULE_FIELDS = [
   'name', 'trigger_kind', 'schedule_expr', 'timezone', 'webhook_provider', 'webhook_secret_ref',
@@ -63,11 +64,12 @@ export async function dispatchAutopilotRpc(method, input, _signal, principal, { 
 }
 
 export function isPhaseBRpc(method) {
-  return method.startsWith('pr.') || method.startsWith('preview.') || method.startsWith('autopilot.') || method === 'verifier.run';
+  return method.startsWith('pr.') || method.startsWith('preview.') || method.startsWith('autopilot.') || method === 'verifier.run' || method.startsWith('notify.');
 }
 
-export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot }) {
+export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify }) {
   if (method.startsWith('pr.')) return dispatchPrRpc(method, input, signal, principal, { prReactions });
   if (method.startsWith('preview.')) return dispatchPreviewRpc(method, input, signal, principal, { previews });
+  if (method.startsWith('notify.')) return dispatchNotifyRpc(method, input, signal, principal, { notify });
   return dispatchAutopilotRpc(method, input, signal, principal, { autopilot });
 }

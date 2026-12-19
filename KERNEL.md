@@ -1,7 +1,7 @@
 # 系统内核：agent-studio
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-04 · 元素 167 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-04 · 元素 182 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -20,7 +20,7 @@
 
 一个跑在中央的 dsh 控制面，通过每台执行主机上的零依赖静态 Go Host Daemon 与容器外 Egress Gateway， 统一驾驭多台执行主机及其强隔离 Docker 沙箱。既支持人在单工作区/单沙箱会话内直驱 dsh 原生 Agent、 Claude Code、Codex、Agy、OpenCode 2.0 并随时切模型，也支持中央 dsh 总控 Agent 全局选机、 统一下发 Profile（网络目标分流代理、多协议模型目录、全局 skill/MCP/plugin 预装集成、secret、环境变量）并并行调度、实时回显与控制各沙箱内的 Code Agent。
 
-**刻意不做（边界）：** 绝不是每台执行主机各自部署一套完整 dsh 再做多端聚合；不 fork 或魔改 dsh 核心源码；全部控制面集成以官方插件与扩展点实现，保持 dsh 随上游平滑可升级；不在 Docker 沙箱容器内塞入 sshd，也不要求主机安装 Node/Python 依赖来运行守护进程（执行端统一静态 Go Host Daemon）；不把上游代理账密、目标分流规则或模型/Git/远程 MCP 真实凭据放进沙箱容器，也不允许沙箱直连外网或未放行私网绕过外置代理；不做本地项目镜像加文件同步式远程开发，也不做 code-server 或逐环境 IDE；不维护过度设计的多版本 ProfileVersion 历史表，不做多租户、组织计费或静默跨主机迁移；手机端查看审批与推送通知（原 S5）不在首期范围，延后至后续里程碑
+**刻意不做（边界）：** 绝不是每台执行主机各自部署一套完整 dsh 再做多端聚合；不 fork 或魔改 dsh 核心源码；全部控制面集成以官方插件与扩展点实现，保持 dsh 随上游平滑可升级；不在 Docker 沙箱容器内塞入 sshd，也不要求主机安装 Node/Python 依赖来运行守护进程（执行端统一静态 Go Host Daemon）；不把上游代理账密、目标分流规则或模型/Git/远程 MCP 真实凭据放进沙箱容器，也不允许沙箱直连外网或未放行私网绕过外置代理；不做本地项目镜像加文件同步式远程开发，也不做 code-server 或逐环境 IDE；不维护过度设计的多版本 ProfileVersion 历史表，不做多租户、组织计费或静默跨主机迁移；不重造独立 iOS/Android 原生 App（移动端查看审批与推送通知统一以中央 dsh WebPush PWA 与受控 IM 交互卡片实现，见 M7）
 
 ### 核心场景（用户旅程）
 
@@ -43,6 +43,8 @@
 | 端口预览租约 | `PreviewSession` 对象 |  | Docker -p 端口映射；公网匿名分享链接；持久化数据库表 | — |
 | 自动化规则 | `AutopilotRule` 对象 |  | 多租户公网匿名 Webhook；默认自动放行审批的无人值守脚本 | — |
 | 自动化运行记录 | `AutopilotRun` 对象 |  | 通用聊天消息历史 | — |
+| WebPush 设备订阅 | `PushSubscription` 对象 |  | 独立原生移动 App 推送令牌 | — |
+| IM 审批通知通道 | `NotificationChannel` 对象 |  | 匿名群聊免登录审批机器人 | — |
 | CentralDsh | — | 唯一的中央控制面宿主，统一持有原生会话、凭据库、单会话直驱与总控 Agent 全局调度入口；执行端绝不部署完整 dsh | 每台主机各自跑一套 dsh 再聚合 | — |
 | HostDaemon | — | 部署在每台执行主机上的零依赖单文件静态 Go 守护进程（必须同时支持 linux/amd64 与 linux/arm64），主动向中央 dsh 发起反向 WebSocket 外连（/agent-studio/daemon-ws，持久每主机令牌），统一管理裸机目录文件与子进程数据面、Docker 沙箱、托管隔离目录、受管 Agent 运行时进程与单调 seq 环形事件缓冲 | 在每个 Docker 容器里塞 sshd，或强依赖主机 SSH 入站、Node/Python 运行时 | — |
 | EgressGateway | — | 运行在容器外部（与 Go Host Daemon 集成或同机侧车）的出网网关，通过只读挂载的 UDS 承接 --network none 沙箱流量，执行目标分流代理、防 SSRF 与模型/Git 反向代理凭据注入 | 暴露在容器内部可被 Agent 读到配置或通过 unset HTTP_PROXY 绕过的代理 | — |
@@ -59,6 +61,8 @@
 | `PreviewIsolationMode` | enum（isolated_domain / csp_sandbox） | M5 浏览器预览隔离模式（isolated_domain 为 Mode 5A 独立 eTLD+1 域，csp_sandbox 为 Mode 5B 强制全响应 CSP 沙箱不透明 null Origin） | `packages/dsh-agent-studio/preview/preview-service.mjs::PreviewIsolationMode` |
 | `AutopilotTriggerKind` | enum（cron / webhook / manual） | M6 Autopilot 触发来源类型（cron 定时、webhook 验签入站、manual 手动试跑或人工放行） | `packages/dsh-agent-studio/automation/constants.mjs::AutopilotTriggerKind` |
 | `AutopilotTemplateKind` | enum（single_sandbox / coder_verifier / verifier_only） | M6 Autopilot 执行模板类型（single_sandbox 单沙箱、coder_verifier 编码加物理只读验证闭环、verifier_only 独立物理只读验证） | `packages/dsh-agent-studio/automation/constants.mjs::AutopilotTemplateKind` |
+| `NotificationChannelKind` | enum（feishu / slack / telegram / dingtalk / webhook_notify） | M7 移动端 IM 通知通道类型（feishu / slack / telegram / dingtalk / webhook_notify） | `packages/dsh-agent-studio/notify/constants.mjs::NotificationChannelKind` |
+| `ApprovalCallbackMode` | enum（pwa_link_only / interactive_callback） | M7 IM 卡片交互模式（pwa_link_only 零公网回调深链跳 PWA；interactive_callback 显式验签与一次性 Nonce 直批） | `packages/dsh-agent-studio/notify/constants.mjs::ApprovalCallbackMode` |
 
 ### K2 对象
 
@@ -73,6 +77,8 @@
 | `PreviewSession` | **id: string**（128-bit 随机不可预测租约 ID（DNS 标签安全）） [immutable] · principal_id: string [immutable] · environment_id: string [immutable] · host_id: string [immutable] · target_port: int（目标回环端口（1024..65535，硬性排除 18080 及宿主基础端口）） [immutable] · mode: PreviewIsolationMode [immutable] · state: PreviewState · error_code: string? | preview | 否 | `packages/dsh-agent-studio/preview/preview-service.mjs::PreviewService` |
 | `AutopilotRule` | **id: string**（持久化主键 rule_id） [immutable] · principal_id: string [immutable] · name: string（同一所有者下未删除规则唯一名称） · trigger_kind: AutopilotTriggerKind · template_kind: AutopilotTemplateKind · approval_timeout_sec: int（无人值守审批超时秒数（30..3600，默认 300）） · approval_on_timeout: string（审批超时动作（仅允许 deny 或 interrupt，硬禁 auto_allow）） · daily_run_cap: int（UTC 自然日触发次数上限（1..50）） · state: AutopilotRuleState · error_code: string? | store | 是 | `packages/dsh-agent-studio/store-migrations.mjs::autopilot_rules` |
 | `AutopilotRun` | **id: string**（持久化主键 ap_run_id） [immutable] · rule_id: string [immutable] · principal_id: string [immutable] · trigger_kind: AutopilotTriggerKind [immutable] · trigger_key: string（幂等去重键（cron:<minute> 或 delivery:<id>）） [immutable] · state: AutopilotRunState · coder_env_id: string? · verifier_env_id: string? · verdict: string? · error_code: string? | store | 是 | `packages/dsh-agent-studio/store-migrations.mjs::autopilot_runs` |
+| `PushSubscription` | **id: string**（持久化主键 sub_id） [immutable] · principal_id: string [immutable] · endpoint: string（经 SSRF 校验的公网 HTTPS WebPush 端点） · state: PushSubscriptionState | store | 是 | `packages/dsh-agent-studio/store-migrations.mjs::push_subscriptions` |
+| `NotificationChannel` | **id: string**（持久化主键 channel_id） [immutable] · principal_id: string [immutable] · kind: NotificationChannelKind · callback_mode: ApprovalCallbackMode · state: NotificationChannelState | store | 是 | `packages/dsh-agent-studio/store-migrations.mjs::notification_channels` |
 
 ### K2 关系
 
@@ -99,7 +105,8 @@
 | `forge` | 树枝 | Phase B M4 代码托管平台 PR/CI/评审自动反应引擎：统一 ForgeAdapter（GitHub REST v3 / 自建 GitLab REST v4）、不可信输入清洗与受保护路径守卫（I12）、累计预算与去重调度（I13） | `packages/dsh-agent-studio/forge/` | store, router, profiles, providers, data_plane, daemon |
 | `preview` | 树枝 | Phase B M5 零打洞沙箱/裸机端口预览代理与租约管理：专用 /agent-studio/preview-ws 二进制流多路复用、Mode 5A 独立预览域与 Mode 5B 强制 CSP 沙箱代理、端口防反弹与 Fail-Closed 瞬时吊销（I14、F12） | `packages/dsh-agent-studio/preview/` | store, router, providers, daemon |
 | `autopilot` | 树枝 | Phase B M6 轻量 Autopilot（Cron 定时与验签入站 Webhook 触发、并发与日预算、熔断）与物理只读（:ro）Verifier 沙箱及审批超时 Fail-Closed 引擎（I15、I16、F13） | `packages/dsh-agent-studio/automation/` | store, router, profiles, providers, data_plane, forge, daemon |
-| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具 | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, forge, preview, autopilot, daemon |
+| `notify` | 树枝 | Phase C M7 移动端随身审批与通知模块：纯 Node 零依赖 RFC 8291/8292 WebPush、认证移动端审批 PWA（/agent-studio-mobile/*）、可插拔 IM 交互卡片适配器（飞书/Slack/Telegram/钉钉）及一次性加密 Nonce 防重放守卫（I17、F14） | `packages/dsh-agent-studio/notify/` | store, router, profiles, providers, forge |
+| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具 | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, forge, preview, autopilot, notify, daemon |
 
 ## 3. 动词：系统怎么变
 
@@ -210,6 +217,21 @@
 | verifying → cancelled | `manageAutopilotRule` | owner, orchestrator, runtime | I5 |
 | awaiting_human → cancelled | `manageAutopilotRule` | owner, orchestrator, runtime | I5 |
 
+**`PushSubscriptionState`**（`PushSubscription.state`）：active（有效推送订阅，接收零密文审批摘要通知）；revoked（已退订或推送网关返回 404/410 Gone 自动摘除）。初始 active；终止 revoked。状态只能在 `packages/dsh-agent-studio/notify/notify-service.mjs` 里写入；其余迁移一律非法。锚点 `packages/dsh-agent-studio/store-migrations.mjs::PushSubscriptionState`
+
+| 迁移 | 由动作 | 谁能触发 | 前置规则 |
+| --- | --- | --- | --- |
+| active → revoked | `manageNotificationChannel` | owner, orchestrator | I5 |
+
+**`NotificationChannelState`**（`NotificationChannel.state`）：enabled（通道已启用，接收脱敏审批卡片并按配置模式受理回调）；paused（通道已暂停，不外发通知且拒绝回调）；removed（通道已软删除）。初始 enabled；终止 removed。状态只能在 `packages/dsh-agent-studio/notify/notify-service.mjs` 里写入；其余迁移一律非法。锚点 `packages/dsh-agent-studio/store-migrations.mjs::NotificationChannelState`
+
+| 迁移 | 由动作 | 谁能触发 | 前置规则 |
+| --- | --- | --- | --- |
+| enabled → paused | `manageNotificationChannel` | owner, orchestrator | I5 |
+| paused → enabled | `manageNotificationChannel` | owner, orchestrator | I5 |
+| enabled → removed | `manageNotificationChannel` | owner, orchestrator | I5 |
+| paused → removed | `manageNotificationChannel` | owner, orchestrator | I5 |
+
 ### 动作
 
 | 动作 | 做什么 | 作用于 | 效果 | 前置 | 调用 | 模块 | 锚点 |
@@ -240,6 +262,8 @@
 | `manageAutopilotRule(rule_id: string?, name: string?)` | 创建、更新、暂停、恢复或软删除 AutopilotRule，校验 Cron 频次下限（>=5 分钟）、审批超时硬禁 auto_allow 及凭据引用格式，或取消进行中的 AutopilotRun | AutopilotRule, AutopilotRun | AutopilotRuleState: enabled→paused；AutopilotRuleState: paused→enabled；AutopilotRuleState: enabled→removed；AutopilotRuleState: paused→removed；AutopilotRunState: queued→cancelled；AutopilotRunState: coding→cancelled；AutopilotRunState: verifying→cancelled；AutopilotRunState: awaiting_human→cancelled；创建 AutopilotRule；改 AutopilotRule.error_code | I5 | — | autopilot | `packages/dsh-agent-studio/automation/autopilot-service.mjs::createRule` |
 | `triggerAutopilot(rule_id: string, trigger_key: string)` | 经 Cron skip-misfire、验签 Webhook（先验签后解析、不可信 Nonce 封装、发送者白名单守卫）或人工放行触发，在单事务内原子校验去重键、并发上限与日预算后推进 Coder->物理只读 Verifier 编排与审批超时拒止 | AutopilotRule, AutopilotRun | AutopilotRunState: queued→coding；AutopilotRunState: queued→verifying；AutopilotRunState: queued→awaiting_human；AutopilotRunState: coding→verifying；AutopilotRunState: coding→awaiting_human；AutopilotRunState: coding→completed；AutopilotRunState: coding→failed；AutopilotRunState: verifying→coding；AutopilotRunState: verifying→completed；AutopilotRunState: verifying→awaiting_human；AutopilotRunState: verifying→failed；AutopilotRunState: awaiting_human→queued；创建 AutopilotRun；改 AutopilotRun.verdict, AutopilotRun.error_code | I5 | — | autopilot | `packages/dsh-agent-studio/automation/autopilot-service.mjs::handleWebhook` |
 | `runReadOnlyVerifier(workspace_id: string, backend: string?)` | 在目标执行主机拉起挂载 /workspace:ro 的临时 --network none Docker 沙箱（经 Go Daemon 与 DaemonClient 能力协商 Fail-Closed 校验），执行独立模型/后端审查并解析结构化结论，退出后自动销毁临时容器 | Environment, Host | [编排]；编排 dispatchAgentRun → controlAgentRun | I5 | — | autopilot | `packages/dsh-agent-studio/automation/verifier-runner.mjs::runReadOnlyVerifier` |
+| `manageNotificationChannel(channel_id: string?, sub_id: string?)` | 订阅或吊销 WebPush 设备（校验端点防 SSRF）以及创建、更新、启停、测试或删除 IM 通知通道（Mode 7B 强制必填操作人白名单与验签 CredentialRef） | PushSubscription, NotificationChannel | PushSubscriptionState: active→revoked；NotificationChannelState: enabled→paused；NotificationChannelState: paused→enabled；NotificationChannelState: enabled→removed；NotificationChannelState: paused→removed；创建 PushSubscription；创建 NotificationChannel | I5 | push_and_im | notify | `packages/dsh-agent-studio/notify/notify-service.mjs::createChannel` |
+| `handleMobileApprovalCallback(channel_id: string, action_nonce: string)` | 校验 Mode 7B IM 平台加密签名、时间戳窗口、操作人白名单与一次性 128-bit approval_nonces 原子核销（同时吊销同审批兄弟按钮），再以确定性 op_id 委托既有 controlAgentRun 执行幂等审批 | NotificationChannel, AgentRun | [编排]；编排 controlAgentRun | I5 | push_and_im | notify | `packages/dsh-agent-studio/notify/notify-service.mjs::handleImCallback` |
 
 ### 自动触发
 
@@ -267,6 +291,7 @@
 | I14 | 不变量 | 零打洞端口预览隔离与防反弹守卫：沙箱预览仅经每环境独立只读挂载 preview.sock（零令牌入容器）与专用 /agent-studio/preview-ws 承载（绝不复用 /agent-studio/daemon-ws 影响 N2/I11）；容器与宿主机双重硬阻断 18080 及 EgressGateway/dsh 敏感回环端口；Mode 5A 独立 eTLD+1 域经一次性 handoff 换取 __Host-as_preview 并在进沙箱前剥离预览 Cookie 与主站 Authorization；Mode 5B 对全响应强制覆写 CSP sandbox（严禁 allow-same-origin）并双向剥离 Cookie/Authorization/Set-Cookie；环境挂起或删除立即吊销全部预览返 410 | PreviewSession.target_port, PreviewSession.mode | 在维持 --network none 与 I10 零凭据入容器底线的前提下，防止回环反弹访问网关凭据路由、防止主站 Cookie 泄漏与 cookie tossing，并隔离重负载流量保护控制面时延 | `daemon/internal/preview/policy.go`, `daemon/internal/preview/bridge_client.go`, `daemon/internal/preview/hub.go`, `daemon/internal/preview/channel.go`, `packages/dsh-agent-studio/preview/preview-service.mjs`, `packages/dsh-agent-studio/preview/preview-proxy.mjs`, `packages/dsh-agent-studio/preview/preview.test.mjs`, `scripts/dev/m5-sandbox-preview.test.mjs` |
 | I15 | 不变量 | 机械只读 Verifier 与无人值守审批超时 Fail-Closed 守卫：Verifier 沙箱必须在 Linux 挂载层强制 /workspace:ro 与 agent-studio.read_only=true（且 DaemonClient 校验 daemon.info.sandbox_read_only_support 与创建回执，旧守护进程立拒）；跨环境验证源 verify_source_env_id 仅在 workspace_read_only=true 且严格匹配目标托管 worktree 非符号链接目录时放行；无人值守审批超时仅允许 deny 或 interrupt（Schema 硬禁 auto_allow），缺失或非法 Verifier 结论一律降级 needs_human | AutopilotRule.approval_on_timeout, AutopilotRun.verdict | 确保 Verifier 物理级不可篡改代码或测试凑绿，并杜绝无人值守任务无限挂起或静默自动批准危险命令 | `daemon/internal/sandbox/verifier_mount.go`, `packages/dsh-agent-studio/hosts/daemon-client.mjs`, `packages/dsh-agent-studio/automation/verifier-runner.mjs`, `packages/dsh-agent-studio/automation/autopilot-helpers.mjs`, `packages/dsh-agent-studio/automation/autopilot.test.mjs`, `scripts/dev/m6-autopilot-verifier.test.mjs` |
 | I16 | 不变量 | 验签入站 Webhook 防重放、不可信载荷隔离与 Autopilot 有界预算：Webhook 必须在解析 JSON 前完成基于 CredentialRef 的恒定时间加密验签（含时间戳偏斜校验），以 UNIQUE(rule_id, trigger_key) 幂等防重放，外部载荷经清洗脱敏封装于随机 Nonce 信封；GitHub/GitLab 未命中发送者白名单一律挂起 awaiting_human；Cron 强制 >=5 分钟间隔且重启 skip-misfire；严格执行单规则/全局并发上限、UTC 日预算、冷却间隔与连续 3 次基础故障熔断 | AutopilotRule.daily_run_cap, AutopilotRun.trigger_key | 防止未认证入站滥用、Webhook 重放风暴、Prompt Injection 与失控算力消耗 | `packages/dsh-agent-studio/automation/cron-parser.mjs`, `packages/dsh-agent-studio/automation/webhook-guard.mjs`, `packages/dsh-agent-studio/automation/autopilot-service.mjs`, `packages/dsh-agent-studio/automation/autopilot.test.mjs`, `scripts/dev/m6-autopilot-verifier.test.mjs` |
+| I17 | 不变量 | 零泄露移动推送、端点防 SSRF 与一次性签名审批守卫：WebPush 载荷经纯 Node RFC 8291/8292 加密且严禁包含原始命令、diff 或密文；订阅端点强制公网 HTTPS 且拒绝回环/私网/元数据 IP；Mobile PWA 页面强制 I5 owner 认证；Mode 7B IM 交互回调强制平台签名、非空操作人白名单、SQLite 原子单次核销 approval_nonces（重放返 410），高危或截断审批隐藏 Allow 按钮强制回 PWA 审阅完整命令（#162）并复用 I11 幂等 op_id | PushSubscription.endpoint, NotificationChannel.callback_mode | 避免第三方推送网关或聊天记录泄露代码与凭据，防止 SSRF 与群聊越权/重放误批危险操作 | `packages/dsh-agent-studio/notify/webpush-crypto.mjs`, `packages/dsh-agent-studio/notify/im-adapters.mjs`, `packages/dsh-agent-studio/notify/mobile-pwa.mjs`, `packages/dsh-agent-studio/notify/notify-service.mjs`, `packages/dsh-agent-studio/notify/notify.test.mjs`, `scripts/dev/m7-mobile-approval.test.mjs` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
 
@@ -284,15 +309,16 @@
 | I14 | openPreview（创建 PreviewSession；例子 E24） | 例子验证 |
 | I15 | manageAutopilotRule（创建 AutopilotRule；例子 E28）；triggerAutopilot（创建 AutopilotRun、写 AutopilotRun.verdict；例子 E27） | 例子验证 |
 | I16 | manageAutopilotRule（创建 AutopilotRule；例子 E28）；triggerAutopilot（创建 AutopilotRun；例子 E26） | 例子验证 |
+| I17 | manageNotificationChannel（创建 PushSubscription、创建 NotificationChannel；例子 E30） | 例子验证 |
 
 ### K6 权限与归属
 
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
-| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier |
-| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier |
+| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
+| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback |
 | `runtime` | system | 中央插件内部的启动自动对账、断线检测与瞬时故障指数退避重连调度器 | connectEnvironment, suspendEnvironment, reconcileEnvironments, reactToPullRequest, closePreview, manageAutopilotRule |
-| `automation` | system | 绑定于唯一部署所有者 principal_id 的受控系统角色，仅能通过 Cron 调度或经加密签名验证的 POST /agent-studio/webhooks/:rule_id 触发已启用的 AutopilotRule 并全量审计，绝不可访问通用 owner_rpc 或任意主机接口（M6） | triggerAutopilot, runReadOnlyVerifier |
+| `automation` | system | 绑定于唯一部署所有者 principal_id 的受控系统角色，仅能通过 Cron 调度或经加密签名验证的 POST /agent-studio/webhooks/:rule_id 触发已启用的 AutopilotRule 并全量审计，绝不可访问通用 owner_rpc 或任意主机接口（M6） | triggerAutopilot, runReadOnlyVerifier, handleMobileApprovalCallback |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
 | --- | --- | --- | --- |
@@ -303,6 +329,8 @@
 | `PreviewSession` | principal_id | — | owner, orchestrator |
 | `AutopilotRule` | principal_id | — | owner, orchestrator, automation |
 | `AutopilotRun` | principal_id | — | owner, orchestrator, automation |
+| `PushSubscription` | principal_id | — | owner |
+| `NotificationChannel` | principal_id | — | owner |
 
 ### K7 一致性与并发
 
@@ -330,6 +358,8 @@
 | `manageAutopilotRule` | 是 | none | none |
 | `triggerAutopilot` | 是 | trigger_key | none |
 | `runReadOnlyVerifier` | 否 | none | none |
+| `manageNotificationChannel` | 是 | none | none |
+| `handleMobileApprovalCallback` | 是 | action_nonce | none |
 
 ### K8 失败语义
 
@@ -348,6 +378,7 @@
 | F11 | bindPullRequest, reactToPullRequest, controlPullRequestBinding | unavailable（code_forge） | degrade | PrBindingState.paused | forge-unavailable / forge-rate-limited / credential-missing（显式退避或暂停监听，绝不静默吞错或绕过白名单） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 | F12 | openPreview, closePreview | unavailable | fail | PreviewState.closed | preview-bridge-unsupported / preview-port-forbidden / preview-port-unreachable / preview-quota-exceeded / preview-requires-reverse-ws（或代理层 410/503，绝不放行非法端口或复用旧容器流） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 | F13 | triggerAutopilot, runReadOnlyVerifier | rejected（违反 I16） | fail | AutopilotRunState.awaiting_human | 401 unauthorized / 429 autopilot-quota-exceeded / autopilot-approval-timeout / autopilot-circuit-open / sandbox-read-only-unsupported（绝不静默降级为 :rw 或自动放行审批） | `packages/dsh-agent-studio/store.mjs::StudioError` |
+| F14 | manageNotificationChannel, handleMobileApprovalCallback | unavailable（push_and_im） | fail | PushSubscriptionState.revoked | notify-endpoint-forbidden / 401 unauthorized / 403 forbidden / 410 nonce-expired-or-replayed（失效 WebPush 订阅自动吊销，高危审批回退 PWA） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 
 ## 4. 承诺：对外承诺了什么（不可逆）
 
@@ -357,12 +388,13 @@
 | --- | --- | --- | --- | --- | --- |
 | `dsh_runtime_seam` | lib | executeOnEnvironment, accessEnvironmentFiles | `packages/dsh-agent-studio/router/agent-routing.mjs` | 只增不改 | dsh 原生 Agent, Claude Code 插件, Codex 插件, Agy 适配层, OpenCode 2.0 适配层, 浏览器终端 |
 | `daemon_rpc` | rpc | registerHost, refreshHost, assignHostProfile, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, dispatchAgentRun, controlAgentRun, bindPullRequest, reactToPullRequest | `daemon/proto/daemon-rpc.v1.json` | 只增不改 | 中央 Studio 插件, Host Daemon (Go) |
-| `owner_rpc` | rpc | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier | `packages/dsh-agent-studio/plugin.mjs` | 只增不改 | Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP) |
+| `owner_rpc` | rpc | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback | `packages/dsh-agent-studio/plugin.mjs` | 只增不改 | Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP) |
 | `owner_events` | http | registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier | `packages/dsh-agent-studio/cli/owner-events.mjs` | 只增不改 | Web 控制面板, 全局侧栏徽章与会话审批条 |
 | `preview_proxy` | http | openPreview, closePreview | `packages/dsh-agent-studio/preview/preview-proxy.mjs` | 只增不改 | 所有者浏览器, Go Host Daemon preview tunnel |
 | `sidebar_bridge` | http | accessEnvironmentFiles, operateEnvironmentGit | `packages/dsh-agent-studio/sidebar/bridge.mjs` | 只增不改 | dsh-better-sidebar |
 | `autopilot_webhook` | http | triggerAutopilot | `packages/dsh-agent-studio/automation/webhook-guard.mjs` | 只增不改 | GitHub Webhooks, GitLab Webhooks, 自有签名 CI 回调 |
-| `sqlite_schema` | db | Host, Profile, Environment, PrBinding, AutopilotRule, AutopilotRun | `packages/dsh-agent-studio/store.mjs` | 版本化 | 中央 Studio 插件, CLI state 备份恢复 |
+| `mobile_approval` | http | manageNotificationChannel, handleMobileApprovalCallback | `packages/dsh-agent-studio/notify/mobile-pwa.mjs` | 只增不改 | 所有者手机浏览器 PWA, 飞书/Slack/Telegram/钉钉回调 |
+| `sqlite_schema` | db | Host, Profile, Environment, PrBinding, AutopilotRule, AutopilotRun, PushSubscription, NotificationChannel | `packages/dsh-agent-studio/store.mjs` | 版本化 | 中央 Studio 插件, CLI state 备份恢复 |
 
 ### K10 外部依赖
 
@@ -372,6 +404,7 @@
 | `docker_engine` | 执行主机上的 Docker 引擎，由 Go Host Daemon 直接经本机 Docker Socket 调用，从 Docker Hub 或 GitHub Container Registry（ghcr.io）拉取多架构（linux/amd64、linux/arm64）沙箱基础镜像并创建 --network none 强隔离容器 | 主机具备可用 Docker 引擎（优先 Rootless，兼容传统 Docker 并在 UI 显式标注）；镜像由 Docker Hub / ghcr.io 分发（私仓凭据走 CredentialRef）；容器仅使用 --cap-drop=ALL、no-new-privileges、--network none 与资源上限，不挂 docker.sock 进沙箱 | `daemon/` | — | F3, F9, F4 | 困难 |
 | `openssh` | 可选回退：OpenSSH 受控通道（StrictHostKeyChecking=yes、BatchMode=yes、ForwardAgent=no），仅用于无法外连中央时由中央主动上传校验静态 Go Host Daemon 并建立控制隧道；首选路径为守护进程反向 WebSocket，不依赖 SSH | 部署环境已配置受控 SSH 别名与 known_hosts；远端主机仅需 POSIX 环境即可拉起零依赖 Go Host Daemon | `packages/dsh-agent-studio/hosts/` | — | F1, F2, F8 | 容易 |
 | `code_forge` | 代码托管平台 REST API（GitHub REST v3 / GitLab 及自建 GitLab REST v4），默认经执行主机 EgressGateway 受限只读代理 forge.request 访问（遵守 Profile.egress_rules 与内存凭据注入），显式配置时可选中央直连 | 支持条件 ETag（If-None-Match/304）轮询与速率限制响应头；自建 GitLab 可经执行主机代理或放行私网规则访问；默认仅需只读最小权限 Token | `daemon/internal/egress/forge_proxy.go`, `packages/dsh-agent-studio/forge/` | — | F11 | 容易 |
+| `push_and_im` | 标准 WebPush 浏览器推送网关（APNs/FCM/Autopush）与可选飞书/Slack/Telegram/钉钉出站通知与回调接口，全部凭据经 CredentialRef 管理且外发仅含零密文最小摘要（M7、I17） | WebPush 订阅端点为公网 HTTPS 且支持 RFC 8291 aes128gcm 与 RFC 8292 VAPID；IM 平台回调提供可验证签名与不可伪造操作人 ID | `packages/dsh-agent-studio/notify/` | — | F14 | 容易 |
 
 ### K11 数据生命周期
 
@@ -383,6 +416,8 @@
 | `PrBinding` | 已关闭绑定的反应事件保留 30 天且每绑定上限 200 条（prunePrEvents）；移除环境时自动级联关闭活跃绑定 | soft | SQLite schema 15→16 新增 pr_bindings 与 pr_reaction_events 表 | — |
 | `AutopilotRule` | 永久保留直至所有者软删除 | soft | — | — |
 | `AutopilotRun` | 保留 30 天后定期清理 | hard | — | — |
+| `PushSubscription` | 持续保留直至所有者退订或推送网关返回 404/410 自动吊销 | soft | — | — |
+| `NotificationChannel` | 永久保留直至所有者软删除 | soft | — | — |
 
 ### K12 质量约束
 
@@ -431,10 +466,12 @@
 - **E27** 给定真实编译的静态 Go Host Daemon 与已启用审批超时自动拒止的 Coder->Verifier 规则，当 `triggerAutopilot`，则Go Host Daemon 在 daemon.info 声明 sandbox_read_only_support=true；物理只读 Verifier 强制挂载 /workspace:ro（跨环境 :rw 必被拒）；无人值守审批超时后以确定性 op_id 自动下发 deny 并将任务转入 awaiting_human。（结束于 AutopilotRunState.awaiting_human · 验证 I5, I10, I11, I15）
 - **E28** 给定所有者通过 manageAutopilotRule 创建并维护 Cron/Webhook 自动化规则，当 `manageAutopilotRule`，则小于 5 分钟的高频 Cron 与 approval_on_timeout=allow 均在入库前被拒绝；合法规则落库为 enabled，目标环境移除时自动转 paused。（结束于 AutopilotRuleState.enabled · 验证 I5, I15, I16）
 - **E29** 给定一个就绪的 Docker 沙箱工作区与在线 Go Host Daemon，当 `runReadOnlyVerifier`，则拉起挂载 /workspace:ro 的独立只读 Verifier 容器执行审查，解析结构化 <verifier_verdict>（缺失或畸形降级 needs_human），并在结束后自动回收临时容器。（验证 I5, I10, I15）
+- **E30** 给定所有者注册移动端 WebPush 订阅并触发受管 AgentRun 权限审批，当 `manageNotificationChannel`，则私网或云元数据端点被 notify-endpoint-forbidden 拒绝；合法公网 HTTPS 订阅接收纯 Node RFC 8291/8292 加密的零密文最小载荷（不含原始命令或密文）；未认证访问 /agent-studio-mobile/ 被 I5 拒绝返回 401。（结束于 PushSubscriptionState.active · 验证 I5, I17）
+- **E31** 给定一条启用 Mode 7B 的飞书 IM 审批通道（配置签名 CredentialRef 与白名单 ou_owner），当 `handleMobileApprovalCallback`，则高危命令在卡片上隐藏 Allow 仅保留 PWA 审阅与 Deny（#162）；常规命令回调验签失败返 401、非白名单操作人返 403、白名单首次点击原子核销一次性 Nonce 并以 I11 幂等 op_id 批准、重复点击返 410。（验证 I5, I11, I17）
 
 ## 6. 肉体（可以整块重新生成）
 
-只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`forge`（packages/dsh-agent-studio/forge/）、`preview`（packages/dsh-agent-studio/preview/）、`autopilot`（packages/dsh-agent-studio/automation/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
+只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`forge`（packages/dsh-agent-studio/forge/）、`preview`（packages/dsh-agent-studio/preview/）、`autopilot`（packages/dsh-agent-studio/automation/）、`notify`（packages/dsh-agent-studio/notify/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
 
 ## 7. 与“平均项目”不同的决定
 

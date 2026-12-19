@@ -15,7 +15,7 @@ kernel:
     - 不把上游代理账密、目标分流规则或模型/Git/远程 MCP 真实凭据放进沙箱容器，也不允许沙箱直连外网或未放行私网绕过外置代理
     - 不做本地项目镜像加文件同步式远程开发，也不做 code-server 或逐环境 IDE
     - 不维护过度设计的多版本 ProfileVersion 历史表，不做多租户、组织计费或静默跨主机迁移
-    - 手机端查看审批与推送通知（原 S5）不在首期范围，延后至后续里程碑
+    - 不重造独立 iOS/Android 原生 App（移动端查看审批与推送通知统一以中央 dsh WebPush PWA 与受控 IM 交互卡片实现，见 M7）
   status: confirmed
   date: "2026-12-04"
   acceptance: scripts/dev/
@@ -147,6 +147,13 @@ module:
     depends_on: [store, router, profiles, providers, data_plane, forge, daemon]
     source: human
 
+  notify:
+    def: Phase C M7 移动端随身审批与通知模块：纯 Node 零依赖 RFC 8291/8292 WebPush、认证移动端审批 PWA（/agent-studio-mobile/*）、可插拔 IM 交互卡片适配器（飞书/Slack/Telegram/钉钉）及一次性加密 Nonce 防重放守卫（I17、F14）
+    kind: branch
+    paths: [packages/dsh-agent-studio/notify/]
+    depends_on: [store, router, profiles, providers, forge]
+    source: human
+
   entry:
     def: 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具
     kind: branch
@@ -155,7 +162,7 @@ module:
       - packages/dsh-agent-studio/shims.mjs
       - packages/dsh-agent-studio/cli/
       - packages/dsh-agent-studio/client/
-    depends_on: [store, router, profiles, providers, data_plane, forge, preview, autopilot, daemon]
+    depends_on: [store, router, profiles, providers, data_plane, forge, preview, autopilot, notify, daemon]
     source: human
 
 # 术语（K1）：术语表里单独的一条，编号就是这个词。只为“不是任何元素、但必须说清”的词而设；对象、动作等元素自己的 term 字段已经进了术语表，不必重复。
@@ -229,6 +236,20 @@ value:
     base: enum
     values: [single_sandbox, coder_verifier, verifier_only]
     anchor: packages/dsh-agent-studio/automation/constants.mjs::AutopilotTemplateKind
+    source: human
+
+  NotificationChannelKind:
+    def: M7 移动端 IM 通知通道类型（feishu / slack / telegram / dingtalk / webhook_notify）
+    base: enum
+    values: [feishu, slack, telegram, dingtalk, webhook_notify]
+    anchor: packages/dsh-agent-studio/notify/constants.mjs::NotificationChannelKind
+    source: human
+
+  ApprovalCallbackMode:
+    def: M7 IM 卡片交互模式（pwa_link_only 零公网回调深链跳 PWA；interactive_callback 显式验签与一次性 Nonce 直批）
+    base: enum
+    values: [pwa_link_only, interactive_callback]
+    anchor: packages/dsh-agent-studio/notify/constants.mjs::ApprovalCallbackMode
     source: human
 
 # 对象（K2、K6、K11）：系统里的东西（实体），有自己的标识。属性的类型只能是基础类型、值类型、对象或状态机；类型是对象的属性表示组合：被包含的对象随它一起存在。
@@ -480,6 +501,47 @@ object:
     owner: principal_id
     readers: [owner, orchestrator, automation]
     anchor: packages/dsh-agent-studio/store-migrations.mjs::autopilot_runs
+    source: human
+
+  PushSubscription:
+    term: WebPush 设备订阅
+    def: 部署所有者在移动端或桌面 PWA 注册的 RFC 8291/8292 WebPush 推送订阅（强制公网 HTTPS 端点防 SSRF，遇 404/410 自动吊销；M7）
+    not: 独立原生移动 App 推送令牌
+    module: store
+    key: id
+    props:
+      id: {type: string, def: 持久化主键 sub_id, immutable: true}
+      principal_id: {type: string, immutable: true}
+      endpoint: {type: string, def: 经 SSRF 校验的公网 HTTPS WebPush 端点}
+      state: PushSubscriptionState
+    persisted: true
+    lifecycle:
+      retain: 持续保留直至所有者退订或推送网关返回 404/410 自动吊销
+      delete: soft
+    owner: principal_id
+    readers: [owner]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::push_subscriptions
+    source: human
+
+  NotificationChannel:
+    term: IM 审批通知通道
+    def: 部署所有者绑定的飞书/Slack/Telegram/钉钉通知通道，默认 Mode 7A 仅发脱敏深链卡片跳 PWA，显式配置验签密钥与操作人白名单后解锁 Mode 7B 一次性 Nonce 交互直批（M7）
+    not: 匿名群聊免登录审批机器人
+    module: store
+    key: id
+    props:
+      id: {type: string, def: 持久化主键 channel_id, immutable: true}
+      principal_id: {type: string, immutable: true}
+      kind: NotificationChannelKind
+      callback_mode: ApprovalCallbackMode
+      state: NotificationChannelState
+    persisted: true
+    lifecycle:
+      retain: 永久保留直至所有者软删除
+      delete: soft
+    owner: principal_id
+    readers: [owner]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::notification_channels
     source: human
 
 # 关系（K2）：两个各有标识的对象之间的引用（外键、引用字段）。对象属性里直接嵌套的对象（如 [OrderLine]）是组合，已经隐含一条关系，不必再写；要给组合补基数或删除策略时才写，via 指向那个属性。
@@ -763,6 +825,40 @@ machine:
       - packages/dsh-agent-studio/automation/autopilot-executor.mjs
     scope: [packages/dsh-agent-studio/automation/]
     anchor: packages/dsh-agent-studio/store-migrations.mjs::AutopilotRunState
+    source: human
+
+  PushSubscriptionState:
+    object: PushSubscription
+    field: state
+    states:
+      active: 有效推送订阅，接收零密文审批摘要通知
+      revoked: 已退订或推送网关返回 404/410 Gone 自动摘除
+    initial: active
+    terminal: [revoked]
+    transitions:
+      - {from: active, to: revoked, by: manageNotificationChannel}
+    writes_in: [packages/dsh-agent-studio/notify/notify-service.mjs]
+    scope: [packages/dsh-agent-studio/notify/]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::PushSubscriptionState
+    source: human
+
+  NotificationChannelState:
+    object: NotificationChannel
+    field: state
+    states:
+      enabled: 通道已启用，接收脱敏审批卡片并按配置模式受理回调
+      paused: 通道已暂停，不外发通知且拒绝回调
+      removed: 通道已软删除
+    initial: enabled
+    terminal: [removed]
+    transitions:
+      - {from: enabled, to: paused, by: manageNotificationChannel}
+      - {from: paused, to: enabled, by: manageNotificationChannel}
+      - {from: enabled, to: removed, by: manageNotificationChannel}
+      - {from: paused, to: removed, by: manageNotificationChannel}
+    writes_in: [packages/dsh-agent-studio/notify/notify-service.mjs]
+    scope: [packages/dsh-agent-studio/notify/]
+    anchor: packages/dsh-agent-studio/store-migrations.mjs::NotificationChannelState
     source: human
 
 # 动作（K4、K6、K7、K10）：系统里的核心操作：既可以是改变对象的写动作（默认 mutate：创建 creates、删除 deletes、状态迁移、改属性 writes），也可以是只读查询/决策（read）、路由/转发/代理（route）、或编排多个下级动作的主干动作（orchestrate，下级动作写 invokes）。写清谁能做（actors）、前提（requires）、一致性、调用的外部依赖。
@@ -1257,6 +1353,43 @@ action:
     anchor: packages/dsh-agent-studio/automation/verifier-runner.mjs::runReadOnlyVerifier
     source: human
 
+  manageNotificationChannel:
+    term: 管理移动推送订阅与 IM 审批通道
+    def: 订阅或吊销 WebPush 设备（校验端点防 SSRF）以及创建、更新、启停、测试或删除 IM 通知通道（Mode 7B 强制必填操作人白名单与验签 CredentialRef）
+    module: notify
+    on: [PushSubscription, NotificationChannel]
+    params:
+      channel_id: string?
+      sub_id: string?
+    creates: [PushSubscription, NotificationChannel]
+    calls: [push_and_im]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: packages/dsh-agent-studio/notify/notify-service.mjs::createChannel
+    source: human
+
+  handleMobileApprovalCallback:
+    term: 受理移动端与 IM 审批裁决
+    def: 校验 Mode 7B IM 平台加密签名、时间戳窗口、操作人白名单与一次性 128-bit approval_nonces 原子核销（同时吊销同审批兄弟按钮），再以确定性 op_id 委托既有 controlAgentRun 执行幂等审批
+    kind: orchestrate
+    module: notify
+    on: [NotificationChannel, AgentRun]
+    params:
+      channel_id: string
+      action_nonce: string
+    invokes: [controlAgentRun]
+    calls: [push_and_im]
+    requires: [I5]
+    actors: [owner, orchestrator, automation]
+    atomic: true
+    idempotent_by: action_nonce
+    concurrency: none
+    anchor: packages/dsh-agent-studio/notify/notify-service.mjs::handleImCallback
+    source: human
+
 # 规则（K5、K6）：invariant 永远为真；guard 是动作的前提；authz 是授权条件。每条都要写由什么强制。“处于某状态时某属性必须有值/为空”用 when + present/absent 写成结构，不写在 def 里。
 rule:
   I1:
@@ -1473,6 +1606,20 @@ rule:
     why: 防止未认证入站滥用、Webhook 重放风暴、Prompt Injection 与失控算力消耗
     source: human
 
+  I17:
+    def: 零泄露移动推送、端点防 SSRF 与一次性签名审批守卫：WebPush 载荷经纯 Node RFC 8291/8292 加密且严禁包含原始命令、diff 或密文；订阅端点强制公网 HTTPS 且拒绝回环/私网/元数据 IP；Mobile PWA 页面强制 I5 owner 认证；Mode 7B IM 交互回调强制平台签名、非空操作人白名单、SQLite 原子单次核销 approval_nonces（重放返 410），高危或截断审批隐藏 Allow 按钮强制回 PWA 审阅完整命令（#162）并复用 I11 幂等 op_id
+    kind: invariant
+    on: [PushSubscription.endpoint, NotificationChannel.callback_mode]
+    enforced_by:
+      - packages/dsh-agent-studio/notify/webpush-crypto.mjs
+      - packages/dsh-agent-studio/notify/im-adapters.mjs
+      - packages/dsh-agent-studio/notify/mobile-pwa.mjs
+      - packages/dsh-agent-studio/notify/notify-service.mjs
+      - packages/dsh-agent-studio/notify/notify.test.mjs
+      - scripts/dev/m7-mobile-approval.test.mjs
+    why: 避免第三方推送网关或聊天记录泄露代码与凭据，防止 SSRF 与群聊越权/重放误批危险操作
+    source: human
+
 # 角色（K6）：谁：人、系统内部的执行者、外部系统。
 role:
   owner:
@@ -1653,6 +1800,17 @@ failure:
     error: packages/dsh-agent-studio/store.mjs::StudioError
     source: human
 
+  F14:
+    def: WebPush 端点触发 SSRF 拦截或返回 404/410 Gone、IM 回调签名/时间戳非法、操作人不在白名单、或一次性 Nonce 过期/重放
+    during: [manageNotificationChannel, handleMobileApprovalCallback]
+    cause: unavailable
+    dependency: push_and_im
+    response: fail
+    leaves: PushSubscriptionState.revoked
+    user_sees: notify-endpoint-forbidden / 401 unauthorized / 403 forbidden / 410 nonce-expired-or-replayed（失效 WebPush 订阅自动吊销，高危审批回退 PWA）
+    error: packages/dsh-agent-studio/store.mjs::StudioError
+    source: human
+
 # ═══════════ 承诺：对外承诺了什么（不可逆） ═══════════
 # 契约（K9）：别人依赖的形状：API、事件、文件格式、持久化 schema。
 contract:
@@ -1711,6 +1869,8 @@ contract:
       - manageAutopilotRule
       - triggerAutopilot
       - runReadOnlyVerifier
+      - manageNotificationChannel
+      - handleMobileApprovalCallback
     spec: packages/dsh-agent-studio/plugin.mjs
     compat: additive
     consumers: [Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP)]
@@ -1752,10 +1912,19 @@ contract:
     consumers: [GitHub Webhooks, GitLab Webhooks, 自有签名 CI 回调]
     source: human
 
+  mobile_approval:
+    def: 移动端认证审批 PWA（GET /agent-studio-mobile/*）与可选 Mode 7B 验签 IM 回调（POST /agent-studio/im-callback/:channel_id）HTTP 契约（M7、I5、I17）
+    kind: http
+    exposes: [manageNotificationChannel, handleMobileApprovalCallback]
+    spec: packages/dsh-agent-studio/notify/mobile-pwa.mjs
+    compat: additive
+    consumers: [所有者手机浏览器 PWA, 飞书/Slack/Telegram/钉钉回调]
+    source: human
+
   sqlite_schema:
     def: 中央 Agent Studio SQLite 持久化契约（向前迁移、拒开高版本、单版本 Profile、持久化墓碑，并按 Q5=C 解耦旧 v0.4 表）
     kind: db
-    exposes: [Host, Profile, Environment, PrBinding, AutopilotRule, AutopilotRun]
+    exposes: [Host, Profile, Environment, PrBinding, AutopilotRule, AutopilotRun, PushSubscription, NotificationChannel]
     spec: packages/dsh-agent-studio/store.mjs
     compat: versioned
     consumers: [中央 Studio 插件, CLI state 备份恢复]
@@ -1798,6 +1967,15 @@ dependency:
     assumes: 支持条件 ETag（If-None-Match/304）轮询与速率限制响应头；自建 GitLab 可经执行主机代理或放行私网规则访问；默认仅需只读最小权限 Token
     replaceable: easy
     why: 支撑 M4 PR/CI/评审自动反应闭环，且通过统一 ForgeAdapter 隔离平台差异
+    source: human
+
+  push_and_im:
+    def: 标准 WebPush 浏览器推送网关（APNs/FCM/Autopush）与可选飞书/Slack/Telegram/钉钉出站通知与回调接口，全部凭据经 CredentialRef 管理且外发仅含零密文最小摘要（M7、I17）
+    kind: service
+    port: [packages/dsh-agent-studio/notify/]
+    assumes: WebPush 订阅端点为公网 HTTPS 且支持 RFC 8291 aes128gcm 与 RFC 8292 VAPID；IM 平台回调提供可验证签名与不可伪造操作人 ID
+    replaceable: easy
+    why: 以零原生 App 成本提供离桌随身审批能力，且各 IM 通道通过可插拔适配器隔离
     source: human
 
 # 质量约束（K12）：规模、延迟、成本、安全、隐私的硬线。
@@ -2065,6 +2243,21 @@ example:
     when: runReadOnlyVerifier
     then: 拉起挂载 /workspace:ro 的独立只读 Verifier 容器执行审查，解析结构化 <verifier_verdict>（缺失或畸形降级 needs_human），并在结束后自动回收临时容器
     verifies: [I5, I10, I15]
+    source: human
+
+  E30:
+    given: 所有者注册移动端 WebPush 订阅并触发受管 AgentRun 权限审批
+    when: manageNotificationChannel
+    then: 私网或云元数据端点被 notify-endpoint-forbidden 拒绝；合法公网 HTTPS 订阅接收纯 Node RFC 8291/8292 加密的零密文最小载荷（不含原始命令或密文）；未认证访问 /agent-studio-mobile/ 被 I5 拒绝返回 401
+    ends_in: PushSubscriptionState.active
+    verifies: [I5, I17]
+    source: human
+
+  E31:
+    given: 一条启用 Mode 7B 的飞书 IM 审批通道（配置签名 CredentialRef 与白名单 ou_owner）
+    when: handleMobileApprovalCallback
+    then: 高危命令在卡片上隐藏 Allow 仅保留 PWA 审阅与 Deny（#162）；常规命令回调验签失败返 401、非白名单操作人返 403、白名单首次点击原子核销一次性 Nonce 并以 I11 幂等 op_id 批准、重复点击返 410
+    verifies: [I5, I11, I17]
     source: human
 
 # ═══════════ 治理：谁决定、还缺什么 ═══════════

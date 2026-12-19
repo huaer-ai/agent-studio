@@ -14,7 +14,7 @@ const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source'
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, previews, autopilot, notify, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const runLineage = providedLineage ?? new RunLineageStore({
     coordinator, workspaces, store,
@@ -58,7 +58,7 @@ export function createRpcDispatcher({
   };
 
   return async function dispatch(method, input, signal, principal) {
-    if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot });
+    if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify });
     switch (method) {
       case 'status':
         fields(input, []);
