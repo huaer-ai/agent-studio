@@ -42,7 +42,10 @@ type ManagedProcess struct {
 	reasoningEffort          string
 	unappliedReasoningEffort string
 	nativeSessionID          string
+	meta                     runParentMeta
 	pendingApprovalID        string
+	approvalSeq              uint64
+	exitSeq                  uint64
 	pendingApprovalQueue     []string
 	approvalResolvedOrder    []string
 	pid                      int
@@ -76,24 +79,6 @@ type ManagedProcess struct {
 	acpModelConfigID         string
 	acpModelAdvertised       bool
 	acpEffortConfigID        string
-}
-
-func (r *ManagedProcess) summaryLocked() proto.AgentRunSummary {
-	return proto.AgentRunSummary{
-		RunID:                    r.id,
-		EnvID:                    r.envID,
-		Backend:                  r.backend,
-		State:                    r.status,
-		Model:                    r.model,
-		ReasoningEffort:          r.reasoningEffort,
-		UnappliedReasoningEffort: r.unappliedReasoningEffort,
-		NativeSessionID:          r.nativeSessionID,
-		PendingApprovalID:        r.pendingApprovalID,
-		PID:                      r.pid,
-		ExitCode:                 r.exitCode,
-		LastSeq:                  r.buf.LastSeq(),
-		Error:                    r.errMsg,
-	}
 }
 
 // Supervisor tracks all live and recently exited managed processes in this Host Daemon (I11).
@@ -189,9 +174,9 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		})
 		s.storeAbortedLocked(p.RunID, &ManagedProcess{
 			id: p.RunID, envID: p.EnvID, backend: res.backend, status: termState,
-			model: res.effectiveModel, reasoningEffort: res.effectiveEffort,
+			model: res.effectiveModel, reasoningEffort: res.effectiveEffort, meta: sanitizeRunMeta(p),
 			inContainer: res.inContainer, stdinClosed: true, exitCode: &code, errMsg: errMsg,
-			exitedEmitted: true, buf: sr.buf, cancel: func() {},
+			exitSeq: ev.Seq, exitedEmitted: true, buf: sr.buf, cancel: func() {},
 			approvals: make(map[string]string), pendingSwitches: make(map[string]*pendingSwitch),
 		})
 		delete(s.starting, p.RunID)
@@ -263,7 +248,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		model: res.effectiveModel, providerRoute: boundRoute, inContainer: res.inContainer,
 		containerID: p.ContainerID, dockerHost: resolvedDockerHost, containerPGIDFile: pgidFile,
 		oneShot: oneShot, stdinClosed: oneShot, reasoningEffort: appliedEffort,
-		nativeSessionID: initialNativeSession, handshakePending: protocol == protocolACP,
+		nativeSessionID: initialNativeSession, meta: sanitizeRunMeta(p), handshakePending: protocol == protocolACP,
 		acpModelConfigID: "model", acpEffortConfigID: "effort",
 		buf: sr.buf, stdin: stdin, inputQ: newAgentInputQueue(), cmd: cmd, cancel: cancel,
 		approvals: make(map[string]string), approvalMeta: make(map[string]approvalMetaEntry),
@@ -368,37 +353,6 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 
 	go s.monitor(run, stdout, stderr)
 	return summary, nil
-}
-
-// SendInput enqueues follow-up text (and optional EOF) in strict FIFO order without blocking the RPC read loop (B1, #65).
-func (s *Supervisor) SendInput(p proto.AgentInputParams) (proto.AgentInputResult, error) {
-	s.mu.Lock()
-	run, replayOnly, evicted := s.lookupRunLocked(p.RunID)
-	s.mu.Unlock()
-	if evicted || (run != nil && replayOnly) {
-		return proto.AgentInputResult{}, errors.New("run-already-exited")
-	}
-	if run == nil {
-		return proto.AgentInputResult{}, errors.New("run-not-found")
-	}
-	run.mu.Lock()
-	defer run.mu.Unlock()
-	if run.status.IsTerminal() {
-		return proto.AgentInputResult{}, errors.New("run-already-exited")
-	}
-	if run.handshakePending {
-		return proto.AgentInputResult{}, errors.New("run-handshake-pending")
-	}
-	if run.stdinClosed || run.stdin == nil || run.inputQ == nil {
-		return proto.AgentInputResult{}, errors.New("stdin-closed")
-	}
-	if err := run.inputQ.enqueue(p.Text, p.EOF); err != nil {
-		return proto.AgentInputResult{}, err
-	}
-	if p.EOF {
-		run.stdinClosed = true
-	}
-	return proto.AgentInputResult{RunID: p.RunID, Accepted: true}, nil
 }
 
 // Approve resolves a pending approval idempotently without replaying already committed decisions (I11).

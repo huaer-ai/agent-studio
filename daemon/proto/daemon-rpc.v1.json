@@ -208,6 +208,9 @@
           "model": { "type": "string" },
           "reasoning_effort": { "type": "string" },
           "native_session_id": { "type": "string" },
+          "parent_session_id": { "type": "string" },
+          "parent_run_id": { "type": "string" },
+          "label": { "type": "string" },
           "env": { "type": "object", "additionalProperties": { "type": "string" } }
         }
       },

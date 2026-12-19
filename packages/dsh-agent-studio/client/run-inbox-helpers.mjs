@@ -192,6 +192,41 @@ export function classifyRunBucket(entry, { hasUnconfirmedInput = false, acknowle
   return 'archived';
 }
 
+/**
+ * Group runs inside an inbox bucket by optional D6-A `parent_session_id` (M3).
+ * Runs without `parent_session_id` remain top-level single cards; runs with `parent_session_id`
+ * collapse into a parent orchestrator session tree preserving first-appearance order.
+ */
+export function groupRunsByParentSession(bucketRuns) {
+  const items = [];
+  const groups = new Map();
+  for (const run of bucketRuns ?? []) {
+    const parentId = typeof run?.parent_session_id === 'string' && run.parent_session_id.trim() ? run.parent_session_id.trim() : '';
+    if (!parentId) {
+      items.push({ kind: 'single', run });
+      continue;
+    }
+    let group = groups.get(parentId);
+    if (!group) {
+      group = { kind: 'parent_group', parent_session_id: parentId, runs: [], summary: { total: 0, running: 0, attention: 0, completed: 0, failed: 0 } };
+      groups.set(parentId, group);
+      items.push(group);
+    }
+    group.runs.push(run);
+    group.summary.total += 1;
+    if (run.state === 'running') {
+      group.summary.running += 1;
+      if (run.pending_approval_id || run.start_uncertain || run.error) group.summary.attention += 1;
+    } else if (run.state === 'completed') {
+      group.summary.completed += 1;
+    } else if (run.state === 'failed') {
+      group.summary.failed += 1;
+      group.summary.attention += 1;
+    }
+  }
+  return items;
+}
+
 const READ_STORAGE_KEY = 'agent-studio-runs-read';
 export function loadReadRunIds() {
   try {

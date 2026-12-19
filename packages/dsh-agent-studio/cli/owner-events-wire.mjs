@@ -1,6 +1,18 @@
 // Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
 import { ChannelState, EnvironmentState, HostState } from '../store.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
+import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
+
+export function createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence } = {}) {
+  const lineage = new RunLineageStore({
+    coordinator, workspaces, store,
+    verifySessionOwner: createCentralSessionOwnerVerifier({ store, ctx, getSessionPersistence }),
+  });
+  const unhook = lineage.hookDaemons(daemons);
+  const origDispose = lineage.dispose.bind(lineage);
+  lineage.dispose = () => { unhook(); origDispose(); };
+  return lineage;
+}
 
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
@@ -15,10 +27,11 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
  * Build a strictly sanitized control-plane summary snapshot (zero secrets, zero raw env,
  * zero host private paths such as anchor_path or remote_root).
  */
-export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons } = {}) {
+export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage } = {}) {
   const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
-  const runList = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
+  const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
+  const runList = runLineage ? runLineage.decorateRuns(rawRuns) : rawRuns;
 
   const hostNameById = new Map();
   let hostsReady = 0;
@@ -61,6 +74,8 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
         run_id: run.run_id,
         environment_id: run.environment_id,
         session_id: run.session_id ?? '',
+        ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
+        ...(run.label ? { label: run.label } : {}),
         backend: run.backend ?? '',
         model: run.model ?? '',
         approval_id: String(run.pending_approval_id),

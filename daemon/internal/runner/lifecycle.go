@@ -18,6 +18,7 @@ type startingRun struct {
 	backend     proto.BackendName
 	model       string
 	effort      string
+	meta        runParentMeta
 	buf         *ringbuf.Buffer
 	setupCancel context.CancelFunc
 	canceled    bool
@@ -31,6 +32,9 @@ func (sr *startingRun) summary() proto.AgentRunSummary {
 		State:           proto.RunStatusAt(0),
 		Model:           sr.model,
 		ReasoningEffort: sr.effort,
+		ParentSessionID: sr.meta.parentSessionID,
+		ParentRunID:     sr.meta.parentRunID,
+		Label:           sr.meta.label,
 	}
 }
 
@@ -70,7 +74,7 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 	setupCtx, setupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	sr := &startingRun{
 		id: p.RunID, envID: p.EnvID, backend: backend,
-		model: effectiveModel, effort: effectiveEffort,
+		model: effectiveModel, effort: effectiveEffort, meta: sanitizeRunMeta(p),
 		buf: ringbuf.New(p.RunID, 2048), setupCancel: setupCancel,
 	}
 	s.mu.Lock()
@@ -161,6 +165,7 @@ func (s *Supervisor) finishProcessLocked(run *ManagedProcess, code int, errMsg s
 	}
 	finalStatus := run.status
 	ev, subs := run.buf.AppendOnly("exited", map[string]any{"exit_code": code, "state": string(finalStatus)})
+	run.exitSeq = ev.Seq
 	return func() {
 		s.archiveTerminalRun(run)
 		ringbuf.Notify(ev, subs)
@@ -219,6 +224,7 @@ func (s *Supervisor) abortFailedStart(run *ManagedProcess, runID string, reason 
 			"state":     string(finalStatus),
 			"error":     errMsg,
 		})
+		run.exitSeq = ev.Seq
 		notify = func() { ringbuf.Notify(ev, subs) }
 	} else if run.errMsg == "" {
 		run.errMsg = errMsg
@@ -358,13 +364,16 @@ func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, sub
 		}
 		s.mu.Unlock()
 		return proto.AgentAttachResult{
-			RunID:     runID,
-			State:     status,
-			LastSeq:   currentLast,
-			Truncated: truncated,
-			HasMore:   hasMore,
-			NextSeq:   nextSeq,
-			Events:    events,
+			RunID:           runID,
+			State:           status,
+			ParentSessionID: sr.meta.parentSessionID,
+			ParentRunID:     sr.meta.parentRunID,
+			Label:           sr.meta.label,
+			LastSeq:         currentLast,
+			Truncated:       truncated,
+			HasMore:         hasMore,
+			NextSeq:         nextSeq,
+			Events:          events,
 		}, unsub, nil
 	}
 	s.mu.Unlock()
@@ -380,7 +389,13 @@ func (s *Supervisor) AttachPaged(runID string, lastSeq uint64, maxBytes int, sub
 		RunID: runID, State: summary.State,
 		Model: summary.Model, ReasoningEffort: summary.ReasoningEffort,
 		UnappliedReasoningEffort: summary.UnappliedReasoningEffort,
-		NativeSessionID:          summary.NativeSessionID, PendingApprovalID: summary.PendingApprovalID,
+		NativeSessionID:          summary.NativeSessionID,
+		ParentSessionID:          summary.ParentSessionID,
+		ParentRunID:              summary.ParentRunID,
+		Label:                    summary.Label,
+		PendingApprovalID:        summary.PendingApprovalID,
+		ApprovalSeq:              summary.ApprovalSeq,
+		ExitSeq:                  summary.ExitSeq,
 		ExitCode: summary.ExitCode, Error: summary.Error,
 		LastSeq: currentLast, Truncated: truncated, HasMore: hasMore, NextSeq: nextSeq, Events: events,
 	}, unsub, nil
@@ -417,28 +432,4 @@ func (s *Supervisor) List(envID string) proto.AgentListResult {
 		entry.run.mu.Unlock()
 	}
 	return proto.AgentListResult{Runs: out}
-}
-
-// WithManagedDir configures the host managed_config_dir used to wire non-secret backend projections.
-func (s *Supervisor) WithManagedDir(dir string) *Supervisor {
-	s.managedDir = dir
-	return s
-}
-
-// WithHostGateway configures a reachable host-side egress loopback gateway for bare-host AgentRuns.
-func (s *Supervisor) WithHostGateway(fn HostGatewayFunc) *Supervisor {
-	s.hostGateway = fn
-	return s
-}
-
-// WithDockerHost pins container `docker exec` runs to the same Docker engine endpoint as sandbox.Manager.
-func (s *Supervisor) WithDockerHost(fn DockerHostFunc) *Supervisor {
-	s.dockerHost = fn
-	return s
-}
-
-// WithSandboxCodexSetup configures symlink-safe verification/migration of <agentStateDir>/.codex/config.toml on container Codex launches.
-func (s *Supervisor) WithSandboxCodexSetup(fn SandboxCodexSetupFunc) *Supervisor {
-	s.sandboxCodexSetup = fn
-	return s
 }

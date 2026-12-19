@@ -4,15 +4,20 @@ import { credentialRef, credentialValue } from '../profiles/profile-service.mjs'
 import { switchSessionModel } from './orchestrator-tools.mjs';
 import { createHostProfileSyncer, emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
 import { dispatchDiagnostic } from './rpc-diagnostics.mjs';
-import { cliPaths, isAnchorServing, isUnderAnchorsRoot, validateDispatchArgs } from './rpc-validators.mjs';
-import { reconcileSessionDefault } from './session-defaults.mjs';
+import { cliPaths, isAnchorServing, isUnderAnchorsRoot } from './rpc-validators.mjs';
+import { dispatchAgentRpc } from './agent-wait.mjs';
+import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
+  const runLineage = providedLineage ?? new RunLineageStore({
+    coordinator, workspaces, store,
+    verifySessionOwner: createCentralSessionOwnerVerifier({ store, ctx, getSessionPersistence }),
+  });
   const syncHosts = syncBoundHosts ?? createHostProfileSyncer({ profiles, daemons, workspaces, store, logger: ctx?.logger });
   const workspaceOf = (principal, input) => workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
   const gitOf = (principal, input) => git.for(workspaces.get(principal, text(input.workspace_id, 'workspace_id')).anchor_path);
@@ -285,6 +290,7 @@ export function createRpcDispatcher({
         git.forget(anchor);
         transfers.forget(anchor, wsId);
         coordinator?.pruneWorkspace?.(wsId);
+        runLineage?.pruneWorkspace?.(wsId);
         return { workspace_id: wsId, removed: true };
       }
 
@@ -331,26 +337,11 @@ export function createRpcDispatcher({
         return client.listSandboxes();
       }
       case 'agent.dispatch':
-        fields(input, ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env'], ['op_id', 'environment_id', 'session_id', 'backend']);
-        validateDispatchArgs(input);
-        return coordinator.dispatchAgentRun(principal, input);
-      case 'agent.control': {
-        fields(input, ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'], ['op_id', 'run_id', 'command']);
-        if (input.last_seq !== undefined) {
-          requireThat(typeof input.last_seq === 'number' && Number.isSafeInteger(input.last_seq) && input.last_seq >= 0, 'invalid-input', 'last_seq must be a non-negative safe integer');
-        }
-        const res = await coordinator.controlAgentRun(principal, input);
-        if (input.command === 'attach' && res?.run?.session_id) {
-          reconcileSessionDefault(sessionDefaults, coordinator, principal, res.run.session_id);
-        }
-        return res;
-      }
+      case 'agent.control':
       case 'agent.list':
-        fields(input, ['environment_id', 'session_id']);
-        return { runs: coordinator.list(principal, input) };
       case 'agent.get':
-        fields(input, ['run_id'], ['run_id']);
-        return coordinator.get(principal, text(input.run_id, 'run_id'));
+      case 'agent.wait':
+        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx });
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });

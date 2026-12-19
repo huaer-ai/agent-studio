@@ -151,7 +151,10 @@ export class DaemonClient {
   startSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.start', { ...guard, container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
   removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
-  startAgent(params, opts) { return this.call('agent.start', params, opts); }
+  startAgent(params, opts) {
+    const extra = typeof this.getStartMeta === 'function' ? this.getStartMeta(params) : null;
+    return this.call('agent.start', extra ? { ...params, ...extra } : params, opts);
+  }
   sendInput(params, opts) { return this.call('agent.input', params, opts); }
   approve(params, opts) { return this.call('agent.approve', params, opts); }
   switchModel(params, opts) { return this.call('agent.switch_model', params, opts); }
@@ -236,6 +239,10 @@ export class DaemonClient {
         for (const s of [...sub.holdback.keys()]) { if (s <= sub.cursor) sub.holdback.delete(s); }
         this.#drainHoldback(sub);
       }
+    }
+    if (typeof this.onAttachedRun === 'function') {
+      try { await this.onAttachedRun(null, null, res); }
+      catch (err) { console.warn('daemon attachAgent lineage hook error', err); }
     }
     return res;
   }
@@ -352,6 +359,10 @@ export class DaemonClient {
         onAttached: onAttached ? (att, ordered) => onAttached(run.run_id, att, ordered, run) : undefined,
         onFlushed: onFlushed ? att => onFlushed(run.run_id, { ...att, summary: run }) : undefined,
       });
+      if (typeof this.onAttachedRun === 'function') {
+        try { await this.onAttachedRun(env_id, run, attached); }
+        catch (err) { console.warn('daemon attachActiveRuns lineage hook error', err); }
+      }
       replayed.push({ ...attached, summary: run });
     }
     return replayed;

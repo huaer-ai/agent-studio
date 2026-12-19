@@ -309,6 +309,9 @@ type AgentStartParams struct {
 	Model           string            `json:"model,omitempty"`
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 	NativeSessionID string            `json:"native_session_id,omitempty"`
+	ParentSessionID string            `json:"parent_session_id,omitempty"`
+	ParentRunID     string            `json:"parent_run_id,omitempty"`
+	Label           string            `json:"label,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
 }
 
@@ -322,7 +325,12 @@ type AgentRunSummary struct {
 	ReasoningEffort          string        `json:"reasoning_effort,omitempty"`
 	UnappliedReasoningEffort string        `json:"unapplied_reasoning_effort,omitempty"`
 	NativeSessionID          string        `json:"native_session_id,omitempty"`
+	ParentSessionID          string        `json:"parent_session_id,omitempty"`
+	ParentRunID              string        `json:"parent_run_id,omitempty"`
+	Label                    string        `json:"label,omitempty"`
 	PendingApprovalID        string        `json:"pending_approval_id,omitempty"`
+	ApprovalSeq              uint64        `json:"approval_seq,omitempty"`
+	ExitSeq                  uint64        `json:"exit_seq,omitempty"`
 	PID                      int           `json:"pid,omitempty"`
 	ExitCode                 *int          `json:"exit_code,omitempty"`
 	LastSeq                  uint64        `json:"last_seq"`
@@ -342,7 +350,12 @@ type AgentAttachResult struct {
 	ReasoningEffort          string        `json:"reasoning_effort,omitempty"`
 	UnappliedReasoningEffort string        `json:"unapplied_reasoning_effort,omitempty"`
 	NativeSessionID          string        `json:"native_session_id,omitempty"`
+	ParentSessionID          string        `json:"parent_session_id,omitempty"`
+	ParentRunID              string        `json:"parent_run_id,omitempty"`
+	Label                    string        `json:"label,omitempty"`
 	PendingApprovalID        string        `json:"pending_approval_id,omitempty"`
+	ApprovalSeq              uint64        `json:"approval_seq,omitempty"`
+	ExitSeq                  uint64        `json:"exit_seq,omitempty"`
 	ExitCode                 *int          `json:"exit_code,omitempty"`
 	Error                    string        `json:"error,omitempty"`
 	LastSeq                  uint64        `json:"last_seq"`
