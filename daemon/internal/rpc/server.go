@@ -334,9 +334,9 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Hostname:         shortHost,
 			Tools:            hostfs.ProbeTools(),
 			Docker:           s.Sandbox.Probe(ctx),
-			ManagedConfigDir: s.Syncer.ManagedDir(),
-			SandboxRootGuard: true,
-			EgressSocket:     s.Gateway.Status().SocketPath,
+			ManagedConfigDir:       s.Syncer.ManagedDir(),
+			SandboxRootGuard:       true, SandboxReadOnlySupport: true,
+			EgressSocket:           s.Gateway.Status().SocketPath,
 		}, nil
 
 	case "profile.sync":

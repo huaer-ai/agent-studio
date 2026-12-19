@@ -134,17 +134,21 @@ export class DaemonClient {
   syncProfile(params, opts) { return this.call('profile.sync', params, opts); }
   egressStatus(opts) { return this.call('egress.status', undefined, opts); }
   async #sandbox(method, params, opts) {
-    if (params.workspace_root || method === 'sandbox.start' || params.protected_roots?.length || params.protected_dsh_home) {
+    const wantsReadOnly = params.workspace_read_only === true || Boolean(params.verify_source_env_id);
+    if (params.workspace_root || method === 'sandbox.start' || params.protected_roots?.length || params.protected_dsh_home || wantsReadOnly) {
       const info = this.sandboxInfo ??= await this.info(opts);
       if (info?.sandbox_root_guard !== true) throw new StudioError('sandbox-guard-unavailable');
+      if (wantsReadOnly && info?.sandbox_read_only_support !== true) throw new StudioError('sandbox-read-only-unsupported');
       if ((params.protected_roots?.length || params.protected_dsh_home) && info.identity !== await localHostIdentity()) throw new StudioError('host-identity-changed');
     }
-    return this.call(method, params, opts).catch(err => {
+    const res = await this.call(method, params, opts).catch(err => {
       if (err?.code === 'daemon-rpc-error' && /\bunsafe-sandbox-root\b/.test(err.message)) {
         throw new StudioError('unsafe-sandbox-root', err.message);
       }
       throw err;
     });
+    if (method === 'sandbox.create' && wantsReadOnly && res?.workspace_read_only !== true) throw new StudioError('sandbox-read-only-unsupported');
+    return res;
   }
   createSandbox(params, opts) { return this.#sandbox('sandbox.create', params, opts); }
   inspectSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.inspect', { ...guard, container_id }, opts); }
