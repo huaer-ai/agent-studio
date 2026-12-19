@@ -411,20 +411,9 @@ func EditText(target Target, edit EditSpec, expectedVersion string) (EditResult,
 	if err != nil {
 		return EditResult{}, err
 	}
-	if edit.OldString == "" || !strings.Contains(before, edit.OldString) {
-		return EditResult{}, fsErr("FS_CONFLICT", "oldString not found")
-	}
-	if !edit.ReplaceAll && strings.Count(before, edit.OldString) > 1 {
-		return EditResult{}, fsErr("FS_CONFLICT", "oldString appears multiple times")
-	}
-	var after string
-	if edit.ReplaceAll {
-		after = strings.ReplaceAll(before, edit.OldString, edit.NewString)
-	} else {
-		after = strings.Replace(before, edit.OldString, edit.NewString, 1)
-	}
-	if int64(len(after)) > MaxTextBytes {
-		return EditResult{}, fsErr("FS_TOO_LARGE", "edited file exceeds text RPC limit")
+	after, err := applyTextEdit(before, edit)
+	if err != nil {
+		return EditResult{}, err
 	}
 	afterBytes := []byte(after)
 	nextFi, err := atomicWriteFile(writePath, afterBytes, fi.Mode().Perm(), fi.ModTime(), false)

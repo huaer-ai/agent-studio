@@ -89,11 +89,52 @@ func cleanupSwappedBackups(entries []swappedEntry) {
 	}
 }
 
+const managedGroupID = 10001
+
+var (
+	syncerIsRoot     = func() bool { return os.Geteuid() == 0 }
+	chownGroupFn     = func(path string, gid int) error { return os.Lchown(path, -1, gid) }
+	chownFileGroupFn = func(f *os.File, gid int) error { return f.Chown(-1, gid) }
+)
+
+func syncerEffectiveUID() int {
+	if syncerIsRoot() {
+		return 0
+	}
+	if uid := os.Geteuid(); uid != 0 {
+		return uid
+	}
+	return 1000
+}
+
 func ensureDirMode(path string, mode os.FileMode) error {
+	var created []string
+	for cur := filepath.Clean(path); cur != "" && cur != "." && cur != string(filepath.Separator); {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		created = append(created, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
 	if err := os.MkdirAll(path, mode); err != nil {
 		return err
 	}
-	return os.Chmod(path, mode)
+	if len(created) == 0 {
+		created = []string{path}
+	}
+	for i := len(created) - 1; i >= 0; i-- {
+		if err := os.Chmod(created[i], mode); err != nil {
+			return err
+		}
+		if syncerIsRoot() {
+			_ = chownGroupFn(created[i], managedGroupID)
+		}
+	}
+	return nil
 }
 
 func randomToken(bytesLen int) (string, error) {
@@ -112,6 +153,9 @@ func stageFileAtomic(path string, raw []byte) (stagedFile, error) {
 	tmpName := tmp.Name()
 	if _, err = tmp.Write(raw); err == nil {
 		err = tmp.Chmod(0o640)
+	}
+	if err == nil && syncerIsRoot() {
+		_ = chownFileGroupFn(tmp, managedGroupID)
 	}
 	err = errors.Join(err, tmp.Close())
 	if err != nil {
@@ -206,8 +250,9 @@ func copyRegularFile(src, dst string, mode os.FileMode) error {
 	return nil
 }
 
-// mirrorFileInPlace copies src into dst without changing dst's inode (O_TRUNC), so running Docker
+// mirrorFileInPlace copies src into dst without changing dst's inode (O_TRUNC) when dst exists, so running Docker
 // containers bind-mounted read-only to dst immediately observe hot profile.sync updates (#58).
+// When dst does not yet exist, it stages via a temp file with mode and GID 10001 applied before rename.
 func mirrorFileInPlace(src, dst string, mode os.FileMode) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -216,26 +261,52 @@ func mirrorFileInPlace(src, dst string, mode os.FileMode) error {
 		}
 		return err
 	}
+	if _, statErr := os.Lstat(dst); errors.Is(statErr, os.ErrNotExist) {
+		tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp-*")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		if _, err = tmp.Write(data); err == nil {
+			err = tmp.Chmod(mode)
+		}
+		if err == nil && syncerIsRoot() {
+			_ = chownFileGroupFn(tmp, managedGroupID)
+		}
+		err = errors.Join(err, tmp.Close())
+		if err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
+		if err := os.Rename(tmpName, dst); err != nil {
+			_ = os.Remove(tmpName)
+			return err
+		}
+		return nil
+	}
 	f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}
 	_, wErr := f.Write(data)
 	cErr := f.Chmod(mode)
+	if wErr == nil && cErr == nil && syncerIsRoot() {
+		_ = chownFileGroupFn(f, managedGroupID)
+	}
 	clErr := f.Close()
 	return errors.Join(wErr, cErr, clErr)
 }
 
 // chownTreeGroup sets group ownership on root and its entries without following symlinks when running as root (#58).
 func chownTreeGroup(root string, gid int) {
-	if os.Geteuid() != 0 {
+	if !syncerIsRoot() {
 		return
 	}
 	_ = filepath.WalkDir(root, func(path string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
-		_ = os.Lchown(path, -1, gid)
+		_ = chownGroupFn(path, gid)
 		return nil
 	})
 }

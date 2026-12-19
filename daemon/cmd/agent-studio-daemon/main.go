@@ -87,7 +87,12 @@ func run(args []string) int {
 	// invocation never unlinks or disrupts an active daemon's socket (#225).
 	var connectToken string
 	if connectURL != "" {
-		connectToken = readToken(tokenFile)
+		var tokErr error
+		connectToken, tokErr = readToken(tokenFile)
+		if tokErr != nil {
+			fmt.Fprintf(os.Stderr, "agent-studio-daemon: invalid connect token: %v\n", tokErr)
+			return 2
+		}
 		if connectToken == "" {
 			fmt.Fprintln(os.Stderr, "agent-studio-daemon: --connect-url requires --token-file (or AGENT_STUDIO_TOKEN_FILE / AGENT_STUDIO_HOST_TOKEN)")
 			return 2
@@ -186,15 +191,55 @@ func run(args []string) int {
 	return 0
 }
 
-func readToken(path string) string {
-	if path != "" {
-		if raw, err := os.ReadFile(path); err == nil {
-			if tok := strings.TrimSpace(string(raw)); tok != "" {
-				return tok
-			}
+const maxTokenFileBytes = 64 * 1024
+
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
 		}
 	}
-	return strings.TrimSpace(os.Getenv("AGENT_STUDIO_HOST_TOKEN"))
+	return false
+}
+
+func readToken(path string) (string, error) {
+	if path != "" {
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", fmt.Errorf("open token file %q: %w", path, err)
+		}
+		defer func() { _ = f.Close() }()
+		fi, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("stat token file %q: %w", path, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("token file %q must be a regular file", path)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("token file %q has insecure permissions %04o (must not be group/world accessible, use 0600)", path, fi.Mode().Perm())
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("read token file %q: %w", path, err)
+		}
+		if len(raw) > maxTokenFileBytes {
+			return "", fmt.Errorf("token file %q exceeds maximum size", path)
+		}
+		tok := strings.TrimSpace(string(raw))
+		if tok == "" {
+			return "", fmt.Errorf("token file %q is empty", path)
+		}
+		if hasASCIIControl(tok) {
+			return "", fmt.Errorf("token file %q contains forbidden control characters", path)
+		}
+		return tok, nil
+	}
+	tok := strings.TrimSpace(os.Getenv("AGENT_STUDIO_HOST_TOKEN"))
+	if tok != "" && hasASCIIControl(tok) {
+		return "", errors.New("AGENT_STUDIO_HOST_TOKEN contains forbidden control characters")
+	}
+	return tok, nil
 }
 
 func selfSHA256() string {

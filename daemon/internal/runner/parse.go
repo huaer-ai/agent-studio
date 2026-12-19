@@ -116,38 +116,6 @@ func (r *ManagedProcess) captureSessionID(obj map[string]any) (string, bool) {
 	return sid, changed
 }
 
-// emitApprovalRequest records a newly discovered approval_id and appends approval_request once;
-// duplicate announcements for already-pending or already-decided IDs never reset state or reopen UI cards.
-func (r *ManagedProcess) emitApprovalRequest(aid string, payload map[string]any) {
-	r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{}, payload)
-}
-
-func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMetaEntry, payload map[string]any) {
-	if aid == "" {
-		r.appendOutputEvent("approval_request", payload)
-		return
-	}
-	r.mu.Lock()
-	if r.handshakePending || r.exitedEmitted {
-		r.mu.Unlock()
-		return
-	}
-	if prev := r.approvals[aid]; prev == "allow" || prev == "deny" || prev == "pending" || prev == "resolving" {
-		r.mu.Unlock()
-		return
-	}
-	r.approvals[aid] = "pending"
-	if r.approvalMeta == nil {
-		r.approvalMeta = make(map[string]approvalMetaEntry)
-	}
-	r.approvalMeta[aid] = meta
-	r.pendingApprovalQueue = append(r.pendingApprovalQueue, aid)
-	r.pendingApprovalID = r.pendingApprovalQueue[0]
-	ev, subs := r.buf.AppendOnly("approval_request", payload)
-	r.mu.Unlock()
-	ringbuf.Notify(ev, subs)
-}
-
 func isDaemonAuthoritativeEvent(kind string) bool {
 	switch kind {
 	case "started", "exited", "approval_resolved",
@@ -224,6 +192,9 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		aid, rawID := jsonIDToString(obj["request_id"])
 		if aid == "" {
 			aid, rawID = jsonIDToString(obj["approval_id"])
+		}
+		if !validApprovalID(aid) {
+			return
 		}
 		payload := boundedDetails(map[string]any{"request": obj["request"], "raw": obj})
 		if payload["details_truncated"] == true {
@@ -324,6 +295,9 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 			}
 		case "approval_request":
 			aid, rawID := jsonIDToString(item["id"])
+			if !validApprovalID(aid) {
+				return
+			}
 			r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "item": item})
 		}
 		return
@@ -357,6 +331,9 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		aid, rawID := jsonIDToString(obj["approval_id"])
 		if aid == "" {
 			aid, rawID = jsonIDToString(obj["id"])
+		}
+		if !validApprovalID(aid) {
+			return
 		}
 		r.emitApprovalRequestWithMeta(aid, approvalMetaEntry{rawID: rawID}, map[string]any{"approval_id": aid, "raw": obj})
 		return

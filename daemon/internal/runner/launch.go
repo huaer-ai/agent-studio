@@ -49,19 +49,66 @@ func resolveProtocol(p proto.AgentStartParams, backend proto.BackendName, argv [
 	}
 }
 
+func effectiveEnvValue(key string, explicitEnv, managedEnv map[string]string) string {
+	if v, ok := explicitEnv[key]; ok {
+		return v
+	}
+	if v, ok := managedEnv[key]; ok {
+		return v
+	}
+	return os.Getenv(key)
+}
+
+func hasConfiguredProxy(out, explicitEnv map[string]string) bool {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		if strings.TrimSpace(effectiveEnvValue(key, explicitEnv, out)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string) {
-	if os.Getenv("HTTP_PROXY") == "" && os.Getenv("http_proxy") == "" && os.Getenv("HTTPS_PROXY") == "" && os.Getenv("https_proxy") == "" {
+	if !hasConfiguredProxy(out, explicitEnv) {
 		return
 	}
 	for _, key := range []string{"NO_PROXY", "no_proxy"} {
 		if _, set := explicitEnv[key]; set {
 			continue
 		}
-		cur := os.Getenv(key)
-		if cur == "" {
-			out[key] = "127.0.0.1,localhost"
-		} else if !strings.Contains(cur, "127.0.0.1") {
-			out[key] = cur + ",127.0.0.1,localhost"
+		cur, ok := out[key]
+		if !ok {
+			cur = os.Getenv(key)
+		}
+		var hasStar, hasLoopbackIP, hasLocalhost bool
+		for _, part := range strings.Split(cur, ",") {
+			switch strings.ToLower(strings.TrimSpace(part)) {
+			case "*":
+				hasStar = true
+			case "127.0.0.1":
+				hasLoopbackIP = true
+			case "localhost":
+				hasLocalhost = true
+			}
+		}
+		if hasStar {
+			continue
+		}
+		var missing []string
+		if !hasLoopbackIP {
+			missing = append(missing, "127.0.0.1")
+		}
+		if !hasLocalhost {
+			missing = append(missing, "localhost")
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		trimmed := strings.TrimRight(strings.TrimSpace(cur), ",")
+		if trimmed == "" {
+			out[key] = strings.Join(missing, ",")
+		} else {
+			out[key] = trimmed + "," + strings.Join(missing, ",")
 		}
 	}
 }
@@ -228,6 +275,7 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 						hostEntry.PlaceholderAPIKey = token
 					}
 					applyModelRouteEnv(out, hostEntry, true)
+					appendLoopbackNoProxy(out, explicitEnv)
 				}
 				selectedHostEntry = &hostEntry
 			}
