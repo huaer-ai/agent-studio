@@ -4,7 +4,9 @@ export { watchEditorGeneration } from './editor-warning.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
 export { createSessionFolder } from './session-folder.mjs';
-export { createRunsTab, mergeAttachLogState } from './runs-tab.mjs';
+export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
+export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
+export { createEventRuntime, installGlobalWidgets } from './event-widgets.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.
 export const sessionReady = workspace => workspace?.state === 'ready' && workspace.connection?.state === 'connected' && Boolean(workspace.dsh_workspace_id);

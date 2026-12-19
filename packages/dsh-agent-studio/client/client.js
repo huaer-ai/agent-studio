@@ -1,5 +1,5 @@
 // Agent Studio management panel: browser entry shell loaded by dsh's client module loader.
-// Tab implementations, i18n and CSS are served from /agent-studio-assets/ as native browser modules.
+// Tab implementations, i18n, global widgets, and CSS are served from /agent-studio-assets/ as native browser modules.
 window.__ModuleLoader__.load({id:`agent-studio-dsh`,factory:require=>{
 var module={exports:{}};var exports=module.exports;
 Object.defineProperty(exports,Symbol.toStringTag,{value:`Module`});
@@ -8,16 +8,28 @@ const h=React.createElement,{useState,useEffect,useCallback,useRef}=React;
 
 const PANEL_ID=`agent-studio-hosts`;
 const POLL_MS=3000;
+const LIVE_SAFETY_POLL_MS=30000;
+const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
 const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-let activeUiWorkspace=null;
-const uiWorkspaceListeners=new Set();
-function setUiWorkspace(next) {
-  activeUiWorkspace=next??null;
-  for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);
+let activeUiWorkspace=null,activeLayout=null,activeEventRuntime=null;
+const uiWorkspaceListeners=new Set(),tabRequestListeners=new Set(),eventStreamListeners=new Set(),eventChangeListeners=new Set(),runtimeReadyListeners=new Set();
+const setUiWorkspace=next=>{activeUiWorkspace=next??null;for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);};
+const remembered={
+  get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch(error) {console.warn(error);return null;}},
+  set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
+};
+const openRunsPanel=()=>{remembered.set(`runs`);for(const fn of tabRequestListeners) fn(`runs`);activeLayout?.selectPanel?.(PANEL_ID);};
+let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
+const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch { /* ignore */ } }};
+const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch { /* ignore */ } }};
+function useGlobalEvents() {
+  const [snap,setSnap]=useState(()=>eventStreamSnapshot);
+  useEffect(()=>{const listener=next=>setSnap(next);eventStreamListeners.add(listener);setSnap(eventStreamSnapshot);return ()=>{eventStreamListeners.delete(listener);};},[]);
+  return snap;
 }
 
 // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
@@ -73,67 +85,9 @@ function Problem({t,error,testId,className}) {
     friendly?h(`div`,null,friendly):null,
     h(`div`,{className:friendly?`as-mono as-muted`:undefined,style:friendly?{marginTop:`2px`}:undefined},detail));
 }
-function Menu({label,testId,items}) {
-  const [open,setOpen]=useState(false);
-  const ref=useRef(null),trigger=useRef(null),startLast=useRef(false);
-  const id=React.useId();
-  const choices=()=>[...ref.current.querySelectorAll('[role="menuitem"]:not(:disabled)')];
-  const close=()=>{setOpen(false);trigger.current?.focus();};
-  const show=last=>{startLast.current=last;setOpen(true);};
-  React.useLayoutEffect(()=>{
-    if(!open) return;
-    const anchor = ref.current;
-    const panel = anchor.closest('.as-page');
-    const list = anchor.querySelector('[role="menu"]');
-    // #145: measure above first so inserting the popup at the bottom cannot
-    // extend the scroll range and move the trigger before we decide where it fits.
-    const place = () => {
-      const bounds = panel.getBoundingClientRect();
-      const button = anchor.getBoundingClientRect();
-      const needed = list.getBoundingClientRect().height + parseFloat(getComputedStyle(list).marginTop);
-      const fitsBelow = bounds.bottom - button.bottom >= needed;
-      const fitsAbove = button.top - bounds.top >= needed;
-      list.toggleAttribute('data-below', fitsBelow || !fitsAbove);
-    };
-    place();
-    const resize = new ResizeObserver(place);
-    resize.observe(panel);
-    resize.observe(list);
-    choices().at(startLast.current?-1:0)?.focus();
-    const away=event=>{if(!ref.current?.contains(event.target)) setOpen(false);};
-    document.addEventListener(`pointerdown`,away);
-    return () => {
-      resize.disconnect();
-      document.removeEventListener(`pointerdown`,away);
-    };
-  },[open]);
-  const onKeyDown=event=>{
-    const key=event.key;
-    if(!open) {
-      if(key===`ArrowDown`||key===`ArrowUp`) {event.preventDefault();show(key===`ArrowUp`);}
-      return;
-    }
-    // Return to the trigger before the browser advances Tab/Shift+Tab.
-    if(key===`Tab`) {close();return;}
-    if(![`ArrowUp`,`ArrowDown`,`Home`,`End`,`Escape`].includes(key)) return;
-    event.preventDefault();event.stopPropagation();
-    if(key===`Escape`) {close();return;}
-    const list=choices(),index=list.indexOf(document.activeElement);
-    if(list.length) list[key===`Home`?0:key===`End`?list.length-1:(index+(key===`ArrowUp`?-1:1)+list.length)%list.length].focus();
-  };
-  return h(`div`,{className:`as-menu`,ref,onKeyDown},
-    h(`button`,{ref:trigger,type:`button`,className:`as-btn as-btn-ghost`,onClick:()=>open?close():show(false),'aria-haspopup':`menu`,'aria-expanded':String(open),'aria-controls':open?id:undefined,'aria-label':label,title:label,'data-testid':testId},`⋯`),
-    open?h(`div`,{id,className:`as-menu-list`,role:`menu`,'aria-label':label},...items.map(item=>h(`button`,{key:item.testId,type:`button`,role:`menuitem`,tabIndex:-1,className:`as-menu-item${item.danger?` as-danger`:``}`,disabled:item.disabled,
-      'data-testid':item.testId,onClick:()=>{close();item.onClick();}},item.label))):null);
-}
 const Icon=({d,size=14})=>h(`svg`,{width:size,height:size,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:1.3,strokeLinecap:`round`,strokeLinejoin:`round`,'aria-hidden':true,style:{flex:`none`}},h(`path`,{d}));
 const Empty=({text,children})=>h(`div`,{className:`as-empty`},h(`div`,null,text),children);
 const SectionHead=({title,count,children})=>h(`div`,{className:`as-section-head`},h(`h3`,null,title),count===undefined?null:h(`span`,{className:`as-count`},String(count)),h(`span`,{className:`as-grow`}),children);
-
-const remembered={
-  get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch(error) {console.warn(error);return null;}},
-  set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
-};
 
 let bundlePromise=null;
 function loadModules() {
@@ -144,7 +98,7 @@ function loadModules() {
       import(`/agent-studio-assets/workspaces-tab.mjs`),
       import(`/agent-studio-assets/profiles-tab.mjs`),
     ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>{
-      const deps={React,call,parseTags,Badge,Button,Problem,Menu,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
+      const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
       return {
         dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
         HostsTab:hostsMod.createHostsTab(deps),
@@ -162,11 +116,14 @@ function loadModules() {
 }
 
 function Panel({useWorkspaces}={}) {
+  // Keep hook order stable (states[2]=data, states[4]=loadError, effects[0]=loadModules, effects[1]=load+poll).
   const [mods,setMods]=useState(null);
   const [modError,setModError]=useState(null);
   const [data,setData]=useState({hosts:[],workspaces:[],profiles:[],runs:[],egress:{},checks:{},stale:{runs:false,egress:{},checks:{}},loaded:false});
   // Count only registered Studio workspaces, including sessions opened through dsh's sidebar.
   const hasSessions=useWorkspaces?.(state=>state.items.some(item=>item.sessionIds.length>0&&data.workspaces.some(ws=>ws.dsh_workspace_id===item.workspaceId)));
+  const knownSessionIdsList=useWorkspaces?.(state=>state.items.flatMap(item=>item.sessionIds??[]));
+  const knownSessionIds=Array.isArray(knownSessionIdsList)?new Set(knownSessionIdsList):null;
   const [error,setError]=useState(null);
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
@@ -174,6 +131,9 @@ function Panel({useWorkspaces}={}) {
   const [intent,setIntent]=useState(null);
   const [modAttempt,setModAttempt]=useState(0);
   const [uiWorkspace,setUiWsState]=useState(()=>activeUiWorkspace);
+  const [eventsState,setEventsState]=useState(()=>eventStreamSnapshot);
+  const [notifyEnabled,setNotifyEnabledState]=useState(()=>activeEventRuntime?.getNotifyEnabled?.()??false);
+  const [notifyPermission,setNotifyPermission]=useState(()=>typeof globalThis.Notification===`function`?globalThis.Notification.permission:`unsupported`);
   // Drafts live only for this panel, across tab changes, never in browser storage.
   const [workspaceDraft,setWorkspaceDraft]=useState(null);
   const [hostDraft,setHostDraft]=useState(null);
@@ -182,6 +142,8 @@ function Panel({useWorkspaces}={}) {
   const loadSeq=useRef(0);
   const appliedSeq=useRef(0);
   const inFlight=useRef(0);
+  const lastLoadAt=useRef(0);
+  const eventsModeRef=useRef(eventStreamSnapshot.mode);
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
   const activeOps=useRef(new Set());
@@ -198,6 +160,7 @@ function Panel({useWorkspaces}={}) {
   const load=useCallback(async()=>{
     const seq=++loadSeq.current;
     inFlight.current+=1;
+    lastLoadAt.current=Date.now();
     const readOpts={timeoutMs:READ_TIMEOUT_MS,signal:unmountCtrl.current?.signal??null};
     try {
       const [hosts,workspaces,profiles,runsOutcome]=await Promise.all([
@@ -248,20 +211,46 @@ function Panel({useWorkspaces}={}) {
       inFlight.current=Math.max(0,inFlight.current-1);
     }
   },[]);
+
   useEffect(()=>{
     alive.current=true;
     unmountCtrl.current=typeof AbortController===`function`?new AbortController():null;
     load();
-    const timer=setInterval(()=>{if(inFlight.current===0) load();},POLL_MS);
+    // Under live SSE, skip routine 3s polls and perform only a 30s safety sweep; on degraded/idle, poll every 3s; on 401/403, stop.
+    const timer=setInterval(()=>{
+      if(!alive.current||inFlight.current!==0) return;
+      const mode=eventsModeRef.current;
+      if(mode===`unauthorized`) return;
+      if(mode===`live`&&Date.now()-lastLoadAt.current<LIVE_SAFETY_POLL_MS) return;
+      load();
+    },POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
   },[load]);
 
   useEffect(()=>{
-    const listener=next=>setUiWsState(next);
-    uiWorkspaceListeners.add(listener);
-    setUiWsState(activeUiWorkspace);
-    return ()=>{uiWorkspaceListeners.delete(listener);};
-  },[]);
+    let refreshTimer=null;
+    const onSnap=next=>{eventsModeRef.current=next.mode;setEventsState(next);};
+    const onChange=kind=>{
+      if(!alive.current||kind===`auth_revoked`||refreshTimer!==null) return;
+      refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},EVENT_REFRESH_DEBOUNCE_MS);
+    };
+    const onWs=next=>setUiWsState(next);
+    const onTabReq=next=>{if(TABS.includes(next)) {setTab(next);remembered.set(next);}};
+    let stopPref=null;
+    const bindRuntime=()=>{
+      stopPref?.();
+      stopPref=activeEventRuntime?.onNotifyChange?.(next=>setNotifyEnabledState(next))??null;
+      if(activeEventRuntime) setNotifyEnabledState(activeEventRuntime.getNotifyEnabled());
+    };
+    eventStreamListeners.add(onSnap); eventChangeListeners.add(onChange); uiWorkspaceListeners.add(onWs);
+    tabRequestListeners.add(onTabReq); runtimeReadyListeners.add(bindRuntime);
+    onSnap(eventStreamSnapshot); onWs(activeUiWorkspace); bindRuntime();
+    return ()=>{
+      if(refreshTimer!==null) clearTimeout(refreshTimer);
+      eventStreamListeners.delete(onSnap); eventChangeListeners.delete(onChange); uiWorkspaceListeners.delete(onWs);
+      tabRequestListeners.delete(onTabReq); runtimeReadyListeners.delete(bindRuntime); stopPref?.();
+    };
+  },[load]);
 
   const go=(name,next)=>{setIntent(next??null);setTab(name);remembered.set(name);};
   const consumeIntent=useCallback(()=>setIntent(null),[]);
@@ -287,6 +276,12 @@ function Panel({useWorkspaces}={}) {
     }
     await uiWorkspace.openWorkspace(fresh.dsh_workspace_id);
   }:undefined;
+
+  const openRunSession=uiWorkspace?.openSession?entry=>{if(entry?.session_id) uiWorkspace.openSession(entry.session_id);}:null;
+  const onToggleNotify=typeof globalThis.Notification===`function`&&activeEventRuntime?async()=>{
+    const perm=await activeEventRuntime.toggleNotify(eventsState.pendingApprovals??[]);
+    if(alive.current) setNotifyPermission(perm);
+  }:null;
 
   const onTabKeyDown=event=>{
     const idx=TABS.indexOf(tab);
@@ -320,6 +315,7 @@ function Panel({useWorkspaces}={}) {
   const badHosts=data.hosts.filter((host,i)=>Boolean(host.error_code)||[`failed`,`suspended`,`disconnected`].includes(availability[i])).length;
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
+  const pendingApprovalsCount=(data.runs??[]).filter(item=>item.state===`running`&&Boolean(item.pending_approval_id)).length;
   const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
@@ -332,6 +328,7 @@ function Panel({useWorkspaces}={}) {
         data.loaded?h(`div`,{className:`as-summary`,'data-testid':`summary`},
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
+          pendingApprovalsCount>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-approvals`,onClick:()=>go(`runs`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumPendingApprovals?t.sumPendingApprovals(pendingApprovalsCount):`${pendingApprovalsCount} pending`):null,
           attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
       problem?h(`div`,{className:`as-banner`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
@@ -343,64 +340,11 @@ function Panel({useWorkspaces}={}) {
         hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
         tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
         :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
-        :tab===`runs`?h(mods.RunsTab,{...common,hostName})
+        :tab===`runs`?h(mods.RunsTab,{
+          ...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,
+          openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify,
+        })
         :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
-}
-
-// S3/S5: show the execution target in the conversation, not just in Hosts.
-// A disconnected control channel says nothing about whether the job exited.
-function SessionEnvironment({sessionId}) {
-  const [snapshot,setSnapshot]=useState(null);
-  useEffect(()=>{
-    if(!sessionId) return;
-    const ctrl=new AbortController();
-    let timer,pending=false,stopped=false;
-    async function refresh() {
-      if(stopped||pending||document.hidden) return;
-      clearTimeout(timer);pending=true;
-      try {
-        const target=await call(`session.environment.status`,{session_id:sessionId},{signal:ctrl.signal,timeoutMs:READ_TIMEOUT_MS});
-        if(ctrl.signal.aborted) return;
-        stopped=!target||target.removed;
-        setSnapshot({sessionId,target});
-      } catch(error) {
-        if(ctrl.signal.aborted) return;
-        // Never retain a green badge after a failed check, or expose a cached
-        // host name to a client that lost access to the owner endpoint.
-        stopped=[`http-401`,`http-403`,`unauthorized`].includes(error.code);
-        setSnapshot(prev=>!stopped&&prev?.sessionId===sessionId?{...prev,unknown:true}:null);
-      } finally {
-        pending=false;
-        if(!stopped&&!ctrl.signal.aborted) timer=setTimeout(refresh,POLL_MS);
-      }
-    }
-    document.addEventListener(`visibilitychange`,refresh);
-    void refresh();
-    return ()=>{ctrl.abort();clearTimeout(timer);document.removeEventListener(`visibilitychange`,refresh);};
-  },[sessionId]);
-  const target=snapshot?.sessionId===sessionId?snapshot?.target:null;
-  if(!target) return null;
-  const tr=(zh,en)=>isZh()?zh:en;
-  const kind=target.kind===`sandbox`?tr(`沙箱`,`Sandbox`):tr(`远程目录`,`Remote folder`);
-  const location=`${kind} · ${target.host} / ${target.name}`;
-  const ok=!snapshot.unknown&&target.connected;
-  const status=snapshot.unknown?tr(`连接状态未知`,`Connection unknown`)
-    :target.removed?tr(`工作区已移除`,`Workspace removed`)
-    :ok?tr(`已连接`,`Connected`):target.offline?tr(`主机离线`,`Host offline`):tr(`工作区不可用`,`Workspace unavailable`);
-  const hint=ok?null:!snapshot.unknown&&target.offline
-    ?tr(`暂时无法发起新操作。已有任务可能仍在运行，重连后请先核对结果，勿重复发送。`,`New operations are blocked. Your task may still be running. Check the result after reconnecting before you retry.`)
-    :tr(`请到「主机 → 工作区」检查后再继续。`,`Check Hosts → Workspaces before continuing.`);
-  const accent=ok?`var(--dsw-alias-state-success-primary,#2e9d57)`:`var(--dsw-alias-state-warn-primary,#d19a1e)`;
-  return h(`div`,{role:`status`,'data-testid':`session-environment`,style:{
-    boxSizing:`border-box`,margin:`0 auto`,width:`calc(100% - 2 * var(--dsh-composer-side-clearance,16px))`,
-    maxWidth:`var(--dsh-composer-card-max-width,100%)`,fontSize:`calc(13px + var(--dsh-content-font-delta-secondary,0px))`,
-    lineHeight:1.5,padding:`5px 14px`,borderRadius:`var(--dsw-radius-md,8px)`,
-    background:ok?undefined:`color-mix(in srgb, ${accent} 12%, transparent)`,overflowWrap:`anywhere`}},
-    h(`div`,{style:{display:`flex`,alignItems:`center`,gap:7}},
-      h(`span`,{'aria-hidden':true,style:{width:7,height:7,borderRadius:`50%`,background:accent,flex:`none`}}),
-      h(`strong`,{style:{flex:`none`,fontWeight:550}},status),
-      target.removed?null:h(`bdi`,{title:location,style:{overflow:`hidden`,whiteSpace:`nowrap`,textOverflow:`ellipsis`}},location)),
-    hint?h(`div`,{style:{paddingInlineStart:14}},hint):null);
 }
 
 function PanelIcon({size}) {
@@ -412,10 +356,31 @@ function PanelIcon({size}) {
 
 function apply(ctx) {
   const label=()=>isZh()?`主机`:`Hosts`;
-  ctx.inject?.([`uiWorkspace`],scope=>{
-    setUiWorkspace(scope.get(`uiWorkspace`));
-    return ()=>{setUiWorkspace(null);};
-  });
+  if(typeof ctx.effect===`function`) {
+    ctx.effect(()=>{
+      let closed=false,disposeWidgets=null,runtime=null;
+      import(`/agent-studio-assets/workspaces-tab.mjs`).then(mod=>{
+        if(closed) return;
+        if(typeof mod.createEventRuntime===`function`) {
+          runtime=mod.createEventRuntime({isZh,onOpenRuns:openRunsPanel,onSnapshot:emitEventSnapshot,onChange:emitEventChange});
+          activeEventRuntime=runtime;
+          for(const fn of runtimeReadyListeners) fn();
+          runtime.start();
+        }
+        if(typeof mod.installGlobalWidgets===`function`) {
+          disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
+            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,
+          });
+        }
+      }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));
+      return ()=>{
+        closed=true;
+        disposeWidgets?.();
+        if(runtime) { runtime.stop(); if(activeEventRuntime===runtime) activeEventRuntime=null; }
+      };
+    },`agent-studio: live events and global widgets`);
+  }
+  ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
   ctx.inject?.([`sidebarRight`],scope=>{
     let closed=false,stop;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{
@@ -432,7 +397,6 @@ function apply(ctx) {
     }).catch(error=>console.warn(`agent-studio: could not load editor warning`,error));
     return ()=>{closed=true;stop?.();};
   });
-  ctx.slots.inject(`conversation.input.dock`,()=>ctx.slots.register({name:`conversation.input.dock`,id:`agent-studio-environment`,order:50},SessionEnvironment));
   ctx.slots.inject(`main`,()=>ctx.slots.register({name:`main`,key:PANEL_ID},Panel));
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
   // RC2: lower priority wins the same list cell. Register before fetching
@@ -450,12 +414,14 @@ function apply(ctx) {
       inject:()=>({hooks:{host}})},props=>h(React.Suspense,{fallback:null},h(Folder,props))));
   });
   ctx.inject?.([`layout`],scope=>{
-    const openProfiles=()=>{remembered.set(`profiles`);scope.get(`layout`).selectPanel(PANEL_ID);};
+    const layout=scope.get(`layout`);
+    activeLayout=layout;
+    const openProfiles=()=>{remembered.set(`profiles`);layout.selectPanel(PANEL_ID);};
     let closed=false;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installModelSetup})=>{
       if(!closed) installModelSetup(scope.slots,{React,call,openProfiles,timeoutMs:READ_TIMEOUT_MS});
     }).catch(error=>console.warn(`agent-studio: could not load model setup`,error));
-    return ()=>{closed=true;};
+    return ()=>{closed=true;if(activeLayout===layout) activeLayout=null;};
   });
 }
 
