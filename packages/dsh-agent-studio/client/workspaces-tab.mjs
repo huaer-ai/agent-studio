@@ -1,6 +1,7 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
 import { createWorktreeSettleDrawer } from './worktree-ui.mjs';
+import { createPreviewDrawer } from './preview-ui.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
@@ -34,9 +35,11 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
+  const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const [settleOpen, setSettleOpen] = useState(false);
+    const [previewOpen, setPreviewOpen] = useState(false);
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
@@ -70,6 +73,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         workspace.container_id ? h('span', { className: 'as-chip as-mono', title: workspace.container_id, 'data-testid': 'workspace-container-id' }, t.containerIdLabel ? t.containerIdLabel(workspace.container_id) : workspace.container_id.slice(0, 12)) : null,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
+          connected ? h(Button, {
+            label: t.preview ?? 'Preview', small: true, pressed: previewOpen,
+            onClick: () => setPreviewOpen(v => !v), testId: 'workspace-preview',
+          }) : null,
           workspace.worktree ? h(Button, {
             label: t.worktreeSettle ?? 'Settle', small: true, pressed: settleOpen,
             onClick: () => setSettleOpen(v => !v), testId: 'workspace-worktree-settle',
@@ -84,6 +91,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           }) : null,
           isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: menuItems }))),
+      previewOpen && connected ? h(PreviewDrawer, { t, workspace, onClose: () => setPreviewOpen(false) }) : null,
       settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,

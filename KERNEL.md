@@ -1,7 +1,7 @@
 # 系统内核：agent-studio
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-04 · 元素 135 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-04 · 元素 147 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -40,6 +40,7 @@
 | 环境档案 | `Profile` 对象 |  | 多版本配置快照表（不需要 ProfileVersion）；明文密钥库 | — |
 | 执行环境 | `Environment` 对象 |  | 本地项目镜像目录 | — |
 | PR/MR 反应绑定 | `PrBinding` 对象 |  | 自动合并流水线；公网入站 Webhook 端点 | — |
+| 端口预览租约 | `PreviewSession` 对象 |  | Docker -p 端口映射；公网匿名分享链接；持久化数据库表 | — |
 | CentralDsh | — | 唯一的中央控制面宿主，统一持有原生会话、凭据库、单会话直驱与总控 Agent 全局调度入口；执行端绝不部署完整 dsh | 每台主机各自跑一套 dsh 再聚合 | — |
 | HostDaemon | — | 部署在每台执行主机上的零依赖单文件静态 Go 守护进程（必须同时支持 linux/amd64 与 linux/arm64），主动向中央 dsh 发起反向 WebSocket 外连（/agent-studio/daemon-ws，持久每主机令牌），统一管理裸机目录文件与子进程数据面、Docker 沙箱、托管隔离目录、受管 Agent 运行时进程与单调 seq 环形事件缓冲 | 在每个 Docker 容器里塞 sshd，或强依赖主机 SSH 入站、Node/Python 运行时 | — |
 | EgressGateway | — | 运行在容器外部（与 Go Host Daemon 集成或同机侧车）的出网网关，通过只读挂载的 UDS 承接 --network none 沙箱流量，执行目标分流代理、防 SSRF 与模型/Git 反向代理凭据注入 | 暴露在容器内部可被 Agent 读到配置或通过 unset HTTP_PROXY 绕过的代理 | — |
@@ -53,6 +54,7 @@
 | `EnvironmentKind` | enum（host / sandbox） | 执行环境形态：host 为主机裸目录（明标不隔离），sandbox 为 Docker 强隔离容器（--network none + 外置 Egress Gateway UDS） | — |
 | `HostArch` | enum（linux/amd64 / linux/arm64） | 执行主机操作系统与 CPU 架构（仅支持 Linux x86_64 与 ARM64，用于匹配对应静态 Go Host Daemon 二进制与多架构沙箱镜像） | — |
 | `ForgeProvider` | enum（github / gitlab） | M4 支持的代码托管平台类型（github 为 GitHub / GHE，gitlab 为 GitLab 及自建 GitLab） | `packages/dsh-agent-studio/store.mjs::ForgeProvider` |
+| `PreviewIsolationMode` | enum（isolated_domain / csp_sandbox） | M5 浏览器预览隔离模式（isolated_domain 为 Mode 5A 独立 eTLD+1 域，csp_sandbox 为 Mode 5B 强制全响应 CSP 沙箱不透明 null Origin） | `packages/dsh-agent-studio/preview/preview-service.mjs::PreviewIsolationMode` |
 
 ### K2 对象
 
@@ -64,6 +66,7 @@
 | `EnvironmentChannel` | **environment_id: string** [immutable] · state: ChannelState · generation: int（当前已建连通道核验通过的世代号） · code: string?（挂起、断线或移除原因码（如 host-identity-changed、container-destroyed-externally、workspace-removed）） | router | 否 | `packages/dsh-agent-studio/router/session-router.mjs::SessionRouter` |
 | `AgentRun` | **id: string**（运行实例 ID（run_id）） [immutable] · environment_id: string [immutable] · session_id: string（关联的中央 dsh 会话或总控子任务 ID） [immutable] · backend: AgentBackend · model: string（当前选用的模型标识与推理档位，同后端内支持会话中无缝切换） · state: RunState · last_seq: int（Host Daemon 产出的最新单调事件序号，用于实时回显与断线补播） · pending_approval_id: string?（当前阻塞等待人或策略裁决的审批/提问 ID） · exit_seq: int?（终态 exited 事件的单调序号，供 studio_agent_wait 防空转判定（见 M3）） · parent_session_id: string?（可选总控父会话 ID（D6-A 由执行端回传并经中央权威主体校核，见 M3）） · parent_run_id: string?（可选父 Run ID（D6-A，见 M3）） · label: string?（可选并行子任务展示标签（D6-A，见 M3）） | router | 否 | `packages/dsh-agent-studio/router/agent-run.mjs::AgentRun` |
 | `PrBinding` | **id: string**（持久化主键 binding_id） [immutable] · principal_id: string [immutable] · environment_id: string [immutable] · provider: ForgeProvider [immutable] · host: string（规范化代码托管平台域名） [immutable] · repo: string（仓库路径（owner/repo 或 GitLab 多级组路径）） [immutable] · pr_number: int（PR/MR 编号） [immutable] · branch: string（绑定的任务分支名） · last_head_sha: string?（最近观测到的 PR HEAD 提交 SHA） · state: PrBindingState · auto_rounds_used: int（跨 head_sha 累计已消耗的自动修复轮次（I13，永不因推送新提交重置）） · active_run_id: string?（当前正在执行自动修复的受管 AgentRun ID） · error_code: string? | store | 是 | `packages/dsh-agent-studio/store.mjs::pr_bindings` |
+| `PreviewSession` | **id: string**（128-bit 随机不可预测租约 ID（DNS 标签安全）） [immutable] · principal_id: string [immutable] · environment_id: string [immutable] · host_id: string [immutable] · target_port: int（目标回环端口（1024..65535，硬性排除 18080 及宿主基础端口）） [immutable] · mode: PreviewIsolationMode [immutable] · state: PreviewState · error_code: string? | preview | 否 | `packages/dsh-agent-studio/preview/preview-service.mjs::PreviewService` |
 
 ### K2 关系
 
@@ -74,6 +77,7 @@
 | `environment_channel` | EnvironmentChannel → Environment | 1:1 | environment_id | — | 每个执行环境对应一条中央到执行端的运行时路由通道 |
 | `environment_runs` | AgentRun → Environment | n:1 | environment_id | — | 每条由 Go Host Daemon 托管保活的受管代理运行态归属于一个执行环境（直驱或总控派发） |
 | `environment_pr_binding` | PrBinding → Environment | 1:1 | environment_id | — | 一个执行环境至多绑定一个活跃 PR/MR 反应记录；环境移除时自动级联关闭活跃绑定 |
+| `environment_previews` | PreviewSession → Environment | n:1 | environment_id | — | 一个已连接执行环境至多挂载 3 个活跃运行时端口预览租约；环境挂起或移除时立即吊销全部预览与在途流 |
 
 ### K3 边界
 
@@ -86,7 +90,8 @@
 | `providers` | 树枝 | 多主机资源池、裸机/Docker 沙箱生命周期、启动外部事实对账补偿（Q3=B）、断线挂起与带 last_seq 续连编排 | `packages/dsh-agent-studio/providers/`, `packages/dsh-agent-studio/hosts/` | store, router, profiles, daemon |
 | `data_plane` | 树枝 | 透明工作区数据面：Sidebar 桥接（交互编辑强 CAS、批量上传原子覆写，见 Q4=B）、分片传输与目标环境 Git 操作队列 | `packages/dsh-agent-studio/sidebar/`, `packages/dsh-agent-studio/transfer/`, `packages/dsh-agent-studio/git/` | store, router |
 | `forge` | 树枝 | Phase B M4 代码托管平台 PR/CI/评审自动反应引擎：统一 ForgeAdapter（GitHub REST v3 / 自建 GitLab REST v4）、不可信输入清洗与受保护路径守卫（I12）、累计预算与去重调度（I13） | `packages/dsh-agent-studio/forge/` | store, router, profiles, providers, data_plane, daemon |
-| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具（已按 Q5=C 退役旧 v0.4 preview 分支） | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, forge, daemon |
+| `preview` | 树枝 | Phase B M5 零打洞沙箱/裸机端口预览代理与租约管理：专用 /agent-studio/preview-ws 二进制流多路复用、Mode 5A 独立预览域与 Mode 5B 强制 CSP 沙箱代理、端口防反弹与 Fail-Closed 瞬时吊销（I14、F12） | `packages/dsh-agent-studio/preview/` | store, router, providers, daemon |
+| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具 | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, forge, preview, daemon |
 
 ## 3. 动词：系统怎么变
 
@@ -160,6 +165,13 @@
 | ready_to_merge → closed | `removeEnvironment` | owner, orchestrator | I5 |
 | paused → closed | `removeEnvironment` | owner, orchestrator | I5 |
 
+**`PreviewState`**（`PreviewSession.state`）：opening（正在校验端口、配额、专用 /agent-studio/preview-ws 通道与容器 preview.sock 桥接就绪态）；active（预览租约有效，按 Mode 5A 独立域或 Mode 5B 强制 CSP 沙箱代理 HTTP/WS 流量）；closed（已关闭、到期或随环境挂起/移除吊销，所有在途流立断且后续访问返 410）。初始 opening；终止 closed。状态只能在 `packages/dsh-agent-studio/preview/preview-service.mjs` 里写入；其余迁移一律非法。锚点 `packages/dsh-agent-studio/preview/preview-service.mjs::PreviewState`
+
+| 迁移 | 由动作 | 谁能触发 | 前置规则 |
+| --- | --- | --- | --- |
+| opening → active | `openPreview` | owner, orchestrator | I5 |
+| active → closed | `closePreview` | owner, orchestrator, runtime | I5 |
+
 ### 动作
 
 | 动作 | 做什么 | 作用于 | 效果 | 前置 | 调用 | 模块 | 锚点 |
@@ -185,6 +197,8 @@
 | `bindPullRequest(environment_id: string, pr_number: int?)` | 将就绪执行环境（优先 M2 托管 Worktree）绑定到 GitHub PR 或自建 GitLab MR，校验分支与仓库归属并初始化预算与白名单策略 | PrBinding, Environment | 创建 PrBinding；改 PrBinding.last_head_sha, PrBinding.branch | I5 | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::bind` |
 | `reactToPullRequest(binding_id: string)` | 经主机 EgressGateway 受限只读代理（或显式中央直连）执行条件 ETag 轮询，清洗封装不可信失败日志与白名单评论，按防抖合并与累计预算 CAS 派发受管 AgentRun 修复，并经受保护路径守卫收敛至待人工审推、可选自动推或 ready_to_merge | PrBinding, Environment, AgentRun | [编排]；PrBindingState: watching→reacting；PrBindingState: watching→awaiting_human；PrBindingState: watching→ready_to_merge；PrBindingState: reacting→watching；PrBindingState: reacting→awaiting_human；PrBindingState: ready_to_merge→watching；改 PrBinding.last_head_sha, PrBinding.auto_rounds_used, PrBinding.active_run_id, PrBinding.error_code；编排 dispatchAgentRun | — | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::pollAndReact` |
 | `controlPullRequestBinding(binding_id: string, command: string)` | 由所有者显式暂停、恢复、重置累计预算、对收件箱内待人工项一键放行修复或解绑关闭 PR 监听，全部写操作记入审计 | PrBinding | PrBindingState: watching→paused；PrBindingState: awaiting_human→reacting；PrBindingState: awaiting_human→watching；PrBindingState: paused→watching；PrBindingState: watching→closed；PrBindingState: awaiting_human→closed；PrBindingState: ready_to_merge→closed；PrBindingState: paused→closed；改 PrBinding.auto_rounds_used, PrBinding.error_code | I5 | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::control` |
+| `openPreview(workspace_id: string, port: int)` | 校验端口合法性（1024..65535 且硬禁 18080）、配额与反向 WS 在线态，按需拉起专用 /agent-studio/preview-ws 并验证沙箱 preview.sock 桥接就绪后签发短时预览租约 | PreviewSession, Environment | PreviewState: opening→active；创建 PreviewSession；改 PreviewSession.error_code | I5 | — | preview | `packages/dsh-agent-studio/preview/preview-service.mjs::open` |
+| `closePreview(preview_id: string)` | 由所有者显式关闭或由运行时在环境挂起/移除、主机断线及租约到期时立即吊销预览租约、断开全部活跃 HTTP/WS 代理流并记入审计 | PreviewSession | PreviewState: active→closed；改 PreviewSession.error_code | I5 | — | preview | `packages/dsh-agent-studio/preview/preview-service.mjs::close` |
 
 ### 自动触发
 
@@ -209,6 +223,7 @@
 | I11 | 不变量 | 执行端进程保活与事件续传：中央断线或重启时 Go Host Daemon 不终止托管中的沙箱 Code Agent 与 PTY，所有结构化输出与审批请求按单调 seq 写入主机环形缓冲，重连携带 last_seq 无缝续播且不重放已提交副作用 | AgentRun.last_seq, AgentRun.pending_approval_id | 解决现有裸 stdio 管道一断线任务即失联的核心短板，由 Go Host Daemon 环形缓冲与幂等审批落地强制 | `packages/dsh-agent-studio/router/agent-run.mjs::applyEvent`, `packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimDispatchRegistration`, `packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimControlOp`, `packages/dsh-agent-studio/providers/workspace-provider.mjs::openAndBind`, `packages/dsh-agent-studio/hosts/daemon-client.mjs::attachActiveRuns`, `daemon/internal/ringbuf/ringbuf.go::Buffer`, `daemon/internal/runner/runner_test.go`, `scripts/dev/daemon-rpc.test.mjs`, `scripts/dev/step3-control-plane.test.mjs` |
 | I12 | 不变量 | 不可信 Forge 外部输入隔离与受保护路径守卫：所有 CI 日志、Check 摘要与 PR/MR 评论均属不可信外部数据，入库与派发前强制截断、剥离 ANSI/BiDi/HTML 注释、二次密文脱敏并封装于随机 Nonce 数据信封；Forge Token 仅经宿主机 EgressGateway 内存注入永不进容器；自动修复触及受保护路径（.github/workflows/**、.gitlab-ci.yml、.agent-studio/**、kernel.yaml、KERNEL.md）时必须阻断自动推送并升级人工审批 | PrBinding.active_run_id | 防止 CI 日志、第三方依赖输出或外部评论 Prompt Injection 劫持 Agent 篡改 CI 流水线或窃取凭据 | `packages/dsh-agent-studio/forge/forge-sanitize.mjs`, `packages/dsh-agent-studio/forge/pr-helpers.mjs`, `packages/dsh-agent-studio/profiles/forge-schema.mjs`, `daemon/internal/egress/forge_proxy.go`, `daemon/internal/rpc/profile_secrets.go`, `packages/dsh-agent-studio/forge/pr-reactions.test.mjs`, `scripts/dev/m4-pr-reactions.test.mjs` |
 | I13 | 不变量 | PR 自动反应去重与累计预算边界：事件去重键 (binding_id, event_kind, head_sha, source_id) 与累计预算 pr_bindings.auto_rounds_used < max_auto_rounds（默认 3，跨 head_sha 永不重置，仅人工重置可续额）严格分离；非白名单评审评论绝不自动派发；绝不默认自动合并 PR | PrBinding.auto_rounds_used, PrBinding.state | 杜绝每次自动提交刷新 head_sha 造成无限自修死循环，并防止外部贡献者评论越权触发执行或未经人工审批误合并 | `packages/dsh-agent-studio/store.mjs::pr_bindings`, `packages/dsh-agent-studio/forge/pr-reactions.mjs::consumeAutoRoundBudget`, `packages/dsh-agent-studio/forge/pr-reactions.test.mjs`, `scripts/dev/m4-pr-reactions.test.mjs` |
+| I14 | 不变量 | 零打洞端口预览隔离与防反弹守卫：沙箱预览仅经每环境独立只读挂载 preview.sock（零令牌入容器）与专用 /agent-studio/preview-ws 承载（绝不复用 /agent-studio/daemon-ws 影响 N2/I11）；容器与宿主机双重硬阻断 18080 及 EgressGateway/dsh 敏感回环端口；Mode 5A 独立 eTLD+1 域经一次性 handoff 换取 __Host-as_preview 并在进沙箱前剥离预览 Cookie 与主站 Authorization；Mode 5B 对全响应强制覆写 CSP sandbox（严禁 allow-same-origin）并双向剥离 Cookie/Authorization/Set-Cookie；环境挂起或删除立即吊销全部预览返 410 | PreviewSession.target_port, PreviewSession.mode | 在维持 --network none 与 I10 零凭据入容器底线的前提下，防止回环反弹访问网关凭据路由、防止主站 Cookie 泄漏与 cookie tossing，并隔离重负载流量保护控制面时延 | `daemon/internal/preview/policy.go`, `daemon/internal/preview/bridge_client.go`, `daemon/internal/preview/hub.go`, `daemon/internal/preview/channel.go`, `packages/dsh-agent-studio/preview/preview-service.mjs`, `packages/dsh-agent-studio/preview/preview-proxy.mjs`, `packages/dsh-agent-studio/preview/preview.test.mjs`, `scripts/dev/m5-sandbox-preview.test.mjs` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
 
@@ -223,14 +238,15 @@
 | I11 | connectEnvironment（写 AgentRun.last_seq）；dispatchAgentRun（创建 AgentRun、写 AgentRun.last_seq、写 AgentRun.pending_approval_id；例子 E15）；controlAgentRun（写 AgentRun.last_seq、写 AgentRun.pending_approval_id；例子 E18） | 这些动作都要调用 `applyEvent`, `claimDispatchRegistration`, `claimControlOp`, `openAndBind`, `attachActiveRuns`, `Buffer`（检查器核对） |
 | I12 | bindPullRequest（创建 PrBinding；例子 E22）；reactToPullRequest（写 PrBinding.active_run_id；例子 E20, E21） | 例子验证 |
 | I13 | removeEnvironment（迁移 PrBindingState）；bindPullRequest（创建 PrBinding、失败 F11 时停在 PrBindingState.paused）；reactToPullRequest（写 PrBinding.auto_rounds_used、迁移 PrBindingState、失败 F11 时停在 PrBindingState.paused；例子 E20, E21）；controlPullRequestBinding（写 PrBinding.auto_rounds_used、迁移 PrBindingState、失败 F11 时停在 PrBindingState.paused；例子 E23） | 结构上破坏不了：`packages/dsh-agent-studio/store.mjs::pr_bindings` |
+| I14 | openPreview（创建 PreviewSession；例子 E24） | 例子验证 |
 
 ### K6 权限与归属
 
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
-| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding |
-| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding |
-| `runtime` | system | 中央插件内部的启动自动对账、断线检测与瞬时故障指数退避重连调度器 | connectEnvironment, suspendEnvironment, reconcileEnvironments, reactToPullRequest |
+| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview |
+| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview |
+| `runtime` | system | 中央插件内部的启动自动对账、断线检测与瞬时故障指数退避重连调度器 | connectEnvironment, suspendEnvironment, reconcileEnvironments, reactToPullRequest, closePreview |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
 | --- | --- | --- | --- |
@@ -238,6 +254,7 @@
 | `Profile` | principal_id | — | owner, orchestrator |
 | `Environment` | principal_id | — | owner, orchestrator |
 | `PrBinding` | principal_id | — | owner, orchestrator |
+| `PreviewSession` | principal_id | — | owner, orchestrator |
 
 ### K7 一致性与并发
 
@@ -260,6 +277,8 @@
 | `bindPullRequest` | 否 | natural | serial |
 | `reactToPullRequest` | 否 | natural | serial |
 | `controlPullRequestBinding` | 是 | natural | serial |
+| `openPreview` | 否 | none | none |
+| `closePreview` | 是 | natural | serial |
 
 ### K8 失败语义
 
@@ -276,6 +295,7 @@
 | F9 | registerHost, refreshHost | unavailable（docker_engine） | degrade | — | docker-unavailable（标记 Host.docker_ready=false，仅禁建 Docker 沙箱，不阻塞裸机主机工作区） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 | F10 | registerHost, refreshHost, assignHostProfile | unavailable（dsh_core） | degrade | — | credential-missing（非密文配置与档案绑定正常落盘，缺失密文显式标 missing 并在外置网关/启动对应后端或远程 MCP 时拒绝） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 | F11 | bindPullRequest, reactToPullRequest, controlPullRequestBinding | unavailable（code_forge） | degrade | PrBindingState.paused | forge-unavailable / forge-rate-limited / credential-missing（显式退避或暂停监听，绝不静默吞错或绕过白名单） | `packages/dsh-agent-studio/store.mjs::StudioError` |
+| F12 | openPreview, closePreview | unavailable | fail | PreviewState.closed | preview-bridge-unsupported / preview-port-forbidden / preview-port-unreachable / preview-quota-exceeded / preview-requires-reverse-ws（或代理层 410/503，绝不放行非法端口或复用旧容器流） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 
 ## 4. 承诺：对外承诺了什么（不可逆）
 
@@ -286,7 +306,8 @@
 | `dsh_runtime_seam` | lib | executeOnEnvironment, accessEnvironmentFiles | `packages/dsh-agent-studio/router/agent-routing.mjs` | 只增不改 | dsh 原生 Agent, Claude Code 插件, Codex 插件, Agy 适配层, OpenCode 2.0 适配层, 浏览器终端 |
 | `daemon_rpc` | rpc | registerHost, refreshHost, assignHostProfile, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, dispatchAgentRun, controlAgentRun, bindPullRequest, reactToPullRequest | `daemon/proto/daemon-rpc.v1.json` | 只增不改 | 中央 Studio 插件, Host Daemon (Go) |
 | `owner_rpc` | rpc | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding | `packages/dsh-agent-studio/plugin.mjs` | 只增不改 | Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP) |
-| `owner_events` | http | registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest | `packages/dsh-agent-studio/cli/owner-events.mjs` | 只增不改 | Web 控制面板, 全局侧栏徽章与会话审批条 |
+| `owner_events` | http | registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest, openPreview, closePreview | `packages/dsh-agent-studio/cli/owner-events.mjs` | 只增不改 | Web 控制面板, 全局侧栏徽章与会话审批条 |
+| `preview_proxy` | http | openPreview, closePreview | `packages/dsh-agent-studio/preview/preview-proxy.mjs` | 只增不改 | 所有者浏览器, Go Host Daemon preview tunnel |
 | `sidebar_bridge` | http | accessEnvironmentFiles, operateEnvironmentGit | `packages/dsh-agent-studio/sidebar/bridge.mjs` | 只增不改 | dsh-better-sidebar |
 | `sqlite_schema` | db | Host, Profile, Environment, PrBinding | `packages/dsh-agent-studio/store.mjs` | 版本化 | 中央 Studio 插件, CLI state 备份恢复 |
 
@@ -349,10 +370,12 @@
 - **E21** 给定一个已绑定 PR 收到非白名单用户评论，或其跨 head_sha 累计自动修复预算已达 max_auto_rounds，当 `reactToPullRequest`，则非白名单评论仅入 M1 收件箱绝不自动派发；累计预算耗尽后即使推送新 head_sha 仍转入 awaiting_human 拒止自动派发，直至所有者显式调用 controlPullRequestBinding 重置预算。（PrBindingState.watching → PrBindingState.awaiting_human · 验证 I12, I13）
 - **E22** 给定一个已推送分支的就绪 M2 Worktree 执行环境，所在主机 Profile 已声明目标代码托管平台与凭据引用，当 `bindPullRequest`，则校验分支与仓库归属，落库持久化 PrBinding（唯一活跃索引防重复绑定）并进入 watching 条件 ETag 轮询态。（结束于 PrBindingState.watching · 验证 I5, I10, I12）
 - **E23** 给定一个处于 awaiting_human（预算耗尽或非白名单评论）或 paused 状态的 PR 绑定，当 `controlPullRequestBinding`，则所有者显式暂停、恢复、重置累计预算、单次放行修复或解绑关闭，写操作完整审计并按 PrBindingState 合法迁移。（PrBindingState.awaiting_human → PrBindingState.watching · 验证 I5, I13）
+- **E24** 给定一个在线反向 WS 执行主机及其运行真实 Go Host Daemon 与 PID 1 uds-bridge --preview-socket 的环境，监听 127.0.0.1 本地 HTTP 服务，当 `openPreview`，则中央按需拉起专用 /agent-studio/preview-ws 经二进制流多路复用成功转发 HTTP 流量；对 18080、uds-bridge 监听端口或同机中央回环端口的预览尝试一律以 preview-port-forbidden 拒止。（结束于 PreviewState.active · 验证 I5, I10, I14）
+- **E25** 给定一个处于 active 状态的端口预览租约（Mode 5A 独立域或 Mode 5B 强制 CSP 沙箱），当 `closePreview`，则Mode 5A 一次性 handoff 换取 __Host-as_preview 并向沙箱剥离预览 Cookie 与主站 Authorization；Mode 5B 全响应强制 CSP sandbox 且不含 allow-same-origin 并双向剥离 Cookie/Set-Cookie；关闭或环境挂起后立即吊销在途流并返 410。（PreviewState.active → PreviewState.closed · 验证 I3, I5, I14）
 
 ## 6. 肉体（可以整块重新生成）
 
-只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`forge`（packages/dsh-agent-studio/forge/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
+只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`forge`（packages/dsh-agent-studio/forge/）、`preview`（packages/dsh-agent-studio/preview/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
 
 ## 7. 与“平均项目”不同的决定
 

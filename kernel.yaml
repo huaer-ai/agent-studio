@@ -133,15 +133,22 @@ module:
     depends_on: [store, router, profiles, providers, data_plane, daemon]
     source: human
 
+  preview:
+    def: Phase B M5 零打洞沙箱/裸机端口预览代理与租约管理：专用 /agent-studio/preview-ws 二进制流多路复用、Mode 5A 独立预览域与 Mode 5B 强制 CSP 沙箱代理、端口防反弹与 Fail-Closed 瞬时吊销（I14、F12）
+    kind: branch
+    paths: [packages/dsh-agent-studio/preview/]
+    depends_on: [store, router, providers, daemon]
+    source: human
+
   entry:
-    def: 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具（已按 Q5=C 退役旧 v0.4 preview 分支）
+    def: 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具
     kind: branch
     paths:
       - packages/dsh-agent-studio/plugin.mjs
       - packages/dsh-agent-studio/shims.mjs
       - packages/dsh-agent-studio/cli/
       - packages/dsh-agent-studio/client/
-    depends_on: [store, router, profiles, providers, data_plane, forge, daemon]
+    depends_on: [store, router, profiles, providers, data_plane, forge, preview, daemon]
     source: human
 
 # 术语（K1）：术语表里单独的一条，编号就是这个词。只为“不是任何元素、但必须说清”的词而设；对象、动作等元素自己的 term 字段已经进了术语表，不必重复。
@@ -194,6 +201,13 @@ value:
     base: enum
     values: [github, gitlab]
     anchor: packages/dsh-agent-studio/store.mjs::ForgeProvider
+    source: human
+
+  PreviewIsolationMode:
+    def: M5 浏览器预览隔离模式（isolated_domain 为 Mode 5A 独立 eTLD+1 域，csp_sandbox 为 Mode 5B 强制全响应 CSP 沙箱不透明 null Origin）
+    base: enum
+    values: [isolated_domain, csp_sandbox]
+    anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewIsolationMode
     source: human
 
 # 对象（K2、K6、K11）：系统里的东西（实体），有自己的标识。属性的类型只能是基础类型、值类型、对象或状态机；类型是对象的属性表示组合：被包含的对象随它一起存在。
@@ -374,6 +388,27 @@ object:
     anchor: packages/dsh-agent-studio/store.mjs::pr_bindings
     source: human
 
+  PreviewSession:
+    term: 端口预览租约
+    def: 非持久化运行时端口预览会话，经专用 /agent-studio/preview-ws 与每环境只读 preview.sock 隧道将沙箱或裸机 127.0.0.1:<port> 安全代理给所有者浏览器（M5）
+    not: Docker -p 端口映射；公网匿名分享链接；持久化数据库表
+    module: preview
+    key: id
+    props:
+      id: {type: string, def: 128-bit 随机不可预测租约 ID（DNS 标签安全）, immutable: true}
+      principal_id: {type: string, immutable: true}
+      environment_id: {type: string, immutable: true}
+      host_id: {type: string, immutable: true}
+      target_port: {type: int, def: 目标回环端口（1024..65535，硬性排除 18080 及宿主基础端口）, immutable: true}
+      mode: {type: PreviewIsolationMode, immutable: true}
+      state: PreviewState
+      error_code: string?
+    persisted: false
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewService
+    source: human
+
 # 关系（K2）：两个各有标识的对象之间的引用（外键、引用字段）。对象属性里直接嵌套的对象（如 [OrderLine]）是组合，已经隐含一条关系，不必再写；要给组合补基数或删除策略时才写，via 指向那个属性。
 link:
   host_environments:
@@ -413,6 +448,14 @@ link:
     from: PrBinding
     to: Environment
     card: "1:1"
+    via: environment_id
+    source: human
+
+  environment_previews:
+    def: 一个已连接执行环境至多挂载 3 个活跃运行时端口预览租约；环境挂起或移除时立即吊销全部预览与在途流
+    from: PreviewSession
+    to: Environment
+    card: "n:1"
     via: environment_id
     source: human
 
@@ -566,6 +609,23 @@ machine:
       - packages/dsh-agent-studio/providers/workspace-provider.mjs
       - packages/dsh-agent-studio/store.mjs
     anchor: packages/dsh-agent-studio/store.mjs::PrBindingState
+    source: human
+
+  PreviewState:
+    object: PreviewSession
+    field: state
+    states:
+      opening: 正在校验端口、配额、专用 /agent-studio/preview-ws 通道与容器 preview.sock 桥接就绪态
+      active: 预览租约有效，按 Mode 5A 独立域或 Mode 5B 强制 CSP 沙箱代理 HTTP/WS 流量
+      closed: 已关闭、到期或随环境挂起/移除吊销，所有在途流立断且后续访问返 410
+    initial: opening
+    terminal: [closed]
+    transitions:
+      - {from: opening, to: active, by: openPreview}
+      - {from: active, to: closed, by: closePreview}
+    writes_in: [packages/dsh-agent-studio/preview/preview-service.mjs]
+    scope: [packages/dsh-agent-studio/preview/]
+    anchor: packages/dsh-agent-studio/preview/preview-service.mjs::PreviewState
     source: human
 
 # 动作（K4、K6、K7、K10）：系统里的核心操作：既可以是改变对象的写动作（默认 mutate：创建 creates、删除 deletes、状态迁移、改属性 writes），也可以是只读查询/决策（read）、路由/转发/代理（route）、或编排多个下级动作的主干动作（orchestrate，下级动作写 invokes）。写清谁能做（actors）、前提（requires）、一致性、调用的外部依赖。
@@ -972,6 +1032,40 @@ action:
     anchor: packages/dsh-agent-studio/forge/pr-reactions.mjs::control
     source: human
 
+  openPreview:
+    term: 打开零打洞端口预览租约
+    def: 校验端口合法性（1024..65535 且硬禁 18080）、配额与反向 WS 在线态，按需拉起专用 /agent-studio/preview-ws 并验证沙箱 preview.sock 桥接就绪后签发短时预览租约
+    module: preview
+    on: [PreviewSession, Environment]
+    params:
+      workspace_id: string
+      port: int
+    creates: [PreviewSession]
+    writes: [PreviewSession.error_code]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: packages/dsh-agent-studio/preview/preview-service.mjs::open
+    source: human
+
+  closePreview:
+    term: 关闭或吊销端口预览租约
+    def: 由所有者显式关闭或由运行时在环境挂起/移除、主机断线及租约到期时立即吊销预览租约、断开全部活跃 HTTP/WS 代理流并记入审计
+    module: preview
+    on: [PreviewSession]
+    params:
+      preview_id: string
+    writes: [PreviewSession.error_code]
+    requires: [I5]
+    actors: [owner, orchestrator, runtime]
+    atomic: true
+    idempotent_by: natural
+    concurrency: serial
+    anchor: packages/dsh-agent-studio/preview/preview-service.mjs::close
+    source: human
+
 # 规则（K5、K6）：invariant 永远为真；guard 是动作的前提；authz 是授权条件。每条都要写由什么强制。“处于某状态时某属性必须有值/为空”用 when + present/absent 写成结构，不写在 def 里。
 rule:
   I1:
@@ -1145,6 +1239,22 @@ rule:
     why: 杜绝每次自动提交刷新 head_sha 造成无限自修死循环，并防止外部贡献者评论越权触发执行或未经人工审批误合并
     source: human
 
+  I14:
+    def: 零打洞端口预览隔离与防反弹守卫：沙箱预览仅经每环境独立只读挂载 preview.sock（零令牌入容器）与专用 /agent-studio/preview-ws 承载（绝不复用 /agent-studio/daemon-ws 影响 N2/I11）；容器与宿主机双重硬阻断 18080 及 EgressGateway/dsh 敏感回环端口；Mode 5A 独立 eTLD+1 域经一次性 handoff 换取 __Host-as_preview 并在进沙箱前剥离预览 Cookie 与主站 Authorization；Mode 5B 对全响应强制覆写 CSP sandbox（严禁 allow-same-origin）并双向剥离 Cookie/Authorization/Set-Cookie；环境挂起或删除立即吊销全部预览返 410
+    kind: invariant
+    on: [PreviewSession.target_port, PreviewSession.mode]
+    enforced_by:
+      - daemon/internal/preview/policy.go
+      - daemon/internal/preview/bridge_client.go
+      - daemon/internal/preview/hub.go
+      - daemon/internal/preview/channel.go
+      - packages/dsh-agent-studio/preview/preview-service.mjs
+      - packages/dsh-agent-studio/preview/preview-proxy.mjs
+      - packages/dsh-agent-studio/preview/preview.test.mjs
+      - scripts/dev/m5-sandbox-preview.test.mjs
+    why: 在维持 --network none 与 I10 零凭据入容器底线的前提下，防止回环反弹访问网关凭据路由、防止主站 Cookie 泄漏与 cookie tossing，并隔离重负载流量保护控制面时延
+    source: human
+
 # 角色（K6）：谁：人、系统内部的执行者、外部系统。
 role:
   owner:
@@ -1297,6 +1407,16 @@ failure:
     error: packages/dsh-agent-studio/store.mjs::StudioError
     source: human
 
+  F12:
+    def: 沙箱镜像缺少反向预览桥接、目标端口未监听/越界、超出租约或流配额、或预览期间环境挂起断连
+    during: [openPreview, closePreview]
+    cause: unavailable
+    response: fail
+    leaves: PreviewState.closed
+    user_sees: preview-bridge-unsupported / preview-port-forbidden / preview-port-unreachable / preview-quota-exceeded / preview-requires-reverse-ws（或代理层 410/503，绝不放行非法端口或复用旧容器流）
+    error: packages/dsh-agent-studio/store.mjs::StudioError
+    source: human
+
 # ═══════════ 承诺：对外承诺了什么（不可逆） ═══════════
 # 契约（K9）：别人依赖的形状：API、事件、文件格式、持久化 schema。
 contract:
@@ -1360,10 +1480,19 @@ contract:
   owner_events:
     def: 中央控制面只读 SSE 事件流契约（GET /agent-studio-events，与 sidebar_bridge 同属受控 HTTP 契约），执行 I5 owner 认证与同源 Origin/Fetch-Metadata 校验，提供版本化快照、有界缓冲按 Last-Event-ID 补播与溢出 resync_required 信号（M1）
     kind: http
-    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest]
+    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest, openPreview, closePreview]
     spec: packages/dsh-agent-studio/cli/owner-events.mjs
     compat: additive
     consumers: [Web 控制面板, 全局侧栏徽章与会话审批条]
+    source: human
+
+  preview_proxy:
+    def: 中央零打洞端口预览代理与专用预览反向 WS 契约（GET/WS /__agent-studio-preview/*、Mode 5A 独立预览域与 /agent-studio/preview-ws），执行 I5/I14 鉴权、头清洗、CSP 沙箱与 Fail-Closed 吊销（M5）
+    kind: http
+    exposes: [openPreview, closePreview]
+    spec: packages/dsh-agent-studio/preview/preview-proxy.mjs
+    compat: additive
+    consumers: [所有者浏览器, Go Host Daemon preview tunnel]
     source: human
 
   sidebar_bridge:
@@ -1641,6 +1770,23 @@ example:
     starts_in: PrBindingState.awaiting_human
     ends_in: PrBindingState.watching
     verifies: [I5, I13]
+    source: human
+
+  E24:
+    given: 一个在线反向 WS 执行主机及其运行真实 Go Host Daemon 与 PID 1 uds-bridge --preview-socket 的环境，监听 127.0.0.1 本地 HTTP 服务
+    when: openPreview
+    then: 中央按需拉起专用 /agent-studio/preview-ws 经二进制流多路复用成功转发 HTTP 流量；对 18080、uds-bridge 监听端口或同机中央回环端口的预览尝试一律以 preview-port-forbidden 拒止
+    ends_in: PreviewState.active
+    verifies: [I5, I10, I14]
+    source: human
+
+  E25:
+    given: 一个处于 active 状态的端口预览租约（Mode 5A 独立域或 Mode 5B 强制 CSP 沙箱）
+    when: closePreview
+    then: Mode 5A 一次性 handoff 换取 __Host-as_preview 并向沙箱剥离预览 Cookie 与主站 Authorization；Mode 5B 全响应强制 CSP sandbox 且不含 allow-same-origin 并双向剥离 Cookie/Set-Cookie；关闭或环境挂起后立即吊销在途流并返 410
+    starts_in: PreviewState.active
+    ends_in: PreviewState.closed
+    verifies: [I3, I5, I14]
     source: human
 
 # ═══════════ 治理：谁决定、还缺什么 ═══════════
