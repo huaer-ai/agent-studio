@@ -45,6 +45,8 @@ type Manager struct {
 	installDir            string
 	protectedPaths        []string
 	managedWorktreeLookup func(envID string) (string, bool)
+	previewPrepare        func(envID string) (string, error)
+	previewRemove         func(envID string)
 	runner                CommandRunner
 	mu               sync.Mutex
 	dockerHost       string
@@ -238,8 +240,9 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 		"-e", "HTTP_PROXY=http://127.0.0.1:18080",
 		"-e", "HTTPS_PROXY=http://127.0.0.1:18080",
 		"-e", "NO_PROXY=127.0.0.1,localhost",
-		img,
 	)
+	args = append(args, m.previewMountArgs(p.EnvID)...)
+	args = append(args, img)
 	return args, nil
 }
 
@@ -307,18 +310,25 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	if err := writeContainerIdentityFiles(identityDir, uid, gid); err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
+	if m.previewPrepare != nil {
+		if _, pErr := m.previewPrepare(p.EnvID); pErr != nil {
+			return proto.SandboxCreateResult{}, fmt.Errorf("prepare preview socket failed: %w", pErr)
+		}
+	}
 	var tmpCfgDir string
 	if needsRegistryAuth {
 		var cleanup func()
 		var cfgErr error
 		tmpCfgDir, cleanup, cfgErr = writeEphemeralDockerConfig(p.RegistryAuth)
 		if cfgErr != nil {
+			if m.previewRemove != nil { m.previewRemove(p.EnvID) }
 			return proto.SandboxCreateResult{}, cfgErr
 		}
 		defer cleanup()
 	}
 	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, tmpCfgDir, args...)...)
 	if err != nil {
+		if m.previewRemove != nil { m.previewRemove(p.EnvID) }
 		return proto.SandboxCreateResult{}, fmt.Errorf("docker run failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
 	cid := strings.TrimSpace(out)
@@ -372,6 +382,9 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 	if err := m.validateWorkspaceMount(mountsJSON, params, containerEnvID); err != nil {
 		return proto.SandboxInspectResult{}, err
 	}
+	if m.previewPrepare != nil && parts[0] == "true" && safeIDRe.MatchString(containerEnvID) {
+		_, _ = m.previewPrepare(containerEnvID)
+	}
 	return proto.SandboxInspectResult{
 		Exists:      true,
 		Running:     parts[0] == "true",
@@ -405,11 +418,13 @@ func (m *Manager) Remove(ctx context.Context, containerID string, force bool) (p
 	if _, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", append(args, "--", id)...)...); err != nil && !strings.Contains(strings.ToLower(stderr), "no such container") {
 		return proto.SandboxRemoveResult{}, fmt.Errorf("docker rm failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	if m.stateRoot != "" && len(parts) == 2 && safeIDRe.MatchString(strings.TrimSpace(parts[1])) {
-		sandboxesBase := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
-		target := filepath.Clean(filepath.Join(sandboxesBase, strings.TrimSpace(parts[1])))
-		if strings.HasPrefix(target, sandboxesBase+string(filepath.Separator)) {
-			removeSandboxStateDir(target)
+	if len(parts) == 2 && safeIDRe.MatchString(strings.TrimSpace(parts[1])) {
+		envID := strings.TrimSpace(parts[1])
+		if m.previewRemove != nil { m.previewRemove(envID) }
+		if m.stateRoot != "" {
+			sandboxesBase := filepath.Clean(filepath.Join(m.stateRoot, "sandboxes"))
+			target := filepath.Clean(filepath.Join(sandboxesBase, envID))
+			if strings.HasPrefix(target, sandboxesBase+string(filepath.Separator)) { removeSandboxStateDir(target) }
 		}
 	}
 	return proto.SandboxRemoveResult{ContainerID: id, Removed: true}, nil

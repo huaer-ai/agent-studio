@@ -140,11 +140,15 @@ func run(args []string) int {
 	}
 	wt := worktree.NewManager(stateDir, sb).WithWorktreesRoot(os.Getenv("AGENT_STUDIO_WORKTREES_ROOT"))
 	sb.WithManagedWorktreeLookup(wt.ManagedPathFor)
+	prevMgr := buildPreviewManager(ctx, stateDir, gw, connectURL, hostID, connectToken, allowInsecure)
+	defer prevMgr.Close()
+	sb.WithPreviewHooks(prevMgr.EnsureEnvListener, prevMgr.CloseEnv)
 	srv := &rpc.Server{
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),
 		Sandbox:    sb,
 		Worktree:   wt,
+		Preview:    prevMgr,
 		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
 		Uploads:    hostfs.NewUploadManager(),
@@ -385,25 +389,6 @@ func serveUDS(ctx context.Context, path string, srv *rpc.Server) error {
 			_ = srv.ServeConn(ctx, dc, dc)
 		}(conn)
 	}
-}
-
-func runUDSBridge(args []string) int {
-	fs := flag.NewFlagSet("uds-bridge", flag.ContinueOnError)
-	listen := fs.String("listen", "127.0.0.1:18080", "container loopback TCP address")
-	sock := fs.String("socket", "/run/agent-studio/egress.sock", "host-mounted Egress Gateway UDS")
-	if err := fs.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := egress.RunUDSBridge(ctx, *listen, *sock); err != nil {
-		fmt.Fprintf(os.Stderr, "uds-bridge error: %v\n", err)
-		return 1
-	}
-	return 0
 }
 
 // runConnectUDS bridges SSH stdin/stdout to a persistent host-side agent-studio-daemon Unix socket

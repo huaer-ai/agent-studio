@@ -18,6 +18,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostexec"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/hostfs"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/preview"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
@@ -34,6 +35,7 @@ type Server struct {
 	Syncer        *syncer.Syncer
 	Sandbox       *sandbox.Manager
 	Worktree      *worktree.Manager
+	Preview       *preview.Manager
 	Supervisor    *runner.Supervisor
 	Exec          *hostexec.Manager
 	Uploads       *hostfs.UploadManager
@@ -316,9 +318,8 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 	if handled, res, rpcErr := s.dispatchWorktree(ctx, req); handled {
 		return res, rpcErr
 	}
-	if handled, res, rpcErr := s.dispatchForge(ctx, req); handled {
-		return res, rpcErr
-	}
+	if handled, res, rpcErr := s.dispatchForge(ctx, req); handled { return res, rpcErr }
+	if handled, res, rpcErr := s.dispatchPreview(ctx, req); handled { return res, rpcErr }
 	switch req.Method {
 	case "daemon.info":
 		arch := runtime.GOOS + "/" + runtime.GOARCH
