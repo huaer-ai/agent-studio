@@ -102,12 +102,19 @@
      - **关于共享只读对象目录备选的保密取舍**：若未来考虑 `--reference` 共享对象库以节省超大仓库磁盘，其 `.git/objects/info/alternates` 依赖绝对路径并要求按同路径 `:ro` 挂载源仓 `.git/objects`，这会使沙箱可读源仓**全部分支与历史提交对象**。因此默认仅采用完全自包含克隆；共享对象目录仅可作为显式关闭保密隔离的未来可选项。
   2. **裸机（`kind = host`，明标不隔离）**：
      - 直接使用原生 `git worktree add` 共享源仓对象库，兼顾大仓库零复制开销。
-  3. **宿主侧执行 Git 的双向防逃逸（防配置 RCE + 防 `.git` 篡改 / 跨仓泄露）**：
-     - `worktree.status`、`worktree.remove` 与 Settle 摘要均由 Go `Host Daemon` 在**宿主机**读取派生副本，而该副本的**整个 `.git` 目录**对沙箱完全可写：
-       - **配置注入 RCE**：沙箱可写入 `core.fsmonitor`、`core.hooksPath`、`filter.*`、`core.sshCommand`、`include.path` 触发宿主侧代码执行；
-       - **`.git` 本体替换与跨仓操作/外泄**：沙箱可将 `.git` 替换为符号链接或 gitfile（`gitdir: /home/<user>/other-repo/.git`）诱使宿主 `worktree.status/remove` 作用甚至改写宿主机任意仓库；或写入 `objects/info/alternates` / `commondir` 使宿主 `git` 读取任意宿主仓库对象并经 Settle 摘要外泄。
-     - **强制防护措施**：
-       1. **结构预检（`lstat` 与元数据校验）**：宿主每次对派生副本执行 git 前，必须先对 `<copy>/.git` 执行 `lstat`，确认它是托管根目录内的**真实目录**（非符号链接、非 gitfile 普通文件）；显式检查并拒绝非空的 `.git/objects/info/alternates` 与 `.git/commondir`；调用 git 时显式锁定 `GIT_DIR=<copy>/.git`、`GIT_WORK_TREE=<copy>`、`GIT_CEILING_DIRECTORIES=<worktrees_root>` 并强制清空 `GIT_ALTERNATE_OBJECT_DIRECTORIES`。
+  3. **执行位置分工与宿主侧双向防逃逸（从根源消除 TOCTOU + 纵深防御）**：
+     - 沙箱运行期间，派生副本的**整个 `.git` 目录**对容器完全可写。如果宿主机在容器仍在运行时读取 `.git` 或做递归删除，沙箱可在宿主 `lstat` 通过与 `git` 打开文件（或其子目录 `objects`/`refs`）之间通过符号链接切换制造经典 **TOCTOU 竞态**（即使显式设置 `GIT_DIR=<copy>/.git` 也会在路径解析时跟随符号链接），递归删除同理。
+     - 与现有数据面一致（见 [workspace-changes-target.mjs](../packages/dsh-agent-studio/git/workspace-changes-target.mjs)：“Every filesystem & Git operation runs strictly on the execution target via `entry.subprocess`”，经 `docker exec` + `SAFE_GIT_SH_FLAGS` 在容器内执行），M2 明确执行位置分工，从根源收缩宿主机攻击面：
+
+     | 操作 | 执行位置（`kind = sandbox`） | 理由与竞态消除 |
+     | --- | --- | --- |
+     | `worktree.create`（克隆、改写 `origin`、属主对齐） | **宿主机** | 发生在容器启动之前，源仓可信，派生副本尚未被沙箱触碰 |
+     | `worktree.status` / Settle 摘要 / 运行中脏改动检测 | **容器内**（复用现有执行目标子进程通道 + `SAFE_GIT_SH_FLAGS`） | 沙箱只能欺骗自身，宿主机不执行也不读取任何沙箱可控内容，彻底消除运行期 TOCTOU |
+     | `worktree.remove`（含 `force` 删除）与已停止容器/孤儿副本的收尾核验 | **宿主机，且严格限定在容器已停止或已删除之后** | 彻底消除容器并发替换符号链接的 TOCTOU 竞态；`lstat` 预检与不跟随符号链接的目录删除在此前提下真正可靠 |
+
+     - *关于容器内“未推送提交检测”的定位说明*：由于容器对副本内 remote-tracking ref 具有写权限，容器内检测“是否存在未推送提交”本质上是面向正常开发者的**防误删体验守卫**（决定普通删除是否要求 `force`），不构成安全边界；真正的安全隔离由“宿主机绝不在运行期触碰沙箱可写目录”保证。
+     - **第二道防线（宿主机侧结构预检 + 硬化 Git）**：面向**容器已停止后的收尾核验**、**孤儿副本对账**以及**裸机模式（`kind = host`）**，保留以下纵深防护，防止容器停止前已留下的篡改：
+       1. **结构预检（`lstat` 与元数据校验）**：宿主对副本执行 git 前，先确认对应沙箱容器已停止/移除，再对 `<copy>/.git` 执行 `lstat` 确认它是托管根目录内的**真实目录**（非符号链接、非 gitfile 普通文件）；显式检查并拒绝非空的 `.git/objects/info/alternates` 与 `.git/commondir`；调用 git 时显式锁定 `GIT_DIR=<copy>/.git`、`GIT_WORK_TREE=<copy>`、`GIT_CEILING_DIRECTORIES=<worktrees_root>` 并强制清空 `GIT_ALTERNATE_OBJECT_DIRECTORIES`。
        2. **硬化参数与配置拦截**：Go 侧 `worktree.*` 与 [fetch.go](../daemon/internal/syncer/fetch.go) 抽取共享硬化 Git 执行常量（`GIT_CONFIG_NOSYSTEM=1`、`-c core.hooksPath=/dev/null`、`-c core.fsmonitor=false`、`-c protocol.ext.allow=never`、禁用 `diff.external` / `textconv` / `sshCommand` 等），并在执行前按 [git-service.mjs](../packages/dsh-agent-studio/git/git-service.mjs) / [git-parse.mjs](../packages/dsh-agent-studio/git/git-parse.mjs) / [workspace-changes-target.mjs](../packages/dsh-agent-studio/git/workspace-changes-target.mjs) 的 `BASE_CONFIG` / `unsafeConfigKeys` 语义拒绝含恶意配置的仓库。
   4. **仓库声明式初始化 `.agent-studio/worktree.json` 的执行边界**：
      - 仅允许声明白名单字段（依赖准备命令、允许的只读缓存卷声明）。
@@ -115,17 +122,22 @@
      - **裸机模式**：自动执行仓库声明的准备命令等同于自动执行不可信仓库代码，**首次执行及命令摘要变更时必须要求人工显式确认**，默认关闭静默自动执行。
   5. **`removeEnvironment` 内核语义扩展、防数据丢失守卫与防删除死锁**：
      - 既有 `E8` 明确承诺 `removeEnvironment` 仅销毁容器、**不动宿主机项目文件**；自动清理托管派生副本属于对 `removeEnvironment` 动作效果的正式内核变更，实施前须先更新 [kernel.yaml](../kernel.yaml)（显式区分“用户自有目录：永不删除”与“Studio 托管派生副本：按守卫清理”）。
-     - **防误删守卫与解死锁设计**：移除托管派生副本前，必须经第 3 条结构预检与硬化 Git 检查是否存在未提交改动或相对 `base_ref` / 上游的未推送提交；若有，返回 typed error（`worktree-dirty-or-unpushed`）拒绝删除。**防不可删除死锁**：若派生副本触发恶意配置拦截、`.git` 被替换为符号链接/gitfile 或含非法 `alternates`/`commondir`，状态按**“未知 / 视为脏”**拒绝普通删除并要求显式 `force: true`；而 **`force: true` 分支完全不调用 `git`**，仅执行带托管根路径守卫且绝不跟随符号链接的目录删除，确保被篡改的沙箱不可能使自身永久无法删除。
+     - **防误删守卫、顺序与解死锁设计**：
+       - 普通删除（`force = false`）若容器仍在运行，先在**容器内**执行脏改动/未推送提交检查（存在改动即返回 `worktree-dirty-or-unpushed` 拒绝，且不提前杀停容器）；若容器已停止/缺失，在确认容器未运行后由宿主按第 3 条第二道防线核验。
+       - 通过检查或显式传入 `force: true` 后，**必须先停止并删除沙箱容器、确认容器不再运行**，再由宿主机执行 `worktree.remove`。
+       - **防不可删除死锁**：若派生副本触发恶意配置拦截、`.git` 被替换为符号链接/gitfile 或含非法 `alternates`/`commondir`，状态按**“未知 / 视为脏”**拒绝普通删除并要求显式 `force: true`；而 **`force: true` 分支在容器停止/移除后完全不调用 `git`**，仅执行带托管根路径守卫且绝不跟随符号链接的目录删除，确保被篡改的沙箱不可能使自身永久无法删除。
      - **孤儿对账（对齐 `F4`）**：宿主机状态目录（而非容器可写目录内）记录 `env_id → managed_worktree_path` 归属索引；创建/删除途中失联落入 `EnvironmentState.unknown` 时，由 `reconcileEnvironments` 按 `env_id` 对账并支持安全清理孤儿副本，同时继续为已移除环境写入跨重启持久化墓碑（`I3`）。
 - **契约增量**：
-  - `daemon_rpc`（[daemon-rpc.v1.json](../daemon/proto/daemon-rpc.v1.json)）：新增 `worktree.create`、`worktree.status`、`worktree.remove`（校验合法 Git 仓库、`git check-ref-format`、防 `-` 参数注入、复用 `#169` `sandbox_root_guard` 路径防护）。
+  - `daemon_rpc`（[daemon-rpc.v1.json](../daemon/proto/daemon-rpc.v1.json)）：新增 `worktree.create`、`worktree.status`、`worktree.remove`（校验合法 Git 仓库、`git check-ref-format`、防 `-` 参数注入、复用 `#169` `sandbox_root_guard` 路径防护；沙箱运行态的 `worktree.status` 委托容器内执行目标子进程通道）。
   - `sqlite_schema`：`workspaces` 表版本化新增可选列 `worktree_meta`（`parent_repo_root`、`base_ref`、`branch`、`isolation_mode`、`managed_worktree`）。
 - **验收标准**：
   - 同仓库并发拉起 3 个沙箱（覆盖 HTTPS 上游、SSH→HTTPS 规范改写、无上游禁推三类场景）分别提交不同分支且经网关正常推送，互不干扰；
   - 禁止将托管 worktree 根目录内路径注册为普通工作区；
-  - 容器内篡改 `.git/hooks` / `.git/config` 不会影响宿主机源仓，复用 [security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) 与 [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) 恶意配置回归验证宿主侧 `worktree.status/remove` 零代码执行；
-  - **`.git` 本体篡改与解死锁回归**：容器内将 `.git` 替换为符号链接或指向宿主其他仓库的 gitfile、或写入 `objects/info/alternates` / `commondir` 后，宿主 `worktree.status` 拒绝读取且不触碰目标仓库；普通 `removeEnvironment` 拒绝并提示需 `force`；`force: true` 不调用 `git` 安全删除托管目录且不跟随符号链接误删目标仓库；
-  - 存在未提交或未推送提交时 `removeEnvironment` 返回 `worktree-dirty-or-unpushed` 拒绝，`force: true` 后彻底清理容器与托管副本并保留源仓完好；
+  - 容器内篡改 `.git/hooks` / `.git/config` 不会影响宿主机源仓，复用 [security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) 与 [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) 恶意配置回归验证宿主侧零代码执行；
+  - **`.git` 本体篡改、TOCTOU 并发压测与解死锁回归**：
+    - 容器运行时，在容器内用紧循环反复将 `.git` 切换为指向宿主其他仓库的符号链接，同时并发调用 `worktree.status` 与 `removeEnvironment`，验证宿主机绝不触碰符号链接目标仓库；
+    - 容器停止后保留已篡改的 `.git` symlink / gitfile 或 `objects/info/alternates` / `commondir`，验证宿主侧第二道防线拒绝读取且不泄露目标仓库；普通 `removeEnvironment` 拒绝并提示需 `force`；`force: true` 先确认容器已停再不调用 `git` 安全删除托管目录且绝不跟随符号链接误删目标仓库；
+  - 存在未提交或未推送提交时 `removeEnvironment` 返回 `worktree-dirty-or-unpushed` 拒绝（且不杀停运行中的容器），`force: true` 后先删容器再删托管副本并保留源仓完好；
   - 模拟创建/删除中断后 `reconcileEnvironments` 正确识别并回收孤儿副本。
 
 ---
@@ -140,9 +152,9 @@
 - **关键工程设计**：
   1. **带已观察去重的电平触发 `studio_agent_wait`（防空转、不漏事件）**：
      - 入参：`run_ids: string[]`、`events?: ("approval_request" | "exited")[]`、`since?: Record<run_id, number>`（各 Run 上次已观察到的事件游标）、`timeout_ms?: number`。
-     - **触发语义与防空转**：在 `AgentRun`（[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs)）显式维护目标事件序号 **`approval_seq`**（已有）与 **`exit_seq`**（新增），不能仅凭 `last_seq` 推断 `(since, last_seq]` 内是否出现目标事件。调用 `studio_agent_wait` 时先原子检查所有目标 Run：
-       - 若传入 `since[run_id]`：仅当该 Run 的 **`exit_seq > since[run_id]` 或未决 `approval_seq > since[run_id]`** 时立即返回，杜绝因某条 Run 已结束或审批尚未处理而导致总控连续空转烧 Token；
-       - 若未传 `since`（或缺失该 `run_id` 条目）：按当前状态做电平判断（已终态或存在未决审批立即返回），消除 `dispatch` 与首次 `wait` 之间的竞态漏检。
+     - **触发语义、事件过滤与防空转**：在 `AgentRun`（[agent-run.mjs](../packages/dsh-agent-studio/router/agent-run.mjs)）显式维护目标事件序号 **`approval_seq`**（已有）与 **`exit_seq`**（新增），不能仅凭 `last_seq` 推断 `(since, last_seq]` 内是否出现目标事件。触发判断必须严格遵循入参 `events` 过滤（例如仅订阅 `["exited"]` 时，新到达的 `approval_request` 绝不触发提前返回，但 `observed_seq` 照常推进）。调用 `studio_agent_wait` 时先原子检查所有目标 Run：
+       - 若传入 `since[run_id]`：仅当该 Run 在已订阅 `events` 范围内满足 **`exit_seq > since[run_id]` 或未决 `approval_seq > since[run_id]`** 时立即返回，杜绝因某条 Run 已结束或审批尚未处理而导致总控连续空转烧 Token；
+       - 若未传 `since`（或缺失该 `run_id` 条目）：按已订阅 `events` 对当前状态做电平判断（如订阅了 `exited` 且已终态，或订阅了 `approval_request` 且存在未决审批，则立即返回），消除 `dispatch` 与首次 `wait` 之间的竞态漏检。
      - **游标推进**：每次返回值（无论触发返回还是超时快照）均携带每条 Run 的 `observed_seq`（对应本轮已观测到的最大 `approval_seq` / `exit_seq` / `last_seq`），供总控在下一次 `wait` 调用中推进 `since`。
      - **动态超时上限**：服务端 `timeout_ms` 上限不硬编码猜测值，须在运行时从 `dsh` 工具调用超时配置/常量推导（保留安全余量，若 `dsh` 未暴露则回退保守默认值并在插件配置注明出处），避免 `dsh` 升级后悄悄触发工具超时；超时不报错，返回 `status: "still_running"` 与各 Run 当前状态/`observed_seq` 快照。
      - **Abort 释放**：接入总控工具调用的 `AbortSignal`，当总控会话被打断或关闭时立即注销 `AgentRunCoordinator` 订阅器并释放挂起 Promise，零内存泄漏。
@@ -218,8 +230,8 @@
 | 编号 | 决策主题 | 共识 / 建议方案 | 适用范围 |
 | --- | --- | --- | --- |
 | **D1** | **本 PR 范围与交付节奏** | **本 PR 仅就 Phase A 达成共识**，按 **M1 → M2 → M3** 分独立小 PR 实施；Phase B / C 作为方向性规划，后续逐项另起提案 | 全局 |
-| **D2** | **M2 沙箱与裸机隔离策略** | 沙箱默认采用**自包含本地克隆**（`origin` 规范改写 `https://` 并走托管 `insteadOf` 经网关推送 + 宿主 `.git` `lstat`/环境变量隔离/硬化 Git 防反向 RCE 与外泄 + `force` 不调 git 解死锁 + `removeEnvironment` 内核修订 + 禁注托管目录 + rootless/rootful 属主对齐），裸机使用原生 `git worktree` | **Phase A（M2）** |
-| **D3** | **M3 总控等待与唤醒路径** | 先落**带已观察去重（`exit_seq` / `approval_seq > since` + 返回 `observed_seq`）+ 动态超时上限 + AbortSignal 释放**的 `studio_agent_wait`；同步评估 `dsh` 上游跨会话唤醒扩展点（坚持 `N4` 零 Core Fork） | **Phase A（M3）** |
+| **D2** | **M2 沙箱与裸机隔离策略** | 沙箱默认采用**自包含本地克隆**（`origin` 规范改写 `https://` 并走托管 `insteadOf` 经网关推送 + 运行期 `worktree.status`/Settle/脏改动检测落容器内、`worktree.remove` 严格在容器停止/移除后由宿主执行 + 宿主 `.git` `lstat`/环境变量隔离/硬化 Git 第二道防线 + `force` 不调 git 解死锁 + `removeEnvironment` 内核修订 + 禁注托管目录 + rootless/rootful 属主对齐），裸机使用原生 `git worktree` | **Phase A（M2）** |
+| **D3** | **M3 总控等待与唤醒路径** | 先落**带已观察去重与 `events` 过滤（`exit_seq` / `approval_seq > since` + 返回 `observed_seq`）+ 动态超时上限 + AbortSignal 释放**的 `studio_agent_wait`；同步评估 `dsh` 上游跨会话唤醒扩展点（坚持 `N4` 零 Core Fork） | **Phase A（M3）** |
 | **D4** | **M5 沙箱预览隔离策略** | 首选**独立注册域（不同 eTLD+1）+ 代理强制剥离主站 `Cookie`/`Authorization`（预览专用 `__Host-` Cookie）+ 全量预览响应 `CSP: sandbox allow-scripts allow-forms` 响应头 + `/agent-studio-rpc` Origin 校验**；不再将独立端口作为首选隔离手段 | Phase B 备忘（M5） |
 | **D5** | **M4 代码托管平台实现顺序** | 接口层按 **GitHub + 自建 GitLab** 双平台抽象，首版先落地 GitHub 以缩短首个闭环周期，下个 PR 跟进自建 GitLab | Phase B 备忘（M4） |
 | **D6** | **M3 重启后父子归属持久化路径** | **已达成共识采用选项 A**：随 `agent.dispatch` 将父关联元数据保存在 Go Host Daemon，重启由 `attachActiveRuns` 回传（仅 `daemon_rpc` 增量）；中央必须以 `Environment.principal_id` 为权威主体并校验 `parent_session_id` 归属；明确仅保证运行中与近期终态父子树，完整历史树及跨重启已阅态留给后续 D6-B | **Phase A（M3）** |
@@ -235,5 +247,5 @@
    - `node daemon/sandbox/verify-zero-ssh.mjs`、`node daemon/sandbox/verify-docker-sandbox.mjs` 与 `scripts/bench/workspace-latency.mjs --check-round-trips` 全绿。
 2. **Phase A 专项验收**：
    - **M1**：`dsh` `webServer` 流式非缓冲实测、`ctx.connection.admit` + `Origin` 拒绝回归、Web Locks 多标签单 SSE 选主（无双主）与 `BroadcastChannel` 广播回归、缓冲溢出 `resync_required` 计数校准、401 断连清态与 Playwright 面板收件箱交互测试；
-   - **M2**：同仓 3 并发沙箱（含 SSH→HTTPS 规范改写、无上游禁推）经网关推送隔离、禁注托管 worktree 目录回归、宿主侧硬化 Git 复用 [security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) / [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) 防反向 RCE、`.git` 替换 symlink/gitfile 及 `alternates`/`commondir` 拦截 + `force` 不调 git 解死锁回归、脏工作区拒绝删除守卫、孤儿目录 `reconcileEnvironments` 回收与裸机 `.agent-studio/worktree.json` 首次确认回归；
-   - **M3**：`studio_agent_wait` 首次不传 `since` 零漏检、携带已结束/未决审批 Run 的 `observed_seq` 再次 `wait` 必须阻塞至超时防空转回归、动态超时返回快照、`AbortSignal` 释放零泄漏、子会话禁调 `studio_*` 以及重启后运行中/近期终态父子树恢复与跨主体伪造 `parent_session_id` 拒绝回归。
+   - **M2**：同仓 3 并发沙箱（含 SSH→HTTPS 规范改写、无上游禁推）经网关推送隔离、禁注托管 worktree 目录回归、容器运行时循环切换 `.git` 符号链接并发压测 `worktree.status`/`remove` 确认宿主机零触碰目标仓库、容器停止后第二道防线（[security-54.test.mjs](../packages/dsh-agent-studio/git/security-54.test.mjs) / [r3-g2-git.test.mjs](../packages/dsh-agent-studio/git/r3-g2-git.test.mjs) + `.git` symlink/gitfile 及 `alternates`/`commondir` 拦截）+ `force` 先停容器且不调 git 解死锁回归、脏工作区拒绝删除守卫、孤儿目录 `reconcileEnvironments` 回收与裸机 `.agent-studio/worktree.json` 首次确认回归；
+   - **M3**：`studio_agent_wait` 首次不传 `since` 零漏检、按 `events` 过滤（如仅订 `["exited"]` 时审批不触发提前返回但 `observed_seq` 推进）、携带已结束/未决审批 Run 的 `observed_seq` 再次 `wait` 必须阻塞至超时防空转回归、动态超时返回快照、`AbortSignal` 释放零泄漏、子会话禁调 `studio_*` 以及重启后运行中/近期终态父子树恢复与跨主体伪造 `parent_session_id` 拒绝回归。
