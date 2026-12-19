@@ -126,6 +126,13 @@ module:
     depends_on: [store, router]
     source: human
 
+  forge:
+    def: Phase B M4 代码托管平台 PR/CI/评审自动反应引擎：统一 ForgeAdapter（GitHub REST v3 / 自建 GitLab REST v4）、不可信输入清洗与受保护路径守卫（I12）、累计预算与去重调度（I13）
+    kind: branch
+    paths: [packages/dsh-agent-studio/forge/]
+    depends_on: [store, router, profiles, providers, data_plane, daemon]
+    source: human
+
   entry:
     def: 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具（已按 Q5=C 退役旧 v0.4 preview 分支）
     kind: branch
@@ -134,7 +141,7 @@ module:
       - packages/dsh-agent-studio/shims.mjs
       - packages/dsh-agent-studio/cli/
       - packages/dsh-agent-studio/client/
-    depends_on: [store, router, profiles, providers, data_plane, daemon]
+    depends_on: [store, router, profiles, providers, data_plane, forge, daemon]
     source: human
 
 # 术语（K1）：术语表里单独的一条，编号就是这个词。只为“不是任何元素、但必须说清”的词而设；对象、动作等元素自己的 term 字段已经进了术语表，不必重复。
@@ -180,6 +187,13 @@ value:
     def: 执行主机操作系统与 CPU 架构（仅支持 Linux x86_64 与 ARM64，用于匹配对应静态 Go Host Daemon 二进制与多架构沙箱镜像）
     base: enum
     values: [linux/amd64, linux/arm64]
+    source: human
+
+  ForgeProvider:
+    def: M4 支持的代码托管平台类型（github 为 GitHub / GHE，gitlab 为 GitLab 及自建 GitLab）
+    base: enum
+    values: [github, gitlab]
+    anchor: packages/dsh-agent-studio/store.mjs::ForgeProvider
     source: human
 
 # 对象（K2、K6、K11）：系统里的东西（实体），有自己的标识。属性的类型只能是基础类型、值类型、对象或状态机；类型是对象的属性表示组合：被包含的对象随它一起存在。
@@ -330,6 +344,36 @@ object:
     anchor: packages/dsh-agent-studio/router/agent-run.mjs::AgentRun
     source: human
 
+  PrBinding:
+    term: PR/MR 反应绑定
+    def: 将一个执行环境（优先 M2 托管 Worktree）绑定到 GitHub PR 或自建 GitLab MR，持久跟踪条件轮询 ETag、CI/评审态与跨 head_sha 累计自动修复预算（M4）
+    not: 自动合并流水线；公网入站 Webhook 端点
+    module: store
+    key: id
+    props:
+      id: {type: string, def: 持久化主键 binding_id, immutable: true}
+      principal_id: {type: string, immutable: true}
+      environment_id: {type: string, immutable: true}
+      provider: {type: ForgeProvider, immutable: true}
+      host: {type: string, def: 规范化代码托管平台域名, immutable: true}
+      repo: {type: string, def: 仓库路径（owner/repo 或 GitLab 多级组路径）, immutable: true}
+      pr_number: {type: int, def: PR/MR 编号, immutable: true}
+      branch: {type: string, def: 绑定的任务分支名}
+      last_head_sha: {type: string?, def: 最近观测到的 PR HEAD 提交 SHA}
+      state: PrBindingState
+      auto_rounds_used: {type: int, def: 跨 head_sha 累计已消耗的自动修复轮次（I13，永不因推送新提交重置）}
+      active_run_id: {type: string?, def: 当前正在执行自动修复的受管 AgentRun ID}
+      error_code: string?
+    persisted: true
+    owner: principal_id
+    readers: [owner, orchestrator]
+    lifecycle:
+      retain: 已关闭绑定的反应事件保留 30 天且每绑定上限 200 条（prunePrEvents）；移除环境时自动级联关闭活跃绑定
+      delete: soft
+      migrate: SQLite schema 15→16 新增 pr_bindings 与 pr_reaction_events 表
+    anchor: packages/dsh-agent-studio/store.mjs::pr_bindings
+    source: human
+
 # 关系（K2）：两个各有标识的对象之间的引用（外键、引用字段）。对象属性里直接嵌套的对象（如 [OrderLine]）是组合，已经隐含一条关系，不必再写；要给组合补基数或删除策略时才写，via 指向那个属性。
 link:
   host_environments:
@@ -361,6 +405,14 @@ link:
     from: AgentRun
     to: Environment
     card: n:1
+    via: environment_id
+    source: human
+
+  environment_pr_binding:
+    def: 一个执行环境至多绑定一个活跃 PR/MR 反应记录；环境移除时自动级联关闭活跃绑定
+    from: PrBinding
+    to: Environment
+    card: "1:1"
     via: environment_id
     source: human
 
@@ -473,6 +525,47 @@ machine:
       - packages/dsh-agent-studio/router/session-router.mjs
       - packages/dsh-agent-studio/router/agent-run.mjs
     anchor: packages/dsh-agent-studio/router/agent-run.mjs::RunState
+    source: human
+
+  PrBindingState:
+    object: PrBinding
+    field: state
+    states:
+      watching: 条件 ETag 轮询监听 PR/CI/评审状态中
+      reacting: 正在预算内驱动受管 AgentRun 修复失败检查或白名单评审意见（单飞互斥）
+      awaiting_human: 暂停等待人工决策（待审推送、非白名单评论、触碰受保护路径、分支分叉、合并冲突或预算耗尽）
+      ready_to_merge: CI 全绿、无未决修改要求且无冲突，通知人工合并（绝不自动合并）
+      paused: 人工暂停、主机离线、凭据缺失或触发平台限流退避
+      closed: 终态（PR 已合并/关闭、人工解绑或关联环境移除）
+    initial: watching
+    terminal: [closed]
+    transitions:
+      - {from: watching, to: reacting, by: reactToPullRequest}
+      - {from: watching, to: awaiting_human, by: reactToPullRequest}
+      - {from: watching, to: ready_to_merge, by: reactToPullRequest}
+      - {from: watching, to: paused, by: controlPullRequestBinding}
+      - {from: reacting, to: watching, by: reactToPullRequest}
+      - {from: reacting, to: awaiting_human, by: reactToPullRequest}
+      - {from: awaiting_human, to: reacting, by: controlPullRequestBinding}
+      - {from: awaiting_human, to: watching, by: controlPullRequestBinding}
+      - {from: ready_to_merge, to: watching, by: reactToPullRequest}
+      - {from: paused, to: watching, by: controlPullRequestBinding}
+      - {from: watching, to: closed, by: controlPullRequestBinding}
+      - {from: awaiting_human, to: closed, by: controlPullRequestBinding}
+      - {from: ready_to_merge, to: closed, by: controlPullRequestBinding}
+      - {from: paused, to: closed, by: controlPullRequestBinding}
+      - {from: watching, to: closed, by: removeEnvironment}
+      - {from: awaiting_human, to: closed, by: removeEnvironment}
+      - {from: ready_to_merge, to: closed, by: removeEnvironment}
+      - {from: paused, to: closed, by: removeEnvironment}
+    writes_in:
+      - packages/dsh-agent-studio/forge/pr-reactions.mjs
+      - packages/dsh-agent-studio/providers/workspace-provider.mjs
+    scope:
+      - packages/dsh-agent-studio/forge/
+      - packages/dsh-agent-studio/providers/workspace-provider.mjs
+      - packages/dsh-agent-studio/store.mjs
+    anchor: packages/dsh-agent-studio/store.mjs::PrBindingState
     source: human
 
 # 动作（K4、K6、K7、K10）：系统里的核心操作：既可以是改变对象的写动作（默认 mutate：创建 creates、删除 deletes、状态迁移、改属性 writes），也可以是只读查询/决策（read）、路由/转发/代理（route）、或编排多个下级动作的主干动作（orchestrate，下级动作写 invokes）。写清谁能做（actors）、前提（requires）、一致性、调用的外部依赖。
@@ -659,7 +752,7 @@ action:
     term: 移除工作区或销毁沙箱
     def: 先确认删除 dsh 原生登记（避免提前清空状态），再按类型销毁沙箱容器（绝不删裸机项目文件）、软删除并持久化跨重启墓碑（Q2=B）、关通道并删中央锚点；亦支持清理 failed/unknown 环境
     module: providers
-    on: [Environment, EnvironmentChannel]
+    on: [Environment, EnvironmentChannel, PrBinding]
     params:
       environment_id: string
     writes: [Environment.tombstone, EnvironmentChannel.code]
@@ -824,6 +917,61 @@ action:
     source: human
     at: [packages/dsh-agent-studio/git/host-git.mjs:33]
 
+  bindPullRequest:
+    term: 绑定 PR/MR 自动反应监听
+    def: 将就绪执行环境（优先 M2 托管 Worktree）绑定到 GitHub PR 或自建 GitLab MR，校验分支与仓库归属并初始化预算与白名单策略
+    module: forge
+    on: [PrBinding, Environment]
+    params:
+      environment_id: string
+      pr_number: int?
+    creates: [PrBinding]
+    writes: [PrBinding.last_head_sha, PrBinding.branch]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    calls: [code_forge]
+    atomic: false
+    idempotent_by: natural
+    concurrency: serial
+    anchor: packages/dsh-agent-studio/forge/pr-reactions.mjs::bind
+    source: human
+
+  reactToPullRequest:
+    term: 轮询 PR 状态并执行有界自动反应
+    def: 经主机 EgressGateway 受限只读代理（或显式中央直连）执行条件 ETag 轮询，清洗封装不可信失败日志与白名单评论，按防抖合并与累计预算 CAS 派发受管 AgentRun 修复，并经受保护路径守卫收敛至待人工审推、可选自动推或 ready_to_merge
+    kind: orchestrate
+    module: forge
+    on: [PrBinding, Environment, AgentRun]
+    params:
+      binding_id: string
+    writes: [PrBinding.last_head_sha, PrBinding.auto_rounds_used, PrBinding.active_run_id, PrBinding.error_code]
+    invokes: [dispatchAgentRun]
+    actors: [owner, orchestrator, runtime]
+    calls: [code_forge]
+    atomic: false
+    idempotent_by: natural
+    concurrency: serial
+    anchor: packages/dsh-agent-studio/forge/pr-reactions.mjs::pollAndReact
+    source: human
+
+  controlPullRequestBinding:
+    term: 控制 PR 反应绑定（暂停/恢复/续额/手动放行/解绑）
+    def: 由所有者显式暂停、恢复、重置累计预算、对收件箱内待人工项一键放行修复或解绑关闭 PR 监听，全部写操作记入审计
+    module: forge
+    on: [PrBinding]
+    params:
+      binding_id: string
+      command: string
+    writes: [PrBinding.auto_rounds_used, PrBinding.error_code]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    calls: [code_forge]
+    atomic: true
+    idempotent_by: natural
+    concurrency: serial
+    anchor: packages/dsh-agent-studio/forge/pr-reactions.mjs::control
+    source: human
+
 # 规则（K5、K6）：invariant 永远为真；guard 是动作的前提；authz 是授权条件。每条都要写由什么强制。“处于某状态时某属性必须有值/为空”用 when + present/absent 写成结构，不写在 def 里。
 rule:
   I1:
@@ -970,6 +1118,33 @@ rule:
     why: 解决现有裸 stdio 管道一断线任务即失联的核心短板，由 Go Host Daemon 环形缓冲与幂等审批落地强制
     source: human
 
+  I12:
+    def: 不可信 Forge 外部输入隔离与受保护路径守卫：所有 CI 日志、Check 摘要与 PR/MR 评论均属不可信外部数据，入库与派发前强制截断、剥离 ANSI/BiDi/HTML 注释、二次密文脱敏并封装于随机 Nonce 数据信封；Forge Token 仅经宿主机 EgressGateway 内存注入永不进容器；自动修复触及受保护路径（.github/workflows/**、.gitlab-ci.yml、.agent-studio/**、kernel.yaml、KERNEL.md）时必须阻断自动推送并升级人工审批
+    kind: invariant
+    on: [PrBinding.active_run_id]
+    enforced_by:
+      - packages/dsh-agent-studio/forge/forge-sanitize.mjs
+      - packages/dsh-agent-studio/forge/pr-helpers.mjs
+      - packages/dsh-agent-studio/profiles/forge-schema.mjs
+      - daemon/internal/egress/forge_proxy.go
+      - daemon/internal/rpc/profile_secrets.go
+      - packages/dsh-agent-studio/forge/pr-reactions.test.mjs
+      - scripts/dev/m4-pr-reactions.test.mjs
+    why: 防止 CI 日志、第三方依赖输出或外部评论 Prompt Injection 劫持 Agent 篡改 CI 流水线或窃取凭据
+    source: human
+
+  I13:
+    def: PR 自动反应去重与累计预算边界：事件去重键 (binding_id, event_kind, head_sha, source_id) 与累计预算 pr_bindings.auto_rounds_used < max_auto_rounds（默认 3，跨 head_sha 永不重置，仅人工重置可续额）严格分离；非白名单评审评论绝不自动派发；绝不默认自动合并 PR
+    kind: invariant
+    on: [PrBinding.auto_rounds_used, PrBinding.state]
+    enforced_by:
+      - packages/dsh-agent-studio/store.mjs::pr_bindings
+      - packages/dsh-agent-studio/forge/pr-reactions.mjs::consumeAutoRoundBudget
+      - packages/dsh-agent-studio/forge/pr-reactions.test.mjs
+      - scripts/dev/m4-pr-reactions.test.mjs
+    why: 杜绝每次自动提交刷新 head_sha 造成无限自修死循环，并防止外部贡献者评论越权触发执行或未经人工审批误合并
+    source: human
+
 # 角色（K6）：谁：人、系统内部的执行者、外部系统。
 role:
   owner:
@@ -1111,6 +1286,17 @@ failure:
     error: packages/dsh-agent-studio/store.mjs::StudioError
     source: human
 
+  F11:
+    def: 代码托管平台 API 不可达、Token 缺失/失效或触发速率限制（429/Secondary Rate Limit）
+    during: [bindPullRequest, reactToPullRequest, controlPullRequestBinding]
+    cause: unavailable
+    dependency: code_forge
+    response: degrade
+    leaves: PrBindingState.paused
+    user_sees: forge-unavailable / forge-rate-limited / credential-missing（显式退避或暂停监听，绝不静默吞错或绕过白名单）
+    error: packages/dsh-agent-studio/store.mjs::StudioError
+    source: human
+
 # ═══════════ 承诺：对外承诺了什么（不可逆） ═══════════
 # 契约（K9）：别人依赖的形状：API、事件、文件格式、持久化 schema。
 contract:
@@ -1136,6 +1322,8 @@ contract:
       - reconcileEnvironments
       - dispatchAgentRun
       - controlAgentRun
+      - bindPullRequest
+      - reactToPullRequest
     spec: daemon/proto/daemon-rpc.v1.json
     compat: additive
     consumers: [中央 Studio 插件, Host Daemon (Go)]
@@ -1161,6 +1349,9 @@ contract:
       - controlAgentRun
       - accessEnvironmentFiles
       - operateEnvironmentGit
+      - bindPullRequest
+      - reactToPullRequest
+      - controlPullRequestBinding
     spec: packages/dsh-agent-studio/plugin.mjs
     compat: additive
     consumers: [Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP)]
@@ -1169,7 +1360,7 @@ contract:
   owner_events:
     def: 中央控制面只读 SSE 事件流契约（GET /agent-studio-events，与 sidebar_bridge 同属受控 HTTP 契约），执行 I5 owner 认证与同源 Origin/Fetch-Metadata 校验，提供版本化快照、有界缓冲按 Last-Event-ID 补播与溢出 resync_required 信号（M1）
     kind: http
-    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun]
+    exposes: [registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest]
     spec: packages/dsh-agent-studio/cli/owner-events.mjs
     compat: additive
     consumers: [Web 控制面板, 全局侧栏徽章与会话审批条]
@@ -1187,7 +1378,7 @@ contract:
   sqlite_schema:
     def: 中央 Agent Studio SQLite 持久化契约（向前迁移、拒开高版本、单版本 Profile、持久化墓碑，并按 Q5=C 解耦旧 v0.4 表）
     kind: db
-    exposes: [Host, Profile, Environment]
+    exposes: [Host, Profile, Environment, PrBinding]
     spec: packages/dsh-agent-studio/store.mjs
     compat: versioned
     consumers: [中央 Studio 插件, CLI state 备份恢复]
@@ -1221,6 +1412,15 @@ dependency:
     assumes: 部署环境已配置受控 SSH 别名与 known_hosts；远端主机仅需 POSIX 环境即可拉起零依赖 Go Host Daemon
     replaceable: easy
     why: 保留既有受控 SSH 信任链作可选回退；首选反向 WebSocket 已使 SSH 非必需
+    source: human
+
+  code_forge:
+    def: 代码托管平台 REST API（GitHub REST v3 / GitLab 及自建 GitLab REST v4），默认经执行主机 EgressGateway 受限只读代理 forge.request 访问（遵守 Profile.egress_rules 与内存凭据注入），显式配置时可选中央直连
+    kind: service
+    port: [daemon/internal/egress/forge_proxy.go, packages/dsh-agent-studio/forge/]
+    assumes: 支持条件 ETag（If-None-Match/304）轮询与速率限制响应头；自建 GitLab 可经执行主机代理或放行私网规则访问；默认仅需只读最小权限 Token
+    replaceable: easy
+    why: 支撑 M4 PR/CI/评审自动反应闭环，且通过统一 ForgeAdapter 隔离平台差异
     source: human
 
 # 质量约束（K12）：规模、延迟、成本、安全、隐私的硬线。
@@ -1406,6 +1606,41 @@ example:
     when: operateEnvironmentGit
     then: status/diff/stage/commit/push/pull 在目标环境执行，远程推送拉取经容器外 Egress Gateway 注入 Git 凭据，真实凭据不入容器
     verifies: [I3, I10]
+    source: human
+
+  E20:
+    given: 一个绑定到同仓非 Fork PR 的 M2 托管 Worktree 沙箱环境，在当前 head_sha 上多个 CI Check 失败
+    when: reactToPullRequest
+    then: 经宿主机 EgressGateway 受限只读代理拉取并清洗截断日志，在防抖窗口内合并为 1 轮自动修复并扣减累计预算；若 Agent 修改了 .github/workflows 等受保护路径则阻断自动推送并转入 awaiting_human
+    starts_in: PrBindingState.watching
+    ends_in: PrBindingState.awaiting_human
+    verifies: [I10, I12, I13]
+    source: human
+
+  E21:
+    given: 一个已绑定 PR 收到非白名单用户评论，或其跨 head_sha 累计自动修复预算已达 max_auto_rounds
+    when: reactToPullRequest
+    then: 非白名单评论仅入 M1 收件箱绝不自动派发；累计预算耗尽后即使推送新 head_sha 仍转入 awaiting_human 拒止自动派发，直至所有者显式调用 controlPullRequestBinding 重置预算
+    starts_in: PrBindingState.watching
+    ends_in: PrBindingState.awaiting_human
+    verifies: [I12, I13]
+    source: human
+
+  E22:
+    given: 一个已推送分支的就绪 M2 Worktree 执行环境，所在主机 Profile 已声明目标代码托管平台与凭据引用
+    when: bindPullRequest
+    then: 校验分支与仓库归属，落库持久化 PrBinding（唯一活跃索引防重复绑定）并进入 watching 条件 ETag 轮询态
+    ends_in: PrBindingState.watching
+    verifies: [I5, I10, I12]
+    source: human
+
+  E23:
+    given: 一个处于 awaiting_human（预算耗尽或非白名单评论）或 paused 状态的 PR 绑定
+    when: controlPullRequestBinding
+    then: 所有者显式暂停、恢复、重置累计预算、单次放行修复或解绑关闭，写操作完整审计并按 PrBindingState 合法迁移
+    starts_in: PrBindingState.awaiting_human
+    ends_in: PrBindingState.watching
+    verifies: [I5, I13]
     source: human
 
 # ═══════════ 治理：谁决定、还缺什么 ═══════════
@@ -1633,6 +1868,10 @@ log:
     change: 补齐 I3/I11 在 AgentRunCoordinator（resolveExecutionEnv、claimDispatchRegistration、claimControlOp）的强制配对与 scripts/dev/ 的 E1–E19 验收测试标记（#44），并收口 #55/#59/#62 内核路由、租约/GC 与一键接入默认形态尾项
     why: 将 check_alignment 内核缺口清零并完整闭合审查剩余内核路径缺陷
     affected: [I3, I11, dispatchAgentRun, controlAgentRun, router, E1, E2, E3, E4, E5, E6, E7, E8, E9, E10, E11, E12, E13, E14, E15, E16, E17, E18, E19]
+  - date: "2026-12-19"
+    change: 落地 Phase B M4（PR/CI/Review Comment 自动反应循环）内核模型：新增 forge 树枝模块、PrBinding/PrBindingState、ForgeProvider、bindPullRequest/reactToPullRequest/controlPullRequestBinding 动作、I12（不可信输入隔离与受保护路径守卫）、I13（跨 head_sha 累计预算与禁止自动合并）、F11、code_forge 外部依赖、E20–E23 与 SQLite schema 15→16
+    why: 按已确认的 docs/15-m4-pr-reactions-proposal.md 默认方案（M4-D1–M4-D4）在内核锁定 PR 自动反应的安全边界与持久化契约
+    affected: [forge, ForgeProvider, PrBinding, PrBindingState, bindPullRequest, reactToPullRequest, controlPullRequestBinding, removeEnvironment, I12, I13, F11, code_forge, sqlite_schema, daemon_rpc, owner_rpc, owner_events, E20, E21, E22, E23]
 
 # ═══════════ 检查器设置（不属于模型）═══════════
 check:

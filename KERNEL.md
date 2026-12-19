@@ -1,7 +1,7 @@
 # 系统内核：agent-studio
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-04 · 元素 119 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-04 · 元素 135 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -39,6 +39,7 @@
 | 执行端主机 | `Host` 对象 |  | 独立部署完整 dsh 的节点 | — |
 | 环境档案 | `Profile` 对象 |  | 多版本配置快照表（不需要 ProfileVersion）；明文密钥库 | — |
 | 执行环境 | `Environment` 对象 |  | 本地项目镜像目录 | — |
+| PR/MR 反应绑定 | `PrBinding` 对象 |  | 自动合并流水线；公网入站 Webhook 端点 | — |
 | CentralDsh | — | 唯一的中央控制面宿主，统一持有原生会话、凭据库、单会话直驱与总控 Agent 全局调度入口；执行端绝不部署完整 dsh | 每台主机各自跑一套 dsh 再聚合 | — |
 | HostDaemon | — | 部署在每台执行主机上的零依赖单文件静态 Go 守护进程（必须同时支持 linux/amd64 与 linux/arm64），主动向中央 dsh 发起反向 WebSocket 外连（/agent-studio/daemon-ws，持久每主机令牌），统一管理裸机目录文件与子进程数据面、Docker 沙箱、托管隔离目录、受管 Agent 运行时进程与单调 seq 环形事件缓冲 | 在每个 Docker 容器里塞 sshd，或强依赖主机 SSH 入站、Node/Python 运行时 | — |
 | EgressGateway | — | 运行在容器外部（与 Go Host Daemon 集成或同机侧车）的出网网关，通过只读挂载的 UDS 承接 --network none 沙箱流量，执行目标分流代理、防 SSRF 与模型/Git 反向代理凭据注入 | 暴露在容器内部可被 Agent 读到配置或通过 unset HTTP_PROXY 绕过的代理 | — |
@@ -51,6 +52,7 @@
 | `AgentBackend` | enum（dsh / claude-code / codex / agy / opencode） | 执行端支持的 5 种会话与 Code Agent 后端；不同后端由统一模型目录经各自协议投影器生成原生配置并校验协议兼容性 | — |
 | `EnvironmentKind` | enum（host / sandbox） | 执行环境形态：host 为主机裸目录（明标不隔离），sandbox 为 Docker 强隔离容器（--network none + 外置 Egress Gateway UDS） | — |
 | `HostArch` | enum（linux/amd64 / linux/arm64） | 执行主机操作系统与 CPU 架构（仅支持 Linux x86_64 与 ARM64，用于匹配对应静态 Go Host Daemon 二进制与多架构沙箱镜像） | — |
+| `ForgeProvider` | enum（github / gitlab） | M4 支持的代码托管平台类型（github 为 GitHub / GHE，gitlab 为 GitLab 及自建 GitLab） | `packages/dsh-agent-studio/store.mjs::ForgeProvider` |
 
 ### K2 对象
 
@@ -61,6 +63,7 @@
 | `Environment` | **id: string**（持久化主键 environment_id / workspace_id） [immutable] · principal_id: string [immutable] · host_id: string [immutable] · kind: EnvironmentKind [immutable] · name: string · remote_root: string（执行端绝对项目根目录（沙箱默认 /workspace）） [immutable] · container_id: string?（Docker 沙箱容器 ID（带 owner/environment/generation 标签用于对账）；裸机环境为空） · anchor_path: string（中央 dsh 私有空锚点目录） [unique, immutable] · dsh_workspace_id: string?（dsh workspaceRegistry 返回的原生工作区 ID） · generation: int（当前有效世代号（换机、重建或外部删容器时递增，隔离旧会话）） · state: EnvironmentState · tombstone: bool（跨重启持久化移除墓碑标记（见 Q2=B），确保旧会话重启后仍 fail-closed） · error_code: string? · worktree_meta: string?（可选受管任务隔离副本元数据 JSON（mode/parent_repo_root/base_ref/base_commit/branch/has_upstream/upstream_url，见 M2）） | store | 是 | `packages/dsh-agent-studio/store.mjs::workspaces` |
 | `EnvironmentChannel` | **environment_id: string** [immutable] · state: ChannelState · generation: int（当前已建连通道核验通过的世代号） · code: string?（挂起、断线或移除原因码（如 host-identity-changed、container-destroyed-externally、workspace-removed）） | router | 否 | `packages/dsh-agent-studio/router/session-router.mjs::SessionRouter` |
 | `AgentRun` | **id: string**（运行实例 ID（run_id）） [immutable] · environment_id: string [immutable] · session_id: string（关联的中央 dsh 会话或总控子任务 ID） [immutable] · backend: AgentBackend · model: string（当前选用的模型标识与推理档位，同后端内支持会话中无缝切换） · state: RunState · last_seq: int（Host Daemon 产出的最新单调事件序号，用于实时回显与断线补播） · pending_approval_id: string?（当前阻塞等待人或策略裁决的审批/提问 ID） · exit_seq: int?（终态 exited 事件的单调序号，供 studio_agent_wait 防空转判定（见 M3）） · parent_session_id: string?（可选总控父会话 ID（D6-A 由执行端回传并经中央权威主体校核，见 M3）） · parent_run_id: string?（可选父 Run ID（D6-A，见 M3）） · label: string?（可选并行子任务展示标签（D6-A，见 M3）） | router | 否 | `packages/dsh-agent-studio/router/agent-run.mjs::AgentRun` |
+| `PrBinding` | **id: string**（持久化主键 binding_id） [immutable] · principal_id: string [immutable] · environment_id: string [immutable] · provider: ForgeProvider [immutable] · host: string（规范化代码托管平台域名） [immutable] · repo: string（仓库路径（owner/repo 或 GitLab 多级组路径）） [immutable] · pr_number: int（PR/MR 编号） [immutable] · branch: string（绑定的任务分支名） · last_head_sha: string?（最近观测到的 PR HEAD 提交 SHA） · state: PrBindingState · auto_rounds_used: int（跨 head_sha 累计已消耗的自动修复轮次（I13，永不因推送新提交重置）） · active_run_id: string?（当前正在执行自动修复的受管 AgentRun ID） · error_code: string? | store | 是 | `packages/dsh-agent-studio/store.mjs::pr_bindings` |
 
 ### K2 关系
 
@@ -70,6 +73,7 @@
 | `host_profile` | Host → Profile | n:1 | profile_id | — | 一台主机至多绑定一个单版本环境档案，纳管或变更时自动下发隔离配置并刷新外置网关，多台主机可共用同一档案 |
 | `environment_channel` | EnvironmentChannel → Environment | 1:1 | environment_id | — | 每个执行环境对应一条中央到执行端的运行时路由通道 |
 | `environment_runs` | AgentRun → Environment | n:1 | environment_id | — | 每条由 Go Host Daemon 托管保活的受管代理运行态归属于一个执行环境（直驱或总控派发） |
+| `environment_pr_binding` | PrBinding → Environment | 1:1 | environment_id | — | 一个执行环境至多绑定一个活跃 PR/MR 反应记录；环境移除时自动级联关闭活跃绑定 |
 
 ### K3 边界
 
@@ -81,7 +85,8 @@
 | `profiles` | 树枝 | 统一环境档案校验、借鉴 dsh 的多协议模型目录与 5 后端配置投影器（dsh/claude/codex/agy/opencode），负责控制面与总控下发同步 | `packages/dsh-agent-studio/profiles/` | store, daemon |
 | `providers` | 树枝 | 多主机资源池、裸机/Docker 沙箱生命周期、启动外部事实对账补偿（Q3=B）、断线挂起与带 last_seq 续连编排 | `packages/dsh-agent-studio/providers/`, `packages/dsh-agent-studio/hosts/` | store, router, profiles, daemon |
 | `data_plane` | 树枝 | 透明工作区数据面：Sidebar 桥接（交互编辑强 CAS、批量上传原子覆写，见 Q4=B）、分片传输与目标环境 Git 操作队列 | `packages/dsh-agent-studio/sidebar/`, `packages/dsh-agent-studio/transfer/`, `packages/dsh-agent-studio/git/` | store, router |
-| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具（已按 Q5=C 退役旧 v0.4 preview 分支） | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, daemon |
+| `forge` | 树枝 | Phase B M4 代码托管平台 PR/CI/评审自动反应引擎：统一 ForgeAdapter（GitHub REST v3 / 自建 GitLab REST v4）、不可信输入清洗与受保护路径守卫（I12）、累计预算与去重调度（I13） | `packages/dsh-agent-studio/forge/` | store, router, profiles, providers, data_plane, daemon |
+| `entry` | 树枝 | 中央控制面插件装配、统一 owner RPC、单会话模型切换、Web 面板、CLI 与总控 Agent MCP/调度工具（已按 Q5=C 退役旧 v0.4 preview 分支） | `packages/dsh-agent-studio/plugin.mjs`, `packages/dsh-agent-studio/shims.mjs`, `packages/dsh-agent-studio/cli/`, `packages/dsh-agent-studio/client/` | store, router, profiles, providers, data_plane, forge, daemon |
 
 ## 3. 动词：系统怎么变
 
@@ -132,6 +137,29 @@
 | running → completed | `dispatchAgentRun` | owner, orchestrator | I5 |
 | running → interrupted | `controlAgentRun` | owner, orchestrator | I5 |
 
+**`PrBindingState`**（`PrBinding.state`）：watching（条件 ETag 轮询监听 PR/CI/评审状态中）；reacting（正在预算内驱动受管 AgentRun 修复失败检查或白名单评审意见（单飞互斥））；awaiting_human（暂停等待人工决策（待审推送、非白名单评论、触碰受保护路径、分支分叉、合并冲突或预算耗尽））；ready_to_merge（CI 全绿、无未决修改要求且无冲突，通知人工合并（绝不自动合并））；paused（人工暂停、主机离线、凭据缺失或触发平台限流退避）；closed（终态（PR 已合并/关闭、人工解绑或关联环境移除））。初始 watching；终止 closed。状态只能在 `packages/dsh-agent-studio/forge/pr-reactions.mjs`, `packages/dsh-agent-studio/providers/workspace-provider.mjs` 里写入；其余迁移一律非法。锚点 `packages/dsh-agent-studio/store.mjs::PrBindingState`
+
+| 迁移 | 由动作 | 谁能触发 | 前置规则 |
+| --- | --- | --- | --- |
+| watching → reacting | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| watching → awaiting_human | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| watching → ready_to_merge | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| watching → paused | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| reacting → watching | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| reacting → awaiting_human | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| awaiting_human → reacting | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| awaiting_human → watching | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| ready_to_merge → watching | `reactToPullRequest` | owner, orchestrator, runtime | — |
+| paused → watching | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| watching → closed | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| awaiting_human → closed | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| ready_to_merge → closed | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| paused → closed | `controlPullRequestBinding` | owner, orchestrator | I5 |
+| watching → closed | `removeEnvironment` | owner, orchestrator | I5 |
+| awaiting_human → closed | `removeEnvironment` | owner, orchestrator | I5 |
+| ready_to_merge → closed | `removeEnvironment` | owner, orchestrator | I5 |
+| paused → closed | `removeEnvironment` | owner, orchestrator | I5 |
+
 ### 动作
 
 | 动作 | 做什么 | 作用于 | 效果 | 前置 | 调用 | 模块 | 锚点 |
@@ -144,7 +172,7 @@
 | `refreshHost(host_id: string, profile_id: string?)` | 重验 Go Host Daemon、机器身份（换机则递增 generation 并挂起隔离旧环境）与 Docker 能力，重载当前或新指定的 Profile 至托管目录与外置网关 | Host, Profile | HostState: failed→ready；改 Host.generation, Host.identity, Host.arch, Host.daemon_sha256, Host.docker_ready, Host.profile_id, Host.managed_config_dir, Host.error_code | I5 | openssh, docker_engine, dsh_core | providers | `packages/dsh-agent-studio/providers/host-provider.mjs::refresh` |
 | `removeHost(host_id: string)` | 确认无非移除环境后关闭该主机通道、软删除主机记录并解除 Profile 绑定 | Host, Environment | HostState: ready→removed；HostState: failed→removed；HostState: registering→removed；改 Host.profile_id | I5, I6 | — | providers | `packages/dsh-agent-studio/providers/host-provider.mjs::remove` |
 | `createEnvironment(host_id: string, kind: EnvironmentKind, root: string, name: string)` | 在 ready 主机上创建裸机目录工作区或 --network none Docker 沙箱（挂载外置 Egress Gateway UDS、托管只读配置与命名卷/指定绑定），建私有空锚点、连通道并向中央 dsh 登记，成功转 ready | Environment, Host, Profile, EnvironmentChannel | EnvironmentState: creating→ready；创建 Environment；创建 EnvironmentChannel；改 Environment.container_id, Environment.dsh_workspace_id, Environment.generation, Environment.error_code | I5, I7 | openssh, docker_engine, dsh_core | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::create` |
-| `removeEnvironment(environment_id: string)` | 先确认删除 dsh 原生登记（避免提前清空状态），再按类型销毁沙箱容器（绝不删裸机项目文件）、软删除并持久化跨重启墓碑（Q2=B）、关通道并删中央锚点；亦支持清理 failed/unknown 环境 | Environment, EnvironmentChannel | EnvironmentState: creating→removed；EnvironmentState: ready→removed；EnvironmentState: failed→removed；EnvironmentState: unknown→removed；改 Environment.tombstone, EnvironmentChannel.code | I5 | docker_engine, dsh_core | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::remove` |
+| `removeEnvironment(environment_id: string)` | 先确认删除 dsh 原生登记（避免提前清空状态），再按类型销毁沙箱容器（绝不删裸机项目文件）、软删除并持久化跨重启墓碑（Q2=B）、关通道并删中央锚点；亦支持清理 failed/unknown 环境 | Environment, EnvironmentChannel, PrBinding | EnvironmentState: creating→removed；EnvironmentState: ready→removed；EnvironmentState: failed→removed；EnvironmentState: unknown→removed；PrBindingState: watching→closed；PrBindingState: awaiting_human→closed；PrBindingState: ready_to_merge→closed；PrBindingState: paused→closed；改 Environment.tombstone, EnvironmentChannel.code | I5 | docker_engine, dsh_core | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::remove` |
 | `connectEnvironment(environment_id: string, force_reconnect: bool?)` | 以单飞方式连接目标主机 Go Host Daemon、核验主机/容器世代与身份、刷新外置网关密文、绑定 SessionRouter，并携带 last_seq 接回保活中的 AgentRun 实时流；断线后对瞬时错误指数退避重连（永久认证/换机错误停止自动重试） | Environment, Host, EnvironmentChannel, AgentRun | ChannelState: disconnected→connecting；ChannelState: suspended→connecting；ChannelState: connecting→connected；改 EnvironmentChannel.generation, EnvironmentChannel.code, AgentRun.last_seq | — | openssh, docker_engine | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::connect` |
 | `suspendEnvironment(environment_id: string)` | 启动恢复、通道中断、换机或检测到外部删容器时将路由置为 suspended，拒绝全部项目访问并记录原因码（Host Daemon 侧不杀运行中任务） | EnvironmentChannel | ChannelState: connected→suspended；ChannelState: disconnected→suspended；改 EnvironmentChannel.code | — | — | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::onLost` |
 | `reconcileEnvironments(host_id: string?)` | 按 Q3=B 在启动或显式触发时核验主机 Docker 容器标签、中央锚点与 dsh 登记事实：将外部已删容器递增世代并标挂起、将可恢复的 creating/failed/unknown 收敛到 ready 或清晰报错，绝不盲目重放副作用 | Environment, Host, EnvironmentChannel | EnvironmentState: failed→ready；EnvironmentState: unknown→ready；改 Environment.generation, Environment.container_id, Environment.error_code, EnvironmentChannel.code | — | openssh, docker_engine, dsh_core | providers | `packages/dsh-agent-studio/providers/workspace-provider.mjs::reconcile` |
@@ -154,6 +182,9 @@
 | `controlAgentRun(op_id: string, run_id: string, command: string, last_seq: int?)` | 向运行中的 AgentRun 发送审批裁决、提问回答、多轮追问、显式中断信号或按 last_seq 拉取断线期间缓冲事件（人与中央总控 Agent 使用同一套接口与权限审计） | AgentRun, EnvironmentChannel | RunState: running→interrupted；改 AgentRun.last_seq, AgentRun.pending_approval_id | I5 | openssh | router | `packages/dsh-agent-studio/router/agent-run.mjs::controlAgentRun` |
 | `accessEnvironmentFiles()` | 将中央 dsh 侧栏的文件树、预览编辑保存（交互编辑强制版本 CAS，批量上传原子覆写，见 Q4=B）、搜索与分片传输透明路由到目标主机或沙箱，不镜像项目且绝不回退中央 | Environment, EnvironmentChannel | [路由] | — | — | data_plane | `packages/dsh-agent-studio/sidebar/bridge.mjs::installSidebarBridge` |
 | `operateEnvironmentGit()` | 将中央 dsh 的 Git status/diff/stage/commit/branch/push/pull 透明路由到目标主机或沙箱执行，远程推送拉取经容器外 Egress Gateway 注入 Git 凭据 | Environment, EnvironmentChannel, Profile | [路由] | — | — | data_plane | `packages/dsh-agent-studio/git/host-git.mjs::WorkspaceGit` |
+| `bindPullRequest(environment_id: string, pr_number: int?)` | 将就绪执行环境（优先 M2 托管 Worktree）绑定到 GitHub PR 或自建 GitLab MR，校验分支与仓库归属并初始化预算与白名单策略 | PrBinding, Environment | 创建 PrBinding；改 PrBinding.last_head_sha, PrBinding.branch | I5 | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::bind` |
+| `reactToPullRequest(binding_id: string)` | 经主机 EgressGateway 受限只读代理（或显式中央直连）执行条件 ETag 轮询，清洗封装不可信失败日志与白名单评论，按防抖合并与累计预算 CAS 派发受管 AgentRun 修复，并经受保护路径守卫收敛至待人工审推、可选自动推或 ready_to_merge | PrBinding, Environment, AgentRun | [编排]；PrBindingState: watching→reacting；PrBindingState: watching→awaiting_human；PrBindingState: watching→ready_to_merge；PrBindingState: reacting→watching；PrBindingState: reacting→awaiting_human；PrBindingState: ready_to_merge→watching；改 PrBinding.last_head_sha, PrBinding.auto_rounds_used, PrBinding.active_run_id, PrBinding.error_code；编排 dispatchAgentRun | — | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::pollAndReact` |
+| `controlPullRequestBinding(binding_id: string, command: string)` | 由所有者显式暂停、恢复、重置累计预算、对收件箱内待人工项一键放行修复或解绑关闭 PR 监听，全部写操作记入审计 | PrBinding | PrBindingState: watching→paused；PrBindingState: awaiting_human→reacting；PrBindingState: awaiting_human→watching；PrBindingState: paused→watching；PrBindingState: watching→closed；PrBindingState: awaiting_human→closed；PrBindingState: ready_to_merge→closed；PrBindingState: paused→closed；改 PrBinding.auto_rounds_used, PrBinding.error_code | I5 | code_forge | forge | `packages/dsh-agent-studio/forge/pr-reactions.mjs::control` |
 
 ### 自动触发
 
@@ -176,6 +207,8 @@
 | I9 | 不变量 | 数据库打开与离线恢复拒绝高于当前代码支持版本的 SQLite 库，绝不静默降级损坏数据 | Host, Environment, Profile | 回滚或混用旧版二进制打开新版库会导致表结构损坏，必须 fail-closed 拒绝 | `packages/dsh-agent-studio/store.mjs::CURRENT_SCHEMA_VERSION`, `scripts/dev/schema-version.test.mjs` |
 | I10 | 不变量 | 隔离下发、外置代理防绕过与零明文密钥入容器：非密文配置与预装 skills/MCP/plugins 仅落主机只读托管隔离目录不污染宿主；沙箱强制 --network none + 挂载容器外 Egress Gateway UDS，目标分流规则、上游代理账密与模型/Git/远程 MCP 真实凭据永不进容器（仅外置网关注入，非 HTTP 业务密文按白名单仅内存注入）；改档案立即同步并重建连接（Q1=C、Q9=A）；托管工作区副本（~/.agent-studio/worktrees/<env_id>）仅授权对应 env_id 沙箱挂载且禁止手动注册，运行期仅在容器内检查，停止后宿主机执行 .git 结构与配置预检 | Profile.egress_rules, Profile.model_config, Profile.skills, Profile.mcp_servers, Profile.plugins, Profile.secrets, Profile.env, Host.managed_config_dir | 容器内代理易被绕过且易泄露凭据；只有容器外 Egress Gateway 才能做到分流不可绕过与密钥永不进容器 | `daemon/internal/egress/gateway.go`, `daemon/internal/sandbox/docker.go`, `daemon/internal/syncer/syncer.go`, `daemon/internal/egress/gateway_test.go`, `scripts/dev/daemon-rpc.test.mjs` |
 | I11 | 不变量 | 执行端进程保活与事件续传：中央断线或重启时 Go Host Daemon 不终止托管中的沙箱 Code Agent 与 PTY，所有结构化输出与审批请求按单调 seq 写入主机环形缓冲，重连携带 last_seq 无缝续播且不重放已提交副作用 | AgentRun.last_seq, AgentRun.pending_approval_id | 解决现有裸 stdio 管道一断线任务即失联的核心短板，由 Go Host Daemon 环形缓冲与幂等审批落地强制 | `packages/dsh-agent-studio/router/agent-run.mjs::applyEvent`, `packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimDispatchRegistration`, `packages/dsh-agent-studio/router/agent-run-bindings.mjs::claimControlOp`, `packages/dsh-agent-studio/providers/workspace-provider.mjs::openAndBind`, `packages/dsh-agent-studio/hosts/daemon-client.mjs::attachActiveRuns`, `daemon/internal/ringbuf/ringbuf.go::Buffer`, `daemon/internal/runner/runner_test.go`, `scripts/dev/daemon-rpc.test.mjs`, `scripts/dev/step3-control-plane.test.mjs` |
+| I12 | 不变量 | 不可信 Forge 外部输入隔离与受保护路径守卫：所有 CI 日志、Check 摘要与 PR/MR 评论均属不可信外部数据，入库与派发前强制截断、剥离 ANSI/BiDi/HTML 注释、二次密文脱敏并封装于随机 Nonce 数据信封；Forge Token 仅经宿主机 EgressGateway 内存注入永不进容器；自动修复触及受保护路径（.github/workflows/**、.gitlab-ci.yml、.agent-studio/**、kernel.yaml、KERNEL.md）时必须阻断自动推送并升级人工审批 | PrBinding.active_run_id | 防止 CI 日志、第三方依赖输出或外部评论 Prompt Injection 劫持 Agent 篡改 CI 流水线或窃取凭据 | `packages/dsh-agent-studio/forge/forge-sanitize.mjs`, `packages/dsh-agent-studio/forge/pr-helpers.mjs`, `packages/dsh-agent-studio/profiles/forge-schema.mjs`, `daemon/internal/egress/forge_proxy.go`, `daemon/internal/rpc/profile_secrets.go`, `packages/dsh-agent-studio/forge/pr-reactions.test.mjs`, `scripts/dev/m4-pr-reactions.test.mjs` |
+| I13 | 不变量 | PR 自动反应去重与累计预算边界：事件去重键 (binding_id, event_kind, head_sha, source_id) 与累计预算 pr_bindings.auto_rounds_used < max_auto_rounds（默认 3，跨 head_sha 永不重置，仅人工重置可续额）严格分离；非白名单评审评论绝不自动派发；绝不默认自动合并 PR | PrBinding.auto_rounds_used, PrBinding.state | 杜绝每次自动提交刷新 head_sha 造成无限自修死循环，并防止外部贡献者评论越权触发执行或未经人工审批误合并 | `packages/dsh-agent-studio/store.mjs::pr_bindings`, `packages/dsh-agent-studio/forge/pr-reactions.mjs::consumeAutoRoundBudget`, `packages/dsh-agent-studio/forge/pr-reactions.test.mjs`, `scripts/dev/m4-pr-reactions.test.mjs` |
 
 不变量由谁守住：改了它约束的数据的动作，都可能让它不成立。
 
@@ -188,20 +221,23 @@
 | I9 | applyProfile（创建 Profile、写 Profile.name、写 Profile.egress_rules、写 Profile.model_config、写 Profile.skills、写 Profile.mcp_servers、写 Profile.plugins、写 Profile.secrets、写 Profile.env、写 Profile.sandbox_spec）；assignHostProfile（写 Host.profile_id、写 Host.managed_config_dir）；removeProfile（迁移 ProfileState）；registerHost（创建 Host、迁移 HostState、失败 F1 时停在 HostState.failed、写 Host.identity、写 Host.arch、写 Host.daemon_sha256、写 Host.docker_ready、写 Host.profile_id、写 Host.managed_config_dir、写 Host.error_code）；refreshHost（迁移 HostState、失败 F1 时停在 HostState.failed、写 Host.generation、写 Host.identity、写 Host.arch、写 Host.daemon_sha256、写 Host.docker_ready、写 Host.profile_id、写 Host.managed_config_dir、写 Host.error_code）；removeHost（迁移 HostState、写 Host.profile_id）；createEnvironment（创建 Environment、写 Environment.container_id、写 Environment.dsh_workspace_id、写 Environment.generation、迁移 EnvironmentState、失败 F4 时停在 EnvironmentState.unknown、失败 F7 时停在 EnvironmentState.failed、写 Environment.error_code）；removeEnvironment（迁移 EnvironmentState、失败 F4 时停在 EnvironmentState.unknown、失败 F5 时停在 EnvironmentState.ready、写 Environment.tombstone）；reconcileEnvironments（写 Environment.container_id、写 Environment.generation、迁移 EnvironmentState、失败 F4 时停在 EnvironmentState.unknown、失败 F7 时停在 EnvironmentState.failed、写 Environment.error_code） | 结构上破坏不了：`packages/dsh-agent-studio/store.mjs::CURRENT_SCHEMA_VERSION` |
 | I10 | applyProfile（创建 Profile、写 Profile.egress_rules、写 Profile.model_config、写 Profile.skills、写 Profile.mcp_servers、写 Profile.plugins、写 Profile.secrets、写 Profile.env；例子 E9）；assignHostProfile（写 Host.managed_config_dir；例子 E10）；registerHost（创建 Host、写 Host.managed_config_dir；例子 E1）；refreshHost（写 Host.managed_config_dir；例子 E2） | 例子验证 |
 | I11 | connectEnvironment（写 AgentRun.last_seq）；dispatchAgentRun（创建 AgentRun、写 AgentRun.last_seq、写 AgentRun.pending_approval_id；例子 E15）；controlAgentRun（写 AgentRun.last_seq、写 AgentRun.pending_approval_id；例子 E18） | 这些动作都要调用 `applyEvent`, `claimDispatchRegistration`, `claimControlOp`, `openAndBind`, `attachActiveRuns`, `Buffer`（检查器核对） |
+| I12 | bindPullRequest（创建 PrBinding；例子 E22）；reactToPullRequest（写 PrBinding.active_run_id；例子 E20, E21） | 例子验证 |
+| I13 | removeEnvironment（迁移 PrBindingState）；bindPullRequest（创建 PrBinding、失败 F11 时停在 PrBindingState.paused）；reactToPullRequest（写 PrBinding.auto_rounds_used、迁移 PrBindingState、失败 F11 时停在 PrBindingState.paused；例子 E20, E21）；controlPullRequestBinding（写 PrBinding.auto_rounds_used、迁移 PrBindingState、失败 F11 时停在 PrBindingState.paused；例子 E23） | 结构上破坏不了：`packages/dsh-agent-studio/store.mjs::pr_bindings` |
 
 ### K6 权限与归属
 
 | 角色 | 类型 | 是谁 | 能触发的动作 |
 | --- | --- | --- | --- |
-| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit |
-| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit |
-| `runtime` | system | 中央插件内部的启动自动对账、断线检测与瞬时故障指数退避重连调度器 | connectEnvironment, suspendEnvironment, reconcileEnvironments |
+| `owner` | human | 经中央 dsh Connection 认证的唯一所有者（通过 Web 控制面或 CLI 使用单会话直驱与全局管理） | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, executeOnEnvironment, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding |
+| `orchestrator` | system | 运行在中央 dsh 控制面会话中的全局调度 Agent，持有全部主机/沙箱/Profile 视角，通过统一 studio_* 工具前缀（避免与 ds-harness-remote 的 remote_* 冲突）及与人一致的控制面 API 与审计链路完成配置下发、选机启沙箱及多沙箱 Code Agent 并行调度 | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding |
+| `runtime` | system | 中央插件内部的启动自动对账、断线检测与瞬时故障指数退避重连调度器 | connectEnvironment, suspendEnvironment, reconcileEnvironments, reactToPullRequest |
 
 | 对象 | 归属属性 | 租户属性 | 谁看得见 |
 | --- | --- | --- | --- |
 | `Host` | principal_id | — | owner, orchestrator |
 | `Profile` | principal_id | — | owner, orchestrator |
 | `Environment` | principal_id | — | owner, orchestrator |
+| `PrBinding` | principal_id | — | owner, orchestrator |
 
 ### K7 一致性与并发
 
@@ -221,6 +257,9 @@
 | `switchSessionModel` | 是 | natural | serial |
 | `dispatchAgentRun` | 否 | op_id | serial |
 | `controlAgentRun` | 否 | op_id | serial |
+| `bindPullRequest` | 否 | natural | serial |
+| `reactToPullRequest` | 否 | natural | serial |
+| `controlPullRequestBinding` | 是 | natural | serial |
 
 ### K8 失败语义
 
@@ -236,6 +275,7 @@
 | F8 | selectHost, assignHostProfile | unavailable（openssh） | degrade | — | host-unreachable / host-profile-sync-failed（选机显式归入 excluded，档案同步报错不静默吞错且可重试） | `packages/dsh-agent-studio/hosts/ssh-host.mjs::sshFailureCode` |
 | F9 | registerHost, refreshHost | unavailable（docker_engine） | degrade | — | docker-unavailable（标记 Host.docker_ready=false，仅禁建 Docker 沙箱，不阻塞裸机主机工作区） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 | F10 | registerHost, refreshHost, assignHostProfile | unavailable（dsh_core） | degrade | — | credential-missing（非密文配置与档案绑定正常落盘，缺失密文显式标 missing 并在外置网关/启动对应后端或远程 MCP 时拒绝） | `packages/dsh-agent-studio/store.mjs::StudioError` |
+| F11 | bindPullRequest, reactToPullRequest, controlPullRequestBinding | unavailable（code_forge） | degrade | PrBindingState.paused | forge-unavailable / forge-rate-limited / credential-missing（显式退避或暂停监听，绝不静默吞错或绕过白名单） | `packages/dsh-agent-studio/store.mjs::StudioError` |
 
 ## 4. 承诺：对外承诺了什么（不可逆）
 
@@ -244,11 +284,11 @@
 | 契约 | 形式 | 暴露 | 唯一来源 | 兼容策略 | 谁在依赖 |
 | --- | --- | --- | --- | --- | --- |
 | `dsh_runtime_seam` | lib | executeOnEnvironment, accessEnvironmentFiles | `packages/dsh-agent-studio/router/agent-routing.mjs` | 只增不改 | dsh 原生 Agent, Claude Code 插件, Codex 插件, Agy 适配层, OpenCode 2.0 适配层, 浏览器终端 |
-| `daemon_rpc` | rpc | registerHost, refreshHost, assignHostProfile, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, dispatchAgentRun, controlAgentRun | `daemon/proto/daemon-rpc.v1.json` | 只增不改 | 中央 Studio 插件, Host Daemon (Go) |
-| `owner_rpc` | rpc | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit | `packages/dsh-agent-studio/plugin.mjs` | 只增不改 | Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP) |
-| `owner_events` | http | registerHost, createEnvironment, dispatchAgentRun, controlAgentRun | `packages/dsh-agent-studio/cli/owner-events.mjs` | 只增不改 | Web 控制面板, 全局侧栏徽章与会话审批条 |
+| `daemon_rpc` | rpc | registerHost, refreshHost, assignHostProfile, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, dispatchAgentRun, controlAgentRun, bindPullRequest, reactToPullRequest | `daemon/proto/daemon-rpc.v1.json` | 只增不改 | 中央 Studio 插件, Host Daemon (Go) |
+| `owner_rpc` | rpc | selectHost, applyProfile, assignHostProfile, removeProfile, registerHost, refreshHost, removeHost, createEnvironment, removeEnvironment, connectEnvironment, reconcileEnvironments, switchSessionModel, dispatchAgentRun, controlAgentRun, accessEnvironmentFiles, operateEnvironmentGit, bindPullRequest, reactToPullRequest, controlPullRequestBinding | `packages/dsh-agent-studio/plugin.mjs` | 只增不改 | Web 控制面板, agent-studio CLI, 中央总控 Agent (MCP) |
+| `owner_events` | http | registerHost, createEnvironment, dispatchAgentRun, controlAgentRun, reactToPullRequest | `packages/dsh-agent-studio/cli/owner-events.mjs` | 只增不改 | Web 控制面板, 全局侧栏徽章与会话审批条 |
 | `sidebar_bridge` | http | accessEnvironmentFiles, operateEnvironmentGit | `packages/dsh-agent-studio/sidebar/bridge.mjs` | 只增不改 | dsh-better-sidebar |
-| `sqlite_schema` | db | Host, Profile, Environment | `packages/dsh-agent-studio/store.mjs` | 版本化 | 中央 Studio 插件, CLI state 备份恢复 |
+| `sqlite_schema` | db | Host, Profile, Environment, PrBinding | `packages/dsh-agent-studio/store.mjs` | 版本化 | 中央 Studio 插件, CLI state 备份恢复 |
 
 ### K10 外部依赖
 
@@ -257,6 +297,7 @@
 | `dsh_core` | 中央 dsh 宿主（认证、原生会话/消息流/审批卡、dsh-llm-pi-ai 模型配置范式、workspaceRegistry、credentials、webServer） | 单一部署所有者认证模型；workspaceRegistry 拒绝删除活跃工作区；凭据库可按引用实时更新与解析 | `packages/dsh-agent-studio/plugin.mjs` | @deepseek-ai/dsh-home-paths, @deepseek-ai/dsh-llm, @deepseek-ai/dsh-scope | F5, F6, F10, F7 | 不能 |
 | `docker_engine` | 执行主机上的 Docker 引擎，由 Go Host Daemon 直接经本机 Docker Socket 调用，从 Docker Hub 或 GitHub Container Registry（ghcr.io）拉取多架构（linux/amd64、linux/arm64）沙箱基础镜像并创建 --network none 强隔离容器 | 主机具备可用 Docker 引擎（优先 Rootless，兼容传统 Docker 并在 UI 显式标注）；镜像由 Docker Hub / ghcr.io 分发（私仓凭据走 CredentialRef）；容器仅使用 --cap-drop=ALL、no-new-privileges、--network none 与资源上限，不挂 docker.sock 进沙箱 | `daemon/` | — | F3, F9, F4 | 困难 |
 | `openssh` | 可选回退：OpenSSH 受控通道（StrictHostKeyChecking=yes、BatchMode=yes、ForwardAgent=no），仅用于无法外连中央时由中央主动上传校验静态 Go Host Daemon 并建立控制隧道；首选路径为守护进程反向 WebSocket，不依赖 SSH | 部署环境已配置受控 SSH 别名与 known_hosts；远端主机仅需 POSIX 环境即可拉起零依赖 Go Host Daemon | `packages/dsh-agent-studio/hosts/` | — | F1, F2, F8 | 容易 |
+| `code_forge` | 代码托管平台 REST API（GitHub REST v3 / GitLab 及自建 GitLab REST v4），默认经执行主机 EgressGateway 受限只读代理 forge.request 访问（遵守 Profile.egress_rules 与内存凭据注入），显式配置时可选中央直连 | 支持条件 ETag（If-None-Match/304）轮询与速率限制响应头；自建 GitLab 可经执行主机代理或放行私网规则访问；默认仅需只读最小权限 Token | `daemon/internal/egress/forge_proxy.go`, `packages/dsh-agent-studio/forge/` | — | F11 | 容易 |
 
 ### K11 数据生命周期
 
@@ -265,6 +306,7 @@
 | `Host` | 软删除留存即可，不做复杂自动 GC（见 Q7） | soft | SQLite 向前迁移并拒绝高于代码版本的库；按 Q5 清理旧 v0.4 表耦合 | — |
 | `Profile` | 软删除留存，单版本原地覆盖（见 Q7、Q9） | soft | 将旧版 environment_profile_versions 折叠收敛为单表当前态 | — |
 | `Environment` | 软删除保留墓碑（见 Q2、Q7），锚点目录随移除删除 | soft | 兼容原 workspaces 表升级，补齐 kind/container_id/generation/tombstone 列 | — |
+| `PrBinding` | 已关闭绑定的反应事件保留 30 天且每绑定上限 200 条（prunePrEvents）；移除环境时自动级联关闭活跃绑定 | soft | SQLite schema 15→16 新增 pr_bindings 与 pr_reaction_events 表 | — |
 
 ### K12 质量约束
 
@@ -303,10 +345,14 @@
 
 - **E3** 给定一台主机下仍有至少一个非移除环境（含 creating/failed/unknown/ready），当 `removeHost`，则HostProvider 边界直接拒绝移除并返回 host-has-workspaces，主机保持 ready。（开始于 HostState.ready · 验证 I6）
 - **E11** 给定一个仍被主机绑定的环境档案，当 `removeProfile`，则拒绝移除并返回 profile-in-use，档案保持 ready。（开始于 ProfileState.ready · 验证 I8）
+- **E20** 给定一个绑定到同仓非 Fork PR 的 M2 托管 Worktree 沙箱环境，在当前 head_sha 上多个 CI Check 失败，当 `reactToPullRequest`，则经宿主机 EgressGateway 受限只读代理拉取并清洗截断日志，在防抖窗口内合并为 1 轮自动修复并扣减累计预算；若 Agent 修改了 .github/workflows 等受保护路径则阻断自动推送并转入 awaiting_human。（PrBindingState.watching → PrBindingState.awaiting_human · 验证 I10, I12, I13）
+- **E21** 给定一个已绑定 PR 收到非白名单用户评论，或其跨 head_sha 累计自动修复预算已达 max_auto_rounds，当 `reactToPullRequest`，则非白名单评论仅入 M1 收件箱绝不自动派发；累计预算耗尽后即使推送新 head_sha 仍转入 awaiting_human 拒止自动派发，直至所有者显式调用 controlPullRequestBinding 重置预算。（PrBindingState.watching → PrBindingState.awaiting_human · 验证 I12, I13）
+- **E22** 给定一个已推送分支的就绪 M2 Worktree 执行环境，所在主机 Profile 已声明目标代码托管平台与凭据引用，当 `bindPullRequest`，则校验分支与仓库归属，落库持久化 PrBinding（唯一活跃索引防重复绑定）并进入 watching 条件 ETag 轮询态。（结束于 PrBindingState.watching · 验证 I5, I10, I12）
+- **E23** 给定一个处于 awaiting_human（预算耗尽或非白名单评论）或 paused 状态的 PR 绑定，当 `controlPullRequestBinding`，则所有者显式暂停、恢复、重置累计预算、单次放行修复或解绑关闭，写操作完整审计并按 PrBindingState 合法迁移。（PrBindingState.awaiting_human → PrBindingState.watching · 验证 I5, I13）
 
 ## 6. 肉体（可以整块重新生成）
 
-只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
+只要满足以上各节，下面这些模块的内部实现由 AI 决定；验收看行为，不审实现：`daemon`（daemon/）、`profiles`（packages/dsh-agent-studio/profiles/）、`providers`（packages/dsh-agent-studio/providers/, packages/dsh-agent-studio/hosts/）、`data_plane`（packages/dsh-agent-studio/sidebar/, packages/dsh-agent-studio/transfer/, packages/dsh-agent-studio/git/）、`forge`（packages/dsh-agent-studio/forge/）、`entry`（packages/dsh-agent-studio/plugin.mjs, packages/dsh-agent-studio/shims.mjs, packages/dsh-agent-studio/cli/, packages/dsh-agent-studio/client/）。
 
 ## 7. 与“平均项目”不同的决定
 

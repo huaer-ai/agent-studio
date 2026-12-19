@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 15;
+export const CURRENT_SCHEMA_VERSION = 16;
 
 export const HostState = Object.freeze({
   registering: 'registering',
@@ -49,6 +49,17 @@ export const AgentBackend = Object.freeze({
   codex: 'codex',
   agy: 'agy',
   opencode: 'opencode',
+});
+
+export const ForgeProvider = Object.freeze({ github: 'github', gitlab: 'gitlab' });
+
+export const PrBindingState = Object.freeze({
+  watching: 'watching',
+  reacting: 'reacting',
+  awaitingHuman: 'awaiting_human',
+  readyToMerge: 'ready_to_merge',
+  paused: 'paused',
+  closed: 'closed',
 });
 
 export class StudioError extends Error {
@@ -353,6 +364,35 @@ export class Store {
       this.db.prepare('INSERT INTO schema_migrations VALUES(15,?)').run(now());
     });
 
+    if (version < 16) this.transaction(() => {
+      // Phase B M4: persist PR/MR reaction bindings & bounded deduplication event log (I12, I13, K11).
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS pr_bindings(
+          binding_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
+          environment_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+          provider TEXT NOT NULL CHECK(provider IN ('github','gitlab')),
+          host TEXT NOT NULL, repo TEXT NOT NULL, pr_number INTEGER NOT NULL, branch TEXT NOT NULL,
+          last_head_sha TEXT,
+          state TEXT NOT NULL CHECK(state IN ('watching','reacting','awaiting_human','ready_to_merge','paused','closed')),
+          ci_state TEXT NOT NULL DEFAULT 'unknown', review_state TEXT NOT NULL DEFAULT 'none',
+          mergeable_state TEXT NOT NULL DEFAULT 'unknown', auto_policy_json TEXT NOT NULL,
+          auto_rounds_used INTEGER NOT NULL DEFAULT 0, active_run_id TEXT, etag TEXT,
+          next_poll_at INTEGER, last_polled_at TEXT, error_code TEXT,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_env ON pr_bindings(principal_id,environment_id) WHERE state!='closed';
+        CREATE UNIQUE INDEX IF NOT EXISTS pr_bindings_live_pr ON pr_bindings(principal_id,provider,host,repo,pr_number) WHERE state!='closed';
+        CREATE TABLE IF NOT EXISTS pr_reaction_events(
+          event_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL REFERENCES pr_bindings(binding_id),
+          event_kind TEXT NOT NULL, head_sha TEXT NOT NULL, source_id TEXT NOT NULL,
+          actor_login TEXT, trusted INTEGER NOT NULL DEFAULT 0,
+          disposition TEXT NOT NULL CHECK(disposition IN ('queued','dispatched','held_for_human','ignored','failed')),
+          run_id TEXT, summary_json TEXT NOT NULL, created_at TEXT NOT NULL,
+          UNIQUE(binding_id,event_kind,head_sha,source_id));
+      `);
+      this.db.exec('PRAGMA user_version=16;');
+      this.db.prepare('INSERT INTO schema_migrations VALUES(16,?)').run(now());
+    });
+
     this.db.prepare('INSERT OR IGNORE INTO deployment VALUES(?,?)').run('principal_id', id('owner'));
     this.principal = this.db.prepare('SELECT value FROM deployment WHERE key=?').get('principal_id').value;
     migrateLegacyOpFingerprintsDb(this.db);
@@ -376,5 +416,13 @@ export class Store {
     this.db.prepare('DELETE FROM audit_events WHERE created_at < ?').run(
       new Date(Date.now() - days * 86400000).toISOString(),
     );
+  }
+
+  prunePrEvents(days = 30, maxPerClosed = 200) {
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    this.db.prepare(`DELETE FROM pr_reaction_events WHERE binding_id IN (SELECT binding_id FROM pr_bindings WHERE state='closed') AND created_at < ?`).run(cutoff);
+    const closed = this.db.prepare("SELECT binding_id FROM pr_bindings WHERE state='closed'").all();
+    const trim = this.db.prepare('DELETE FROM pr_reaction_events WHERE binding_id=? AND event_id NOT IN (SELECT event_id FROM pr_reaction_events WHERE binding_id=? ORDER BY created_at DESC LIMIT ?)');
+    for (const row of closed) trim.run(row.binding_id, row.binding_id, maxPerClosed);
   }
 }

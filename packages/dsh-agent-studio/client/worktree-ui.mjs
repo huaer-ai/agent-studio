@@ -10,8 +10,17 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const [busyAction, setBusyAction] = useState(null);
     const [message, setMessage] = useState(null);
+    const [prBinding, setPrBinding] = useState(null);
+    const [prInput, setPrInput] = useState('');
     const alive = useRef(true);
     const ctrlRef = useRef(null);
+
+    const loadPrBinding = async () => {
+      try {
+        const list = await call('pr.list', { environment_id: workspace.workspace_id });
+        if (alive.current) setPrBinding(Array.isArray(list) ? (list[0] ?? null) : null);
+      } catch (err) { void err; }
+    };
 
     const loadStatus = async () => {
       ctrlRef.current?.abort();
@@ -27,6 +36,7 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
       } finally {
         if (alive.current && !ctrl?.signal?.aborted) setLoading(false);
       }
+      void loadPrBinding();
     };
 
     useEffect(() => {
@@ -59,6 +69,22 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
         await onDone();
       } catch (err) {
         if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusyAction(null);
+      }
+    };
+
+    const runPrAction = async (key, method, payload) => {
+      if (busyAction) return false;
+      setBusyAction(key);
+      setError(null);
+      try {
+        await call(method, payload);
+        if (alive.current) await loadPrBinding();
+        return true;
+      } catch (err) {
+        if (alive.current) setError(err);
+        return false;
       } finally {
         if (alive.current) setBusyAction(null);
       }
@@ -112,6 +138,34 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
           disabled: Boolean(busyAction),
           onClick: () => runSettle('discard_and_remove', { force_remove: true }),
           testId: 'worktree-discard-remove',
-        })));
+        })),
+      h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'pr-reactions-section' },
+        h('div', { className: 'as-head' },
+          h('strong', { className: 'as-title as-grow' }, prBinding ? `PR #${prBinding.pr_number} · ${prBinding.state}` : (t.prReactionsTitle ?? 'PR Reactions (M4)')),
+          prBinding ? h('span', { className: 'as-chip as-mono', 'data-testid': 'pr-budget-chip' }, `${prBinding.auto_rounds_used}/${prBinding.max_auto_rounds} rounds`) : null,
+          prBinding ? h('span', { className: 'as-chip', 'data-tone': prBinding.ci_state === 'passing' ? 'ok' : prBinding.ci_state === 'failing' ? 'bad' : undefined, 'data-testid': 'pr-ci-chip' }, `CI: ${prBinding.ci_state}`) : null),
+        prBinding?.error_code ? h('div', { className: 'as-muted', 'data-testid': 'pr-error-code' }, t.errors?.[prBinding.error_code] ?? prBinding.error_code) : null,
+        prBinding ? h('div', { className: 'as-actions' },
+          h(Button, { label: 'Sync', small: true, disabled: Boolean(busyAction), testId: 'pr-sync-now', onClick: () => runPrAction('pr-sync', 'pr.sync_now', { binding_id: prBinding.binding_id }) }),
+          prBinding.state === 'awaiting_human' ? h(Button, { label: 'Trigger fix', small: true, variant: 'primary', disabled: Boolean(busyAction), testId: 'pr-trigger-fix', onClick: () => runPrAction('pr-fix', 'pr.trigger_fix', { binding_id: prBinding.binding_id }) }) : null,
+          prBinding.auto_rounds_used >= prBinding.max_auto_rounds ? h(Button, { label: 'Reset budget', small: true, disabled: Boolean(busyAction), testId: 'pr-reset-budget', onClick: () => runPrAction('pr-reset', 'pr.reset_budget', { binding_id: prBinding.binding_id }) }) : null,
+          prBinding.state === 'paused'
+            ? h(Button, { label: 'Resume', small: true, disabled: Boolean(busyAction), testId: 'pr-resume', onClick: () => runPrAction('pr-resume', 'pr.resume', { binding_id: prBinding.binding_id }) })
+            : h(Button, { label: 'Pause', small: true, disabled: Boolean(busyAction), testId: 'pr-pause', onClick: () => runPrAction('pr-pause', 'pr.pause', { binding_id: prBinding.binding_id }) }),
+          h(Button, { label: 'Unbind', small: true, variant: 'ghost', disabled: Boolean(busyAction), testId: 'pr-unbind', onClick: () => runPrAction('pr-unbind', 'pr.unbind', { binding_id: prBinding.binding_id }) }))
+          : h('div', { className: 'as-actions' },
+            h('input', { className: 'as-input', value: prInput, placeholder: 'PR URL or #number (blank = auto-detect)', onChange: e => setPrInput(e.target.value), 'data-testid': 'pr-bind-input' }),
+            h(Button, {
+              label: busyAction === 'pr-bind' ? (t.loading ?? 'Binding…') : 'Track PR', small: true,
+              disabled: Boolean(busyAction) || (!hasUpstream && !/^https:\/\//i.test(prInput.trim())), testId: 'pr-bind-submit',
+              onClick: async () => {
+                const trimmed = prInput.trim();
+                const payload = { environment_id: workspace.workspace_id };
+                if (/^#?\d+$/.test(trimmed)) payload.pr_number = Number(trimmed.replace(/^#/, ''));
+                else if (trimmed) payload.pr_url = trimmed;
+                const ok = await runPrAction('pr-bind', 'pr.bind', payload);
+                if (ok && alive.current) setPrInput('');
+              },
+            }))));
   };
 }

@@ -8,12 +8,13 @@ import { cliPaths, isAnchorServing, isUnderAnchorsRoot } from './rpc-validators.
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
+import { dispatchPrRpc } from './pr-rpc.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
 export function createRpcDispatcher({
   ctx, store, hosts, workspaces, router, profiles, git, transfers, editorStatus,
-  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
+  daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage: providedLineage, prReactions, syncBoundHosts, getCredentialProvider, getSessionPersistence, loadPreStepModules, diagnosticSessions, diagnosticWatches,
 }) {
   const runLineage = providedLineage ?? new RunLineageStore({
     coordinator, workspaces, store,
@@ -276,6 +277,9 @@ export function createRpcDispatcher({
       case 'workspace.worktree.status':
       case 'workspace.worktree.settle':
         return dispatchWorkspaceWorktreeRpc(method, input, signal, principal, { workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store });
+      case 'pr.bind': case 'pr.list': case 'pr.get': case 'pr.events': case 'pr.control':
+      case 'pr.pause': case 'pr.resume': case 'pr.reset_budget': case 'pr.trigger_fix': case 'pr.sync_now': case 'pr.unbind':
+        return dispatchPrRpc(method, input, signal, principal, { prReactions });
       case 'workspace.reconcile': {
         fields(input, ['host_id']);
         const rec = await workspaces.reconcile(input.host_id !== undefined ? { host_id: text(input.host_id, 'host_id') } : {});
