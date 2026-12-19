@@ -1,0 +1,173 @@
+// Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
+import { ChannelState, EnvironmentState, HostState } from '../store.mjs';
+import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
+
+export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
+  ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
+  ['host.profile', 'host'], ['host.remove', 'host'], ['host.retire_offline', 'host'],
+  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'],
+  ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'],
+  ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.delete', 'profile'],
+  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['session.switch_model', 'run'],
+]));
+
+/**
+ * Build a strictly sanitized control-plane summary snapshot (zero secrets, zero raw env,
+ * zero host private paths such as anchor_path or remote_root).
+ */
+export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons } = {}) {
+  const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
+  const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
+  const runList = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
+
+  const hostNameById = new Map();
+  let hostsReady = 0;
+  let hostsAttention = 0;
+  for (const h of hostList) {
+    hostNameById.set(h.host_id, h.name);
+    const daemonOnline = h.transport === 'daemon'
+      ? (typeof daemons?.getClient === 'function' ? Boolean(daemons.getClient(h.host_id)) : h.daemon_online !== false)
+      : true;
+    const ok = h.state === HostState.ready && !h.error_code && daemonOnline;
+    if (ok) hostsReady += 1;
+    else hostsAttention += 1;
+  }
+
+  const wsById = new Map();
+  let wsConnected = 0;
+  let wsAttention = 0;
+  for (const ws of wsList) {
+    wsById.set(ws.workspace_id, ws);
+    const connState = ws.connection?.state ?? ChannelState.disconnected;
+    const ok = ws.state === EnvironmentState.ready && !ws.error_code && connState === ChannelState.connected;
+    if (ok) wsConnected += 1;
+    else wsAttention += 1;
+  }
+
+  let needsAttention = 0;
+  let pendingApprovalsCount = 0;
+  let runningCount = 0;
+  let completedCount = 0;
+  let failedOrInterrupted = 0;
+  const pendingApprovals = [];
+
+  for (const run of runList) {
+    const active = run.state === 'running';
+    const hasApproval = active && Boolean(run.pending_approval_id);
+    if (hasApproval) {
+      pendingApprovalsCount += 1;
+      const ws = wsById.get(run.environment_id);
+      pendingApprovals.push({
+        run_id: run.run_id,
+        environment_id: run.environment_id,
+        session_id: run.session_id ?? '',
+        backend: run.backend ?? '',
+        model: run.model ?? '',
+        approval_id: String(run.pending_approval_id),
+        workspace_name: ws?.name ?? '',
+        host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '',
+        updated_at: run.updated_at ?? '',
+      });
+    }
+    if (hasApproval || run.start_uncertain === true || run.state === 'failed' || (active && Boolean(run.error))) {
+      needsAttention += 1;
+    }
+    if (active) runningCount += 1;
+    else if (run.state === 'completed') completedCount += 1;
+    else if (run.state === 'failed' || run.state === 'interrupted') failedOrInterrupted += 1;
+  }
+
+  return {
+    summary: {
+      hosts: { total: hostList.length, ready: hostsReady, attention: hostsAttention },
+      workspaces: { total: wsList.length, connected: wsConnected, attention: wsAttention },
+      runs: {
+        total: runList.length,
+        needs_attention: needsAttention,
+        pending_approvals: pendingApprovalsCount,
+        running: runningCount,
+        completed: completedCount,
+        failed_or_interrupted: failedOrInterrupted,
+      },
+    },
+    pending_approvals: pendingApprovals,
+  };
+}
+
+/** Wire hosts, workspaces, coordinator (or daemon client fallback) into an OwnerEventHub. */
+export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, hub, isDisposed = () => false }) {
+  const unsubs = [];
+  if (typeof hosts?.onEvent === 'function') {
+    unsubs.push(hosts.onEvent(ev => {
+      if (isDisposed()) return;
+      const type = String(ev?.type ?? 'changed');
+      if (type.startsWith('search-') || (type === 'lost' && ev?.code === 'channel-disconnected')) return;
+      hub.publish({ topic: 'host', action: type, resource_id: ev?.host_id ?? null, detail: ev });
+    }));
+  }
+  if (typeof workspaces?.onEvent === 'function') {
+    unsubs.push(workspaces.onEvent(ev => {
+      if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
+    }));
+  }
+  if (typeof coordinator?.subscribeAll === 'function') {
+    unsubs.push(coordinator.subscribeAll(change => {
+      if (isDisposed()) return;
+      if (change?.type === 'event' && !HIGH_SIGNAL_RUN_EVENTS.has(change.kind)) return;
+      hub.publish({ topic: 'run', action: change?.kind ?? 'updated', resource_id: change?.run?.run_id ?? change?.environment_id ?? null, detail: change?.run });
+    }));
+  } else if (daemons) {
+    const hookedClients = new WeakSet();
+    const clientUnsubs = new Map();
+    const hookClient = (hostId, client) => {
+      if (!client || typeof client.onEvent !== 'function' || hookedClients.has(client)) return;
+      hookedClients.add(client);
+      const prevUnsub = hostId ? clientUnsubs.get(hostId) : null;
+      if (typeof prevUnsub === 'function') { try { prevUnsub(); } catch { /* ignore */ } }
+      const unsub = client.onEvent(ev => {
+        if (isDisposed() || !HIGH_SIGNAL_RUN_EVENTS.has(ev?.kind)) return;
+        queueMicrotask(() => {
+          if (isDisposed()) return;
+          let view;
+          try { view = ev?.run_id ? coordinator?.get?.(principal, ev.run_id) : undefined; }
+          catch { view = undefined; }
+          hub.publish({ topic: 'run', action: ev.kind, resource_id: ev?.run_id ?? null, detail: view });
+        });
+      });
+      if (typeof unsub === 'function') {
+        if (hostId) clientUnsubs.set(hostId, unsub);
+        else unsubs.push(unsub);
+      }
+    };
+    for (const [hostId, client] of daemons.clients?.entries?.() ?? []) hookClient(hostId, client);
+    if (typeof daemons.onClient === 'function') unsubs.push(daemons.onClient((hostId, client) => hookClient(hostId, client)));
+    unsubs.push(() => {
+      for (const fn of clientUnsubs.values()) { try { fn(); } catch { /* ignore */ } }
+      clientUnsubs.clear();
+    });
+  }
+  return () => {
+    for (const fn of unsubs.splice(0)) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  };
+}
+
+/** Publish a change event after a mutating owner RPC succeeds (skips read-only attach; never throws). */
+export function publishMutatingRpcEvent(hub, method, input, value) {
+  if (!hub || typeof hub.publish !== 'function') return;
+  const topic = MUTATING_RPC_TOPIC.get(String(method));
+  if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
+  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
+    ?? input?.run_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
+  try {
+    hub.publish({
+      topic,
+      action: method === 'agent.control' ? String(input?.command ?? 'control') : String(method).split('.').at(-1),
+      resource_id: resourceId,
+      detail: topic === 'run' ? (value?.run ?? value) : value,
+    });
+  } catch (err) {
+    console.warn('owner_events publish failed:', err?.message ?? err);
+  }
+}

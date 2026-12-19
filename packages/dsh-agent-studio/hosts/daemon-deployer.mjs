@@ -32,6 +32,19 @@ export class DaemonDeployer {
     this.probing = new Map();
     this.disconnectGen = new Map();
     this.syncChains = new Map();
+    this.clientListeners = new Set();
+  }
+
+  onClient(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.clientListeners.add(listener);
+    return () => { this.clientListeners.delete(listener); };
+  }
+
+  #notifyClient(host_id, client) {
+    for (const listener of [...this.clientListeners]) {
+      try { listener(host_id, client); } catch (err) { console.warn('daemon client listener error', err?.message ?? err); }
+    }
   }
 
   /** Check whether a compiled static Go binary exists locally for the given HostArch (or any arch if omitted). */
@@ -74,6 +87,7 @@ export class DaemonDeployer {
       try { prev.close(); } catch (closeErr) { void closeErr; }
     }
     this.clients.set(host_id, client);
+    this.#notifyClient(host_id, client);
   }
 
   getClient(host_id) {
@@ -175,6 +189,7 @@ export class DaemonDeployer {
         );
       });
       this.clients.set(host_id, client);
+      this.#notifyClient(host_id, client);
       return client;
     } catch (err) {
       if (!client.closed) {

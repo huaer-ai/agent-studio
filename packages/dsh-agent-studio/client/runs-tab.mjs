@@ -1,236 +1,25 @@
-// Agents & Egress tab components: Egress Gateway cards, managed AgentRuns, structured approvals, and decoupled log tailing (#61, #67).
+// Agents & Egress tab components: attention-grouped Runs Inbox, managed AgentRuns, structured approvals, and Egress Gateways (M1, #61, #67).
+import {
+  RUN_BUCKETS, classifyRunBucket, createApprovalCard, extractApprovalDetails,
+  inputSnippet, loadReadRunIds, mergeAttachLogState, saveReadRunIds, transitionInputState,
+} from './run-inbox-helpers.mjs';
+export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, mergeAttachLogState, transitionInputState };
 
-/**
- * Merge an agent.control(attach) response into UI log state (#4817352396, #4817453279):
- * - `lastSeq` is the replay cursor of events ACTUALLY received (never bumped by a newer live `run.last_seq`),
- *   so events that arrived after the replay batch are never skipped on follow-up/manual attach.
- * - `knownLastSeq` tracks the highest observed `run.last_seq` so `RunRow` knows when more events exist to tail.
- */
-export function mergeAttachLogState(prev, res, append = false) {
-  const incoming = Array.isArray(res?.events) ? res.events : [];
-  const resTruncated = res?.truncated === true;
-  const runLastSeq = typeof res?.run?.last_seq === 'number' ? res.run.last_seq : 0;
-  const base = append && prev ? prev.events : [];
-  const seen = new Set(base.map(e => e?.seq).filter(s => typeof s === 'number'));
-  const merged = [...base];
-  for (const ev of incoming) {
-    if (typeof ev?.seq === 'number') {
-      if (seen.has(ev.seq)) continue;
-      seen.add(ev.seq);
-    }
-    merged.push(ev);
-  }
-  merged.sort((a, b) => (typeof a?.seq === 'number' ? a.seq : 0) - (typeof b?.seq === 'number' ? b.seq : 0));
-  const maxEvSeq = merged.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), 0);
-  const prevCursor = append && prev ? prev.lastSeq : 0;
-  const prevKnown = append && prev ? (prev.knownLastSeq ?? 0) : 0;
-  return {
-    events: merged,
-    truncated: (append && prev ? prev.truncated : false) || resTruncated,
-    lastSeq: Math.max(prevCursor, maxEvSeq),
-    knownLastSeq: Math.max(prevKnown, runLastSeq, maxEvSeq),
-  };
-}
-
-function inputSnippet(text) {
-  const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
-  return clean.length > 60 ? `${clean.slice(0, 59)}…` : clean;
-}
-
-function pushUnconfirmed(list, op_id, text, kind) {
-  if (!op_id) return list;
-  const next = list.filter(item => item.op_id !== op_id);
-  return [...next, { op_id, preview: inputSnippet(text), kind }];
-}
-
-/**
- * Pure state machine keeping previous unconfirmed input deliveries independent of the active draft (#161, #168, #179).
- * Sending, accepting, rejecting, or failing a later input never clears an earlier unconfirmed input; only an independent
- * receipt for that op_id or an explicit user dismiss clears it.
- */
-export function transitionInputState(state, action) {
-  const { draft, unconfirmed } = state;
-  switch (action.type) {
-    case 'edit': {
-      // #193: preserve unconfirmed evidence even if the user edits while a retry is in flight.
-      const priorKind = draft.delivery ?? draft.prevDelivery;
-      const nextUnconfirmed = priorKind && draft.op_id ? pushUnconfirmed(unconfirmed, draft.op_id, draft.sentText ?? draft.text, priorKind) : unconfirmed;
-      return { draft: { text: action.text }, unconfirmed: nextUnconfirmed };
-    }
-    case 'send': {
-      const prevDelivery = draft.op_id === action.op_id ? (draft.delivery ?? draft.prevDelivery) : undefined;
-      return { draft: { text: action.text, sentText: action.text, op_id: action.op_id, ...(prevDelivery ? { prevDelivery } : {}) }, unconfirmed };
-    }
-    case 'resolve':
-      return { draft: draft.op_id === action.op_id ? { text: action.accepted ? '' : draft.text } : draft, unconfirmed: unconfirmed.filter(item => item.op_id !== action.op_id) };
-    case 'reject_error':
-      if (draft.op_id !== action.op_id) return state;
-      return draft.prevDelivery
-        ? { draft: { text: draft.text, sentText: draft.sentText ?? draft.text, op_id: draft.op_id, delivery: draft.prevDelivery }, unconfirmed }
-        : { draft: { text: draft.text }, unconfirmed };
-    case 'uncertain':
-      return draft.op_id === action.op_id
-        ? { draft: { ...draft, sentText: action.text, delivery: action.kind, prevDelivery: undefined }, unconfirmed }
-        : { draft, unconfirmed: pushUnconfirmed(unconfirmed, action.op_id, action.text, action.kind) };
-    case 'dismiss':
-      return { draft, unconfirmed: unconfirmed.filter(item => item.op_id !== action.op_id) };
-    default:
-      return state;
-  }
-}
-
-function approvalText(value) {
-  if (value == null) return '';
-  return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-}
-
-function approvalBlock(key, text, label) {
-  const preview = text.slice(0, 240).split('\n', 4).join('\n');
-  return { key, text, label, preview: preview === text ? text : `${preview}…`, truncated: preview !== text };
-}
-
-function approvalBlocks(details, t) {
-  const blocks = [];
-  if (details?.tool) blocks.push(approvalBlock('tool', details.tool, t.runApprovalTool('')));
-  if (details?.summary) blocks.push(approvalBlock('summary', details.summary, t.runApprovalSummary('')));
-  for (const [key, text] of Object.entries(details?.fields ?? {})) {
-    blocks.push(approvalBlock(key, text, t.runApprovalFields[key]));
-  }
-  for (const key of ['before', 'after']) {
-    const text = details?.[key];
-    if (text === undefined) continue;
-    const lines = text ? text.replace(/\n$/, '').split('\n').length : 0;
-    blocks.push(approvalBlock(key, text, t.runApprovalContent(key, lines, details.replaceAll)));
-  }
-  return blocks;
-}
-
-function changeText(change) {
-  if (!change || typeof change !== 'object') return approvalText(change);
-  const { diff, oldText, newText, old_string, new_string, ...metadata } = change;
-  const lines = Object.keys(metadata).length ? [approvalText(metadata)] : [];
-  if (diff != null) lines.push(approvalText(diff));
-  for (const [sign, value] of [['-', oldText ?? old_string], ['+', newText ?? new_string]]) {
-    if (typeof value === 'string') lines.push(value.split('\n').map(line => `${sign} ${line}`).join('\n'));
-  }
-  return lines.join('\n');
-}
-
-function reviewFields(op, input, summary) {
-  const fields = {};
-  const changes = input?.edits ?? op.changes ?? op.diff;
-  const values = {
-    cwd: op.cwd ?? input?.cwd, grantRoot: op.grantRoot, locations: op.locations,
-    reason: op.reason, rawInput: op.rawInput, commandActions: op.commandActions,
-    networkApprovalContext: op.networkApprovalContext, additionalPermissions: op.additionalPermissions,
-    changes: Array.isArray(changes) ? changes.map(changeText).join('\n\n') : changes, preview: op.preview,
-  };
-  for (const [key, value] of Object.entries(values)) {
-    if (value == null || (typeof value === 'object' && !Object.keys(value).length)) continue;
-    const text = approvalText(value);
-    if (text.trim() && !(key === 'reason' && text === summary)) fields[key] = text;
-  }
-  return fields;
-}
-
-export function extractApprovalDetails(events, approvalId) {
-  if (!Array.isArray(events) || !approvalId) return null;
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i];
-    if (ev?.kind !== 'approval_request') continue;
-    const data = ev.data ?? {};
-    const id = data.approval_id ?? data.id;
-    if (String(id) !== String(approvalId)) continue;
-    // The daemon keeps Claude requests, item events and permission events
-    // nested. Read the action fields, never stringify the whole raw envelope.
-    const op = data.request ?? data.item ?? data.raw ?? data;
-    const tool = approvalText(op.tool_name ?? op.tool ?? op.name ?? op.action ?? data.tool);
-    const input = op.input ?? op.params ?? op.args;
-    const path = input?.file_path ?? input?.filePath ?? input?.path ?? op.file_path ?? op.path;
-    const summary = approvalText(op.command ?? op.cmd ?? input?.command ?? input?.cmd ?? path ??
-      op.summary ?? op.message ?? op.reason ?? input);
-    const fields = reviewFields(op, input, summary);
-    if (!tool.trim() && !summary.trim() && !data.method && !Object.keys(fields).length && !data.details_truncated) return null;
-    const details = { id: String(id), tool: tool || approvalText(data.method), summary };
-    if (Object.keys(fields).length) details.fields = fields;
-    if (data.details_truncated) details.incomplete = true;
-    if (path || /^(write|edit)$/i.test(tool)) {
-      const fields = input ?? op;
-      const before = fields.old_string ?? fields.oldString;
-      const after = fields.new_string ?? fields.newString ?? fields.content;
-      if (typeof before === 'string') details.before = before;
-      if (typeof after === 'string') details.after = after;
-      if (fields.replace_all === true || fields.replaceAll === true) details.replaceAll = true;
-    }
-    if (!summary.trim() && !Object.keys(fields).some(key => key !== 'cwd' && key !== 'preview') &&
-      details.before === undefined && details.after === undefined) details.missing = true;
-    return details;
-  }
-  return null;
-}
+const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
 export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead, Problem, requestId, timeoutMs }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
+  const Approval = createApprovalCard({ React, call, Button, Problem, timeoutMs });
 
-  // A RunRow is keyed by run_id; this child is keyed by approval_id. Never
-  // render a previous request's details while the next one is being fetched.
-  function Approval({ t, runId, id, events, act, busy, stale }) {
-    const [lookup, setLookup] = useState(null);
-    const [attempt, setAttempt] = useState(0);
-    const fromLogs = extractApprovalDetails(events, id);
-    const inLogs = Boolean(fromLogs);
-    useEffect(() => {
-      if (inLogs) return;
-      const ctrl = new AbortController();
-      call('agent.control', { run_id: runId, command: 'attach', last_seq: 0 }, { signal: ctrl.signal, timeoutMs }).then(res => {
-        if (!ctrl.signal.aborted) setLookup({ details: extractApprovalDetails(res?.events, id) });
-      }, error => {
-        if (!ctrl.signal.aborted) setLookup({ error });
-      });
-      return () => ctrl.abort();
-    }, [runId, id, attempt, inLogs]);
-    const details = fromLogs ?? lookup?.details;
-    const [reviewed, setReviewed] = useState(null);
-    const blocks = approvalBlocks(details, t);
-    const truncated = blocks.some(block => block.truncated);
-    // A fresh attach can replace the preview while the same approval is pending.
-    const expanded = reviewed !== null && reviewed.length === blocks.length && blocks.every((block, i) =>
-      block.key === reviewed[i].key && block.text === reviewed[i].text && block.label === reviewed[i].label);
-    const needsReview = truncated && !expanded;
-    const cannotAllow = busy || stale || !details || details.missing || details.incomplete || needsReview;
-    const decide = decision => {
-      if (busy || (decision === 'allow' && cannotAllow)) return;
-      return act(decision, { command: 'approve', approval_id: id, decision });
-    };
-    return h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-approval' },
-      h('strong', { title: id }, t.pendingApproval),
-      blocks.map(({ key, text, preview, label, truncated: clipped }) => h('div', { key, className: 'as-approval-block' },
-        h('span', { className: 'as-muted' }, label),
-        h('pre', { className: 'as-mono as-scroll', tabIndex: expanded && clipped ? 0 : undefined,
-          'aria-label': label, 'data-testid': `run-approval-${key}` }, expanded ? text : preview))),
-      details?.incomplete ? h('div', { 'data-testid': 'run-approval-incomplete' }, t.runApprovalIncomplete) :
-        needsReview ? h('div', { 'data-testid': 'run-approval-truncated' }, t.runApprovalTruncated) : null,
-      details?.missing && !details.incomplete ? h('div', { 'data-testid': 'run-approval-status' }, t.runApprovalNoAction) : null,
-      !details ? h('div', { 'data-testid': 'run-approval-status' }, !lookup ? t.loading : t.runApprovalMissing) : null,
-      !details && lookup?.error ? h(Problem, { t, error: lookup.error, testId: 'run-approval-error' }) : null,
-      h('div', { className: 'as-actions', style: { marginTop: '6px' } },
-        !details && lookup ? h(Button, { label: t.refresh, small: true, onClick: () => { setLookup(null); setAttempt(n => n + 1); }, testId: 'run-approval-refresh' }) : null,
-        truncated ? h('button', { type: 'button', className: 'as-btn as-btn-small', 'aria-expanded': expanded,
-          onClick: () => setReviewed(expanded ? null : blocks), 'data-testid': 'run-approval-expand' },
-          expanded ? t.runApprovalCollapse : details.incomplete ? t.runApprovalPreview : t.runApprovalExpand) : null,
-        details?.missing || details?.incomplete ? null : h(Button, { label: t.runApprove, small: true, variant: 'primary', disabled: cannotAllow, onClick: () => decide('allow'), testId: 'run-approve' }),
-        h(Button, { label: t.runDeny, small: true, disabled: busy, onClick: () => decide('deny'), testId: 'run-deny' })));
-  }
-
-  function RunRow({ t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale }) {
-    const [logState, setLogState] = useState(null);
+  function RunRow({
+    t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
+    acknowledged, onToggleRead, inputState, setInputState, logState, setLogState, tabAliveRef,
+  }) {
     const [tailing, setTailing] = useState(false);
     const [logError, setLogError] = useState(null);
     const [actionBusy, setActionBusy] = useState(null);
     const [actionError, setActionError] = useState(null);
-    const [inputState, setInputState] = useState({ draft: { text: '' }, unconfirmed: [] });
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
@@ -245,6 +34,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const { draft, unconfirmed } = inputState;
     const active = entry.state === 'running';
+    const hasUnconfirmedInput = active && Boolean(draft.delivery || draft.prevDelivery || unconfirmed.length > 0);
     const isSessionTarget = active && sessionTargetId === entry.run_id;
     const markUnconfirmed = (op_id, text, kind) => setInputState(current =>
       transitionInputState(current, { type: 'uncertain', op_id, text, kind }));
@@ -259,10 +49,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       try {
         const receipt = await call('agent.control', { run_id: entry.run_id, ...payload });
         received = true;
-        if (aliveRef.current) onReceipt?.(receipt);
+        if (tabAliveRef.current) onReceipt?.(receipt);
         await onDone();
       } catch (failure) {
-        if (!aliveRef.current) return;
+        if (!tabAliveRef.current) return;
         const unknownCodes = ['control-result-unknown', 'control-receipt-persist-failed'];
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           [...unknownCodes, 'internal', 'network', 'timeout'].includes(failure.code));
@@ -270,7 +60,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           markUnconfirmed(payload.op_id, payload.text, unknownCodes.includes(failure.code) ? 'unknown' : 'unconfirmed');
         } else {
           if (tag === 'input' && payload.op_id) setInputState(current => transitionInputState(current, { type: 'reject_error', op_id: payload.op_id }));
-          setActionError(failure);
+          if (aliveRef.current) setActionError(failure);
         }
       } finally {
         actBusyRef.current = false;
@@ -357,8 +147,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const switchTone = switchResult && (switchResult.mode !== 'switched' || switchResult.unapplied_reasoning_effort) && switchResult.mode !== 'configured' ? 'warn' : 'ok';
     const hasExitCode = entry.exit_code !== null && entry.exit_code !== undefined;
     const whereLabel = workspaceLabel ? `${workspaceLabel} · ${entry.session_id}` : `${entry.environment_id} / ${entry.session_id}`;
+    const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
+    const cardTone = (active && entry.pending_approval_id) || entry.state === 'failed' || (active && entry.error) || hasUnconfirmedInput ? 'bad' : undefined;
 
-    return h('div', { className: 'as-card', 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
+    return h('div', { className: 'as-card', 'data-tone': cardTone, 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, `${entry.backend} · ${entry.model || 'default'}`),
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
@@ -366,6 +158,12 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         hasExitCode ? h('span', { className: 'as-chip', 'data-tone': entry.exit_code === 0 ? 'ok' : 'warn', 'data-testid': 'run-exit-code' }, t.runExitCode ? t.runExitCode(entry.exit_code) : `exit ${entry.exit_code}`) : null,
         h('span', { className: 'as-sub as-grow as-mono', title: `${entry.environment_id} / ${entry.session_id} · ${t.seqLabel(entry.last_seq ?? 0)}` }, whereLabel),
         h('div', { className: 'as-actions' },
+          canOpenSession && onOpenSession ? h(Button, { label: t.runsOpenSession ?? 'Open session', small: true, onClick: () => onOpenSession(entry), testId: 'run-open-session' }) : null,
+          canAcknowledge && onToggleRead ? h(Button, {
+            label: acknowledged ? (t.runsUnmarkRead ?? 'Mark unread') : (t.runsMarkRead ?? 'Mark read'),
+            small: true, variant: 'ghost', onClick: () => onToggleRead(entry.run_id),
+            testId: acknowledged ? 'run-unmark-read' : 'run-mark-read',
+          }) : null,
           h(Button, { label: logState !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
           active ? h(Button, { label: t.runInterrupt, small: true, disabled: actionBusy !== null, onClick: () => act('interrupt', { command: 'interrupt' }), testId: 'run-interrupt' }) : null)),
       entry.start_uncertain ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-start-uncertain' }, t.runStartUncertain) : null,
@@ -415,21 +213,198 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—')) : null);
   }
 
-  return function RunsTab({ t, data, hostName, run, busy, load }) {
+  return function RunsTab({
+    t, data, hostName, run, busy, load,
+    eventsMode = null, openRunSession = null, knownSessionIds = null,
+    notifyEnabled = false, notifyPermission = 'default', onToggleNotify = null,
+  }) {
+    const [bucketFilter, setBucketFilter] = useState('all');
+    const [hostFilter, setHostFilter] = useState('');
+    const [workspaceFilter, setWorkspaceFilter] = useState('');
+    const [sessionQuery, setSessionQuery] = useState('');
+    const [readIds, setReadIds] = useState(() => loadReadRunIds());
+    const [inputStateByRun, setInputStateByRun] = useState({});
+    const [logStateByRun, setLogStateByRun] = useState({});
+    const tabAliveRef = useRef(true);
+    useEffect(() => { tabAliveRef.current = true; return () => { tabAliveRef.current = false; }; }, []);
+
     const runs = data.runs ?? [];
     const workspaces = data.workspaces ?? [];
+    const hosts = data.hosts ?? [];
     const gateways = Object.entries(data.egress ?? {});
     const staleRuns = data.stale?.runs === true;
     const staleEgress = data.stale?.egress ?? {};
     const targetBySession = new Map();
     for (const entry of runs) if (entry.state === 'running' && entry.session_id) targetBySession.set(entry.session_id, entry.run_id);
+
+    const workspaceById = new Map();
+    for (const ws of workspaces) workspaceById.set(ws.workspace_id, ws);
     const workspaceLabelFor = envId => {
-      const ws = workspaces.find(w => w.workspace_id === envId);
+      const ws = workspaceById.get(envId);
       if (!ws) return null;
       const hName = hostName?.(ws.host_id);
       return hName ? `${ws.name} (${hName})` : ws.name;
     };
+
+    const readSet = new Set(readIds);
+    const toggleRead = runId => {
+      setReadIds(prev => {
+        const next = prev.includes(runId) ? prev.filter(id => id !== runId) : [...prev, runId];
+        saveReadRunIds(next);
+        return next;
+      });
+    };
+    const updateInputState = (runId, updater) => {
+      setInputStateByRun(prev => {
+        const cur = prev[runId] ?? EMPTY_INPUT_STATE;
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return next === cur ? prev : { ...prev, [runId]: next };
+      });
+    };
+    const updateLogState = (runId, updater) => {
+      setLogStateByRun(prev => {
+        const cur = prev[runId] ?? null;
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return next === cur ? prev : { ...prev, [runId]: next };
+      });
+    };
+
+    const queryLower = sessionQuery.trim().toLowerCase();
+    const matchesScope = entry => {
+      const ws = workspaceById.get(entry.environment_id);
+      if (hostFilter && ws?.host_id !== hostFilter) return false;
+      if (workspaceFilter && entry.environment_id !== workspaceFilter) return false;
+      if (queryLower) {
+        const hay = `${entry.run_id ?? ''} ${entry.session_id ?? ''} ${entry.backend ?? ''} ${entry.model ?? ''} ${ws?.name ?? ''}`.toLowerCase();
+        if (!hay.includes(queryLower)) return false;
+      }
+      return true;
+    };
+
+    const scopedRuns = runs.filter(matchesScope);
+    const grouped = { needs_attention: [], running: [], completed: [], archived: [] };
+    for (const entry of scopedRuns) {
+      const st = inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE;
+      const hasUnconfirmed = entry.state === 'running' && Boolean(st.draft.delivery || st.draft.prevDelivery || st.unconfirmed.length > 0);
+      const bucket = classifyRunBucket(entry, {
+        hasUnconfirmedInput: hasUnconfirmed,
+        acknowledged: readSet.has(entry.run_id),
+      });
+      grouped[bucket].push(entry);
+    }
+
+    const bucketTitles = {
+      needs_attention: t.runsGroupNeedsAttention ?? 'Needs your attention',
+      running: t.runsGroupRunning ?? 'Running',
+      completed: t.runsGroupCompleted ?? 'Completed · Ready for review',
+      archived: t.runsGroupArchived ?? 'Interrupted & archived',
+    };
+    const hasActiveFilters = bucketFilter !== 'all' || Boolean(hostFilter) || Boolean(workspaceFilter) || Boolean(queryLower);
+    const clearFilters = () => { setBucketFilter('all'); setHostFilter(''); setWorkspaceFilter(''); setSessionQuery(''); };
+
+    const visibleBuckets = bucketFilter === 'all'
+      ? RUN_BUCKETS.filter(name => grouped[name].length > 0)
+      : [bucketFilter].filter(name => grouped[name].length > 0);
+
+    const canOpenFor = entry => Boolean(
+      openRunSession && entry?.session_id
+      && (!knownSessionIds || knownSessionIds.has(entry.session_id)),
+    );
+
+    const eventsChip = eventsMode === 'live'
+      ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'events-status', 'data-mode': 'live' }, t.eventsLive ?? 'Live updates')
+      : eventsMode === 'degraded'
+        ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'events-status', 'data-mode': 'degraded' }, t.eventsDegradedShort ?? 'Polling fallback')
+        : eventsMode === 'connecting'
+          ? h('span', { className: 'as-chip', 'data-testid': 'events-status', 'data-mode': 'connecting' }, t.eventsConnecting ?? 'Connecting…')
+          : null;
+
+    const notifyBtn = onToggleNotify
+      ? h(Button, {
+        label: notifyPermission === 'denied'
+          ? (t.notifyBlocked ?? 'Desktop alerts blocked')
+          : notifyEnabled && notifyPermission === 'granted'
+            ? (t.notifyEnabled ?? 'Desktop alerts on')
+            : (t.notifyEnable ?? 'Desktop alerts'),
+        small: true,
+        pressed: Boolean(notifyEnabled && notifyPermission === 'granted'),
+        disabled: notifyPermission === 'denied',
+        onClick: onToggleNotify,
+        testId: 'runs-notify-toggle',
+      })
+      : null;
+
     return h('div', { className: 'as-section' },
+      h(SectionHead, { title: t.runs, count: runs.length },
+        eventsChip,
+        notifyBtn),
+      eventsMode === 'degraded' ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'events-degraded' }, t.eventsDegraded ?? 'Live stream disconnected; polling every 3s.') : null,
+      eventsMode === 'unauthorized' ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'events-unauthorized' }, t.eventsUnauthorized ?? 'Session expired; live updates stopped.') : null,
+      staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
+      runs.length > 0 ? h('div', { className: 'as-runs-toolbar', 'data-testid': 'runs-toolbar' },
+        h('div', { className: 'as-chips', role: 'group', 'aria-label': t.runs },
+          h(Button, {
+            label: `${t.runsFilterAll ?? 'All'} (${scopedRuns.length})`,
+            small: true, pressed: bucketFilter === 'all',
+            onClick: () => setBucketFilter('all'), testId: 'runs-bucket-all',
+          }),
+          ...RUN_BUCKETS.map(name => h(Button, {
+            key: name,
+            label: `${bucketTitles[name]} (${grouped[name].length})`,
+            small: true, pressed: bucketFilter === name,
+            onClick: () => setBucketFilter(name), testId: `runs-bucket-${name}`,
+          }))),
+        h('div', { className: 'as-actions' },
+          hosts.length > 0 ? h('select', {
+            className: 'as-input', value: hostFilter, 'aria-label': t.runsFilterHost ?? 'All hosts',
+            'data-testid': 'runs-filter-host', onChange: e => setHostFilter(e.target.value),
+          },
+            h('option', { value: '' }, t.runsFilterHost ?? 'All hosts'),
+            ...hosts.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
+          workspaces.length > 0 ? h('select', {
+            className: 'as-input', value: workspaceFilter, 'aria-label': t.runsFilterWorkspace ?? 'All workspaces',
+            'data-testid': 'runs-filter-workspace', onChange: e => setWorkspaceFilter(e.target.value),
+          },
+            h('option', { value: '' }, t.runsFilterWorkspace ?? 'All workspaces'),
+            ...workspaces.map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id }, ws.name))) : null,
+          h('div', { style: { flex: '1 1 180px' } }, h(TextInput, {
+            value: sessionQuery, onChange: setSessionQuery,
+            placeholder: t.runsFilterSessionPlaceholder ?? 'Filter by session or run…',
+            ariaLabel: t.runsFilterSessionPlaceholder ?? 'Filter by session or run',
+            testId: 'runs-filter-session',
+          })),
+          hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, variant: 'ghost', onClick: clearFilters, testId: 'runs-clear-filters' }) : null)) : null,
+      runs.length === 0
+        ? h(Empty, { text: t.noRuns })
+        : visibleBuckets.length === 0
+          ? h(Empty, { text: t.noMatches ?? 'No matches.' },
+            hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, onClick: clearFilters, testId: 'runs-empty-clear' }) : null)
+          : visibleBuckets.map(bucketName => h('div', {
+            key: bucketName, className: 'as-runs-group',
+            'data-testid': `runs-group-${bucketName}`, 'data-bucket': bucketName,
+          },
+            h('div', { className: 'as-runs-group-head' },
+              h('span', { className: 'as-dot', 'data-tone': bucketName === 'needs_attention' ? 'bad' : bucketName === 'running' ? 'warn' : bucketName === 'completed' ? 'ok' : undefined }),
+              h('h4', { className: 'as-runs-group-title' }, bucketTitles[bucketName]),
+              h('span', { className: 'as-count' }, String(grouped[bucketName].length))),
+            bucketName === 'completed' && t.runsCompletedBoundedNote
+              ? h('div', { className: 'as-muted', 'data-testid': 'runs-completed-bounded-note' }, t.runsCompletedBoundedNote)
+              : null,
+            ...grouped[bucketName].map(entry => h(RunRow, {
+              key: entry.run_id, t, entry,
+              workspaceLabel: workspaceLabelFor(entry.environment_id),
+              sessionTargetId: targetBySession.get(entry.session_id) ?? null,
+              run, busy, onDone: load, stale: staleRuns,
+              canOpenSession: canOpenFor(entry),
+              onOpenSession: openRunSession,
+              acknowledged: readSet.has(entry.run_id),
+              onToggleRead: toggleRead,
+              inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
+              setInputState: updater => updateInputState(entry.run_id, updater),
+              logState: logStateByRun[entry.run_id] ?? null,
+              setLogState: updater => updateLogState(entry.run_id, updater),
+              tabAliveRef,
+            })))),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0
         ? (Object.keys(staleEgress).length > 0
@@ -444,15 +419,6 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
             st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
-              h('code', { className: 'as-mono' }, st.socket_path)) : null))),
-      h(SectionHead, { title: t.runs, count: runs.length }),
-      staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
-      runs.length === 0 ? h(Empty, { text: t.noRuns })
-        : runs.map(entry => h(RunRow, {
-          key: entry.run_id, t, entry,
-          workspaceLabel: workspaceLabelFor(entry.environment_id),
-          sessionTargetId: targetBySession.get(entry.session_id) ?? null,
-          run, busy, onDone: load, stale: staleRuns,
-        })));
+              h('code', { className: 'as-mono' }, st.socket_path)) : null))));
   };
 }

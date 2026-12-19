@@ -31,6 +31,7 @@ import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
 import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
+import { OwnerEventHub, buildStudioEventSnapshot, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
 import { SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox';
@@ -140,14 +141,21 @@ export async function apply(ctx, config = {}) {
     onIdentityMismatch,
   });
 
+  let ownerEvents;
   // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
   daemonHub = new DaemonHub({
     root, store, daemons, logger: ctx.logger,
     onHostOnline: async host_id => {
       if (disposed) return;
+      ownerEvents?.publish({ topic: 'host', action: 'online', resource_id: host_id, detail: { host_id } });
       await syncBoundHosts([host_id], { reconnect: false });
       if (disposed) return;
       await workspaces?.reconnectSuspendedOnHost(host_id);
+      if (!disposed) ownerEvents?.publish({ topic: 'host', action: 'synced', resource_id: host_id, detail: { host_id } });
+    },
+    onHostOffline: host_id => {
+      if (disposed) return;
+      ownerEvents?.publish({ topic: 'host', action: 'offline', resource_id: host_id, detail: { host_id } });
     },
     onIdentityMismatch,
   });
@@ -284,6 +292,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => async () => {
     disposed = true;
+    ownerEvents?.dispose();
     clearInterval(auditPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
@@ -357,6 +366,12 @@ export async function apply(ctx, config = {}) {
     diagnosticSessions, diagnosticWatches,
   });
 
+  ownerEvents = new OwnerEventHub({
+    buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons }),
+    heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
+  });
+  const unhookEvents = wireOwnerEvents({ principal: store.principal, hosts, workspaces, coordinator, daemons, hub: ownerEvents, isDisposed: () => disposed });
+
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };
 
@@ -373,6 +388,7 @@ export async function apply(ctx, config = {}) {
       }
       const value = await dispatch(method, input, signal, principal);
       if (via !== undefined && !SKIP_EXTERNAL_AUDIT_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
+      if (!disposed) publishMutatingRpcEvent(ownerEvents, method, input, value);
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';
@@ -400,6 +416,10 @@ export async function apply(ctx, config = {}) {
   });
 
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
+  ctx.effect(() => {
+    const disposeEvents = installOwnerEvents({ webServer: ctx.webServer, admit: admitRequest, hub: ownerEvents });
+    return () => { unhookEvents(); disposeEvents(); };
+  }, 'agent-studio: owner events SSE');
   ctx.effect(() => installClientAssets({
     webServer: ctx.webServer,
     admit: admitRequest,

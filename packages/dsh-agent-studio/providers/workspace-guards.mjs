@@ -3,8 +3,9 @@ import { mkdir, rm } from 'node:fs/promises';
 import { EnvironmentKind, EnvironmentState, HostState, StudioError, requireThat } from '../store.mjs';
 import { HOST_IDENTITY_CHANGED, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
-  PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE, ensureSandboxRunning, isDeterministicRemoveConflict, runAuditedCleanup,
+  PERMANENT_RETRY_STOP, REMOVE_PENDING_CODE, buildRouterEntry, ensureSandboxRunning, isDeterministicRemoveConflict, runAuditedCleanup,
 } from './workspace-helpers.mjs';
+import { ChannelState, now } from '../store.mjs';
 
 export function readOpenHost(db, host_id) {
   return db.prepare('SELECT state,error_code,identity,generation,tools_json FROM hosts WHERE host_id=?').get(host_id);
@@ -190,4 +191,108 @@ export function selectPostReconcileRows(db, filterHostId) {
   const bad = db.prepare('SELECT workspace_id,anchor_path,host_id,error_code FROM workspaces WHERE state IN (?,?)').all(EnvironmentState.failed, EnvironmentState.unknown).filter(matchHost);
   const ready = db.prepare('SELECT * FROM workspaces WHERE state=?').all(EnvironmentState.ready).filter(matchHost);
   return { bad, ready };
+}
+
+export function notifyListeners(listeners, event) {
+  for (const listener of [...listeners]) {
+    try { listener(event); } catch (err) { console.warn('workspace event listener error', err?.message ?? err); }
+  }
+}
+
+/** Rebind or reconnect ready environments on a host after Profile change without killing live PTY/exec processes (#70, Q1=C). */
+export async function runReconnectHost({
+  db, hosts, profiles, router, watch, state, connecting, removingIds, isDisposed, recheckSandbox, close, connectFn, schedule, host_id,
+}) {
+  if (isDisposed()) return;
+  const hostRow = readOpenHost(db, host_id);
+  const rows = db.prepare('SELECT * FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
+  await profiles?.refresh(host_id);
+  if (isDisposed()) return;
+  await Promise.allSettled(rows.map(async row => {
+    if (isDisposed() || removingIds.has(row.workspace_id)) return;
+    const env = hosts.environments?.get(`ws:${row.workspace_id}`), cur = state.get(row.workspace_id);
+    if (cur?.code === HOST_IDENTITY_CHANGED || workspaceAwaitingIdentityConfirmation(hostRow, row.workspace_id)) return;
+    if (env && cur?.state === ChannelState.connected && env.daemon && !env.daemon.closed) {
+      const rebind = () => { if (!isDisposed() && !removingIds.has(row.workspace_id)) router.bindWorkspace(row.anchor_path, buildRouterEntry({ environment: env, row, watch, activeDaemon: env.daemon, profiles })); };
+      return row.kind === EnvironmentKind.sandbox ? recheckSandbox(row, rebind) : rebind();
+    }
+    const inflight = connecting.get(row.workspace_id)?.promise;
+    if (inflight) await Promise.allSettled([inflight]);
+    if (isDisposed() || removingIds.has(row.workspace_id)) return;
+    await close(row.workspace_id, { preserveProcesses: true });
+    if (isDisposed() || removingIds.has(row.workspace_id)) return;
+    await connectFn(row.workspace_id).catch(() => schedule(row.workspace_id));
+  }));
+}
+
+/** Reconnect suspended/disconnected ready workspaces when a host daemon comes online via Reverse WS (N-a; #37/#60/#173). */
+export async function runReconnectSuspendedOnHost({
+  db, state, removingIds, isDisposed, suspend, connectFn, schedule, host_id,
+}) {
+  if (isDisposed()) return;
+  const hostRow = readOpenHost(db, host_id);
+  const identityVerified = hostRow?.state === HostState.ready && hostRow.error_code !== HOST_IDENTITY_CHANGED;
+  const rows = db.prepare('SELECT workspace_id,anchor_path FROM workspaces WHERE host_id=? AND state=?').all(host_id, EnvironmentState.ready);
+  await Promise.allSettled(rows.map(async row => {
+    if (isDisposed() || removingIds.has(row.workspace_id)) return;
+    if (workspaceAwaitingIdentityConfirmation(hostRow, row.workspace_id)) { suspend(row.workspace_id, row.anchor_path, HOST_IDENTITY_CHANGED); return; }
+    const cur = state.get(row.workspace_id);
+    if (cur?.state === ChannelState.connected || shouldSkipAutoReconnect(cur, identityVerified)) return;
+    await connectFn(row.workspace_id, { startStopped: true }).catch(() => schedule(row.workspace_id));
+  }));
+}
+
+/** Drain a remove-pending workspace whose container is already gone (or host workspace): clear dsh registry entry, then finalize removal. */
+export async function runDrainRemovePending({ store, registry, removingIds, finalizeRemoved, staleRow }) {
+  if (removingIds.has(staleRow.workspace_id)) return 0;
+  const row = store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(staleRow.workspace_id);
+  if (!isRemovePendingRow(row)) return 0;
+  if (row.dsh_workspace_id) {
+    const ok = await runAuditedCleanup(store, row.principal_id, 'workspace.reconcile', row.workspace_id, { dsh_workspace_id: row.dsh_workspace_id }, () => registry.delete(row.dsh_workspace_id));
+    if (!ok || removingIds.has(row.workspace_id)) return 0;
+    store.db.prepare('UPDATE workspaces SET dsh_workspace_id=NULL,updated_at=? WHERE workspace_id=? AND state=? AND error_code=?').run(now(), row.workspace_id, EnvironmentState.unknown, REMOVE_PENDING_CODE);
+  }
+  if (removingIds.has(row.workspace_id)) return 0;
+  const fresh = store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(row.workspace_id);
+  if (!isRemovePendingRow(fresh)) return 0;
+  await finalizeRemoved(fresh.principal_id, fresh);
+  return 1;
+}
+
+/** Schedule an exponential-backoff reconnect timer while the workspace remains suspended with a transient reason. */
+export function scheduleReconnect({
+  workspace_id, isDisposed, removingIds, state, attempts, retry, timers, pending, connectFn,
+}) {
+  if (isDisposed() || removingIds.has(workspace_id) || PERMANENT_RETRY_STOP.has(state.get(workspace_id)?.code)) return;
+  const attempt = (attempts.get(workspace_id) ?? 0) + 1;
+  attempts.set(workspace_id, attempt);
+  const delay = Math.min(retry.maxMs, retry.minMs * 2 ** (attempt - 1));
+  const timer = timers.set(() => {
+    pending.delete(timer);
+    const cur = state.get(workspace_id);
+    if (isDisposed() || removingIds.has(workspace_id) || cur?.state !== ChannelState.suspended || PERMANENT_RETRY_STOP.has(cur.code)) return;
+    connectFn(workspace_id).catch(() => scheduleReconnect({ workspace_id, isDisposed, removingIds, state, attempts, retry, timers, pending, connectFn }));
+  }, delay);
+  timer.unref?.();
+  pending.add(timer);
+}
+
+/** Propagate a host identity generation bump to all non-removed workspaces on that host. */
+export function propagateHostGeneration({ db, host_id, generation, nowFn, suspend }) {
+  for (const row of db.prepare('SELECT * FROM workspaces WHERE host_id=? AND state!=?').all(host_id, EnvironmentState.removed)) {
+    const nextGen = Math.max(row.generation ?? 1, generation ?? 1) + 1;
+    db.prepare('UPDATE workspaces SET generation=?,updated_at=? WHERE workspace_id=?').run(nextGen, nowFn(), row.workspace_id);
+    suspend(row.workspace_id, row.anchor_path, row.error_code === REMOVE_PENDING_CODE ? REMOVE_PENDING_CODE : HOST_IDENTITY_CHANGED);
+  }
+}
+
+/** Drain pending timers, reconcile tasks, and in-flight connects during provider shutdown. */
+export async function disposeProviderWork({ unsubscribe, pending, timers, reconcileChain, reconcilePending, connecting }) {
+  unsubscribe();
+  for (const timer of pending) timers.clear(timer);
+  pending.clear();
+  await Promise.allSettled([reconcileChain, ...reconcilePending, ...[...connecting.values()].map(e => e?.promise ?? e)]);
+  if (connecting.size > 0 || reconcilePending.size > 0) {
+    await Promise.allSettled([...reconcilePending, ...[...connecting.values()].map(e => e?.promise ?? e)]);
+  }
 }

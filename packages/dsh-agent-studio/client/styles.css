@@ -80,6 +80,11 @@ textarea.as-input{resize:vertical}
 .as-note[data-tone=ok]{border-left:3px solid var(--as-ok)}
 .as-step{width:22px;height:22px;border-radius:50%;border:1px solid var(--as-border);display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex:none;margin-top:1px}
 [data-state=done]>.as-step{background:var(--as-ok);border-color:var(--as-ok);color:#fff}[data-state=current]>.as-step{border-color:var(--as-accent);color:var(--as-accent);font-weight:600}
+.as-runs-toolbar{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--as-soft);border-radius:var(--as-radius);background:var(--as-layer)}
+.as-runs-group{display:flex;flex-direction:column;gap:8px;min-width:0}
+.as-runs-group-head{display:flex;align-items:center;gap:8px;padding-top:4px}
+.as-runs-group-title{margin:0;font-size:13px;font-weight:600;color:var(--as-text2)}
+.as-sidebar-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:11px;font-weight:600;line-height:1;background:var(--dsw-alias-state-error-primary,#d6453d);color:#fff}
 @container (max-width:560px){
   .as-wrap{padding:0 14px}
   .as-cred{grid-template-columns:minmax(0,1fr) auto}.as-cred .as-cred-input{grid-column:1/-1}
