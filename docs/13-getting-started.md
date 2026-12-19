@@ -104,3 +104,37 @@ agent-studio workspace list
 | `no-root`、`not-running` 或登录失败 | 确认是同一账号、同一状态目录，启动终端未退出。等待写入 `ready.json`，再运行 `status`；不要分享 `login.url`。 |
 | 注册后离线 | 从执行主机检查中央地址、证书和 WebSocket 代理。用户服务可看 `journalctl --user -u agent-studio-daemon.service`；`nohup` 模式看 `~/.agent-studio/daemon-state/daemon.log`。 |
 | `daemon-binary-missing` 或 SDK 版本不符 | 检查安装目录是否被移动、`.deps/` 是否来自别的版本。停止服务，备份后在专用源码目录重装，使用新输出的启动命令。 |
+
+## 6. 进阶实战配置（Phase B/C：M4–M7）
+
+基础主机与会话跑通后，可按需启用 M4–M7 自动化与随身审批能力（桌面面板与 CLI 均支持）：
+
+### M4 · PR / CI 自动反应（GitHub & 自建 GitLab）
+1. 在「档案 → 凭据」配置 GitHub PAT 或 GitLab Token 引用（仅写 `AGENT_STUDIO_*` 引用键，密钥留在宿主机外置 Egress Gateway，绝不进容器）。
+2. 在「工作区」为目标 Worktree 绑定 PR/MR（或用 CLI `agent-studio pr bind <工作区 ID> --provider github --repo owner/repo --pr 42`）。
+3. 系统按 ETag 轮询 CI 与评审评论，对外部不可信日志做防注入清洗与密文擦除，受保护路径（如 `.github/workflows/`、`kernel.yaml`）禁止自动推送，跨 `head_sha` 累计预算耗尽自动挂起待人工，**永不自动合并 PR**。
+
+### M5 · 零打洞沙箱端口预览
+- **Mode 5B（开箱即用，无需泛域名）**：执行机无需 `docker -p`，在工作区卡片或 CLI 执行 `agent-studio preview open <工作区 ID> --port 3000`，中央代理经 `/agent-studio/preview-ws` 与沙箱专属只读 `preview.sock` 转发，并强制不透明 CSP 沙箱、剥离 Cookie/Authorization。
+- **Mode 5A（独立泛域名，可选）**：在 HTTPS 反代将 `*.preview.example.com` 指向中央 dsh，并在启动环境变量设置 `AGENT_STUDIO_PREVIEW_DOMAIN=preview.example.com`；访问时以 30 秒一次性 `handoff_code` 换取隔离 Cookie，环境挂起或移除瞬间返回 `410`；端口 `18080` 全链路硬禁。
+
+### M6 · Autopilot 与只读 Verifier
+1. 在执行主机构建沙箱镜像（`bash daemon/sandbox/build-multiarch.sh` 或本机 `docker build -t agent-studio-sandbox:local -f daemon/sandbox/Dockerfile daemon`）。
+2. 在桌面面板切到 **「Autopilot」** 标签（或用 `agent-studio autopilot create`）：支持 `>=5 分钟` Cron 定时或验签 Webhook（GitHub / GitLab / Generic HMAC-SHA256，HTTPS 反代转发 `/agent-studio/webhooks/` 到中央机），`approval_on_timeout` 仅允许 `deny` 或 `interrupt`（禁止 `auto_allow`）。
+3. 选择 `coder_verifier` 模板或独立运行 `agent-studio verifier run` 时，Go Host Daemon 以 Linux VFS `:ro` 物理只读挂载源工作区，Verifer 无法篡改代码，运行结束自动销毁临时容器。
+
+### M7 · 移动端随身审批（WebPush PWA & IM 卡片）
+1. **认证 Mobile PWA（零原生 App）**：在 HTTPS 反代下用手机浏览器打开 `https://<你的中央域名>/agent-studio-mobile/`（先完成 dsh 登录），点击 **Enable Push** 即可注册纯 Node RFC 8291/8292 WebPush；iOS 需先「添加到主屏幕」再开启推送。推送内容仅含最小元数据，绝不含明文命令或密文。
+2. **IM 交互审批卡片（飞书 / Slack / Telegram / 钉钉）**：在桌面面板切到 **「通知 / 审批」** 标签（或 `agent-studio notify channel-create`）：
+   - `pwa_link_only`（7A）：发脱敏摘要卡片 + PWA 跳转链接，无需公网回调；
+   - `interactive_callback`（7B）：需配置验签密钥与审批人白名单（`allowed_user_ids`），HTTPS 反代转发 `/agent-studio/im-callback/`（或为 Telegram 开启无需入站的 `telegram_polling`）；所有按钮绑定一次性 Nonce（防重放 `410`），高危或截断命令自动隐藏 Allow 按钮并引导回 PWA 审阅全文。
+
+### M4–M7 CLI 速查
+
+```bash
+agent-studio pr list && agent-studio pr control <binding_id> --action pause
+agent-studio preview open <workspace_id> --port 3000 && agent-studio preview list
+agent-studio autopilot list && agent-studio autopilot trigger <rule_id>
+agent-studio verifier run --workspace <workspace_id> --prompt "Review diff read-only"
+agent-studio notify vapid && agent-studio notify channel-list
+```

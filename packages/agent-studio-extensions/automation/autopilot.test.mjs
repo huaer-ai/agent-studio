@@ -278,4 +278,28 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     assert.equal(service.getRule(store.principal, rule.rule_id).state, AutopilotRuleState.paused);
     assert.equal(service.getRule(store.principal, rule.rule_id).error_code, 'target-environment-removed');
   });
+
+  it('prunes aged terminal autopilot_runs on start() while preserving active & recent runs (K11)', t => {
+    const { store, service } = makeFixture(t);
+    const rule = service.createRule(store.principal, {
+      name: 'retention-rule',
+      trigger_kind: AutopilotTriggerKind.manual,
+      target_env_id: 'ws-coder',
+      template_kind: AutopilotTemplateKind.verifierOnly,
+      template: { verifier_prompt: 'Check' },
+    });
+    const oldTs = '2020-01-01T00:00:00.000Z';
+    const freshTs = new Date().toISOString();
+    const ins = store.db.prepare(
+      'INSERT INTO autopilot_runs(ap_run_id,rule_id,principal_id,trigger_kind,trigger_key,state,created_at) VALUES(?,?,?,?,?,?,?)',
+    );
+    ins.run('aprun-old-done', rule.rule_id, store.principal, 'manual', 'k1', AutopilotRunState.completed, oldTs);
+    ins.run('aprun-old-active', rule.rule_id, store.principal, 'manual', 'k2', AutopilotRunState.coding, oldTs);
+    ins.run('aprun-fresh-done', rule.rule_id, store.principal, 'manual', 'k3', AutopilotRunState.completed, freshTs);
+
+    service.start();
+    service.stop();
+    const ids = store.db.prepare('SELECT ap_run_id FROM autopilot_runs ORDER BY ap_run_id').all().map(r => r.ap_run_id);
+    assert.deepEqual(ids, ['aprun-fresh-done', 'aprun-old-active']);
+  });
 });

@@ -313,6 +313,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
                 await refresh();
               }),
             }) : null),
+          item.summary ? h('div', { className: 'as-muted', style: { marginTop: '4px' } }, item.summary) : null,
           item.error_code ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, item.error_code) : null);
       }));
   };

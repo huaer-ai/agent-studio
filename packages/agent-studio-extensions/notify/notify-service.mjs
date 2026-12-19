@@ -21,6 +21,7 @@ export class NotifyService {
   #pendingTimers = new Map(); // approval_id -> Set<timer>
   #sentKeys = new Set(); // dedup `${targetId}:${approvalId}`
   #telegramOffset = new Map();
+  #pruneTimer = null;
   #disposed = false;
 
   constructor({
@@ -37,8 +38,22 @@ export class NotifyService {
     this.#logger = logger;
   }
 
+  start() {
+    if (this.#disposed || this.#pruneTimer) return;
+    const runPrune = () => {
+      if (this.#disposed) return;
+      try { this.pruneExpiredNonces(); }
+      catch (err) { this.#logger?.warn?.('notify pruneExpiredNonces failed: %s', err?.message ?? err); }
+      if (this.#sentKeys.size > 2000) this.#sentKeys.clear();
+    };
+    runPrune();
+    this.#pruneTimer = setInterval(runPrune, 3_600_000);
+    this.#pruneTimer.unref?.();
+  }
+
   dispose() {
     this.#disposed = true;
+    if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     for (const timers of this.#pendingTimers.values()) { for (const t of timers) clearTimeout(t); }
     this.#pendingTimers.clear();
   }
@@ -374,8 +389,9 @@ export class NotifyService {
     return { processed };
   }
 
-  pruneExpiredNonces(hours = NOTIFY_LIMITS.nonceRetentionHours) {
-    const cutoff = new Date(Date.now() - hours * 3_600_000).toISOString();
-    this.#store.db.prepare('DELETE FROM approval_nonces WHERE created_at < ?').run(cutoff);
+  pruneExpiredNonces(hours = NOTIFY_LIMITS.nonceRetentionHours, nowMs = Date.now()) {
+    const retentionHours = Number.isFinite(hours) && hours > 0 ? hours : NOTIFY_LIMITS.nonceRetentionHours;
+    const cutoff = new Date(nowMs - retentionHours * 3_600_000).toISOString();
+    return this.#store.db.prepare('DELETE FROM approval_nonces WHERE created_at < ?').run(cutoff).changes;
   }
 }

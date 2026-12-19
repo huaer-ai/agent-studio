@@ -258,5 +258,16 @@ describe('M7 IM Adapters, High-Risk Guard (#162), Nonce Replay & Desktop Grace D
     assert.equal(hitPwa('/agent-studio-mobile/').status, 401);
     assert.equal(hitPwa('/agent-studio-mobile/', { cookie: 'ok=1' }).status, 200);
     assert.equal(hitPwa('/agent-studio-mobile/sw.js', { cookie: 'ok=1' }).status, 200);
+
+    // 5) K11 startup retention pruning removes expired approval_nonces while preserving fresh ones.
+    store.db.prepare(`
+      INSERT INTO approval_nonces(nonce_hash,channel_id,principal_id,run_id,approval_id,decision,payload_sha256,expires_at,used_at,created_at)
+      VALUES(?,?,?,?,?,?,?,?,NULL,?)
+    `).run('aged-nonce-hash', slackCh.channel_id, store.principal, 'run-old', 'ap-old', 'allow', '00', '2020-01-01T00:05:00.000Z', '2020-01-01T00:00:00.000Z');
+    const beforeCount = store.db.prepare('SELECT COUNT(*) AS n FROM approval_nonces').get().n;
+    service.start();
+    const afterCount = store.db.prepare('SELECT COUNT(*) AS n FROM approval_nonces').get().n;
+    assert.equal(beforeCount - afterCount, 1);
+    assert.equal(store.db.prepare('SELECT 1 FROM approval_nonces WHERE nonce_hash=?').get('aged-nonce-hash'), undefined);
   });
 });

@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {ok, panelBrowser, skip} from './panel-browser.mjs';
+import {dismissPreviewNotice, ok, panelBrowser, skip} from './panel-browser.mjs';
 
 test('panel reads, run log operation IDs and copy feedback without secure-context APIs', {skip, timeout:120000}, async t => {
   const {dsh, page, pageErrors} = await panelBrowser(t);
@@ -56,7 +56,7 @@ test('#119: first session opens the chosen workspace and an empty model catalog 
   const {dsh, page, pageErrors} = await panelBrowser(t, 'en-US', {AGENT_STUDIO_DIAGNOSTICS:'1'});
   // Let dsh bootstrap its local session first; then add a separate empty workspace for Studio.
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await dismissPreviewNotice(page, 'Continue');
   const {workspace} = await dsh.rpc('diag.native', {namespace:'workspace', method:'create', args:{request:{path:join(dsh.root, 'tmp')}}});
   assert.deepEqual(workspace.sessionIds, []);
   const host = {host_id:'edge', name:'edge', tags:[], state:'ready', profile_id:null};
@@ -97,7 +97,7 @@ test('#89/#90: a sandbox draft survives a tab change; session entry rechecks the
   await page.route('**/agent-studio-rpc/workspace.get', route => ok(route, fresh));
   await page.route('**/agent-studio-rpc/workspace.create', route => { rows = [ws]; return ok(route, ws); });
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await dismissPreviewNotice(page, 'Continue');
   await page.getByRole('button', {name:'Hosts', exact:true}).click();
   await ui('steps-open').click();
   await ui('workspace-kind').selectOption('sandbox');
@@ -151,7 +151,7 @@ test('#138: a late create only closes its own draft after leaving and returning 
     return ok(route, ws);
   });
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'Continue'}).click({timeout:15000});
+  await dismissPreviewNotice(page, 'Continue');
   await page.getByRole('button', {name:'Hosts', exact:true}).click();
   await ui('steps-open').click();
   const submitAndReturn = async () => {
@@ -195,7 +195,7 @@ test('#123/#124: keyboard users can navigate the panel, recover focus and hear a
   let code = 'invalid-environment-root';
   await page.route('**/agent-studio-rpc/workspace.reconcile', route => route.fulfill({json:{result:{ok:false, error:{code, message:code}}}}));
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'Continue', exact:true}).click();
+  await dismissPreviewNotice(page, 'Continue');
   await page.getByRole('button', {name:'Hosts', exact:true}).click();
   const focused = async id => assert.equal(await ui(id).evaluate(el => el === document.activeElement), true, id);
   const panel = ui('agent-studio-panel');
@@ -287,7 +287,7 @@ test('#121: destructive confirmations identify the exact target and credential s
     return ok(route, {});
   });
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'继续', exact:true}).click();
+  await dismissPreviewNotice(page, '继续');
   await page.getByRole('button', {name:'主机', exact:true}).click();
   const ui = id => page.getByTestId(id).first();
   const dismiss = async (menu, action, expected) => {
@@ -343,7 +343,7 @@ test('#155/#156: stale approvals disappear, failed reads retry and only acknowle
     return ok(route, {accepted:sends.length !== 3});
   });
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'Continue', exact:true}).click();
+  await dismissPreviewNotice(page, 'Continue');
   await page.getByRole('button', {name:'Hosts', exact:true}).click();
   await page.getByTestId('tab-runs').click();
   await ui('approval-summary').filter({hasText:'node --test'}).waitFor();
@@ -381,7 +381,7 @@ test('#113: a wrapped sandbox menu stays inside the panel on resize', {skip, tim
   await page.route('**/agent-studio-rpc/host.list', route => ok(route, [host]));
   await page.route('**/agent-studio-rpc/workspace.list', route => ok(route, [ws]));
   await page.goto(dsh.origin, {waitUntil:'networkidle'});
-  await page.getByRole('button', {name:'继续', exact:true}).click();
+  await dismissPreviewNotice(page, '继续');
   await page.getByRole('button', {name:'主机', exact:true}).click();
   const menu = page.getByTestId('workspace-menu');
   const remove = page.getByTestId('workspace-remove');

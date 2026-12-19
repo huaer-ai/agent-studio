@@ -70,7 +70,11 @@ export function createNotifyRuntime({ store, hosts, workspaces, coordinator, cre
   }
   return {
     service, http,
-    mount(webServer) { return http.mount(webServer); },
+    mount(webServer) {
+      service.start();
+      const disposeHttp = http.mount(webServer);
+      return () => { disposeHttp?.(); service.dispose(); };
+    },
     dispose() {
       for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
       service.dispose();

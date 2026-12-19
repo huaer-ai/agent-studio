@@ -32,4 +32,11 @@ async function panelBrowser(t, locale = 'en-US', env = {}) {
 
 const ok = (route, value) => route.fulfill({json:{result:{ok:true,value}}});
 
-export {ok, panelBrowser, skip};
+async function dismissPreviewNotice(page, name = 'Continue', timeout = 15000) {
+  // dsh mounts its one-time preview notice asynchronously when online; when offline it may not appear (#28).
+  await page.getByRole('button', {name, exact:true}).click({timeout}).catch(err => {
+    if (err?.name !== 'TimeoutError') throw err;
+  });
+}
+
+export {dismissPreviewNotice, ok, panelBrowser, skip};
