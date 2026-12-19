@@ -255,26 +255,34 @@ export class HostProvider {
 
   async finalizeIdentityChange(host_id, generation) { await this.closeHost(host_id); this.emit({ type: 'generation', host_id, generation }); }
 
-  #clearIdentityMismatchError(host_id) {
+  #clearIdentityMismatchError(host_id, expectedIdentity, expectedGeneration) {
     this.store.db.prepare(
-      "UPDATE hosts SET error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=? AND error_code='host-identity-changed'",
-    ).run(now(), host_id);
+      "UPDATE hosts SET error_code=NULL,updated_at=? WHERE host_id=? AND error_code='host-identity-changed' AND identity=? AND generation=?",
+    ).run(now(), host_id, expectedIdentity, expectedGeneration);
   }
 
   async #verifyOpenIdentity(principal, row, rawLiveId, transport, label) {
     const valid = transport === 'daemon'
       ? (typeof rawLiveId === 'string' && /^[a-f0-9]{64}$/.test(rawLiveId))
       : (typeof rawLiveId === 'string' && rawLiveId.length > 0);
-    if (!valid || rawLiveId !== row.identity) {
+    const liveRow = this.store.db.prepare('SELECT state,identity,generation,error_code FROM hosts WHERE host_id=? AND state!=?').get(row.host_id, HostState.removed);
+    requireThat(liveRow !== undefined, 'host-not-found');
+    requireThat(liveRow.state === HostState.ready, 'host-not-ready');
+    if (liveRow.identity !== row.identity) {
+      if (valid && liveRow.identity !== null && rawLiveId === liveRow.identity) { this.#clearIdentityMismatchError(row.host_id, liveRow.identity, liveRow.generation); return liveRow; }
+      throw new StudioError(HOST_IDENTITY_CHANGED, `host ${label} identity changed while connecting; retry`);
+    }
+    if (!valid || rawLiveId !== liveRow.identity) {
       // A mismatch already marked on this host is the same episode: refuse again, but count it only once.
-      const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
-        host_id: row.host_id, principal_id: principal, expected: row.identity, found: rawLiveId, transport, auditRepeated: true,
+      const res = recordIdentityMismatchOnce(this.store, {
+        host_id: row.host_id, principal_id: principal, expected: liveRow.identity, found: rawLiveId, transport, auditRepeated: true,
       });
-      if (repeated || nextGen === null) await this.closeHost(row.host_id);
-      else await this.finalizeIdentityChange(row.host_id, nextGen);
+      if (!res.stale && !res.repeated && res.nextGen !== null) await this.finalizeIdentityChange(row.host_id, res.nextGen);
+      else if (!res.stale) await this.closeHost(row.host_id);
       throw new StudioError(HOST_IDENTITY_CHANGED, `the machine behind ${label} is not the one that was registered; refresh the host to accept it`);
     }
-    this.#clearIdentityMismatchError(row.host_id);
+    this.#clearIdentityMismatchError(row.host_id, row.identity, row.generation);
+    return liveRow;
   }
 
   async registerBootstrapped(principal, {
@@ -372,17 +380,19 @@ export class HostProvider {
       if (isReverseWs(row) || (container_id && daemon)) {
         requireThat(daemon !== undefined, 'daemon-offline', 'host daemon is not connected via Reverse WebSocket');
         // I4 / #37 / #53: verify live daemon identity matches pinned row.identity before opening any environment.
+        let generation = row.generation;
         if (row.identity) {
           if (daemon._verifiedIdentity !== row.identity && typeof daemon.info === 'function') {
             const info = await daemon.info();
-            await this.#verifyOpenIdentity(principal, row, info?.identity, 'daemon', row.name);
-            daemon._verifiedIdentity = row.identity;
+            const live = await this.#verifyOpenIdentity(principal, row, info?.identity, 'daemon', row.name);
+            daemon._verifiedIdentity = live.identity;
+            generation = live.generation;
           } else if (daemon._verifiedIdentity === row.identity && row.error_code === 'host-identity-changed') {
-            this.#clearIdentityMismatchError(host_id);
+            this.#clearIdentityMismatchError(host_id, row.identity, row.generation);
           }
         }
         const opened = openDaemonEnvironment({
-          daemon, host_id, root, key, generation: row.generation, container_id,
+          daemon, host_id, root, key, generation, container_id,
           applyPatchHunks: this.applyPatchHunks,
         });
         const environment = {
@@ -401,9 +411,11 @@ export class HostProvider {
         });
         return environment;
       }
+      let generation = row.generation;
       if (row.identity !== null) {
-        const live = await this.identityImpl(row.alias);
-        await this.#verifyOpenIdentity(principal, row, live, undefined, row.alias);
+        const liveId = await this.identityImpl(row.alias);
+        const live = await this.#verifyOpenIdentity(principal, row, liveId, undefined, row.alias);
+        generation = live.generation;
       }
       const opened = await this.openImpl({
         alias: row.alias,
@@ -416,7 +428,7 @@ export class HostProvider {
         ? new ResidentSearch({ subprocess: opened.subprocess, node: row.node_path, cwd: root, onEvent: event => this.emit({ type: `search-${event.type}`, key, host_id, message: event.message }) })
         : undefined;
       const environment = {
-        key, host_id, generation: row.generation, root, isolation: 'none',
+        key, host_id, generation, root, isolation: 'none',
         fs: opened.fs, subprocess: opened.subprocess, sandbox: opened.sandbox, search, node: row.node_path ?? undefined,
         executables: executablesFromTools(JSON.parse(row.tools_json)), connection: opened.connection, lost: opened.lost,
         close: async () => { this.environments.delete(key); search?.close(); await opened.close(); },
@@ -444,7 +456,7 @@ export class HostProvider {
   }
 
   async closeHost(host_id) { for (const environment of [...this.environments.values()]) if (environment.host_id === host_id) await environment.close(); }
-  async dispose() { for (const environment of [...this.environments.values()]) await environment.close(); }
+  async dispose(opts) { for (const environment of [...this.environments.values()]) await environment.close(opts); }
 }
 
 export { StudioError };

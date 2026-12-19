@@ -1,5 +1,5 @@
 // Read-only lifecycle & identity guards and failure-cleanup helpers for WorkspaceProvider (zero state transitions; all EnvironmentState/ChannelState writes stay in workspace-provider.mjs).
-import { rm } from 'node:fs/promises';
+import { mkdir, rm } from 'node:fs/promises';
 import { EnvironmentKind, EnvironmentState, HostState, StudioError, requireThat } from '../store.mjs';
 import { HOST_IDENTITY_CHANGED, workspaceAwaitingIdentityConfirmation } from './host-view.mjs';
 import {
@@ -115,6 +115,27 @@ export async function prepareRemoveRegistry({ store, inUse, registry, principal,
       throw regErr;
     }
     return { pendingCleanup: true, error: regErr };
+  }
+}
+
+/** Prepare anchor directory & dsh registry entry for a reconcile promotion, tolerating concurrent removal (#236). */
+export async function prepareReconcilePromotion({ store, registry, anchorHome, row }) {
+  const fresh = store.db.prepare('SELECT state,tombstone,error_code,dsh_workspace_id FROM workspaces WHERE workspace_id=?').get(row.workspace_id);
+  if (!fresh || fresh.state === EnvironmentState.removed || fresh.tombstone === 1 || fresh.error_code === REMOVE_PENDING_CODE || fresh.state === EnvironmentState.ready) {
+    return null;
+  }
+  try {
+    await mkdir(row.anchor_path, { recursive: true, mode: 0o700 });
+    const createdDshId = fresh.dsh_workspace_id ? null : (await registry.create(row.anchor_path, row.name)).id;
+    return { dshId: fresh.dsh_workspace_id ?? createdDshId, createdDshId };
+  } catch (err) {
+    const after = store.db.prepare('SELECT state,tombstone FROM workspaces WHERE workspace_id=?').get(row.workspace_id);
+    if (!after || after.state === EnvironmentState.removed || after.tombstone === 1) {
+      await rm(anchorHome, { recursive: true, force: true }).catch(rmErr => { void rmErr; });
+    } else {
+      store.audit(row.principal_id, 'workspace.reconcile', row.workspace_id, 'error', { message: err?.message ?? String(err) });
+    }
+    return null;
   }
 }
 

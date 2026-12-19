@@ -64,8 +64,15 @@ export class DaemonDeployer {
     }
   }
 
-  /** Register an already-connected DaemonClient for a host (used in tests and UDS/SSH connectors). */
+  /** Register an already-connected DaemonClient for a host (fencing in-flight SSH connects and closing any prior client, #236). */
   registerClient(host_id, client) {
+    this.disconnectGen.set(host_id, (this.disconnectGen.get(host_id) ?? 0) + 1);
+    this.connecting.delete(host_id);
+    const prev = this.clients.get(host_id);
+    if (prev && prev !== client) {
+      this.clients.delete(host_id);
+      try { prev.close(); } catch (closeErr) { void closeErr; }
+    }
     this.clients.set(host_id, client);
   }
 
@@ -90,18 +97,35 @@ export class DaemonDeployer {
 
   async #verifyDaemonIdentity(row, client, info) {
     const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
+    const liveRow = this.store.db.prepare('SELECT state,identity,generation,error_code FROM hosts WHERE host_id=? AND state!=?')
+      .get(row.host_id, HostState.removed);
+    requireThat(liveRow !== undefined, 'host-not-found');
     if (row.identity) {
-      if (!liveId || liveId !== row.identity) {
+      if (liveRow.identity !== row.identity) {
+        if (liveId && liveRow.identity === liveId) {
+          client._verifiedIdentity = liveId;
+          return;
+        }
+        try { client.close(); } catch (closeErr) { void closeErr; }
+        throw new StudioError('host-identity-changed', `daemon identity changed during handshake for host ${row.host_id}`);
+      }
+      if (!liveId || liveId !== liveRow.identity) {
         // K4 (B3/#53/#172): HostState is owned by host-provider.mjs; record mismatch once per episode and notify suspension.
-        const { nextGen, repeated } = recordIdentityMismatchOnce(this.store, {
-          host_id: row.host_id, principal_id: row.principal_id, expected: row.identity, found: liveId, transport: 'ssh-daemon', auditRepeated: true,
+        const res = recordIdentityMismatchOnce(this.store, {
+          host_id: row.host_id, principal_id: row.principal_id, expected: liveRow.identity, found: liveId, transport: 'ssh-daemon', auditRepeated: true,
         });
         try { client.close(); } catch (closeErr) { void closeErr; }
-        if (!repeated && nextGen !== null) {
-          try { await this.onIdentityMismatch(row.host_id, nextGen); }
+        if (!res.stale && !res.repeated && res.nextGen !== null) {
+          try { await this.onIdentityMismatch(row.host_id, res.nextGen); }
           catch (cbErr) { console.warn('daemon-deployer onIdentityMismatch error:', cbErr?.message ?? cbErr); }
         }
         throw new StudioError('host-identity-changed', `daemon identity mismatch for host ${row.host_id}`);
+      }
+      client._verifiedIdentity = liveId;
+    } else if (liveRow.identity) {
+      if (!liveId || liveId !== liveRow.identity) {
+        try { client.close(); } catch (closeErr) { void closeErr; }
+        throw new StudioError('host-identity-changed', `daemon identity changed during handshake for host ${row.host_id}`);
       }
       client._verifiedIdentity = liveId;
     } else if (liveId) {
@@ -129,7 +153,7 @@ export class DaemonDeployer {
       // Finding 6 / #199: merge against fresh SQLite row inside a transaction so concurrent refresh/tag/token updates are never clobbered.
       const reportedSha = (typeof info?.daemon_sha256 === 'string' && /^[a-f0-9]{64}$/.test(info.daemon_sha256)) ? info.daemon_sha256 : null;
       this.store.transaction(() => {
-        const fresh = this.store.db.prepare('SELECT state,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
+        const fresh = this.store.db.prepare('SELECT state,identity,generation,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?').get(host_id, HostState.removed);
         requireThat(fresh !== undefined, 'host-not-found');
         requireThat(fresh.state === HostState.ready, 'host-not-ready', `host ${host_id} is in state ${fresh.state}`);
         if (fresh.identity && fresh.identity !== client._verifiedIdentity) {
@@ -142,11 +166,12 @@ export class DaemonDeployer {
         const resolvedSha = typeof client._verifiedDaemonSha === 'string'
           ? client._verifiedDaemonSha
           : (reportedSha ?? fresh.daemon_sha256 ?? null);
+        const clearMismatch = fresh.identity === client._verifiedIdentity && (fresh.generation === row.generation || fresh.identity !== row.identity);
         this.store.db.prepare(
-          `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
+          `UPDATE hosts SET arch=?,daemon_sha256=?,docker_ready=?,managed_config_dir=?,tools_json=?,error_code=CASE WHEN ?=1 AND error_code='host-identity-changed' THEN NULL ELSE error_code END,updated_at=? WHERE host_id=?`,
         ).run(
           detectedArch ?? null, resolvedSha, info.docker?.available ? 1 : 0, info.managed_config_dir ?? null,
-          JSON.stringify(toolsObj), now(), host_id,
+          JSON.stringify(toolsObj), clearMismatch ? 1 : 0, now(), host_id,
         );
       });
       this.clients.set(host_id, client);

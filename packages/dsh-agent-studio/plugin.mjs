@@ -67,7 +67,9 @@ export async function apply(ctx, config = {}) {
   const auditRetentionDays = config.auditRetentionDays ?? DEFAULT_AUDIT_RETENTION_DAYS;
   try { pruneAuditEvents(store, auditRetentionDays); }
   catch (err) { ctx.logger?.warn?.('agent-studio: startup audit prune failed: %s', err?.message ?? String(err)); }
+  let disposed = false;
   const auditPruneTimer = setInterval(() => {
+    if (disposed) return;
     try { pruneAuditEvents(store, auditRetentionDays); }
     catch (err) { ctx.logger?.warn?.('agent-studio: periodic audit prune failed: %s', err?.message ?? String(err)); }
   }, AUDIT_PRUNE_INTERVAL_MS);
@@ -78,7 +80,6 @@ export async function apply(ctx, config = {}) {
   let daemonHub;
   let bootstrap;
   let profiles;
-  let disposed = false;
   const hosts = new HostProvider({
     store, modules, residentSearch: config.residentSearch !== false,
     getDaemon: id => daemons?.getClient(id),
@@ -98,6 +99,7 @@ export async function apply(ctx, config = {}) {
     store,
     credentials: () => credentialProvider,
     onCatalogChange: protocols => {
+      if (disposed) return;
       for (const provider of REMOTE_PROVIDERS) {
         if (BACKEND_PROTOCOLS[provider.slice('studio:'.length)].some(protocol => protocols.has(protocol))) {
           ctx.emit('llm/models-updated', provider);
@@ -105,12 +107,28 @@ export async function apply(ctx, config = {}) {
       }
     },
   });
-  const syncBoundHosts = (hostIds, opts) => createHostProfileSyncer({
-    profiles, daemons, workspaces, store, logger: ctx.logger,
-  })(hostIds, opts);
+  const syncBoundHosts = (hostIds, opts) => {
+    if (disposed) return Promise.resolve({ central_saved: true, all_synced: true, synced: [], pending: [], failed: [], hosts: [] });
+    return createHostProfileSyncer({
+      profiles,
+      daemons: {
+        getClient: id => (disposed ? undefined : daemons?.getClient(id)),
+        syncHostProfile: id => (disposed ? Promise.resolve({ synced: false, reason: 'daemon-not-connected' }) : daemons?.syncHostProfile(id)),
+      },
+      workspaces: { reconnectHost: id => (disposed ? Promise.resolve() : workspaces?.reconnectHost(id)) },
+      store: {
+        get db() { return disposed ? null : store.db; },
+        get principal() { return store.principal; },
+        audit: (...args) => { if (!disposed) store.audit(...args); },
+      },
+      logger: { warn: (...args) => { if (!disposed) ctx.logger?.warn?.(...args); } },
+    })(hostIds, opts);
+  };
 
   const onIdentityMismatch = async (host_id, generation) => {
+    if (disposed) return;
     await hosts.closeHost(host_id);
+    if (disposed) return;
     hosts.emit({ type: 'generation', host_id, generation });
   };
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
@@ -126,7 +144,9 @@ export async function apply(ctx, config = {}) {
   daemonHub = new DaemonHub({
     root, store, daemons, logger: ctx.logger,
     onHostOnline: async host_id => {
+      if (disposed) return;
       await syncBoundHosts([host_id], { reconnect: false });
+      if (disposed) return;
       await workspaces?.reconnectSuspendedOnHost(host_id);
     },
     onIdentityMismatch,
@@ -145,9 +165,13 @@ export async function apply(ctx, config = {}) {
   ctx.inject(['credentials'], scope => {
     credentialProvider = scope.credentials;
     scope.on('credentials/reference-updated', () => {
+      if (disposed) return;
       const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
       void syncBoundHosts(bound, { reconnect: false })
-        .catch(error => ctx.logger.warn('agent-studio: credential refresh failed: %s', error?.message ?? String(error)));
+        .catch(error => {
+          if (disposed) return;
+          ctx.logger.warn('agent-studio: credential refresh failed: %s', error?.message ?? String(error));
+        });
     });
     scope.effect(() => () => { credentialProvider = undefined; });
   });
@@ -262,10 +286,13 @@ export async function apply(ctx, config = {}) {
     disposed = true;
     clearInterval(auditPruneTimer);
     clearReadinessFiles();
-    terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
-    spawning.dispose(); routing.dispose(); daemonHub.dispose(); daemons.dispose();
     await workspaceChanges?.dispose();
-    await workspaces.dispose(); await hosts.dispose(); store.close();
+    await workspaces.dispose();
+    await hosts.dispose({ preserveProcesses: true });
+    daemonHub.dispose(); daemons.dispose();
+    terminal.dispose(); workingDirectory.dispose(); markerProbes.dispose(); agentServices.dispose();
+    spawning.dispose(); routing.dispose();
+    store.close();
   }, 'agent-studio: routing, connections and database');
 
   const started = await workspaces.reconcile();

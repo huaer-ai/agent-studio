@@ -318,9 +318,7 @@ export class DaemonHub {
         done = true; cleanProbe();
         this.tokenHashes.set(host_id, hash);
         try { this.#saveTokens(); } catch (err) { this.logger?.warn?.('daemon-hub: post-commit token file sync failed: %s', err?.message ?? err); }
-        this.#closePending(host_id);
-        const prev = this.live.get(host_id);
-        if (prev) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); prev.close(); }
+        this.#disconnectHost(host_id);
       },
       rollback: () => { if (done) return; done = true; cleanProbe(); },
     };
@@ -355,14 +353,16 @@ export class DaemonHub {
       }
     }
     this.lastMismatchId.delete(host_id);
-    this.#closePending(host_id);
-    const cur = this.live.get(host_id);
-    if (cur) { this.live.delete(host_id); this.daemons.disconnectHost(host_id); cur.close(); }
+    this.#disconnectHost(host_id);
   }
 
-  #closePending(host_id) {
+  #disconnectHost(host_id) {
     const pend = this.pending.get(host_id);
     if (pend) { for (const c of [...pend]) c.close(); this.pending.delete(host_id); }
+    const cur = this.live.get(host_id);
+    if (cur) this.live.delete(host_id);
+    this.daemons?.disconnectHost?.(host_id);
+    cur?.close();
   }
 
   isOnline(host_id) { const c = this.live.get(host_id); return Boolean(c && !c.closed); }
@@ -406,9 +406,7 @@ export class DaemonHub {
       const liveId = typeof info?.identity === 'string' && /^[a-f0-9]{64}$/.test(info.identity) ? info.identity : null;
       if (!liveId) {
         this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to missing/invalid identity (I4)', host_id);
-        untrack();
-        client.close();
-        return;
+        untrack(); client.close(); return;
       }
       const row = this.store.db.prepare('SELECT host_id,principal_id,state,generation,identity,arch,daemon_sha256,tools_json FROM hosts WHERE host_id=? AND state!=?')
         .get(host_id, HostState.removed);
@@ -417,8 +415,7 @@ export class DaemonHub {
       // I4 / #37 / #172: verify identity BEFORE promoting to live/registerClient or closing existing verified connection.
       // Repeated Reverse-WS reconnects during an active mismatch episode still fail closed but never re-bump generation or spam audits.
       if (row.identity && liveId !== row.identity) {
-        untrack();
-        client.close();
+        untrack(); client.close();
         this.logger?.warn?.('agent-studio: rejecting host %s Reverse WS due to identity mismatch (I4)', host_id);
         if (this.isOnline(host_id)) {
           this.store.audit(row.principal_id, 'host.identity', host_id, 'mismatch', { expected: row.identity.slice(0, 12), found: liveId.slice(0, 12), transport: 'daemon' });

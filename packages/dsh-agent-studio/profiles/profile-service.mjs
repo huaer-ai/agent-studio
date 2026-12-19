@@ -54,6 +54,11 @@ export class ProfileService {
     if (protocols.size) this.onCatalogChange(protocols);
   }
 
+  #invalidateSnapshot(host_id) {
+    this.refreshSeq.set(host_id, (this.refreshSeq.get(host_id) ?? 0) + 1);
+    this.snapshots.delete(host_id);
+  }
+
   #contentOf(profile_id) {
     if (!profile_id) return null;
     const row = this.store.db.prepare('SELECT content_json FROM environment_profiles WHERE profile_id=?').get(profile_id);
@@ -176,8 +181,10 @@ export class ProfileService {
       changed = this.#overwriteProfile(principal, current, normal, { name: clean });
     });
     if (changed) {
+      const boundHosts = this.#hostsOf(profile_id);
+      for (const hid of boundHosts) this.#invalidateSnapshot(hid);
       this.#notifyCatalog(collectCatalogChanges(new Set(), prevContent, normal));
-      this.onChange(this.#hostsOf(profile_id));
+      this.onChange(boundHosts);
     }
     return this.get(principal, profile_id);
   }
@@ -249,8 +256,10 @@ export class ProfileService {
         unchanged: results.filter(r => r.action === 'unchanged').length,
       });
     });
+    const hostsByProfile = touched.map(profile_id => this.#hostsOf(profile_id));
+    for (const hosts of hostsByProfile) for (const hid of hosts) this.#invalidateSnapshot(hid);
     this.#notifyCatalog(protocols);
-    for (const profile_id of touched) this.onChange(this.#hostsOf(profile_id));
+    for (const hosts of hostsByProfile) this.onChange(hosts);
     return { dry_run: false, results };
   }
 
@@ -283,6 +292,7 @@ export class ProfileService {
       this.store.db.prepare('INSERT INTO host_profiles VALUES(?,?,?) ON CONFLICT(host_id) DO UPDATE SET profile_id=excluded.profile_id,assigned_at=excluded.assigned_at').run(host_id, profile_id, now());
       this.boundProfiles.set(host_id, profile_id);
     }
+    if (profile_id !== prevProfileId) this.#invalidateSnapshot(host_id);
     this.store.audit(principal, 'host.profile', host_id, profile_id === null ? 'cleared' : 'assigned', { profile_id });
     this.notifyAssignmentChange(prevProfileId, profile_id);
     await this.refresh(host_id);
@@ -375,6 +385,7 @@ export class ProfileService {
     this.boundProfiles.set(host_id, assignment.profile_id);
     const row = this.store.db.prepare('SELECT * FROM environment_profiles WHERE profile_id=? AND state=?').get(assignment.profile_id, ProfileState.ready);
     if (!row) { this.snapshots.delete(host_id); return; }
+    if (this.snapshots.get(host_id)?.digest !== row.digest) this.snapshots.delete(host_id);
     let content;
     try { content = assertCompatibleProfile(row, JSON.parse(row.content_json)); }
     catch (err) {

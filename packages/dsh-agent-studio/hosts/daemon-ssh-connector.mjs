@@ -19,7 +19,10 @@ const UNAME_TO_ARCH = Object.freeze({
   arm64: HostArch.arm64,
 });
 
-const SSH_HARDENED_ARGS = ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no'];
+const SSH_HARDENED_ARGS = [
+  '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no',
+  '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3',
+];
 const shQuote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
 
 function shExpandHome(path) {
@@ -45,25 +48,44 @@ function sshExec(alias, remoteCmd, { sshBin = 'ssh', timeoutMs = 30000 } = {}) {
   });
 }
 
-function sshUploadFile(alias, localPath, remoteTmp, remoteBin, { sshBin = 'ssh' } = {}) {
+export function sshUploadFile(alias, localPath, remoteTmp, options = {}) {
+  const { sshBin = 'ssh', timeoutMs = 60_000 } = typeof options === 'number' ? { timeoutMs: options } : options;
   return new Promise((resolve, reject) => {
-    const dir = remoteBin.slice(0, remoteBin.lastIndexOf('/'));
-    const cmd = `mkdir -p ${shQuote(dir)} && cat > ${shQuote(remoteTmp)} && chmod 0755 ${shQuote(remoteTmp)} && mv -f ${shQuote(remoteTmp)} ${shQuote(remoteBin)}`;
+    const slash = remoteTmp.lastIndexOf('/');
+    const dir = slash > 0 ? remoteTmp.slice(0, slash) : (slash === 0 ? '/' : '.');
+    const cmd = `TMP=${shQuote(remoteTmp)}; trap 'rm -f "$TMP"; exit 1' HUP INT TERM; mkdir -p ${shQuote(dir)} && { cat > "$TMP" || { rm -f "$TMP"; exit 1; }; }`;
     const child = spawn(sshBin, [...SSH_HARDENED_ARGS, alias, cmd], { stdio: ['pipe', 'pipe', 'pipe'] });
     const stream = createReadStream(localPath);
     let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    const onStdinError = err => {
+    let settled = false;
+    let timer;
+    const finish = err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       stream.destroy();
-      if (err?.code !== 'EPIPE') reject(new StudioError('daemon-upload-failed', err.message));
+      if (err) reject(err);
+      else resolve();
     };
-    child.stdin.on('error', onStdinError);
-    stream.on('error', err => { child.kill('SIGTERM'); reject(new StudioError('daemon-upload-failed', err.message)); });
-    child.on('error', err => { stream.destroy(); reject(new StudioError('daemon-upload-failed', err.message)); });
-    child.on('exit', code => {
+    timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch (killErr) { void killErr; }
+      finish(new StudioError('ssh-upload-timeout', `${alias}: daemon upload timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.resume();
+    child.stderr.on('data', chunk => { if (stderr.length < 65536) stderr += chunk; });
+    child.stdin.on('error', err => {
       stream.destroy();
-      if (code === 0) resolve();
-      else reject(new StudioError('daemon-upload-failed', `${alias}: upload exited ${code}: ${stderr.trim()}`));
+      if (err?.code !== 'EPIPE') finish(new StudioError('daemon-upload-failed', err.message));
+    });
+    stream.on('error', err => {
+      try { child.kill('SIGTERM'); } catch (killErr) { void killErr; }
+      finish(new StudioError('daemon-upload-failed', err.message));
+    });
+    child.on('error', err => finish(new StudioError('daemon-upload-failed', err.message)));
+    child.on('close', (code, signal) => {
+      if (code === 0) finish(null);
+      else finish(new StudioError('daemon-upload-failed', `${alias}: upload closed with ${code ?? signal}: ${stderr.trim()}`));
     });
     stream.pipe(child.stdin);
   });
@@ -212,6 +234,7 @@ export function createSshDaemonConnector({
   sshBin = 'ssh',
   remoteDir = '$HOME/.agent-studio/daemon',
   stateDir = '$HOME/.agent-studio/daemon-state',
+  uploadTimeoutMs = 60_000,
 } = {}) {
   const probeRemoteState = async alias => {
     const cmd = buildProbeRemoteStateCmd({ remoteDir, stateDir });
@@ -271,9 +294,18 @@ export function createSshDaemonConnector({
     let upgraded = false;
     if (currentSha !== expectedSha) {
       const randSuffix = randomBytes(6).toString('hex');
-      await sshUploadFile(alias, localPath, `${remoteBin}.tmp.${process.pid}.${randSuffix}`, remoteBin, { sshBin });
-      const verifiedSha = await sshExec(alias, `sha256sum ${shQuote(remoteBin)} | awk '{print $1}'`, { sshBin });
-      requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
+      const remoteTmp = `${remoteBin}.tmp.${process.pid}.${randSuffix}`;
+      try {
+        await sshUploadFile(alias, localPath, remoteTmp, { sshBin, timeoutMs: uploadTimeoutMs });
+        const verifiedSha = await sshExec(alias, `sha256sum ${shQuote(remoteTmp)} | awk '{print $1}'`, { sshBin });
+        requireThat(verifiedSha === expectedSha, 'daemon-digest-mismatch', `uploaded daemon sha256 mismatch on ${alias}`);
+        await sshExec(alias, `chmod 0755 ${shQuote(remoteTmp)} && mv -f ${shQuote(remoteTmp)} ${shQuote(remoteBin)}`, { sshBin });
+      } catch (err) {
+        if (err?.code !== 'ssh-upload-timeout') {
+          await sshExec(alias, `rm -f ${shQuote(remoteTmp)}`, { sshBin, timeoutMs: 5000 }).catch(rmErr => { void rmErr; });
+        }
+        throw err;
+      }
       upgraded = true;
     }
 
