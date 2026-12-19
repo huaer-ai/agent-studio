@@ -91,6 +91,8 @@
           "generation": { "type": "integer" },
           "name": { "type": "string" },
           "workspace_root": { "type": "string" },
+          "workspace_read_only": { "type": "boolean", "description": "Mount /workspace read-only (:ro) for mechanical Verifier sandboxes (M6, I15)." },
+          "verify_source_env_id": { "type": "string", "description": "Source Coder environment ID whose managed worktree is mounted read-only; rejected unless workspace_read_only=true (M6, I15)." },
           "protected_dsh_home": { "type": "string", "description": "Additional host-only mount exclusion for a co-located control plane; never forwarded to Docker." },
           "protected_roots": { "type": "array", "items": { "type": "string" }, "description": "Co-located private paths; never forwarded to Docker." },
           "workspace_volume": { "type": "string" },

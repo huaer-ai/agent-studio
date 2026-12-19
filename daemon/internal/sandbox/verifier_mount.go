@@ -1,0 +1,155 @@
+package sandbox
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+)
+
+// ValidateWorkspaceRootForSandbox enforces M2/M6 workspace mount boundaries (I10, I15).
+// Cross-environment verification via VerifySourceEnvID is strictly allowed ONLY when
+// WorkspaceReadOnly is true and the path matches the authoritative managed worktree directory
+// registered for VerifySourceEnvID with zero symlink traversal.
+func (m *Manager) ValidateWorkspaceRootForSandbox(p proto.SandboxCreateParams, agentStateDir string, protectedHomes ...string) (string, error) {
+	srcEnvID := strings.TrimSpace(p.VerifySourceEnvID)
+	if srcEnvID != "" {
+		if !p.WorkspaceReadOnly {
+			return "", fmt.Errorf("%w: verify_source_env_id requires workspace_read_only=true", ErrUnsafeSandboxRoot)
+		}
+		if !safeIDRe.MatchString(srcEnvID) {
+			return "", fmt.Errorf("%w: invalid verify_source_env_id", ErrUnsafeSandboxRoot)
+		}
+		if m.managedWorktreeLookup == nil {
+			return "", fmt.Errorf("%w: managed worktree lookup unavailable for verify_source_env_id", ErrUnsafeSandboxRoot)
+		}
+		managedPath, ok := m.managedWorktreeLookup(srcEnvID)
+		if !ok || strings.TrimSpace(managedPath) == "" {
+			return "", fmt.Errorf("%w: verify_source_env_id %s has no registered managed worktree", ErrUnsafeSandboxRoot, srcEnvID)
+		}
+		cleanRaw := filepath.Clean(p.WorkspaceRoot)
+		if !filepath.IsAbs(cleanRaw) {
+			return "", fmt.Errorf("%w: workspace_root must be absolute", ErrUnsafeSandboxRoot)
+		}
+		rawInfo, rawErr := os.Lstat(cleanRaw)
+		if rawErr != nil || !rawInfo.IsDir() || rawInfo.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: verify_source_env_id workspace_root must be an existing non-symlink directory", ErrUnsafeSandboxRoot)
+		}
+		realRoot, err := evalExistingPrefix(cleanRaw)
+		if err != nil || realRoot != filepath.Clean(managedPath) {
+			return "", fmt.Errorf("%w: workspace_root does not match managed worktree for verify_source_env_id %s", ErrUnsafeSandboxRoot, srcEnvID)
+		}
+		fi, lerr := os.Lstat(realRoot)
+		if lerr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: managed worktree target must be a non-symlink directory", ErrUnsafeSandboxRoot)
+		}
+		return realRoot, nil
+	}
+	return m.ValidateWorkspaceRootForEnv(p.EnvID, p.WorkspaceRoot, agentStateDir, protectedHomes...)
+}
+
+func workspaceMountSpec(resolvedRoot string, readOnly bool) string {
+	if readOnly {
+		return resolvedRoot + ":/workspace:ro"
+	}
+	return resolvedRoot + ":/workspace:rw"
+}
+
+func verifierLabelArgs(p proto.SandboxCreateParams) []string {
+	var args []string
+	if p.WorkspaceReadOnly {
+		args = append(args, "--label", "agent-studio.read_only=true")
+	}
+	if src := strings.TrimSpace(p.VerifySourceEnvID); src != "" && p.WorkspaceReadOnly && safeIDRe.MatchString(src) {
+		args = append(args, "--label", "agent-studio.verify_source_env_id="+src)
+	}
+	return args
+}
+
+// inspectFormatWithReadOnly appends read-only and verify_source_env_id labels before mounts JSON.
+const inspectFormatWithReadOnly = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{index .Config.Labels "agent-studio.read_only"}}|{{index .Config.Labels "agent-studio.verify_source_env_id"}}|{{json .Mounts}}`
+
+type parsedInspectLine struct {
+	running           bool
+	status            string
+	managed           bool
+	containerEnvID    string
+	labelReadOnly     bool
+	labelVerifySource string
+	mountsJSON        string
+}
+
+// parseInspectOutput parses both the 7-field M6 inspect format and legacy 4/5-field mock outputs in existing tests.
+func parseInspectOutput(out string) (parsedInspectLine, bool) {
+	trimmed := strings.TrimSpace(out)
+	parts := strings.Split(trimmed, "|")
+	if len(parts) < 4 {
+		return parsedInspectLine{}, false
+	}
+	res := parsedInspectLine{
+		running: parts[0] == "true",
+		status:  parts[1],
+		managed: parts[2] == "true",
+	}
+	// Locate the first part starting with '[' as the mounts JSON array (handles legacy 4/5-field mocks and 7-field live output).
+	mountIdx := -1
+	for i := 3; i < len(parts); i++ {
+		if strings.HasPrefix(strings.TrimSpace(parts[i]), "[") {
+			mountIdx = i
+			break
+		}
+	}
+	if mountIdx == -1 {
+		return parsedInspectLine{}, false
+	}
+	res.mountsJSON = strings.Join(parts[mountIdx:], "|")
+	if mountIdx > 3 {
+		res.containerEnvID = strings.TrimSpace(parts[3])
+	}
+	if mountIdx > 4 {
+		res.labelReadOnly = strings.TrimSpace(parts[4]) == "true"
+	}
+	if mountIdx > 5 {
+		res.labelVerifySource = strings.TrimSpace(parts[5])
+	}
+	return res, true
+}
+
+func (m *Manager) validateMountForInspect(source string, mountRW bool, meta parsedInspectLine, params proto.SandboxInspectParams) error {
+	wantRO := params.WorkspaceReadOnly || meta.labelReadOnly
+	if wantRO {
+		if !meta.labelReadOnly {
+			return fmt.Errorf("%w: container missing agent-studio.read_only=true label", ErrUnsafeSandboxRoot)
+		}
+		if mountRW {
+			return fmt.Errorf("%w: read-only verifier workspace mount is writable (RW=true)", ErrUnsafeSandboxRoot)
+		}
+	}
+	verifySrc := strings.TrimSpace(params.VerifySourceEnvID)
+	if verifySrc != "" && meta.labelVerifySource != verifySrc {
+		return fmt.Errorf("%w: verify_source_env_id label mismatch", ErrUnsafeSandboxRoot)
+	}
+	effectiveSrc := verifySrc
+	if effectiveSrc == "" {
+		effectiveSrc = meta.labelVerifySource
+	}
+	check := proto.SandboxCreateParams{
+		EnvID:             meta.containerEnvID,
+		WorkspaceRoot:     source,
+		WorkspaceReadOnly: wantRO,
+		VerifySourceEnvID: effectiveSrc,
+	}
+	actual, err := m.ValidateWorkspaceRootForSandbox(check, "", params.ProtectedRoots...)
+	if err != nil || params.WorkspaceRoot == "" {
+		return err
+	}
+	expCheck := check
+	expCheck.WorkspaceRoot = params.WorkspaceRoot
+	expected, err := m.ValidateWorkspaceRootForSandbox(expCheck, "", params.ProtectedRoots...)
+	if err != nil || actual != expected {
+		return fmt.Errorf("%w: workspace mount no longer matches the registered root", ErrUnsafeSandboxRoot)
+	}
+	return nil
+}

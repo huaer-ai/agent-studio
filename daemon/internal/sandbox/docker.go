@@ -143,11 +143,11 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if strings.TrimSpace(p.WorkspaceVolume) != "" {
 		return nil, errors.New("unsupported-workspace-volume: named workspace_volume is not supported because host file access reads workspace_root")
 	}
-	resolvedRoot, err := m.ValidateWorkspaceRootForEnv(p.EnvID, p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
+	resolvedRoot, err := m.ValidateWorkspaceRootForSandbox(p, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return nil, err
 	}
-	workspaceMount := resolvedRoot + ":/workspace:rw"
+	workspaceMount := workspaceMountSpec(resolvedRoot, p.WorkspaceReadOnly)
 	img := strings.TrimSpace(p.Image)
 	if img == "" || strings.HasPrefix(img, "-") || strings.ContainsAny(img, " \t\r\n\x00") {
 		return nil, errors.New("invalid sandbox image")
@@ -198,6 +198,7 @@ func (m *Manager) BuildCreateArgs(p proto.SandboxCreateParams, agentStateDir, us
 	if p.Generation > 0 {
 		args = append(args, "--label", "agent-studio.generation="+strconv.Itoa(p.Generation))
 	}
+	args = append(args, verifierLabelArgs(p)...)
 	args = append(args,
 		// I10: mandatory zero container network interface; all egress goes through host-mounted UDS.
 		"--network", "none",
@@ -254,7 +255,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 	}
 	host, hostErr := m.resolveDockerHost(ctx)
 	agentStateDir := filepath.Join(m.stateRoot, "sandboxes", p.EnvID, "agent-state")
-	resolvedRoot, err := m.ValidateWorkspaceRootForEnv(p.EnvID, p.WorkspaceRoot, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
+	resolvedRoot, err := m.ValidateWorkspaceRootForSandbox(p, agentStateDir, append([]string{p.GuardDshHome}, p.ProtectedRoots...)...)
 	if err != nil {
 		return proto.SandboxCreateResult{}, err
 	}
@@ -337,6 +338,7 @@ func (m *Manager) Create(ctx context.Context, p proto.SandboxCreateParams) (prot
 		ContainerID:       cid,
 		NetworkMode:       "none",
 		Rootless:          info.Rootless,
+		WorkspaceReadOnly: p.WorkspaceReadOnly,
 		EgressSocketMount: "/run/agent-studio/egress.sock",
 		AgentStateDir:     agentStateDir,
 	}, nil
@@ -354,42 +356,29 @@ func (m *Manager) InspectWithGuard(ctx context.Context, params proto.SandboxInsp
 		return proto.SandboxInspectResult{}, err
 	}
 	host, _ := m.resolveDockerHost(ctx)
-	const format = `{{.State.Running}}|{{.State.Status}}|{{index .Config.Labels "agent-studio.managed"}}|{{index .Config.Labels "agent-studio.env_id"}}|{{json .Mounts}}`
-	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", format, "--", id)...)
+	out, stderr, err := m.runner.Run(ctx, m.dockerBin, m.dockerArgs(host, "", "inspect", "--format", inspectFormatWithReadOnly, "--", id)...)
 	if err != nil {
 		if isDockerNotFoundError(stderr) {
-			return proto.SandboxInspectResult{
-				Exists:      false,
-				Running:     false,
-				Status:      "missing",
-				ContainerID: id,
-			}, nil
+			return proto.SandboxInspectResult{Exists: false, Running: false, Status: "missing", ContainerID: id}, nil
 		}
 		return proto.SandboxInspectResult{}, fmt.Errorf("docker-inspect-failed: %s (%w)", strings.TrimSpace(stderr), err)
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "|", 5)
-	if len(parts) < 4 || parts[2] != "true" {
+	meta, ok := parseInspectOutput(out)
+	if !ok || !meta.managed {
 		return proto.SandboxInspectResult{}, errors.New("container-not-managed: expected agent-studio.managed=true")
 	}
-	containerEnvID := ""
-	mountsJSON := parts[3]
-	if len(parts) == 5 && !strings.HasPrefix(strings.TrimSpace(parts[3]), "[") {
-		containerEnvID = strings.TrimSpace(parts[3])
-		mountsJSON = parts[4]
-	} else if len(parts) == 5 {
-		mountsJSON = parts[3] + "|" + parts[4]
-	}
-	if err := m.validateWorkspaceMount(mountsJSON, params, containerEnvID); err != nil {
+	if err := m.validateWorkspaceMount(meta.mountsJSON, params, meta); err != nil {
 		return proto.SandboxInspectResult{}, err
 	}
-	if m.previewPrepare != nil && parts[0] == "true" && safeIDRe.MatchString(containerEnvID) {
-		_, _ = m.previewPrepare(containerEnvID)
+	if m.previewPrepare != nil && meta.running && safeIDRe.MatchString(meta.containerEnvID) {
+		_, _ = m.previewPrepare(meta.containerEnvID)
 	}
 	return proto.SandboxInspectResult{
-		Exists:      true,
-		Running:     parts[0] == "true",
-		Status:      parts[1],
-		ContainerID: id,
+		Exists:            true,
+		Running:           meta.running,
+		Status:            meta.status,
+		ContainerID:       id,
+		WorkspaceReadOnly: meta.labelReadOnly,
 	}, nil
 }
 

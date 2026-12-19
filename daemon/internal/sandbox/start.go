@@ -47,12 +47,16 @@ func (m *Manager) StartWithGuard(ctx context.Context, params proto.SandboxInspec
 	return m.InspectWithGuard(ctx, params)
 }
 
-func (m *Manager) validateWorkspaceMount(raw string, params proto.SandboxInspectParams, containerEnvID string) error {
-	var mounts []struct{ Type, Source, Destination string }
+func (m *Manager) validateWorkspaceMount(raw string, params proto.SandboxInspectParams, meta parsedInspectLine) error {
+	var mounts []struct {
+		Type, Source, Destination string
+		RW                        *bool
+	}
 	if err := json.Unmarshal([]byte(raw), &mounts); err != nil {
 		return fmt.Errorf("%w: invalid mount metadata: %v", ErrUnsafeSandboxRoot, err)
 	}
 	var source string
+	mountRW := true
 	for _, mount := range mounts {
 		if mount.Destination != "/workspace" {
 			continue
@@ -61,17 +65,10 @@ func (m *Manager) validateWorkspaceMount(raw string, params proto.SandboxInspect
 			return fmt.Errorf("%w: expected a single workspace bind mount", ErrUnsafeSandboxRoot)
 		}
 		source = mount.Source
+		mountRW = mount.RW == nil || *mount.RW
 	}
 	if source == "" {
 		return fmt.Errorf("%w: workspace bind mount missing", ErrUnsafeSandboxRoot)
 	}
-	actual, err := m.ValidateWorkspaceRootForEnv(containerEnvID, source, "", params.ProtectedRoots...)
-	if err != nil || params.WorkspaceRoot == "" {
-		return err
-	}
-	expected, err := m.ValidateWorkspaceRootForEnv(containerEnvID, params.WorkspaceRoot, "", params.ProtectedRoots...)
-	if err != nil || actual != expected {
-		return fmt.Errorf("%w: workspace mount no longer matches the registered root", ErrUnsafeSandboxRoot)
-	}
-	return nil
+	return m.validateMountForInspect(source, mountRW, meta, params)
 }

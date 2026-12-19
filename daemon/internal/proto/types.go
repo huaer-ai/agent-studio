@@ -101,9 +101,10 @@ type DaemonInfoResult struct {
 	Hostname         string            `json:"hostname,omitempty"`
 	Tools            map[string]string `json:"tools,omitempty"`
 	Docker           DockerInfo        `json:"docker"`
-	ManagedConfigDir string            `json:"managed_config_dir"`
-	SandboxRootGuard bool              `json:"sandbox_root_guard,omitempty"`
-	EgressSocket     string            `json:"egress_socket"`
+	ManagedConfigDir       string            `json:"managed_config_dir"`
+	SandboxRootGuard       bool              `json:"sandbox_root_guard,omitempty"`
+	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
+	EgressSocket           string            `json:"egress_socket"`
 }
 
 // EgressRule defines one container-external egress routing rule.
@@ -232,15 +233,17 @@ type SandboxCreateParams struct {
 	Owner           string        `json:"owner,omitempty"`
 	Generation      int           `json:"generation,omitempty"`
 	Name            string        `json:"name,omitempty"`
-	WorkspaceRoot   string        `json:"workspace_root"`
-	GuardDshHome    string        `json:"protected_dsh_home,omitempty"`
-	ProtectedRoots  []string      `json:"protected_roots,omitempty"`
-	WorkspaceVolume string        `json:"workspace_volume,omitempty"`
-	Image           string        `json:"image"`
-	CPUs            float64       `json:"cpus,omitempty"`
-	MemoryMB        int           `json:"memory_mb,omitempty"`
-	PIDsLimit       int           `json:"pids_limit,omitempty"`
-	RegistryAuth    *RegistryAuth `json:"registry_auth,omitempty"`
+	WorkspaceRoot     string        `json:"workspace_root"`
+	WorkspaceReadOnly bool          `json:"workspace_read_only,omitempty"`
+	VerifySourceEnvID string        `json:"verify_source_env_id,omitempty"`
+	GuardDshHome      string        `json:"protected_dsh_home,omitempty"`
+	ProtectedRoots    []string      `json:"protected_roots,omitempty"`
+	WorkspaceVolume   string        `json:"workspace_volume,omitempty"`
+	Image             string        `json:"image"`
+	CPUs              float64       `json:"cpus,omitempty"`
+	MemoryMB          int           `json:"memory_mb,omitempty"`
+	PIDsLimit         int           `json:"pids_limit,omitempty"`
+	RegistryAuth      *RegistryAuth `json:"registry_auth,omitempty"`
 }
 
 // SandboxCreateResult is the response of sandbox.create.
@@ -249,21 +252,25 @@ type SandboxCreateResult struct {
 	ContainerID       string `json:"container_id"`
 	NetworkMode       string `json:"network_mode"`
 	Rootless          bool   `json:"rootless"`
+	WorkspaceReadOnly bool   `json:"workspace_read_only,omitempty"`
 	EgressSocketMount string `json:"egress_socket_mount"`
 	AgentStateDir     string `json:"agent_state_dir"`
 }
 
 // SandboxInspectParams / SandboxInspectResult inspect container state.
 type SandboxInspectParams struct {
-	ContainerID    string   `json:"container_id"`
-	WorkspaceRoot  string   `json:"workspace_root,omitempty"`
-	ProtectedRoots []string `json:"protected_roots,omitempty"`
+	ContainerID       string   `json:"container_id"`
+	WorkspaceRoot     string   `json:"workspace_root,omitempty"`
+	WorkspaceReadOnly bool     `json:"workspace_read_only,omitempty"`
+	VerifySourceEnvID string   `json:"verify_source_env_id,omitempty"`
+	ProtectedRoots    []string `json:"protected_roots,omitempty"`
 }
 type SandboxInspectResult struct {
-	Exists      bool   `json:"exists"`
-	Running     bool   `json:"running"`
-	Status      string `json:"status"`
-	ContainerID string `json:"container_id"`
+	Exists            bool   `json:"exists"`
+	Running           bool   `json:"running"`
+	Status            string `json:"status"`
+	ContainerID       string `json:"container_id"`
+	WorkspaceReadOnly bool   `json:"workspace_read_only,omitempty"`
 }
 
 // SandboxListEntry / SandboxListResult enumerate managed containers by label (Q3=B, E12).
