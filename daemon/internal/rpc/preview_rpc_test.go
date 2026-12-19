@@ -44,44 +44,47 @@ func TestPreviewRPCHandlersAndSandboxMount(t *testing.T) {
 	}
 
 	// 2) Exercise preview.status, preview.channel_open (without RWS -> typed preview-requires-reverse-ws), and preview.close_env.
+	// Execute sequentially because ServeConn dispatches requests on the same stream concurrently,
+	// so preview.close_env could otherwise race ahead of preview.status or reorder response lines.
 	if _, err := pm.EnsureEnvListener("env-m5"); err != nil {
 		t.Fatalf("EnsureEnvListener: %v", err)
 	}
 	srv := &Server{Preview: pm}
-	in := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"preview.status"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"preview.channel_open","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"preview.close_env","params":{"env_id":"env-m5"}}`,
-	}, "\n") + "\n"
-	var out bytes.Buffer
-	if err := srv.ServeConn(ctx, strings.NewReader(in), &out); err != nil {
-		t.Fatalf("ServeConn failed: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 RPC responses, got %d: %s", len(lines), out.String())
-	}
-
-	var r1, r2, r3 struct {
+	callOne := func(req string) (string, struct {
 		ID     int             `json:"id"`
 		Result json.RawMessage `json:"result"`
 		Error  *proto.RPCError `json:"error"`
+	}) {
+		var out bytes.Buffer
+		if err := srv.ServeConn(ctx, strings.NewReader(req+"\n"), &out); err != nil {
+			t.Fatalf("ServeConn(%s) failed: %v", req, err)
+		}
+		line := strings.TrimSpace(out.String())
+		var resp struct {
+			ID     int             `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *proto.RPCError `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("unmarshal response %q: %v", line, err)
+		}
+		return line, resp
 	}
-	_ = json.Unmarshal([]byte(lines[0]), &r1)
-	_ = json.Unmarshal([]byte(lines[1]), &r2)
-	_ = json.Unmarshal([]byte(lines[2]), &r3)
 
+	line1, r1 := callOne(`{"jsonrpc":"2.0","id":1,"method":"preview.status"}`)
 	if r1.Error != nil || !strings.Contains(string(r1.Result), `"env-m5":false`) {
-		t.Fatalf("unexpected preview.status response: %s", lines[0])
+		t.Fatalf("unexpected preview.status response: %s", line1)
 	}
+	line2, r2 := callOne(`{"jsonrpc":"2.0","id":2,"method":"preview.channel_open","params":{}}`)
 	if r2.Error == nil || r2.Error.Data == nil {
-		t.Fatalf("expected typed error from preview.channel_open without RWS, got: %s", lines[1])
+		t.Fatalf("expected typed error from preview.channel_open without RWS, got: %s", line2)
 	}
 	dataMap, _ := r2.Error.Data.(map[string]any)
 	if dataMap["preview_code"] != "preview-requires-reverse-ws" {
 		t.Fatalf("expected preview_code=preview-requires-reverse-ws, got %#v", dataMap)
 	}
+	line3, r3 := callOne(`{"jsonrpc":"2.0","id":3,"method":"preview.close_env","params":{"env_id":"env-m5"}}`)
 	if r3.Error != nil || !strings.Contains(string(r3.Result), `"closed":true`) {
-		t.Fatalf("unexpected preview.close_env response: %s", lines[2])
+		t.Fatalf("unexpected preview.close_env response: %s", line3)
 	}
 }
