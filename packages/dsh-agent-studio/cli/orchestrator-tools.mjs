@@ -221,7 +221,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_workspace_create',
-    description: 'Create and register a host workspace or isolated Docker --network none sandbox environment in Agent Studio (returns workspace_id usable by studio_agent_dispatch).',
+    description: 'Create and register a host workspace or isolated Docker --network none sandbox environment (optionally derived as an isolated Git worktree copy; returns workspace_id usable by studio_agent_dispatch).',
     parameters: {
       required: ['host_id', 'root', 'name'],
       properties: {
@@ -230,14 +230,35 @@ const ORCHESTRATOR_SPECS = Object.freeze([
         name: { type: 'string' },
         kind: { type: 'string', enum: ['host', 'sandbox'] },
         image: { type: 'string' },
+        worktree: { oneOf: [{ type: 'boolean' }, { type: 'object', additionalProperties: false, properties: { branch: { type: 'string' }, base_ref: { type: 'string' }, mode: { type: 'string', enum: ['sandbox-clone', 'host-worktree'] } } }] },
       },
     },
     method: 'workspace.create',
   },
   {
-    name: 'studio_workspace_remove',
-    description: 'Remove an environment (host workspace or Docker sandbox) and persist a fail-closed tombstone.',
+    name: 'studio_workspace_worktree_status',
+    description: 'Inspect dirty/ahead/behind/commits status of a managed worktree workspace.',
     parameters: { required: ['workspace_id'], properties: { workspace_id: { type: 'string' } } },
+    method: 'workspace.worktree.status',
+  },
+  {
+    name: 'studio_workspace_worktree_settle',
+    description: 'Push a managed worktree task branch (via container-external Egress Gateway in sandbox mode), push and remove, or explicitly discard and remove.',
+    parameters: {
+      required: ['workspace_id'],
+      properties: {
+        workspace_id: { type: 'string' },
+        action: { type: 'string', enum: ['push', 'push_and_remove', 'discard_and_remove'] },
+        remote: { type: 'string' },
+        force_remove: { type: 'boolean' },
+      },
+    },
+    method: 'workspace.worktree.settle',
+  },
+  {
+    name: 'studio_workspace_remove',
+    description: 'Remove an environment (host workspace or Docker sandbox, plus any managed worktree copy) and persist a fail-closed tombstone. Pass force: true to discard dirty/unpushed worktree changes.',
+    parameters: { required: ['workspace_id'], properties: { workspace_id: { type: 'string' }, force: { type: 'boolean' } } },
     method: 'workspace.remove',
   },
   {

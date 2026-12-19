@@ -15,8 +15,22 @@ const HOME_SENSITIVE_DIRS = new Set([
   '.password-store', '.pki', '.kaggle', '.oci', '.terraform.d', '.netrc', '.npmrc', '.git-credentials', '.cache', '.gcloud', '.cargo',
 ]);
 
-export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME, privateRoots = []) {
+const SAFE_ENV_ID = /^[A-Za-z0-9._-]+$/;
+
+function isOwnManagedWorktreeRoot(clean, managedWorktreeEnvId) {
+  if (typeof managedWorktreeEnvId !== 'string' || !SAFE_ENV_ID.test(managedWorktreeEnvId)) return false;
+  const segs = clean.split('/').filter(Boolean);
+  if (segs.length < 4) return false;
+  if (segs[segs.length - 3] !== '.agent-studio' || segs[segs.length - 2] !== 'worktrees' || segs[segs.length - 1] !== managedWorktreeEnvId) {
+    return false;
+  }
+  return !segs.slice(0, -3).some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon');
+}
+
+export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME, privateRoots = [], { managedWorktreeEnvId } = {}) {
   const clean = posix.normalize(root).replace(/\/+$/, '') || '/';
+  const ownWorktree = isOwnManagedWorktreeRoot(clean, managedWorktreeEnvId);
+  const worktreeStudioBase = ownWorktree ? posix.dirname(posix.dirname(clean)) : null;
   const homes = new Set();
   const protectedDirs = new Set();
   if (typeof host?.managed_config_dir === 'string' && host.managed_config_dir.startsWith('/')) {
@@ -48,6 +62,7 @@ export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME, 
     reject('cannot mount root, /tmp, or user home directory');
   }
   for (const sysDir of SANDBOX_SYSTEM_SUBTREES) {
+    if (ownWorktree && sysDir === '/root' && clean === `/root/.agent-studio/worktrees/${managedWorktreeEnvId}`) continue;
     if (sameOrWithinPosix(clean, sysDir)) reject(`cannot mount system directory ${sysDir}`);
   }
   // Per-user credential and start-up folders (e.g. ~/.ssh, systemd user units in ~/.config) are never sandbox roots.
@@ -65,20 +80,21 @@ export function validateSandboxRoot(root, host, dshHome = process.env.DSH_HOME, 
       reject(path === dshHome ? 'overlaps the dsh home directory' : 'overlaps a private control-plane directory');
     }
   }
-  if (clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
+  if (!ownWorktree && clean.split('/').some(seg => seg === '.agent-studio' || seg === '.agent-studio-daemon')) {
     reject('cannot mount agent-studio daemon directory');
   }
   for (const dir of protectedDirs) {
+    if (ownWorktree && dir === worktreeStudioBase) continue;
     if (dir !== '/' && (sameOrWithinPosix(clean, dir) || sameOrWithinPosix(dir, clean))) {
       reject(`overlaps daemon directory ${dir}`);
     }
   }
 }
 
-export function sandboxProtection(root, host, { centralIdentity, dshHome = process.env.DSH_HOME, privateRoots = [] }) {
+export function sandboxProtection(root, host, { centralIdentity, dshHome = process.env.DSH_HOME, privateRoots = [], managedWorktreeEnvId } = {}) {
   const remote = centralIdentity && host.identity && centralIdentity !== host.identity;
   const dirs = remote ? [] : [...new Set(privateRoots.filter(path => typeof path === 'string' && path.startsWith('/') && path !== dshHome))];
-  validateSandboxRoot(root, host, remote ? null : dshHome, dirs);
+  validateSandboxRoot(root, host, remote ? null : dshHome, dirs, { managedWorktreeEnvId });
   if (!centralIdentity || host.identity !== centralIdentity) return {};
   return { protectedDshHome: dshHome, protectedRoots: dirs };
 }
@@ -86,7 +102,8 @@ export function sandboxProtection(root, host, { centralIdentity, dshHome = proce
 export async function existingSandboxGuard(row, { hosts, privateRoots, dshHome }) {
   const centralIdentity = await localHostIdentity();
   const host = hosts.get(row.principal_id, row.host_id);
-  const { protectedDshHome, protectedRoots = [] } = sandboxProtection(row.remote_root, host, { centralIdentity, dshHome, privateRoots });
+  const managedWorktreeEnvId = row.worktree_meta ? row.workspace_id : undefined;
+  const { protectedDshHome, protectedRoots = [] } = sandboxProtection(row.remote_root, host, { centralIdentity, dshHome, privateRoots, managedWorktreeEnvId });
   const roots = [protectedDshHome, ...protectedRoots].filter(Boolean);
   return { workspace_root: row.remote_root, ...(roots.length ? { protected_roots: roots } : {}) };
 }

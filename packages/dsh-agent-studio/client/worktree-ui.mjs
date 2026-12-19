@@ -1,0 +1,117 @@
+// Inline Worktree Settle Drawer for WorkspacesTab (M2 Part 2; inlined into /agent-studio-assets/workspaces-tab.mjs).
+
+export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function WorktreeSettleDrawer({ t, workspace, onDone, onClose }) {
+    const [status, setStatus] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
+    const [busyAction, setBusyAction] = useState(null);
+    const [message, setMessage] = useState(null);
+    const alive = useRef(true);
+    const ctrlRef = useRef(null);
+
+    const loadStatus = async () => {
+      ctrlRef.current?.abort();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      ctrlRef.current = ctrl;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await call('workspace.worktree.status', { workspace_id: workspace.workspace_id }, { signal: ctrl?.signal });
+        if (alive.current && !ctrl?.signal?.aborted) setStatus(res);
+      } catch (err) {
+        if (alive.current && !ctrl?.signal?.aborted) setError(err);
+      } finally {
+        if (alive.current && !ctrl?.signal?.aborted) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      alive.current = true;
+      void loadStatus();
+      return () => { alive.current = false; ctrlRef.current?.abort(); };
+    }, [workspace.workspace_id]);
+
+    const runSettle = async (action, extra = {}) => {
+      if (busyAction) return;
+      if (action === 'discard_and_remove') {
+        const prompt = t.worktreeConfirmDiscard
+          ? t.worktreeConfirmDiscard(workspace.name, workspace.worktree?.branch ?? '')
+          : `Discard all uncommitted and unpushed changes in "${workspace.name}" and permanently remove this managed copy?`;
+        if (!globalThis.confirm(prompt)) return;
+      }
+      setBusyAction(action);
+      setError(null);
+      setMessage(null);
+      try {
+        const res = await call('workspace.worktree.settle', { workspace_id: workspace.workspace_id, action, ...extra });
+        if (!alive.current) return;
+        if (res?.removed) {
+          await onDone();
+          onClose?.();
+          return;
+        }
+        setMessage(t.worktreePushed ? t.worktreePushed(res.branch ?? workspace.worktree?.branch ?? '') : `Pushed branch ${res.branch ?? ''}.`);
+        await loadStatus();
+        await onDone();
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusyAction(null);
+      }
+    };
+
+    const wt = workspace.worktree ?? {};
+    const hasUpstream = status ? status.has_upstream === true : wt.has_upstream === true;
+    const dirty = status?.dirty === true;
+    const tampered = status?.tampered === true;
+    const commits = Array.isArray(status?.commits) ? status.commits : [];
+
+    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }, 'data-testid': 'worktree-settle-drawer' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-title as-grow' }, t.worktreeSettleTitle ?? `Worktree · ${wt.branch ?? ''}`),
+        wt.mode ? h('span', { className: 'as-chip as-mono', 'data-testid': 'worktree-mode' }, wt.mode) : null,
+        status?.execution_location ? h('span', { className: 'as-chip as-mono', 'data-testid': 'worktree-exec-loc' }, status.execution_location) : null,
+        h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading || Boolean(busyAction), onClick: loadStatus, testId: 'worktree-refresh' }),
+        h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'worktree-close' })),
+      wt.parent_repo_root ? h('div', { className: 'as-muted as-mono', 'data-testid': 'worktree-parent-repo' }, `${wt.parent_repo_root} (${wt.base_ref ?? 'HEAD'})`) : null,
+      loading && !status ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
+      error ? h(Problem, { t, error, testId: 'worktree-error' }) : null,
+      message ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'worktree-message' }, message) : null,
+      tampered ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'worktree-tampered' }, status.tamper_reason || 'Worktree .git structure was tampered; use Discard & force remove to clean up safely without invoking git.') : null,
+      !hasUpstream ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'worktree-no-upstream' }, t.errors?.['worktree-no-upstream'] ?? 'This worktree was created from a local repository without a remote upstream; configure a remote or export patches manually.') : null,
+      status ? h('div', { className: 'as-chips', 'data-testid': 'worktree-summary' },
+        h('span', { className: 'as-chip', 'data-tone': dirty ? 'warn' : 'ok' }, dirty ? `dirty (${status.staged ?? 0} staged, ${status.unstaged ?? 0} modified, ${status.untracked ?? 0} untracked)` : 'clean'),
+        h('span', { className: 'as-chip', 'data-tone': (status.ahead ?? 0) > 0 ? 'ok' : undefined }, `${status.ahead ?? 0} ahead`),
+        (status.behind ?? 0) > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${status.behind} behind`) : null) : null,
+      commits.length > 0 ? h('div', { className: 'as-scroll', style: { maxHeight: '140px' }, 'data-testid': 'worktree-commits' },
+        ...commits.map(c => h('div', { key: c.hash, className: 'as-list-row' },
+          h('code', { className: 'as-mono' }, c.short),
+          h('span', { className: 'as-grow' }, c.subject)))) : null,
+      h('div', { className: 'as-actions' },
+        h(Button, {
+          label: busyAction === 'push' ? (t.loading ?? 'Pushing…') : (t.worktreePush ?? 'Push branch'),
+          small: true, variant: 'primary',
+          disabled: Boolean(busyAction) || !hasUpstream || tampered,
+          onClick: () => runSettle('push'),
+          testId: 'worktree-push',
+        }),
+        h(Button, {
+          label: busyAction === 'push_and_remove' ? (t.loading ?? 'Working…') : (t.worktreePushRemove ?? 'Push & remove'),
+          small: true,
+          disabled: Boolean(busyAction) || !hasUpstream || dirty || tampered,
+          onClick: () => runSettle('push_and_remove'),
+          testId: 'worktree-push-remove',
+        }),
+        h(Button, {
+          label: busyAction === 'discard_and_remove' ? (t.loading ?? 'Removing…') : (t.worktreeDiscardRemove ?? 'Discard & force remove'),
+          small: true, danger: true,
+          disabled: Boolean(busyAction),
+          onClick: () => runSettle('discard_and_remove', { force_remove: true }),
+          testId: 'worktree-discard-remove',
+        })));
+  };
+}

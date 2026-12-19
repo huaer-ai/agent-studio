@@ -14,7 +14,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Store, StudioError } from '../store.mjs';
+import { CURRENT_SCHEMA_VERSION, Store, StudioError } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { ProfileService } from '../profiles/profile-service.mjs';
@@ -347,7 +347,7 @@ describe('Bridge turn-id, native cursor, control receipt, uncertain repair, reor
       writeFileSync(forgedTypeDb, readFileSync(join(badTypeState, 'bindings.sqlite')));
       writeFileSync(join(forgedType, 'manifest.json'), JSON.stringify({
         format: 1, created_at: '2026-12-06T00:00:00.000Z', plugin_version: '0.5.0',
-        schema_version: 14, database: 'bindings.sqlite', sha256: sha256File(forgedTypeDb), rows: { environment_profiles: 1 },
+        schema_version: CURRENT_SCHEMA_VERSION, database: 'bindings.sqlite', sha256: sha256File(forgedTypeDb), rows: { environment_profiles: 1 },
       }));
       assert.throws(() => verifyBackup(forgedType), err => err instanceof StateError && err.code === 'backup-corrupt');
       assert.throws(() => restoreState({ from: forgedType, state: env.stateDir }), err => err instanceof StateError && err.code === 'backup-corrupt');

@@ -1,5 +1,6 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
+import { createWorktreeSettleDrawer } from './worktree-ui.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
@@ -32,8 +33,10 @@ const humanKb = kb => {
 export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button, Field, TextInput, Problem, Menu, Icon, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
+    const [settleOpen, setSettleOpen] = useState(false);
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
@@ -52,15 +55,25 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       label: t.remove, danger: true, testId: 'workspace-remove', disabled: busy === key('remove'),
       onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace(workspace.name, where))) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id }); await onDone(); }); },
     };
+    const forceRemove = workspace.worktree ? {
+      label: t.worktreeForceRemove ?? 'Force remove (discard worktree)', danger: true, testId: 'workspace-force-remove', disabled: busy === key('remove'),
+      onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace(workspace.name, where))) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id, force: true }); await onDone(); }); },
+    } : null;
     const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
     const canOpenDirect = Boolean(openSession && isEnvReady && workspace.dsh_workspace_id);
+    const menuItems = [...(connected ? [reconnect] : []), remove, ...(forceRemove ? [forceRemove] : [])];
     return h('div', { className: 'as-card', 'data-tone': (state === 'suspended' || state === 'failed') ? 'bad' : state === 'unknown' ? 'warn' : undefined, 'data-testid': 'workspace', 'data-workspace': workspace.name },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, workspace.name), h(Badge, { state, label: `${t.state[state] ?? state}${code ? ` (${code})` : ''}` }),
         h('span', { className: 'as-chip', title: workspace.kind === 'sandbox' ? t.sandboxModeHelp : t.hostModeHelp, 'data-testid': 'workspace-mode', 'data-tone': workspace.kind === 'sandbox' ? 'ok' : undefined }, workspace.kind === 'sandbox' ? t.sandboxMode : t.hostMode),
+        workspace.worktree?.branch ? h('span', { className: 'as-chip as-mono', title: workspace.worktree.parent_repo_root ?? '', 'data-testid': 'workspace-worktree-branch' }, `⎇ ${workspace.worktree.branch}`) : null,
         workspace.container_id ? h('span', { className: 'as-chip as-mono', title: workspace.container_id, 'data-testid': 'workspace-container-id' }, t.containerIdLabel ? t.containerIdLabel(workspace.container_id) : workspace.container_id.slice(0, 12)) : null,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
+          workspace.worktree ? h(Button, {
+            label: t.worktreeSettle ?? 'Settle', small: true, pressed: settleOpen,
+            onClick: () => setSettleOpen(v => !v), testId: 'workspace-worktree-settle',
+          }) : null,
           canOpenDirect ? h(Button, {
             label: t.openSession, variant: connected && !onboarding ? 'primary' : undefined, small: true,
             disabled: busy !== null || !sessionReady(workspace),
@@ -70,7 +83,8 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
             testId: 'workspace-open-session',
           }) : null,
           isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
-          h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: connected ? [reconnect, remove] : [remove] }))),
+          h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: menuItems }))),
+      settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,
         hint ? h('div', { className: why ? 'as-muted' : undefined, style: why ? { marginTop: '4px' } : undefined }, hint) : null,
@@ -178,7 +192,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const staleRoot = form.browsedRoot && form.browsedGeneration !== selectedHost?.generation;
     const root = canonicalRoot(form.root);
     const invalidPath = rootIssue(t, root);
-    const duplicate = !invalidPath && workspaces.some(ws => ws.host_id === hostId && ws.remote_root && canonicalRoot(ws.remote_root) === root);
+    const duplicate = !invalidPath && !form.worktree && workspaces.some(ws => ws.host_id === hostId && ws.remote_root && canonicalRoot(ws.remote_root) === root);
     const pathProblem = invalidPath || (duplicate ? t.errors['workspace-already-exists'] : null);
     const name = form.name.trim();
     const badName = name.length > 100 || /[\u0000-\u001f]/.test(form.name);
@@ -226,9 +240,12 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const open = () => {
       if (!canOpen) return;
       run('open', async () => {
+        const wtBranch = typeof form.worktreeBranch === 'string' ? form.worktreeBranch.trim() : '';
+        const wtBase = typeof form.worktreeBase === 'string' ? form.worktreeBase.trim() : '';
         const created = await call('workspace.create', {
           host_id: hostId, root, name, kind: form.kind,
           ...(sandbox && form.image.trim() ? { image: form.image.trim() } : {}),
+          ...(form.worktree ? { worktree: { ...(wtBranch ? { branch: wtBranch } : {}), ...(wtBase ? { base_ref: wtBase } : {}) } } : {}),
         });
         await onDone();
         onOpened(created?.workspace_id ?? null, form);
@@ -259,7 +276,14 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
             h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(invalidPath ? undefined : root), testId: 'workspace-browse' }))),
         picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: path => changeRoot(path, true), close: closePicker })) : null,
         h(Field, { label: t.requiredLabel(t.workspaceName), invalid: badName, help: badName ? t.errors['invalid-workspace-name'] : null },
-          h(TextInput, { value: form.name, required: true, onChange: value => setForm(current => ({ ...current, name: value, customName: true })), testId: 'workspace-name' }))),
+          h(TextInput, { value: form.name, required: true, onChange: value => setForm(current => ({ ...current, name: value, customName: true })), testId: 'workspace-name' })),
+        h('label', { className: 'as-wide as-muted', style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+          h('input', { type: 'checkbox', checked: Boolean(form.worktree), onChange: e => set('worktree')(e.target.checked), 'data-testid': 'workspace-worktree-toggle' }),
+          t.worktreeToggle ?? 'Isolate in a task Git copy (Worktree)'),
+        form.worktree ? h(Field, { label: t.worktreeBranch ?? 'Task branch (optional)' },
+          h(TextInput, { value: form.worktreeBranch ?? '', onChange: set('worktreeBranch'), placeholder: 'task/my-feature', testId: 'workspace-worktree-branch-input' })) : null,
+        form.worktree ? h(Field, { label: t.worktreeBaseRef ?? 'Base ref (optional)' },
+          h(TextInput, { value: form.worktreeBase ?? '', onChange: set('worktreeBase'), placeholder: 'HEAD', testId: 'workspace-worktree-base-input' })) : null),
       !hostId ? null : h('div', { className: 'as-actions' },
         h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, title: issue, testId: 'workspace-open' }),
         missing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'workspace-required' }, missing) : null));

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AgentBackend, EnvironmentKind, HostState, Store, StudioError } from '../store.mjs';
+import { AgentBackend, CURRENT_SCHEMA_VERSION, EnvironmentKind, HostState, Store, StudioError } from '../store.mjs';
 import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
 import { DshLlmBridgeAdapter } from '../cli/dsh-llm-bridge.mjs';
 import { StateError, backupState, restoreState, verifyBackup } from '../cli/state.mjs';
@@ -140,7 +140,7 @@ describe('Execution profile guard, safe check, cursor persist retry & binary pre
       writeFileSync(forgedDb, readFileSync(join(env.stateDir, 'bindings.sqlite')));
       writeFileSync(join(forged, 'manifest.json'), JSON.stringify({
         format: 1, created_at: '2026-12-06T00:00:00.000Z', plugin_version: '0.5.0',
-        schema_version: 14, database: 'bindings.sqlite', sha256: sha256File(forgedDb), rows: { environment_profiles: 1 },
+        schema_version: CURRENT_SCHEMA_VERSION, database: 'bindings.sqlite', sha256: sha256File(forgedDb), rows: { environment_profiles: 1 },
       }));
       assert.throws(() => verifyBackup(forged), err => err instanceof StateError && err.code === 'backup-corrupt');
       assert.throws(() => restoreState({ from: forged, state: env.stateDir }), err => err instanceof StateError && err.code === 'backup-corrupt');
