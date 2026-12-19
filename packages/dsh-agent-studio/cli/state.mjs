@@ -10,8 +10,8 @@
 // running, WAL notwithstanding), and `manifest.json` with the schema version, a checksum, row counts and the
 // plugin version. A restore checks all of that first, refuses while dsh is running, refuses a backup made by a
 // newer version than this one understands, and never deletes anything: the state it replaces is moved aside.
-import {chmodSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
-import {createHash} from 'node:crypto';
+import {chmodSync,copyFileSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,renameSync,rmSync,rmdirSync,writeFileSync} from 'node:fs';
+import {createHash,randomBytes} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
@@ -396,13 +396,23 @@ export function verifyBackup(from) {
   return {manifest,rows,workspaces,allWorkspaces,incompatible_profiles};
 }
 
+const canonicalPath=p=>{const abs=resolve(p);try {return realpathSync(abs);} catch {return abs;}};
+function makePreviousDir(dir,stamp) {
+  for(let n=0;;n++) {
+    const candidate=join(dir,n===0?`previous-${stamp}`:`previous-${stamp}-${n}`);
+    try {mkdirSync(candidate,{mode:0o700});return candidate;}
+    catch(err) {if(err?.code!=='EEXIST') throw err;}
+  }
+}
+
 /**
  * Put a backup in place as the state. Refuses while dsh runs there. The state it replaces is moved to
  * `previous-<time>/` inside the state directory, never deleted. The anchor directories of the restored ready
  * workspaces are recreated (empty, private), because dsh needs each to exist.
  */
-export function restoreState({from,state,clock=()=>new Date()}) {
-  state=resolve(state);
+export function restoreState({from,state,clock=()=>new Date(),copyFile=copyFileSync,rename=renameSync}) {
+  from=resolve(from);state=resolve(state);
+  if(canonicalPath(from)===canonicalPath(state)) fail('invalid-state-path','backup directory and state directory must be different');
   const pid=running(state);
   if(pid) fail('dsh-running',`dsh (pid ${pid===true?'of another user':pid}) is running with this state directory: stop it before restoring`);
   const {manifest,workspaces,allWorkspaces,incompatible_profiles}=verifyBackup(from);
@@ -411,28 +421,29 @@ export function restoreState({from,state,clock=()=>new Date()}) {
   const moved=(allWorkspaces ?? workspaces).filter(anchor=>typeof anchor!=='string' || !anchor.startsWith('/') || !resolve(anchor).startsWith(anchors_root));
   if(moved.length>0) fail('state-moved',`the backup was made in another place (its workspaces' anchors are not under ${anchors_root}): restore into the same state directory, or move dsh's whole home together with it`);
   mkdirSync(state,{recursive:true,mode:0o700});chmodSync(state,0o700);
-  const stamp=clock().toISOString().replace(/[:.]/g,'-');
+  const stamp=clock().toISOString().replace(/[:.]/g,'-'),tag=randomBytes(6).toString('hex');
+  const staged=[[join(from,DATABASE),join(state,`.restore-${tag}-${DATABASE}`),join(state,DATABASE)]];
+  if(manifest.daemon_tokens_sha256) staged.push([join(from,DAEMON_TOKENS),join(state,`.restore-${tag}-${DAEMON_TOKENS}`),join(state,DAEMON_TOKENS)]);
+  const movedAside=[],installed=[];
   let previous;
-  const existing=[
-    ...['','-wal','-shm','-journal'].map(suffix=>join(state,`${DATABASE}${suffix}`)),
-    join(state,DAEMON_TOKENS),
-  ].filter(path=>existsSync(path));
-  if(existing.length>0) {
-    previous=join(state,`previous-${stamp}`);
-    mkdirSync(previous,{mode:0o700});
-    for(const path of existing) renameSync(path,join(previous,path.slice(state.length+1)));
-  }
-  const target=join(state,DATABASE);
-  copyFileSync(join(resolve(from),DATABASE),target);
-  chmodSync(target,0o600);
-  if(manifest.daemon_tokens_sha256) {
-    const tokenDst=join(state,DAEMON_TOKENS);
-    copyFileSync(join(resolve(from),DAEMON_TOKENS),tokenDst);
-    chmodSync(tokenDst,0o600);
+  try {
+    for(const [src,tmp] of staged) {copyFile(src,tmp);chmodSync(tmp,0o600);}
+    const existing=[...['','-wal','-shm','-journal'].map(s=>join(state,`${DATABASE}${s}`)),join(state,DAEMON_TOKENS)].filter(existsSync);
+    if(existing.length>0) {
+      previous=makePreviousDir(state,stamp);
+      for(const live of existing) {const dst=join(previous,live.slice(state.length+1));rename(live,dst);movedAside.push([dst,live]);}
+    }
+    for(const [,tmp,dst] of staged) {rename(tmp,dst);installed.push(dst);}
+  } catch(err) {
+    for(const dst of installed) {try {rmSync(dst,{force:true});} catch(e) {void e;}}
+    for(const [bak,live] of movedAside.reverse()) {try {renameSync(bak,live);} catch(e) {void e;}}
+    if(previous) {try {rmdirSync(previous);} catch(e) {void e;}}
+    for(const [,tmp] of staged) {try {rmSync(tmp,{force:true});} catch(e) {void e;}}
+    throw err;
   }
   const anchors=[];
   for(const anchor of workspaces) {
     if(!existsSync(anchor)) {mkdirSync(anchor,{recursive:true,mode:0o700});chmodSync(anchor,0o700);anchors.push(anchor);}
   }
-  return {restored_from:resolve(from),schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length,...(incompatible_profiles.length>0?{incompatible_profiles}:{})};
+  return {restored_from:from,schema_version:manifest.schema_version,created_at:manifest.created_at,rows:manifest.rows,previous_state:previous ?? null,anchors_recreated:anchors.length,...(incompatible_profiles.length>0?{incompatible_profiles}:{})};
 }
