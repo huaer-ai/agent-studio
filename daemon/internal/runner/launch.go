@@ -68,48 +68,75 @@ func hasConfiguredProxy(out, explicitEnv map[string]string) bool {
 	return false
 }
 
+func mergeLoopbackNoProxyValue(cur string) (string, bool) {
+	var hasStar, hasLoopbackIP, hasLocalhost bool
+	for _, part := range strings.Split(cur, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "*":
+			hasStar = true
+		case "127.0.0.1":
+			hasLoopbackIP = true
+		case "localhost":
+			hasLocalhost = true
+		}
+	}
+	if hasStar {
+		return cur, false
+	}
+	var missing []string
+	if !hasLoopbackIP {
+		missing = append(missing, "127.0.0.1")
+	}
+	if !hasLocalhost {
+		missing = append(missing, "localhost")
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(cur), ",")
+	if len(missing) == 0 {
+		return trimmed, false
+	}
+	if trimmed == "" {
+		return strings.Join(missing, ","), true
+	}
+	return trimmed + "," + strings.Join(missing, ","), true
+}
+
 func appendLoopbackNoProxy(out map[string]string, explicitEnv map[string]string) {
 	if !hasConfiguredProxy(out, explicitEnv) {
 		return
 	}
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		if _, set := explicitEnv[key]; set {
-			continue
+	_, upperExplicit := explicitEnv["NO_PROXY"]
+	_, lowerExplicit := explicitEnv["no_proxy"]
+	if upperExplicit || lowerExplicit {
+		return
+	}
+	readVal := func(k string) string {
+		if v, ok := out[k]; ok {
+			return v
 		}
-		cur, ok := out[key]
-		if !ok {
-			cur = os.Getenv(key)
+		return os.Getenv(k)
+	}
+	upper, lower := strings.TrimSpace(readVal("NO_PROXY")), strings.TrimSpace(readVal("no_proxy"))
+	if upper != "" && lower != "" {
+		if v, changed := mergeLoopbackNoProxyValue(upper); changed {
+			out["NO_PROXY"] = v
 		}
-		var hasStar, hasLoopbackIP, hasLocalhost bool
-		for _, part := range strings.Split(cur, ",") {
-			switch strings.ToLower(strings.TrimSpace(part)) {
-			case "*":
-				hasStar = true
-			case "127.0.0.1":
-				hasLoopbackIP = true
-			case "localhost":
-				hasLocalhost = true
-			}
+		if v, changed := mergeLoopbackNoProxyValue(lower); changed {
+			out["no_proxy"] = v
 		}
-		if hasStar {
-			continue
-		}
-		var missing []string
-		if !hasLoopbackIP {
-			missing = append(missing, "127.0.0.1")
-		}
-		if !hasLocalhost {
-			missing = append(missing, "localhost")
-		}
-		if len(missing) == 0 {
-			continue
-		}
-		trimmed := strings.TrimRight(strings.TrimSpace(cur), ",")
-		if trimmed == "" {
-			out[key] = strings.Join(missing, ",")
-		} else {
-			out[key] = trimmed + "," + strings.Join(missing, ",")
-		}
+		return
+	}
+	single := upper
+	if single == "" {
+		single = lower
+	}
+	if single == "" {
+		out["NO_PROXY"] = "127.0.0.1,localhost"
+		out["no_proxy"] = "127.0.0.1,localhost"
+		return
+	}
+	if v, changed := mergeLoopbackNoProxyValue(single); changed {
+		out["NO_PROXY"] = v
+		out["no_proxy"] = v
 	}
 }
 

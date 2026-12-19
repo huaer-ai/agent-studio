@@ -25,7 +25,7 @@ export class WorkspaceProvider {
     Object.assign(this, { store, hosts, router, registry, anchorsRoot, dshHome, privateRoots, retry, watch, profiles, daemons, inUse, getCoordinator, onSuspend, timers });
     this.state = new Map(); this.connecting = new Map(); this.attempts = new Map(); this.pending = new Set();
     this.creatingIds = new Set(); this.reconcilingIds = new Set(); this.removingIds = new Set();
-    this.reconcileChain = Promise.resolve(); this.disposed = false;
+    this.reconcileChain = Promise.resolve(); this.reconcilePending = new Set(); this.disposed = false;
     this.unsubscribe = hosts.onEvent(event => this.onHostEvent(event));
   }
 
@@ -154,6 +154,7 @@ export class WorkspaceProvider {
   }
 
   async openAndBind(workspace_id, { startStopped = false, allowReplacedIdentity = false } = {}) {
+    requireThat(!this.disposed, 'workspace-unavailable', 'workspace provider disposed');
     requireThat(!this.removingIds.has(workspace_id), 'workspace-removing', 'workspace removal is in progress');
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(workspace_id);
     requireThat(row && row.state !== EnvironmentState.removed && row.error_code !== REMOVE_PENDING_CODE, 'workspace-not-found');
@@ -189,10 +190,11 @@ export class WorkspaceProvider {
       }
       this.setConnection(workspace_id, ChannelState.connected);
       this.attempts.delete(workspace_id);
-      environment.lost.then(error => this.onLost(workspace_id, environment, error));
+      environment.lost.then(error => this.onLost(workspace_id, environment, error)).catch(err => { void err; });
       return environment;
     } catch (error) {
-      if (environment) { try { await environment.close(); } catch (closeError) { this.store.audit(row.principal_id, 'workspace.close_cleanup', workspace_id, 'error', { message: closeError?.message ?? String(closeError) }); } }
+      if (environment) { try { await environment.close(); } catch (closeError) { if (!this.disposed) this.store.audit(row.principal_id, 'workspace.close_cleanup', workspace_id, 'error', { message: closeError?.message ?? String(closeError) }); } }
+      if (this.disposed) throw error;
       const replaced = this.hosts.environments?.has(`ws:${workspace_id}`) && this.hosts.environments.get(`ws:${workspace_id}`) !== environment;
       const cur = this.store.db.prepare('SELECT state,error_code FROM workspaces WHERE workspace_id=?').get(workspace_id);
       if (!replaced) {
@@ -207,8 +209,9 @@ export class WorkspaceProvider {
   }
 
   onLost(workspace_id, environment, error) {
+    if (this.disposed || this.removingIds.has(workspace_id)) return;
     const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(workspace_id);
-    if (!row || row.state === EnvironmentState.removed || row.error_code === REMOVE_PENDING_CODE || this.removingIds.has(workspace_id) || this.disposed) return;
+    if (!row || row.state === EnvironmentState.removed || row.error_code === REMOVE_PENDING_CODE) return;
     const current = this.hosts.environments.get(`ws:${workspace_id}`);
     if (current !== undefined && current !== environment) return;
     const code = error.code ?? 'channel-disconnected';
@@ -244,9 +247,10 @@ export class WorkspaceProvider {
     requireThat(row.state === EnvironmentState.ready, 'workspace-not-ready');
     const inflight = this.connecting.get(workspace_id)?.promise;
     if (inflight) await Promise.allSettled([inflight]);
-    await this.close(workspace_id, { preserveProcesses: true });
-    await this.connect(workspace_id, { startStopped: true, allowReplacedIdentity: true });
-    this.store.audit(principal, 'workspace.reconnect', workspace_id, ChannelState.connected, {});
+    const live = () => requireThat(!this.disposed, 'workspace-unavailable', 'workspace provider disposed');
+    live(); await this.close(workspace_id, { preserveProcesses: true });
+    live(); await this.connect(workspace_id, { startStopped: true, allowReplacedIdentity: true });
+    live(); this.store.audit(principal, 'workspace.reconnect', workspace_id, ChannelState.connected, {});
     return this.get(principal, workspace_id);
   }
 
@@ -319,18 +323,20 @@ export class WorkspaceProvider {
         }
       }
       for (const row of removePending) {
-        if (this.removingIds.has(row.workspace_id)) continue;
+        if (this.disposed) break; if (this.removingIds.has(row.workspace_id)) continue;
         this.#suspend(row.workspace_id, row.anchor_path, REMOVE_PENDING_CODE);
         if (row.kind === EnvironmentKind.host && !this.reconcilingIds.has(row.workspace_id)) {
           this.reconcilingIds.add(row.workspace_id);
           try { reconciled += await this.#drainRemovePending(row); } catch (err) { this.store.audit(row.principal_id, 'workspace.reconcile', row.workspace_id, 'error', { message: err?.message ?? String(err) }); } finally { this.reconcilingIds.delete(row.workspace_id); }
         }
       }
-      if (pendingSandboxes.length > 0 && this.daemons) {
+      if (!this.disposed && pendingSandboxes.length > 0 && this.daemons) {
         for (const [host_id, list] of groupRowsByHost(pendingSandboxes)) {
+          if (this.disposed) break;
           const byEnv = await listHostSandboxes({ daemons: this.daemons, store: this.store, host_id, principal_id: list[0].principal_id, allowStart: list.some(r => r.error_code !== REMOVE_PENDING_CODE) });
-          if (!byEnv) continue;
+          if (this.disposed || !byEnv) continue;
           for (const staleRow of list) {
+            if (this.disposed) break;
             if (this.reconcilingIds.has(staleRow.workspace_id) || this.removingIds.has(staleRow.workspace_id) || this.creatingIds.has(staleRow.workspace_id)) continue;
             const row = this.store.db.prepare('SELECT * FROM workspaces WHERE workspace_id=?').get(staleRow.workspace_id);
             if (!isPendingSandboxRow(row)) continue;
@@ -339,6 +345,7 @@ export class WorkspaceProvider {
           }
         }
       }
+      if (this.disposed) return { workspaces: 0, tombstones: tombstones.length, reconciled, settled: Promise.resolve([]) };
       const { bad, ready: rows } = selectPostReconcileRows(this.store.db, filterHostId);
       for (const item of bad) { const bc = item.error_code || 'workspace-unavailable'; this.router.suspendWorkspace(item.anchor_path, bc); this.#notifySuspend(item.anchor_path, bc); }
       const settled = [], hostMeta = new Map();
@@ -354,7 +361,8 @@ export class WorkspaceProvider {
         if (cur?.state === ChannelState.suspended && (cur.code === 'container-destroyed-externally' || cur.code === HOST_IDENTITY_CHANGED)) continue;
         if (this.connecting.has(id)) { settled.push(this.connecting.get(id).promise); continue; }
         this.#suspend(id, row.anchor_path, 'environment-connecting');
-        settled.push(this.hosts.environments?.has(openKey) ? this.close(id, { preserveProcesses: true }).then(() => this.connect(id)).catch(() => this.schedule(id)) : this.connect(id).catch(() => this.schedule(id)));
+        const task = (this.hosts.environments?.has(openKey) ? this.close(id, { preserveProcesses: true }).then(() => (this.disposed ? undefined : this.connect(id))) : this.connect(id)).catch(err => { void err; this.schedule(id); });
+        this.reconcilePending.add(task); task.finally(() => this.reconcilePending.delete(task)); settled.push(task);
       }
       return { workspaces: rows.length, tombstones: tombstones.length, reconciled, settled: Promise.allSettled(settled) };
     } finally { release(); }
@@ -456,7 +464,7 @@ export class WorkspaceProvider {
   async dispose() {
     this.disposed = true; this.unsubscribe();
     for (const timer of this.pending) this.timers.clear(timer); this.pending.clear();
-    await Promise.allSettled([this.reconcileChain, ...[...this.connecting.values()].map(e => e?.promise ?? e)]);
-    if (this.connecting.size > 0) await Promise.allSettled([...this.connecting.values()].map(e => e?.promise ?? e));
+    await Promise.allSettled([this.reconcileChain, ...this.reconcilePending, ...[...this.connecting.values()].map(e => e?.promise ?? e)]);
+    if (this.connecting.size > 0 || this.reconcilePending.size > 0) await Promise.allSettled([...this.reconcilePending, ...[...this.connecting.values()].map(e => e?.promise ?? e)]);
   }
 }

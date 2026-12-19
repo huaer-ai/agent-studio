@@ -94,7 +94,7 @@ func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMe
 		return
 	}
 	r.mu.Lock()
-	if r.handshakePending || r.exitedEmitted || len(r.pendingApprovalQueue) >= maxPendingApprovals {
+	if r.handshakePending || r.exitedEmitted || (r.status != "" && r.status.IsTerminal()) || len(r.pendingApprovalQueue) >= maxPendingApprovals {
 		r.mu.Unlock()
 		return
 	}
@@ -107,7 +107,7 @@ func (r *ManagedProcess) emitApprovalRequestWithMeta(aid string, meta approvalMe
 	bounded := ensureBoundedApprovalPayload(aid, sanitizedMeta.method, payload)
 
 	r.mu.Lock()
-	if r.handshakePending || r.exitedEmitted || len(r.pendingApprovalQueue) >= maxPendingApprovals {
+	if r.handshakePending || r.exitedEmitted || (r.status != "" && r.status.IsTerminal()) || len(r.pendingApprovalQueue) >= maxPendingApprovals {
 		r.mu.Unlock()
 		return
 	}
