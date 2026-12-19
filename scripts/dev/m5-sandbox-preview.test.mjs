@@ -10,10 +10,10 @@ import { join } from 'node:path';
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, now } from '../../packages/dsh-agent-studio/store.mjs';
 import { DaemonDeployer } from '../../packages/dsh-agent-studio/hosts/daemon-deployer.mjs';
 import { DaemonHub, DAEMON_WS_PATH } from '../../packages/dsh-agent-studio/hosts/daemon-hub.mjs';
-import { PreviewMuxSession } from '../../packages/dsh-agent-studio/preview/preview-mux.mjs';
-import { PreviewWsHub, PREVIEW_WS_PATH } from '../../packages/dsh-agent-studio/preview/preview-ws-hub.mjs';
-import { PreviewIsolationMode, PreviewService, PreviewState, validatePreviewPort } from '../../packages/dsh-agent-studio/preview/preview-service.mjs';
-import { MODE_5A_COOKIE_NAME, MODE_5B_CSP, createPreviewProxy } from '../../packages/dsh-agent-studio/preview/preview-proxy.mjs';
+import { PreviewMuxSession } from '../../packages/agent-studio-extensions/preview/preview-mux.mjs';
+import { PreviewWsHub, PREVIEW_WS_PATH } from '../../packages/agent-studio-extensions/preview/preview-ws-hub.mjs';
+import { PreviewIsolationMode, PreviewService, PreviewState, validatePreviewPort } from '../../packages/agent-studio-extensions/preview/preview-service.mjs';
+import { MODE_5A_COOKIE_NAME, MODE_5B_CSP, createPreviewProxy } from '../../packages/agent-studio-extensions/preview/preview-proxy.mjs';
 
 function findDaemonBinary() {
   const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';

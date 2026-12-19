@@ -8,7 +8,7 @@ import {
   ChannelState, EnvironmentKind, EnvironmentState, ForgeProvider, HostState, PrBindingState, Store,
 } from '../../packages/dsh-agent-studio/store.mjs';
 import { ProfileService } from '../../packages/dsh-agent-studio/profiles/profile-service.mjs';
-import { PrReactionService } from '../../packages/dsh-agent-studio/forge/pr-reactions.mjs';
+import { PrReactionService } from '../../packages/agent-studio-extensions/forge/pr-reactions.mjs';
 import { dispatchPrRpc } from '../../packages/dsh-agent-studio/cli/pr-rpc.mjs';
 import { SessionRouter } from '../../packages/dsh-agent-studio/router/session-router.mjs';
 import { WorkspaceProvider } from '../../packages/dsh-agent-studio/providers/workspace-provider.mjs';

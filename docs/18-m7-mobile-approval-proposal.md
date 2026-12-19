@@ -54,7 +54,7 @@ flowchart LR
 WebPush 消息必须经过浏览器厂商推送网关（Apple APNs / Google FCM / Mozilla Autopush），IM 通知卡片会落入第三方 IM 服务器与聊天记录。因此 M7 强制最小化推送载荷：
 
 1. **WebPush 加密载荷白名单**：仅允许包含 `{ type, event_id, run_id, approval_id, workspace_name, host_name, tool_name, expires_at, path }`（总计 `< 1 KiB`）；**严禁包含**原始命令参数、代码 diff、文件内容、环境变量或任何凭据片段；
-2. **IM 通知卡片脱敏**：复用 [git-parse.mjs](../packages/dsh-agent-studio/git/git-parse.mjs) `redact()` 与 [forge-sanitize.mjs](../packages/dsh-agent-studio/forge/forge-sanitize.mjs) 清洗；默认仅展示工作区名、主机名、工具名（如 `bash` / `write`）与短摘要（`<= 240` 字符，经密文擦除）；
+2. **IM 通知卡片脱敏**：复用 [git-parse.mjs](../packages/dsh-agent-studio/git/git-parse.mjs) `redact()` 与 [forge-sanitize.mjs](../packages/agent-studio-extensions/forge/forge-sanitize.mjs) 清洗；默认仅展示工作区名、主机名、工具名（如 `bash` / `write`）与短摘要（`<= 240` 字符，经密文擦除）；
 3. **订阅端点防 SSRF**：`push.subscribe` 校验客户端提交的 WebPush `endpoint` 必须是 `https://`、不含用户信息/非法端口，且经 DNS 解析拒绝全部回环/私网/链路本地/云元数据 IP（复用中央 SSRF 校验逻辑，防止恶意客户端把 WebPush 发信器变成内网探测跳板）。
 
 ### 2.2 纯 Node 零依赖 WebPush + 移动端审批 PWA（`M7.1`）

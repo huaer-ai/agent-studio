@@ -1,0 +1,693 @@
+# 子系统内核：extensions（Phase B/C 扩展：M4 PR 反应 / M5 零打洞预览 / M6 Autopilot+:ro Verifier / M7 移动审批）
+metamodel: 2
+
+kernel:
+  name: extensions
+  purpose: 自动化与交付扩展：M4 PR 自动反应、M5 零打洞预览、M6 Autopilot+:ro Verifier、M7 纯 Node WebPush PWA 与 IM 审批。
+  non_goals:
+    - 禁自动合并 PR、禁未验签 Webhook 与匿名群聊审批
+    - 禁 docker -p、禁降级 :ro 或 auto_allow；零原生 App 与三方 WebPush 依赖
+  status: confirmed
+  date: "2026-12-19"
+  acceptance: acceptance/
+
+scenario:
+  S1:
+    title: M4 · PR 自动反应
+    def: 绑定 GitHub/GitLab PR 并有预算修复
+    actor: owner
+    steps: [bindPullRequest, reactToPullRequest, controlPullRequestBinding]
+    outcome: 累计预算、清洗输入、禁自动合并
+    examples: [E20, E21, E22, E23]
+    source: human
+  S2:
+    title: M5 · 端口预览代理
+    def: Mode 5A/5B 隔离预览经 preview-ws 转发
+    actor: owner
+    steps: [openPreview, closePreview]
+    outcome: 禁 18080、剥 Cookie、挂起瞬时 410
+    examples: [E24, E25]
+    source: human
+  S3:
+    title: M6 · Autopilot + Verifier
+    def: Cron/Webhook 驱动有预算任务与 :ro 审查
+    actor: automation
+    steps: [manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier]
+    outcome: 超时 fail-closed，Verifier 物理只读
+    examples: [E26, E27, E28, E29]
+    source: human
+  S4:
+    title: M7 · 移动 PWA 与 IM 审批
+    def: 纯 Node WebPush 与飞书/Slack/TG/钉钉审批
+    actor: owner
+    steps: [manageNotificationChannel, handleMobileApprovalCallback]
+    outcome: 防 SSRF、单次 Nonce、高危回 PWA
+    examples: [E30, E31]
+    source: human
+
+value:
+  ForgeProvider:
+    def: 托管平台
+    base: enum
+    values: [github, gitlab]
+    anchor: schema.mjs::ForgeProvider
+    source: human
+  PreviewIsolationMode:
+    def: 预览模式（5A/5B）
+    base: enum
+    values: [isolated_domain, csp_sandbox]
+    anchor: preview/preview-service.mjs::PreviewIsolationMode
+    source: human
+  AutopilotTriggerKind:
+    def: 触发源
+    base: enum
+    values: [cron, webhook, manual]
+    anchor: automation/constants.mjs::AutopilotTriggerKind
+    source: human
+  AutopilotTemplateKind:
+    def: 执行模板
+    base: enum
+    values: [single_sandbox, coder_verifier, verifier_only]
+    anchor: automation/constants.mjs::AutopilotTemplateKind
+    source: human
+  NotificationChannelKind:
+    def: IM 平台
+    base: enum
+    values: [feishu, slack, telegram, dingtalk, webhook_notify]
+    anchor: notify/constants.mjs::NotificationChannelKind
+    source: human
+  ApprovalCallbackMode:
+    def: 回调模式（7A/7B）
+    base: enum
+    values: [pwa_link_only, interactive_callback]
+    anchor: notify/constants.mjs::ApprovalCallbackMode
+    source: human
+
+object:
+  PrBinding:
+    term: PR 绑定
+    def: PR 自动反应与累计预算
+    module: ext_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      environment_id: { type: string, immutable: true }
+      provider: ForgeProvider
+      state: PrBindingState
+      auto_rounds_used: { type: int }
+    persisted: true
+    lifecycle: { retain: 级联关闭, delete: soft }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: schema.mjs::EXTENSION_TABLES
+    source: human
+  PreviewSession:
+    term: 预览租约
+    def: 128-bit 内存态端口预览租约
+    module: preview
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      environment_id: { type: string, immutable: true }
+      target_port: { type: int, immutable: true }
+      mode: PreviewIsolationMode
+      state: PreviewState
+    persisted: false
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: preview/preview-service.mjs::PreviewService
+    source: human
+  AutopilotRule:
+    term: 自动化规则
+    def: Cron/Webhook 规则与熔断预算
+    module: ext_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      trigger_kind: AutopilotTriggerKind
+      template_kind: AutopilotTemplateKind
+      approval_on_timeout: { type: string }
+      daily_run_cap: { type: int }
+      state: AutopilotRuleState
+    persisted: true
+    lifecycle: { retain: 软删前保留, delete: soft }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: schema.mjs::autopilot_rules
+    source: human
+  AutopilotRun:
+    term: 自动化运行
+    def: (rule_id,trigger_key) 幂等运行记录
+    module: ext_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      rule_id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      trigger_key: { type: string, immutable: true }
+      state: AutopilotRunState
+      verdict: { type: string? }
+    persisted: true
+    lifecycle: { retain: 有界去重保留, delete: hard }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: schema.mjs::autopilot_runs
+    source: human
+  PushSubscription:
+    term: WebPush 订阅
+    def: 防 SSRF 公网 HTTPS 推送订阅
+    module: ext_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      endpoint: { type: string }
+      state: PushSubscriptionState
+    persisted: true
+    lifecycle: { retain: 404/410 自动吊销, delete: soft }
+    owner: principal_id
+    readers: [owner]
+    anchor: schema.mjs::push_subscriptions
+    source: human
+  NotificationChannel:
+    term: IM 通道
+    def: 飞书/Slack/TG/钉钉通道（7A/7B）
+    module: ext_schema
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      kind: NotificationChannelKind
+      callback_mode: ApprovalCallbackMode
+      state: NotificationChannelState
+    persisted: true
+    lifecycle: { retain: 软删前保留, delete: soft }
+    owner: principal_id
+    readers: [owner]
+    anchor: schema.mjs::notification_channels
+    source: human
+
+link:
+  rule_autopilot_runs:
+    from: AutopilotRun
+    to: AutopilotRule
+    card: "n:1"
+    via: rule_id
+    def: 规则幂等产生运行记录
+    source: human
+
+module:
+  ext_schema:
+    def: Schema 17–18 迁移与状态枚举
+    kind: kernel
+    paths: [schema.mjs]
+    depends_on: []
+    source: human
+  forge:
+    def: M4 PR 反应与输入清洗
+    kind: branch
+    paths: [forge/]
+    depends_on: [ext_schema]
+    source: human
+  preview:
+    def: M5 零打洞预览代理与 preview-ws
+    kind: branch
+    paths: [preview/]
+    depends_on: [ext_schema]
+    source: human
+  autopilot:
+    def: M6 调度预算熔断与 :ro Verifier
+    kind: branch
+    paths: [automation/]
+    depends_on: [ext_schema, forge]
+    source: human
+  notify:
+    def: M7 纯 Node WebPush/PWA 与 IM 适配
+    kind: branch
+    paths: [notify/]
+    depends_on: [ext_schema, forge]
+    source: human
+  ext_entry:
+    def: 对外装配导出（index.mjs）
+    kind: branch
+    paths: [index.mjs]
+    depends_on: [ext_schema, forge, preview, autopilot, notify]
+    source: human
+
+machine:
+  PrBindingState:
+    object: PrBinding
+    field: state
+    states: { watching: 监听中, reacting: 修复中, awaiting_human: 待人工, ready_to_merge: 待合并, paused: 暂停, closed: 关闭 }
+    initial: watching
+    terminal: [closed]
+    transitions:
+      - { from: watching, to: reacting, by: reactToPullRequest }
+      - { from: watching, to: awaiting_human, by: reactToPullRequest }
+      - { from: watching, to: ready_to_merge, by: reactToPullRequest }
+      - { from: reacting, to: watching, by: reactToPullRequest }
+      - { from: reacting, to: awaiting_human, by: reactToPullRequest }
+      - { from: watching, to: paused, by: controlPullRequestBinding }
+      - { from: paused, to: watching, by: controlPullRequestBinding }
+      - { from: awaiting_human, to: watching, by: controlPullRequestBinding }
+      - { from: awaiting_human, to: reacting, by: controlPullRequestBinding }
+      - { from: watching, to: closed, by: controlPullRequestBinding }
+      - { from: paused, to: closed, by: controlPullRequestBinding }
+      - { from: awaiting_human, to: closed, by: controlPullRequestBinding }
+      - { from: ready_to_merge, to: closed, by: controlPullRequestBinding }
+    writes_in: [forge/pr-reactions.mjs]
+    scope: [forge/]
+    anchor: schema.mjs::PrBindingState
+    source: human
+  PreviewState:
+    object: PreviewSession
+    field: state
+    states: { active: 有效, closed: 已吊销 }
+    initial: active
+    terminal: [closed]
+    transitions:
+      - { from: active, to: closed, by: closePreview }
+    writes_in: [preview/preview-service.mjs]
+    scope: [preview/]
+    anchor: preview/preview-service.mjs::PreviewState
+    source: human
+  AutopilotRuleState:
+    object: AutopilotRule
+    field: state
+    states: { enabled: 启用, paused: 暂停, removed: 已删 }
+    initial: enabled
+    terminal: [removed]
+    transitions:
+      - { from: enabled, to: paused, by: manageAutopilotRule }
+      - { from: paused, to: enabled, by: manageAutopilotRule }
+      - { from: enabled, to: removed, by: manageAutopilotRule }
+      - { from: paused, to: removed, by: manageAutopilotRule }
+    writes_in: [automation/autopilot-service.mjs]
+    scope: [automation/]
+    anchor: schema.mjs::AutopilotRuleState
+    source: human
+  AutopilotRunState:
+    object: AutopilotRun
+    field: state
+    states: { queued: 排队, coding: 编码, verifying: 验证, awaiting_human: 待放行, completed: 完成, failed: 失败, cancelled: 取消 }
+    initial: queued
+    terminal: [completed, failed, cancelled]
+    transitions:
+      - { from: queued, to: coding, by: triggerAutopilot }
+      - { from: queued, to: verifying, by: triggerAutopilot }
+      - { from: queued, to: awaiting_human, by: triggerAutopilot }
+      - { from: awaiting_human, to: queued, by: triggerAutopilot }
+      - { from: coding, to: verifying, by: triggerAutopilot }
+      - { from: coding, to: completed, by: triggerAutopilot }
+      - { from: coding, to: failed, by: triggerAutopilot }
+      - { from: verifying, to: completed, by: triggerAutopilot }
+      - { from: verifying, to: coding, by: triggerAutopilot }
+      - { from: verifying, to: awaiting_human, by: triggerAutopilot }
+      - { from: verifying, to: failed, by: triggerAutopilot }
+      - { from: queued, to: cancelled, by: triggerAutopilot }
+      - { from: awaiting_human, to: cancelled, by: triggerAutopilot }
+      - { from: coding, to: cancelled, by: triggerAutopilot }
+      - { from: verifying, to: cancelled, by: triggerAutopilot }
+    writes_in: [automation/autopilot-service.mjs, automation/autopilot-executor.mjs]
+    scope: [automation/]
+    anchor: schema.mjs::AutopilotRunState
+    source: human
+  PushSubscriptionState:
+    object: PushSubscription
+    field: state
+    states: { active: 有效, revoked: 已吊销 }
+    initial: active
+    terminal: [revoked]
+    transitions:
+      - { from: active, to: revoked, by: manageNotificationChannel }
+    writes_in: [notify/notify-service.mjs]
+    scope: [notify/]
+    anchor: schema.mjs::PushSubscriptionState
+    source: human
+  NotificationChannelState:
+    object: NotificationChannel
+    field: state
+    states: { enabled: 启用, paused: 暂停, removed: 已删 }
+    initial: enabled
+    terminal: [removed]
+    transitions:
+      - { from: enabled, to: paused, by: manageNotificationChannel }
+      - { from: paused, to: enabled, by: manageNotificationChannel }
+      - { from: enabled, to: removed, by: manageNotificationChannel }
+      - { from: paused, to: removed, by: manageNotificationChannel }
+    writes_in: [notify/notify-service.mjs]
+    scope: [notify/]
+    anchor: schema.mjs::NotificationChannelState
+    source: human
+
+action:
+  bindPullRequest:
+    term: 绑定 PR
+    def: 校验分支绑定 GitHub/GitLab PR
+    module: forge
+    on: [PrBinding]
+    creates: [PrBinding]
+    calls: [code_forge]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: forge/pr-reactions.mjs::bind
+    source: human
+  reactToPullRequest:
+    term: PR 自动反应
+    def: ETag 轮询、清洗、路径守卫与预算修复
+    kind: orchestrate
+    module: forge
+    on: [PrBinding]
+    writes: [PrBinding.auto_rounds_used]
+    calls: [code_forge, daemon_rpc]
+    actors: [owner, orchestrator]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: forge/pr-reactions.mjs::pollAndReact
+    source: human
+  controlPullRequestBinding:
+    term: 控制 PR 绑定
+    def: 启停、重置预算、触发或解绑
+    module: forge
+    on: [PrBinding]
+    writes: [PrBinding.auto_rounds_used]
+    calls: [code_forge]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: forge/pr-reactions.mjs::control
+    source: human
+  openPreview:
+    term: 开启预览
+    def: 校验端口与配额创建 Mode 5A/5B 租约
+    module: preview
+    on: [PreviewSession]
+    creates: [PreviewSession]
+    calls: [preview_ws]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: preview/preview-service.mjs::open
+    source: human
+  closePreview:
+    term: 吊销预览
+    def: 关闭或随环境挂起瞬时终止流返 410
+    module: preview
+    on: [PreviewSession]
+    calls: [preview_ws]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: preview/preview-service.mjs::close
+    source: human
+  manageAutopilotRule:
+    term: 管理规则
+    def: 校验 >=5m Cron/验签与禁 auto_allow
+    module: autopilot
+    on: [AutopilotRule]
+    creates: [AutopilotRule]
+    writes: [AutopilotRule.daily_run_cap, AutopilotRule.approval_on_timeout]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: automation/autopilot-service.mjs::createRule
+    source: human
+  triggerAutopilot:
+    term: 触发运行
+    def: 验签/Cron/预算熔断并编排 Coder->Verifier
+    kind: orchestrate
+    module: autopilot
+    on: [AutopilotRule, AutopilotRun]
+    params: { trigger_key: string }
+    creates: [AutopilotRun]
+    writes: [AutopilotRun.verdict]
+    invokes: [runReadOnlyVerifier]
+    calls: [daemon_rpc]
+    actors: [owner, orchestrator, automation]
+    atomic: true
+    idempotent_by: trigger_key
+    concurrency: none
+    anchor: automation/autopilot-service.mjs::handleWebhook
+    source: human
+  runReadOnlyVerifier:
+    term: 运行 Verifier
+    def: 拉起 /workspace:ro 临时沙箱审查并清理
+    kind: orchestrate
+    module: autopilot
+    on: [AutopilotRun]
+    calls: [daemon_rpc]
+    actors: [owner, orchestrator, automation]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: automation/verifier-runner.mjs::runReadOnlyVerifier
+    source: human
+  manageNotificationChannel:
+    term: 管理推送/IM
+    def: 防 SSRF 订阅 WebPush 及维护 IM 通道
+    module: notify
+    on: [PushSubscription, NotificationChannel]
+    creates: [PushSubscription, NotificationChannel]
+    calls: [push_and_im]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: notify/notify-service.mjs::createChannel
+    source: human
+  handleMobileApprovalCallback:
+    term: 受理移动审批
+    def: 验签、白名单与单次 Nonce 核销并委派审批
+    kind: orchestrate
+    module: notify
+    on: [NotificationChannel]
+    params: { action_nonce: string }
+    calls: [push_and_im]
+    actors: [owner, orchestrator, automation]
+    atomic: true
+    idempotent_by: action_nonce
+    concurrency: none
+    anchor: notify/notify-service.mjs::handleImCallback
+    source: human
+
+rule:
+  I12:
+    def: PR 去 ANSI/BiDi/密文，禁推受保护路径
+    kind: invariant
+    on: [PrBinding.provider]
+    enforced_by: [forge/forge-sanitize.mjs]
+    why: 防注入
+    source: human
+  I13:
+    def: 跨 head_sha 累计预算，未信评审挂起，禁合并
+    kind: invariant
+    on: [PrBinding.auto_rounds_used]
+    enforced_by: [forge/pr-reactions.mjs]
+    why: 防失控
+    source: human
+  I14:
+    def: 禁 18080，5A 剥 Cookie/5B 强 CSP，挂起 410
+    kind: invariant
+    on: [PreviewSession.target_port, PreviewSession.mode]
+    enforced_by: [preview/preview-proxy.mjs]
+    why: 防反弹
+    source: human
+  I15:
+    def: 缺 :ro 立拒，禁 auto_allow，缺结论 needs_human
+    kind: invariant
+    on: [AutopilotRule.approval_on_timeout, AutopilotRun.verdict]
+    enforced_by: [automation/verifier-runner.mjs]
+    why: 保只读
+    source: human
+  I16:
+    def: 先验签后解析，trigger_key 去重，Cron>=5m，3 错熔断
+    kind: invariant
+    on: [AutopilotRule.daily_run_cap, AutopilotRun.trigger_key]
+    enforced_by: [automation/webhook-guard.mjs]
+    why: 防滥用
+    source: human
+  I17:
+    def: 防 SSRF、零密文推送，7B 验签/单次 Nonce，高危回 PWA
+    kind: invariant
+    on: [PushSubscription.endpoint, NotificationChannel.callback_mode]
+    enforced_by: [notify/notify-service.mjs]
+    why: 防泄密重放
+    source: human
+
+role:
+  owner:
+    term: 所有者
+    def: 人类所有者
+    kind: human
+    anchor: index.mjs::PrReactionService
+    source: human
+  orchestrator:
+    term: 总控
+    def: 总控代理
+    kind: system
+    anchor: index.mjs::AutopilotService
+    source: human
+  automation:
+    term: 触发器
+    def: Cron/Webhook/7B 回调
+    kind: system
+    anchor: automation/autopilot-service.mjs::AutopilotService
+    source: human
+
+failure:
+  F11:
+    def: 限流/受保护路径/超预算
+    during: [bindPullRequest, reactToPullRequest, controlPullRequestBinding]
+    cause: rejected
+    rule: I13
+    dependency: code_forge
+    response: fail
+    leaves: PrBindingState.awaiting_human
+    user_sees: pr-budget-exhausted
+    source: human
+  F12:
+    def: 禁 18080/缺桥/挂起
+    during: [openPreview, closePreview]
+    cause: unavailable
+    dependency: preview_ws
+    response: fail
+    leaves: PreviewState.closed
+    user_sees: preview-port-forbidden / 410
+    source: human
+  F13:
+    def: 验签/超额/缺 :ro/熔断
+    during: [reactToPullRequest, triggerAutopilot, runReadOnlyVerifier]
+    cause: rejected
+    rule: I16
+    dependency: daemon_rpc
+    response: fail
+    leaves: AutopilotRunState.awaiting_human
+    user_sees: 401 / 429 / read-only-unsupported
+    source: human
+  F14:
+    def: SSRF/410/越权/重放
+    during: [manageNotificationChannel, handleMobileApprovalCallback]
+    cause: unavailable
+    dependency: push_and_im
+    response: fail
+    leaves: PushSubscriptionState.revoked
+    user_sees: 401 / 403 / 410
+    source: human
+
+contract:
+  extensions_api:
+    def: 导出装配与 Schema 17–18
+    kind: lib
+    exposes: [bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback]
+    spec: index.mjs
+    compat: additive
+    consumers: [control_plane]
+    source: human
+  preview_proxy:
+    def: 5A/5B 预览 HTTP/WS
+    kind: http
+    exposes: [openPreview, closePreview]
+    spec: preview/preview-proxy.mjs
+    compat: additive
+    consumers: [浏览器]
+    source: human
+  autopilot_webhook:
+    def: Webhook 验签入站
+    kind: http
+    exposes: [triggerAutopilot]
+    spec: automation/webhook-guard.mjs
+    compat: additive
+    consumers: [Webhooks]
+    source: human
+  mobile_approval:
+    def: Mobile PWA 与 7B 回调
+    kind: http
+    exposes: [manageNotificationChannel, handleMobileApprovalCallback]
+    spec: notify/mobile-pwa.mjs
+    compat: additive
+    consumers: [PWA, IM]
+    source: human
+  control_lifecycle_in:
+    def: 订阅 control_plane 事件
+    kind: event
+    direction: in
+    from: control_plane.lifecycle_events
+    exposes: [closePreview, controlPullRequestBinding, handleMobileApprovalCallback]
+    spec: index.mjs
+    compat: additive
+    source: human
+
+dependency:
+  code_forge:
+    def: GitHub/GitLab API
+    kind: service
+    port: [forge/]
+    assumes: REST+ETag
+    replaceable: easy
+    why: PR 反应
+    source: human
+  push_and_im:
+    def: WebPush 与 IM
+    kind: service
+    port: [notify/]
+    assumes: RFC 8291/8292
+    replaceable: easy
+    why: 移动审批
+    source: human
+  daemon_rpc:
+    def: Daemon RPC
+    kind: service
+    provided_by: daemon.daemon_rpc
+    port: [forge/, automation/]
+    assumes: daemon-rpc.v1
+    replaceable: hard
+    why: 执行端操作
+    source: human
+  preview_ws:
+    def: 预览隧道
+    kind: service
+    provided_by: daemon.preview_ws
+    port: [preview/]
+    assumes: preview.sock
+    replaceable: hard
+    why: 端口预览
+    source: human
+
+quality:
+  N1:
+    def: 零三方推送依赖与预算守卫
+    metric: 依赖与验收
+    threshold: "0 依赖 / 100% 绿"
+    measured_by: [acceptance/extensions-acceptance.test.mjs]
+    source: human
+
+example:
+  E20: { given: CI 失败与敏感路径, when: reactToPullRequest, then: 清洗并禁推敏感路径（I12）, verifies: [I12], source: human }
+  E21: { given: 未信评审或超预算, when: reactToPullRequest, then: 挂起且禁合并（I13）, ends_in: PrBindingState.awaiting_human, verifies: [I12, I13], source: human }
+  E22: { given: Worktree 绑定 PR, when: bindPullRequest, then: 校验并进入 watching, ends_in: PrBindingState.watching, verifies: [I12, I13], source: human }
+  E23: { given: 控制或级联移除, when: controlPullRequestBinding, then: 审计并关闭, ends_in: PrBindingState.closed, verifies: [I13], source: human }
+  E24: { given: 开启 18080/3000 预览, when: openPreview, then: 拒 18080 放 3000（I14）, ends_in: PreviewState.active, verifies: [I14], source: human }
+  E25: { given: 5A/5B 挂起关闭, when: closePreview, then: 剥 Cookie/强 CSP，挂起 410（I14）, ends_in: PreviewState.closed, verifies: [I14], source: human }
+  E26: { given: Cron 积压/Webhook, when: triggerAutopilot, then: skip-misfire/401/429（I16）, verifies: [I16], source: human }
+  E27: { given: Coder->:ro Verifier, when: triggerAutopilot, then: 超时 deny，:ro 清理（I15）, verifies: [I15, I16], source: human }
+  E28: { given: <5m Cron/auto_allow, when: manageAutopilotRule, then: 立拒非法配置（I15/I16）, ends_in: AutopilotRuleState.enabled, verifies: [I15, I16], source: human }
+  E29: { given: 独立 :ro Verifier, when: runReadOnlyVerifier, then: 强 :ro，缺结论 needs_human（I15）, verifies: [I15], source: human }
+  E30: { given: WebPush/PWA, when: manageNotificationChannel, then: 防 SSRF/零密文/401（I17）, ends_in: PushSubscriptionState.active, verifies: [I17], source: human }
+  E31: { given: 7B 飞书回调, when: handleMobileApprovalCallback, then: 高危回 PWA/单次 Nonce 410（I17）, verifies: [I17], source: human }
+
+check:
+  view: compact
+  limits:
+    max_file_lines: 450
+  guards:
+    forbid: [弱化类型, 吞掉异常, 跳过测试]

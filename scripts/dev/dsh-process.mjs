@@ -62,6 +62,13 @@ export async function startDsh({root,sdk,modules,env={},backends=false,extraPlug
   }
   rmSync(join(profile,'studio'),{recursive:true,force:true});
   cpSync(join(REPO,'packages/dsh-agent-studio'),join(profile,'studio'),{recursive:true});
+  const extSrc=join(REPO,'packages/agent-studio-extensions');
+  if(existsSync(extSrc)) {
+    rmSync(join(profile,'agent-studio-extensions'),{recursive:true,force:true});
+    cpSync(extSrc,join(profile,'agent-studio-extensions'),{recursive:true});
+    mkdirSync(join(profile,'dsh-agent-studio'),{recursive:true,mode:0o700});
+    writeFileSync(join(profile,'dsh-agent-studio','ext-sdk.mjs'),"export * from '../studio/ext-sdk.mjs';\n");
+  }
   const stateRoot=join(root,'state');
   // The plugins check their executable when they load, so the placeholders exist before dsh starts.
   const shims=installShims(stateRoot);

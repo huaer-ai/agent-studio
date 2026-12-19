@@ -78,12 +78,26 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   const profile = { name: 'agent-studio-host-profile', private: true, type: 'module',
     dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } };
   // Refuse unmanaged profiles and redirected outputs before replacing anything.
-  for (const path of [dshHome, profiles, dir, deps, studio, bin, pkg, patch]) {
+  const extSrc = join(repo, 'packages/agent-studio-extensions');
+  const hasExt = existsSync(extSrc);
+  const extDst = join(dir, 'agent-studio-extensions');
+  const sdkShimDir = join(dir, 'dsh-agent-studio');
+  const sdkShimFile = join(sdkShimDir, 'ext-sdk.mjs');
+  if (hasExt) {
+    if (realpathSync(extSrc) !== extSrc) throw new Error(`Refusing redirected extensions source: ${extSrc}`);
+    if (dir.startsWith(`${extSrc}/`)) throw new Error('DSH_HOME must not place a profile inside extensions source');
+    if (manifest(extSrc).name !== 'agent-studio-extensions' || !stat(join(extSrc, 'index.mjs'))?.isFile()) {
+      throw new Error(`Missing Agent Studio extensions in ${extSrc}`);
+    }
+  }
+  for (const path of [dshHome, profiles, dir, deps, studio, bin, pkg, patch, extDst, sdkShimDir, sdkShimFile]) {
     if (stat(path)?.isSymbolicLink()) throw new Error(`Refusing profile symlink: ${path}`);
   }
   if (stat(dir) && (!stat(pkg) || manifest(dir).name !== profile.name)) throw new Error(`Unmanaged profile: ${dir}`);
   if (stat(studio) && (realpathSync(studio) !== studio || manifest(studio).name !== 'agent-studio-dsh' ||
       repo === studio || repo.startsWith(`${studio}/`))) throw new Error(`Unsafe plugin directory: ${studio}`);
+  if (hasExt && stat(extDst) && (realpathSync(extDst) !== extDst || manifest(extDst).name !== 'agent-studio-extensions' ||
+      repo === extDst || repo.startsWith(`${extDst}/`))) throw new Error(`Unsafe extensions directory: ${extDst}`);
   const cli = join(bin, 'agent-studio'), entry = '../studio/cli/agent-studio.mjs';
   if (stat(cli) && (!stat(cli).isSymbolicLink() || readlinkSync(cli) !== entry)) throw new Error(`Unmanaged CLI: ${cli}`);
   accessSync(join(source, 'cli/agent-studio.mjs'), constants.X_OK);
@@ -105,6 +119,12 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
   if (stat(studio)) rmSync(studio, { recursive: true });
   // A developer's local dependencies would shadow the profile's pinned imports.
   cpSync(source, studio, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+  if (hasExt) {
+    if (stat(extDst)) rmSync(extDst, { recursive: true });
+    cpSync(extSrc, extDst, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+    mkdirSync(sdkShimDir, { recursive: true, mode: 0o700 });
+    writeFileSync(sdkShimFile, "export * from '../studio/ext-sdk.mjs';\n");
+  }
   if (!stat(cli)) symlinkSync(entry, cli);
   // JSON is valid YAML, including paths containing quotes and spaces.
   writeFileSync(pkg, JSON.stringify(profile, null, 2) + '\n');

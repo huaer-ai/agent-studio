@@ -8,12 +8,12 @@ import { join } from 'node:path';
 import { CURRENT_SCHEMA_VERSION, Store } from '../../packages/dsh-agent-studio/store.mjs';
 import {
   ApprovalCallbackMode, NotificationChannelKind, PushSubscriptionState,
-} from '../../packages/dsh-agent-studio/notify/constants.mjs';
+} from '../../packages/agent-studio-extensions/notify/constants.mjs';
 import {
   decryptWebPushPayload, toB64Url, validatePushEndpoint,
-} from '../../packages/dsh-agent-studio/notify/webpush-crypto.mjs';
-import { createMobileApprovalHttp } from '../../packages/dsh-agent-studio/notify/mobile-pwa.mjs';
-import { NotifyService } from '../../packages/dsh-agent-studio/notify/notify-service.mjs';
+} from '../../packages/agent-studio-extensions/notify/webpush-crypto.mjs';
+import { createMobileApprovalHttp } from '../../packages/agent-studio-extensions/notify/mobile-pwa.mjs';
+import { NotifyService } from '../../packages/agent-studio-extensions/notify/notify-service.mjs';
 
 function makeDevice() {
   const ecdh = createECDH('prime256v1');

@@ -1,0 +1,793 @@
+# 子系统内核：control_plane（中央 dsh 控制面核心）
+metamodel: 2
+
+kernel:
+  name: control_plane
+  purpose: 中央 dsh 插件控制面：持久化主机/档案/环境/墓碑，透明路由文件/工具/终端与 5 后端至执行端，提供面板、CLI/MCP 与 ext-sdk 导出。
+  non_goals:
+    - 不改 dsh 核心（N4）；不做 ProfileVersion；失效环境不回退中央空锚点
+  status: confirmed
+  date: "2026-12-19"
+  acceptance: acceptance/
+
+scenario:
+  S1:
+    title: 档案下发与主机纳管
+    def: 维护单版本档案并纳管主机
+    actor: owner
+    steps: [manageProfile, manageHost]
+    outcome: 非密文落隔离目录，真密文留外置网关
+    examples: [E1, E2]
+    source: human
+  S2:
+    title: 启停沙箱与裸机环境
+    def: 创建裸机或 --network none 沙箱并对账
+    actor: owner
+    steps: [manageHost, manageEnvironment, syncEnvironmentChannel]
+    outcome: 沙箱物理隔离，外部删容器/换机 fail-closed
+    examples: [E3, E4]
+    source: human
+  S3:
+    title: 单会话直驱与文件/Git
+    def: 会话切模型并透明读写文件与 Git
+    actor: owner
+    steps: [switchSessionModel, executeOnEnvironment, accessEnvironmentFiles, operateEnvironmentGit]
+    outcome: 操作落地执行端，中央锚点为空
+    examples: [E5, E6, E9, E10]
+    source: human
+  S4:
+    title: 总控调度与审批接管
+    def: 总控派发并行子任务并实时回显审批
+    actor: orchestrator
+    steps: [manageHost, dispatchAgentRun, controlAgentRun]
+    outcome: op_id 幂等且随时人工接管
+    examples: [E7, E8]
+    source: human
+  S5:
+    title: 断线续传与重启保护
+    def: 断线挂起保活并按 last_seq 续传
+    actor: runtime
+    steps: [syncEnvironmentChannel, controlAgentRun, manageEnvironment]
+    outcome: 零丢输出，墓碑跨重启 fail-closed
+    examples: [E4, E8]
+    source: human
+
+value:
+  CredentialRef:
+    def: 中央凭据库专属命名空间引用键（非明文）
+    base: string
+    format: "^AGENT_STUDIO_[A-Z0-9_]{1,100}$"
+    anchor: profiles/profile-service.mjs::CREDENTIAL_REF
+    source: human
+  AgentBackend:
+    def: 5 种会话与 Code Agent 后端
+    base: enum
+    values: [dsh, claude-code, codex, agy, opencode]
+    source: human
+  EnvironmentKind:
+    def: 执行环境形态（裸目录 / Docker 沙箱）
+    base: enum
+    values: [host, sandbox]
+    source: human
+
+object:
+  Host:
+    term: 执行端主机
+    def: 纳管的 Linux 主机、机器身份代次与档案绑定
+    module: store
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      name: { type: string }
+      state: HostState
+      generation: { type: int }
+      identity: { type: string? }
+      profile_id: { type: string? }
+    persisted: true
+    lifecycle: { retain: 软删除前持久保留, delete: soft }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: store.mjs::hosts
+    source: human
+  Profile:
+    term: 环境档案
+    def: 单版本配置模板（分流、模型目录、skills/MCP/plugins）
+    module: store
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      name: { type: string }
+      secrets: "[CredentialRef]"
+      state: ProfileState
+    persisted: true
+    lifecycle: { retain: 软删除前持久保留, delete: soft }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: store.mjs::environment_profiles
+    source: human
+  Environment:
+    term: 执行环境
+    def: 绑定中央空锚点的裸机目录或沙箱（含世代号与墓碑）
+    module: store
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      principal_id: { type: string, immutable: true }
+      host_id: { type: string, immutable: true }
+      kind: EnvironmentKind
+      anchor_path: { type: string, unique: true, immutable: true }
+      generation: { type: int }
+      state: EnvironmentState
+      tombstone: { type: bool }
+    persisted: true
+    lifecycle: { retain: 移除后留跨重启墓碑, delete: soft }
+    owner: principal_id
+    readers: [owner, orchestrator]
+    anchor: store.mjs::workspaces
+    source: human
+  EnvironmentChannel:
+    term: 运行时通道
+    def: 中央到执行端的实时通道与已核验世代号
+    module: router
+    key: environment_id
+    props:
+      environment_id: { type: string, immutable: true }
+      state: ChannelState
+      generation: { type: int }
+    persisted: false
+    anchor: router/session-router.mjs::SessionRouter
+    source: human
+  AgentRun:
+    term: 受管代理运行态
+    def: 执行端保活运行实例、单调 seq 游标与审批态
+    module: router
+    key: id
+    props:
+      id: { type: string, immutable: true }
+      environment_id: { type: string, immutable: true }
+      session_id: { type: string, immutable: true }
+      backend: AgentBackend
+      model: { type: string }
+      state: RunState
+      last_seq: { type: int }
+    persisted: false
+    anchor: router/agent-run.mjs::AgentRun
+    source: human
+
+link:
+  host_environments:
+    from: Host
+    to: Environment
+    card: "1:n"
+    via: host_id
+    def: 主机承载零到多个环境（I6）
+    source: human
+  host_profile:
+    from: Host
+    to: Profile
+    card: "n:1"
+    via: profile_id
+    def: 每主机至多绑定一个单版本档案
+    source: human
+  environment_channel:
+    from: EnvironmentChannel
+    to: Environment
+    card: "1:1"
+    via: environment_id
+    def: 每环境对应一条运行时通道
+    source: human
+  environment_runs:
+    from: AgentRun
+    to: Environment
+    card: "n:1"
+    via: environment_id
+    def: 受管运行态归属执行环境
+    source: human
+
+module:
+  store:
+    def: SQLite 持久化内核、迁移链与基础校验原语
+    kind: kernel
+    paths: [store.mjs, store-migrations.mjs]
+    depends_on: []
+    source: human
+  router:
+    def: 透明路由器、锚点映射、fs 加速与 AgentRun 协调层
+    kind: kernel
+    paths: [router/]
+    depends_on: [store]
+    source: human
+  profiles:
+    def: 单版本档案校验、多协议模型目录与 5 后端投影
+    kind: branch
+    paths: [profiles/]
+    depends_on: [store]
+    source: human
+  providers:
+    def: 主机池、反向 WS/SSH 回退、环境生命周期与对账续连
+    kind: branch
+    paths: [providers/, hosts/]
+    depends_on: [store, router, profiles]
+    source: human
+  data_plane:
+    def: Sidebar 桥接（强 CAS / 原子上传）、传输与安全 Git
+    kind: branch
+    paths: [sidebar/, transfer/, git/]
+    depends_on: [store, router]
+    source: human
+  entry:
+    def: 插件装配、RPC/SSE、面板、CLI/MCP 与 ext-sdk 导出
+    kind: branch
+    paths: [plugin.mjs, shims.mjs, ext-sdk.mjs, ext-test-sdk.mjs, cli/, client/]
+    depends_on: [store, router, profiles, providers, data_plane]
+    source: human
+
+machine:
+  HostState:
+    object: Host
+    field: state
+    states: { registering: 注册中, ready: 就绪, failed: 失败, removed: 已删 }
+    initial: registering
+    terminal: [removed]
+    transitions:
+      - { from: registering, to: ready, by: manageHost }
+      - { from: registering, to: failed, by: manageHost }
+      - { from: failed, to: ready, by: manageHost }
+      - { from: ready, to: removed, by: manageHost }
+      - { from: failed, to: removed, by: manageHost }
+    writes_in: [providers/host-provider.mjs]
+    scope: [providers/]
+    anchor: store.mjs::hosts
+    source: human
+  ProfileState:
+    object: Profile
+    field: state
+    states: { ready: 就绪, removed: 已删 }
+    initial: ready
+    terminal: [removed]
+    transitions:
+      - { from: ready, to: removed, by: manageProfile }
+    writes_in: [profiles/profile-service.mjs]
+    scope: [profiles/]
+    anchor: store.mjs::environment_profiles
+    source: human
+  EnvironmentState:
+    object: Environment
+    field: state
+    states: { creating: 创建中, ready: 就绪, failed: 失败, unknown: 待对账, removed: 已删留墓碑 }
+    initial: creating
+    terminal: [removed]
+    transitions:
+      - { from: creating, to: ready, by: manageEnvironment }
+      - { from: creating, to: failed, by: manageEnvironment }
+      - { from: creating, to: unknown, by: manageEnvironment }
+      - { from: unknown, to: ready, by: syncEnvironmentChannel }
+      - { from: unknown, to: failed, by: syncEnvironmentChannel }
+      - { from: ready, to: removed, by: manageEnvironment }
+      - { from: failed, to: removed, by: manageEnvironment }
+      - { from: unknown, to: removed, by: manageEnvironment }
+    writes_in: [providers/workspace-provider.mjs]
+    scope: [providers/]
+    anchor: store.mjs::workspaces
+    source: human
+  ChannelState:
+    object: EnvironmentChannel
+    field: state
+    states: { disconnected: 未连, connecting: 建连中, connected: 已连, suspended: 挂起 }
+    initial: disconnected
+    transitions:
+      - { from: disconnected, to: connecting, by: syncEnvironmentChannel }
+      - { from: connecting, to: connected, by: syncEnvironmentChannel }
+      - { from: connecting, to: suspended, by: syncEnvironmentChannel }
+      - { from: connected, to: suspended, by: syncEnvironmentChannel }
+      - { from: suspended, to: connecting, by: syncEnvironmentChannel }
+      - { from: connected, to: disconnected, by: manageEnvironment }
+      - { from: suspended, to: disconnected, by: manageEnvironment }
+    writes_in: [router/session-router.mjs, providers/workspace-provider.mjs]
+    scope: [router/session-router.mjs]
+    anchor: router/session-router.mjs::SessionRouter
+    source: human
+  RunState:
+    object: AgentRun
+    field: state
+    states: { starting: 启动中, running: 运行中, completed: 完成, failed: 失败, interrupted: 已打断 }
+    initial: starting
+    terminal: [completed, failed, interrupted]
+    transitions:
+      - { from: starting, to: running, by: dispatchAgentRun }
+      - { from: starting, to: failed, by: dispatchAgentRun }
+      - { from: running, to: completed, by: controlAgentRun }
+      - { from: running, to: failed, by: controlAgentRun }
+      - { from: running, to: interrupted, by: controlAgentRun }
+    writes_in: [router/agent-run.mjs]
+    scope: [router/agent-run.mjs]
+    anchor: router/agent-run.mjs::AgentRun
+    source: human
+
+action:
+  manageProfile:
+    term: 管理环境档案
+    def: 校验单版本 Profile、协议兼容与零明文密钥并按 I6 守卫删除
+    module: profiles
+    on: [Profile, Host]
+    creates: [Profile]
+    writes: [Profile.name, Host.profile_id]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: profiles/profile-service.mjs::apply
+    source: human
+  manageHost:
+    term: 管理执行主机
+    def: 选机、经反向 WS/SSH 纳管刷新主机身份并按 I6 守卫删除
+    module: providers
+    on: [Host]
+    creates: [Host]
+    writes: [Host.name, Host.generation, Host.identity]
+    calls: [daemon_rpc, openssh]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: providers/host-provider.mjs::register
+    source: human
+  manageEnvironment:
+    term: 创删执行环境
+    def: 打开裸机/沙箱环境与空锚点；移除写持久墓碑并广播事件
+    module: providers
+    on: [Environment, EnvironmentChannel]
+    creates: [Environment, EnvironmentChannel]
+    writes: [Environment.tombstone, Environment.generation]
+    calls: [daemon_rpc, openssh]
+    emits: [lifecycle_events]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: providers/workspace-provider.mjs::create
+    source: human
+  syncEnvironmentChannel:
+    term: 通道建连挂起对账
+    def: 核验身份与容器标签建连/对账，断线挂起保活并广播事件
+    module: providers
+    on: [Environment, EnvironmentChannel]
+    writes: [Environment.generation, EnvironmentChannel.generation]
+    calls: [daemon_rpc, openssh]
+    emits: [owner_events, lifecycle_events]
+    requires: [I5]
+    actors: [owner, orchestrator, runtime]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: providers/workspace-provider.mjs::connect
+    source: human
+  switchSessionModel:
+    term: 切换会话模型
+    def: 校验协议兼容与世代匹配后即时切换模型并装配扩展
+    module: entry
+    on: [AgentRun, Profile]
+    writes: [AgentRun.model]
+    calls: [daemon_rpc, extensions_api]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: cli/orchestrator-tools.mjs::switchSessionModel
+    source: human
+  executeOnEnvironment:
+    term: 路由会话工具与终端
+    def: 校验通道与世代后转发文件/工具/终端至执行端，封堵锚点泄露
+    kind: route
+    module: router
+    on: [Environment, EnvironmentChannel]
+    calls: [dsh_core]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: router/agent-routing.mjs::routeToolCalls
+    source: human
+  dispatchAgentRun:
+    term: 派发受管 Agent
+    def: 按 op_id 幂等拉起受管后端进程并记录谱系
+    module: router
+    on: [Environment, AgentRun]
+    params: { op_id: string }
+    creates: [AgentRun]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: op_id
+    concurrency: none
+    anchor: router/agent-run.mjs::dispatchAgentRun
+    source: human
+  controlAgentRun:
+    term: 续连与审批控制 Agent
+    def: 按 last_seq 补播并按 op_id 幂等投递审批/输入/打断，广播事件
+    module: router
+    on: [AgentRun]
+    params: { op_id: string }
+    writes: [AgentRun.last_seq]
+    emits: [owner_events, lifecycle_events]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: true
+    idempotent_by: op_id
+    concurrency: none
+    anchor: router/agent-run.mjs::controlAgentRun
+    source: human
+  accessEnvironmentFiles:
+    term: 透明文件访问传输
+    def: 交互编辑强 CAS、分片批量上传原子覆写并防越界
+    kind: route
+    module: data_plane
+    on: [Environment, EnvironmentChannel]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: sidebar/bridge.mjs::installSidebarBridge
+    source: human
+  operateEnvironmentGit:
+    term: 受控 Git 操作
+    def: 串行执行 Git 并禁用仓库钩子与危险 config
+    kind: route
+    module: data_plane
+    on: [Environment, EnvironmentChannel]
+    requires: [I5]
+    actors: [owner, orchestrator]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: git/host-git.mjs::WorkspaceGit
+    source: human
+
+rule:
+  I1:
+    def: 锚点为空：文件/终端/工具全落地执行端
+    kind: invariant
+    on: [Environment.anchor_path]
+    enforced_by: [router/session-router.mjs, router/agent-routing.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防漂移与中央污染
+    source: human
+  I2:
+    def: 零明文落盘：仅存 CredentialRef，拒明文与高危变量
+    kind: invariant
+    on: [Profile.name]
+    enforced_by: [profiles/schema.mjs, profiles/profile-service.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防凭据泄露
+    source: human
+  I3:
+    def: 跨重启 Fail-Closed：挂起/换机/墓碑禁回退中央
+    kind: invariant
+    on: [Environment.tombstone, Environment.generation]
+    enforced_by: [router/session-router.mjs, providers/workspace-provider.mjs, router/agent-run.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防误操作中央机
+    source: human
+  I4:
+    def: 主机身份绑定：身份变更立阻自动重连
+    kind: invariant
+    on: [Host.identity, Host.generation]
+    enforced_by: [providers/host-provider.mjs, hosts/daemon-hub.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防换机错发代码
+    source: human
+  I5:
+    def: 唯一所有者认证：全部入口须 owner 准入，工作区禁调 studio_*
+    kind: authz
+    roles: [owner, orchestrator]
+    on: [Host.principal_id, Environment.principal_id]
+    enforced_by: [plugin.mjs, cli/rpc-dispatch.mjs, cli/owner-events.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防未认证与越权控他机
+    source: human
+  I6:
+    def: 引用完整：含活跃环境禁删在线主机，在用禁删 Profile
+    kind: invariant
+    on: [Host.profile_id]
+    enforced_by: [providers/host-provider.mjs, profiles/profile-service.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防孤儿与悬空引用
+    source: human
+  I7:
+    def: 路径与 Git 安全：禁越界根目录、禁仓库钩子与危险 config
+    kind: invariant
+    on: [Environment.anchor_path]
+    enforced_by: [sidebar/bridge.mjs, transfer/file-transfer.mjs, git/git-parse.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防穿越与恶意执行
+    source: human
+  I9:
+    def: 多协议兼容：5 后端按协议投影，不兼容立拒
+    kind: invariant
+    on: [AgentRun.model]
+    enforced_by: [profiles/schema.mjs, cli/orchestrator-tools.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防无效模型配置
+    source: human
+  I10:
+    def: 沙箱零密钥：禁直注 backends.*.credentials，密文走外置网关
+    kind: invariant
+    on: [Profile.name]
+    enforced_by: [profiles/profile-service.mjs, providers/workspace-provider.mjs, acceptance/core-acceptance.test.mjs]
+    why: 守沙箱零密文底线
+    source: human
+  I11:
+    def: 续传去重与幂等：按 last_seq 补播、op_id 幂等防冲突
+    kind: invariant
+    on: [AgentRun.last_seq]
+    enforced_by: [router/agent-run.mjs, router/remote-adapter.mjs, acceptance/core-acceptance.test.mjs]
+    why: 防丢事件与重复审批
+    source: human
+
+role:
+  owner:
+    term: 部署所有者
+    def: 中央 dsh 唯一人类所有者
+    kind: human
+    anchor: store.mjs::Store
+    source: human
+  orchestrator:
+    term: 总控 Agent
+    def: 经 studio_* 工具全局调度多机沙箱的代理
+    kind: system
+    anchor: cli/orchestrator-tools.mjs::installOrchestratorTools
+    source: human
+  runtime:
+    term: 运行时控制器
+    def: 启动对账与断线重连调度器
+    kind: system
+    anchor: providers/workspace-provider.mjs::WorkspaceProvider
+    source: human
+
+failure:
+  F1:
+    def: 主机不可达、守护进程校验失败或机器身份变更
+    during: [manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel]
+    cause: unavailable
+    dependency: daemon_rpc
+    response: fail
+    leaves: HostState.failed
+    user_sees: daemon-unreachable / host-identity-changed
+    error: store.mjs::StudioError
+    source: human
+  F2:
+    def: 扩展装配或模型路由不可用
+    during: [switchSessionModel]
+    cause: unavailable
+    dependency: extensions_api
+    response: fail
+    user_sees: credential-missing / incompatible-backend-protocol
+    error: store.mjs::StudioError
+    source: human
+  F3:
+    def: SSH 回退超时、外部删容器或环境创建失败
+    during: [manageHost, manageEnvironment, syncEnvironmentChannel]
+    cause: unavailable
+    dependency: openssh
+    response: fail
+    leaves: EnvironmentState.failed
+    user_sees: container-destroyed-externally / ssh-environment-timeout
+    error: store.mjs::StudioError
+    source: human
+  F4:
+    def: 通道断线或 dsh 宿主调用异常
+    during: [executeOnEnvironment]
+    cause: unavailable
+    dependency: dsh_core
+    response: fail
+    leaves: ChannelState.suspended
+    user_sees: channel-disconnected（不杀远端任务、不回退中央）
+    error: store.mjs::StudioError
+    source: human
+  F5:
+    def: 主体越权、环境已移除或代理 op_id 冲突
+    during: [dispatchAgentRun, controlAgentRun]
+    cause: rejected
+    rule: I11
+    response: fail
+    leaves: RunState.failed
+    user_sees: unauthorized / workspace-removed / idempotency-key-conflict
+    error: store.mjs::StudioError
+    source: human
+  F6:
+    def: 编辑 CAS 冲突、越界路径或 Git 危险配置
+    during: [accessEnvironmentFiles, operateEnvironmentGit]
+    cause: conflict
+    rule: I7
+    response: fail
+    user_sees: file-changed / outside-workspace / git-unsafe-config
+    error: store.mjs::StudioError
+    source: human
+
+contract:
+  dsh_runtime_seam:
+    def: 与 dsh 宿主的官方插件与路由接入契约
+    kind: lib
+    exposes: [executeOnEnvironment, manageEnvironment]
+    spec: plugin.mjs
+    compat: additive
+    consumers: [dsh_core]
+    source: human
+  owner_rpc:
+    def: /agent-studio-rpc/* 与 CLI/MCP 管理 RPC
+    kind: rpc
+    exposes: [manageProfile, manageHost, manageEnvironment, syncEnvironmentChannel, switchSessionModel, dispatchAgentRun, controlAgentRun]
+    spec: cli/rpc-dispatch.mjs
+    compat: additive
+    consumers: [面板, CLI/MCP]
+    source: human
+  owner_events:
+    def: /agent-studio-events 实时 SSE 快照与增量
+    kind: event
+    direction: out
+    exposes: [Environment, EnvironmentChannel, AgentRun]
+    spec: cli/owner-events.mjs
+    compat: additive
+    consumers: [面板, PWA]
+    source: human
+  sidebar_bridge:
+    def: Better Sidebar 文件/Git 透明代理
+    kind: http
+    exposes: [accessEnvironmentFiles, operateEnvironmentGit]
+    spec: sidebar/bridge.mjs
+    compat: additive
+    consumers: [Sidebar]
+    source: human
+  sqlite_schema:
+    def: 单一原子 SQLite（Schema v18、墓碑、单版本 Profile）
+    kind: db
+    exposes: [Host, Profile, Environment]
+    spec: store.mjs
+    compat: additive
+    consumers: [backup/restore]
+    source: human
+  lifecycle_events:
+    def: 向扩展广播环境移除/挂起与审批事件
+    kind: event
+    direction: out
+    exposes: [Environment, EnvironmentChannel, AgentRun]
+    spec: cli/owner-events-wire.mjs
+    compat: additive
+    consumers: [extensions]
+    source: human
+
+dependency:
+  dsh_core:
+    def: @deepseek-ai/dsh 官方插件运行时
+    kind: library
+    port: [plugin.mjs, router/, cli/]
+    assumes: 稳定插件 API 与鉴权
+    replaceable: hard
+    why: 零魔改核心（N4）
+    source: human
+  openssh:
+    def: 可选 OpenSSH 回退传输
+    kind: service
+    port: [hosts/]
+    assumes: ~/.ssh/config 免密可达
+    replaceable: easy
+    why: Q12 可选回退
+    source: human
+  daemon_rpc:
+    def: Go Host Daemon 反向 WS RPC
+    kind: service
+    provided_by: daemon.daemon_rpc
+    port: [hosts/, providers/]
+    assumes: daemon-rpc.v1.json 与单调 seq
+    replaceable: hard
+    why: 主机数据面与沙箱运行时
+    source: human
+  extensions_api:
+    def: Phase B/C 扩展装配与 RPC
+    kind: service
+    provided_by: extensions.extensions_api
+    port: [cli/owner-events-wire.mjs]
+    assumes: exports 窄边界
+    replaceable: easy
+    why: 解耦自动化与交付扩展
+    source: human
+
+quality:
+  N1:
+    def: 文件/Git 低延迟且不阻塞事件循环
+    metric: 文件往返延迟
+    threshold: "往返无退化"
+    measured_by: [transfer/daemon-sc07-latency.test.mjs]
+    source: human
+  N2:
+    def: 单文件 <=450 行且备份恢复完整
+    metric: 行数与恢复校验
+    threshold: "<=450 行且 100% 完整"
+    measured_by: [cli/state.test.mjs]
+    source: human
+  N4:
+    def: 零 fork/魔改 dsh 核心，全官方插件集成
+    metric: 核心改动数
+    threshold: "0 处改动"
+    measured_by: [plugin.mjs]
+    source: human
+
+example:
+  E1:
+    given: 单版本 Profile 与主机绑定
+    when: manageProfile
+    then: 拒明文与高危变量（I2）、验多协议（I9）与零密钥（I10）、在用禁删（I6）
+    ends_in: ProfileState.ready
+    verifies: [I2, I5, I6, I9, I10]
+    source: human
+  E2:
+    given: 主机注册、换机与含活跃环境删除
+    when: manageHost
+    then: 换机阻断重连（I4），含环境禁删主机（I6）
+    ends_in: HostState.ready
+    verifies: [I4, I5, I6]
+    source: human
+  E3:
+    given: 就绪主机创删裸机/沙箱环境
+    when: manageEnvironment
+    then: 锚点为空（I1）、路径受限（I7）、移除留墓碑跨重启 fail-closed（I3）
+    ends_in: EnvironmentState.ready
+    verifies: [I1, I3, I5, I7]
+    source: human
+  E4:
+    given: 断线挂起、外部删容器与对账
+    when: syncEnvironmentChannel
+    then: 挂起不回退中央，对账按标签恢复或标失效（I3）
+    ends_in: ChannelState.suspended
+    verifies: [I3, I4, I5]
+    source: human
+  E5:
+    given: 已连会话切换兼容与不兼容模型
+    when: switchSessionModel
+    then: 兼容模型即时生效，不兼容协议被 I9 立拒
+    verifies: [I5, I9]
+    source: human
+  E6:
+    given: 会话调用文件与终端工具
+    when: executeOnEnvironment
+    then: 全转发目标机且锚点为空（I1），挂起/墓碑 fail-closed（I3）
+    verifies: [I1, I3, I5]
+    source: human
+  E7:
+    given: 总控派发受管 Agent 与重复 op_id
+    when: dispatchAgentRun
+    then: 按 op_id 幂等（I11）、验模型（I9）、工作区禁调 studio_*（I5）
+    ends_in: RunState.running
+    verifies: [I5, I9, I11]
+    source: human
+  E8:
+    given: 断线携 last_seq 补播并提交审批/打断
+    when: controlAgentRun
+    then: 严格去重补播且审批按 op_id 幂等（I11）
+    ends_in: RunState.completed
+    verifies: [I5, I11]
+    source: human
+  E9:
+    given: Sidebar 交互编辑保存与分片传输
+    when: accessEnvironmentFiles
+    then: 交互编辑强 CAS、越界路径立拒（I7）
+    verifies: [I5, I7]
+    source: human
+  E10:
+    given: 目标环境执行 Git 操作与含钩子仓库
+    when: operateEnvironmentGit
+    then: 串行安全执行并禁危险配置（I7）
+    verifies: [I5, I7]
+    source: human
+
+check:
+  view: compact
+  ignore:
+    - forge/
+    - preview/
+    - automation/
+    - notify/
+  limits:
+    max_file_lines: 450
+  guards:
+    forbid: [弱化类型, 吞掉异常, 跳过测试]

@@ -1,0 +1,371 @@
+# 子系统内核：daemon（执行端零依赖静态 Go Host Daemon、容器外 Egress Gateway、Docker 沙箱与反向预览隧道）
+metamodel: 2
+
+kernel:
+  name: daemon
+  purpose: 运行在每台 Linux 执行主机上的零依赖静态 Go 守护进程（linux/amd64 与 linux/arm64），主动经反向 WS 接入中央控制面，提供裸机文件/Git/子进程数据面、--network none Docker 沙箱与 :ro Verifier 挂载、容器外目标分流与凭据注入 Egress Gateway、受管 Agent 运行时单调 seq 缓冲及零打洞 preview.sock 反向隧道。
+  non_goals:
+    - 不依赖主机 Node/Python 运行时或容器内 sshd
+    - 不把真实模型/Git/远程 MCP/上游代理密文或分流规则暴露进沙箱容器
+    - 不使用 docker -p 暴露宿主端口，也不放行回环端口 18080 网关反弹
+  status: confirmed
+  date: "2026-12-19"
+  acceptance: internal/
+
+scenario:
+  S1:
+    title: 零依赖反向 WS 接入、配置投影与受管 Agent 保活续传
+    def: 静态 Go Host Daemon 外连中央 /agent-studio/daemon-ws，热更新 Egress Gateway 策略与宿主隔离目录，并托管多后端 Agent 进程与单调 seq 环形缓冲
+    actor: control_plane_client
+    steps: [serveDaemonRpc, reloadEgressRules, runManagedAgent]
+    outcome: 断线不杀子进程、重连按 last_seq 补播且无 SSH/Node 依赖
+    examples: [E1, E2, E4]
+    source: human
+  S2:
+    title: 强隔离 --network none 沙箱、机械 :ro Verifier 与零打洞预览隧道
+    def: 按标签创建与核验 --network none 沙箱（含 :ro Verifier 写保护），经每环境只读 preview.sock 与 /agent-studio/preview-ws 安全代理回环服务
+    actor: control_plane_client
+    steps: [manageSandbox, tunnelPreviewStream]
+    outcome: 物理阻断绕过代理与 Verifier 篡改，硬禁 18080 端口反弹
+    examples: [E3, E5]
+    source: human
+
+glossary:
+  HostDaemon:
+    def: 静态编译（CGO_ENABLED=0）单文件 Go 守护进程，主动反向外连中央控制面并承载执行主机全部数据面与运行时
+    not: 容器内 sshd 或依赖主机 Node/Python 的脚本
+    source: human
+  EgressGateway:
+    def: 运行在容器外经只读 UDS 承接沙箱出网流量的分流代理与凭据反代注入网关
+    not: 可被容器内 unset HTTP_PROXY 绕过的内置代理
+    source: human
+
+value:
+  HostArch:
+    def: 执行主机 OS/CPU 架构枚举
+    base: enum
+    values: [linux/amd64, linux/arm64]
+    source: human
+
+object:
+  SandboxContainer:
+    term: 强隔离沙箱容器
+    def: 带 owner/environment/generation 与只读标记的 --network none Docker 容器
+    module: sandbox_runtime
+    key: container_id
+    props:
+      container_id: { type: string, immutable: true }
+      environment_id: { type: string, immutable: true }
+      arch: HostArch
+      read_only: { type: bool, immutable: true }
+      state: SandboxState
+    persisted: false
+    anchor: internal/sandbox/docker.go::Manager
+    source: human
+  EgressRouteTable:
+    term: 容器外分流规则表
+    def: Egress Gateway 运行时内存中的有序域名/CIDR 规则与密文反代映射
+    module: egress_gateway
+    key: revision
+    props:
+      revision: { type: string }
+    persisted: false
+    anchor: internal/egress/gateway.go::Gateway
+    source: human
+  ManagedAgentProcess:
+    term: 托管代理进程
+    def: 由 Daemon 托管保活的 5 后端子进程及其单调 seq 环形事件缓冲
+    module: agent_runtime
+    key: run_id
+    props:
+      run_id: { type: string, immutable: true }
+      last_seq: { type: int }
+    persisted: false
+    anchor: internal/runner/runner.go::Supervisor
+    source: human
+  PreviewTunnel:
+    term: 零打洞预览隧道
+    def: 每环境隔离 preview.sock 与中央 /agent-studio/preview-ws 的二进制多路复用通道
+    module: preview_mux
+    key: env_id
+    props:
+      env_id: { type: string, immutable: true }
+      socket_path: { type: string, immutable: true }
+    persisted: false
+    anchor: internal/preview/hub.go::Manager
+    source: human
+
+link:
+  sandbox_preview_tunnel:
+    from: SandboxContainer
+    to: PreviewTunnel
+    card: "1:1"
+    via: environment_id
+    def: 每个沙箱容器仅只读挂载自身专属 preview.sock，跨容器隔离
+    source: human
+
+module:
+  proto_core:
+    def: RPC 线协议类型、反向 WS 帧、单调 seq 环形缓冲与 Git 路径安全原语
+    kind: kernel
+    paths: [internal/proto/, proto/, internal/ringbuf/, internal/rws/, internal/gitguard/, internal/testutil/]
+    depends_on: []
+    source: human
+  egress_gateway:
+    def: 容器外 UDS/Loopback 分流代理、防 SSRF、Forge 代理与模型/MCP 密文反代注入
+    kind: branch
+    paths: [internal/egress/]
+    depends_on: [proto_core]
+    source: human
+  preview_mux:
+    def: 零打洞每环境 preview.sock 监听、二进制帧多路复用与 /agent-studio/preview-ws 客户端
+    kind: branch
+    paths: [internal/preview/]
+    depends_on: [proto_core]
+    source: human
+  sandbox_runtime:
+    def: Docker --network none 沙箱启停对账、根目录守卫、机械 :ro Verifier 挂载与 Worktree 操作
+    kind: branch
+    paths: [internal/sandbox/, internal/worktree/, sandbox/]
+    depends_on: [proto_core, preview_mux]
+    source: human
+  agent_runtime:
+    def: 受管 5 后端 Agent 进程托管、实时流解析、宿主文件/命令数据面与托管配置同步
+    kind: branch
+    paths: [internal/runner/, internal/hostfs/, internal/hostexec/, internal/syncer/]
+    depends_on: [proto_core]
+    source: human
+  rpc_entry:
+    def: Daemon JSON-RPC 分发服务与二进制入口装配
+    kind: branch
+    paths: [internal/rpc/, cmd/]
+    depends_on: [proto_core, egress_gateway, preview_mux, sandbox_runtime, agent_runtime]
+    source: human
+
+machine:
+  SandboxState:
+    object: SandboxContainer
+    field: state
+    states:
+      running: 容器运行中且挂载与标签核验通过
+      stopped: 容器已停止可原地重启
+      removed: 容器已移除
+    initial: running
+    terminal: [removed]
+    transitions:
+      - { from: running, to: stopped, by: manageSandbox }
+      - { from: stopped, to: running, by: manageSandbox }
+      - { from: running, to: removed, by: manageSandbox }
+      - { from: stopped, to: removed, by: manageSandbox }
+    writes_in: [internal/sandbox/docker.go, internal/sandbox/start.go]
+    scope: [internal/sandbox/]
+    anchor: internal/sandbox/docker.go::Manager
+    source: human
+
+action:
+  serveDaemonRpc:
+    term: 受理中央 Daemon RPC 请求
+    def: 通过单连接并发分发主机信息、数据面、Profile 同步、沙箱、Agent 与预览 RPC
+    kind: route
+    module: rpc_entry
+    on: [SandboxContainer, EgressRouteTable]
+    invokes: [reloadEgressRules, manageSandbox, runManagedAgent, tunnelPreviewStream]
+    actors: [control_plane_client]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: internal/rpc/server.go::ServeConn
+    source: human
+  reloadEgressRules:
+    term: 热更新外置网关分流与密文反代
+    def: 原子切换 Egress Gateway 内存规则与模型/Git/MCP 反代凭据，绝不落入沙箱容器
+    module: egress_gateway
+    on: [EgressRouteTable]
+    writes: [EgressRouteTable.revision]
+    actors: [control_plane_client, host_runtime]
+    atomic: true
+    idempotent_by: none
+    concurrency: none
+    anchor: internal/egress/gateway.go::UpdatePolicy
+    source: human
+  manageSandbox:
+    term: 启停与核验强隔离 Docker 沙箱
+    def: 校验非敏感项目根路径与 :ro Verifier 挂载约束后创建/重启/巡检/清理 --network none 容器
+    module: sandbox_runtime
+    on: [SandboxContainer]
+    creates: [SandboxContainer]
+    calls: [docker_engine]
+    actors: [control_plane_client]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: internal/sandbox/start.go::StartWithGuard
+    source: human
+  runManagedAgent:
+    term: 托管执行多后端 Agent 进程
+    def: 拉起并保活 5 后端进程，写入单调 seq 环形缓冲并响应输入、审批与切换模型
+    module: agent_runtime
+    on: [ManagedAgentProcess]
+    creates: [ManagedAgentProcess]
+    writes: [ManagedAgentProcess.last_seq]
+    actors: [control_plane_client]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: internal/runner/runner.go::Start
+    source: human
+  tunnelPreviewStream:
+    term: 多路复用零打洞预览流
+    def: 校验目标端口（硬禁 18080 与特权端口）后经每环境 preview.sock 与 /agent-studio/preview-ws 转发流量
+    kind: route
+    module: preview_mux
+    on: [PreviewTunnel]
+    creates: [PreviewTunnel]
+    actors: [control_plane_client]
+    atomic: false
+    idempotent_by: none
+    concurrency: none
+    anchor: internal/preview/channel.go::ChannelOpen
+    source: human
+
+rule:
+  I1:
+    def: 容器外分流、防 SSRF 与零密钥入容器：沙箱强制 --network none，仅经容器外 Egress Gateway UDS 出网，默认拦截未显式放行的私网/回环/元数据 IP 与私有 DNS
+    kind: invariant
+    on: [EgressRouteTable.revision]
+    enforced_by: [internal/egress/gateway.go, internal/egress/ssrf.go, internal/egress/policy_hardening_test.go]
+    why: 物理杜绝沙箱绕过代理或读取上游密文
+    source: human
+  I2:
+    def: 机械只读 :ro Verifier 挂载与安全根目录守卫：禁止挂载系统/家目录/凭据目录；verify_source_env_id 仅在 workspace_read_only=true 且严格匹配托管 worktree 非符号链接目录时放行，巡检核验 RW=false 与 read_only 标签
+    kind: invariant
+    on: [SandboxContainer.read_only]
+    enforced_by: [internal/sandbox/verifier_mount.go, internal/sandbox/root_guard.go, internal/sandbox/verifier_ro_test.go]
+    why: 防止沙箱破坏宿主敏感路径或 Verifier 篡改代码凑绿
+    source: human
+  I3:
+    def: 预览端口防反弹与每环境 UDS 隔离：目标端口严格限定 1024..65535 并硬禁 18080 及常见基础端口；每环境独立 preview.sock 互不串流，托管进程严格维护单调 seq 环形缓冲
+    kind: invariant
+    on: [PreviewTunnel.socket_path, ManagedAgentProcess.last_seq]
+    enforced_by: [internal/preview/hub.go, internal/preview/channel.go, internal/preview/preview_test.go, internal/ringbuf/ringbuf.go]
+    why: 防止通过回环预览反弹访问 Egress Gateway 凭据注入路由并保证断线补播不丢序
+    source: human
+
+role:
+  control_plane_client:
+    term: 中央控制面调用方
+    def: 经认证反向 WS 链路调用 Host Daemon RPC 与预览隧道的中央控制面
+    kind: external
+    anchor: internal/rpc/server.go::Server
+    source: human
+  host_runtime:
+    term: 执行端运行时
+    def: 守护进程内部的生命周期管理、空闲回收与连接守护
+    kind: system
+    anchor: cmd/agent-studio-daemon/main.go::main
+    source: human
+
+failure:
+  F1:
+    def: Docker 引擎不可用、挂载根目录越界或 :ro 校验失败
+    during: [manageSandbox]
+    cause: unavailable
+    dependency: docker_engine
+    response: fail
+    leaves: SandboxState.stopped
+    user_sees: docker-unavailable / unsafe-sandbox-root / sandbox-read-only-mismatch
+    source: human
+  F2:
+    def: 出网目标命中 SSRF 防护或上游代理拒绝
+    during: [reloadEgressRules, serveDaemonRpc]
+    cause: rejected
+    rule: I1
+    response: fail
+    user_sees: egress-ssrf-blocked / 502
+    source: human
+  F3:
+    def: 预览目标端口非法（含 18080）或环境缺少 preview.sock 桥接
+    during: [tunnelPreviewStream]
+    cause: rejected
+    rule: I3
+    response: fail
+    user_sees: preview-port-forbidden / preview-bridge-unsupported
+    source: human
+
+contract:
+  daemon_rpc:
+    def: 中央控制面与 Go Host Daemon 之间的反向 WS JSON-RPC v1 契约（含 sandbox_read_only_support 与每主机持久令牌）
+    kind: rpc
+    exposes: [serveDaemonRpc, reloadEgressRules, manageSandbox, runManagedAgent]
+    spec: proto/daemon-rpc.v1.json
+    compat: versioned
+    consumers: [control_plane, extensions]
+    source: human
+  preview_ws:
+    def: 专用二进制帧多路复用预览 WebSocket 契约（/agent-studio/preview-ws）
+    kind: rpc
+    exposes: [tunnelPreviewStream]
+    spec: internal/preview/channel.go
+    compat: additive
+    consumers: [extensions]
+    source: human
+
+dependency:
+  docker_engine:
+    def: 执行主机本地 Docker CLI / 引擎，承载 --network none 强隔离与 :ro 只读沙箱
+    kind: service
+    port: [internal/sandbox/]
+    assumes: 支持 --network none、bind mount :ro 与按标签 inspect/rm
+    replaceable: hard
+    why: 提供容器级网络与只读文件系统物理隔离
+    source: human
+
+quality:
+  N3:
+    def: 静态 Go Host Daemon 必须无 CGO（CGO_ENABLED=0）同时产出 linux/amd64 与 linux/arm64 静态可执行产物
+    metric: 双架构静态构建结果
+    threshold: "CGO_ENABLED=0 双架构构建 100% 静态通过"
+    measured_by: [Makefile]
+    source: human
+
+example:
+  E1:
+    given: 反向 WS 连接的 Go Host Daemon 收到 daemon.info 与 profile.sync RPC
+    when: serveDaemonRpc
+    then: 声明 sandbox_read_only_support=true 并并发安全分发各数据面与运行时 RPC
+    verifies: [I1, I2]
+    source: human
+  E2:
+    given: Egress Gateway 热加载含上游代理与私网禁止规则的策略
+    when: reloadEgressRules
+    then: 拦截私网/元数据 IP 与 DNS 绕过，模型/Git 反代注入密文不进容器
+    verifies: [I1]
+    source: human
+  E3:
+    given: 请求在托管 worktree 创建 workspace_read_only=true 的 Verifier 沙箱
+    when: manageSandbox
+    then: 拒绝非 worktree 或符号链接路径；合法请求挂载 /workspace:ro 并校验 RW=false
+    ends_in: SandboxState.running
+    verifies: [I2]
+    source: human
+  E4:
+    given: 托管 Agent 运行中客户端断连后携带 last_seq 重连
+    when: runManagedAgent
+    then: 进程保活不退出，环形缓冲按序无重复补播全部缺失事件
+    verifies: [I3]
+    source: human
+  E5:
+    given: 沙箱内服务监听 3000 端口，客户端尝试打开 18080 与 3000 预览流
+    when: tunnelPreviewStream
+    then: 18080 与特权端口立拒；3000 经每环境 preview.sock 与多路复用通道双向转发
+    verifies: [I3]
+    source: human
+
+check:
+  view: compact
+  ignore:
+    - dist/
+  limits:
+    max_file_lines: 450
+  guards:
+    forbid: [弱化类型, 吞掉异常, 跳过测试]

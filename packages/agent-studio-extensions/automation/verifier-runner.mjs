@@ -1,0 +1,288 @@
+// Mechanical Read-Only Verifier sandbox runner & Approval Timeout Watchdog (M6, I15, F13).
+import { EnvironmentState, HostState, StudioError, id, requireThat } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { AUTOPILOT_LIMITS, ApprovalOnTimeout, VerifierVerdict } from './constants.mjs';
+
+const VERDICT_VALUES = new Set(Object.values(VerifierVerdict));
+
+/**
+ * Parse a structured Verifier verdict envelope (`<verifier_verdict>{...}</verifier_verdict>`).
+ * Missing or malformed verdicts ALWAYS fail closed to `needs_human` (never `pass`).
+ */
+export function parseVerifierVerdict(rawOutput) {
+  const text = String(rawOutput ?? '');
+  const tagMatch = text.match(/<verifier_verdict>\s*([\s\S]*?)\s*<\/verifier_verdict>/i);
+  const jsonText = tagMatch?.[1] ?? text.match(/```json\s*([\s\S]*?"verdict"[\s\S]*?)\s*```/i)?.[1];
+  if (!jsonText) {
+    return {
+      verdict: VerifierVerdict.needsHuman,
+      summary: 'Verifier did not emit a structured <verifier_verdict> block; human review required.',
+      findings: [],
+      commands_run: [],
+      parse_error: true,
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return {
+      verdict: VerifierVerdict.needsHuman,
+      summary: 'Verifier emitted malformed JSON in <verifier_verdict>; human review required.',
+      findings: [],
+      commands_run: [],
+      parse_error: true,
+    };
+  }
+  const verdict = String(parsed?.verdict ?? '').trim().toLowerCase();
+  if (!VERDICT_VALUES.has(verdict)) {
+    return {
+      verdict: VerifierVerdict.needsHuman,
+      summary: `Verifier returned unknown verdict "${verdict}"; human review required.`,
+      findings: [],
+      commands_run: [],
+      parse_error: true,
+    };
+  }
+  const findings = Array.isArray(parsed.findings)
+    ? parsed.findings.slice(0, 30).map(item => (typeof item === 'string' ? item.slice(0, 1000) : JSON.stringify(item).slice(0, 1000)))
+    : [];
+  const commandsRun = Array.isArray(parsed.commands_run)
+    ? parsed.commands_run.slice(0, 30).map(c => String(c).slice(0, 500))
+    : [];
+  return {
+    verdict,
+    summary: String(parsed.summary ?? '').trim().slice(0, 2000) || `Verifier verdict: ${verdict}`,
+    findings,
+    commands_run: commandsRun,
+    parse_error: false,
+  };
+}
+
+/** Validate unattended approval timeout policy (I15: hard-forbids auto_allow). */
+export function normalizeApprovalPolicy({ timeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec, onTimeout = ApprovalOnTimeout.deny } = {}) {
+  const sec = Number(timeoutSec);
+  requireThat(
+    Number.isInteger(sec) && sec >= AUTOPILOT_LIMITS.minApprovalTimeoutSec && sec <= AUTOPILOT_LIMITS.maxApprovalTimeoutSec,
+    'invalid-input',
+    `approval_timeout_sec must be between ${AUTOPILOT_LIMITS.minApprovalTimeoutSec} and ${AUTOPILOT_LIMITS.maxApprovalTimeoutSec}`,
+  );
+  const action = String(onTimeout ?? ApprovalOnTimeout.deny).trim();
+  requireThat(
+    action === ApprovalOnTimeout.deny || action === ApprovalOnTimeout.interrupt,
+    'invalid-input',
+    'approval_on_timeout must be "deny" or "interrupt" (auto_allow is forbidden by I15)',
+  );
+  return { timeoutSec: sec, onTimeout: action };
+}
+
+/**
+ * Attach a bounded Fail-Closed approval watchdog to a running AgentRun (I15, F13).
+ * Whenever an approval request arrives, starts a timer for `timeoutSec`; if unhandled before expiry,
+ * invokes `onExpire({ approvalId, opId, onTimeout })` using a deterministic idempotent op_id.
+ */
+export function createApprovalWatchdog({ apRunId, timeoutSec, onTimeout, onPending, onExpire }) {
+  const timers = new Map();
+  let disposed = false;
+
+  function clear(approvalId) {
+    if (approvalId !== undefined) {
+      const t = timers.get(approvalId);
+      if (t) { clearTimeout(t); timers.delete(approvalId); }
+      return;
+    }
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+  }
+
+  function observeEvent(ev) {
+    if (disposed || !ev) return;
+    if (ev.kind === 'approval_request' && ev.approval_id) {
+      const approvalId = String(ev.approval_id);
+      if (timers.has(approvalId)) return;
+      const expiresAt = new Date(Date.now() + timeoutSec * 1000).toISOString();
+      onPending?.({ approval_id: approvalId, expires_at: expiresAt, on_timeout: onTimeout });
+      const timer = setTimeout(() => {
+        timers.delete(approvalId);
+        if (disposed) return;
+        const opId = `ap-timeout:${apRunId}:${approvalId}`;
+        void Promise.resolve(onExpire({ approvalId, opId, onTimeout })).catch(err => console.warn('autopilot approval timeout action failed:', err?.message ?? err));
+      }, timeoutSec * 1000);
+      timer.unref?.();
+      timers.set(approvalId, timer);
+    } else if (ev.kind === 'approval_resolved' && ev.approval_id) {
+      clear(String(ev.approval_id));
+    } else if (ev.kind === 'exited') {
+      clear();
+    }
+  }
+
+  return {
+    observeEvent,
+    clear,
+    dispose() { disposed = true; clear(); },
+  };
+}
+
+function buildVerifierPrompt({ userPrompt, sourceLabel }) {
+  const focus = String(userPrompt ?? '').trim() || 'Inspect the workspace changes, run relevant tests/linters in /tmp if needed, and verify correctness and security.';
+  return [
+    'You are an independent READ-ONLY Verifier running inside a physically read-only Docker sandbox (/workspace is mounted :ro).',
+    'You CANNOT and MUST NOT attempt to modify files under /workspace (writes to /workspace fail with EROFS; use /tmp for scratch caches).',
+    sourceLabel ? `Verification target: ${sourceLabel}` : '',
+    `Verification instructions:\n${focus}`,
+    'When finished, you MUST end your final message with an exact JSON block wrapped in <verifier_verdict> tags:',
+    '<verifier_verdict>',
+    '{"verdict":"pass|fail|needs_human","summary":"short summary","findings":["..."],"commands_run":["..."]}',
+    '</verifier_verdict>',
+  ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Spawn an ephemeral physically read-only (:ro) Docker Verifier sandbox on the target host,
+ * execute the Verifier AgentRun with approval timeout guard, parse its structured verdict,
+ * and clean up the Verifier container automatically (M6, I15).
+ */
+export async function runReadOnlyVerifier({
+  store, hosts, workspaces, profiles, daemons, principal,
+  sourceEnvId, hostId, workspaceRoot, image, backend = 'codex', model,
+  prompt, timeoutMs = 10 * 60_000, approvalTimeoutSec = AUTOPILOT_LIMITS.defaultApprovalTimeoutSec,
+  approvalOnTimeout = ApprovalOnTimeout.deny, retainOnFail = false,
+  apRunId = id('vrun'), onEvent,
+}) {
+  const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
+
+  let resolvedHostId = hostId;
+  let resolvedRoot = workspaceRoot;
+  let verifySourceEnvId;
+  let sourceLabel = '';
+
+  if (sourceEnvId) {
+    const src = workspaces.get(principal, sourceEnvId);
+    requireThat(src.state === EnvironmentState.ready, 'environment-not-ready', `source environment ${sourceEnvId} is not ready`);
+    resolvedHostId = src.host_id;
+    resolvedRoot = src.remote_root;
+    sourceLabel = `${src.name} (${src.workspace_id})`;
+    if (src.worktree_meta) {
+      verifySourceEnvId = src.workspace_id;
+    }
+  }
+
+  requireThat(Boolean(resolvedHostId) && Boolean(resolvedRoot), 'invalid-input', 'source_env_id or (host_id + workspace_root) is required');
+  const host = hosts.get(principal, resolvedHostId);
+  requireThat(host.state === HostState.ready, 'host-not-ready', `host ${resolvedHostId} is not ready`);
+  requireThat(host.docker_ready === true, 'docker-unavailable', `host ${host.name} does not have Docker ready for :ro Verifier`);
+
+  const assignedProfile = profiles?.assignedForExecution?.(principal, resolvedHostId)?.content;
+  const resolvedImage = String(image ?? assignedProfile?.sandbox_spec?.image ?? '').trim();
+  requireThat(resolvedImage.length > 0, 'invalid-input', 'sandbox image is required for read-only verifier');
+
+  const daemon = await daemons.ensureConnected(resolvedHostId);
+  const verifierEnvId = id('verify');
+
+  // Mechanical :ro mount enforced by Go Host Daemon + DaemonClient fail-closed capability guard (I15).
+  const created = await daemon.createSandbox({
+    env_id: verifierEnvId,
+    owner: principal,
+    generation: host.generation ?? 1,
+    name: `verifier-${verifierEnvId.slice(-6)}`,
+    workspace_root: resolvedRoot,
+    workspace_read_only: true,
+    ...(verifySourceEnvId ? { verify_source_env_id: verifySourceEnvId } : {}),
+    image: resolvedImage,
+    ...(assignedProfile?.sandbox_spec?.cpus ? { cpus: assignedProfile.sandbox_spec.cpus } : {}),
+    ...(assignedProfile?.sandbox_spec?.memory_mb ? { memory_mb: assignedProfile.sandbox_spec.memory_mb } : {}),
+    ...(assignedProfile?.sandbox_spec?.pids_limit ? { pids_limit: assignedProfile.sandbox_spec.pids_limit } : {}),
+  });
+  requireThat(created?.workspace_read_only === true, 'sandbox-read-only-unsupported', 'daemon did not confirm read-only verifier mount');
+
+  const runId = id('run');
+  const chunks = [];
+  let approvalTimedOut = false;
+  let exitCode = null;
+  let unsub = null;
+
+  const watchdog = createApprovalWatchdog({
+    apRunId,
+    timeoutSec: approvalPolicy.timeoutSec,
+    onTimeout: approvalPolicy.onTimeout,
+    onPending: info => onEvent?.({ type: 'verifier_approval_pending', verifier_env_id: verifierEnvId, run_id: runId, ...info }),
+    onExpire: async ({ approvalId, onTimeout }) => {
+      approvalTimedOut = true;
+      onEvent?.({ type: 'verifier_approval_timeout', verifier_env_id: verifierEnvId, run_id: runId, approval_id: approvalId, action: onTimeout });
+      if (onTimeout === ApprovalOnTimeout.interrupt) {
+        await daemon.cancelAgent(runId, false);
+      } else {
+        await daemon.approve({ run_id: runId, approval_id: approvalId, decision: 'deny', reason: 'autopilot-approval-timeout' });
+      }
+    },
+  });
+
+  let retained = false;
+  try {
+    const donePromise = new Promise((resolve, reject) => {
+      const hardTimer = setTimeout(() => {
+        void daemon.cancelAgent(runId, true).catch(err => console.warn('verifier cancel failed:', err?.message ?? err));
+        reject(new StudioError('verifier-timeout', `verifier run ${runId} exceeded ${timeoutMs}ms`));
+      }, timeoutMs);
+      hardTimer.unref?.();
+
+      unsub = daemon.onEvent?.(ev => {
+        if (!ev || ev.run_id !== runId) return;
+        watchdog.observeEvent(ev);
+        if (ev.kind === 'output' && typeof ev.data === 'string') {
+          chunks.push(ev.data);
+        } else if (ev.kind === 'delta' && typeof ev.text === 'string') {
+          chunks.push(ev.text);
+        } else if (ev.kind === 'exited') {
+          clearTimeout(hardTimer);
+          exitCode = ev.exit_code ?? 0;
+          resolve();
+        }
+      });
+    });
+
+    await daemon.startAgent({
+      run_id: runId,
+      env_id: verifierEnvId,
+      session_id: `verifier:${apRunId}`,
+      backend,
+      ...(model ? { model } : {}),
+      container_id: created.container_id,
+      cwd: '/workspace',
+      prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
+    });
+
+    await donePromise;
+    const verdict = parseVerifierVerdict(chunks.join(''));
+    if (approvalTimedOut && verdict.verdict === VerifierVerdict.pass) {
+      verdict.verdict = VerifierVerdict.needsHuman;
+      verdict.summary = `Approval timed out during verification; human review required. ${verdict.summary}`;
+    }
+    retained = retainOnFail && verdict.verdict !== VerifierVerdict.pass;
+    store.audit(principal, 'verifier.run', verifierEnvId, verdict.verdict, {
+      source_env_id: sourceEnvId ?? null,
+      host_id: resolvedHostId,
+      run_id: runId,
+      workspace_read_only: true,
+      exit_code: exitCode,
+      approval_timed_out: approvalTimedOut,
+      retained,
+    });
+    return {
+      verifier_env_id: verifierEnvId,
+      verifier_run_id: runId,
+      container_id: created.container_id,
+      workspace_read_only: true,
+      exit_code: exitCode,
+      approval_timed_out: approvalTimedOut,
+      retained,
+      ...verdict,
+    };
+  } finally {
+    watchdog.dispose();
+    try { unsub?.(); } catch { /* ignore */ }
+    if (!retained && created?.container_id) {
+      await daemon.removeSandbox(created.container_id, true).catch(err => console.warn('verifier sandbox cleanup failed:', err?.message ?? err));
+    }
+  }
+}
