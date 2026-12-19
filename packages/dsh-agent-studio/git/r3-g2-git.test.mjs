@@ -104,6 +104,7 @@ test('#217-4: GitService passes submodule-safe flags and does not execute .git/m
       captured.push(argv);
       if (argv.includes('config')) return { exitCode: 0, stdout: '', stderr: '' };
       if (argv.includes('rev-parse')) return { exitCode: 0, stdout: '/srv/repo\n\n', stderr: '' };
+      if (argv.includes('ls-files')) return { exitCode: 0, stdout: 'new.txt\0', stderr: '' };
       if (argv.includes('status')) return { exitCode: 0, stdout: '1 .M N... 100644 100644 100644 0000000000000000000000000000000000000001 0000000000000000000000000000000000000001 a.txt\0', stderr: '' };
       return { exitCode: 0, stdout: '', stderr: '' };
     },

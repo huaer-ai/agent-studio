@@ -128,10 +128,33 @@ export class GitService {
     return {repository:true,toplevel:where.toplevel,truncated,...parseStatus(String(stdout),where.prefix)};
   }
 
+  /** Validate an untracked diff path via Git's symlink-aware pathspec resolution inside the repository (#238). */
+  async #assertUntrackedPath(target,signal) {
+    let probe;
+    try {
+      probe=await this.#git(['ls-files','--others','--cached','-z','--',target],{readOnly:true,signal});
+    } catch(err) {
+      const detail=String(err?.stderr || err?.message || '');
+      if(/beyond a symbolic link|outside repository/i.test(detail)) {
+        throw new StudioError('git-outside-workspace',`path is outside the repository or behind a symbolic link: ${target}`);
+      }
+      if(/not a git repository/i.test(detail)) {
+        throw new StudioError('not-a-repository','this directory is not a Git repository');
+      }
+      throw err;
+    }
+    const entries=[...new Set(String(probe.stdout).split('\0').filter(Boolean))];
+    if(probe.truncated===true || entries.length!==1 || entries[0]!==target) {
+      const isGitMeta=target==='.git' || target.startsWith('.git/') || target.includes('/.git/') || target.endsWith('/.git');
+      throw new StudioError(isGitMeta?'git-outside-workspace':'not-found',isGitMeta?`cannot diff internal git path: ${target}`:`path is not an accessible file in the repository: ${target}`);
+    }
+  }
+
   /** The diff of one path: staged or not; an untracked file is shown as entirely added. */
   async diff({path,staged=false,untracked=false},signal) {
     const target=literalPath(path);
     await this.guard(signal);
+    if(untracked) await this.#assertUntrackedPath(target,signal);
     const flags=['--no-color','--no-ext-diff','--no-textconv','--no-renames','-U3'];
     const result=untracked
       ?await this.#git(['diff','--no-index',...flags,'--','/dev/null',target],{ok:[0,1],maxBytes:LIMITS.diff,readOnly:true,signal})

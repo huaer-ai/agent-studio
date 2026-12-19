@@ -136,15 +136,16 @@ export function createRpcDispatcher({
         const host_id = text(input.host_id, 'host_id');
         const retireOffline = input.retire_offline_host === true;
         const hostRow = hosts.get(principal, host_id);
-        const hostWorkspaces = workspaces.list(principal, { host_id, include_failed: true });
         const checkHostOffline = () => {
-          const isOnline = Boolean(daemonHub?.isOnline?.(host_id))
-            || Boolean(daemons?.getClient?.(host_id))
-            || (hostRow.open_environments ?? 0) > 0
-            || hostWorkspaces.some(ws => ws.connection?.state === ChannelState.connected || ws.connection?.state === ChannelState.connecting || isAnchorServing(router, ws.anchor_path));
+          const listed = typeof hosts.list === 'function' ? hosts.list(principal).find(h => h.host_id === host_id) : undefined;
+          const openEnvs = listed?.open_environments ?? hosts.get(principal, host_id)?.open_environments ?? 0;
+          const liveWorkspaces = workspaces.list(principal, { host_id, include_failed: true });
+          const isOnline = Boolean(daemonHub?.isOnline?.(host_id)) || Boolean(daemons?.getClient?.(host_id)) || openEnvs > 0
+            || liveWorkspaces.some(ws => ws.connection?.state === ChannelState.connected || ws.connection?.state === ChannelState.connecting || isAnchorServing(router, ws.anchor_path));
           requireThat(!isOnline, 'host-online-cannot-retire', 'host is online or serving workspaces; remove its workspaces normally instead of retiring offline');
+          return liveWorkspaces;
         };
-        if (retireOffline) checkHostOffline();
+        const hostWorkspaces = retireOffline ? checkHostOffline() : workspaces.list(principal, { host_id, include_failed: true });
         if (retireOffline && hostWorkspaces.length > 0) {
           // Verify occupancy of every workspace before removing any workspace or revoking durable host tokens (#228).
           if (typeof workspaces.inUse === 'function') {
@@ -155,7 +156,9 @@ export function createRpcDispatcher({
                 throw new StudioError('workspace-in-use', `workspace ${ws.name} is in use (${busy.reason})`);
               }
             }
-            checkHostOffline();
+            const afterWorkspaces = checkHostOffline();
+            const afterIds = new Set(afterWorkspaces.map(ws => ws.workspace_id));
+            requireThat(afterIds.size === hostWorkspaces.length && hostWorkspaces.every(ws => afterIds.has(ws.workspace_id)), 'host-has-workspaces', 'workspaces changed while retiring host; retry');
           }
           daemons?.disconnectHost(host_id);
           for (const ws of hostWorkspaces) {

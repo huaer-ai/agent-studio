@@ -7,6 +7,8 @@ import {createHash} from 'node:crypto';
 
 const GUID='258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_FRAME=64*1024;
+const MAX_PENDING_FRAMES=64;
+const MAX_PENDING_BYTES=1024*1024;
 
 /** The Sec-WebSocket-Accept value for a client key. */
 export const acceptKey=key=>createHash('sha1').update(`${key}${GUID}`).digest('base64');
@@ -37,9 +39,9 @@ export function acceptWebSocket(req,socket,head) {
   try {
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`);
   } catch(err) {void err;destroyQuietly();return undefined;}
-  const messages=[],closes=[];
-  let buffer=Buffer.alloc(0),closed=false,fragments;
-  const finish=()=>{if(closed) return;closed=true;buffer=Buffer.alloc(0);fragments=undefined;for(const callback of closes) callback();};
+  const messages=[],closes=[],pending=[];
+  let buffer=Buffer.alloc(0),closed=false,fragments,pendingBytes=0;
+  const finish=()=>{if(closed) return;closed=true;buffer=Buffer.alloc(0);fragments=undefined;pending.length=0;pendingBytes=0;for(const callback of closes) callback();};
   const safeWrite=data=>{
     if(closed || socket.destroyed===true || socket.writable===false) return;
     try {socket.write(data);} catch(err) {void err;destroyQuietly();finish();}
@@ -53,6 +55,8 @@ export function acceptWebSocket(req,socket,head) {
     closed=true;
     buffer=Buffer.alloc(0);
     fragments=undefined;
+    pending.length=0;
+    pendingBytes=0;
     const text=Buffer.from(reason).subarray(0,100);
     if(socket.destroyed!==true && socket.writable!==false) {
       try {socket.write(frame(0x8,Buffer.concat([Buffer.from([code>>8,code&0xFF]),text])));} catch(err) {void err;destroyQuietly();}
@@ -60,10 +64,22 @@ export function acceptWebSocket(req,socket,head) {
     safeEnd(code!==1000?destroyQuietly:undefined);
     for(const callback of closes) callback();
   };
-  const deliver=payload=>{for(const callback of messages) callback(payload.toString('utf8'));};
+  const deliver=payload=>{
+    const text=payload.toString('utf8');
+    if(messages.length===0) {
+      if(pending.length>=MAX_PENDING_FRAMES || pendingBytes+payload.length>MAX_PENDING_BYTES) return close(1009,'too big');
+      pending.push(text);
+      pendingBytes+=payload.length;
+      return;
+    }
+    for(const callback of [...messages]) {
+      if(closed) return;
+      callback(text);
+    }
+  };
   const consume=()=>{
     for(;;) {
-      if(buffer.length<2) return;
+      if(closed || buffer.length<2) return;
       const first=buffer[0],second=buffer[1];
       const fin=(first&0x80)!==0,opcode=first&0x0F,masked=(second&0x80)!==0;
       let length=second&0x7F,offset=2;
@@ -100,7 +116,17 @@ export function acceptWebSocket(req,socket,head) {
   return {
     send:text=>safeWrite(frame(0x1,Buffer.from(String(text),'utf8'))),
     close,
-    onMessage:callback=>{messages.push(callback);},
+    onMessage:callback=>{
+      messages.push(callback);
+      if(pending.length>0 && !closed) {
+        const queued=pending.splice(0);
+        pendingBytes=0;
+        for(const text of queued) {
+          if(closed) break;
+          callback(text);
+        }
+      }
+    },
     onClose:callback=>{if(closed) callback(); else closes.push(callback);},
     get closed() {return closed;},
   };

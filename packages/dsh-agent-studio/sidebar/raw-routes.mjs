@@ -299,7 +299,7 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
     res.writeHead(range?206:200,{...headers,'content-length':String(length),...(range?{'content-range':`bytes ${start}-${end}/${info.size}`}:{})});
     let offset=start,version;
     while(length>0 && offset<=end) {
-      if(signal.aborted) return;
+      if(signal?.aborted || res.destroyed || res.writableEnded) return;
       const window=await transfer.download({path:rel,offset,length:Math.min(WINDOW,end-offset+1),version},signal);
       version=window.version;
       const bytes=Buffer.from(window.data,'base64');
@@ -307,10 +307,17 @@ export function installRawRoutes({webServer,admit,session,files,editorGuard,uplo
         if(offset<=end) {res.destroy?.();return;}
         break;
       }
-      if(!res.write(bytes)) await new Promise(resolve=>{res.once('drain',resolve);res.once('close',resolve);});
+      if(!res.write(bytes)) {
+        if(res.destroyed || res.writableEnded || signal?.aborted) return;
+        await new Promise(resolve=>{
+          const done=()=>{const off=res.off ?? res.removeListener;off?.call(res,'drain',done);off?.call(res,'close',done);resolve();};
+          res.once('drain',done);res.once('close',done);
+        });
+        if(res.destroyed || res.writableEnded || signal?.aborted) return;
+      }
       offset+=bytes.length;
     }
-    res.end();
+    if(!res.destroyed && !res.writableEnded) res.end();
   }
   const SANDBOX="sandbox allow-scripts allow-popups allow-downloads allow-modals; object-src 'none'";
   const STRICT_SANDBOX="sandbox; object-src 'none'";

@@ -207,13 +207,13 @@ export class FileTransfer {
 
 /** One running host program, written to in order and finished once. */
 export class Upload {
-  #handle;#written=0;#closed=false;#done=false;#busy=false;#failure;#size;#buffer='';#limits;
+  #handle;#written=0;#closed=false;#done=false;#busy=false;#failure;#size;#buffer='';#limits;#failWith;
   constructor({handle,size,limits}) {
     this.#handle=handle;this.#size=size;this.#limits=limits;
     const ready=Promise.withResolvers(),finished=Promise.withResolvers();
     this.ready=ready.promise;this.finished=finished.promise;
     for(const promise of [this.ready,this.finished]) promise.catch(err=>{void err;});
-    const failWith=error=>{
+    const failWith=this.#failWith=error=>{
       this.#failure??=error;this.#closed=true;
       ready.reject(this.#failure);finished.reject(this.#failure);
     };
@@ -290,7 +290,7 @@ export class Upload {
       requireThat(!this.#closed,'upload-closed');
       requireThat(this.#written===this.#size,'size-mismatch',`${this.#written} of ${this.#size} bytes were sent`);
       this.#handle.stdin.end();
-      timer=setTimeout(()=>{this.#failure??=new StudioError('upload-timeout','the host did not finish the upload in time');this.#closed=true;this.#handle.terminate();},this.#limits.finishMs);
+      timer=setTimeout(()=>{this.#failWith(new StudioError('upload-timeout','the host did not finish the upload in time'));try {this.#handle.terminate();} catch(err) {void err;}},this.#limits.finishMs);
       timer.unref?.();
       const result=await this.finished;
       if(this.#closed) throw this.#failure ?? new StudioError('upload-closed','upload was aborted while committing');

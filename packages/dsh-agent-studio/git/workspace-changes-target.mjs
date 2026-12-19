@@ -81,13 +81,13 @@ export GIT_OBJECT_DIRECTORY="$obj_dir"
 export GIT_ALTERNATE_OBJECT_DIRECTORIES="$alt_dir"
 export GIT_CONFIG_COUNT=0 GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C
 if [ -n "$excl" ]; then
-  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" add --all --ignore-errors -- . ":(exclude)$excl" >/dev/null
+  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" --git-dir="$git_dir" --work-tree="$repo_root" add --all --ignore-errors -- . ":(exclude)$excl" >/dev/null
 else
-  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" add --all --ignore-errors >/dev/null
+  "$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" --git-dir="$git_dir" --work-tree="$repo_root" add --all --ignore-errors >/dev/null
 fi
 rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then exit "$rc"; fi
-"$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" write-tree
+"$git_bin" ${SAFE_GIT_SH_FLAGS} -C "$repo_root" --git-dir="$git_dir" write-tree
 `;
 
 async function runTargetCommand(subprocess, { argv, cwd, env = {}, stdinData, maxBytes = 8 * 1024 * 1024, timeoutMs = 30000, signal }) {
@@ -219,7 +219,7 @@ export async function diffTargetTrees({ subprocess, gitExe, repo, before, after,
   if (before === after) return [];
   const res = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'diff-tree', '-r', '-M', '-z', '--numstat', before, after],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, '--git-dir', repo.gitDir, 'diff-tree', '-r', '-M', '-z', '--numstat', before, after],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: outputMaxBytes,
@@ -235,7 +235,7 @@ export async function diffTargetTrees({ subprocess, gitExe, repo, before, after,
 export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, path, maxFileBytes, timeoutMs, signal }) {
   const lsRes = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'ls-tree', '-z', '-l', tree, '--', path],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, '--git-dir', repo.gitDir, 'ls-tree', '-z', '-l', tree, '--', path],
       cwd: repo.root,
       env: { ...gitEnv(repo), GIT_LITERAL_PATHSPECS: '1' },
       maxBytes: 65536,
@@ -251,7 +251,7 @@ export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, p
   if (size > maxFileBytes) return { kind: 'oversized' };
   const blobRes = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'cat-file', 'blob', match[2]],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, '--git-dir', repo.gitDir, 'cat-file', 'blob', match[2]],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: maxFileBytes + 1,
@@ -267,7 +267,7 @@ export async function readTargetSnapshotBlob({ subprocess, gitExe, repo, tree, p
 export async function targetGitlinkPaths({ subprocess, gitExe, repo, outputMaxBytes, timeoutMs, signal }) {
   const res = assertOk(
     await runTargetCommand(subprocess, {
-      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'ls-files', '-z', '--stage'],
+      argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, '--git-dir', repo.gitDir, '--work-tree', repo.root, 'ls-files', '-z', '--stage'],
       cwd: repo.root,
       env: gitEnv(repo),
       maxBytes: outputMaxBytes,
@@ -286,7 +286,7 @@ export async function targetGitlinkPaths({ subprocess, gitExe, repo, outputMaxBy
 export async function targetIgnoredPaths({ subprocess, gitExe, repo, relPaths, outputMaxBytes, timeoutMs, signal }) {
   if (relPaths.length === 0) return new Set();
   const res = await runTargetCommand(subprocess, {
-    argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, 'check-ignore', '-z', '--stdin'],
+    argv: [gitExe, ...BASE_CONFIG, '-C', repo.root, '--git-dir', repo.gitDir, '--work-tree', repo.root, 'check-ignore', '-z', '--stdin'],
     cwd: repo.root,
     env: gitEnv(repo),
     stdinData: `${relPaths.join('\0')}\0`,
