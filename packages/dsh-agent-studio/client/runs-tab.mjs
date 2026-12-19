@@ -5,18 +5,21 @@ import {
 } from './run-inbox-helpers.mjs';
 export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, mergeAttachLogState, transitionInputState };
 
+const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
+
 export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, SectionHead, Problem, requestId, timeoutMs }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
   const Approval = createApprovalCard({ React, call, Button, Problem, timeoutMs });
 
-  function RunRow({ t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession, acknowledged, onToggleRead, onUnconfirmedChange }) {
-    const [logState, setLogState] = useState(null);
+  function RunRow({
+    t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
+    acknowledged, onToggleRead, inputState, setInputState, logState, setLogState, tabAliveRef,
+  }) {
     const [tailing, setTailing] = useState(false);
     const [logError, setLogError] = useState(null);
     const [actionBusy, setActionBusy] = useState(null);
     const [actionError, setActionError] = useState(null);
-    const [inputState, setInputState] = useState({ draft: { text: '' }, unconfirmed: [] });
     const [model, setModel] = useState(entry.model ?? '');
     const [effort, setEffort] = useState(entry.reasoning_effort ?? '');
     const [switchResult, setSwitchResult] = useState(null);
@@ -31,10 +34,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const { draft, unconfirmed } = inputState;
     const active = entry.state === 'running';
-    const hasUnconfirmedInput = active && Boolean(draft.delivery || unconfirmed.length > 0);
-    useEffect(() => {
-      onUnconfirmedChange?.(entry.run_id, hasUnconfirmedInput);
-    }, [entry.run_id, hasUnconfirmedInput]);
+    const hasUnconfirmedInput = active && Boolean(draft.delivery || draft.prevDelivery || unconfirmed.length > 0);
     const isSessionTarget = active && sessionTargetId === entry.run_id;
     const markUnconfirmed = (op_id, text, kind) => setInputState(current =>
       transitionInputState(current, { type: 'uncertain', op_id, text, kind }));
@@ -49,10 +49,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       try {
         const receipt = await call('agent.control', { run_id: entry.run_id, ...payload });
         received = true;
-        if (aliveRef.current) onReceipt?.(receipt);
+        if (tabAliveRef.current) onReceipt?.(receipt);
         await onDone();
       } catch (failure) {
-        if (!aliveRef.current) return;
+        if (!tabAliveRef.current) return;
         const unknownCodes = ['control-result-unknown', 'control-receipt-persist-failed'];
         const uncertain = !received && tag === 'input' && (!failure.code || /^http-5/.test(failure.code) ||
           [...unknownCodes, 'internal', 'network', 'timeout'].includes(failure.code));
@@ -60,7 +60,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           markUnconfirmed(payload.op_id, payload.text, unknownCodes.includes(failure.code) ? 'unknown' : 'unconfirmed');
         } else {
           if (tag === 'input' && payload.op_id) setInputState(current => transitionInputState(current, { type: 'reject_error', op_id: payload.op_id }));
-          setActionError(failure);
+          if (aliveRef.current) setActionError(failure);
         }
       } finally {
         actBusyRef.current = false;
@@ -223,7 +223,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [workspaceFilter, setWorkspaceFilter] = useState('');
     const [sessionQuery, setSessionQuery] = useState('');
     const [readIds, setReadIds] = useState(() => loadReadRunIds());
-    const [unconfirmedByRun, setUnconfirmedByRun] = useState({});
+    const [inputStateByRun, setInputStateByRun] = useState({});
+    const [logStateByRun, setLogStateByRun] = useState({});
+    const tabAliveRef = useRef(true);
+    useEffect(() => { tabAliveRef.current = true; return () => { tabAliveRef.current = false; }; }, []);
 
     const runs = data.runs ?? [];
     const workspaces = data.workspaces ?? [];
@@ -251,14 +254,18 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         return next;
       });
     };
-    const onUnconfirmedChange = (runId, flagged) => {
-      setUnconfirmedByRun(prev => {
-        const cur = Boolean(prev[runId]);
-        if (cur === flagged) return prev;
-        const next = { ...prev };
-        if (flagged) next[runId] = true;
-        else delete next[runId];
-        return next;
+    const updateInputState = (runId, updater) => {
+      setInputStateByRun(prev => {
+        const cur = prev[runId] ?? EMPTY_INPUT_STATE;
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return next === cur ? prev : { ...prev, [runId]: next };
+      });
+    };
+    const updateLogState = (runId, updater) => {
+      setLogStateByRun(prev => {
+        const cur = prev[runId] ?? null;
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return next === cur ? prev : { ...prev, [runId]: next };
       });
     };
 
@@ -277,8 +284,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const scopedRuns = runs.filter(matchesScope);
     const grouped = { needs_attention: [], running: [], completed: [], archived: [] };
     for (const entry of scopedRuns) {
+      const st = inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE;
+      const hasUnconfirmed = entry.state === 'running' && Boolean(st.draft.delivery || st.draft.prevDelivery || st.unconfirmed.length > 0);
       const bucket = classifyRunBucket(entry, {
-        hasUnconfirmedInput: Boolean(unconfirmedByRun[entry.run_id]),
+        hasUnconfirmedInput: hasUnconfirmed,
         acknowledged: readSet.has(entry.run_id),
       });
       grouped[bucket].push(entry);
@@ -390,7 +399,11 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
               onOpenSession: openRunSession,
               acknowledged: readSet.has(entry.run_id),
               onToggleRead: toggleRead,
-              onUnconfirmedChange,
+              inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
+              setInputState: updater => updateInputState(entry.run_id, updater),
+              logState: logStateByRun[entry.run_id] ?? null,
+              setLogState: updater => updateLogState(entry.run_id, updater),
+              tabAliveRef,
             })))),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0

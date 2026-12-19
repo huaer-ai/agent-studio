@@ -274,9 +274,9 @@ describe('M1 approval notifier & attention inbox classification/UI', () => {
     assert.deepEqual(Object.keys(RUN_TEXT.en).sort(), Object.keys(RUN_TEXT.zh).sort());
   });
 
-  it('RunsTab renders grouped attention buckets, bounded completed note, filters, mark-read, open-session, and live status', () => {
-    let slots, index, controls;
+  function makeRunsRenderer(call = async () => ({})) {
     const instances = new Map();
+    let slots = [], index = 0, reqN = 0;
     const React = {
       Fragment: 'Fragment',
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -289,26 +289,46 @@ describe('M1 approval notifier & attention inbox classification/UI', () => {
       useEffect() {},
     };
     const RunsTab = createRunsTab({
-      React, call: async () => ({}), requestId: () => 'id-1', timeoutMs: 5000,
+      React, call, requestId: () => `id-${++reqN}`, timeoutMs: 5000,
       Badge: 'Badge', Button: 'Button', TextInput: 'TextInput', Empty: 'Empty', SectionHead: 'SectionHead', Problem: 'Problem',
     });
+    const render = props => {
+      const controls = new Map();
+      const visit = (node, path) => {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node)) { node.forEach((c, i) => visit(c, `${path}.${i}`)); return; }
+        if (typeof node.type === 'function') {
+          const id = `${path}/${node.type.name}:${node.props.key ?? ''}`;
+          if (!instances.has(id)) instances.set(id, []);
+          slots = instances.get(id); index = 0;
+          visit(node.type(node.props), id);
+        } else {
+          const id = node.props?.['data-testid'] ?? node.props?.testId;
+          if (id) { if (!controls.has(id)) controls.set(id, []); controls.get(id).push(node); }
+          visit(node.children, path);
+        }
+      };
+      visit(React.createElement(RunsTab, props), 'root');
+      return controls;
+    };
+    return { render };
+  }
+
+  it('RunsTab renders grouped attention buckets, bounded completed note, filters, mark-read, open-session, and live status', () => {
+    const { render } = makeRunsRenderer();
     const openedSessions = [];
     const baseProps = {
       t: TEXT.en,
       data: {
         hosts: [{ host_id: 'h1', name: 'lab' }, { host_id: 'h2', name: 'gpu' }],
-        workspaces: [
-          { workspace_id: 'w1', host_id: 'h1', name: 'api' },
-          { workspace_id: 'w2', host_id: 'h2', name: 'ml' },
-        ],
+        workspaces: [{ workspace_id: 'w1', host_id: 'h1', name: 'api' }, { workspace_id: 'w2', host_id: 'h2', name: 'ml' }],
         runs: [
           { run_id: 'r-ap', environment_id: 'w1', session_id: 'sess-1', backend: 'claude-code', model: 'sonnet', state: 'running', pending_approval_id: 'ap-1', last_seq: 3 },
           { run_id: 'r-run', environment_id: 'w2', session_id: 'sess-2', backend: 'codex', model: 'gpt-5', state: 'running', last_seq: 2 },
           { run_id: 'r-ok', environment_id: 'w1', session_id: 'sess-3', backend: 'opencode', model: 'm1', state: 'completed', exit_code: 0, last_seq: 9 },
           { run_id: 'r-int', environment_id: 'w2', session_id: 'sess-4', backend: 'agy', model: 'm2', state: 'interrupted', last_seq: 4 },
         ],
-        egress: {},
-        stale: {},
+        egress: {}, stale: {},
       },
       hostName: id => (id === 'h1' ? 'lab' : 'gpu'),
       run: (_k, fn) => fn(), busy: null, load: async () => {},
@@ -317,24 +337,7 @@ describe('M1 approval notifier & attention inbox classification/UI', () => {
       knownSessionIds: new Set(['sess-1', 'sess-3']),
       notifyEnabled: false, notifyPermission: 'default', onToggleNotify: () => {},
     };
-
-    function visit(node, path) {
-      if (!node || typeof node !== 'object') return;
-      if (Array.isArray(node)) { node.forEach((c, i) => visit(c, `${path}.${i}`)); return; }
-      if (typeof node.type === 'function') {
-        const id = `${path}/${node.type.name}:${node.props.key ?? ''}`;
-        if (!instances.has(id)) instances.set(id, []);
-        slots = instances.get(id); index = 0;
-        visit(node.type(node.props), id);
-      } else {
-        const id = node.props?.['data-testid'] ?? node.props?.testId;
-        if (id) { if (!controls.has(id)) controls.set(id, []); controls.get(id).push(node); }
-        visit(node.children, path);
-      }
-    }
-    const render = (override = {}) => { controls = new Map(); visit(React.createElement(RunsTab, { ...baseProps, ...override }), 'root'); };
-    render();
-
+    let controls = render(baseProps);
     assert.ok(controls.get('events-status')?.[0]?.props['data-mode'] === 'live');
     assert.ok(controls.get('runs-notify-toggle')?.[0]);
     assert.ok(controls.get('runs-group-needs_attention'));
@@ -343,27 +346,57 @@ describe('M1 approval notifier & attention inbox classification/UI', () => {
     assert.ok(controls.get('runs-completed-bounded-note'));
     assert.ok(controls.get('runs-group-archived'));
 
-    // Open session button appears only for knownSessionIds (sess-1 and sess-3)
     assert.equal(controls.get('run-open-session')?.length, 2);
     controls.get('run-open-session')[0].props.onClick();
     assert.deepEqual(openedSessions, ['sess-1']);
 
-    // Mark completed run as read -> moves from completed to archived
     controls.get('run-mark-read')[0].props.onClick();
-    render();
+    controls = render(baseProps);
     assert.equal(controls.get('runs-group-completed'), undefined);
     assert.ok(controls.get('run-unmark-read'));
 
-    // Filter by host h2 -> keeps only w2 runs (r-run and r-int)
     controls.get('runs-filter-host')[0].props.onChange({ target: { value: 'h2' } });
-    render();
+    controls = render(baseProps);
     assert.equal(controls.get('runs-group-needs_attention'), undefined);
     assert.equal(controls.get('agent-run')?.length, 2);
 
-    // Clear filters restores all 4 runs
     controls.get('runs-clear-filters')[0].props.onClick();
-    render();
+    controls = render(baseProps);
     assert.equal(controls.get('agent-run')?.length, 4);
+  });
+
+  it('preserves draft, unconfirmed input banner, and in-flight retry receipt across running <-> needs_attention bucket moves', async () => {
+    const releaseRetry = Promise.withResolvers();
+    let callCount = 0;
+    const { render } = makeRunsRenderer(async (_method, payload) => {
+      callCount += 1;
+      if (callCount === 1) throw Object.assign(new Error('network drop'), { code: 'network' });
+      await releaseRetry.promise;
+      return { accepted: true, op_id: payload.op_id };
+    });
+    const props = {
+      t: TEXT.en,
+      data: { runs: [{ run_id: 'r1', environment_id: 'w1', session_id: 's1', backend: 'codex', model: 'gpt-5', state: 'running', last_seq: 1 }], workspaces: [], hosts: [], egress: {}, stale: {} },
+      hostName: () => 'lab', run: (_k, fn) => fn(), busy: null, load: async () => {},
+    };
+    let ui = render(props);
+    assert.ok(ui.get('runs-group-running'));
+    ui.get('run-input-text')[0].props.onChange('deploy');
+    ui = render(props);
+    await ui.get('run-input-send')[0].props.onClick();
+    ui = render(props);
+    assert.ok(ui.get('runs-group-needs_attention'), 'unconfirmed input moves run into needs_attention');
+    assert.equal(ui.get('run-input-text')[0].props.value, 'deploy', 'draft text must survive bucket move');
+    assert.ok(ui.get('run-input-delivery'), 'unconfirmed notice must survive bucket move');
+    const retryPromise = ui.get('run-input-send')[0].props.onClick();
+    ui = render(props);
+    assert.ok(ui.get('runs-group-needs_attention'), 'must not bounce out of needs_attention mid-retry');
+    releaseRetry.resolve();
+    await retryPromise;
+    ui = render(props);
+    assert.ok(ui.get('runs-group-running'), 'resolving retry moves run cleanly back to running');
+    assert.equal(ui.get('run-input-text')[0].props.value, '');
+    assert.equal(ui.get('run-input-delivery'), undefined);
   });
 
   it('inlines helper modules recursively into served assets preserving exact 5-asset surface', () => {

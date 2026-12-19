@@ -8,7 +8,7 @@ const h=React.createElement,{useState,useEffect,useCallback,useRef}=React;
 
 const PANEL_ID=`agent-studio-hosts`;
 const POLL_MS=3000;
-const LIVE_SAFETY_POLL_MS=30000;
+const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
 const TABS=[`workspaces`,`hosts`,`profiles`,`runs`];
@@ -143,6 +143,7 @@ function Panel({useWorkspaces}={}) {
   const appliedSeq=useRef(0);
   const inFlight=useRef(0);
   const lastLoadAt=useRef(0);
+  const hasLoadError=useRef(false);
   const eventsModeRef=useRef(eventStreamSnapshot.mode);
   const unmountCtrl=useRef(null);
   const openSessionSeq=useRef(0);
@@ -203,10 +204,11 @@ function Panel({useWorkspaces}={}) {
             loaded:true,
           };
         });
+        hasLoadError.current=Boolean(partialError);
         setLoadError(partialError);
       }
     } catch(failure) {
-      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; setLoadError(failure); }
+      if(alive.current&&seq>appliedSeq.current) { appliedSeq.current=seq; hasLoadError.current=true; setLoadError(failure); }
     } finally {
       inFlight.current=Math.max(0,inFlight.current-1);
     }
@@ -216,12 +218,12 @@ function Panel({useWorkspaces}={}) {
     alive.current=true;
     unmountCtrl.current=typeof AbortController===`function`?new AbortController():null;
     load();
-    // Under live SSE, skip routine 3s polls and perform only a 30s safety sweep; on degraded/idle, poll every 3s; on 401/403, stop.
+    // Under live healthy SSE, slow routine polls to a 9s safety sweep; on loadError/degraded/idle, poll every 3s; on 401/403, stop.
     const timer=setInterval(()=>{
       if(!alive.current||inFlight.current!==0) return;
       const mode=eventsModeRef.current;
       if(mode===`unauthorized`) return;
-      if(mode===`live`&&Date.now()-lastLoadAt.current<LIVE_SAFETY_POLL_MS) return;
+      if(mode===`live`&&!hasLoadError.current&&Date.now()-lastLoadAt.current<LIVE_SAFETY_POLL_MS) return;
       load();
     },POLL_MS);
     return ()=>{alive.current=false;clearInterval(timer);unmountCtrl.current?.abort();};
@@ -230,9 +232,14 @@ function Panel({useWorkspaces}={}) {
   useEffect(()=>{
     let refreshTimer=null;
     const onSnap=next=>{eventsModeRef.current=next.mode;setEventsState(next);};
-    const onChange=kind=>{
-      if(!alive.current||kind===`auth_revoked`||refreshTimer!==null) return;
-      refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},EVENT_REFRESH_DEBOUNCE_MS);
+    const onChange=(kind,ev)=>{
+      if(!alive.current||kind===`auth_revoked`) return;
+      const p=ev?.payload;
+      const delay=p?.topic===`workspace`&&p?.action===`connection`
+        ?(p?.detail?.state===`connecting`?600:p?.detail?.code===`channel-disconnected`?400:EVENT_REFRESH_DEBOUNCE_MS)
+        :EVENT_REFRESH_DEBOUNCE_MS;
+      if(refreshTimer!==null) clearTimeout(refreshTimer);
+      refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},delay);
     };
     const onWs=next=>setUiWsState(next);
     const onTabReq=next=>{if(TABS.includes(next)) {setTab(next);remembered.set(next);}};
