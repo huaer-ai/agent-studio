@@ -1,0 +1,319 @@
+// Autopilot & Mechanical :ro Verifier management tab (Phase B · M6).
+// Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `ap`.
+
+const AP_BACKENDS = ['claude-code', 'codex', 'agy', 'opencode', 'dsh'];
+
+function apEmptyForm() {
+  return {
+    rule_id: null,
+    name: '',
+    trigger_kind: 'cron',
+    schedule_expr: '*/30 * * * *',
+    timezone: 'UTC',
+    webhook_provider: 'github',
+    webhook_secret_ref: '',
+    target_env_id: '',
+    template_kind: 'coder_verifier',
+    coder_backend: 'claude-code',
+    coder_prompt: '',
+    verifier_backend: 'codex',
+    verifier_prompt: '',
+    approval_timeout_sec: '300',
+    approval_on_timeout: 'deny',
+    daily_run_cap: '10',
+    max_concurrent_runs: '1',
+  };
+}
+
+function apFormFromRule(rule) {
+  const tpl = rule.template ?? {};
+  return {
+    rule_id: rule.rule_id,
+    name: rule.name ?? '',
+    trigger_kind: rule.trigger_kind ?? 'cron',
+    schedule_expr: rule.schedule_expr ?? '*/30 * * * *',
+    timezone: rule.timezone ?? 'UTC',
+    webhook_provider: rule.webhook_provider ?? 'github',
+    webhook_secret_ref: rule.webhook_secret_ref ?? '',
+    target_env_id: rule.target_env_id ?? '',
+    template_kind: rule.template_kind ?? 'single_sandbox',
+    coder_backend: tpl.coder?.backend ?? 'claude-code',
+    coder_prompt: tpl.coder?.prompt ?? '',
+    verifier_backend: tpl.verifier?.backend ?? 'codex',
+    verifier_prompt: tpl.verifier?.prompt ?? '',
+    approval_timeout_sec: String(rule.approval_timeout_sec ?? 300),
+    approval_on_timeout: rule.approval_on_timeout === 'interrupt' ? 'interrupt' : 'deny',
+    daily_run_cap: String(rule.daily_run_cap ?? 10),
+    max_concurrent_runs: String(rule.max_concurrent_runs ?? 1),
+  };
+}
+
+function apBuildPayload(form) {
+  const template = {};
+  if (form.template_kind !== 'verifier_only') {
+    template.coder = { backend: form.coder_backend, ...(form.coder_prompt.trim() ? { prompt: form.coder_prompt.trim() } : {}) };
+  }
+  if (form.template_kind !== 'single_sandbox') {
+    template.verifier = { backend: form.verifier_backend, ...(form.verifier_prompt.trim() ? { prompt: form.verifier_prompt.trim() } : {}) };
+  }
+  const payload = {
+    name: form.name.trim(),
+    trigger_kind: form.trigger_kind,
+    template_kind: form.template_kind,
+    template,
+    approval_timeout_sec: Number(form.approval_timeout_sec) || 300,
+    approval_on_timeout: form.approval_on_timeout,
+    daily_run_cap: Number(form.daily_run_cap) || 10,
+    max_concurrent_runs: Number(form.max_concurrent_runs) || 1,
+  };
+  if (form.rule_id) payload.rule_id = form.rule_id;
+  if (form.target_env_id) payload.target_env_id = form.target_env_id;
+  if (form.trigger_kind === 'cron') {
+    payload.schedule_expr = form.schedule_expr.trim();
+    payload.timezone = form.timezone.trim() || 'UTC';
+  } else if (form.trigger_kind === 'webhook') {
+    payload.webhook_provider = form.webhook_provider;
+    if (form.webhook_secret_ref.trim()) payload.webhook_secret_ref = form.webhook_secret_ref.trim();
+  }
+  return payload;
+}
+
+function apOriginUrl(path) {
+  const origin = globalThis.location?.origin;
+  return origin && origin !== 'null' ? `${origin}${path}` : path;
+}
+
+export function createAutopilotTab({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
+  const h = React.createElement;
+  const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
+
+  function AutopilotRuleForm({ t, workspaces, initial, busy, onCancel, onSubmit }) {
+    const [form, setForm] = useState(() => initial ? apFormFromRule(initial) : apEmptyForm());
+    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+    const readyWorkspaces = (workspaces ?? []).filter(w => w.state === 'ready');
+    const canSave = Boolean(form.name.trim())
+      && (form.trigger_kind !== 'cron' || Boolean(form.schedule_expr.trim()))
+      && (form.trigger_kind !== 'webhook' || Boolean(form.webhook_secret_ref.trim()));
+
+    return h('form', {
+      className: 'as-card',
+      'data-testid': 'autopilot-form',
+      onSubmit: event => { event.preventDefault(); if (canSave) onSubmit(apBuildPayload(form)); },
+    },
+      h('div', { className: 'as-section-head' },
+        h('h3', null, form.rule_id ? t.autopilotEditRule : t.autopilotNewRule),
+        h('span', { className: 'as-grow' }),
+        h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: onCancel, testId: 'autopilot-form-cancel' })),
+      h('div', { className: 'as-form' },
+        h(Field, { label: t.autopilotRuleName },
+          h(TextInput, { value: form.name, onChange: v => set('name', v), placeholder: 'nightly-audit', testId: 'autopilot-name' })),
+        h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotTriggerKind },
+            h('select', { className: 'as-input', value: form.trigger_kind, 'data-testid': 'autopilot-trigger-kind', onChange: e => set('trigger_kind', e.target.value) },
+              h('option', { value: 'cron' }, t.autopilotTriggerCron),
+              h('option', { value: 'webhook' }, t.autopilotTriggerWebhook),
+              h('option', { value: 'manual' }, t.autopilotTriggerManual))),
+          h(Field, { label: t.autopilotTemplate },
+            h('select', { className: 'as-input', value: form.template_kind, 'data-testid': 'autopilot-template-kind', onChange: e => set('template_kind', e.target.value) },
+              h('option', { value: 'coder_verifier' }, t.autopilotTemplateCoderVerifier),
+              h('option', { value: 'single_sandbox' }, t.autopilotTemplateSingle),
+              h('option', { value: 'verifier_only' }, t.autopilotTemplateVerifierOnly)))),
+        form.trigger_kind === 'cron' ? h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotSchedule },
+            h(TextInput, { value: form.schedule_expr, onChange: v => set('schedule_expr', v), placeholder: '*/30 * * * *', mono: true, testId: 'autopilot-schedule' })),
+          h(Field, { label: t.autopilotTimezone },
+            h(TextInput, { value: form.timezone, onChange: v => set('timezone', v), placeholder: 'UTC', testId: 'autopilot-timezone' }))) : null,
+        form.trigger_kind === 'webhook' ? h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotWebhookProvider },
+            h('select', { className: 'as-input', value: form.webhook_provider, 'data-testid': 'autopilot-webhook-provider', onChange: e => set('webhook_provider', e.target.value) },
+              h('option', { value: 'github' }, 'GitHub (X-Hub-Signature-256)'),
+              h('option', { value: 'gitlab' }, 'GitLab (X-Gitlab-Token)'),
+              h('option', { value: 'generic' }, 'Generic HMAC-SHA256'))),
+          h(Field, { label: t.autopilotWebhookSecret },
+            h(TextInput, { value: form.webhook_secret_ref, onChange: v => set('webhook_secret_ref', v), placeholder: 'AGENT_STUDIO_WEBHOOK_SECRET', mono: true, testId: 'autopilot-webhook-secret' }))) : null,
+        h(Field, { label: t.autopilotTargetWorkspace },
+          h('select', { className: 'as-input', value: form.target_env_id, 'data-testid': 'autopilot-target-env', onChange: e => set('target_env_id', e.target.value) },
+            h('option', { value: '' }, t.autopilotTargetNone),
+            ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.name} (${w.remote_root})`)))),
+        form.template_kind !== 'verifier_only' ? h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotCoderBackend },
+            h('select', { className: 'as-input', value: form.coder_backend, 'data-testid': 'autopilot-coder-backend', onChange: e => set('coder_backend', e.target.value) },
+              ...AP_BACKENDS.map(b => h('option', { key: b, value: b }, b)))),
+          h(Field, { label: t.autopilotCoderPrompt },
+            h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' }))) : null,
+        form.template_kind !== 'single_sandbox' ? h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotVerifierBackend },
+            h('select', { className: 'as-input', value: form.verifier_backend, 'data-testid': 'autopilot-verifier-backend', onChange: e => set('verifier_backend', e.target.value) },
+              ...AP_BACKENDS.map(b => h('option', { key: b, value: b }, b)))),
+          h(Field, { label: t.autopilotVerifierPrompt },
+            h(TextInput, { value: form.verifier_prompt, onChange: v => set('verifier_prompt', v), placeholder: 'Verify diff read-only', testId: 'autopilot-verifier-prompt' }))) : null,
+        h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotApprovalTimeout },
+            h(TextInput, { value: form.approval_timeout_sec, onChange: v => set('approval_timeout_sec', v), testId: 'autopilot-timeout' })),
+          h(Field, { label: t.autopilotApprovalPolicy },
+            h('select', { className: 'as-input', value: form.approval_on_timeout, 'data-testid': 'autopilot-policy', onChange: e => set('approval_on_timeout', e.target.value) },
+              h('option', { value: 'deny' }, t.autopilotPolicyDeny),
+              h('option', { value: 'interrupt' }, t.autopilotPolicyInterrupt)))),
+        h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.autopilotDailyCap },
+            h(TextInput, { value: form.daily_run_cap, onChange: v => set('daily_run_cap', v), testId: 'autopilot-daily-cap' })),
+          h(Field, { label: t.autopilotMaxConc },
+            h(TextInput, { value: form.max_concurrent_runs, onChange: v => set('max_concurrent_runs', v), testId: 'autopilot-max-conc' }))),
+        h('div', { className: 'as-actions' },
+          h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
+  }
+
+  return function AutopilotTab({ t, data, run, busy }) {
+    const [rules, setRules] = useState([]);
+    const [runs, setRuns] = useState([]);
+    const [loaded, setLoaded] = useState(false);
+    const [localError, setLocalError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [editing, setEditing] = useState(null); // null | 'new' | rule object
+    const [copiedId, setCopiedId] = useState(null);
+    const alive = useRef(true);
+    const seqRef = useRef(0);
+    const ctrlRef = useRef(null);
+
+    const refresh = useCallback(async () => {
+      ctrlRef.current?.abort();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      ctrlRef.current = ctrl;
+      const seq = ++seqRef.current;
+      try {
+        const [rList, runList] = await Promise.all([
+          call('autopilot.list', {}, { signal: ctrl?.signal ?? null }),
+          call('autopilot.runs', { limit: 30 }, { signal: ctrl?.signal ?? null }),
+        ]);
+        if (alive.current && seqRef.current === seq) {
+          setRules(Array.isArray(rList) ? rList : []);
+          setRuns(Array.isArray(runList) ? runList : []);
+          setLoaded(true);
+          setLocalError(null);
+        }
+      } catch (err) {
+        if (alive.current && seqRef.current === seq && err?.code !== 'aborted') {
+          setLoaded(true);
+          setLocalError(err);
+        }
+      }
+    }, []);
+
+    useEffect(() => {
+      alive.current = true;
+      refresh();
+      return () => { alive.current = false; ctrlRef.current?.abort(); };
+    }, [refresh]);
+
+    const copyUrl = async (id, path) => {
+      const full = apOriginUrl(path);
+      try {
+        await globalThis.navigator?.clipboard?.writeText?.(full);
+        setCopiedId(id);
+        setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500);
+      } catch (err) {
+        setNotice(`${t.copyManually} (${err?.message ?? full})`);
+      }
+    };
+
+    const wsName = id => data.workspaces?.find(w => w.workspace_id === id)?.name ?? id;
+
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'autopilot-tab' },
+      h(SectionHead, { title: t.autopilot, count: rules.length },
+        h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'autopilot-refresh' }),
+        h(Button, { label: t.autopilotNewRule, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'autopilot-new' })),
+      h('div', { className: 'as-muted' }, t.autopilotHint),
+      localError ? h(Problem, { t, error: localError, testId: 'autopilot-error', className: 'as-banner' }) : null,
+      notice ? h('div', { className: 'as-note', role: 'status', 'data-testid': 'autopilot-notice' }, notice) : null,
+      editing ? h(AutopilotRuleForm, {
+        t, workspaces: data.workspaces, initial: editing === 'new' ? null : editing, busy,
+        onCancel: () => setEditing(null),
+        onSubmit: payload => run('autopilot-save', async () => {
+          const method = payload.rule_id ? 'autopilot.update' : 'autopilot.create';
+          await call(method, payload);
+          setEditing(null);
+          await refresh();
+        }),
+      }) : null,
+      loaded && rules.length === 0 && !editing ? h(Empty, { text: t.autopilotNoRules }) : null,
+      ...rules.map(rule => {
+        const isPaused = rule.state === 'paused';
+        const webhookPath = `/agent-studio/webhooks/${rule.rule_id}`;
+        return h('div', { key: rule.rule_id, className: 'as-card', 'data-testid': 'autopilot-rule-row', 'data-rule-id': rule.rule_id },
+          h('div', { className: 'as-row' },
+            h('strong', null, rule.name),
+            h(Badge, { state: rule.state, label: rule.state }),
+            h('span', { className: 'as-chip' }, rule.trigger_kind),
+            h('span', { className: 'as-chip' }, rule.template_kind),
+            rule.schedule_expr ? h('code', { className: 'as-mono' }, rule.schedule_expr) : null,
+            rule.target_env_id ? h('span', { className: 'as-muted' }, wsName(rule.target_env_id)) : null,
+            h('span', { className: 'as-grow' }),
+            h(Button, {
+              label: t.autopilotTriggerNow, small: true, variant: 'primary', disabled: busy !== null || isPaused,
+              testId: `autopilot-trigger-${rule.rule_id}`,
+              onClick: () => run(`autopilot-trigger:${rule.rule_id}`, async () => {
+                const res = await call('autopilot.trigger', { rule_id: rule.rule_id });
+                setNotice(t.autopilotTriggered(res?.ap_run_id ?? rule.rule_id));
+                await refresh();
+              }),
+            }),
+            h(Button, {
+              label: isPaused ? t.autopilotResume : t.autopilotPause, small: true, disabled: busy !== null,
+              testId: `autopilot-toggle-${rule.rule_id}`,
+              onClick: () => run(`autopilot-toggle:${rule.rule_id}`, async () => {
+                await call(isPaused ? 'autopilot.resume' : 'autopilot.pause', { rule_id: rule.rule_id });
+                await refresh();
+              }),
+            }),
+            h(Button, { label: t.edit, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setEditing(rule), testId: `autopilot-edit-${rule.rule_id}` }),
+            h(Button, {
+              label: t.remove, small: true, variant: 'danger', disabled: busy !== null,
+              testId: `autopilot-remove-${rule.rule_id}`,
+              onClick: () => {
+                if (!globalThis.confirm(t.autopilotConfirmRemove(rule.name))) return;
+                return run(`autopilot-remove:${rule.rule_id}`, async () => {
+                  await call('autopilot.remove', { rule_id: rule.rule_id });
+                  await refresh();
+                });
+              },
+            })),
+          rule.trigger_kind === 'webhook' ? h('div', { className: 'as-row', style: { marginTop: '6px' } },
+            h('span', { className: 'as-muted' }, `${t.autopilotWebhookUrl}:`),
+            h('code', { className: 'as-mono' }, apOriginUrl(webhookPath)),
+            h(Button, { label: copiedId === rule.rule_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(rule.rule_id, webhookPath) })) : null,
+          rule.consecutive_failures > 0 ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { marginTop: '6px' } },
+            t.autopilotCircuitHint(rule.consecutive_failures)) : null);
+      }),
+      h(SectionHead, { title: t.autopilotRunsTitle, count: runs.length }),
+      loaded && runs.length === 0 ? h(Empty, { text: t.autopilotNoRuns }) : null,
+      ...runs.map(item => {
+        const held = item.state === 'awaiting_human';
+        const active = held || item.state === 'queued' || item.state === 'coding' || item.state === 'verifying';
+        return h('div', { key: item.ap_run_id, className: 'as-card', 'data-testid': 'autopilot-run-row', 'data-ap-run-id': item.ap_run_id },
+          h('div', { className: 'as-row' },
+            h('code', { className: 'as-mono' }, item.ap_run_id),
+            h(Badge, { state: item.state, label: item.state }),
+            item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, item.verdict) : null,
+            h('span', { className: 'as-muted' }, `${item.trigger_kind} · ${item.trigger_key}`),
+            h('span', { className: 'as-grow' }),
+            held ? h(Button, {
+              label: t.autopilotRelease, small: true, variant: 'primary', disabled: busy !== null,
+              testId: `autopilot-release-${item.ap_run_id}`,
+              onClick: () => run(`autopilot-release:${item.ap_run_id}`, async () => {
+                await call('autopilot.trigger', { ap_run_id: item.ap_run_id });
+                setNotice(t.autopilotReleased(item.ap_run_id));
+                await refresh();
+              }),
+            }) : null,
+            active ? h(Button, {
+              label: t.autopilotCancelRun, small: true, variant: 'danger', disabled: busy !== null,
+              testId: `autopilot-cancel-${item.ap_run_id}`,
+              onClick: () => run(`autopilot-cancel:${item.ap_run_id}`, async () => {
+                await call('autopilot.cancel_run', { ap_run_id: item.ap_run_id });
+                await refresh();
+              }),
+            }) : null),
+          item.error_code ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, item.error_code) : null);
+      }));
+  };
+}

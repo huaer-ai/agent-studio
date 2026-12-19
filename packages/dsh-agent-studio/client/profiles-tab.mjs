@@ -326,3 +326,6 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         })));
   };
 }
+
+export { createAutopilotTab } from './autopilot-tab.mjs';
+export { createNotifyTab } from './notify-tab.mjs';

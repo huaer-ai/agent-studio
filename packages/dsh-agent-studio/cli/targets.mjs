@@ -5,7 +5,7 @@ import { UsageError } from './args.mjs';
 
 const prefix = { host: 'host-', profile: 'profile-', workspace: 'ws-' };
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
-const keys = { host_id: 'host', profile_id: 'profile', workspace_id: 'workspace', environment_id: 'workspace' };
+const keys = { host_id: 'host', target_host_id: 'host', profile_id: 'profile', workspace_id: 'workspace', environment_id: 'workspace', target_env_id: 'workspace' };
 const pathKey = path => path.replace(/\/{2,}/g, '/').replace(/\/$/, '') || '/';
 
 export function resolveTargets(call) {

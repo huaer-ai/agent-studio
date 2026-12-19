@@ -1,0 +1,317 @@
+// Mobile Approval PWA, WebPush Device Subscriptions & IM Channel settings tab (Phase C · M7).
+// Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `nt`.
+
+const NT_KINDS = [
+  ['feishu', 'Feishu / Lark'],
+  ['slack', 'Slack'],
+  ['telegram', 'Telegram'],
+  ['dingtalk', 'DingTalk'],
+  ['webhook_notify', 'Generic Webhook'],
+];
+
+function ntEmptyChannel() {
+  return {
+    channel_id: null,
+    name: '',
+    kind: 'feishu',
+    webhook_url: '',
+    chat_id: '',
+    secret_ref: '',
+    callback_mode: 'pwa_link_only',
+    signing_secret_ref: '',
+    allowed_user_ids: '',
+    high_risk_require_pwa: true,
+    push_delay_sec: '10',
+  };
+}
+
+function ntFormFromChannel(ch) {
+  return {
+    channel_id: ch.channel_id,
+    name: ch.name ?? '',
+    kind: ch.kind ?? 'feishu',
+    webhook_url: ch.config?.webhook_url ?? '',
+    chat_id: ch.config?.chat_id ?? '',
+    secret_ref: ch.secret_ref ?? '',
+    callback_mode: ch.callback_mode ?? 'pwa_link_only',
+    signing_secret_ref: ch.signing_secret_ref ?? '',
+    allowed_user_ids: Array.isArray(ch.allowed_user_ids) ? ch.allowed_user_ids.join(', ') : '',
+    high_risk_require_pwa: ch.high_risk_require_pwa !== false,
+    push_delay_sec: String(ch.push_delay_sec ?? 10),
+  };
+}
+
+function ntBuildChannelPayload(form) {
+  const config = form.kind === 'telegram'
+    ? (form.chat_id.trim() ? { chat_id: form.chat_id.trim() } : {})
+    : (form.webhook_url.trim() ? { webhook_url: form.webhook_url.trim() } : {});
+  const allowed = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean);
+  const payload = {
+    name: form.name.trim(),
+    kind: form.kind,
+    config,
+    callback_mode: form.callback_mode,
+    high_risk_require_pwa: form.high_risk_require_pwa !== false,
+    push_delay_sec: Number(form.push_delay_sec) >= 0 ? Number(form.push_delay_sec) : 10,
+  };
+  if (form.channel_id) payload.channel_id = form.channel_id;
+  if (form.secret_ref.trim()) payload.secret_ref = form.secret_ref.trim();
+  if (form.callback_mode === 'interactive_callback') {
+    if (form.signing_secret_ref.trim()) payload.signing_secret_ref = form.signing_secret_ref.trim();
+    payload.allowed_user_ids = allowed;
+  }
+  return payload;
+}
+
+function ntOriginUrl(path) {
+  const origin = globalThis.location?.origin;
+  return origin && origin !== 'null' ? `${origin}${path}` : path;
+}
+
+function ntEndpointHost(endpoint) {
+  try { return new URL(endpoint).host; }
+  catch (err) { return `${String(endpoint).slice(0, 32)} (${err.name})`; }
+}
+
+function ntBase64UrlToBytes(b64u) {
+  const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
+  const raw = globalThis.atob((b64u + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, ch => ch.charCodeAt(0));
+}
+
+export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, Problem, Empty, SectionHead }) {
+  const h = React.createElement;
+  const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
+
+  function ChannelForm({ t, initial, busy, onCancel, onSubmit }) {
+    const [form, setForm] = useState(() => initial ? ntFormFromChannel(initial) : ntEmptyChannel());
+    const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+    const is7B = form.callback_mode === 'interactive_callback';
+    const allowedCount = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean).length;
+    const canSave = Boolean(form.name.trim())
+      && (!is7B || (Boolean(form.signing_secret_ref.trim()) && allowedCount > 0));
+
+    return h('form', {
+      className: 'as-card',
+      'data-testid': 'notify-channel-form',
+      onSubmit: event => { event.preventDefault(); if (canSave) onSubmit(ntBuildChannelPayload(form)); },
+    },
+      h('div', { className: 'as-section-head' },
+        h('h3', null, form.channel_id ? t.notifyEditChannel : t.notifyNewChannel),
+        h('span', { className: 'as-grow' }),
+        h(Button, { label: t.cancel, small: true, variant: 'ghost', onClick: onCancel, testId: 'notify-form-cancel' })),
+      h('div', { className: 'as-form' },
+        h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.notifyChannelName },
+            h(TextInput, { value: form.name, onChange: v => set('name', v), placeholder: 'owner-feishu', testId: 'notify-channel-name' })),
+          h(Field, { label: t.notifyChannelKind },
+            h('select', { className: 'as-input', value: form.kind, 'data-testid': 'notify-channel-kind', onChange: e => set('kind', e.target.value) },
+              ...NT_KINDS.map(([v, label]) => h('option', { key: v, value: v }, label))))),
+        form.kind === 'telegram'
+          ? h(Field, { label: t.notifyTelegramChat },
+            h(TextInput, { value: form.chat_id, onChange: v => set('chat_id', v), placeholder: '123456789', mono: true, testId: 'notify-chat-id' }))
+          : h(Field, { label: t.notifyWebhookUrl },
+            h(TextInput, { value: form.webhook_url, onChange: v => set('webhook_url', v), placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', mono: true, testId: 'notify-webhook-url' })),
+        h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.notifySecretRef },
+            h(TextInput, { value: form.secret_ref, onChange: v => set('secret_ref', v), placeholder: 'AGENT_STUDIO_IM_TOKEN', mono: true, testId: 'notify-secret-ref' })),
+          h(Field, { label: t.notifyPushDelay },
+            h(TextInput, { value: form.push_delay_sec, onChange: v => set('push_delay_sec', v), testId: 'notify-push-delay' }))),
+        h(Field, { label: t.notifyCallbackMode },
+          h('select', { className: 'as-input', value: form.callback_mode, 'data-testid': 'notify-callback-mode', onChange: e => set('callback_mode', e.target.value) },
+            h('option', { value: 'pwa_link_only' }, t.notifyMode7A),
+            h('option', { value: 'interactive_callback' }, t.notifyMode7B))),
+        is7B ? h('div', { className: 'as-grid-2' },
+          h(Field, { label: t.notifySigningRef },
+            h(TextInput, { value: form.signing_secret_ref, onChange: v => set('signing_secret_ref', v), placeholder: 'AGENT_STUDIO_IM_SIGN_KEY', mono: true, testId: 'notify-signing-ref' })),
+          h(Field, { label: t.notifyAllowedUsers },
+            h(TextInput, { value: form.allowed_user_ids, onChange: v => set('allowed_user_ids', v), placeholder: 'ou_owner', mono: true, testId: 'notify-allowed-users' }))) : null,
+        is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
+          h('input', { type: 'checkbox', checked: form.high_risk_require_pwa, 'data-testid': 'notify-high-risk-pwa', onChange: e => set('high_risk_require_pwa', e.target.checked) }),
+          h('span', null, t.notifyHighRiskPwa)) : null,
+        h('div', { className: 'as-actions' },
+          h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
+  }
+
+  return function NotifyTab({ t, run, busy }) {
+    const [subs, setSubs] = useState([]);
+    const [channels, setChannels] = useState([]);
+    const [vapidKey, setVapidKey] = useState(null);
+    const [loaded, setLoaded] = useState(false);
+    const [localError, setLocalError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [editing, setEditing] = useState(null);
+    const [copiedId, setCopiedId] = useState(null);
+    const alive = useRef(true);
+    const seqRef = useRef(0);
+    const ctrlRef = useRef(null);
+
+    const refresh = useCallback(async () => {
+      ctrlRef.current?.abort();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      ctrlRef.current = ctrl;
+      const seq = ++seqRef.current;
+      try {
+        const [pushList, chanList, vapid] = await Promise.all([
+          call('notify.push.list', {}, { signal: ctrl?.signal ?? null }),
+          call('notify.channel.list', {}, { signal: ctrl?.signal ?? null }),
+          call('notify.vapid_public_key', {}, { signal: ctrl?.signal ?? null }),
+        ]);
+        if (alive.current && seqRef.current === seq) {
+          setSubs(Array.isArray(pushList) ? pushList : []);
+          setChannels(Array.isArray(chanList) ? chanList : []);
+          setVapidKey(vapid?.public_key ?? null);
+          setLoaded(true);
+          setLocalError(null);
+        }
+      } catch (err) {
+        if (alive.current && seqRef.current === seq && err?.code !== 'aborted') {
+          setLoaded(true);
+          setLocalError(err);
+        }
+      }
+    }, []);
+
+    useEffect(() => {
+      alive.current = true;
+      refresh();
+      return () => { alive.current = false; ctrlRef.current?.abort(); };
+    }, [refresh]);
+
+    const copyUrl = async (id, path) => {
+      const full = ntOriginUrl(path);
+      try {
+        await globalThis.navigator?.clipboard?.writeText?.(full);
+        setCopiedId(id);
+        setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500);
+      } catch (err) {
+        setNotice(`${t.copyManually} (${err?.message ?? full})`);
+      }
+    };
+
+    const subscribeThisBrowser = () => run('notify-webpush-subscribe', async () => {
+      const nav = globalThis.navigator;
+      if (!nav?.serviceWorker || !globalThis.PushManager || !globalThis.Notification || !vapidKey) {
+        throw Object.assign(new Error(t.notifyPushUnsupported), { code: 'webpush-unsupported' });
+      }
+      const reg = await nav.serviceWorker.register('/agent-studio-mobile/sw.js', { scope: '/agent-studio-mobile/' });
+      const perm = await globalThis.Notification.requestPermission();
+      if (perm !== 'granted') throw Object.assign(new Error('Notification permission denied'), { code: 'permission-denied' });
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: ntBase64UrlToBytes(vapidKey) });
+      const json = sub.toJSON();
+      await call('notify.push.subscribe', {
+        endpoint: json.endpoint,
+        p256dh: json.keys?.p256dh,
+        auth_secret: json.keys?.auth,
+        label: nav.platform || 'Browser',
+      });
+      setNotice(t.notifyPushSubscribed);
+      await refresh();
+    });
+
+    const pwaUrl = ntOriginUrl('/agent-studio-mobile/');
+
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-testid': 'notify-tab' },
+      h(SectionHead, { title: t.notify },
+        h(Button, { label: t.refresh, small: true, variant: 'ghost', disabled: busy !== null, onClick: refresh, testId: 'notify-refresh' })),
+      h('div', { className: 'as-muted' }, t.notifyHint),
+      localError ? h(Problem, { t, error: localError, testId: 'notify-error', className: 'as-banner' }) : null,
+      notice ? h('div', { className: 'as-note', role: 'status', 'data-testid': 'notify-notice' }, notice) : null,
+
+      // Mobile PWA card
+      h('div', { className: 'as-card', 'data-testid': 'notify-pwa-card' },
+        h('div', { className: 'as-row' },
+          h('strong', null, t.notifyMobileTitle),
+          h('span', { className: 'as-grow' }),
+          h('a', { href: '/agent-studio-mobile/', target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-primary as-btn-small', 'data-testid': 'notify-open-pwa' }, t.notifyOpenPwa),
+          h(Button, { label: copiedId === 'pwa' ? t.copied : t.notifyCopyPwaUrl, small: true, variant: 'ghost', onClick: () => copyUrl('pwa', '/agent-studio-mobile/'), testId: 'notify-copy-pwa' }),
+          h(Button, {
+            label: busy === 'notify-webpush-subscribe' ? t.notifySubscribing : t.notifyEnableThisBrowser,
+            small: true, disabled: busy !== null || !vapidKey, onClick: subscribeThisBrowser, testId: 'notify-subscribe-browser',
+          })),
+        h('div', { className: 'as-muted', style: { marginTop: '6px' } }, t.notifyMobileDesc),
+        h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, pwaUrl)),
+
+      // Push subscriptions
+      h(SectionHead, { title: t.notifyPushTitle, count: subs.length }),
+      loaded && subs.length === 0 ? h(Empty, { text: t.notifyNoPush }) : null,
+      ...subs.map(sub => h('div', { key: sub.sub_id, className: 'as-card', 'data-testid': 'notify-push-row', 'data-sub-id': sub.sub_id },
+        h('div', { className: 'as-row' },
+          h('strong', null, sub.label || sub.sub_id),
+          h(Badge, { state: sub.state, label: sub.state }),
+          h('code', { className: 'as-mono as-muted' }, ntEndpointHost(sub.endpoint)),
+          h('span', { className: 'as-grow' }),
+          h(Button, {
+            label: t.notifySendTest, small: true, disabled: busy !== null, testId: `notify-push-test-${sub.sub_id}`,
+            onClick: () => run(`notify-push-test:${sub.sub_id}`, async () => {
+              await call('notify.push.test', { sub_id: sub.sub_id });
+              setNotice(t.notifyTestSent);
+            }),
+          }),
+          h(Button, {
+            label: t.notifyRevoke, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-push-revoke-${sub.sub_id}`,
+            onClick: () => {
+              if (!globalThis.confirm(t.notifyConfirmRevokePush(sub.label || sub.sub_id))) return;
+              return run(`notify-push-revoke:${sub.sub_id}`, async () => {
+                await call('notify.push.unsubscribe', { sub_id: sub.sub_id });
+                await refresh();
+              });
+            },
+          })))),
+
+      // IM channels
+      h(SectionHead, { title: t.notifyChannelsTitle, count: channels.length },
+        h(Button, { label: t.notifyNewChannel, small: true, variant: 'primary', disabled: busy !== null, onClick: () => setEditing('new'), testId: 'notify-new-channel' })),
+      editing ? h(ChannelForm, {
+        t, initial: editing === 'new' ? null : editing, busy,
+        onCancel: () => setEditing(null),
+        onSubmit: payload => run('notify-channel-save', async () => {
+          const method = payload.channel_id ? 'notify.channel.update' : 'notify.channel.create';
+          await call(method, payload);
+          setEditing(null);
+          await refresh();
+        }),
+      }) : null,
+      loaded && channels.length === 0 && !editing ? h(Empty, { text: t.notifyNoChannels }) : null,
+      ...channels.map(ch => {
+        const isPaused = ch.state === 'paused';
+        const cbPath = `/agent-studio/im-callback/${ch.channel_id}`;
+        return h('div', { key: ch.channel_id, className: 'as-card', 'data-testid': 'notify-channel-row', 'data-channel-id': ch.channel_id },
+          h('div', { className: 'as-row' },
+            h('strong', null, ch.name),
+            h(Badge, { state: ch.state, label: ch.state }),
+            h('span', { className: 'as-chip' }, ch.kind),
+            h('span', { className: 'as-chip' }, ch.callback_mode === 'interactive_callback' ? 'Mode 7B' : 'Mode 7A'),
+            h('span', { className: 'as-grow' }),
+            h(Button, {
+              label: t.notifySendTest, small: true, disabled: busy !== null || isPaused, testId: `notify-channel-test-${ch.channel_id}`,
+              onClick: () => run(`notify-channel-test:${ch.channel_id}`, async () => {
+                await call('notify.channel.test', { channel_id: ch.channel_id });
+                setNotice(t.notifyTestSent);
+              }),
+            }),
+            h(Button, {
+              label: isPaused ? t.autopilotResume : t.autopilotPause, small: true, disabled: busy !== null, testId: `notify-channel-toggle-${ch.channel_id}`,
+              onClick: () => run(`notify-channel-toggle:${ch.channel_id}`, async () => {
+                await call(isPaused ? 'notify.channel.resume' : 'notify.channel.pause', { channel_id: ch.channel_id });
+                await refresh();
+              }),
+            }),
+            h(Button, { label: t.edit, small: true, variant: 'ghost', disabled: busy !== null, onClick: () => setEditing(ch), testId: `notify-channel-edit-${ch.channel_id}` }),
+            h(Button, {
+              label: t.remove, small: true, variant: 'danger', disabled: busy !== null, testId: `notify-channel-remove-${ch.channel_id}`,
+              onClick: () => {
+                if (!globalThis.confirm(t.notifyConfirmRemoveChannel(ch.name))) return;
+                return run(`notify-channel-remove:${ch.channel_id}`, async () => {
+                  await call('notify.channel.remove', { channel_id: ch.channel_id });
+                  await refresh();
+                });
+              },
+            })),
+          ch.callback_mode === 'interactive_callback' ? h('div', { className: 'as-row', style: { marginTop: '6px' } },
+            h('span', { className: 'as-muted' }, `${t.notifyCallbackUrl}:`),
+            h('code', { className: 'as-mono' }, ntOriginUrl(cbPath)),
+            h(Button, { label: copiedId === ch.channel_id ? t.copied : t.autopilotCopyUrl, small: true, variant: 'ghost', onClick: () => copyUrl(ch.channel_id, cbPath) })) : null);
+      }));
+  };
+}

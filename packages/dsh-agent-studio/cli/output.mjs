@@ -42,6 +42,31 @@ export function formatResult(argv, value, format) {
       return table(['BACKEND', 'MODEL', 'STATE', 'APPROVAL', 'WORKSPACE ID', 'RUN ID'], value.runs.map(r => [
         r.backend, r.model, status(r.state, r.start_uncertain && 'start-uncertain'), r.pending_approval_id, r.environment_id, r.run_id,
       ]));
+    case 'pr list':
+      return table(['PROVIDER', 'REPO', 'PR', 'STATE', 'ROUNDS', 'BINDING ID'], (value.bindings ?? value).map(b => [
+        b.provider, b.repo, b.pr_number, status(b.state, b.error_code), `${b.auto_rounds_used ?? 0}/${b.max_auto_rounds ?? '-'}`, b.binding_id,
+      ]));
+    case 'preview list':
+      return table(['PORT', 'MODE', 'STATE', 'URL', 'PREVIEW ID'], (value.previews ?? value).map(p => [
+        p.target_port, p.mode, status(p.state, p.error_code), p.url, p.preview_id,
+      ]));
+    case 'autopilot list':
+      return table(['NAME', 'TRIGGER', 'TEMPLATE', 'STATE', 'FAILS', 'RULE ID'], value.map(r => [
+        r.name, r.schedule_expr ? `${r.trigger_kind} (${r.schedule_expr})` : r.trigger_kind, r.template_kind,
+        status(r.state, r.error_code), r.consecutive_failures ?? 0, r.rule_id,
+      ]));
+    case 'autopilot runs':
+      return table(['STATE', 'VERDICT', 'TRIGGER', 'RULE ID', 'AP RUN ID'], value.map(r => [
+        status(r.state, r.error_code), r.verdict, `${r.trigger_kind}:${r.trigger_key}`, r.rule_id, r.ap_run_id,
+      ]));
+    case 'notify push-list':
+      return table(['LABEL', 'STATE', 'ENDPOINT', 'SUB ID'], value.map(s => [
+        s.label, s.state, s.endpoint, s.sub_id,
+      ]));
+    case 'notify channel-list':
+      return table(['NAME', 'KIND', 'MODE', 'STATE', 'CHANNEL ID'], value.map(c => [
+        c.name, c.kind, c.callback_mode, status(c.state, c.error_code), c.channel_id,
+      ]));
     default: return json();
   }
 }
