@@ -13,8 +13,10 @@ export const CURRENT_HOST_BOOT = (() => {
   catch (err) { return `${hostname()}:${err?.code ?? 'nobootid'}`; }
 })();
 
+const HARNESS_BACKEND_RE = /^harness:[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
+export const isHarnessBackend = value => typeof value === 'string' && HARNESS_BACKEND_RE.test(value);
 export const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
-export const isValidBackend = value => VALID_BACKENDS.has(normalizeBackend(value));
+export const isValidBackend = value => { const n = normalizeBackend(value); return VALID_BACKENDS.has(n) || isHarnessBackend(n); };
 export const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
 export const isUncertainPostSendError = err => UNCERTAIN_START_CODES.has(err?.code) && err?.unsent !== true;
 export const isExecutionEvidenceEvent = ev => Boolean(ev && (EXECUTION_EVENT_KINDS.has(ev.kind)
@@ -96,15 +98,16 @@ export const controlFingerprint = ({ run_id, command, text, eof, approval_id, de
   ...(command === 'approve' ? { approval_id, decision, reason: reason ?? '' } : {}),
   ...(command === 'interrupt' ? { force: force === true } : {}),
 });
-export const dispatchFingerprint = ({ environment_id, session_id, backend, model, reasoning_effort, prompt, argv, native_session_id, env }) => JSON.stringify({
+export const dispatchFingerprint = ({ environment_id, session_id, backend, model, reasoning_effort, prompt, argv, native_session_id, env, harness }) => JSON.stringify({
   environment_id, session_id, backend, model, reasoning_effort, prompt: prompt ?? '', argv: argv ?? null,
   native_session_id: native_session_id ?? '', env: env ? Object.entries(env).sort(([a], [b]) => a.localeCompare(b)) : null,
+  ...(harness ? { harness } : {}),
 });
 
 export function validateDispatchInput({ op_id, environment_id, session_id, backend }) {
   requireThat(typeof op_id === 'string' && op_id.length > 0 && op_id.length <= 200, 'invalid-input', 'op_id is required');
   const normBackend = normalizeBackend(backend);
-  requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  requireThat(isValidBackend(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
   requireThat(typeof environment_id === 'string' && environment_id.length > 0, 'invalid-input', 'environment_id is required');
   requireThat(typeof session_id === 'string' && session_id.length > 0, 'invalid-input', 'session_id is required');
   return normBackend;
@@ -119,13 +122,14 @@ export function validateControlInput({ op_id, command, text, approval_id, decisi
   }
 }
 
-export function buildStartPayload({ run_id, environment_id, backend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env }) {
+export function buildStartPayload({ run_id, environment_id, backend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env, harness }) {
   return {
     run_id, env_id: environment_id, backend, workdir: resolved.workdir,
     ...(resolved.container_id ? { container_id: resolved.container_id } : {}),
     ...(argv ? { argv } : {}), ...(prompt ? { prompt } : {}),
     ...(model ? { model } : {}), ...(reasoning_effort ? { reasoning_effort } : {}),
     ...(native_session_id ? { native_session_id } : {}), ...(env ? { env } : {}),
+    ...(harness ? { harness } : {}),
   };
 }
 export function copyRunSnapshotFields(src, dst) {

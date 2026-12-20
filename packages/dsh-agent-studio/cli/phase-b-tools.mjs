@@ -94,4 +94,51 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     },
     method: 'verifier.run',
   },
+  {
+    name: 'studio_harness_list',
+    description: 'List available M8 declarative ACP/CLI harnesses (built-in presets: grok-build, muse-code, cursor-cli, kimi-cli, pi-cli, plus Profile custom harnesses) and host installation status.',
+    parameters: { properties: { host_id: { type: 'string' }, profile_id: { type: 'string' } } },
+    method: 'harness.list',
+  },
+  {
+    name: 'studio_agent_history',
+    description: 'Query D6-B persisted AgentRun history from SQLite across restarts (set tree=true for nested parent->child Run trees).',
+    parameters: {
+      properties: {
+        environment_id: { type: 'string' }, session_id: { type: 'string' }, parent_session_id: { type: 'string' },
+        parent_run_id: { type: 'string' }, root_run_id: { type: 'string' },
+        state: { type: 'string', enum: ['running', 'completed', 'interrupted', 'failed'] },
+        include_read: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 500 }, tree: { type: 'boolean' },
+      },
+    },
+    method: 'agent.history',
+  },
+  {
+    name: 'studio_agent_replay',
+    description: 'Replay persisted D6-B Run events from SQLite after a given seq even after daemon eviction or central restart.',
+    parameters: {
+      required: ['run_id'],
+      properties: { run_id: { type: 'string' }, after_seq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 1000 } },
+    },
+    method: 'agent.replay',
+  },
+  {
+    name: 'studio_agent_diff',
+    description: 'Compute or load target-side per-turn Git diff summary (files, +additions/-deletions, dirty state) for a Run or Workspace.',
+    parameters: { properties: { run_id: { type: 'string' }, workspace_id: { type: 'string' }, refresh: { type: 'boolean' } } },
+    method: 'agent.diff',
+  },
+  {
+    name: 'studio_worktree_batch_remove',
+    description: 'Preview (dry_run=true) or safely batch-remove completed clean managed worktrees (never touches unmanaged dirs or active-run worktrees).',
+    parameters: {
+      properties: {
+        workspace_ids: { type: 'array', items: { type: 'string' } },
+        host_id: { type: 'string' },
+        dry_run: { type: 'boolean' },
+        force: { type: 'boolean' },
+      },
+    },
+    method: 'workspace.worktree.batch_remove',
+  },
 ]);

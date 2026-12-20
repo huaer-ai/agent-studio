@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { applyPhaseBMigrations } from './store-migrations.mjs';
 
 // Current-runtime gates share this value; numbered migration steps remain historical.
-export const CURRENT_SCHEMA_VERSION = 18;
+export const CURRENT_SCHEMA_VERSION = 19;
 
 export const HostState = Object.freeze({
   registering: 'registering',

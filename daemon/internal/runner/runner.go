@@ -113,6 +113,9 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 		return nil, fmt.Errorf("unsupported backend: %s", p.Backend)
 	}
 	backend := proto.NormalizeBackend(p.Backend)
+	if hErr := ValidateHarnessSpec(p.Harness, backend); hErr != nil {
+		return nil, hErr
+	}
 	selectedRoute, upstreamModel, _, effectiveEffort, err := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if err != nil {
 		return nil, err
@@ -235,10 +238,8 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		_ = stderr.Close()
 	}
 
-	largePromptStdin := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh && promptExceedsArgvLimit(p)
-	promptInArgv := len(p.Argv) == 0 && p.Prompt != "" && res.backend != proto.BackendDsh && !largePromptStdin
-	oneShot := promptInArgv || largePromptStdin
 	protocol := resolveProtocol(p, res.backend, argv)
+	oneShot, promptInArgv, largePromptStdin := resolvePromptDelivery(p, res.backend, protocol)
 	appliedEffort, initialNativeSession := res.effectiveEffort, p.NativeSessionID
 	if protocol == protocolACP {
 		appliedEffort, initialNativeSession = "", ""
@@ -291,6 +292,9 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 		}
 		run.handshakePending = false
 		if !run.stdinClosed && !run.oneShot {
+			if frame, ok := formatACPInitialPrompt(run.nativeSessionID, p.Prompt); ok {
+				_ = run.inputQ.enqueue(frame, false)
+			}
 			run.startInputWriter(run.stdin)
 		}
 		startedData := map[string]any{"backend": string(res.backend), "model": run.model, "reasoning_effort": run.reasoningEffort, "pid": run.pid}

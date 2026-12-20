@@ -155,7 +155,8 @@ export class DaemonClient {
   startSandbox(container_id, { guard, ...opts } = {}) { return this.#sandbox('sandbox.start', { ...guard, container_id }, { timeoutMs: 60000, ...opts }); }
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
   removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
-  startAgent(params, opts) {
+  async startAgent(params, opts) {
+    if (params?.harness && (this.sandboxInfo ??= await this.info(opts))?.harness_support !== true) throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
     const extra = typeof this.getStartMeta === 'function' ? this.getStartMeta(params) : null;
     return this.call('agent.start', extra ? { ...params, ...extra } : params, opts);
   }

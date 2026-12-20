@@ -42,7 +42,17 @@ export function createAutopilotRuntime({ store, hosts, workspaces, profiles, dae
 }
 
 export function createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
-  const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, logger });
+  const commandHost = {
+    getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator }).summary,
+    listRuns: principal => ({
+      runs: typeof coordinator?.list === 'function' ? coordinator.list(principal) : [],
+      workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
+    }),
+    dispatchRun: (principal, req) => coordinator.dispatchAgentRun(principal, req),
+    askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
+    cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),
+  };
+  const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
   const unsubs = [];
   if (typeof coordinator?.subscribeAll === 'function') {
@@ -122,6 +132,7 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
     coordinator, workspaces, store,
     verifySessionOwner: createCentralSessionOwnerVerifier({ store, ctx, getSessionPersistence }),
   });
+  lineage.journal?.start?.();
   const unhook = lineage.hookDaemons(daemons);
   const origDispose = lineage.dispose.bind(lineage);
   lineage.dispose = () => { unhook(); origDispose(); };
@@ -131,7 +142,7 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
   ['host.profile', 'host'], ['host.remove', 'host'], ['host.retire_offline', 'host'],
-  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'],
+  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.delete', 'profile'],
   ['agent.dispatch', 'run'], ['agent.control', 'run'], ['session.switch_model', 'run'],

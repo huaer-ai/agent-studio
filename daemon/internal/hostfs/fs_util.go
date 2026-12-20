@@ -415,7 +415,7 @@ func MachineIdentity() (identity string, shortHost string) {
 // ProbeTools locates standard CLI executables on PATH so host.refresh & Reverse-WS init stay up to date.
 func ProbeTools() map[string]string {
 	out := make(map[string]string)
-	for _, name := range []string{"rg", "git", "claude", "codex", "agy", "opencode"} {
+	for _, name := range []string{"rg", "git", "claude", "codex", "agy", "opencode", "grok", "muse", "muse-acp", "cursor-agent", "kimi", "pi"} {
 		if p, err := exec.LookPath(name); err == nil && p != "" {
 			out[name] = p
 		}

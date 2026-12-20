@@ -14,6 +14,7 @@ export {
   AutopilotTemplateKind,
 } from './automation/constants.mjs';
 export { NotifyService } from './notify/notify-service.mjs';
+export { parseImCommand, executeImCommand, IM_COMMAND_HELP } from './notify/im-commands.mjs';
 export { createMobileApprovalHttp } from './notify/mobile-pwa.mjs';
 export {
   NotificationChannelKind,

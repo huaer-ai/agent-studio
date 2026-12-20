@@ -1,0 +1,145 @@
+// D6-B Per-Turn Diff Review Card & Persisted Cross-Restart Run History Tree / Replay panel.
+// Inlined into /agent-studio-assets/hosts-tab.mjs via runs-tab.mjs; prefix top-level helpers with `rc`.
+
+export function createRunDiffPanel({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
+
+  return function RunDiffPanel({ t, runId, initialDiff = null }) {
+    const [diff, setDiff] = useState(initialDiff);
+    const [loading, setLoading] = useState(!initialDiff);
+    const [error, setError] = useState(null);
+    const alive = useRef(true);
+
+    const loadDiff = async (refresh = false) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await call('agent.diff', { run_id: runId, refresh });
+        if (alive.current) setDiff(res?.diff_summary ?? null);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      alive.current = true;
+      if (!initialDiff) void loadDiff(false);
+      return () => { alive.current = false; };
+    }, [runId]);
+
+    const files = Array.isArray(diff?.files) ? diff.files : [];
+    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'run-diff-panel' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
+        diff?.branch ? h('span', { className: 'as-chip as-mono' }, diff.branch) : null,
+        diff?.execution_location ? h('span', { className: 'as-chip as-mono' }, diff.execution_location) : null,
+        diff ? h('span', { className: 'as-chip', 'data-tone': diff.dirty ? 'warn' : 'ok', 'data-testid': 'run-diff-stats' },
+          `${diff.total_files ?? files.length} ${t.runDiffFiles ?? 'files'} · +${diff.additions ?? 0} / -${diff.deletions ?? 0}`) : null,
+        h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading, onClick: () => loadDiff(true), testId: 'run-diff-refresh' })),
+      loading && !diff ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
+      error ? h(Problem, { t, error, testId: 'run-diff-error' }) : null,
+      diff && files.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'run-diff-clean' }, t.runDiffClean ?? 'Working tree is clean.') : null,
+      files.length > 0 ? h('div', { className: 'as-scroll', style: { maxHeight: '150px' }, 'data-testid': 'run-diff-files' },
+        ...files.map(f => h('div', { key: f.path, className: 'as-list-row' },
+          h('span', { className: 'as-chip as-mono' }, f.binary ? 'bin' : `+${f.additions ?? 0}/-${f.deletions ?? 0}`),
+          h('code', { className: 'as-mono as-grow' }, f.path)))) : null);
+  };
+}
+
+export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useRef = init => ({ current: init }), useEffect = () => {} } = React;
+
+  function rcRenderNode({ node, depth, t, replayingId, replayData, onReplay, onMarkRead }) {
+    const isReplaying = replayingId === node.run_id;
+    const indent = `${Math.min(depth, 4) * 16}px`;
+    return h('div', { key: node.run_id, style: { marginLeft: indent, display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': 'run-history-node', 'data-run-id': node.run_id },
+      h('div', { className: 'as-list-row' },
+        h('span', { className: 'as-mono' }, node.backend),
+        node.label ? h('span', { className: 'as-chip' }, node.label) : null,
+        h(Badge, { state: node.state, label: t.state?.[node.state] ?? node.state }),
+        node.diff_summary ? h('span', { className: 'as-chip as-mono' }, `+${node.diff_summary.additions ?? 0}/-${node.diff_summary.deletions ?? 0}`) : null,
+        h('span', { className: 'as-muted as-mono as-grow' }, `${node.run_id} · #${node.last_seq ?? 0}`),
+        h(Button, {
+          label: node.read ? (t.runsUnmarkRead ?? 'Mark unread') : (t.runsMarkRead ?? 'Mark read'),
+          small: true, variant: 'ghost', onClick: () => onMarkRead(node.run_id, !node.read), testId: `history-read-${node.run_id}`,
+        }),
+        h(Button, {
+          label: isReplaying ? (t.runHideLogs ?? 'Hide logs') : (t.runHistoryReplay ?? 'Replay'),
+          small: true, onClick: () => onReplay(node.run_id), testId: `history-replay-${node.run_id}`,
+        })),
+      isReplaying && replayData ? h('pre', {
+        className: 'as-mono as-scroll',
+        style: { maxHeight: '160px', fontSize: '11px', margin: '0 0 6px', whiteSpace: 'pre-wrap' },
+        'data-testid': 'run-history-replay-output',
+      }, (replayData.events ?? []).map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—') : null,
+      ...(Array.isArray(node.children) ? node.children.map(child => rcRenderNode({ node: child, depth: depth + 1, t, replayingId, replayData, onReplay, onMarkRead })) : []));
+  }
+
+  return function RunHistoryPanel({ t }) {
+    const [open, setOpen] = useState(false);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState(null);
+    const [tree, setTree] = useState(null);
+    const [replayingId, setReplayingId] = useState(null);
+    const [replayData, setReplayData] = useState(null);
+    const alive = useRef(true);
+    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+    const loadTree = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await call('agent.history', { tree: true, limit: 50 });
+        if (alive.current) setTree(res);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setLoading(false);
+      }
+    };
+
+    const toggleOpen = () => {
+      const next = !open;
+      setOpen(next);
+      if (next && !tree) void loadTree();
+    };
+
+    const onReplay = async runId => {
+      if (replayingId === runId) { setReplayingId(null); setReplayData(null); return; }
+      setReplayingId(runId);
+      setReplayData(null);
+      try {
+        const res = await call('agent.replay', { run_id: runId, after_seq: 0, limit: 200 });
+        if (alive.current) setReplayData(res);
+      } catch (err) {
+        if (alive.current) setError(err);
+      }
+    };
+
+    const onMarkRead = async (runId, read) => {
+      try {
+        await call('agent.mark_read', { run_id: runId, read });
+        if (alive.current) await loadTree();
+      } catch (err) {
+        if (alive.current) setError(err);
+      }
+    };
+
+    const roots = Array.isArray(tree?.roots) ? tree.roots : [];
+    return h('div', { className: 'as-card', 'data-testid': 'run-history-panel' },
+      h('div', { className: 'as-head' },
+        h('span', { className: 'as-title as-grow' }, t.runHistoryTitle ?? 'Persisted run history (cross-restart)'),
+        tree ? h('span', { className: 'as-count' }, String(tree.count ?? roots.length)) : null,
+        open ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading, onClick: loadTree, testId: 'run-history-refresh' }) : null,
+        h(Button, { label: open ? (t.close ?? 'Close') : (t.runHistoryShow ?? 'Show history'), small: true, onClick: toggleOpen, testId: 'run-history-toggle' })),
+      open ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' } },
+        loading && !tree ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…') : null,
+        error ? h(Problem, { t, error, testId: 'run-history-error' }) : null,
+        tree && roots.length === 0 ? h('div', { className: 'as-muted' }, t.runHistoryEmpty ?? 'No persisted runs recorded yet.') : null,
+        ...roots.map(node => rcRenderNode({ node, depth: 0, t, replayingId, replayData, onReplay, onMarkRead }))) : null);
+  };
+}

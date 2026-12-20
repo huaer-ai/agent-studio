@@ -201,7 +201,7 @@ link:
 
 module:
   ext_schema:
-    def: Schema 17–18 迁移与状态枚举
+    def: Schema 17–19 迁移与状态枚举
     kind: kernel
     paths: [schema.mjs]
     depends_on: []
@@ -467,7 +467,7 @@ action:
     source: human
   handleMobileApprovalCallback:
     term: 受理移动审批
-    def: 验签、白名单与单次 Nonce 核销并委派审批
+    def: 验签、白名单与单次 Nonce 核销及 M7.2 轻指令
     kind: orchestrate
     module: notify
     on: [NotificationChannel]
@@ -586,7 +586,7 @@ failure:
 
 contract:
   extensions_api:
-    def: 导出装配与 Schema 17–18
+    def: 导出装配与 Schema 17–19
     kind: lib
     exposes: [bindPullRequest, reactToPullRequest, controlPullRequestBinding, openPreview, closePreview, manageAutopilotRule, triggerAutopilot, runReadOnlyVerifier, manageNotificationChannel, handleMobileApprovalCallback]
     spec: index.mjs

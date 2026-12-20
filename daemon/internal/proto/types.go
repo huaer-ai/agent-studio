@@ -39,7 +39,7 @@ const (
 
 // ValidBackend reports whether b is listed in daemon-rpc.v1.json AgentBackend (or legacy alias "claude").
 func ValidBackend(b BackendName) bool {
-	if b == "claude" {
+	if b == "claude" || IsHarnessBackend(b) {
 		return true
 	}
 	return slices.Contains(contract.Loaded.Enums.AgentBackend, string(b))
@@ -104,6 +104,7 @@ type DaemonInfoResult struct {
 	ManagedConfigDir       string            `json:"managed_config_dir"`
 	SandboxRootGuard       bool              `json:"sandbox_root_guard,omitempty"`
 	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
+	HarnessSupport         bool              `json:"harness_support,omitempty"`
 	EgressSocket           string            `json:"egress_socket"`
 }
 
@@ -321,6 +322,7 @@ type AgentStartParams struct {
 	ParentRunID     string            `json:"parent_run_id,omitempty"`
 	Label           string            `json:"label,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
+	Harness         *HarnessSpec      `json:"harness,omitempty"`
 }
 
 // AgentRunSummary summarizes a managed process's live state on the wire.

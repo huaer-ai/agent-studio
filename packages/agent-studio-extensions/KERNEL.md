@@ -67,7 +67,7 @@ _（无）_
 
 | 模块 | 层 | 负责 | 路径 | 可以依赖（白名单） |
 | --- | --- | --- | --- | --- |
-| `ext_schema` | 内核 | Schema 17–18 迁移与状态枚举 | `schema.mjs` | （不依赖任何模块） |
+| `ext_schema` | 内核 | Schema 17–19 迁移与状态枚举 | `schema.mjs` | （不依赖任何模块） |
 | `forge` | 树枝 | M4 PR 反应与输入清洗 | `forge/` | ext_schema |
 | `preview` | 树枝 | M5 零打洞预览代理与 preview-ws | `preview/` | ext_schema |
 | `autopilot` | 树枝 | M6 调度预算熔断与 :ro Verifier | `automation/` | ext_schema, forge |
@@ -159,7 +159,7 @@ _（无）_
 | `triggerAutopilot(trigger_key: string)` | 验签/Cron/预算熔断并编排 Coder->Verifier | AutopilotRule, AutopilotRun | [编排]；AutopilotRunState: queued→coding；AutopilotRunState: queued→verifying；AutopilotRunState: queued→awaiting_human；AutopilotRunState: awaiting_human→queued；AutopilotRunState: coding→verifying；AutopilotRunState: coding→completed；AutopilotRunState: coding→failed；AutopilotRunState: verifying→completed；AutopilotRunState: verifying→coding；AutopilotRunState: verifying→awaiting_human；AutopilotRunState: verifying→failed；AutopilotRunState: queued→cancelled；AutopilotRunState: awaiting_human→cancelled；AutopilotRunState: coding→cancelled；AutopilotRunState: verifying→cancelled；创建 AutopilotRun；改 AutopilotRun.verdict；编排 runReadOnlyVerifier | — | daemon_rpc | autopilot | `automation/autopilot-service.mjs::handleWebhook` |
 | `runReadOnlyVerifier()` | 拉起 /workspace:ro 临时沙箱审查并清理 | AutopilotRun | [编排] | — | daemon_rpc | autopilot | `automation/verifier-runner.mjs::runReadOnlyVerifier` |
 | `manageNotificationChannel()` | 防 SSRF 订阅 WebPush 及维护 IM 通道 | PushSubscription, NotificationChannel | PushSubscriptionState: active→revoked；NotificationChannelState: enabled→paused；NotificationChannelState: paused→enabled；NotificationChannelState: enabled→removed；NotificationChannelState: paused→removed；创建 PushSubscription；创建 NotificationChannel | — | push_and_im | notify | `notify/notify-service.mjs::createChannel` |
-| `handleMobileApprovalCallback(action_nonce: string)` | 验签、白名单与单次 Nonce 核销并委派审批 | NotificationChannel | [编排] | — | push_and_im | notify | `notify/notify-service.mjs::handleImCallback` |
+| `handleMobileApprovalCallback(action_nonce: string)` | 验签、白名单与单次 Nonce 核销及 M7.2 轻指令 | NotificationChannel | [编排] | — | push_and_im | notify | `notify/notify-service.mjs::handleImCallback` |
 
 ### K5 规则
 

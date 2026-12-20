@@ -1,7 +1,7 @@
 # 系统内核：daemon
 
 > **由 `kernel.yaml` 生成（内核元模型 v2），不要手改。** 改内核就改 `kernel.yaml`，再运行 `python3 .kernel-map/bin/kernel_model.py render --write`。
-> **状态：** 已确认 · 2026-12-19 · 元素 39 · 待决问题 0 · 未经人确认 0
+> **状态：** 已确认 · 2026-12-19 · 元素 40 · 待决问题 0 · 未经人确认 0
 > **给 AI：** 紧凑版：每一行都是硬约束，用编号引用；肉体可自由实现，其余只能提议修改；代码要和锚点配对。
 
 ## 0. 维度
@@ -88,7 +88,7 @@
 | `serveDaemonRpc()` | 通过单连接并发分发主机信息、数据面、Profile 同步、沙箱、Agent 与预览 RPC | SandboxContainer, EgressRouteTable | [路由]；路由到 reloadEgressRules → manageSandbox → runManagedAgent → tunnelPreviewStream | — | — | rpc_entry | `internal/rpc/server.go::ServeConn` |
 | `reloadEgressRules()` | 原子切换 Egress Gateway 内存规则与模型/Git/MCP 反代凭据，绝不落入沙箱容器 | EgressRouteTable | 改 EgressRouteTable.revision | — | — | egress_gateway | `internal/egress/gateway.go::UpdatePolicy` |
 | `manageSandbox()` | 校验非敏感项目根路径与 :ro Verifier 挂载约束后创建/重启/巡检/清理 --network none 容器 | SandboxContainer | SandboxState: running→stopped；SandboxState: stopped→running；SandboxState: running→removed；SandboxState: stopped→removed；创建 SandboxContainer | — | docker_engine | sandbox_runtime | `internal/sandbox/start.go::StartWithGuard` |
-| `runManagedAgent()` | 拉起并保活 5 后端进程，写入单调 seq 环形缓冲并响应输入、审批与切换模型 | ManagedAgentProcess | 创建 ManagedAgentProcess；改 ManagedAgentProcess.last_seq | — | — | agent_runtime | `internal/runner/runner.go::Start` |
+| `runManagedAgent()` | 拉起并保活 5 后端与 M8 声明式 ACP/NDJSON/text Harness 进程，写入单调 seq 环形缓冲并响应输入、审批与切换模型 | ManagedAgentProcess | 创建 ManagedAgentProcess；改 ManagedAgentProcess.last_seq | — | — | agent_runtime | `internal/runner/runner.go::Start` |
 | `tunnelPreviewStream()` | 校验目标端口（硬禁 18080 与特权端口）后经每环境 preview.sock 与 /agent-studio/preview-ws 转发流量 | PreviewTunnel | [路由]；创建 PreviewTunnel | — | — | preview_mux | `internal/preview/channel.go::ChannelOpen` |
 
 ### K5 规则
@@ -105,7 +105,7 @@
 | --- | --- | --- |
 | I1 | reloadEgressRules（写 EgressRouteTable.revision；例子 E2） | 例子验证 |
 | I2 | manageSandbox（创建 SandboxContainer；例子 E3） | 例子验证 |
-| I3 | runManagedAgent（创建 ManagedAgentProcess、写 ManagedAgentProcess.last_seq；例子 E4）；tunnelPreviewStream（创建 PreviewTunnel；例子 E5） | 例子验证 |
+| I3 | runManagedAgent（创建 ManagedAgentProcess、写 ManagedAgentProcess.last_seq；例子 E4, E6）；tunnelPreviewStream（创建 PreviewTunnel；例子 E5） | 例子验证 |
 
 ### K6 权限与归属
 
@@ -168,6 +168,7 @@
 - **E3** [S2] 给定请求在托管 worktree 创建 workspace_read_only=true 的 Verifier 沙箱，当 `manageSandbox`，则拒绝非 worktree 或符号链接路径；合法请求挂载 /workspace:ro 并校验 RW=false。（结束于 SandboxState.running · 验证 I2）
 - **E4** [S1] 给定托管 Agent 运行中客户端断连后携带 last_seq 重连，当 `runManagedAgent`，则进程保活不退出，环形缓冲按序无重复补播全部缺失事件。（验证 I3）
 - **E5** [S2] 给定沙箱内服务监听 3000 端口，客户端尝试打开 18080 与 3000 预览流，当 `tunnelPreviewStream`，则18080 与特权端口立拒；3000 经每环境 preview.sock 与多路复用通道双向转发。（验证 I3）
+- **E6** [S1] 给定使用声明式 M8 ACP/CLI Harness（harness:<id>）启动受管进程或提交含 shell 元字符的非法可执行文件，当 `runManagedAgent`，则非法可执行名立拒；合法 ACP/NDJSON Harness 经零 shell exec 在同等 --network none + 外置网关边界下运行。（验证 I1, I3）
 
 ## 6. 肉体（可以整块重新生成）
 

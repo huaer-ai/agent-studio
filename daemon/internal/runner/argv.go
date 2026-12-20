@@ -22,6 +22,9 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 	if err := validateStartArgValues(p); err != nil {
 		return nil, err
 	}
+	if proto.IsHarnessBackend(backend) || p.Harness != nil {
+		return resolveHarnessArgv(p, backend)
+	}
 	largePrompt := promptExceedsArgvLimit(p)
 	switch backend {
 	case proto.BackendClaudeCode:

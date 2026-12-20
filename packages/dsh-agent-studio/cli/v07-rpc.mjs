@@ -1,0 +1,252 @@
+// v0.7 Owner RPC handlers: M8 Declarative Harnesses, D6-B Persistent Run History/Replay/Diff, and Safe Batch Worktree Prune.
+import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
+import {
+  HARNESS_PRESETS, listAvailableHarnesses, resolveHarnessForDispatch,
+} from '../profiles/harness-presets.mjs';
+import { computeWorkspaceDiffSummary } from './run-journal.mjs';
+import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
+
+export const V07_RPC_METHODS = new Set([
+  'harness.presets',
+  'harness.list',
+  'agent.history',
+  'agent.replay',
+  'agent.mark_read',
+  'agent.diff',
+  'workspace.worktree.batch_remove',
+]);
+
+export const isV07Rpc = method => V07_RPC_METHODS.has(method);
+
+/**
+ * Resolve optional M8 declarative HarnessSpec for `agent.dispatch` when backend matches `harness:<id>`.
+ * Fails closed if the harness is undefined or if a connected host daemon explicitly lacks `harness_support`.
+ */
+export function resolveDispatchHarness(principal, input, { workspaces, profiles, daemons } = {}) {
+  const backend = typeof input?.backend === 'string' ? input.backend : '';
+  if (!backend.startsWith('harness:')) return null;
+  let profileContent = null;
+  let hostId = null;
+  if (workspaces && input?.environment_id) {
+    try {
+      const ws = workspaces.get(principal, input.environment_id);
+      hostId = ws?.host_id ?? null;
+      if (hostId && profiles?.assignedForExecution) {
+        profileContent = profiles.assignedForExecution(principal, hostId)?.content ?? null;
+      }
+    } catch (err) {
+      // Let coordinator.dispatchAgentRun report canonical environment errors unless profile lookup threw a domain error
+      if (err?.code && err.code !== 'workspace-not-found') throw err;
+    }
+  }
+  const harness = resolveHarnessForDispatch(backend, profileContent);
+  if (hostId && daemons?.getClient) {
+    const client = daemons.getClient(hostId);
+    const info = client?.sandboxInfo ?? client?.lastInfo ?? null;
+    if (info && info.harness_support !== true) {
+      throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
+    }
+  }
+  return harness;
+}
+
+async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces, daemons, git, transfers, coordinator, runLineage, store }) {
+  fields(input, ['workspace_ids', 'host_id', 'dry_run', 'force'], []);
+  const dryRun = input.dry_run === true;
+  const force = input.force === true;
+  const filterHost = input.host_id !== undefined ? text(input.host_id, 'host_id') : null;
+  let filterIds = null;
+  if (input.workspace_ids !== undefined) {
+    requireThat(Array.isArray(input.workspace_ids) && input.workspace_ids.length <= 100, 'invalid-input', 'workspace_ids must be an array of at most 100 IDs');
+    filterIds = new Set(input.workspace_ids.map(v => text(v, 'workspace_ids')));
+  }
+
+  const allWs = workspaces.list(principal, { include_failed: true });
+  const activeRuns = coordinator?.list?.(principal) ?? [];
+  const activeEnvs = new Set(activeRuns.filter(r => r.state === RunState.running).map(r => r.environment_id));
+
+  const eligible = [];
+  const skipped = [];
+  for (const ws of allWs) {
+    if (filterHost && ws.host_id !== filterHost) continue;
+    if (filterIds && !filterIds.has(ws.workspace_id)) continue;
+    if (!ws.worktree) {
+      if (filterIds) skipped.push({ workspace_id: ws.workspace_id, name: ws.name, reason: 'not-a-worktree' });
+      continue;
+    }
+    if (activeEnvs.has(ws.workspace_id)) {
+      skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: 'active-run' });
+      continue;
+    }
+    let st = null;
+    const connected = ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected;
+    try {
+      if (connected && git) {
+        st = await worktreeStatusOnTarget(git.for(ws.anchor_path), {
+          baseCommit: ws.worktree.base_commit,
+          baseRef: ws.worktree.base_ref,
+          hasUpstream: ws.worktree.has_upstream === true,
+          upstreamUrl: ws.worktree.upstream_url ?? null,
+          signal,
+        });
+      } else {
+        const daemon = daemons?.getClient?.(ws.host_id);
+        if (daemon && typeof daemon.worktreeStatus === 'function') {
+          st = await daemon.worktreeStatus(ws.workspace_id, { signal });
+        }
+      }
+    } catch (err) {
+      if (!force) {
+        skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: err?.code || 'status-unavailable' });
+        continue;
+      }
+    }
+    if (!force) {
+      if (!st) {
+        skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: 'status-unavailable' });
+        continue;
+      }
+      if (st.tampered) {
+        skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: 'tampered' });
+        continue;
+      }
+      if (st.dirty) {
+        skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: 'dirty' });
+        continue;
+      }
+      if ((st.ahead ?? 0) > 0) {
+        skipped.push({ workspace_id: ws.workspace_id, name: ws.name, branch: ws.worktree.branch, reason: 'unpushed' });
+        continue;
+      }
+    }
+    eligible.push({
+      workspace_id: ws.workspace_id,
+      name: ws.name,
+      host_id: ws.host_id,
+      branch: ws.worktree.branch,
+      dirty: Boolean(st?.dirty),
+      ahead: st?.ahead ?? 0,
+      anchor_path: ws.anchor_path,
+    });
+  }
+
+  if (dryRun) {
+    return {
+      dry_run: true,
+      eligible: eligible.map(({ anchor_path: _a, ...rest }) => rest),
+      skipped,
+      removed: [],
+      failed: [],
+    };
+  }
+
+  const removed = [];
+  const failed = [];
+  for (const item of eligible) {
+    try {
+      await workspaces.remove(principal, item.workspace_id, { force });
+      git?.forget?.(item.anchor_path);
+      transfers?.forget?.(item.anchor_path, item.workspace_id);
+      coordinator?.pruneWorkspace?.(item.workspace_id);
+      runLineage?.pruneWorkspace?.(item.workspace_id);
+      removed.push({ workspace_id: item.workspace_id, name: item.name, branch: item.branch });
+    } catch (err) {
+      failed.push({ workspace_id: item.workspace_id, name: item.name, code: err?.code ?? 'remove-failed', message: err?.message ?? String(err) });
+    }
+  }
+  store?.audit?.(principal, 'workspace.worktree.batch_remove', filterHost ?? 'all', 'done', {
+    force, removed: removed.length, skipped: skipped.length, failed: failed.length,
+  });
+  return { dry_run: false, eligible: removed, removed, skipped, failed };
+}
+
+export async function dispatchV07Rpc(method, input, signal, principal, deps) {
+  const { hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store } = deps;
+  const journal = runLineage?.journal ?? null;
+
+  switch (method) {
+    case 'harness.presets': {
+      fields(input, []);
+      return { presets: Object.values(HARNESS_PRESETS) };
+    }
+    case 'harness.list': {
+      fields(input, ['host_id', 'profile_id']);
+      let profileContent = null;
+      let hostTools = {};
+      if (input.host_id !== undefined) {
+        const host = hosts?.get?.(principal, text(input.host_id, 'host_id'));
+        hostTools = host?.tools ?? {};
+        profileContent = profiles?.assignedForExecution?.(principal, host.host_id)?.content ?? null;
+      }
+      if (input.profile_id !== undefined) {
+        profileContent = profiles?.get?.(principal, text(input.profile_id, 'profile_id'))?.content ?? null;
+      }
+      return { harnesses: listAvailableHarnesses(profileContent, hostTools) };
+    }
+    case 'agent.history': {
+      fields(input, ['environment_id', 'session_id', 'parent_session_id', 'parent_run_id', 'root_run_id', 'state', 'include_read', 'limit', 'tree']);
+      requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
+      const opts = {
+        ...(input.environment_id !== undefined ? { environment_id: text(input.environment_id, 'environment_id') } : {}),
+        ...(input.session_id !== undefined ? { session_id: text(input.session_id, 'session_id') } : {}),
+        ...(input.parent_session_id !== undefined ? { parent_session_id: text(input.parent_session_id, 'parent_session_id') } : {}),
+        ...(input.parent_run_id !== undefined ? { parent_run_id: text(input.parent_run_id, 'parent_run_id') } : {}),
+        ...(input.root_run_id !== undefined ? { root_run_id: text(input.root_run_id, 'root_run_id') } : {}),
+        ...(input.state !== undefined ? { state: text(input.state, 'state', 32) } : {}),
+        ...(input.include_read !== undefined ? { include_read: input.include_read !== false } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+      };
+      if (input.tree === true) return journal.getTree(principal, opts);
+      return { runs: journal.listHistory(principal, opts) };
+    }
+    case 'agent.replay': {
+      fields(input, ['run_id', 'after_seq', 'limit'], ['run_id']);
+      requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
+      return journal.replayEvents(principal, text(input.run_id, 'run_id'), {
+        after_seq: input.after_seq ?? 0,
+        limit: input.limit ?? 200,
+      });
+    }
+    case 'agent.mark_read': {
+      fields(input, ['run_id', 'read'], ['run_id']);
+      requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
+      const updated = journal.markRead(principal, text(input.run_id, 'run_id'), input.read !== false);
+      return { run: updated };
+    }
+    case 'agent.diff': {
+      fields(input, ['run_id', 'workspace_id', 'refresh']);
+      requireThat(Boolean(input.run_id || input.workspace_id), 'missing-field', 'run_id or workspace_id is required');
+      let runId = input.run_id ? text(input.run_id, 'run_id') : null;
+      let envId = input.workspace_id ? text(input.workspace_id, 'workspace_id') : null;
+      let cached = null;
+      if (runId) {
+        const hist = journal?.hasTables() ? journal.getRun(principal, runId) : null;
+        if (!hist && coordinator) {
+          const live = coordinator.get(principal, runId);
+          if (envId) requireThat(live.environment_id === envId, 'invalid-input', 'run_id does not belong to workspace_id');
+          envId = live.environment_id;
+        } else if (hist) {
+          if (envId) requireThat(hist.environment_id === envId, 'invalid-input', 'run_id does not belong to workspace_id');
+          envId = hist.environment_id;
+          cached = hist.diff_summary ?? null;
+        } else {
+          throw new StudioError('run-not-found', `run ${runId} not found`);
+        }
+      }
+      if (cached && input.refresh !== true) {
+        return { ...(runId ? { run_id: runId } : {}), workspace_id: envId, cached: true, diff_summary: cached };
+      }
+      requireThat(Boolean(envId), 'workspace-not-found', 'cannot resolve workspace for run diff');
+      const ws = workspaces.get(principal, envId);
+      requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected to compute diff');
+      const summary = await computeWorkspaceDiffSummary(git.for(ws.anchor_path), { signal });
+      if (runId && journal?.hasTables()) journal.saveDiffSummary(principal, runId, summary);
+      return { ...(runId ? { run_id: runId } : {}), workspace_id: envId, cached: false, diff_summary: summary };
+    }
+    case 'workspace.worktree.batch_remove':
+      return handleBatchRemoveWorktrees(principal, input, signal, deps);
+    default:
+      return undefined;
+  }
+}

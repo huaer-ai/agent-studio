@@ -1,0 +1,354 @@
+// D6-B Persistent Run Event Journal, Cross-Restart Parent-Child Tree, Replay, Read-State & Per-Turn Diff Summary (Schema 19).
+import { RunState } from '../router/agent-run.mjs';
+import { StudioError, now, requireThat } from '../store.mjs';
+import { BASE_CONFIG, BASE_ENV, LIMITS } from '../git/git-parse.mjs';
+
+const TERMINAL_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
+const VALID_STATES = new Set([RunState.running, RunState.completed, RunState.interrupted, RunState.failed]);
+const MAX_EVENT_JSON_BYTES = 16 * 1024;
+const MAX_DIFF_FILES = 200;
+const SECRET_PATTERNS = [
+  /\b(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,
+  /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
+];
+
+function redactText(raw) {
+  let out = String(raw ?? '');
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (m, prefix) => (prefix ? `${prefix}[REDACTED]` : '[REDACTED]'));
+  }
+  return out;
+}
+
+function safeJsonParse(raw, fallback = null) {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try { return JSON.parse(raw); } catch { return fallback; }
+}
+
+function serializeBoundedEventData(data) {
+  let text = redactText(JSON.stringify(data ?? {}));
+  if (Buffer.byteLength(text, 'utf8') <= MAX_EVENT_JSON_BYTES) return text;
+  const preview = redactText(typeof data?.text === 'string' ? data.text : (typeof data?.delta === 'string' ? data.delta : text)).slice(0, 4096);
+  text = JSON.stringify({ truncated: true, preview });
+  return text;
+}
+
+function formatHistoryRow(row) {
+  if (!row) return null;
+  const diffSummary = safeJsonParse(row.diff_summary_json, null);
+  return {
+    run_id: row.run_id,
+    principal_id: row.principal_id,
+    environment_id: row.environment_id,
+    ...(row.host_id ? { host_id: row.host_id } : {}),
+    session_id: row.session_id,
+    ...(row.parent_session_id ? { parent_session_id: row.parent_session_id } : {}),
+    ...(row.parent_run_id ? { parent_run_id: row.parent_run_id } : {}),
+    ...(row.root_run_id ? { root_run_id: row.root_run_id } : {}),
+    ...(row.label ? { label: row.label } : {}),
+    backend: row.backend,
+    model: row.model ?? '',
+    state: row.state,
+    exit_code: row.exit_code ?? null,
+    error: row.error_code ?? null,
+    last_seq: row.last_seq ?? 0,
+    ...(diffSummary ? { diff_summary: diffSummary } : {}),
+    read: Boolean(row.read_at),
+    ...(row.read_at ? { read_at: row.read_at } : {}),
+    started_at: row.started_at,
+    ...(row.finished_at ? { finished_at: row.finished_at } : {}),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+/** Parse `git diff --numstat -z` output safely (handles filenames with spaces/tabs). */
+export function parseNumstatZ(raw) {
+  const tokens = String(raw ?? '').split('\0');
+  const stats = new Map();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    const parts = tok.split('\t');
+    if (parts.length < 3) continue;
+    const addRaw = parts[0], delRaw = parts[1];
+    let filePath = parts.slice(2).join('\t');
+    // Rename format with -z puts empty path after second tab, followed by oldPath\0newPath\0
+    if (filePath === '' && i + 2 < tokens.length) {
+      i += 2;
+      filePath = tokens[i];
+    }
+    if (!filePath) continue;
+    const binary = addRaw === '-' || delRaw === '-';
+    const additions = binary ? 0 : (Number.parseInt(addRaw, 10) || 0);
+    const deletions = binary ? 0 : (Number.parseInt(delRaw, 10) || 0);
+    stats.set(filePath, { additions, deletions, binary });
+  }
+  return stats;
+}
+
+/**
+ * Compute a structured per-turn Git diff summary strictly through the target GitService
+ * (executes inside sandbox container when sandbox=true; zero host-side TOCTOU).
+ */
+export async function computeWorkspaceDiffSummary(gitService, { baseRef = 'HEAD', signal } = {}) {
+  requireThat(gitService && typeof gitService.status === 'function' && typeof gitService.run === 'function', 'invalid-git-service');
+  const status = await gitService.status(signal);
+  const entries = Array.isArray(status.entries) ? status.entries : [];
+  const runOpts = { cwd: gitService.root, env: { ...BASE_ENV, GIT_OPTIONAL_LOCKS: '0' }, maxBytes: LIMITS.output, signal };
+  let numstat = new Map();
+  if (status.branch?.oid) {
+    const res = await gitService.run([gitService.git, ...BASE_CONFIG, 'diff', '--numstat', '-z', baseRef], runOpts);
+    if (res.exitCode === 0) numstat = parseNumstatZ(res.stdout);
+  } else {
+    const cached = await gitService.run([gitService.git, ...BASE_CONFIG, 'diff', '--cached', '--numstat', '-z'], runOpts);
+    if (cached.exitCode === 0) numstat = parseNumstatZ(cached.stdout);
+  }
+
+  let staged = 0, unstaged = 0, untracked = 0, additions = 0, deletions = 0;
+  const files = [];
+  for (const e of entries) {
+    if (e.kind === 'untracked') untracked += 1;
+    else {
+      if (e.staged) staged += 1;
+      if (e.unstaged) unstaged += 1;
+    }
+    const stat = numstat.get(e.path) ?? { additions: 0, deletions: 0, binary: false };
+    additions += stat.additions;
+    deletions += stat.deletions;
+    if (files.length < MAX_DIFF_FILES) {
+      files.push({
+        path: redactText(String(e.path ?? '')),
+        kind: e.kind ?? (e.staged ? 'staged' : 'modified'),
+        staged: Boolean(e.staged),
+        unstaged: Boolean(e.unstaged),
+        additions: stat.additions,
+        deletions: stat.deletions,
+        ...(stat.binary ? { binary: true } : {}),
+      });
+    }
+  }
+  return {
+    branch: status.branch?.head ?? null,
+    head: status.branch?.oid ?? null,
+    dirty: staged > 0 || unstaged > 0 || untracked > 0,
+    staged,
+    unstaged,
+    untracked,
+    total_files: entries.length,
+    truncated_files: entries.length > MAX_DIFF_FILES,
+    additions,
+    deletions,
+    files,
+    execution_location: gitService.sandbox ? 'container' : 'host',
+    captured_at: now(),
+  };
+}
+
+export class RunJournal {
+  #store; #ready = null; #pruneTimer = null; #disposed = false;
+
+  constructor({ store } = {}) {
+    this.#store = store ?? null;
+  }
+
+  hasTables() {
+    if (this.#ready !== null) return this.#ready;
+    if (!this.#store?.db) return false;
+    try {
+      const row = this.#store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='run_history'").get();
+      this.#ready = Boolean(row);
+    } catch {
+      this.#ready = false;
+    }
+    return this.#ready;
+  }
+
+  start({ retentionDays = 30 } = {}) {
+    if (this.#disposed || this.#pruneTimer || !this.hasTables()) return;
+    const runPrune = () => {
+      if (this.#disposed) return;
+      try { this.pruneOldHistory(retentionDays); }
+      catch (err) { console.warn('run_journal prune failed:', err?.message ?? err); }
+    };
+    runPrune();
+    this.#pruneTimer = setInterval(runPrune, 6 * 3_600_000);
+    this.#pruneTimer.unref?.();
+  }
+
+  dispose() {
+    this.#disposed = true;
+    if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+  }
+
+  upsertRun(principal, runView, meta = {}) {
+    if (!this.hasTables() || !runView?.run_id) return null;
+    const db = this.#store.db;
+    const runId = runView.run_id;
+    const existing = db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId);
+    const ts = now();
+    const state = VALID_STATES.has(runView.state) ? runView.state : (existing?.state ?? RunState.running);
+    const parentRunId = meta.parent_run_id ?? runView.parent_run_id ?? existing?.parent_run_id ?? null;
+    const parentSessionId = meta.parent_session_id ?? runView.parent_session_id ?? existing?.parent_session_id ?? null;
+    const label = meta.label ?? runView.label ?? existing?.label ?? null;
+    const hostId = meta.host_id ?? existing?.host_id ?? null;
+    let rootRunId = meta.root_run_id ?? existing?.root_run_id ?? null;
+    if (!rootRunId && parentRunId) {
+      const pRow = db.prepare('SELECT root_run_id, run_id FROM run_history WHERE run_id=?').get(parentRunId);
+      rootRunId = pRow?.root_run_id || pRow?.run_id || parentRunId;
+    }
+    if (!rootRunId) rootRunId = runId;
+
+    const lastSeq = Math.max(Number(existing?.last_seq ?? 0), Number(runView.last_seq ?? 0));
+    const exitCode = runView.exit_code !== undefined && runView.exit_code !== null ? runView.exit_code : (existing?.exit_code ?? null);
+    const errorCode = runView.error ? redactText(String(runView.error)).slice(0, 500) : (existing?.error_code ?? null);
+    const finishedAt = TERMINAL_STATES.has(state) ? (existing?.finished_at ?? ts) : existing?.finished_at ?? null;
+    const createdAt = existing?.created_at ?? runView.created_at ?? ts;
+    const startedAt = existing?.started_at ?? runView.created_at ?? ts;
+
+    if (existing) {
+      db.prepare(`
+        UPDATE run_history SET
+          host_id=?, parent_session_id=?, parent_run_id=?, root_run_id=?, label=?, model=?,
+          state=?, exit_code=?, error_code=?, last_seq=?, finished_at=?, updated_at=?
+        WHERE run_id=?
+      `).run(
+        hostId, parentSessionId, parentRunId, rootRunId, label, runView.model ?? existing.model ?? '',
+        state, exitCode, errorCode, lastSeq, finishedAt, ts, runId,
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO run_history(
+          run_id, principal_id, environment_id, host_id, session_id, parent_session_id, parent_run_id,
+          root_run_id, label, backend, model, state, exit_code, error_code, last_seq,
+          diff_summary_json, read_at, started_at, finished_at, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)
+      `).run(
+        runId, principal, runView.environment_id ?? '', hostId, runView.session_id ?? '',
+        parentSessionId, parentRunId, rootRunId, label, runView.backend ?? 'dsh', runView.model ?? '',
+        state, exitCode, errorCode, lastSeq, startedAt, finishedAt, createdAt, ts,
+      );
+    }
+    return formatHistoryRow(db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId));
+  }
+
+  appendEvent(runId, ev) {
+    if (!this.hasTables() || !runId || !ev) return false;
+    const seq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
+    if (seq <= 0) return false;
+    const db = this.#store.db;
+    const existing = db.prepare('SELECT run_id, state, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
+    if (!existing) return false;
+    const ts = typeof ev.timestamp === 'string' && ev.timestamp ? ev.timestamp : now();
+    const kind = String(ev.kind ?? 'event').slice(0, 64);
+    const payload = serializeBoundedEventData(ev.data ?? {});
+    const ins = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)').run(
+      runId, seq, kind, payload, ts,
+    );
+    const nextSeq = Math.max(Number(existing.last_seq ?? 0), seq);
+    if (kind === 'exited') {
+      const exitCode = typeof ev.data?.exit_code === 'number' ? ev.data.exit_code : null;
+      const termState = ev.data?.state === RunState.interrupted
+        ? RunState.interrupted
+        : (exitCode === 0 ? RunState.completed : RunState.failed);
+      const errText = ev.data?.error ? redactText(String(ev.data.error)).slice(0, 500) : null;
+      db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=COALESCE(?,error_code), finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=?').run(
+        nextSeq, termState, exitCode, errText, ts, now(), runId,
+      );
+    } else if (nextSeq > Number(existing.last_seq ?? 0)) {
+      db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?').run(nextSeq, now(), runId);
+    }
+    return (ins?.changes ?? 0) > 0;
+  }
+
+  getRun(principal, runId) {
+    if (!this.hasTables()) return null;
+    const row = this.#store.db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
+    return formatHistoryRow(row);
+  }
+
+  listHistory(principal, { environment_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
+    if (!this.hasTables()) return [];
+    const clauses = ['principal_id=?'];
+    const params = [principal];
+    if (environment_id) { clauses.push('environment_id=?'); params.push(environment_id); }
+    if (session_id) { clauses.push('session_id=?'); params.push(session_id); }
+    if (parent_session_id) { clauses.push('parent_session_id=?'); params.push(parent_session_id); }
+    if (parent_run_id) { clauses.push('parent_run_id=?'); params.push(parent_run_id); }
+    if (root_run_id) { clauses.push('root_run_id=?'); params.push(root_run_id); }
+    if (state) {
+      requireThat(VALID_STATES.has(state), 'invalid-input', `invalid state: ${state}`);
+      clauses.push('state=?'); params.push(state);
+    }
+    if (include_read === false) clauses.push('read_at IS NULL');
+    const safeLimit = Math.max(1, Math.min(500, Number.isInteger(limit) ? limit : 100));
+    params.push(safeLimit);
+    return this.#store.db.prepare(`SELECT * FROM run_history WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`).all(...params).map(formatHistoryRow);
+  }
+
+  /** Reconstruct full persisted parent -> child run tree across central restarts. */
+  getTree(principal, opts = {}) {
+    const rows = this.listHistory(principal, { ...opts, limit: opts.limit ?? 200 });
+    const byId = new Map(rows.map(r => [r.run_id, { ...r, children: [] }]));
+    const roots = [];
+    for (const node of byId.values()) {
+      if (node.parent_run_id && byId.has(node.parent_run_id) && node.parent_run_id !== node.run_id) {
+        byId.get(node.parent_run_id).children.push(node);
+      } else {
+        roots.push(node);
+      }
+    }
+    return { count: rows.length, roots };
+  }
+
+  replayEvents(principal, runId, { after_seq = 0, limit = 200 } = {}) {
+    requireThat(this.hasTables(), 'journal-unavailable', 'run journal tables are not initialized');
+    const run = this.getRun(principal, runId);
+    requireThat(Boolean(run), 'run-not-found', `run ${runId} not found in history`);
+    const safeAfter = Number.isInteger(after_seq) && after_seq >= 0 ? after_seq : 0;
+    const safeLimit = Math.max(1, Math.min(1000, Number.isInteger(limit) ? limit : 200));
+    const rows = this.#store.db.prepare(
+      'SELECT seq, kind, payload_json, created_at FROM run_events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?',
+    ).all(runId, safeAfter, safeLimit + 1);
+    const hasMore = rows.length > safeLimit;
+    const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
+    const events = sliced.map(r => ({
+      run_id: runId,
+      seq: r.seq,
+      kind: r.kind,
+      data: safeJsonParse(r.payload_json, {}),
+      timestamp: r.created_at,
+    }));
+    const lastSeq = events.length > 0 ? events[events.length - 1].seq : run.last_seq;
+    return { run, events, last_seq: lastSeq, has_more: hasMore };
+  }
+
+  markRead(principal, runId, read = true) {
+    requireThat(this.hasTables(), 'journal-unavailable', 'run journal tables are not initialized');
+    const row = this.#store.db.prepare('SELECT run_id FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
+    requireThat(Boolean(row), 'run-not-found', `run ${runId} not found in history`);
+    const ts = read ? now() : null;
+    this.#store.db.prepare('UPDATE run_history SET read_at=?, updated_at=? WHERE run_id=? AND principal_id=?').run(ts, now(), runId, principal);
+    return this.getRun(principal, runId);
+  }
+
+  saveDiffSummary(principal, runId, summary) {
+    if (!this.hasTables()) return null;
+    const row = this.#store.db.prepare('SELECT run_id FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
+    if (!row) return null;
+    this.#store.db.prepare('UPDATE run_history SET diff_summary_json=?, updated_at=? WHERE run_id=? AND principal_id=?').run(
+      JSON.stringify(summary), now(), runId, principal,
+    );
+    return this.getRun(principal, runId);
+  }
+
+  /** K11 bounded retention: prune terminal run history older than `retentionDays` (cascades to run_events). */
+  pruneOldHistory(retentionDays = 30, nowMs = Date.now()) {
+    if (!this.hasTables()) return 0;
+    const days = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : 30;
+    const cutoff = new Date(nowMs - days * 86_400_000).toISOString();
+    return this.#store.db.prepare(
+      `DELETE FROM run_history WHERE state IN ('completed','interrupted','failed') AND COALESCE(finished_at, updated_at) < ?`,
+    ).run(cutoff).changes;
+  }
+}

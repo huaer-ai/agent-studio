@@ -6,6 +6,7 @@ import { StudioError, fields, requireThat } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from './host-guard.mjs';
 import { GIT_HOST, canonicalHttpsHost, normalizeGitRepoPath, parseGitHubOrGitLabSourceURL } from './profile-helpers.mjs';
 import { normalizeForge } from './forge-schema.mjs';
+import { normalizeHarnesses } from './harness-presets.mjs';
 
 export const BACKENDS = Object.freeze(['dsh', 'claude', 'claude-code', 'codex', 'agy', 'opencode']);
 export const DOCUMENT_FORMAT = 'agent-studio-profiles/1';
@@ -408,7 +409,7 @@ function normalizeSandboxSpec(spec) {
 
 /** Validate and normalize a single-version profile's content. */
 export function normalizeContent(input) {
-  fields(input, ['backends', 'git', 'forge', 'env', 'secrets', 'egress_rules', 'model_config', 'skills', 'mcp_servers', 'plugins', 'sandbox_spec'], []);
+  fields(input, ['backends', 'harnesses', 'git', 'forge', 'env', 'secrets', 'egress_rules', 'model_config', 'skills', 'mcp_servers', 'plugins', 'sandbox_spec'], []);
   const backends = input.backends ?? {};
   requireThat(backends !== null && typeof backends === 'object' && !Array.isArray(backends), 'invalid-profile', 'backends must be an object');
   const resultBackends = {};
@@ -439,5 +440,6 @@ export function normalizeContent(input) {
   if (input.mcp_servers !== undefined) out.mcp_servers = normalizeMcpServers(input.mcp_servers);
   if (input.plugins !== undefined) out.plugins = normalizePlugins(input.plugins);
   if (input.sandbox_spec !== undefined) out.sandbox_spec = normalizeSandboxSpec(input.sandbox_spec);
+  if (input.harnesses !== undefined) out.harnesses = normalizeHarnesses(input.harnesses, { checkPlainString, normalizeEnvAndCreds });
   return canonical(out);
 }

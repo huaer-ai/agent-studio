@@ -21,6 +21,7 @@ function ntEmptyChannel() {
     signing_secret_ref: '',
     allowed_user_ids: '',
     high_risk_require_pwa: true,
+    commands_enabled: false,
     push_delay_sec: '10',
   };
 }
@@ -37,6 +38,7 @@ function ntFormFromChannel(ch) {
     signing_secret_ref: ch.signing_secret_ref ?? '',
     allowed_user_ids: Array.isArray(ch.allowed_user_ids) ? ch.allowed_user_ids.join(', ') : '',
     high_risk_require_pwa: ch.high_risk_require_pwa !== false,
+    commands_enabled: ch.config?.commands_enabled === true,
     push_delay_sec: String(ch.push_delay_sec ?? 10),
   };
 }
@@ -45,6 +47,9 @@ function ntBuildChannelPayload(form) {
   const config = form.kind === 'telegram'
     ? (form.chat_id.trim() ? { chat_id: form.chat_id.trim() } : {})
     : (form.webhook_url.trim() ? { webhook_url: form.webhook_url.trim() } : {});
+  if (form.callback_mode === 'interactive_callback' && form.commands_enabled === true) {
+    config.commands_enabled = true;
+  }
   const allowed = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean);
   const payload = {
     name: form.name.trim(),
@@ -129,6 +134,9 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
         is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
           h('input', { type: 'checkbox', checked: form.high_risk_require_pwa, 'data-testid': 'notify-high-risk-pwa', onChange: e => set('high_risk_require_pwa', e.target.checked) }),
           h('span', null, t.notifyHighRiskPwa)) : null,
+        is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
+          h('input', { type: 'checkbox', checked: form.commands_enabled, 'data-testid': 'notify-commands-enabled', onChange: e => set('commands_enabled', e.target.checked) }),
+          h('span', null, t.notifyCommandsEnabled)) : null,
         h('div', { className: 'as-actions' },
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
@@ -281,7 +289,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             h('strong', null, ch.name),
             h(Badge, { state: ch.state, label: ch.state }),
             h('span', { className: 'as-chip' }, ch.kind),
-            h('span', { className: 'as-chip' }, ch.callback_mode === 'interactive_callback' ? 'Mode 7B' : 'Mode 7A'),
+            h('span', { className: 'as-chip' }, ch.callback_mode === 'interactive_callback' ? (ch.config?.commands_enabled ? 'Mode 7B + Cmd' : 'Mode 7B') : 'Mode 7A'),
             h('span', { className: 'as-grow' }),
             h(Button, {
               label: t.notifySendTest, small: true, disabled: busy !== null || isPaused, testId: `notify-channel-test-${ch.channel_id}`,

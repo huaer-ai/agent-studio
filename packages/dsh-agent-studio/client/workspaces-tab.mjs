@@ -1,6 +1,6 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
 import { hostAvailability } from './hosts-tab.mjs';
-import { createWorktreeSettleDrawer } from './worktree-ui.mjs';
+import { createWorktreePruneBar, createWorktreeSettleDrawer } from './worktree-ui.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
@@ -36,6 +36,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
+  const WorktreePruneBar = createWorktreePruneBar({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
 
@@ -401,6 +402,8 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       !adding && !empty && data.loaded ? h('div', { className: 'as-muted', 'data-testid': 'workspaces-hint' }, t.sidebarHint, ' ', t.reconcileHint) : null,
       adding ? h(AddWorkspace, { t, hosts: data.hosts, profiles: data.profiles, workspaces: data.workspaces, presetHost: preset, draft: workspaceDraft, onDraft: setWorkspaceDraft,
         run, busy, onDone: load, onClose: closeForm, onOpened: finishOpen, go }) : null,
+      !adding && !empty && data.loaded && data.workspaces.some(w => Boolean(w.worktree))
+        ? h(WorktreePruneBar, { t, hostId: activeHostFilter, onDone: load }) : null,
       (filterHosts || filterText) && !empty ? h('div', { className: 'as-actions', 'data-testid': 'workspace-filters' },
         filterHosts ? h('select', { className: 'as-input', value: activeHostFilter, onChange: event => setHostFilter(event.target.value), 'data-testid': 'workspace-host-filter', 'aria-label': t.host },
           h('option', { value: '' }, t.allHosts), ...withWorkspaces.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,

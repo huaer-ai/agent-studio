@@ -1,8 +1,10 @@
 // D6-A parent-child AgentRun lineage store, AsyncLocalStorage dispatch propagation,
 // authoritative central principal verification on daemon reconnect replay, and live approval_seq/exit_seq tracking (M3).
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { RunState } from '../router/agent-run.mjs';
 import { requireThat } from '../store.mjs';
 import { storedSessionCwd } from './plugin-helpers.mjs';
+import { RunJournal } from './run-journal.mjs';
 
 const MAX_META_LEN = 200;
 const MAX_TRACKED_RUNS = 1024;
@@ -56,6 +58,7 @@ export class RunLineageStore {
     this.order = [];
     this.runUnsubs = new Map();
     this.clientHooks = new WeakSet();
+    this.journal = new RunJournal({ store: this.store });
   }
 
   /** Validate optional dispatch lineage fields and enforce central principal ownership on parent references. */
@@ -144,6 +147,21 @@ export class RunLineageStore {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.exit_seq) rec.exit_seq = nextSeq;
     }
+    try { this.journal?.appendEvent(runId, ev); }
+    catch (err) { console.warn('run_journal appendEvent failed:', err?.message ?? err); }
+  }
+
+  #hostIdForEnv(principal, envId) {
+    if (!envId) return null;
+    try {
+      const ws = this.workspaces?.get?.(principal, envId);
+      if (ws?.host_id) return ws.host_id;
+    } catch (err) { void err; }
+    if (this.store?.db) {
+      try { return this.store.db.prepare('SELECT host_id FROM workspaces WHERE workspace_id=?').get(envId)?.host_id ?? null; }
+      catch (err) { console.warn('run_journal host lookup failed:', err?.message ?? err); return null; }
+    }
+    return null;
   }
 
   /** Record validated central dispatch lineage for a dispatched run. */
@@ -157,6 +175,12 @@ export class RunLineageStore {
       if (meta.label) rec.label = meta.label;
     }
     if (typeof runView.last_seq === 'number' && runView.last_seq > rec.last_seq) rec.last_seq = runView.last_seq;
+    try {
+      this.journal?.upsertRun(principal, runView, {
+        ...(meta ?? {}),
+        host_id: this.#hostIdForEnv(principal, runView.environment_id),
+      });
+    } catch (err) { console.warn('run_journal upsertRun failed:', err?.message ?? err); }
   }
 
   /**
@@ -229,6 +253,25 @@ export class RunLineageStore {
     for (const eSeq of [summary?.exit_seq, attached?.exit_seq]) {
       if (typeof eSeq === 'number' && eSeq > rec.exit_seq) rec.exit_seq = eSeq;
     }
+    try {
+      const coordView = this.coordinator?.runs instanceof Map ? this.coordinator.runs.get(runId)?.view?.() : null;
+      this.journal?.upsertRun(authoritativePrincipal, {
+        run_id: runId,
+        environment_id: resolvedEnvId ?? coordView?.environment_id ?? '',
+        session_id: coordView?.session_id ?? '',
+        backend: summary?.backend ?? coordView?.backend ?? 'dsh',
+        model: summary?.model ?? attached?.model ?? coordView?.model ?? '',
+        state: attached?.state ?? summary?.state ?? coordView?.state ?? RunState.running,
+        exit_code: attached?.exit_code ?? summary?.exit_code ?? coordView?.exit_code ?? null,
+        error: attached?.error ?? summary?.error ?? coordView?.error ?? null,
+        last_seq: rec.last_seq,
+      }, {
+        parent_session_id: rec.parent_session_id,
+        parent_run_id: rec.parent_run_id,
+        label: rec.label,
+        host_id: this.#hostIdForEnv(authoritativePrincipal, resolvedEnvId),
+      });
+    } catch (err) { console.warn('run_journal ingest upsert failed:', err?.message ?? err); }
     if (Array.isArray(attached?.events)) {
       for (const ev of attached.events) this.recordEvent(runId, ev);
     }
@@ -276,14 +319,29 @@ export class RunLineageStore {
   decorateRun(view) {
     if (!view || typeof view !== 'object') return view;
     const rec = this.entries.get(view.run_id);
-    if (!rec) return view;
+    let hist = null;
+    if (this.journal?.hasTables() && view.run_id) {
+      const principal = rec?.principal ?? this.store?.principal;
+      if (principal) {
+        try { hist = this.journal.getRun(principal, view.run_id); }
+        catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
+      }
+    }
+    if (!rec && !hist) return view;
+    const parentSession = rec?.parent_session_id ?? hist?.parent_session_id;
+    const parentRun = rec?.parent_run_id ?? hist?.parent_run_id;
+    const rootRun = hist?.root_run_id;
+    const label = rec?.label ?? hist?.label;
     return {
       ...view,
-      ...(rec.parent_session_id ? { parent_session_id: rec.parent_session_id } : {}),
-      ...(rec.parent_run_id ? { parent_run_id: rec.parent_run_id } : {}),
-      ...(rec.label ? { label: rec.label } : {}),
-      ...(rec.approval_seq > 0 ? { approval_seq: rec.approval_seq } : {}),
-      ...(rec.exit_seq > 0 ? { exit_seq: rec.exit_seq } : {}),
+      ...(parentSession ? { parent_session_id: parentSession } : {}),
+      ...(parentRun ? { parent_run_id: parentRun } : {}),
+      ...(rootRun ? { root_run_id: rootRun } : {}),
+      ...(label ? { label } : {}),
+      ...(rec?.approval_seq > 0 ? { approval_seq: rec.approval_seq } : {}),
+      ...(rec?.exit_seq > 0 ? { exit_seq: rec.exit_seq } : {}),
+      ...(hist?.diff_summary ? { diff_summary: hist.diff_summary } : {}),
+      ...(hist ? { read: hist.read, ...(hist.read_at ? { read_at: hist.read_at } : {}) } : {}),
     };
   }
 
@@ -304,6 +362,7 @@ export class RunLineageStore {
   }
 
   dispose() {
+    this.journal?.dispose?.();
     for (const unsub of this.runUnsubs.values()) {
       try { unsub(); } catch { /* ignore */ }
     }

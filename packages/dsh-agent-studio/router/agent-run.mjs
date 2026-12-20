@@ -22,13 +22,10 @@ import {
   reconcilePersistedBindings, resolveEffectiveAttachState, safeAudit, sortEventsBySeq,
   startLeaseTimer, trackInFlightOp, validateControlInput, validateDispatchInput,
 } from './agent-run-helpers.mjs';
-
 /** Canonical RunState enum matching kernel.yaml machine.RunState verbatim. */
 export const RunState = Object.freeze({ running: 'running', completed: 'completed', interrupted: 'interrupted', failed: 'failed' });
-
 const TERMINAL_RUN_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const CONTROL_COMMANDS = new Set(['attach', 'input', 'approve', 'interrupt']);
-
 /** Control-plane representation of one Go Host Daemon supervised AgentRun (I11). */
 export class AgentRun {
   constructor({ id, environment_id, session_id, backend, model = '', reasoning_effort = '', unapplied_reasoning_effort = '', native_session_id = '', dispatch_seq = 0 }) {
@@ -44,7 +41,6 @@ export class AgentRun {
     this.exit_code = null; this.error = null;
     this.created_at = new Date().toISOString(); this.updated_at = this.created_at;
   }
-
   markSeen(seq) {
     if (typeof seq !== 'number' || seq <= 0) return true;
     if (seq <= this.contiguous_seq || this.seen_seqs.has(seq)) return false;
@@ -85,7 +81,6 @@ export class AgentRun {
   }
   view() { return buildAgentRunView(this); }
 }
-
 /** Coordinates Layer 1 direct-session remote runs & Layer 2 orchestrator multi-sandbox dispatches over Go Host Daemon RPC. */
 export class AgentRunCoordinator {
   constructor({ store, resolveEnv, checkModel = () => {}, interruptLeaseMs = DEFAULT_INTERRUPT_LEASE_MS, clock = () => Date.now() }) {
@@ -100,7 +95,6 @@ export class AgentRunCoordinator {
     this.pendingDispatches = new Map(); this.inFlightProbes = new Map();
     migrateLegacyOpFingerprints(store);
   }
-
   async drainPendingDispatches(environment_id) {
     while (this.pendingDispatches.get(environment_id)?.size) await Promise.allSettled([...this.pendingDispatches.get(environment_id)]);
   }
@@ -123,7 +117,6 @@ export class AgentRunCoordinator {
     this.daemonHooked.add(daemon);
     daemon.onEvent(ev => this.#deliverEvent(ev));
   }
-
   #applyAttachMeta(run, attached) {
     run.startUncertain = false; run.replayPending = false; if (this.runs.get(run.id) === run && isExecutionEvidenceAttach(attached)) confirmUncertainDispatchOp({ store: this.store, principal: this.owners.get(run.id), run, dispatchOps: this.dispatchOps, allowPending: !this.startingRuns.has(run.id) });
     if (run.state === RunState.running) run.error = null;
@@ -181,7 +174,6 @@ export class AgentRunCoordinator {
     this.inFlightProbes.set(binding.run_id, probe);
     try { return await probe; } finally { if (this.inFlightProbes.get(binding.run_id) === probe) this.inFlightProbes.delete(binding.run_id); }
   }
-
   /** Hook a newly connected DaemonClient, rehydrate verified surviving & replay-only runs after central restart, and replay missed events (I11). */
   async reconcileEnvironment(environment_id, daemon) {
     if (!daemon) return [];
@@ -230,7 +222,6 @@ export class AgentRunCoordinator {
     }
     return replayed;
   }
-
   /** Fail-closed environment/daemon resolution enforcing I3 before dispatch, control, or model switch. */
   async resolveExecutionEnv(principal, environment_id, purpose = 'control') {
     const resolved = await this.resolveEnv(principal, environment_id, { purpose });
@@ -260,7 +251,6 @@ export class AgentRunCoordinator {
     const matched = [...this.runs.entries()].filter(([id, r]) => this.owners.get(id) === principal && (!environment_id || r.environment_id === environment_id) && (!session_id || r.session_id === session_id)).map(([, r]) => r);
     return matched.sort(compareRunOrder).map(r => r.view());
   }
-
   async #resolvePriorDispatch(principal, op_id, prior, rawFp, notifyReg) {
     requireThat(fingerprintMatches(this.store, prior.fp, rawFp), 'idempotency-key-conflict', `op_id ${op_id} conflicts with prior dispatch request`);
     this.dispatchOps.set(`${principal}:${op_id}`, prior);
@@ -283,9 +273,9 @@ export class AgentRunCoordinator {
   }
 
   /** Dispatch a managed Code Agent run on a host or sandbox environment (kernel action.dispatchAgentRun). */
-  async dispatchAgentRun(principal, { op_id, environment_id, session_id, backend, model = '', reasoning_effort = '', prompt, argv, native_session_id, env, onRunRegistered }) {
+  async dispatchAgentRun(principal, { op_id, environment_id, session_id, backend, model = '', reasoning_effort = '', prompt, argv, native_session_id, env, harness, onRunRegistered }) {
     const normBackend = validateDispatchInput({ op_id, environment_id, session_id, backend });
-    const rawFp = dispatchFingerprint({ environment_id, session_id, backend: normBackend, model, reasoning_effort, prompt, argv, native_session_id, env });
+    const rawFp = dispatchFingerprint({ environment_id, session_id, backend: normBackend, model, reasoning_effort, prompt, argv, native_session_id, env, harness });
     const notifyReg = id => { try { onRunRegistered?.(id); } catch (cbErr) { console.warn('onRunRegistered error', cbErr); } };
     const opKey = `${principal}:${op_id}`;
     if (this.inFlightDispatches.has(opKey)) {
@@ -324,7 +314,7 @@ export class AgentRunCoordinator {
       let started;
       try {
         try {
-          started = await resolved.daemon.startAgent(buildStartPayload({ run_id, environment_id, backend: normBackend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env }));
+          started = await resolved.daemon.startAgent(buildStartPayload({ run_id, environment_id, backend: normBackend, resolved, argv, prompt, model, reasoning_effort, native_session_id, env, harness }));
         } catch (error) {
           const msg = error?.message ?? String(error);
           if (isUncertainPostSendError(error)) {

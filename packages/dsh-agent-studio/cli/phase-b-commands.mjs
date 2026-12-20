@@ -291,4 +291,75 @@ export const PHASE_B_COMMANDS = {
       return io.call('notify.channel.remove', { channel_id: args.positional[0] });
     },
   },
+
+  // v0.7 · M8 Declarative ACP/CLI Harnesses
+  'harness presets': {
+    usage: 'harness presets',
+    run: (args, io) => { exact(args, 0, 'harness presets'); return io.call('harness.presets', {}); },
+  },
+  'harness list': {
+    usage: 'harness list [--host HOST_ID] [--profile PROFILE_ID]',
+    spec: { values: ['host', 'profile'] },
+    run: (args, io) => {
+      exact(args, 0, 'harness list [--host HOST_ID] [--profile PROFILE_ID]');
+      return io.call('harness.list', present({ host_id: args.options.host, profile_id: args.options.profile }));
+    },
+  },
+
+  // v0.7 · D6-B Persistent Run History, Replay, Diff & Safe Batch Worktree Prune
+  'agent history': {
+    usage: 'agent history [--workspace WORKSPACE_ID] [--session SESSION_ID] [--parent-session SESSION_ID] [--state STATE] [--tree] [--unread] [--limit N]',
+    spec: { values: ['workspace', 'session', 'parent-session', 'state', 'limit'], flags: ['tree', 'unread'] },
+    run: (args, io) => {
+      exact(args, 0, PHASE_B_COMMANDS['agent history'].usage);
+      const o = args.options;
+      return io.call('agent.history', present({
+        environment_id: o.workspace,
+        session_id: o.session,
+        parent_session_id: o['parent-session'],
+        state: o.state,
+        tree: o.tree === true ? true : undefined,
+        include_read: o.unread === true ? false : undefined,
+        limit: parsePosInt(o.limit, '--limit'),
+      }));
+    },
+  },
+  'agent replay': {
+    usage: 'agent replay RUN_ID [--after-seq N] [--limit N]',
+    spec: { values: ['after-seq', 'limit'] },
+    run: (args, io) => {
+      exact(args, 1, 'agent replay RUN_ID [--after-seq N] [--limit N]');
+      return io.call('agent.replay', present({
+        run_id: args.positional[0],
+        after_seq: parsePosInt(args.options['after-seq'], '--after-seq'),
+        limit: parsePosInt(args.options.limit, '--limit'),
+      }));
+    },
+  },
+  'agent diff': {
+    usage: 'agent diff (--run RUN_ID | --workspace WORKSPACE_ID) [--refresh]',
+    spec: { values: ['run', 'workspace'], flags: ['refresh'] },
+    run: (args, io) => {
+      exact(args, 0, 'agent diff (--run RUN_ID | --workspace WORKSPACE_ID) [--refresh]');
+      const o = args.options;
+      if (!o.run && !o.workspace) throw new UsageError('specify --run RUN_ID or --workspace WORKSPACE_ID');
+      return io.call('agent.diff', present({
+        run_id: o.run, workspace_id: o.workspace, refresh: o.refresh === true ? true : undefined,
+      }));
+    },
+  },
+  'worktree prune': {
+    usage: 'worktree prune [--host HOST_ID] [--dry-run] [--force] [--yes]',
+    spec: { values: ['host'], flags: ['dry-run', 'force', 'yes'] },
+    run: (args, io) => {
+      exact(args, 0, 'worktree prune [--host HOST_ID] [--dry-run] [--force] [--yes]');
+      const o = args.options;
+      if (o['dry-run'] !== true) destructive(args, 'Batch removing managed worktrees');
+      return io.call('workspace.worktree.batch_remove', present({
+        host_id: o.host,
+        dry_run: o['dry-run'] === true ? true : undefined,
+        force: o.force === true ? true : undefined,
+      }));
+    },
+  },
 };

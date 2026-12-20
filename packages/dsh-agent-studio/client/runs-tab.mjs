@@ -4,6 +4,7 @@ import {
   inputSnippet, loadReadRunIds, mergeAttachLogState, saveReadRunIds, transitionInputState,
 } from './run-inbox-helpers.mjs';
 export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByParentSession, mergeAttachLogState, transitionInputState };
+import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -11,12 +12,15 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
   const Approval = createApprovalCard({ React, call, Button, Problem, timeoutMs });
+  const RunDiffPanel = createRunDiffPanel({ React, call, Button, Problem });
+  const RunHistoryPanel = createRunHistoryPanel({ React, call, Badge, Button, Problem });
 
   function RunRow({
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
     acknowledged, onToggleRead, inputState, setInputState, logState, setLogState, tabAliveRef,
   }) {
     const [tailing, setTailing] = useState(false);
+    const [diffOpen, setDiffOpen] = useState(false);
     const [logError, setLogError] = useState(null);
     const [actionBusy, setActionBusy] = useState(null);
     const [actionError, setActionError] = useState(null);
@@ -165,8 +169,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             small: true, variant: 'ghost', onClick: () => onToggleRead(entry.run_id),
             testId: acknowledged ? 'run-unmark-read' : 'run-mark-read',
           }) : null,
+          h(Button, { label: diffOpen ? (t.runDiffHide ?? 'Hide diff') : (t.runDiffBtn ?? 'Diff'), small: true, variant: 'ghost', onClick: () => setDiffOpen(v => !v), testId: 'run-diff-toggle' }),
           h(Button, { label: logState !== null ? t.runHideLogs : t.runAttach, small: true, onClick: toggleLogs, testId: 'run-logs' }),
           active ? h(Button, { label: t.runInterrupt, small: true, disabled: actionBusy !== null, onClick: () => act('interrupt', { command: 'interrupt' }), testId: 'run-interrupt' }) : null)),
+      diffOpen ? h(RunDiffPanel, { t, runId: entry.run_id, initialDiff: entry.diff_summary ?? null }) : null,
       entry.start_uncertain ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'run-start-uncertain' }, t.runStartUncertain) : null,
       entry.error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'run-error' }, String(entry.error)) : null,
       actionError ? h(Problem, { t, error: actionError, className: 'as-note', testId: 'run-action-error' }) : null,
@@ -249,11 +255,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const readSet = new Set(readIds);
     const toggleRead = runId => {
+      const nextRead = !readSet.has(runId);
       setReadIds(prev => {
         const next = prev.includes(runId) ? prev.filter(id => id !== runId) : [...prev, runId];
         saveReadRunIds(next);
         return next;
       });
+      void call('agent.mark_read', { run_id: runId, read: nextRead }).catch(err => { void err; });
     };
     const updateInputState = (runId, updater) => {
       setInputStateByRun(prev => {
@@ -289,7 +297,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       const hasUnconfirmed = entry.state === 'running' && Boolean(st.draft.delivery || st.draft.prevDelivery || st.unconfirmed.length > 0);
       const bucket = classifyRunBucket(entry, {
         hasUnconfirmedInput: hasUnconfirmed,
-        acknowledged: readSet.has(entry.run_id),
+        acknowledged: entry.read === true || readSet.has(entry.run_id),
       });
       grouped[bucket].push(entry);
     }
@@ -399,7 +407,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
                 run, busy, onDone: load, stale: staleRuns,
                 canOpenSession: canOpenFor(entry),
                 onOpenSession: openRunSession,
-                acknowledged: readSet.has(entry.run_id),
+                acknowledged: entry.read === true || readSet.has(entry.run_id),
                 onToggleRead: toggleRead,
                 inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
                 setInputState: updater => updateInputState(entry.run_id, updater),
@@ -421,6 +429,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
                   summary.completed > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${summary.completed} ${t.state?.completed ?? 'done'}`) : null),
                 h('div', { className: 'as-parent-group-children' }, ...children.map(renderRow)));
             }))),
+      h(RunHistoryPanel, { t }),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0
         ? (Object.keys(staleEgress).length > 0

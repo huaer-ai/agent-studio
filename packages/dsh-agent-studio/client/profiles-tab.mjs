@@ -32,6 +32,27 @@ TEMPLATES.enterprise = {
 };
 const PROFILE_TEMPLATE = JSON.stringify(TEMPLATES.claude, null, 2);
 
+const M8_UI_PRESETS = Object.freeze([
+  ['grok-build', 'Grok Build', { protocol: 'ndjson', executable: 'grok', args: ['--output-format', 'stream-json'], print_args: ['-p', '--output-format', 'stream-json'], model_flag: '--model', prompt_mode: 'arg' }],
+  ['muse-code', 'Muse Code (ACP)', { protocol: 'acp', executable: 'muse', args: ['acp'], prompt_mode: 'acp' }],
+  ['cursor-cli', 'Cursor CLI', { protocol: 'ndjson', executable: 'cursor-agent', args: ['--output-format', 'stream-json'], print_args: ['-p', '--output-format', 'stream-json'], model_flag: '--model', prompt_mode: 'arg' }],
+  ['kimi-cli', 'Kimi CLI (ACP)', { protocol: 'acp', executable: 'kimi', args: ['--acp'], prompt_mode: 'acp' }],
+  ['pi-cli', 'Pi CLI', { protocol: 'ndjson', executable: 'pi', args: ['--mode', 'json'], print_args: ['--mode', 'json', '-p'], model_flag: '--model', session_flag: '--session', prompt_mode: 'arg' }],
+]);
+
+function insertHarnessPresetJson(rawJson, presetId, spec) {
+  try {
+    const doc = JSON.parse(rawJson || '{}');
+    if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return rawJson;
+    const harnesses = (doc.harnesses && typeof doc.harnesses === 'object' && !Array.isArray(doc.harnesses)) ? { ...doc.harnesses } : {};
+    harnesses[presetId] = spec;
+    return JSON.stringify({ ...doc, harnesses }, null, 2);
+  } catch (err) {
+    void err;
+    return rawJson;
+  }
+}
+
 export function profileEditorText(content) {
   const backends = content?.backends;
   // Normalization drops empty legacy entries. Offer the editable env map without
@@ -231,6 +252,13 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           value: text, disabled: saving, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
           onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
         })),
+        h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': 'profile-harness-presets' },
+          h('div', { className: 'as-muted' }, t.harnessPresetsTitle ?? 'M8 Declarative CLI / ACP Harness presets'),
+          h('div', { className: 'as-actions' }, ...M8_UI_PRESETS.map(([id, label, spec]) => h(Button, {
+            key: id, label: `+ ${label}`, small: true, variant: 'ghost', disabled: saving || invalid !== null,
+            testId: `profile-preset-${id}`,
+            onClick: () => setActiveDraft({ text: insertHarnessPresetJson(text, id, spec), baseDigest, keptDraft, conflict: serverConflict }),
+          })))),
         keptDraft !== null ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'profile-kept-draft' },
           h('div', { className: 'as-muted' }, t.profileDraftRef),
           h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '140px', margin: '4px 0 0', whiteSpace: 'pre-wrap' } }, keptDraft)) : null,

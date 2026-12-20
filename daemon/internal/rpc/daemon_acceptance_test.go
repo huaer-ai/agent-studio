@@ -7,6 +7,7 @@ import (
 	"github.com/deepseek-ai/agent-studio-daemon/internal/preview"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/ringbuf"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/runner"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/sandbox"
 )
 
@@ -50,6 +51,18 @@ func TestDaemonKernelAcceptanceE1ToE5(t *testing.T) {
 		}
 		if err := preview.ValidatePreviewPort(3000); err != nil {
 			t.Fatalf("port 3000 should be allowed: %v", err)
+		}
+	})
+	t.Run("E6_runManagedAgent_harness_acp_and_validation", func(t *testing.T) {
+		if err := runner.ValidateHarnessSpec(&proto.HarnessSpec{
+			ID: "bad-cli", Protocol: proto.HarnessProtocolText, Executable: "sh;id",
+		}, proto.BackendName("harness:bad-cli")); err == nil {
+			t.Fatal("shell metacharacter harness executable must be rejected")
+		}
+		if err := runner.ValidateHarnessSpec(&proto.HarnessSpec{
+			ID: "muse-code", Protocol: proto.HarnessProtocolACP, Executable: "muse", Args: []string{"acp"},
+		}, proto.BackendName("harness:muse-code")); err != nil {
+			t.Fatalf("valid ACP harness should pass: %v", err)
 		}
 	})
 }
