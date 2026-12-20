@@ -16,7 +16,14 @@ test('M6/M7 live dsh 0.3.0-rc.4: Desktop Autopilot & Notify tabs create, toggle,
     if (method === 'host.list') return ok(route, [{ host_id: 'h1', name: 'box', tags: [], state: 'ready', docker_ready: true }]);
     if (method === 'workspace.list') return ok(route, [{ workspace_id: 'ws1', host_id: 'h1', name: 'api', kind: 'sandbox', remote_root: '/srv/api', state: 'ready', connection: { state: 'connected' } }]);
     if (method === 'profile.list') return ok(route, []);
-    if (method === 'agent.list') return ok(route, { runs: [] });
+    if (method === 'agent.list') {
+      return ok(route, {
+        runs: [{
+          run_id: 'r-board-1', environment_id: 'ws1', session_id: 's-board', backend: 'claude-code', model: 'claude-sonnet-4-6',
+          state: 'running', label: 'fix-ci', usage_summary: { total_tokens: 6400, cost_usd: 0.032, tool_calls: 3, duration_ms: 42_000 },
+        }],
+      });
+    }
     if (method === 'autopilot.list') return ok(route, rules);
     if (method === 'autopilot.runs') return ok(route, runs);
     if (method === 'autopilot.create') {
@@ -85,6 +92,20 @@ test('M6/M7 live dsh 0.3.0-rc.4: Desktop Autopilot & Notify tabs create, toggle,
   assert.ok(calls.some(c => c.method === 'notify.channel.create' && c.payload.name === 'ops-feishu'));
   assert.ok(calls.some(c => c.method === 'notify.channel.test'));
   assert.ok(calls.some(c => c.method === 'notify.channel.pause'));
+
+  // 3) v0.8 Global Cmd+K / Ctrl+K Command Palette -> Multi-Host Kanban Board & Fleet Usage summary
+  await page.keyboard.press('Control+k');
+  await page.getByTestId('studio-command-palette').waitFor();
+  await page.getByTestId('studio-command-palette-input').fill('kanban');
+  await page.keyboard.press('Enter');
+  await page.getByTestId('runs-kanban-board').waitFor();
+  await page.getByTestId('runs-fleet-usage').waitFor();
+  assert.match(await page.getByTestId('fleet-usage-tokens').innerText(), /6\.4k/);
+  assert.match(await page.getByTestId('fleet-usage-cost').innerText(), /\$0\.032/);
+  await page.getByTestId('open-command-palette').click();
+  await page.getByTestId('studio-command-palette').waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByTestId('studio-command-palette').count(), 0);
   assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
 });
 

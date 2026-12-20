@@ -1,6 +1,7 @@
 // Global M1 UI widgets (sidebar approval badge, conversation dock alert bar, session environment bar)
 // and live SSE + opt-in desktop notification runtime. Inlined into workspaces-tab.mjs by assets.mjs.
 import { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
+import { createCommandPalette } from './command-palette.mjs';
 
 const EW_NOTIFY_STORAGE_KEY = 'agent-studio-desktop-alerts';
 
@@ -76,10 +77,11 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
   };
 }
 
-/** Register M1 global sidebar badge, global conversation approval dock, and session environment dock. */
-export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel }) {
+/** Register M1 global sidebar badge, global conversation approval dock, session environment dock, and Cmd+K palette. */
+export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, paletteHandlers }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
+  const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
 
   // S3/S5: show the execution target in the conversation, not just in Hosts.
   // A disconnected control channel says nothing about whether the job exited.
@@ -141,9 +143,8 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
   function SidebarApprovalBadge() {
     const events = useGlobalEvents();
     const count = events.mode === 'unauthorized' ? 0 : (events.pendingApprovals?.length ?? 0);
-    if (count <= 0) return null;
     const label = isZh() ? `${count} 项待审批` : `${count} pending approval${count === 1 ? '' : 's'}`;
-    return h('span', {
+    const badge = count > 0 ? h('span', {
       className: 'as-sidebar-badge', role: 'status', 'aria-label': label, title: label,
       'data-testid': 'studio-sidebar-approvals-badge',
       style: {
@@ -151,7 +152,8 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
         padding: '0 5px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, lineHeight: 1,
         background: 'var(--dsw-alias-state-error-primary,#d6453d)', color: '#fff', flex: 'none',
       },
-    }, String(count));
+    }, String(count)) : null;
+    return h(React.Fragment ?? 'span', null, badge, h(GlobalPalette, null));
   }
 
   function GlobalApprovalsBar({ sessionId } = {}) {

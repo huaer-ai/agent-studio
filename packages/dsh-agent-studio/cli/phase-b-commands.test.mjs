@@ -66,6 +66,7 @@ test('M4-M7 CLI commands translate cleanly to owner RPC payloads and appear in U
     ['agent history --workspace w1 --tree --unread --limit 25', ['agent.history', { environment_id: 'w1', tree: true, include_read: false, limit: 25 }]],
     ['agent replay run-1 --after-seq 5 --limit 50', ['agent.replay', { run_id: 'run-1', after_seq: 5, limit: 50 }]],
     ['agent diff --run run-1 --refresh', ['agent.diff', { run_id: 'run-1', refresh: true }]],
+    ['agent usage --host h1 --limit 50', ['agent.usage', { host_id: 'h1', limit: 50 }]],
     ['worktree prune --host h1 --dry-run', ['workspace.worktree.batch_remove', { host_id: 'h1', dry_run: true }]],
     ['worktree prune --yes', ['workspace.worktree.batch_remove', {}]],
   ];

@@ -5,6 +5,7 @@ import { RunState } from '../router/agent-run.mjs';
 import { requireThat } from '../store.mjs';
 import { storedSessionCwd } from './plugin-helpers.mjs';
 import { RunJournal } from './run-journal.mjs';
+import { applyEventToUsageAccumulator, createUsageAccumulator, finalizeUsageSummary } from './run-usage.mjs';
 
 const MAX_META_LEN = 200;
 const MAX_TRACKED_RUNS = 1024;
@@ -104,6 +105,7 @@ export class RunLineageStore {
         approval_seq: 0,
         exit_seq: 0,
         last_seq: 0,
+        usage: createUsageAccumulator(),
       };
       this.entries.set(runId, rec);
       this.order.push(runId);
@@ -147,6 +149,7 @@ export class RunLineageStore {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.exit_seq) rec.exit_seq = nextSeq;
     }
+    applyEventToUsageAccumulator(rec.usage, ev);
     try { this.journal?.appendEvent(runId, ev); }
     catch (err) { console.warn('run_journal appendEvent failed:', err?.message ?? err); }
   }
@@ -332,8 +335,20 @@ export class RunLineageStore {
     const parentRun = rec?.parent_run_id ?? hist?.parent_run_id;
     const rootRun = hist?.root_run_id;
     const label = rec?.label ?? hist?.label;
+    const liveUsage = rec?.usage
+      ? finalizeUsageSummary(rec.usage, { started_at: hist?.started_at ?? view.created_at, finished_at: hist?.finished_at, state: view.state })
+      : null;
+    const histUsage = hist?.usage_summary ?? null;
+    const usageSummary = histUsage && (!liveUsage || histUsage.total_tokens >= liveUsage.total_tokens)
+      ? {
+        ...histUsage,
+        tool_calls: Math.max(histUsage.tool_calls ?? 0, liveUsage?.tool_calls ?? 0),
+        duration_ms: Math.max(histUsage.duration_ms ?? 0, liveUsage?.duration_ms ?? 0),
+      }
+      : liveUsage;
     return {
       ...view,
+      ...(hist?.host_id ? { host_id: hist.host_id } : {}),
       ...(parentSession ? { parent_session_id: parentSession } : {}),
       ...(parentRun ? { parent_run_id: parentRun } : {}),
       ...(rootRun ? { root_run_id: rootRun } : {}),
@@ -341,6 +356,7 @@ export class RunLineageStore {
       ...(rec?.approval_seq > 0 ? { approval_seq: rec.approval_seq } : {}),
       ...(rec?.exit_seq > 0 ? { exit_seq: rec.exit_seq } : {}),
       ...(hist?.diff_summary ? { diff_summary: hist.diff_summary } : {}),
+      ...(usageSummary ? { usage_summary: usageSummary } : {}),
       ...(hist ? { read: hist.read, ...(hist.read_at ? { read_at: hist.read_at } : {}) } : {}),
     };
   }

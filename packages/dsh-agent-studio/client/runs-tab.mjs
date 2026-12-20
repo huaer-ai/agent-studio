@@ -5,6 +5,7 @@ import {
 } from './run-inbox-helpers.mjs';
 export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByParentSession, mergeAttachLogState, transitionInputState };
 import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs';
+import { createFleetUsageBar, createRunsBoard, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -14,6 +15,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const Approval = createApprovalCard({ React, call, Button, Problem, timeoutMs });
   const RunDiffPanel = createRunDiffPanel({ React, call, Button, Problem });
   const RunHistoryPanel = createRunHistoryPanel({ React, call, Badge, Button, Problem });
+  const FleetUsageBar = createFleetUsageBar({ React });
+  const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel });
 
   function RunRow({
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
@@ -150,6 +153,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
 
     const switchTone = switchResult && (switchResult.mode !== 'switched' || switchResult.unapplied_reasoning_effort) && switchResult.mode !== 'configured' ? 'warn' : 'ok';
     const hasExitCode = entry.exit_code !== null && entry.exit_code !== undefined;
+    const usagePill = formatUsagePill(entry.usage_summary, t);
     const whereLabel = workspaceLabel ? `${workspaceLabel} · ${entry.session_id}` : `${entry.environment_id} / ${entry.session_id}`;
     const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
     const cardTone = (active && entry.pending_approval_id) || entry.state === 'failed' || (active && entry.error) || hasUnconfirmedInput ? 'bad' : undefined;
@@ -161,6 +165,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
         isSessionTarget ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'run-session-target' }, t.runSessionTarget) : null,
         hasExitCode ? h('span', { className: 'as-chip', 'data-tone': entry.exit_code === 0 ? 'ok' : 'warn', 'data-testid': 'run-exit-code' }, t.runExitCode ? t.runExitCode(entry.exit_code) : `exit ${entry.exit_code}`) : null,
+        usagePill ? h('span', { className: 'as-chip', 'data-testid': 'run-usage-pill' }, usagePill) : null,
         h('span', { className: 'as-sub as-grow as-mono', title: `${entry.environment_id} / ${entry.session_id} · ${t.seqLabel(entry.last_seq ?? 0)}` }, whereLabel),
         h('div', { className: 'as-actions' },
           canOpenSession && onOpenSession ? h(Button, { label: t.runsOpenSession ?? 'Open session', small: true, onClick: () => onOpenSession(entry), testId: 'run-open-session' }) : null,
@@ -221,31 +226,46 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   }
 
   return function RunsTab({
-    t, data, hostName, run, busy, load,
+    t, data, hostName, run, busy, load, intent = null, consumeIntent = null,
     eventsMode = null, openRunSession = null, knownSessionIds = null,
     notifyEnabled = false, notifyPermission = 'default', onToggleNotify = null,
   }) {
+    const [viewMode, setViewMode] = useState(() => loadRunsViewMode());
     const [bucketFilter, setBucketFilter] = useState('all');
     const [hostFilter, setHostFilter] = useState('');
     const [workspaceFilter, setWorkspaceFilter] = useState('');
+    const [backendFilter, setBackendFilter] = useState('');
     const [sessionQuery, setSessionQuery] = useState('');
+    const [boardBusyRunId, setBoardBusyRunId] = useState(null);
     const [readIds, setReadIds] = useState(() => loadReadRunIds());
     const [inputStateByRun, setInputStateByRun] = useState({});
     const [logStateByRun, setLogStateByRun] = useState({});
     const tabAliveRef = useRef(true);
     useEffect(() => { tabAliveRef.current = true; return () => { tabAliveRef.current = false; }; }, []);
+    useEffect(() => {
+      if (intent?.view === 'board' || intent?.view === 'list') {
+        setViewMode(intent.view); saveRunsViewMode(intent.view); consumeIntent?.();
+      }
+    }, [intent, consumeIntent]);
+    const switchView = next => { setViewMode(next); saveRunsViewMode(next); };
+    const interruptFromBoard = async runId => {
+      setBoardBusyRunId(runId);
+      try { await call('agent.control', { run_id: runId, command: 'interrupt' }); await load(); }
+      finally { if (tabAliveRef.current) setBoardBusyRunId(null); }
+    };
 
     const runs = data.runs ?? [];
     const workspaces = data.workspaces ?? [];
     const hosts = data.hosts ?? [];
+    const backends = [...new Set(runs.map(r => r.backend).filter(Boolean))].sort();
     const gateways = Object.entries(data.egress ?? {});
     const staleRuns = data.stale?.runs === true;
     const staleEgress = data.stale?.egress ?? {};
     const targetBySession = new Map();
     for (const entry of runs) if (entry.state === 'running' && entry.session_id) targetBySession.set(entry.session_id, entry.run_id);
 
-    const workspaceById = new Map();
-    for (const ws of workspaces) workspaceById.set(ws.workspace_id, ws);
+    const workspaceById = new Map(workspaces.map(ws => [ws.workspace_id, ws]));
+    const hostLabelFor = envId => { const ws = workspaceById.get(envId); return ws ? (hostName?.(ws.host_id) ?? ws.host_id) : ''; };
     const workspaceLabelFor = envId => {
       const ws = workspaceById.get(envId);
       if (!ws) return null;
@@ -256,50 +276,35 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const readSet = new Set(readIds);
     const toggleRead = runId => {
       const nextRead = !readSet.has(runId);
-      setReadIds(prev => {
-        const next = prev.includes(runId) ? prev.filter(id => id !== runId) : [...prev, runId];
-        saveReadRunIds(next);
-        return next;
-      });
+      setReadIds(prev => { const next = prev.includes(runId) ? prev.filter(id => id !== runId) : [...prev, runId]; saveReadRunIds(next); return next; });
       void call('agent.mark_read', { run_id: runId, read: nextRead }).catch(err => { void err; });
     };
-    const updateInputState = (runId, updater) => {
-      setInputStateByRun(prev => {
-        const cur = prev[runId] ?? EMPTY_INPUT_STATE;
-        const next = typeof updater === 'function' ? updater(cur) : updater;
-        return next === cur ? prev : { ...prev, [runId]: next };
-      });
-    };
-    const updateLogState = (runId, updater) => {
-      setLogStateByRun(prev => {
-        const cur = prev[runId] ?? null;
-        const next = typeof updater === 'function' ? updater(cur) : updater;
-        return next === cur ? prev : { ...prev, [runId]: next };
-      });
-    };
+    const updateInputState = (runId, updater) => setInputStateByRun(prev => {
+      const cur = prev[runId] ?? EMPTY_INPUT_STATE, next = typeof updater === 'function' ? updater(cur) : updater;
+      return next === cur ? prev : { ...prev, [runId]: next };
+    });
+    const updateLogState = (runId, updater) => setLogStateByRun(prev => {
+      const cur = prev[runId] ?? null, next = typeof updater === 'function' ? updater(cur) : updater;
+      return next === cur ? prev : { ...prev, [runId]: next };
+    });
 
     const queryLower = sessionQuery.trim().toLowerCase();
-    const matchesScope = entry => {
+    const scopedRuns = runs.filter(entry => {
       const ws = workspaceById.get(entry.environment_id);
       if (hostFilter && ws?.host_id !== hostFilter) return false;
       if (workspaceFilter && entry.environment_id !== workspaceFilter) return false;
+      if (backendFilter && entry.backend !== backendFilter) return false;
       if (queryLower) {
         const hay = `${entry.run_id ?? ''} ${entry.session_id ?? ''} ${entry.parent_session_id ?? ''} ${entry.label ?? ''} ${entry.backend ?? ''} ${entry.model ?? ''} ${ws?.name ?? ''}`.toLowerCase();
         if (!hay.includes(queryLower)) return false;
       }
       return true;
-    };
-
-    const scopedRuns = runs.filter(matchesScope);
+    });
     const grouped = { needs_attention: [], running: [], completed: [], archived: [] };
     for (const entry of scopedRuns) {
       const st = inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE;
       const hasUnconfirmed = entry.state === 'running' && Boolean(st.draft.delivery || st.draft.prevDelivery || st.unconfirmed.length > 0);
-      const bucket = classifyRunBucket(entry, {
-        hasUnconfirmedInput: hasUnconfirmed,
-        acknowledged: entry.read === true || readSet.has(entry.run_id),
-      });
-      grouped[bucket].push(entry);
+      grouped[classifyRunBucket(entry, { hasUnconfirmedInput: hasUnconfirmed, acknowledged: entry.read === true || readSet.has(entry.run_id) })].push(entry);
     }
 
     const bucketTitles = {
@@ -308,18 +313,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       completed: t.runsGroupCompleted ?? 'Completed · Ready for review',
       archived: t.runsGroupArchived ?? 'Interrupted & archived',
     };
-    const hasActiveFilters = bucketFilter !== 'all' || Boolean(hostFilter) || Boolean(workspaceFilter) || Boolean(queryLower);
-    const clearFilters = () => { setBucketFilter('all'); setHostFilter(''); setWorkspaceFilter(''); setSessionQuery(''); };
-
-    const visibleBuckets = bucketFilter === 'all'
-      ? RUN_BUCKETS.filter(name => grouped[name].length > 0)
-      : [bucketFilter].filter(name => grouped[name].length > 0);
-
-    const canOpenFor = entry => Boolean(
-      openRunSession && entry?.session_id
-      && (!knownSessionIds || knownSessionIds.has(entry.session_id)),
-    );
-
+    const hasActiveFilters = bucketFilter !== 'all' || Boolean(hostFilter) || Boolean(workspaceFilter) || Boolean(backendFilter) || Boolean(queryLower);
+    const clearFilters = () => { setBucketFilter('all'); setHostFilter(''); setWorkspaceFilter(''); setBackendFilter(''); setSessionQuery(''); };
+    const visibleBuckets = (bucketFilter === 'all' ? RUN_BUCKETS : [bucketFilter]).filter(name => grouped[name].length > 0);
+    const canOpenFor = entry => Boolean(openRunSession && entry?.session_id && (!knownSessionIds || knownSessionIds.has(entry.session_id)));
     const eventsChip = eventsMode === 'live'
       ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'events-status', 'data-mode': 'live' }, t.eventsLive ?? 'Live updates')
       : eventsMode === 'degraded'
@@ -327,108 +324,69 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         : eventsMode === 'connecting'
           ? h('span', { className: 'as-chip', 'data-testid': 'events-status', 'data-mode': 'connecting' }, t.eventsConnecting ?? 'Connecting…')
           : null;
-
-    const notifyBtn = onToggleNotify
-      ? h(Button, {
-        label: notifyPermission === 'denied'
-          ? (t.notifyBlocked ?? 'Desktop alerts blocked')
-          : notifyEnabled && notifyPermission === 'granted'
-            ? (t.notifyEnabled ?? 'Desktop alerts on')
-            : (t.notifyEnable ?? 'Desktop alerts'),
-        small: true,
-        pressed: Boolean(notifyEnabled && notifyPermission === 'granted'),
-        disabled: notifyPermission === 'denied',
-        onClick: onToggleNotify,
-        testId: 'runs-notify-toggle',
-      })
-      : null;
+    const notifyBtn = onToggleNotify ? h(Button, {
+      label: notifyPermission === 'denied' ? (t.notifyBlocked ?? 'Desktop alerts blocked') : notifyEnabled && notifyPermission === 'granted' ? (t.notifyEnabled ?? 'Desktop alerts on') : (t.notifyEnable ?? 'Desktop alerts'),
+      small: true, pressed: Boolean(notifyEnabled && notifyPermission === 'granted'), disabled: notifyPermission === 'denied', onClick: onToggleNotify, testId: 'runs-notify-toggle',
+    }) : null;
+    const viewToggle = h('div', { className: 'as-actions as-seg', role: 'group', 'aria-label': 'Runs view' },
+      h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
+      h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }));
 
     return h('div', { className: 'as-section' },
-      h(SectionHead, { title: t.runs, count: runs.length },
-        eventsChip,
-        notifyBtn),
+      h(SectionHead, { title: t.runs, count: runs.length }, viewToggle, eventsChip, notifyBtn),
       eventsMode === 'degraded' ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'events-degraded' }, t.eventsDegraded ?? 'Live stream disconnected; polling every 3s.') : null,
       eventsMode === 'unauthorized' ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'events-unauthorized' }, t.eventsUnauthorized ?? 'Session expired; live updates stopped.') : null,
       staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
       runs.length > 0 ? h('div', { className: 'as-runs-toolbar', 'data-testid': 'runs-toolbar' },
-        h('div', { className: 'as-chips', role: 'group', 'aria-label': t.runs },
-          h(Button, {
-            label: `${t.runsFilterAll ?? 'All'} (${scopedRuns.length})`,
-            small: true, pressed: bucketFilter === 'all',
-            onClick: () => setBucketFilter('all'), testId: 'runs-bucket-all',
-          }),
-          ...RUN_BUCKETS.map(name => h(Button, {
-            key: name,
-            label: `${bucketTitles[name]} (${grouped[name].length})`,
-            small: true, pressed: bucketFilter === name,
-            onClick: () => setBucketFilter(name), testId: `runs-bucket-${name}`,
-          }))),
+        viewMode === 'list' ? h('div', { className: 'as-chips', role: 'group', 'aria-label': t.runs },
+          h(Button, { label: `${t.runsFilterAll ?? 'All'} (${scopedRuns.length})`, small: true, pressed: bucketFilter === 'all', onClick: () => setBucketFilter('all'), testId: 'runs-bucket-all' }),
+          ...RUN_BUCKETS.map(name => h(Button, { key: name, label: `${bucketTitles[name]} (${grouped[name].length})`, small: true, pressed: bucketFilter === name, onClick: () => setBucketFilter(name), testId: `runs-bucket-${name}` }))) : null,
         h('div', { className: 'as-actions' },
-          hosts.length > 0 ? h('select', {
-            className: 'as-input', value: hostFilter, 'aria-label': t.runsFilterHost ?? 'All hosts',
-            'data-testid': 'runs-filter-host', onChange: e => setHostFilter(e.target.value),
-          },
-            h('option', { value: '' }, t.runsFilterHost ?? 'All hosts'),
-            ...hosts.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
-          workspaces.length > 0 ? h('select', {
-            className: 'as-input', value: workspaceFilter, 'aria-label': t.runsFilterWorkspace ?? 'All workspaces',
-            'data-testid': 'runs-filter-workspace', onChange: e => setWorkspaceFilter(e.target.value),
-          },
-            h('option', { value: '' }, t.runsFilterWorkspace ?? 'All workspaces'),
-            ...workspaces.map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id }, ws.name))) : null,
-          h('div', { style: { flex: '1 1 180px' } }, h(TextInput, {
-            value: sessionQuery, onChange: setSessionQuery,
-            placeholder: t.runsFilterSessionPlaceholder ?? 'Filter by session or run…',
-            ariaLabel: t.runsFilterSessionPlaceholder ?? 'Filter by session or run',
-            testId: 'runs-filter-session',
-          })),
-          hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, variant: 'ghost', onClick: clearFilters, testId: 'runs-clear-filters' }) : null)) : null,
+          hosts.length > 0 ? h('select', { className: 'as-input', value: hostFilter, 'aria-label': t.runsFilterHost ?? 'All hosts', 'data-testid': 'runs-filter-host', onChange: e => setHostFilter(e.target.value) },
+            h('option', { value: '' }, t.runsFilterHost ?? 'All hosts'), ...hosts.map(host => h('option', { key: host.host_id, value: host.host_id }, host.name))) : null,
+          workspaces.length > 0 ? h('select', { className: 'as-input', value: workspaceFilter, 'aria-label': t.runsFilterWorkspace ?? 'All workspaces', 'data-testid': 'runs-filter-workspace', onChange: e => setWorkspaceFilter(e.target.value) },
+            h('option', { value: '' }, t.runsFilterWorkspace ?? 'All workspaces'), ...workspaces.map(ws => h('option', { key: ws.workspace_id, value: ws.workspace_id }, ws.name))) : null,
+          backends.length > 1 ? h('select', { className: 'as-input', value: backendFilter, 'aria-label': t.runsFilterBackend ?? 'All backends', 'data-testid': 'runs-filter-backend', onChange: e => setBackendFilter(e.target.value) },
+            h('option', { value: '' }, t.runsFilterBackend ?? 'All backends'), ...backends.map(b => h('option', { key: b, value: b }, b))) : null,
+          h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: sessionQuery, onChange: setSessionQuery, placeholder: t.runsFilterSessionPlaceholder ?? 'Filter by session or run…', ariaLabel: t.runsFilterSessionPlaceholder ?? 'Filter by session or run', testId: 'runs-filter-session' })),
+          hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, variant: 'ghost', onClick: clearFilters, testId: 'runs-clear-filters' }) : null),
+        h(FleetUsageBar, { t, runs: scopedRuns })) : null,
       runs.length === 0
         ? h(Empty, { text: t.noRuns })
-        : visibleBuckets.length === 0
-          ? h(Empty, { text: t.noMatches ?? 'No matches.' },
-            hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, onClick: clearFilters, testId: 'runs-empty-clear' }) : null)
-          : visibleBuckets.map(bucketName => h('div', {
-            key: bucketName, className: 'as-runs-group',
-            'data-testid': `runs-group-${bucketName}`, 'data-bucket': bucketName,
-          },
-            h('div', { className: 'as-runs-group-head' },
-              h('span', { className: 'as-dot', 'data-tone': bucketName === 'needs_attention' ? 'bad' : bucketName === 'running' ? 'warn' : bucketName === 'completed' ? 'ok' : undefined }),
-              h('h4', { className: 'as-runs-group-title' }, bucketTitles[bucketName]),
-              h('span', { className: 'as-count' }, String(grouped[bucketName].length))),
-            bucketName === 'completed' && t.runsCompletedBoundedNote
-              ? h('div', { className: 'as-muted', 'data-testid': 'runs-completed-bounded-note' }, t.runsCompletedBoundedNote)
-              : null,
-            ...groupRunsByParentSession(grouped[bucketName]).map(item => {
-              const renderRow = entry => h(RunRow, {
-                key: entry.run_id, t, entry,
-                workspaceLabel: workspaceLabelFor(entry.environment_id),
-                sessionTargetId: targetBySession.get(entry.session_id) ?? null,
-                run, busy, onDone: load, stale: staleRuns,
-                canOpenSession: canOpenFor(entry),
-                onOpenSession: openRunSession,
-                acknowledged: entry.read === true || readSet.has(entry.run_id),
-                onToggleRead: toggleRead,
-                inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE,
-                setInputState: updater => updateInputState(entry.run_id, updater),
-                logState: logStateByRun[entry.run_id] ?? null,
-                setLogState: updater => updateLogState(entry.run_id, updater),
-                tabAliveRef,
-              });
-              if (item.kind === 'single') return renderRow(item.run);
-              const { parent_session_id, runs: children, summary } = item;
-              return h('details', {
-                key: `parent:${parent_session_id}`, open: true, className: 'as-parent-group',
-                'data-testid': 'run-parent-group', 'data-parent-session': parent_session_id,
-              },
-                h('summary', { className: 'as-parent-group-head' },
-                  h('span', { className: 'as-title' }, t.runsParentGroup ? t.runsParentGroup(parent_session_id) : `Orchestrator · ${parent_session_id}`),
-                  h('span', { className: 'as-count', 'data-testid': 'run-parent-count' }, String(summary.total)),
-                  summary.attention > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, `${summary.attention} !`) : null,
-                  summary.running > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${summary.running} ${t.state?.running ?? 'running'}`) : null,
-                  summary.completed > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${summary.completed} ${t.state?.completed ?? 'done'}`) : null),
-                h('div', { className: 'as-parent-group-children' }, ...children.map(renderRow)));
-            }))),
+        : viewMode === 'board'
+          ? h(RunsBoard, {
+            t, columns: RUN_BUCKETS.map(key => ({ key, title: bucketTitles[key] })), grouped,
+            workspaceLabelFor: id => workspaceLabelFor(id) ?? id, hostLabelFor, readSet,
+            canOpenFor, onOpenSession: openRunSession, onToggleRead: toggleRead, onInterrupt: interruptFromBoard, busyRunId: boardBusyRunId,
+          })
+          : visibleBuckets.length === 0
+            ? h(Empty, { text: t.noMatches ?? 'No matches.' }, hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, onClick: clearFilters, testId: 'runs-empty-clear' }) : null)
+            : visibleBuckets.map(bucketName => h('div', { key: bucketName, className: 'as-runs-group', 'data-testid': `runs-group-${bucketName}`, 'data-bucket': bucketName },
+              h('div', { className: 'as-runs-group-head' },
+                h('span', { className: 'as-dot', 'data-tone': bucketName === 'needs_attention' ? 'bad' : bucketName === 'running' ? 'warn' : bucketName === 'completed' ? 'ok' : undefined }),
+                h('h4', { className: 'as-runs-group-title' }, bucketTitles[bucketName]),
+                h('span', { className: 'as-count' }, String(grouped[bucketName].length))),
+              bucketName === 'completed' && t.runsCompletedBoundedNote ? h('div', { className: 'as-muted', 'data-testid': 'runs-completed-bounded-note' }, t.runsCompletedBoundedNote) : null,
+              ...groupRunsByParentSession(grouped[bucketName]).map(item => {
+                const renderRow = entry => h(RunRow, {
+                  key: entry.run_id, t, entry, workspaceLabel: workspaceLabelFor(entry.environment_id),
+                  sessionTargetId: targetBySession.get(entry.session_id) ?? null, run, busy, onDone: load, stale: staleRuns,
+                  canOpenSession: canOpenFor(entry), onOpenSession: openRunSession,
+                  acknowledged: entry.read === true || readSet.has(entry.run_id), onToggleRead: toggleRead,
+                  inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE, setInputState: updater => updateInputState(entry.run_id, updater),
+                  logState: logStateByRun[entry.run_id] ?? null, setLogState: updater => updateLogState(entry.run_id, updater), tabAliveRef,
+                });
+                if (item.kind === 'single') return renderRow(item.run);
+                const { parent_session_id, runs: children, summary } = item;
+                return h('details', { key: `parent:${parent_session_id}`, open: true, className: 'as-parent-group', 'data-testid': 'run-parent-group', 'data-parent-session': parent_session_id },
+                  h('summary', { className: 'as-parent-group-head' },
+                    h('span', { className: 'as-title' }, t.runsParentGroup ? t.runsParentGroup(parent_session_id) : `Orchestrator · ${parent_session_id}`),
+                    h('span', { className: 'as-count', 'data-testid': 'run-parent-count' }, String(summary.total)),
+                    summary.attention > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, `${summary.attention} !`) : null,
+                    summary.running > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${summary.running} ${t.state?.running ?? 'running'}`) : null,
+                    summary.completed > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${summary.completed} ${t.state?.completed ?? 'done'}`) : null),
+                  h('div', { className: 'as-parent-group-children' }, ...children.map(renderRow)));
+              }))),
       h(RunHistoryPanel, { t }),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0
@@ -443,7 +401,6 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             h('span', { className: 'as-chip' }, t.egressRules(st.rules_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
             h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
-            st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
-              h('code', { className: 'as-mono' }, st.socket_path)) : null))));
+            st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details), h('code', { className: 'as-mono' }, st.socket_path)) : null))));
   };
 }

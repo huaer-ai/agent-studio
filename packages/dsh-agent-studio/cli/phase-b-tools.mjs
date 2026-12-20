@@ -129,6 +129,17 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     method: 'agent.diff',
   },
   {
+    name: 'studio_agent_usage',
+    description: 'Summarize per-run or fleet-wide token usage, USD cost, tool calls, and wall-clock duration grouped by host and backend.',
+    parameters: {
+      properties: {
+        run_id: { type: 'string' }, environment_id: { type: 'string' }, host_id: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 500 },
+      },
+    },
+    method: 'agent.usage',
+  },
+  {
     name: 'studio_worktree_batch_remove',
     description: 'Preview (dry_run=true) or safely batch-remove completed clean managed worktrees (never touches unmanaged dirs or active-run worktrees).',
     parameters: {

@@ -81,6 +81,9 @@ export const RUN_TEXT = {
     worktreePruneDone: n => `Removed ${n} completed managed worktree(s).`,
     harnessPresetsTitle: 'M8 Declarative CLI / ACP Harness presets',
     harnessPresetsHint: 'Click a preset to insert it into this Profile’s harnesses map (runs inside the same --network none + Egress Gateway boundary).',
+    runsViewList: 'List', runsViewBoard: 'Kanban board', runsFilterBackend: 'All backends',
+    usageFleetLabel: 'Visible', usageTokensShort: 'tok', usageToolsShort: 'tools', usageAttentionShort: 'attention',
+    boardEmptyCol: 'Empty', runApprovalTag: 'Approval', paletteBtn: '⌘K',
   },
   zh: {
     runs: '代理与网关', noRuns: '暂无任务。可从总控或远程会话启动任务。',
@@ -164,5 +167,8 @@ export const RUN_TEXT = {
     worktreePruneDone: n => `已移除 ${n} 个已完成托管 Worktree。`,
     harnessPresetsTitle: 'M8 声明式 CLI / ACP Harness 预设',
     harnessPresetsHint: '点击预设一键写入当前 Profile 的 harnesses（复用同等 --network none + 外置 Egress Gateway 零密钥边界）。',
+    runsViewList: '列表', runsViewBoard: '任务看板', runsFilterBackend: '全部后端',
+    usageFleetLabel: '当前视图', usageTokensShort: 'tok', usageToolsShort: '次工具', usageAttentionShort: '待处理',
+    boardEmptyCol: '暂无任务', runApprovalTag: '待审批', paletteBtn: '⌘K',
   },
 };
