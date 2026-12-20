@@ -63,6 +63,9 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 		return nil, fmt.Errorf("unsupported backend: %s", p.Backend)
 	}
 	backend := proto.NormalizeBackend(p.Backend)
+	if hErr := ValidateHarnessSpec(p.Harness, backend); hErr != nil {
+		return nil, hErr
+	}
 	selectedRoute, upstreamModel, effectiveModel, effectiveEffort, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if routeErr != nil {
 		return nil, routeErr

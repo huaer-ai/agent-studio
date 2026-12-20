@@ -9,6 +9,7 @@ import { dispatchAgentRpc } from './agent-wait.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
 import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
+import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -59,6 +60,7 @@ export function createRpcDispatcher({
 
   return async function dispatch(method, input, signal, principal) {
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify });
+    if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store });
     switch (method) {
       case 'status':
         fields(input, []);
@@ -346,7 +348,7 @@ export function createRpcDispatcher({
       case 'agent.list':
       case 'agent.get':
       case 'agent.wait':
-        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx });
+        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons });
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });

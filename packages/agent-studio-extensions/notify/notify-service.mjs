@@ -10,32 +10,30 @@ import {
   buildMinimalPushPayload, generateVapidKeyPair, sendWebPush, validatePushEndpoint,
 } from './webpush-crypto.mjs';
 import {
-  assessApprovalRisk, formatImCardPayload, sendImCard, verifyImCallbackRequest,
+  assessApprovalRisk, formatImCardPayload, sendImCard, sendImTextReply, verifyImCallbackRequest,
 } from './im-adapters.mjs';
+import { IM_COMMAND_LIMITS, executeImCommand, parseImCommand } from './im-commands.mjs';
 
 const hashNonce = raw => createHash('sha256').update(String(raw ?? ''), 'utf8').digest('hex');
 
 export class NotifyService {
-  #store; #coordinator; #credentials; #getCentralOrigin; #getDesktopClientCount; #fetchImpl; #endpointValidator; #logger;
+  #store; #coordinator; #credentials; #getCentralOrigin; #getDesktopClientCount; #fetchImpl; #endpointValidator; #commandHost; #logger;
   #vapid = null;
   #pendingTimers = new Map(); // approval_id -> Set<timer>
   #sentKeys = new Set(); // dedup `${targetId}:${approvalId}`
+  #seenCmdIds = new Map(); // dedup `${channelId}:${messageId}` -> expiresAtMs
   #telegramOffset = new Map();
   #pruneTimer = null;
   #disposed = false;
 
   constructor({
     store, coordinator, credentials, getCentralOrigin = () => '', getDesktopClientCount = () => 0,
-    fetchImpl = globalThis.fetch, endpointValidator = validatePushEndpoint, logger = console,
+    fetchImpl = globalThis.fetch, endpointValidator = validatePushEndpoint, commandHost = null, logger = console,
   }) {
-    this.#store = store;
-    this.#coordinator = coordinator;
-    this.#credentials = credentials;
-    this.#getCentralOrigin = getCentralOrigin;
-    this.#getDesktopClientCount = getDesktopClientCount;
-    this.#fetchImpl = fetchImpl;
-    this.#endpointValidator = endpointValidator;
-    this.#logger = logger;
+    this.#store = store; this.#coordinator = coordinator; this.#credentials = credentials;
+    this.#getCentralOrigin = getCentralOrigin; this.#getDesktopClientCount = getDesktopClientCount;
+    this.#fetchImpl = fetchImpl; this.#endpointValidator = endpointValidator;
+    this.#commandHost = commandHost; this.#logger = logger;
   }
 
   start() {
@@ -347,7 +345,47 @@ export class NotifyService {
     return { status: 200, body: { ok: true, decision: consumed.decision, approval_id: consumed.approval_id, applied: ctrlRes?.applied !== false } };
   }
 
-  /** Handle Mode 7B signed IM interactive callback (`POST /agent-studio/im-callback/:channel_id`; I17, F14). */
+  async #handleImCommand({ channel, actorUserId, messageText, messageId = '', chatId = '', isBotMessage = false, nowMs = Date.now() }) {
+    if (isBotMessage) return { status: 200, body: { ok: true, ignored: 'bot-message' } };
+    if (channel.config?.commands_enabled !== true) {
+      this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'commands-disabled', actor_user_id: actorUserId || 'empty' });
+      return { status: 403, body: { ok: false, error: 'forbidden', reason: 'commands-disabled' } };
+    }
+    const parsed = parseImCommand(messageText);
+    if (!parsed) return { status: 200, body: { ok: true, ignored: 'not-a-command' } };
+    if (!actorUserId || !channel.allowed_user_ids.includes(actorUserId)) {
+      this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty', command: parsed.command });
+      return { status: 403, body: { ok: false, error: 'forbidden', reason: 'operator-not-allowed' } };
+    }
+    if (messageId) {
+      const dedupKey = `${channel.channel_id}:${messageId}`;
+      const exp = this.#seenCmdIds.get(dedupKey);
+      if (exp && exp > nowMs) return { status: 200, body: { ok: true, deduplicated: true, command: parsed.command } };
+      if (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) {
+        for (const [k, v] of this.#seenCmdIds) { if (v <= nowMs) this.#seenCmdIds.delete(k); }
+        if (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) this.#seenCmdIds.clear();
+      }
+      this.#seenCmdIds.set(dedupKey, nowMs + IM_COMMAND_LIMITS.dedupTtlMs);
+    }
+    const secret = await this.#resolveSecret(channel.secret_ref);
+    const res = await executeImCommand({
+      parsed, channel, actorUserId, messageId, chatId, commandHost: this.#commandHost, secrets: secret ? [secret] : [],
+    });
+    this.#store.audit(channel.principal_id, `im.command.${res.command}`, res.run_id ?? channel.channel_id, res.auditOutcome, {
+      channel_id: channel.channel_id, actor_user_id: actorUserId, message_id: messageId || null, ...(res.op_id ? { op_id: res.op_id } : {}),
+    });
+    if (res.reply && channel.config?.reply_via_webhook !== false && (channel.kind === NotificationChannelKind.telegram ? Boolean(secret) : Boolean(channel.config?.webhook_url))) {
+      await sendImTextReply({ channel, secret: secret ?? '', text: res.reply, chatId, fetchImpl: this.#fetchImpl }).catch(err => {
+        this.#logger?.warn?.('im command reply delivery failed for %s: %s', channel.channel_id, err?.message ?? err);
+      });
+    }
+    return {
+      status: res.status,
+      body: { ok: res.ok, command: res.command, reply: res.reply, ...(res.run_id ? { run_id: res.run_id } : {}), ...(res.op_id ? { op_id: res.op_id } : {}) },
+    };
+  }
+
+  /** Handle Mode 7B signed IM interactive callback & M7.2 commands (`POST /agent-studio/im-callback/:channel_id`; I17, F14). */
   async handleImCallback({ channelId, headers, rawBody, nowMs = Date.now() }) {
     const row = this.#store.db.prepare('SELECT * FROM notification_channels WHERE channel_id=? AND state=? AND callback_mode=?').get(
       channelId, NotificationChannelState.enabled, ApprovalCallbackMode.interactiveCallback,
@@ -364,10 +402,13 @@ export class NotifyService {
       return { status: verified.status ?? 401, body: { ok: false, error: 'unauthorized', reason: verified.reason } };
     }
     if (verified.challenge) return { status: 200, body: { challenge: verified.challenge } };
+    if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
+      return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, nowMs });
+    }
     return this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
   }
 
-  /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3). */
+  /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3, M7.2). */
   async pollTelegramUpdatesOnce(principal, channelId) {
     const ch = formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
     requireThat(ch.kind === NotificationChannelKind.telegram && ch.config?.telegram_polling === true, 'invalid-input', 'telegram_polling is not enabled on this channel');
@@ -382,9 +423,16 @@ export class NotifyService {
     for (const upd of updates) {
       if (Number.isInteger(upd.update_id) && upd.update_id >= offset) this.#telegramOffset.set(channelId, upd.update_id + 1);
       const cq = upd?.callback_query;
-      if (!cq || typeof cq.data !== 'string' || !cq.data.startsWith('as:')) continue;
-      await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
-      processed += 1;
+      if (cq && typeof cq.data === 'string' && cq.data.startsWith('as:')) {
+        await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
+        processed += 1;
+      } else if (upd?.message?.text && ch.config?.commands_enabled === true) {
+        await this.#handleImCommand({
+          channel: ch, actorUserId: String(upd.message.from?.id ?? ''), messageText: upd.message.text,
+          messageId: String(upd.message.message_id ?? upd.update_id ?? ''), chatId: String(upd.message.chat?.id ?? ''), isBotMessage: upd.message.from?.is_bot === true,
+        });
+        processed += 1;
+      }
     }
     return { processed };
   }

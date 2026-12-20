@@ -29,6 +29,12 @@ func resolveProtocol(p proto.AgentStartParams, backend proto.BackendName, argv [
 	if len(p.Argv) > 0 {
 		return protocolCustom
 	}
+	if proto.IsHarnessBackend(backend) && p.Harness != nil {
+		if p.Harness.Protocol == proto.HarnessProtocolACP {
+			return protocolACP
+		}
+		return protocolCustom
+	}
 	switch backend {
 	case proto.BackendClaudeCode:
 		return protocolClaudeStream
@@ -152,6 +158,13 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		return nil, "", "", errors.New("invalid-container-id")
 	}
 	sanitizedExplicit := make(map[string]string, len(p.Env))
+	if p.Harness != nil {
+		for k, v := range p.Harness.Env {
+			if validEnvKey(k) && !isSecretEnvKey(k) && !(inContainer && isProtectedContainerEnv(k)) && !(!inContainer && isProtectedBareHostManagedKey(k)) {
+				sanitizedExplicit[k] = v
+			}
+		}
+	}
 	for k, v := range p.Env {
 		if !validEnvKey(k) {
 			continue

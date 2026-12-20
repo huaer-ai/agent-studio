@@ -61,6 +61,13 @@ test('M4-M7 CLI commands translate cleanly to owner RPC payloads and appear in U
     ['notify channel-pause ch-1', ['notify.channel.pause', { channel_id: 'ch-1' }]],
     ['notify channel-resume ch-1', ['notify.channel.resume', { channel_id: 'ch-1' }]],
     ['notify channel-remove ch-1 --yes', ['notify.channel.remove', { channel_id: 'ch-1' }]],
+    ['harness presets', ['harness.presets', {}]],
+    ['harness list --host h1', ['harness.list', { host_id: 'h1' }]],
+    ['agent history --workspace w1 --tree --unread --limit 25', ['agent.history', { environment_id: 'w1', tree: true, include_read: false, limit: 25 }]],
+    ['agent replay run-1 --after-seq 5 --limit 50', ['agent.replay', { run_id: 'run-1', after_seq: 5, limit: 50 }]],
+    ['agent diff --run run-1 --refresh', ['agent.diff', { run_id: 'run-1', refresh: true }]],
+    ['worktree prune --host h1 --dry-run', ['workspace.worktree.batch_remove', { host_id: 'h1', dry_run: true }]],
+    ['worktree prune --yes', ['workspace.worktree.batch_remove', {}]],
   ];
 
   for (const [line, expected] of cases) {
@@ -85,6 +92,8 @@ test('M4-M7 CLI refuses destructive commands without --yes and bad arguments bef
     'verifier run',
     'autopilot create',
     'notify channel-create',
+    'worktree prune',
+    'agent diff',
   ];
   for (const line of bad) {
     const io = fakeIo();

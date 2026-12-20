@@ -101,6 +101,10 @@ log:
     change: 将单文件 182 元素 / 107 KB 内核拆分为顶层系统地图 + daemon / control_plane / extensions 三子系统内核，清零 C18/C29 告警并保持单 SQLite 事务一致性
     why: 消除 AGENTS.md 24 KB 截断并确保每个子系统内核独立可读、跨系统仅经显式 exports 与契约协作
     affected: [daemon, control_plane, extensions]
+  - date: "2026-12-20"
+    change: v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令
+    why: 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环
+    affected: [daemon, control_plane, extensions]
 
 check:
   view: compact

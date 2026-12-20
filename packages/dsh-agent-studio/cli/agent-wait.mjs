@@ -3,6 +3,7 @@ import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { isPlainObject, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
+import { resolveDispatchHarness } from './v07-rpc.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -295,16 +296,18 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
 const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'model', 'reasoning_effort', 'prompt', 'argv', 'native_session_id', 'env', 'parent_session_id', 'parent_run_id', 'label'];
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
-/** Unified agent.* RPC dispatcher supporting D6-A parent-child lineage and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx }) {
+/** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
+      const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
+      const dispatchReq = harness ? { ...input, harness } : input;
       const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
       const run = runLineage
-        ? await runLineage.withDispatchMeta(meta, () => coordinator.dispatchAgentRun(principal, input))
-        : await coordinator.dispatchAgentRun(principal, input);
+        ? await runLineage.withDispatchMeta(meta, () => coordinator.dispatchAgentRun(principal, dispatchReq))
+        : await coordinator.dispatchAgentRun(principal, dispatchReq);
       runLineage?.recordDispatched(principal, run, meta);
       return runLineage ? runLineage.decorateRun(run) : run;
     }

@@ -19,7 +19,7 @@ scenario:
     actor: control_plane_client
     steps: [serveDaemonRpc, reloadEgressRules, runManagedAgent]
     outcome: 断线不杀子进程、重连按 last_seq 补播且无 SSH/Node 依赖
-    examples: [E1, E2, E4]
+    examples: [E1, E2, E4, E6]
     source: human
   S2:
     title: 强隔离 --network none 沙箱、机械 :ro Verifier 与零打洞预览隧道
@@ -74,7 +74,7 @@ object:
     source: human
   ManagedAgentProcess:
     term: 托管代理进程
-    def: 由 Daemon 托管保活的 5 后端子进程及其单调 seq 环形事件缓冲
+    def: 由 Daemon 托管保活的 5 后端与 M8 声明式 ACP/CLI Harness 子进程及其单调 seq 环形事件缓冲
     module: agent_runtime
     key: run_id
     props:
@@ -203,7 +203,7 @@ action:
     source: human
   runManagedAgent:
     term: 托管执行多后端 Agent 进程
-    def: 拉起并保活 5 后端进程，写入单调 seq 环形缓冲并响应输入、审批与切换模型
+    def: 拉起并保活 5 后端与 M8 声明式 ACP/NDJSON/text Harness 进程，写入单调 seq 环形缓冲并响应输入、审批与切换模型
     module: agent_runtime
     on: [ManagedAgentProcess]
     creates: [ManagedAgentProcess]
@@ -294,7 +294,7 @@ failure:
 
 contract:
   daemon_rpc:
-    def: 中央控制面与 Go Host Daemon 之间的反向 WS JSON-RPC v1 契约（含 sandbox_read_only_support 与每主机持久令牌）
+    def: 中央控制面与 Go Host Daemon 之间的反向 WS JSON-RPC v1 契约（含 sandbox_read_only_support、harness_support 与每主机持久令牌）
     kind: rpc
     exposes: [serveDaemonRpc, reloadEgressRules, manageSandbox, runManagedAgent]
     spec: proto/daemon-rpc.v1.json
@@ -359,6 +359,12 @@ example:
     when: tunnelPreviewStream
     then: 18080 与特权端口立拒；3000 经每环境 preview.sock 与多路复用通道双向转发
     verifies: [I3]
+    source: human
+  E6:
+    given: 使用声明式 M8 ACP/CLI Harness（harness:<id>）启动受管进程或提交含 shell 元字符的非法可执行文件
+    when: runManagedAgent
+    then: 非法可执行名立拒；合法 ACP/NDJSON Harness 经零 shell exec 在同等 --network none + 外置网关边界下运行
+    verifies: [I1, I3]
     source: human
 
 check:

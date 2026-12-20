@@ -169,3 +169,67 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
             }))));
   };
 }
+
+/** Preview-then-remove batch cleanup bar for completed clean managed worktrees (v0.7 D6-B). */
+export function createWorktreePruneBar({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useRef = init => ({ current: init }), useEffect = () => {} } = React;
+
+  return function WorktreePruneBar({ t, hostId = '', onDone }) {
+    const [busy, setBusy] = useState(false);
+    const [preview, setPreview] = useState(null);
+    const [result, setResult] = useState(null);
+    const [error, setError] = useState(null);
+    const alive = useRef(true);
+    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+    const runPreview = async () => {
+      setBusy(true); setError(null); setResult(null);
+      try {
+        const res = await call('workspace.worktree.batch_remove', { ...(hostId ? { host_id: hostId } : {}), dry_run: true });
+        if (alive.current) setPreview(res);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusy(false);
+      }
+    };
+
+    const runConfirm = async () => {
+      const ids = (preview?.eligible ?? []).map(e => e.workspace_id);
+      if (ids.length === 0) return;
+      setBusy(true); setError(null);
+      try {
+        const res = await call('workspace.worktree.batch_remove', { workspace_ids: ids, dry_run: false });
+        if (alive.current) { setPreview(null); setResult(res); }
+        await onDone?.();
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusy(false);
+      }
+    };
+
+    const eligible = preview?.eligible ?? [];
+    const skipped = preview?.skipped ?? [];
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'worktree-prune-bar' },
+      h('div', { className: 'as-actions' },
+        h(Button, { label: t.worktreePruneBtn ?? 'Clean completed worktrees', small: true, variant: 'ghost', disabled: busy, onClick: runPreview, testId: 'worktree-prune-scan' }),
+        preview ? h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', disabled: busy, onClick: () => setPreview(null), testId: 'worktree-prune-cancel' }) : null),
+      error ? h(Problem, { t, error, testId: 'worktree-prune-error' }) : null,
+      result ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'worktree-prune-result' },
+        t.worktreePruneDone ? t.worktreePruneDone(result.removed?.length ?? 0) : `Removed ${result.removed?.length ?? 0} worktree(s).`) : null,
+      preview ? h('div', { className: 'as-note', 'data-tone': eligible.length > 0 ? 'warn' : undefined, 'data-testid': 'worktree-prune-preview' },
+        h('div', null, eligible.length > 0
+          ? (t.worktreePrunePreview ? t.worktreePrunePreview(eligible.length) : `Ready to remove ${eligible.length} clean worktree(s).`)
+          : (t.worktreePruneNone ?? 'No clean completed managed worktrees to prune.')),
+        skipped.length > 0 ? h('div', { className: 'as-muted' },
+          t.worktreePruneSkipped ? t.worktreePruneSkipped(skipped.length) : `Skipped ${skipped.length} (active, dirty, or unpushed).`) : null,
+        eligible.length > 0 ? h('div', { className: 'as-actions', style: { marginTop: '6px' } },
+          ...eligible.map(e => h('span', { key: e.workspace_id, className: 'as-chip as-mono' }, `${e.name} (${e.branch})`)),
+          h(Button, {
+            label: t.worktreePruneConfirm ? t.worktreePruneConfirm(eligible.length) : `Remove ${eligible.length} clean worktree(s)`,
+            small: true, danger: true, disabled: busy, onClick: runConfirm, testId: 'worktree-prune-confirm',
+          })) : null) : null);
+  };
+}

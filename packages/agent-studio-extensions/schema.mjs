@@ -1,4 +1,4 @@
-// Extension system SQLite Schema 17-18 additive migrations & domain state enums (zero imports from control_plane).
+// Extension system SQLite Schema 17-19 additive migrations & domain state enums (zero imports from control_plane).
 
 export const ForgeProvider = Object.freeze({ github: 'github', gitlab: 'gitlab' });
 
@@ -45,6 +45,8 @@ export const EXTENSION_TABLES = Object.freeze({
   push_subscriptions: 'push_subscriptions',
   notification_channels: 'notification_channels',
   approval_nonces: 'approval_nonces',
+  run_history: 'run_history',
+  run_events: 'run_events',
 });
 
 export const autopilot_rules = EXTENSION_TABLES.autopilot_rules;
@@ -120,5 +122,28 @@ export function applyPhaseBMigrations(store, version, now) {
     `);
     store.db.exec('PRAGMA user_version=18;');
     store.db.prepare('INSERT INTO schema_migrations VALUES(18,?)').run(now());
+  });
+
+  if (version < 19) store.transaction(() => {
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS run_history(
+        run_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL, environment_id TEXT NOT NULL,
+        host_id TEXT, session_id TEXT NOT NULL, parent_session_id TEXT, parent_run_id TEXT,
+        root_run_id TEXT, label TEXT, backend TEXT NOT NULL, model TEXT,
+        state TEXT NOT NULL CHECK(state IN ('running','completed','interrupted','failed')),
+        exit_code INTEGER, error_code TEXT, last_seq INTEGER NOT NULL DEFAULT 0,
+        diff_summary_json TEXT, read_at TEXT, started_at TEXT NOT NULL,
+        finished_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS run_history_principal_updated ON run_history(principal_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS run_history_env_updated ON run_history(environment_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS run_history_parent_run ON run_history(parent_run_id);
+      CREATE INDEX IF NOT EXISTS run_history_parent_session ON run_history(parent_session_id);
+      CREATE TABLE IF NOT EXISTS run_events(
+        run_id TEXT NOT NULL REFERENCES run_history(run_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL,
+        PRIMARY KEY(run_id, seq));
+    `);
+    store.db.exec('PRAGMA user_version=19;');
+    store.db.prepare('INSERT INTO schema_migrations VALUES(19,?)').run(now());
   });
 }

@@ -190,9 +190,23 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
         ? JSON.parse(new URLSearchParams(bodyStr).get('payload') ?? '{}')
         : JSON.parse(bodyStr);
     } catch { return { ok: false, status: 400, reason: 'invalid-json' }; }
-    const actorUserId = String(payload?.user?.id ?? '').trim();
+    if (payload?.type === 'url_verification' && typeof payload.challenge === 'string') {
+      return { ok: true, challenge: payload.challenge };
+    }
     const actionNonce = String(payload?.actions?.[0]?.value ?? '').trim();
-    return { ok: true, actorUserId, actionNonce };
+    if (actionNonce) {
+      return { ok: true, actorUserId: String(payload?.user?.id ?? '').trim(), actionNonce };
+    }
+    if (payload?.type === 'event_callback' && payload?.event) {
+      const ev = payload.event;
+      const isBotMessage = Boolean(ev.bot_id || ev.subtype === 'bot_message');
+      const actorUserId = String(ev.user ?? '').trim();
+      const messageText = typeof ev.text === 'string' ? ev.text : '';
+      const messageId = String(payload.event_id ?? ev.client_msg_id ?? ev.ts ?? '').trim();
+      const chatId = String(ev.channel ?? '').trim();
+      return { ok: true, actorUserId, actionNonce: '', messageText, messageId, chatId, isBotMessage };
+    }
+    return { ok: true, actorUserId: String(payload?.user?.id ?? '').trim(), actionNonce: '' };
   }
 
   if (kind === NotificationChannelKind.feishu) {
@@ -209,9 +223,27 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     if (payload?.type === 'url_verification' && typeof payload.challenge === 'string') {
       return { ok: true, challenge: payload.challenge };
     }
-    const actorUserId = String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim();
     const actionNonce = String(payload?.action?.value?.action_nonce ?? '').trim();
-    return { ok: true, actorUserId, actionNonce };
+    if (actionNonce) {
+      return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce };
+    }
+    const evMsg = payload?.event?.message;
+    if (evMsg) {
+      let messageText = '';
+      if (typeof evMsg.content === 'string') {
+        try {
+          const parsedContent = JSON.parse(evMsg.content);
+          messageText = typeof parsedContent?.text === 'string' ? parsedContent.text : evMsg.content;
+        } catch { messageText = evMsg.content; }
+      }
+      const sender = payload?.event?.sender;
+      const isBotMessage = sender?.sender_type === 'app' || sender?.sender_type === 'bot';
+      const actorUserId = String(sender?.sender_id?.open_id ?? sender?.sender_id?.user_id ?? payload?.operator?.open_id ?? '').trim();
+      const messageId = String(payload?.header?.event_id ?? evMsg.message_id ?? '').trim();
+      const chatId = String(evMsg.chat_id ?? '').trim();
+      return { ok: true, actorUserId, actionNonce: '', messageText, messageId, chatId, isBotMessage };
+    }
+    return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce: '' };
   }
 
   if (kind === NotificationChannelKind.telegram) {
@@ -220,10 +252,25 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     let payload;
     try { payload = JSON.parse(bodyStr); } catch { return { ok: false, status: 400, reason: 'invalid-json' }; }
     const cq = payload?.callback_query;
-    const actorUserId = String(cq?.from?.id ?? '').trim();
-    const data = String(cq?.data ?? '').trim();
-    const actionNonce = data.startsWith('as:') ? data.slice(3) : '';
-    return { ok: true, actorUserId, actionNonce, callbackQueryId: String(cq?.id ?? '') };
+    if (cq) {
+      const actorUserId = String(cq?.from?.id ?? '').trim();
+      const data = String(cq?.data ?? '').trim();
+      const actionNonce = data.startsWith('as:') ? data.slice(3) : '';
+      return { ok: true, actorUserId, actionNonce, callbackQueryId: String(cq?.id ?? '') };
+    }
+    const msg = payload?.message;
+    if (msg && typeof msg.text === 'string') {
+      return {
+        ok: true,
+        actorUserId: String(msg.from?.id ?? '').trim(),
+        actionNonce: '',
+        messageText: msg.text,
+        messageId: String(msg.message_id ?? payload?.update_id ?? '').trim(),
+        chatId: String(msg.chat?.id ?? '').trim(),
+        isBotMessage: msg.from?.is_bot === true,
+      };
+    }
+    return { ok: true, actorUserId: '', actionNonce: '' };
   }
 
   if (kind === NotificationChannelKind.dingtalk) {
@@ -238,7 +285,11 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     try { payload = JSON.parse(bodyStr); } catch { return { ok: false, status: 400, reason: 'invalid-json' }; }
     const actorUserId = String(payload?.senderStaffId ?? payload?.userId ?? '').trim();
     const actionNonce = String(payload?.action_nonce ?? payload?.value?.action_nonce ?? '').trim();
-    return { ok: true, actorUserId, actionNonce };
+    if (actionNonce) return { ok: true, actorUserId, actionNonce };
+    const messageText = typeof payload?.text?.content === 'string' ? payload.text.content : '';
+    const messageId = String(payload?.msgId ?? '').trim();
+    const chatId = String(payload?.conversationId ?? '').trim();
+    return { ok: true, actorUserId, actionNonce: '', messageText, messageId, chatId, isBotMessage: false };
   }
 
   return { ok: false, status: 400, reason: 'unsupported-callback-channel' };
@@ -271,4 +322,25 @@ export async function sendImCard({ channel, secret, cardPayload, fetchImpl = glo
     redirect: 'error',
   });
   return { status: res.status, ok: res.ok };
+}
+
+/** Send a plain sanitized text reply for M7.2 bidirectional IM commands. */
+export async function sendImTextReply({ channel, secret, text, chatId = '', fetchImpl = globalThis.fetch }) {
+  const safeText = String(text ?? '').trim();
+  if (!safeText) return { status: 0, ok: false, error: 'empty-reply' };
+  let payload;
+  if (channel.kind === NotificationChannelKind.telegram) {
+    const targetChat = chatId || String(channel.config?.chat_id ?? '').trim();
+    if (!targetChat || !secret) return { status: 0, ok: false, error: 'missing-telegram-target' };
+    payload = { chat_id: targetChat, text: safeText };
+  } else if (channel.kind === NotificationChannelKind.feishu) {
+    payload = { msg_type: 'text', content: { text: safeText } };
+  } else if (channel.kind === NotificationChannelKind.slack) {
+    payload = { text: safeText, ...(chatId ? { channel: chatId } : {}) };
+  } else if (channel.kind === NotificationChannelKind.dingtalk) {
+    payload = { msgtype: 'text', text: { content: safeText } };
+  } else {
+    payload = { type: 'agent_studio_command_reply', text: safeText };
+  }
+  return sendImCard({ channel, secret: secret ?? '', cardPayload: payload, fetchImpl });
 }

@@ -34,15 +34,16 @@ agent-studio status
 
 > **架构唯一真相源**：根系统地图 [kernel.yaml](kernel.yaml) / [KERNEL.md](KERNEL.md)（3 子系统无截断拆分：[daemon/KERNEL.md](daemon/KERNEL.md) · [packages/dsh-agent-studio/KERNEL.md](packages/dsh-agent-studio/KERNEL.md) · [packages/agent-studio-extensions/KERNEL.md](packages/agent-studio-extensions/KERNEL.md)）。
 
-## 当前状态（v0.6 · M1–M7 全路线落地）
+## 当前状态（v0.7 · M1–M8 全路线落地）
 
 | 模块 / 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| **三子系统内核与存储 v18** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` 三子系统拆分（清零 `C18`/`C29` 告警）；单 SQLite 原子事务演进至 Schema v18（[store.mjs](packages/dsh-agent-studio/store.mjs) + [schema.mjs](packages/agent-studio-extensions/schema.mjs)）；单版本 8 段 `Profile`、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
-| **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy/Forge 密文注入，密钥永不进容器）、Docker `--network none` 沙箱与机械 `:ro` Verifier 挂载、反向 `preview.sock` 隧道、进程保活 + 单调 `seq` 环形缓冲续播 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
-| **Phase A（M1–M3）管理体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱（`/agent-studio-events`）；M2 安全 `git worktree` / 沙箱克隆多分支并发隔离；M3 电平触发 `agent.wait` 与多级 Agent 树（`parent_run_id` / `root_run_id`）；0 行修改 `dsh` 核心源码（`N4`），5 后端直驱 + 热切模型 | **已完成并验证**（含 Chromium 真浏览器 E2E） |
+| **三子系统内核与存储 v19** | 顶层系统地图 + `daemon` / `control_plane` / `extensions` 三子系统拆分（清零 `C18`/`C29` 告警）；单 SQLite 原子事务演进至 Schema v19（[store.mjs](packages/dsh-agent-studio/store.mjs) + [schema.mjs](packages/agent-studio-extensions/schema.mjs) 新增 `run_history` / `run_events`）；单版本 `Profile`（含 `harnesses`）、跨重启删除墓碑与 `K11` 自动留存裁剪 | **已完成并验证** |
+| **静态 Go `Host Daemon` & 容器外 `Egress Gateway`** | 零第三方依赖 Go 模块 [daemon/](daemon/)：`CGO_ENABLED=0` 双架构静态构建（`linux/amd64` + `linux/arm64`）、容器外 UDS `Egress Gateway`（默认拒绝 + 目标分流 + 外置 LLM/Git/MCP/Proxy/Forge 密文注入，密钥永不进容器）、Docker `--network none` 沙箱与机械 `:ro` Verifier 挂载、反向 `preview.sock` 隧道、5 后端 + **M8 声明式 ACP/NDJSON/Text CLI Harness** 进程保活与单调 `seq` 环形缓冲续播 | **已完成并验证**（Go `-race` + 双架构静态 ELF + Node↔Go 端到端） |
+| **Phase A（M1–M3 + D6-B）管理与审阅体验闭环** | M1 实时 SSE 事件流与多标签页 Web Locks 收件箱；M2 安全 `git worktree` / 沙箱克隆及 **批量安全清理已完成 Worktree**（`worktree prune`）；M3 电平触发 `agent.wait`、**D6-B 持久化 Run 日志与跨重启父子 Run 树/事件回放/工作区变更审阅卡**（`agent history/replay/diff`）；0 行修改 `dsh` 核心源码（`N4`） | **已完成并验证**（含 Chromium 真浏览器 E2E） |
 | **Phase B（M4–M6）自动化与交付闭环** | M4 GitHub + 自建 GitLab PR/CI 自动反应（防注入、受保护路径守卫、跨 `head_sha` 累计预算、禁自动合并）；M5 零打洞端口预览（Mode 5A 独立域 / Mode 5B 强 CSP、硬禁 `18080`、挂起瞬时 `410`）；M6 Cron/验签 Webhook Autopilot 与 Linux VFS `:ro` 物理只读 Verifier 编排 | **已完成并验证**（Node↔Go 集成 + 桌面 Tab + CLI/MCP） |
-| **Phase C（M7）随身审批与移动端闭环** | 纯 Node 零第三方依赖 RFC 8291/8292 WebPush + 认证 Mobile PWA（`/agent-studio-mobile/`）；飞书 / Slack / Telegram / 钉钉交互审批卡片（防 SSRF、零密文推送、单次 Nonce CAS、`#162` 高危操作回退 PWA）；桌面 Autopilot / 通知 Tab 与完整 `agent-studio pr/preview/autopilot/verifier/notify` CLI | **已完成并验证**（含 390×844 移动视口 Chromium E2E） |
+| **Phase C（M7 + M7.2）随身审批与双向 IM 闭环** | 纯 Node 零第三方依赖 RFC 8291/8292 WebPush + 认证 Mobile PWA（`/agent-studio-mobile/`）；飞书 / Slack / Telegram / 钉钉交互审批卡片（防 SSRF、零密文推送、单次 Nonce CAS、`#162` 高危回退 PWA）及 **M7.2 验签双向轻指令**（`/help` `/status` `/runs` `/dispatch` `/ask` `/cancel`，硬禁纯文本绕过 `#162` 审批） | **已完成并验证**（含 390×844 移动视口 Chromium E2E） |
+| **M8 声明式 ACP/CLI Harness 生态纳管** | 内置 `grok-build` / `muse-code` / `cursor-cli` / `kimi-cli` / `pi-cli` 预设与 Profile 自定义 `harnesses`（零改代码复用 Go 原生 ACP/NDJSON 引擎与 `--network none` + 外置 `EgressGateway` 边界；CLI `agent-studio harness presets/list` + 桌面 Profile 一键插入预设） | **已完成并验证**（Go `-race` ACP/NDJSON 实测 + 控制面全覆盖） |
 | **多架构沙箱镜像与真机验收** | [Dockerfile](daemon/sandbox/Dockerfile) 与 [build-multiarch.sh](daemon/sandbox/build-multiarch.sh) 支持 `linux/amd64` + `linux/arm64`。已在 Linux arm64 跑通[双容器编程回归](daemon/sandbox/verify-coding-session.mjs)与[零 SSH 反向 WS 验收](daemon/sandbox/verify-zero-ssh.mjs) | **待跨主机、真实模型与外部 IM/Forge 真机实战** |
 
 ## 核心设计

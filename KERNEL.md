@@ -9,7 +9,7 @@
 
 | 系统 | 管什么 | 目录 | 负责 | exports | 元素 | 错误 | 缺口 | 提示 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 39 | 0 | 0 | 2 |
+| `daemon` | 执行端零依赖静态 Go Host Daemon（linux/amd64 & linux/arm64）、容器外 Egress Gateway、--network none Docker 沙箱、机械 :ro Verifier 挂载与反向 preview.sock 隧道 | `daemon/` | runtime | `daemon/proto/` | 40 | 0 | 0 | 2 |
 | `control_plane` | 中央 dsh 控制面插件核心（SQLite 持久化内核、透明路由器、单版本 Profile 与 5 后端投影、主机/沙箱生命周期、工作区文件与 Git 数据面、桌面面板与 CLI/MCP 入口） | `packages/dsh-agent-studio/` | owner | `packages/dsh-agent-studio/ext-sdk.mjs`、`packages/dsh-agent-studio/ext-test-sdk.mjs` | 80 | 0 | 0 | 7 |
 | `extensions` | Phase B/C 自动化与交付扩展包（M4 PR/CI 自动反应、M5 零打洞端口预览代理、M6 Autopilot 与只读 Verifier 编排、M7 纯 Node WebPush PWA 与 IM 交互审批） | `packages/agent-studio-extensions/` | owner | `packages/agent-studio-extensions/schema.mjs`、`packages/agent-studio-extensions/index.mjs` | 74 | 0 | 0 | 13 |
 
@@ -68,3 +68,4 @@ _（无）_
 | 2026-12-04 | 确立中央 dsh 控制面 + 静态 Go Host Daemon + 外置 Egress Gateway 架构并锁定 Q1–Q12 | 实现零密钥入容器、零魔改 dsh 核心与跨主机透明路由 | daemon, control_plane |
 | 2026-12-19 | 完成 Phase A（M1–M3）、Phase B（M4 PR 反应 / M5 零打洞预览 / M6 Autopilot 与 :ro Verifier）与 Phase C（M7 移动端审批 PWA/IM），Schema 演进至 v18 | 补齐多机多沙箱并行编排、自动化与离桌随身审批闭环 | daemon, control_plane, extensions |
 | 2026-12-19 | 将单文件 182 元素 / 107 KB 内核拆分为顶层系统地图 + daemon / control_plane / extensions 三子系统内核，清零 C18/C29 告警并保持单 SQLite 事务一致性 | 消除 AGENTS.md 24 KB 截断并确保每个子系统内核独立可读、跨系统仅经显式 exports 与契约协作 | daemon, control_plane, extensions |
+| 2026-12-20 | v0.7 扩展 M8 声明式 ACP/CLI Harness 协议与 D6-B 持久化 Run 日志（SQLite Schema 19 run_history/run_events）及 M7.2 双向 IM 轻指令 | 零改代码纳管 Grok Build/Muse/Cursor CLI/Kimi/Pi、跨重启保留父子 Run 树与历史回放，并补齐移动端 IM 轻调度闭环 | daemon, control_plane, extensions |
