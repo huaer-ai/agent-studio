@@ -270,7 +270,10 @@ export class AutopilotService {
     const rule = formatRuleRow(rawRow, this.#getCentralOrigin());
     const credProvider = typeof this.#credentials === 'function' ? this.#credentials() : this.#credentials;
     let secret = null;
-    try { secret = credProvider ? await credProvider.resolve(rule.webhook_secret_ref) : null; } catch { secret = null; }
+    try {
+      const r = credProvider ? await credProvider.resolve(rule.webhook_secret_ref) : null;
+      secret = typeof r === 'string' ? r : (typeof r?.value === 'string' ? r.value : null);
+    } catch { secret = null; }
     const verified = verifyWebhookRequest({ provider: rule.webhook_provider, secret, headers, rawBody, nowMs });
     if (!verified.ok) {
       this.#store.audit(rule.principal_id, 'autopilot.webhook', rule.rule_id, 'denied', { actor: 'automation', reason: verified.reason });

@@ -8,6 +8,7 @@ import {
   formatCostUsd, formatDurationCompact, formatTokensCompact, formatUsagePill, summarizeBoardUsage,
 } from './runs-board.mjs';
 import { buildPaletteCommands, createCommandPalette, filterPaletteCommands } from './command-palette.mjs';
+import { createStudioPaletteHandlers } from './event-widgets.mjs';
 
 function makeMockReact(stateOverrides = []) {
   let cursor = 0;
@@ -110,6 +111,41 @@ describe('v0.8 Multi-Host Kanban Board, Usage Pills & Cmd+K Command Palette', ()
     assert.ok(testIds.has('kanban-col-completed'));
     assert.ok(testIds.has('kanban-col-archived'));
     assert.ok(testIds.has('kanban-usage-pill'));
+    assert.ok(testIds.has('kanban-review-approval'));
+    // Board subtitle must not duplicate host name ("gpu-west · api", not "gpu-west · api (gpu-west)").
+    const subs = [];
+    walkTree(tree, n => { if (n?.props?.className === 'as-sub') subs.push(n.children.join('')); });
+    assert.ok(subs.includes('gpu-west · api'));
+    assert.equal(subs.some(s => s.includes('(gpu-west)')), false);
+  });
+
+  it('startSuperAgent chooses a non-Studio local workspace and never inherits a Studio anchor (I5)', async () => {
+    const started = [];
+    const openedTabs = [];
+    const handlers = createStudioPaletteHandlers({
+      call: async method => {
+        if (method === 'workspace.list') return [{ workspace_id: 'ws-remote-1', dsh_workspace_id: 'dsh-ws-remote' }];
+        return [];
+      },
+      readTimeoutMs: 3000,
+      getUiWorkspace: () => ({ startSession: (wsId, opts) => started.push({ wsId, opts }) }),
+      getDshWorkspaces: () => ({
+        list: {
+          getSnapshot: () => ({
+            items: [
+              { workspaceId: 'dsh-ws-remote', path: '/tmp/as/anchors/ws-remote-1' },
+              { workspaceId: 'dsh-ws-local', path: '/home/owner/control-plane' },
+            ],
+          }),
+        },
+      }),
+      openStudioTab: tab => openedTabs.push(tab),
+    });
+    await handlers.startSuperAgent();
+    assert.equal(started.length, 1);
+    assert.equal(started[0].wsId, 'dsh-ws-local', 'must never inherit Studio anchor workspace');
+    assert.equal(started[0].opts.agentPreset, 'super-agent');
+    assert.equal(openedTabs.length, 0);
   });
 
   it('builds and ranks Cmd+K Command Palette items (pending approvals first) and executes keyboard actions', () => {

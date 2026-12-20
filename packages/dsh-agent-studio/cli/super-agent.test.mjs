@@ -31,18 +31,24 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     for (const tool of ['studio_host_select', 'studio_workspace_create', 'studio_agent_dispatch', 'studio_agent_wait', 'studio_agent_diff', 'studio_agent_usage', 'studio_verifier_run', 'studio_harness_list', 'studio_super_agent_status']) {
       assert.ok(set.has(tool), `allowlist must include ${tool}`);
     }
-    for (const nativeTool of ['todo_write', 'ask_user_question', 'exit_plan_mode', 'create_goal', 'schedule_create', 'skill', 'subagent', 'workflow', 'team_task_create']) {
+    for (const nativeTool of ['todo_write', 'ask_user_question', 'exit_plan_mode', 'create_goal', 'skill', 'subagent', 'studio_sandbox_subagent', 'studio_sandbox_batch', 'team_task_create']) {
       assert.ok(set.has(nativeTool), `allowlist must include safe native tool ${nativeTool}`);
     }
-    for (const forbidden of ['bash', 'pwsh', 'read', 'write', 'edit', 'str_replace_editor', 'grep', 'glob', 'terminal']) {
-      assert.ok(!set.has(forbidden), `allowlist must NEVER include central-host tool ${forbidden}`);
+    for (const forbidden of [
+      'bash', 'pwsh', 'read', 'write', 'edit', 'str_replace_editor', 'grep', 'glob', 'terminal',
+      'workflow', 'studio_sandbox_workflow', 'web_fetch', 'schedule_create', 'schedule_list', 'schedule_edit',
+      'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
+    ]) {
+      assert.ok(!set.has(forbidden), `allowlist must NEVER include forbidden tool ${forbidden}`);
     }
 
     const def = buildSuperAgentPresetDefinition({ studioToolNames: ORCHESTRATOR_TOOL_NAMES });
     assert.equal(def.id, SUPER_AGENT_PRESET_ID);
     const wdRow = def.plugins.find(p => p.name === '@deepseek-ai/dsh-working-directory-context');
     assert.equal(wdRow?.config?.required, false, 'super-agent must not require a central local folder');
-    assert.ok(!def.plugins.some(p => /tool-(bash|pwsh|fs|str-replace-editor|terminal)/.test(p.name)));
+    assert.ok(!def.plugins.some(p => /tool-(bash|pwsh|fs|str-replace-editor|terminal|schedule|workflow)|workflow-ptc/.test(p.name)));
+    const webRow = def.plugins.find(p => p.name === '@deepseek-ai/dsh-tool-web');
+    assert.equal(webRow?.config?.fetch, false, 'super-agent must disable central-host web_fetch SSRF');
 
     const skillPath = join(defaultSkillsDir(), 'studio-super-agent', 'SKILL.md');
     assert.ok(existsSync(skillPath), 'bundled studio-super-agent SKILL.md must exist');
@@ -70,7 +76,10 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
       lineage.recordDispatched(store.principal, running[0]);
       lineage.recordEvent('r1', { seq: 1, kind: 'usage', data: { input_tokens: 5000, output_tokens: 1000, cost_usd: 1.5, cumulative: true } });
 
-      const coordinator = { list: () => running };
+      const coordinator = {
+        list: () => running,
+        get: (_p, id) => running.find(r => r.run_id === id),
+      };
       const ctx = { agentPresets: { presetForSession: sess => sess?.preset ?? null } };
       const guard = createSuperAgentGuard({
         ctx, coordinator, runLineage: lineage, store, principal: store.principal,
@@ -80,19 +89,44 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
       const superExec = { agent: { session: { preset: 'super-agent' } } };
       const stdExec = { agent: { session: { preset: 'standard' } } };
 
-      // 1) #162: Super Agent CANNOT self-allow an approval prompt, but CAN deny / interrupt / input
+      // 1) #162: Super Agent CANNOT self-allow an approval prompt, send stdin while approval is pending,
+      //    release held Autopilot/PR runs, or mutate owner-only profiles/bootstrap tokens.
       await assert.rejects(
-        () => tools.get('studio_agent_control').execute({ run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, superExec),
+        () => tools.get('studio_agent_control').execute({ op_id: 'op-1', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, superExec),
         err => err?.code === 'super-agent-approval-forbidden',
       );
-      await tools.get('studio_agent_control').execute({ run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'deny' }, superExec);
-      await tools.get('studio_agent_control').execute({ run_id: 'r1', command: 'interrupt' }, superExec);
-      // Standard mode is not blocked by super-agent guard
-      await tools.get('studio_agent_control').execute({ run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, stdExec);
-
-      // 2) Concurrency cap reached (2/2 running) -> blocks dispatch
       await assert.rejects(
-        () => tools.get('studio_agent_dispatch').execute({ environment_id: 'w1', session_id: 's3', backend: 'claude-code', prompt: 'hi' }, superExec),
+        () => tools.get('studio_agent_control').execute({ op_id: 'op-2', run_id: 'r1', command: 'input', text: 'yes' }, superExec),
+        err => err?.code === 'approval-pending',
+      );
+      await assert.rejects(
+        () => tools.get('studio_profile_apply').execute({ name: 'p', content: {} }, superExec),
+        err => err?.code === 'super-agent-governance-forbidden',
+      );
+      await assert.rejects(
+        () => tools.get('studio_autopilot_trigger').execute({ rule_id: 'ap-1', ap_run_id: 'apr-1' }, superExec),
+        err => err?.code === 'super-agent-approval-forbidden',
+      );
+      await assert.rejects(
+        () => tools.get('studio_pr_control').execute({ binding_id: 'b-1', command: 'trigger_fix' }, superExec),
+        err => err?.code === 'super-agent-approval-forbidden',
+      );
+      await assert.rejects(
+        () => tools.get('studio_pr_control').execute({ binding_id: 'b-1', command: 'reset_budget' }, superExec),
+        err => err?.code === 'super-agent-approval-forbidden',
+      );
+      await tools.get('studio_agent_control').execute({ op_id: 'op-3', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'deny' }, superExec);
+      await tools.get('studio_agent_control').execute({ op_id: 'op-4', run_id: 'r1', command: 'interrupt' }, superExec);
+      // Standard mode is not blocked by super-agent guard
+      await tools.get('studio_agent_control').execute({ op_id: 'op-5', run_id: 'r1', command: 'approve', approval_id: 'ap-1', decision: 'allow' }, stdExec);
+
+      // 2) Concurrency cap reached (2/2 running) -> blocks dispatch AND verifier.run
+      await assert.rejects(
+        () => tools.get('studio_agent_dispatch').execute({ op_id: 'op-6', environment_id: 'w1', session_id: 's3', backend: 'claude-code', prompt: 'hi' }, superExec),
+        err => err?.code === 'super-agent-concurrency-limit',
+      );
+      await assert.rejects(
+        () => tools.get('studio_verifier_run').execute({ workspace_id: 'w1' }, superExec),
         err => err?.code === 'super-agent-concurrency-limit',
       );
 
@@ -140,6 +174,9 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     assert.equal(st.preset_id, 'super-agent');
     assert.equal(st.broken, undefined, `super-agent preset failed to mount: ${st.broken}\n${dsh.log().slice(-2000)}`);
     assert.equal(st.registered, true, `expected super-agent preset registered; status=${JSON.stringify(st)}`);
+    assert.equal(st.subagent_provider, 'studio-sandbox');
+    assert.equal(st.subagent_provider_registered, true, `expected studio-sandbox subagent provider registered; status=${JSON.stringify(st)}`);
+    assert.equal(st.subagent_provider_error, undefined);
     assert.equal(st.approval_self_allow, false);
     assert.equal(st.central_host_writes, false);
 
@@ -153,8 +190,13 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     const doc = await dsh.rpc('diag.native', { namespace: 'agentPresets', method: 'read', args: { agentPreset: 'super-agent' } });
     assert.match(String(doc?.content ?? ''), /dsh-tool-registry-native/);
     assert.match(String(doc?.content ?? ''), /studio_agent_dispatch/);
+    assert.match(String(doc?.content ?? ''), /studio_sandbox_subagent/);
+    assert.match(String(doc?.content ?? ''), /studio_sandbox_batch/);
+    assert.match(String(doc?.content ?? ''), /studio-sandbox/);
     assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-bash/);
     assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-fs/);
+    assert.doesNotMatch(String(doc?.content ?? ''), /dsh-tool-schedule/);
+    assert.doesNotMatch(String(doc?.content ?? ''), /dsh-workflow-ptc/);
 
     // Verify a workspace-less session binds cleanly to super-agent preset!
     const created = await dsh.rpc('diag.native', { namespace: 'session', method: 'create', args: { request: { agentPreset: 'super-agent' } } });
@@ -163,5 +205,43 @@ describe('DSH Super Agent (preset-super-agent) allowlist, Skill, guardrails & li
     assert.equal(selected, 'super-agent');
     const composed = await dsh.rpc('diag.native', { namespace: 'agentPresets', method: 'composed', args: { agentId: created.sessionId } });
     assert.equal(composed, 'super-agent');
+
+    // End-to-end real tool execution inside the live super-agent session:
+    // 1) Central-host bash, workflow (PTC eval), schedule, web_fetch, and governance mutations are mechanically refused!
+    for (const [toolName, toolArgs] of [
+      ['bash', { command: 'echo oops' }],
+      ['workflow', { meta: { name: 'x', description: 'x' }, script: 'return 1;' }],
+      ['schedule_list', {}],
+      ['web_fetch', { url: 'http://127.0.0.1:80' }],
+      ['studio_profile_apply', { name: 'p', content: {} }],
+    ]) {
+      const attempt = await dsh.rpc('diag.tool', { session_id: created.sessionId, name: toolName, args: toolArgs });
+      assert.equal(attempt.is_error, true, `super-agent must mechanically refuse ${toolName}`);
+    }
+
+    // 2) `studio_super_agent_status` runs cleanly and reports studio-sandbox provider registered
+    const statusCall = await dsh.rpc('diag.tool', { session_id: created.sessionId, name: 'studio_super_agent_status', args: {} });
+    assert.equal(statusCall.is_error, false, `studio_super_agent_status failed: ${JSON.stringify(statusCall)}`);
+    assert.equal(statusCall.value?.subagent_provider_registered, true);
+
+    // 3) `studio_sandbox_subagent` actually routes through dsh's SubagentRuntime -> our studio-sandbox provider (fail-closed with no ready workspace)
+    const sbCall = await dsh.rpc('diag.tool', {
+      session_id: created.sessionId,
+      name: 'studio_sandbox_subagent',
+      args: { description: 'smoke check', prompt: 'run unit tests' },
+    });
+    assert.equal(sbCall.is_error, true);
+    assert.match(JSON.stringify(sbCall.content), /no ready Agent Studio workspace\/sandbox available/);
+
+    // 4) Zero-eval `studio_sandbox_batch` routes through dsh's SubagentRuntime -> studio-sandbox cleanly!
+    const batchCall = await dsh.rpc('diag.tool', {
+      session_id: created.sessionId,
+      name: 'studio_sandbox_batch',
+      args: { tasks: [{ label: 'smoke-1', prompt: 'run unit tests' }] },
+    });
+    assert.equal(batchCall.is_error, false, `studio_sandbox_batch failed: ${JSON.stringify(batchCall)}`);
+    assert.equal(batchCall.value?.total, 1);
+    assert.equal(batchCall.value?.failed, 1);
+    assert.match(batchCall.value?.results?.[0]?.diagnostic ?? '', /no ready Agent Studio workspace\/sandbox available/);
   });
 });

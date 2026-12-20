@@ -3,65 +3,61 @@ import { RunState } from '../router/agent-run.mjs';
 import { StudioError, now, requireThat } from '../store.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../git/git-parse.mjs';
 import {
-  aggregateFleetUsage, applyEventToUsageAccumulator, createUsageAccumulator, finalizeUsageSummary,
+  aggregateFleetUsage, applyEventToUsageAccumulator, createUsageAccumulator, extractEventUsage, finalizeUsageSummary,
 } from './run-usage.mjs';
+import { redactStructuredValue, redactSubagentText } from './sandbox-subagent-helpers.mjs';
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const VALID_STATES = new Set([RunState.running, RunState.completed, RunState.interrupted, RunState.failed]);
 const MAX_EVENT_JSON_BYTES = 16 * 1024;
 const MAX_DIFF_FILES = 200;
-const SECRET_PATTERNS = [
-  /\b(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g,
-  /(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
-];
 
-function redactText(raw) {
-  let out = String(raw ?? '');
-  for (const re of SECRET_PATTERNS) {
-    out = out.replace(re, (m, prefix) => (prefix ? `${prefix}[REDACTED]` : '[REDACTED]'));
-  }
-  return out;
-}
+const redactText = raw => redactSubagentText(raw);
 
 function safeJsonParse(raw, fallback = null) {
   if (typeof raw !== 'string' || !raw) return fallback;
   try { return JSON.parse(raw); } catch { return fallback; }
 }
 
-function serializeBoundedEventData(data) {
+function serializeBoundedEventData(kind, data) {
   let text = redactText(JSON.stringify(data ?? {}));
   if (Buffer.byteLength(text, 'utf8') <= MAX_EVENT_JSON_BYTES) return text;
   const preview = redactText(typeof data?.text === 'string' ? data.text : (typeof data?.delta === 'string' ? data.delta : text)).slice(0, 4096);
-  text = JSON.stringify({ truncated: true, preview });
-  return text;
+  const extracted = extractEventUsage({ kind, data });
+  const stub = { truncated: true, preview };
+  if (extracted) {
+    stub.usage = {
+      input_tokens: extracted.input_tokens,
+      output_tokens: extracted.output_tokens,
+      cache_read_tokens: extracted.cache_read_tokens,
+      cache_write_tokens: extracted.cache_write_tokens,
+      total_tokens: extracted.total_tokens,
+    };
+    if (extracted.cost_usd > 0) stub.total_cost_usd = extracted.cost_usd;
+    if (extracted.turns > 0) stub.num_turns = extracted.turns;
+    if (extracted.duration_ms > 0) stub.duration_ms = extracted.duration_ms;
+    if (extracted.cumulative) stub.cumulative = true;
+  }
+  return JSON.stringify(stub);
 }
 
 function formatHistoryRow(row) {
   if (!row) return null;
   const diffSummary = safeJsonParse(row.diff_summary_json, null);
   return {
-    run_id: row.run_id,
-    principal_id: row.principal_id,
-    environment_id: row.environment_id,
+    run_id: row.run_id, principal_id: row.principal_id, environment_id: row.environment_id,
     ...(row.host_id ? { host_id: row.host_id } : {}),
     session_id: row.session_id,
     ...(row.parent_session_id ? { parent_session_id: row.parent_session_id } : {}),
     ...(row.parent_run_id ? { parent_run_id: row.parent_run_id } : {}),
     ...(row.root_run_id ? { root_run_id: row.root_run_id } : {}),
     ...(row.label ? { label: row.label } : {}),
-    backend: row.backend,
-    model: row.model ?? '',
-    state: row.state,
-    exit_code: row.exit_code ?? null,
-    error: row.error_code ?? null,
-    last_seq: row.last_seq ?? 0,
+    backend: row.backend, model: row.model ?? '', state: row.state,
+    exit_code: row.exit_code ?? null, error: row.error_code ?? null, last_seq: row.last_seq ?? 0,
     ...(diffSummary ? { diff_summary: diffSummary } : {}),
-    read: Boolean(row.read_at),
-    ...(row.read_at ? { read_at: row.read_at } : {}),
-    started_at: row.started_at,
-    ...(row.finished_at ? { finished_at: row.finished_at } : {}),
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    read: Boolean(row.read_at), ...(row.read_at ? { read_at: row.read_at } : {}),
+    started_at: row.started_at, ...(row.finished_at ? { finished_at: row.finished_at } : {}),
+    created_at: row.created_at, updated_at: row.updated_at,
   };
 }
 
@@ -76,24 +72,19 @@ export function parseNumstatZ(raw) {
     if (parts.length < 3) continue;
     const addRaw = parts[0], delRaw = parts[1];
     let filePath = parts.slice(2).join('\t');
-    // Rename format with -z puts empty path after second tab, followed by oldPath\0newPath\0
-    if (filePath === '' && i + 2 < tokens.length) {
-      i += 2;
-      filePath = tokens[i];
-    }
+    if (filePath === '' && i + 2 < tokens.length) { i += 2; filePath = tokens[i]; }
     if (!filePath) continue;
     const binary = addRaw === '-' || delRaw === '-';
-    const additions = binary ? 0 : (Number.parseInt(addRaw, 10) || 0);
-    const deletions = binary ? 0 : (Number.parseInt(delRaw, 10) || 0);
-    stats.set(filePath, { additions, deletions, binary });
+    stats.set(filePath, {
+      additions: binary ? 0 : (Number.parseInt(addRaw, 10) || 0),
+      deletions: binary ? 0 : (Number.parseInt(delRaw, 10) || 0),
+      binary,
+    });
   }
   return stats;
 }
 
-/**
- * Compute a structured per-turn Git diff summary strictly through the target GitService
- * (executes inside sandbox container when sandbox=true; zero host-side TOCTOU).
- */
+/** Compute a structured per-turn Git diff summary strictly through the target GitService. */
 export async function computeWorkspaceDiffSummary(gitService, { baseRef = 'HEAD', signal } = {}) {
   requireThat(gitService && typeof gitService.status === 'function' && typeof gitService.run === 'function', 'invalid-git-service');
   const status = await gitService.status(signal);
@@ -112,10 +103,7 @@ export async function computeWorkspaceDiffSummary(gitService, { baseRef = 'HEAD'
   const files = [];
   for (const e of entries) {
     if (e.kind === 'untracked') untracked += 1;
-    else {
-      if (e.staged) staged += 1;
-      if (e.unstaged) unstaged += 1;
-    }
+    else { if (e.staged) staged += 1; if (e.unstaged) unstaged += 1; }
     const stat = numstat.get(e.path) ?? { additions: 0, deletions: 0, binary: false };
     additions += stat.additions;
     deletions += stat.deletions;
@@ -123,26 +111,19 @@ export async function computeWorkspaceDiffSummary(gitService, { baseRef = 'HEAD'
       files.push({
         path: redactText(String(e.path ?? '')),
         kind: e.kind ?? (e.staged ? 'staged' : 'modified'),
-        staged: Boolean(e.staged),
-        unstaged: Boolean(e.unstaged),
-        additions: stat.additions,
-        deletions: stat.deletions,
+        staged: Boolean(e.staged), unstaged: Boolean(e.unstaged),
+        additions: stat.additions, deletions: stat.deletions,
         ...(stat.binary ? { binary: true } : {}),
       });
     }
   }
   return {
-    branch: status.branch?.head ?? null,
+    branch: status.branch?.head ? redactText(String(status.branch.head)) : null,
     head: status.branch?.oid ?? null,
     dirty: staged > 0 || unstaged > 0 || untracked > 0,
-    staged,
-    unstaged,
-    untracked,
-    total_files: entries.length,
-    truncated_files: entries.length > MAX_DIFF_FILES,
-    additions,
-    deletions,
-    files,
+    staged, unstaged, untracked,
+    total_files: entries.length, truncated_files: entries.length > MAX_DIFF_FILES,
+    additions, deletions, files,
     execution_location: gitService.sandbox ? 'container' : 'host',
     captured_at: now(),
   };
@@ -156,11 +137,12 @@ export class RunJournal {
   }
 
   hasTables() {
+    if (this.#disposed) return false;
     if (this.#ready !== null) return this.#ready;
     if (!this.#store?.db) return false;
     try {
-      const row = this.#store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='run_history'").get();
-      this.#ready = Boolean(row);
+      const rows = this.#store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('run_history','run_events')").all();
+      this.#ready = rows.length === 2;
     } catch {
       this.#ready = false;
     }
@@ -181,23 +163,36 @@ export class RunJournal {
 
   dispose() {
     this.#disposed = true;
+    this.#ready = false;
     if (this.#pruneTimer) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
+  }
+
+  #runTx(fn) {
+    if (typeof this.#store?.transaction === 'function') return this.#store.transaction(fn);
+    return fn();
   }
 
   upsertRun(principal, runView, meta = {}) {
     if (!this.hasTables() || !runView?.run_id) return null;
     const db = this.#store.db;
     const runId = runView.run_id;
-    const existing = db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId);
+    const existingAny = db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId);
+    if (existingAny && existingAny.principal_id !== principal) return null;
+    const existing = existingAny ?? null;
     const ts = now();
-    const state = VALID_STATES.has(runView.state) ? runView.state : (existing?.state ?? RunState.running);
+    let state = VALID_STATES.has(runView.state) ? runView.state : (existing?.state ?? RunState.running);
+    // Terminal monotonicity: never regress a terminal run back to 'running'.
+    if (existing && TERMINAL_STATES.has(existing.state) && !TERMINAL_STATES.has(state)) state = existing.state;
     const parentRunId = meta.parent_run_id ?? runView.parent_run_id ?? existing?.parent_run_id ?? null;
     const parentSessionId = meta.parent_session_id ?? runView.parent_session_id ?? existing?.parent_session_id ?? null;
-    const label = meta.label ?? runView.label ?? existing?.label ?? null;
+    const rawLabel = meta.label ?? runView.label ?? existing?.label ?? null;
+    const label = rawLabel ? redactText(String(rawLabel)).slice(0, 200) : null;
     const hostId = meta.host_id ?? existing?.host_id ?? null;
+    const envId = existing?.environment_id || runView.environment_id || '';
+    const sessId = existing?.session_id || runView.session_id || '';
     let rootRunId = meta.root_run_id ?? existing?.root_run_id ?? null;
-    if (!rootRunId && parentRunId) {
-      const pRow = db.prepare('SELECT root_run_id, run_id FROM run_history WHERE run_id=?').get(parentRunId);
+    if ((!rootRunId || (rootRunId === runId && parentRunId && parentRunId !== runId)) && parentRunId) {
+      const pRow = db.prepare('SELECT root_run_id, run_id FROM run_history WHERE run_id=? AND principal_id=?').get(parentRunId, principal);
       rootRunId = pRow?.root_run_id || pRow?.run_id || parentRunId;
     }
     if (!rootRunId) rootRunId = runId;
@@ -212,12 +207,12 @@ export class RunJournal {
     if (existing) {
       db.prepare(`
         UPDATE run_history SET
-          host_id=?, parent_session_id=?, parent_run_id=?, root_run_id=?, label=?, model=?,
+          environment_id=?, session_id=?, host_id=?, parent_session_id=?, parent_run_id=?, root_run_id=?, label=?, model=?,
           state=?, exit_code=?, error_code=?, last_seq=?, finished_at=?, updated_at=?
-        WHERE run_id=?
+        WHERE run_id=? AND principal_id=?
       `).run(
-        hostId, parentSessionId, parentRunId, rootRunId, label, runView.model ?? existing.model ?? '',
-        state, exitCode, errorCode, lastSeq, finishedAt, ts, runId,
+        envId, sessId, hostId, parentSessionId, parentRunId, rootRunId, label, runView.model ?? existing.model ?? '',
+        state, exitCode, errorCode, lastSeq, finishedAt, ts, runId, principal,
       );
     } else {
       db.prepare(`
@@ -227,12 +222,12 @@ export class RunJournal {
           diff_summary_json, read_at, started_at, finished_at, created_at, updated_at
         ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?)
       `).run(
-        runId, principal, runView.environment_id ?? '', hostId, runView.session_id ?? '',
+        runId, principal, envId, hostId, sessId,
         parentSessionId, parentRunId, rootRunId, label, runView.backend ?? 'dsh', runView.model ?? '',
         state, exitCode, errorCode, lastSeq, startedAt, finishedAt, createdAt, ts,
       );
     }
-    return formatHistoryRow(db.prepare('SELECT * FROM run_history WHERE run_id=?').get(runId));
+    return formatHistoryRow(db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal));
   }
 
   appendEvent(runId, ev) {
@@ -240,47 +235,48 @@ export class RunJournal {
     const seq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
     if (seq <= 0) return false;
     const db = this.#store.db;
-    const existing = db.prepare('SELECT run_id, state, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
-    if (!existing) return false;
-    const ts = typeof ev.timestamp === 'string' && ev.timestamp ? ev.timestamp : now();
-    const kind = String(ev.kind ?? 'event').slice(0, 64);
-    const payload = serializeBoundedEventData(ev.data ?? {});
-    const ins = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)').run(
-      runId, seq, kind, payload, ts,
-    );
-    const nextSeq = Math.max(Number(existing.last_seq ?? 0), seq);
-    if (kind === 'exited') {
-      const exitCode = typeof ev.data?.exit_code === 'number' ? ev.data.exit_code : null;
-      const termState = ev.data?.state === RunState.interrupted
-        ? RunState.interrupted
-        : (exitCode === 0 ? RunState.completed : RunState.failed);
-      const errText = ev.data?.error ? redactText(String(ev.data.error)).slice(0, 500) : null;
-      db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=COALESCE(?,error_code), finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=?').run(
-        nextSeq, termState, exitCode, errText, ts, now(), runId,
+    return this.#runTx(() => {
+      const existing = db.prepare('SELECT run_id, state, last_seq, finished_at FROM run_history WHERE run_id=?').get(runId);
+      if (!existing) return false;
+      const ts = typeof ev.timestamp === 'string' && ev.timestamp ? ev.timestamp : now();
+      const kind = String(ev.kind ?? 'event').slice(0, 64);
+      const payload = serializeBoundedEventData(kind, ev.data ?? {});
+      const ins = db.prepare('INSERT OR IGNORE INTO run_events(run_id, seq, kind, payload_json, created_at) VALUES(?,?,?,?,?)').run(
+        runId, seq, kind, payload, ts,
       );
-    } else if (nextSeq > Number(existing.last_seq ?? 0)) {
-      db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?').run(nextSeq, now(), runId);
-    }
-    return (ins?.changes ?? 0) > 0;
+      const nextSeq = Math.max(Number(existing.last_seq ?? 0), seq);
+      if (kind === 'exited' && !TERMINAL_STATES.has(existing.state)) {
+        const exitCode = typeof ev.data?.exit_code === 'number' ? ev.data.exit_code : null;
+        const explicitState = TERMINAL_STATES.has(ev.data?.state) ? ev.data.state : null;
+        const termState = explicitState ?? (exitCode === 0 ? RunState.completed : RunState.failed);
+        const errText = ev.data?.error ? redactText(String(ev.data.error)).slice(0, 500) : null;
+        db.prepare('UPDATE run_history SET last_seq=?, state=?, exit_code=?, error_code=COALESCE(?,error_code), finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=?').run(
+          nextSeq, termState, exitCode, errText, ts, now(), runId,
+        );
+      } else if (nextSeq > Number(existing.last_seq ?? 0)) {
+        db.prepare('UPDATE run_history SET last_seq=?, updated_at=? WHERE run_id=?').run(nextSeq, now(), runId);
+      }
+      return (ins?.changes ?? 0) > 0;
+    });
   }
 
   #attachUsageSummaries(formattedRows) {
     if (!this.hasTables() || formattedRows.length === 0) return formattedRows;
-    const ids = formattedRows.map(r => r.run_id);
-    const placeholders = ids.map(() => '?').join(',');
-    const evRows = this.#store.db.prepare(
-      `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout') ORDER BY seq ASC`,
-    ).all(...ids);
     const accMap = new Map();
-    for (const evRow of evRows) {
-      let acc = accMap.get(evRow.run_id);
-      if (!acc) { acc = createUsageAccumulator(); accMap.set(evRow.run_id, acc); }
-      applyEventToUsageAccumulator(acc, { kind: evRow.kind, data: safeJsonParse(evRow.payload_json, {}) });
+    const CHUNK = 400;
+    for (let i = 0; i < formattedRows.length; i += CHUNK) {
+      const ids = formattedRows.slice(i, i + CHUNK).map(r => r.run_id);
+      const placeholders = ids.map(() => '?').join(',');
+      const evRows = this.#store.db.prepare(
+        `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout') ORDER BY run_id ASC, seq ASC`,
+      ).all(...ids);
+      for (const evRow of evRows) {
+        let acc = accMap.get(evRow.run_id);
+        if (!acc) { acc = createUsageAccumulator(); accMap.set(evRow.run_id, acc); }
+        applyEventToUsageAccumulator(acc, { kind: evRow.kind, data: safeJsonParse(evRow.payload_json, {}) });
+      }
     }
-    return formattedRows.map(r => ({
-      ...r,
-      usage_summary: finalizeUsageSummary(accMap.get(r.run_id), r),
-    }));
+    return formattedRows.map(r => ({ ...r, usage_summary: finalizeUsageSummary(accMap.get(r.run_id), r) }));
   }
 
   getRun(principal, runId) {
@@ -288,6 +284,19 @@ export class RunJournal {
     const row = this.#store.db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
     const formatted = formatHistoryRow(row);
     return formatted ? this.#attachUsageSummaries([formatted])[0] : null;
+  }
+
+  listRunIds(principal) {
+    if (!this.hasTables()) return new Set();
+    const rows = this.#store.db.prepare('SELECT run_id FROM run_history WHERE principal_id=?').all(principal);
+    return new Set(rows.map(r => r.run_id));
+  }
+
+  /** Aggregate fleet usage across ALL retained runs for principal (no LIMIT 500 window dropoff for budget caps). */
+  getFleetUsageTotals(principal) {
+    if (!this.hasTables()) return aggregateFleetUsage([]);
+    const rows = this.#store.db.prepare('SELECT * FROM run_history WHERE principal_id=?').all(principal).map(formatHistoryRow);
+    return aggregateFleetUsage(this.#attachUsageSummaries(rows));
   }
 
   listHistory(principal, { environment_id, host_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
@@ -316,13 +325,23 @@ export class RunJournal {
     return { runs, totals: aggregateFleetUsage(runs) };
   }
 
-  /** Reconstruct full persisted parent -> child run tree across central restarts. */
+  /** Reconstruct full persisted parent -> child run tree across central restarts (cycle-safe). */
   getTree(principal, opts = {}) {
     const rows = this.listHistory(principal, { ...opts, limit: opts.limit ?? 200 });
     const byId = new Map(rows.map(r => [r.run_id, { ...r, children: [] }]));
+    const createsCycle = (childId, parentId) => {
+      let cur = parentId;
+      const seen = new Set([childId]);
+      while (cur) {
+        if (seen.has(cur)) return true;
+        seen.add(cur);
+        cur = byId.get(cur)?.parent_run_id ?? null;
+      }
+      return false;
+    };
     const roots = [];
     for (const node of byId.values()) {
-      if (node.parent_run_id && byId.has(node.parent_run_id) && node.parent_run_id !== node.run_id) {
+      if (node.parent_run_id && byId.has(node.parent_run_id) && !createsCycle(node.run_id, node.parent_run_id)) {
         byId.get(node.parent_run_id).children.push(node);
       } else {
         roots.push(node);
@@ -335,19 +354,16 @@ export class RunJournal {
     requireThat(this.hasTables(), 'journal-unavailable', 'run journal tables are not initialized');
     const run = this.getRun(principal, runId);
     requireThat(Boolean(run), 'run-not-found', `run ${runId} not found in history`);
-    const safeAfter = Number.isInteger(after_seq) && after_seq >= 0 ? after_seq : 0;
-    const safeLimit = Math.max(1, Math.min(1000, Number.isInteger(limit) ? limit : 200));
+    const safeAfter = Number.isSafeInteger(after_seq) && after_seq >= 0 ? after_seq : 0;
+    const safeLimit = Math.max(1, Math.min(1000, Number.isSafeInteger(limit) ? limit : 200));
     const rows = this.#store.db.prepare(
       'SELECT seq, kind, payload_json, created_at FROM run_events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?',
     ).all(runId, safeAfter, safeLimit + 1);
     const hasMore = rows.length > safeLimit;
     const sliced = hasMore ? rows.slice(0, safeLimit) : rows;
     const events = sliced.map(r => ({
-      run_id: runId,
-      seq: r.seq,
-      kind: r.kind,
-      data: safeJsonParse(r.payload_json, {}),
-      timestamp: r.created_at,
+      run_id: runId, seq: r.seq, kind: r.kind,
+      data: safeJsonParse(r.payload_json, {}), timestamp: r.created_at,
     }));
     const lastSeq = events.length > 0 ? events[events.length - 1].seq : run.last_seq;
     return { run, events, last_seq: lastSeq, has_more: hasMore };
@@ -357,8 +373,7 @@ export class RunJournal {
     requireThat(this.hasTables(), 'journal-unavailable', 'run journal tables are not initialized');
     const row = this.#store.db.prepare('SELECT run_id FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
     requireThat(Boolean(row), 'run-not-found', `run ${runId} not found in history`);
-    const ts = read ? now() : null;
-    this.#store.db.prepare('UPDATE run_history SET read_at=?, updated_at=? WHERE run_id=? AND principal_id=?').run(ts, now(), runId, principal);
+    this.#store.db.prepare('UPDATE run_history SET read_at=?, updated_at=? WHERE run_id=? AND principal_id=?').run(read ? now() : null, now(), runId, principal);
     return this.getRun(principal, runId);
   }
 
@@ -366,19 +381,20 @@ export class RunJournal {
     if (!this.hasTables()) return null;
     const row = this.#store.db.prepare('SELECT run_id FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
     if (!row) return null;
+    const safeSummary = redactStructuredValue(summary);
     this.#store.db.prepare('UPDATE run_history SET diff_summary_json=?, updated_at=? WHERE run_id=? AND principal_id=?').run(
-      JSON.stringify(summary), now(), runId, principal,
+      JSON.stringify(safeSummary), now(), runId, principal,
     );
     return this.getRun(principal, runId);
   }
 
-  /** K11 bounded retention: prune terminal run history older than `retentionDays` (cascades to run_events). */
+  /** K11 bounded retention: prune aged terminal rows + stale zombie running rows older than retentionDays. */
   pruneOldHistory(retentionDays = 30, nowMs = Date.now()) {
     if (!this.hasTables()) return 0;
     const days = Number.isFinite(retentionDays) && retentionDays > 0 ? retentionDays : 30;
     const cutoff = new Date(nowMs - days * 86_400_000).toISOString();
     return this.#store.db.prepare(
-      `DELETE FROM run_history WHERE state IN ('completed','interrupted','failed') AND COALESCE(finished_at, updated_at) < ?`,
-    ).run(cutoff).changes;
+      `DELETE FROM run_history WHERE (state IN ('completed','interrupted','failed') AND COALESCE(finished_at, updated_at) < ?) OR (state='running' AND updated_at < ?)`,
+    ).run(cutoff, cutoff).changes;
   }
 }

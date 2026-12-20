@@ -135,10 +135,13 @@ test('AutopilotTab lists rules/runs, triggers/pauses rules, releases held runs, 
   assert.ok(calls.some(([m, p]) => m === 'autopilot.pause' && p.rule_id === 'apr-1'));
   assert.ok(calls.some(([m, p]) => m === 'autopilot.trigger' && p.ap_run_id === 'aprun-1'));
 
-  // Open create form, enter name & submit Cron rule.
+  // Open create form, enter name, prompt, target workspace & submit Cron rule.
   byId(nodes, 'autopilot-new').props.onClick();
   nodes = render(React.createElement(AutopilotTab, props));
   byId(nodes, 'autopilot-name').props.onChange('hourly-audit');
+  byId(nodes, 'autopilot-target-env').props.onChange({ target: { value: 'ws-1' } });
+  byId(nodes, 'autopilot-coder-prompt').props.onChange('Run full audit suite');
+  byId(nodes, 'autopilot-verifier-prompt').props.onChange('Verify clean diff read-only');
   nodes = render(React.createElement(AutopilotTab, props));
   await byId(nodes, 'autopilot-form').props.onSubmit({ preventDefault() {} });
   const created = calls.find(([m]) => m === 'autopilot.create');
@@ -146,6 +149,19 @@ test('AutopilotTab lists rules/runs, triggers/pauses rules, releases held runs, 
   assert.equal(created[1].name, 'hourly-audit');
   assert.equal(created[1].trigger_kind, 'cron');
   assert.equal(created[1].approval_on_timeout, 'deny');
+  assert.equal(created[1].template.prompt, 'Run full audit suite');
+  assert.equal(created[1].template.coder_backend, 'claude-code');
+  assert.equal(created[1].template.verifier_backend, 'codex');
+  assert.equal(created[1].template.verifier_prompt, 'Verify clean diff read-only');
+
+  // Verify webhook provider select uses backend enum value `generic_signed` (not `generic`).
+  byId(nodes, 'autopilot-new').props.onClick();
+  nodes = render(React.createElement(AutopilotTab, props));
+  byId(nodes, 'autopilot-trigger-kind').props.onChange({ target: { value: 'webhook' } });
+  nodes = render(React.createElement(AutopilotTab, props));
+  const whOpts = byId(nodes, 'autopilot-webhook-provider').children.map(o => o.props?.value);
+  assert.ok(whOpts.includes('generic_signed'), 'webhook provider must emit generic_signed');
+  assert.equal(whOpts.includes('generic'), false);
 });
 
 test('NotifyTab renders Mobile PWA link, lists/tests push devices, and creates Mode 7B IM channel', async () => {

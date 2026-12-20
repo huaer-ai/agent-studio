@@ -96,8 +96,9 @@ export function createApprovalWatchdog({ apRunId, timeoutSec, onTimeout, onPendi
 
   function observeEvent(ev) {
     if (disposed || !ev) return;
-    if (ev.kind === 'approval_request' && ev.approval_id) {
-      const approvalId = String(ev.approval_id);
+    const rawApprovalId = ev.data?.approval_id ?? ev.approval_id;
+    if (ev.kind === 'approval_request' && rawApprovalId) {
+      const approvalId = String(rawApprovalId);
       if (timers.has(approvalId)) return;
       const expiresAt = new Date(Date.now() + timeoutSec * 1000).toISOString();
       onPending?.({ approval_id: approvalId, expires_at: expiresAt, on_timeout: onTimeout });
@@ -109,8 +110,8 @@ export function createApprovalWatchdog({ apRunId, timeoutSec, onTimeout, onPendi
       }, timeoutSec * 1000);
       timer.unref?.();
       timers.set(approvalId, timer);
-    } else if (ev.kind === 'approval_resolved' && ev.approval_id) {
-      clear(String(ev.approval_id));
+    } else if (ev.kind === 'approval_resolved' && rawApprovalId) {
+      clear(String(rawApprovalId));
     } else if (ev.kind === 'exited') {
       clear();
     }
@@ -219,26 +220,40 @@ export async function runReadOnlyVerifier({
 
   let retained = false;
   try {
+    let resolveDone;
+    let hardTimer = null;
+    const seenSeqs = new Set();
+    let done = false;
+    const handleEvent = ev => {
+      if (done || !ev || (ev.run_id && ev.run_id !== runId)) return;
+      if (typeof ev.seq === 'number' && ev.seq > 0) {
+        if (seenSeqs.has(ev.seq)) return;
+        seenSeqs.add(ev.seq);
+      }
+      watchdog.observeEvent(ev);
+      if (ev.kind === 'assistant_delta' || ev.kind === 'stdout' || ev.kind === 'stderr') {
+        const chunk = ev.data?.text ?? ev.data?.delta ?? '';
+        if (chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
+      } else if (ev.kind === 'output' && typeof ev.data === 'string') {
+        chunks.push(ev.data);
+      } else if (ev.kind === 'delta' && typeof ev.text === 'string') {
+        chunks.push(ev.text);
+      } else if (ev.kind === 'exited') {
+        done = true;
+        if (hardTimer) clearTimeout(hardTimer);
+        exitCode = ev.data?.exit_code ?? ev.exit_code ?? 0;
+        resolveDone?.();
+      }
+    };
+
     const donePromise = new Promise((resolve, reject) => {
-      const hardTimer = setTimeout(() => {
+      resolveDone = resolve;
+      hardTimer = setTimeout(() => {
         void daemon.cancelAgent(runId, true).catch(err => console.warn('verifier cancel failed:', err?.message ?? err));
         reject(new StudioError('verifier-timeout', `verifier run ${runId} exceeded ${timeoutMs}ms`));
       }, timeoutMs);
       hardTimer.unref?.();
-
-      unsub = daemon.onEvent?.(ev => {
-        if (!ev || ev.run_id !== runId) return;
-        watchdog.observeEvent(ev);
-        if (ev.kind === 'output' && typeof ev.data === 'string') {
-          chunks.push(ev.data);
-        } else if (ev.kind === 'delta' && typeof ev.text === 'string') {
-          chunks.push(ev.text);
-        } else if (ev.kind === 'exited') {
-          clearTimeout(hardTimer);
-          exitCode = ev.exit_code ?? 0;
-          resolve();
-        }
-      });
+      unsub = daemon.onEvent?.(handleEvent);
     });
 
     await daemon.startAgent({
@@ -248,9 +263,16 @@ export async function runReadOnlyVerifier({
       backend,
       ...(model ? { model } : {}),
       container_id: created.container_id,
-      cwd: '/workspace',
+      workdir: '/workspace',
       prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
     });
+    if (typeof daemon.attachAndReplay === 'function') {
+      const att = await daemon.attachAndReplay(runId, 0);
+      for (const ev of att?.events ?? []) handleEvent(ev);
+    } else if (typeof daemon.attachAgent === 'function') {
+      const att = await daemon.attachAgent(runId, 0);
+      for (const ev of att?.events ?? []) handleEvent(ev);
+    }
 
     await donePromise;
     const verdict = parseVerifierVerdict(chunks.join(''));

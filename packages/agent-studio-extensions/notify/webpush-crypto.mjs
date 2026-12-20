@@ -183,9 +183,12 @@ export function buildMinimalPushPayload(event = {}) {
   return payload;
 }
 
-/** Send an encrypted RFC 8291/8292 WebPush notification via Node native fetch. */
-export async function sendWebPush({ subscription, payload, vapid, fetchImpl = globalThis.fetch, ttlSec = 300 }) {
-  const u = new URL(subscription.endpoint);
+/** Send an encrypted RFC 8291/8292 WebPush notification via Node native fetch (re-validates endpoint against DNS rebinding). */
+export async function sendWebPush({ subscription, payload, vapid, fetchImpl = globalThis.fetch, ttlSec = 300, skipDnsForTest }) {
+  const safeEndpoint = await validatePushEndpoint(subscription.endpoint, {
+    skipDnsForTest: skipDnsForTest ?? (fetchImpl !== globalThis.fetch),
+  });
+  const u = new URL(safeEndpoint);
   const authHeader = buildVapidAuthHeader({
     audience: `${u.protocol}//${u.host}`,
     publicKeyBase64Url: vapid.publicKeyBase64Url,

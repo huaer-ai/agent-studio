@@ -236,8 +236,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const [workspaceFilter, setWorkspaceFilter] = useState('');
     const [backendFilter, setBackendFilter] = useState('');
     const [sessionQuery, setSessionQuery] = useState('');
-    const [boardBusyRunId, setBoardBusyRunId] = useState(null);
     const [readIds, setReadIds] = useState(() => loadReadRunIds());
+    const [readOverrides, setReadOverrides] = useState({});
     const [inputStateByRun, setInputStateByRun] = useState({});
     const [logStateByRun, setLogStateByRun] = useState({});
     const tabAliveRef = useRef(true);
@@ -248,11 +248,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       }
     }, [intent, consumeIntent]);
     const switchView = next => { setViewMode(next); saveRunsViewMode(next); };
-    const interruptFromBoard = async runId => {
-      setBoardBusyRunId(runId);
-      try { await call('agent.control', { run_id: runId, command: 'interrupt' }); await load(); }
-      finally { if (tabAliveRef.current) setBoardBusyRunId(null); }
-    };
+    const interruptFromBoard = runId => run(`interrupt:${runId}`, async () => {
+      await call('agent.control', { run_id: runId, command: 'interrupt' });
+      await load();
+    });
 
     const runs = data.runs ?? [];
     const workspaces = data.workspaces ?? [];
@@ -274,10 +273,26 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     };
 
     const readSet = new Set(readIds);
+    const isAcknowledged = entry => {
+      if (!entry) return false;
+      if (Object.prototype.hasOwnProperty.call(readOverrides, entry.run_id)) return readOverrides[entry.run_id] === true;
+      return entry.read === true || readSet.has(entry.run_id);
+    };
     const toggleRead = runId => {
-      const nextRead = !readSet.has(runId);
-      setReadIds(prev => { const next = prev.includes(runId) ? prev.filter(id => id !== runId) : [...prev, runId]; saveReadRunIds(next); return next; });
-      void call('agent.mark_read', { run_id: runId, read: nextRead }).catch(err => { void err; });
+      const entry = runs.find(r => r.run_id === runId);
+      const nextRead = !(entry ? isAcknowledged(entry) : readSet.has(runId));
+      setReadOverrides(prev => ({ ...prev, [runId]: nextRead }));
+      setReadIds(prev => {
+        const next = nextRead ? (prev.includes(runId) ? prev : [...prev, runId]) : prev.filter(id => id !== runId);
+        saveReadRunIds(next);
+        return next;
+      });
+      void call('agent.mark_read', { run_id: runId, read: nextRead })
+        .then(() => { if (tabAliveRef.current) return load?.(); })
+        .catch(() => {
+          if (!tabAliveRef.current) return;
+          setReadOverrides(prev => { const next = { ...prev }; delete next[runId]; return next; });
+        });
     };
     const updateInputState = (runId, updater) => setInputStateByRun(prev => {
       const cur = prev[runId] ?? EMPTY_INPUT_STATE, next = typeof updater === 'function' ? updater(cur) : updater;
@@ -304,7 +319,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     for (const entry of scopedRuns) {
       const st = inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE;
       const hasUnconfirmed = entry.state === 'running' && Boolean(st.draft.delivery || st.draft.prevDelivery || st.unconfirmed.length > 0);
-      grouped[classifyRunBucket(entry, { hasUnconfirmedInput: hasUnconfirmed, acknowledged: entry.read === true || readSet.has(entry.run_id) })].push(entry);
+      grouped[classifyRunBucket(entry, { hasUnconfirmedInput: hasUnconfirmed, acknowledged: isAcknowledged(entry) })].push(entry);
     }
 
     const bucketTitles = {
@@ -350,14 +365,22 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             h('option', { value: '' }, t.runsFilterBackend ?? 'All backends'), ...backends.map(b => h('option', { key: b, value: b }, b))) : null,
           h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: sessionQuery, onChange: setSessionQuery, placeholder: t.runsFilterSessionPlaceholder ?? 'Filter by session or run…', ariaLabel: t.runsFilterSessionPlaceholder ?? 'Filter by session or run', testId: 'runs-filter-session' })),
           hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, variant: 'ghost', onClick: clearFilters, testId: 'runs-clear-filters' }) : null),
-        h(FleetUsageBar, { t, runs: scopedRuns })) : null,
+        h(FleetUsageBar, {
+          t,
+          runs: viewMode === 'list' && bucketFilter !== 'all' ? grouped[bucketFilter] : scopedRuns,
+          attentionCount: viewMode === 'list' && bucketFilter !== 'all'
+            ? (bucketFilter === 'needs_attention' ? grouped.needs_attention.length : 0)
+            : grouped.needs_attention.length,
+        })) : null,
       runs.length === 0
         ? h(Empty, { text: t.noRuns })
         : viewMode === 'board'
           ? h(RunsBoard, {
             t, columns: RUN_BUCKETS.map(key => ({ key, title: bucketTitles[key] })), grouped,
-            workspaceLabelFor: id => workspaceLabelFor(id) ?? id, hostLabelFor, readSet,
-            canOpenFor, onOpenSession: openRunSession, onToggleRead: toggleRead, onInterrupt: interruptFromBoard, busyRunId: boardBusyRunId,
+            workspaceLabelFor: id => workspaceById.get(id)?.name ?? id, hostLabelFor, readSet, isAcknowledged,
+            canOpenFor, onOpenSession: openRunSession, onToggleRead: toggleRead, onInterrupt: interruptFromBoard,
+            onReviewApproval: () => { switchView('list'); setBucketFilter('needs_attention'); },
+            busyRunId: typeof busy === 'string' && busy.startsWith('interrupt:') ? busy.slice('interrupt:'.length) : null,
           })
           : visibleBuckets.length === 0
             ? h(Empty, { text: t.noMatches ?? 'No matches.' }, hasActiveFilters ? h(Button, { label: t.runsClearFilters ?? 'Clear filters', small: true, onClick: clearFilters, testId: 'runs-empty-clear' }) : null)
@@ -372,7 +395,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
                   key: entry.run_id, t, entry, workspaceLabel: workspaceLabelFor(entry.environment_id),
                   sessionTargetId: targetBySession.get(entry.session_id) ?? null, run, busy, onDone: load, stale: staleRuns,
                   canOpenSession: canOpenFor(entry), onOpenSession: openRunSession,
-                  acknowledged: entry.read === true || readSet.has(entry.run_id), onToggleRead: toggleRead,
+                  acknowledged: isAcknowledged(entry), onToggleRead: toggleRead,
                   inputState: inputStateByRun[entry.run_id] ?? EMPTY_INPUT_STATE, setInputState: updater => updateInputState(entry.run_id, updater),
                   logState: logStateByRun[entry.run_id] ?? null, setLogState: updater => updateLogState(entry.run_id, updater), tabAliveRef,
                 });

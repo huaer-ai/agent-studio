@@ -358,10 +358,10 @@ export async function apply(ctx, config = {}) {
     original: () => ctx.webServer.prefixes?.get(SIDEBAR_API.replace(/\/$/, ''))?.handler,
   }), 'agent-studio: Sidebar bridge for host workspaces');
 
-  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, credentials: () => credentialProvider });
+  const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
-  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
@@ -394,7 +394,7 @@ export async function apply(ctx, config = {}) {
       }
       const value = await dispatch(method, input, signal, principal);
       if (via !== undefined && !SKIP_EXTERNAL_AUDIT_RPC.test(String(method))) store.audit(principal, 'rpc.external', String(method).slice(0, 100), via, {});
-      if (!disposed) publishMutatingRpcEvent(ownerEvents, method, input, value);
+      if (!disposed) { publishMutatingRpcEvent(ownerEvents, method, input, value); notifyRuntime.onRpc?.(method, input); }
       return { ok: true, value };
     } catch (error) {
       const code = error instanceof StudioError ? error.code : 'internal';
@@ -407,7 +407,7 @@ export async function apply(ctx, config = {}) {
   // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
   superAgentLayer = installSuperAgentLayer(ctx, {
     installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-    store, principal: store.principal, coordinator, runLineage,
+    store, principal: store.principal, workspaces, hosts, coordinator, runLineage,
     invoke: async (method, payload, signal) => {
       const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
       if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);

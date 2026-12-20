@@ -64,15 +64,16 @@ export function formatUsagePill(usage, t = {}) {
 /** Aggregate usage metrics across currently visible runs for the Fleet Usage Bar. */
 export function summarizeBoardUsage(runs = []) {
   let total_tokens = 0, cost_usd = 0, tool_calls = 0, duration_ms = 0, running = 0, attention = 0;
+  const pos = n => { const v = Number(n ?? 0); return Number.isFinite(v) && v > 0 ? v : 0; };
   for (const r of runs) {
     if (r?.state === 'running') running += 1;
-    if (r?.pending_approval_id || r?.start_uncertain || r?.state === 'failed') attention += 1;
+    if ((r?.state === 'running' && (r?.pending_approval_id || r?.error)) || r?.start_uncertain || r?.state === 'failed') attention += 1;
     const u = r?.usage_summary;
     if (!u) continue;
-    total_tokens += Number(u.total_tokens ?? 0) || 0;
-    cost_usd += Number(u.cost_usd ?? 0) || 0;
-    tool_calls += Number(u.tool_calls ?? 0) || 0;
-    duration_ms += Number(u.duration_ms ?? 0) || 0;
+    total_tokens += pos(u.total_tokens);
+    cost_usd += pos(u.cost_usd);
+    tool_calls += pos(u.tool_calls);
+    duration_ms += pos(u.duration_ms);
   }
   return {
     count: runs.length,
@@ -87,16 +88,17 @@ export function summarizeBoardUsage(runs = []) {
 
 export function createFleetUsageBar({ React }) {
   const h = React.createElement;
-  return function FleetUsageBar({ t, runs }) {
+  return function FleetUsageBar({ t, runs, attentionCount = null }) {
     const sum = summarizeBoardUsage(runs);
     if (sum.count === 0) return null;
+    const attention = typeof attentionCount === 'number' ? attentionCount : sum.attention;
     const tokText = formatTokensCompact(sum.total_tokens);
     const usdText = formatCostUsd(sum.cost_usd);
     const durText = formatDurationCompact(sum.duration_ms);
     return h('div', { className: 'as-fleet-usage', 'data-testid': 'runs-fleet-usage' },
       h('span', { className: 'as-chip' }, `${t.usageFleetLabel ?? 'Visible'}: ${sum.count}`),
       sum.running > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, `${sum.running} ${t.state?.running ?? 'running'}`) : null,
-      sum.attention > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, `${sum.attention} ${t.usageAttentionShort ?? 'attention'}`) : null,
+      attention > 0 ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, `${attention} ${t.usageAttentionShort ?? 'attention'}`) : null,
       tokText ? h('span', { className: 'as-chip', 'data-testid': 'fleet-usage-tokens' }, `${tokText} ${t.usageTokensShort ?? 'tok'}`) : null,
       usdText ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'fleet-usage-cost' }, usdText) : null,
       sum.tool_calls > 0 ? h('span', { className: 'as-chip' }, `${sum.tool_calls} ${t.usageToolsShort ?? 'tools'}`) : null,
@@ -110,14 +112,15 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
 
   function BoardCard({
     t, entry, workspaceLabel, hostLabel, acknowledged, canOpenSession,
-    onOpenSession, onToggleRead, onInterrupt, busyInterrupt,
+    onOpenSession, onToggleRead, onInterrupt, onReviewApproval, busyInterrupt,
   }) {
     const [diffOpen, setDiffOpen] = useState(false);
     const active = entry.state === 'running';
     const needsApproval = active && Boolean(entry.pending_approval_id);
+    const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
     const usageText = formatUsagePill(entry.usage_summary, t);
     const ds = entry.diff_summary;
-    const tone = needsApproval || entry.state === 'failed' ? 'bad' : active ? 'warn' : undefined;
+    const tone = needsApproval || entry.state === 'failed' || (active && entry.error) ? 'bad' : active ? 'warn' : undefined;
 
     return h('div', {
       className: 'as-kanban-card',
@@ -130,6 +133,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
         h(Badge, { state: entry.state, label: t.state?.[entry.state] ?? entry.state })),
       h('div', { className: 'as-sub', title: workspaceLabel },
         `${hostLabel ? `${hostLabel} · ` : ''}${workspaceLabel}`),
+      entry.error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'kanban-run-error' }, String(entry.error)) : null,
       h('div', { className: 'as-chips' },
         h('span', { className: 'as-chip' }, entry.backend),
         entry.model ? h('span', { className: 'as-chip' }, entry.model) : null,
@@ -137,10 +141,11 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
         usageText ? h('span', { className: 'as-chip', 'data-testid': 'kanban-usage-pill' }, usageText) : null,
         ds ? h('span', { className: 'as-chip', 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${ds.additions ?? 0}/-${ds.deletions ?? 0}`) : null),
       h('div', { className: 'as-actions' },
-        canOpenSession ? h(Button, { label: t.runOpenSession ?? 'Session', small: true, variant: 'ghost', onClick: () => onOpenSession(entry), testId: 'kanban-open-session' }) : null,
+        needsApproval && onReviewApproval ? h(Button, { label: t.globalApprovalsReview ?? 'Review', small: true, variant: 'primary', onClick: () => onReviewApproval(entry), testId: 'kanban-review-approval' }) : null,
+        canOpenSession ? h(Button, { label: t.runsOpenSession ?? 'Open session', small: true, variant: 'ghost', onClick: () => onOpenSession(entry), testId: 'kanban-open-session' }) : null,
         h(Button, { label: diffOpen ? (t.runDiffHide ?? 'Hide diff') : (t.runDiffBtn ?? 'Diff'), small: true, variant: 'ghost', onClick: () => setDiffOpen(v => !v), testId: 'kanban-diff-toggle' }),
-        entry.state === 'completed' ? h(Button, {
-          label: acknowledged ? (t.runUnmarkRead ?? 'Unread') : (t.runMarkRead ?? 'Read'),
+        canAcknowledge ? h(Button, {
+          label: acknowledged ? (t.runsUnmarkRead ?? 'Mark unread') : (t.runsMarkRead ?? 'Mark read'),
           small: true, variant: 'ghost', onClick: () => onToggleRead(entry.run_id), testId: 'kanban-toggle-read',
         }) : null,
         active ? h(Button, {
@@ -151,8 +156,8 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
   }
 
   return function RunsBoard({
-    t, columns, grouped, workspaceLabelFor, hostLabelFor, readSet,
-    canOpenFor, onOpenSession, onToggleRead, onInterrupt, busyRunId,
+    t, columns, grouped, workspaceLabelFor, hostLabelFor, readSet, isAcknowledged = null,
+    canOpenFor, onOpenSession, onToggleRead, onInterrupt, onReviewApproval = null, busyRunId = null,
   }) {
     const colTone = name => (name === 'needs_attention' ? 'bad' : name === 'running' ? 'warn' : name === 'completed' ? 'ok' : undefined);
     return h('div', { className: 'as-kanban-grid', 'data-testid': 'runs-kanban-board' },
@@ -173,11 +178,12 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
                 key: entry.run_id, t, entry,
                 workspaceLabel: workspaceLabelFor(entry.environment_id),
                 hostLabel: hostLabelFor(entry.environment_id),
-                acknowledged: entry.read === true || readSet.has(entry.run_id),
+                acknowledged: isAcknowledged ? isAcknowledged(entry) : (entry.read === true || readSet?.has?.(entry.run_id) === true),
                 canOpenSession: canOpenFor(entry),
                 onOpenSession,
                 onToggleRead,
                 onInterrupt,
+                onReviewApproval,
                 busyInterrupt: busyRunId === entry.run_id,
               }))));
       }));

@@ -244,18 +244,23 @@ export class OwnerEventHub {
     req?.on?.('close', cleanup); res?.on?.('close', cleanup); res?.on?.('error', cleanup);
     peerSignal?.addEventListener?.('abort', onPeerAbort, { once: true });
 
-    if (plan.mode === 'resync') {
-      client.write(formatSseFrame('resync_required', {
-        schema_version: EVENT_SCHEMA_VERSION, type: 'resync_required',
-        reason: plan.reason, requested_id: plan.requested_id, cursor: plan.cursor, ts: this.clock(),
-      }));
-      const snap = this.snapshotPayload();
-      client.write(formatSseFrame('snapshot', snap, snap.cursor));
-    } else if (plan.mode === 'replay') {
-      for (const ev of plan.events) client.write(formatSseFrame('change', ev, ev.event_id));
-    } else {
-      const snap = this.snapshotPayload();
-      client.write(formatSseFrame('snapshot', snap, snap.cursor));
+    try {
+      if (plan.mode === 'resync') {
+        client.write(formatSseFrame('resync_required', {
+          schema_version: EVENT_SCHEMA_VERSION, type: 'resync_required',
+          reason: plan.reason, requested_id: plan.requested_id, cursor: plan.cursor, ts: this.clock(),
+        }));
+        const snap = this.snapshotPayload();
+        client.write(formatSseFrame('snapshot', snap, snap.cursor));
+      } else if (plan.mode === 'replay') {
+        for (const ev of plan.events) client.write(formatSseFrame('change', ev, ev.event_id));
+      } else {
+        const snap = this.snapshotPayload();
+        client.write(formatSseFrame('snapshot', snap, snap.cursor));
+      }
+    } catch (err) {
+      client.close();
+      throw err;
     }
 
     if (!closed && this.heartbeatMs > 0) {

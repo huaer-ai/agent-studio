@@ -77,7 +77,66 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
   };
 }
 
-/** Register M1 global sidebar badge, global conversation approval dock, session environment dock, and Cmd+K palette. */
+/** Build safe navigation/palette actions that respect I5 non-anchor Super Agent targeting & #47 readiness checks. */
+export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspace, getDshWorkspaces, openStudioTab, sessionReady }) {
+  return {
+    async startSuperAgent() {
+      const uiWs = getUiWorkspace?.();
+      if (!uiWs?.startSession) { openStudioTab?.('runs'); return; }
+      const dshWs = getDshWorkspaces?.();
+      let studioDshIds = new Set();
+      try {
+        const list = await call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs });
+        if (Array.isArray(list)) studioDshIds = new Set(list.map(w => w?.dsh_workspace_id).filter(Boolean));
+      } catch { /* proceed with best available dsh workspace snapshot */ }
+      const snapItems = dshWs?.list?.getSnapshot?.()?.items ?? [];
+      let centralId = snapItems.find(it => it?.workspaceId && !studioDshIds.has(it.workspaceId))?.workspaceId;
+      if (!centralId && typeof dshWs?.initializeDefault === 'function') {
+        try {
+          const init = await dshWs.initializeDefault();
+          const candidate = init?.workspaceId ?? (typeof init === 'string' ? init : null);
+          if (candidate && !studioDshIds.has(candidate)) centralId = candidate;
+        } catch { /* fall back below */ }
+      }
+      if (centralId) {
+        uiWs.startSession(centralId, { clearPreviousDraft: false, agentPreset: 'super-agent' });
+        return;
+      }
+      // Never pass undefined if every known workspace is a Studio anchor (would trigger I5 forbidden-in-workspace-session).
+      if (snapItems.length === 0) {
+        openStudioTab?.('runs');
+        return;
+      }
+      openStudioTab?.('runs');
+    },
+    openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),
+    openRunsBoard: () => openStudioTab?.('runs', { view: 'board' }),
+    openRun(r) {
+      const uiWs = getUiWorkspace?.();
+      const dshWs = getDshWorkspaces?.();
+      const known = new Set((dshWs?.list?.getSnapshot?.()?.items ?? []).flatMap(it => it?.sessionIds ?? []));
+      if (r?.session_id && uiWs?.openSession && (known.size === 0 || known.has(r.session_id))) {
+        Promise.resolve(uiWs.openSession(r.session_id)).catch(() => openStudioTab?.('runs'));
+      } else {
+        openStudioTab?.('runs');
+      }
+    },
+    async openWorkspace(ws) {
+      const uiWs = getUiWorkspace?.();
+      if (!ws?.workspace_id || !ws?.dsh_workspace_id || !uiWs?.openWorkspace) { openStudioTab?.('workspaces'); return; }
+      try {
+        const fresh = await call('workspace.get', { workspace_id: ws.workspace_id }, { timeoutMs: readTimeoutMs });
+        if (typeof sessionReady === 'function' && !sessionReady(fresh)) { openStudioTab?.('workspaces'); return; }
+        await uiWs.openWorkspace(fresh.dsh_workspace_id);
+      } catch {
+        openStudioTab?.('workspaces');
+      }
+    },
+    openHost: () => openStudioTab?.('hosts'),
+  };
+}
+
+/** Register M1 global sidebar badge, conversation docks, and root shell.overlay Cmd+K palette. */
 export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, paletteHandlers }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
@@ -143,8 +202,9 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
   function SidebarApprovalBadge() {
     const events = useGlobalEvents();
     const count = events.mode === 'unauthorized' ? 0 : (events.pendingApprovals?.length ?? 0);
+    if (count <= 0) return null;
     const label = isZh() ? `${count} 项待审批` : `${count} pending approval${count === 1 ? '' : 's'}`;
-    const badge = count > 0 ? h('span', {
+    return h('span', {
       className: 'as-sidebar-badge', role: 'status', 'aria-label': label, title: label,
       'data-testid': 'studio-sidebar-approvals-badge',
       style: {
@@ -152,8 +212,7 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
         padding: '0 5px', borderRadius: '999px', fontSize: '11px', fontWeight: 600, lineHeight: 1,
         background: 'var(--dsw-alias-state-error-primary,#d6453d)', color: '#fff', flex: 'none',
       },
-    }, String(count)) : null;
-    return h(React.Fragment ?? 'span', null, badge, h(GlobalPalette, null));
+    }, String(count));
   }
 
   function GlobalApprovalsBar({ sessionId } = {}) {
@@ -194,6 +253,7 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-approvals', order: 49 }, GlobalApprovalsBar)),
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-environment', order: 50 }, SessionEnvironment)),
     slots.inject('sidebar.panellist.trailing', () => slots.register({ name: 'sidebar.panellist.trailing', id: panelId }, SidebarApprovalBadge)),
+    slots.inject('shell.overlay', () => slots.register({ name: 'shell.overlay', id: 'agent-studio-command-palette' }, GlobalPalette)),
   ];
   return () => { for (const d of disposers) if (typeof d === 'function') d(); };
 }

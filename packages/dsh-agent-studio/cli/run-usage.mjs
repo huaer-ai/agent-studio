@@ -53,25 +53,36 @@ export function extractEventUsage(ev) {
   const partCache = partTokens?.cache && typeof partTokens.cache === 'object' ? partTokens.cache : null;
 
   const tokenSources = [usageMap, partTokens, data];
-  const cacheSources = [usageMap, partCache, partTokens, data];
-  const input_tokens = pickInt(tokenSources, MAX_TOKENS, ['input_tokens', 'inputTokens', 'prompt_tokens', 'input']);
-  const output_tokens = pickInt(tokenSources, MAX_TOKENS, ['output_tokens', 'outputTokens', 'completion_tokens', 'output']);
-  const cache_read_tokens = pickInt(cacheSources, MAX_TOKENS, ['cache_read_input_tokens', 'cached_input_tokens', 'cache_read_tokens', 'cacheReadTokens', 'read']);
-  const cache_write_tokens = pickInt(cacheSources, MAX_TOKENS, ['cache_creation_input_tokens', 'cache_write_tokens', 'cacheWriteTokens', 'write']);
-  let total_tokens = pickInt(tokenSources, MAX_TOKENS, ['total_tokens', 'totalTokens', 'total']);
+  const explicitCacheSources = [usageMap, partTokens, data];
+  const input_tokens = pickInt(tokenSources, MAX_TOKENS, ['input_tokens', 'inputTokens', 'prompt_tokens'])
+    ?? pickInt([partTokens], MAX_TOKENS, ['input']);
+  const output_tokens = pickInt(tokenSources, MAX_TOKENS, ['output_tokens', 'outputTokens', 'completion_tokens'])
+    ?? pickInt([partTokens], MAX_TOKENS, ['output']);
+  // OpenAI/Codex `cached_input_tokens` is a subset of `input_tokens`; Anthropic `cache_read_input_tokens` is additive.
+  const additiveCacheRead = pickInt(explicitCacheSources, MAX_TOKENS, ['cache_read_input_tokens', 'cache_read_tokens', 'cacheReadTokens'])
+    ?? pickInt([partCache], MAX_TOKENS, ['read']);
+  const subsetCacheRead = pickInt(explicitCacheSources, MAX_TOKENS, ['cached_input_tokens']);
+  const cache_read_tokens = additiveCacheRead ?? subsetCacheRead;
+  const cache_write_tokens = pickInt(explicitCacheSources, MAX_TOKENS, ['cache_creation_input_tokens', 'cache_write_tokens', 'cacheWriteTokens'])
+    ?? pickInt([partCache], MAX_TOKENS, ['write']);
+  const explicit_total = pickInt(tokenSources, MAX_TOKENS, ['total_tokens', 'totalTokens'])
+    ?? pickInt([partTokens], MAX_TOKENS, ['total']);
   const cost_usd = pickFloat([data, usageMap, partMap], MAX_COST_USD, ['total_cost_usd', 'cost_usd', 'costUSD', 'cost']);
   const duration_ms = pickInt([data, usageMap], MAX_DURATION_MS, ['duration_ms', 'durationMs']);
   const turns = pickInt([data, usageMap], 100000, ['num_turns', 'turns']);
 
   if (
     input_tokens === null && output_tokens === null && cache_read_tokens === null
-    && cache_write_tokens === null && total_tokens === null && cost_usd === null
+    && cache_write_tokens === null && explicit_total === null && cost_usd === null
     && duration_ms === null && turns === null
   ) {
     return null;
   }
+  const cacheIsSubset = additiveCacheRead === null && subsetCacheRead !== null;
+  let total_tokens = explicit_total;
   if (total_tokens === null) {
-    const sum = (input_tokens ?? 0) + (output_tokens ?? 0) + (cache_read_tokens ?? 0) + (cache_write_tokens ?? 0);
+    const sum = (input_tokens ?? 0) + (output_tokens ?? 0)
+      + (cacheIsSubset ? 0 : (cache_read_tokens ?? 0)) + (cache_write_tokens ?? 0);
     if (sum > 0) total_tokens = sum;
   }
   const cumulative = data.cumulative === true || typ === 'result';
@@ -81,6 +92,8 @@ export function extractEventUsage(ev) {
     cache_read_tokens: cache_read_tokens ?? 0,
     cache_write_tokens: cache_write_tokens ?? 0,
     total_tokens: total_tokens ?? 0,
+    explicit_total: explicit_total !== null,
+    cache_is_subset: cacheIsSubset,
     cost_usd: cost_usd ?? 0,
     duration_ms: duration_ms ?? 0,
     turns: turns ?? 0,
@@ -94,6 +107,8 @@ export function createUsageAccumulator() {
     cumIn: 0, cumOut: 0, cumCacheR: 0, cumCacheW: 0, cumTotal: 0, cumCost: 0, cumTurns: 0, cumDur: 0,
     toolCalls: 0,
     hasUsage: false,
+    hasExplicitTotal: false,
+    cacheIsSubset: false,
   };
 }
 
@@ -103,6 +118,8 @@ export function applyEventToUsageAccumulator(acc, ev) {
   const u = extractEventUsage(ev);
   if (!u) return acc;
   acc.hasUsage = true;
+  if (u.explicit_total) acc.hasExplicitTotal = true;
+  if (u.cache_is_subset) acc.cacheIsSubset = true;
   if (u.cumulative) {
     acc.cumIn = Math.max(acc.cumIn, u.input_tokens);
     acc.cumOut = Math.max(acc.cumOut, u.output_tokens);
@@ -119,7 +136,8 @@ export function applyEventToUsageAccumulator(acc, ev) {
     acc.incCacheW += u.cache_write_tokens;
     acc.incTotal += u.total_tokens;
     acc.incCost = Math.round((acc.incCost + u.cost_usd) * 1e6) / 1e6;
-    acc.incTurns += u.turns || 1;
+    const hasTokens = u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0;
+    acc.incTurns += u.turns > 0 ? u.turns : (hasTokens ? 1 : 0);
     acc.incDur += u.duration_ms;
   }
   return acc;
@@ -131,8 +149,10 @@ export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowM
   const output_tokens = Math.max(safe.incOut, safe.cumOut);
   const cache_read_tokens = Math.max(safe.incCacheR, safe.cumCacheR);
   const cache_write_tokens = Math.max(safe.incCacheW, safe.cumCacheW);
-  const sumTokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
-  const total_tokens = Math.max(safe.incTotal, safe.cumTotal, sumTokens);
+  const trackedTotal = Math.max(safe.incTotal, safe.cumTotal);
+  const derivedTotal = input_tokens + output_tokens
+    + (safe.cacheIsSubset ? 0 : cache_read_tokens) + cache_write_tokens;
+  const total_tokens = safe.hasExplicitTotal && trackedTotal > 0 ? trackedTotal : Math.max(trackedTotal, derivedTotal);
   const cost_usd = Math.round(Math.max(safe.incCost, safe.cumCost) * 1e6) / 1e6;
   const turns = Math.max(safe.incTurns, safe.cumTurns);
   let wallMs = 0;

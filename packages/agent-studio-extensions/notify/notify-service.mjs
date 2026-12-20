@@ -207,20 +207,16 @@ export class NotifyService {
     if (!ref) return null;
     const provider = typeof this.#credentials === 'function' ? this.#credentials() : this.#credentials;
     if (!provider) return null;
-    try { return await provider.resolve(ref); } catch { return null; }
+    try { const r = await provider.resolve(ref); return typeof r === 'string' ? r : (typeof r?.value === 'string' ? r.value : null); }
+    catch { return null; }
   }
 
-  #mintApprovalNonces({ channelId, principal, runId, approvalId, payloadSha256, ttlSec = NOTIFY_LIMITS.defaultNonceTtlSec }) {
-    const allow = randomBytes(16).toString('hex');
-    const deny = randomBytes(16).toString('hex');
-    const ts = now();
+  #mintApprovalNonces({ channelId, principal, runId, approvalId, payloadSha256, allowEnabled = true, ttlSec = NOTIFY_LIMITS.defaultNonceTtlSec }) {
+    const allow = allowEnabled ? randomBytes(16).toString('hex') : null, deny = randomBytes(16).toString('hex'), ts = now();
     const expiresAt = new Date(Date.now() + Math.min(ttlSec, NOTIFY_LIMITS.maxNonceTtlSec) * 1000).toISOString();
-    const stmt = this.#store.db.prepare(`
-      INSERT INTO approval_nonces(nonce_hash,channel_id,principal_id,run_id,approval_id,decision,payload_sha256,expires_at,used_at,created_at)
-      VALUES(?,?,?,?,?,?,?,?,NULL,?)
-    `);
+    const stmt = this.#store.db.prepare('INSERT INTO approval_nonces(nonce_hash,channel_id,principal_id,run_id,approval_id,decision,payload_sha256,expires_at,used_at,created_at) VALUES(?,?,?,?,?,?,?,?,NULL,?)');
     this.#store.transaction(() => {
-      stmt.run(hashNonce(allow), channelId, principal, runId, approvalId, 'allow', payloadSha256, expiresAt, ts);
+      if (allow) stmt.run(hashNonce(allow), channelId, principal, runId, approvalId, 'allow', payloadSha256, expiresAt, ts);
       stmt.run(hashNonce(deny), channelId, principal, runId, approvalId, 'deny', payloadSha256, expiresAt, ts);
     });
     return { allow, deny, expiresAt };
@@ -278,8 +274,9 @@ export class NotifyService {
       this.#sentKeys.add(dedupKey);
       promises.push(schedule(ch.push_delay_sec, async () => {
         const secret = await this.#resolveSecret(ch.secret_ref);
+        const allowEnabled = !(risk.highRisk && ch.high_risk_require_pwa !== false);
         const nonces = (ch.callback_mode === ApprovalCallbackMode.interactiveCallback && event.run_id && event.approval_id)
-          ? this.#mintApprovalNonces({ channelId: ch.channel_id, principal, runId: event.run_id, approvalId: event.approval_id, payloadSha256 })
+          ? this.#mintApprovalNonces({ channelId: ch.channel_id, principal, runId: event.run_id, approvalId: event.approval_id, payloadSha256, allowEnabled })
           : null;
         const cardPayload = formatImCardPayload({ channel: ch, event, pwaUrl, nonces, risk, secrets: secret ? [secret] : [] });
         return sendImCard({ channel: ch, secret: secret ?? '', cardPayload, fetchImpl: this.#fetchImpl }).catch(err => {
@@ -357,13 +354,14 @@ export class NotifyService {
       this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'operator-not-allowed', actor_user_id: actorUserId || 'empty', command: parsed.command });
       return { status: 403, body: { ok: false, error: 'forbidden', reason: 'operator-not-allowed' } };
     }
-    if (messageId) {
-      const dedupKey = `${channel.channel_id}:${messageId}`;
+    const replayKey = messageId || '';
+    if (replayKey) {
+      const dedupKey = `${channel.channel_id}:${replayKey}`;
       const exp = this.#seenCmdIds.get(dedupKey);
       if (exp && exp > nowMs) return { status: 200, body: { ok: true, deduplicated: true, command: parsed.command } };
       if (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) {
         for (const [k, v] of this.#seenCmdIds) { if (v <= nowMs) this.#seenCmdIds.delete(k); }
-        if (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) this.#seenCmdIds.clear();
+        while (this.#seenCmdIds.size >= IM_COMMAND_LIMITS.dedupMaxEntries) this.#seenCmdIds.delete(this.#seenCmdIds.keys().next().value);
       }
       this.#seenCmdIds.set(dedupKey, nowMs + IM_COMMAND_LIMITS.dedupTtlMs);
     }
@@ -411,6 +409,7 @@ export class NotifyService {
   /** Optional NAT-friendly outbound Telegram Long-Polling (`getUpdates`) handler (M7-D3, M7.2). */
   async pollTelegramUpdatesOnce(principal, channelId) {
     const ch = formatChannelRow(this.#rawChannel(principal, channelId), this.#getCentralOrigin());
+    requireThat(ch.state === NotificationChannelState.enabled, 'invalid-state', 'notification channel is not enabled');
     requireThat(ch.kind === NotificationChannelKind.telegram && ch.config?.telegram_polling === true, 'invalid-input', 'telegram_polling is not enabled on this channel');
     const secret = await this.#resolveSecret(ch.secret_ref);
     requireThat(Boolean(secret), 'credential-not-configured', 'telegram bot token not configured');
@@ -423,7 +422,7 @@ export class NotifyService {
     for (const upd of updates) {
       if (Number.isInteger(upd.update_id) && upd.update_id >= offset) this.#telegramOffset.set(channelId, upd.update_id + 1);
       const cq = upd?.callback_query;
-      if (cq && typeof cq.data === 'string' && cq.data.startsWith('as:')) {
+      if (cq && typeof cq.data === 'string' && cq.data.startsWith('as:') && ch.callback_mode === ApprovalCallbackMode.interactiveCallback) {
         await this.#consumeNonceAndApprove({ channel: ch, actorUserId: String(cq.from?.id ?? ''), actionNonce: cq.data.slice(3) });
         processed += 1;
       } else if (upd?.message?.text && ch.config?.commands_enabled === true) {
