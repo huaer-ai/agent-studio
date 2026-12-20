@@ -2,6 +2,9 @@
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError, now, requireThat } from '../store.mjs';
 import { BASE_CONFIG, BASE_ENV, LIMITS } from '../git/git-parse.mjs';
+import {
+  aggregateFleetUsage, applyEventToUsageAccumulator, createUsageAccumulator, finalizeUsageSummary,
+} from './run-usage.mjs';
 
 const TERMINAL_STATES = new Set([RunState.completed, RunState.interrupted, RunState.failed]);
 const VALID_STATES = new Set([RunState.running, RunState.completed, RunState.interrupted, RunState.failed]);
@@ -261,17 +264,38 @@ export class RunJournal {
     return (ins?.changes ?? 0) > 0;
   }
 
+  #attachUsageSummaries(formattedRows) {
+    if (!this.hasTables() || formattedRows.length === 0) return formattedRows;
+    const ids = formattedRows.map(r => r.run_id);
+    const placeholders = ids.map(() => '?').join(',');
+    const evRows = this.#store.db.prepare(
+      `SELECT run_id, kind, payload_json FROM run_events WHERE run_id IN (${placeholders}) AND kind IN ('usage','tool_call','assistant_delta','stdout') ORDER BY seq ASC`,
+    ).all(...ids);
+    const accMap = new Map();
+    for (const evRow of evRows) {
+      let acc = accMap.get(evRow.run_id);
+      if (!acc) { acc = createUsageAccumulator(); accMap.set(evRow.run_id, acc); }
+      applyEventToUsageAccumulator(acc, { kind: evRow.kind, data: safeJsonParse(evRow.payload_json, {}) });
+    }
+    return formattedRows.map(r => ({
+      ...r,
+      usage_summary: finalizeUsageSummary(accMap.get(r.run_id), r),
+    }));
+  }
+
   getRun(principal, runId) {
     if (!this.hasTables()) return null;
     const row = this.#store.db.prepare('SELECT * FROM run_history WHERE run_id=? AND principal_id=?').get(runId, principal);
-    return formatHistoryRow(row);
+    const formatted = formatHistoryRow(row);
+    return formatted ? this.#attachUsageSummaries([formatted])[0] : null;
   }
 
-  listHistory(principal, { environment_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
+  listHistory(principal, { environment_id, host_id, session_id, parent_session_id, parent_run_id, root_run_id, state, include_read = true, limit = 100 } = {}) {
     if (!this.hasTables()) return [];
     const clauses = ['principal_id=?'];
     const params = [principal];
     if (environment_id) { clauses.push('environment_id=?'); params.push(environment_id); }
+    if (host_id) { clauses.push('host_id=?'); params.push(host_id); }
     if (session_id) { clauses.push('session_id=?'); params.push(session_id); }
     if (parent_session_id) { clauses.push('parent_session_id=?'); params.push(parent_session_id); }
     if (parent_run_id) { clauses.push('parent_run_id=?'); params.push(parent_run_id); }
@@ -283,7 +307,13 @@ export class RunJournal {
     if (include_read === false) clauses.push('read_at IS NULL');
     const safeLimit = Math.max(1, Math.min(500, Number.isInteger(limit) ? limit : 100));
     params.push(safeLimit);
-    return this.#store.db.prepare(`SELECT * FROM run_history WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`).all(...params).map(formatHistoryRow);
+    const rows = this.#store.db.prepare(`SELECT * FROM run_history WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC, created_at DESC LIMIT ?`).all(...params).map(formatHistoryRow);
+    return this.#attachUsageSummaries(rows);
+  }
+
+  getFleetUsage(principal, opts = {}) {
+    const runs = this.listHistory(principal, { ...opts, limit: opts.limit ?? 200 });
+    return { runs, totals: aggregateFleetUsage(runs) };
   }
 
   /** Reconstruct full persisted parent -> child run tree across central restarts. */

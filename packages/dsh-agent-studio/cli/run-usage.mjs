@@ -1,0 +1,201 @@
+// Per-run & fleet-wide token, USD cost, tool-call, and wall-clock duration aggregator.
+// Works seamlessly over Schema 19 `run_events` + live coordinator streams with zero schema changes.
+
+const MAX_TOKENS = 1e12;
+const MAX_COST_USD = 1e6;
+const MAX_DURATION_MS = 86_400_000 * 30;
+
+function finiteNonNeg(raw, limit) {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > limit) return null;
+  return raw;
+}
+
+function pickInt(sources, limit, keys) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const k of keys) {
+      const v = finiteNonNeg(src[k], limit);
+      if (v !== null) return Math.round(v);
+    }
+  }
+  return null;
+}
+
+function pickFloat(sources, limit, keys) {
+  for (const src of sources) {
+    if (!src || typeof src !== 'object') continue;
+    for (const k of keys) {
+      const v = finiteNonNeg(src[k], limit);
+      if (v !== null) return Math.round(v * 1e6) / 1e6;
+    }
+  }
+  return null;
+}
+
+/** Extract bounded numeric usage metrics from a daemon `usage` event or raw NDJSON summary event. */
+export function extractEventUsage(ev) {
+  if (!ev || typeof ev !== 'object') return null;
+  const data = ev.data && typeof ev.data === 'object' ? ev.data : null;
+  if (!data) return null;
+  const kind = String(ev.kind ?? '');
+  const typ = typeof data.type === 'string' ? data.type : '';
+  const isUsageLike = kind === 'usage'
+    || typ === 'result'
+    || typ === 'turn.completed'
+    || typ === 'step_finish'
+    || Boolean(data.usage && typeof data.usage === 'object')
+    || Boolean(data.part?.tokens && typeof data.part.tokens === 'object');
+  if (!isUsageLike) return null;
+
+  const usageMap = data.usage && typeof data.usage === 'object' ? data.usage : null;
+  const partMap = data.part && typeof data.part === 'object' ? data.part : null;
+  const partTokens = partMap?.tokens && typeof partMap.tokens === 'object' ? partMap.tokens : null;
+  const partCache = partTokens?.cache && typeof partTokens.cache === 'object' ? partTokens.cache : null;
+
+  const tokenSources = [usageMap, partTokens, data];
+  const cacheSources = [usageMap, partCache, partTokens, data];
+  const input_tokens = pickInt(tokenSources, MAX_TOKENS, ['input_tokens', 'inputTokens', 'prompt_tokens', 'input']);
+  const output_tokens = pickInt(tokenSources, MAX_TOKENS, ['output_tokens', 'outputTokens', 'completion_tokens', 'output']);
+  const cache_read_tokens = pickInt(cacheSources, MAX_TOKENS, ['cache_read_input_tokens', 'cached_input_tokens', 'cache_read_tokens', 'cacheReadTokens', 'read']);
+  const cache_write_tokens = pickInt(cacheSources, MAX_TOKENS, ['cache_creation_input_tokens', 'cache_write_tokens', 'cacheWriteTokens', 'write']);
+  let total_tokens = pickInt(tokenSources, MAX_TOKENS, ['total_tokens', 'totalTokens', 'total']);
+  const cost_usd = pickFloat([data, usageMap, partMap], MAX_COST_USD, ['total_cost_usd', 'cost_usd', 'costUSD', 'cost']);
+  const duration_ms = pickInt([data, usageMap], MAX_DURATION_MS, ['duration_ms', 'durationMs']);
+  const turns = pickInt([data, usageMap], 100000, ['num_turns', 'turns']);
+
+  if (
+    input_tokens === null && output_tokens === null && cache_read_tokens === null
+    && cache_write_tokens === null && total_tokens === null && cost_usd === null
+    && duration_ms === null && turns === null
+  ) {
+    return null;
+  }
+  if (total_tokens === null) {
+    const sum = (input_tokens ?? 0) + (output_tokens ?? 0) + (cache_read_tokens ?? 0) + (cache_write_tokens ?? 0);
+    if (sum > 0) total_tokens = sum;
+  }
+  const cumulative = data.cumulative === true || typ === 'result';
+  return {
+    input_tokens: input_tokens ?? 0,
+    output_tokens: output_tokens ?? 0,
+    cache_read_tokens: cache_read_tokens ?? 0,
+    cache_write_tokens: cache_write_tokens ?? 0,
+    total_tokens: total_tokens ?? 0,
+    cost_usd: cost_usd ?? 0,
+    duration_ms: duration_ms ?? 0,
+    turns: turns ?? 0,
+    cumulative,
+  };
+}
+
+export function createUsageAccumulator() {
+  return {
+    incIn: 0, incOut: 0, incCacheR: 0, incCacheW: 0, incTotal: 0, incCost: 0, incTurns: 0, incDur: 0,
+    cumIn: 0, cumOut: 0, cumCacheR: 0, cumCacheW: 0, cumTotal: 0, cumCost: 0, cumTurns: 0, cumDur: 0,
+    toolCalls: 0,
+    hasUsage: false,
+  };
+}
+
+export function applyEventToUsageAccumulator(acc, ev) {
+  if (!acc || !ev) return acc;
+  if (ev.kind === 'tool_call') acc.toolCalls += 1;
+  const u = extractEventUsage(ev);
+  if (!u) return acc;
+  acc.hasUsage = true;
+  if (u.cumulative) {
+    acc.cumIn = Math.max(acc.cumIn, u.input_tokens);
+    acc.cumOut = Math.max(acc.cumOut, u.output_tokens);
+    acc.cumCacheR = Math.max(acc.cumCacheR, u.cache_read_tokens);
+    acc.cumCacheW = Math.max(acc.cumCacheW, u.cache_write_tokens);
+    acc.cumTotal = Math.max(acc.cumTotal, u.total_tokens);
+    acc.cumCost = Math.max(acc.cumCost, u.cost_usd);
+    acc.cumTurns = Math.max(acc.cumTurns, u.turns);
+    acc.cumDur = Math.max(acc.cumDur, u.duration_ms);
+  } else {
+    acc.incIn += u.input_tokens;
+    acc.incOut += u.output_tokens;
+    acc.incCacheR += u.cache_read_tokens;
+    acc.incCacheW += u.cache_write_tokens;
+    acc.incTotal += u.total_tokens;
+    acc.incCost = Math.round((acc.incCost + u.cost_usd) * 1e6) / 1e6;
+    acc.incTurns += u.turns || 1;
+    acc.incDur += u.duration_ms;
+  }
+  return acc;
+}
+
+export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowMs = Date.now() } = {}) {
+  const safe = acc ?? createUsageAccumulator();
+  const input_tokens = Math.max(safe.incIn, safe.cumIn);
+  const output_tokens = Math.max(safe.incOut, safe.cumOut);
+  const cache_read_tokens = Math.max(safe.incCacheR, safe.cumCacheR);
+  const cache_write_tokens = Math.max(safe.incCacheW, safe.cumCacheW);
+  const sumTokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
+  const total_tokens = Math.max(safe.incTotal, safe.cumTotal, sumTokens);
+  const cost_usd = Math.round(Math.max(safe.incCost, safe.cumCost) * 1e6) / 1e6;
+  const turns = Math.max(safe.incTurns, safe.cumTurns);
+  let wallMs = 0;
+  const startMs = started_at ? Date.parse(started_at) : NaN;
+  const endMs = finished_at ? Date.parse(finished_at) : (state === 'running' ? nowMs : NaN);
+  if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+    wallMs = Math.min(MAX_DURATION_MS, Math.round(endMs - startMs));
+  }
+  const duration_ms = wallMs > 0 ? wallMs : Math.max(safe.incDur, safe.cumDur);
+  return {
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_write_tokens,
+    total_tokens,
+    cost_usd,
+    turns,
+    tool_calls: safe.toolCalls,
+    duration_ms,
+    has_usage: safe.hasUsage || total_tokens > 0 || cost_usd > 0,
+  };
+}
+
+export function summarizeRunUsage({ started_at, finished_at, state, events = [], nowMs = Date.now() } = {}) {
+  const acc = createUsageAccumulator();
+  for (const ev of events) applyEventToUsageAccumulator(acc, ev);
+  return finalizeUsageSummary(acc, { started_at, finished_at, state, nowMs });
+}
+
+export function aggregateFleetUsage(runs = []) {
+  const total = {
+    run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0,
+    cost_usd: 0, tool_calls: 0, duration_ms: 0,
+  };
+  const byHost = new Map();
+  const byBackend = new Map();
+  const addTo = (bucket, u, active) => {
+    bucket.run_count += 1;
+    if (active) bucket.active_runs += 1;
+    bucket.input_tokens += u.input_tokens ?? 0;
+    bucket.output_tokens += u.output_tokens ?? 0;
+    bucket.cache_read_tokens += u.cache_read_tokens ?? 0;
+    bucket.cache_write_tokens += u.cache_write_tokens ?? 0;
+    bucket.total_tokens += u.total_tokens ?? 0;
+    bucket.cost_usd = Math.round((bucket.cost_usd + (u.cost_usd ?? 0)) * 1e6) / 1e6;
+    bucket.tool_calls += u.tool_calls ?? 0;
+    bucket.duration_ms += u.duration_ms ?? 0;
+  };
+  for (const r of runs) {
+    const u = r?.usage_summary ?? finalizeUsageSummary(null, r);
+    const active = r?.state === 'running';
+    addTo(total, u, active);
+    const hKey = r?.host_id || 'unknown';
+    if (!byHost.has(hKey)) byHost.set(hKey, { host_id: hKey, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, cost_usd: 0, tool_calls: 0, duration_ms: 0 });
+    addTo(byHost.get(hKey), u, active);
+    const bKey = r?.backend || 'unknown';
+    if (!byBackend.has(bKey)) byBackend.set(bKey, { backend: bKey, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, cost_usd: 0, tool_calls: 0, duration_ms: 0 });
+    addTo(byBackend.get(bKey), u, active);
+  }
+  return {
+    ...total,
+    by_host: [...byHost.values()].sort((a, b) => b.total_tokens - a.total_tokens || b.run_count - a.run_count),
+    by_backend: [...byBackend.values()].sort((a, b) => b.total_tokens - a.total_tokens || b.run_count - a.run_count),
+  };
+}

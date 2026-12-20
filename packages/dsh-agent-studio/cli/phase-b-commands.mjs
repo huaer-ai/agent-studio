@@ -348,6 +348,17 @@ export const PHASE_B_COMMANDS = {
       }));
     },
   },
+  'agent usage': {
+    usage: 'agent usage [--run RUN_ID] [--workspace WORKSPACE_ID] [--host HOST_ID] [--limit N]',
+    spec: { values: ['run', 'workspace', 'host', 'limit'] },
+    run: (args, io) => {
+      exact(args, 0, 'agent usage [--run RUN_ID] [--workspace WORKSPACE_ID] [--host HOST_ID] [--limit N]');
+      const o = args.options;
+      return io.call('agent.usage', present({
+        run_id: o.run, environment_id: o.workspace, host_id: o.host, limit: parsePosInt(o.limit, '--limit'),
+      }));
+    },
+  },
   'worktree prune': {
     usage: 'worktree prune [--host HOST_ID] [--dry-run] [--force] [--yes]',
     spec: { values: ['host'], flags: ['dry-run', 'force', 'yes'] },

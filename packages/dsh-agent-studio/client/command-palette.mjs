@@ -1,0 +1,269 @@
+// Global Cmd+K / Ctrl+K Command Palette for Agent Studio across the entire dsh shell.
+// Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use PALETTE_ prefix.
+
+const PALETTE_LISTENERS = new Set();
+
+export function triggerCommandPalette(snapshot = null) {
+  for (const fn of PALETTE_LISTENERS) {
+    try { fn(snapshot); } catch { /* ignore */ }
+  }
+}
+
+/** Build flat, categorized command items from live Studio state (hosts, workspaces, runs). */
+export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } = {}) {
+  const tr = (zh, en) => (isZh ? zh : en);
+  const items = [];
+  const nav = (id, title, subtitle, keywords, run) => items.push({
+    id, group: tr('导航与视图', 'Navigation'), title, subtitle, keywords, run,
+  });
+
+  nav('nav-runs-board', tr('任务看板（多主机 Kanban）', 'Runs · Multi-Host Kanban Board'),
+    tr('按待审批 / 运行中 / 待审阅 / 已完成分列浏览', '4-column board across all hosts'),
+    'kanban board runs tasks 看板 任务', () => handlers.openRunsBoard?.());
+  nav('nav-runs-list', tr('运行中与待审批列表', 'Runs · List View'),
+    tr('查看全部 AgentRun、日志、Diff 与费用', 'Inspect active runs, diffs, usage & history'),
+    'runs agents approvals diff usage 运行 审批 费用', () => handlers.openTab?.('runs'));
+  nav('nav-workspaces', tr('工作区与 Worktree', 'Workspaces & Worktrees'),
+    tr('管理远程目录、隔离沙箱与 Worktree 清理', 'Manage remote folders, sandboxes & worktrees'),
+    'workspaces sandbox worktree 工作区 沙箱', () => handlers.openTab?.('workspaces'));
+  nav('nav-hosts', tr('执行主机池', 'Execution Hosts'),
+    tr('查看在线主机、架构、Docker 与接入命令', 'Inspect connected hosts, arch & bootstrap'),
+    'hosts daemon ssh ws 主机', () => handlers.openTab?.('hosts'));
+  nav('nav-profiles', tr('配置档案与 M8 Harness 预设', 'Profiles & M8 Harness Presets'),
+    tr('配置模型、MCP、出网分流与 grok-build / muse-code 等预设', 'Models, MCP, egress & harness presets'),
+    'profiles harness grok muse cursor kimi pi 配置 档案', () => handlers.openTab?.('profiles'));
+  nav('nav-autopilot', tr('Autopilot 与只读 Verifier', 'Autopilot & :ro Verifier'),
+    tr('定时/Webhook 自动化规则与独立校验', 'Scheduled/Webhook rules & read-only verifier'),
+    'autopilot verifier cron webhook 自动化 校验', () => handlers.openTab?.('autopilot'));
+  nav('nav-notify', tr('移动端 PWA 与 IM 审批/指令', 'Mobile PWA & IM Commands'),
+    tr('WebPush、飞书 / Slack / Telegram / 钉钉渠道', 'WebPush & Feishu/Slack/Telegram/DingTalk'),
+    'notify mobile pwa im feishu slack telegram dingtalk 通知 审批 移动端', () => handlers.openTab?.('notify'));
+
+  items.push({
+    id: 'act-mobile-pwa',
+    group: tr('快捷操作', 'Quick Actions'),
+    title: tr('打开随身审批 Mobile PWA', 'Open Mobile Approval PWA'),
+    subtitle: '/agent-studio-mobile/',
+    keywords: 'mobile pwa approve 手机 随身审批',
+    run: () => {
+      if (handlers.openMobilePwa) handlers.openMobilePwa();
+      else globalThis.window?.open?.('/agent-studio-mobile/', '_blank', 'noopener,noreferrer');
+    },
+  });
+  if (handlers.refresh) {
+    items.push({
+      id: 'act-refresh',
+      group: tr('快捷操作', 'Quick Actions'),
+      title: tr('立即刷新主机、工作区与运行状态', 'Refresh Hosts, Workspaces & Runs'),
+      subtitle: tr('重新拉取控制面实时快照', 'Fetch latest control-plane state'),
+      keywords: 'refresh reload sync 刷新 同步',
+      run: () => handlers.refresh(),
+    });
+  }
+
+  const hosts = Array.isArray(data.hosts) ? data.hosts : [];
+  const hostById = new Map(hosts.map(x => [x.host_id, x]));
+  const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
+  const wsById = new Map(workspaces.map(w => [w.workspace_id, w]));
+  const runs = Array.isArray(data.runs) ? data.runs : [];
+
+  const sortedRuns = [...runs].sort((a, b) => {
+    const score = r => (r.pending_approval_id ? 3 : r.state === 'running' ? 2 : r.state === 'failed' ? 1 : 0);
+    return score(b) - score(a);
+  });
+  for (const r of sortedRuns.slice(0, 15)) {
+    const ws = wsById.get(r.environment_id);
+    const host = ws ? hostById.get(ws.host_id) : null;
+    const tag = r.pending_approval_id ? tr('待审批', 'APPROVAL') : (r.state ?? 'run');
+    items.push({
+      id: `run:${r.run_id}`,
+      group: tr('代理运行', 'Runs'),
+      title: `${r.label || r.backend || 'run'} · ${r.run_id.slice(0, 14)}`,
+      subtitle: `[${tag}] ${host?.name ? `${host.name} / ` : ''}${ws?.name ?? r.environment_id}${r.model ? ` · ${r.model}` : ''}`,
+      keywords: `${r.run_id} ${r.backend ?? ''} ${r.model ?? ''} ${r.label ?? ''} ${r.state ?? ''} ${ws?.name ?? ''} ${host?.name ?? ''}`,
+      tone: r.pending_approval_id || r.state === 'failed' ? 'bad' : r.state === 'running' ? 'warn' : undefined,
+      run: () => handlers.openRun?.(r),
+    });
+  }
+
+  for (const ws of workspaces.slice(0, 25)) {
+    const host = hostById.get(ws.host_id);
+    const connected = ws.state === 'ready' && ws.connection?.state === 'connected';
+    items.push({
+      id: `ws:${ws.workspace_id}`,
+      group: tr('工作区', 'Workspaces'),
+      title: ws.name || ws.workspace_id,
+      subtitle: `${host?.name ?? ws.host_id} · ${ws.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('远程目录', 'Host')}${ws.worktree?.branch ? ` · ${ws.worktree.branch}` : ''}${connected ? '' : tr('（未连接）', ' (offline)')}`,
+      keywords: `${ws.workspace_id} ${ws.name ?? ''} ${host?.name ?? ''} ${ws.worktree?.branch ?? ''} ${ws.kind ?? ''}`,
+      tone: connected ? 'ok' : 'warn',
+      run: () => handlers.openWorkspace?.(ws),
+    });
+  }
+
+  for (const host of hosts.slice(0, 15)) {
+    items.push({
+      id: `host:${host.host_id}`,
+      group: tr('执行主机', 'Hosts'),
+      title: host.name || host.host_id,
+      subtitle: `${host.daemon_online ? tr('在线', 'Online') : tr('离线', 'Offline')}${host.arch ? ` · ${host.arch}` : ''}${Array.isArray(host.tags) && host.tags.length ? ` · ${host.tags.join(', ')}` : ''}`,
+      keywords: `${host.host_id} ${host.name ?? ''} ${host.arch ?? ''} ${(host.tags ?? []).join(' ')}`,
+      tone: host.daemon_online ? 'ok' : 'warn',
+      run: () => handlers.openHost?.(host),
+    });
+  }
+  return items;
+}
+
+/** Rank and filter palette commands by whitespace-separated query tokens. */
+export function filterPaletteCommands(items, query = '') {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return items;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const scored = [];
+  for (const item of items) {
+    const title = String(item.title ?? '').toLowerCase();
+    const sub = String(item.subtitle ?? '').toLowerCase();
+    const kw = String(item.keywords ?? '').toLowerCase();
+    const hay = `${title} ${sub} ${kw}`;
+    let ok = true, score = 0;
+    for (const tok of tokens) {
+      if (!hay.includes(tok)) { ok = false; break; }
+      if (title.startsWith(tok)) score += 30;
+      else if (title.includes(tok)) score += 20;
+      else if (sub.includes(tok)) score += 10;
+      else score += 5;
+    }
+    if (ok) scored.push({ item, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.map(x => x.item);
+}
+
+export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, handlers = {} }) {
+  const h = React.createElement;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
+
+  return function StudioCommandPalette({ liveData = null } = {}) {
+    const [open, setOpen] = useState(false);
+    const [query, setQuery] = useState('');
+    const [selectedIdx, setSelectedIdx] = useState(0);
+    const [fetchedData, setFetchedData] = useState(null);
+    const [loading, setLoading] = useState(false);
+    const inputRef = useRef(null);
+    const prevFocusRef = useRef(null);
+
+    const openPalette = snapshot => {
+      prevFocusRef.current = globalThis.document?.activeElement ?? null;
+      if (snapshot) setFetchedData(snapshot);
+      setQuery('');
+      setSelectedIdx(0);
+      setOpen(true);
+    };
+    const closePalette = () => {
+      setOpen(false);
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && typeof prev.focus === 'function') setTimeout(() => { try { prev.focus(); } catch { /* ignore */ } }, 0);
+    };
+
+    useEffect(() => {
+      const onTrigger = snap => openPalette(snap);
+      PALETTE_LISTENERS.add(onTrigger);
+      const onKey = ev => {
+        if (!ev || ev.isComposing) return;
+        const key = String(ev.key ?? '').toLowerCase();
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && key === 'k') {
+          ev.preventDefault();
+          setOpen(prev => {
+            if (prev) return false;
+            prevFocusRef.current = globalThis.document?.activeElement ?? null;
+            setQuery('');
+            setSelectedIdx(0);
+            return true;
+          });
+        } else if (ev.key === 'Escape') {
+          setOpen(prev => (prev ? false : prev));
+        }
+      };
+      globalThis.window?.addEventListener?.('keydown', onKey);
+      return () => {
+        PALETTE_LISTENERS.delete(onTrigger);
+        globalThis.window?.removeEventListener?.('keydown', onKey);
+      };
+    }, []);
+
+    useEffect(() => {
+      if (!open) return;
+      setTimeout(() => { try { inputRef.current?.focus?.(); } catch { /* ignore */ } }, 0);
+      if (liveData || typeof call !== 'function') return;
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      let cancelled = false;
+      setLoading(true);
+      const opts = { timeoutMs: readTimeoutMs, ...(ctrl ? { signal: ctrl.signal } : {}) };
+      Promise.all([
+        call('host.list', {}, opts).catch(() => []),
+        call('workspace.list', { include_failed: true }, opts).catch(() => []),
+        call('agent.list', {}, opts).then(r => r?.runs ?? []).catch(() => []),
+      ]).then(([hosts, workspaces, runs]) => {
+        if (!cancelled) { setFetchedData({ hosts, workspaces, runs }); setLoading(false); }
+      });
+      return () => { cancelled = true; ctrl?.abort(); };
+    }, [open, liveData]);
+
+    if (!open) return null;
+    const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
+    const activeData = liveData ?? fetchedData ?? {};
+    const allItems = buildPaletteCommands({ data: activeData, isZh: zh, handlers });
+    const filtered = filterPaletteCommands(allItems, query);
+    const clampedIdx = filtered.length > 0 ? Math.min(selectedIdx, filtered.length - 1) : 0;
+
+    const executeItem = item => {
+      closePalette();
+      if (item && typeof item.run === 'function') item.run();
+    };
+    const onInputKeyDown = ev => {
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); setSelectedIdx(i => (filtered.length ? (i + 1) % filtered.length : 0)); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); setSelectedIdx(i => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0)); }
+      else if (ev.key === 'Enter' && filtered[clampedIdx]) { ev.preventDefault(); executeItem(filtered[clampedIdx]); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); closePalette(); }
+    };
+
+    return h('div', {
+      className: 'as-palette-backdrop',
+      'data-testid': 'studio-command-palette-backdrop',
+      onClick: ev => { if (ev.target === ev.currentTarget) closePalette(); },
+    },
+      h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+      h('div', {
+        className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true',
+        'aria-label': zh ? 'Agent Studio 全局命令面板' : 'Agent Studio Command Palette',
+        'data-testid': 'studio-command-palette',
+      },
+        h('div', { className: 'as-palette-head' },
+          h('input', {
+            ref: inputRef, className: 'as-palette-input', type: 'search', value: query,
+            placeholder: zh ? '搜索命令、主机、工作区或运行… (↑↓ 选择，Enter 执行，Esc 关闭)' : 'Jump to command, host, workspace, or run… (↑↓ Enter Esc)',
+            'data-testid': 'studio-command-palette-input',
+            onChange: ev => { setQuery(ev.target.value); setSelectedIdx(0); },
+            onKeyDown: onInputKeyDown,
+          }),
+          h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: closePalette, 'aria-label': 'Close' }, 'Esc')),
+        loading ? h('div', { className: 'as-muted as-palette-empty' }, zh ? '正在加载主机与任务…' : 'Loading hosts & runs…') : null,
+        filtered.length === 0
+          ? h('div', { className: 'as-muted as-palette-empty', 'data-testid': 'studio-command-palette-empty' }, zh ? '未找到匹配命令。' : 'No matching commands.')
+          : h('div', { className: 'as-palette-list', role: 'listbox' },
+            ...filtered.map((item, idx) => h('button', {
+              key: item.id, type: 'button', role: 'option',
+              'aria-selected': String(idx === clampedIdx),
+              className: `as-palette-item${idx === clampedIdx ? ' is-active' : ''}`,
+              'data-testid': `palette-item-${item.id}`,
+              onMouseEnter: () => setSelectedIdx(idx),
+              onClick: () => executeItem(item),
+            },
+              h('div', { className: 'as-palette-item-main' },
+                item.tone ? h('span', { className: 'as-dot', 'data-tone': item.tone }) : null,
+                h('span', { className: 'as-title' }, item.title),
+                h('span', { className: 'as-chip' }, item.group)),
+              item.subtitle ? h('div', { className: 'as-sub' }, item.subtitle) : null)))));
+  };
+}

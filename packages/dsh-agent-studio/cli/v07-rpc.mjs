@@ -5,6 +5,7 @@ import {
   HARNESS_PRESETS, listAvailableHarnesses, resolveHarnessForDispatch,
 } from '../profiles/harness-presets.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
+import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -14,6 +15,7 @@ export const V07_RPC_METHODS = new Set([
   'agent.replay',
   'agent.mark_read',
   'agent.diff',
+  'agent.usage',
   'workspace.worktree.batch_remove',
 ]);
 
@@ -243,6 +245,33 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       const summary = await computeWorkspaceDiffSummary(git.for(ws.anchor_path), { signal });
       if (runId && journal?.hasTables()) journal.saveDiffSummary(principal, runId, summary);
       return { ...(runId ? { run_id: runId } : {}), workspace_id: envId, cached: false, diff_summary: summary };
+    }
+    case 'agent.usage': {
+      fields(input, ['run_id', 'environment_id', 'host_id', 'limit']);
+      if (input.run_id !== undefined) {
+        const runId = text(input.run_id, 'run_id');
+        const hist = journal?.hasTables() ? journal.getRun(principal, runId) : null;
+        if (hist) return { run_id: runId, run: hist, usage_summary: hist.usage_summary };
+        if (coordinator) {
+          const live = runLineage ? runLineage.decorateRun(coordinator.get(principal, runId)) : coordinator.get(principal, runId);
+          return { run_id: runId, run: live, usage_summary: live.usage_summary ?? null };
+        }
+        throw new StudioError('run-not-found', `run ${runId} not found`);
+      }
+      const envFilter = input.environment_id !== undefined ? text(input.environment_id, 'environment_id') : undefined;
+      const hostFilter = input.host_id !== undefined ? text(input.host_id, 'host_id') : undefined;
+      const histRuns = journal?.hasTables()
+        ? journal.listHistory(principal, { environment_id: envFilter, host_id: hostFilter, limit: input.limit ?? 200 })
+        : [];
+      const byId = new Map(histRuns.map(r => [r.run_id, r]));
+      const liveList = coordinator?.list ? (runLineage ? runLineage.decorateRuns(coordinator.list(principal)) : coordinator.list(principal)) : [];
+      for (const r of liveList) {
+        if (envFilter && r.environment_id !== envFilter) continue;
+        if (hostFilter && r.host_id !== hostFilter) continue;
+        if (!byId.has(r.run_id)) byId.set(r.run_id, r);
+      }
+      const merged = [...byId.values()];
+      return { totals: aggregateFleetUsage(merged), runs: merged };
     }
     case 'workspace.worktree.batch_remove':
       return handleBatchRemoveWorktrees(principal, input, signal, deps);

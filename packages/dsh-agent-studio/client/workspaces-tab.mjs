@@ -9,6 +9,7 @@ export { installModelSetup } from './model-setup.mjs';
 export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
+export { buildPaletteCommands, filterPaletteCommands, triggerCommandPalette } from './command-palette.mjs';
 export { createEventRuntime, installGlobalWidgets } from './event-widgets.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.

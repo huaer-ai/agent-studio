@@ -22,7 +22,8 @@ const remembered={
   get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch(error) {console.warn(error);return null;}},
   set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
 };
-const openRunsPanel=()=>{remembered.set(`runs`);for(const fn of tabRequestListeners) fn(`runs`);activeLayout?.selectPanel?.(PANEL_ID);};
+const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);for(const fn of tabRequestListeners) fn(name,nextIntent);activeLayout?.selectPanel?.(PANEL_ID);};
+const openRunsPanel=()=>openStudioTab(`runs`);
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
 const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch { /* ignore */ } }};
 const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch { /* ignore */ } }};
@@ -101,6 +102,7 @@ function loadModules() {
       const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
       return {
         dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
+        triggerCommandPalette:workspacesMod.triggerCommandPalette,
         HostsTab:hostsMod.createHostsTab(deps),
         WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
         RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
@@ -242,7 +244,7 @@ function Panel({useWorkspaces}={}) {
       refreshTimer=setTimeout(()=>{refreshTimer=null;if(alive.current) load();},delay);
     };
     const onWs=next=>setUiWsState(next);
-    const onTabReq=next=>{if(TABS.includes(next)) {setTab(next);remembered.set(next);}};
+    const onTabReq=(next,nextIntent)=>{if(TABS.includes(next)) {setTab(next);remembered.set(next);if(nextIntent) setIntent(nextIntent);}};
     let stopPref=null;
     const bindRuntime=()=>{
       stopPref?.();
@@ -336,7 +338,8 @@ function Panel({useWorkspaces}={}) {
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.hosts.length&&hostsReady===data.hosts.length?`ok`:undefined}),t.sumHosts(hostsReady,data.hosts.length)),
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
           pendingApprovalsCount>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-approvals`,onClick:()=>go(`runs`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumPendingApprovals?t.sumPendingApprovals(pendingApprovalsCount):`${pendingApprovalsCount} pending`):null,
-          attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null):null),
+          attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null,
+          h(`button`,{type:`button`,className:`as-pill`,'data-testid':`open-command-palette`,title:`Cmd+K / Ctrl+K`,onClick:()=>mods.triggerCommandPalette?.(data)},t.paletteBtn??`⌘K`)):null),
       problem?h(`div`,{className:`as-banner`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
@@ -377,8 +380,14 @@ function apply(ctx) {
           runtime.start();
         }
         if(typeof mod.installGlobalWidgets===`function`) {
+          const paletteHandlers={
+            openTab:name=>openStudioTab(name),openRunsBoard:()=>openStudioTab(`runs`,{view:`board`}),
+            openRun:r=>{if(r?.session_id&&activeUiWorkspace?.openSession) activeUiWorkspace.openSession(r.session_id);else openStudioTab(`runs`);},
+            openWorkspace:ws=>{if(ws?.dsh_workspace_id&&activeUiWorkspace?.openWorkspace) activeUiWorkspace.openWorkspace(ws.dsh_workspace_id);else openStudioTab(`workspaces`);},
+            openHost:()=>openStudioTab(`hosts`),
+          };
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
-            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,
+            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,paletteHandlers,
           });
         }
       }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));
