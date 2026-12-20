@@ -373,4 +373,8 @@ export const PHASE_B_COMMANDS = {
       }));
     },
   },
+  'super-agent status': {
+    usage: 'super-agent status',
+    run: (args, io) => { exact(args, 0, 'super-agent status'); return io.call('super_agent.status', {}); },
+  },
 };

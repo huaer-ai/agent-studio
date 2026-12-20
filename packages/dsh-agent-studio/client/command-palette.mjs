@@ -17,6 +17,17 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     id, group: tr('导航与视图', 'Navigation'), title, subtitle, keywords, run,
   });
 
+  if (handlers.startSuperAgent) {
+    items.push({
+      id: 'act-super-agent',
+      group: tr('快捷操作', 'Quick Actions'),
+      title: tr('新建 Super Agent 总控会话', 'New Super Agent Fleet Session'),
+      subtitle: tr('跨主机/沙箱编排模式（免选本地目录、中央宿主只读、内置预算与 #162 护栏）', 'Fleet orchestrator preset (no local folder, read-only central host, budget & #162 guardrails)'),
+      keywords: 'super agent orchestrator fleet 总控 超级 编排 舰队',
+      tone: 'ok',
+      run: () => handlers.startSuperAgent(),
+    });
+  }
   nav('nav-runs-board', tr('任务看板（多主机 Kanban）', 'Runs · Multi-Host Kanban Board'),
     tr('按待审批 / 运行中 / 待审阅 / 已完成分列浏览', '4-column board across all hosts'),
     'kanban board runs tasks 看板 任务', () => handlers.openRunsBoard?.());

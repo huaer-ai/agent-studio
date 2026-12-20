@@ -24,6 +24,7 @@ const remembered={
 };
 const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);for(const fn of tabRequestListeners) fn(name,nextIntent);activeLayout?.selectPanel?.(PANEL_ID);};
 const openRunsPanel=()=>openStudioTab(`runs`);
+const startSuperAgentSession=()=>{if(activeUiWorkspace?.startSession) activeUiWorkspace.startSession(undefined,{clearPreviousDraft:false,agentPreset:`super-agent`});else openStudioTab(`runs`);};
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
 const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch { /* ignore */ } }};
 const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch { /* ignore */ } }};
@@ -339,6 +340,7 @@ function Panel({useWorkspaces}={}) {
           h(`span`,{className:`as-pill`},h(`span`,{className:`as-dot`,'data-tone':data.workspaces.length&&connected===data.workspaces.length?`ok`:undefined}),t.sumWorkspaces(connected,data.workspaces.length)),
           pendingApprovalsCount>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-approvals`,onClick:()=>go(`runs`)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumPendingApprovals?t.sumPendingApprovals(pendingApprovalsCount):`${pendingApprovalsCount} pending`):null,
           attention>0?h(`button`,{type:`button`,className:`as-pill`,'data-testid':`summary-attention`,onClick:()=>go(badWorkspaces>0?`workspaces`:`hosts`,badWorkspaces>0?{clearFilters:true}:null)},h(`span`,{className:`as-dot`,'data-tone':`bad`}),t.sumAttention(attention)):null,
+          h(`button`,{type:`button`,className:`as-pill`,'data-testid':`open-super-agent`,onClick:startSuperAgentSession},t.superAgentBtn??`Super Agent`),
           h(`button`,{type:`button`,className:`as-pill`,'data-testid':`open-command-palette`,title:`Cmd+K / Ctrl+K`,onClick:()=>mods.triggerCommandPalette?.(data)},t.paletteBtn??`⌘K`)):null),
       problem?h(`div`,{className:`as-banner`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
@@ -381,7 +383,7 @@ function apply(ctx) {
         }
         if(typeof mod.installGlobalWidgets===`function`) {
           const paletteHandlers={
-            openTab:name=>openStudioTab(name),openRunsBoard:()=>openStudioTab(`runs`,{view:`board`}),
+            startSuperAgent:startSuperAgentSession,openTab:name=>openStudioTab(name),openRunsBoard:()=>openStudioTab(`runs`,{view:`board`}),
             openRun:r=>{if(r?.session_id&&activeUiWorkspace?.openSession) activeUiWorkspace.openSession(r.session_id);else openStudioTab(`runs`);},
             openWorkspace:ws=>{if(ws?.dsh_workspace_id&&activeUiWorkspace?.openWorkspace) activeUiWorkspace.openWorkspace(ws.dsh_workspace_id);else openStudioTab(`workspaces`);},
             openHost:()=>openStudioTab(`hosts`),

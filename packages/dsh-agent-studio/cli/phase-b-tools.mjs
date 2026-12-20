@@ -152,4 +152,10 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     },
     method: 'workspace.worktree.batch_remove',
   },
+  {
+    name: 'studio_super_agent_status',
+    description: 'Inspect DSH Super Agent preset registration, active fleet concurrency, accumulated USD spend vs soft/hard caps, and #162 approval guardrails.',
+    parameters: { properties: {} },
+    method: 'super_agent.status',
+  },
 ]);

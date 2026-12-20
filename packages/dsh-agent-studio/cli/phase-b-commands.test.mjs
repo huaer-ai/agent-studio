@@ -69,6 +69,7 @@ test('M4-M7 CLI commands translate cleanly to owner RPC payloads and appear in U
     ['agent usage --host h1 --limit 50', ['agent.usage', { host_id: 'h1', limit: 50 }]],
     ['worktree prune --host h1 --dry-run', ['workspace.worktree.batch_remove', { host_id: 'h1', dry_run: true }]],
     ['worktree prune --yes', ['workspace.worktree.batch_remove', {}]],
+    ['super-agent status', ['super_agent.status', {}]],
   ];
 
   for (const [line, expected] of cases) {
