@@ -259,14 +259,15 @@ func (r *ManagedProcess) ingestStructured(obj map[string]any) {
 		}
 		return
 
-	case "result":
-		if isErr, _ := obj["is_error"].(bool); isErr {
+	case "result", "turn.completed", "step_finish":
+		r.emitUsageIfPresent(obj)
+		if isErr, _ := obj["is_error"].(bool); typ == "result" && isErr {
 			msg, _ := obj["result"].(string)
 			r.appendOutputEvent("error", map[string]any{"message": msg, "raw": obj})
 		}
 		return
 
-	case "thread.started", "turn.started", "turn.completed":
+	case "thread.started", "turn.started":
 		return
 
 	case "turn.failed", "error":

@@ -15,7 +15,11 @@ export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',
   'forbidden',
   'forbidden-in-workspace-session',
+  'forbidden-parent-session',
   'approval-not-allowed',
+  'approval-pending',
+  'super-agent-approval-forbidden',
+  'super-agent-governance-forbidden',
 ]));
 
 export function isReadOnlyRpc(method, input) {

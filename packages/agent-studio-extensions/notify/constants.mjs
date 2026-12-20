@@ -1,4 +1,5 @@
 // Phase C · M7 Mobile Approval (WebPush PWA & IM Interactive Cards) constants, enums & input normalizers (I17, F14).
+import net from 'node:net';
 import { StudioError, requireThat, text } from '../../dsh-agent-studio/ext-sdk.mjs';
 import { credentialRef } from '../../dsh-agent-studio/ext-sdk.mjs';
 
@@ -101,6 +102,19 @@ export function normalizeChannelInput(input, existing = null) {
     let u;
     try { u = new URL(String(config.webhook_url)); } catch { throw new StudioError('invalid-input', 'config.webhook_url'); }
     requireThat(u.protocol === 'https:', 'notify-endpoint-forbidden', 'IM webhook_url must use https://');
+    requireThat(!u.username && !u.password, 'notify-endpoint-forbidden', 'IM webhook_url must not contain embedded credentials');
+    requireThat(!u.port || u.port === '443', 'notify-endpoint-forbidden', 'IM webhook_url must use standard port 443');
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    requireThat(Boolean(host) && host !== 'localhost' && !host.endsWith('.local') && !host.endsWith('.internal'), 'notify-endpoint-forbidden', 'private/local IM webhook_url forbidden');
+    if (net.isIP(host)) {
+      const m = /^(\d+)\.(\d+)\./.exec(host);
+      const priv4 = m && ([0, 10, 127].includes(+m[1]) || (+m[1] === 169 && +m[2] === 254) || (+m[1] === 172 && +m[2] >= 16 && +m[2] <= 31) || (+m[1] === 192 && +m[2] === 168) || (+m[1] === 100 && +m[2] >= 64 && +m[2] <= 127) || +m[1] >= 224);
+      const priv6 = net.isIPv6(host) && (/^(::|::1|fc|fd|fe80:|ff)/i.test(host) || host.toLowerCase().startsWith('::ffff:'));
+      requireThat(!priv4 && !priv6, 'notify-endpoint-forbidden', `forbidden private/loopback IP in IM webhook_url: ${host}`);
+    }
+  }
+  if (kind === NotificationChannelKind.dingtalk && config.commands_enabled === true) {
+    throw new StudioError('invalid-input', 'DingTalk webhooks do not sign request bodies; commands_enabled is forbidden on DingTalk');
   }
   const secretRef = input.secret_ref !== undefined ? (input.secret_ref ? credentialRef(input.secret_ref) : null) : (existing?.secret_ref ?? null);
   const signingRef = input.signing_secret_ref !== undefined ? (input.signing_secret_ref ? credentialRef(input.signing_secret_ref) : null) : (existing?.signing_secret_ref ?? null);

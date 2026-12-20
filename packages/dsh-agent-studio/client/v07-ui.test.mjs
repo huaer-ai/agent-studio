@@ -128,9 +128,26 @@ test('RunHistoryPanel renders nested parent->child tree and replays persisted ev
 
   await byId(nodes, 'history-read-r-parent').props.onClick();
   assert.ok(calls.some(([m, p]) => m === 'agent.mark_read' && p.run_id === 'r-parent' && p.read === true));
+
+  // Replay error must reset replayingId so button returns to Replay (not stuck on Hide logs).
+  const errCall = async (method) => {
+    if (method === 'agent.history') return { count: 1, roots: [{ run_id: 'r-fail', backend: 'codex', state: 'failed', last_seq: 1, read: false, children: [] }] };
+    if (method === 'agent.replay') throw new Error('replay-boom');
+    return {};
+  };
+  const errHarness = makeHarness();
+  const ErrHistory = createRunHistoryPanel(errHarness.deps(errCall));
+  let errNodes = errHarness.render(errHarness.React.createElement(ErrHistory, { t: TEXT.en }));
+  errHarness.byId(errNodes, 'run-history-toggle').props.onClick();
+  await new Promise(r => setImmediate(r));
+  errNodes = errHarness.render(errHarness.React.createElement(ErrHistory, { t: TEXT.en }));
+  await errHarness.byId(errNodes, 'history-replay-r-fail').props.onClick();
+  errNodes = errHarness.render(errHarness.React.createElement(ErrHistory, { t: TEXT.en }));
+  assert.equal(errHarness.byId(errNodes, 'history-replay-r-fail').props.label, TEXT.en.runHistoryReplay);
+  assert.ok(errHarness.byId(errNodes, 'run-history-error'));
 });
 
-test('WorktreePruneBar scans dry-run first and executes batch removal on explicit confirm', async () => {
+test('WorktreePruneBar scans dry-run first, surfaces failed removals, and resets when hostId changes', async () => {
   const { React, render, byId, deps } = makeHarness();
   const calls = [];
   let refreshed = 0;
@@ -143,19 +160,32 @@ test('WorktreePruneBar scans dry-run first and executes batch removal on explici
         skipped: [{ workspace_id: 'ws-2', name: 'task-2', reason: 'dirty' }],
       };
     }
-    return { dry_run: false, removed: [{ workspace_id: 'ws-1', name: 'task-1' }], skipped: [] };
+    return {
+      dry_run: false,
+      removed: [{ workspace_id: 'ws-1', name: 'task-1' }],
+      failed: [{ workspace_id: 'ws-3', name: 'task-3', code: 'daemon-offline' }],
+      skipped: [],
+    };
   };
   const WorktreePruneBar = createWorktreePruneBar(deps(call));
-  let nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, onDone: async () => { refreshed += 1; } }));
+  let nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h1', onDone: async () => { refreshed += 1; } }));
   await byId(nodes, 'worktree-prune-scan').props.onClick();
-  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, onDone: async () => { refreshed += 1; } }));
+  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h1', onDone: async () => { refreshed += 1; } }));
   assert.ok(byId(nodes, 'worktree-prune-preview'));
+  // Switching hostId must clear stale preview from previous host
+  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h2', onDone: async () => { refreshed += 1; } }));
+  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h2', onDone: async () => { refreshed += 1; } }));
+  assert.equal(byId(nodes, 'worktree-prune-preview'), undefined);
+
+  await byId(nodes, 'worktree-prune-scan').props.onClick();
+  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h2', onDone: async () => { refreshed += 1; } }));
   await byId(nodes, 'worktree-prune-confirm').props.onClick();
-  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, onDone: async () => { refreshed += 1; } }));
+  nodes = render(React.createElement(WorktreePruneBar, { t: TEXT.en, hostId: 'h2', onDone: async () => { refreshed += 1; } }));
   assert.equal(calls[0][1].dry_run, true);
-  assert.deepEqual(calls[1][1], { workspace_ids: ['ws-1'], dry_run: false });
+  assert.deepEqual(calls[2][1], { workspace_ids: ['ws-1'], dry_run: false });
   assert.equal(refreshed, 1);
-  assert.ok(byId(nodes, 'worktree-prune-result'));
+  assert.equal(byId(nodes, 'worktree-prune-result').props['data-tone'], 'warn');
+  assert.ok(byId(nodes, 'worktree-prune-failed'));
 });
 
 test('NotifyTab exposes M7.2 commands_enabled checkbox on Mode 7B IM channel form', async () => {

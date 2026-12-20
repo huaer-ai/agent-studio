@@ -14,7 +14,7 @@ export const IM_COMMAND_LIMITS = Object.freeze({
 
 const FORBIDDEN_APPROVAL_CMDS = new Set(['approve', 'allow', 'deny', 'reject', 'confirm']);
 const SUPPORTED_CMDS = new Set(['help', 'status', 'runs', 'dispatch', 'ask', 'cancel']);
-const BACKEND_RE = /^(?:claude|codex|gemini|opencode|dsh|harness:[a-z][a-z0-9-]{0,30}[a-z0-9])$/;
+const BACKEND_RE = /^(?:claude|claude-code|codex|agy|opencode|dsh|harness:[a-z][a-z0-9-]{0,30}[a-z0-9])$/;
 
 export const IM_COMMAND_HELP = [
   'Agent Studio IM commands:',
@@ -198,7 +198,13 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       return { ok: true, status: 200, command: 'runs', auditOutcome: 'ok', count: filtered.length, reply: reply(text) };
     }
 
-    const opId = buildImCommandOpId(channel.channel_id, messageId || `${Date.now()}`);
+    if (!messageId || !String(messageId).trim()) {
+      return {
+        ok: false, status: 400, command: parsed.command, auditOutcome: 'missing_message_id',
+        reply: reply(`Mutating command /${parsed.command} rejected: platform message_id is required for replay protection.`),
+      };
+    }
+    const opId = buildImCommandOpId(channel.channel_id, messageId);
 
     if (parsed.command === 'dispatch') {
       if (!parsed.workspace || !parsed.prompt) {
@@ -240,6 +246,14 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
         return {
           ok: false, status: 200, command: 'ask', auditOutcome: 'invalid_usage',
           reply: reply('Usage: /ask <run_id> <message>'),
+        };
+      }
+      const { runs } = await commandHost.listRuns(principal);
+      const targetRun = (runs ?? []).find(r => r.run_id === parsed.runId);
+      if (targetRun?.pending_approval_id) {
+        return {
+          ok: false, status: 403, command: 'ask', auditOutcome: 'approval_pending',
+          reply: reply(`Run ${parsed.runId} has pending approval ${targetRun.pending_approval_id}; cannot send /ask input until approval is resolved (#162).`),
         };
       }
       const res = await commandHost.askRun(principal, { op_id: opId, run_id: parsed.runId, text: parsed.message });

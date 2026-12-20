@@ -37,10 +37,10 @@ function apFormFromRule(rule) {
     webhook_secret_ref: rule.webhook_secret_ref ?? '',
     target_env_id: rule.target_env_id ?? '',
     template_kind: rule.template_kind ?? 'single_sandbox',
-    coder_backend: tpl.coder?.backend ?? 'claude-code',
-    coder_prompt: tpl.coder?.prompt ?? '',
-    verifier_backend: tpl.verifier?.backend ?? 'codex',
-    verifier_prompt: tpl.verifier?.prompt ?? '',
+    coder_backend: tpl.coder_backend ?? tpl.coder?.backend ?? 'claude-code',
+    coder_prompt: tpl.prompt ?? tpl.coder?.prompt ?? '',
+    verifier_backend: tpl.verifier_backend ?? tpl.verifier?.backend ?? 'codex',
+    verifier_prompt: tpl.verifier_prompt ?? tpl.verifier?.prompt ?? '',
     approval_timeout_sec: String(rule.approval_timeout_sec ?? 300),
     approval_on_timeout: rule.approval_on_timeout === 'interrupt' ? 'interrupt' : 'deny',
     daily_run_cap: String(rule.daily_run_cap ?? 10),
@@ -51,10 +51,12 @@ function apFormFromRule(rule) {
 function apBuildPayload(form) {
   const template = {};
   if (form.template_kind !== 'verifier_only') {
-    template.coder = { backend: form.coder_backend, ...(form.coder_prompt.trim() ? { prompt: form.coder_prompt.trim() } : {}) };
+    template.coder_backend = form.coder_backend;
+    if (form.coder_prompt.trim()) template.prompt = form.coder_prompt.trim();
   }
   if (form.template_kind !== 'single_sandbox') {
-    template.verifier = { backend: form.verifier_backend, ...(form.verifier_prompt.trim() ? { prompt: form.verifier_prompt.trim() } : {}) };
+    template.verifier_backend = form.verifier_backend;
+    if (form.verifier_prompt.trim()) template.verifier_prompt = form.verifier_prompt.trim();
   }
   const payload = {
     name: form.name.trim(),
@@ -128,7 +130,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
             h('select', { className: 'as-input', value: form.webhook_provider, 'data-testid': 'autopilot-webhook-provider', onChange: e => set('webhook_provider', e.target.value) },
               h('option', { value: 'github' }, 'GitHub (X-Hub-Signature-256)'),
               h('option', { value: 'gitlab' }, 'GitLab (X-Gitlab-Token)'),
-              h('option', { value: 'generic' }, 'Generic HMAC-SHA256'))),
+              h('option', { value: 'generic_signed' }, 'Generic HMAC-SHA256'))),
           h(Field, { label: t.autopilotWebhookSecret },
             h(TextInput, { value: form.webhook_secret_ref, onChange: v => set('webhook_secret_ref', v), placeholder: 'AGENT_STUDIO_WEBHOOK_SECRET', mono: true, testId: 'autopilot-webhook-secret' }))) : null,
         h(Field, { label: t.autopilotTargetWorkspace },

@@ -170,7 +170,7 @@ export class PrReactionService {
     const policy = JSON.parse(row.auto_policy_json);
     if (row.state === PrBindingState.closed) return { unchanged: true, binding: formatBindingView(row) };
     if (row.state === PrBindingState.paused && !force) return { unchanged: true, binding: formatBindingView(row) };
-    if (row.state === PrBindingState.reacting && row.active_run_id && this.#isRunActive(row.active_run_id)) {
+    if (row.state === PrBindingState.reacting && row.active_run_id && this.#isRunActive(row.active_run_id, principal)) {
       return { unchanged: true, binding: formatBindingView(row) };
     }
 
@@ -256,7 +256,7 @@ export class PrReactionService {
         || (nowMs - firstSeen < policy.coalesce_sec * 1000)
         || ((this.lastDispatchAt.get(bindingId) ?? 0) + policy.min_interval_sec * 1000 > nowMs);
       if (!force && waiting) return { unchanged: false, coalescing: true, binding: this.get(principal, bindingId) };
-      if (this.#hasRunningEnvRun(row.environment_id)) return { unchanged: false, deferred: 'env-busy', binding: this.get(principal, bindingId) };
+      if (this.#hasRunningEnvRun(row.environment_id, principal)) return { unchanged: false, deferred: 'env-busy', binding: this.get(principal, bindingId) };
       if (row.state === PrBindingState.readyToMerge) this.#setBindingState(bindingId, PrBindingState.watching, { errorCode: null });
 
       if (!consumeAutoRoundBudget(this.store.db, bindingId, policy.max_auto_rounds)) {
@@ -322,7 +322,7 @@ export class PrReactionService {
     if (cmd === 'trigger_fix') {
       const ws = this.#loadLiveWorkspace(principal, row.environment_id);
       requireThat(Boolean(ws && ws.connection?.state === ChannelState.connected), 'environment-unavailable', 'workspace must be connected to trigger PR fix');
-      requireThat(!this.#hasRunningEnvRun(row.environment_id), 'run-already-active', 'an AgentRun is already running in this environment');
+      requireThat(!this.#hasRunningEnvRun(row.environment_id, principal), 'run-already-active', 'an AgentRun is already running in this environment');
       const held = this.store.db.prepare(
         `SELECT * FROM pr_reaction_events WHERE binding_id=? AND disposition IN ('held_for_human','queued') ORDER BY created_at ASC LIMIT 20`,
       ).all(bindingId);
@@ -343,7 +343,11 @@ export class PrReactionService {
       round: Math.max(1, row.auto_rounds_used), maxRounds: policy.max_auto_rounds,
       checks, comments,
     });
-    const dispatchFn = this.dispatchRun ?? (args => this.coordinator.dispatch(args));
+    const dispatchFn = this.dispatchRun ?? (({ principal: p, ...req }) => (
+      typeof this.coordinator?.dispatchAgentRun === 'function'
+        ? this.coordinator.dispatchAgentRun(p, req)
+        : this.coordinator.dispatch({ principal: p, ...req })
+    ));
     let result;
     try {
       result = await dispatchFn({
@@ -384,7 +388,9 @@ export class PrReactionService {
     try { row = this.#row(principal, bindingId); } catch (err) { console.warn('pr completion row gone:', err?.message ?? err); return; }
     if (row.state !== PrBindingState.reacting || row.active_run_id !== runId) return;
     const policy = JSON.parse(row.auto_policy_json);
-    if (exitEvent?.state !== RunState.completed && exitEvent?.exit_code !== 0) {
+    const exitState = exitEvent?.data?.state ?? exitEvent?.state;
+    const exitCode = exitEvent?.data?.exit_code ?? exitEvent?.exit_code;
+    if (exitState !== RunState.completed && exitCode !== 0) {
       this.#setBindingState(bindingId, PrBindingState.awaitingHuman, { errorCode: 'pr-fix-run-failed', activeRunId: null });
       return;
     }
@@ -407,14 +413,16 @@ export class PrReactionService {
     }
   }
 
-  #loadLiveWorkspace(principal, envId) {
-    try { return this.workspaces.get(principal, envId); } catch (err) { void err; return null; }
+  #loadLiveWorkspace(principal, envId) { try { return this.workspaces.get(principal, envId); } catch { return null; } }
+  #isRunActive(runId, principal) {
+    try { return (typeof this.coordinator?.get === 'function' ? this.coordinator.get(principal, runId) : this.coordinator?.getRun?.(runId))?.state === RunState.running; }
+    catch { return false; }
   }
-  #isRunActive(runId) {
-    try { return this.coordinator?.getRun?.(runId)?.state === RunState.running; } catch (err) { void err; return false; }
-  }
-  #hasRunningEnvRun(envId) {
-    try { return (this.coordinator?.listRuns?.({ environment_id: envId }) ?? []).some(r => r.state === RunState.running); } catch (err) { void err; return false; }
+  #hasRunningEnvRun(envId, principal) {
+    try {
+      const list = typeof this.coordinator?.list === 'function' ? this.coordinator.list(principal, { environment_id: envId }) : (this.coordinator?.listRuns?.({ environment_id: envId }) ?? []);
+      return list.some(r => r.state === RunState.running);
+    } catch { return false; }
   }
   #recordEvent(bindingId, ev, disposition, summary) {
     const res = this.store.db.prepare(

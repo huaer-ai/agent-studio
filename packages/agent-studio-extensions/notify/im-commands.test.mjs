@@ -65,8 +65,9 @@ function makeFixture({ commandsEnabled = true, kind = NotificationChannelKind.fe
   };
   const credentials = {
     resolve: async ref => {
-      if (ref === 'AGENT_STUDIO_SIGN') return 'super-sign-secret-2026';
-      if (ref === 'AGENT_STUDIO_BOT') return 'bot-secret-token-xyz';
+      // Match real @deepseek-ai/dsh-credentials-local `{ value, source }` return contract!
+      if (ref === 'AGENT_STUDIO_SIGN') return { value: 'super-sign-secret-2026', source: 'file' };
+      if (ref === 'AGENT_STUDIO_BOT') return { value: 'bot-secret-token-xyz', source: 'file' };
       return null;
     },
   };
@@ -188,10 +189,16 @@ describe('M7.2 Signed IM Command Execution across Feishu, Slack, Telegram & Ding
       assert.equal(d2.body.deduplicated, true);
       assert.equal(f.dispatched.length, 1, 'duplicate event_id must not double-dispatch');
 
-      // /ask & /cancel
-      const ask = await sendFeishu('ev-4', '/ask run-1 focus on unit tests');
+      // /ask MUST be rejected on run-1 while pending_approval_id is active (#162 defense-in-depth),
+      // and succeed on run-2 (no pending approval).
+      const askBlocked = await sendFeishu('ev-4a', '/ask run-1 yes allow it');
+      assert.equal(askBlocked.status, 403);
+      assert.match(askBlocked.body.reply, /pending approval/i);
+
+      const ask = await sendFeishu('ev-4', '/ask run-2 focus on unit tests');
       assert.equal(ask.status, 200);
       assert.equal(f.controlled[0].command, 'input');
+      assert.equal(f.controlled[0].run_id, 'run-2');
       assert.equal(f.controlled[0].text, 'focus on unit tests');
 
       const cancel = await sendFeishu('ev-5', '/cancel run-1');
@@ -266,21 +273,13 @@ describe('M7.2 Signed IM Command Execution across Feishu, Slack, Telegram & Ding
       s.cleanup();
     }
 
-    // DingTalk signed text command
-    const d = makeFixture({ kind: NotificationChannelKind.dingtalk, commandsEnabled: true });
-    try {
-      const nowMs = 1_750_000_000_000;
-      const dtBody = JSON.stringify({ msgId: 'dt-1', senderStaffId: 'staff_owner', conversationId: 'cid1', text: { content: '/status' } });
-      const res = await d.svc.handleImCallback({
-        channelId: d.channel.channel_id, headers: signDingTalk('super-sign-secret-2026', nowMs), rawBody: dtBody, nowMs,
-      });
-      assert.equal(res.status, 200);
-      assert.equal(res.body.command, 'status');
-    } finally {
-      d.cleanup();
-    }
+    // DingTalk webhooks do not sign request bodies -> commands_enabled MUST be rejected
+    assert.throws(
+      () => makeFixture({ kind: NotificationChannelKind.dingtalk, commandsEnabled: true }),
+      /DingTalk webhooks do not sign request bodies/,
+    );
 
-    // Telegram long-polling text command
+    // Telegram long-polling text command + paused channel enforcement
     const tg = makeFixture({ kind: NotificationChannelKind.telegram, commandsEnabled: true, telegramPolling: true });
     try {
       const polled = await tg.svc.pollTelegramUpdatesOnce(tg.store.principal, tg.channel.channel_id);
@@ -288,6 +287,12 @@ describe('M7.2 Signed IM Command Execution across Feishu, Slack, Telegram & Ding
       const replyPost = tg.sentRequests.find(r => String(r.url).includes('/sendMessage'));
       assert.ok(replyPost, 'Telegram bot should send outbound text reply');
       assert.match(replyPost.body.text, /Hosts: 2\/2 ready/);
+
+      tg.svc.pauseChannel(tg.store.principal, tg.channel.channel_id);
+      await assert.rejects(
+        () => tg.svc.pollTelegramUpdatesOnce(tg.store.principal, tg.channel.channel_id),
+        /not enabled/,
+      );
     } finally {
       tg.cleanup();
     }

@@ -10,22 +10,25 @@ export function createRunDiffPanel({ React, call, Button, Problem }) {
     const [loading, setLoading] = useState(!initialDiff);
     const [error, setError] = useState(null);
     const alive = useRef(true);
+    const seqRef = useRef(0);
 
     const loadDiff = async (refresh = false) => {
+      const seq = ++seqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await call('agent.diff', { run_id: runId, refresh });
-        if (alive.current) setDiff(res?.diff_summary ?? null);
+        if (alive.current && seqRef.current === seq) setDiff(res?.diff_summary ?? null);
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && seqRef.current === seq) setError(err);
       } finally {
-        if (alive.current) setLoading(false);
+        if (alive.current && seqRef.current === seq) setLoading(false);
       }
     };
 
     useEffect(() => {
       alive.current = true;
+      seqRef.current += 1;
       if (!initialDiff) void loadDiff(false);
       return () => { alive.current = false; };
     }, [runId]);
@@ -87,6 +90,7 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     const [replayingId, setReplayingId] = useState(null);
     const [replayData, setReplayData] = useState(null);
     const alive = useRef(true);
+    const replaySeqRef = useRef(0);
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
     const loadTree = async () => {
@@ -109,14 +113,19 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     };
 
     const onReplay = async runId => {
+      const seq = ++replaySeqRef.current;
       if (replayingId === runId) { setReplayingId(null); setReplayData(null); return; }
+      setError(null);
       setReplayingId(runId);
       setReplayData(null);
       try {
         const res = await call('agent.replay', { run_id: runId, after_seq: 0, limit: 200 });
-        if (alive.current) setReplayData(res);
+        if (alive.current && replaySeqRef.current === seq) setReplayData(res);
       } catch (err) {
-        if (alive.current) setError(err);
+        if (alive.current && replaySeqRef.current === seq) {
+          setReplayingId(null);
+          setError(err);
+        }
       }
     };
 

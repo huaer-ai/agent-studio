@@ -84,9 +84,9 @@ function parseSince(raw) {
   return out;
 }
 
-function inspectRun(principal, runId, { coordinator, runLineage, localSeqs }) {
+function inspectRun(principal, runId, { coordinator, runLineage, localSeqs, includeJournal = false }) {
   const base = coordinator.get(principal, runId);
-  const view = runLineage ? runLineage.decorateRun(base) : base;
+  const view = runLineage ? runLineage.decorateRun(base, { includeJournal }) : base;
   const tracked = runLineage ? runLineage.seqStateOf(runId) : { approval_seq: 0, exit_seq: 0, last_seq: 0 };
   const local = localSeqs.get(runId) ?? { approval_seq: 0, exit_seq: 0, last_seq: 0 };
   const internalRun = coordinator.runs instanceof Map ? coordinator.runs.get(runId) : null;
@@ -112,10 +112,10 @@ function inspectRun(principal, runId, { coordinator, runLineage, localSeqs }) {
     local.exit_seq,
   );
 
-  // If a run is already terminal or waiting on approval with seq=0 (e.g. synthetic failure before seq 1),
-  // floor effective seq at 1 so `since=0` triggers once and returned `observed_seq=1` prevents subsequent spin.
-  const effectiveApprovalSeq = hasPendingApproval ? (rawApprovalSeq > 0 ? rawApprovalSeq : Math.max(lastSeq, 1)) : rawApprovalSeq;
-  const effectiveExitSeq = terminal ? (rawExitSeq > 0 ? rawExitSeq : Math.max(lastSeq, 1)) : rawExitSeq;
+  // If a run transitioned synthetically without a daemon exited/approval seq (e.g. #markRunNotFound or interrupt),
+  // assign lastSeq + 1 so `since=lastSeq` triggers once and returned `observed_seq=lastSeq+1` prevents spin.
+  const effectiveApprovalSeq = hasPendingApproval ? (rawApprovalSeq > 0 ? rawApprovalSeq : lastSeq + 1) : rawApprovalSeq;
+  const effectiveExitSeq = terminal ? (rawExitSeq > 0 ? rawExitSeq : lastSeq + 1) : rawExitSeq;
   const observedSeq = Math.max(lastSeq, effectiveApprovalSeq, effectiveExitSeq);
 
   return { view, terminal, hasPendingApproval, effectiveApprovalSeq, effectiveExitSeq, observedSeq };
@@ -152,12 +152,12 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
   const startedAt = Date.now();
   const localSeqs = new Map();
 
-  const evaluateAll = () => {
+  const evaluateAll = (includeJournal = false) => {
     const triggered = [];
     const runs = [];
     const observed_seq = {};
     for (const runId of runIds) {
-      const info = inspectRun(principal, runId, { coordinator, runLineage, localSeqs });
+      const info = inspectRun(principal, runId, { coordinator, runLineage, localSeqs, includeJournal });
       runs.push(info.view);
       observed_seq[runId] = info.observedSeq;
       const hasSince = Object.hasOwn(since, runId);
@@ -192,17 +192,21 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
     return { triggered, runs, observed_seq };
   };
 
-  const buildResult = (status, snap, timedOut) => ({
-    status,
-    timed_out: timedOut,
-    elapsed_ms: Math.max(0, Date.now() - startedAt),
-    events,
-    triggered: snap.triggered,
-    observed_seq: snap.observed_seq,
-    runs: snap.runs,
-    timeout_limit_ms: limits.maxTimeoutMs,
-    timeout_limit_source: limits.source,
-  });
+  const buildResult = (status, snap, timedOut) => {
+    // Enrich with full journal/usage once at settlement (avoids O(E^2 * R) SQLite scans on delta chunks).
+    const enriched = runLineage ? evaluateAll(true) : snap;
+    return {
+      status,
+      timed_out: timedOut,
+      elapsed_ms: Math.max(0, Date.now() - startedAt),
+      events,
+      triggered: enriched.triggered.length > 0 ? enriched.triggered : snap.triggered,
+      observed_seq: enriched.observed_seq,
+      runs: enriched.runs,
+      timeout_limit_ms: limits.maxTimeoutMs,
+      timeout_limit_source: limits.source,
+    };
+  };
 
   // Immediate level check before subscribing (zero dispatch-to-wait race, zero spin when `since` already covers current state).
   const initial = evaluateAll();
@@ -244,17 +248,17 @@ export async function waitForAgentRuns(principal, input, { coordinator, runLinea
       const seq = typeof ev?.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
       if (seq > cur.last_seq) cur.last_seq = seq;
       if (ev?.kind === 'approval_request') {
-        const nextSeq = seq > 0 ? seq : Math.max(cur.last_seq, 1);
+        const nextSeq = seq > 0 ? seq : cur.last_seq + 1;
         if (nextSeq > cur.approval_seq) cur.approval_seq = nextSeq;
       } else if (ev?.kind === 'exited') {
-        const nextSeq = seq > 0 ? seq : Math.max(cur.last_seq, 1);
+        const nextSeq = seq > 0 ? seq : cur.last_seq + 1;
         if (nextSeq > cur.exit_seq) cur.exit_seq = nextSeq;
       }
       localSeqs.set(runId, cur);
-      runLineage?.recordEvent?.(runId, ev);
+      if (!eventSet.has(ev?.kind)) return;
 
       try {
-        const snap = evaluateAll();
+        const snap = evaluateAll(false);
         if (snap.triggered.length > 0) finishResolve(buildResult('triggered', snap, false));
       } catch (err) {
         finishReject(err);
@@ -303,8 +307,15 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
-      const dispatchReq = harness ? { ...input, harness } : input;
       const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
+      // Register run_history & coordinator listener BEFORE daemon.startAgent emits seq 1..N (prevents startup event loss).
+      const onRunRegistered = runLineage
+        ? runId => runLineage.recordDispatched(principal, {
+          run_id: runId, environment_id: input.environment_id, session_id: input.session_id,
+          backend: input.backend, model: input.model ?? '', state: RunState.running, last_seq: 0,
+        }, meta)
+        : undefined;
+      const dispatchReq = { ...input, ...(harness ? { harness } : {}), ...(onRunRegistered ? { onRunRegistered } : {}) };
       const run = runLineage
         ? await runLineage.withDispatchMeta(meta, () => coordinator.dispatchAgentRun(principal, dispatchReq))
         : await coordinator.dispatchAgentRun(principal, dispatchReq);
@@ -319,6 +330,9 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       const res = await coordinator.controlAgentRun(principal, input);
       if (input.command === 'attach' && res?.run?.session_id) {
         reconcileSessionDefault(sessionDefaults, coordinator, principal, res.run.session_id);
+      }
+      if (input.command === 'interrupt' && res?.run?.run_id) {
+        runLineage?.recordDispatched?.(principal, res.run);
       }
       return res?.run && runLineage ? { ...res, run: runLineage.decorateRun(res.run) } : res;
     }

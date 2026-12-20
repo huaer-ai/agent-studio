@@ -2,6 +2,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { redactForgeSecrets, stripUnsafeText } from '../forge/forge-sanitize.mjs';
 import { ApprovalCallbackMode, NOTIFY_LIMITS, NotificationChannelKind } from './constants.mjs';
+import { validatePushEndpoint } from './webpush-crypto.mjs';
 
 const HIGH_RISK_CMD_PATTERNS = [
   /\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\b/,
@@ -213,7 +214,7 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     const tsRaw = headerOf(headers, 'x-lark-request-timestamp');
     const nonceHdr = headerOf(headers, 'x-lark-request-nonce');
     const sig = headerOf(headers, 'x-lark-signature');
-    if (!/^\d{9,11}$/.test(tsRaw) || !sig) return { ok: false, status: 401, reason: 'missing-feishu-signature' };
+    if (!/^\d{9,11}$/.test(tsRaw) || !nonceHdr || !sig) return { ok: false, status: 401, reason: 'missing-feishu-signature' };
     if (Math.abs(nowSec - Number(tsRaw)) > NOTIFY_LIMITS.callbackSkewSec) return { ok: false, status: 401, reason: 'timestamp-out-of-window' };
     const expected = createHash('sha256').update(`${tsRaw}${nonceHdr}${signingSecret}${bodyStr}`).digest('hex');
     if (!safeEqualStr(sig, expected)) return { ok: false, status: 401, reason: 'invalid-signature' };
@@ -225,7 +226,7 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
     }
     const actionNonce = String(payload?.action?.value?.action_nonce ?? '').trim();
     if (actionNonce) {
-      return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce };
+      return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce, replayNonce: nonceHdr };
     }
     const evMsg = payload?.event?.message;
     if (evMsg) {
@@ -241,9 +242,9 @@ export function verifyImCallbackRequest({ kind, signingSecret, headers, rawBody,
       const actorUserId = String(sender?.sender_id?.open_id ?? sender?.sender_id?.user_id ?? payload?.operator?.open_id ?? '').trim();
       const messageId = String(payload?.header?.event_id ?? evMsg.message_id ?? '').trim();
       const chatId = String(evMsg.chat_id ?? '').trim();
-      return { ok: true, actorUserId, actionNonce: '', messageText, messageId, chatId, isBotMessage };
+      return { ok: true, actorUserId, actionNonce: '', messageText, messageId, chatId, isBotMessage, replayNonce: nonceHdr };
     }
-    return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce: '' };
+    return { ok: true, actorUserId: String(payload?.operator?.open_id ?? payload?.open_id ?? '').trim(), actionNonce: '', replayNonce: nonceHdr };
   }
 
   if (kind === NotificationChannelKind.telegram) {
@@ -309,13 +310,14 @@ export async function sendImCard({ channel, secret, cardPayload, fetchImpl = glo
   }
   const webhookUrl = String(channel.config?.webhook_url ?? '').trim();
   if (!webhookUrl) return { status: 0, ok: false, error: 'missing-webhook-url' };
+  const safeWebhookUrl = await validatePushEndpoint(webhookUrl, { skipDnsForTest: fetchImpl !== globalThis.fetch });
   const headers = { 'content-type': 'application/json' };
   if (channel.kind === NotificationChannelKind.feishu && secret && channel.config?.use_bearer === true) {
     headers.authorization = `Bearer ${secret}`;
   } else if (channel.kind === NotificationChannelKind.slack && secret && channel.config?.use_bearer === true) {
     headers.authorization = `Bearer ${secret}`;
   }
-  const res = await fetchImpl(webhookUrl, {
+  const res = await fetchImpl(safeWebhookUrl, {
     method: 'POST',
     headers,
     body: JSON.stringify(cardPayload),

@@ -1,11 +1,17 @@
-// Phase 1 · DSH Super Agent (`preset-super-agent`): zero-core-fork fleet commander preset,
-// mechanical central-host write isolation (I3), #162 self-approval refusal, and concurrency/USD guardrails.
+// DSH Super Agent (`preset-super-agent`): zero-core-fork fleet commander preset,
+// mechanical central-host write/eval isolation (I3), #162 self-approval & governance guardrails,
+// concurrency/USD caps, and native `studio-sandbox` SubagentProvider + zero-eval `studio_sandbox_batch`.
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RunState } from '../router/agent-run.mjs';
 import { StudioError } from '../store.mjs';
 import { auditRpcFailure } from './audit-hygiene.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
+import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
+import {
+  STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_PROVIDER_NAME,
+  createSandboxBatchTool, installStudioSandboxSubagentProvider,
+} from './sandbox-subagent-provider.mjs';
 
 export const SUPER_AGENT_PRESET_ID = 'super-agent';
 
@@ -16,11 +22,6 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
   'get_goal',
   'create_goal',
   'update_goal',
-  'schedule_create',
-  'schedule_list',
-  'schedule_view',
-  'schedule_edit',
-  'web_fetch',
   'web_search',
   'skill',
   'subagent',
@@ -29,23 +30,30 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
   'wait_agent',
   'send_message',
   'list_agents',
-  'workflow',
+  'studio_sandbox_subagent',
+  STUDIO_SANDBOX_BATCH_TOOL,
   'team_task_create',
   'team_task_list',
   'team_task_get',
   'team_task_update',
 ]);
 
-// Explicitly forbidden central-host mutation tools (defense-in-depth alongside omitted plugin rows).
-const FORBIDDEN_CENTRAL_TOOLS = new Set([
+// Explicitly forbidden central-host mutation/eval/SSRF tools + owner-only governance mutators (defense-in-depth).
+const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
   'bash', 'pwsh', 'read', 'write', 'edit', 'str_replace_editor', 'grep', 'glob', 'terminal',
+  'workflow', 'studio_sandbox_workflow', 'web_fetch',
+  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+  'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
 ]);
+
+const FORBIDDEN_GOVERNANCE_METHODS = new Set(['profile.apply', 'host.profile', 'host.bootstrap_token']);
+const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'verifier.run', 'autopilot.trigger']);
 
 const SUPER_AGENT_PERSONA = [
   'You are the Agent Studio Super Agent (Fleet Orchestrator), powered by the {{model}} model.',
-  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools — you never edit files or run shell commands on the central control-plane host.',
+  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, `studio_sandbox_subagent`, and declarative `studio_sandbox_batch` — you never edit files or run code/shell commands on the central control-plane host.',
   'Follow the `studio-super-agent` skill loop: discover hosts/harnesses -> isolate per-task worktrees/sandboxes -> dispatch heterogeneous coding backends (`claude-code`, `codex`, `opencode`, `agy`, `dsh`, or M8 `harness:*`) with `parent_session_id` and `label` -> wait reactively with `studio_agent_wait` (never poll) -> inspect `studio_agent_diff` & `studio_agent_usage` and run `:ro` `studio_verifier_run` -> settle only within user scope.',
-  'Never self-approve child permission prompts (#162) or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
+  'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
 ].join('\n\n');
 
 const SUPER_AGENT_PLAN_SECTION = [
@@ -75,11 +83,11 @@ export function defaultSkillsDir() {
   return join(dirname(fileURLToPath(import.meta.url)), '..', 'skills');
 }
 
-/** Build strict NativeToolRegistry allowlist: all `studio_*` tools + read-only/orchestration native tools only. */
+/** Build strict NativeToolRegistry allowlist: safe `studio_*` tools + read-only/orchestration native tools only. */
 export function buildSuperAgentAllowlist(studioToolNames = []) {
   const allowed = new Set(SUPER_AGENT_NATIVE_TOOLS);
   for (const name of studioToolNames) {
-    if (typeof name === 'string' && name.startsWith('studio_') && !FORBIDDEN_CENTRAL_TOOLS.has(name)) {
+    if (typeof name === 'string' && name.startsWith('studio_') && !FORBIDDEN_SUPER_AGENT_TOOLS.has(name)) {
       allowed.add(name);
     }
   }
@@ -103,7 +111,6 @@ export function buildSuperAgentPresetDefinition({ skillsDir = defaultSkillsDir()
       { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
       { id: 'command-goal', name: '@deepseek-ai/dsh-command-goal' },
       { id: 'tool-goal', name: '@deepseek-ai/dsh-tool-goal' },
-      { id: 'tool-schedule', name: '@deepseek-ai/dsh-tool-schedule' },
       {
         id: 'planning', name: 'cordis:group', group: true, isolate: { planMode: true },
         config: [{ id: 'plan-mode', name: '@deepseek-ai/dsh-plan-mode', config: { section: SUPER_AGENT_PLAN_SECTION } }],
@@ -117,18 +124,17 @@ export function buildSuperAgentPresetDefinition({ skillsDir = defaultSkillsDir()
         ],
       },
       {
-        id: 'delegation', name: 'cordis:group', group: true, isolate: { workflowEngine: true },
+        id: 'delegation', name: 'cordis:group', group: true,
         config: [
           { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control', config: { interrupt: false } },
           { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true } },
           { id: 'tool-subagent-fork', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'fork', toolName: 'subagent_fork' } },
-          { id: 'workflow-ptc', name: '@deepseek-ai/dsh-workflow-ptc', config: { provider: 'spawn' } },
-          { id: 'tool-workflow', name: '@deepseek-ai/dsh-tool-workflow' },
+          { id: 'tool-subagent-sandbox', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: STUDIO_SANDBOX_PROVIDER_NAME, toolName: 'studio_sandbox_subagent', maxDepth: 'provider-managed' } },
         ],
       },
       { id: 'tool-ask-user', name: '@deepseek-ai/dsh-tool-ask-user' },
       { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
-      { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: true, searchTimeoutMs: 60000 } },
+      { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: false, searchTimeoutMs: 60000 } },
     ],
   };
 }
@@ -137,7 +143,10 @@ export function isSuperAgentExec(ctx, exec) {
   const agent = exec?.agent;
   if (!agent) return false;
   if (agent.agentPreset === SUPER_AGENT_PRESET_ID) return true;
-  const presets = ctx?.agentPresets;
+  let presets = null;
+  try {
+    presets = typeof ctx?.get === 'function' ? ctx.get('agentPresets') : ctx?.agentPresets;
+  } catch { presets = null; }
   if (!presets) return false;
   try {
     if (agent.session && presets.presetForSession?.(agent.session) === SUPER_AGENT_PRESET_ID) return true;
@@ -146,16 +155,27 @@ export function isSuperAgentExec(ctx, exec) {
   return false;
 }
 
-function collectFleetMetrics({ coordinator, runLineage, principal }) {
+export function collectFleetMetrics({ coordinator, runLineage, principal }) {
   const liveRuns = coordinator?.list ? coordinator.list(principal) : [];
   const activeRuns = liveRuns.filter(r => r.state === RunState.running).length;
   const pendingApprovals = liveRuns.filter(r => r.state === RunState.running && Boolean(r.pending_approval_id)).length;
   let fleetCostUsd = 0;
   let fleetTokens = 0;
-  if (runLineage?.journal?.hasTables()) {
-    const agg = runLineage.journal.getFleetUsage(principal, { limit: 500 });
-    fleetCostUsd = agg.totals.cost_usd ?? 0;
-    fleetTokens = agg.totals.total_tokens ?? 0;
+  if (runLineage?.journal?.hasTables?.()) {
+    let journalTotals;
+    let knownIds;
+    if (typeof runLineage.journal.getFleetUsageTotals === 'function' && typeof runLineage.journal.listRunIds === 'function') {
+      journalTotals = runLineage.journal.getFleetUsageTotals(principal);
+      knownIds = runLineage.journal.listRunIds(principal);
+    } else {
+      const agg = runLineage.journal.getFleetUsage(principal, { limit: 10000 });
+      journalTotals = agg.totals;
+      knownIds = new Set((agg.runs ?? []).map(r => r.run_id));
+    }
+    const liveOnly = liveRuns.filter(r => !knownIds.has(r.run_id));
+    const liveExtra = liveOnly.length > 0 ? aggregateFleetUsage(runLineage.decorateRuns(liveOnly)) : { cost_usd: 0, total_tokens: 0 };
+    fleetCostUsd = Math.round(((journalTotals.cost_usd ?? 0) + (liveExtra.cost_usd ?? 0)) * 1e6) / 1e6;
+    fleetTokens = (journalTotals.total_tokens ?? 0) + (liveExtra.total_tokens ?? 0);
   } else {
     const decorated = runLineage ? runLineage.decorateRuns(liveRuns) : liveRuns;
     const agg = aggregateFleetUsage(decorated);
@@ -165,12 +185,18 @@ function collectFleetMetrics({ coordinator, runLineage, principal }) {
   return { activeRuns, pendingApprovals, fleetCostUsd, fleetTokens };
 }
 
-export function getSuperAgentStatus({ registered = false, broken = null, coordinator, runLineage, principal, limits = resolveSuperAgentLimits() }) {
+export function getSuperAgentStatus({
+  registered = false, broken = null, subagentProviderRegistered = false, subagentProviderError = null,
+  coordinator, runLineage, principal, limits = resolveSuperAgentLimits(),
+}) {
   const m = collectFleetMetrics({ coordinator, runLineage, principal });
   return {
     preset_id: SUPER_AGENT_PRESET_ID,
     registered,
     ...(broken ? { broken } : {}),
+    subagent_provider: STUDIO_SANDBOX_PROVIDER_NAME,
+    subagent_provider_registered: subagentProviderRegistered,
+    ...(subagentProviderError ? { subagent_provider_error: subagentProviderError } : {}),
     active_runs: m.activeRuns,
     pending_approvals: m.pendingApprovals,
     max_concurrent_runs: limits.maxConcurrentRuns,
@@ -187,58 +213,89 @@ export function getSuperAgentStatus({ registered = false, broken = null, coordin
 
 /**
  * Runtime guardrail for Super Agent tool calls:
- * 1) #162: mechanically forbids self-allowing child approval prompts.
- * 2) Enforces fleet maxConcurrentRuns and hardCostUsd before `studio_agent_dispatch`.
+ * 1) #162: mechanically forbids self-allowing child approvals, stdin input while approval is pending,
+ *    releasing held untrusted Autopilot/PR runs, and owner-only profile/host governance mutations.
+ * 2) Enforces shared synchronous fleet maxConcurrentRuns and hardCostUsd before spawning runs.
  */
-export function createSuperAgentGuard({ ctx, coordinator, runLineage, store, principal, limits = resolveSuperAgentLimits() }) {
+export function createSuperAgentGuard({
+  ctx, coordinator, runLineage, store, principal, limits = resolveSuperAgentLimits(), slotTracker = createSuperAgentSlotTracker(),
+}) {
+  const effectivePrincipal = principal ?? store?.principal;
   const fail = (meta, code, message) => {
-    if (store) auditRpcFailure(store, { method: meta?.method ?? meta?.name ?? 'super_agent.guard', principal: principal ?? store.principal, code });
+    if (store) auditRpcFailure(store, { method: meta?.method ?? meta?.name ?? 'super_agent.guard', principal: effectivePrincipal, code });
     throw new StudioError(code, message);
   };
   return (exec, meta) => {
-    if (!isSuperAgentExec(ctx, exec)) return;
+    if (!isSuperAgentExec(ctx, exec)) return undefined;
     const method = meta?.method;
     const args = meta?.args && typeof meta.args === 'object' ? meta.args : {};
-    if (method === 'agent.control' && args.command === 'approve' && args.decision === 'allow') {
-      fail(
-        meta,
-        'super-agent-approval-forbidden',
-        'Super Agent cannot self-approve child permission prompts (#162); escalate to the human via Desktop, Mobile PWA, or signed IM card.',
-      );
+
+    if (FORBIDDEN_GOVERNANCE_METHODS.has(method)) {
+      fail(meta, 'super-agent-governance-forbidden',
+        `Super Agent cannot invoke owner-only governance mutation "${method}"; ask the operator to update host profiles or bootstrap tokens.`);
     }
-    if (method === 'agent.dispatch') {
-      const m = collectFleetMetrics({ coordinator, runLineage, principal: principal ?? store?.principal });
-      if (m.activeRuns >= limits.maxConcurrentRuns) {
-        fail(
-          meta,
-          'super-agent-concurrency-limit',
-          `Super Agent concurrency cap reached (${m.activeRuns}/${limits.maxConcurrentRuns} active runs); wait with studio_agent_wait or interrupt finished work before dispatching more.`,
-        );
+    if (method === 'agent.control' && args.command === 'approve' && args.decision === 'allow') {
+      fail(meta, 'super-agent-approval-forbidden',
+        'Super Agent cannot self-approve child permission prompts (#162); escalate to the human via Desktop, Mobile PWA, or signed IM card.');
+    }
+    if (method === 'agent.control' && args.command === 'input' && typeof args.run_id === 'string') {
+      let target = null;
+      try { target = coordinator?.get?.(effectivePrincipal, args.run_id) ?? null; } catch { target = null; }
+      if (target?.pending_approval_id) {
+        fail(meta, 'approval-pending',
+          `Run ${args.run_id} has pending approval ${target.pending_approval_id}; cannot send stdin input until a human resolves the approval (#162).`);
+      }
+    }
+    if (method === 'autopilot.trigger' && typeof args.ap_run_id === 'string' && args.ap_run_id.trim()) {
+      fail(meta, 'super-agent-approval-forbidden',
+        'Super Agent cannot release held awaiting_human Autopilot runs (#162); ask the human operator to approve it.');
+    }
+    if (method === 'pr.control' && (args.command === 'trigger_fix' || args.command === 'reset_budget')) {
+      fail(meta, 'super-agent-approval-forbidden',
+        `Super Agent cannot invoke pr.control "${args.command}" (#162/M4 human gate); escalate to the human operator.`);
+    }
+    if (RUN_SPAWN_METHODS.has(method)) {
+      const m = collectFleetMetrics({ coordinator, runLineage, principal: effectivePrincipal });
+      const occupied = m.activeRuns + slotTracker.unregisteredCount(coordinator);
+      if (occupied >= limits.maxConcurrentRuns) {
+        fail(meta, 'super-agent-concurrency-limit',
+          `Super Agent concurrency cap reached (${occupied}/${limits.maxConcurrentRuns} active runs); wait with studio_agent_wait or interrupt finished work before dispatching more.`);
       }
       if (limits.hardCostUsd > 0 && m.fleetCostUsd >= limits.hardCostUsd) {
-        fail(
-          meta,
-          'super-agent-budget-exceeded',
-          `Super Agent fleet USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator via ask_user_question before dispatching further runs.`,
-        );
+        fail(meta, 'super-agent-budget-exceeded',
+          `Super Agent fleet USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator via ask_user_question before dispatching further runs.`);
       }
+      const opKey = method === 'agent.dispatch' && typeof args.op_id === 'string' && args.op_id
+        ? `${effectivePrincipal}:${args.op_id}` : null;
+      return slotTracker.acquire(opKey);
     }
+    return undefined;
   };
 }
 
-/** Mount Layer 2 `studio_*` tools with Super Agent guardrails AND register the `super-agent` preset on `ctx.agentPresets`. */
+/** Mount Layer 2 `studio_*` tools, `studio-sandbox` SubagentProvider, `studio_sandbox_batch`, AND `super-agent` preset. */
 export function installSuperAgentLayer(ctx, {
-  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, coordinator, runLineage, invoke, limits,
+  installOrchestratorTools, studioToolNames, router, acts, anchorsRoot, store, principal, workspaces, hosts, coordinator, runLineage, invoke, limits,
 }) {
   const resolvedLimits = resolveSuperAgentLimits(limits);
   const state = { registered: false, broken: null };
-  const superGuard = createSuperAgentGuard({ ctx, coordinator, runLineage, store, principal, limits: resolvedLimits });
+  const slotTracker = createSuperAgentSlotTracker();
+  const superGuard = createSuperAgentGuard({ ctx, coordinator, runLineage, store, principal, limits: resolvedLimits, slotTracker });
+
+  const sandboxProvider = installStudioSandboxSubagentProvider(ctx, {
+    store, principal, workspaces, hosts, router, acts, workingDirectory: ctx.workingDirectory, anchorsRoot,
+    coordinator, runLineage, invoke, limits: resolvedLimits, slotTracker,
+    collectMetrics: () => collectFleetMetrics({ coordinator, runLineage, principal }),
+  });
 
   ctx.inject(['tools'], scope => {
     const installed = installOrchestratorTools(scope, {
       router, acts, anchorsRoot, store, principal, assertAllowed: superGuard, invoke,
     });
-    scope.effect(() => () => installed.dispose());
+    const disposeBatch = scope.tools.register(createSandboxBatchTool({
+      ctx: scope, limits: resolvedLimits, router, acts, anchorsRoot, store, principal,
+    }));
+    scope.effect(() => () => { disposeBatch?.(); installed.dispose(); });
   });
 
   ctx.inject(['agentPresets'], scope => {
@@ -246,11 +303,18 @@ export function installSuperAgentLayer(ctx, {
     let disposed = false;
     const def = buildSuperAgentPresetDefinition({ studioToolNames });
     void scope.agentPresets.register(def).then(
-      disposeFn => {
+      async disposeFn => {
         if (disposed) { void disposeFn?.(); return; }
         unregister = disposeFn;
-        state.registered = true;
-        state.broken = null;
+        let broken = null;
+        try {
+          const entry = (await scope.agentPresets.resolve?.(SUPER_AGENT_PRESET_ID))
+            ?? (await scope.agentPresets.list?.())?.presets?.find(p => p.id === SUPER_AGENT_PRESET_ID);
+          if (entry?.broken) broken = String(entry.broken);
+        } catch { /* ignore lookup errors */ }
+        state.broken = broken;
+        state.registered = !broken;
+        if (broken) ctx.logger?.warn?.('agent-studio: super-agent preset marked broken: %s', broken);
       },
       err => {
         state.registered = false;
@@ -268,6 +332,8 @@ export function installSuperAgentLayer(ctx, {
   return {
     getStatus: p => getSuperAgentStatus({
       registered: state.registered, broken: state.broken,
+      subagentProviderRegistered: sandboxProvider.isRegistered(),
+      subagentProviderError: sandboxProvider.getError(),
       coordinator, runLineage, principal: p ?? principal, limits: resolvedLimits,
     }),
   };

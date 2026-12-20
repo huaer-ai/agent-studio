@@ -26,10 +26,6 @@ function sanitizeUntrustedMeta(raw) {
   return trimmed;
 }
 
-/**
- * Default central session ownership verifier for single-owner central dsh:
- * rejects cross-principal claims and forged session IDs that do not exist in live sessions or sessionPersistence.
- */
 export function createCentralSessionOwnerVerifier({ store, ctx, getSessionPersistence } = {}) {
   return async (principal, sessionId) => {
     if (!principal || !sessionId || typeof sessionId !== 'string') return false;
@@ -49,13 +45,16 @@ export function createCentralSessionOwnerVerifier({ store, ctx, getSessionPersis
 }
 
 export class RunLineageStore {
+  #disposed = false;
+  #hookedClientSet = new Set();
+
   constructor({ coordinator, workspaces, store, verifySessionOwner } = {}) {
     this.coordinator = coordinator ?? null;
     this.workspaces = workspaces ?? null;
     this.store = store ?? null;
     this.verifySessionOwner = typeof verifySessionOwner === 'function' ? verifySessionOwner : null;
     this.dispatchStorage = new AsyncLocalStorage();
-    this.entries = new Map(); // run_id -> { principal, environment_id, parent_session_id, parent_run_id, label, approval_seq, exit_seq, last_seq }
+    this.entries = new Map();
     this.order = [];
     this.runUnsubs = new Map();
     this.clientHooks = new WeakSet();
@@ -72,7 +71,6 @@ export class RunLineageStore {
       requireThat(owned === true, 'forbidden-parent-session', `parent_session_id ${parent_session_id} does not exist or is not owned by principal`);
     }
     if (parent_run_id && this.coordinator && typeof this.coordinator.get === 'function') {
-      // Throws run-not-found if non-existent or owned by another principal.
       this.coordinator.get(principal, parent_run_id);
     }
     if (!parent_session_id && !parent_run_id && !label) return null;
@@ -83,7 +81,6 @@ export class RunLineageStore {
     };
   }
 
-  /** Run an async dispatch inside AsyncLocalStorage so DaemonClient.startAgent picks up exact D6-A fields without races. */
   withDispatchMeta(meta, fn) {
     if (!meta) return fn();
     return this.dispatchStorage.run(meta, fn);
@@ -105,17 +102,21 @@ export class RunLineageStore {
         approval_seq: 0,
         exit_seq: 0,
         last_seq: 0,
+        contiguous_seq: 0,
+        seen_seqs: new Set(),
         usage: createUsageAccumulator(),
       };
       this.entries.set(runId, rec);
       this.order.push(runId);
+      // Prefer evicting non-running runs first so long-lived active runs are never unsubscribed.
       while (this.order.length > MAX_TRACKED_RUNS) {
-        const drop = this.order.shift();
-        if (drop && drop !== runId) {
-          this.entries.delete(drop);
-          const unsub = this.runUnsubs.get(drop);
-          if (unsub) { unsub(); this.runUnsubs.delete(drop); }
-        }
+        let dropIdx = this.order.findIndex(id => id !== runId && this.coordinator?.runs?.get?.(id)?.state !== RunState.running);
+        if (dropIdx === -1) dropIdx = this.order.findIndex(id => id !== runId);
+        if (dropIdx === -1) break;
+        const [drop] = this.order.splice(dropIdx, 1);
+        this.entries.delete(drop);
+        const unsub = this.runUnsubs.get(drop);
+        if (unsub) { unsub(); this.runUnsubs.delete(drop); }
       }
     } else {
       if (principal && !rec.principal) rec.principal = principal;
@@ -124,9 +125,19 @@ export class RunLineageStore {
     return rec;
   }
 
-  /** Subscribe once to live coordinator events for runId so approval_seq and exit_seq track exact monotonic seqs. */
+  #markSeqSeen(rec, seq) {
+    if (seq <= 0) return true;
+    if (seq <= rec.contiguous_seq || rec.seen_seqs.has(seq)) return false;
+    rec.seen_seqs.add(seq);
+    while (rec.seen_seqs.has(rec.contiguous_seq + 1)) {
+      rec.contiguous_seq += 1;
+      rec.seen_seqs.delete(rec.contiguous_seq);
+    }
+    return true;
+  }
+
   trackRun(runId, principal, environmentId) {
-    if (!runId) return null;
+    if (this.#disposed || !runId) return null;
     const rec = this.#ensureEntry(runId, principal, environmentId);
     if (this.coordinator && typeof this.coordinator.subscribe === 'function' && !this.runUnsubs.has(runId)) {
       const unsub = this.coordinator.subscribe(runId, ev => {
@@ -138,9 +149,10 @@ export class RunLineageStore {
   }
 
   recordEvent(runId, ev) {
-    if (!runId || !ev) return;
+    if (this.#disposed || !runId || !ev) return;
     const rec = this.#ensureEntry(runId);
     const seq = typeof ev.seq === 'number' && Number.isSafeInteger(ev.seq) && ev.seq > 0 ? ev.seq : 0;
+    const isFresh = this.#markSeqSeen(rec, seq);
     if (seq > rec.last_seq) rec.last_seq = seq;
     if (ev.kind === 'approval_request') {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
@@ -149,9 +161,13 @@ export class RunLineageStore {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.exit_seq) rec.exit_seq = nextSeq;
     }
-    applyEventToUsageAccumulator(rec.usage, ev);
+    if (isFresh) applyEventToUsageAccumulator(rec.usage, ev);
     try { this.journal?.appendEvent(runId, ev); }
     catch (err) { console.warn('run_journal appendEvent failed:', err?.message ?? err); }
+    if (ev.kind === 'exited' && !this.coordinator?.runs?.get?.(runId)?.replayPending) {
+      const unsub = this.runUnsubs.get(runId);
+      if (unsub) { unsub(); this.runUnsubs.delete(runId); }
+    }
   }
 
   #hostIdForEnv(principal, envId) {
@@ -159,7 +175,7 @@ export class RunLineageStore {
     try {
       const ws = this.workspaces?.get?.(principal, envId);
       if (ws?.host_id) return ws.host_id;
-    } catch (err) { void err; }
+    } catch { /* ignore */ }
     if (this.store?.db) {
       try { return this.store.db.prepare('SELECT host_id FROM workspaces WHERE workspace_id=?').get(envId)?.host_id ?? null; }
       catch (err) { console.warn('run_journal host lookup failed:', err?.message ?? err); return null; }
@@ -167,33 +183,42 @@ export class RunLineageStore {
     return null;
   }
 
-  /** Record validated central dispatch lineage for a dispatched run. */
+  /** Record validated central dispatch lineage & upsert run_history before/after daemon startup. */
   recordDispatched(principal, runView, meta) {
+    if (this.#disposed) return;
     const runId = runView?.run_id;
     if (!runId) return;
-    const rec = this.trackRun(runId, principal, runView.environment_id);
+    const rec = this.#ensureEntry(runId, principal, runView.environment_id);
     if (meta) {
       if (meta.parent_session_id) rec.parent_session_id = meta.parent_session_id;
       if (meta.parent_run_id) rec.parent_run_id = meta.parent_run_id;
       if (meta.label) rec.label = meta.label;
     }
     if (typeof runView.last_seq === 'number' && runView.last_seq > rec.last_seq) rec.last_seq = runView.last_seq;
+    // Upsert run_history BEFORE trackRun so early startup events satisfy run_events FK immediately.
     try {
       this.journal?.upsertRun(principal, runView, {
         ...(meta ?? {}),
         host_id: this.#hostIdForEnv(principal, runView.environment_id),
       });
     } catch (err) { console.warn('run_journal upsertRun failed:', err?.message ?? err); }
+    if (runView.state === RunState.running) this.trackRun(runId, principal, runView.environment_id);
   }
 
-  /**
-   * Reconstruct D6-A parent-child lineage from Go Host Daemon attach/list replay after central restart/reconnect.
-   * Authoritative Principal Check (M3 D6-A):
-   * - Authoritative principal MUST come from central Environment.principal_id (never from daemon).
-   * - Daemon-supplied parent_session_id is treated strictly as an untrusted hint and accepted ONLY after
-   *   central verifySessionOwner confirms the session exists and belongs to that authoritative principal.
-   */
+  #wouldCreateCycle(runId, candidateParentId) {
+    let cur = candidateParentId;
+    const seen = new Set([runId]);
+    while (cur) {
+      if (seen.has(cur)) return true;
+      seen.add(cur);
+      cur = this.entries.get(cur)?.parent_run_id ?? null;
+    }
+    return false;
+  }
+
+  /** Reconstruct D6-A parent-child lineage from Go Host Daemon attach/list replay after central restart/reconnect. */
   async ingestDaemonSummary({ env_id, summary, attached, principalOverride } = {}) {
+    if (this.#disposed) return { accepted: false, rejected_parent_session: false };
     const runId = summary?.run_id ?? attached?.run_id;
     if (!runId) return { accepted: false, rejected_parent_session: false };
 
@@ -210,64 +235,54 @@ export class RunLineageStore {
       }
     }
     if (!authoritativePrincipal && resolvedEnvId && this.store?.db) {
-      const row = this.store.db.prepare('SELECT principal_id FROM workspaces WHERE workspace_id=?').get(resolvedEnvId);
-      authoritativePrincipal = row?.principal_id ?? null;
+      authoritativePrincipal = this.store.db.prepare('SELECT principal_id FROM workspaces WHERE workspace_id=?').get(resolvedEnvId)?.principal_id ?? null;
     }
     if (!authoritativePrincipal && resolvedEnvId && this.workspaces && this.store?.principal) {
-      try {
-        const ws = this.workspaces.get(this.store.principal, resolvedEnvId);
-        if (ws) authoritativePrincipal = this.store.principal;
-      } catch { /* ignore */ }
+      try { if (this.workspaces.get(this.store.principal, resolvedEnvId)) authoritativePrincipal = this.store.principal; } catch { /* ignore */ }
     }
     if (!authoritativePrincipal) return { accepted: false, rejected_parent_session: false };
 
-    const rec = this.trackRun(runId, authoritativePrincipal, resolvedEnvId);
-
+    const rec = this.#ensureEntry(runId, authoritativePrincipal, resolvedEnvId);
     const hintSession = sanitizeUntrustedMeta(summary?.parent_session_id ?? attached?.parent_session_id);
     let rejectedParentSession = false;
     if (hintSession) {
       const verified = this.verifySessionOwner ? await this.verifySessionOwner(authoritativePrincipal, hintSession) : false;
-      if (verified === true) {
-        rec.parent_session_id = hintSession;
-      } else {
+      if (this.#disposed) return { accepted: false, rejected_parent_session: false };
+      if (verified === true) rec.parent_session_id = hintSession;
+      else {
         rejectedParentSession = true;
         this.store?.audit?.(authoritativePrincipal, 'agent.lineage_reject', runId, 'forbidden-parent-session', {
-          env_id: env_id ?? null,
-          parent_session_id: hintSession,
+          env_id: env_id ?? null, parent_session_id: hintSession,
         });
       }
     }
 
     const hintParentRun = sanitizeUntrustedMeta(summary?.parent_run_id ?? attached?.parent_run_id);
-    if (hintParentRun && hintParentRun !== runId) {
-      const parentOwned = this.#isRunOwnedBy(authoritativePrincipal, hintParentRun);
-      if (parentOwned) rec.parent_run_id = hintParentRun;
+    if (hintParentRun && hintParentRun !== runId && this.#isRunOwnedBy(authoritativePrincipal, hintParentRun) && !this.#wouldCreateCycle(runId, hintParentRun)) {
+      rec.parent_run_id = hintParentRun;
     }
-
     const hintLabel = sanitizeUntrustedMeta(summary?.label ?? attached?.label);
     if (hintLabel && !rec.label) rec.label = hintLabel;
 
-    for (const seqVal of [summary?.last_seq, attached?.last_seq]) {
-      if (typeof seqVal === 'number' && seqVal > rec.last_seq) rec.last_seq = seqVal;
-    }
-    for (const aSeq of [summary?.approval_seq, attached?.approval_seq]) {
-      if (typeof aSeq === 'number' && aSeq > rec.approval_seq) rec.approval_seq = aSeq;
-    }
-    for (const eSeq of [summary?.exit_seq, attached?.exit_seq]) {
-      if (typeof eSeq === 'number' && eSeq > rec.exit_seq) rec.exit_seq = eSeq;
-    }
+    for (const seqVal of [summary?.last_seq, attached?.last_seq]) if (typeof seqVal === 'number' && seqVal > rec.last_seq) rec.last_seq = seqVal;
+    for (const aSeq of [summary?.approval_seq, attached?.approval_seq]) if (typeof aSeq === 'number' && aSeq > rec.approval_seq) rec.approval_seq = aSeq;
+    for (const eSeq of [summary?.exit_seq, attached?.exit_seq]) if (typeof eSeq === 'number' && eSeq > rec.exit_seq) rec.exit_seq = eSeq;
+
     try {
       const coordView = this.coordinator?.runs instanceof Map ? this.coordinator.runs.get(runId)?.view?.() : null;
+      const freshState = coordView?.state && coordView.state !== RunState.running
+        ? coordView.state
+        : (attached?.state ?? summary?.state ?? coordView?.state ?? RunState.running);
       this.journal?.upsertRun(authoritativePrincipal, {
         run_id: runId,
         environment_id: resolvedEnvId ?? coordView?.environment_id ?? '',
         session_id: coordView?.session_id ?? '',
         backend: summary?.backend ?? coordView?.backend ?? 'dsh',
         model: summary?.model ?? attached?.model ?? coordView?.model ?? '',
-        state: attached?.state ?? summary?.state ?? coordView?.state ?? RunState.running,
-        exit_code: attached?.exit_code ?? summary?.exit_code ?? coordView?.exit_code ?? null,
-        error: attached?.error ?? summary?.error ?? coordView?.error ?? null,
-        last_seq: rec.last_seq,
+        state: freshState,
+        exit_code: coordView?.exit_code ?? attached?.exit_code ?? summary?.exit_code ?? null,
+        error: coordView?.error ?? attached?.error ?? summary?.error ?? null,
+        last_seq: Math.max(rec.last_seq, coordView?.last_seq ?? 0),
       }, {
         parent_session_id: rec.parent_session_id,
         parent_run_id: rec.parent_run_id,
@@ -275,6 +290,8 @@ export class RunLineageStore {
         host_id: this.#hostIdForEnv(authoritativePrincipal, resolvedEnvId),
       });
     } catch (err) { console.warn('run_journal ingest upsert failed:', err?.message ?? err); }
+
+    this.trackRun(runId, authoritativePrincipal, resolvedEnvId);
     if (Array.isArray(attached?.events)) {
       for (const ev of attached.events) this.recordEvent(runId, ev);
     }
@@ -291,64 +308,73 @@ export class RunLineageStore {
     if (this.store?.db) {
       const row = this.store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`agent_run_binding:${runId}`);
       if (row?.value) {
-        try { return JSON.parse(row.value)?.principal_id === principal; }
-        catch { return false; }
+        try { return JSON.parse(row.value)?.principal_id === principal; } catch { return false; }
       }
     }
     return false;
   }
 
-  /** Wire a DaemonDeployer so every connected DaemonClient sends dispatch meta and replays attached D6-A metadata. */
   hookDaemons(daemons) {
     if (!daemons) return () => {};
     const attachClient = client => {
-      if (!client || this.clientHooks.has(client)) return;
+      if (this.#disposed || !client || this.clientHooks.has(client)) return;
       this.clientHooks.add(client);
-      client.getStartMeta = () => this.currentDispatchMeta();
-      client.onAttachedRun = (env_id, summary, attached) => this.ingestDaemonSummary({ env_id, summary, attached });
+      this.#hookedClientSet.add(client);
+      client.getStartMeta = () => (this.#disposed ? null : this.currentDispatchMeta());
+      client.onAttachedRun = (env_id, summary, attached) => (this.#disposed ? undefined : this.ingestDaemonSummary({ env_id, summary, attached }));
+      client.onClose?.(() => { this.#hookedClientSet.delete(client); });
     };
     for (const client of daemons.clients?.values?.() ?? []) attachClient(client);
     const unsub = typeof daemons.onClient === 'function' ? daemons.onClient((_hostId, client) => attachClient(client)) : null;
-    return () => { if (typeof unsub === 'function') unsub(); };
+    return () => {
+      if (typeof unsub === 'function') unsub();
+      for (const client of this.#hookedClientSet) {
+        client.getStartMeta = undefined;
+        client.onAttachedRun = undefined;
+      }
+      this.#hookedClientSet.clear();
+    };
   }
 
   seqStateOf(runId) {
     const rec = this.entries.get(runId);
-    return rec
-      ? { approval_seq: rec.approval_seq, exit_seq: rec.exit_seq, last_seq: rec.last_seq }
-      : { approval_seq: 0, exit_seq: 0, last_seq: 0 };
+    return rec ? { approval_seq: rec.approval_seq, exit_seq: rec.exit_seq, last_seq: rec.last_seq } : { approval_seq: 0, exit_seq: 0, last_seq: 0 };
   }
 
-  decorateRun(view) {
+  decorateRun(view, { includeJournal = true } = {}) {
     if (!view || typeof view !== 'object') return view;
     const rec = this.entries.get(view.run_id);
+    const principal = rec?.principal ?? this.store?.principal;
     let hist = null;
-    if (this.journal?.hasTables() && view.run_id) {
-      const principal = rec?.principal ?? this.store?.principal;
-      if (principal) {
-        try { hist = this.journal.getRun(principal, view.run_id); }
-        catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
-      }
+    if (includeJournal && this.journal?.hasTables() && view.run_id && principal) {
+      try { hist = this.journal.getRun(principal, view.run_id); }
+      catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
     }
-    if (!rec && !hist) return view;
+    const hostId = hist?.host_id ?? (principal && view.environment_id ? this.#hostIdForEnv(principal, view.environment_id) : null);
+    if (!rec && !hist && !hostId) return view;
     const parentSession = rec?.parent_session_id ?? hist?.parent_session_id;
     const parentRun = rec?.parent_run_id ?? hist?.parent_run_id;
     const rootRun = hist?.root_run_id;
     const label = rec?.label ?? hist?.label;
-    const liveUsage = rec?.usage
-      ? finalizeUsageSummary(rec.usage, { started_at: hist?.started_at ?? view.created_at, finished_at: hist?.finished_at, state: view.state })
-      : null;
-    const histUsage = hist?.usage_summary ?? null;
-    const usageSummary = histUsage && (!liveUsage || histUsage.total_tokens >= liveUsage.total_tokens)
-      ? {
-        ...histUsage,
-        tool_calls: Math.max(histUsage.tool_calls ?? 0, liveUsage?.tool_calls ?? 0),
-        duration_ms: Math.max(histUsage.duration_ms ?? 0, liveUsage?.duration_ms ?? 0),
-      }
-      : liveUsage;
+    let usageSummary = null;
+    if (includeJournal) {
+      const liveUsage = rec?.usage
+        ? finalizeUsageSummary(rec.usage, { started_at: hist?.started_at ?? view.created_at, finished_at: hist?.finished_at, state: view.state })
+        : null;
+      const histUsage = hist?.usage_summary ?? null;
+      const pickHist = histUsage && (!liveUsage || histUsage.total_tokens > liveUsage.total_tokens
+        || (histUsage.total_tokens === liveUsage.total_tokens && (histUsage.cost_usd ?? 0) >= (liveUsage.cost_usd ?? 0)));
+      usageSummary = pickHist
+        ? {
+          ...histUsage,
+          tool_calls: Math.max(histUsage.tool_calls ?? 0, liveUsage?.tool_calls ?? 0),
+          duration_ms: Math.max(histUsage.duration_ms ?? 0, liveUsage?.duration_ms ?? 0),
+        }
+        : liveUsage;
+    }
     return {
       ...view,
-      ...(hist?.host_id ? { host_id: hist.host_id } : {}),
+      ...(hostId ? { host_id: hostId } : {}),
       ...(parentSession ? { parent_session_id: parentSession } : {}),
       ...(parentRun ? { parent_run_id: parentRun } : {}),
       ...(rootRun ? { root_run_id: rootRun } : {}),
@@ -361,8 +387,8 @@ export class RunLineageStore {
     };
   }
 
-  decorateRuns(list) {
-    return Array.isArray(list) ? list.map(r => this.decorateRun(r)) : [];
+  decorateRuns(list, opts) {
+    return Array.isArray(list) ? list.map(r => this.decorateRun(r, opts)) : [];
   }
 
   pruneWorkspace(environmentId) {
@@ -378,11 +404,15 @@ export class RunLineageStore {
   }
 
   dispose() {
+    this.#disposed = true;
     this.journal?.dispose?.();
-    for (const unsub of this.runUnsubs.values()) {
-      try { unsub(); } catch { /* ignore */ }
-    }
+    for (const unsub of this.runUnsubs.values()) { try { unsub(); } catch { /* ignore */ } }
     this.runUnsubs.clear();
+    for (const client of this.#hookedClientSet) {
+      client.getStartMeta = undefined;
+      client.onAttachedRun = undefined;
+    }
+    this.#hookedClientSet.clear();
     this.entries.clear();
     this.order.length = 0;
   }

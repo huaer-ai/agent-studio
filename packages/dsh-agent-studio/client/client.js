@@ -15,16 +15,16 @@ const TABS=[`workspaces`,`hosts`,`profiles`,`runs`,`autopilot`,`notify`];
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-let activeUiWorkspace=null,activeLayout=null,activeEventRuntime=null;
+let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
 const uiWorkspaceListeners=new Set(),tabRequestListeners=new Set(),eventStreamListeners=new Set(),eventChangeListeners=new Set(),runtimeReadyListeners=new Set();
 const setUiWorkspace=next=>{activeUiWorkspace=next??null;for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);};
 const remembered={
   get:()=>{try {return globalThis.sessionStorage?.getItem(`agent-studio-tab`);} catch(error) {console.warn(error);return null;}},
   set:value=>{try {globalThis.sessionStorage?.setItem(`agent-studio-tab`,value);} catch(error) {console.warn(error);}},
 };
-const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);for(const fn of tabRequestListeners) fn(name,nextIntent);activeLayout?.selectPanel?.(PANEL_ID);};
+const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);if(tabRequestListeners.size===0) {pendingTabIntent=nextIntent;} else {pendingTabIntent=null;for(const fn of tabRequestListeners) fn(name,nextIntent);} activeLayout?.selectPanel?.(PANEL_ID);};
 const openRunsPanel=()=>openStudioTab(`runs`);
-const startSuperAgentSession=()=>{if(activeUiWorkspace?.startSession) activeUiWorkspace.startSession(undefined,{clearPreviousDraft:false,agentPreset:`super-agent`});else openStudioTab(`runs`);};
+const startSuperAgentSession=()=>{if(activePaletteHandlers?.startSuperAgent) void activePaletteHandlers.startSuperAgent();else openStudioTab(`runs`);};
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
 const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch { /* ignore */ } }};
 const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch { /* ignore */ } }};
@@ -133,7 +133,7 @@ function Panel({useWorkspaces}={}) {
   const [loadError,setLoadError]=useState(null);
   const [busy,setBusy]=useState(null);
   const [tab,setTab]=useState(()=>{const saved=remembered.get();return TABS.includes(saved)?saved:`workspaces`;});
-  const [intent,setIntent]=useState(null);
+  const [intent,setIntent]=useState(()=>{const p=pendingTabIntent;pendingTabIntent=null;return p;});
   const [modAttempt,setModAttempt]=useState(0);
   const [uiWorkspace,setUiWsState]=useState(()=>activeUiWorkspace);
   const [eventsState,setEventsState]=useState(()=>eventStreamSnapshot);
@@ -326,7 +326,7 @@ function Panel({useWorkspaces}={}) {
   const badWorkspaces=data.workspaces.filter(workspace=>workspace.state!==`ready`||[`suspended`,`disconnected`].includes(workspace.connection?.state??`disconnected`)).length;
   const attention=badHosts+badWorkspaces;
   const pendingApprovalsCount=(data.runs??[]).filter(item=>item.state===`running`&&Boolean(item.pending_approval_id)).length;
-  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.rules_enabled};
+  const counts={workspaces:data.workspaces.length,hosts:data.hosts.length,profiles:data.profiles.length,runs:(data.runs??[]).length,autopilot:eventsState.summary?.autopilots?.enabled};
   const problem=error??loadError;
   const common={t,data,run,busy,load,go,intent,consumeIntent};
 
@@ -382,25 +382,25 @@ function apply(ctx) {
           runtime.start();
         }
         if(typeof mod.installGlobalWidgets===`function`) {
-          const paletteHandlers={
-            startSuperAgent:startSuperAgentSession,openTab:name=>openStudioTab(name),openRunsBoard:()=>openStudioTab(`runs`,{view:`board`}),
-            openRun:r=>{if(r?.session_id&&activeUiWorkspace?.openSession) activeUiWorkspace.openSession(r.session_id);else openStudioTab(`runs`);},
-            openWorkspace:ws=>{if(ws?.dsh_workspace_id&&activeUiWorkspace?.openWorkspace) activeUiWorkspace.openWorkspace(ws.dsh_workspace_id);else openStudioTab(`workspaces`);},
-            openHost:()=>openStudioTab(`hosts`),
-          };
+          const paletteHandlers=mod.createStudioPaletteHandlers({
+            call,readTimeoutMs:READ_TIMEOUT_MS,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
+            openStudioTab,sessionReady:mod.sessionReady,
+          });
+          activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,paletteHandlers,
           });
         }
       }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));
       return ()=>{
-        closed=true;
+        closed=true; activePaletteHandlers=null;
         disposeWidgets?.();
         if(runtime) { runtime.stop(); if(activeEventRuntime===runtime) activeEventRuntime=null; }
       };
     },`agent-studio: live events and global widgets`);
   }
   ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
+  ctx.inject?.([`workspaces`],scope=>{activeDshWorkspaces=scope.get(`workspaces`);return ()=>{activeDshWorkspaces=null;};});
   ctx.inject?.([`sidebarRight`],scope=>{
     let closed=false,stop;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{

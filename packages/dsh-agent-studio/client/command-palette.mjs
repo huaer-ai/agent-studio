@@ -33,7 +33,7 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     'kanban board runs tasks 看板 任务', () => handlers.openRunsBoard?.());
   nav('nav-runs-list', tr('运行中与待审批列表', 'Runs · List View'),
     tr('查看全部 AgentRun、日志、Diff 与费用', 'Inspect active runs, diffs, usage & history'),
-    'runs agents approvals diff usage 运行 审批 费用', () => handlers.openTab?.('runs'));
+    'runs agents approvals diff usage 运行 审批 费用', () => handlers.openTab?.('runs', { view: 'list' }));
   nav('nav-workspaces', tr('工作区与 Worktree', 'Workspaces & Worktrees'),
     tr('管理远程目录、隔离沙箱与 Worktree 清理', 'Manage remote folders, sandboxes & worktrees'),
     'workspaces sandbox worktree 工作区 沙箱', () => handlers.openTab?.('workspaces'));
@@ -160,17 +160,22 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const [selectedIdx, setSelectedIdx] = useState(0);
     const [fetchedData, setFetchedData] = useState(null);
     const [loading, setLoading] = useState(false);
+    const [fetchError, setFetchError] = useState(false);
     const inputRef = useRef(null);
     const prevFocusRef = useRef(null);
+    const openRef = useRef(false);
 
     const openPalette = snapshot => {
       prevFocusRef.current = globalThis.document?.activeElement ?? null;
       if (snapshot) setFetchedData(snapshot);
       setQuery('');
       setSelectedIdx(0);
+      setFetchError(false);
+      openRef.current = true;
       setOpen(true);
     };
     const closePalette = () => {
+      openRef.current = false;
       setOpen(false);
       const prev = prevFocusRef.current;
       prevFocusRef.current = null;
@@ -181,19 +186,22 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       const onTrigger = snap => openPalette(snap);
       PALETTE_LISTENERS.add(onTrigger);
       const onKey = ev => {
-        if (!ev || ev.isComposing) return;
+        if (!ev || ev.isComposing || ev.keyCode === 229) return;
         const key = String(ev.key ?? '').toLowerCase();
-        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && key === 'k') {
+        if (ev.key === 'Escape' && openRef.current) {
           ev.preventDefault();
-          setOpen(prev => {
-            if (prev) return false;
-            prevFocusRef.current = globalThis.document?.activeElement ?? null;
-            setQuery('');
-            setSelectedIdx(0);
-            return true;
-          });
-        } else if (ev.key === 'Escape') {
-          setOpen(prev => (prev ? false : prev));
+          ev.stopPropagation();
+          closePalette();
+          return;
+        }
+        if (ev.defaultPrevented || ev.shiftKey || ev.altKey) return;
+        if ((ev.metaKey || ev.ctrlKey) && key === 'k') {
+          const target = ev.target;
+          if (target?.closest?.('.xterm')) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (openRef.current) closePalette();
+          else openPalette(null);
         }
       };
       globalThis.window?.addEventListener?.('keydown', onKey);
@@ -210,15 +218,24 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       let cancelled = false;
       setLoading(true);
+      setFetchError(false);
       const opts = { timeoutMs: readTimeoutMs, ...(ctrl ? { signal: ctrl.signal } : {}) };
+      const wrap = p => p.then(value => ({ ok: true, value }), () => ({ ok: false }));
       Promise.all([
-        call('host.list', {}, opts).catch(() => []),
-        call('workspace.list', { include_failed: true }, opts).catch(() => []),
-        call('agent.list', {}, opts).then(r => r?.runs ?? []).catch(() => []),
-      ]).then(([hosts, workspaces, runs]) => {
-        if (!cancelled) { setFetchedData({ hosts, workspaces, runs }); setLoading(false); }
+        wrap(call('host.list', {}, opts)),
+        wrap(call('workspace.list', { include_failed: true }, opts)),
+        wrap(call('agent.list', {}, opts).then(r => r?.runs ?? [])),
+      ]).then(([hostsRes, wsRes, runsRes]) => {
+        if (cancelled) return;
+        setFetchedData(prev => ({
+          hosts: hostsRes.ok ? hostsRes.value : (prev?.hosts ?? []),
+          workspaces: wsRes.ok ? wsRes.value : (prev?.workspaces ?? []),
+          runs: runsRes.ok ? runsRes.value : (prev?.runs ?? []),
+        }));
+        setFetchError(!hostsRes.ok && !wsRes.ok && !runsRes.ok);
+        setLoading(false);
       });
-      return () => { cancelled = true; ctrl?.abort(); };
+      return () => { cancelled = true; ctrl?.abort(); setLoading(false); };
     }, [open, liveData]);
 
     if (!open) return null;
@@ -233,10 +250,11 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       if (item && typeof item.run === 'function') item.run();
     };
     const onInputKeyDown = ev => {
-      if (ev.key === 'ArrowDown') { ev.preventDefault(); setSelectedIdx(i => (filtered.length ? (i + 1) % filtered.length : 0)); }
-      else if (ev.key === 'ArrowUp') { ev.preventDefault(); setSelectedIdx(i => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0)); }
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); setSelectedIdx(filtered.length ? (clampedIdx + 1) % filtered.length : 0); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); setSelectedIdx(filtered.length ? (clampedIdx - 1 + filtered.length) % filtered.length : 0); }
       else if (ev.key === 'Enter' && filtered[clampedIdx]) { ev.preventDefault(); executeItem(filtered[clampedIdx]); }
-      else if (ev.key === 'Escape') { ev.preventDefault(); closePalette(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closePalette(); }
     };
 
     return h('div', {
@@ -260,6 +278,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
           }),
           h('button', { type: 'button', className: 'as-btn as-btn-small as-btn-ghost', onClick: closePalette, 'aria-label': 'Close' }, 'Esc')),
         loading ? h('div', { className: 'as-muted as-palette-empty' }, zh ? '正在加载主机与任务…' : 'Loading hosts & runs…') : null,
+        fetchError ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { margin: '6px 10px 0' } }, zh ? '部分实时状态拉取失败，仍可执行快捷导航命令。' : 'Failed to refresh live fleet state; navigation commands remain available.') : null,
         filtered.length === 0
           ? h('div', { className: 'as-muted as-palette-empty', 'data-testid': 'studio-command-palette-empty' }, zh ? '未找到匹配命令。' : 'No matching commands.')
           : h('div', { className: 'as-palette-list', role: 'listbox' },

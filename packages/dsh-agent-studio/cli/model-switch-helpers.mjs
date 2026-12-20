@@ -1,6 +1,7 @@
 // Model-validation, route-resolution, and F6 credential-check helpers shared by orchestrator-tools and dispatch.
 import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { HARNESS_BACKEND_RE } from '../profiles/harness-presets.mjs';
 import { makeRunTargetMismatchError } from '../router/agent-run-helpers.mjs';
 
 export const VALID_BACKENDS = new Set(Object.values(AgentBackend));
@@ -13,6 +14,16 @@ export const normalizeBackend = value => value === 'claude' ? AgentBackend.claud
  */
 export function validateBackendModel(profileContent, backend, model) {
   const norm = normalizeBackend(backend);
+  if (typeof norm === 'string' && HARNESS_BACKEND_RE.test(norm)) {
+    if (typeof model === 'string' && model.length > 0) {
+      requireThat(
+        model.trim().length > 0 && model === model.trim() && !model.startsWith('-') && !/[\u0000-\u001f\u007f]/.test(model),
+        'invalid-model',
+        'harness model must be a clean non-empty identifier without leading "-" or control characters',
+      );
+    }
+    return;
+  }
   requireThat(VALID_BACKENDS.has(norm), 'invalid-backend', `unsupported backend: ${String(backend)}`);
   const providers = profileContent?.model_config?.providers;
   if (!providers || Object.keys(providers).length === 0) return;

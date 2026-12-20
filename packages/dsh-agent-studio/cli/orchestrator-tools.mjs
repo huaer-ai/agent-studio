@@ -167,7 +167,6 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   parameters: { type: 'object', additionalProperties: false, ...parameters },
   output: jsonOutput,
   async execute(args, exec) {
-    assertAllowed?.(exec, { name, method, args });
     const raw = args === undefined ? {} : args;
     requireThat(isPlainObject(raw), 'invalid-input', `${name} arguments must be a plain object`);
     const payload = map(raw);
@@ -175,8 +174,13 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
     for (const key of Object.keys(raw)) {
       requireThat(Object.hasOwn(allowedProps, key), 'invalid-input', `${name} does not accept argument "${key}"`);
     }
-    const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
+    const release = assertAllowed?.(exec, { name, method, args: raw });
+    try {
+      const value = await invoke(method, { ...payload, _via: 'orchestrator' }, exec?.signal);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : { value };
+    } finally {
+      if (typeof release === 'function') release();
+    }
   },
 });
 
@@ -398,7 +402,6 @@ export function installOrchestratorTools(ctx, { invoke, router, acts, anchorsRoo
     throw new StudioError(code, 'studio_* orchestrator tools cannot be invoked from inside a managed workspace or sandbox session');
   };
   const guard = (exec, meta) => {
-    assertAllowed?.(exec, meta);
     if (acts?.current?.() !== undefined) denyWorkspaceSession(meta);
     const agent = exec?.agent;
     const liveCwd = agent ? ctx.workingDirectory?.get?.(agent.session) : undefined;
@@ -409,6 +412,7 @@ export function installOrchestratorTools(ctx, { invoke, router, acts, anchorsRoo
         denyWorkspaceSession(meta);
       }
     }
+    return assertAllowed?.(exec, meta);
   };
   const definitions = createOrchestratorTools({ invoke, assertAllowed: guard });
   const disposers = definitions.map(def => ctx.tools.register(def));

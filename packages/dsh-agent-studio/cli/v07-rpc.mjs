@@ -72,6 +72,7 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
   const eligible = [];
   const skipped = [];
   for (const ws of allWs) {
+    if (signal?.aborted) throw new StudioError('cancelled', 'batch worktree remove aborted');
     if (filterHost && ws.host_id !== filterHost) continue;
     if (filterIds && !filterIds.has(ws.workspace_id)) continue;
     if (!ws.worktree) {
@@ -147,6 +148,12 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
   const removed = [];
   const failed = [];
   for (const item of eligible) {
+    if (signal?.aborted) throw new StudioError('cancelled', 'batch worktree remove aborted');
+    const liveNow = coordinator?.list?.(principal, { environment_id: item.workspace_id }) ?? [];
+    if (liveNow.some(r => r.environment_id === item.workspace_id && r.state === RunState.running)) {
+      skipped.push({ workspace_id: item.workspace_id, name: item.name, branch: item.branch, reason: 'active-run' });
+      continue;
+    }
     try {
       await workspaces.remove(principal, item.workspace_id, { force });
       git?.forget?.(item.anchor_path);
@@ -155,7 +162,11 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
       runLineage?.pruneWorkspace?.(item.workspace_id);
       removed.push({ workspace_id: item.workspace_id, name: item.name, branch: item.branch });
     } catch (err) {
-      failed.push({ workspace_id: item.workspace_id, name: item.name, code: err?.code ?? 'remove-failed', message: err?.message ?? String(err) });
+      if (err?.code === 'workspace-in-use') {
+        skipped.push({ workspace_id: item.workspace_id, name: item.name, branch: item.branch, reason: 'active-run' });
+      } else {
+        failed.push({ workspace_id: item.workspace_id, name: item.name, code: err?.code ?? 'remove-failed', message: err?.message ?? String(err) });
+      }
     }
   }
   store?.audit?.(principal, 'workspace.worktree.batch_remove', filterHost ?? 'all', 'done', {

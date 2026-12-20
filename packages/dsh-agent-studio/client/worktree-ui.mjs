@@ -182,6 +182,7 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const alive = useRef(true);
     useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+    useEffect(() => { setPreview(null); setResult(null); setError(null); }, [hostId]);
 
     const runPreview = async () => {
       setBusy(true); setError(null); setResult(null);
@@ -212,13 +213,17 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
 
     const eligible = preview?.eligible ?? [];
     const skipped = preview?.skipped ?? [];
+    const failed = result?.failed ?? [];
+    const removedCount = result?.removed?.length ?? 0;
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'worktree-prune-bar' },
       h('div', { className: 'as-actions' },
         h(Button, { label: t.worktreePruneBtn ?? 'Clean completed worktrees', small: true, variant: 'ghost', disabled: busy, onClick: runPreview, testId: 'worktree-prune-scan' }),
         preview ? h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', disabled: busy, onClick: () => setPreview(null), testId: 'worktree-prune-cancel' }) : null),
       error ? h(Problem, { t, error, testId: 'worktree-prune-error' }) : null,
-      result ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'worktree-prune-result' },
-        t.worktreePruneDone ? t.worktreePruneDone(result.removed?.length ?? 0) : `Removed ${result.removed?.length ?? 0} worktree(s).`) : null,
+      result ? h('div', { className: 'as-note', 'data-tone': failed.length > 0 ? (removedCount === 0 ? 'bad' : 'warn') : 'ok', role: 'status', 'data-testid': 'worktree-prune-result' },
+        h('div', null, t.worktreePruneDone ? t.worktreePruneDone(removedCount) : `Removed ${removedCount} worktree(s).`),
+        failed.length > 0 ? h('div', { className: 'as-muted', 'data-testid': 'worktree-prune-failed' },
+          failed.map(f => `${f.name ?? f.workspace_id}: ${f.code ?? f.error ?? 'failed'}`).join('; ')) : null) : null,
       preview ? h('div', { className: 'as-note', 'data-tone': eligible.length > 0 ? 'warn' : undefined, 'data-testid': 'worktree-prune-preview' },
         h('div', null, eligible.length > 0
           ? (t.worktreePrunePreview ? t.worktreePrunePreview(eligible.length) : `Ready to remove ${eligible.length} clean worktree(s).`)

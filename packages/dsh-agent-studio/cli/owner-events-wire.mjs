@@ -1,21 +1,20 @@
 // Control-plane snapshot aggregator and event-source wiring for K9 `owner_events` SSE hub.
 import { ChannelState, EnvironmentState, HostState, PrBindingState } from '../store.mjs';
 import {
-  PrReactionService,
-  PreviewWsHub,
-  PreviewService,
-  createPreviewProxy,
-  AutopilotService,
-  createWebhookHttpHandler,
-  AutopilotRuleState,
-  AutopilotRunState,
-  NotifyService,
-  createMobileApprovalHttp,
+  PrReactionService, PreviewWsHub, PreviewService, createPreviewProxy,
+  AutopilotService, createWebhookHttpHandler, AutopilotRuleState, AutopilotRunState,
+  NotifyService, createMobileApprovalHttp,
 } from '../../agent-studio-extensions/index.mjs';
+import { dispatchAgentRpc } from './agent-wait.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 
-export function createPrReactions(opts = {}) { return new PrReactionService(opts); }
+export function createPrReactions(opts = {}) {
+  const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
+    coordinator: opts.coordinator, runLineage: opts.runLineage, workspaces: opts.workspaces, profiles: opts.profiles, daemons: opts.daemons,
+  }));
+  return new PrReactionService({ ...opts, dispatchRun });
+}
 
 export function createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger } = {}) {
   const service = new AutopilotService({ store, hosts, workspaces, profiles, daemons, coordinator, credentials, getCentralOrigin, logger });
@@ -35,58 +34,135 @@ export function createAutopilotRuntime({ store, hosts, workspaces, profiles, dae
       return () => { disposeRoute?.(); service.stop(); };
     },
     dispose() {
-      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
       service.stop();
     },
   };
 }
 
-export function createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
+function extractApprovalPaths(detail) {
+  if (!detail || typeof detail !== 'object') return [];
+  const raw = detail.file_paths ?? detail.paths ?? (detail.path ? [detail.path] : (detail.file_path ? [detail.file_path] : []));
+  return Array.isArray(raw) ? raw.filter(p => typeof p === 'string' && p.length > 0).slice(0, 20) : [];
+}
+
+export function createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, credentials, getCentralOrigin, getDesktopClientCount, admit, logger } = {}) {
   const commandHost = {
-    getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator }).summary,
+    getStatus: principal => buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage }).summary,
     listRuns: principal => ({
       runs: typeof coordinator?.list === 'function' ? coordinator.list(principal) : [],
       workspaces: typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [],
     }),
-    dispatchRun: (principal, req) => coordinator.dispatchAgentRun(principal, req),
+    dispatchRun: (principal, req) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
+      coordinator, runLineage, workspaces, profiles, daemons,
+    }),
     askRun: (principal, { op_id, run_id, text }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'input', text }),
     cancelRun: (principal, { op_id, run_id, reason }) => coordinator.controlAgentRun(principal, { op_id, run_id, command: 'interrupt', reason }),
   };
   const service = new NotifyService({ store, coordinator, credentials, getCentralOrigin, getDesktopClientCount, commandHost, logger });
   const http = createMobileApprovalHttp({ notifyService: service, admit });
   const unsubs = [];
+  const pendingApprovalByRun = new Map();
+
+  const dispatchApprovalNotice = ({ runId, envId, approvalId, detail }) => {
+    if (!approvalId) return;
+    if (runId) pendingApprovalByRun.set(runId, approvalId);
+    const ws = envId ? workspaces?.list?.(store.principal, { include_failed: true })?.find(w => w.workspace_id === envId) : null;
+    const host = ws ? hosts?.list?.(store.principal)?.find(h => h.host_id === ws.host_id) : null;
+    void service.notifyApproval(store.principal, {
+      type: 'approval_required',
+      run_id: runId ?? '',
+      environment_id: envId ?? '',
+      approval_id: String(approvalId),
+      workspace_name: ws?.name ?? '',
+      host_name: host?.name ?? '',
+      tool_name: detail?.tool ?? detail?.tool_name ?? '',
+      command: detail?.command ?? '',
+      summary: detail?.summary ?? detail?.command ?? '',
+      preview_truncated: Boolean(detail?.details_truncated || detail?.preview_truncated),
+      file_paths: extractApprovalPaths(detail),
+    }).catch(err => logger?.warn?.('mobile approval notify failed: %s', err?.message ?? err));
+  };
+
   if (typeof coordinator?.subscribeAll === 'function') {
     unsubs.push(coordinator.subscribeAll(change => {
       if (!change) return;
       if (change.kind === 'approval_request' && change.approval_id) {
-        const envId = change.run?.environment_id ?? change.environment_id;
-        const ws = envId ? workspaces?.list?.(store.principal, { include_failed: true })?.find(w => w.workspace_id === envId) : null;
-        const host = ws ? hosts?.list?.(store.principal)?.find(h => h.host_id === ws.host_id) : null;
-        void service.notifyApproval(store.principal, {
-          type: 'approval_required',
-          run_id: change.run?.run_id ?? change.run_id,
-          environment_id: envId,
-          approval_id: change.approval_id,
-          workspace_name: ws?.name ?? '',
-          host_name: host?.name ?? '',
-          tool_name: change.detail?.tool ?? change.detail?.tool_name ?? '',
-          command: change.detail?.command ?? '',
-          summary: change.detail?.summary ?? change.detail?.command ?? '',
-        }).catch(err => logger?.warn?.('mobile approval notify failed: %s', err?.message ?? err));
+        dispatchApprovalNotice({
+          runId: change.run?.run_id ?? change.run_id,
+          envId: change.run?.environment_id ?? change.environment_id,
+          approvalId: change.approval_id,
+          detail: change.detail ?? {},
+        });
       } else if (change.kind === 'approval_resolved' && change.approval_id) {
         service.cancelPendingApproval(change.approval_id);
       }
     }));
+  } else if (daemons) {
+    const hookedClients = new WeakSet();
+    const clientUnsubs = new Map();
+    const hookClient = (hostId, client) => {
+      if (!client || typeof client.onEvent !== 'function' || hookedClients.has(client)) return;
+      hookedClients.add(client);
+      const prev = hostId ? clientUnsubs.get(hostId) : null;
+      if (typeof prev === 'function') { try { prev(); } catch { /* ignore */ } }
+      const unsub = client.onEvent(ev => {
+        if (!ev?.run_id) return;
+        if (ev.kind === 'approval_request') {
+          const approvalId = ev.data?.approval_id ?? ev.data?.id;
+          if (!approvalId) return;
+          let runView = null;
+          try { runView = coordinator?.get?.(store.principal, ev.run_id) ?? null; } catch { runView = null; }
+          if (!runView) return;
+          dispatchApprovalNotice({ runId: ev.run_id, envId: runView.environment_id, approvalId, detail: ev.data ?? {} });
+        } else if (ev.kind === 'exited') {
+          const pendingId = pendingApprovalByRun.get(ev.run_id);
+          if (pendingId) {
+            pendingApprovalByRun.delete(ev.run_id);
+            service.cancelPendingApproval(pendingId);
+          }
+        }
+      });
+      if (typeof unsub === 'function') {
+        if (hostId) {
+          clientUnsubs.set(hostId, unsub);
+          client.onClose?.(() => { if (clientUnsubs.get(hostId) === unsub) clientUnsubs.delete(hostId); });
+        } else {
+          unsubs.push(unsub);
+        }
+      }
+    };
+    for (const [hostId, client] of daemons.clients?.entries?.() ?? []) hookClient(hostId, client);
+    if (typeof daemons.onClient === 'function') unsubs.push(daemons.onClient((hostId, client) => hookClient(hostId, client)));
+    unsubs.push(() => {
+      for (const fn of clientUnsubs.values()) { try { fn(); } catch { /* ignore */ } }
+      clientUnsubs.clear();
+    });
   }
+
   return {
     service, http,
+    onRpc(method, input) {
+      if (method !== 'agent.control' || !input) return;
+      if (input.command === 'approve' && input.approval_id) {
+        if (input.run_id) pendingApprovalByRun.delete(input.run_id);
+        service.cancelPendingApproval(input.approval_id);
+      } else if (input.command === 'interrupt' && input.run_id) {
+        const pendingId = pendingApprovalByRun.get(input.run_id);
+        if (pendingId) {
+          pendingApprovalByRun.delete(input.run_id);
+          service.cancelPendingApproval(pendingId);
+        }
+      }
+    },
     mount(webServer) {
       service.start();
       const disposeHttp = http.mount(webServer);
       return () => { disposeHttp?.(); service.dispose(); };
     },
     dispose() {
-      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
+      pendingApprovalByRun.clear();
       service.dispose();
     },
   };
@@ -121,7 +197,7 @@ export function createPreviewRuntime({ store, hosts, workspaces, daemons, daemon
       return () => { d2?.(); d1?.(); };
     },
     dispose() {
-      for (const fn of unsubs.splice(0)) { try { fn(); } catch (err) { void err; } }
+      for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } }
       service.dispose();
     },
   };
@@ -141,59 +217,50 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
-  ['host.profile', 'host'], ['host.remove', 'host'], ['host.retire_offline', 'host'],
+  ['host.profile', 'host'], ['host.remove', 'host'],
   ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'],
-  ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.delete', 'profile'],
-  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['session.switch_model', 'run'],
+  ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
+  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
   ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
   ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],
   ['autopilot.resume', 'autopilot'], ['autopilot.remove', 'autopilot'], ['autopilot.trigger', 'autopilot'],
   ['autopilot.cancel_run', 'autopilot'], ['verifier.run', 'autopilot'],
+  ['notify.push.subscribe', 'notify'], ['notify.push.unsubscribe', 'notify'],
+  ['notify.channel.create', 'notify'], ['notify.channel.update', 'notify'],
+  ['notify.channel.pause', 'notify'], ['notify.channel.resume', 'notify'], ['notify.channel.remove', 'notify'],
 ]));
 
-/**
- * Build a strictly sanitized control-plane summary snapshot (zero secrets, zero raw env,
- * zero host private paths such as anchor_path or remote_root).
- */
+/** Build a strictly sanitized control-plane summary snapshot (lightweight in-memory lineage; zero SQLite scan storm). */
 export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews, autopilot } = {}) {
   const hostList = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const wsList = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: true }) : [];
   const rawRuns = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
-  const runList = runLineage ? runLineage.decorateRuns(rawRuns) : rawRuns;
+  const runList = runLineage ? runLineage.decorateRuns(rawRuns, { includeJournal: false }) : rawRuns;
 
   const hostNameById = new Map();
-  let hostsReady = 0;
-  let hostsAttention = 0;
+  let hostsReady = 0, hostsAttention = 0;
   for (const h of hostList) {
     hostNameById.set(h.host_id, h.name);
     const daemonOnline = h.transport === 'daemon'
       ? (typeof daemons?.getClient === 'function' ? Boolean(daemons.getClient(h.host_id)) : h.daemon_online !== false)
       : true;
-    const ok = h.state === HostState.ready && !h.error_code && daemonOnline;
-    if (ok) hostsReady += 1;
+    if (h.state === HostState.ready && !h.error_code && daemonOnline) hostsReady += 1;
     else hostsAttention += 1;
   }
 
   const wsById = new Map();
-  let wsConnected = 0;
-  let wsAttention = 0;
+  let wsConnected = 0, wsAttention = 0;
   for (const ws of wsList) {
     wsById.set(ws.workspace_id, ws);
     const connState = ws.connection?.state ?? ChannelState.disconnected;
-    const ok = ws.state === EnvironmentState.ready && !ws.error_code && connState === ChannelState.connected;
-    if (ok) wsConnected += 1;
+    if (ws.state === EnvironmentState.ready && !ws.error_code && connState === ChannelState.connected) wsConnected += 1;
     else wsAttention += 1;
   }
 
-  let needsAttention = 0;
-  let pendingApprovalsCount = 0;
-  let runningCount = 0;
-  let completedCount = 0;
-  let failedOrInterrupted = 0;
+  let needsAttention = 0, pendingApprovalsCount = 0, runningCount = 0, completedCount = 0, failedOrInterrupted = 0;
   const pendingApprovals = [];
-
   for (const run of runList) {
     const active = run.state === 'running';
     const hasApproval = active && Boolean(run.pending_approval_id);
@@ -201,22 +268,14 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
       pendingApprovalsCount += 1;
       const ws = wsById.get(run.environment_id);
       pendingApprovals.push({
-        run_id: run.run_id,
-        environment_id: run.environment_id,
-        session_id: run.session_id ?? '',
+        run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
         ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
         ...(run.label ? { label: run.label } : {}),
-        backend: run.backend ?? '',
-        model: run.model ?? '',
-        approval_id: String(run.pending_approval_id),
-        workspace_name: ws?.name ?? '',
-        host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '',
-        updated_at: run.updated_at ?? '',
+        backend: run.backend ?? '', model: run.model ?? '', approval_id: String(run.pending_approval_id),
+        workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '', updated_at: run.updated_at ?? '',
       });
     }
-    if (hasApproval || run.start_uncertain === true || run.state === 'failed' || (active && Boolean(run.error))) {
-      needsAttention += 1;
-    }
+    if (hasApproval || run.start_uncertain === true || run.state === 'failed' || (active && Boolean(run.error))) needsAttention += 1;
     if (active) runningCount += 1;
     else if (run.state === 'completed') completedCount += 1;
     else if (run.state === 'failed' || run.state === 'interrupted') failedOrInterrupted += 1;
@@ -245,17 +304,8 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
     summary: {
       hosts: { total: hostList.length, ready: hostsReady, attention: hostsAttention },
       workspaces: { total: wsList.length, connected: wsConnected, attention: wsAttention },
-      runs: {
-        total: runList.length,
-        needs_attention: needsAttention,
-        pending_approvals: pendingApprovalsCount,
-        running: runningCount,
-        completed: completedCount,
-        failed_or_interrupted: failedOrInterrupted,
-      },
-      prs,
-      previews: { active: previewList.length },
-      autopilots,
+      runs: { total: runList.length, needs_attention: needsAttention, pending_approvals: pendingApprovalsCount, running: runningCount, completed: completedCount, failed_or_interrupted: failedOrInterrupted },
+      prs, previews: { active: previewList.length }, autopilots,
     },
     pending_approvals: pendingApprovals,
   };
@@ -313,14 +363,15 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
         queueMicrotask(() => {
           if (isDisposed()) return;
           let view;
-          try { view = ev?.run_id ? coordinator?.get?.(principal, ev.run_id) : undefined; }
-          catch { view = undefined; }
+          try { view = ev?.run_id ? coordinator?.get?.(principal, ev.run_id) : undefined; } catch { view = undefined; }
           hub.publish({ topic: 'run', action: ev.kind, resource_id: ev?.run_id ?? null, detail: view });
         });
       });
       if (typeof unsub === 'function') {
-        if (hostId) clientUnsubs.set(hostId, unsub);
-        else unsubs.push(unsub);
+        if (hostId) {
+          clientUnsubs.set(hostId, unsub);
+          client.onClose?.(() => { if (clientUnsubs.get(hostId) === unsub) clientUnsubs.delete(hostId); });
+        } else unsubs.push(unsub);
       }
     };
     for (const [hostId, client] of daemons.clients?.entries?.() ?? []) hookClient(hostId, client);
@@ -330,11 +381,7 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
       clientUnsubs.clear();
     });
   }
-  return () => {
-    for (const fn of unsubs.splice(0)) {
-      try { fn(); } catch { /* ignore */ }
-    }
-  };
+  return () => { for (const fn of unsubs.splice(0)) { try { fn(); } catch { /* ignore */ } } };
 }
 
 /** Publish a change event after a mutating owner RPC succeeds (skips read-only attach; never throws). */

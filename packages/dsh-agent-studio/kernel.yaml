@@ -639,7 +639,7 @@ contract:
     consumers: [Sidebar]
     source: human
   sqlite_schema:
-    def: 单一原子 SQLite（Schema v18、墓碑、单版本 Profile）
+    def: 单一原子 SQLite（Schema v19、墓碑、单版本 Profile、持久化 Run 日志）
     kind: db
     exposes: [Host, Profile, Environment]
     spec: store.mjs
