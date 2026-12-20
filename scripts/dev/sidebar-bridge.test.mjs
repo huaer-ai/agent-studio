@@ -424,7 +424,7 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     other('clone','-q',remote,'.');writeFileSync(join(elsewhere,'remote.txt'),'from elsewhere\n');other('add','-A');other('commit','-q','-m','made elsewhere');other('push','-q','origin','main');
     git('fetch','-q'); // the host now knows it is one behind
     await page.getByRole('button',{name:/Sync Changes/}).click({timeout:30000});
-    await expectEventually(()=>existsSync(join(project,'remote.txt')) && readFileSync(join(project,'remote.txt'),'utf8')==='from elsewhere\n','the commit made elsewhere was pulled into the host\'s working tree');
+    await expectEventually(()=>onHost('log','-1','--format=%s')==='made elsewhere' && existsSync(join(project,'remote.txt')) && readFileSync(join(project,'remote.txt'),'utf8')==='from elsewhere\n','the commit made elsewhere was pulled into the host\'s working tree');
     assert.equal(onHost('status','--porcelain'),'','and nothing was left half-merged');
     rmSync(elsewhere,{recursive:true,force:true});
     // Files: open and edit a document, search, preview an image and upload a file; the host's files are what change.
