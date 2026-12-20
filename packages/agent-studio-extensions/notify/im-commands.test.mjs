@@ -112,7 +112,7 @@ function makeFixture({ commandsEnabled = true, kind = NotificationChannelKind.fe
     allowed_user_ids: ['ou_owner', 'U_OWNER', '9001', 'staff_owner'],
     callback_mode: ApprovalCallbackMode.interactiveCallback,
   });
-  return { store, svc, channel, sentRequests, dispatched, controlled, cleanup };
+  return { store, svc, channel, commandHost, sentRequests, dispatched, controlled, cleanup };
 }
 
 describe('M7.2 IM Command Parser & Mention Normalization', () => {
@@ -290,6 +290,44 @@ describe('M7.2 Signed IM Command Execution across Feishu, Slack, Telegram & Ding
       assert.match(replyPost.body.text, /Hosts: 2\/2 ready/);
     } finally {
       tg.cleanup();
+    }
+  });
+
+  it('turns commandHost errors into sanitized 200 IM replies without leaking webhook/signing secrets and rejects trailing-hyphen harness IDs', async () => {
+    const f = makeFixture({ kind: NotificationChannelKind.feishu, commandsEnabled: true });
+    f.commandHost.cancelRun = async () => {
+      const err = new Error('run-missing failed with super-sign-secret-2026 and bot-secret-token-xyz');
+      err.code = 'run-not-found';
+      throw err;
+    };
+    try {
+      const nowMs = 1_750_000_000_000;
+      const body1 = JSON.stringify({
+        header: { event_type: 'im.message.receive_v1', event_id: 'ev-err-1' },
+        event: { sender: { sender_id: { open_id: 'ou_owner' } }, message: { message_id: 'om_err_1', content: JSON.stringify({ text: '/cancel run-missing' }) } },
+      });
+      const r1 = await f.svc.handleImCallback({
+        channelId: f.channel.channel_id, headers: signFeishu('super-sign-secret-2026', Math.floor(nowMs / 1000), 'n-err1', body1), rawBody: body1, nowMs,
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.body.ok, false);
+      assert.equal(r1.body.command, 'cancel');
+      assert.match(r1.body.reply, /run-not-found/);
+      assert.ok(!r1.body.reply.includes('super-sign-secret-2026'), 'must redact signingSecret');
+      assert.ok(!r1.body.reply.includes('bot-secret-token-xyz'), 'must redact bot secret');
+
+      const body2 = JSON.stringify({
+        header: { event_type: 'im.message.receive_v1', event_id: 'ev-err-2' },
+        event: { sender: { sender_id: { open_id: 'ou_owner' } }, message: { message_id: 'om_err_2', content: JSON.stringify({ text: '/dispatch alpha backend=harness:bad- hello' }) } },
+      });
+      const r2 = await f.svc.handleImCallback({
+        channelId: f.channel.channel_id, headers: signFeishu('super-sign-secret-2026', Math.floor(nowMs / 1000), 'n-err2', body2), rawBody: body2, nowMs,
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.body.ok, false);
+      assert.match(r2.body.reply, /Unsupported backend/);
+    } finally {
+      f.cleanup();
     }
   });
 });

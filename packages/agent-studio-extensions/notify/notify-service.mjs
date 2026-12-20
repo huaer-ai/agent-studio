@@ -345,7 +345,7 @@ export class NotifyService {
     return { status: 200, body: { ok: true, decision: consumed.decision, approval_id: consumed.approval_id, applied: ctrlRes?.applied !== false } };
   }
 
-  async #handleImCommand({ channel, actorUserId, messageText, messageId = '', chatId = '', isBotMessage = false, nowMs = Date.now() }) {
+  async #handleImCommand({ channel, actorUserId, messageText, messageId = '', chatId = '', isBotMessage = false, signingSecret = '', nowMs = Date.now() }) {
     if (isBotMessage) return { status: 200, body: { ok: true, ignored: 'bot-message' } };
     if (channel.config?.commands_enabled !== true) {
       this.#store.audit(channel.principal_id, 'im.command.denied', channel.channel_id, 'denied', { reason: 'commands-disabled', actor_user_id: actorUserId || 'empty' });
@@ -369,7 +369,7 @@ export class NotifyService {
     }
     const secret = await this.#resolveSecret(channel.secret_ref);
     const res = await executeImCommand({
-      parsed, channel, actorUserId, messageId, chatId, commandHost: this.#commandHost, secrets: secret ? [secret] : [],
+      parsed, channel, actorUserId, messageId, chatId, commandHost: this.#commandHost, secrets: [secret, signingSecret].filter(Boolean),
     });
     this.#store.audit(channel.principal_id, `im.command.${res.command}`, res.run_id ?? channel.channel_id, res.auditOutcome, {
       channel_id: channel.channel_id, actor_user_id: actorUserId, message_id: messageId || null, ...(res.op_id ? { op_id: res.op_id } : {}),
@@ -403,7 +403,7 @@ export class NotifyService {
     }
     if (verified.challenge) return { status: 200, body: { challenge: verified.challenge } };
     if (!verified.actionNonce && (verified.messageText || verified.isBotMessage)) {
-      return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, nowMs });
+      return this.#handleImCommand({ channel, actorUserId: verified.actorUserId, messageText: verified.messageText, messageId: verified.messageId, chatId: verified.chatId, isBotMessage: verified.isBotMessage, signingSecret, nowMs });
     }
     return this.#consumeNonceAndApprove({ channel, actorUserId: verified.actorUserId, actionNonce: verified.actionNonce });
   }

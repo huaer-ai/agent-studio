@@ -14,7 +14,7 @@ export const IM_COMMAND_LIMITS = Object.freeze({
 
 const FORBIDDEN_APPROVAL_CMDS = new Set(['approve', 'allow', 'deny', 'reject', 'confirm']);
 const SUPPORTED_CMDS = new Set(['help', 'status', 'runs', 'dispatch', 'ask', 'cancel']);
-const BACKEND_RE = /^(?:claude|codex|gemini|opencode|dsh|harness:[a-z][a-z0-9-]{1,31})$/;
+const BACKEND_RE = /^(?:claude|codex|gemini|opencode|dsh|harness:[a-z][a-z0-9-]{0,30}[a-z0-9])$/;
 
 export const IM_COMMAND_HELP = [
   'Agent Studio IM commands:',
@@ -166,98 +166,110 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
   }
 
   const principal = channel.principal_id;
-  if (parsed.command === 'status') {
-    const snap = await commandHost.getStatus(principal);
-    const lines = [
-      `Agent Studio status:`,
-      `• Hosts: ${snap.hosts.ready}/${snap.hosts.total} ready`,
-      `• Workspaces: ${snap.workspaces.connected}/${snap.workspaces.total} connected`,
-      `• Runs: ${snap.runs.running} running, ${snap.runs.pending_approvals} awaiting approval, ${snap.runs.failed_or_interrupted} failed/interrupted`,
-    ];
-    return { ok: true, status: 200, command: 'status', auditOutcome: 'ok', data: snap, reply: reply(lines.join('\n')) };
-  }
-
-  if (parsed.command === 'runs') {
-    const { runs, workspaces } = await commandHost.listRuns(principal);
-    const wsNames = new Map((workspaces ?? []).map(w => [w.workspace_id, w.name]));
-    const needsAttn = r => Boolean(r.pending_approval_id) || r.start_uncertain === true || r.state === RunState.failed;
-    let filtered;
-    if (parsed.filter === 'attention') filtered = runs.filter(needsAttn);
-    else if (parsed.filter === 'running') filtered = runs.filter(r => r.state === RunState.running);
-    else if (parsed.filter === 'all') filtered = runs;
-    else {
-      const attn = runs.filter(needsAttn);
-      filtered = attn.length > 0 ? attn : runs.filter(r => r.state === RunState.running);
-      if (filtered.length === 0) filtered = runs;
+  try {
+    if (parsed.command === 'status') {
+      const snap = await commandHost.getStatus(principal);
+      const lines = [
+        `Agent Studio status:`,
+        `• Hosts: ${snap.hosts.ready}/${snap.hosts.total} ready`,
+        `• Workspaces: ${snap.workspaces.connected}/${snap.workspaces.total} connected`,
+        `• Runs: ${snap.runs.running} running, ${snap.runs.pending_approvals} awaiting approval, ${snap.runs.failed_or_interrupted} failed/interrupted`,
+      ];
+      return { ok: true, status: 200, command: 'status', auditOutcome: 'ok', data: snap, reply: reply(lines.join('\n')) };
     }
-    const shown = filtered.slice(0, IM_COMMAND_LIMITS.maxListRuns);
-    const text = shown.length === 0
-      ? 'No matching runs.'
-      : [`Runs (${shown.length}/${filtered.length}):`, ...shown.map(r => formatRunLine(r, wsNames))].join('\n');
-    return { ok: true, status: 200, command: 'runs', auditOutcome: 'ok', count: filtered.length, reply: reply(text) };
-  }
 
-  const opId = buildImCommandOpId(channel.channel_id, messageId || `${Date.now()}`);
+    if (parsed.command === 'runs') {
+      const { runs, workspaces } = await commandHost.listRuns(principal);
+      const wsNames = new Map((workspaces ?? []).map(w => [w.workspace_id, w.name]));
+      const needsAttn = r => Boolean(r.pending_approval_id) || r.start_uncertain === true || r.state === RunState.failed;
+      let filtered;
+      if (parsed.filter === 'attention') filtered = runs.filter(needsAttn);
+      else if (parsed.filter === 'running') filtered = runs.filter(r => r.state === RunState.running);
+      else if (parsed.filter === 'all') filtered = runs;
+      else {
+        const attn = runs.filter(needsAttn);
+        filtered = attn.length > 0 ? attn : runs.filter(r => r.state === RunState.running);
+        if (filtered.length === 0) filtered = runs;
+      }
+      const shown = filtered.slice(0, IM_COMMAND_LIMITS.maxListRuns);
+      const text = shown.length === 0
+        ? 'No matching runs.'
+        : [`Runs (${shown.length}/${filtered.length}):`, ...shown.map(r => formatRunLine(r, wsNames))].join('\n');
+      return { ok: true, status: 200, command: 'runs', auditOutcome: 'ok', count: filtered.length, reply: reply(text) };
+    }
 
-  if (parsed.command === 'dispatch') {
-    if (!parsed.workspace || !parsed.prompt) {
+    const opId = buildImCommandOpId(channel.channel_id, messageId || `${Date.now()}`);
+
+    if (parsed.command === 'dispatch') {
+      if (!parsed.workspace || !parsed.prompt) {
+        return {
+          ok: false, status: 200, command: 'dispatch', auditOutcome: 'invalid_usage',
+          reply: reply('Usage: /dispatch <workspace> [backend=...] [model=...] <prompt>'),
+        };
+      }
+      const backend = parsed.backend || String(channel.config?.default_backend ?? 'claude').trim() || 'claude';
+      if (!BACKEND_RE.test(backend)) {
+        return {
+          ok: false, status: 200, command: 'dispatch', auditOutcome: 'invalid_backend',
+          reply: reply(`Unsupported backend "${backend}".`),
+        };
+      }
+      const { workspaces } = await commandHost.listRuns(principal);
+      const target = resolveWorkspaceTarget(workspaces ?? [], parsed.workspace);
+      if (target.error) {
+        return { ok: false, status: 200, command: 'dispatch', auditOutcome: 'workspace_not_found', reply: reply(target.error) };
+      }
+      const sessionId = `im:${channel.channel_id}:${chatId || actorUserId}`;
+      const run = await commandHost.dispatchRun(principal, {
+        op_id: opId,
+        environment_id: target.workspace.workspace_id,
+        session_id: sessionId,
+        backend,
+        ...(parsed.model ? { model: parsed.model } : {}),
+        prompt: parsed.prompt,
+        label: `im:${channel.kind}:${actorUserId}`.slice(0, 64),
+      });
       return {
-        ok: false, status: 200, command: 'dispatch', auditOutcome: 'invalid_usage',
-        reply: reply('Usage: /dispatch <workspace> [backend=...] [model=...] <prompt>'),
+        ok: true, status: 200, command: 'dispatch', auditOutcome: 'dispatched', run_id: run.run_id, op_id: opId,
+        reply: reply(`Dispatched ${run.run_id} on ${target.workspace.name} (${backend}${parsed.model ? `/${parsed.model}` : ''}).`),
       };
     }
-    const backend = parsed.backend || String(channel.config?.default_backend ?? 'claude').trim() || 'claude';
-    if (!BACKEND_RE.test(backend)) {
+
+    if (parsed.command === 'ask') {
+      if (!parsed.runId || !parsed.message) {
+        return {
+          ok: false, status: 200, command: 'ask', auditOutcome: 'invalid_usage',
+          reply: reply('Usage: /ask <run_id> <message>'),
+        };
+      }
+      const res = await commandHost.askRun(principal, { op_id: opId, run_id: parsed.runId, text: parsed.message });
       return {
-        ok: false, status: 200, command: 'dispatch', auditOutcome: 'invalid_backend',
-        reply: reply(`Unsupported backend "${backend}".`),
+        ok: true, status: 200, command: 'ask', auditOutcome: 'sent', run_id: parsed.runId, op_id: opId, accepted: res?.accepted === true,
+        reply: reply(`Sent follow-up input to ${parsed.runId}.`),
       };
     }
-    const { workspaces } = await commandHost.listRuns(principal);
-    const target = resolveWorkspaceTarget(workspaces ?? [], parsed.workspace);
-    if (target.error) {
-      return { ok: false, status: 200, command: 'dispatch', auditOutcome: 'workspace_not_found', reply: reply(target.error) };
-    }
-    const sessionId = `im:${channel.channel_id}:${chatId || actorUserId}`;
-    const run = await commandHost.dispatchRun(principal, {
-      op_id: opId,
-      environment_id: target.workspace.workspace_id,
-      session_id: sessionId,
-      backend,
-      ...(parsed.model ? { model: parsed.model } : {}),
-      prompt: parsed.prompt,
-      label: `im:${channel.kind}:${actorUserId}`.slice(0, 64),
-    });
-    return {
-      ok: true, status: 200, command: 'dispatch', auditOutcome: 'dispatched', run_id: run.run_id, op_id: opId,
-      reply: reply(`Dispatched ${run.run_id} on ${target.workspace.name} (${backend}${parsed.model ? `/${parsed.model}` : ''}).`),
-    };
-  }
 
-  if (parsed.command === 'ask') {
-    if (!parsed.runId || !parsed.message) {
+    if (parsed.command === 'cancel') {
+      if (!parsed.runId) {
+        return { ok: false, status: 200, command: 'cancel', auditOutcome: 'invalid_usage', reply: reply('Usage: /cancel <run_id>') };
+      }
+      const res = await commandHost.cancelRun(principal, {
+        op_id: opId, run_id: parsed.runId, reason: `im-command:${channel.kind}:${actorUserId}`,
+      });
       return {
-        ok: false, status: 200, command: 'ask', auditOutcome: 'invalid_usage',
-        reply: reply('Usage: /ask <run_id> <message>'),
+        ok: true, status: 200, command: 'cancel', auditOutcome: 'interrupted', run_id: parsed.runId, op_id: opId, state: res?.state ?? 'interrupted',
+        reply: reply(`Interrupted ${parsed.runId} (state: ${res?.state ?? 'interrupted'}).`),
       };
     }
-    const res = await commandHost.askRun(principal, { op_id: opId, run_id: parsed.runId, text: parsed.message });
+  } catch (err) {
+    const code = err?.code ? String(err.code).replace(/^agent-studio\//, '').slice(0, 64) : 'error';
+    const msg = err?.message ? String(err.message) : String(err);
     return {
-      ok: true, status: 200, command: 'ask', auditOutcome: 'sent', run_id: parsed.runId, op_id: opId, accepted: res?.accepted === true,
-      reply: reply(`Sent follow-up input to ${parsed.runId}.`),
-    };
-  }
-
-  if (parsed.command === 'cancel') {
-    if (!parsed.runId) {
-      return { ok: false, status: 200, command: 'cancel', auditOutcome: 'invalid_usage', reply: reply('Usage: /cancel <run_id>') };
-    }
-    const res = await commandHost.cancelRun(principal, {
-      op_id: opId, run_id: parsed.runId, reason: `im-command:${channel.kind}:${actorUserId}`,
-    });
-    return {
-      ok: true, status: 200, command: 'cancel', auditOutcome: 'interrupted', run_id: parsed.runId, op_id: opId, state: res?.state ?? 'interrupted',
-      reply: reply(`Interrupted ${parsed.runId} (state: ${res?.state ?? 'interrupted'}).`),
+      ok: false,
+      status: 200,
+      command: parsed.command,
+      auditOutcome: code,
+      reply: reply(`Command /${parsed.command} failed (${code}): ${msg}`),
     };
   }
 
