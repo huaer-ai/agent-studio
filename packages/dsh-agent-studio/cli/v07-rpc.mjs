@@ -17,6 +17,7 @@ export const V07_RPC_METHODS = new Set([
   'agent.diff',
   'agent.usage',
   'workspace.worktree.batch_remove',
+  'super_agent.status',
 ]);
 
 export const isV07Rpc = method => V07_RPC_METHODS.has(method);
@@ -275,6 +276,11 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
     }
     case 'workspace.worktree.batch_remove':
       return handleBatchRemoveWorktrees(principal, input, signal, deps);
+    case 'super_agent.status': {
+      fields(input, []);
+      if (typeof deps.getSuperAgentStatus === 'function') return deps.getSuperAgentStatus(principal);
+      return { preset_id: 'super-agent', registered: false, approval_self_allow: false, central_host_writes: false };
+    }
     default:
       return undefined;
   }

@@ -102,8 +102,10 @@ test('M6/M7 live dsh 0.3.0-rc.4: Desktop Autopilot & Notify tabs create, toggle,
   await page.getByTestId('runs-fleet-usage').waitFor();
   assert.match(await page.getByTestId('fleet-usage-tokens').innerText(), /6\.4k/);
   assert.match(await page.getByTestId('fleet-usage-cost').innerText(), /\$0\.032/);
+  await page.getByTestId('open-super-agent').waitFor();
   await page.getByTestId('open-command-palette').click();
   await page.getByTestId('studio-command-palette').waitFor();
+  await page.getByTestId('palette-item-act-super-agent').waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await page.getByTestId('studio-command-palette').count(), 0);
   assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);

@@ -167,7 +167,7 @@ const wrapTool = ({ name, description, parameters, method, map = args => args },
   parameters: { type: 'object', additionalProperties: false, ...parameters },
   output: jsonOutput,
   async execute(args, exec) {
-    assertAllowed?.(exec, { name, method });
+    assertAllowed?.(exec, { name, method, args });
     const raw = args === undefined ? {} : args;
     requireThat(isPlainObject(raw), 'invalid-input', `${name} arguments must be a plain object`);
     const payload = map(raw);
@@ -374,6 +374,9 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   ...PHASE_B_TOOL_SPECS,
 ]);
+
+/** Exact names of all Layer 2 `studio_*` orchestrator tools (used for Super Agent allowlist). */
+export const ORCHESTRATOR_TOOL_NAMES = Object.freeze(ORCHESTRATOR_SPECS.map(spec => spec.name));
 
 /** Build the array of dsh-tools compatible ToolDefinitions prefixed with `studio_`. */
 export function createOrchestratorTools({ invoke, assertAllowed }) {

@@ -28,7 +28,8 @@ import { installClientAssets } from './client/assets.mjs';
 import { BACKEND_PROTOCOLS, ProfileService } from './profiles/profile-service.mjs';
 import { REMOTE_PROVIDERS } from './router/remote-adapter.mjs';
 import { createRpcDispatcher } from './cli/rpc-dispatch.mjs';
-import { installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
+import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel } from './cli/orchestrator-tools.mjs';
+import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
@@ -361,11 +362,13 @@ export async function apply(ctx, config = {}) {
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
   const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
   const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
+  let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
     ctx, store, hosts, workspaces, router, profiles, git, transfers,
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
+    getSuperAgentStatus: p => superAgentLayer?.getStatus(p),
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
   });
 
@@ -401,21 +404,15 @@ export async function apply(ctx, config = {}) {
     }
   }
 
-  // Layer 2 Central Orchestrator `studio_*` tools (only mounted when ctx.tools exists; blocked inside workspace/sandbox sessions, #53).
-  ctx.inject(['tools'], scope => {
-    const installed = installOrchestratorTools(scope, {
-      router,
-      acts,
-      anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
-      store,
-      principal: store.principal,
-      invoke: async (method, payload, signal) => {
-        const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
-        if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
-        return res.value;
-      },
-    });
-    scope.effect(() => () => installed.dispose());
+  // Layer 2 Central Orchestrator `studio_*` tools + DSH Super Agent (`preset-super-agent`) with #162 & USD guardrails (#53).
+  superAgentLayer = installSuperAgentLayer(ctx, {
+    installOrchestratorTools, studioToolNames: ORCHESTRATOR_TOOL_NAMES, router, acts, anchorsRoot: workspaces.anchorsRoot ?? anchorsRoot,
+    store, principal: store.principal, coordinator, runLineage,
+    invoke: async (method, payload, signal) => {
+      const res = await rpc(method, payload, signal, { principal: { kind: 'owner' } });
+      if (!res.ok) throw new StudioError(res.error.code.replace(/^agent-studio\//, ''), res.error.message);
+      return res.value;
+    },
   });
 
   ctx.effect(() => mountOwnerRpc(ctx, '/agent-studio-rpc', rpc), 'agent-studio: authenticated RPC');
