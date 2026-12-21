@@ -67,32 +67,37 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     };
 
     const hasCspMode = items.some(it => it.mode === 'csp_sandbox');
+    const QUICK_PORTS = ['3000', '5173', '8000', '8080'];
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }, 'data-testid': 'preview-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, t.previewTitle ?? 'Port Preview (M5)'),
+        h('strong', { className: 'as-title as-grow' }, t.previewTitle ?? 'Port Preview'),
         h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading || Boolean(busy), onClick: loadList, testId: 'preview-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'preview-close-drawer' })),
       error ? h(Problem, { t, error, testId: 'preview-error' }) : null,
       h('div', { className: 'as-actions' },
         h('input', {
-          className: 'as-input as-mono', type: 'number', min: 1024, max: 65535, value: port,
-          placeholder: 'Port (1024-65535)', onChange: e => setPort(e.target.value), 'data-testid': 'preview-port-input',
+          className: 'as-input as-mono', style: { maxWidth: '140px' }, type: 'number', min: 1024, max: 65535, value: port,
+          placeholder: t.previewPortPlaceholder ?? 'Port (1024-65535)', onChange: e => setPort(e.target.value), 'data-testid': 'preview-port-input',
         }),
+        ...QUICK_PORTS.map(p => h(Button, {
+          key: p, label: `:${p}`, small: true, variant: 'ghost', pressed: port === p,
+          onClick: () => setPort(p), testId: `preview-preset-${p}`,
+        })),
         h(Button, {
-          label: busy === 'open' ? (t.loading ?? 'Opening…') : 'Open preview',
+          label: busy === 'open' ? (t.loading ?? 'Opening…') : (t.previewOpenBtn ?? 'Open preview'),
           small: true, variant: 'primary', disabled: Boolean(busy) || !port.trim(),
           onClick: openPort, testId: 'preview-open-submit',
         })),
       hasCspMode ? h('div', { className: 'as-muted', 'data-testid': 'preview-csp-notice' },
-        'Mode 5B (CSP Sandbox · opaque null Origin): cookies & storage are disabled. Configure AGENT_STUDIO_PREVIEW_DOMAIN for full Mode 5A isolated domain + HMR.') : null,
-      items.length === 0 && !loading ? h('div', { className: 'as-muted' }, 'No active port previews for this workspace.') : null,
+        t.previewCspNotice ?? 'Mode 5B (CSP Sandbox · opaque null Origin): cookies & storage are disabled.') : null,
+      items.length === 0 && !loading ? h('div', { className: 'as-muted' }, t.previewEmpty ?? 'No active port previews for this workspace.') : null,
       ...items.map(it => h('div', { key: it.preview_id, className: 'as-list-row', 'data-testid': 'preview-item' },
         h('span', { className: 'as-chip as-mono' }, `:${it.target_port}`),
-        h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? 'Mode 5A' : 'Mode 5B'),
+        h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? '5A' : '5B'),
         h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow', 'data-testid': 'preview-link' }, it.base_url ?? it.url),
-        h(Button, { label: copiedId === it.preview_id ? 'Copied' : 'Copy', small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
-        h(Button, { label: '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
-        h(Button, { label: 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }), testId: 'preview-close' }))));
+        h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
+        h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
+        h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }), testId: 'preview-close' }))));
   };
 }

@@ -1,0 +1,314 @@
+// v1.0 In-Session Coding Cockpit Bar, Left Sidebar Session Badges & Overlay Quick Model Setup Modal.
+// Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use `sc` / `SC_` prefix.
+import { dictionary as scDictionary } from './i18n.mjs';
+import { createQuickSetupCard } from './quick-setup-card.mjs';
+import { createPreviewDrawer } from './preview-ui.mjs';
+import { createVerifierDrawer } from './verifier-ui.mjs';
+import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
+
+const scModalListeners = new Set();
+let scModalState = null;
+
+export function openQuickModelSetup(opts = {}) {
+  scModalState = { open: true, hostId: opts.hostId ?? '', ts: Date.now() };
+  for (const fn of scModalListeners) {
+    try { fn(scModalState); } catch (err) { console.warn(err); }
+  }
+}
+
+export function closeQuickModelSetup() {
+  scModalState = null;
+  for (const fn of scModalListeners) {
+    try { fn(null); } catch (err) { console.warn(err); }
+  }
+}
+
+function scCreateMiniPrimitives(React) {
+  const h = React.createElement;
+  function ScButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger }) {
+    const cls = ['as-btn', variant && `as-btn-${variant}`, danger && 'as-btn-danger', small && 'as-btn-small'].filter(Boolean).join(' ');
+    return h('button', {
+      type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'data-testid': testId,
+      ...(pressed === undefined ? {} : { 'aria-pressed': String(pressed) }),
+    }, label);
+  }
+  function ScProblem({ error, testId }) {
+    const msg = error?.message || error?.code || String(error);
+    return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId }, msg);
+  }
+  return { ScButton, ScProblem };
+}
+
+export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, onConfigured }) {
+  const h = React.createElement;
+  const { useState, useEffect } = React;
+  const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
+  const QuickSetupCard = createQuickSetupCard({ React, call, Button: ScButton, Problem: ScProblem });
+
+  return function QuickModelSetupModal() {
+    const [modal, setModal] = useState(() => scModalState);
+    const [fleet, setFleet] = useState({ hosts: [], profiles: [] });
+
+    useEffect(() => {
+      const listener = next => setModal(next);
+      scModalListeners.add(listener);
+      return () => { scModalListeners.delete(listener); };
+    }, []);
+
+    useEffect(() => {
+      if (!modal?.open) return;
+      let active = true;
+      Promise.all([
+        call('host.list', {}, { timeoutMs: readTimeoutMs }),
+        call('profile.list', {}, { timeoutMs: readTimeoutMs }),
+      ]).then(([hosts, profiles]) => {
+        if (active) setFleet({ hosts: Array.isArray(hosts) ? hosts : [], profiles: Array.isArray(profiles) ? profiles : [] });
+      }).catch(err => { void err; });
+      const onKey = ev => { if (ev.key === 'Escape') closeQuickModelSetup(); };
+      globalThis.addEventListener?.('keydown', onKey);
+      return () => { active = false; globalThis.removeEventListener?.('keydown', onKey); };
+    }, [modal?.open, modal?.ts]);
+
+    if (!modal?.open) return null;
+    const t = scDictionary();
+    return h('div', {
+      className: 'as-palette-backdrop', 'data-testid': 'studio-quick-setup-modal',
+      onClick: ev => { if (ev.target === ev.currentTarget) closeQuickModelSetup(); },
+    },
+      h('div', {
+        className: 'as-palette-dialog', role: 'dialog', 'aria-modal': 'true',
+        style: { maxWidth: '680px', maxHeight: '86vh', padding: '14px', overflowY: 'auto' },
+      },
+        h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+        h('div', { className: 'as-head', style: { marginBottom: '8px' } },
+          h('strong', { className: 'as-title as-grow' }, isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup'),
+          h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: closeQuickModelSetup, testId: 'quick-modal-close' })),
+        h(QuickSetupCard, {
+          t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '', compact: true,
+          onDone: async res => {
+            onConfigured?.(res);
+          },
+        })));
+  };
+}
+
+export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces }) {
+  const h = React.createElement;
+  const { useState, useEffect } = React;
+  let sharedSnap = { hosts: [], workspaces: [], runs: [], fetchedAt: 0, inflight: null };
+  const snapSubs = new Set();
+
+  function fetchSharedFleet(force = false) {
+    const now = Date.now();
+    if (sharedSnap.inflight) return sharedSnap.inflight;
+    if (!force && now - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
+    sharedSnap.inflight = Promise.all([
+      call('host.list', {}, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.hosts; }),
+      call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.workspaces; }),
+      call('agent.list', {}, { timeoutMs: readTimeoutMs }).then(v => v?.runs ?? []).catch(err => { void err; return sharedSnap.runs; }),
+    ]).then(([hosts, workspaces, runs]) => {
+      sharedSnap = {
+        hosts: Array.isArray(hosts) ? hosts : [],
+        workspaces: Array.isArray(workspaces) ? workspaces : [],
+        runs: Array.isArray(runs) ? runs : [],
+        fetchedAt: Date.now(),
+        inflight: null,
+      };
+      for (const fn of snapSubs) {
+        try { fn(sharedSnap); } catch (err) { console.warn(err); }
+      }
+      return sharedSnap;
+    });
+    return sharedSnap.inflight;
+  }
+
+  return function SidebarSessionBadge({ sessionId, useWorkspaces }) {
+    const events = useGlobalEvents();
+    const [fleet, setFleet] = useState(() => sharedSnap);
+    const [, setWsTick] = useState(0);
+
+    useEffect(() => {
+      const listObs = getDshWorkspaces?.()?.list;
+      if (typeof listObs?.subscribe !== 'function') return undefined;
+      return listObs.subscribe(() => setWsTick(n => n + 1));
+    }, []);
+
+    useEffect(() => {
+      if (events.mode === 'unauthorized') return;
+      const onNext = next => setFleet(next);
+      snapSubs.add(onNext);
+      void fetchSharedFleet(events.lastEventAt > sharedSnap.fetchedAt);
+      return () => { snapSubs.delete(onNext); };
+    }, [events.lastEventAt, events.resyncSeq, events.mode]);
+
+    if (!sessionId || events.mode === 'unauthorized') return null;
+    const dshItems = getDshWorkspaces?.()?.list?.getSnapshot?.()?.items
+      ?? (typeof useWorkspaces === 'function' ? useWorkspaces(s => s?.items) : null)
+      ?? [];
+    const ownerId = dshItems.find(it => Array.isArray(it?.sessionIds) && it.sessionIds.includes(sessionId))?.workspaceId;
+    if (!ownerId) return null;
+    const ws = fleet.workspaces.find(w => w?.dsh_workspace_id === ownerId);
+    if (!ws) return null;
+    const host = fleet.hosts.find(x => x?.host_id === ws.host_id);
+    const hostLabel = host?.name ?? ws.host_id;
+    const activeRun = fleet.runs.find(r => r?.session_id === sessionId && (r.state === 'running' || r.state === 'queued'));
+    const hasApproval = Boolean(activeRun?.pending_approval_id) || (events.pendingApprovals ?? []).some(a => a?.session_id === sessionId);
+
+    return h('span', {
+      'data-testid': 'studio-sidebar-session-badge',
+      title: `${ws.kind === 'sandbox' ? 'Sandbox' : 'Host'} · ${hostLabel}:${ws.remote_root}`,
+      style: {
+        display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', lineHeight: 1.2,
+        padding: '1px 6px', borderRadius: '999px', maxWidth: '118px', flex: 'none',
+        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22))',
+        color: 'var(--dsw-alias-label-secondary, inherit)',
+      },
+    },
+      h('span', { 'aria-hidden': true }, ws.kind === 'sandbox' ? '🔒' : '☁️'),
+      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, hostLabel),
+      ws.worktree ? h('span', { 'aria-hidden': true }, '⎇') : null,
+      hasApproval ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary,#d6453d)', fontWeight: 700 } }, '!')
+        : activeRun ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary,#2e9d57)', fontWeight: 700 } }, '⚡') : null);
+  };
+}
+
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace }) {
+  const h = React.createElement;
+  const { useState, useEffect } = React;
+  const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
+  const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+
+  return function SessionEnvironment({ sessionId }) {
+    const [snapshot, setSnapshot] = useState(null);
+    const [cockpit, setCockpit] = useState(null);
+    const [drawer, setDrawer] = useState(null);
+
+    useEffect(() => {
+      setDrawer(null);
+      setCockpit(null);
+      if (!sessionId) return;
+      const ctrl = new AbortController();
+      let timer, pending = false, stopped = false;
+      async function refresh() {
+        if (stopped || pending || document.hidden) return;
+        clearTimeout(timer); pending = true;
+        try {
+          const target = await call('session.environment.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
+          if (ctrl.signal.aborted) return;
+          stopped = !target || target.removed;
+          setSnapshot({ sessionId, target });
+          if (target && !target.removed && target.connected) {
+            call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
+              .then(rich => { if (!ctrl.signal.aborted && rich?.workspace) setCockpit({ sessionId, data: rich }); })
+              .catch(err => { void err; });
+          }
+        } catch (error) {
+          if (ctrl.signal.aborted) return;
+          stopped = ['http-401', 'http-403', 'unauthorized'].includes(error.code);
+          setSnapshot(prev => (!stopped && prev?.sessionId === sessionId ? { ...prev, unknown: true } : null));
+        } finally {
+          pending = false;
+          if (!stopped && !ctrl.signal.aborted) timer = setTimeout(refresh, pollMs);
+        }
+      }
+      document.addEventListener('visibilitychange', refresh);
+      void refresh();
+      return () => { ctrl.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', refresh); };
+    }, [sessionId]);
+
+    const target = snapshot?.sessionId === sessionId ? snapshot?.target : null;
+    if (!target) return null;
+    const rich = cockpit?.sessionId === sessionId ? cockpit?.data : null;
+    const ws = rich?.workspace ?? null;
+    const t = scDictionary();
+    const tr = (zh, en) => (isZh() ? zh : en);
+    const kind = target.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('远程目录', 'Remote folder');
+    const location = `${kind} · ${target.host} / ${target.name}`;
+    const ok = !snapshot.unknown && target.connected;
+    const status = snapshot.unknown ? tr('连接状态未知', 'Connection unknown')
+      : target.removed ? tr('工作区已移除', 'Workspace removed')
+      : ok ? tr('已连接', 'Connected') : target.offline ? tr('主机离线', 'Host offline') : tr('工作区不可用', 'Workspace unavailable');
+    const hint = ok ? null : !snapshot.unknown && target.offline
+      ? tr('暂时无法发起新操作。已有任务可能仍在运行，重连后请先核对结果，勿重复发送。', 'New operations are blocked. Your task may still be running. Check the result after reconnecting before you retry.')
+      : tr('请到「主机 → 工作区」检查后再继续。', 'Check Hosts → Workspaces before continuing.');
+    const accent = ok ? 'var(--dsw-alias-state-success-primary,#2e9d57)' : 'var(--dsw-alias-state-warn-primary,#d19a1e)';
+
+    const diff = rich?.diff_summary;
+    const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
+    const pillBtnStyle = active => ({
+      font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer',
+      border: `1px solid ${active ? 'var(--dsw-alias-state-business-primary,#3b82c4)' : 'var(--dsw-alias-border-l2,rgba(128,128,128,.3))'}`,
+      background: active ? 'color-mix(in srgb, var(--dsw-alias-state-business-primary,#3b82c4) 14%, transparent)' : 'transparent',
+      color: 'inherit', whiteSpace: 'nowrap',
+    });
+
+    const openSpawnedSession = createdWs => {
+      const uiWs = getUiWorkspace?.();
+      if (createdWs?.dsh_workspace_id && uiWs?.openWorkspace) void uiWs.openWorkspace(createdWs.dsh_workspace_id);
+    };
+
+    return h('div', {
+      role: 'status', 'data-testid': 'session-environment', style: {
+        boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
+        maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))',
+        lineHeight: 1.5, padding: '5px 14px', borderRadius: 'var(--dsw-radius-md,8px)',
+        background: ok ? undefined : `color-mix(in srgb, ${accent} 12%, transparent)`, overflowWrap: 'anywhere',
+      },
+    },
+      drawer ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
+        h('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
+        h('strong', { style: { flex: 'none', fontWeight: 550 } }, status),
+        target.removed ? null : h('bdi', { title: location, style: { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, location),
+        ws?.worktree?.branch ? h('span', { style: { fontSize: '11.5px', opacity: 0.8, fontFamily: 'ui-monospace,monospace' } }, `⎇ ${ws.worktree.branch}`) : null,
+        diff && (diff.insertions || diff.deletions) ? h('span', {
+          style: { fontSize: '11.5px', fontFamily: 'ui-monospace,monospace' }, 'data-testid': 'cockpit-diff-stat',
+        },
+          h('span', { style: { color: '#2e9d57' } }, `+${diff.insertions ?? 0}`), ' ',
+          h('span', { style: { color: '#d6453d' } }, `-${diff.deletions ?? 0}`)) : null,
+        rich?.pr_binding ? h('span', { style: { fontSize: '11.5px', opacity: 0.85 } }, `PR #${rich.pr_binding.pr_number}`) : null,
+        h('span', { style: { flex: '1 1 auto' } }),
+        ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
+          rich?.needs_model_setup ? h('button', {
+            type: 'button', style: { ...pillBtnStyle(true), fontWeight: 600 },
+            onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
+            'data-testid': 'cockpit-quick-model',
+          }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null,
+          diff ? h('button', {
+            type: 'button', style: pillBtnStyle(drawer === 'diff'), onClick: () => toggleDrawer('diff'), 'data-testid': 'cockpit-diff-toggle',
+          }, `± ${diff.files?.length ?? diff.changed_files ?? 0}`) : null,
+          h('button', {
+            type: 'button', style: pillBtnStyle(drawer === 'worktree'), onClick: () => toggleDrawer('worktree'), 'data-testid': 'cockpit-worktree-toggle',
+          }, `🌿 ${ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))}`),
+          h('button', {
+            type: 'button', style: pillBtnStyle(drawer === 'preview'), onClick: () => toggleDrawer('preview'), 'data-testid': 'cockpit-preview-toggle',
+          }, `🌐 ${t.cockpitPreviewBtn ?? tr('预览', 'Preview')}${rich?.previews?.length ? ` (${rich.previews.length})` : ''}`),
+          ws.kind === 'sandbox' ? h('button', {
+            type: 'button', style: pillBtnStyle(drawer === 'verify'), onClick: () => toggleDrawer('verify'), 'data-testid': 'cockpit-verify-toggle',
+          }, `🛡️ ${t.cockpitVerifyBtn ?? tr(':ro 验证', 'Verify :ro')}`) : null) : null),
+
+      hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
+
+      drawer === 'diff' && diff ? h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
+        h('div', { className: 'as-head' },
+          h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
+          h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: () => setDrawer(null) })),
+        Array.isArray(diff.files) && diff.files.length > 0
+          ? h('div', { className: 'as-scroll', style: { maxHeight: '140px', marginTop: '4px' } },
+            ...diff.files.map(f => h('div', { key: f.path, className: 'as-list-row as-mono' },
+              h('span', { className: 'as-name' }, f.path),
+              h('span', { style: { color: '#2e9d57' } }, `+${f.insertions ?? 0}`),
+              h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`))))
+          : h('div', { className: 'as-muted' }, t.runDiffClean ?? 'Working tree is clean.')) : null,
+
+      drawer === 'worktree' && ws ? (ws.worktree
+        ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: async () => {}, onClose: () => setDrawer(null) })
+        : h(WorktreeSpawnDrawer, { t, workspace: ws, onDone: async () => {}, openSession: openSpawnedSession, onClose: () => setDrawer(null) })) : null,
+
+      drawer === 'preview' && ws ? h(PreviewDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null,
+      drawer === 'verify' && ws && ws.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null);
+  };
+}

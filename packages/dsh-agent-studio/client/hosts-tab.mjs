@@ -1,6 +1,7 @@
 // Hosts tab components: host registration form (#28, #33, #38, #62), host inventory cards (#60, #63), tags, and profile binding.
 import { createHostSyncFeedback } from './host-sync-feedback.mjs';
-export { createHostSyncFeedback };
+import { createTopologySection, tmLoadPlacementPrefs, tmSavePlacementPrefs } from './topology-map.mjs';
+export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs };
 export { createFormControls } from './form-controls.mjs';
 
 // Registration can remain ready after a reverse connection drops; SSH has no such prerequisite.
@@ -230,6 +231,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
   }
 
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
+  const TopologySection = createTopologySection({ React, call, Button, hostAvailability });
 
   function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere }) {
     const [editing, setEditing] = useState(false);
@@ -299,6 +301,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             h('div', { className: 'as-actions', style: { marginTop: '6px' } }, h(Button, { label: t.setCredentials, small: true, onClick: () => go('profiles'), testId: 'host-set-credentials' }))) : null,
           h('div', { className: 'as-head' },
             h('span', { className: 'as-muted' }, `${t.workspaces}: ${mine}`),
+            ...['claude', 'codex', 'opencode', 'agy'].filter(k => Boolean(host.tools?.[k])).map(k => h('span', { key: k, className: 'as-chip as-mono' }, k)),
             host.tools?.rg ? h('span', { className: 'as-muted' }, 'rg') : null,
             host.tools?.git ? h('span', { className: 'as-muted' }, 'git') : null,
             host.daemon_sha256 ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'host-daemon' }, t.daemonReady) : null,
@@ -309,9 +312,10 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             profileControl)));
   }
 
-  return function HostsTab({ t, data, run, busy, load, go, intent, consumeIntent, openHere, hostDraft, setHostDraft }) {
+  return function HostsTab({ t, data, run, busy, load, go, intent, consumeIntent, openHere, openSession, hostDraft, setHostDraft }) {
     const hasActiveDraft = Boolean(hostDraft?.boot || hostDraft?.adding);
     const [addingLocal, setAddingLocal] = useState(Boolean(intent?.register) || hasActiveDraft);
+    const [viewMode, setViewMode] = useState('split');
     const adding = setHostDraft ? Boolean(hostDraft?.adding ?? addingLocal) : addingLocal;
     const setAdding = next => {
       setAddingLocal(next);
@@ -334,6 +338,8 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       adding ? h(RegisterHost, { t, hosts: data.hosts, workspaces: data.workspaces, profiles: data.profiles, openHere, run, busy, onDone: load, onClose: () => setAdding(false), onRegisterSync: setRegSync, draft: hostDraft, setDraft: setHostDraft }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
-        : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })));
+        : h(React.Fragment, null,
+          h(TopologySection, { t, data, viewMode, setViewMode, go, openHere, openSession }),
+          ...(viewMode === 'map' ? [] : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })))));
   };
 }

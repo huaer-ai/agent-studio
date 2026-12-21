@@ -1,5 +1,7 @@
-// Profiles tab components: templates, credential references (#60, #63), document export/import, and single-version optimistic-CAS editor (#34, #62).
+// Profiles tab components: Visual Configurator, 1-Click Quick Setup, templates, credential references (#60, #63), document export/import, and single-version optimistic-CAS editor (#34, #62).
 import { createHostSyncFeedback } from './hosts-tab.mjs';
+import { createQuickSetupCard } from './quick-setup-card.mjs';
+import { createVisualProfileBuilder } from './profile-builder.mjs';
 
 const anthropic = { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] };
 const openai = { api: 'openai-responses', baseURL: 'https://models.example.com/openai', apiKeyRef: 'AGENT_STUDIO_CODEX_KEY', models: ['gpt-5-codex'] };
@@ -70,6 +72,8 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
+  const QuickSetupCard = createQuickSetupCard({ React, call, Button, Problem });
+  const VisualProfileBuilder = createVisualProfileBuilder({ React, Button });
 
   function CredentialRows({ t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
     const [check, setCheck] = useState(null);
@@ -177,8 +181,9 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h(Button, { label: t.cancel, onClick: () => setPlan(null), testId: 'profile-import-cancel' }))) : null);
   }
 
-  function ProfileRow({ t, profile, boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
+  function ProfileRow({ t, profile, hosts = [], boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
     const [localDraft, setLocalDraft] = useState(null);
+    const [showJson, setShowJson] = useState(true);
     const activeDraft = draft !== undefined ? draft : localDraft;
     const setActiveDraft = next => { if (setDraft) setDraft(next); else setLocalDraft(next); };
     const editing = Boolean(activeDraft);
@@ -242,23 +247,26 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
               onClick: () => { if (globalThis.confirm(t.confirmRemoveProfile(profile.name))) run(key('remove'), async () => { await call('profile.remove', { profile_id: profile.profile_id }); setActiveDraft(null); await onDone(); }); },
             }],
           }))),
-      editing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+      editing ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
         hasConflict ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-conflict-banner' },
           h('div', null, t.profileConflict),
           h('div', { className: 'as-actions', style: { marginTop: '6px' } },
             h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', disabled: saving, onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
-        h(Field, { label: t.profileContent, invalid: invalid !== null, help: invalid === null ? null : h('span', { role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) }, h('textarea', {
-          className: 'as-input', style: { minHeight: '160px', fontFamily: 'var(--as-mono)', fontSize: '12px' },
-          value: text, disabled: saving, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
-          onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
-        })),
-        h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-testid': 'profile-harness-presets' },
-          h('div', { className: 'as-muted' }, t.harnessPresetsTitle ?? 'M8 Declarative CLI / ACP Harness presets'),
-          h('div', { className: 'as-actions' }, ...M8_UI_PRESETS.map(([id, label, spec]) => h(Button, {
-            key: id, label: `+ ${label}`, small: true, variant: 'ghost', disabled: saving || invalid !== null,
-            testId: `profile-preset-${id}`,
-            onClick: () => setActiveDraft({ text: insertHarnessPresetJson(text, id, spec), baseDigest, keptDraft, conflict: serverConflict }),
-          })))),
+        invalid === null ? h(VisualProfileBuilder, {
+          t, jsonText: text, hosts, disabled: saving,
+          onChangeJson: nextJson => setActiveDraft({ text: nextJson, baseDigest, keptDraft, conflict: serverConflict }),
+        }) : null,
+        h('div', { className: 'as-advanced-json' },
+          h('div', { className: 'as-head' },
+            h('span', { className: 'as-muted', style: { fontWeight: 500 } }, `{ } ${t.visualJsonMode ?? 'Advanced JSON source (synced)'}`),
+            h('span', { className: 'as-grow' }),
+            invalid === null ? h(Button, { label: showJson ? (t.close ?? 'Hide') : (t.details ?? 'Show'), small: true, variant: 'ghost', onClick: () => setShowJson(v => !v), testId: 'profile-toggle-json' }) : null),
+          (showJson || invalid !== null) ? h('div', { style: { marginTop: '6px' } },
+            h(Field, { label: t.profileContent, invalid: invalid !== null, help: invalid === null ? null : h('span', { role: 'alert', 'data-testid': 'profile-json-error' }, `${t.jsonInvalid} ${invalid}`) }, h('textarea', {
+              className: 'as-input', style: { minHeight: '110px', maxHeight: '220px', fontFamily: 'var(--as-mono)', fontSize: '12px' },
+              value: text, disabled: saving, spellCheck: false, 'aria-label': t.profileContent, 'data-testid': 'profile-content',
+              onChange: event => setActiveDraft({ text: event.target.value, baseDigest, keptDraft, conflict: serverConflict }),
+            }))) : null),
         keptDraft !== null ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'profile-kept-draft' },
           h('div', { className: 'as-muted' }, t.profileDraftRef),
           h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '140px', margin: '4px 0 0', whiteSpace: 'pre-wrap' } }, keptDraft)) : null,
@@ -270,9 +278,10 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       h(CredentialRows, { t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }));
   }
 
-  function NewProfile({ t, run, busy, onDone, onClose, draft, setDraft }) {
+  function NewProfile({ t, hosts = [], run, busy, onDone, onClose, draft, setDraft }) {
     const emptyNew = { name: '', text: PROFILE_TEMPLATE };
     const [localState, setLocalState] = useState(emptyNew);
+    const [showJson, setShowJson] = useState(true);
     const cur = draft ?? localState ?? emptyNew;
     const setCur = next => { if (setDraft) setDraft(next); else setLocalState(next ?? emptyNew); };
     const { name, text } = cur;
@@ -298,14 +307,26 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.startFrom),
           ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
             h(Button, { key, label, small: true, disabled: creating, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
-        h(Field, { label: t.requiredLabel(t.profileContent), invalid: invalid !== null, help: invalid === null ? t.profileContentHelp : h('span', { role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) },
-          h('textarea', { className: 'as-input', style: { minHeight: '150px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, required: true, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) }))),
+        invalid === null ? h(VisualProfileBuilder, {
+          t, jsonText: text, hosts, disabled: creating,
+          onChangeJson: nextJson => setCur({ ...cur, text: nextJson }),
+        }) : null,
+        h('div', { className: 'as-advanced-json' },
+          h('div', { className: 'as-head' },
+            h('span', { className: 'as-muted', style: { fontWeight: 500 } }, `{ } ${t.visualJsonMode ?? 'Advanced JSON source (synced)'}`),
+            h('span', { className: 'as-grow' }),
+            invalid === null ? h(Button, { label: showJson ? (t.close ?? 'Hide') : (t.details ?? 'Show'), small: true, variant: 'ghost', onClick: () => setShowJson(v => !v), testId: 'new-profile-toggle-json' }) : null),
+          (showJson || invalid !== null) ? h('div', { style: { marginTop: '6px' } },
+            h(Field, { label: t.requiredLabel(t.profileContent), invalid: invalid !== null, help: invalid === null ? t.profileContentHelp : h('span', { role: 'alert', 'data-testid': 'new-profile-json-error' }, `${t.jsonInvalid} ${invalid}`) },
+              h('textarea', { className: 'as-input', style: { minHeight: '110px', maxHeight: '220px', fontFamily: 'var(--as-mono)', fontSize: '12px' }, required: true, value: text, spellCheck: false, 'data-testid': 'new-profile-content', onChange: event => setCur({ ...cur, text: event.target.value }) }))) : null)),
       h('div', { className: 'as-actions' }, h(Button, { label: t.save, variant: 'primary', submit: true, disabled: !ready, testId: 'profile-create' }),
         nameMissing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'profile-name-required' }, t.missingField(t.profileName)) : null));
   }
 
   return function ProfilesTab({ t, data, hostName, run, busy, load, profileDrafts, setProfileDrafts }) {
     const [addingLocal, setAddingLocal] = useState(false);
+    const [quickOpen, setQuickOpen] = useState(false);
+    const [notesOpen, setNotesOpen] = useState(false);
     const [credVersion, setCredVersion] = useState(0);
     const { callWithFeedback, feedback: importFeedback } = useHostSyncFeedback({ t, run, busy, onDone: load, hostName });
     const newDraft = profileDrafts?.__new__;
@@ -331,22 +352,32 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       });
     };
     const opener = useFormOpener?.(adding);
-    const open = h(Button, { buttonRef: opener, label: t.newProfile, variant: 'primary', onClick: () => setAdding(true), testId: 'new-profile-open' });
-    // credential.unset re-syncs every bound host, not just those on this card.
+    const open = h(Button, { buttonRef: opener, label: t.newProfile, variant: 'ghost', onClick: () => setAdding(true), testId: 'new-profile-open' });
     const boundHosts = new Set(data.profiles.flatMap(item => item.hosts)).size;
     const empty = data.loaded && data.profiles.length === 0;
+    const showQuick = empty || quickOpen;
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.profiles, count: data.profiles.length },
-        h('div', { className: 'as-actions' }, h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }), adding ? null : open)),
+        h('div', { className: 'as-actions' },
+          !empty ? h(Button, { label: `⚡ ${t.quickSetupTitle ?? 'Quick Setup'}`, variant: 'primary', pressed: quickOpen, onClick: () => setQuickOpen(v => !v), testId: 'quick-setup-toggle' }) : null,
+          h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }),
+          adding ? null : open)),
       importFeedback,
-      h('div', { className: 'as-muted' }, `${t.profilesHint} ${t.profilesApply}`),
-      h('div', { className: 'as-muted', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
-      h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' }, t.tokenNote),
-      adding ? h(NewProfile, { t, run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : undefined }) : null,
+      h('div', { className: 'as-head' },
+        h('span', { className: 'as-muted as-grow', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
+        h(Button, { label: `? ${t.details ?? 'Notes'}`, small: true, variant: 'ghost', pressed: notesOpen, onClick: () => setNotesOpen(v => !v), testId: 'profile-notes-toggle' })),
+      notesOpen ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' },
+        h('div', { className: 'as-muted', style: { marginBottom: '4px' } }, `${t.profilesHint} ${t.profilesApply}`),
+        h('div', null, t.tokenNote)) : null,
+      showQuick ? h(QuickSetupCard, {
+        t, hosts: data.hosts ?? [], profiles: data.profiles ?? [],
+        onDone: async () => { setCredVersion(n => n + 1); await load?.(); },
+      }) : null,
+      adding ? h(NewProfile, { t, hosts: data.hosts ?? [], run, busy, onDone: load, onClose: () => setAdding(false), draft: newDraft, setDraft: setProfileDrafts ? setDraftFor('__new__') : undefined }) : null,
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noProfiles }))
         : data.profiles.map(profile => h(ProfileRow, {
-          key: profile.profile_id, t, profile, boundHosts, hostNames: hostName, run, busy, onDone: load,
+          key: profile.profile_id, t, profile, hosts: data.hosts ?? [], boundHosts, hostNames: hostName, run, busy, onDone: load,
           draft: setProfileDrafts ? (profileDrafts?.[profile.profile_id] ?? null) : undefined,
           setDraft: setProfileDrafts ? setDraftFor(profile.profile_id) : undefined,
           credVersion, onCredChanged: () => setCredVersion(n => n + 1),

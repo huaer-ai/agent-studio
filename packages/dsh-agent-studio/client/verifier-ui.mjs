@@ -41,19 +41,19 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }, 'data-testid': 'verifier-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, t.verifierTitle ?? 'Read-Only Verifier (:ro Sandbox · M6)'),
+        h('strong', { className: 'as-title as-grow' }, t.verifierTitle ?? 'Read-Only Verifier (:ro Sandbox)'),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'verifier-close-drawer' })),
-      h('div', { className: 'as-muted' }, 'Mounts /workspace physically read-only (:ro) inside a separate --network none container so verification cannot modify project files.'),
+      h('div', { className: 'as-muted' }, t.verifierHint ?? 'Mounts /workspace physically read-only (:ro) inside a separate --network none container.'),
       error ? h(Problem, { t, error, testId: 'verifier-error' }) : null,
       h('div', { className: 'as-actions' },
         h('select', { className: 'as-input', value: backend, onChange: e => setBackend(e.target.value), 'data-testid': 'verifier-backend' },
           ...['codex', 'claude-code', 'dsh', 'agy', 'opencode'].map(b => h('option', { key: b, value: b }, b))),
         h('input', {
-          className: 'as-input as-grow', value: model, placeholder: 'Model (optional override)',
+          className: 'as-input as-grow', value: model, placeholder: t.verifierModelPlaceholder ?? 'Model (optional override)',
           onChange: e => setModel(e.target.value), 'data-testid': 'verifier-model',
         }),
         h(Button, {
-          label: running ? (t.loading ?? 'Verifying…') : 'Run :ro Verifier',
+          label: running ? (t.loading ?? 'Verifying…') : (t.verifierSubmit ?? 'Run :ro Verifier'),
           small: true, variant: 'primary', disabled: running,
           onClick: startVerify, testId: 'verifier-submit',
         })),
@@ -63,7 +63,7 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
       }),
       result ? h('div', { className: 'as-note', 'data-tone': tone, 'data-testid': 'verifier-result' },
         h('div', { className: 'as-head' },
-          h('strong', null, `Verdict: ${String(result.verdict ?? 'needs_human').toUpperCase()}`),
+          h('strong', null, t.verifierVerdictLabel ? t.verifierVerdictLabel(String(result.verdict ?? 'needs_human').toUpperCase()) : `Verdict: ${String(result.verdict ?? 'needs_human').toUpperCase()}`),
           h('span', { className: 'as-chip as-mono' }, result.workspace_read_only ? '/workspace:ro' : 'unknown')),
         h('div', { style: { marginTop: '4px' } }, result.summary),
         Array.isArray(result.findings) && result.findings.length > 0

@@ -1,4 +1,5 @@
 import { dictionary } from './i18n.mjs';
+import { openQuickModelSetup } from './session-cockpit.mjs';
 
 // Advisory only: the SDK's model catalog spans hosts. Resolve this session's exact
 // Studio workspace and its assigned profile instead of relying on another host's models.
@@ -37,6 +38,12 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
     const provider = useProjection?.('modelSelection')?.next?.provider;
     const visible = Boolean(dismiss) || !provider;
     const [hint, setHint] = useState(null);
+    const [recheckSeq, setRecheckSeq] = useState(0);
+    useEffect(() => {
+      const onQuickSaved = () => setRecheckSeq(n => n + 1);
+      globalThis.addEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
+      return () => globalThis.removeEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
+    }, []);
     useEffect(() => {
       if (!id || !visible) return;
       const ctrl = new AbortController();
@@ -44,22 +51,32 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
         if (!ctrl.signal.aborted) setHint(reason ? { id, provider, reason } : null);
       }).catch(error => { if (!ctrl.signal.aborted) console.warn('agent-studio: model setup check failed', error); });
       return () => ctrl.abort();
-    }, [id, provider, visible]);
+    }, [id, provider, visible, recheckSeq]);
     if (!visible || !hint || hint.id !== id || hint.provider !== provider) return null;
     const t = dictionary();
     const button = { background: 'transparent', color: 'inherit', border: 0, borderRadius: 6, font: 'inherit', cursor: 'pointer' };
     const configure = h('button', {
       type: 'button', role: dismiss ? 'menuitem' : undefined, 'data-testid': 'studio-model-setup', disabled: locked,
-      style: { ...button, textAlign: 'start', whiteSpace: 'normal', minWidth: 0, padding: '6px 8px', fontSize: '13px', lineHeight: 1.5, overflowWrap: 'anywhere' },
+      style: { ...button, flex: '1 1 auto', textAlign: 'start', whiteSpace: 'normal', minWidth: 0, padding: '6px 8px', fontSize: '13px', lineHeight: 1.5, overflowWrap: 'anywhere' },
       onClick: () => { dismiss?.(); openProfiles(); },
     }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, t.setUpModels));
     if (dismiss) return configure;
     // The dock can render before the panel stylesheet. Follow the composer's own bounds and theme.
     return h('div', { style: {
-      display: 'flex', alignItems: 'center', justifyContent: 'space-between', boxSizing: 'border-box', margin: '0 auto',
+      display: 'flex', alignItems: 'center', gap: 4, justifyContent: 'space-between', boxSizing: 'border-box', margin: '0 auto',
       width: 'calc(100% - 2 * var(--dsh-composer-side-clearance, 16px))', maxWidth: 'var(--dsh-composer-card-max-width, 100%)',
       padding: '2px 6px', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82c4) 9%, transparent)',
-    } }, configure, h('button', { type: 'button', 'aria-label': t.dismiss, title: t.dismiss, 'data-testid': 'studio-model-dismiss',
-      style: { ...button, flex: 'none', width: 32, height: 32, fontSize: 18 }, onClick: () => setHint(null) }, '×'));
+    } },
+      configure,
+      h('button', {
+        type: 'button', 'data-testid': 'studio-quick-model-btn', disabled: locked,
+        style: {
+          ...button, flex: 'none', fontSize: '12px', fontWeight: 600, padding: '4px 9px', whiteSpace: 'nowrap',
+          background: 'var(--dsw-alias-state-business-primary, #3b82c4)', color: 'var(--dsw-alias-label-primary-foreground, #fff)',
+        },
+        onClick: () => openQuickModelSetup(),
+      }, `⚡ ${t.cockpitSetupModel ?? t.setUpModels}`),
+      h('button', { type: 'button', 'aria-label': t.dismiss, title: t.dismiss, 'data-testid': 'studio-model-dismiss',
+        style: { ...button, flex: 'none', width: 32, height: 32, fontSize: 18 }, onClick: () => setHint(null) }, '×'));
   };
 }
