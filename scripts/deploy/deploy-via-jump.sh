@@ -251,7 +251,7 @@ fi
 
 PATCH_FILE="$DSH_HOME/profiles/$DSH_PROFILE_NAME/cordis.patch.yml"
 DOCS_DIR=""
-CUSTOM_PATCH_TAIL=""
+CUSTOM_OVERLAY_JSON="[]"
 if [ -f "$PATCH_FILE" ]; then
   DOCS_DIR="$(node -e '
     const fs = require("node:fs");
@@ -259,12 +259,18 @@ if [ -f "$PATCH_FILE" ]; then
     const m = raw.match(/"documentsDirectory"\s*:\s*"([^"]+)"/);
     if (m) process.stdout.write(m[1]);
   ' "$PATCH_FILE" 2>/dev/null || true)"
-  CUSTOM_PATCH_TAIL="$(node -e '
-    const fs = require("node:fs");
-    const raw = fs.readFileSync(process.argv[1], "utf8");
-    const idx = raw.indexOf("\n- id:");
-    if (idx >= 0) process.stdout.write(raw.slice(idx));
-  ' "$PATCH_FILE" 2>/dev/null || true)"
+  CUSTOM_OVERLAY_JSON="$(node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    import { createRequire } from "node:module";
+    const req = createRequire(process.argv[2]);
+    const yaml = req("yaml");
+    const items = yaml.parse(readFileSync(process.argv[1], "utf8"));
+    const managed = new Set(["connection", "workspace-controller", "ui-cua", "cua-runtime"]);
+    const extras = Array.isArray(items)
+      ? items.filter(it => it && typeof it === "object" && !("insert" in it) && !managed.has(it.id))
+      : [];
+    process.stdout.write(JSON.stringify(extras));
+  ' "$PATCH_FILE" "$DSH_HOME/profiles/$DSH_PROFILE_NAME/package.json" 2>/dev/null || echo '[]')"
 fi
 
 if [ -n "$EXISTING_PID" ]; then
@@ -307,8 +313,18 @@ else
   DSH_HOME="$DSH_HOME" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \
     bash scripts/deploy/install-and-test.sh --install-only
 fi
-if [ -n "$CUSTOM_PATCH_TAIL" ] && [ -f "$PATCH_FILE" ]; then
-  printf '%s\n' "$CUSTOM_PATCH_TAIL" >>"$PATCH_FILE"
+if [ "$CUSTOM_OVERLAY_JSON" != "[]" ] && [ -f "$PATCH_FILE" ]; then
+  node --input-type=module -e '
+    import { readFileSync, writeFileSync } from "node:fs";
+    import { createRequire } from "node:module";
+    const req = createRequire(process.argv[3]);
+    const yaml = req("yaml");
+    const base = yaml.parse(readFileSync(process.argv[1], "utf8"));
+    const extras = JSON.parse(process.argv[2]);
+    if (Array.isArray(base) && Array.isArray(extras) && extras.length > 0) {
+      writeFileSync(process.argv[1], JSON.stringify([...base, ...extras], null, 2) + "\n", { mode: 0o600 });
+    }
+  ' "$PATCH_FILE" "$CUSTOM_OVERLAY_JSON" "$DSH_HOME/profiles/$DSH_PROFILE_NAME/package.json"
   echo "  Preserved custom user overlays in $PATCH_FILE."
 fi
 
