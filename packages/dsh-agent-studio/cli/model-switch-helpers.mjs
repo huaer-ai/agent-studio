@@ -61,6 +61,13 @@ export function validateBackendModel(profileContent, backend, model) {
   const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
   const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
 
+  // 0) Subscription route prefix "subscription/<model>" (BYOS OAuth login on host) is valid for subscription-capable backends.
+  if (hasRoutePrefix && routePrefix === 'subscription') {
+    requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed subscription model id');
+    requireThat(['claude-code', 'codex', 'agy'].includes(norm), 'incompatible-backend-protocol', `backend ${norm} does not use subscription route`);
+    return;
+  }
+
   // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
   if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
     requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
@@ -100,6 +107,7 @@ export function resolveModelRoute(profileContent, backend, model) {
   const providers = profileContent?.model_config?.providers ?? {};
   const names = Object.keys(providers).sort();
   if (names.length === 0) return '';
+  if (typeof model === 'string' && model.startsWith('subscription/')) return 'subscription';
   if (typeof model === 'string' && model.includes('/')) {
     const slash = model.indexOf('/');
     const route = model.slice(0, slash);
@@ -126,6 +134,7 @@ export function resolveModelRoute(profileContent, backend, model) {
 
 /** Verify F6 credential presence for the resolved model provider route before switching or saving defaults (#59). */
 export async function checkRouteCredential(profileContent, backend, model, checkCredentialConfigured) {
+  if (typeof model === 'string' && model.startsWith('subscription/')) return;
   if (typeof checkCredentialConfigured !== 'function' || !profileContent?.model_config?.providers) return;
   const providers = profileContent.model_config.providers;
   const norm = normalizeBackend(backend);

@@ -1,5 +1,13 @@
-// v1.1 T3-Style 3-in-1 In-Session Model + Thinking Level + Permission Mode Picker Popover.
-// Inlined into workspaces-tab.mjs via session-cockpit.mjs; top-level identifiers use `cp` / `CP_` prefix.
+// v1.2 T3 Code-Style 3-in-1 In-Session Picker:
+// Column 1 = First-Class Code Agents (DSH Native, Claude Code, Codex, Antigravity, OpenCode, M8 Harnesses)
+// Column 2 = Searchable Models for that Code Agent (Subscription / DSH Unified Pool / Profile)
+// Column 3 = Thinking Level + Real Permission Mode (syncs DSH remote.session.selectModel + dsh-permission-presets!)
+
+const CP_PERMS = Object.freeze([
+  ['read_only', '🔒', 'cockpitPermReadOnly', 'cockpitPermReadOnlyDesc', '只读审查', '仅检视与规划，不修改文件或执行高危命令'],
+  ['auto_edit', '✏️', 'cockpitPermAutoEdit', 'cockpitPermAutoEditDesc', '自动编辑', '自动编辑工作区文件，危险命令仍需确认'],
+  ['full_access', '⚡', 'cockpitPermFullAccess', 'cockpitPermFullAccessDesc', '完全访问', '在当前工作区/沙箱内全自动执行命令与编辑'],
+]);
 
 const CP_API_BACKENDS = Object.freeze({
   'anthropic-messages': ['claude-code', 'opencode', 'agy', 'dsh'],
@@ -8,32 +16,63 @@ const CP_API_BACKENDS = Object.freeze({
   'google-generative-ai': ['opencode', 'agy', 'dsh'],
 });
 
-const CP_PERMS = Object.freeze([
-  ['read_only', '🔒', 'cockpitPermReadOnly', 'cockpitPermReadOnlyDesc', 'Read-only', 'Inspect & plan only'],
-  ['auto_edit', '✏️', 'cockpitPermAutoEdit', 'cockpitPermAutoEditDesc', 'Auto-edit', 'Auto-apply edits; confirm risky commands'],
-  ['full_access', '⚡', 'cockpitPermFullAccess', 'cockpitPermFullAccessDesc', 'Full access', 'Auto-run inside this workspace'],
-]);
-
-function cpPickBackend(api, currentBackend) {
-  const compat = CP_API_BACKENDS[api] ?? ['dsh'];
-  if (currentBackend && compat.includes(currentBackend)) return currentBackend;
-  return compat[0] ?? 'dsh';
+function cpFallbackAgentsFromProfile(rich) {
+  const providers = Array.isArray(rich?.profile?.providers) ? rich.profile.providers : [];
+  if (providers.length === 0) return [];
+  const byBackend = new Map([
+    ['dsh', { id: 'dsh', name: 'DSH 原生', icon: '◈', dsh_provider: null, ready: true, models: [] }],
+    ['claude-code', { id: 'claude-code', name: 'Claude Code', icon: '✴', dsh_provider: 'studio:claude-code', ready: false, models: [] }],
+    ['codex', { id: 'codex', name: 'Codex', icon: '◎', dsh_provider: 'studio:codex', ready: false, models: [] }],
+    ['opencode', { id: 'opencode', name: 'OpenCode', icon: '▣', dsh_provider: 'studio:opencode', ready: false, models: [] }],
+    ['agy', { id: 'agy', name: 'Antigravity', icon: '▲', dsh_provider: 'studio:agy', ready: false, models: [] }],
+  ]);
+  for (const p of providers) {
+    const compat = CP_API_BACKENDS[p.api] ?? ['dsh'];
+    for (const bid of compat) {
+      const ag = byBackend.get(bid);
+      if (!ag) continue;
+      for (const m of (p.models ?? [])) {
+        ag.models.push({
+          id: m,
+          label: m,
+          route: p.route,
+          provider_label: p.displayName ?? p.route,
+          dsh_provider: bid === 'dsh' ? p.route : ag.dsh_provider,
+          dsh_model: m,
+          source: 'profile',
+          configured: p.configured !== false,
+          reasoningEfforts: p.reasoningEfforts ?? ['low', 'medium', 'high'],
+        });
+      }
+      if (ag.models.length > 0) ag.ready = true;
+    }
+  }
+  return [...byBackend.values()].filter(a => a.models.length > 0 || a.id === 'dsh');
 }
 
-export function createCockpitModelPicker({ React, call, Button }) {
+export function createCockpitModelPicker({ React, call, Button, selectDshModel, openAgentsTab }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
   return function CockpitModelPicker({ t, sessionId, rich, onPolicyChanged, onOpenSetup }) {
     const [open, setOpen] = useState(false);
-    const [routeFilter, setRouteFilter] = useState('all');
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const wrapRef = useRef(null);
 
-    const providers = Array.isArray(rich?.profile?.providers) ? rich.profile.providers : [];
     const policy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
+    const codeAgents = (Array.isArray(rich?.code_agents) && rich.code_agents.length > 0)
+      ? rich.code_agents
+      : cpFallbackAgentsFromProfile(rich);
+
+    const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
+    useEffect(() => {
+      if (open && policy.backend && codeAgents.some(a => a.id === policy.backend)) {
+        setAgentFilter(policy.backend);
+      }
+    }, [open]);
+
     const activePerm = CP_PERMS.find(p => p[0] === policy.permission_mode) ?? CP_PERMS[1];
 
     useEffect(() => {
@@ -48,27 +87,40 @@ export function createCockpitModelPicker({ React, call, Button }) {
       };
     }, [open]);
 
-    const allModels = [];
-    for (const p of providers) {
-      for (const m of (p.models ?? [])) {
-        allModels.push({ route: p.route, providerLabel: p.displayName ?? p.route, api: p.api, configured: p.configured !== false, model: m, efforts: p.reasoningEfforts ?? ['low', 'medium', 'high'] });
-      }
-    }
+    const selectedAgent = codeAgents.find(a => a.id === agentFilter) ?? codeAgents.find(a => a.ready) ?? codeAgents[0] ?? null;
+    const rawModels = selectedAgent?.models ?? [];
     const q = query.trim().toLowerCase();
-    const visibleModels = allModels.filter(item =>
-      (routeFilter === 'all' || item.route === routeFilter)
-      && (!q || item.model.toLowerCase().includes(q) || item.providerLabel.toLowerCase().includes(q) || item.route.toLowerCase().includes(q)));
+    const visibleModels = rawModels.filter(item =>
+      !q
+      || String(item.label ?? '').toLowerCase().includes(q)
+      || String(item.id ?? '').toLowerCase().includes(q)
+      || String(item.provider_label ?? '').toLowerCase().includes(q));
 
-    const applyPolicy = async patch => {
+    const applyPolicy = async (patch, explicitDshSelect = null) => {
       if (busy) return;
       setBusy(true);
       setFeedback(null);
       try {
         const res = await call('session.policy.set', { session_id: sessionId, ...patch });
+        const dshTarget = explicitDshSelect ?? res?.dsh_select_model ?? null;
+        let dshSwitched = false;
+        if (dshTarget?.provider && dshTarget?.model && typeof selectDshModel === 'function') {
+          try {
+            await selectDshModel({
+              sessionId,
+              provider: dshTarget.provider,
+              model: dshTarget.model,
+              ...(dshTarget.reasoningEffort ? { reasoningEffort: dshTarget.reasoningEffort } : {}),
+            });
+            dshSwitched = true;
+          } catch (dshErr) {
+            console.warn('agent-studio: dsh session.selectModel warning', dshErr);
+          }
+        }
         const ms = res?.model_switch;
         if (ms) {
           const msg = t.switchOutcome ? t.switchOutcome(ms) : `${ms.mode}: ${ms.model ?? ''}`;
-          setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: msg });
+          setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg });
         } else if (patch.permission_mode) {
           const pInfo = CP_PERMS.find(p => p[0] === patch.permission_mode);
           setFeedback({ tone: 'ok', text: `${pInfo?.[1] ?? ''} ${t[pInfo?.[2]] ?? pInfo?.[4] ?? patch.permission_mode}` });
@@ -81,67 +133,82 @@ export function createCockpitModelPicker({ React, call, Button }) {
       }
     };
 
-    const currentEntry = allModels.find(x => x.model === policy.model) ?? null;
-    const efforts = currentEntry?.efforts?.length ? currentEntry.efforts : ['low', 'medium', 'high'];
-    const triggerLabel = policy.model
-      ? `✦ ${policy.model}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
-      : `${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
+    const currentAgent = codeAgents.find(a => a.id === policy.backend) ?? selectedAgent;
+    const currentModelObj = (currentAgent?.models ?? []).find(x => x.id === policy.model || x.dsh_model === policy.model || x.label === policy.model) ?? null;
+    const efforts = currentModelObj?.reasoningEfforts?.length ? currentModelObj.reasoningEfforts : ['low', 'medium', 'high'];
+    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${currentAgent.name}` : '✦';
+    const shortModel = currentModelObj?.label || (policy.model ? policy.model.split('/').pop() : '');
+    const triggerLabel = shortModel
+      ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
+      : `${agentBadge} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
 
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
       h('button', {
-        type: 'button',
-        className: 'as-cockpit-pill',
-        'aria-expanded': String(open),
-        'data-active': String(open),
+        type: 'button', className: 'as-cockpit-pill',
+        'aria-expanded': String(open), 'data-active': String(open),
         'data-testid': 'cockpit-model-picker-toggle',
         onClick: () => setOpen(v => !v),
       }, triggerLabel),
-      open ? h('div', { className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Model & Permission Picker', 'data-testid': 'cockpit-model-picker' },
+      open ? h('div', { className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker', 'data-testid': 'cockpit-model-picker' },
         h('div', { className: 'as-picker-grid' },
-          // Column 1: Provider Rail
+          // Column 1: First-Class Code Agents Rail (T3 Code Style!)
           h('div', { className: 'as-picker-rail' },
-            h('button', {
-              type: 'button', className: `as-picker-rail-btn${routeFilter === 'all' ? ' is-active' : ''}`,
-              onClick: () => setRouteFilter('all'), 'data-testid': 'picker-route-all',
-            }, `★ ${t.cockpitAllProviders ?? 'All'}`),
-            ...providers.map(p => h('button', {
-              key: p.route, type: 'button',
-              className: `as-picker-rail-btn${routeFilter === p.route ? ' is-active' : ''}`,
-              onClick: () => setRouteFilter(p.route), 'data-testid': `picker-route-${p.route}`,
+            h('div', { className: 'as-picker-sec-title', style: { padding: '2px 6px' } }, t.cockpitCodeAgentsTitle ?? 'Code Agent'),
+            ...codeAgents.map(ag => h('button', {
+              key: ag.id, type: 'button',
+              className: `as-picker-rail-btn${selectedAgent?.id === ag.id ? ' is-active' : ''}`,
+              onClick: () => setAgentFilter(ag.id), 'data-testid': `picker-agent-${ag.id}`,
             },
-              h('span', { className: 'as-dot', 'data-tone': p.configured !== false ? 'ok' : 'warn' }),
-              h('span', { className: 'as-name' }, p.displayName ?? p.route))),
+              h('span', { 'aria-hidden': true, style: { flex: 'none' } }, ag.icon || '⚙'),
+              h('span', { className: 'as-name' }, ag.name),
+              h('span', { className: 'as-dot', 'data-tone': ag.ready ? 'ok' : (ag.cli_installed ? 'warn' : 'bad') }))),
             h('span', { className: 'as-grow' }),
             h('button', {
               type: 'button', className: 'as-picker-rail-btn',
+              onClick: () => { setOpen(false); openAgentsTab?.(); }, 'data-testid': 'picker-manage-agents',
+            }, t.cockpitManageAgents ?? '🔑 订阅与智能体'),
+            h('button', {
+              type: 'button', className: 'as-picker-rail-btn',
               onClick: () => { setOpen(false); onOpenSetup?.(); }, 'data-testid': 'picker-manage-models',
-            }, t.cockpitManageModels ?? '+ Manage models')),
+            }, t.cockpitManageModels ?? '+ 添加模型')),
 
-          // Column 2: Searchable Model List
+          // Column 2: Searchable Model List for the selected Code Agent
           h('div', { className: 'as-picker-models' },
             h('input', {
               className: 'as-input', style: { padding: '5px 8px', fontSize: '12.5px' },
-              value: query, placeholder: t.cockpitModelSearch ?? 'Search models…',
+              value: query, placeholder: t.cockpitModelSearch ?? '搜索模型…',
               onChange: e => setQuery(e.target.value), 'data-testid': 'picker-model-search',
             }),
             h('div', { className: 'as-picker-list' },
               visibleModels.length === 0
-                ? h('div', { className: 'as-muted', style: { padding: '12px 6px' } },
-                    providers.length === 0 ? (t.cockpitSetupModel ?? 'Set up models') : '—')
+                ? h('div', { className: 'as-muted', style: { padding: '12px 6px', lineHeight: 1.5 } },
+                    selectedAgent?.supports_subscription && !selectedAgent?.subscription_authenticated
+                      ? `${selectedAgent.name} 尚未登录订阅，也没有匹配的 DSH 模型。点击左侧「订阅与智能体」一键登录。`
+                      : (t.cockpitSetupModel ?? '暂无可用模型，请先配置 DSH 模型库或完成订阅登录。'))
                 : visibleModels.map((item, idx) => {
-                    const selected = item.model === policy.model;
-                    const targetBackend = cpPickBackend(item.api, policy.backend);
+                    const selected = policy.backend === selectedAgent?.id
+                      && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
+                    const tag = item.source === 'subscription' ? '订阅' : item.source === 'dsh' ? item.route : '档案';
                     return h('button', {
-                      key: `${item.route}:${item.model}`, type: 'button', disabled: busy,
+                      key: `${selectedAgent?.id}:${item.dsh_provider}:${item.id}`, type: 'button', disabled: busy,
                       className: `as-picker-item${selected ? ' is-active' : ''}`,
-                      'data-testid': `picker-model-${item.model}`,
-                      onClick: () => applyPolicy({ backend: targetBackend, model: item.model, ...(policy.reasoning_effort ? { reasoning_effort: policy.reasoning_effort } : {}) }),
+                      'data-testid': `picker-model-${item.label || item.id}`,
+                      onClick: () => applyPolicy({
+                        backend: selectedAgent?.id ?? 'dsh',
+                        ...(selectedAgent?.id === 'dsh' && item.dsh_provider ? { dsh_provider: item.dsh_provider } : {}),
+                        model: item.dsh_model || item.id,
+                        ...(policy.reasoning_effort ? { reasoning_effort: policy.reasoning_effort } : {}),
+                      }, item.dsh_provider ? {
+                        provider: item.dsh_provider,
+                        model: item.dsh_model || item.id,
+                        ...(policy.reasoning_effort ? { reasoningEffort: policy.reasoning_effort } : {}),
+                      } : null),
                     },
-                      h('span', { className: 'as-name as-mono' }, `${selected ? '✓ ' : ''}${item.model}`),
-                      h('span', { className: 'as-muted', style: { fontSize: '11px' } }, idx < 5 ? `${targetBackend} · #${idx + 1}` : targetBackend));
+                      h('span', { className: 'as-name as-mono' }, `${selected ? '✓ ' : ''}${item.label || item.id}`),
+                      h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, idx < 5 ? `${tag} · #${idx + 1}` : tag));
                   }))),
 
-          // Column 3: Thinking Level + Permission Mode
+          // Column 3: Thinking Level + Real Permission Mode
           h('div', { className: 'as-picker-side' },
             h('div', { className: 'as-picker-sec-title' }, t.cockpitThinkingTitle ?? 'Thinking Level'),
             h('div', { className: 'as-picker-efforts' },
@@ -152,10 +219,15 @@ export function createCockpitModelPicker({ React, call, Button }) {
                   key: lvl || 'auto', type: 'button', disabled: busy || !policy.model,
                   className: `as-picker-item${selected ? ' is-active' : ''}`,
                   'data-testid': `picker-effort-${lvl || 'auto'}`,
-                  onClick: () => applyPolicy({ backend: policy.backend, model: policy.model, reasoning_effort: lvl }),
+                  onClick: () => applyPolicy({
+                    backend: policy.backend,
+                    ...(policy.dsh_provider ? { dsh_provider: policy.dsh_provider } : {}),
+                    model: policy.model,
+                    reasoning_effort: lvl,
+                  }),
                 }, h('span', null, label), selected ? h('span', null, '✓') : null);
               })),
-            h('div', { className: 'as-picker-sec-title', style: { marginTop: '8px' } }, t.cockpitPermTitle ?? 'Permission Mode'),
+            h('div', { className: 'as-picker-sec-title', style: { marginTop: '8px' } }, t.cockpitPermTitle ?? '权限模式'),
             h('div', { className: 'as-seg as-perm-seg', role: 'group', 'aria-label': t.cockpitPermTitle ?? 'Permission Mode' },
               ...CP_PERMS.map(([mode, icon, labelKey, , fallbackLabel]) => h(Button, {
                 key: mode, small: true, pressed: policy.permission_mode === mode, disabled: busy,

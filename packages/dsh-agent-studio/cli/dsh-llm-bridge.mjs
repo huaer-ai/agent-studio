@@ -93,7 +93,15 @@ export class DshLlmBridgeAdapter {
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
     const rawModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
-    const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+    let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+    let dispatchEnv = envTarget.env ? { ...envTarget.env } : undefined;
+    if (effectiveModel.startsWith('subscription/')) {
+      requireThat(envTarget.kind !== 'sandbox', 'subscription-sandbox-unsupported',
+        'subscription login runs on bare-host workspaces directly; for --network none sandboxes, use a synced DSH model route or apply the daemon egress OAuth proxy patch');
+      effectiveModel = effectiveModel.slice('subscription/'.length).trim();
+      const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
+      if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
+    }
     const rawEffort = (defaults?.backend === backend && (Boolean(defaults.model) || defaults.reasoning_effort !== undefined)) ? (defaults.reasoning_effort ?? '') : (options.reasoningEffort ?? '');
     const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
 
@@ -113,6 +121,7 @@ export class DshLlmBridgeAdapter {
       model: effectiveModel, reasoning_effort: effectiveEffort, prompt,
       ...(effectiveNativeId ? { native_session_id: effectiveNativeId } : {}),
       ...(envTarget.argv ? { argv: envTarget.argv } : {}),
+      ...(dispatchEnv ? { env: dispatchEnv } : {}),
     };
     if (prevPending) {
       requireThat(

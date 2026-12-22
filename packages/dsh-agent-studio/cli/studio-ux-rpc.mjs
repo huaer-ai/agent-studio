@@ -13,6 +13,7 @@ import {
 import {
   handleHostDiagnose, handleSessionCockpitStatus, handleSessionPolicySet,
 } from './studio-ux-cockpit-rpc.mjs';
+import { CODE_AGENT_RPC_METHODS, dispatchCodeAgentRpc } from './code-agents-wire.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -22,7 +23,9 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'session.cockpit.status',
   'session.policy.set',
   'host.diagnose',
+  ...CODE_AGENT_RPC_METHODS,
 ]);
+const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
 
 export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
 
@@ -295,6 +298,9 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
 }
 
 export async function dispatchStudioUxRpc(method, input, signal, principal, deps) {
+  if (CODE_AGENT_METHOD_SET.has(method)) {
+    return dispatchCodeAgentRpc(method, input, principal, deps);
+  }
   switch (method) {
     case 'profile.presets':
       fields(input, []);

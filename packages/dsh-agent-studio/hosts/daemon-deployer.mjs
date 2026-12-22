@@ -21,12 +21,13 @@ export class DaemonDeployer {
    * @param options.distDir    directory containing agent-studio-daemon-linux-{amd64,arm64}
    * @param options.connectFn  (hostRow, artifact) => Promise<DaemonClient>
    */
-  constructor({ store, profiles, distDir, connectFn, onIdentityMismatch = async () => {} }) {
+  constructor({ store, profiles, distDir, connectFn, onIdentityMismatch = async () => {}, augmentSyncPayload = null }) {
     this.store = store;
     this.profiles = profiles;
     this.distDir = distDir;
     this.connectFn = connectFn;
     this.onIdentityMismatch = onIdentityMismatch;
+    this.augmentSyncPayload = augmentSyncPayload;
     this.clients = new Map();
     this.connecting = new Map();
     this.probing = new Map();
@@ -299,10 +300,29 @@ export class DaemonDeployer {
       const target = this.#readHostSyncTarget(host_id);
       if (target.missing) return { synced: false, reason: 'profile-not-found' };
       if (target.unbound) {
-        const res = await client.syncProfile({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
+        let unboundPayload = { profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} };
+        if (typeof this.augmentSyncPayload === 'function') {
+          unboundPayload = await this.augmentSyncPayload(host_id, unboundPayload);
+        }
+        const liveHostUnbound = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(host_id);
+        if (!liveHostUnbound || liveHostUnbound.state !== HostState.ready || liveHostUnbound.error_code === 'host-identity-changed') {
+          return { synced: false, reason: liveHostUnbound?.error_code || 'host-not-ready' };
+        }
+        const activeClientUnbound = this.getClient(host_id);
+        if (!activeClientUnbound) return { synced: false, reason: 'daemon-not-connected' };
+        const res = await activeClientUnbound.syncProfile(unboundPayload);
         return { synced: true, ...res };
       }
       const resolved_secrets = await this.profiles.resolveAllSecrets(target.content);
+      let syncPayload = {
+        profile_id: target.profile_id,
+        digest: target.digest,
+        content: target.content,
+        resolved_secrets,
+      };
+      if (typeof this.augmentSyncPayload === 'function') {
+        syncPayload = await this.augmentSyncPayload(host_id, syncPayload);
+      }
       // Re-check host readiness & identity after async secret resolution so secrets never reach an unready or replaced host.
       const liveHost = this.store.db.prepare('SELECT state,error_code FROM hosts WHERE host_id=?').get(host_id);
       if (!liveHost || liveHost.state !== HostState.ready || liveHost.error_code === 'host-identity-changed') {
@@ -316,12 +336,7 @@ export class DaemonDeployer {
       }
       const activeClient = this.getClient(host_id);
       if (!activeClient) return { synced: false, reason: 'daemon-not-connected' };
-      const res = await activeClient.syncProfile({
-        profile_id: target.profile_id,
-        digest: target.digest,
-        content: target.content,
-        resolved_secrets,
-      });
+      const res = await activeClient.syncProfile(syncPayload);
       return { synced: true, ...res };
     }
     return { synced: false, reason: 'sync-contention' };

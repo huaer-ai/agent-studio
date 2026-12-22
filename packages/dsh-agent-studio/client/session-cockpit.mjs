@@ -11,7 +11,7 @@ const scModalListeners = new Set();
 let scModalState = null;
 
 export function openQuickModelSetup(opts = {}) {
-  scModalState = { open: true, hostId: opts.hostId ?? '', ts: Date.now() };
+  scModalState = { open: true, hostId: opts.hostId ?? '', targetMode: opts.targetMode ?? 'auto', ts: Date.now() };
   for (const fn of scModalListeners) {
     try { fn(scModalState); } catch (err) { console.warn(err); }
   }
@@ -85,7 +85,8 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
           h('strong', { className: 'as-title as-grow' }, isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup'),
           h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: closeQuickModelSetup, testId: 'quick-modal-close' })),
         h(QuickSetupCard, {
-          t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '', compact: true,
+          t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '',
+          defaultTargetMode: modal.targetMode || 'auto', compact: true,
           onDone: async res => {
             onConfigured?.(res);
           },
@@ -173,11 +174,11 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, openAgentsTab }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
-  const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton });
+  const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton, selectDshModel, openAgentsTab });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });

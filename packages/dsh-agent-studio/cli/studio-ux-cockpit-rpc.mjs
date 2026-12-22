@@ -75,7 +75,7 @@ function normalizeModelIds(models) {
 
 export async function handleSessionCockpitStatus(principal, input, signal, {
   ctx, router, hosts, workspaces, profiles, coordinator, runLineage, previews, prReactions,
-  git, store, sessionDefaults, getSessionPersistence,
+  git, store, sessionDefaults, getSessionPersistence, dshModelSync, codeAgents,
 }) {
   fields(input, ['session_id', 'refresh_diff'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
@@ -153,6 +153,18 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     permission_mode: getSessionPermission(store ?? coordinator, sessionId),
   };
 
+  let codeAgentsCatalog = null;
+  if (codeAgents) {
+    try { codeAgentsCatalog = await codeAgents.buildCatalog(principal, { host_id: ws.host_id }); }
+    catch (err) { void err; codeAgentsCatalog = null; }
+  }
+  const dshModelsCount = (codeAgentsCatalog?.dsh_models?.providers ?? []).reduce((n, p) => n + (p.models?.length ?? 0), 0);
+  const anyReadyAgent = Boolean(codeAgentsCatalog?.agents?.some(a => a.ready));
+  if (needsModelSetup && (dshModelsCount > 0 || anyReadyAgent)) {
+    needsModelSetup = false;
+    setupReason = null;
+  }
+
   let activePreviews = [];
   if (previews?.list) {
     try { activePreviews = previews.list(principal, { workspace_id: ws.workspace_id }); }
@@ -191,6 +203,9 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     host_arch: host.arch ?? null,
     docker_ready: Boolean(host.docker_ready),
     profile: profileSummary,
+    code_agents: codeAgentsCatalog?.agents ?? [],
+    dsh_models: codeAgentsCatalog?.dsh_models ?? null,
+    dsh_models_count: dshModelsCount,
     needs_model_setup: needsModelSetup,
     setup_reason: setupReason,
     session_policy: sessionPolicy,
@@ -204,42 +219,108 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 }
 
 export async function handleSessionPolicySet(principal, input, {
-  coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults,
+  ctx, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, dshModelSync,
 }) {
-  fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id'], ['session_id']);
+  fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
   const owner = store ?? coordinator;
 
   let permissionMode = getSessionPermission(owner, sessionId);
+  let dshPermissionSynced = false;
   if (input.permission_mode !== undefined) {
     permissionMode = setSessionPermission(owner, sessionId, text(input.permission_mode, 'permission_mode', 32)).mode;
+    const permSvc = ctx?.get?.('permissionPresets') ?? ctx?.permissionPresets;
+    const liveSess = ctx?.sessions?.get?.(sessionId);
+    if (permSvc && typeof permSvc.set === 'function' && liveSess) {
+      try {
+        const targetPreset = permissionMode === 'full_access' ? 'danger-full-access' : 'workspace-write';
+        await permSvc.set(liveSess, targetPreset);
+        dshPermissionSynced = true;
+      } catch (err) {
+        ctx?.logger?.debug?.('agent-studio: dsh permission preset sync skipped: %s', err?.message ?? String(err));
+      }
+    }
   }
 
   let modelSwitch = null;
+  let dshSelectModel = null;
   const active = coordinator?.activeForSession?.(principal, sessionId);
   const saved = sessionDefaults?.get?.(sessionId);
   const effectiveModelInput = input.model !== undefined
     ? text(input.model, 'model', 256).trim()
     : (input.reasoning_effort !== undefined ? (active?.model ?? saved?.model ?? '') : '');
   if (input.model !== undefined) requireThat(effectiveModelInput.length > 0, 'invalid-input', 'model cannot be empty');
+  const requestedBackend = input.backend ? text(input.backend, 'backend', 64) : (active?.backend ?? saved?.backend ?? 'dsh');
+  const dshProvider = input.dsh_provider ? text(input.dsh_provider, 'dsh_provider', 128).trim() : '';
+
   if (effectiveModelInput.length > 0) {
-    const backend = input.backend ? text(input.backend, 'backend', 64) : (active?.backend ?? saved?.backend ?? 'dsh');
-    modelSwitch = await switchSessionModel(principal, {
-      session_id: sessionId,
-      backend,
-      model: effectiveModelInput,
-      reasoning_effort: input.reasoning_effort,
-      expected_run_id: input.expected_run_id,
-    }, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });
+    if (requestedBackend === 'dsh' && dshProvider) {
+      const effortVal = typeof input.reasoning_effort === 'string' ? input.reasoning_effort.trim() : '';
+      const bareModel = effectiveModelInput.startsWith(`${dshProvider}/`)
+        ? effectiveModelInput.slice(dshProvider.length + 1)
+        : effectiveModelInput;
+      sessionDefaults?.set?.(sessionId, {
+        backend: 'dsh',
+        dsh_provider: dshProvider,
+        model: bareModel,
+        ...(effortVal ? { reasoning_effort: effortVal } : {}),
+      });
+      modelSwitch = {
+        mode: 'configured',
+        session_id: sessionId,
+        backend: 'dsh',
+        dsh_provider: dshProvider,
+        model: bareModel,
+        ...(effortVal ? { reasoning_effort: effortVal } : {}),
+      };
+      dshSelectModel = {
+        provider: dshProvider,
+        model: bareModel,
+        ...(effortVal ? { reasoningEffort: effortVal } : {}),
+      };
+    } else {
+      const mergedProfileForSession = async (p, sid, act) => {
+        const baseProf = await profileForSession?.(p, sid, act);
+        const synced = dshModelSync?.getCachedProviders?.()?.filter(x => x.routable && x.sync_enabled) ?? [];
+        if (synced.length === 0) return baseProf;
+        const merged = baseProf ? structuredClone(baseProf) : { backends: {} };
+        const provs = { ...(merged.model_config?.providers ?? {}) };
+        for (const sp of synced) {
+          if (!Object.hasOwn(provs, sp.route)) {
+            provs[sp.route] = { api: sp.api, baseURL: sp.baseURL, models: sp.models, reasoningEfforts: sp.reasoningEfforts };
+          }
+        }
+        merged.model_config = { ...(merged.model_config ?? {}), providers: provs };
+        return merged;
+      };
+      modelSwitch = await switchSessionModel(principal, {
+        session_id: sessionId,
+        backend: requestedBackend,
+        model: effectiveModelInput,
+        reasoning_effort: input.reasoning_effort,
+        expected_run_id: input.expected_run_id,
+      }, { coordinator, store, profileForSession: mergedProfileForSession, checkCredentialConfigured, sessionDefaults });
+      const normRemote = requestedBackend === 'claude' ? 'claude-code' : requestedBackend;
+      if (['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
+        const effortVal = modelSwitch?.reasoning_effort ?? (typeof input.reasoning_effort === 'string' ? input.reasoning_effort.trim() : '');
+        dshSelectModel = {
+          provider: `studio:${normRemote}`,
+          model: modelSwitch?.model ?? effectiveModelInput,
+          ...(effortVal ? { reasoningEffort: effortVal } : {}),
+        };
+      }
+    }
   }
 
   const nextSaved = sessionDefaults?.get?.(sessionId) ?? null;
   const activeAfter = coordinator?.activeForSession?.(principal, sessionId);
   const policy = {
-    backend: modelSwitch?.backend ?? activeAfter?.backend ?? nextSaved?.backend ?? (input.backend || 'dsh'),
+    backend: modelSwitch?.backend ?? activeAfter?.backend ?? nextSaved?.backend ?? (requestedBackend || 'dsh'),
+    ...(nextSaved?.dsh_provider || dshProvider ? { dsh_provider: dshProvider || nextSaved?.dsh_provider } : {}),
     model: modelSwitch?.model ?? activeAfter?.model ?? nextSaved?.model ?? '',
     reasoning_effort: modelSwitch?.reasoning_effort ?? activeAfter?.reasoning_effort ?? nextSaved?.reasoning_effort ?? (input.reasoning_effort || ''),
     permission_mode: permissionMode,
+    dsh_permission_synced: dshPermissionSynced,
   };
   store?.audit?.(principal, 'session.policy.set', sessionId, 'done', {
     backend: policy.backend,
@@ -248,7 +329,12 @@ export async function handleSessionPolicySet(principal, input, {
     permission_mode: policy.permission_mode,
     ...(modelSwitch?.mode ? { switch_mode: modelSwitch.mode } : {}),
   });
-  return { session_id: sessionId, policy, ...(modelSwitch ? { model_switch: modelSwitch } : {}) };
+  return {
+    session_id: sessionId,
+    policy,
+    ...(modelSwitch ? { model_switch: modelSwitch } : {}),
+    ...(dshSelectModel ? { dsh_select_model: dshSelectModel } : {}),
+  };
 }
 
 export async function handleHostDiagnose(principal, input, { hosts, profiles, daemons, workspaces }) {

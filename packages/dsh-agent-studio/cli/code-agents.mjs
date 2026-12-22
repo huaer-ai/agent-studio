@@ -1,0 +1,336 @@
+// First-class Code Agent registry (T3 Code ProviderInstance model) + remote Subscription/OAuth Login (BYOS).
+import { randomUUID } from 'node:crypto';
+import { requireThat, text } from '../store.mjs';
+import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { HARNESS_PRESETS } from '../profiles/harness-presets.mjs';
+import {
+  AUTH_BACKENDS, CODE_AGENT_SPECS, ambientMarkerPaths, authDirForHost, authMarkerPaths,
+  buildLoginCommand, ingestLoginOutput, sanitizeInstance, shellQuote,
+} from './code-agents-auth.mjs';
+export { CODE_AGENT_SPECS };
+
+export class CodeAgentsService {
+  static SPECS = CODE_AGENT_SPECS;
+
+  constructor({ hosts, profiles, daemons, dshModelSync, ctx, onAuthChanged = () => {} } = {}) {
+    this.hosts = hosts;
+    this.profiles = profiles;
+    this.daemons = daemons;
+    this.dshModelSync = dshModelSync;
+    this.ctx = ctx;
+    this.onAuthChanged = onAuthChanged;
+    this.authCache = new Map();
+    this.flows = new Map();
+  }
+
+  #cacheKey(hostId, backend, instance = 'default') { return `${hostId}:${backend}:${instance}`; }
+  getCachedAuth(hostId, backend, instance = 'default') { return this.authCache.get(this.#cacheKey(hostId, backend, instance)) ?? null; }
+  hasAnySubscriptionAuth(backend) {
+    for (const [k, st] of this.authCache) if (k.includes(`:${backend}:`) && st?.authenticated === true) return true;
+    return false;
+  }
+
+  /** Return isolated env overrides for bare-host `subscription/<model>` runs without polluting host $HOME. */
+  getBareHostAuthEnv(hostRow, backend, instance = 'default') {
+    if (!hostRow || !AUTH_BACKENDS.includes(backend)) return null;
+    const st = this.getCachedAuth(hostRow.host_id, backend, instance);
+    if (!st || !st.authenticated || st.source !== 'managed') return null;
+    const authDir = authDirForHost(hostRow, backend, instance);
+    if (backend === 'claude-code') return { CLAUDE_CONFIG_DIR: authDir };
+    if (backend === 'codex') return { CODEX_HOME: authDir };
+    if (backend === 'opencode') return { XDG_DATA_HOME: authDir };
+    return null;
+  }
+
+  async #probeFileExists(client, path) {
+    try {
+      const st = await client.fsStat(path);
+      return Boolean(st && st.exists !== false && (st.isFile === true || st.type === 'file' || (st.size ?? 0) > 0));
+    } catch (err) { void err; return false; }
+  }
+
+  async #resolveHostHome(client, host) {
+    const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//);
+    if (m) return m[1];
+    try {
+      const st = await client.fsResolve('~', '/');
+      if (typeof st?.path === 'string' && st.path.startsWith('/')) return st.path;
+    } catch (err) { void err; }
+    return '';
+  }
+
+  async probeHostBackendAuth(principal, hostId, backend, instance = 'default') {
+    const inst = sanitizeInstance(instance);
+    requireThat(AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported auth backend: ${backend}`);
+    const host = this.hosts.get(principal, hostId);
+    const cliName = CODE_AGENT_SPECS.find(s => s.id === backend)?.cli_name ?? backend;
+    const cliPath = typeof host.tools?.[cliName] === 'string' ? host.tools[cliName] : null;
+    const client = this.daemons?.getClient?.(hostId);
+    const authDir = authDirForHost(host, backend, inst);
+    if (!client || client.closed) {
+      return this.getCachedAuth(hostId, backend, inst) ?? {
+        host_id: hostId, backend, instance: inst, cli_installed: Boolean(cliPath), cli_path: cliPath,
+        daemon_online: false, authenticated: false, source: 'none', sandbox_proxy_ready: false,
+      };
+    }
+
+    let managedHit = false;
+    for (const marker of authMarkerPaths(authDir, backend)) {
+      if (await this.#probeFileExists(client, marker)) { managedHit = true; break; }
+    }
+    let ambientHit = false;
+    if (!managedHit && cliPath) {
+      const home = await this.#resolveHostHome(client, host);
+      if (home) {
+        for (const p of ambientMarkerPaths(home, backend)) {
+          if (await this.#probeFileExists(client, p)) { ambientHit = true; break; }
+        }
+      }
+    }
+    const result = {
+      host_id: hostId, backend, instance: inst, cli_installed: Boolean(cliPath), cli_path: cliPath,
+      daemon_online: true, authenticated: managedHit || ambientHit,
+      source: managedHit ? 'managed' : (ambientHit ? 'ambient' : 'none'),
+      sandbox_proxy_ready: false, checked_at: new Date().toISOString(),
+    };
+    this.authCache.set(this.#cacheKey(hostId, backend, inst), result);
+    return result;
+  }
+
+  async probeStatus(principal, { host_id, backend, instance = 'default' } = {}) {
+    const inst = sanitizeInstance(instance);
+    const targetHosts = host_id ? [this.hosts.get(principal, host_id)] : this.hosts.list(principal).filter(h => h.state === 'ready');
+    const targetBackends = backend ? [backend] : ['claude-code', 'codex', 'agy'];
+    const items = [];
+    for (const h of targetHosts) {
+      items.push(...await Promise.all(targetBackends.map(b => this.probeHostBackendAuth(principal, h.host_id, b, inst))));
+    }
+    return { items };
+  }
+
+  #publicFlow(flow) {
+    return {
+      flow_id: flow.flow_id, host_id: flow.host_id, host_name: flow.host_name, backend: flow.backend,
+      instance: flow.instance, status: flow.status, auth_url: flow.auth_url, device_code: flow.device_code,
+      instructions: flow.instructions, needs_input: flow.needs_input, output_lines: flow.output_lines.slice(-10),
+      error: flow.error, started_at: flow.started_at,
+    };
+  }
+
+  async startLogin(principal, { host_id, backend, instance = 'default', method } = {}) {
+    const inst = sanitizeInstance(instance);
+    requireThat(AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported auth backend: ${backend}`);
+    const host = this.hosts.get(principal, host_id);
+    const client = this.daemons?.getClient?.(host_id);
+    requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
+    const cliName = CODE_AGENT_SPECS.find(s => s.id === backend)?.cli_name ?? backend;
+    const cliPath = typeof host.tools?.[cliName] === 'string' ? host.tools[cliName] : null;
+    requireThat(Boolean(cliPath), 'cli-not-installed', `${cliName} CLI is not installed on host ${host.name}`);
+
+    const authDir = authDirForHost(host, backend, inst);
+    const spec = buildLoginCommand(backend, cliPath, authDir, method);
+    const flowId = `auth-${randomUUID().slice(0, 12)}`;
+    const flow = {
+      flow_id: flowId, host_id, host_name: host.name, backend, instance: inst, exec_id: null,
+      status: 'starting', auth_url: '', device_code: '', instructions: spec.instructions,
+      needs_input: false, output_lines: [], error: '', started_at: new Date().toISOString(), unsub: null,
+    };
+    this.flows.set(flowId, flow);
+    if (this.flows.size > 32) {
+      const oldest = this.flows.keys().next().value;
+      if (oldest !== flowId) this.flows.delete(oldest);
+    }
+
+    flow.unsub = client.onNotification('exec.event', ev => {
+      if (!ev || ev.exec_id !== flow.exec_id) return;
+      if (ev.kind === 'stdout' || ev.kind === 'stderr') {
+        const textOut = typeof ev.data?.text === 'string'
+          ? ev.data.text
+          : (typeof ev.data?.base64 === 'string' ? Buffer.from(ev.data.base64, 'base64').toString('utf8') : '');
+        ingestLoginOutput(flow, textOut);
+      } else if (ev.kind === 'exited') {
+        flow.unsub?.(); flow.unsub = null;
+        if (flow.status === 'cancelled') return;
+        if (ev.data?.exit_code === 0) {
+          flow.status = 'authorized'; flow.needs_input = false;
+          void this.probeHostBackendAuth(principal, host_id, backend, inst)
+            .then(() => this.onAuthChanged(backend, host_id)).catch(err => { void err; });
+        } else {
+          flow.status = 'failed';
+          flow.error = flow.output_lines.at(-1) || `login exited with code ${String(ev.data?.exit_code ?? -1)}`;
+        }
+      }
+    });
+
+    try {
+      const started = await client.call('exec.start', { command: '/bin/sh', args: ['-lc', spec.command], cwd: '/tmp', env: spec.env }, { timeoutMs: 15000 });
+      flow.exec_id = started?.exec_id ?? started?.id ?? null;
+      if (flow.status === 'starting') flow.status = 'running';
+      await new Promise(resolve => { const t = setTimeout(resolve, 1200); t.unref?.(); });
+      return this.#publicFlow(flow);
+    } catch (err) {
+      flow.unsub?.(); flow.unsub = null; flow.status = 'failed'; flow.error = err?.message ?? String(err);
+      throw err;
+    }
+  }
+
+  pollLogin(flowId) {
+    const flow = this.flows.get(text(flowId, 'flow_id', 64));
+    requireThat(Boolean(flow), 'not-found', `auth flow ${flowId} not found`);
+    return this.#publicFlow(flow);
+  }
+
+  async submitLogin(principal, { host_id, flow_id, input }) {
+    const flow = this.flows.get(text(flow_id, 'flow_id', 64));
+    requireThat(Boolean(flow), 'not-found', `auth flow ${flow_id} not found`);
+    requireThat(flow.host_id === host_id, 'invalid-input', 'flow_id does not belong to host_id');
+    requireThat(Boolean(flow.exec_id), 'invalid-state', 'login process is not running');
+    const client = this.daemons?.getClient?.(host_id);
+    requireThat(Boolean(client && !client.closed), 'daemon-offline', 'host daemon is offline');
+    const val = String(input ?? '');
+    await client.call('exec.input', { exec_id: flow.exec_id, data: val.endsWith('\n') ? val : `${val}\n` });
+    flow.needs_input = false;
+    return this.#publicFlow(flow);
+  }
+
+  async cancelLogin(principal, { host_id, flow_id }) {
+    const flow = this.flows.get(text(flow_id, 'flow_id', 64));
+    if (!flow) return { cancelled: true };
+    flow.status = 'cancelled'; flow.unsub?.(); flow.unsub = null;
+    if (flow.exec_id) {
+      const client = this.daemons?.getClient?.(host_id ?? flow.host_id);
+      if (client && !client.closed) { try { await client.call('exec.kill', { exec_id: flow.exec_id }); } catch (err) { void err; } }
+    }
+    return this.#publicFlow(flow);
+  }
+
+  async logout(principal, { host_id, backend, instance = 'default' }) {
+    const inst = sanitizeInstance(instance);
+    requireThat(AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported auth backend: ${backend}`);
+    const host = this.hosts.get(principal, host_id);
+    const client = this.daemons?.getClient?.(host_id);
+    requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
+    await client.call('exec.start', { command: '/bin/sh', args: ['-lc', `rm -rf ${shellQuote(authDirForHost(host, backend, inst))}`], cwd: '/tmp' }, { timeoutMs: 10000 });
+    await new Promise(r => { const t = setTimeout(r, 250); t.unref?.(); });
+    const status = await this.probeHostBackendAuth(principal, host_id, backend, inst);
+    this.onAuthChanged(backend, host_id);
+    return status;
+  }
+
+  /** Build the unified T3 Code-style Code Agents catalog across DSH native + remote Code Agents + M8 Harnesses. */
+  async buildCatalog(principal, { host_id, probe_auth = false } = {}) {
+    if (this.dshModelSync && this.dshModelSync.lastRefreshedAt === 0) await this.dshModelSync.refresh();
+    const dshSnap = this.dshModelSync?.getSnapshot?.() ?? { auto_sync: true, providers: [], dsh_settings_writable: false };
+    const allHosts = this.hosts.list(principal).filter(h => h.state !== 'removed');
+    const scopedHosts = host_id ? allHosts.filter(h => h.host_id === host_id) : allHosts;
+    if (probe_auth) {
+      for (const h of scopedHosts) {
+        if (this.daemons?.getClient?.(h.host_id)) {
+          await Promise.all(['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })));
+        }
+      }
+    }
+
+    const profileProviders = new Map(), harnesses = new Map();
+    for (const h of scopedHosts) {
+      const pid = this.profiles.assigned(h.host_id);
+      if (!pid) continue;
+      let prof;
+      try { prof = this.profiles.get(principal, pid); } catch (err) { void err; continue; }
+      for (const [route, spec] of Object.entries(prof?.content?.model_config?.providers ?? {})) {
+        if (!profileProviders.has(route)) profileProviders.set(route, { route, ...spec });
+      }
+      for (const [hid, hspec] of Object.entries(prof?.content?.harnesses ?? {})) {
+        if (!harnesses.has(hid)) harnesses.set(hid, { id: hid, ...hspec });
+      }
+    }
+
+    const agents = [];
+    for (const spec of CODE_AGENT_SPECS) {
+      const models = [], seen = new Set();
+      const pushModel = item => { const k = `${item.dsh_provider}:${item.id}`; if (!seen.has(k)) { seen.add(k); models.push(item); } };
+      const hostStatus = scopedHosts.map(h => {
+        const cliPath = spec.cli_name ? (typeof h.tools?.[spec.cli_name] === 'string' ? h.tools[spec.cli_name] : null) : 'central';
+        const auth = spec.supports_subscription ? this.getCachedAuth(h.host_id, spec.id) : null;
+        return {
+          host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
+          cli_installed: spec.id === 'dsh' ? true : Boolean(cliPath), cli_path: cliPath,
+          subscription_authenticated: Boolean(auth?.authenticated), subscription_source: auth?.source ?? 'none',
+        };
+      });
+      const anySubscription = hostStatus.some(hs => hs.subscription_authenticated);
+      const anyCli = spec.id === 'dsh' || hostStatus.some(hs => hs.cli_installed);
+
+      if (spec.id === 'dsh') {
+        for (const p of dshSnap.providers) {
+          for (const m of p.models) {
+            pushModel({
+              id: m.id, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
+              provider_label: p.displayName || p.route, dsh_provider: p.route, dsh_model: m.id,
+              source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
+            });
+          }
+        }
+      } else {
+        if (spec.supports_subscription && anySubscription) {
+          for (const sm of spec.subscription_models) {
+            pushModel({
+              id: `subscription/${sm.id}`, qualified_id: `subscription/${sm.id}`, label: sm.name, route: 'subscription',
+              provider_label: spec.subscription_label, dsh_provider: spec.dsh_provider, dsh_model: `subscription/${sm.id}`,
+              source: 'subscription', configured: true, reasoningEfforts: sm.reasoningEfforts,
+            });
+          }
+        }
+        for (const p of dshSnap.providers) {
+          if (!p.sync_enabled || !spec.protocols.includes(p.api)) continue;
+          for (const m of p.models) {
+            pushModel({
+              id: `${p.route}/${m.id}`, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
+              provider_label: p.displayName || p.route, dsh_provider: spec.dsh_provider, dsh_model: `${p.route}/${m.id}`,
+              source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
+            });
+          }
+        }
+        for (const [route, p] of profileProviders) {
+          if (!spec.protocols.includes(p.api)) continue;
+          for (const rawM of (p.models ?? [])) {
+            const mid = typeof rawM === 'string' ? rawM : rawM?.id;
+            if (!mid) continue;
+            pushModel({
+              id: `${route}/${mid}`, qualified_id: `${route}/${mid}`, label: (typeof rawM === 'object' && rawM?.name) ? rawM.name : mid,
+              route, provider_label: p.displayName || route, dsh_provider: spec.dsh_provider, dsh_model: `${route}/${mid}`,
+              source: 'profile', configured: true, reasoningEfforts: Array.isArray(p.reasoningEfforts) && p.reasoningEfforts.length ? p.reasoningEfforts : ['low', 'medium', 'high'],
+            });
+          }
+        }
+      }
+      agents.push({
+        id: spec.id, name: spec.name, name_en: spec.name_en, icon: spec.icon, dsh_provider: spec.dsh_provider,
+        cli_name: spec.cli_name, protocols: spec.protocols, supports_subscription: spec.supports_subscription,
+        subscription_label: spec.subscription_label, cli_installed: anyCli, subscription_authenticated: anySubscription,
+        ready: anyCli && models.length > 0, models, hosts: hostStatus,
+      });
+    }
+
+    for (const [hid, hspec] of harnesses) {
+      const preset = HARNESS_PRESETS[hid], exe = hspec.executable || preset?.executable || hid;
+      const hostStatus = scopedHosts.map(h => ({
+        host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
+        cli_installed: Boolean(h.tools?.[exe]), cli_path: typeof h.tools?.[exe] === 'string' ? h.tools[exe] : null,
+        subscription_authenticated: false, subscription_source: 'none',
+      }));
+      const models = dshSnap.providers.filter(p => p.sync_enabled).flatMap(p => p.models.map(m => ({
+        id: `${p.route}/${m.id}`, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
+        provider_label: p.displayName || p.route, dsh_provider: null, dsh_model: `${p.route}/${m.id}`,
+        source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
+      })));
+      agents.push({
+        id: `harness:${hid}`, name: preset?.name || hid, name_en: preset?.name || hid, icon: '⚙', dsh_provider: null,
+        cli_name: exe, protocols: BACKEND_PROTOCOLS.opencode, supports_subscription: false, subscription_label: null,
+        cli_installed: hostStatus.some(hs => hs.cli_installed), subscription_authenticated: false,
+        ready: hostStatus.some(hs => hs.cli_installed), models, hosts: hostStatus,
+      });
+    }
+    return { dsh_models: dshSnap, agents };
+  }
+}

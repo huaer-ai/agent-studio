@@ -9,11 +9,18 @@ export async function modelSetupHint(call, workspaceId, provider, opts) {
   const matches = workspaces.filter(ws => ws.dsh_workspace_id === workspaceId);
   if (matches.length !== 1) return null;
   const host = await call('host.get', { host_id: matches[0].host_id }, opts);
-  if (!host.profile_id) return 'noModelProfile';
+  const api = provider === 'studio:claude-code' ? 'anthropic-messages' : provider === 'studio:codex' ? 'openai-responses' : null;
+  if (!host.profile_id) {
+    try {
+      const dshModels = await call('dsh.models.list', { refresh: false }, opts);
+      const synced = (dshModels?.providers ?? []).filter(p => p?.sync_enabled && (!api || p.api === api) && (p.models?.length ?? 0) > 0);
+      if (synced.length > 0) return null;
+    } catch (err) { void err; }
+    return 'noModelProfile';
+  }
   const payload = { profile_id: host.profile_id };
   const [profile, check] = await Promise.all([call('profile.get', payload, opts), call('profile.check', payload, opts)]);
   // Claude and Codex have narrower protocol requirements than Agy and OpenCode.
-  const api = provider === 'studio:claude-code' ? 'anthropic-messages' : provider === 'studio:codex' ? 'openai-responses' : null;
   const providers = Object.values(profile.content?.model_config?.providers ?? {}).filter(spec =>
     (!api || spec?.api === api) && Array.isArray(spec?.models) && spec.models.length > 0);
   if (check.compatible === false || !providers.length) return 'noModelCatalog';

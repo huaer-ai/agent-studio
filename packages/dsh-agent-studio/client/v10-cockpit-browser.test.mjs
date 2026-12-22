@@ -31,6 +31,21 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   const policyCalls = [];
   const credSetCalls = [];
 
+  await page.route('**/agent-studio-rpc/dsh.models.list', r => ok(r, {
+    auto_sync: true, disabled_routes: [], dsh_settings_writable: true, total_hosts: 1, online_hosts: 1,
+    providers: [{ route: 'local3091', displayName: 'Local Qwen 3091', api: 'openai-completions', baseURL: 'http://10.147.18.30:8000/v1', configured: true, routable: true, sync_enabled: true, models: [{ id: 'qwen-local-3091', name: 'Qwen Local 3091' }] }],
+  }));
+  await page.route('**/agent-studio-rpc/agents.catalog', r => ok(r, {
+    dsh_models: {
+      auto_sync: true, disabled_routes: [], dsh_settings_writable: true,
+      providers: [{ route: 'local3091', displayName: 'Local Qwen 3091', api: 'openai-completions', baseURL: 'http://10.147.18.30:8000/v1', configured: true, routable: true, sync_enabled: true, models: [{ id: 'qwen-local-3091', name: 'Qwen Local 3091' }] }],
+    },
+    agents: [
+      { id: 'dsh', name: 'DSH 原生', icon: '◈', dsh_provider: null, cli_installed: true, supports_subscription: false, ready: true, models: [{ id: 'qwen-local-3091', label: 'Qwen Local 3091', route: 'local3091', dsh_provider: 'local3091', dsh_model: 'qwen-local-3091', source: 'dsh' }], hosts: [{ host_id: 'h-rb', host_name: 'rb-arm64', daemon_online: true, cli_installed: true }] },
+      { id: 'claude-code', name: 'Claude Code', icon: '✴', dsh_provider: 'studio:claude-code', cli_name: 'claude', cli_installed: true, supports_subscription: true, subscription_label: 'Claude Pro / Max 订阅', subscription_authenticated: false, ready: false, models: [], hosts: [{ host_id: 'h-rb', host_name: 'rb-arm64', daemon_online: true, cli_installed: true, subscription_authenticated: false }] },
+      { id: 'opencode', name: 'OpenCode', icon: '▣', dsh_provider: 'studio:opencode', cli_name: 'opencode', cli_installed: true, supports_subscription: false, ready: true, models: [{ id: 'local3091/qwen-local-3091', label: 'Qwen Local 3091', route: 'local3091', dsh_provider: 'studio:opencode', dsh_model: 'local3091/qwen-local-3091', source: 'dsh' }], hosts: [{ host_id: 'h-rb', host_name: 'rb-arm64', daemon_online: true, cli_installed: true }] },
+    ],
+  }));
   await page.route('**/agent-studio-rpc/host.list', r => ok(r, [host]));
   await page.route('**/agent-studio-rpc/host.get', r => ok(r, host));
   await page.route('**/agent-studio-rpc/host.diagnose', r => ok(r, {
@@ -134,6 +149,14 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   assert.ok(phoneLayout.scroll <= phoneLayout.client, `no horizontal scrolling on a 390px phone (${JSON.stringify(phoneLayout)})`);
   await page.setViewportSize({ width: 1280, height: 800 });
 
+  // 2c) Switch to Code Agents tab -> verify Unified DSH Model Pool & First-Class Code Agents cards
+  await ui('tab-agents').click();
+  await ui('agents-tab').waitFor();
+  await ui('dsh-provider-row-local3091').waitFor();
+  await ui('agent-card-dsh').waitFor();
+  await ui('agent-card-claude-code').waitFor();
+  await ui('agent-login-btn-claude-code').waitFor();
+
   // 3) Open chat session before profile setup -> verify In-Session Cockpit Bar & Quick Setup Modal over chat
   await ui('tab-workspaces').click();
   await ui('workspace-open-session').click();
@@ -141,9 +164,17 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('cockpit-diff-stat').waitFor();
   assert.match(await ui('cockpit-diff-stat').innerText(), /\+18.*-4/);
 
-  // Open QuickModelSetupModal right over the chat conversation and save DeepSeek in 1 click!
+  // Open QuickModelSetupModal right over the chat conversation, verify ZERO input overlap, and save DeepSeek in 1 click!
   await ui('cockpit-quick-model').click();
   await ui('studio-quick-setup-modal').waitFor();
+  const rects = await page.evaluate(() => {
+    const a = document.querySelector('[data-testid="quick-base-url"]')?.getBoundingClientRect();
+    const b = document.querySelector('[data-testid="quick-api-key"]')?.getBoundingClientRect();
+    return { a: a ? { left: a.left, right: a.right, top: a.top } : null, b: b ? { left: b.left, right: b.right, top: b.top } : null };
+  });
+  assert.ok(rects.a && rects.b, 'both base-url and api-key inputs must be rendered');
+  assert.ok(rects.a.right <= rects.b.left - 4, `form inputs must NEVER overlap (baseUrl.right=${rects.a.right}, apiKey.left=${rects.b.left})`);
+  assert.ok(Math.abs(rects.a.top - rects.b.top) <= 4, `left/right inputs must align vertically (baseUrl.top=${rects.a.top}, apiKey.top=${rects.b.top})`);
   await ui('quick-preset-deepseek').click();
   await ui('quick-api-key').fill('sk-deepseek-demo');
   await ui('quick-test-btn').click();

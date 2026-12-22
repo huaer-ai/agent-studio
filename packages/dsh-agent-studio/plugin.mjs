@@ -32,6 +32,7 @@ import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
+import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -130,17 +131,19 @@ export async function apply(ctx, config = {}) {
   const onIdentityMismatch = async (host_id, generation) => {
     if (disposed) return;
     await hosts.closeHost(host_id);
-    if (disposed) return;
-    hosts.emit({ type: 'generation', host_id, generation });
+    if (!disposed) hosts.emit({ type: 'generation', host_id, generation });
   };
+  let dshModelSync, codeAgents, disposeCodeAgents;
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
-    store,
-    profiles,
-    distDir: daemonDistDir,
+    store, profiles, distDir: daemonDistDir,
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
     onIdentityMismatch,
+    augmentSyncPayload: (host_id, payload) => (dshModelSync ? dshModelSync.augmentHostSyncPayload(payload) : payload),
   });
+  ({ dshModelSync, codeAgents, dispose: disposeCodeAgents } = createModelSyncAndCodeAgents({
+    root, ctx, hosts, profiles, daemons, getCredentialProvider: () => credentialProvider, syncBoundHosts, isDisposed: () => disposed,
+  }));
 
   let ownerEvents;
   // Zero-SSH primary transport: Go Host Daemons dial OUT to /agent-studio/daemon-ws (Q12); SSH stays an optional fallback.
@@ -162,13 +165,8 @@ export async function apply(ctx, config = {}) {
   });
 
   bootstrap = new BootstrapService({
-    hosts,
-    profiles,
-    daemons,
-    daemonHub,
-    distDir: daemonDistDir,
-    getOrigin: () => ctx.webServer.getOrigin(),
-    syncBoundHosts,
+    hosts, profiles, daemons, daemonHub, distDir: daemonDistDir,
+    getOrigin: () => ctx.webServer.getOrigin(), syncBoundHosts,
   });
 
   ctx.inject(['credentials'], scope => {
@@ -217,7 +215,7 @@ export async function apply(ctx, config = {}) {
   coordinator = new AgentRunCoordinator({
     store,
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
-    resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles }),
+    resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles, dshModelSync }),
   });
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
 
@@ -266,10 +264,8 @@ export async function apply(ctx, config = {}) {
       sessionDefaults,
       // Upstream dsh-llm LlmAdapter.listModels(provider) takes no session/host context; scope catalog to profiles bound to non-removed hosts (#59).
       modelsForBackend: backend => listCatalogModelsForBackend(
-        profiles,
-        store.principal,
-        backend,
-        { hostIds: hosts.list(store.principal).map(h => h.host_id) },
+        profiles, store.principal, backend,
+        { hostIds: hosts.list(store.principal).map(h => h.host_id), dshModelSync, codeAgents },
       ),
       resolveSessionEnv: async sessionId => {
         const live = ctx.sessions.get(sessionId);
@@ -286,7 +282,11 @@ export async function apply(ctx, config = {}) {
           throw new StudioError(ws.error_code || 'workspace-unavailable', `workspace ${ws.workspace_id} is ${ws.state} (${ws.error_code || 'unavailable'})`);
         }
         await workspaceChanges?.waitReadyForTurn(sessionId);
-        return { environment_id: ws.workspace_id };
+        const hostRow = hosts.get(store.principal, ws.host_id);
+        return {
+          environment_id: ws.workspace_id, kind: ws.kind,
+          subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
+        };
       },
     });
     scope.effect(() => () => reg.dispose());
@@ -294,7 +294,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.effect(() => async () => {
     disposed = true;
-    ownerEvents?.dispose(); runLineage.dispose();
+    disposeCodeAgents?.(); ownerEvents?.dispose(); runLineage.dispose();
     clearInterval(auditPruneTimer);
     clearReadinessFiles();
     await workspaceChanges?.dispose();
@@ -368,7 +368,7 @@ export async function apply(ctx, config = {}) {
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
-    getSuperAgentStatus: p => superAgentLayer?.getStatus(p),
+    getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
   });
 

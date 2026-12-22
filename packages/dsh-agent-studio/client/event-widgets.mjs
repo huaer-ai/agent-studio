@@ -3,6 +3,7 @@
 import { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 import { createCommandPalette } from './command-palette.mjs';
 import { createQuickModelSetupModal, createSessionCockpit, createSidebarSessionBadge, openQuickModelSetup } from './session-cockpit.mjs';
+import { installDshNativeSlots } from './dsh-slots.mjs';
 export { openQuickModelSetup };
 
 const EW_NOTIFY_STORAGE_KEY = 'agent-studio-desktop-alerts';
@@ -139,10 +140,13 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
 }
 
 /** Register M1/v1.0 global sidebar badges, conversation cockpit dock, quick model modal, and Cmd+K palette. */
-export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
+export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, openStudioTab, selectDshModel, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
   const h = React.createElement;
   const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
-  const SessionEnvironment = createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace });
+  const SessionEnvironment = createSessionCockpit({
+    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel,
+    openAgentsTab: () => openStudioTab?.('agents'),
+  });
   const SidebarSessionBadge = createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces });
   const QuickSetupModal = createQuickModelSetupModal({
     React, call, isZh, readTimeoutMs,
@@ -208,6 +212,7 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
     slots.inject('sidebar.session.row.trailing', () => slots.register({ name: 'sidebar.session.row.trailing', id: 'agent-studio-session-badge', order: 5 }, SidebarSessionBadge)),
     slots.inject('shell.overlay', () => slots.register({ name: 'shell.overlay', id: 'agent-studio-command-palette' }, GlobalPalette)),
     slots.inject('shell.overlay', () => slots.register({ name: 'shell.overlay', id: 'agent-studio-quick-setup' }, QuickSetupModal)),
+    installDshNativeSlots(slots, { React, call, isZh, openStudioTab }),
   ];
   return () => { for (const d of disposers) if (typeof d === 'function') d(); };
 }

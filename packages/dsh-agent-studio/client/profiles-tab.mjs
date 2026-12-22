@@ -323,7 +323,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         nameMissing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'profile-name-required' }, t.missingField(t.profileName)) : null));
   }
 
-  return function ProfilesTab({ t, data, hostName, run, busy, load, profileDrafts, setProfileDrafts }) {
+  return function ProfilesTab({ t, data, hostName, run, busy, load, go, profileDrafts, setProfileDrafts }) {
     const [addingLocal, setAddingLocal] = useState(false);
     const [quickOpen, setQuickOpen] = useState(false);
     const [notesOpen, setNotesOpen] = useState(false);
@@ -365,6 +365,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       importFeedback,
       h('div', { className: 'as-head' },
         h('span', { className: 'as-muted as-grow', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
+        go ? h(Button, { label: `🤖 ${t.agents ?? '智能体与 DSH 模型同步'}`, small: true, variant: 'ghost', onClick: () => go('agents'), testId: 'profile-open-agents' }) : null,
         h(Button, { label: `? ${t.details ?? 'Notes'}`, small: true, variant: 'ghost', pressed: notesOpen, onClick: () => setNotesOpen(v => !v), testId: 'profile-notes-toggle' })),
       notesOpen ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' },
         h('div', { className: 'as-muted', style: { marginBottom: '4px' } }, `${t.profilesHint} ${t.profilesApply}`),
@@ -386,5 +387,6 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   };
 }
 
+export { createAgentsTab } from './agents-tab.mjs';
 export { createAutopilotTab } from './autopilot-tab.mjs';
 export { createNotifyTab } from './notify-tab.mjs';
