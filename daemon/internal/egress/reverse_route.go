@@ -273,15 +273,26 @@ func mergeRawQuery(baseQuery, reqQuery string) string {
 // so a concurrent UpdatePolicy can never pair an old route with a new generation.
 func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
-
 	pol := g.policy
 	tr := g.transport
+	authRoot := g.authRoot
+	subUpstreams := g.subUpstreams
 	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, escPath)
+	if !ok && routeKind == "llm" && strings.HasPrefix(routeName, SubscriptionRoutePrefix) {
+		g.mu.RUnlock()
+		subRoute, subOK := resolveSubscriptionRoute(authRoot, subUpstreams, routeName)
+		if !subOK || subRoute.TargetBase == nil {
+			return reverseSnapshot{pol: pol, tr: tr, notFound: true}
+		}
+		snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: subRoute}
+		return finalizeReverseTarget(snap, subRoute, restEsc, reqQuery)
+	}
 	if !ok || route.TargetBase == nil {
+		g.mu.RUnlock()
 		return reverseSnapshot{pol: pol, tr: tr, notFound: true}
 	}
 	snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: route}
+	defer g.mu.RUnlock()
 	var sess *sseRouteSession
 	if routeKind == "mcp" && route.Transport == "sse" {
 		sess = g.sseSessions[routeName]
@@ -318,6 +329,11 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 		return snap
 	}
 
+	return finalizeReverseTarget(snap, route, restEsc, reqQuery)
+}
+
+func finalizeReverseTarget(snap reverseSnapshot, route GatewayRoute, restEsc, reqQuery string) reverseSnapshot {
+	target := *route.TargetBase
 	if restEsc != "" && hasUnsafePathSegment(restEsc) {
 		snap.unsafePath = true
 		return snap

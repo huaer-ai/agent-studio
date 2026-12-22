@@ -36,6 +36,8 @@ type Gateway struct {
 	activeTunnels map[*activeTunnel]struct{}
 	closing       bool
 	transport     *http.Transport
+	authRoot      string
+	subUpstreams  map[string]string
 	deniedCount   atomic.Int64
 	proxiedCount  atomic.Int64
 }
@@ -62,12 +64,8 @@ func (g *Gateway) UpdatePolicy(policy *Policy) {
 	revokedTunnels := g.revokeDisallowedTunnelsLocked(policy)
 	g.mu.Unlock()
 	// Drop pooled connections from the retired policy transport and tear down revoked SSE/CONNECT sessions immediately.
-	if oldTr != nil {
-		oldTr.CloseIdleConnections()
-	}
-	for _, cancel := range evictedSSE {
-		cancel()
-	}
+	if oldTr != nil { oldTr.CloseIdleConnections() }
+	for _, cancel := range evictedSSE { cancel() }
 	closeTunnels(revokedTunnels)
 }
 
@@ -166,18 +164,12 @@ func (g *Gateway) Close(ctx context.Context) error {
 	allTunnels := g.closeAllTunnelsLocked()
 	allSSE := g.cancelAllSSESessionsLocked()
 	g.mu.Unlock()
-	for _, cancel := range allSSE {
-		cancel()
-	}
+	for _, cancel := range allSSE { cancel() }
 	closeTunnels(allTunnels)
 	g.closeLoopback(ctx)
 	var err error
-	if srv != nil {
-		err = srv.Shutdown(ctx)
-	}
-	if curTr != nil {
-		curTr.CloseIdleConnections()
-	}
+	if srv != nil { err = srv.Shutdown(ctx) }
+	if curTr != nil { curTr.CloseIdleConnections() }
 	removeSocketIfSame(g.socketPath, ownInfo)
 	return err
 }
@@ -279,9 +271,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Authorization")
 	outReq.Header.Del("x-api-key")
 	outReq.Header.Del("x-goog-api-key")
-	for k, v := range route.Headers {
-		outReq.Header.Set(k, v)
-	}
+	applyGatewayHeaders(outReq.Header, route.Headers)
 	outReq.Host = target.Host
 
 	rule := pol.Match(target.Host)

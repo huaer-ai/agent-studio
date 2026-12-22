@@ -335,7 +335,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Tools:            hostfs.ProbeTools(),
 			Docker:           s.Sandbox.Probe(ctx),
 			ManagedConfigDir:       s.Syncer.ManagedDir(),
-			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true,
+			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, PermissionModeSupport: true,
 			EgressSocket:           s.Gateway.Status().SocketPath,
 		}, nil
 

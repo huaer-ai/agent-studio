@@ -114,7 +114,7 @@ func run(args []string) int {
 	egressDir := filepath.Join(stateDir, "egress")
 	egressSock := filepath.Join(egressDir, "egress.sock")
 
-	gw := egress.NewGateway(egressSock)
+	gw := egress.NewGateway(egressSock).WithAuthRoot(filepath.Join(stateDir, "auth"))
 	if err := gw.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-studio-daemon: start egress gateway failed: %v\n", err)
 		return 1

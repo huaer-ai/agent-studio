@@ -197,6 +197,13 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 			}
 		}
 	}
+	if backend == proto.BackendOpencode {
+		if permJSON, ok := opencodePermissionEnv(p.PermissionMode); ok {
+			if _, explicit := sanitizedExplicit["OPENCODE_PERMISSION"]; !explicit {
+				merged["OPENCODE_PERMISSION"] = permJSON
+			}
+		}
+	}
 	boundRoute := resolveEffectiveBoundRoute(managedDir, backend, inContainer, selectedRoute, merged, hostGW)
 	if inContainer {
 		args := make([]string, 0, 16+len(argv))
@@ -269,6 +276,11 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backend proto.BackendName, inContainer bool, envID, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, sandboxCodexSetup SandboxCodexSetupFunc, explicitEnv map[string]string) (map[string]string, error) {
 	out := make(map[string]string)
 	if managedDir == "" {
+		if inContainer && isSubscriptionRoute(selectedRoute) {
+			if subEntry, ok := subscriptionManagedEntry(selectedRoute); ok {
+				applyModelRouteEnv(out, subEntry, true)
+			}
+		}
 		return out, nil
 	}
 	root := managedDir
@@ -369,6 +381,11 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	}
 	if _, err := os.Stat(filepath.Join(managedDir, "gitconfig")); err == nil {
 		out["GIT_CONFIG_GLOBAL"] = root + "/gitconfig"
+	}
+	if isSubscriptionRoute(selectedRoute) {
+		if subEntry, ok := subscriptionManagedEntry(selectedRoute); ok {
+			applyModelRouteEnv(out, subEntry, true)
+		}
 	}
 	if len(models) > 0 {
 		if selectedRoute != "" {

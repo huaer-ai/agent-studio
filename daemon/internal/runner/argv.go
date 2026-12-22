@@ -22,6 +22,9 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 	if err := validateStartArgValues(p); err != nil {
 		return nil, err
 	}
+	if err := ValidatePermissionMode(p.PermissionMode); err != nil {
+		return nil, err
+	}
 	if proto.IsHarnessBackend(backend) || p.Harness != nil {
 		return resolveHarnessArgv(p, backend)
 	}
@@ -35,6 +38,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			return nil, err
 		}
 		args = append(args, managedFlags...)
+		args = append(args, permissionFlagsForBackend(backend, p.PermissionMode)...)
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
 		}
@@ -53,9 +57,15 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		return args, nil
 
 	case proto.BackendCodex:
-		providerFlags := codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
+		var providerFlags []string
+		if p.ContainerID != "" && isSubscriptionRoute(selectedRoute) {
+			providerFlags = codexSubscriptionFlags(selectedRoute)
+		} else {
+			providerFlags = codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
+		}
+		permFlags := permissionFlagsForBackend(backend, p.PermissionMode)
 		if p.Prompt == "" {
-			args := append([]string{"codex", "app-server"}, providerFlags...)
+			args := append(append([]string{"codex", "app-server"}, providerFlags...), permFlags...)
 			if p.Model != "" {
 				args = append(args, "-c", fmt.Sprintf("model=%q", p.Model))
 			}
@@ -68,7 +78,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "resume")
 		}
-		args = append(append(args, "--skip-git-repo-check", "--json"), providerFlags...)
+		args = append(append(append(args, "--skip-git-repo-check", "--json"), providerFlags...), permFlags...)
 		if p.Model != "" {
 			args = append(args, "-m", p.Model)
 		}
@@ -92,11 +102,12 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 
 	case proto.BackendAgy:
 		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		permFlags := permissionFlagsForBackend(backend, p.PermissionMode)
 		if p.Prompt == "" {
-			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" {
+			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" && len(permFlags) == 0 {
 				return []string{"agy", "acp"}, nil
 			}
-			args := []string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}
+			args := append([]string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}, permFlags...)
 			if p.Model != "" {
 				args = append(args, "--model", p.Model)
 			}
@@ -108,7 +119,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			}
 			return args, nil
 		}
-		args := []string{"agy", "--print", "--output-format", "stream-json"}
+		args := append([]string{"agy", "--print", "--output-format", "stream-json"}, permFlags...)
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
 		}

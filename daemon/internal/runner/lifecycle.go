@@ -66,6 +66,9 @@ func (s *Supervisor) ReserveStart(p proto.AgentStartParams) (*StartReservation, 
 	if hErr := ValidateHarnessSpec(p.Harness, backend); hErr != nil {
 		return nil, hErr
 	}
+	if pErr := ValidatePermissionMode(p.PermissionMode); pErr != nil {
+		return nil, pErr
+	}
 	selectedRoute, upstreamModel, effectiveModel, effectiveEffort, routeErr := selectModelRoute(s.managedDir, backend, p.Model, p.ReasoningEffort)
 	if routeErr != nil {
 		return nil, routeErr

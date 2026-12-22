@@ -104,7 +104,9 @@ type DaemonInfoResult struct {
 	ManagedConfigDir       string            `json:"managed_config_dir"`
 	SandboxRootGuard       bool              `json:"sandbox_root_guard,omitempty"`
 	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
-	HarnessSupport         bool              `json:"harness_support,omitempty"`
+	HarnessSupport           bool              `json:"harness_support,omitempty"`
+	SubscriptionProxySupport bool              `json:"subscription_proxy_support,omitempty"`
+	PermissionModeSupport    bool              `json:"permission_mode_support,omitempty"`
 	EgressSocket           string            `json:"egress_socket"`
 }
 
@@ -317,6 +319,7 @@ type AgentStartParams struct {
 	Prompt          string            `json:"prompt,omitempty"`
 	Model           string            `json:"model,omitempty"`
 	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
+	PermissionMode  string            `json:"permission_mode,omitempty"`
 	NativeSessionID string            `json:"native_session_id,omitempty"`
 	ParentSessionID string            `json:"parent_session_id,omitempty"`
 	ParentRunID     string            `json:"parent_run_id,omitempty"`
