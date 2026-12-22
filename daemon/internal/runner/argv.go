@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
@@ -16,13 +17,16 @@ func promptExceedsArgvLimit(p proto.AgentStartParams) bool {
 }
 
 func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc) ([]string, error) {
+	if err := ValidatePermissionMode(p.PermissionMode); err != nil {
+		return nil, err
+	}
 	if len(p.Argv) > 0 {
+		if strings.TrimSpace(p.PermissionMode) == PermissionReadOnly {
+			return nil, fmt.Errorf("permission-mode-unsupported: read_only cannot be enforced on custom argv")
+		}
 		return p.Argv, nil
 	}
 	if err := validateStartArgValues(p); err != nil {
-		return nil, err
-	}
-	if err := ValidatePermissionMode(p.PermissionMode); err != nil {
 		return nil, err
 	}
 	if proto.IsHarnessBackend(backend) || p.Harness != nil {
@@ -38,7 +42,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			return nil, err
 		}
 		args = append(args, managedFlags...)
-		args = append(args, permissionFlagsForBackend(backend, p.PermissionMode)...)
+		args = append(args, permissionFlagsForBackend(backend, p.PermissionMode, p.ContainerID != "", p.Prompt != "")...)
 		if p.Prompt == "" {
 			args = append(args, "--input-format", "stream-json")
 		}
@@ -60,10 +64,10 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		var providerFlags []string
 		if p.ContainerID != "" && isSubscriptionRoute(selectedRoute) {
 			providerFlags = codexSubscriptionFlags(selectedRoute)
-		} else {
+		} else if !isSubscriptionRoute(selectedRoute) {
 			providerFlags = codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
 		}
-		permFlags := permissionFlagsForBackend(backend, p.PermissionMode)
+		permFlags := permissionFlagsForBackend(backend, p.PermissionMode, p.ContainerID != "", p.Prompt != "")
 		if p.Prompt == "" {
 			args := append(append([]string{"codex", "app-server"}, providerFlags...), permFlags...)
 			if p.Model != "" {
@@ -102,7 +106,7 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 
 	case proto.BackendAgy:
 		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
-		permFlags := permissionFlagsForBackend(backend, p.PermissionMode)
+		permFlags := permissionFlagsForBackend(backend, p.PermissionMode, p.ContainerID != "", p.Prompt != "")
 		if p.Prompt == "" {
 			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" && len(permFlags) == 0 {
 				return []string{"agy", "acp"}, nil

@@ -23,18 +23,20 @@ type sseRouteSession struct {
 }
 
 type reverseSnapshot struct {
-	pol         *Policy
-	tr          *http.Transport
-	routeKind   string
-	routeName   string
-	restEsc     string
-	route       GatewayRoute
-	target      url.URL
-	sseRouteGen uint64
-	sseCtx      context.Context
-	notFound    bool
-	sseDenied   bool
-	unsafePath  bool
+	pol            *Policy
+	tr             *http.Transport
+	routeKind      string
+	routeName      string
+	restEsc        string
+	route          GatewayRoute
+	target         url.URL
+	sseRouteGen    uint64
+	sseCtx         context.Context
+	notFound       bool
+	sseDenied      bool
+	unsafePath     bool
+	isSubscription bool
+	subBackend     string
 }
 
 func splitFirstSegment(s string) (string, string) {
@@ -280,11 +282,12 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, escPath)
 	if !ok && routeKind == "llm" && strings.HasPrefix(routeName, SubscriptionRoutePrefix) {
 		g.mu.RUnlock()
+		subBackend, _, _ := parseSubscriptionRoute(routeName)
 		subRoute, subOK := resolveSubscriptionRoute(authRoot, subUpstreams, routeName)
 		if !subOK || subRoute.TargetBase == nil {
 			return reverseSnapshot{pol: pol, tr: tr, notFound: true}
 		}
-		snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: subRoute}
+		snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: subRoute, isSubscription: true, subBackend: subBackend}
 		return finalizeReverseTarget(snap, subRoute, restEsc, reqQuery)
 	}
 	if !ok || route.TargetBase == nil {

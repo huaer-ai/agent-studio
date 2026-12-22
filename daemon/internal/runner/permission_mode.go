@@ -2,6 +2,8 @@ package runner
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -31,7 +33,7 @@ func ValidatePermissionMode(mode string) error {
 	}
 }
 
-func permissionFlagsForBackend(backend proto.BackendName, mode string) []string {
+func permissionFlagsForBackend(backend proto.BackendName, mode string, inContainer, oneShot bool) []string {
 	m := strings.TrimSpace(mode)
 	if m == "" {
 		return nil
@@ -49,8 +51,14 @@ func permissionFlagsForBackend(backend proto.BackendName, mode string) []string 
 	case proto.BackendCodex:
 		switch m {
 		case PermissionReadOnly:
+			if oneShot {
+				return []string{"-c", `approval_policy="never"`, "-c", `sandbox_mode="read-only"`}
+			}
 			return []string{"-c", `approval_policy="on-request"`, "-c", `sandbox_mode="read-only"`}
 		case PermissionAutoEdit:
+			if inContainer || oneShot {
+				return []string{"-c", `approval_policy="never"`, "-c", `sandbox_mode="workspace-write"`}
+			}
 			return []string{"-c", `approval_policy="on-request"`, "-c", `sandbox_mode="workspace-write"`}
 		case PermissionFullAccess:
 			return []string{"-c", `approval_policy="never"`, "-c", `sandbox_mode="danger-full-access"`}
@@ -68,11 +76,14 @@ func permissionFlagsForBackend(backend proto.BackendName, mode string) []string 
 	return nil
 }
 
-func opencodePermissionEnv(mode string) (string, bool) {
+func opencodePermissionEnv(mode string, oneShot bool) (string, bool) {
 	switch strings.TrimSpace(mode) {
 	case PermissionReadOnly:
 		return `{"edit":"deny","bash":"deny","webfetch":"deny"}`, true
 	case PermissionAutoEdit:
+		if oneShot {
+			return `{"edit":"allow","bash":"allow"}`, true
+		}
 		return `{"edit":"allow","bash":"ask"}`, true
 	case PermissionFullAccess:
 		return `{"*":"allow"}`, true
@@ -83,6 +94,43 @@ func opencodePermissionEnv(mode string) (string, bool) {
 
 func isSubscriptionRoute(route string) bool {
 	return validSubRouteRe.MatchString(route)
+}
+
+func parseSubscriptionRouteParts(route string) (backend, instance string, ok bool) {
+	if !isSubscriptionRoute(route) {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(route, subscriptionRoutePrefix)
+	if idx := strings.Index(rest, "__"); idx >= 0 {
+		return rest[:idx], rest[idx+2:], true
+	}
+	return rest, "default", true
+}
+
+// applyBareHostSubscriptionAuthEnv directs bare-host subscription runs to <stateDir>/auth/<backend>/<instance>
+// when present, and suppresses managed API-key/CODEX_HOME overrides so ambient logins remain usable.
+func applyBareHostSubscriptionAuthEnv(out map[string]string, managedDir string, backend proto.BackendName, selectedRoute string, explicitEnv map[string]string) bool {
+	subBackend, instance, ok := parseSubscriptionRouteParts(selectedRoute)
+	if !ok {
+		return false
+	}
+	if managedDir == "" {
+		return true
+	}
+	authDir := filepath.Join(filepath.Dir(filepath.Clean(managedDir)), "auth", subBackend, instance)
+	if st, err := os.Stat(authDir); err != nil || !st.IsDir() {
+		return true
+	}
+	if backend == proto.BackendClaudeCode {
+		if _, overridden := explicitEnv["CLAUDE_CONFIG_DIR"]; !overridden {
+			out["CLAUDE_CONFIG_DIR"] = authDir
+		}
+	} else if backend == proto.BackendCodex {
+		if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
+			out["CODEX_HOME"] = authDir
+		}
+	}
+	return true
 }
 
 func subscriptionRouteForBackend(route string, backend proto.BackendName) (string, error) {

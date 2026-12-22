@@ -24,11 +24,12 @@ func makeTestJWT(exp int64) string {
 }
 
 func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
-	var claudeAuth, claudeAPIKey, claudeBeta, claudePath string
+	var claudeAuth, claudeAPIKey, claudeBeta, claudeCookie, claudePath string
 	claudeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claudeAuth = r.Header.Get("Authorization")
 		claudeAPIKey = r.Header.Get("x-api-key")
 		claudeBeta = r.Header.Get("anthropic-beta")
+		claudeCookie = r.Header.Get("Cookie")
 		claudePath = r.URL.Path
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
@@ -76,7 +77,7 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 			"codex":       codexSrv.URL,
 		})
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "direct"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "llm_gateway"}},
 	}, nil))
 	if err := gw.Start(); err != nil {
 		t.Fatalf("Start failed: %v", err)
@@ -85,11 +86,13 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 
 	client := udsHTTPClient(sock)
 
-	// 1. Claude subscription request strips container placeholder x-api-key and injects Bearer + oauth beta.
+	// 1. Claude subscription request strips x-api-key + Cookie, merges multi-value anthropic-beta, and injects Bearer.
 	req, _ := http.NewRequest("POST", "http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", strings.NewReader(`{}`))
 	req.Header.Set("x-api-key", "agent-studio-subscription-managed")
 	req.Header.Set("Authorization", "Bearer container-fake")
-	req.Header.Set("anthropic-beta", "prompt-caching-2024-07-31")
+	req.Header.Set("Cookie", "session=evil")
+	req.Header.Add("anthropic-beta", "prompt-caching-2024-07-31")
+	req.Header.Add("anthropic-beta", "interleaved-thinking-2025-05-14")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("claude sub req failed: %v", err)
@@ -101,10 +104,10 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 	if claudeAuth != "Bearer sk-ant-oat01-real-secret" {
 		t.Fatalf("unexpected injected Authorization: %q", claudeAuth)
 	}
-	if claudeAPIKey != "" {
-		t.Fatalf("expected x-api-key stripped, got %q", claudeAPIKey)
+	if claudeAPIKey != "" || claudeCookie != "" {
+		t.Fatalf("expected x-api-key & Cookie stripped, got key=%q cookie=%q", claudeAPIKey, claudeCookie)
 	}
-	if !strings.Contains(claudeBeta, "prompt-caching-2024-07-31") || !strings.Contains(claudeBeta, claudeOAuthBetaHeader) {
+	if !strings.Contains(claudeBeta, "prompt-caching-2024-07-31") || !strings.Contains(claudeBeta, "interleaved-thinking-2025-05-14") || !strings.Contains(claudeBeta, claudeOAuthBetaHeader) {
 		t.Fatalf("expected merged anthropic-beta, got %q", claudeBeta)
 	}
 	if claudePath != "/v1/messages" {
@@ -114,6 +117,7 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 	// 2. Named Codex subscription instance (__sub_codex__work) injects Bearer + chatgpt-account-id.
 	req2, _ := http.NewRequest("POST", "http://"+GatewayHost+"/_llm/__sub_codex__work/responses", strings.NewReader(`{}`))
 	req2.Header.Set("Authorization", "Bearer agent-studio-subscription-managed")
+	req2.Header.Set("chatgpt-account-id", "spoofed-acct")
 	resp2, err := client.Do(req2)
 	if err != nil {
 		t.Fatalf("codex sub req failed: %v", err)
@@ -127,13 +131,30 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 	}
 
 	// 3. Traversal/invalid route name fails closed with 403 unknown-route.
-	resp3, err := client.Get("http://" + GatewayHost + "/_llm/__sub_claude-code__..%2Fetc/v1/messages")
+	resp3, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code__..%2Fetc/v1/messages", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = resp3.Body.Close()
 	if resp3.StatusCode != http.StatusForbidden {
 		t.Fatalf("want 403 for invalid instance, got %d", resp3.StatusCode)
+	}
+
+	// 3b. Non-inference subscription paths & disallowed methods fail closed with 403 subscription-path-denied.
+	for _, bad := range []struct{ method, path string }{
+		{http.MethodGet, "/_llm/__sub_claude-code/v1/messages"},
+		{http.MethodGet, "/_llm/__sub_claude-code/v1/organizations/me"},
+		{http.MethodPost, "/_llm/__sub_codex__work/conversations"},
+	} {
+		breq, _ := http.NewRequest(bad.method, "http://"+GatewayHost+bad.path, strings.NewReader(`{}`))
+		bresp, err := client.Do(breq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = bresp.Body.Close()
+		if bresp.StatusCode != http.StatusForbidden || bresp.Header.Get("X-Agent-Studio-Egress") != "subscription-path-denied" {
+			t.Fatalf("want 403 subscription-path-denied for %s %s, got %d %q", bad.method, bad.path, bresp.StatusCode, bresp.Header.Get("X-Agent-Studio-Egress"))
+		}
 	}
 
 	// 4. Expired Claude token fails closed with 503 credential-missing.
@@ -143,7 +164,7 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), expiredJSON, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	resp4, err := client.Get("http://" + GatewayHost + "/_llm/__sub_claude-code/v1/messages")
+	resp4, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +180,7 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 	symDir := filepath.Join(authRoot, "claude-code", "sym")
 	_ = os.MkdirAll(symDir, 0o700)
 	_ = os.Symlink(outside, filepath.Join(symDir, ".credentials.json"))
-	resp5, err := client.Get("http://" + GatewayHost + "/_llm/__sub_claude-code__sym/v1/messages")
+	resp5, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code__sym/v1/messages", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,17 +189,39 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 		t.Fatalf("want 503 for symlink escape, got %d", resp5.StatusCode)
 	}
 
-	// 6. Explicit deny rule blocks subscription route even with valid token (I1 intact).
+	// 6. Default-deny (empty policy), wildcard deny (*), and explicit deny all block subscription routes (I1 intact).
 	_ = os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), claudeJSON, 0o600)
+	for _, rules := range [][]proto.EgressRule{
+		nil,
+		{{Match: "*", Action: "deny"}},
+		{{Match: "127.0.0.1", Action: "deny"}},
+	} {
+		gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{EgressRules: rules}, nil))
+		resp6, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp6.Body.Close()
+		if resp6.StatusCode != http.StatusForbidden {
+			t.Fatalf("want 403 for rules %+v, got %d", rules, resp6.StatusCode)
+		}
+	}
+
+	// 7. Gateway never falls back to host user's personal ambient $HOME credentials.
+	ambientHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(ambientHome, ".claude"), 0o700)
+	_ = os.WriteFile(filepath.Join(ambientHome, ".claude", ".credentials.json"), claudeJSON, 0o600)
+	t.Setenv("HOME", ambientHome)
+	_ = os.Remove(filepath.Join(claudeDir, ".credentials.json"))
 	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{
-		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "deny"}},
+		EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "llm_gateway"}},
 	}, nil))
-	resp6, err := client.Get("http://" + GatewayHost + "/_llm/__sub_claude-code/v1/messages")
+	resp7, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp6.Body.Close()
-	if resp6.StatusCode != http.StatusForbidden {
-		t.Fatalf("want 403 when target host explicitly denied, got %d", resp6.StatusCode)
+	_ = resp7.Body.Close()
+	if resp7.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("want 503 when only ambient $HOME exists, got %d", resp7.StatusCode)
 	}
 }

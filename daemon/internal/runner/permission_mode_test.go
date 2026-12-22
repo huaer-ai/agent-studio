@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +20,23 @@ func TestPermissionModeNativeCLIFlagsAndFailClosed(t *testing.T) {
 		RunID: "r-bad", EnvID: "e1", Backend: proto.BackendClaudeCode, Workdir: "/tmp", Prompt: "hi", PermissionMode: "yolo",
 	}); err == nil || !strings.Contains(err.Error(), "invalid-permission-mode") {
 		t.Fatalf("expected invalid-permission-mode, got %v", err)
+	}
+	// Custom Argv validates PermissionMode and rejects read_only fail-closed; M8 harness rejects read_only.
+	if _, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-argv-bad", EnvID: "e1", Backend: proto.BackendClaudeCode, Workdir: "/tmp", Argv: []string{"echo", "hi"}, PermissionMode: "yolo",
+	}); err == nil || !strings.Contains(err.Error(), "invalid-permission-mode") {
+		t.Fatalf("expected invalid-permission-mode on custom argv, got %v", err)
+	}
+	if _, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-argv-ro", EnvID: "e1", Backend: proto.BackendClaudeCode, Workdir: "/tmp", Argv: []string{"echo", "hi"}, PermissionMode: PermissionReadOnly,
+	}); err == nil || !strings.Contains(err.Error(), "permission-mode-unsupported") {
+		t.Fatalf("expected permission-mode-unsupported on custom argv read_only, got %v", err)
+	}
+	if _, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-h-ro", EnvID: "e1", Backend: "harness:demo", Workdir: "/tmp", Prompt: "hi", PermissionMode: PermissionReadOnly,
+		Harness: &proto.HarnessSpec{ID: "demo", Protocol: proto.HarnessProtocolNDJSON, Executable: "demo"},
+	}); err == nil || !strings.Contains(err.Error(), "permission-mode-unsupported") {
+		t.Fatalf("expected permission-mode-unsupported on harness read_only, got %v", err)
 	}
 
 	// Claude Code: read_only -> plan, auto_edit -> acceptEdits, full_access -> bypassPermissions.
@@ -52,6 +71,18 @@ func TestPermissionModeNativeCLIFlagsAndFailClosed(t *testing.T) {
 	if !strings.Contains(joined, `approval_policy="never"`) || !strings.Contains(joined, `sandbox_mode="danger-full-access"`) {
 		t.Fatalf("codex full_access flags missing: %v", cmdCodex.Args)
 	}
+	cmdCodexOneShot, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-codex-ae1", EnvID: "e1", Backend: proto.BackendCodex, Workdir: "/tmp", Prompt: "hi", PermissionMode: PermissionAutoEdit,
+	})
+	if err != nil || !strings.Contains(strings.Join(cmdCodexOneShot.Args, " "), `approval_policy="never"`) || !strings.Contains(strings.Join(cmdCodexOneShot.Args, " "), `sandbox_mode="workspace-write"`) {
+		t.Fatalf("expected non-stalling workspace-write for one-shot codex auto_edit, err=%v args=%v", err, cmdCodexOneShot)
+	}
+	cmdCodexApp, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-codex-ae2", EnvID: "e1", Backend: proto.BackendCodex, Workdir: "/tmp", PermissionMode: PermissionAutoEdit,
+	})
+	if err != nil || !strings.Contains(strings.Join(cmdCodexApp.Args, " "), `approval_policy="on-request"`) {
+		t.Fatalf("expected on-request for interactive codex app-server auto_edit, err=%v args=%v", err, cmdCodexApp)
+	}
 
 	// Agy: read_only -> --mode plan; full_access -> --mode auto --dangerously-skip-permissions.
 	cmdAgy, err := sup.BuildCommand(ctx, proto.AgentStartParams{
@@ -80,6 +111,18 @@ func TestPermissionModeNativeCLIFlagsAndFailClosed(t *testing.T) {
 	}
 	if !foundPerm {
 		t.Fatalf("expected OPENCODE_PERMISSION read_only env on opencode cmd")
+	}
+	cmdOCOneShot, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-oc-ae1", EnvID: "e1", Backend: proto.BackendOpencode, Workdir: "/tmp", Prompt: "hi", PermissionMode: PermissionAutoEdit,
+	})
+	if err != nil || !slices.Contains(cmdOCOneShot.Env, `OPENCODE_PERMISSION={"edit":"allow","bash":"allow"}`) {
+		t.Fatalf("expected one-shot opencode auto_edit allow bash, err=%v", err)
+	}
+	cmdOCInteractive, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-oc-ae2", EnvID: "e1", Backend: proto.BackendOpencode, Workdir: "/tmp", PermissionMode: PermissionAutoEdit,
+	})
+	if err != nil || !slices.Contains(cmdOCInteractive.Env, `OPENCODE_PERMISSION={"edit":"allow","bash":"ask"}`) {
+		t.Fatalf("expected interactive opencode auto_edit ask bash, err=%v", err)
 	}
 }
 
@@ -127,5 +170,47 @@ func TestContainerSubscriptionRouteZeroManagedProfile(t *testing.T) {
 		Model: "subscription/gemini-2.5-pro", Prompt: "hello",
 	}); err == nil || !strings.Contains(err.Error(), "subscription-sandbox-unsupported") {
 		t.Fatalf("expected subscription-sandbox-unsupported for agy, got %v", err)
+	}
+}
+
+func TestBareHostSubscriptionSkipsManagedAPIKeyOverride(t *testing.T) {
+	stateDir := t.TempDir()
+	managedDir := filepath.Join(stateDir, "managed")
+	codexCfgDir := filepath.Join(managedDir, "backends", "codex")
+	if err := os.MkdirAll(codexCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(codexCfgDir, "config.toml"), []byte("[model_providers.agent_studio_openai]\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(managedDir, "models.json"), []byte(`{"openai":{"api":"openai-responses","baseURL":"http://127.0.0.1:18080/_llm/openai"}}`), 0o600)
+	managedAuth := filepath.Join(stateDir, "auth", "codex", "work")
+	if err := os.MkdirAll(managedAuth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sup := NewSupervisor().WithManagedDir(managedDir).WithHostGateway(func() (string, string) { return "http://127.0.0.1:19999", "tok" })
+	ctx := context.Background()
+
+	cmd1, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-bare-sub1", EnvID: "e1", Backend: proto.BackendCodex, Workdir: "/tmp", Model: "__sub_codex__work/gpt-5.4", Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("bare-host codex sub build failed: %v", err)
+	}
+	if strings.Contains(strings.Join(cmd1.Args, " "), "model_provider=") {
+		t.Fatalf("bare-host subscription must not inject managed model_provider: %v", cmd1.Args)
+	}
+	if !slices.Contains(cmd1.Env, "CODEX_HOME="+managedAuth) {
+		t.Fatalf("expected CODEX_HOME=%s in env", managedAuth)
+	}
+
+	cmd2, err := sup.BuildCommand(ctx, proto.AgentStartParams{
+		RunID: "r-bare-sub2", EnvID: "e1", Backend: proto.BackendCodex, Workdir: "/tmp", Model: "subscription/gpt-5.4", Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("bare-host ambient codex sub build failed: %v", err)
+	}
+	for _, kv := range cmd2.Env {
+		if strings.HasPrefix(kv, "CODEX_HOME=") && strings.Contains(kv, "runtime/codex-home") {
+			t.Fatalf("bare-host ambient subscription clobbered CODEX_HOME: %s", kv)
+		}
 	}
 }

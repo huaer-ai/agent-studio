@@ -246,6 +246,9 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only Git Smart-HTTP and LFS endpoints are allowed on /_git/", http.StatusForbidden)
 		return
 	}
+	if snap.isSubscription && !g.allowSubscriptionPath(w, r, snap) {
+		return
+	}
 	pol, directTr, routeKind, routeName, route, target, sseRouteGen := snap.pol, snap.tr, snap.routeKind, snap.routeName, snap.route, snap.target, snap.sseRouteGen
 	reqCtx := r.Context()
 	if snap.sseCtx != nil {
@@ -268,14 +271,15 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 		outReq.Header.Set("Accept-Encoding", "identity")
 	}
 	// Strip placeholder auth from container before injecting real host-side credentials (anti-exfiltration).
-	outReq.Header.Del("Authorization")
-	outReq.Header.Del("x-api-key")
-	outReq.Header.Del("x-goog-api-key")
+	stripLLMInboundHeaders(outReq.Header, routeKind)
 	applyGatewayHeaders(outReq.Header, route.Headers)
 	outReq.Host = target.Host
 
 	rule := pol.Match(target.Host)
 	tr := directTr
+	if snap.isSubscription && !g.allowSubscriptionPolicy(w, rule) {
+		return
+	}
 	if rule != nil {
 		if rule.Raw.Action == "deny" && rule.MatchLower != "*" {
 			g.deniedCount.Add(1)

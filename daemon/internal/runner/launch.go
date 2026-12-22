@@ -198,7 +198,7 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		}
 	}
 	if backend == proto.BackendOpencode {
-		if permJSON, ok := opencodePermissionEnv(p.PermissionMode); ok {
+		if permJSON, ok := opencodePermissionEnv(p.PermissionMode, p.Prompt != ""); ok {
 			if _, explicit := sanitizedExplicit["OPENCODE_PERMISSION"]; !explicit {
 				merged["OPENCODE_PERMISSION"] = permJSON
 			}
@@ -304,7 +304,8 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	if !inContainer {
 		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
 		var selectedHostEntry *managedModelEntry
-		if selectedRoute != "" {
+		bareSub := applyBareHostSubscriptionAuthEnv(out, managedDir, backend, selectedRoute, explicitEnv)
+		if selectedRoute != "" && !bareSub {
 			if entry, ok := models[selectedRoute]; ok {
 				hostEntry := entry
 				explicitURL, explicitKey := explicitProtocolEndpoint(explicitEnv, entry.API)
@@ -342,7 +343,7 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 			}
 			appendLoopbackNoProxy(out, explicitEnv)
 		}
-		if backend == proto.BackendCodex {
+		if backend == proto.BackendCodex && !bareSub {
 			if _, overridden := explicitEnv["CODEX_HOME"]; !overridden {
 				codexHome, gwTok, err := prepareManagedCodexHome(ctx, managedDir, false, envID, hostGW, sandboxCodexSetup)
 				if err != nil {

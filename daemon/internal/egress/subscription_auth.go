@@ -94,23 +94,79 @@ func readRegularFileUnder(baseDir, relPath string) ([]byte, bool) {
 	return data, true
 }
 
-func loadSubscriptionCredFile(authRoot, backend, instance string, relNames []string, ambientDir, ambientFile string) ([]byte, bool) {
-	if authRoot != "" {
-		managedBase := filepath.Join(authRoot, backend, instance)
-		for _, name := range relNames {
-			if data, ok := readRegularFileUnder(managedBase, name); ok {
-				return data, true
-			}
-		}
+func loadSubscriptionCredFile(authRoot, backend, instance string, relNames []string) ([]byte, bool) {
+	if authRoot == "" {
+		return nil, false
 	}
-	if instance == "default" && ambientDir != "" && ambientFile != "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			if data, ok := readRegularFileUnder(filepath.Join(home, ambientDir), ambientFile); ok {
-				return data, true
-			}
+	managedBase := filepath.Join(authRoot, backend, instance)
+	for _, name := range relNames {
+		if data, ok := readRegularFileUnder(managedBase, name); ok {
+			return data, true
 		}
 	}
 	return nil, false
+}
+
+// isAllowedSubscriptionRequest restricts /_llm/__sub_* strictly to inference and model-list endpoints
+// so host-side subscription OAuth tokens can never be abused for account, billing, or org APIs.
+func isAllowedSubscriptionRequest(backend, method, restEsc string) bool {
+	if restEsc == "" || !strings.HasPrefix(restEsc, "/") || hasUnsafePathSegment(restEsc) {
+		return false
+	}
+	clean := strings.TrimRight(restEsc, "/")
+	switch backend {
+	case "claude-code":
+		switch method {
+		case http.MethodPost:
+			return clean == "/v1/messages" || clean == "/v1/messages/count_tokens"
+		case http.MethodGet:
+			return clean == "/v1/models"
+		default:
+			return false
+		}
+	case "codex":
+		switch method {
+		case http.MethodPost:
+			return clean == "/responses" || clean == "/v1/responses" || clean == "/responses/compact" || clean == "/v1/responses/compact"
+		case http.MethodGet:
+			return clean == "/models" || clean == "/v1/models"
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) allowSubscriptionPath(w http.ResponseWriter, r *http.Request, snap reverseSnapshot) bool {
+	if isAllowedSubscriptionRequest(snap.subBackend, r.Method, snap.restEsc) {
+		return true
+	}
+	g.deniedCount.Add(1)
+	w.Header().Set("X-Agent-Studio-Egress", "subscription-path-denied")
+	http.Error(w, "only inference endpoints are allowed on subscription routes", http.StatusForbidden)
+	return false
+}
+
+// allowSubscriptionPolicy enforces I1 default-deny and wildcard deny on /_llm/__sub_* routes.
+func (g *Gateway) allowSubscriptionPolicy(w http.ResponseWriter, rule *CompiledRule) bool {
+	if rule != nil && rule.Raw.Action != "deny" {
+		return true
+	}
+	g.deniedCount.Add(1)
+	w.Header().Set("X-Agent-Studio-Egress", "denied")
+	http.Error(w, "egress target denied by policy", http.StatusForbidden)
+	return false
+}
+
+func stripLLMInboundHeaders(hdr http.Header, routeKind string) {
+	hdr.Del("Authorization")
+	hdr.Del("x-api-key")
+	hdr.Del("x-goog-api-key")
+	if routeKind == "llm" {
+		hdr.Del("Cookie")
+		hdr.Del("chatgpt-account-id")
+	}
 }
 
 func isUnixTimestampExpired(raw int64, now time.Time) bool {
@@ -160,7 +216,7 @@ func parseSubUpstreamURL(upstreams map[string]string, key, fallback string) *url
 
 func resolveClaudeSubRoute(authRoot string, upstreams map[string]string, instance string, now time.Time) GatewayRoute {
 	target := parseSubUpstreamURL(upstreams, "claude-code", defaultAnthropicSubBase)
-	raw, ok := loadSubscriptionCredFile(authRoot, "claude-code", instance, []string{".credentials.json", "credentials.json"}, ".claude", ".credentials.json")
+	raw, ok := loadSubscriptionCredFile(authRoot, "claude-code", instance, []string{".credentials.json", "credentials.json"})
 	if !ok {
 		return GatewayRoute{TargetBase: target, MissingCredential: "subscription-auth-missing:claude-code"}
 	}
@@ -202,7 +258,7 @@ func resolveClaudeSubRoute(authRoot string, upstreams map[string]string, instanc
 
 func resolveCodexSubRoute(authRoot string, upstreams map[string]string, instance string, now time.Time) GatewayRoute {
 	chatgptTarget := parseSubUpstreamURL(upstreams, "codex", defaultCodexChatGPTBase)
-	raw, ok := loadSubscriptionCredFile(authRoot, "codex", instance, []string{"auth.json"}, ".codex", "auth.json")
+	raw, ok := loadSubscriptionCredFile(authRoot, "codex", instance, []string{"auth.json"})
 	if !ok {
 		return GatewayRoute{TargetBase: chatgptTarget, MissingCredential: "subscription-auth-missing:codex"}
 	}
@@ -256,18 +312,25 @@ func resolveSubscriptionRoute(authRoot string, upstreams map[string]string, rout
 func applyGatewayHeaders(dst http.Header, headers map[string]string) {
 	for k, v := range headers {
 		if strings.EqualFold(k, "anthropic-beta") {
-			existing := strings.TrimSpace(dst.Get(k))
-			if existing != "" {
-				has := false
-				for _, part := range strings.Split(existing, ",") {
-					if strings.EqualFold(strings.TrimSpace(part), strings.TrimSpace(v)) {
-						has = true
-						break
+			var parts []string
+			has := false
+			for _, raw := range dst.Values(k) {
+				for _, part := range strings.Split(raw, ",") {
+					trimmed := strings.TrimSpace(part)
+					if trimmed == "" {
+						continue
 					}
+					if strings.EqualFold(trimmed, strings.TrimSpace(v)) {
+						has = true
+					}
+					parts = append(parts, trimmed)
 				}
+			}
+			if len(parts) > 0 {
 				if !has {
-					dst.Set(k, existing+","+v)
+					parts = append(parts, strings.TrimSpace(v))
 				}
+				dst.Set(k, strings.Join(parts, ","))
 				continue
 			}
 		}
