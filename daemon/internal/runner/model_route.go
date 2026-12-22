@@ -193,6 +193,11 @@ func selectModelRoute(managedDir string, backend proto.BackendName, rawModel, ra
 			return k, rawModel, rawModel, effectiveEffort, nil
 		}
 	}
+	if backend == proto.BackendOpencode {
+		if route, bare, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route == "opencode" && strings.TrimSpace(bare) != "" {
+			return "", rawModel, rawModel, effectiveEffort, nil
+		}
+	}
 	if route, _, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route != "" {
 		return "", "", "", "", fmt.Errorf("unknown model provider route %q", route)
 	}

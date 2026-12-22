@@ -79,5 +79,11 @@ describe('v1.2 agy 10080 proxy env, headless agy login & OpenCode built-in free 
     const ocCatalog = listCatalogModelsForBackend({ list: () => [{ profile_id: 'p1', content: profileContent }], assigned: () => 'p1' }, 'owner', 'opencode', { hostId: 'h1', codeAgents });
     assert.ok(ocCatalog.some(m => m.id === 'hroze-anthropic/deepseek-v4.1-flash'));
     assert.ok(ocCatalog.some(m => m.id === 'opencode/deepseek-v4.1-flash-free'));
+    // Pure profile catalog (without codeAgents) or hosts without opencode CLI MUST NOT inject phantom built-in free models.
+    const profileOnly = listCatalogModelsForBackend({ list: () => [{ profile_id: 'p1', content: profileContent }], assigned: () => 'p1' }, 'owner', 'opencode');
+    assert.deepEqual(profileOnly.map(m => m.id).sort(), ['hroze-anthropic/deepseek-v4.1-flash', 'hroze-openai/deepseek-v4.1-flash']);
+    const noOcHost = { host_id: 'h2', name: 'no-oc', state: 'ready', tools: { claude: '/usr/bin/claude' } };
+    const noOcAgents = new CodeAgentsService({ hosts: { list: () => [noOcHost], get: () => noOcHost }, profiles: { assigned: () => null, list: () => [] } });
+    assert.deepEqual(listCatalogModelsForBackend({ list: () => [], assigned: () => null }, 'owner', 'opencode', { hostIds: ['h2'], codeAgents: noOcAgents }), []);
   });
 });

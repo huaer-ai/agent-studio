@@ -140,7 +140,7 @@ func TestResolveArgvMatchesReal5Backends(t *testing.T) {
 			name:    "agy print prompt with conversation resume",
 			backend: proto.BackendAgy,
 			params:  proto.AgentStartParams{Prompt: "summarize", Model: "gemini-2.5-pro", ReasoningEffort: "medium", NativeSessionID: "conv-9"},
-			want:    []string{"agy", "--print", "--output-format", "stream-json", "--model", "gemini-2.5-pro", "--effort", "medium", "--conversation", "conv-9", "--", "summarize"},
+			want:    []string{"agy", "--output-format", "stream-json", "--model", "gemini-2.5-pro", "--effort", "medium", "--conversation", "conv-9", "--print=summarize"},
 		},
 		{
 			name:    "agy interactive acp",

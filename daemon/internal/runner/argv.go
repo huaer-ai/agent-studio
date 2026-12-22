@@ -105,13 +105,14 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		return args, nil
 
 	case proto.BackendAgy:
-		// Verified against real agy 1.5.x: print mode takes --output-format stream-json / --input-format stream-json / --model / --effort / --conversation; ACP mode is `agy acp`.
+		// Verified against real agy 1.5/1.6: --print requires an attached value (--print=<prompt> / --print= / --print=-)
+		// and must follow --output-format / --input-format so it never swallows the next flag as its prompt.
 		permFlags := permissionFlagsForBackend(backend, p.PermissionMode, p.ContainerID != "", p.Prompt != "")
 		if p.Prompt == "" {
 			if p.Model == "" && p.ReasoningEffort == "" && p.NativeSessionID == "" && len(permFlags) == 0 {
 				return []string{"agy", "acp"}, nil
 			}
-			args := append([]string{"agy", "--print", "--output-format", "stream-json", "--input-format", "stream-json"}, permFlags...)
+			args := append([]string{"agy", "--output-format", "stream-json", "--input-format", "stream-json"}, permFlags...)
 			if p.Model != "" {
 				args = append(args, "--model", p.Model)
 			}
@@ -121,9 +122,10 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 			if p.NativeSessionID != "" {
 				args = append(args, "--conversation", p.NativeSessionID)
 			}
+			args = append(args, "--print=")
 			return args, nil
 		}
-		args := append([]string{"agy", "--print", "--output-format", "stream-json"}, permFlags...)
+		args := append([]string{"agy", "--output-format", "stream-json"}, permFlags...)
 		if p.Model != "" {
 			args = append(args, "--model", p.Model)
 		}
@@ -133,8 +135,10 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		if p.NativeSessionID != "" {
 			args = append(args, "--conversation", p.NativeSessionID)
 		}
-		if !largePrompt {
-			args = append(args, "--", p.Prompt)
+		if largePrompt {
+			args = append(args, "--print=-")
+		} else {
+			args = append(args, "--print="+p.Prompt)
 		}
 		return args, nil
 

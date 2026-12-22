@@ -32,15 +32,14 @@ export class CodeAgentsService {
     return false;
   }
 
-  getOpencodeBuiltinModels(hostIds) {
+  getOpencodeBuiltinModels(hostIds, principal = null) {
     const ids = Array.isArray(hostIds) && hostIds.length > 0 ? hostIds : [...this.opencodeModelsCache.keys()];
     const merged = [], seen = new Set();
-    for (const id of ids) {
-      for (const m of this.opencodeModelsCache.get(id) ?? []) {
-        if (m?.id && !seen.has(m.id)) { seen.add(m.id); merged.push(m); }
-      }
-    }
-    return merged.length > 0 ? merged : [...OPENCODE_BUILTIN_FREE_MODELS];
+    for (const id of ids) for (const m of this.opencodeModelsCache.get(id) ?? []) if (m?.id && !seen.has(m.id)) { seen.add(m.id); merged.push(m); }
+    if (merged.length > 0) return merged;
+    const allHosts = principal && typeof this.hosts?.list === 'function' ? this.hosts.list(principal) : [];
+    const scoped = Array.isArray(hostIds) && hostIds.length > 0 ? allHosts.filter(h => hostIds.includes(h.host_id)) : allHosts;
+    return scoped.some(h => typeof h?.tools?.opencode === 'string' && h.tools.opencode.trim()) ? [...OPENCODE_BUILTIN_FREE_MODELS] : [];
   }
 
   async #probeOpencodeBuiltinModels(hostId, cliPath) {
@@ -403,7 +402,7 @@ export class CodeAgentsService {
           }
         }
         if (spec.id === 'opencode') {
-          for (const bm of this.getOpencodeBuiltinModels(scopedHosts.map(h => h.host_id))) {
+          for (const bm of this.getOpencodeBuiltinModels(scopedHosts.map(h => h.host_id), principal)) {
             pushModel({
               id: bm.id, qualified_id: bm.id, label: bm.name || bm.id, route: 'opencode',
               provider_label: 'OpenCode Free', dsh_provider: spec.dsh_provider, dsh_model: bm.id,

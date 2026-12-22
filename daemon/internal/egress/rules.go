@@ -37,6 +37,7 @@ type GatewayRoute struct {
 	Headers           map[string]string
 	MissingCredential string
 	Transport         string
+	API               string
 }
 
 // Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
@@ -117,7 +118,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 					missing = spec.APIKeyRef
 				}
 			}
-			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
+			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing, API: spec.API}
 		}
 	}
 

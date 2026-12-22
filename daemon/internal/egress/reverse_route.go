@@ -341,6 +341,14 @@ func finalizeReverseTarget(snap reverseSnapshot, route GatewayRoute, restEsc, re
 		snap.unsafePath = true
 		return snap
 	}
+	if snap.routeKind == "llm" && route.API == "anthropic-messages" && restEsc != "" {
+		basePath := strings.TrimRight(route.TargetBase.EscapedPath(), "/")
+		if !strings.HasSuffix(basePath, "/v1") && (restEsc == "/messages" || strings.HasPrefix(restEsc, "/messages/")) {
+			restEsc = "/v1" + restEsc
+		} else if strings.HasSuffix(basePath, "/v1") && (restEsc == "/v1" || strings.HasPrefix(restEsc, "/v1/")) {
+			restEsc = strings.TrimPrefix(restEsc, "/v1")
+		}
+	}
 	if restEsc == "" {
 		target.Path = route.TargetBase.Path
 		target.RawPath = route.TargetBase.RawPath
