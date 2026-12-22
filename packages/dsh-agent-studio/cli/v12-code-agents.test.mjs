@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DshModelSyncService } from './dsh-model-sync.mjs';
 import { CodeAgentsService } from './code-agents.mjs';
+import { ingestLoginOutput, scrubOutput } from './code-agents-auth.mjs';
 import { dispatchCodeAgentRpc } from './code-agents-wire.mjs';
 import { handleSessionCockpitStatus, handleSessionPolicySet } from './studio-ux-cockpit-rpc.mjs';
 import { createAgentsTab } from '../client/agents-tab.mjs';
@@ -217,6 +218,15 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
       assert.equal(flow.auth_url, 'https://auth.openai.com/device');
       assert.equal(flow.device_code, 'ABCD-EFGH');
       assert.equal(flow.status, 'awaiting_browser');
+
+      // Real Claude OAuth URLs carry ?code=true&client_id=... — preserve ?code=true while scrubbing real callback codes & tokens.
+      const claudeFlow = { status: 'running', auth_url: '', device_code: '', needs_input: false, output_lines: [] };
+      const sampleClaudeUrl = 'https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a&code_challenge=abc123&state=xyz';
+      ingestLoginOutput(claudeFlow, `Visit: ${sampleClaudeUrl}\nPaste code here if prompted >\n`);
+      assert.equal(claudeFlow.auth_url, sampleClaudeUrl);
+      assert.equal(claudeFlow.needs_input, true);
+      assert.ok(!scrubOutput('https://cb.example/?code=realSecretAuthCode999&access_token=tok123456789').includes('realSecretAuthCode999'));
+      assert.ok(!scrubOutput('Bearer eyJhbGciOiJIUzI1NiJ9.payload12345.sig').includes('payload12345'));
 
       await dispatchCodeAgentRpc('agent_auth.login_submit', { host_id: 'h1', flow_id: flow.flow_id, input: 'ok' }, 'owner', { hosts, daemons, dshModelSync: sync, codeAgents });
       assert.equal(submittedInputs[0], 'ok\n');

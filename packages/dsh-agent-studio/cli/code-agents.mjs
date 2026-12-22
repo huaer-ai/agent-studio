@@ -207,8 +207,8 @@ export class CodeAgentsService {
     });
 
     const startParams = {
-      id: flowId, argv: ['/bin/sh', '-lc', spec.command], cwd: '/tmp', env: spec.env,
-      ...(spec.pty ? { pty: true, cols: 120, rows: 32 } : { stdin_pipe: true }),
+      id: flowId, argv: ['/bin/sh', '-c', spec.command], cwd: '/tmp', env: spec.env,
+      ...(spec.pty ? { pty: true, cols: 2048, rows: 32 } : { stdin_pipe: true }),
     };
     try {
       if (typeof client.execStart === 'function') await client.execStart(startParams, { timeoutMs: 15000 });
@@ -278,7 +278,7 @@ export class CodeAgentsService {
       try { await client.fsRemove(authDir, true, { timeoutMs: 10000 }); }
       catch (err) { if (!/ENOENT|not-found|no such file/i.test(String(err?.message ?? ''))) throw err; }
     } else {
-      await client.call('exec.start', { id: `logout-${randomUUID().slice(0, 8)}`, argv: ['/bin/sh', '-lc', `rm -rf ${shellQuote(authDir)}`], cwd: '/tmp' }, { timeoutMs: 10000 });
+      await client.call('exec.start', { id: `logout-${randomUUID().slice(0, 8)}`, argv: ['/bin/sh', '-c', `rm -rf ${shellQuote(authDir)}`], cwd: '/tmp' }, { timeoutMs: 10000 });
       await new Promise(r => { const t = setTimeout(r, 250); t.unref?.(); });
     }
     const status = await this.probeHostBackendAuth(principal, host_id, backend, inst);

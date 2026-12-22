@@ -8,7 +8,7 @@ const INSTANCE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 export const URL_RE = /https:\/\/[^\s"'<>)\]]+/g;
 export const DEVICE_CODE_RE = /\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/;
-const SECRET_SCRUB_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|"(?:access_token|refresh_token|id_token|api_key|apiKey)"\s*:\s*"[^"]+"|[?&#](?:code|access_token|refresh_token|token)=[^\s&#"']+)/gi;
+const SECRET_SCRUB_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|"(?:access_token|refresh_token|id_token|api_key|apiKey)"\s*:\s*"[^"]+"|[?&#](?:access_token|refresh_token|id_token|token)=[^\s&#"']+|[?&#]code=(?!true\b|false\b)[A-Za-z0-9._~+/=-]{8,})/gi;
 
 export const CODE_AGENT_SPECS = Object.freeze([
   {
