@@ -117,13 +117,17 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
         let dshWarn = '';
         if (dshTarget?.provider && dshTarget?.model && typeof selectDshModel === 'function') {
           try {
-            await selectDshModel({
+            const selRes = await selectDshModel({
               sessionId,
               provider: dshTarget.provider,
               model: dshTarget.model,
               ...(dshTarget.reasoningEffort ? { reasoningEffort: dshTarget.reasoningEffort } : {}),
             });
-            dshSwitched = true;
+            if (selRes && selRes.ok === false) {
+              dshWarn = selRes.error?.message || selRes.error?.code || 'model selection failed';
+            } else {
+              dshSwitched = true;
+            }
           } catch (dshErr) {
             dshWarn = dshErr?.message || String(dshErr);
             console.warn('agent-studio: dsh session.selectModel warning', dshErr);
@@ -216,12 +220,17 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id
                       && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
-                    const tag = item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub') : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
+                    const sandboxSubBlocked = rich?.kind === 'sandbox' && item.source === 'subscription'
+                      && !['claude-code', 'codex'].includes(selectedAgent?.id);
+                    const tag = sandboxSubBlocked ? (t.hostKind ?? 'Host only')
+                      : item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub')
+                      : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
                     const carryEffort = policy.reasoning_effort && Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.includes(policy.reasoning_effort)
                       ? policy.reasoning_effort : '';
                     return h('button', {
-                      key: `${selectedAgent?.id}:${item.dsh_provider}:${item.id}`, type: 'button', disabled: busy,
+                      key: `${selectedAgent?.id}:${item.dsh_provider}:${item.id}`, type: 'button', disabled: busy || sandboxSubBlocked,
                       className: `as-picker-item${selected ? ' is-active' : ''}`,
+                      title: sandboxSubBlocked ? (t.agentsManualLoginHint ?? 'Host workspace only') : undefined,
                       'data-testid': `picker-model-${item.label || item.id}`,
                       onClick: () => applyPolicy({
                         backend: selectedAgent?.id ?? 'dsh',

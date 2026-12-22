@@ -17,7 +17,7 @@ const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,agents:`🤖`,profiles:`🔑`
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeRemote=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
+let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeRemote=null,activeRemoteSession=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
 const uiWorkspaceListeners=new Set(),tabRequestListeners=new Set(),eventStreamListeners=new Set(),eventChangeListeners=new Set(),runtimeReadyListeners=new Set();
 const setUiWorkspace=next=>{activeUiWorkspace=next??null;for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);};
 const remembered={
@@ -381,7 +381,7 @@ function apply(ctx) {
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
-            selectDshModel:sel=>activeRemote?.session?.selectModel?.(sel),
+            selectDshModel:sel=>activeRemoteSession?.selectModel?.(sel),
             getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
@@ -415,6 +415,7 @@ function apply(ctx) {
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
   // RC2: lower priority wins the same list cell. Register before fetching
   // assets so a restored chat never flashes the anchor or shows two rows.
+  ctx.inject?.([`remote.session`],scope=>{const rs=scope.get(`remote.session`);activeRemoteSession=rs;return ()=>{if(activeRemoteSession===rs) activeRemoteSession=null;};});
   ctx.inject?.([`remote`],scope=>{
     activeRemote=scope.remote;
     const name=`conversation.session.panel.environment.row`;

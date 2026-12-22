@@ -279,7 +279,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     };
 
     return h('div', {
-      role: 'status', 'data-testid': 'session-environment', style: {
+      role: 'status', className: 'as-cockpit-dock', 'data-testid': 'session-environment', style: {
         position: 'relative',
         boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
         maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))',

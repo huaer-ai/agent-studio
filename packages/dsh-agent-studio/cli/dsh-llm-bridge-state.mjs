@@ -18,8 +18,10 @@ export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
   if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
     const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
     if (envTarget.kind === 'sandbox') {
-      requireThat(canSandboxProxy, 'subscription-sandbox-unsupported',
-        'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route');
+      const reason = (backend !== 'claude-code' && backend !== 'codex')
+        ? `${backend} subscription uses host credentials and only runs on bare-host workspaces; for --network none sandboxes, use a synced DSH model route or Claude/Codex subscription`
+        : 'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route';
+      requireThat(canSandboxProxy, 'subscription-sandbox-unsupported', reason);
     } else {
       // Preserve subscription/<model> (and __sub_* routes) all the way to Go Host Daemon so models.json API-key routes never hijack subscription billing.
       const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
