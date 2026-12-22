@@ -203,7 +203,9 @@ cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "tar -xzf - -C ${REMO
 echo "==> [4/4] Updating Agent Studio DSH profile & restarting :${DSH_PORT} on ${TARGET_SPEC}..."
 ssh -F "$SSH_CFG" studio-deploy-target "DSH_PORT=$(printf '%q' "$DSH_PORT") DSH_BIND=$(printf '%q' "$DSH_BIND") DSH_PROFILE_NAME=$(printf '%q' "$DSH_PROFILE_NAME") REMOTE_DIR_RAW=$(printf '%q' "$REMOTE_DIR") bash -s" <<'REMOTE_SH'
 set -euo pipefail
-export PATH="$HOME/.local/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
+# Add NVM Node 24/22, local Go, and ~/.local/bin to non-interactive SSH PATH.
+NVM_NODE_DIR="$(ls -1d "$HOME"/.nvm/versions/node/v24.*/bin "$HOME"/.nvm/versions/node/v22.*/bin "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | head -n 1 || true)"
+export PATH="${NVM_NODE_DIR:+${NVM_NODE_DIR}:}$HOME/.local/bin:$HOME/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
 if [ "$REMOTE_DIR_RAW" = '$HOME/agent-studio' ]; then
   APP_DIR="$HOME/agent-studio"
 else
@@ -229,13 +231,15 @@ if [ -x "$DAEMON_BIN" ]; then
   install -m 0755 "$DAEMON_BIN" "$HOME/.agent-studio/daemon/agent-studio-daemon"
 fi
 
-# 2) Back up SQLite state DB before stopping
-if [ -f "$STATE_DIR/studio.db" ]; then
-  cp -f "$STATE_DIR/studio.db" "$STATE_DIR/studio.db.bak.$(date +%Y%m%d-%H%M%S)"
-  ls -1t "$STATE_DIR"/studio.db.bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f
-fi
+# 2) Back up SQLite state DB (bindings.sqlite / studio.db) before stopping
+for dbfile in "$STATE_DIR/bindings.sqlite" "$STATE_DIR/studio.db"; do
+  if [ -f "$dbfile" ]; then
+    cp -f "$dbfile" "${dbfile}.bak.$(date +%Y%m%d-%H%M%S)"
+    ls -1t "${dbfile}".bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f
+  fi
+done
 
-# 3) Detect how :$DSH_PORT is currently managed (systemd user/system unit vs background node process)
+# 3) Detect how :$DSH_PORT is managed (active process OR enabled systemd user unit)
 SYSTEMD_SCOPE=""
 SYSTEMD_UNIT=""
 EXISTING_PID="$(ss -tlnp 2>/dev/null | awk -v p=":${DSH_PORT}" '$4 ~ p"$" { match($0, /pid=([0-9]+)/, m); if (m[1]) { print m[1]; exit } }')"
@@ -243,14 +247,22 @@ if [ -z "$EXISTING_PID" ] && command -v lsof >/dev/null 2>&1; then
   EXISTING_PID="$(lsof -tiTCP:"${DSH_PORT}" -sTCP:LISTEN 2>/dev/null | head -n 1 || true)"
 fi
 
+PATCH_FILE="$DSH_HOME/profiles/$DSH_PROFILE_NAME/cordis.patch.yml"
 DOCS_DIR=""
-if [ -f "$DSH_HOME/profiles/$DSH_PROFILE_NAME/cordis.patch.yml" ]; then
+CUSTOM_PATCH_TAIL=""
+if [ -f "$PATCH_FILE" ]; then
   DOCS_DIR="$(node -e '
     const fs = require("node:fs");
     const raw = fs.readFileSync(process.argv[1], "utf8");
     const m = raw.match(/"documentsDirectory"\s*:\s*"([^"]+)"/);
     if (m) process.stdout.write(m[1]);
-  ' "$DSH_HOME/profiles/$DSH_PROFILE_NAME/cordis.patch.yml" 2>/dev/null || true)"
+  ' "$PATCH_FILE" 2>/dev/null || true)"
+  CUSTOM_PATCH_TAIL="$(node -e '
+    const fs = require("node:fs");
+    const raw = fs.readFileSync(process.argv[1], "utf8");
+    const idx = raw.indexOf("\n- id:");
+    if (idx >= 0) process.stdout.write(raw.slice(idx));
+  ' "$PATCH_FILE" 2>/dev/null || true)"
 fi
 
 if [ -n "$EXISTING_PID" ]; then
@@ -272,10 +284,20 @@ if [ -n "$EXISTING_PID" ]; then
     kill -0 "$EXISTING_PID" 2>/dev/null || break
     sleep 0.25
   done
+else
+  # Even if already stopped, discover matching systemd user unit for --port $DSH_PORT
+  for unit_file in "$HOME"/.config/systemd/user/*.service; do
+    [ -f "$unit_file" ] || continue
+    if grep -q -- "--port[= ]${DSH_PORT}" "$unit_file" && grep -q -- "--profile[= ]${DSH_PROFILE_NAME}" "$unit_file"; then
+      SYSTEMD_SCOPE="user"
+      SYSTEMD_UNIT="$(basename "$unit_file")"
+      break
+    fi
+  done
 fi
 
 # 4) Install locked SDK/deps & refresh DSH profile studio/ + agent-studio-extensions/
-echo "  Installing updated Agent Studio v1.0 profile into $DSH_HOME/profiles/$DSH_PROFILE_NAME..."
+echo "  Installing updated Agent Studio v1.0 profile into $DSH_HOME/profiles/$DSH_PROFILE_NAME (node $(node -v))..."
 if [ -n "$DOCS_DIR" ]; then
   AGENT_STUDIO_DOCUMENTS_DIR="$DOCS_DIR" DSH_HOME="$DSH_HOME" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \
     bash scripts/deploy/install-and-test.sh --install-only
@@ -283,12 +305,17 @@ else
   DSH_HOME="$DSH_HOME" DSH_PROFILE_NAME="$DSH_PROFILE_NAME" \
     bash scripts/deploy/install-and-test.sh --install-only
 fi
+if [ -n "$CUSTOM_PATCH_TAIL" ] && [ -f "$PATCH_FILE" ]; then
+  printf '%s\n' "$CUSTOM_PATCH_TAIL" >>"$PATCH_FILE"
+  echo "  Preserved custom user overlays in $PATCH_FILE."
+fi
 
-# 5) Restart DSH on :$DSH_PORT
+# 5) Restart DSH on :$DSH_PORT (and refresh local reverse daemon if running as a user unit)
 rm -f "$STATE_DIR/ready.json"
 SDK_BIN="$APP_DIR/.deps/lib/node_modules/@deepseek-ai/dsh/lib/bin.js"
 LOG_FILE="$HOME/.agent-studio/dsh-${DSH_PORT}.log"
 if [ "$SYSTEMD_SCOPE" = "user" ] && [ -n "$SYSTEMD_UNIT" ]; then
+  echo "  Starting user systemd unit $SYSTEMD_UNIT..."
   systemctl --user start "$SYSTEMD_UNIT"
 elif [ "$SYSTEMD_SCOPE" = "system" ] && [ -n "$SYSTEMD_UNIT" ]; then
   sudo -n systemctl start "$SYSTEMD_UNIT"
@@ -299,18 +326,27 @@ else
   echo "  Started DSH pid=$! (log: $LOG_FILE)"
 fi
 
-for _ in $(seq 1 80); do
+if systemctl --user is-active --quiet agent-studio-daemon.service 2>/dev/null; then
+  echo "  Restarting agent-studio-daemon.service with updated binary..."
+  systemctl --user restart agent-studio-daemon.service
+fi
+
+for _ in $(seq 1 120); do
   if [ -f "$STATE_DIR/ready.json" ]; then
     echo "  Ready: $(cat "$STATE_DIR/ready.json")"
     if [ -f "$STATE_DIR/login.url" ]; then
-      echo "  Login URL (localhost): $(cat "$STATE_DIR/login.url")"
+      echo "  Login URL: $(cat "$STATE_DIR/login.url")"
     fi
     exit 0
   fi
   sleep 0.25
 done
-echo "WARNING: ready.json did not appear within 20s; tail of $LOG_FILE:" >&2
-tail -n 40 "$LOG_FILE" 2>/dev/null >&2 || true
+echo "WARNING: ready.json did not appear within 30s; checking journal/log:" >&2
+if [ "$SYSTEMD_SCOPE" = "user" ] && [ -n "$SYSTEMD_UNIT" ]; then
+  journalctl --user -u "$SYSTEMD_UNIT" -n 30 --no-pager >&2 || true
+else
+  tail -n 40 "$LOG_FILE" 2>/dev/null >&2 || true
+fi
 exit 1
 REMOTE_SH
 

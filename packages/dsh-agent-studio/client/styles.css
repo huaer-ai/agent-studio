@@ -144,7 +144,7 @@ textarea.as-input{resize:vertical}
 .as-seg .as-btn[aria-pressed=true]{background:var(--dsw-alias-bg-layer-2,Canvas);box-shadow:0 1px 2px rgba(0,0,0,.1);font-weight:600}
 .as-topo-wrap{display:flex;flex-direction:column;gap:10px;min-width:0}
 .as-topo-search{max-width:260px;flex:1 1 180px}
-.as-topo-canvas{border:1px solid var(--as-border);border-radius:12px;padding:18px 16px 12px;background-color:var(--as-layer);background-image:radial-gradient(color-mix(in srgb,var(--as-border) 75%,transparent) 1px,transparent 1px);background-size:18px 18px;overflow-x:auto;max-width:100%;min-width:0}
+.as-topo-canvas{width:100%;border:1px solid var(--as-border);border-radius:12px;padding:18px 16px 12px;background-color:var(--as-layer);background-image:radial-gradient(color-mix(in srgb,var(--as-border) 75%,transparent) 1px,transparent 1px);background-size:18px 18px;overflow-x:auto;max-width:100%;min-width:0}
 .as-topo-stage{display:flex;align-items:center;gap:0;min-width:520px;padding:6px 2px 14px}
 .as-topo-central{flex:none;display:flex;align-items:center}
 .as-topo-branches{display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-width:0}
@@ -177,3 +177,10 @@ textarea.as-input{resize:vertical}
 .as-topo-legend i[data-wire=offline]{border-top:2px dashed var(--as-muted)}
 .as-policy-card{padding:10px 14px}
 .as-policy-toggle{background:none;border:0;color:inherit;font:inherit;text-align:left;cursor:pointer;padding:0}
+@container (max-width:640px){
+  .as-topo-stage{flex-direction:column;align-items:stretch;min-width:0;gap:10px}
+  .as-topo-branch{flex-direction:column;align-items:stretch;gap:8px}
+  .as-topo-wire{width:100%;height:26px}
+  .as-topo-node-central,.as-topo-node-host{min-width:0;max-width:100%;flex:none}
+  .as-topo-ws-col{margin-left:0;padding-left:10px}
+}

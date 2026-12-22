@@ -90,6 +90,12 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('topo-resources-rb-arm64').waitFor();
   assert.match(await ui('topo-resources-rb-arm64').innerText(), /8 cores.*RAM 12 GB/);
 
+  // 2b) Verify 390x844 phone viewport has ZERO horizontal scrolling on Hosts tab (panel.test.mjs:231)
+  await page.setViewportSize({ width: 390, height: 844 });
+  const phoneLayout = await ui('agent-studio-panel').evaluate(el => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+  assert.ok(phoneLayout.scroll <= phoneLayout.client, `no horizontal scrolling on a 390px phone (${JSON.stringify(phoneLayout)})`);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
   // 3) Open chat session before profile setup -> verify In-Session Cockpit Bar & Quick Setup Modal over chat
   await ui('tab-workspaces').click();
   await ui('workspace-open-session').click();
