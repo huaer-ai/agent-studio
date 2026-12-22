@@ -96,14 +96,15 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       || String(item.id ?? '').toLowerCase().includes(q)
       || String(item.provider_label ?? '').toLowerCase().includes(q));
 
-    const applyPolicy = async (patch, explicitDshSelect = null) => {
+    const applyPolicy = async patch => {
       if (busy) return;
       setBusy(true);
       setFeedback(null);
       try {
         const res = await call('session.policy.set', { session_id: sessionId, ...patch });
-        const dshTarget = explicitDshSelect ?? res?.dsh_select_model ?? null;
+        const dshTarget = res?.dsh_select_model ?? null;
         let dshSwitched = false;
+        let dshWarn = '';
         if (dshTarget?.provider && dshTarget?.model && typeof selectDshModel === 'function') {
           try {
             await selectDshModel({
@@ -114,11 +115,14 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             });
             dshSwitched = true;
           } catch (dshErr) {
+            dshWarn = dshErr?.message || String(dshErr);
             console.warn('agent-studio: dsh session.selectModel warning', dshErr);
           }
         }
         const ms = res?.model_switch;
-        if (ms) {
+        if (dshWarn) {
+          setFeedback({ tone: 'warn', text: dshWarn });
+        } else if (ms) {
           const msg = t.switchOutcome ? t.switchOutcome(ms) : `${ms.mode}: ${ms.model ?? ''}`;
           setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg });
         } else if (patch.permission_mode) {
@@ -183,12 +187,14 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               visibleModels.length === 0
                 ? h('div', { className: 'as-muted', style: { padding: '12px 6px', lineHeight: 1.5 } },
                     selectedAgent?.supports_subscription && !selectedAgent?.subscription_authenticated
-                      ? `${selectedAgent.name} 尚未登录订阅，也没有匹配的 DSH 模型。点击左侧「订阅与智能体」一键登录。`
-                      : (t.cockpitSetupModel ?? '暂无可用模型，请先配置 DSH 模型库或完成订阅登录。'))
+                      ? (t.cockpitNoSubModels ? t.cockpitNoSubModels(selectedAgent.name) : `${selectedAgent.name} is not signed in.`)
+                      : (t.cockpitSetupModel ?? 'Set up models'))
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id
                       && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
-                    const tag = item.source === 'subscription' ? '订阅' : item.source === 'dsh' ? item.route : '档案';
+                    const tag = item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub') : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
+                    const carryEffort = policy.reasoning_effort && Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.includes(policy.reasoning_effort)
+                      ? policy.reasoning_effort : '';
                     return h('button', {
                       key: `${selectedAgent?.id}:${item.dsh_provider}:${item.id}`, type: 'button', disabled: busy,
                       className: `as-picker-item${selected ? ' is-active' : ''}`,
@@ -197,12 +203,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                         backend: selectedAgent?.id ?? 'dsh',
                         ...(selectedAgent?.id === 'dsh' && item.dsh_provider ? { dsh_provider: item.dsh_provider } : {}),
                         model: item.dsh_model || item.id,
-                        ...(policy.reasoning_effort ? { reasoning_effort: policy.reasoning_effort } : {}),
-                      }, item.dsh_provider ? {
-                        provider: item.dsh_provider,
-                        model: item.dsh_model || item.id,
-                        ...(policy.reasoning_effort ? { reasoningEffort: policy.reasoning_effort } : {}),
-                      } : null),
+                        ...(carryEffort ? { reasoning_effort: carryEffort } : {}),
+                      }),
                     },
                       h('span', { className: 'as-name as-mono' }, `${selected ? '✓ ' : ''}${item.label || item.id}`),
                       h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, idx < 5 ? `${tag} · #${idx + 1}` : tag));

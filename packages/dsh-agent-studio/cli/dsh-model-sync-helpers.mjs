@@ -1,9 +1,13 @@
 // Pure helpers & constants for DSH Single-Source-of-Truth Model Sync (`dsh-model-sync.mjs`).
+import { createHash } from 'node:crypto';
 import { MODEL_PROTOCOLS, PROVIDER_ROUTE } from '../profiles/schema.mjs';
 import { extractPublicEgressDomain, isLoopbackOrMetadataHost, isPrivateIpLiteral } from './studio-ux-presets.mjs';
 
 export const SYNC_PREFS_FILE = 'dsh-model-sync.json';
 export const POSIX_REF_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+export const FORBIDDEN_API_KEY_ENV_RE = /^(?:PATH|HOME|USER|LOGNAME|SHELL|IFS|LD_|DYLD_|NODE_|PYTHON|PERL|RUBY|GIT_|SSH_|DSH_|DOCKER_|CLAUDE_CONFIG_DIR|CLAUDE_SETTINGS_PATH|CODEX_HOME|OPENCODE_CONFIG|XDG_|AGENT_STUDIO_ROOT|AGENT_STUDIO_SSH_MODULES|AGENT_STUDIO_TOKEN|AGENT_STUDIO_HOST_)/i;
+export const SENSITIVE_HEADER_NAME_RE = /authorization|api[-_]?key|token|secret|cookie|auth|passw|cred|private[-_]?key|sig|session/i;
+export const SENSITIVE_HEADER_VALUE_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}|Bearer\s+\S{8,})/i;
 const DSH_SYNC_REF_PREFIX = 'AGENT_STUDIO_DSH_SYNC_';
 
 export const CATALOG_DEFAULT_APIS = Object.freeze({
@@ -23,8 +27,10 @@ export const CATALOG_DEFAULT_APIS = Object.freeze({
 export const isPlainObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 export function syntheticRefForRoute(route) {
-  const stem = String(route ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'ROUTE';
-  return `${DSH_SYNC_REF_PREFIX}${stem}`.slice(0, 110);
+  const raw = String(route ?? '');
+  const stem = raw.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'ROUTE';
+  const hash8 = createHash('sha256').update(raw).digest('hex').slice(0, 8).toUpperCase();
+  return `${DSH_SYNC_REF_PREFIX}${stem.slice(0, 76)}_${hash8}`;
 }
 
 export function normalizeEffortKeys(raw) {

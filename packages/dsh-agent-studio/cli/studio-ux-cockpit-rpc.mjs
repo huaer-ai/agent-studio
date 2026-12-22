@@ -40,6 +40,11 @@ export function getSessionPermission(owner, sessionId) {
   return rec?.mode ?? 'auto_edit';
 }
 
+export function getExplicitSessionPermission(owner, sessionId) {
+  const rec = mapFor(permissionStoreByOwner, owner).get(sessionId);
+  return rec?.mode ?? null;
+}
+
 export function setSessionPermission(owner, sessionId, mode) {
   requireThat(typeof mode === 'string' && PERMISSION_SET.has(mode), 'invalid-input', `permission_mode must be one of ${SESSION_PERMISSION_MODES.join(', ')}`);
   const rec = { mode, updated_at: new Date().toISOString() };
@@ -148,6 +153,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   const boundForBackend = profileSummary?.bindings?.[effectiveBackend] ?? firstBindingEntry?.[1] ?? null;
   const sessionPolicy = {
     backend: effectiveBackend,
+    ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : {}),
     model: activeRun?.model ?? savedDefault?.model ?? boundForBackend?.model ?? '',
     reasoning_effort: activeRun?.reasoning_effort ?? savedDefault?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? '',
     permission_mode: getSessionPermission(store ?? coordinator, sessionId),
@@ -219,7 +225,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 }
 
 export async function handleSessionPolicySet(principal, input, {
-  ctx, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, dshModelSync,
+  ctx, router, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, dshModelSync,
 }) {
   fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
@@ -231,9 +237,14 @@ export async function handleSessionPolicySet(principal, input, {
     permissionMode = setSessionPermission(owner, sessionId, text(input.permission_mode, 'permission_mode', 32)).mode;
     const permSvc = ctx?.get?.('permissionPresets') ?? ctx?.permissionPresets;
     const liveSess = ctx?.sessions?.get?.(sessionId);
-    if (permSvc && typeof permSvc.set === 'function' && liveSess) {
+    const liveAgent = liveSess?.header?.agent ?? liveSess?.agent;
+    const isSuperAgentSess = liveAgent === 'agent-studio-super-agent';
+    const isRemoteWorkspace = !router?.locate || Boolean(liveSess?.header?.cwd && router.locate(liveSess.header.cwd));
+    if (permSvc && typeof permSvc.set === 'function' && liveSess && !isSuperAgentSess && isRemoteWorkspace) {
       try {
-        const targetPreset = permissionMode === 'full_access' ? 'danger-full-access' : 'workspace-write';
+        const targetPreset = permissionMode === 'read_only'
+          ? 'read-only'
+          : (permissionMode === 'full_access' ? 'danger-full-access' : 'workspace-write');
         await permSvc.set(liveSess, targetPreset);
         dshPermissionSynced = true;
       } catch (err) {
@@ -251,7 +262,9 @@ export async function handleSessionPolicySet(principal, input, {
     : (input.reasoning_effort !== undefined ? (active?.model ?? saved?.model ?? '') : '');
   if (input.model !== undefined) requireThat(effectiveModelInput.length > 0, 'invalid-input', 'model cannot be empty');
   const requestedBackend = input.backend ? text(input.backend, 'backend', 64) : (active?.backend ?? saved?.backend ?? 'dsh');
-  const dshProvider = input.dsh_provider ? text(input.dsh_provider, 'dsh_provider', 128).trim() : '';
+  const dshProvider = input.dsh_provider
+    ? text(input.dsh_provider, 'dsh_provider', 128).trim()
+    : (requestedBackend === 'dsh' ? (saved?.dsh_provider ?? '') : '');
 
   if (effectiveModelInput.length > 0) {
     if (requestedBackend === 'dsh' && dshProvider) {
@@ -300,8 +313,9 @@ export async function handleSessionPolicySet(principal, input, {
         reasoning_effort: input.reasoning_effort,
         expected_run_id: input.expected_run_id,
       }, { coordinator, store, profileForSession: mergedProfileForSession, checkCredentialConfigured, sessionDefaults });
+      const applied = modelSwitch?.mode === 'switched' || modelSwitch?.mode === 'configured' || modelSwitch?.mode === 'next_turn';
       const normRemote = requestedBackend === 'claude' ? 'claude-code' : requestedBackend;
-      if (['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
+      if (applied && ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
         const effortVal = modelSwitch?.reasoning_effort ?? (typeof input.reasoning_effort === 'string' ? input.reasoning_effort.trim() : '');
         dshSelectModel = {
           provider: `studio:${normRemote}`,
@@ -314,11 +328,13 @@ export async function handleSessionPolicySet(principal, input, {
 
   const nextSaved = sessionDefaults?.get?.(sessionId) ?? null;
   const activeAfter = coordinator?.activeForSession?.(principal, sessionId);
+  const switchApplied = !modelSwitch || modelSwitch.mode === 'switched' || modelSwitch.mode === 'configured' || modelSwitch.mode === 'next_turn';
+  const effDshProvider = switchApplied ? (dshProvider || nextSaved?.dsh_provider) : nextSaved?.dsh_provider;
   const policy = {
-    backend: modelSwitch?.backend ?? activeAfter?.backend ?? nextSaved?.backend ?? (requestedBackend || 'dsh'),
-    ...(nextSaved?.dsh_provider || dshProvider ? { dsh_provider: dshProvider || nextSaved?.dsh_provider } : {}),
-    model: modelSwitch?.model ?? activeAfter?.model ?? nextSaved?.model ?? '',
-    reasoning_effort: modelSwitch?.reasoning_effort ?? activeAfter?.reasoning_effort ?? nextSaved?.reasoning_effort ?? (input.reasoning_effort || ''),
+    backend: (switchApplied ? modelSwitch?.backend : undefined) ?? activeAfter?.backend ?? nextSaved?.backend ?? (requestedBackend || 'dsh'),
+    ...(effDshProvider ? { dsh_provider: effDshProvider } : {}),
+    model: (switchApplied ? modelSwitch?.model : undefined) ?? activeAfter?.model ?? nextSaved?.model ?? '',
+    reasoning_effort: (switchApplied ? modelSwitch?.reasoning_effort : undefined) ?? activeAfter?.reasoning_effort ?? nextSaved?.reasoning_effort ?? (switchApplied ? (input.reasoning_effort || '') : ''),
     permission_mode: permissionMode,
     dsh_permission_synced: dshPermissionSynced,
   };

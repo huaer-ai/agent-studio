@@ -308,6 +308,8 @@ export class DaemonDeployer {
         if (!liveHostUnbound || liveHostUnbound.state !== HostState.ready || liveHostUnbound.error_code === 'host-identity-changed') {
           return { synced: false, reason: liveHostUnbound?.error_code || 'host-not-ready' };
         }
+        const latestUnbound = this.#readHostSyncTarget(host_id);
+        if (!latestUnbound.unbound) continue;
         const activeClientUnbound = this.getClient(host_id);
         if (!activeClientUnbound) return { synced: false, reason: 'daemon-not-connected' };
         const res = await activeClientUnbound.syncProfile(unboundPayload);

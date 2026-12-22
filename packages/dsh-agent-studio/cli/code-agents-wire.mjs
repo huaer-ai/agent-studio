@@ -41,13 +41,19 @@ export function createModelSyncAndCodeAgents({
     daemons,
     dshModelSync,
     ctx,
-    onAuthChanged: () => emitStudioModelsUpdated(),
+    onAuthChanged: (_backend, hostId) => {
+      emitStudioModelsUpdated();
+      if (hostId && !isDisposed()) {
+        void syncBoundHosts([hostId], { reconnect: false }).catch(err => { void err; });
+      }
+    },
   });
 
   // Live bridge: whenever DSH native Settings -> Models or Credentials change, refresh and hot-sync all online hosts.
   let debounceTimer = null;
+  let suppressEventSyncUntil = 0;
   const scheduleSync = () => {
-    if (isDisposed()) return;
+    if (isDisposed() || Date.now() < suppressEventSyncUntil) return;
     if (debounceTimer !== null) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
@@ -92,9 +98,12 @@ export function createModelSyncAndCodeAgents({
   const dispose = () => {
     clearTimeout(initTimer);
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
+    codeAgents.dispose();
     for (const off of unsubs) { try { off(); } catch (err) { void err; } }
   };
 
+  dshModelSync.suppressNextEventSync = (ms = 600) => { suppressEventSyncUntil = Date.now() + ms; };
+  dshModelSync.emitStudioModelsUpdated = emitStudioModelsUpdated;
   return { dshModelSync, codeAgents, emitStudioModelsUpdated, dispose };
 }
 
@@ -125,6 +134,7 @@ export async function dispatchCodeAgentRpc(method, input, principal, {
         dshModelSync.setSyncPref({ auto_sync: input.auto_sync, route: input.route, enabled: input.enabled });
       }
       const snap = await dshModelSync.refresh();
+      dshModelSync.emitStudioModelsUpdated?.();
       const host_sync = input.sync_now !== false ? await syncOnlineHosts() : emptyHostSyncReport();
       store?.audit?.(principal, 'dsh.models.sync_toggle', input.route ?? 'global', 'done', { auto_sync: snap.auto_sync });
       return { ...snap, host_sync };
@@ -135,7 +145,9 @@ export async function dispatchCodeAgentRpc(method, input, principal, {
         'models', 'reasoningEfforts', 'defaultContextWindow', 'defaultMaxTokens', 'sync_hosts',
       ], ['route', 'api', 'baseURL', 'models']);
       requireThat(dshModelSync !== undefined && dshModelSync !== null, 'dsh-model-sync-unavailable');
+      dshModelSync.suppressNextEventSync?.(800);
       const saved = await dshModelSync.upsertProvider(input);
+      dshModelSync.emitStudioModelsUpdated?.();
       const host_sync = input.sync_hosts !== false ? await syncOnlineHosts() : emptyHostSyncReport();
       store?.audit?.(principal, 'dsh.models.upsert', saved.route, 'done', { api: input.api, models: saved.models.length });
       return { ...saved, dsh_models: dshModelSync.getSnapshot(), host_sync };
@@ -172,7 +184,10 @@ export async function dispatchCodeAgentRpc(method, input, principal, {
     case 'agent_auth.login_poll': {
       fields(input, ['host_id', 'flow_id'], ['flow_id']);
       requireThat(codeAgents !== undefined && codeAgents !== null, 'code-agents-unavailable');
-      return codeAgents.pollLogin(text(input.flow_id, 'flow_id', 64));
+      return codeAgents.pollLogin(principal, {
+        ...(input.host_id ? { host_id: text(input.host_id, 'host_id') } : {}),
+        flow_id: text(input.flow_id, 'flow_id', 64),
+      });
     }
     case 'agent_auth.login_submit': {
       fields(input, ['host_id', 'flow_id', 'input'], ['host_id', 'flow_id', 'input']);

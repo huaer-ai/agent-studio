@@ -130,7 +130,7 @@ export class DaemonClient {
   }
 
   // ---- Control Plane RPCs
-  info(opts) { return this.call('daemon.info', undefined, opts); }
+  info(opts) { return this.call('daemon.info', undefined, opts).then(res => { if (res && typeof res === 'object') this.sandboxInfo = res; return res; }); }
   syncProfile(params, opts) { return this.call('profile.sync', params, opts); }
   egressStatus(opts) { return this.call('egress.status', undefined, opts); }
   async #sandbox(method, params, opts) {
@@ -156,10 +156,14 @@ export class DaemonClient {
   listSandboxes(opts) { return this.call('sandbox.list', {}, opts); }
   removeSandbox(container_id, force = true, opts) { return this.call('sandbox.remove', { container_id, force }, opts); }
   async startAgent(params, opts) {
-    if (params?.harness && (this.sandboxInfo ??= await this.info(opts))?.harness_support !== true) throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
+    const needInfo = async () => this.sandboxInfo ?? await this.info(opts).catch(err => { if (err && typeof err === 'object') err.unsent = true; throw err; });
+    if (params?.harness && (await needInfo())?.harness_support !== true) throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
     const extra = typeof this.getStartMeta === 'function' ? this.getStartMeta(params) : null;
-    let payload = extra ? { ...params, ...extra } : params;
-    if (payload?.permission_mode && (this.sandboxInfo ??= await this.info(opts))?.permission_mode_support !== true) { const { permission_mode: _ignored, ...rest } = payload; payload = rest; }
+    let payload = extra ? { ...extra, ...params } : params;
+    if (payload?.permission_mode && (await needInfo())?.permission_mode_support !== true) {
+      if (payload.permission_mode === 'read_only') throw new StudioError('daemon-permission-mode-unsupported', 'host daemon does not advertise permission_mode_support; upgrade host daemon before enforcing read_only');
+      const { permission_mode: _ignored, ...rest } = payload; payload = rest;
+    }
     return this.call('agent.start', payload, opts);
   }
   sendInput(params, opts) { return this.call('agent.input', params, opts); }

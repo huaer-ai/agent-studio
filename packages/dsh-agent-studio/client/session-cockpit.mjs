@@ -88,7 +88,9 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
           t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '',
           defaultTargetMode: modal.targetMode || 'auto', compact: true,
           onDone: async res => {
+            const openedTs = modal.ts;
             onConfigured?.(res);
+            setTimeout(() => { if (scModalState.ts === openedTs) closeQuickModelSetup(); }, 650);
           },
         })));
   };
@@ -218,9 +220,15 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           if (!stopped && !ctrl.signal.aborted) timer = setTimeout(refresh, pollMs);
         }
       }
+      const onQuickSaved = () => { void refresh(); };
       document.addEventListener('visibilitychange', refresh);
+      globalThis.addEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
       void refresh();
-      return () => { ctrl.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', refresh); };
+      return () => {
+        ctrl.abort(); clearTimeout(timer);
+        document.removeEventListener('visibilitychange', refresh);
+        globalThis.removeEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
+      };
     }, [sessionId]);
 
     const target = snapshot?.sessionId === sessionId ? snapshot?.target : null;

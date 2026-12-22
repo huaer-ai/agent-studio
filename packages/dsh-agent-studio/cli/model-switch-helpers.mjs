@@ -61,10 +61,15 @@ export function validateBackendModel(profileContent, backend, model) {
   const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
   const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
 
-  // 0) Subscription route prefix "subscription/<model>" (BYOS OAuth login on host) is valid for subscription-capable backends.
-  if (hasRoutePrefix && routePrefix === 'subscription') {
+  // 0) Subscription route prefix "subscription/<model>" or "__sub_<backend>[__<inst>]/<model>" (BYOS OAuth login).
+  const isNamedSub = /^__sub_(claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?$/.exec(routePrefix);
+  if (hasRoutePrefix && (routePrefix === 'subscription' || isNamedSub)) {
     requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed subscription model id');
-    requireThat(['claude-code', 'codex', 'agy'].includes(norm), 'incompatible-backend-protocol', `backend ${norm} does not use subscription route`);
+    if (isNamedSub) {
+      requireThat(isNamedSub[1] === norm, 'incompatible-backend-protocol', `subscription route ${routePrefix} is incompatible with backend ${norm}`);
+    } else {
+      requireThat(['claude-code', 'codex', 'agy'].includes(norm), 'incompatible-backend-protocol', `backend ${norm} does not use subscription route`);
+    }
     return;
   }
 
@@ -107,7 +112,9 @@ export function resolveModelRoute(profileContent, backend, model) {
   const providers = profileContent?.model_config?.providers ?? {};
   const names = Object.keys(providers).sort();
   if (names.length === 0) return '';
-  if (typeof model === 'string' && model.startsWith('subscription/')) return 'subscription';
+  if (typeof model === 'string' && /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//.test(model)) {
+    return model.slice(0, model.indexOf('/'));
+  }
   if (typeof model === 'string' && model.includes('/')) {
     const slash = model.indexOf('/');
     const route = model.slice(0, slash);

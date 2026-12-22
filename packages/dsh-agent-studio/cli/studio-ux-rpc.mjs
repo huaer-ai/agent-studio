@@ -10,6 +10,7 @@ import {
   DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS, extractPublicEgressDomain,
   isLoopbackOrMetadataHost, isPrivateIpLiteral, mergeDirectEgressHosts,
 } from './studio-ux-presets.mjs';
+import { egressMatchForBaseURL } from './dsh-model-sync-helpers.mjs';
 import {
   handleHostDiagnose, handleSessionCockpitStatus, handleSessionPolicySet,
 } from './studio-ux-cockpit-rpc.mjs';
@@ -87,6 +88,8 @@ async function handleTestProvider(principal, input, signal, { profiles, getCrede
     if (api === 'anthropic-messages') {
       headers['x-api-key'] = secret;
       headers['anthropic-version'] = '2023-06-01';
+    } else if (api === 'google-generative-ai') {
+      headers['x-goog-api-key'] = secret;
     } else {
       headers.authorization = `Bearer ${secret}`;
     }
@@ -141,8 +144,8 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
   fields(input, [
     'profile_id', 'profile_name', 'preset_id', 'route', 'display_name', 'api', 'baseURL',
     'apiKeyRef', 'api_key', 'models', 'default_model', 'reasoning_effort', 'backends',
-    'harnesses', 'auto_egress', 'dev_egress', 'git_hosts', 'git_token', 'sandbox_image',
-    'bind_mode', 'bind_host_ids',
+    'harnesses', 'auto_egress', 'allow_private_gateway', 'dev_egress', 'git_hosts', 'git_token',
+    'sandbox_image', 'bind_mode', 'bind_host_ids',
   ], []);
 
   const preset = input.preset_id ? PROVIDER_PRESETS[text(input.preset_id, 'preset_id', 64)] : null;
@@ -237,10 +240,16 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
     if (Object.keys(nextHarnesses).length > 0) base.harnesses = nextHarnesses;
   }
 
+  const llmGatewayHosts = [];
   const egressDomains = [];
   if (input.auto_egress !== false) {
-    const providerDomain = extractPublicEgressDomain(baseURL);
-    if (providerDomain) egressDomains.push(providerDomain);
+    const providerMatch = input.allow_private_gateway === true
+      ? egressMatchForBaseURL(baseURL)
+      : extractPublicEgressDomain(baseURL);
+    if (providerMatch) {
+      if (isPrivateIpLiteral(providerMatch)) llmGatewayHosts.push(providerMatch);
+      else egressDomains.push(providerMatch);
+    }
   }
   if (input.dev_egress === true) egressDomains.push(...DEV_ESSENTIAL_EGRESS_HOSTS);
 
@@ -253,6 +262,9 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
       };
       egressDomains.push(...cleanHosts);
     }
+  }
+  if (llmGatewayHosts.length > 0) {
+    base.egress_rules = mergeDirectEgressHosts(base.egress_rules, llmGatewayHosts, 'llm_gateway');
   }
   if (egressDomains.length > 0) {
     base.egress_rules = mergeDirectEgressHosts(base.egress_rules, egressDomains);

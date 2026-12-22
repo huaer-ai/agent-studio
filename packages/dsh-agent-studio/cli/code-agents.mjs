@@ -30,6 +30,31 @@ export class CodeAgentsService {
     return false;
   }
 
+  /** Return explicit `llm_gateway` upstream hosts needed for managed sandbox subscription proxies on `hostId` (I1). */
+  getManagedSubEgressHosts(hostId) {
+    const out = [];
+    if (this.getCachedAuth(hostId, 'claude-code')?.source === 'managed') out.push('api.anthropic.com');
+    if (this.getCachedAuth(hostId, 'codex')?.source === 'managed') out.push('chatgpt.com', 'api.openai.com');
+    return out;
+  }
+
+  dispose() {
+    for (const flow of this.flows.values()) {
+      flow.unsub?.(); flow.unsub = null;
+      if (flow.exec_id && (flow.status === 'starting' || flow.status === 'running' || flow.status === 'awaiting_browser')) {
+        flow.status = 'cancelled';
+        const client = this.daemons?.getClient?.(flow.host_id);
+        if (client && !client.closed) {
+          const killCall = typeof client.execKill === 'function'
+            ? client.execKill(flow.exec_id, 1500)
+            : client.call('exec.kill', { id: flow.exec_id, grace_ms: 1500 });
+          killCall.catch(err => { void err; });
+        }
+      }
+    }
+    this.flows.clear();
+  }
+
   /** Return isolated env overrides for bare-host `subscription/<model>` runs without polluting host $HOME. */
   getBareHostAuthEnv(hostRow, backend, instance = 'default') {
     if (!hostRow || !AUTH_BACKENDS.includes(backend)) return null;
@@ -44,19 +69,18 @@ export class CodeAgentsService {
 
   async #probeFileExists(client, path) {
     try {
-      const st = await client.fsStat(path);
-      return Boolean(st && st.exists !== false && (st.isFile === true || st.type === 'file' || (st.size ?? 0) > 0));
+      // Real Go Host Daemon `fs.lstat(path, '/')` returns `{ info: { type: 'file', size, ... } }`.
+      const st = typeof client.fsLstat === 'function'
+        ? await client.fsLstat(path, '/')
+        : await client.fsStat(path);
+      const info = st?.info ?? st;
+      return Boolean(info && info.exists !== false && (info.type === 'file' || info.isFile === true));
     } catch (err) { void err; return false; }
   }
 
-  async #resolveHostHome(client, host) {
+  #resolveHostHome(host) {
     const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//);
-    if (m) return m[1];
-    try {
-      const st = await client.fsResolve('~', '/');
-      if (typeof st?.path === 'string' && st.path.startsWith('/')) return st.path;
-    } catch (err) { void err; }
-    return '';
+    return m ? m[1] : '';
   }
 
   async probeHostBackendAuth(principal, hostId, backend, instance = 'default') {
@@ -66,7 +90,8 @@ export class CodeAgentsService {
     const cliName = CODE_AGENT_SPECS.find(s => s.id === backend)?.cli_name ?? backend;
     const cliPath = typeof host.tools?.[cliName] === 'string' ? host.tools[cliName] : null;
     const client = this.daemons?.getClient?.(hostId);
-    const authDir = authDirForHost(host, backend, inst);
+    let authDir = '';
+    try { authDir = authDirForHost(host, backend, inst); } catch (err) { void err; }
     if (!client || client.closed) {
       return this.getCachedAuth(hostId, backend, inst) ?? {
         host_id: hostId, backend, instance: inst, cli_installed: Boolean(cliPath), cli_path: cliPath,
@@ -75,12 +100,14 @@ export class CodeAgentsService {
     }
 
     let managedHit = false;
-    for (const marker of authMarkerPaths(authDir, backend)) {
-      if (await this.#probeFileExists(client, marker)) { managedHit = true; break; }
+    if (authDir) {
+      for (const marker of authMarkerPaths(authDir, backend)) {
+        if (await this.#probeFileExists(client, marker)) { managedHit = true; break; }
+      }
     }
     let ambientHit = false;
     if (!managedHit && cliPath) {
-      const home = await this.#resolveHostHome(client, host);
+      const home = this.#resolveHostHome(host);
       if (home) {
         for (const p of ambientMarkerPaths(home, backend)) {
           if (await this.#probeFileExists(client, p)) { ambientHit = true; break; }
@@ -117,8 +144,8 @@ export class CodeAgentsService {
     return {
       flow_id: flow.flow_id, host_id: flow.host_id, host_name: flow.host_name, backend: flow.backend,
       instance: flow.instance, status: flow.status, auth_url: flow.auth_url, device_code: flow.device_code,
-      instructions: flow.instructions, needs_input: flow.needs_input, output_lines: flow.output_lines.slice(-10),
-      error: flow.error, started_at: flow.started_at,
+      instructions: flow.instructions, instructions_key: flow.instructions_key, needs_input: flow.needs_input,
+      output_lines: flow.output_lines.slice(-10), error: flow.error, started_at: flow.started_at,
     };
   }
 
@@ -136,40 +163,56 @@ export class CodeAgentsService {
     const spec = buildLoginCommand(backend, cliPath, authDir, method);
     const flowId = `auth-${randomUUID().slice(0, 12)}`;
     const flow = {
-      flow_id: flowId, host_id, host_name: host.name, backend, instance: inst, exec_id: null,
+      flow_id: flowId, principal, host_id, host_name: host.name, backend, instance: inst, exec_id: flowId,
       status: 'starting', auth_url: '', device_code: '', instructions: spec.instructions,
-      needs_input: false, output_lines: [], error: '', started_at: new Date().toISOString(), unsub: null,
+      instructions_key: spec.instructions_key ?? '', needs_input: false, output_lines: [],
+      error: '', started_at: new Date().toISOString(), unsub: null,
     };
     this.flows.set(flowId, flow);
     if (this.flows.size > 32) {
-      const oldest = this.flows.keys().next().value;
-      if (oldest !== flowId) this.flows.delete(oldest);
+      const oldestKey = this.flows.keys().next().value;
+      if (oldestKey && oldestKey !== flowId) {
+        const old = this.flows.get(oldestKey);
+        old?.unsub?.();
+        if (old?.exec_id && (old.status === 'starting' || old.status === 'running' || old.status === 'awaiting_browser')) {
+          const oldClient = this.daemons?.getClient?.(old.host_id);
+          if (oldClient && !oldClient.closed) {
+            (typeof oldClient.execKill === 'function' ? oldClient.execKill(old.exec_id, 1500) : oldClient.call('exec.kill', { id: old.exec_id, grace_ms: 1500 })).catch(err => { void err; });
+          }
+        }
+        this.flows.delete(oldestKey);
+      }
     }
 
     flow.unsub = client.onNotification('exec.event', ev => {
-      if (!ev || ev.exec_id !== flow.exec_id) return;
+      const evId = ev?.id ?? ev?.exec_id;
+      if (!ev || evId !== flow.exec_id) return;
       if (ev.kind === 'stdout' || ev.kind === 'stderr') {
-        const textOut = typeof ev.data?.text === 'string'
-          ? ev.data.text
-          : (typeof ev.data?.base64 === 'string' ? Buffer.from(ev.data.base64, 'base64').toString('utf8') : '');
+        const b64 = typeof ev.data_b64 === 'string' ? ev.data_b64 : (typeof ev.data?.base64 === 'string' ? ev.data.base64 : '');
+        const textOut = b64 ? Buffer.from(b64, 'base64').toString('utf8') : (typeof ev.data?.text === 'string' ? ev.data.text : '');
         ingestLoginOutput(flow, textOut);
-      } else if (ev.kind === 'exited') {
+      } else if (ev.kind === 'exit' || ev.kind === 'exited') {
         flow.unsub?.(); flow.unsub = null;
         if (flow.status === 'cancelled') return;
-        if (ev.data?.exit_code === 0) {
+        const code = ev.exit_code ?? ev.data?.exit_code ?? -1;
+        if (code === 0) {
           flow.status = 'authorized'; flow.needs_input = false;
           void this.probeHostBackendAuth(principal, host_id, backend, inst)
             .then(() => this.onAuthChanged(backend, host_id)).catch(err => { void err; });
         } else {
           flow.status = 'failed';
-          flow.error = flow.output_lines.at(-1) || `login exited with code ${String(ev.data?.exit_code ?? -1)}`;
+          flow.error = flow.output_lines.at(-1) || `login exited with code ${String(code)}`;
         }
       }
     });
 
+    const startParams = {
+      id: flowId, argv: ['/bin/sh', '-lc', spec.command], cwd: '/tmp', env: spec.env,
+      ...(spec.pty ? { pty: true, cols: 120, rows: 32 } : { stdin_pipe: true }),
+    };
     try {
-      const started = await client.call('exec.start', { command: '/bin/sh', args: ['-lc', spec.command], cwd: '/tmp', env: spec.env }, { timeoutMs: 15000 });
-      flow.exec_id = started?.exec_id ?? started?.id ?? null;
+      if (typeof client.execStart === 'function') await client.execStart(startParams, { timeoutMs: 15000 });
+      else await client.call('exec.start', startParams, { timeoutMs: 15000 });
       if (flow.status === 'starting') flow.status = 'running';
       await new Promise(resolve => { const t = setTimeout(resolve, 1200); t.unref?.(); });
       return this.#publicFlow(flow);
@@ -179,21 +222,29 @@ export class CodeAgentsService {
     }
   }
 
-  pollLogin(flowId) {
-    const flow = this.flows.get(text(flowId, 'flow_id', 64));
-    requireThat(Boolean(flow), 'not-found', `auth flow ${flowId} not found`);
+  pollLogin(principal, { host_id, flow_id } = {}) {
+    const id = typeof principal === 'string' && host_id === undefined && flow_id === undefined ? principal : flow_id;
+    const flow = this.flows.get(text(id, 'flow_id', 64));
+    requireThat(Boolean(flow), 'not-found', `auth flow ${id} not found`);
+    if (flow_id !== undefined) {
+      requireThat(flow.principal === principal, 'forbidden', 'auth flow belongs to another principal');
+      if (host_id) requireThat(flow.host_id === host_id, 'invalid-input', 'flow_id does not belong to host_id');
+    }
     return this.#publicFlow(flow);
   }
 
   async submitLogin(principal, { host_id, flow_id, input }) {
     const flow = this.flows.get(text(flow_id, 'flow_id', 64));
     requireThat(Boolean(flow), 'not-found', `auth flow ${flow_id} not found`);
+    requireThat(flow.principal === principal, 'forbidden', 'auth flow belongs to another principal');
     requireThat(flow.host_id === host_id, 'invalid-input', 'flow_id does not belong to host_id');
     requireThat(Boolean(flow.exec_id), 'invalid-state', 'login process is not running');
     const client = this.daemons?.getClient?.(host_id);
     requireThat(Boolean(client && !client.closed), 'daemon-offline', 'host daemon is offline');
     const val = String(input ?? '');
-    await client.call('exec.input', { exec_id: flow.exec_id, data: val.endsWith('\n') ? val : `${val}\n` });
+    const payload = { id: flow.exec_id, data_b64: Buffer.from(val.endsWith('\n') ? val : `${val}\n`, 'utf8').toString('base64'), eof: false };
+    if (typeof client.execStdin === 'function') await client.execStdin(payload);
+    else await client.call('exec.stdin', payload);
     flow.needs_input = false;
     return this.#publicFlow(flow);
   }
@@ -201,10 +252,17 @@ export class CodeAgentsService {
   async cancelLogin(principal, { host_id, flow_id }) {
     const flow = this.flows.get(text(flow_id, 'flow_id', 64));
     if (!flow) return { cancelled: true };
+    requireThat(flow.principal === principal, 'forbidden', 'auth flow belongs to another principal');
+    if (host_id) requireThat(flow.host_id === host_id, 'invalid-input', 'flow_id does not belong to host_id');
     flow.status = 'cancelled'; flow.unsub?.(); flow.unsub = null;
     if (flow.exec_id) {
-      const client = this.daemons?.getClient?.(host_id ?? flow.host_id);
-      if (client && !client.closed) { try { await client.call('exec.kill', { exec_id: flow.exec_id }); } catch (err) { void err; } }
+      const client = this.daemons?.getClient?.(flow.host_id);
+      if (client && !client.closed) {
+        try {
+          if (typeof client.execKill === 'function') await client.execKill(flow.exec_id, 1500);
+          else await client.call('exec.kill', { id: flow.exec_id, grace_ms: 1500 });
+        } catch (err) { void err; }
+      }
     }
     return this.#publicFlow(flow);
   }
@@ -215,8 +273,14 @@ export class CodeAgentsService {
     const host = this.hosts.get(principal, host_id);
     const client = this.daemons?.getClient?.(host_id);
     requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
-    await client.call('exec.start', { command: '/bin/sh', args: ['-lc', `rm -rf ${shellQuote(authDirForHost(host, backend, inst))}`], cwd: '/tmp' }, { timeoutMs: 10000 });
-    await new Promise(r => { const t = setTimeout(r, 250); t.unref?.(); });
+    const authDir = authDirForHost(host, backend, inst);
+    if (typeof client.fsRemove === 'function') {
+      try { await client.fsRemove(authDir, true, { timeoutMs: 10000 }); }
+      catch (err) { if (!/ENOENT|not-found|no such file/i.test(String(err?.message ?? ''))) throw err; }
+    } else {
+      await client.call('exec.start', { id: `logout-${randomUUID().slice(0, 8)}`, argv: ['/bin/sh', '-lc', `rm -rf ${shellQuote(authDir)}`], cwd: '/tmp' }, { timeoutMs: 10000 });
+      await new Promise(r => { const t = setTimeout(r, 250); t.unref?.(); });
+    }
     const status = await this.probeHostBackendAuth(principal, host_id, backend, inst);
     this.onAuthChanged(backend, host_id);
     return status;
@@ -261,6 +325,7 @@ export class CodeAgentsService {
           host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
           cli_installed: spec.id === 'dsh' ? true : Boolean(cliPath), cli_path: cliPath,
           subscription_authenticated: Boolean(auth?.authenticated), subscription_source: auth?.source ?? 'none',
+          sandbox_proxy_ready: Boolean(auth?.sandbox_proxy_ready),
         };
       });
       const anySubscription = hostStatus.some(hs => hs.subscription_authenticated);
@@ -312,7 +377,9 @@ export class CodeAgentsService {
       agents.push({
         id: spec.id, name: spec.name, name_en: spec.name_en, icon: spec.icon, dsh_provider: spec.dsh_provider,
         cli_name: spec.cli_name, protocols: spec.protocols, supports_subscription: spec.supports_subscription,
-        subscription_label: spec.subscription_label, cli_installed: anyCli, subscription_authenticated: anySubscription,
+        headless_login_supported: spec.headless_login_supported === true,
+        subscription_label: spec.subscription_label, subscription_label_en: spec.subscription_label_en,
+        cli_installed: anyCli, subscription_authenticated: anySubscription,
         ready: anyCli && models.length > 0, models, hosts: hostStatus,
       });
     }

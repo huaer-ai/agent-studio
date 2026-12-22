@@ -10,16 +10,18 @@ const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
 const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
 const ALL_BACKENDS = Object.values(AgentBackend);
 
+const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
+
 export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
-  let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+  const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
   let dispatchEnv = envTarget.env ? { ...envTarget.env } : undefined;
-  if (effectiveModel.startsWith('subscription/')) {
+  if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
     const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
     if (envTarget.kind === 'sandbox') {
       requireThat(canSandboxProxy, 'subscription-sandbox-unsupported',
         'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route');
     } else {
-      effectiveModel = effectiveModel.slice('subscription/'.length).trim();
+      // Preserve subscription/<model> (and __sub_* routes) all the way to Go Host Daemon so models.json API-key routes never hijack subscription billing.
       const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
       if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
     }

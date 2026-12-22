@@ -27,6 +27,7 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   };
   let profiles = [];
   let quickSetupCalls = 0;
+  let lastQuickSetupPayload = null;
   let sessionPolicy = { backend: 'opencode', model: 'deepseek-chat', reasoning_effort: 'high', permission_mode: 'auto_edit' };
   const policyCalls = [];
   const credSetCalls = [];
@@ -77,6 +78,7 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   });
   await page.route('**/agent-studio-rpc/profile.quick_setup', r => {
     quickSetupCalls += 1;
+    lastQuickSetupPayload = r.request().postDataJSON?.()?.payload ?? null;
     const prof = {
       profile_id: 'p-default', name: 'default', digest: 'a'.repeat(64), hosts: ['h-rb'],
       content: { model_config: { providers: { deepseek: { api: 'openai-completions', baseURL: 'https://api.deepseek.com', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', models: ['deepseek-chat', 'deepseek-reasoner'] } } } },
@@ -164,9 +166,11 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('cockpit-diff-stat').waitFor();
   assert.match(await ui('cockpit-diff-stat').innerText(), /\+18.*-4/);
 
-  // Open QuickModelSetupModal right over the chat conversation, verify ZERO input overlap, and save DeepSeek in 1 click!
+  // Open QuickModelSetupModal right over the chat conversation, verify ZERO input overlap,
+  // verify default DSH Single-Source-of-Truth upsert (real DSH SettingsForms!), and Profile quick_setup!
   await ui('cockpit-quick-model').click();
   await ui('studio-quick-setup-modal').waitFor();
+  await ui('quick-target-dsh').waitFor();
   const rects = await page.evaluate(() => {
     const a = document.querySelector('[data-testid="quick-base-url"]')?.getBoundingClientRect();
     const b = document.querySelector('[data-testid="quick-api-key"]')?.getBoundingClientRect();
@@ -175,14 +179,25 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   assert.ok(rects.a && rects.b, 'both base-url and api-key inputs must be rendered');
   assert.ok(rects.a.right <= rects.b.left - 4, `form inputs must NEVER overlap (baseUrl.right=${rects.a.right}, apiKey.left=${rects.b.left})`);
   assert.ok(Math.abs(rects.a.top - rects.b.top) <= 4, `left/right inputs must align vertically (baseUrl.top=${rects.a.top}, apiKey.top=${rects.b.top})`);
+  // 3a) Default DSH Single-Source-of-Truth mode writes straight into real DSH SettingsForms (llm-pi-ai)!
   await ui('quick-preset-deepseek').click();
   await ui('quick-api-key').fill('sk-deepseek-demo');
   await ui('quick-test-btn').click();
   await ui('quick-probe-result').waitFor();
   await ui('quick-save-btn').click();
   await ui('quick-setup-notice').waitFor();
+  await ui('studio-quick-setup-modal').waitFor({ state: 'detached' });
+  assert.ok(credSetCalls.some(c => c.ref === 'DEEPSEEK_API_KEY'), 'DSH mode must save DEEPSEEK_API_KEY');
+
+  // 3b) Re-open and test Profile mode (profile.quick_setup + AGENT_STUDIO_DEEPSEEK_KEY)
+  await ui('cockpit-quick-model').click();
+  await ui('studio-quick-setup-modal').waitFor();
+  await ui('quick-target-profile').click();
+  await ui('quick-preset-deepseek').click();
+  await ui('quick-api-key').fill('sk-deepseek-profile');
+  await ui('quick-save-btn').click();
+  await ui('quick-setup-notice').waitFor();
   assert.equal(quickSetupCalls, 1);
-  await ui('quick-modal-close').click();
   await ui('studio-quick-setup-modal').waitFor({ state: 'detached' });
 
   // Open inline Port Preview drawer right inside the chat dock!
@@ -200,7 +215,8 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('picker-perm-full_access').click();
   assert.ok(policyCalls.some(c => c.model === 'deepseek-reasoner'));
   assert.ok(policyCalls.some(c => c.permission_mode === 'full_access'));
-  assert.ok(credSetCalls.some(c => c.ref === 'AGENT_STUDIO_DEEPSEEK_KEY'));
+  assert.equal(lastQuickSetupPayload?.apiKeyRef, 'AGENT_STUDIO_DEEPSEEK_KEY');
+  assert.equal(lastQuickSetupPayload?.api_key, 'sk-deepseek-profile');
 
   assert.deepEqual(pageErrors, []);
 });

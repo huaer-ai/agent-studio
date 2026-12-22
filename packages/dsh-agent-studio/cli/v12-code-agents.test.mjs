@@ -16,6 +16,8 @@ import { installDshNativeSlots } from '../client/dsh-slots.mjs';
 import { TEXT } from '../client/i18n.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
 import { DaemonClient } from '../hosts/daemon-client.mjs';
+import { isLoopbackOrMetadataHost, isPrivateIpLiteral } from './studio-ux-presets.mjs';
+import { syntheticRefForRoute } from './dsh-model-sync-helpers.mjs';
 
 function makeFakeDshContext() {
   const settingsData = {
@@ -52,7 +54,10 @@ function makeFakeDshContext() {
   const permCalls = [];
   const ctx = {
     settings: {
-      async describe(ns) { return settingsData[ns] ? structuredClone(settingsData[ns]) : null; },
+      // Matches real DSH 0.3.0-rc.4 SettingsForms.describe() which returns SettingsDescriptor[].
+      async describe() {
+        return Object.entries(settingsData).map(([ns, doc]) => ({ ns, ...structuredClone(doc) }));
+      },
       async mutate(ns, ops, rev) {
         assert.equal(rev, settingsData[ns].revision);
         for (const op of ops) {
@@ -99,15 +104,24 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
       assert.equal(snap.providers.length, 2);
       assert.equal(snap.providers.find(p => p.route === 'local3091').sync_enabled, true);
 
-      // Even on an unbound host (`profile_id: ''`), augmentHostSyncPayload injects synced DSH routes + in-memory secrets + LAN egress rule!
+      // Even on an unbound host (`profile_id: ''`), augmentHostSyncPayload injects synced DSH routes + collision-free in-memory secrets + llm_gateway egress rule!
       const augmented = await sync.augmentHostSyncPayload({ profile_id: '', digest: 'empty', content: {}, resolved_secrets: {} });
       assert.equal(augmented.profile_id, 'dsh-synced');
       assert.ok(augmented.content.model_config.providers.local3091);
-      assert.equal(augmented.content.model_config.providers.local3091.apiKeyRef, 'AGENT_STUDIO_DSH_SYNC_LOCAL3091');
-      assert.equal(augmented.resolved_secrets.AGENT_STUDIO_DSH_SYNC_LOCAL3091, 'sk-lan-secret-123');
-      assert.equal(augmented.resolved_secrets.AGENT_STUDIO_DSH_SYNC_ANTHROPIC, 'sk-ant-real-secret-999');
-      assert.ok(augmented.content.egress_rules.some(r => r.match === '10.147.18.30' && r.action === 'direct'));
-      assert.ok(augmented.content.egress_rules.some(r => r.match === 'api.anthropic.com' && r.action === 'direct'));
+      const localRef = syntheticRefForRoute('local3091');
+      const anthRef = syntheticRefForRoute('anthropic');
+      assert.equal(augmented.content.model_config.providers.local3091.apiKeyRef, localRef);
+      assert.equal(augmented.resolved_secrets[localRef], 'sk-lan-secret-123');
+      assert.equal(augmented.resolved_secrets[anthRef], 'sk-ant-real-secret-999');
+      assert.notEqual(syntheticRefForRoute('my-gw'), syntheticRefForRoute('my_gw'));
+      assert.ok(augmented.content.egress_rules.some(r => r.match === '10.147.18.30' && r.action === 'llm_gateway'));
+      assert.ok(augmented.content.egress_rules.some(r => r.match === 'api.anthropic.com' && r.action === 'llm_gateway'));
+      // Verify SSRF helper catches WHATWG hex-mapped IPv6 loopback/metadata and does NOT flag public domains starting with fc/fd.
+      assert.equal(isLoopbackOrMetadataHost('::ffff:7f00:1'), true);
+      assert.equal(isLoopbackOrMetadataHost('::ffff:a9fe:a9fe'), true);
+      assert.equal(isPrivateIpLiteral('fcdn.example.com'), false);
+      assert.equal(isPrivateIpLiteral('100.64.0.5'), true);
+      assert.equal(isLoopbackOrMetadataHost('100.100.100.200'), true);
 
       // Protocol filtering for Code Agents: claude-code gets anthropic-messages; opencode gets both.
       const claudeModels = sync.listSyncedModelsForBackend('claude-code');
@@ -147,31 +161,34 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
       const submittedInputs = [];
       const fakeDaemonClient = {
         closed: false,
+        sandboxInfo: { subscription_proxy_support: true, permission_mode_support: true },
         onNotification(_method, fn) { execEvents.push(fn); return () => {}; },
-        async fsStat(path) {
-          if (managedCredPresent && path.includes('/auth/codex/default/auth.json')) return { exists: true, isFile: true, size: 128 };
-          return { exists: false };
+        // Real Go Host Daemon fs.lstat returns { info: { type: 'file', size } }.
+        async fsLstat(path) {
+          if (managedCredPresent && path.includes('/auth/codex/default/auth.json')) return { info: { type: 'file', size: 128 } };
+          throw new Error('ENOENT');
         },
-        async fsResolve() { return { path: '/home/ubuntu' }; },
-        async call(method, params) {
-          if (method === 'exec.start') {
-            if (params.args?.[1]?.startsWith('rm -rf')) { managedCredPresent = false; return { exec_id: 'rm-1' }; }
-            setTimeout(() => {
-              for (const fn of execEvents) {
-                fn({ exec_id: 'ex-login-1', kind: 'stdout', data: { text: 'Open https://auth.openai.com/device and enter code ABCD-EFGH\n' } });
-              }
-            }, 30);
-            return { exec_id: 'ex-login-1' };
-          }
-          if (method === 'exec.input') {
-            submittedInputs.push(params.data);
-            managedCredPresent = true;
-            for (const fn of execEvents) fn({ exec_id: 'ex-login-1', kind: 'exited', data: { exit_code: 0 } });
-            return { ok: true };
-          }
-          if (method === 'exec.kill') return { ok: true };
-          return {};
+        async fsRemove(path) {
+          if (path.includes('/auth/codex/default')) managedCredPresent = false;
+          return { removed: true };
         },
+        // Real Go Host Daemon exec.start takes { id, argv, cwd, env, pty } and emits { id, kind: 'stdout'|'exit', data_b64, exit_code }.
+        async execStart(params) {
+          assert.ok(params.id && Array.isArray(params.argv));
+          setTimeout(() => {
+            for (const fn of execEvents) {
+              fn({ id: params.id, kind: 'stdout', data_b64: Buffer.from('Open https://auth.openai.com/device and enter code ABCD-EFGH\n', 'utf8').toString('base64') });
+            }
+          }, 30);
+          return { pid: 1234 };
+        },
+        async execStdin(params) {
+          submittedInputs.push(Buffer.from(params.data_b64, 'base64').toString('utf8'));
+          managedCredPresent = true;
+          for (const fn of execEvents) fn({ id: params.id, kind: 'exit', exit_code: 0 });
+          return { ok: true };
+        },
+        async execKill() { return { ok: true }; },
       };
 
       const hostRow = {
@@ -226,11 +243,16 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
 
       const sessionDefaults = new Map();
       const policyRes = await handleSessionPolicySet('owner', {
-        session_id: 'sess-1', backend: 'dsh', dsh_provider: 'local3091', model: 'qwen-local-3091', reasoning_effort: 'high', permission_mode: 'full_access',
+        session_id: 'sess-1', backend: 'dsh', dsh_provider: 'local3091', model: 'qwen-local-3091', reasoning_effort: 'high', permission_mode: 'read_only',
       }, { ctx, coordinator: { list: () => [], activeForSession: () => null }, store: { audit() {} }, sessionDefaults, dshModelSync: sync });
       assert.deepEqual(policyRes.dsh_select_model, { provider: 'local3091', model: 'qwen-local-3091', reasoningEffort: 'high' });
       assert.equal(policyRes.policy.dsh_permission_synced, true);
-      assert.deepEqual(permCalls, [['sess-1', 'danger-full-access']]);
+      assert.deepEqual(permCalls, [['sess-1', 'read-only']]);
+      // Subsequent thinking-level-only update preserves dsh_provider across polls.
+      const effortRes = await handleSessionPolicySet('owner', {
+        session_id: 'sess-1', backend: 'dsh', model: 'qwen-local-3091', reasoning_effort: 'low',
+      }, { ctx, coordinator: { list: () => [], activeForSession: () => null }, store: { audit() {} }, sessionDefaults, dshModelSync: sync });
+      assert.deepEqual(effortRes.dsh_select_model, { provider: 'local3091', model: 'qwen-local-3091', reasoningEffort: 'low' });
 
       // Logout clears isolated auth cleanly.
       const loggedOut = await dispatchCodeAgentRpc('agent_auth.logout', { host_id: 'h1', backend: 'codex' }, 'owner', { hosts, daemons, dshModelSync: sync, codeAgents });
@@ -314,17 +336,21 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
   });
 
   it('Stage-2 gating: forwards permission_mode and sandbox subscription proxy only when daemon advertises support', async () => {
-    // 1. DaemonClient.startAgent forwards permission_mode when supported and strips on legacy daemons.
+    // 1. DaemonClient.startAgent forwards permission_mode when supported, fails closed on read_only for legacy daemons, and strips auto_edit on legacy daemons.
     const calls = [];
-    const makeClient = info => {
+    const makeClient = (info, mode = 'read_only') => {
       const c = Object.create(DaemonClient.prototype);
       c.sandboxInfo = info;
-      c.getStartMeta = () => ({ permission_mode: 'read_only', parent_session_id: 'p1' });
+      c.getStartMeta = () => ({ permission_mode: mode, parent_session_id: 'p1' });
       c.call = async (m, p) => { calls.push([m, p]); return { run_id: p.run_id }; };
       return c;
     };
-    await makeClient({ permission_mode_support: true }).startAgent({ run_id: 'r1', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
-    await makeClient({ permission_mode_support: false }).startAgent({ run_id: 'r2', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
+    await makeClient({ permission_mode_support: true }, 'read_only').startAgent({ run_id: 'r1', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
+    await assert.rejects(
+      () => makeClient({ permission_mode_support: false }, 'read_only').startAgent({ run_id: 'r2', env_id: 'e1', backend: 'claude-code', workdir: '/w' }),
+      err => err?.code === 'daemon-permission-mode-unsupported',
+    );
+    await makeClient({ permission_mode_support: false }, 'auto_edit').startAgent({ run_id: 'r3', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
     assert.equal(calls[0][1].permission_mode, 'read_only');
     assert.equal(calls[0][1].parent_session_id, 'p1');
     assert.equal('permission_mode' in calls[1][1], false);

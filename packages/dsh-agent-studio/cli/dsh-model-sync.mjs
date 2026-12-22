@@ -6,7 +6,8 @@ import { requireThat, text } from '../store.mjs';
 import { BACKEND_PROTOCOLS, MODEL_PROTOCOLS, canonical, credentialValue, digestOf } from '../profiles/schema.mjs';
 import { mergeDirectEgressHosts } from './studio-ux-presets.mjs';
 import {
-  CATALOG_DEFAULT_APIS, POSIX_REF_RE, SYNC_PREFS_FILE, egressMatchForBaseURL, isPlainObj,
+  CATALOG_DEFAULT_APIS, FORBIDDEN_API_KEY_ENV_RE, POSIX_REF_RE, SENSITIVE_HEADER_NAME_RE,
+  SENSITIVE_HEADER_VALUE_RE, SYNC_PREFS_FILE, egressMatchForBaseURL, isPlainObj,
   isSyncableRouteName, isValidHttpUrl, normalizeEffortKeys, normalizeModelsList,
   normalizeProtocol, readByPath, syntheticRefForRoute,
 } from './dsh-model-sync-helpers.mjs';
@@ -86,8 +87,14 @@ export class DshModelSyncService {
   async #describeSettingsNs(ns) {
     const settings = this.#settingsService();
     if (!settings || typeof settings.describe !== 'function') return null;
-    try { return await settings.describe(ns); }
-    catch (err) { void err; return null; }
+    try {
+      // Real DSH SettingsForms.describe() returns SettingsDescriptor[]; mocks may accept (ns) and return one descriptor.
+      const res = settings.describe.length >= 1 ? await settings.describe(ns) : await settings.describe();
+      if (Array.isArray(res)) return res.find(d => d?.ns === ns) ?? null;
+      if (res && typeof res === 'object' && (!res.ns || res.ns === ns)) return res;
+      const all = await settings.describe();
+      return Array.isArray(all) ? (all.find(d => d?.ns === ns) ?? null) : null;
+    } catch (err) { void err; return null; }
   }
 
   async #describeCredentialStatus(route, apiKeyEnv) {
@@ -191,7 +198,7 @@ export class DshModelSyncService {
       const routable = isValidHttpUrl(baseURL) && models.length > 0;
       const efforts = normalizeEffortKeys(raw.reasoningEfforts);
       const plainHeaders = isPlainObj(raw.headers)
-        ? Object.fromEntries(Object.entries(raw.headers).filter(([k, v]) => typeof v === 'string' && !/authorization|api[-_]?key|token|secret|cookie/i.test(k)))
+        ? Object.fromEntries(Object.entries(raw.headers).filter(([k, v]) => typeof v === 'string' && !SENSITIVE_HEADER_NAME_RE.test(k) && !SENSITIVE_HEADER_VALUE_RE.test(v)))
         : undefined;
       hydrated.push({
         route: item.route,
@@ -262,17 +269,19 @@ export class DshModelSyncService {
     const hasKey = typeof input.api_key === 'string' && input.api_key.trim().length > 0;
     let apiKeyEnv = typeof input.apiKeyEnv === 'string' ? input.apiKeyEnv.trim() : '';
     if (hasKey && !apiKeyEnv) apiKeyEnv = `${route.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`;
-    if (apiKeyEnv) requireThat(POSIX_REF_RE.test(apiKeyEnv), 'invalid-credential-ref', 'apiKeyEnv must be a POSIX identifier like OPENAI_API_KEY');
+    if (apiKeyEnv) {
+      requireThat(POSIX_REF_RE.test(apiKeyEnv) && !FORBIDDEN_API_KEY_ENV_RE.test(apiKeyEnv), 'invalid-credential-ref', 'apiKeyEnv must be a safe POSIX identifier like OPENAI_API_KEY');
+    }
     if (hasKey) {
       const creds = this.getCredentialProvider?.();
       requireThat(creds !== undefined, 'credentials-unavailable', 'central dsh credential store is not mounted');
       await creds.set(apiKeyEnv, credentialValue(input.api_key.trim()));
     }
 
-    const piDesc = await settings.describe('llm-pi-ai');
+    const piDesc = await this.#describeSettingsNs('llm-pi-ai');
     requireThat(piDesc !== null && piDesc !== undefined, 'dsh-settings-unavailable', 'dsh llm-pi-ai settings namespace is not mounted');
     const efforts = normalizeEffortKeys(input.reasoningEfforts);
-    const effortMap = efforts.length > 0 ? Object.fromEntries(efforts.map(k => [k, k === 'off' ? undefined : k])) : undefined;
+    const effortMap = efforts.length > 0 ? Object.fromEntries(efforts.map(k => [k, k === 'off' ? null : k])) : undefined;
     const profileObj = {
       api, baseURL,
       ...(input.displayName ? { displayName: text(input.displayName, 'displayName', 120).trim() } : {}),
@@ -284,7 +293,7 @@ export class DshModelSyncService {
         ...(m.name && m.name !== m.id ? { name: m.name } : {}),
         ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
         ...(m.maxTokens ? { maxTokens: m.maxTokens } : {}),
-        ...(m.reasoningEfforts?.length ? { reasoningEfforts: Object.fromEntries(m.reasoningEfforts.map(k => [k, k === 'off' ? undefined : k])) }
+        ...(m.reasoningEfforts?.length ? { reasoningEfforts: Object.fromEntries(m.reasoningEfforts.map(k => [k, k === 'off' ? null : k])) }
           : (effortMap ? { reasoningEfforts: effortMap } : {})),
       })),
     };
@@ -295,18 +304,20 @@ export class DshModelSyncService {
   }
 
   /** Merge DSH-synced model routes + in-memory credentials into `daemon.sync_profile` (secrets stay strictly in RAM). */
-  async augmentHostSyncPayload(basePayload) {
+  async augmentHostSyncPayload(basePayload, { extraLlmGatewayHosts = [] } = {}) {
     if (this.lastRefreshedAt === 0) await this.refresh();
     const synced = this.cachedProviders.filter(p => p.routable && this.isRouteSyncEnabled(p.route));
-    if (synced.length === 0) return basePayload;
+    const subHosts = Array.isArray(extraLlmGatewayHosts) ? extraLlmGatewayHosts.filter(Boolean) : [];
+    if (synced.length === 0 && subHosts.length === 0) return basePayload;
 
     const content = structuredClone(basePayload?.content && isPlainObj(basePayload.content) ? basePayload.content : { backends: {} });
     if (!isPlainObj(content.backends)) content.backends = {};
     const providers = { ...(content.model_config?.providers ?? {}) };
     const bindings = { ...(content.model_config?.backend_bindings ?? {}) };
     const resolvedSecrets = { ...(basePayload?.resolved_secrets ?? {}) };
-    const egressHosts = [];
-    let addedAny = false;
+    const egressHosts = [...subHosts];
+    const digestRoutes = [];
+    let addedAny = subHosts.length > 0;
 
     for (const p of synced) {
       if (Object.hasOwn(providers, p.route)) continue;
@@ -328,15 +339,23 @@ export class DshModelSyncService {
       };
       const hostMatch = egressMatchForBaseURL(p.baseURL);
       if (hostMatch) egressHosts.push(hostMatch);
+      digestRoutes.push({
+        route: p.route, api: p.api, baseURL: p.baseURL, displayName: p.displayName ?? '',
+        hasKey: Boolean(wireRef), headers: p.headers ?? null,
+        reasoningEfforts: p.reasoningEfforts ?? [], models: p.models.map(m => m.id),
+      });
       addedAny = true;
     }
 
     if (!addedAny) return basePayload;
-    content.model_config = { providers, ...(Object.keys(bindings).length > 0 ? { backend_bindings: bindings } : {}) };
-    if (egressHosts.length > 0) content.egress_rules = mergeDirectEgressHosts(content.egress_rules, egressHosts);
+    if (Object.keys(providers).length > 0 || Object.keys(bindings).length > 0) {
+      content.model_config = { providers, ...(Object.keys(bindings).length > 0 ? { backend_bindings: bindings } : {}) };
+    }
+    if (egressHosts.length > 0) content.egress_rules = mergeDirectEgressHosts(content.egress_rules, egressHosts, 'llm_gateway');
     const mergedDigest = digestOf(canonical({
       base: basePayload?.digest ?? 'empty',
-      dsh_routes: synced.map(p => ({ route: p.route, api: p.api, baseURL: p.baseURL, models: p.models.map(m => m.id) })),
+      dsh_routes: digestRoutes,
+      egress_hosts: egressHosts,
     }));
     return { profile_id: basePayload?.profile_id || 'dsh-synced', digest: mergedDigest, content, resolved_secrets: resolvedSecrets };
   }

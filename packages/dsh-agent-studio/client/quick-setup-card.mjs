@@ -69,29 +69,31 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
       }
     }, [profiles.length]);
 
+    const activePreset = PB_PROVIDERS.find(p => p.id === presetId) ?? null;
+    const dshKeyRef = activePreset?.dshKeyEnv ?? (route.trim() ? `${route.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '');
+    const effectiveKeyRef = (saveTarget === 'dsh' && dshWritable) ? dshKeyRef : apiKeyRef.trim();
+
     useEffect(() => {
       if (defaultTargetMode === 'profile') return undefined;
-      if (!compact && hosts.length === 0 && profiles.length === 0) return undefined;
       let alive = true;
       void call('dsh.models.list', { refresh: false }).then(res => {
         if (!alive) return;
         const canWrite = Boolean(res?.dsh_settings_writable);
         setDshWritable(canWrite);
-        if (defaultTargetMode === 'dsh' && canWrite) setSaveTarget('dsh');
+        if (defaultTargetMode !== 'profile' && canWrite) setSaveTarget('dsh');
       }).catch(err => { void err; });
       return () => { alive = false; };
-    }, [compact, defaultTargetMode, hosts.length, profiles.length]);
+    }, [defaultTargetMode]);
 
     useEffect(() => {
-      if (!compact && hosts.length === 0 && profiles.length === 0) return undefined;
       let alive = true;
-      const refs = [apiKeyRef, 'AGENT_STUDIO_GIT_TOKEN'].filter(r => SI_REF_RE.test(String(r ?? '').trim()));
+      const refs = [effectiveKeyRef, 'AGENT_STUDIO_GIT_TOKEN'].filter(r => SI_REF_RE.test(String(r ?? '').trim()));
       if (refs.length === 0) return () => { alive = false; };
       void siFetchCredentialStatus(call, refs).then(map => {
         if (alive) setCredStatus(prev => ({ ...prev, ...map }));
       });
       return () => { alive = false; };
-    }, [apiKeyRef, compact, hosts.length, profiles.length]);
+    }, [effectiveKeyRef]);
 
     const pickPreset = p => {
       setPresetId(p.id); setRoute(p.route); setApi(p.api); setBaseURL(p.baseURL);
@@ -113,7 +115,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
       setNewModelDraft('');
     };
 
-    const cleanRef = apiKeyRef.trim();
+    const cleanRef = effectiveKeyRef;
     const apiKeyConfigured = cleanRef && credStatus[cleanRef]?.configured === true;
     const gitTokenConfigured = credStatus.AGENT_STUDIO_GIT_TOKEN?.configured === true;
     const isCustomOrLan = presetId === 'custom' || presetId === 'local-lan';
@@ -127,9 +129,13 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
       if (busy) return;
       setBusy('probe'); setError(null); setProbe(null);
       try {
-        const effRef = cleanRef || (apiKey.trim() ? `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY` : '');
+        const effRef = cleanRef || (apiKey.trim()
+          ? (saveTarget === 'dsh' && dshWritable
+            ? `${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`
+            : `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`)
+          : '');
         if (apiKey.trim() && effRef) {
-          if (!cleanRef) setApiKeyRef(effRef);
+          if (saveTarget !== 'dsh' && !apiKeyRef.trim()) setApiKeyRef(effRef);
           await call('credential.set', { ref: effRef, value: apiKey.trim() });
           setCredStatus(prev => ({ ...prev, [effRef]: { configured: true, writable: true } }));
         }
@@ -139,7 +145,10 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
           ...(allowPrivate ? { allow_private_gateway: true } : {}),
         });
         setProbe(res);
-        if (res?.discovered_models?.length > 0 && parsedModels.length === 0) {
+        const presetDefaults = activePreset?.models ?? [];
+        const isUneditedPreset = parsedModels.length === 0
+          || (presetDefaults.length === parsedModels.length && parsedModels.every((m, i) => m === presetDefaults[i]));
+        if (res?.discovered_models?.length > 0 && isUneditedPreset) {
           setModelsList(res.discovered_models.slice(0, 6));
         }
       } catch (err) {
@@ -151,20 +160,22 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
 
     const submit = async ev => {
       ev?.preventDefault?.();
-      if (busy || !baseURL.trim() || parsedModels.length === 0) return;
+      const draftModel = newModelDraft.trim();
+      const finalModels = draftModel ? [...new Set([...parsedModels, draftModel])] : parsedModels;
+      if (busy || !baseURL.trim() || finalModels.length === 0) return;
+      if (draftModel) { setModelsList(finalModels); setNewModelDraft(''); }
       setBusy('save'); setError(null); setNotice(null);
       try {
         if (saveTarget === 'dsh' && dshWritable) {
-          const preset = PB_PROVIDERS.find(p => p.id === presetId);
-          const dshEnv = preset?.dshKeyEnv ?? (apiKey.trim() ? `${(route.trim() || 'CUSTOM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '');
+          const dshEnv = dshKeyRef || (apiKey.trim() ? `${(route.trim() || 'CUSTOM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '');
           const res = await call('dsh.models.upsert', {
             route: route.trim() || 'custom',
-            displayName: preset?.label ?? route.trim(),
+            displayName: activePreset?.label ?? route.trim(),
             api, baseURL: baseURL.trim(),
             ...(dshEnv ? { apiKeyEnv: dshEnv } : {}),
             ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-            models: parsedModels,
-            reasoningEfforts: ['low', 'medium', 'high'],
+            models: finalModels,
+            reasoningEfforts: effort ? [effort, ...['low', 'medium', 'high'].filter(x => x !== effort)] : ['low', 'medium', 'high'],
             sync_hosts: true,
           });
           setApiKey('');
@@ -174,17 +185,17 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
           return;
         }
         const gitHosts = gitHostsText.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-        const effRef = cleanRef || (apiKey.trim() ? `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY` : '');
+        const effRef = apiKeyRef.trim() || (apiKey.trim() ? `AGENT_STUDIO_${(route.trim() || 'LOCAL').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY` : '');
         const res = await call('profile.quick_setup', {
           profile_name: targetProfileName,
           ...(PB_PROVIDERS.some(p => p.id === presetId) ? { preset_id: presetId } : {}),
           route: route.trim() || 'primary',
           api, baseURL: baseURL.trim(), apiKeyRef: effRef,
           ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-          models: parsedModels,
-          default_model: defaultModel.trim() || parsedModels[0],
+          models: finalModels,
+          default_model: defaultModel.trim() || finalModels[0],
           ...(effort ? { reasoning_effort: effort } : {}),
-          auto_egress: true, dev_egress: devEgress,
+          auto_egress: true, ...(allowPrivate ? { allow_private_gateway: true } : {}), dev_egress: devEgress,
           ...(gitHosts.length > 0 ? { git_hosts: gitHosts } : {}),
           ...(gitToken.trim() ? { git_token: gitToken.trim() } : {}),
           ...(sandboxImage.trim() ? { sandbox_image: sandboxImage.trim() } : {}),
@@ -353,7 +364,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
           h('option', { value: 'all' }, t.quickSetupBindAll ?? '绑定并同步到全部主机'),
           h('option', { value: 'unbound' }, t.quickSetupBindUnbound ?? '仅绑定未配置主机'),
           h('option', { value: 'none' }, t.quickSetupBindNone ?? '仅保存档案')) : null,
-        h(Button, { label: busy === 'probe' ? (t.loading ?? '测试中…') : (t.quickSetupProbeBtn ?? '测试连接并拉取模型'), disabled: busy !== null || !baseURL.trim(), onClick: runProbe, testId: 'quick-test-btn' }),
-        h(Button, { label: busy === 'save' ? (t.loading ?? '保存中…') : (saveTarget === 'dsh' ? (t.qsSaveDshBtn ?? '保存到 DSH 模型库并同步主机') : (t.quickSetupSaveBtn ?? '一键保存、存密钥并同步主机')), variant: 'primary', submit: true, disabled: busy !== null || !baseURL.trim() || parsedModels.length === 0, testId: 'quick-save-btn' })));
+        h(Button, { label: busy === 'probe' ? (t.quickSetupTesting ?? t.loading ?? 'Testing…') : (t.quickSetupTestBtn ?? 'Test & fetch models'), disabled: busy !== null || !baseURL.trim(), onClick: runProbe, testId: 'quick-test-btn' }),
+        h(Button, { label: busy === 'save' ? (t.loading ?? 'Saving…') : (saveTarget === 'dsh' ? (t.qsSaveDshBtn ?? 'Save to DSH Models & sync hosts') : (t.quickSetupSubmit ?? 'Save, store key & sync hosts')), variant: 'primary', submit: true, disabled: busy !== null || !baseURL.trim() || (parsedModels.length === 0 && !newModelDraft.trim()), testId: 'quick-save-btn' })));
   };
 }

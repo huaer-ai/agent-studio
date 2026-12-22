@@ -205,7 +205,16 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
       }, tr('查看审批', 'Review approvals')));
   }
 
+  let headCssLink = null;
+  if (typeof document !== 'undefined' && document.head && !document.head.querySelector('link[data-agent-studio-css]')) {
+    headCssLink = document.createElement('link');
+    headCssLink.rel = 'stylesheet';
+    headCssLink.href = '/agent-studio-assets/styles.css';
+    headCssLink.setAttribute('data-agent-studio-css', '1');
+    document.head.appendChild(headCssLink);
+  }
   const disposers = [
+    () => { if (headCssLink?.parentNode) headCssLink.parentNode.removeChild(headCssLink); },
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-approvals', order: 49 }, GlobalApprovalsBar)),
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-environment', order: 50 }, SessionEnvironment)),
     slots.inject('sidebar.panellist.trailing', () => slots.register({ name: 'sidebar.panellist.trailing', id: panelId }, SidebarApprovalBadge)),
