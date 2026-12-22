@@ -5,8 +5,10 @@ import assert from 'node:assert/strict';
 import { CodeAgentsService } from './code-agents.mjs';
 import { ingestLoginOutput, resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
+import { formatEventObservation } from './dsh-llm-bridge-format.mjs';
 import { checkRouteCredential, validateBackendModel } from './model-switch-helpers.mjs';
 import { listCatalogModelsForBackend } from './plugin-helpers.mjs';
+import { handleHostDiagnose } from './studio-ux-cockpit-rpc.mjs';
 
 describe('v1.2 agy 10080 proxy env, headless agy login & OpenCode built-in free models', () => {
   it('propagates bare-host backend proxy env (agy 10080), supports headless agy login, and preserves OpenCode free models', async () => {
@@ -85,5 +87,25 @@ describe('v1.2 agy 10080 proxy env, headless agy login & OpenCode built-in free 
     const noOcHost = { host_id: 'h2', name: 'no-oc', state: 'ready', tools: { claude: '/usr/bin/claude' } };
     const noOcAgents = new CodeAgentsService({ hosts: { list: () => [noOcHost], get: () => noOcHost }, profiles: { assigned: () => null, list: () => [] } });
     assert.deepEqual(listCatalogModelsForBackend({ list: () => [], assigned: () => null }, 'owner', 'opencode', { hostIds: ['h2'], codeAgents: noOcAgents }), []);
+
+    // Codex harmless stdin banner stderr is suppressed; real stderr errors remain visible.
+    assert.deepEqual(formatEventObservation({ kind: 'stderr', data: { text: 'Reading additional input from stdin...' } }, new Map(), 'codex'), {});
+    assert.equal(formatEventObservation({ kind: 'stderr', data: { text: 'fatal: auth error' } }, new Map(), 'codex').text, '[stderr] fatal: auth error\n');
+
+    // host.diagnose counts synced configured DSH Unified Models (no false no_model_providers warning).
+    const diag = await handleHostDiagnose('owner', { host_id: 'h1' }, {
+      hosts: { get: () => ({ host_id: 'h1', name: 'rb', state: 'ready', docker_ready: true, docker_rootless: true, daemon_online: true, tools: { codex: '/usr/bin/codex' } }) },
+      profiles: {
+        assigned: () => 'p1',
+        get: () => ({ profile_id: 'p1', name: 'rb-default', content: { egress_rules: [] } }),
+        check: async () => ({ compatible: true, credentials: [] }),
+      },
+      daemons: { getClient: () => null },
+      workspaces: { list: () => [] },
+      dshModelSync: { getSnapshot: () => ({ providers: [{ route: 'hroze-openai', sync_enabled: true, configured: true, routable: true, models: [{ id: 'deepseek-v4.1-flash' }] }] }) },
+    });
+    assert.equal(diag.profile.providers_count, 1);
+    assert.equal(diag.findings.some(f => f.code === 'no_model_providers'), false);
+    assert.equal(diag.findings[0].code, 'all_healthy');
   });
 });

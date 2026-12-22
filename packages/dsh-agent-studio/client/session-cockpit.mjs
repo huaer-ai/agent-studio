@@ -11,7 +11,10 @@ const scModalListeners = new Set();
 let scModalState = null;
 
 export function openQuickModelSetup(opts = {}) {
-  scModalState = { open: true, hostId: opts.hostId ?? '', targetMode: opts.targetMode ?? 'auto', ts: Date.now() };
+  scModalState = {
+    open: true, hostId: opts.hostId ?? '', targetMode: opts.targetMode ?? 'auto',
+    initialProvider: opts.initialProvider ?? null, ts: Date.now(),
+  };
   for (const fn of scModalListeners) {
     try { fn(scModalState); } catch (err) { console.warn(err); }
   }
@@ -85,8 +88,9 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
           h('strong', { className: 'as-title as-grow' }, isZh() ? '会话内快速配置模型与网关密钥' : 'In-Session Model & Egress Key Setup'),
           h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: closeQuickModelSetup, testId: 'quick-modal-close' })),
         h(QuickSetupCard, {
+          key: `${modal.ts}:${modal.initialProvider?.route ?? ''}`,
           t, hosts: fleet.hosts, profiles: fleet.profiles, defaultHostId: modal.hostId || '',
-          defaultTargetMode: modal.targetMode || 'auto', compact: true,
+          defaultTargetMode: modal.targetMode || 'auto', initialProvider: modal.initialProvider ?? null, compact: true,
           onDone: async res => {
             const openedTs = modal.ts;
             onConfigured?.(res);

@@ -30,18 +30,22 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
-  return function QuickSetupCard({ t, hosts = [], profiles = [], defaultHostId = '', onDone, compact = false, defaultTargetMode = 'auto' }) {
+  return function QuickSetupCard({ t, hosts = [], profiles = [], defaultHostId = '', onDone, compact = false, defaultTargetMode = 'auto', initialProvider = null }) {
     const first = PB_PROVIDERS[0];
-    const [presetId, setPresetId] = useState(first.id);
-    const [route, setRoute] = useState(first.route);
-    const [api, setApi] = useState(first.api);
-    const [baseURL, setBaseURL] = useState(first.baseURL);
-    const [apiKeyRef, setApiKeyRef] = useState(first.apiKeyRef);
+    const matchedInit = initialProvider ? (PB_PROVIDERS.find(p => p.route === initialProvider.route) ?? null) : null;
+    const initModels = initialProvider && Array.isArray(initialProvider.models) && initialProvider.models.length > 0
+      ? initialProvider.models.map(m => (typeof m === 'string' ? m : m?.id ?? '')).filter(Boolean)
+      : (matchedInit?.models ?? first.models);
+    const [presetId, setPresetId] = useState(initialProvider ? (matchedInit?.id ?? 'custom') : first.id);
+    const [route, setRoute] = useState(initialProvider?.route ?? first.route);
+    const [api, setApi] = useState(initialProvider?.api ?? first.api);
+    const [baseURL, setBaseURL] = useState(initialProvider?.baseURL ?? first.baseURL);
+    const [apiKeyRef, setApiKeyRef] = useState(initialProvider?.apiKeyEnv ?? initialProvider?.apiKeyRef ?? first.apiKeyRef);
     const [apiKey, setApiKey] = useState('');
-    const [allowPrivate, setAllowPrivate] = useState(false);
-    const [modelsText, setModelsText] = useState(first.models.join(', '));
+    const [allowPrivate, setAllowPrivate] = useState(() => qsLooksPrivateUrl(initialProvider?.baseURL ?? first.baseURL));
+    const [modelsText, setModelsText] = useState(initModels.join(', '));
     const [newModelDraft, setNewModelDraft] = useState('');
-    const [defaultModel, setDefaultModel] = useState(first.models[0]);
+    const [defaultModel, setDefaultModel] = useState(initModels[0] ?? '');
     const [effort, setEffort] = useState('high');
     const [devEgress, setDevEgress] = useState(true);
     const [saveTarget, setSaveTarget] = useState(defaultTargetMode === 'dsh' ? 'dsh' : 'profile');
@@ -70,7 +74,9 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     }, [profiles.length]);
 
     const activePreset = PB_PROVIDERS.find(p => p.id === presetId) ?? null;
-    const dshKeyRef = activePreset?.dshKeyEnv ?? (route.trim() ? `${route.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : '');
+    const dshKeyRef = (initialProvider && route.trim() === initialProvider.route && initialProvider.apiKeyEnv)
+      ? initialProvider.apiKeyEnv
+      : (activePreset?.dshKeyEnv ?? (route.trim() ? `${route.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY` : ''));
     const effectiveKeyRef = (saveTarget === 'dsh' && dshWritable) ? dshKeyRef : apiKeyRef.trim();
 
     useEffect(() => {
@@ -116,7 +122,8 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     };
 
     const cleanRef = effectiveKeyRef;
-    const apiKeyConfigured = cleanRef && credStatus[cleanRef]?.configured === true;
+    const apiKeyConfigured = (cleanRef && credStatus[cleanRef]?.configured === true)
+      || Boolean(initialProvider && route.trim() === initialProvider.route && initialProvider.configured === true);
     const gitTokenConfigured = credStatus.AGENT_STUDIO_GIT_TOKEN?.configured === true;
     const isCustomOrLan = presetId === 'custom' || presetId === 'local-lan';
 

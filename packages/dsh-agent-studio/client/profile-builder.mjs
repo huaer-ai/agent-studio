@@ -282,22 +282,50 @@ export function createVisualProfileBuilder({ React, call, Button }) {
             onChange: e => patch(d => { d.egress_rules[idx].match = e.target.value; }),
           }),
           h('select', {
-            className: 'as-input', style: { width: 'auto' }, value: rule.action ?? 'direct', disabled,
+            className: 'as-input', style: { width: 'auto', minWidth: '148px', flex: 'none' }, value: rule.action ?? 'direct', disabled,
             onChange: e => patch(d => {
               const act = e.target.value;
               d.egress_rules[idx] = act === 'upstream_proxy'
-                ? { match: rule.match, action: act, upstream: rule.upstream || 'http://proxy.internal:3128' }
+                ? { match: rule.match, action: act, upstream: rule.upstream || 'http://127.0.0.1:10080' }
                 : { match: rule.match, action: act };
             }),
           },
             h('option', { value: 'direct' }, 'direct'),
+            h('option', { value: 'llm_gateway' }, 'llm_gateway'),
+            h('option', { value: 'git_gateway' }, 'git_gateway'),
             h('option', { value: 'upstream_proxy' }, 'upstream_proxy'),
             h('option', { value: 'deny' }, 'deny')),
           rule.action === 'upstream_proxy' ? h('input', {
-            className: 'as-input as-mono', value: rule.upstream ?? '', placeholder: 'http://proxy:3128', disabled,
+            className: 'as-input as-mono', style: { flex: '1 1 210px', minWidth: '210px' }, value: rule.upstream ?? '', placeholder: 'http://127.0.0.1:10080', disabled,
             onChange: e => patch(d => { d.egress_rules[idx].upstream = e.target.value; }),
           }) : null,
-          h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { d.egress_rules.splice(idx, 1); }) })))) : null,
+          h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { d.egress_rules.splice(idx, 1); }) }))),
+        h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+          h('strong', null, t.pbBackendProxyTitle ?? 'Bare-host Backend Proxy (HTTP/HTTPS_PROXY)'),
+          h('div', { className: 'as-muted' }, t.pbBackendProxyHint ?? 'Optional local proxy (e.g. http://127.0.0.1:10080) injected for bare-host CLI turns and subscription login; never leaks into --network none sandboxes.'),
+          ...['agy', 'claude-code', 'codex', 'opencode'].map(b => {
+            const curEnv = doc.backends?.[b]?.env ?? {};
+            const curProxy = curEnv.HTTPS_PROXY ?? curEnv.https_proxy ?? curEnv.HTTP_PROXY ?? curEnv.http_proxy ?? '';
+            return h('div', { key: b, className: 'as-list-row' },
+              h('code', { className: 'as-mono', style: { minWidth: '100px' } }, b),
+              h('input', {
+                className: 'as-input as-mono as-grow', value: curProxy, disabled,
+                placeholder: 'http://127.0.0.1:10080', 'data-testid': `pb-backend-proxy-${b}`,
+                onChange: e => patch(d => {
+                  const val = e.target.value.trim();
+                  d.backends ??= {};
+                  d.backends[b] ??= { env: {}, credentials: {} };
+                  d.backends[b].env ??= {};
+                  if (!val) {
+                    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) delete d.backends[b].env[k];
+                  } else {
+                    d.backends[b].env.HTTP_PROXY = val;
+                    d.backends[b].env.HTTPS_PROXY = val;
+                    if (!d.backends[b].env.NO_PROXY) d.backends[b].env.NO_PROXY = '127.0.0.1,localhost';
+                  }
+                }),
+              }));
+          }))) : null,
 
       sec === 'gitmcp' ? pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
       sec === 'plugins' ? pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,

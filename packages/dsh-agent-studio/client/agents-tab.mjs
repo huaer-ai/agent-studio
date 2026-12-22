@@ -11,6 +11,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     const [codeInput, setCodeInput] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [copied, setCopied] = useState(false);
+    const [copiedUrl, setCopiedUrl] = useState(false);
     const [err, setErr] = useState(null);
     const pollTimer = useRef(null);
     const activeFlowRef = useRef(null);
@@ -93,6 +94,10 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
       if (!flow?.device_code) return;
       try { await globalThis.navigator?.clipboard?.writeText(flow.device_code); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch (e) { void e; }
     };
+    const copyAuthUrl = async () => {
+      if (!flow?.auth_url) return;
+      try { await globalThis.navigator?.clipboard?.writeText(flow.auth_url); setCopiedUrl(true); setTimeout(() => setCopiedUrl(false), 1800); } catch (e) { void e; }
+    };
 
     const isEn = t.agentsReady === 'Ready';
     const agentLabel = (isEn && agent.name_en) ? agent.name_en : agent.name;
@@ -111,11 +116,12 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
           href: flow.auth_url, target: '_blank', rel: 'noopener noreferrer',
           className: 'as-btn as-btn-primary as-btn-small', 'data-testid': `auth-open-url-${agent.id}`,
         }, t.agentLoginOpenUrl ?? 'Open authorization page ↗'),
-        h('span', { className: 'as-mono as-sub' }, flow.auth_url)) : null,
+        h(Button, { label: copiedUrl ? (t.agentLoginCopied ?? '✓ Copied') : (t.agentLoginCopyUrl ?? 'Copy link'), small: true, onClick: copyAuthUrl, testId: `auth-copy-url-${agent.id}` }),
+        h('span', { className: 'as-mono as-sub as-grow', title: flow.auth_url }, flow.auth_url)) : null,
       flow?.device_code ? h('div', { className: 'as-row' },
         h('span', { className: 'as-device-code', 'data-testid': `auth-device-code-${agent.id}` }, flow.device_code),
         h(Button, { label: copied ? (t.agentLoginCopied ?? '✓ Copied') : (t.agentLoginCopyCode ?? 'Copy code'), small: true, onClick: copyDeviceCode })) : null,
-      flow && !isTerminal(flow.status) ? h('form', { className: 'as-row', onSubmit: submitCode },
+      flow && !isTerminal(flow.status) ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap' }, onSubmit: submitCode },
         h('input', {
           type: 'password', className: 'as-input as-grow', value: codeInput,
           placeholder: flow.needs_input ? (t.agentLoginCodeReq ?? 'Paste code & press Enter…') : (t.agentLoginCodeOpt ?? 'Optional: paste one-time code'),
@@ -160,7 +166,11 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
       }
     }, [selectedHostId]);
 
-    useEffect(() => { void loadCatalog(true); }, [loadCatalog]);
+    useEffect(() => {
+      let alive = true;
+      void loadCatalog(false).then(() => { if (alive) void loadCatalog(true); });
+      return () => { alive = false; };
+    }, [loadCatalog]);
 
     useEffect(() => {
       const onSaved = () => { void loadCatalog(false); };
@@ -210,12 +220,14 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
 
       h('div', { className: 'as-card' },
         h('div', { className: 'as-head' },
-          h('label', { className: 'as-row as-grow', style: { cursor: 'pointer' } },
+          h('label', { className: 'as-check-row as-grow' },
             h('input', { type: 'checkbox', checked: dsh.auto_sync !== false, disabled: syncing, onChange: e => toggleAutoSync(e.target.checked), 'data-testid': 'dsh-auto-sync-toggle' }),
             h('strong', null, t.agentsAutoSyncLabel ?? 'Auto-sync DSH Settings → Models to all remote hosts')),
-          h('span', { className: 'as-chip', 'data-tone': totalDshModels > 0 ? 'ok' : 'warn' }, `${totalDshModels} ${t.qsModelsCount ?? 'models'}`)),
+          catalog !== null ? h('span', { className: 'as-chip', 'data-tone': totalDshModels > 0 ? 'ok' : 'warn' }, `${totalDshModels} ${t.qsModelsCount ?? 'models'}`) : null),
         h('div', { className: 'as-muted' }, t.agentsAutoSyncDesc ?? ''),
-        visibleDshProviders.length === 0
+        catalog === null
+          ? h('div', { className: 'as-muted' }, t.agentsLoadingPool ?? 'Loading Unified Model Pool & Code Agents…')
+          : visibleDshProviders.length === 0
           ? h('div', { className: 'as-note', 'data-tone': 'warn' }, t.agentsNoDshProviders ?? 'No DSH providers yet.')
           : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
             ...visibleDshProviders.map(p => h('div', { key: p.route, className: 'as-list-row', 'data-testid': `dsh-provider-row-${p.route}` },
@@ -223,14 +235,15 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
               h('strong', { className: 'as-mono' }, p.displayName || p.route),
               h('span', { className: 'as-chip' }, p.api),
               !p.configured ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.agentsKeyMissing ?? 'API Key unset') : null,
-              h('span', { className: 'as-muted as-name' }, `${p.models.length} ${t.qsModelsCount ?? 'models'} · ${p.baseURL || 'builtin'}`),
-              !p.configured ? h(Button, {
-                label: t.agentsSetKeyBtn ?? 'Set key', small: true, variant: 'primary',
-                onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh' }),
-                testId: `dsh-provider-set-key-${p.route}`,
-              }) : null,
+              h('span', { className: 'as-muted as-name', title: p.baseURL || 'builtin' }, `${p.models.length} ${t.qsModelsCount ?? 'models'} · ${p.baseURL || 'builtin'}`),
+              h(Button, {
+                label: !p.configured ? (t.agentsSetKeyBtn ?? 'Set key') : (t.edit ?? 'Edit'),
+                small: true, variant: !p.configured ? 'primary' : 'ghost',
+                onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh', initialProvider: p }),
+                testId: !p.configured ? `dsh-provider-set-key-${p.route}` : `dsh-provider-edit-${p.route}`,
+              }),
               p.routable
-                ? h('label', { className: 'as-muted', style: { display: 'inline-flex', gap: '5px', alignItems: 'center', cursor: 'pointer' } },
+                ? h('label', { className: 'as-muted', style: { display: 'inline-flex', gap: '5px', alignItems: 'center', cursor: 'pointer', flex: 'none' } },
                     h('input', { type: 'checkbox', checked: p.sync_enabled, disabled: syncing || !dsh.auto_sync, onChange: e => toggleRouteSync(p.route, e.target.checked) }),
                     t.agentsSyncHostChk ?? 'Sync hosts')
                 : h('span', { className: 'as-chip' }, t.agentsDshOnlyChip ?? 'DSH only'))))),
