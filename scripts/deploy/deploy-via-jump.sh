@@ -176,18 +176,20 @@ SSH_CFG="$TMP_WORK/ssh_config"
 } >"$SSH_CFG"
 chmod 600 "$SSH_CFG"
 
-echo "==> [1/4] Packaging Agent Studio workspace snapshot (including uncommitted/committed v1.0 changes)..."
+echo "==> [1/4] Packaging Agent Studio release snapshot (HEAD + static Go daemon binaries)..."
 BUNDLE_TAR="$TMP_WORK/agent-studio-bundle.tar.gz"
+STAGE_DIR="$TMP_WORK/stage"
+mkdir -p "$STAGE_DIR"
 if command -v go >/dev/null 2>&1; then
   echo "  Pre-building static linux/amd64 & linux/arm64 Host Daemon binaries locally..."
   make -C daemon build-all >/dev/null
 fi
-tar -czf "$BUNDLE_TAR" \
-  --exclude='.git' \
-  --exclude='.deps' \
-  --exclude='.fixtures' \
-  --exclude='node_modules' \
-  .
+git archive --format=tar HEAD | tar -xf - -C "$STAGE_DIR"
+if [ -d daemon/dist ]; then
+  mkdir -p "$STAGE_DIR/daemon/dist"
+  cp -a daemon/dist/. "$STAGE_DIR/daemon/dist/"
+fi
+tar -czf "$BUNDLE_TAR" -C "$STAGE_DIR" .
 
 echo "==> [2/4] Testing tunnel ($( [ "$USE_PROXY" -eq 1 ] && echo "proxy ${PROXY_ADDR} -> " || true )${JUMP_SPEC:+jump ${JUMP_SPEC} -> }${TARGET_SPEC})..."
 ssh -F "$SSH_CFG" studio-deploy-target "echo '  Connected to:' \$(hostname) \$(uname -m)"
@@ -203,8 +205,8 @@ cat "$BUNDLE_TAR" | ssh -F "$SSH_CFG" studio-deploy-target "tar -xzf - -C ${REMO
 echo "==> [4/4] Updating Agent Studio DSH profile & restarting :${DSH_PORT} on ${TARGET_SPEC}..."
 ssh -F "$SSH_CFG" studio-deploy-target "DSH_PORT=$(printf '%q' "$DSH_PORT") DSH_BIND=$(printf '%q' "$DSH_BIND") DSH_PROFILE_NAME=$(printf '%q' "$DSH_PROFILE_NAME") REMOTE_DIR_RAW=$(printf '%q' "$REMOTE_DIR") bash -s" <<'REMOTE_SH'
 set -euo pipefail
-# Add NVM Node 24/22, local Go, and ~/.local/bin to non-interactive SSH PATH.
-NVM_NODE_DIR="$(ls -1d "$HOME"/.nvm/versions/node/v24.*/bin "$HOME"/.nvm/versions/node/v22.*/bin "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | head -n 1 || true)"
+# Prefer NVM Node v26/v24 (required by pinned dsh), local Go, and ~/.local/bin in non-interactive SSH PATH.
+NVM_NODE_DIR="$(ls -1d "$HOME"/.nvm/versions/node/v26.*/bin "$HOME"/.nvm/versions/node/v24.*/bin "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V -r | head -n 1 || true)"
 export PATH="${NVM_NODE_DIR:+${NVM_NODE_DIR}:}$HOME/.local/bin:$HOME/bin:/usr/local/go/bin:/usr/local/bin:$PATH"
 if [ "$REMOTE_DIR_RAW" = '$HOME/agent-studio' ]; then
   APP_DIR="$HOME/agent-studio"
