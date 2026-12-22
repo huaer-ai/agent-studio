@@ -158,7 +158,9 @@ export class DaemonClient {
   async startAgent(params, opts) {
     if (params?.harness && (this.sandboxInfo ??= await this.info(opts))?.harness_support !== true) throw new StudioError('daemon-harness-unsupported', 'host daemon does not advertise M8 harness_support; upgrade host daemon');
     const extra = typeof this.getStartMeta === 'function' ? this.getStartMeta(params) : null;
-    return this.call('agent.start', extra ? { ...params, ...extra } : params, opts);
+    let payload = extra ? { ...params, ...extra } : params;
+    if (payload?.permission_mode && (this.sandboxInfo ??= await this.info(opts))?.permission_mode_support !== true) { const { permission_mode: _ignored, ...rest } = payload; payload = rest; }
+    return this.call('agent.start', payload, opts);
   }
   sendInput(params, opts) { return this.call('agent.input', params, opts); }
   approve(params, opts) { return this.call('agent.approve', params, opts); }

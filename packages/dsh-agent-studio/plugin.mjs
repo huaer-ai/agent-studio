@@ -33,6 +33,7 @@ import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
+import { getSessionPermission } from './cli/studio-ux-cockpit-rpc.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -259,9 +260,8 @@ export async function apply(ctx, config = {}) {
   // Zero-fork real dsh-llm LlmAdapter covering external 4 Code Agent backends via Go Host Daemon (N4).
   ctx.inject(['llm'], scope => {
     const reg = installDshLlmBridge(scope, {
-      coordinator,
-      principal: store.principal,
-      sessionDefaults,
+      coordinator, principal: store.principal, sessionDefaults,
+      withDispatchMeta: (meta, fn) => runLineage.withDispatchMeta(meta, fn),
       // Upstream dsh-llm LlmAdapter.listModels(provider) takes no session/host context; scope catalog to profiles bound to non-removed hosts (#59).
       modelsForBackend: backend => listCatalogModelsForBackend(
         profiles, store.principal, backend,
@@ -283,8 +283,14 @@ export async function apply(ctx, config = {}) {
         }
         await workspaceChanges?.waitReadyForTurn(sessionId);
         const hostRow = hosts.get(store.principal, ws.host_id);
+        const dc = daemons.getClient?.(ws.host_id);
+        let dInfo = dc?.sandboxInfo ?? null;
+        if (!dInfo && typeof dc?.info === 'function') {
+          try { dInfo = await dc.info(); if (dInfo) dc.sandboxInfo = dInfo; } catch (err) { ctx.logger?.debug?.('agent-studio: daemon info probe failed: %s', err?.message ?? String(err)); }
+        }
         return {
-          environment_id: ws.workspace_id, kind: ws.kind,
+          environment_id: ws.workspace_id, kind: ws.kind, permission_mode: getSessionPermission(store, sessionId),
+          sandbox_subscription_proxy: Boolean(dInfo?.subscription_proxy_support),
           subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
         };
       },

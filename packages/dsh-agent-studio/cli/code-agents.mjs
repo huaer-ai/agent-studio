@@ -87,11 +87,16 @@ export class CodeAgentsService {
         }
       }
     }
+    let info = client.sandboxInfo ?? null;
+    if (!info && typeof client.info === 'function') {
+      try { info = await client.info(); if (info) client.sandboxInfo = info; } catch (err) { void err; }
+    }
+    const sandboxProxyReady = Boolean(info?.subscription_proxy_support) && (backend === 'claude-code' || backend === 'codex');
     const result = {
       host_id: hostId, backend, instance: inst, cli_installed: Boolean(cliPath), cli_path: cliPath,
       daemon_online: true, authenticated: managedHit || ambientHit,
       source: managedHit ? 'managed' : (ambientHit ? 'ambient' : 'none'),
-      sandbox_proxy_ready: false, checked_at: new Date().toISOString(),
+      sandbox_proxy_ready: sandboxProxyReady, checked_at: new Date().toISOString(),
     };
     this.authCache.set(this.#cacheKey(hostId, backend, inst), result);
     return result;

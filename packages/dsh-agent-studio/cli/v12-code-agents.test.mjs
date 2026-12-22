@@ -14,6 +14,8 @@ import { createAgentsTab } from '../client/agents-tab.mjs';
 import { createCockpitModelPicker } from '../client/cockpit-picker.mjs';
 import { installDshNativeSlots } from '../client/dsh-slots.mjs';
 import { TEXT } from '../client/i18n.mjs';
+import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
+import { DaemonClient } from '../hosts/daemon-client.mjs';
 
 function makeFakeDshContext() {
   const settingsData = {
@@ -309,5 +311,66 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
     // Smoke-check AgentsTab factory compiles cleanly.
     const AgentsTab = createAgentsTab({ React: ReactMini, call: async () => ({}), Button: () => null, Problem: () => null, Empty: () => null, SectionHead: () => null });
     assert.equal(typeof AgentsTab, 'function');
+  });
+
+  it('Stage-2 gating: forwards permission_mode and sandbox subscription proxy only when daemon advertises support', async () => {
+    // 1. DaemonClient.startAgent forwards permission_mode when supported and strips on legacy daemons.
+    const calls = [];
+    const makeClient = info => {
+      const c = Object.create(DaemonClient.prototype);
+      c.sandboxInfo = info;
+      c.getStartMeta = () => ({ permission_mode: 'read_only', parent_session_id: 'p1' });
+      c.call = async (m, p) => { calls.push([m, p]); return { run_id: p.run_id }; };
+      return c;
+    };
+    await makeClient({ permission_mode_support: true }).startAgent({ run_id: 'r1', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
+    await makeClient({ permission_mode_support: false }).startAgent({ run_id: 'r2', env_id: 'e1', backend: 'claude-code', workdir: '/w' });
+    assert.equal(calls[0][1].permission_mode, 'read_only');
+    assert.equal(calls[0][1].parent_session_id, 'p1');
+    assert.equal('permission_mode' in calls[1][1], false);
+    assert.equal(calls[1][1].parent_session_id, 'p1');
+
+    // 2. DshLlmBridgeAdapter routes subscription/<model> in sandboxes ONLY when sandbox_subscription_proxy=true (claude-code/codex).
+    const dispatched = [];
+    const dispatchedMeta = [];
+    const coordinator = {
+      dispatchAgentRun: async (_p, params) => { dispatched.push(params); return { run_id: 'run-sub', state: 'completed', last_seq: 1 }; },
+      controlAgentRun: async () => ({ run: { state: 'completed', exit_code: 0, last_seq: 1 }, events: [{ seq: 1, kind: 'exited', data: { exit_code: 0, state: 'completed' } }] }),
+      get: () => ({ run_id: 'run-sub', state: 'completed', exit_code: 0 }),
+      subscribe: () => () => {},
+    };
+    const makeAdapter = (kind, proxy) => new DshLlmBridgeAdapter({
+      coordinator, principal: 'owner',
+      modelsForBackend: async () => [],
+      resolveSessionEnv: async () => ({ environment_id: 'ws-1', kind, permission_mode: 'full_access', sandbox_subscription_proxy: proxy }),
+      withDispatchMeta: async (meta, fn) => { dispatchedMeta.push(meta); return fn(); },
+    });
+    const collect = async gen => { for await (const _ of gen) { /* drain */ } };
+
+    // Legacy sandbox (proxy=false) fails closed with subscription-sandbox-unsupported.
+    await assert.rejects(
+      () => collect(makeAdapter('sandbox', false).stream({
+        provider: 'studio:claude-code', model: 'subscription/claude-sonnet-4-6', sessionId: 's-1',
+        messages: [{ role: 'user', content: 'hi' }],
+      })),
+      err => err?.code === 'subscription-sandbox-unsupported',
+    );
+    // Stage-2 sandbox (proxy=true) passes subscription/<model> intact (zero host OAuth env in container) + propagates permission_mode.
+    await collect(makeAdapter('sandbox', true).stream({
+      provider: 'studio:claude-code', model: 'subscription/claude-sonnet-4-6', sessionId: 's-2',
+      messages: [{ role: 'user', content: 'hi' }],
+    }));
+    assert.equal(dispatched.at(-1).model, 'subscription/claude-sonnet-4-6');
+    assert.equal(dispatched.at(-1).env, undefined);
+    assert.deepEqual(dispatchedMeta.at(-1), { permission_mode: 'full_access' });
+
+    // Agy in sandbox still fails closed even when proxy=true.
+    await assert.rejects(
+      () => collect(makeAdapter('sandbox', true).stream({
+        provider: 'studio:agy', model: 'subscription/gemini-2.5-pro', sessionId: 's-3',
+        messages: [{ role: 'user', content: 'hi' }],
+      })),
+      err => err?.code === 'subscription-sandbox-unsupported',
+    );
   });
 });

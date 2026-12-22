@@ -1,5 +1,5 @@
 // Durable monotonic native-session continuation cursor, active-backend epoch, retry binding & interrupt helpers.
-import { AgentBackend, StudioError } from '../store.mjs';
+import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { hasDurableStore, loadDispatchOp, loadVerifiedRunBinding } from '../router/agent-run-bindings.mjs';
 import {
@@ -9,6 +9,23 @@ import {
 const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
 const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
 const ALL_BACKENDS = Object.values(AgentBackend);
+
+export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
+  let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+  let dispatchEnv = envTarget.env ? { ...envTarget.env } : undefined;
+  if (effectiveModel.startsWith('subscription/')) {
+    const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
+    if (envTarget.kind === 'sandbox') {
+      requireThat(canSandboxProxy, 'subscription-sandbox-unsupported',
+        'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route');
+    } else {
+      effectiveModel = effectiveModel.slice('subscription/'.length).trim();
+      const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
+      if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
+    }
+  }
+  return { effectiveModel, dispatchEnv };
+}
 
 const cursorKey = (principal, sessionKey) => `${NATIVE_CURSOR_PREFIX}${principal}:${sessionKey}`;
 const activeBackendKey = (principal, sessionId) => `${ACTIVE_BACKEND_PREFIX}${principal}:${sessionId}`;
