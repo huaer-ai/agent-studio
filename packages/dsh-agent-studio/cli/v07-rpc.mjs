@@ -7,6 +7,7 @@ import {
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
+import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
 
 export const V07_RPC_METHODS = new Set([
   'harness.presets',
@@ -18,6 +19,7 @@ export const V07_RPC_METHODS = new Set([
   'agent.usage',
   'workspace.worktree.batch_remove',
   'super_agent.status',
+  ...STUDIO_UX_RPC_METHODS,
 ]);
 
 export const isV07Rpc = method => V07_RPC_METHODS.has(method);
@@ -176,6 +178,7 @@ async function handleBatchRemoveWorktrees(principal, input, signal, { workspaces
 }
 
 export async function dispatchV07Rpc(method, input, signal, principal, deps) {
+  if (isStudioUxRpc(method)) return dispatchStudioUxRpc(method, input, signal, principal, deps);
   const { hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store } = deps;
   const journal = runLineage?.journal ?? null;
 

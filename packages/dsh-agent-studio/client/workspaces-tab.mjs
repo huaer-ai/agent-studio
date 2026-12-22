@@ -1,6 +1,6 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
-import { hostAvailability } from './hosts-tab.mjs';
-import { createWorktreePruneBar, createWorktreeSettleDrawer } from './worktree-ui.mjs';
+import { hostAvailability, tmLoadPlacementPrefs } from './hosts-tab.mjs';
+import { createWorktreePruneBar, createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
@@ -10,7 +10,7 @@ export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 export { buildPaletteCommands, filterPaletteCommands, triggerCommandPalette } from './command-palette.mjs';
-export { createEventRuntime, installGlobalWidgets } from './event-widgets.mjs';
+export { createEventRuntime, createStudioPaletteHandlers, installGlobalWidgets, openQuickModelSetup } from './event-widgets.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.
 export const sessionReady = workspace => workspace?.state === 'ready' && workspace.connection?.state === 'connected' && Boolean(workspace.dsh_workspace_id);
@@ -38,11 +38,13 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const { useState, useEffect, useRef } = React;
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreePruneBar = createWorktreePruneBar({ React, call, Button, Problem });
+  const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const [settleOpen, setSettleOpen] = useState(false);
+    const [spawnOpen, setSpawnOpen] = useState(false);
     const [previewOpen, setPreviewOpen] = useState(false);
     const [verifierOpen, setVerifierOpen] = useState(false);
     const envState = workspace.state ?? 'ready';
@@ -79,6 +81,10 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h('span', { className: 'as-sub as-grow', title: where }, where),
         h('div', { className: 'as-actions' },
           connected ? h(Button, {
+            label: `🌿 ${t.worktreeSpawn ?? 'New worktree'}`, small: true, pressed: spawnOpen,
+            onClick: () => setSpawnOpen(v => !v), testId: 'workspace-worktree-spawn',
+          }) : null,
+          connected ? h(Button, {
             label: t.preview ?? 'Preview', small: true, pressed: previewOpen,
             onClick: () => setPreviewOpen(v => !v), testId: 'workspace-preview',
           }) : null,
@@ -100,6 +106,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           }) : null,
           isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: menuItems }))),
+      spawnOpen && connected ? h(WorktreeSpawnDrawer, { t, workspace, onDone, openSession, onClose: () => setSpawnOpen(false) }) : null,
       previewOpen && connected ? h(PreviewDrawer, { t, workspace, onClose: () => setPreviewOpen(false) }) : null,
       verifierOpen && connected && workspace.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace, onClose: () => setVerifierOpen(false) }) : null,
       settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
@@ -132,21 +139,25 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         h(Button, { label: t.close, onClick: close, testId: 'picker-close' })));
   }
 
-  function PickByTag({ t, hosts, selected, requireDocker = false, onUse }) {
+  function PickByTag({ t, hosts, selected, requireDocker = false, autoPick = false, onUse }) {
     const tags = [...new Set(hosts.filter(host => hostAvailability(host) === 'ready').flatMap(host => host.tags))].sort();
     const [choice, setChoice] = useState(null);
     const alive = useRef(true);
-    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-    if (tags.length === 0) return null;
     const pick = async tag => {
       setChoice({ tag, loading: true });
       try {
-        const result = await call('host.select', { tags: [tag], ...(requireDocker ? { require_docker: true } : {}) });
+        const result = await call('host.select', { tags: tag === '__all__' ? [] : [tag], ...(requireDocker ? { require_docker: true } : {}) });
         if (!alive.current) return;
         setChoice({ tag, result });
         if (result.chosen) onUse(result.chosen);
       } catch (error) { if (alive.current) setChoice({ tag, error }); }
     };
+    useEffect(() => {
+      alive.current = true;
+      if (autoPick && hosts.length > 1) void pick('__all__');
+      return () => { alive.current = false; };
+    }, []);
+    if (tags.length === 0 && hosts.length <= 1) return null;
     const facts = resources => [
       resources.cores !== null ? t.cores(resources.cores) : null,
       resources.load1 !== null ? t.loadOne(resources.load1) : null,
@@ -156,6 +167,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const result = choice?.result;
     return h('div', { className: 'as-wide', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'pick-by-tag' },
       h('div', { className: 'as-head', title: t.pickHelp }, h('span', { className: 'as-muted' }, t.pickByTag),
+        hosts.length > 1 ? h(Button, { label: `⚖️ ${t.autoBalanceBtn ?? 'Auto-pick best host'}`, small: true, pressed: choice?.tag === '__all__', disabled: choice?.loading === true, onClick: () => pick('__all__'), testId: 'workspace-auto-balance' }) : null,
         ...tags.map(tag => h(Button, { key: tag, label: tag, small: true, pressed: choice?.tag === tag, disabled: choice?.loading === true, onClick: () => pick(tag), testId: 'pick-tag' }))),
       choice ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'pick-result' },
         choice.loading ? h('div', { className: 'as-muted' }, t.loading)
@@ -174,9 +186,12 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   function AddWorkspace({ t, hosts, profiles, workspaces, presetHost, draft, onDraft, run, busy, onDone, onClose, onOpened, go }) {
     const ready = hosts.filter(host => hostAvailability(host) === 'ready');
     const firstReady = ready[0]?.host_id ?? '';
+    const prefs = tmLoadPlacementPrefs();
     const [form, setForm] = useState(() => {
       const host_id = presetHost ?? draft?.host_id ?? firstReady;
-      if (!draft) return { host_id, root: '', name: '', kind: 'host', image: '', browsedRoot: false };
+      const initHost = hosts.find(host => host.host_id === host_id);
+      const defaultKind = prefs.defaultSandbox && initHost?.docker_ready ? 'sandbox' : 'host';
+      if (!draft) return { host_id, root: '', name: '', kind: defaultKind, image: '', browsedRoot: false };
       // Opening a different host explicitly must never carry the previous host's path across.
       const generation = hosts.find(host => host.host_id === host_id)?.generation;
       if (host_id !== draft.host_id || (draft.browsedRoot && draft.browsedGeneration !== generation)) {
@@ -285,7 +300,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         sandbox ? h(Field, { label: defaultImage ? t.sandboxImage : t.sandboxImageRequired, wide: true,
           help: defaultImage ? t.sandboxImageDefault(defaultImage) : t.sandboxImageHint, invalid: missingImage },
           h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: defaultImage || 'agent-studio-sandbox:local', required: !defaultImage })) : null,
-        h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, onUse: selectHost }),
+        h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, autoPick: Boolean(prefs.autoBalance && !presetHost && !draft && manualChoice === 0), onUse: selectHost }),
         // #63: Do not wrap input + Browse button inside one <label>.
         h(Field, { label: t.requiredLabel(t.root), wide: true, asDiv: true, invalid: Boolean(root && pathProblem),
           help: root && pathProblem ? pathProblem : root !== form.root ? t.normalizedRoot(root) : null },

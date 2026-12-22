@@ -46,7 +46,7 @@ const FORBIDDEN_SUPER_AGENT_TOOLS = new Set([
   'studio_profile_apply', 'studio_host_assign_profile', 'studio_host_bootstrap',
 ]);
 
-const FORBIDDEN_GOVERNANCE_METHODS = new Set(['profile.apply', 'host.profile', 'host.bootstrap_token']);
+const FORBIDDEN_GOVERNANCE_METHODS = new Set(['profile.apply', 'profile.quick_setup', 'profile.test_provider', 'host.profile', 'host.bootstrap_token']);
 const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'verifier.run', 'autopilot.trigger']);
 
 const SUPER_AGENT_PERSONA = [

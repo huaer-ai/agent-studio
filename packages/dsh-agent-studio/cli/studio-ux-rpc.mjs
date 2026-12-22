@@ -1,0 +1,402 @@
+// v1.0 Visual Configuration Studio, Live Provider Probe & T3-Style Session Cockpit RPCs.
+// Zero plaintext secrets in SQLite (I1, I2); strict SSRF guards on provider probing; zero kernel edits.
+import { ChannelState, EnvironmentState, HostState, StudioError, fields, requireThat, text } from '../store.mjs';
+import {
+  BACKENDS, BACKEND_PROTOCOLS, MODEL_PROTOCOLS, credentialRef, credentialValue, normalizeContent,
+} from '../profiles/profile-service.mjs';
+import { HARNESS_PRESETS, toWireHarnessSpec } from '../profiles/harness-presets.mjs';
+import { emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
+import { isUnderAnchorsRoot } from './rpc-validators.mjs';
+import {
+  DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS, extractPublicEgressDomain,
+  isLoopbackOrMetadataHost, isPrivateIpLiteral, mergeDirectEgressHosts,
+} from './studio-ux-presets.mjs';
+export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
+
+export const STUDIO_UX_RPC_METHODS = new Set([
+  'profile.presets',
+  'profile.quick_setup',
+  'profile.test_provider',
+  'session.cockpit.status',
+]);
+
+export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
+
+async function resolveSecretString(getCredentialProvider, ref) {
+  const provider = getCredentialProvider?.();
+  if (!provider) return '';
+  if (typeof provider.resolve === 'function') {
+    const raw = await provider.resolve(ref);
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw.value === 'string') return raw.value;
+  }
+  if (typeof provider.get === 'function') {
+    const val = await provider.get(ref);
+    if (typeof val === 'string') return val;
+  }
+  return '';
+}
+
+async function handleTestProvider(principal, input, signal, { profiles, getCredentialProvider, fetchImpl = globalThis.fetch }) {
+  fields(input, ['profile_id', 'route', 'api', 'baseURL', 'apiKeyRef', 'allow_private_gateway'], []);
+  let api = input.api;
+  let baseURL = input.baseURL;
+  let keyRef = input.apiKeyRef;
+  if (input.profile_id !== undefined && input.route !== undefined) {
+    const prof = profiles.get(principal, text(input.profile_id, 'profile_id'));
+    const spec = prof.content?.model_config?.providers?.[text(input.route, 'route', 128)];
+    requireThat(Boolean(spec), 'unknown-model-provider', `provider "${input.route}" not found in profile`);
+    api = api ?? spec.api;
+    baseURL = baseURL ?? spec.baseURL;
+    keyRef = keyRef ?? spec.apiKeyRef;
+  }
+  requireThat(typeof api === 'string' && MODEL_PROTOCOLS.includes(api), 'invalid-input', 'unsupported model protocol');
+  requireThat(typeof baseURL === 'string' && baseURL.trim().length > 0, 'missing-field', 'baseURL');
+  let parsed;
+  try { parsed = new URL(baseURL.trim()); }
+  catch { throw new StudioError('invalid-input', 'baseURL must be a valid HTTP(S) URL'); }
+  requireThat(parsed.protocol === 'https:' || parsed.protocol === 'http:', 'invalid-input', 'baseURL must use https or http');
+  requireThat(!parsed.username && !parsed.password, 'secret-in-plain-value', 'baseURL must not embed credentials');
+  requireThat(!isLoopbackOrMetadataHost(parsed.hostname), 'egress-ssrf-blocked', 'probing loopback or cloud metadata endpoints from central dsh is forbidden');
+  if (input.allow_private_gateway !== true) {
+    requireThat(parsed.protocol === 'https:' && !isPrivateIpLiteral(parsed.hostname), 'egress-ssrf-blocked', 'public provider probe requires HTTPS and non-private host (enable allow_private_gateway for trusted LAN gateways)');
+  }
+  requireThat(!/^https?:\/\/models\.example\.com(?:\/|$)/i.test(parsed.href), 'invalid-input', 'replace sample endpoint models.example.com with a real provider URL');
+
+  let secret = '';
+  let credentialConfigured = false;
+  if (keyRef) {
+    const cleanRef = credentialRef(keyRef);
+    secret = await resolveSecretString(getCredentialProvider, cleanRef);
+    credentialConfigured = secret.length > 0;
+  }
+
+  const trimmedBase = parsed.href.replace(/\/+$/, '');
+  const probeUrl = api === 'anthropic-messages' && !trimmedBase.endsWith('/v1')
+    ? `${trimmedBase}/v1/models`
+    : `${trimmedBase}/models`;
+  const headers = { accept: 'application/json' };
+  if (secret) {
+    if (api === 'anthropic-messages') {
+      headers['x-api-key'] = secret;
+      headers['anthropic-version'] = '2023-06-01';
+    } else {
+      headers.authorization = `Bearer ${secret}`;
+    }
+  }
+
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  timer.unref?.();
+  const t0 = Date.now();
+  try {
+    const res = await fetchImpl(probeUrl, { method: 'GET', headers, redirect: 'error', signal: ctrl.signal });
+    const latency_ms = Date.now() - t0;
+    const rawText = await res.text();
+    let discovered = [];
+    try {
+      const body = JSON.parse(rawText);
+      const arr = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+      discovered = arr
+        .map(m => (typeof m === 'string' ? m : (m?.id ?? m?.name ?? '')))
+        .filter(id => typeof id === 'string' && id.length > 0 && id.length <= 200)
+        .map(id => id.replace(/^models\//, ''))
+        .slice(0, 60);
+    } catch (parseErr) {
+      void parseErr;
+    }
+    return {
+      ok: res.ok,
+      status: res.status,
+      latency_ms,
+      credential_configured: credentialConfigured,
+      discovered_models: [...new Set(discovered)],
+      ...(res.ok ? {} : { error: `HTTP ${res.status}` }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      latency_ms: Date.now() - t0,
+      credential_configured: credentialConfigured,
+      discovered_models: [],
+      error: err?.name === 'AbortError' ? 'timeout (8s)' : String(err?.message ?? 'connection failed').slice(0, 200),
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener?.('abort', onAbort);
+  }
+}
+
+async function handleQuickSetup(principal, input, { hosts, profiles, getCredentialProvider, syncHosts, store }) {
+  fields(input, [
+    'profile_id', 'profile_name', 'preset_id', 'route', 'display_name', 'api', 'baseURL',
+    'apiKeyRef', 'api_key', 'models', 'default_model', 'reasoning_effort', 'backends',
+    'harnesses', 'auto_egress', 'dev_egress', 'git_hosts', 'git_token', 'sandbox_image',
+    'bind_mode', 'bind_host_ids',
+  ], []);
+
+  const preset = input.preset_id ? PROVIDER_PRESETS[text(input.preset_id, 'preset_id', 64)] : null;
+  if (input.preset_id) requireThat(Boolean(preset), 'invalid-input', `unknown provider preset: ${input.preset_id}`);
+
+  const route = text(input.route ?? preset?.route ?? 'primary', 'route', 64);
+  const api = text(input.api ?? preset?.api ?? 'openai-completions', 'api', 64);
+  requireThat(MODEL_PROTOCOLS.includes(api), 'invalid-profile', `unsupported model api: ${api}`);
+  const baseURL = text(input.baseURL ?? preset?.baseURL ?? '', 'baseURL', 512).trim();
+  requireThat(baseURL.length > 0, 'missing-field', 'baseURL');
+  const keyRef = credentialRef(input.apiKeyRef ?? preset?.apiKeyRef ?? `AGENT_STUDIO_${route.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`);
+
+  const rawModels = Array.isArray(input.models) && input.models.length > 0
+    ? input.models.map(m => text(m, 'models[]', 200).trim()).filter(Boolean)
+    : [...(preset?.models ?? [])];
+  requireThat(rawModels.length > 0, 'missing-field', 'models');
+  const defaultModel = input.default_model ? text(input.default_model, 'default_model', 200).trim() : rawModels[0];
+  const models = rawModels.includes(defaultModel) ? rawModels : [defaultModel, ...rawModels];
+  const effort = input.reasoning_effort ? text(input.reasoning_effort, 'reasoning_effort', 64).trim() : '';
+
+  // 1. Write secrets ONLY to DSH CredentialStore (never into SQLite profile JSON — I1, I2).
+  const writtenRefs = [];
+  if (typeof input.api_key === 'string' && input.api_key.trim().length > 0) {
+    const credStore = getCredentialProvider?.();
+    requireThat(credStore !== undefined, 'credentials-unavailable', 'central dsh credential store is not mounted');
+    await credStore.set(keyRef, credentialValue(input.api_key.trim()));
+    store.audit(principal, 'credential.set', keyRef, 'done', { via: 'profile.quick_setup' });
+    writtenRefs.push(keyRef);
+  }
+  const gitRef = 'AGENT_STUDIO_GIT_TOKEN';
+  if (typeof input.git_token === 'string' && input.git_token.trim().length > 0) {
+    const credStore = getCredentialProvider?.();
+    requireThat(credStore !== undefined, 'credentials-unavailable', 'central dsh credential store is not mounted');
+    await credStore.set(gitRef, credentialValue(input.git_token.trim()));
+    store.audit(principal, 'credential.set', gitRef, 'done', { via: 'profile.quick_setup' });
+    writtenRefs.push(gitRef);
+  }
+
+  // 2. Merge into existing profile or create/apply target profile cleanly.
+  let existing = null;
+  if (input.profile_id) {
+    existing = profiles.get(principal, text(input.profile_id, 'profile_id'));
+  } else {
+    const targetName = text(input.profile_name ?? 'default', 'profile_name', 100).trim() || 'default';
+    existing = profiles.list(principal).find(p => p.name === targetName) ?? null;
+  }
+
+  const base = existing?.content ? structuredClone(existing.content) : { backends: {} };
+  const providersMap = { ...(base.model_config?.providers ?? {}) };
+  const efforts = preset?.reasoningEfforts?.length ? [...preset.reasoningEfforts] : ['low', 'medium', 'high'];
+  providersMap[route] = {
+    api,
+    baseURL,
+    apiKeyRef: keyRef,
+    ...(input.display_name || preset?.displayName ? { displayName: text(input.display_name ?? preset.displayName, 'display_name', 120) } : {}),
+    models,
+    ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+  };
+
+  const wantedBackends = Array.isArray(input.backends) && input.backends.length > 0
+    ? input.backends.filter(b => BACKENDS.includes(b))
+    : (preset?.recommendedBackends ?? BACKENDS).filter(b => BACKENDS.includes(b));
+  const compatibleBackends = wantedBackends.filter(b => BACKEND_PROTOCOLS[b]?.includes(api));
+  const bindingsMap = { ...(base.model_config?.backend_bindings ?? {}) };
+  for (const b of compatibleBackends) {
+    bindingsMap[b] = {
+      provider: route,
+      model: defaultModel,
+      ...(effort ? { reasoningEffort: effort } : {}),
+    };
+  }
+  base.model_config = {
+    providers: providersMap,
+    ...(Object.keys(bindingsMap).length > 0 ? { backend_bindings: bindingsMap } : {}),
+  };
+
+  if (Array.isArray(input.harnesses) && input.harnesses.length > 0) {
+    const nextHarnesses = { ...(base.harnesses ?? {}) };
+    for (const hid of input.harnesses) {
+      const presetH = HARNESS_PRESETS[hid];
+      if (presetH && !nextHarnesses[hid]) {
+        const { id: _ignore, ...spec } = toWireHarnessSpec(hid, presetH);
+        nextHarnesses[hid] = spec;
+      }
+    }
+    if (Object.keys(nextHarnesses).length > 0) base.harnesses = nextHarnesses;
+  }
+
+  const egressDomains = [];
+  if (input.auto_egress !== false) {
+    const providerDomain = extractPublicEgressDomain(baseURL);
+    if (providerDomain) egressDomains.push(providerDomain);
+  }
+  if (input.dev_egress === true) egressDomains.push(...DEV_ESSENTIAL_EGRESS_HOSTS);
+
+  if (Array.isArray(input.git_hosts) && input.git_hosts.length > 0) {
+    const cleanHosts = input.git_hosts.map(h => text(h, 'git_hosts[]', 200).trim().toLowerCase()).filter(Boolean);
+    if (cleanHosts.length > 0) {
+      base.git = {
+        hosts: [...new Set([...(base.git?.hosts ?? []), ...cleanHosts])],
+        credentials: { token: base.git?.credentials?.token ?? gitRef },
+      };
+      egressDomains.push(...cleanHosts);
+    }
+  }
+  if (egressDomains.length > 0) {
+    base.egress_rules = mergeDirectEgressHosts(base.egress_rules, egressDomains);
+  }
+  if (typeof input.sandbox_image === 'string' && input.sandbox_image.trim().length > 0) {
+    base.sandbox_spec = { ...(base.sandbox_spec ?? {}), image: text(input.sandbox_image.trim(), 'sandbox_image', 300) };
+  }
+
+  const normalized = normalizeContent(base);
+  const saved = existing
+    ? profiles.update(principal, existing.profile_id, { content: normalized })
+    : profiles.create(principal, { name: text(input.profile_name ?? 'default', 'profile_name', 100).trim() || 'default', content: normalized });
+
+  // 3. Bind requested hosts & immediately sync Egress Gateway + backend configs.
+  const allHosts = hosts.list(principal).filter(h => h.state !== HostState.removed);
+  const bindMode = input.bind_mode ?? (Array.isArray(input.bind_host_ids) ? 'explicit' : 'unbound');
+  let targetHostIds = [];
+  if (bindMode === 'all') {
+    targetHostIds = allHosts.map(h => h.host_id);
+  } else if (bindMode === 'explicit' && Array.isArray(input.bind_host_ids)) {
+    const validSet = new Set(allHosts.map(h => h.host_id));
+    targetHostIds = input.bind_host_ids.map(id => text(id, 'bind_host_ids[]')).filter(id => validSet.has(id));
+  } else if (bindMode === 'unbound') {
+    targetHostIds = allHosts.filter(h => !profiles.assigned(h.host_id)).map(h => h.host_id);
+  }
+  for (const hid of targetHostIds) {
+    await profiles.assign(principal, hid, saved.profile_id);
+  }
+  const syncIds = [...new Set([...(saved.hosts ?? []), ...targetHostIds])];
+  const host_sync = syncIds.length > 0 && typeof syncHosts === 'function'
+    ? await syncHosts(syncIds, { reconnect: true, principal })
+    : emptyHostSyncReport();
+
+  return {
+    profile: profiles.get(principal, saved.profile_id),
+    route,
+    api_key_ref: keyRef,
+    written_credentials: writtenRefs,
+    compatible_backends: compatibleBackends,
+    bound_host_ids: syncIds,
+    host_sync,
+  };
+}
+
+async function handleSessionCockpitStatus(principal, input, {
+  ctx, router, hosts, workspaces, profiles, coordinator, runLineage, previews, prReactions, getSessionPersistence,
+}) {
+  fields(input, ['session_id'], ['session_id']);
+  const sessionId = text(input.session_id, 'session_id');
+  const cwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId);
+  const hit = cwd && router?.locate?.(cwd);
+  if (!hit) {
+    if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
+    return null;
+  }
+  const ws = workspaces.byAnchor(principal, hit.anchor);
+  if (!ws || ws.tombstone || ws.state === EnvironmentState.removed) return { removed: true };
+  const host = hosts.get(principal, ws.host_id);
+  const connected = ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected;
+  const profileId = profiles.assigned(ws.host_id);
+  let profileSummary = null;
+  let needsModelSetup = !profileId;
+  let setupReason = profileId ? null : 'noModelProfile';
+  if (profileId) {
+    const prof = profiles.get(principal, profileId);
+    const check = await profiles.check(principal, profileId);
+    const provEntries = Object.entries(prof.content?.model_config?.providers ?? {});
+    const missingCreds = (check.credentials ?? []).filter(c => !c.configured).map(c => c.ref);
+    const missingSet = new Set(missingCreds);
+    if (check.compatible === false || provEntries.length === 0) {
+      needsModelSetup = true; setupReason = 'noModelCatalog';
+    } else if (provEntries.some(([, s]) => /^https?:\/\/models\.example\.com(?:\/|$)/i.test(s?.baseURL ?? ''))) {
+      needsModelSetup = true; setupReason = 'sampleEndpoint';
+    } else if (provEntries.some(([, s]) => s?.apiKeyRef && missingSet.has(s.apiKeyRef))) {
+      needsModelSetup = true; setupReason = 'modelCredentials';
+    }
+    profileSummary = {
+      profile_id: prof.profile_id,
+      name: prof.name,
+      providers: provEntries.map(([r, s]) => ({ route: r, api: s.api, displayName: s.displayName ?? r, models: s.models ?? [] })),
+      bindings: prof.content?.model_config?.backend_bindings ?? {},
+      harnesses: Object.keys(prof.content?.harnesses ?? {}),
+      missing_credentials: missingCreds,
+    };
+  }
+
+  const sessionRuns = (coordinator?.list?.(principal, { session_id: sessionId }) ?? []).filter(r => r.session_id === sessionId);
+  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? sessionRuns.find(r => r.state === 'running') ?? null;
+  const rawLatest = rawActive ?? sessionRuns.at(-1) ?? null;
+  const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
+  const activeRun = decorate(rawActive);
+  const latestRun = activeRun ?? decorate(rawLatest);
+
+  let activePreviews = [];
+  if (previews?.list) {
+    try { activePreviews = previews.list(principal, { workspace_id: ws.workspace_id }); }
+    catch (err) { void err; activePreviews = []; }
+  }
+  let prBinding = null;
+  const listPr = prReactions?.list ?? prReactions?.listBindings;
+  if (typeof listPr === 'function') {
+    try { prBinding = listPr.call(prReactions, principal, { environment_id: ws.workspace_id })?.[0] ?? null; }
+    catch (err) { void err; prBinding = null; }
+  }
+
+  return {
+    session_id: sessionId,
+    workspace: {
+      workspace_id: ws.workspace_id,
+      dsh_workspace_id: ws.dsh_workspace_id ?? null,
+      host_id: ws.host_id,
+      name: ws.name,
+      kind: ws.kind,
+      remote_root: ws.remote_root,
+      image: ws.image ?? null,
+      container_id: ws.container_id ?? null,
+      worktree: ws.worktree ?? null,
+    },
+    workspace_id: ws.workspace_id,
+    name: ws.name,
+    kind: ws.kind,
+    remote_root: ws.remote_root,
+    container_id: ws.container_id ?? null,
+    worktree: ws.worktree ?? null,
+    connected,
+    offline: !connected && ws.connection?.code === 'daemon-offline',
+    host_id: host.host_id,
+    host: host.name,
+    host_arch: host.arch ?? null,
+    docker_ready: Boolean(host.docker_ready),
+    profile: profileSummary,
+    needs_model_setup: needsModelSetup,
+    setup_reason: setupReason,
+    active_run: activeRun ?? null,
+    latest_run: latestRun ?? null,
+    diff_summary: latestRun?.diff_summary ?? null,
+    previews: activePreviews,
+    pr_binding: prBinding,
+  };
+}
+
+export async function dispatchStudioUxRpc(method, input, signal, principal, deps) {
+  switch (method) {
+    case 'profile.presets':
+      fields(input, []);
+      return {
+        providers: Object.values(PROVIDER_PRESETS),
+        dev_egress_hosts: [...DEV_ESSENTIAL_EGRESS_HOSTS],
+        harnesses: Object.values(HARNESS_PRESETS),
+      };
+    case 'profile.quick_setup':
+      return handleQuickSetup(principal, input, deps);
+    case 'profile.test_provider':
+      return handleTestProvider(principal, input, signal, deps);
+    case 'session.cockpit.status':
+      return handleSessionCockpitStatus(principal, input, deps);
+    default:
+      throw new StudioError('unknown-method');
+  }
+}

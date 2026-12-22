@@ -12,6 +12,8 @@ const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
 const TABS=[`workspaces`,`hosts`,`profiles`,`runs`,`autopilot`,`notify`];
+const NAV_GROUPS=[[`navGroupConnect`,[`workspaces`,`hosts`]],[`navGroupIntelligence`,[`profiles`,`runs`]],[`navGroupAutomation`,[`autopilot`,`notify`]]];
+const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,profiles:`🔑`,runs:`⚡`,autopilot:`🤖`,notify:`📱`};
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
@@ -26,8 +28,8 @@ const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);if(tabRequestL
 const openRunsPanel=()=>openStudioTab(`runs`);
 const startSuperAgentSession=()=>{if(activePaletteHandlers?.startSuperAgent) void activePaletteHandlers.startSuperAgent();else openStudioTab(`runs`);};
 let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
-const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch { /* ignore */ } }};
-const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch { /* ignore */ } }};
+const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch(err) { console.warn(err); } }};
+const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch(err) { console.warn(err); } }};
 function useGlobalEvents() {
   const [snap,setSnap]=useState(()=>eventStreamSnapshot);
   useEffect(()=>{const listener=next=>setSnap(next);eventStreamListeners.add(listener);setSnap(eventStreamSnapshot);return ()=>{eventStreamListeners.delete(listener);};},[]);
@@ -94,28 +96,17 @@ const SectionHead=({title,count,children})=>h(`div`,{className:`as-section-head`
 let bundlePromise=null;
 function loadModules() {
   if(!bundlePromise) {
-    bundlePromise=Promise.all([
-      import(`/agent-studio-assets/i18n.mjs`),
-      import(`/agent-studio-assets/hosts-tab.mjs`),
-      import(`/agent-studio-assets/workspaces-tab.mjs`),
-      import(`/agent-studio-assets/profiles-tab.mjs`),
-    ]).then(([i18n,hostsMod,workspacesMod,profilesMod])=>{
-      const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
-      return {
-        dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
-        triggerCommandPalette:workspacesMod.triggerCommandPalette,
-        HostsTab:hostsMod.createHostsTab(deps),
-        WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
-        RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),
-        ProfilesTab:profilesMod.createProfilesTab(deps),
-        AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),
-        NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
-      };
-    }).catch(err=>{
-      // #62: Clear cached rejected promise so transient import failures can retry without full reload.
-      bundlePromise=null;
-      throw err;
-    });
+    bundlePromise=Promise.all([`/agent-studio-assets/i18n.mjs`,`/agent-studio-assets/hosts-tab.mjs`,`/agent-studio-assets/workspaces-tab.mjs`,`/agent-studio-assets/profiles-tab.mjs`].map(u=>import(u)))
+      .then(([i18n,hostsMod,workspacesMod,profilesMod])=>{
+        const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
+        return {
+          dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
+          triggerCommandPalette:workspacesMod.triggerCommandPalette,
+          HostsTab:hostsMod.createHostsTab(deps),WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
+          RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),ProfilesTab:profilesMod.createProfilesTab(deps),
+          AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
+        };
+      }).catch(err=>{bundlePromise=null;throw err;});
   }
   return bundlePromise;
 }
@@ -295,16 +286,12 @@ function Panel({useWorkspaces}={}) {
 
   const onTabKeyDown=event=>{
     const idx=TABS.indexOf(tab);
-    let nextIdx=-1;
-    if(event.key===`ArrowRight`) nextIdx=(idx+1)%TABS.length;
-    else if(event.key===`ArrowLeft`) nextIdx=(idx-1+TABS.length)%TABS.length;
-    else if(event.key===`Home`) nextIdx=0;
-    else if(event.key===`End`) nextIdx=TABS.length-1;
+    const nextIdx=(event.key===`ArrowRight`||event.key===`ArrowDown`)?(idx+1)%TABS.length
+      :(event.key===`ArrowLeft`||event.key===`ArrowUp`)?(idx-1+TABS.length)%TABS.length
+      :event.key===`Home`?0:event.key===`End`?TABS.length-1:-1;
     if(nextIdx<0) return;
     event.preventDefault();
-    const next=TABS[nextIdx];
-    go(next);
-    tabRefs.current[next]?.focus?.();
+    const next=TABS[nextIdx]; go(next); tabRefs.current[next]?.focus?.();
   };
 
   if(modError) return h(`div`,{className:`as-page`,'data-testid':`agent-studio-panel`},
@@ -345,20 +332,24 @@ function Panel({useWorkspaces}={}) {
       problem?h(`div`,{className:`as-banner`},
         h(Problem,{t,error:problem,testId:`error`,className:`as-grow`}),
         h(Button,{label:t.dismiss,small:true,variant:`ghost`,onClick:()=>{setError(null);setLoadError(null);},testId:`error-dismiss`})):null,
-      h(`div`,{className:`as-tabs`,role:`tablist`,'aria-label':t.title,onKeyDown:onTabKeyDown},
-        ...TABS.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,id:`${tabId}-tab-${name}`,'aria-controls':`${tabId}-panel-${name}`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
-          t[name],counts[name]===undefined?null:h(`span`,{className:`as-count`},String(counts[name]))))),
-      ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
-        hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
-        tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
-        :tab===`hosts`?h(mods.HostsTab,{...common,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
-        :tab===`runs`?h(mods.RunsTab,{
-          ...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,
-          openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify,
-        })
-        :tab===`autopilot`?h(mods.AutopilotTab,{...common})
-        :tab===`notify`?h(mods.NotifyTab,{...common})
-        :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))));
+      h(`div`,{className:`as-shell-grid`},
+        h(`div`,{className:`as-tabs`,role:`tablist`,'aria-label':t.title,onKeyDown:onTabKeyDown},
+          ...NAV_GROUPS.flatMap(([gKey,items])=>[
+            h(`div`,{key:gKey,className:`as-nav-group-label`,role:`presentation`},t[gKey]??gKey),
+            ...items.map(name=>h(`button`,{key:name,ref:el=>{tabRefs.current[name]=el;},type:`button`,role:`tab`,id:`${tabId}-tab-${name}`,'aria-controls':`${tabId}-panel-${name}`,tabIndex:tab===name?0:-1,className:`as-tab`,'aria-selected':String(tab===name),'data-testid':`tab-${name}`,onClick:()=>go(name)},
+              h(`span`,{className:`as-tab-glyph`,'aria-hidden':true},TAB_GLYPH[name]),
+              h(`span`,{className:`as-tab-label`},t[name]),
+              counts[name]===undefined?null:h(`span`,{className:`as-count`},String(counts[name])))),
+          ])),
+        h(`div`,{className:`as-shell-main`},
+          ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
+            hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
+            tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
+            :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+            :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
+            :tab===`autopilot`?h(mods.AutopilotTab,{...common})
+            :tab===`notify`?h(mods.NotifyTab,{...common})
+            :h(mods.ProfilesTab,{...common,hostName,profileDrafts,setProfileDrafts})))))));
 }
 
 function PanelIcon({size}) {
@@ -389,6 +380,7 @@ function apply(ctx) {
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,paletteHandlers,
+            getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
       }).catch(error=>console.warn(`agent-studio: could not initialize global widgets`,error));

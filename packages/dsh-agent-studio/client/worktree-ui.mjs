@@ -98,7 +98,7 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }, 'data-testid': 'worktree-settle-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-title as-grow' }, t.worktreeSettleTitle ?? `Worktree · ${wt.branch ?? ''}`),
+        h('strong', { className: 'as-title as-grow' }, typeof t.worktreeSettleTitle === 'function' ? t.worktreeSettleTitle(wt.branch ?? '') : (t.worktreeSettleTitle ?? `Worktree · ${wt.branch ?? ''}`)),
         wt.mode ? h('span', { className: 'as-chip as-mono', 'data-testid': 'worktree-mode' }, wt.mode) : null,
         status?.execution_location ? h('span', { className: 'as-chip as-mono', 'data-testid': 'worktree-exec-loc' }, status.execution_location) : null,
         h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading || Boolean(busyAction), onClick: loadStatus, testId: 'worktree-refresh' }),
@@ -141,22 +141,22 @@ export function createWorktreeSettleDrawer({ React, call, Button, Problem }) {
         })),
       h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'pr-reactions-section' },
         h('div', { className: 'as-head' },
-          h('strong', { className: 'as-title as-grow' }, prBinding ? `PR #${prBinding.pr_number} · ${prBinding.state}` : (t.prReactionsTitle ?? 'PR Reactions (M4)')),
-          prBinding ? h('span', { className: 'as-chip as-mono', 'data-testid': 'pr-budget-chip' }, `${prBinding.auto_rounds_used}/${prBinding.max_auto_rounds} rounds`) : null,
+          h('strong', { className: 'as-title as-grow' }, prBinding ? `PR #${prBinding.pr_number} · ${prBinding.state}` : (t.prReactionsTitle ?? 'PR Auto-Reactions')),
+          prBinding ? h('span', { className: 'as-chip as-mono', 'data-testid': 'pr-budget-chip' }, `${prBinding.auto_rounds_used}/${prBinding.max_auto_rounds}`) : null,
           prBinding ? h('span', { className: 'as-chip', 'data-tone': prBinding.ci_state === 'passing' ? 'ok' : prBinding.ci_state === 'failing' ? 'bad' : undefined, 'data-testid': 'pr-ci-chip' }, `CI: ${prBinding.ci_state}`) : null),
         prBinding?.error_code ? h('div', { className: 'as-muted', 'data-testid': 'pr-error-code' }, t.errors?.[prBinding.error_code] ?? prBinding.error_code) : null,
         prBinding ? h('div', { className: 'as-actions' },
-          h(Button, { label: 'Sync', small: true, disabled: Boolean(busyAction), testId: 'pr-sync-now', onClick: () => runPrAction('pr-sync', 'pr.sync_now', { binding_id: prBinding.binding_id }) }),
-          prBinding.state === 'awaiting_human' ? h(Button, { label: 'Trigger fix', small: true, variant: 'primary', disabled: Boolean(busyAction), testId: 'pr-trigger-fix', onClick: () => runPrAction('pr-fix', 'pr.trigger_fix', { binding_id: prBinding.binding_id }) }) : null,
-          prBinding.auto_rounds_used >= prBinding.max_auto_rounds ? h(Button, { label: 'Reset budget', small: true, disabled: Boolean(busyAction), testId: 'pr-reset-budget', onClick: () => runPrAction('pr-reset', 'pr.reset_budget', { binding_id: prBinding.binding_id }) }) : null,
+          h(Button, { label: t.prSyncBtn ?? 'Sync', small: true, disabled: Boolean(busyAction), testId: 'pr-sync-now', onClick: () => runPrAction('pr-sync', 'pr.sync_now', { binding_id: prBinding.binding_id }) }),
+          prBinding.state === 'awaiting_human' ? h(Button, { label: t.prTriggerFixBtn ?? 'Trigger fix', small: true, variant: 'primary', disabled: Boolean(busyAction), testId: 'pr-trigger-fix', onClick: () => runPrAction('pr-fix', 'pr.trigger_fix', { binding_id: prBinding.binding_id }) }) : null,
+          prBinding.auto_rounds_used >= prBinding.max_auto_rounds ? h(Button, { label: t.prResetBudgetBtn ?? 'Reset budget', small: true, disabled: Boolean(busyAction), testId: 'pr-reset-budget', onClick: () => runPrAction('pr-reset', 'pr.reset_budget', { binding_id: prBinding.binding_id }) }) : null,
           prBinding.state === 'paused'
-            ? h(Button, { label: 'Resume', small: true, disabled: Boolean(busyAction), testId: 'pr-resume', onClick: () => runPrAction('pr-resume', 'pr.resume', { binding_id: prBinding.binding_id }) })
-            : h(Button, { label: 'Pause', small: true, disabled: Boolean(busyAction), testId: 'pr-pause', onClick: () => runPrAction('pr-pause', 'pr.pause', { binding_id: prBinding.binding_id }) }),
-          h(Button, { label: 'Unbind', small: true, variant: 'ghost', disabled: Boolean(busyAction), testId: 'pr-unbind', onClick: () => runPrAction('pr-unbind', 'pr.unbind', { binding_id: prBinding.binding_id }) }))
+            ? h(Button, { label: t.prResumeBtn ?? 'Resume', small: true, disabled: Boolean(busyAction), testId: 'pr-resume', onClick: () => runPrAction('pr-resume', 'pr.resume', { binding_id: prBinding.binding_id }) })
+            : h(Button, { label: t.prPauseBtn ?? 'Pause', small: true, disabled: Boolean(busyAction), testId: 'pr-pause', onClick: () => runPrAction('pr-pause', 'pr.pause', { binding_id: prBinding.binding_id }) }),
+          h(Button, { label: t.prUnbindBtn ?? 'Unbind', small: true, variant: 'ghost', disabled: Boolean(busyAction), testId: 'pr-unbind', onClick: () => runPrAction('pr-unbind', 'pr.unbind', { binding_id: prBinding.binding_id }) }))
           : h('div', { className: 'as-actions' },
-            h('input', { className: 'as-input', value: prInput, placeholder: 'PR URL or #number (blank = auto-detect)', onChange: e => setPrInput(e.target.value), 'data-testid': 'pr-bind-input' }),
+            h('input', { className: 'as-input as-grow', value: prInput, placeholder: t.prInputPlaceholder ?? 'PR URL or #number', onChange: e => setPrInput(e.target.value), 'data-testid': 'pr-bind-input' }),
             h(Button, {
-              label: busyAction === 'pr-bind' ? (t.loading ?? 'Binding…') : 'Track PR', small: true,
+              label: busyAction === 'pr-bind' ? (t.loading ?? 'Binding…') : (t.prTrackBtn ?? 'Track PR'), small: true,
               disabled: Boolean(busyAction) || (!hasUpstream && !/^https:\/\//i.test(prInput.trim())), testId: 'pr-bind-submit',
               onClick: async () => {
                 const trimmed = prInput.trim();
@@ -236,5 +236,83 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
             label: t.worktreePruneConfirm ? t.worktreePruneConfirm(eligible.length) : `Remove ${eligible.length} clean worktree(s)`,
             small: true, danger: true, disabled: busy, onClick: runConfirm, testId: 'worktree-prune-confirm',
           })) : null) : null);
+  };
+}
+
+/** 1-click parallel Git Worktree / Sandbox Clone spawner from any connected workspace card (v1.0). */
+export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function WorktreeSpawnDrawer({ t, workspace, onDone, onClose, openSession }) {
+    const [branch, setBranch] = useState('');
+    const [baseRef, setBaseRef] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [created, setCreated] = useState(null);
+    const [error, setError] = useState(null);
+
+    const submit = async ev => {
+      ev?.preventDefault?.();
+      if (busy) return;
+      setBusy(true); setError(null);
+      try {
+        const parentRoot = workspace.worktree?.parent_repo_root || workspace.remote_root;
+        const cleanBranch = branch.trim();
+        const cleanBase = baseRef.trim();
+        const stem = workspace.name.replace(/-wt-[a-z0-9._-]+$/i, '');
+        const slug = cleanBranch
+          ? cleanBranch.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(-28)
+          : `wt-${Math.random().toString(36).slice(2, 6)}`;
+        const ws = await call('workspace.create', {
+          host_id: workspace.host_id,
+          root: parentRoot,
+          name: `${stem}-${slug}`.slice(0, 96),
+          kind: workspace.kind ?? 'host',
+          ...(workspace.kind === 'sandbox' && workspace.image ? { image: workspace.image } : {}),
+          worktree: {
+            ...(cleanBranch ? { branch: cleanBranch } : {}),
+            ...(cleanBase ? { base_ref: cleanBase } : {}),
+          },
+        });
+        setCreated(ws);
+        await onDone?.();
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return h('form', {
+      className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' },
+      'data-testid': 'worktree-spawn-drawer', onSubmit: submit,
+    },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-title as-grow' }, `🌿 ${t.worktreeSpawnTitle ?? 'Spawn isolated Git worktree / sandbox clone'}`),
+        h('span', { className: 'as-chip as-mono' }, workspace.kind === 'sandbox' ? 'sandbox-clone (--network none)' : 'git-worktree'),
+        h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'worktree-spawn-close' })),
+      h('div', { className: 'as-grid-2' },
+        h('input', {
+          className: 'as-input as-mono', value: branch,
+          placeholder: t.worktreeSpawnBranch ?? 'Task branch (e.g. feat/refactor, blank = auto)',
+          onChange: e => setBranch(e.target.value), 'data-testid': 'worktree-spawn-branch',
+        }),
+        h('input', {
+          className: 'as-input as-mono', value: baseRef,
+          placeholder: t.worktreeSpawnBase ?? 'Base ref (optional, e.g. main)',
+          onChange: e => setBaseRef(e.target.value), 'data-testid': 'worktree-spawn-base',
+        })),
+      error ? h(Problem, { t, error, testId: 'worktree-spawn-error' }) : null,
+      created ? h('div', { className: 'as-head', 'data-testid': 'worktree-spawn-created' },
+        h('span', { className: 'as-chip', 'data-tone': 'ok' }, `✓ ${created.name}${created.worktree?.branch ? ` (⎇ ${created.worktree.branch})` : ''}`),
+        openSession && created.dsh_workspace_id ? h(Button, {
+          label: t.openSession, small: true, variant: 'primary',
+          onClick: () => { onClose?.(); openSession(created); }, testId: 'worktree-spawn-open-session',
+        }) : null) : null,
+      h('div', { className: 'as-actions' },
+        h(Button, {
+          label: busy ? (t.opening ?? 'Creating…') : `🌿 ${t.worktreeSpawnCreate ?? 'Create worktree'}`,
+          small: true, variant: 'primary', submit: true, disabled: busy, testId: 'worktree-spawn-submit',
+        })));
   };
 }
