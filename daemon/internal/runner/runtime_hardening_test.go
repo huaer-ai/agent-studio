@@ -21,7 +21,11 @@ func TestDashPromptUsesSeparatorAndLargePromptUsesStdin_39(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: resolveArgvForManaged error: %v", b, err)
 		}
-		if len(argv) < 2 || argv[len(argv)-2] != "--" || argv[len(argv)-1] != dashPrompt {
+		if b == proto.BackendAgy {
+			if len(argv) < 1 || argv[len(argv)-1] != "--print="+dashPrompt {
+				t.Fatalf("agy: expected trailing --print=<dashPrompt>, got %v", argv)
+			}
+		} else if len(argv) < 2 || argv[len(argv)-2] != "--" || argv[len(argv)-1] != dashPrompt {
 			t.Fatalf("%s: expected trailing [--, prompt], got %v", b, argv)
 		}
 	}
@@ -40,6 +44,9 @@ func TestDashPromptUsesSeparatorAndLargePromptUsesStdin_39(t *testing.T) {
 		}
 		if b == proto.BackendCodex && argv[len(argv)-1] != "-" {
 			t.Fatalf("codex huge prompt should pass '-' stdin marker, got %v", argv)
+		}
+		if b == proto.BackendAgy && argv[len(argv)-1] != "--print=-" {
+			t.Fatalf("agy huge prompt should pass '--print=-' stdin marker, got %v", argv)
 		}
 	}
 }

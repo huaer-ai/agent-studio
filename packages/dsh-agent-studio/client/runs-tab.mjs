@@ -209,8 +209,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           logState === null ? h(Button, { label: t.runAttach, small: true, onClick: toggleLogs, testId: 'run-input-logs' }) : null,
           h(Button, { label: t.dismiss ?? 'Dismiss', small: true, variant: 'ghost', onClick: () => dismissUnconfirmed(item.op_id), testId: 'run-input-dismiss' })))) : null,
       isSessionTarget ? h('div', { className: 'as-actions' },
-        h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, ariaLabel: t.switchModel, testId: 'run-model-input' })),
-        h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, ariaLabel: t.effortPlaceholder, testId: 'run-effort-input' })),
+        h('div', { style: { flex: '1 1 180px' } }, h(TextInput, { value: model, onChange: setModel, placeholder: t.modelPlaceholder, ariaLabel: t.switchModel, list: 'as-profile-models', testId: 'run-model-input' })),
+        h('div', { style: { flex: '0 1 140px' } }, h(TextInput, { value: effort, onChange: setEffort, placeholder: t.effortPlaceholder, ariaLabel: t.effortPlaceholder, list: 'as-effort-levels', testId: 'run-effort-input' })),
         h(Button, { label: t.switchModel, small: true, disabled: !model.trim() || busy === `switch:${entry.run_id}`, onClick: doSwitch, testId: 'run-switch-model' }))
         : active && sessionTargetId ? h('div', { className: 'as-muted', 'data-testid': 'run-switch-superseded' }, t.runOlderInSession(sessionTargetId)) : null,
       switchResult ? h('div', { className: 'as-note', 'data-tone': switchTone, 'data-testid': 'run-switch-result', 'data-mode': switchResult.mode ?? '' },
@@ -347,7 +347,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
       h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }));
 
+    const profileModels = [...new Set((data.profiles ?? []).flatMap(p =>
+      Object.values(p?.content?.model_config?.providers ?? {}).flatMap(s =>
+        (s?.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).filter(Boolean))))];
+
     return h('div', { className: 'as-section' },
+      h('datalist', { id: 'as-profile-models' }, ...profileModels.map(m => h('option', { key: m, value: m }))),
+      h('datalist', { id: 'as-effort-levels' }, h('option', { value: 'low' }), h('option', { value: 'medium' }), h('option', { value: 'high' })),
       h(SectionHead, { title: t.runs, count: runs.length }, viewToggle, eventsChip, notifyBtn),
       eventsMode === 'degraded' ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'events-degraded' }, t.eventsDegraded ?? 'Live stream disconnected; polling every 3s.') : null,
       eventsMode === 'unauthorized' ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'events-unauthorized' }, t.eventsUnauthorized ?? 'Session expired; live updates stopped.') : null,

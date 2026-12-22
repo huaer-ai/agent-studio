@@ -135,6 +135,14 @@
           "harness_support": {
             "type": "boolean",
             "description": "Supports declarative M8 ACP/NDJSON/text CLI harnesses (backend='harness:<id>')."
+          },
+          "subscription_proxy_support": {
+            "type": "boolean",
+            "description": "Supports container-external OAuth subscription proxy routes (/_llm/__sub_claude-code, /_llm/__sub_codex) without exposing OAuth tokens inside --network none sandboxes."
+          },
+          "permission_mode_support": {
+            "type": "boolean",
+            "description": "Supports native CLI permission_mode flags (read_only, auto_edit, full_access) in agent.start."
           }
         }
       }
@@ -622,6 +630,15 @@
           "harness": {
             "type": "object",
             "description": "Optional M8 declarative harness descriptor required when backend matches harness:<id>."
+          },
+          "permission_mode": {
+            "type": "string",
+            "enum": [
+              "read_only",
+              "auto_edit",
+              "full_access"
+            ],
+            "description": "Optional interactive permission mode mapped to backend-native CLI flags or OPENCODE_PERMISSION."
           }
         }
       },

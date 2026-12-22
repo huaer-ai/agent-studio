@@ -132,6 +132,9 @@ func resolveHarnessArgv(p proto.AgentStartParams, backend proto.BackendName) ([]
 	if err := ValidateHarnessSpec(p.Harness, backend); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(p.PermissionMode) == PermissionReadOnly {
+		return nil, fmt.Errorf("permission-mode-unsupported: read_only cannot be mechanically enforced for %s", backend)
+	}
 	spec := p.Harness
 	base := spec.Args
 	if p.Prompt != "" && spec.Protocol != proto.HarnessProtocolACP && len(spec.PrintArgs) > 0 {

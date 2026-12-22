@@ -1,5 +1,6 @@
-// Mobile Approval PWA, WebPush Device Subscriptions & IM Channel settings tab (Phase C · M7).
+// Mobile Approval PWA, WebPush Device Subscriptions & IM Channel settings tab (Phase C · M7 + v1.1 inline secrets).
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `nt`.
+import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 
 const NT_KINDS = [
   ['feishu', 'Feishu / Lark'],
@@ -88,18 +89,49 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
 
+  const SecretRefInput = createSecretRefInput({ React, call, Button });
+
   function ChannelForm({ t, initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? ntFormFromChannel(initial) : ntEmptyChannel());
+    const [secretVal, setSecretVal] = useState('');
+    const [signingVal, setSigningVal] = useState('');
+    const [credMap, setCredMap] = useState({});
     const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
     const is7B = form.callback_mode === 'interactive_callback';
+    const defaultTokenRef = `AGENT_STUDIO_${String(form.kind || 'IM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_TOKEN`;
+    const defaultSignRef = `AGENT_STUDIO_${String(form.kind || 'IM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_SIGN_KEY`;
+    const effSecretRef = form.secret_ref.trim() || (secretVal.trim() ? defaultTokenRef : '');
+    const effSigningRef = form.signing_secret_ref.trim() || (signingVal.trim() ? defaultSignRef : '');
     const allowedCount = form.allowed_user_ids.split(',').map(s => s.trim()).filter(Boolean).length;
     const canSave = Boolean(form.name.trim())
-      && (!is7B || (Boolean(form.signing_secret_ref.trim()) && allowedCount > 0));
+      && (!is7B || (Boolean(effSigningRef) && allowedCount > 0));
+
+    useEffect(() => {
+      const refs = [form.secret_ref.trim() || defaultTokenRef, is7B ? (form.signing_secret_ref.trim() || defaultSignRef) : ''].filter(r => SI_REF_RE.test(r));
+      if (!refs.length) return undefined;
+      let alive = true;
+      void siFetchCredentialStatus(call, refs).then(m => { if (alive) setCredMap(prev => ({ ...prev, ...m })); });
+      return () => { alive = false; };
+    }, [form.kind, form.secret_ref, form.signing_secret_ref, is7B]);
+
+    const handleFormSubmit = event => {
+      event.preventDefault();
+      if (!canSave) return;
+      const nextForm = {
+        ...form,
+        ...(secretVal.trim() && !form.secret_ref.trim() ? { secret_ref: defaultTokenRef } : {}),
+        ...(is7B && signingVal.trim() && !form.signing_secret_ref.trim() ? { signing_secret_ref: defaultSignRef } : {}),
+      };
+      const secrets = [];
+      if (secretVal.trim() && nextForm.secret_ref.trim()) secrets.push({ ref: nextForm.secret_ref.trim(), value: secretVal.trim() });
+      if (is7B && signingVal.trim() && nextForm.signing_secret_ref.trim()) secrets.push({ ref: nextForm.signing_secret_ref.trim(), value: signingVal.trim() });
+      return onSubmit(ntBuildChannelPayload(nextForm), secrets);
+    };
 
     return h('form', {
       className: 'as-card',
       'data-testid': 'notify-channel-form',
-      onSubmit: event => { event.preventDefault(); if (canSave) onSubmit(ntBuildChannelPayload(form)); },
+      onSubmit: handleFormSubmit,
     },
       h('div', { className: 'as-section-head' },
         h('h3', null, form.channel_id ? t.notifyEditChannel : t.notifyNewChannel),
@@ -119,18 +151,38 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             h(TextInput, { value: form.webhook_url, onChange: v => set('webhook_url', v), placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', mono: true, testId: 'notify-webhook-url' })),
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.notifySecretRef },
-            h(TextInput, { value: form.secret_ref, onChange: v => set('secret_ref', v), placeholder: 'AGENT_STUDIO_IM_TOKEN', mono: true, testId: 'notify-secret-ref' })),
+            h(TextInput, { value: form.secret_ref, onChange: v => set('secret_ref', v.toUpperCase()), placeholder: defaultTokenRef, mono: true, testId: 'notify-secret-ref' })),
           h(Field, { label: t.notifyPushDelay },
-            h(TextInput, { value: form.push_delay_sec, onChange: v => set('push_delay_sec', v), testId: 'notify-push-delay' }))),
+            h(TextInput, { value: form.push_delay_sec, onChange: v => set('push_delay_sec', v), testId: 'notify-push-delay' })),
+          h('div', { className: 'as-wide' }, h(SecretRefInput, {
+            t, compact: true, disabled: busy !== null,
+            label: t.ntSecretValue ?? 'Bot token / webhook secret value',
+            refName: form.secret_ref, defaultRef: defaultTokenRef,
+            onChangeRef: r => set('secret_ref', r),
+            value: secretVal, onChangeValue: setSecretVal,
+            configured: credMap[form.secret_ref.trim() || defaultTokenRef]?.configured === true,
+            onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
+            testIdPrefix: 'notify-inline-secret',
+          }))),
         h(Field, { label: t.notifyCallbackMode },
           h('select', { className: 'as-input', value: form.callback_mode, 'data-testid': 'notify-callback-mode', onChange: e => set('callback_mode', e.target.value) },
             h('option', { value: 'pwa_link_only' }, t.notifyMode7A),
             h('option', { value: 'interactive_callback' }, t.notifyMode7B))),
         is7B ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.notifySigningRef },
-            h(TextInput, { value: form.signing_secret_ref, onChange: v => set('signing_secret_ref', v), placeholder: 'AGENT_STUDIO_IM_SIGN_KEY', mono: true, testId: 'notify-signing-ref' })),
+            h(TextInput, { value: form.signing_secret_ref, onChange: v => set('signing_secret_ref', v.toUpperCase()), placeholder: defaultSignRef, mono: true, testId: 'notify-signing-ref' })),
           h(Field, { label: t.notifyAllowedUsers },
-            h(TextInput, { value: form.allowed_user_ids, onChange: v => set('allowed_user_ids', v), placeholder: 'ou_owner', mono: true, testId: 'notify-allowed-users' }))) : null,
+            h(TextInput, { value: form.allowed_user_ids, onChange: v => set('allowed_user_ids', v), placeholder: 'ou_owner', mono: true, testId: 'notify-allowed-users' })),
+          h('div', { className: 'as-wide' }, h(SecretRefInput, {
+            t, compact: true, disabled: busy !== null,
+            label: t.ntSigningSecretValue ?? 'Callback signing key value',
+            refName: form.signing_secret_ref, defaultRef: defaultSignRef,
+            onChangeRef: r => set('signing_secret_ref', r),
+            value: signingVal, onChangeValue: setSigningVal,
+            configured: credMap[form.signing_secret_ref.trim() || defaultSignRef]?.configured === true,
+            onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
+            testIdPrefix: 'notify-inline-signing',
+          }))) : null,
         is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
           h('input', { type: 'checkbox', checked: form.high_risk_require_pwa, 'data-testid': 'notify-high-risk-pwa', onChange: e => set('high_risk_require_pwa', e.target.checked) }),
           h('span', null, t.notifyHighRiskPwa)) : null,
@@ -273,7 +325,8 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
       editing ? h(ChannelForm, {
         t, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
-        onSubmit: payload => run('notify-channel-save', async () => {
+        onSubmit: (payload, secrets = []) => run('notify-channel-save', async () => {
+          for (const s of secrets) if (s.ref && s.value) await call('credential.set', { ref: s.ref, value: s.value });
           const method = payload.channel_id ? 'notify.channel.update' : 'notify.channel.create';
           await call(method, payload);
           setEditing(null);

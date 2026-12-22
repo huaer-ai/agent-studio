@@ -1,6 +1,7 @@
 // Hosts tab components: host registration form (#28, #33, #38, #62), host inventory cards (#60, #63), tags, and profile binding.
 import { createHostSyncFeedback } from './host-sync-feedback.mjs';
 import { createTopologySection, tmLoadPlacementPrefs, tmSavePlacementPrefs } from './topology-map.mjs';
+import { createHostDiagnoseDrawer } from './host-diagnose.mjs';
 export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs };
 export { createFormControls } from './form-controls.mjs';
 
@@ -232,9 +233,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
 
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
   const TopologySection = createTopologySection({ React, call, Button, hostAvailability });
+  const HostDiagnoseDrawer = createHostDiagnoseDrawer({ React, call, Button });
 
-  function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere }) {
+  function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere, onQuickSetup }) {
     const [editing, setEditing] = useState(false);
+    const [diagOpen, setDiagOpen] = useState(false);
     const [tags, setTags] = useState(host.tags.join(', '));
     const { callWithFeedback, feedback } = useHostSyncFeedback({ t, run, busy, onDone, hostName: id => id === host.host_id ? host.name : id });
     const mine = workspaces.filter(workspace => workspace.host_id === host.host_id).length;
@@ -271,6 +274,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
         persistenceLabel ? h('span', { className: 'as-chip as-persistence', title: host.persistence_mode, 'data-testid': 'host-persistence-label' }, persistenceLabel) : null,
         h('span', { className: 'as-sub as-grow', title: facts }, facts),
         h('div', { className: 'as-actions' },
+          h(Button, { label: `🩺 ${t.hostDiagnoseBtn ?? 'Diagnose'}`, small: true, variant: 'ghost', pressed: diagOpen, disabled: host.state === 'registering', onClick: () => setDiagOpen(v => !v), testId: 'host-diagnose' }),
           h(Button, { label: t.refresh, small: true, disabled: busy !== null || host.state === 'registering', onClick: () => run(key('refresh'), async () => { await callWithFeedback('host.refresh', { host_id: host.host_id }); await onDone(); }), testId: 'host-refresh' }),
           h(Menu, { label: t.moreActions, testId: 'host-menu', items: menuItems }))),
       host.generation || host.persistence_mode ? h('details', { className: 'as-muted' }, h('summary', null, t.details),
@@ -308,11 +312,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             host.transport === 'daemon' ? h('span', { className: 'as-chip', 'data-tone': host.daemon_online ? 'ok' : 'warn', 'data-testid': 'host-ws' }, host.daemon_online ? t.daemonOnline : t.daemonOffline) : null,
             host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn', 'data-testid': 'host-docker' }, host.docker_rootless ? t.dockerRootless : t.dockerRootful) : null,
             host.state === 'ready' ? h(Button, { label: t.openHere, disabled: availability !== 'ready', small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
+            !host.profile_id && onQuickSetup ? h(Button, { label: `⚡ ${t.hostQuickSetupBtn ?? 'Quick setup models'}`, small: true, variant: 'primary', onClick: () => onQuickSetup({ hostId: host.host_id }), testId: 'host-quick-setup' }) : null,
             h('span', { className: 'as-grow' }),
-            profileControl)));
+            profileControl)),
+      diagOpen ? h(HostDiagnoseDrawer, { t, host, onClose: () => setDiagOpen(false), onQuickSetup, go }) : null);
   }
 
-  return function HostsTab({ t, data, run, busy, load, go, intent, consumeIntent, openHere, openSession, hostDraft, setHostDraft }) {
+  return function HostsTab({ t, data, run, busy, load, go, intent, consumeIntent, openHere, openSession, onQuickSetup, hostDraft, setHostDraft }) {
     const hasActiveDraft = Boolean(hostDraft?.boot || hostDraft?.adding);
     const [addingLocal, setAddingLocal] = useState(Boolean(intent?.register) || hasActiveDraft);
     const [viewMode, setViewMode] = useState('split');
@@ -340,6 +346,6 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
         : h(React.Fragment, null,
           h(TopologySection, { t, data, viewMode, setViewMode, go, openHere, openSession }),
-          ...(viewMode === 'map' ? [] : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere })))));
+          ...(viewMode === 'map' ? [] : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere, onQuickSetup })))));
   };
 }

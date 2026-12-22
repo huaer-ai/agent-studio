@@ -3,6 +3,7 @@
 import { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 import { createCommandPalette } from './command-palette.mjs';
 import { createQuickModelSetupModal, createSessionCockpit, createSidebarSessionBadge, openQuickModelSetup } from './session-cockpit.mjs';
+import { installDshNativeSlots } from './dsh-slots.mjs';
 export { openQuickModelSetup };
 
 const EW_NOTIFY_STORAGE_KEY = 'agent-studio-desktop-alerts';
@@ -139,10 +140,13 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
 }
 
 /** Register M1/v1.0 global sidebar badges, conversation cockpit dock, quick model modal, and Cmd+K palette. */
-export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
+export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, openStudioTab, selectDshModel, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
   const h = React.createElement;
   const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
-  const SessionEnvironment = createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace });
+  const SessionEnvironment = createSessionCockpit({
+    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel,
+    openAgentsTab: () => openStudioTab?.('agents'),
+  });
   const SidebarSessionBadge = createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces });
   const QuickSetupModal = createQuickModelSetupModal({
     React, call, isZh, readTimeoutMs,
@@ -201,13 +205,23 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
       }, tr('查看审批', 'Review approvals')));
   }
 
+  let headCssLink = null;
+  if (typeof document !== 'undefined' && document.head && !document.head.querySelector('link[data-agent-studio-css]')) {
+    headCssLink = document.createElement('link');
+    headCssLink.rel = 'stylesheet';
+    headCssLink.href = '/agent-studio-assets/styles.css';
+    headCssLink.setAttribute('data-agent-studio-css', '1');
+    document.head.appendChild(headCssLink);
+  }
   const disposers = [
+    () => { if (headCssLink?.parentNode) headCssLink.parentNode.removeChild(headCssLink); },
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-approvals', order: 49 }, GlobalApprovalsBar)),
     slots.inject('conversation.input.dock', () => slots.register({ name: 'conversation.input.dock', id: 'agent-studio-environment', order: 50 }, SessionEnvironment)),
     slots.inject('sidebar.panellist.trailing', () => slots.register({ name: 'sidebar.panellist.trailing', id: panelId }, SidebarApprovalBadge)),
     slots.inject('sidebar.session.row.trailing', () => slots.register({ name: 'sidebar.session.row.trailing', id: 'agent-studio-session-badge', order: 5 }, SidebarSessionBadge)),
     slots.inject('shell.overlay', () => slots.register({ name: 'shell.overlay', id: 'agent-studio-command-palette' }, GlobalPalette)),
     slots.inject('shell.overlay', () => slots.register({ name: 'shell.overlay', id: 'agent-studio-quick-setup' }, QuickSetupModal)),
+    installDshNativeSlots(slots, { React, call, isZh, openStudioTab }),
   ];
   return () => { for (const d of disposers) if (typeof d === 'function') d(); };
 }

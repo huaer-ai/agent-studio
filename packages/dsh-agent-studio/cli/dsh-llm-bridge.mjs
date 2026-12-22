@@ -12,19 +12,20 @@ import {
   isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
   normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
-import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq } from './dsh-llm-bridge-state.mjs';
+import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
 /** Full @deepseek-ai/dsh-llm LlmAdapter bridging Go Host Daemon's 4 external Code Agent backends. */
 export class DshLlmBridgeAdapter {
   constructor({ coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults = new Map(),
-    maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
+    withDispatchMeta, maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
     this.coordinator = coordinator;
     this.principal = principal;
     this.modelsForBackend = modelsForBackend;
     this.resolveSessionEnv = resolveSessionEnv;
     this.sessionDefaults = sessionDefaults;
+    this.withDispatchMeta = typeof withDispatchMeta === 'function' ? withDispatchMeta : null;
     this.gapPolicy = resolveGapReplayPolicy({ maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs });
     this.nativeSessions = new Map();
     this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
@@ -93,7 +94,7 @@ export class DshLlmBridgeAdapter {
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
     const rawModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
-    const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+    const { effectiveModel, dispatchEnv } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
     const rawEffort = (defaults?.backend === backend && (Boolean(defaults.model) || defaults.reasoning_effort !== undefined)) ? (defaults.reasoning_effort ?? '') : (options.reasoningEffort ?? '');
     const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
 
@@ -113,6 +114,7 @@ export class DshLlmBridgeAdapter {
       model: effectiveModel, reasoning_effort: effectiveEffort, prompt,
       ...(effectiveNativeId ? { native_session_id: effectiveNativeId } : {}),
       ...(envTarget.argv ? { argv: envTarget.argv } : {}),
+      ...(dispatchEnv ? { env: dispatchEnv } : {}),
     };
     if (prevPending) {
       requireThat(
@@ -143,10 +145,13 @@ export class DshLlmBridgeAdapter {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
       try {
-        run = await this.coordinator.dispatchAgentRun(this.principal, {
+        const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
           onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
+        run = envTarget.permission_mode && this.withDispatchMeta
+          ? await this.withDispatchMeta({ permission_mode: envTarget.permission_mode }, dispatchRun)
+          : await dispatchRun();
       } catch (err) {
         if (options.signal?.aborted && (err?.code === 'run-canceled-during-startup' || String(err?.message ?? '').includes('run-canceled-during-startup'))) {
           interrupt.state.confirmed = true;

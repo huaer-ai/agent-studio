@@ -40,6 +40,7 @@ describe('v1.0 Studio UX RPCs (profile.presets, profile.quick_setup, profile.tes
     const saExec = { agent: { agentPreset: 'super-agent' } };
     assert.throws(() => guard(saExec, { method: 'profile.quick_setup' }), err => err.code === 'super-agent-governance-forbidden');
     assert.throws(() => guard(saExec, { method: 'profile.test_provider' }), err => err.code === 'super-agent-governance-forbidden');
+    assert.throws(() => guard(saExec, { method: 'session.policy.set' }), err => err.code === 'super-agent-governance-forbidden');
   });
 
   it('profile.quick_setup stores secrets ONLY in CredentialStore, merges egress rules, binds hosts, and syncs', async () => {
@@ -198,5 +199,129 @@ describe('v1.0 Studio UX RPCs (profile.presets, profile.quick_setup, profile.tes
     assert.equal(seenReq.url, 'https://api.anthropic.com/v1/models');
     assert.equal(seenReq.init.redirect, 'error');
     assert.equal(seenReq.init.headers['x-api-key'], 'sk-ant-probe-key');
+  });
+
+  it('v1.1 supports local-lan keyless gateway (allow_private_gateway), live workspace diff fallback, session.policy.set & host.diagnose', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'as-ux-v11-'));
+    const store = new Store(join(dir, 'studio.db'));
+    try {
+      const creds = makeCredentialStore();
+      const now = new Date().toISOString();
+      store.db.prepare(
+        `INSERT INTO hosts (host_id,principal_id,name,transport,alias,state,tags_json,created_at,updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+      ).run('h-lan', 'local-owner', 'rb-arm64', 'ssh', 'rb-arm64', HostState.ready, '[]', now, now);
+
+      const profiles = new ProfileService({
+        store, credentials: () => creds,
+        hostExists: (p, hid) => hid === 'h-lan' && p === 'local-owner',
+      });
+      const hostObj = {
+        host_id: 'h-lan', name: 'rb-arm64', state: HostState.ready, arch: 'arm64',
+        transport: 'daemon', daemon_online: true, docker_ready: true, docker_rootless: false,
+        tools: { opencode: '/usr/bin/opencode', git: '/usr/bin/git' },
+      };
+      const hosts = { list: () => [hostObj], get: () => hostObj };
+
+      // 1) host.diagnose before profile setup surfaces actionable no_profile finding
+      const diagBefore = await dispatchStudioUxRpc('host.diagnose', { host_id: 'h-lan' }, null, 'local-owner', {
+        hosts, profiles, workspaces: { list: () => [] },
+        daemons: { getClient: () => ({ closed: false, info: async () => ({ harness_support: true, docker_ready: true, docker_rootless: false }) }) },
+      });
+      assert.equal(diagBefore.harness_support, true);
+      assert.ok(diagBefore.findings.some(f => f.code === 'no_profile' && f.action === 'quick_setup'));
+
+      // 2) allow_private_gateway permits LAN IP http://10.147.18.30:3091/v1 while STILL blocking 127.0.0.1 & cloud metadata
+      for (const stillBlocked of ['http://127.0.0.1:11434/v1', 'http://169.254.169.254/latest/meta-data']) {
+        await assert.rejects(
+          () => dispatchStudioUxRpc('profile.test_provider', {
+            api: 'openai-completions', baseURL: stillBlocked, allow_private_gateway: true,
+          }, null, 'local-owner', { getCredentialProvider: () => creds }),
+          err => err.code === 'egress-ssrf-blocked',
+        );
+      }
+      const lanProbe = await dispatchStudioUxRpc('profile.test_provider', {
+        api: 'openai-completions', baseURL: 'http://10.147.18.30:3091/v1', allow_private_gateway: true,
+      }, null, 'local-owner', {
+        getCredentialProvider: () => creds,
+        fetchImpl: async url => {
+          assert.equal(url, 'http://10.147.18.30:3091/v1/models');
+          return { ok: true, status: 200, async text() { return JSON.stringify({ data: [{ id: 'qwen-local-3091' }] }); } };
+        },
+      });
+      assert.equal(lanProbe.ok, true);
+      assert.deepEqual(lanProbe.discovered_models, ['qwen-local-3091']);
+
+      // 3) Keyless local-lan quick_setup creates clean profile with no false missing_credentials
+      const lanSaved = await dispatchStudioUxRpc('profile.quick_setup', {
+        profile_name: 'lan-qwen',
+        preset_id: 'local-lan',
+        baseURL: 'http://10.147.18.30:3091/v1',
+        models: ['qwen-local-3091'],
+        default_model: 'qwen-local-3091',
+        bind_mode: 'all',
+      }, null, 'local-owner', {
+        store, hosts, profiles, getCredentialProvider: () => creds,
+        syncHosts: async () => ({ all_synced: true, hosts: [] }),
+      });
+      assert.equal(lanSaved.api_key_ref, null);
+      assert.equal(lanSaved.profile.content.model_config.providers['local-lan'].apiKeyRef, undefined);
+
+      // 4) session.cockpit.status computes live workspace git diff fallback & session.policy.set updates policy
+      const anchor = '/tmp/anchors/w-lan';
+      const sessionDefaults = new Map();
+      const fakeGit = {
+        for: () => ({
+          git: 'git', root: '/home/ubuntu/as-rb-demo',
+          status: async () => ({ branch: { head: 'main', oid: 'abc123' }, entries: [{ path: 'src/app.mjs', staged: false, unstaged: true }] }),
+          run: async args => ({ exitCode: 0, stdout: args.includes('--numstat') ? '14\t3\tsrc/app.mjs\0' : '' }),
+        }),
+      };
+      const wsDeps = {
+        ctx: { sessions: new Map([['sess-lan', { header: { cwd: anchor } }]]) },
+        router: { locate: cwd => (cwd === anchor ? { anchor } : null) },
+        hosts, profiles, store, git: fakeGit, sessionDefaults,
+        workspaces: {
+          anchorsRoot: '/tmp/anchors',
+          byAnchor: () => ({
+            workspace_id: 'w-lan', dsh_workspace_id: 'dsh-w-lan', host_id: 'h-lan', name: 'as-rb-demo',
+            kind: 'host', remote_root: '/home/ubuntu/as-rb-demo', state: EnvironmentState.ready,
+            connection: { state: ChannelState.connected },
+          }),
+        },
+        coordinator: { list: () => [], activeForSession: () => null },
+        profileForSession: async () => profiles.assignedForExecution('local-owner', 'h-lan')?.content,
+        checkCredentialConfigured: async () => true,
+      };
+      const cockpit1 = await dispatchStudioUxRpc('session.cockpit.status', { session_id: 'sess-lan' }, null, 'local-owner', wsDeps);
+      assert.equal(cockpit1.needs_model_setup, false);
+      assert.equal(cockpit1.diff_source, 'workspace');
+      assert.equal(cockpit1.diff_summary.additions, 14);
+      assert.equal(cockpit1.diff_summary.deletions, 3);
+      assert.equal(cockpit1.session_policy.permission_mode, 'auto_edit');
+
+      const setRes = await dispatchStudioUxRpc('session.policy.set', {
+        session_id: 'sess-lan', backend: 'opencode', model: 'qwen-local-3091', reasoning_effort: 'high', permission_mode: 'read_only',
+      }, null, 'local-owner', wsDeps);
+      assert.equal(setRes.policy.permission_mode, 'read_only');
+      assert.equal(setRes.policy.model, 'qwen-local-3091');
+      assert.equal(setRes.model_switch.mode, 'configured');
+
+      const cockpit2 = await dispatchStudioUxRpc('session.cockpit.status', { session_id: 'sess-lan' }, null, 'local-owner', wsDeps);
+      assert.equal(cockpit2.session_policy.permission_mode, 'read_only');
+      assert.equal(cockpit2.session_policy.reasoning_effort, 'high');
+
+      // 5) host.diagnose now reports profile healthy (zero missing_credentials)
+      const diagAfter = await dispatchStudioUxRpc('host.diagnose', { host_id: 'h-lan' }, null, 'local-owner', {
+        hosts, profiles, workspaces: { list: () => [] },
+        daemons: { getClient: () => ({ closed: false, info: async () => ({ harness_support: true, docker_ready: true, docker_rootless: false }) }) },
+      });
+      assert.equal(diagAfter.profile.name, 'lan-qwen');
+      assert.deepEqual(diagAfter.profile.missing_credentials, []);
+      assert.ok(diagAfter.findings.some(f => f.code === 'all_healthy'));
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

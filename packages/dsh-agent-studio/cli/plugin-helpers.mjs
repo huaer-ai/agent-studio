@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import { toAnchorPath } from '../router/agent-routing.mjs';
 import { ChannelState, StudioError } from '../store.mjs';
 import { BACKEND_PROTOCOLS, PROVIDER_ROUTE } from '../profiles/schema.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 
 // dsh 0.3 moved the login URL to the token provider. Do not write an arbitrary
 // plugin-provided URL to the private file the CLI will authenticate against.
@@ -105,7 +106,7 @@ function assertWorkspaceVerifiedForDispatch(ws, environment_id) {
  *   host identity (refusing `host-identity-changed`), and daemon connectivity without re-checking legacy profile
  *   compatibility so active runs can always be observed or canceled.
  */
-export function createCoordinatorEnvResolver({ workspaces, daemons, profiles }) {
+export function createCoordinatorEnvResolver({ workspaces, daemons, profiles, dshModelSync = null }) {
   return async (principal, environment_id, opts) => {
     const forDispatch = opts?.purpose === 'dispatch';
     const ws = workspaces.get(principal, environment_id);
@@ -124,20 +125,28 @@ export function createCoordinatorEnvResolver({ workspaces, daemons, profiles }) 
       throw new StudioError('host-identity-changed', `host identity changed for environment ${environment_id}; verify host before controlling runs`);
     }
     const execProfile = forDispatch ? profiles.assignedForExecution(principal, fresh.host_id) : null;
+    const effectiveProfileContent = forDispatch ? mergeDshModelsIntoProfile(execProfile?.content, dshModelSync) : undefined;
     return {
-      workspace: fresh,
-      daemon,
-      workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
+      workspace: fresh, daemon, workdir: fresh.kind === 'sandbox' ? '/workspace' : fresh.remote_root,
       container_id: fresh.container_id ?? undefined,
-      ...(execProfile ? { profileContent: execProfile.content } : {}),
+      ...(effectiveProfileContent ? { profileContent: effectiveProfileContent } : {}),
     };
   };
 }
 
-/** Enumerate protocol-compatible, routable models across profiles (scoped to hostId or active hostIds when supplied, #59). */
-export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds } = {}) {
+/** Enumerate protocol-compatible, routable models across profiles + DSH Single Source of Truth + subscription catalogs (#59). */
+export function listCatalogModelsForBackend(profiles, principal, backend, { hostId, hostIds, dshModelSync = null, codeAgents = null } = {}) {
   const allowed = BACKEND_PROTOCOLS[backend] ?? [];
-  const items = [];
+  const items = [], seen = new Set();
+  const push = item => { if (item?.id && !seen.has(item.id)) { seen.add(item.id); items.push(item); } };
+  if (codeAgents?.hasAnySubscriptionAuth?.(backend)) {
+    const subModels = (codeAgents.constructor?.SPECS ?? []).find(s => s.id === backend)?.subscription_models ?? [];
+    for (const sm of subModels) push({ id: `subscription/${sm.id}`, name: `${sm.name || sm.id} (订阅)`, reasoningEfforts: sm.reasoningEfforts });
+  }
+  for (const m of dshModelSync?.listSyncedModelsForBackend?.(backend) ?? []) {
+    push({ id: m.id, name: m.name || m.id, ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}), ...(m.reasoningEfforts?.length ? { reasoningEfforts: m.reasoningEfforts } : {}) });
+  }
+
   let sourceProfiles = profiles.list(principal);
   if (hostId && typeof profiles.assigned === 'function') {
     const pid = profiles.assigned(hostId);
@@ -156,13 +165,19 @@ export function listCatalogModelsForBackend(profiles, principal, backend, { host
       for (const m of spec.models) {
         const id = typeof m === 'string' ? m.trim() : (m && typeof m === 'object' && typeof m.id === 'string' ? m.id.trim() : '');
         if (!id) continue;
-        items.push({
+        push({
           id: `${route}/${id}`,
           name: `${route}/${id}`,
           ...(m && typeof m === 'object' && Number.isInteger(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: m.contextWindow } : {}),
           ...(m && typeof m === 'object' && Array.isArray(m.reasoningEfforts) ? { reasoningEfforts: m.reasoningEfforts } : {}),
         });
       }
+    }
+  }
+  if (backend === 'opencode' && codeAgents?.getOpencodeBuiltinModels) {
+    const scopeIds = hostId ? [hostId] : hostIds;
+    for (const bm of codeAgents.getOpencodeBuiltinModels(scopeIds, principal)) {
+      push({ id: bm.id, name: `${bm.name || bm.id} (Free)`, reasoningEfforts: bm.reasoningEfforts });
     }
   }
   return items;

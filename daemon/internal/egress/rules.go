@@ -37,6 +37,7 @@ type GatewayRoute struct {
 	Headers           map[string]string
 	MissingCredential string
 	Transport         string
+	API               string
 }
 
 // Policy is an immutable snapshot of routing rules and reverse-proxy routes swapped atomically on profile.sync.
@@ -117,7 +118,7 @@ func BuildPolicy(content proto.ProfileContent, secrets map[string]string) *Polic
 					missing = spec.APIKeyRef
 				}
 			}
-			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing}
+			p.LLMRoutes[name] = GatewayRoute{TargetBase: u, Headers: hdrs, MissingCredential: missing, API: spec.API}
 		}
 	}
 
@@ -421,7 +422,7 @@ func (p *Policy) allowPrivateIP(targetHostPort string) func(net.IP) bool {
 	}
 	targetRule := p.Match(targetHostPort)
 	targetAllowPrivate := targetRule != nil && targetRule.Raw.Action != "deny" && targetRule.AllowPrivate
-	targetAllowLoopback := targetRule != nil && targetRule.Raw.Action == "direct" && targetRule.MatchLower == "localhost"
+	targetAllowLoopback := targetRule != nil && (targetRule.Raw.Action == "direct" || targetRule.Raw.Action == "llm_gateway") && targetRule.MatchLower == "localhost"
 	return func(ip net.IP) bool {
 		if ip == nil {
 			return false

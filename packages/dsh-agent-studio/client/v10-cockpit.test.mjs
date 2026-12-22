@@ -10,6 +10,10 @@ import { createTopologySection } from './topology-map.mjs';
 import { hostAvailability } from './hosts-tab.mjs';
 import { createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 import { createSidebarSessionBadge } from './session-cockpit.mjs';
+import { createCockpitModelPicker } from './cockpit-picker.mjs';
+import { createHostDiagnoseDrawer } from './host-diagnose.mjs';
+import { createAutopilotTab } from './autopilot-tab.mjs';
+import { createNotifyTab } from './notify-tab.mjs';
 
 function createTestRenderer() {
   const states = new Map();
@@ -235,5 +239,177 @@ describe('v1.0 Visual Configuration Studio, Topology Map & In-Session Cockpit UI
     assert.ok(ui.has('studio-sidebar-session-badge'));
     const localUi = render(ReactWithEffect.createElement(SidebarSessionBadge, { sessionId: 'local-sess', useWorkspaces }));
     assert.equal(localUi.has('studio-sidebar-session-badge'), false);
+  });
+
+  it('v1.1 QuickSetupCard supports Local/LAN preset + allow_private_gateway + custom profile name + Git/Sandbox options', async () => {
+    const { React, render } = createTestRenderer();
+    const calls = [];
+    const QuickSetupCard = createQuickSetupCard({
+      React, Button, Problem,
+      call: async (method, payload) => {
+        calls.push([method, payload]);
+        if (method === 'profile.test_provider') return { ok: true, status: 200, latency_ms: 12, discovered_models: ['qwen-local-3091'] };
+        return { profile: { name: payload.profile_name }, bound_host_ids: ['h1'] };
+      },
+    });
+    const mount = () => render(React.createElement(QuickSetupCard, {
+      t: TEXT.zh, hosts: [{ host_id: 'h1', name: 'rb-arm64' }], profiles: [],
+    }));
+    let ui = mount();
+    ui.get('quick-preset-local-lan').onClick();
+    ui = mount();
+    assert.equal(ui.get('quick-allow-private').checked, true);
+    ui.get('quick-base-url').onChange({ target: { value: 'http://10.147.18.30:3091/v1' } });
+    ui.get('quick-models').onChange({ target: { value: 'qwen-local-3091' } });
+    ui.get('quick-profile-name').onChange({ target: { value: 'lan-qwen' } });
+    ui.get('quick-sandbox-image').onChange({ target: { value: 'agent-studio-sandbox:arm64' } });
+    ui = mount();
+    await ui.get('quick-test-btn').onClick();
+    const probeCall = calls.find(([m]) => m === 'profile.test_provider');
+    assert.equal(probeCall[1].allow_private_gateway, true);
+    assert.equal(probeCall[1].apiKeyRef, undefined);
+    await ui.get('quick-setup-card').onSubmit({ preventDefault() {} });
+    const saveCall = calls.find(([m]) => m === 'profile.quick_setup');
+    assert.equal(saveCall[1].profile_name, 'lan-qwen');
+    assert.equal(saveCall[1].default_model, 'qwen-local-3091');
+    assert.equal(saveCall[1].sandbox_image, 'agent-studio-sandbox:arm64');
+  });
+
+  it('v1.1 VisualProfileBuilder edits Stdio MCP (zero credentials), Git plugins & Sandbox pids_limit', () => {
+    const { React, render } = createTestRenderer();
+    const VisualProfileBuilder = createVisualProfileBuilder({ React, Button, call: async () => ({}) });
+    let jsonText = JSON.stringify({ backends: {} }, null, 2);
+    const mount = () => render(React.createElement(VisualProfileBuilder, {
+      t: TEXT.zh, jsonText, hosts: [], onChangeJson: next => { jsonText = next; },
+    }));
+    let ui = mount();
+    ui.get('visual-tab-gitmcp').onClick();
+    ui = mount();
+    ui.get('pb-add-stdio-mcp').onClick();
+    let parsed = JSON.parse(jsonText);
+    assert.equal(parsed.mcp_servers['stdio-1'].transport, 'stdio');
+    assert.equal(parsed.mcp_servers['stdio-1'].credentials, undefined);
+
+    ui = mount();
+    ui.get('visual-tab-plugins').onClick();
+    ui = mount();
+    ui.get('pb-add-plugin').onClick();
+    parsed = JSON.parse(jsonText);
+    assert.equal(parsed.plugins.length, 1);
+    assert.equal(parsed.plugins[0].source_kind, 'github');
+
+    ui = mount();
+    ui.get('visual-tab-sandbox').onClick();
+    ui = mount();
+    ui.get('pb-sandbox-pids').onChange({ target: { value: '256' } });
+    parsed = JSON.parse(jsonText);
+    assert.equal(parsed.sandbox_spec.pids_limit, 256);
+  });
+
+  it('v1.1 CockpitModelPicker & HostDiagnoseDrawer switch model/thinking/permission and display findings', async () => {
+    const { React, render } = createTestRenderer();
+    const calls = [];
+    const Picker = createCockpitModelPicker({
+      React, Button,
+      call: async (method, payload) => {
+        calls.push([method, payload]);
+        return {
+          session_id: 's1',
+          policy: { backend: payload.backend ?? 'opencode', model: payload.model ?? 'deepseek-reasoner', reasoning_effort: payload.reasoning_effort ?? 'high', permission_mode: payload.permission_mode ?? 'auto_edit' },
+          ...(payload.model ? { model_switch: { mode: 'configured', model: payload.model } } : {}),
+        };
+      },
+    });
+    const rich = {
+      session_policy: { backend: 'opencode', model: 'deepseek-chat', reasoning_effort: 'high', permission_mode: 'auto_edit' },
+      profile: {
+        providers: [
+          { route: 'deepseek', displayName: 'DeepSeek', api: 'openai-completions', configured: true, models: ['deepseek-chat', 'deepseek-reasoner'], reasoningEfforts: ['low', 'medium', 'high'] },
+        ],
+      },
+    };
+    const mount = () => render(React.createElement(Picker, { t: TEXT.zh, sessionId: 's1', rich, onPolicyChanged: () => {} }));
+    let ui = mount();
+    ui.get('cockpit-model-picker-toggle').onClick();
+    ui = mount();
+    assert.ok(ui.has('cockpit-model-picker'));
+    await ui.get('picker-model-deepseek-reasoner').onClick();
+    await ui.get('picker-perm-full_access').onClick();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0][0], 'session.policy.set');
+    assert.equal(calls[0][1].model, 'deepseek-reasoner');
+    assert.equal(calls[1][1].permission_mode, 'full_access');
+
+    let effectFn = null;
+    const ReactEff = { ...React, useEffect(fn) { effectFn = fn; } };
+    const Diag = createHostDiagnoseDrawer({
+      React: ReactEff, Button,
+      call: async () => ({
+        host_id: 'h1', name: 'rb-arm64', docker_ready: true, docker_rootless: false, harness_support: true,
+        profile: null, clis: [{ name: 'opencode', present: true }], harnesses: [],
+        findings: [{ level: 'warn', code: 'no_profile', action: 'quick_setup' }],
+      }),
+    });
+    render(ReactEff.createElement(Diag, { t: TEXT.zh, host: { host_id: 'h1', name: 'rb-arm64' }, onClose: () => {}, onQuickSetup: () => {} }));
+    effectFn?.();
+    await new Promise(r => setTimeout(r, 20));
+    const dui = render(ReactEff.createElement(Diag, { t: TEXT.zh, host: { host_id: 'h1', name: 'rb-arm64' }, onClose: () => {}, onQuickSetup: () => {} }));
+    assert.ok(dui.has('host-diag-finding-no_profile'));
+    assert.ok(dui.has('host-diag-fix-quick'));
+  });
+
+  it('v1.1 AutopilotTab & NotifyTab support visual schedule presets, M8 harnesses & inline secret auto-save', async () => {
+    const { React, render } = createTestRenderer();
+    const Field = ({ children }) => ({ type: 'div', props: {}, children: [children] });
+    const TextInput = props => ({ type: 'input', props: { ...props, 'data-testid': props.testId }, children: [] });
+    const Badge = props => ({ type: 'span', props, children: [] });
+    const Empty = props => ({ type: 'div', props, children: [] });
+    const SectionHead = ({ children }) => ({ type: 'div', props: {}, children });
+
+    const apCalls = [];
+    const AutopilotTab = createAutopilotTab({
+      React, Badge, Button, Field, TextInput, Problem, Empty, SectionHead,
+      call: async (m, p) => { apCalls.push([m, p]); return []; },
+    });
+    const mountAp = () => render(React.createElement(AutopilotTab, {
+      t: TEXT.zh,
+      data: { workspaces: [{ workspace_id: 'w1', name: 'demo', remote_root: '/src', state: 'ready' }], profiles: [{ content: { harnesses: { 'my-custom': {} } } }] },
+      run: (_k, fn) => fn(), busy: null,
+    }));
+    let ui = mountAp();
+    ui.get('autopilot-new').onClick();
+    ui = mountAp();
+    ui.get('autopilot-name').onChange('nightly');
+    ui.get('autopilot-schedule-preset').onChange({ target: { value: '0 9 * * 1-5' } });
+    ui.get('autopilot-coder-backend').onChange({ target: { value: 'harness:grok-build' } });
+    ui.get('autopilot-trigger-kind').onChange({ target: { value: 'webhook' } });
+    ui = mountAp();
+    ui.get('autopilot-webhook-inline-secret-value').onChange({ target: { value: 'whsec_test_123' } });
+    ui = mountAp();
+    await ui.get('autopilot-form').onSubmit({ preventDefault() {} });
+    assert.ok(apCalls.some(([m, p]) => m === 'credential.set' && p.ref === 'AGENT_STUDIO_WEBHOOK_SECRET' && p.value === 'whsec_test_123'));
+    assert.ok(apCalls.some(([m, p]) => m === 'autopilot.create' && p.template.coder_backend === 'harness:grok-build' && p.webhook_secret_ref === 'AGENT_STUDIO_WEBHOOK_SECRET'));
+
+    const ntCalls = [];
+    const NotifyTab = createNotifyTab({
+      React, Badge, Button, Field, TextInput, Problem, Empty, SectionHead,
+      call: async (m, p) => { ntCalls.push([m, p]); return []; },
+    });
+    const mountNt = () => render(React.createElement(NotifyTab, { t: TEXT.zh, run: (_k, fn) => fn(), busy: null }));
+    let nui = mountNt();
+    nui.get('notify-new-channel').onClick();
+    nui = mountNt();
+    nui.get('notify-channel-name').onChange('owner-feishu');
+    nui.get('notify-webhook-url').onChange('https://open.feishu.cn/open-apis/bot/v2/hook/abc');
+    nui.get('notify-inline-secret-value').onChange({ target: { value: 'feishu_sec_xyz' } });
+    nui.get('notify-callback-mode').onChange({ target: { value: 'interactive_callback' } });
+    nui = mountNt();
+    nui.get('notify-allowed-users').onChange('ou_owner');
+    nui.get('notify-inline-signing-value').onChange({ target: { value: 'sign_key_999' } });
+    nui = mountNt();
+    await nui.get('notify-channel-form').onSubmit({ preventDefault() {} });
+    assert.ok(ntCalls.some(([m, p]) => m === 'credential.set' && p.ref === 'AGENT_STUDIO_FEISHU_TOKEN' && p.value === 'feishu_sec_xyz'));
+    assert.ok(ntCalls.some(([m, p]) => m === 'credential.set' && p.ref === 'AGENT_STUDIO_FEISHU_SIGN_KEY' && p.value === 'sign_key_999'));
+    assert.ok(ntCalls.some(([m, p]) => m === 'notify.channel.create' && p.secret_ref === 'AGENT_STUDIO_FEISHU_TOKEN' && p.signing_secret_ref === 'AGENT_STUDIO_FEISHU_SIGN_KEY'));
   });
 });

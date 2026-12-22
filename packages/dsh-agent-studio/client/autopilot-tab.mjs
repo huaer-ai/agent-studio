@@ -1,7 +1,21 @@
-// Autopilot & Mechanical :ro Verifier management tab (Phase B · M6).
+// Autopilot & Mechanical :ro Verifier management tab (Phase B · M6 + v1.1 visual schedule, M8 harnesses & inline secrets).
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `ap`.
+import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 
 const AP_BACKENDS = ['claude-code', 'codex', 'agy', 'opencode', 'dsh'];
+const AP_DEFAULT_HARNESSES = ['harness:grok-build', 'harness:muse-code', 'harness:cursor-cli', 'harness:kimi-cli', 'harness:pi-cli'];
+const AP_SCHEDULE_PRESETS = Object.freeze([
+  ['*/15 * * * *', 'apPreset15m', 'Every 15 min'],
+  ['*/30 * * * *', 'apPreset30m', 'Every 30 min'],
+  ['0 * * * *', 'apPresetHourly', 'Every hour'],
+  ['0 9 * * *', 'apPresetDaily9', 'Daily 09:00'],
+  ['0 9 * * 1-5', 'apPresetWorkday9', 'Weekdays 09:00'],
+]);
+
+function apBackendOptions(profiles = [], currentValues = []) {
+  const fromProfiles = (profiles ?? []).flatMap(p => Object.keys(p?.content?.harnesses ?? {}).map(id => `harness:${id}`));
+  return [...new Set([...AP_BACKENDS, ...fromProfiles, ...AP_DEFAULT_HARNESSES, ...currentValues.filter(Boolean)])];
+}
 
 function apEmptyForm() {
   return {
@@ -89,18 +103,44 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
 
-  function AutopilotRuleForm({ t, workspaces, initial, busy, onCancel, onSubmit }) {
+  const SecretRefInput = createSecretRefInput({ React, call, Button });
+
+  function AutopilotRuleForm({ t, workspaces, profiles = [], initial, busy, onCancel, onSubmit }) {
     const [form, setForm] = useState(() => initial ? apFormFromRule(initial) : apEmptyForm());
+    const [webhookSecretValue, setWebhookSecretValue] = useState('');
+    const [credMap, setCredMap] = useState({});
     const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
     const readyWorkspaces = (workspaces ?? []).filter(w => w.state === 'ready');
+    const backendChoices = apBackendOptions(profiles, [form.coder_backend, form.verifier_backend]);
+    const effWebhookRef = form.webhook_secret_ref.trim() || (webhookSecretValue.trim() ? 'AGENT_STUDIO_WEBHOOK_SECRET' : '');
     const canSave = Boolean(form.name.trim())
       && (form.trigger_kind !== 'cron' || Boolean(form.schedule_expr.trim()))
-      && (form.trigger_kind !== 'webhook' || Boolean(form.webhook_secret_ref.trim()));
+      && (form.trigger_kind !== 'webhook' || Boolean(effWebhookRef));
+
+    useEffect(() => {
+      if (form.trigger_kind !== 'webhook') return undefined;
+      const ref = form.webhook_secret_ref.trim() || 'AGENT_STUDIO_WEBHOOK_SECRET';
+      if (!SI_REF_RE.test(ref)) return undefined;
+      let alive = true;
+      void siFetchCredentialStatus(call, [ref]).then(m => { if (alive) setCredMap(prev => ({ ...prev, ...m })); });
+      return () => { alive = false; };
+    }, [form.trigger_kind, form.webhook_secret_ref]);
+
+    const handleFormSubmit = event => {
+      event.preventDefault();
+      if (!canSave) return;
+      const effectiveForm = form.trigger_kind === 'webhook' && !form.webhook_secret_ref.trim() && webhookSecretValue.trim()
+        ? { ...form, webhook_secret_ref: 'AGENT_STUDIO_WEBHOOK_SECRET' }
+        : form;
+      return onSubmit(apBuildPayload(effectiveForm), webhookSecretValue.trim() ? [{ ref: effectiveForm.webhook_secret_ref.trim(), value: webhookSecretValue.trim() }] : []);
+    };
+
+    const matchedPreset = AP_SCHEDULE_PRESETS.some(([expr]) => expr === form.schedule_expr.trim()) ? form.schedule_expr.trim() : '__custom__';
 
     return h('form', {
       className: 'as-card',
       'data-testid': 'autopilot-form',
-      onSubmit: event => { event.preventDefault(); if (canSave) onSubmit(apBuildPayload(form)); },
+      onSubmit: handleFormSubmit,
     },
       h('div', { className: 'as-section-head' },
         h('h3', null, form.rule_id ? t.autopilotEditRule : t.autopilotNewRule),
@@ -121,10 +161,17 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               h('option', { value: 'single_sandbox' }, t.autopilotTemplateSingle),
               h('option', { value: 'verifier_only' }, t.autopilotTemplateVerifierOnly)))),
         form.trigger_kind === 'cron' ? h('div', { className: 'as-grid-2' },
-          h(Field, { label: t.autopilotSchedule },
-            h(TextInput, { value: form.schedule_expr, onChange: v => set('schedule_expr', v), placeholder: '*/30 * * * *', mono: true, testId: 'autopilot-schedule' })),
+          h(Field, { label: t.apSchedulePreset ?? 'Schedule preset' },
+            h('select', {
+              className: 'as-input', value: matchedPreset, 'data-testid': 'autopilot-schedule-preset',
+              onChange: e => { if (e.target.value !== '__custom__') set('schedule_expr', e.target.value); },
+            },
+              ...AP_SCHEDULE_PRESETS.map(([expr, key, fallback]) => h('option', { key: expr, value: expr }, `${t[key] ?? fallback} (${expr})`)),
+              h('option', { value: '__custom__' }, t.apPresetCustom ?? 'Custom cron'))),
           h(Field, { label: t.autopilotTimezone },
-            h(TextInput, { value: form.timezone, onChange: v => set('timezone', v), placeholder: 'UTC', testId: 'autopilot-timezone' }))) : null,
+            h(TextInput, { value: form.timezone, onChange: v => set('timezone', v), placeholder: 'UTC', testId: 'autopilot-timezone' })),
+          h(Field, { label: t.autopilotSchedule, wide: true },
+            h(TextInput, { value: form.schedule_expr, onChange: v => set('schedule_expr', v), placeholder: '*/30 * * * *', mono: true, testId: 'autopilot-schedule' }))) : null,
         form.trigger_kind === 'webhook' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotWebhookProvider },
             h('select', { className: 'as-input', value: form.webhook_provider, 'data-testid': 'autopilot-webhook-provider', onChange: e => set('webhook_provider', e.target.value) },
@@ -132,7 +179,17 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               h('option', { value: 'gitlab' }, 'GitLab (X-Gitlab-Token)'),
               h('option', { value: 'generic_signed' }, 'Generic HMAC-SHA256'))),
           h(Field, { label: t.autopilotWebhookSecret },
-            h(TextInput, { value: form.webhook_secret_ref, onChange: v => set('webhook_secret_ref', v), placeholder: 'AGENT_STUDIO_WEBHOOK_SECRET', mono: true, testId: 'autopilot-webhook-secret' }))) : null,
+            h(TextInput, { value: form.webhook_secret_ref, onChange: v => set('webhook_secret_ref', v.toUpperCase()), placeholder: 'AGENT_STUDIO_WEBHOOK_SECRET', mono: true, testId: 'autopilot-webhook-secret' })),
+          h('div', { className: 'as-wide' }, h(SecretRefInput, {
+            t, compact: true, disabled: busy !== null,
+            label: t.apWebhookSecretValue ?? 'Webhook secret value',
+            refName: form.webhook_secret_ref, defaultRef: 'AGENT_STUDIO_WEBHOOK_SECRET',
+            onChangeRef: r => set('webhook_secret_ref', r),
+            value: webhookSecretValue, onChangeValue: setWebhookSecretValue,
+            configured: credMap[form.webhook_secret_ref.trim() || 'AGENT_STUDIO_WEBHOOK_SECRET']?.configured === true,
+            onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
+            testIdPrefix: 'autopilot-webhook-inline-secret',
+          }))) : null,
         h(Field, { label: t.autopilotTargetWorkspace },
           h('select', { className: 'as-input', value: form.target_env_id, 'data-testid': 'autopilot-target-env', onChange: e => set('target_env_id', e.target.value) },
             h('option', { value: '' }, t.autopilotTargetNone),
@@ -140,13 +197,13 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         form.template_kind !== 'verifier_only' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotCoderBackend },
             h('select', { className: 'as-input', value: form.coder_backend, 'data-testid': 'autopilot-coder-backend', onChange: e => set('coder_backend', e.target.value) },
-              ...AP_BACKENDS.map(b => h('option', { key: b, value: b }, b)))),
+              ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotCoderPrompt },
             h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' }))) : null,
         form.template_kind !== 'single_sandbox' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotVerifierBackend },
             h('select', { className: 'as-input', value: form.verifier_backend, 'data-testid': 'autopilot-verifier-backend', onChange: e => set('verifier_backend', e.target.value) },
-              ...AP_BACKENDS.map(b => h('option', { key: b, value: b }, b)))),
+              ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotVerifierPrompt },
             h(TextInput, { value: form.verifier_prompt, onChange: v => set('verifier_prompt', v), placeholder: 'Verify diff read-only', testId: 'autopilot-verifier-prompt' }))) : null,
         h('div', { className: 'as-grid-2' },
@@ -228,9 +285,10 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
       localError ? h(Problem, { t, error: localError, testId: 'autopilot-error', className: 'as-banner' }) : null,
       notice ? h('div', { className: 'as-note', role: 'status', 'data-testid': 'autopilot-notice' }, notice) : null,
       editing ? h(AutopilotRuleForm, {
-        t, workspaces: data.workspaces, initial: editing === 'new' ? null : editing, busy,
+        t, workspaces: data.workspaces, profiles: data.profiles, initial: editing === 'new' ? null : editing, busy,
         onCancel: () => setEditing(null),
-        onSubmit: payload => run('autopilot-save', async () => {
+        onSubmit: (payload, secrets = []) => run('autopilot-save', async () => {
+          for (const s of secrets) if (s.ref && s.value) await call('credential.set', { ref: s.ref, value: s.value });
           const method = payload.rule_id ? 'autopilot.update' : 'autopilot.create';
           await call(method, payload);
           setEditing(null);

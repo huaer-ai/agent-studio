@@ -23,18 +23,20 @@ type sseRouteSession struct {
 }
 
 type reverseSnapshot struct {
-	pol         *Policy
-	tr          *http.Transport
-	routeKind   string
-	routeName   string
-	restEsc     string
-	route       GatewayRoute
-	target      url.URL
-	sseRouteGen uint64
-	sseCtx      context.Context
-	notFound    bool
-	sseDenied   bool
-	unsafePath  bool
+	pol            *Policy
+	tr             *http.Transport
+	routeKind      string
+	routeName      string
+	restEsc        string
+	route          GatewayRoute
+	target         url.URL
+	sseRouteGen    uint64
+	sseCtx         context.Context
+	notFound       bool
+	sseDenied      bool
+	unsafePath     bool
+	isSubscription bool
+	subBackend     string
 }
 
 func splitFirstSegment(s string) (string, string) {
@@ -273,15 +275,27 @@ func mergeRawQuery(baseQuery, reqQuery string) string {
 // so a concurrent UpdatePolicy can never pair an old route with a new generation.
 func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
-
 	pol := g.policy
 	tr := g.transport
+	authRoot := g.authRoot
+	subUpstreams := g.subUpstreams
 	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, escPath)
+	if !ok && routeKind == "llm" && strings.HasPrefix(routeName, SubscriptionRoutePrefix) {
+		g.mu.RUnlock()
+		subBackend, _, _ := parseSubscriptionRoute(routeName)
+		subRoute, subOK := resolveSubscriptionRoute(authRoot, subUpstreams, routeName)
+		if !subOK || subRoute.TargetBase == nil {
+			return reverseSnapshot{pol: pol, tr: tr, notFound: true}
+		}
+		snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: subRoute, isSubscription: true, subBackend: subBackend}
+		return finalizeReverseTarget(snap, subRoute, restEsc, reqQuery)
+	}
 	if !ok || route.TargetBase == nil {
+		g.mu.RUnlock()
 		return reverseSnapshot{pol: pol, tr: tr, notFound: true}
 	}
 	snap := reverseSnapshot{pol: pol, tr: tr, routeKind: routeKind, routeName: routeName, restEsc: restEsc, route: route}
+	defer g.mu.RUnlock()
 	var sess *sseRouteSession
 	if routeKind == "mcp" && route.Transport == "sse" {
 		sess = g.sseSessions[routeName]
@@ -318,9 +332,22 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 		return snap
 	}
 
+	return finalizeReverseTarget(snap, route, restEsc, reqQuery)
+}
+
+func finalizeReverseTarget(snap reverseSnapshot, route GatewayRoute, restEsc, reqQuery string) reverseSnapshot {
+	target := *route.TargetBase
 	if restEsc != "" && hasUnsafePathSegment(restEsc) {
 		snap.unsafePath = true
 		return snap
+	}
+	if snap.routeKind == "llm" && route.API == "anthropic-messages" && restEsc != "" {
+		basePath := strings.TrimRight(route.TargetBase.EscapedPath(), "/")
+		if !strings.HasSuffix(basePath, "/v1") && (restEsc == "/messages" || strings.HasPrefix(restEsc, "/messages/")) {
+			restEsc = "/v1" + restEsc
+		} else if strings.HasSuffix(basePath, "/v1") && (restEsc == "/v1" || strings.HasPrefix(restEsc, "/v1/")) {
+			restEsc = strings.TrimPrefix(restEsc, "/v1")
+		}
 	}
 	if restEsc == "" {
 		target.Path = route.TargetBase.Path

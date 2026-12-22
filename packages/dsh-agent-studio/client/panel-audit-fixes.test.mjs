@@ -225,7 +225,8 @@ test('#120: a new profile explains a missing name and validates both name and JS
   ui.get('profile-name').onChange('native'); ui.render(); assert.equal(ui.get('profile-create').disabled, false);
   ui.get('new-profile-content').onChange({ target: { value: '{' } }); ui.render();
   assert.ok(ui.get('new-profile-json-error')); assert.equal(ui.get('profile-create').disabled, true);
-  ui.get('new-profile').onSubmit({ preventDefault() {} }); assert.deepEqual(ui.calls, []);
+  ui.get('new-profile').onSubmit({ preventDefault() {} });
+  assert.deepEqual(ui.calls.filter(([method]) => method !== 'dsh.models.list' && method !== 'credential.describe'), []);
 });
 
 test('#61: RunRow decouples log tailing from global run(), renders structured approvals and input bar', async () => {

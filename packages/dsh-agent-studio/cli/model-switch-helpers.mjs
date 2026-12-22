@@ -61,6 +61,24 @@ export function validateBackendModel(profileContent, backend, model) {
   const routePrefix = hasRoutePrefix ? rawModel.slice(0, slash) : '';
   const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
 
+  // 0) Subscription route prefix "subscription/<model>" or "__sub_<backend>[__<inst>]/<model>" (BYOS OAuth login).
+  const isNamedSub = /^__sub_(claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?$/.exec(routePrefix);
+  if (hasRoutePrefix && (routePrefix === 'subscription' || isNamedSub)) {
+    requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed subscription model id');
+    if (isNamedSub) {
+      requireThat(isNamedSub[1] === norm, 'incompatible-backend-protocol', `subscription route ${routePrefix} is incompatible with backend ${norm}`);
+    } else {
+      requireThat(['claude-code', 'codex', 'agy'].includes(norm), 'incompatible-backend-protocol', `backend ${norm} does not use subscription route`);
+    }
+    return;
+  }
+
+  // 0b) OpenCode built-in free provider "opencode/<model>" (preserved alongside managed gateway routes).
+  if (norm === AgentBackend.opencode && hasRoutePrefix && routePrefix === 'opencode' && !Object.hasOwn(providers, 'opencode')) {
+    requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed opencode model id');
+    return;
+  }
+
   // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
   if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
     requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
@@ -100,6 +118,9 @@ export function resolveModelRoute(profileContent, backend, model) {
   const providers = profileContent?.model_config?.providers ?? {};
   const names = Object.keys(providers).sort();
   if (names.length === 0) return '';
+  if (typeof model === 'string' && /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//.test(model)) {
+    return model.slice(0, model.indexOf('/'));
+  }
   if (typeof model === 'string' && model.includes('/')) {
     const slash = model.indexOf('/');
     const route = model.slice(0, slash);
@@ -126,9 +147,11 @@ export function resolveModelRoute(profileContent, backend, model) {
 
 /** Verify F6 credential presence for the resolved model provider route before switching or saving defaults (#59). */
 export async function checkRouteCredential(profileContent, backend, model, checkCredentialConfigured) {
+  if (typeof model === 'string' && model.startsWith('subscription/')) return;
   if (typeof checkCredentialConfigured !== 'function' || !profileContent?.model_config?.providers) return;
   const providers = profileContent.model_config.providers;
   const norm = normalizeBackend(backend);
+  if (norm === AgentBackend.opencode && typeof model === 'string' && model.startsWith('opencode/') && !Object.hasOwn(providers, 'opencode')) return;
   let route = resolveModelRoute(profileContent, norm, model);
   if (!route) {
     const allowed = BACKEND_PROTOCOLS[norm] ?? [];

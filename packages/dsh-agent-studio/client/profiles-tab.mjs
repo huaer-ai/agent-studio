@@ -73,7 +73,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
   const QuickSetupCard = createQuickSetupCard({ React, call, Button, Problem });
-  const VisualProfileBuilder = createVisualProfileBuilder({ React, Button });
+  const VisualProfileBuilder = createVisualProfileBuilder({ React, call, Button });
 
   function CredentialRows({ t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
     const [check, setCheck] = useState(null);
@@ -253,7 +253,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h('div', { className: 'as-actions', style: { marginTop: '6px' } },
             h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', disabled: saving, onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
         invalid === null ? h(VisualProfileBuilder, {
-          t, jsonText: text, hosts, disabled: saving,
+          t, jsonText: text, hosts, disabled: saving, onCredChanged, probeCreds: true,
           onChangeJson: nextJson => setActiveDraft({ text: nextJson, baseDigest, keptDraft, conflict: serverConflict }),
         }) : null,
         h('div', { className: 'as-advanced-json' },
@@ -308,7 +308,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
             h(Button, { key, label, small: true, disabled: creating, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
         invalid === null ? h(VisualProfileBuilder, {
-          t, jsonText: text, hosts, disabled: creating,
+          t, jsonText: text, hosts, disabled: creating, probeCreds: hosts.length > 0,
           onChangeJson: nextJson => setCur({ ...cur, text: nextJson }),
         }) : null,
         h('div', { className: 'as-advanced-json' },
@@ -323,7 +323,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
         nameMissing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'profile-name-required' }, t.missingField(t.profileName)) : null));
   }
 
-  return function ProfilesTab({ t, data, hostName, run, busy, load, profileDrafts, setProfileDrafts }) {
+  return function ProfilesTab({ t, data, hostName, run, busy, load, go, profileDrafts, setProfileDrafts }) {
     const [addingLocal, setAddingLocal] = useState(false);
     const [quickOpen, setQuickOpen] = useState(false);
     const [notesOpen, setNotesOpen] = useState(false);
@@ -365,6 +365,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       importFeedback,
       h('div', { className: 'as-head' },
         h('span', { className: 'as-muted as-grow', 'data-testid': 'profile-model-help' }, t.profileModelHelp),
+        go ? h(Button, { label: `🤖 ${t.agents ?? '智能体与 DSH 模型同步'}`, small: true, variant: 'ghost', onClick: () => go('agents'), testId: 'profile-open-agents' }) : null,
         h(Button, { label: `? ${t.details ?? 'Notes'}`, small: true, variant: 'ghost', pressed: notesOpen, onClick: () => setNotesOpen(v => !v), testId: 'profile-notes-toggle' })),
       notesOpen ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'token-note' },
         h('div', { className: 'as-muted', style: { marginBottom: '4px' } }, `${t.profilesHint} ${t.profilesApply}`),
@@ -386,5 +387,6 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   };
 }
 
+export { createAgentsTab } from './agents-tab.mjs';
 export { createAutopilotTab } from './autopilot-tab.mjs';
 export { createNotifyTab } from './notify-tab.mjs';

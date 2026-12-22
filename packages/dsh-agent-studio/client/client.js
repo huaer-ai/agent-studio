@@ -11,13 +11,13 @@ const POLL_MS=3000;
 const LIVE_SAFETY_POLL_MS=9000;
 const EVENT_REFRESH_DEBOUNCE_MS=80;
 const READ_TIMEOUT_MS=5000;
-const TABS=[`workspaces`,`hosts`,`profiles`,`runs`,`autopilot`,`notify`];
-const NAV_GROUPS=[[`navGroupConnect`,[`workspaces`,`hosts`]],[`navGroupIntelligence`,[`profiles`,`runs`]],[`navGroupAutomation`,[`autopilot`,`notify`]]];
-const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,profiles:`🔑`,runs:`⚡`,autopilot:`🤖`,notify:`📱`};
+const TABS=[`workspaces`,`hosts`,`agents`,`profiles`,`runs`,`autopilot`,`notify`];
+const NAV_GROUPS=[[`navGroupConnect`,[`workspaces`,`hosts`]],[`navGroupIntelligence`,[`agents`,`profiles`,`runs`]],[`navGroupAutomation`,[`autopilot`,`notify`]]];
+const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,agents:`🤖`,profiles:`🔑`,runs:`⚡`,autopilot:`🔁`,notify:`📱`};
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
+let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeRemote=null,activeRemoteSession=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
 const uiWorkspaceListeners=new Set(),tabRequestListeners=new Set(),eventStreamListeners=new Set(),eventChangeListeners=new Set(),runtimeReadyListeners=new Set();
 const setUiWorkspace=next=>{activeUiWorkspace=next??null;for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);};
 const remembered={
@@ -101,10 +101,10 @@ function loadModules() {
         const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
         return {
           dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
-          triggerCommandPalette:workspacesMod.triggerCommandPalette,
+          triggerCommandPalette:workspacesMod.triggerCommandPalette,openQuickModelSetup:workspacesMod.openQuickModelSetup,
           HostsTab:hostsMod.createHostsTab(deps),WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
           RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),ProfilesTab:profilesMod.createProfilesTab(deps),
-          AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
+          AgentsTab:profilesMod.createAgentsTab?.(deps)??(()=>null),AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
         };
       }).catch(err=>{bundlePromise=null;throw err;});
   }
@@ -345,7 +345,8 @@ function Panel({useWorkspaces}={}) {
           ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
             hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
             tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
-            :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+            :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+            :tab===`agents`?h(mods.AgentsTab,{...common,onOpenQuickSetup:mods.openQuickModelSetup})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common})
             :tab===`notify`?h(mods.NotifyTab,{...common})
@@ -379,7 +380,8 @@ function apply(ctx) {
           });
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
-            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,paletteHandlers,
+            React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
+            selectDshModel:sel=>activeRemoteSession?.selectModel?.(sel),
             getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
@@ -413,7 +415,9 @@ function apply(ctx) {
   ctx.slots.inject(`sidebar.panellist`,()=>ctx.slots.register({name:`sidebar.panellist`,id:PANEL_ID,order:40,label},PanelIcon));
   // RC2: lower priority wins the same list cell. Register before fetching
   // assets so a restored chat never flashes the anchor or shows two rows.
+  ctx.inject?.([`remote.session`],scope=>{const rs=scope.get(`remote.session`);activeRemoteSession=rs;return ()=>{if(activeRemoteSession===rs) activeRemoteSession=null;};});
   ctx.inject?.([`remote`],scope=>{
+    activeRemote=scope.remote;
     const name=`conversation.session.panel.environment.row`;
     const host={getSnapshot:()=>scope.remote.$host,subscribe:fn=>scope.on(`connection/reset`,fn)};
     // #194 (I3): never reject into SlotErrorBoundary (which abdicates priority:-1 to native ProjectRow exposing anchor_path).
@@ -424,6 +428,7 @@ function apply(ctx) {
       err=>{console.warn(`agent-studio: could not load session folder`,err);return {default:FolderFallback};}));
     scope.slots.inject(name,()=>scope.slots.register({name,id:`project`,order:0,priority:-1,locale:`sessionPanel`,
       inject:()=>({hooks:{host}})},props=>h(React.Suspense,{fallback:null},h(Folder,props))));
+    return ()=>{if(activeRemote===scope.remote) activeRemote=null;};
   });
   ctx.inject?.([`layout`],scope=>{
     const layout=scope.get(`layout`);

@@ -3,20 +3,48 @@ import { openQuickModelSetup } from './session-cockpit.mjs';
 
 // Advisory only: the SDK's model catalog spans hosts. Resolve this session's exact
 // Studio workspace and its assigned profile instead of relying on another host's models.
+async function probeUnifiedModelStatus(call, hostId, wsKind, api, provider, opts) {
+  let hasUnconfiguredDsh = false;
+  try {
+    const dshModels = await call('dsh.models.list', { refresh: false }, opts);
+    const matching = (dshModels?.providers ?? []).filter(p => p?.sync_enabled && (!api || p.api === api) && (p.models?.length ?? 0) > 0);
+    if (matching.some(p => p.configured !== false)) return 'ready';
+    if (matching.length > 0) hasUnconfiguredDsh = true;
+  } catch (err) { void err; }
+  try {
+    const cat = await call('agents.catalog', { ...(hostId ? { host_id: hostId } : {}), probe_auth: false }, opts);
+    const backend = provider?.startsWith?.('studio:') ? provider.slice(7) : null;
+    const ready = (cat?.agents ?? []).some(a => {
+      if (!a?.ready || (backend && a.id !== backend)) return false;
+      if (wsKind !== 'sandbox') return true;
+      return (a.models ?? []).some(m => m?.configured !== false && (m.source !== 'subscription' || (a.hosts ?? []).some(h => h?.sandbox_proxy_ready)));
+    });
+    if (ready) return 'ready';
+  } catch (err) { void err; }
+  return hasUnconfiguredDsh ? 'unconfigured_dsh' : 'none';
+}
+
 export async function modelSetupHint(call, workspaceId, provider, opts) {
   if (!workspaceId) return null;
   const workspaces = await call('workspace.list', {}, opts);
   const matches = workspaces.filter(ws => ws.dsh_workspace_id === workspaceId);
   if (matches.length !== 1) return null;
-  const host = await call('host.get', { host_id: matches[0].host_id }, opts);
-  if (!host.profile_id) return 'noModelProfile';
+  const ws = matches[0];
+  const host = await call('host.get', { host_id: ws.host_id }, opts);
+  if (opts?.outHostId) opts.outHostId.value = host.host_id;
+  const api = provider === 'studio:claude-code' ? 'anthropic-messages' : provider === 'studio:codex' ? 'openai-responses' : null;
+  if (!host.profile_id) {
+    const status = await probeUnifiedModelStatus(call, host.host_id, ws.kind, api, provider, opts);
+    return status === 'ready' ? null : (status === 'unconfigured_dsh' ? 'dshModelKeyMissing' : 'noModelProfile');
+  }
   const payload = { profile_id: host.profile_id };
   const [profile, check] = await Promise.all([call('profile.get', payload, opts), call('profile.check', payload, opts)]);
-  // Claude and Codex have narrower protocol requirements than Agy and OpenCode.
-  const api = provider === 'studio:claude-code' ? 'anthropic-messages' : provider === 'studio:codex' ? 'openai-responses' : null;
   const providers = Object.values(profile.content?.model_config?.providers ?? {}).filter(spec =>
     (!api || spec?.api === api) && Array.isArray(spec?.models) && spec.models.length > 0);
-  if (check.compatible === false || !providers.length) return 'noModelCatalog';
+  if (check.compatible === false || !providers.length) {
+    const status = await probeUnifiedModelStatus(call, host.host_id, ws.kind, api, provider, opts);
+    return status === 'ready' ? null : (status === 'unconfigured_dsh' ? 'dshModelKeyMissing' : 'noModelCatalog');
+  }
   if (providers.some(spec => /^https?:\/\/models\.example\.com(?:\/|$)/i.test(spec.baseURL))) return 'sampleEndpoint';
   if (providers.some(spec => spec.apiKeyRef && check.credentials?.some(entry => entry.ref === spec.apiKeyRef && !entry.configured))) return 'modelCredentials';
   return null;
@@ -47,19 +75,25 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
     useEffect(() => {
       if (!id || !visible) return;
       const ctrl = new AbortController();
-      modelSetupHint(call, id, provider, { signal: ctrl.signal, timeoutMs }).then(reason => {
-        if (!ctrl.signal.aborted) setHint(reason ? { id, provider, reason } : null);
+      const outHostId = { value: '' };
+      modelSetupHint(call, id, provider, { signal: ctrl.signal, timeoutMs, outHostId }).then(reason => {
+        if (!ctrl.signal.aborted) setHint(reason ? { id, provider, reason, hostId: outHostId.value } : null);
       }).catch(error => { if (!ctrl.signal.aborted) console.warn('agent-studio: model setup check failed', error); });
       return () => ctrl.abort();
     }, [id, provider, visible, recheckSeq]);
     if (!visible || !hint || hint.id !== id || hint.provider !== provider) return null;
     const t = dictionary();
     const button = { background: 'transparent', color: 'inherit', border: 0, borderRadius: 6, font: 'inherit', cursor: 'pointer' };
+    const isDshKeyMissing = hint.reason === 'dshModelKeyMissing';
     const configure = h('button', {
       type: 'button', role: dismiss ? 'menuitem' : undefined, 'data-testid': 'studio-model-setup', disabled: locked,
       style: { ...button, flex: '1 1 auto', textAlign: 'start', whiteSpace: 'normal', minWidth: 0, padding: '6px 8px', fontSize: '13px', lineHeight: 1.5, overflowWrap: 'anywhere' },
-      onClick: () => { dismiss?.(); openProfiles(); },
-    }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, t.setUpModels));
+      onClick: () => {
+        dismiss?.();
+        if (isDshKeyMissing) openQuickModelSetup({ hostId: hint.hostId || '', targetMode: 'dsh' });
+        else openProfiles();
+      },
+    }, t[hint.reason], ' ', h('strong', { style: { whiteSpace: 'nowrap', textDecoration: 'underline', textUnderlineOffset: 3 } }, isDshKeyMissing ? (t.agentsSetKeyBtn ?? t.setUpModels) : t.setUpModels));
     if (dismiss) return configure;
     // The dock can render before the panel stylesheet. Follow the composer's own bounds and theme.
     return h('div', { style: {
@@ -74,7 +108,7 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
           ...button, flex: 'none', fontSize: '12px', fontWeight: 600, padding: '4px 9px', whiteSpace: 'nowrap',
           background: 'var(--dsw-alias-state-business-primary, #3b82c4)', color: 'var(--dsw-alias-label-primary-foreground, #fff)',
         },
-        onClick: () => openQuickModelSetup(),
+        onClick: () => openQuickModelSetup({ hostId: hint.hostId || '' }),
       }, `⚡ ${t.cockpitSetupModel ?? t.setUpModels}`),
       h('button', { type: 'button', 'aria-label': t.dismiss, title: t.dismiss, 'data-testid': 'studio-model-dismiss',
         style: { ...button, flex: 'none', width: 32, height: 32, fontSize: 18 }, onClick: () => setHint(null) }, '×'));

@@ -83,7 +83,8 @@ export class RunLineageStore {
 
   withDispatchMeta(meta, fn) {
     if (!meta) return fn();
-    return this.dispatchStorage.run(meta, fn);
+    const cur = this.dispatchStorage.getStore();
+    return this.dispatchStorage.run(cur ? { ...cur, ...meta } : meta, fn);
   }
 
   currentDispatchMeta() {

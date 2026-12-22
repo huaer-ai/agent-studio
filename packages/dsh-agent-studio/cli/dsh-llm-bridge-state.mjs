@@ -1,5 +1,5 @@
 // Durable monotonic native-session continuation cursor, active-backend epoch, retry binding & interrupt helpers.
-import { AgentBackend, StudioError } from '../store.mjs';
+import { AgentBackend, StudioError, requireThat } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { hasDurableStore, loadDispatchOp, loadVerifiedRunBinding } from '../router/agent-run-bindings.mjs';
 import {
@@ -9,6 +9,29 @@ import {
 const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
 const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
 const ALL_BACKENDS = Object.values(AgentBackend);
+
+const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
+
+export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
+  let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+  const profileEnv = envTarget.kind !== 'sandbox' && typeof envTarget.backendEnv === 'function' ? envTarget.backendEnv(backend) : null;
+  let dispatchEnv = (profileEnv || envTarget.env) ? { ...(profileEnv ?? {}), ...(envTarget.env ?? {}) } : undefined;
+  if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
+    const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
+    if (envTarget.kind === 'sandbox') {
+      const reason = (backend !== 'claude-code' && backend !== 'codex')
+        ? `${backend} subscription uses host credentials and only runs on bare-host workspaces; for --network none sandboxes, use a synced DSH model route or Claude/Codex subscription`
+        : 'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route';
+      requireThat(canSandboxProxy, 'subscription-sandbox-unsupported', reason);
+    } else if (backend !== 'claude-code' && backend !== 'codex') {
+      effectiveModel = effectiveModel.replace(/^subscription\//, '');
+    } else {
+      const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
+      if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
+    }
+  }
+  return { effectiveModel, dispatchEnv };
+}
 
 const cursorKey = (principal, sessionKey) => `${NATIVE_CURSOR_PREFIX}${principal}:${sessionKey}`;
 const activeBackendKey = (principal, sessionId) => `${ACTIVE_BACKEND_PREFIX}${principal}:${sessionId}`;

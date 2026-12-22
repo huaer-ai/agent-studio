@@ -149,6 +149,20 @@ func selectModelRoute(managedDir string, backend proto.BackendName, rawModel, ra
 			return "", "", "", effectiveEffort, nil
 		}
 	}
+	if route, bare, hasSlash := strings.Cut(rawModel, "/"); hasSlash && (route == "subscription" || strings.HasPrefix(route, subscriptionRoutePrefix)) {
+		if strings.TrimSpace(bare) == "" {
+			return "", "", "", "", fmt.Errorf("empty model id for subscription route %q", route)
+		}
+		subRoute, subErr := subscriptionRouteForBackend(route, backend)
+		if subErr != nil {
+			return "", "", "", "", subErr
+		}
+		eff := "subscription/" + bare
+		if route != "subscription" {
+			eff = subRoute + "/" + bare
+		}
+		return subRoute, bare, eff, effectiveEffort, nil
+	}
 	if len(models) == 0 {
 		return "", rawModel, rawModel, effectiveEffort, nil
 	}
@@ -177,6 +191,11 @@ func selectModelRoute(managedDir string, backend proto.BackendName, rawModel, ra
 				return k, k + "/" + rawModel, k + "/" + rawModel, effectiveEffort, nil
 			}
 			return k, rawModel, rawModel, effectiveEffort, nil
+		}
+	}
+	if backend == proto.BackendOpencode {
+		if route, bare, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route == "opencode" && strings.TrimSpace(bare) != "" {
+			return "", rawModel, rawModel, effectiveEffort, nil
 		}
 	}
 	if route, _, hasSlash := strings.Cut(rawModel, "/"); hasSlash && route != "" {
@@ -214,6 +233,9 @@ func resolveConfirmedACPModel(confirmed, route, upstreamModel, effectiveModel st
 // resolveEffectiveBoundRoute derives a run's bound provider route strictly from the actual final env
 // built for the subprocess (single source of truth for both container and bare-host runs).
 func resolveEffectiveBoundRoute(managedDir string, backend proto.BackendName, inContainer bool, selectedRoute string, merged map[string]string, hostGW HostGatewayFunc) string {
+	if isSubscriptionRoute(selectedRoute) {
+		return selectedRoute
+	}
 	if managedDir == "" {
 		return selectedRoute
 	}

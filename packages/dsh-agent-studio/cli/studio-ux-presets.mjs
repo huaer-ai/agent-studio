@@ -1,4 +1,5 @@
 // Provider presets, developer Egress rule bundles, and SSRF helpers for v1.0 Visual Configuration Studio.
+import { isIP } from 'node:net';
 
 export const PROVIDER_PRESETS = Object.freeze({
   anthropic: Object.freeze({
@@ -65,6 +66,15 @@ export const PROVIDER_PRESETS = Object.freeze({
     reasoningEfforts: Object.freeze([]),
     recommendedBackends: Object.freeze(['opencode', 'agy', 'dsh']),
   }),
+  'local-lan': Object.freeze({
+    id: 'local-lan', route: 'local-lan', displayName: 'Local / LAN (Ollama · vLLM · One-API)',
+    api: 'openai-completions', baseURL: 'http://192.168.1.10:11434/v1',
+    apiKeyRef: '',
+    allowPrivateGateway: true,
+    models: Object.freeze(['qwen2.5-coder:32b', 'deepseek-r1:32b']),
+    reasoningEfforts: Object.freeze(['low', 'medium', 'high']),
+    recommendedBackends: Object.freeze(['opencode', 'agy', 'dsh']),
+  }),
 });
 
 export const DEV_ESSENTIAL_EGRESS_HOSTS = Object.freeze([
@@ -73,33 +83,62 @@ export const DEV_ESSENTIAL_EGRESS_HOSTS = Object.freeze([
   'crates.io', 'static.crates.io', 'proxy.golang.org', 'sum.golang.org',
 ]);
 
+function parseIPv4Octets(h) {
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const nums = m.slice(1).map(Number);
+  return nums.every(n => n >= 0 && n <= 255) ? nums : null;
+}
+
+function unwrapMappedIPv4(h) {
+  if (!h.startsWith('::ffff:')) return null;
+  const tail = h.slice(7);
+  const dotted = parseIPv4Octets(tail);
+  if (dotted) return dotted;
+  const hex = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!hex) return null;
+  const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isLoopbackOrMetadataV4([a, b, c, d]) {
+  if (a === 0 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
 export function isLoopbackOrMetadataHost(rawHost) {
-  const h = String(rawHost ?? '').toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::' || h === '::1' || h.endsWith('.localhost')) return true;
-  if (/^127(?:\.\d{1,3}){3}$/.test(h) || /^169\.254(?:\.\d{1,3}){2}$/.test(h)) return true;
-  if (h === '100.100.100.200' || h === 'metadata.google.internal') return true;
-  if (h.startsWith('fe80:') || h.startsWith('::ffff:127.') || h.startsWith('::ffff:169.254.')) return true;
+  const h = String(rawHost ?? '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!h || h === 'localhost' || h === '::' || h === '::1' || h.endsWith('.localhost') || h === 'metadata.google.internal') return true;
+  const v4 = parseIPv4Octets(h) ?? unwrapMappedIPv4(h);
+  if (v4) return isLoopbackOrMetadataV4(v4);
+  if (isIP(h) === 6 && /^fe[89ab][0-9a-f]:/.test(h)) return true;
   return false;
 }
 
 export function isPrivateIpLiteral(rawHost) {
   const h = String(rawHost ?? '').toLowerCase().replace(/^\[|\]$/g, '');
-  if (/^10(?:\.\d{1,3}){3}$/.test(h) || /^192\.168(?:\.\d{1,3}){2}$/.test(h)) return true;
-  const m172 = h.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
-  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
-  if (h.startsWith('fc') || h.startsWith('fd')) return true;
-  return false;
+  if (isLoopbackOrMetadataHost(h)) return false;
+  const v4 = parseIPv4Octets(h) ?? unwrapMappedIPv4(h);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31)) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  return isIP(h) === 6 && /^f[cd][0-9a-f]{2}:/.test(h);
 }
 
 export function extractPublicEgressDomain(baseURL) {
   let u;
   try { u = new URL(baseURL); } catch { return null; }
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h || isLoopbackOrMetadataHost(h) || isPrivateIpLiteral(h) || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return null;
+  if (!h || isLoopbackOrMetadataHost(h) || isPrivateIpLiteral(h) || isIP(h) !== 0) return null;
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(h) ? h : null;
 }
 
-export function mergeDirectEgressHosts(existingRules = [], hostsToAllow = []) {
+export function mergeDirectEgressHosts(existingRules = [], hostsToAllow = [], action = 'direct') {
   const rules = Array.isArray(existingRules) ? existingRules.map(r => ({ ...r })) : [];
   const existingMatches = new Set(rules.map(r => String(r?.match ?? '').toLowerCase()));
   const additions = [];
@@ -107,7 +146,7 @@ export function mergeDirectEgressHosts(existingRules = [], hostsToAllow = []) {
     const clean = String(host ?? '').trim().toLowerCase();
     if (!clean || existingMatches.has(clean)) continue;
     existingMatches.add(clean);
-    additions.push({ match: clean, action: 'direct' });
+    additions.push({ match: clean, action });
   }
   if (additions.length === 0) return rules;
   const catchAllIdx = rules.findIndex(r => r?.match === '*');

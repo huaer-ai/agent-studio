@@ -31,7 +31,7 @@ export async function switchSessionModel(principal, { session_id, backend, model
   const model = rawModel.trim();
   const reasoning_effort = typeof rawEffort === 'string' ? (rawEffort.trim() || undefined) : undefined;
   const normBackend = normalizeBackend(backend);
-  requireThat(VALID_BACKENDS.has(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
+  requireThat(VALID_BACKENDS.has(normBackend) || /^harness:[a-z0-9][a-z0-9_-]{0,31}$/.test(normBackend), 'invalid-backend', `unsupported backend: ${String(backend)}`);
 
   let active = coordinator.activeForSession(principal, session_id);
   if (expected_run_id !== undefined) assertExpectedRun(principal, session_id, expected_run_id, active, { store, backend: normBackend, model });
