@@ -13,7 +13,7 @@ const ALL_BACKENDS = Object.values(AgentBackend);
 const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
 
 export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
-  const effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
+  let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
   let dispatchEnv = envTarget.env ? { ...envTarget.env } : undefined;
   if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
     const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
@@ -22,8 +22,10 @@ export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
         ? `${backend} subscription uses host credentials and only runs on bare-host workspaces; for --network none sandboxes, use a synced DSH model route or Claude/Codex subscription`
         : 'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route';
       requireThat(canSandboxProxy, 'subscription-sandbox-unsupported', reason);
+    } else if (backend !== 'claude-code' && backend !== 'codex') {
+      effectiveModel = effectiveModel.replace(/^subscription\//, '');
     } else {
-      // Preserve subscription/<model> (and __sub_* routes) all the way to Go Host Daemon so models.json API-key routes never hijack subscription billing.
+      // Preserve subscription/<model> (and __sub_* routes) for Claude/Codex so Go Daemon routes to managed auth without models.json hijack.
       const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
       if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
     }

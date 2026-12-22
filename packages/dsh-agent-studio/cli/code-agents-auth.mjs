@@ -41,8 +41,10 @@ export const CODE_AGENT_SPECS = Object.freeze([
     supports_subscription: true, headless_login_supported: false, subscription_label: 'Google Antigravity 订阅', subscription_label_en: 'Google Antigravity Subscription',
     protocols: BACKEND_PROTOCOLS.agy,
     subscription_models: [
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-helium-high', name: 'Gemini Helium (High)', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen-medium', name: 'Gemini Hydrogen (Medium)', reasoningEfforts: ['low', 'medium', 'high'] },
     ],
   },
   {
