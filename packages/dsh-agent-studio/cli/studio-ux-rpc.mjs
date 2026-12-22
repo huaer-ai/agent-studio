@@ -1,16 +1,18 @@
-// v1.0 Visual Configuration Studio, Live Provider Probe & T3-Style Session Cockpit RPCs.
+// v1.0/v1.1 Visual Configuration Studio, Live Provider Probe & T3-Style Session Cockpit RPCs.
 // Zero plaintext secrets in SQLite (I1, I2); strict SSRF guards on provider probing; zero kernel edits.
-import { ChannelState, EnvironmentState, HostState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { HostState, StudioError, fields, requireThat, text } from '../store.mjs';
 import {
   BACKENDS, BACKEND_PROTOCOLS, MODEL_PROTOCOLS, credentialRef, credentialValue, normalizeContent,
 } from '../profiles/profile-service.mjs';
 import { HARNESS_PRESETS, toWireHarnessSpec } from '../profiles/harness-presets.mjs';
-import { emptyHostSyncReport, storedSessionCwd } from './plugin-helpers.mjs';
-import { isUnderAnchorsRoot } from './rpc-validators.mjs';
+import { emptyHostSyncReport } from './plugin-helpers.mjs';
 import {
   DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS, extractPublicEgressDomain,
   isLoopbackOrMetadataHost, isPrivateIpLiteral, mergeDirectEgressHosts,
 } from './studio-ux-presets.mjs';
+import {
+  handleHostDiagnose, handleSessionCockpitStatus, handleSessionPolicySet,
+} from './studio-ux-cockpit-rpc.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -18,6 +20,8 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'profile.quick_setup',
   'profile.test_provider',
   'session.cockpit.status',
+  'session.policy.set',
+  'host.diagnose',
 ]);
 
 export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
@@ -146,7 +150,13 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
   requireThat(MODEL_PROTOCOLS.includes(api), 'invalid-profile', `unsupported model api: ${api}`);
   const baseURL = text(input.baseURL ?? preset?.baseURL ?? '', 'baseURL', 512).trim();
   requireThat(baseURL.length > 0, 'missing-field', 'baseURL');
-  const keyRef = credentialRef(input.apiKeyRef ?? preset?.apiKeyRef ?? `AGENT_STUDIO_${route.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`);
+  const hasApiKey = typeof input.api_key === 'string' && input.api_key.trim().length > 0;
+  const rawKeyRef = input.apiKeyRef !== undefined
+    ? String(input.apiKeyRef).trim()
+    : (preset ? (preset.apiKeyRef ?? '') : `AGENT_STUDIO_${route.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`);
+  const keyRef = rawKeyRef
+    ? credentialRef(rawKeyRef)
+    : (hasApiKey ? credentialRef(`AGENT_STUDIO_${route.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`) : '');
 
   const rawModels = Array.isArray(input.models) && input.models.length > 0
     ? input.models.map(m => text(m, 'models[]', 200).trim()).filter(Boolean)
@@ -189,7 +199,7 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
   providersMap[route] = {
     api,
     baseURL,
-    apiKeyRef: keyRef,
+    ...(keyRef ? { apiKeyRef: keyRef } : {}),
     ...(input.display_name || preset?.displayName ? { displayName: text(input.display_name ?? preset.displayName, 'display_name', 120) } : {}),
     models,
     ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
@@ -276,108 +286,11 @@ async function handleQuickSetup(principal, input, { hosts, profiles, getCredenti
   return {
     profile: profiles.get(principal, saved.profile_id),
     route,
-    api_key_ref: keyRef,
+    api_key_ref: keyRef || null,
     written_credentials: writtenRefs,
     compatible_backends: compatibleBackends,
     bound_host_ids: syncIds,
     host_sync,
-  };
-}
-
-async function handleSessionCockpitStatus(principal, input, {
-  ctx, router, hosts, workspaces, profiles, coordinator, runLineage, previews, prReactions, getSessionPersistence,
-}) {
-  fields(input, ['session_id'], ['session_id']);
-  const sessionId = text(input.session_id, 'session_id');
-  const cwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId);
-  const hit = cwd && router?.locate?.(cwd);
-  if (!hit) {
-    if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
-    return null;
-  }
-  const ws = workspaces.byAnchor(principal, hit.anchor);
-  if (!ws || ws.tombstone || ws.state === EnvironmentState.removed) return { removed: true };
-  const host = hosts.get(principal, ws.host_id);
-  const connected = ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected;
-  const profileId = profiles.assigned(ws.host_id);
-  let profileSummary = null;
-  let needsModelSetup = !profileId;
-  let setupReason = profileId ? null : 'noModelProfile';
-  if (profileId) {
-    const prof = profiles.get(principal, profileId);
-    const check = await profiles.check(principal, profileId);
-    const provEntries = Object.entries(prof.content?.model_config?.providers ?? {});
-    const missingCreds = (check.credentials ?? []).filter(c => !c.configured).map(c => c.ref);
-    const missingSet = new Set(missingCreds);
-    if (check.compatible === false || provEntries.length === 0) {
-      needsModelSetup = true; setupReason = 'noModelCatalog';
-    } else if (provEntries.some(([, s]) => /^https?:\/\/models\.example\.com(?:\/|$)/i.test(s?.baseURL ?? ''))) {
-      needsModelSetup = true; setupReason = 'sampleEndpoint';
-    } else if (provEntries.some(([, s]) => s?.apiKeyRef && missingSet.has(s.apiKeyRef))) {
-      needsModelSetup = true; setupReason = 'modelCredentials';
-    }
-    profileSummary = {
-      profile_id: prof.profile_id,
-      name: prof.name,
-      providers: provEntries.map(([r, s]) => ({ route: r, api: s.api, displayName: s.displayName ?? r, models: s.models ?? [] })),
-      bindings: prof.content?.model_config?.backend_bindings ?? {},
-      harnesses: Object.keys(prof.content?.harnesses ?? {}),
-      missing_credentials: missingCreds,
-    };
-  }
-
-  const sessionRuns = (coordinator?.list?.(principal, { session_id: sessionId }) ?? []).filter(r => r.session_id === sessionId);
-  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? sessionRuns.find(r => r.state === 'running') ?? null;
-  const rawLatest = rawActive ?? sessionRuns.at(-1) ?? null;
-  const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
-  const activeRun = decorate(rawActive);
-  const latestRun = activeRun ?? decorate(rawLatest);
-
-  let activePreviews = [];
-  if (previews?.list) {
-    try { activePreviews = previews.list(principal, { workspace_id: ws.workspace_id }); }
-    catch (err) { void err; activePreviews = []; }
-  }
-  let prBinding = null;
-  const listPr = prReactions?.list ?? prReactions?.listBindings;
-  if (typeof listPr === 'function') {
-    try { prBinding = listPr.call(prReactions, principal, { environment_id: ws.workspace_id })?.[0] ?? null; }
-    catch (err) { void err; prBinding = null; }
-  }
-
-  return {
-    session_id: sessionId,
-    workspace: {
-      workspace_id: ws.workspace_id,
-      dsh_workspace_id: ws.dsh_workspace_id ?? null,
-      host_id: ws.host_id,
-      name: ws.name,
-      kind: ws.kind,
-      remote_root: ws.remote_root,
-      image: ws.image ?? null,
-      container_id: ws.container_id ?? null,
-      worktree: ws.worktree ?? null,
-    },
-    workspace_id: ws.workspace_id,
-    name: ws.name,
-    kind: ws.kind,
-    remote_root: ws.remote_root,
-    container_id: ws.container_id ?? null,
-    worktree: ws.worktree ?? null,
-    connected,
-    offline: !connected && ws.connection?.code === 'daemon-offline',
-    host_id: host.host_id,
-    host: host.name,
-    host_arch: host.arch ?? null,
-    docker_ready: Boolean(host.docker_ready),
-    profile: profileSummary,
-    needs_model_setup: needsModelSetup,
-    setup_reason: setupReason,
-    active_run: activeRun ?? null,
-    latest_run: latestRun ?? null,
-    diff_summary: latestRun?.diff_summary ?? null,
-    previews: activePreviews,
-    pr_binding: prBinding,
   };
 }
 
@@ -395,7 +308,11 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
     case 'profile.test_provider':
       return handleTestProvider(principal, input, signal, deps);
     case 'session.cockpit.status':
-      return handleSessionCockpitStatus(principal, input, deps);
+      return handleSessionCockpitStatus(principal, input, signal, deps);
+    case 'session.policy.set':
+      return handleSessionPolicySet(principal, input, deps);
+    case 'host.diagnose':
+      return handleHostDiagnose(principal, input, deps);
     default:
       throw new StudioError('unknown-method');
   }

@@ -60,7 +60,7 @@ export function createRpcDispatcher({
 
   return async function dispatch(method, input, signal, principal) {
     if (isPhaseBRpc(method)) return dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify });
-    if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, syncHosts, getCredentialProvider, getSessionPersistence, getSuperAgentStatus });
+    if (isV07Rpc(method)) return dispatchV07Rpc(method, input, signal, principal, { ctx, router, hosts, workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store, previews, prReactions, syncHosts, sessionDefaults, profileForSession, checkCredentialConfigured, getCredentialProvider, getSessionPersistence, getSuperAgentStatus });
     switch (method) {
       case 'status':
         fields(input, []);

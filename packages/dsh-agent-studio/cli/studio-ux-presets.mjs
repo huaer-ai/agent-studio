@@ -65,6 +65,15 @@ export const PROVIDER_PRESETS = Object.freeze({
     reasoningEfforts: Object.freeze([]),
     recommendedBackends: Object.freeze(['opencode', 'agy', 'dsh']),
   }),
+  'local-lan': Object.freeze({
+    id: 'local-lan', route: 'local-lan', displayName: 'Local / LAN (Ollama · vLLM · One-API)',
+    api: 'openai-completions', baseURL: 'http://192.168.1.10:11434/v1',
+    apiKeyRef: '',
+    allowPrivateGateway: true,
+    models: Object.freeze(['qwen2.5-coder:32b', 'deepseek-r1:32b']),
+    reasoningEfforts: Object.freeze(['low', 'medium', 'high']),
+    recommendedBackends: Object.freeze(['opencode', 'agy', 'dsh']),
+  }),
 });
 
 export const DEV_ESSENTIAL_EGRESS_HOSTS = Object.freeze([

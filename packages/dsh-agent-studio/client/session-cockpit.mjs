@@ -1,7 +1,8 @@
-// v1.0 In-Session Coding Cockpit Bar, Left Sidebar Session Badges & Overlay Quick Model Setup Modal.
+// v1.0/v1.1 In-Session Coding Cockpit Bar, T3-Style 3-in-1 Picker, Left Sidebar Badges & Quick Model Setup Modal.
 // Inlined into workspaces-tab.mjs via assets.mjs; top-level identifiers use `sc` / `SC_` prefix.
 import { dictionary as scDictionary } from './i18n.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
+import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
@@ -176,6 +177,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
+  const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
@@ -185,6 +187,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
+    const [diffRefreshing, setDiffRefreshing] = useState(false);
 
     useEffect(() => {
       setDrawer(null);
@@ -237,7 +240,22 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const accent = ok ? 'var(--dsw-alias-state-success-primary,#2e9d57)' : 'var(--dsw-alias-state-warn-primary,#d19a1e)';
 
     const diff = rich?.diff_summary;
+    const diffAdds = diff ? (diff.additions ?? diff.insertions ?? 0) : 0;
+    const diffDels = diff ? (diff.deletions ?? 0) : 0;
+    const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
     const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
+    const refreshLiveDiff = async () => {
+      if (diffRefreshing) return;
+      setDiffRefreshing(true);
+      try {
+        const fresh = await call('session.cockpit.status', { session_id: sessionId, refresh_diff: true }, { timeoutMs: readTimeoutMs });
+        if (fresh?.workspace) setCockpit({ sessionId, data: fresh });
+      } catch (err) {
+        void err;
+      } finally {
+        setDiffRefreshing(false);
+      }
+    };
     const pillBtnStyle = active => ({
       font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer',
       border: `1px solid ${active ? 'var(--dsw-alias-state-business-primary,#3b82c4)' : 'var(--dsw-alias-border-l2,rgba(128,128,128,.3))'}`,
@@ -252,26 +270,34 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
     return h('div', {
       role: 'status', 'data-testid': 'session-environment', style: {
+        position: 'relative',
         boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
         maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))',
         lineHeight: 1.5, padding: '5px 14px', borderRadius: 'var(--dsw-radius-md,8px)',
         background: ok ? undefined : `color-mix(in srgb, ${accent} 12%, transparent)`, overflowWrap: 'anywhere',
       },
     },
-      drawer ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
+      ok && ws ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
       h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
         h('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
         h('strong', { style: { flex: 'none', fontWeight: 550 } }, status),
         target.removed ? null : h('bdi', { title: location, style: { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, location),
         ws?.worktree?.branch ? h('span', { style: { fontSize: '11.5px', opacity: 0.8, fontFamily: 'ui-monospace,monospace' } }, `⎇ ${ws.worktree.branch}`) : null,
-        diff && (diff.insertions || diff.deletions) ? h('span', {
+        diff && (diffAdds > 0 || diffDels > 0) ? h('span', {
           style: { fontSize: '11.5px', fontFamily: 'ui-monospace,monospace' }, 'data-testid': 'cockpit-diff-stat',
         },
-          h('span', { style: { color: '#2e9d57' } }, `+${diff.insertions ?? 0}`), ' ',
-          h('span', { style: { color: '#d6453d' } }, `-${diff.deletions ?? 0}`)) : null,
+          h('span', { style: { color: '#2e9d57' } }, `+${diffAdds}`), ' ',
+          h('span', { style: { color: '#d6453d' } }, `-${diffDels}`)) : null,
         rich?.pr_binding ? h('span', { style: { fontSize: '11.5px', opacity: 0.85 } }, `PR #${rich.pr_binding.pr_number}`) : null,
         h('span', { style: { flex: '1 1 auto' } }),
         ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
+          h(CockpitModelPicker, {
+            t, sessionId, rich,
+            onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
+            onPolicyChanged: res => {
+              if (res?.policy) setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));
+            },
+          }),
           rich?.needs_model_setup ? h('button', {
             type: 'button', style: { ...pillBtnStyle(true), fontWeight: 600 },
             onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
@@ -279,7 +305,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null,
           diff ? h('button', {
             type: 'button', style: pillBtnStyle(drawer === 'diff'), onClick: () => toggleDrawer('diff'), 'data-testid': 'cockpit-diff-toggle',
-          }, `± ${diff.files?.length ?? diff.changed_files ?? 0}`) : null,
+          }, `± ${diffCount}`) : null,
           h('button', {
             type: 'button', style: pillBtnStyle(drawer === 'worktree'), onClick: () => toggleDrawer('worktree'), 'data-testid': 'cockpit-worktree-toggle',
           }, `🌿 ${ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))}`),
@@ -295,13 +321,20 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       drawer === 'diff' && diff ? h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
         h('div', { className: 'as-head' },
           h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
+          rich?.diff_source ? h('span', { className: 'as-chip' }, rich.diff_source === 'workspace' ? (t.cockpitDiffWorkspace ?? 'Live git') : (t.cockpitDiffRun ?? 'Run diff')) : null,
+          h(ScButton, { label: diffRefreshing ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: diffRefreshing, onClick: refreshLiveDiff, testId: 'cockpit-diff-refresh' }),
           h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: () => setDrawer(null) })),
         Array.isArray(diff.files) && diff.files.length > 0
           ? h('div', { className: 'as-scroll', style: { maxHeight: '140px', marginTop: '4px' } },
-            ...diff.files.map(f => h('div', { key: f.path, className: 'as-list-row as-mono' },
-              h('span', { className: 'as-name' }, f.path),
-              h('span', { style: { color: '#2e9d57' } }, `+${f.insertions ?? 0}`),
-              h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`))))
+            ...diff.files.map(f => {
+              const fa = f.additions ?? f.insertions ?? 0;
+              const fd = f.deletions ?? 0;
+              return h('div', { key: f.path, className: 'as-list-row as-mono' },
+                h('span', { className: 'as-name' }, f.path),
+                f.binary ? h('span', { className: 'as-muted' }, 'bin') : h(React.Fragment, null,
+                  h('span', { style: { color: '#2e9d57' } }, `+${fa}`),
+                  h('span', { style: { color: '#d6453d' } }, `-${fd}`)));
+            }))
           : h('div', { className: 'as-muted' }, t.runDiffClean ?? 'Working tree is clean.')) : null,
 
       drawer === 'worktree' && ws ? (ws.worktree

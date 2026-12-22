@@ -27,9 +27,20 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   };
   let profiles = [];
   let quickSetupCalls = 0;
+  let sessionPolicy = { backend: 'opencode', model: 'deepseek-chat', reasoning_effort: 'high', permission_mode: 'auto_edit' };
+  const policyCalls = [];
+  const credSetCalls = [];
 
   await page.route('**/agent-studio-rpc/host.list', r => ok(r, [host]));
   await page.route('**/agent-studio-rpc/host.get', r => ok(r, host));
+  await page.route('**/agent-studio-rpc/host.diagnose', r => ok(r, {
+    host_id: 'h-rb', name: 'rb-arm64', state: 'ready', arch: 'arm64', daemon_online: true,
+    harness_support: true, docker_ready: true, docker_rootless: true,
+    profile: host.profile_id ? { profile_id: 'p-default', name: 'default', providers_count: 1, missing_credentials: [] } : null,
+    clis: [{ name: 'opencode', present: true }, { name: 'git', present: true }],
+    harnesses: [],
+    findings: host.profile_id ? [{ level: 'ok', code: 'all_healthy' }] : [{ level: 'warn', code: 'no_profile', action: 'quick_setup' }],
+  }));
   await page.route('**/agent-studio-rpc/workspace.list', r => ok(r, [ws]));
   await page.route('**/agent-studio-rpc/workspace.get', r => ok(r, ws));
   await page.route('**/agent-studio-rpc/profile.list', r => ok(r, profiles));
@@ -43,12 +54,17 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
     ok: true, status: 200, latency_ms: 36, credential_configured: true,
     discovered_models: ['deepseek-chat', 'deepseek-reasoner'],
   }));
-  await page.route('**/agent-studio-rpc/credential.set', r => ok(r, { configured: true }));
+  await page.route('**/agent-studio-rpc/credential.describe', r => ok(r, {}));
+  await page.route('**/agent-studio-rpc/credential.set', r => {
+    const body = r.request().postDataJSON?.() ?? {};
+    credSetCalls.push(body.payload ?? {});
+    return ok(r, { configured: true });
+  });
   await page.route('**/agent-studio-rpc/profile.quick_setup', r => {
     quickSetupCalls += 1;
     const prof = {
       profile_id: 'p-default', name: 'default', digest: 'a'.repeat(64), hosts: ['h-rb'],
-      content: { model_config: { providers: { deepseek: { api: 'openai-completions', baseURL: 'https://api.deepseek.com', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', models: ['deepseek-chat'] } } } },
+      content: { model_config: { providers: { deepseek: { api: 'openai-completions', baseURL: 'https://api.deepseek.com', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', models: ['deepseek-chat', 'deepseek-reasoner'] } } } },
     };
     profiles = [prof];
     host.profile_id = 'p-default';
@@ -61,11 +77,29 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await page.route('**/agent-studio-rpc/session.environment.status', r => ok(r, {
     name: ws.name, host: host.name, kind: 'sandbox', connected: true, offline: false,
   }));
+  await page.route('**/agent-studio-rpc/session.policy.set', r => {
+    const p = r.request().postDataJSON?.()?.payload ?? {};
+    policyCalls.push(p);
+    sessionPolicy = {
+      backend: p.backend ?? sessionPolicy.backend,
+      model: p.model ?? sessionPolicy.model,
+      reasoning_effort: p.reasoning_effort !== undefined ? p.reasoning_effort : sessionPolicy.reasoning_effort,
+      permission_mode: p.permission_mode ?? sessionPolicy.permission_mode,
+    };
+    return ok(r, { session_id: 's1', policy: sessionPolicy, ...(p.model ? { model_switch: { mode: 'configured', model: p.model } } : {}) });
+  });
   await page.route('**/agent-studio-rpc/session.cockpit.status', r => ok(r, {
     session_id: 's1', workspace: ws, workspace_id: ws.workspace_id, name: ws.name, kind: 'sandbox',
     connected: true, host_id: host.host_id, host: host.name,
     needs_model_setup: host.profile_id === null,
-    diff_summary: { insertions: 18, deletions: 4, files: [{ path: 'src/index.ts', insertions: 18, deletions: 4 }] },
+    session_policy: sessionPolicy,
+    profile: {
+      profile_id: 'p-default', name: 'default', missing_credentials: [],
+      providers: [{ route: 'deepseek', displayName: 'DeepSeek', api: 'openai-completions', configured: true, models: ['deepseek-chat', 'deepseek-reasoner'], reasoningEfforts: ['low', 'medium', 'high'] }],
+      bindings: { opencode: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' } },
+    },
+    diff_source: 'workspace',
+    diff_summary: { total_files: 1, additions: 18, deletions: 4, dirty: true, files: [{ path: 'src/index.ts', additions: 18, deletions: 4 }] },
     previews: [],
   }));
 
@@ -82,13 +116,17 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   assert.match(await ui('workspace-verify-ro').innerText(), /只读验证/);
   assert.match(await ui('workspace-worktree-spawn').innerText(), /派生工作树/);
 
-  // 2) Switch to Hosts tab -> verify Interactive Dotted Topology Map & Resource Probe
+  // 2) Switch to Hosts tab -> verify Interactive Dotted Topology Map, Resource Probe & Host Diagnostics Drawer
   await ui('tab-hosts').click();
   await ui('studio-topology-map').waitFor();
   await ui('topo-branch-rb-arm64').waitFor();
   await ui('topo-probe-btn').click();
   await ui('topo-resources-rb-arm64').waitFor();
   assert.match(await ui('topo-resources-rb-arm64').innerText(), /8 cores.*RAM 12 GB/);
+  await ui('host-diagnose').click();
+  await ui('host-diagnose-drawer').waitFor();
+  await ui('host-diag-finding-no_profile').waitFor();
+  await ui('host-diagnose-close').click();
 
   // 2b) Verify 390x844 phone viewport has ZERO horizontal scrolling on Hosts tab (panel.test.mjs:231)
   await page.setViewportSize({ width: 390, height: 844 });
@@ -120,6 +158,18 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('cockpit-preview-toggle').click();
   await ui('preview-drawer').waitFor();
   assert.equal(await ui('preview-preset-5173').isVisible(), true);
+  await ui('cockpit-preview-toggle').click();
+
+  // Open T3-style 3-in-1 Model + Thinking Level + Permission Mode Popover inside the chat cockpit!
+  await ui('cockpit-model-picker-toggle').click();
+  await ui('cockpit-model-picker').waitFor();
+  await ui('picker-model-search').fill('reasoner');
+  await ui('picker-model-deepseek-reasoner').click();
+  await ui('picker-feedback').waitFor();
+  await ui('picker-perm-full_access').click();
+  assert.ok(policyCalls.some(c => c.model === 'deepseek-reasoner'));
+  assert.ok(policyCalls.some(c => c.permission_mode === 'full_access'));
+  assert.ok(credSetCalls.some(c => c.ref === 'AGENT_STUDIO_DEEPSEEK_KEY'));
 
   assert.deepEqual(pageErrors, []);
 });

@@ -1,6 +1,9 @@
-// v1.0 5-Domain Visual Profile Configurator (Models, CLI Harnesses, Egress, Git/MCP, Sandbox Spec) synced with JSON.
+// v1.0/v1.1 6-Domain Visual Profile Configurator (Models, CLI Harnesses, Egress, Git/MCP, Plugins, Sandbox Spec).
+// Fully localized, supports inline CredentialRef secret entry, stdio+HTTP MCP, Git plugins & pids_limit.
 // Inlined into profiles-tab.mjs via assets.mjs; top-level identifiers use `pb` / `PB_` prefix.
 import { PB_PROVIDERS } from './quick-setup-card.mjs';
+import { createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
+import { pbeRenderGitMcp, pbeRenderPlugins, pbeRenderSandbox } from './profile-builder-extras.mjs';
 
 const PB_BACKEND_COMPAT = Object.freeze({
   'claude-code': ['anthropic-messages'],
@@ -59,13 +62,39 @@ function pbMergeEgress(rules = [], domains = []) {
   return star >= 0 ? [...next.slice(0, star), ...added, ...next.slice(star)] : [...next, ...added, { match: '*', action: 'deny' }];
 }
 
-export function createVisualProfileBuilder({ React, Button }) {
-  const h = React.createElement;
-  const { useState } = React;
+function pbCollectRefs(doc) {
+  const refs = [];
+  for (const s of Object.values(doc?.model_config?.providers ?? {})) if (s?.apiKeyRef) refs.push(s.apiKeyRef);
+  if (doc?.git?.credentials?.token) refs.push(doc.git.credentials.token);
+  for (const m of Object.values(doc?.mcp_servers ?? {})) {
+    if (m?.credentials && typeof m.credentials === 'object') refs.push(...Object.values(m.credentials));
+  }
+  for (const p of doc?.plugins ?? []) if (p?.credential_ref) refs.push(p.credential_ref);
+  if (doc?.sandbox_spec?.registry_credential_ref) refs.push(doc.sandbox_spec.registry_credential_ref);
+  return [...new Set(refs.filter(Boolean))];
+}
 
-  return function VisualProfileBuilder({ t, jsonText, onChangeJson, hosts = [], disabled = false }) {
+export function createVisualProfileBuilder({ React, call, Button }) {
+  const h = React.createElement;
+  const { useState, useEffect = () => {} } = React;
+  const SecretRefInput = createSecretRefInput({ React, call, Button });
+
+  return function VisualProfileBuilder({ t, jsonText, onChangeJson, hosts = [], disabled = false, onCredChanged = null, probeCreds = false }) {
     const [sec, setSec] = useState('providers');
+    const [credMap, setCredMap] = useState({});
+    const [secretDrafts, setSecretDrafts] = useState({});
     const doc = pbSafeParse(jsonText);
+    const refKey = doc ? pbCollectRefs(doc).sort().join('|') : '';
+
+    useEffect(() => {
+      if (!probeCreds || !refKey || typeof call !== 'function') return undefined;
+      let alive = true;
+      void siFetchCredentialStatus(call, refKey.split('|')).then(map => {
+        if (alive) setCredMap(prev => ({ ...prev, ...map }));
+      });
+      return () => { alive = false; };
+    }, [probeCreds, refKey]);
+
     if (!doc) return null;
 
     const patch = mutator => {
@@ -74,18 +103,29 @@ export function createVisualProfileBuilder({ React, Button }) {
       onChangeJson(JSON.stringify(clone, null, 2));
     };
 
+    const setDraftVal = (k, v) => setSecretDrafts(prev => ({ ...prev, [k]: v }));
+    const markSaved = ref => {
+      setCredMap(prev => ({ ...prev, [ref]: { configured: true, writable: true } }));
+      onCredChanged?.();
+    };
+
     const providers = doc.model_config?.providers ?? {};
     const bindings = doc.model_config?.backend_bindings ?? {};
     const harnesses = doc.harnesses ?? {};
     const egress = Array.isArray(doc.egress_rules) ? doc.egress_rules : [];
     const mcp = doc.mcp_servers ?? {};
+    const plugins = Array.isArray(doc.plugins) ? doc.plugins : [];
     const sandbox = doc.sandbox_spec ?? {};
     const installedTools = new Set(hosts.flatMap(host => Object.keys(host?.tools ?? {}).filter(k => Boolean(host.tools[k]))));
 
     const addPresetProvider = p => patch(d => {
       d.model_config ??= { providers: {} };
       d.model_config.providers ??= {};
-      d.model_config.providers[p.route] = { api: p.api, baseURL: p.baseURL, apiKeyRef: p.apiKeyRef, displayName: p.label, models: [...p.models], reasoningEfforts: ['low', 'medium', 'high'] };
+      d.model_config.providers[p.route] = {
+        api: p.api, baseURL: p.baseURL,
+        ...(p.apiKeyRef ? { apiKeyRef: p.apiKeyRef } : {}),
+        displayName: p.label, models: [...p.models], reasoningEfforts: ['low', 'medium', 'high'],
+      };
       d.model_config.backend_bindings ??= {};
       for (const [b, apis] of Object.entries(PB_BACKEND_COMPAT)) {
         if (apis.includes(p.api) && !d.model_config.backend_bindings[b]) d.model_config.backend_bindings[b] = { provider: p.route, model: p.models[0] };
@@ -99,6 +139,7 @@ export function createVisualProfileBuilder({ React, Button }) {
       ['harnesses', t.visualSecHarnesses ?? 'CLI Harnesses', Object.keys(harnesses).length],
       ['egress', t.visualSecEgress ?? 'Egress & Proxy', egress.length],
       ['gitmcp', t.visualSecGitMcp ?? 'Git, PR & MCP', Object.keys(mcp).length + (doc.git?.hosts?.length ?? 0)],
+      ['plugins', t.visualSecPlugins ?? 'Plugins', plugins.length],
       ['sandbox', t.visualSecSandbox ?? 'Sandbox Spec', sandbox.image ? 1 : 0],
     ];
 
@@ -113,7 +154,7 @@ export function createVisualProfileBuilder({ React, Button }) {
         h('div', { className: 'as-chips' },
           ...PB_PROVIDERS.map(p => h(Button, { key: p.id, label: `+ ${p.label}`, small: true, variant: 'ghost', disabled, onClick: () => addPresetProvider(p), testId: `visual-add-provider-${p.id}` })),
           h(Button, {
-            label: '+ Custom', small: true, variant: 'ghost', disabled,
+            label: t.pbCustomGateway ?? '+ Custom Gateway', small: true, variant: 'ghost', disabled,
             onClick: () => addPresetProvider({ route: `gateway-${Object.keys(providers).length + 1}`, label: 'Custom Gateway', api: 'openai-completions', baseURL: 'https://api.example.com/v1', apiKeyRef: 'AGENT_STUDIO_GATEWAY_KEY', models: ['gpt-4o'] }),
           })),
         ...Object.entries(providers).map(([rKey, spec]) => h('div', { key: rKey, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
@@ -137,19 +178,28 @@ export function createVisualProfileBuilder({ React, Button }) {
                 for (const [b, bind] of Object.entries(d.model_config.backend_bindings ?? {})) if (bind?.provider === rKey) delete d.model_config.backend_bindings[b];
               }),
             })),
-          h('div', { className: 'as-grid-2' },
-            h('input', {
-              className: 'as-input as-mono', value: spec.apiKeyRef ?? '', placeholder: 'AGENT_STUDIO_API_KEY', disabled,
-              onChange: e => patch(d => { d.model_config.providers[rKey].apiKeyRef = e.target.value.toUpperCase(); }),
+          h('input', {
+            className: 'as-input as-mono',
+            value: (spec.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).join(', '),
+            placeholder: t.quickSetupModels ?? 'model-1, model-2', disabled,
+            onChange: e => patch(d => { d.model_config.providers[rKey].models = e.target.value.split(',').map(s => s.trim()).filter(Boolean); }),
+          }),
+          h(SecretRefInput, {
+            t, compact: true, disabled,
+            refName: spec.apiKeyRef ?? '',
+            defaultRef: `AGENT_STUDIO_${rKey.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_KEY`,
+            onChangeRef: val => patch(d => {
+              if (val.trim()) d.model_config.providers[rKey].apiKeyRef = val.trim();
+              else delete d.model_config.providers[rKey].apiKeyRef;
             }),
-            h('input', {
-              className: 'as-input as-mono',
-              value: (spec.models ?? []).map(m => (typeof m === 'string' ? m : m?.id ?? '')).join(', '),
-              placeholder: 'model-1, model-2', disabled,
-              onChange: e => patch(d => { d.model_config.providers[rKey].models = e.target.value.split(',').map(s => s.trim()).filter(Boolean); }),
-            })))),
+            value: secretDrafts[`prov:${rKey}`] ?? '',
+            onChangeValue: v => setDraftVal(`prov:${rKey}`, v),
+            configured: spec.apiKeyRef ? credMap[spec.apiKeyRef]?.configured === true : false,
+            onSaved: markSaved,
+            testIdPrefix: `pb-prov-secret-${rKey}`,
+          }))),
         Object.keys(providers).length > 0 ? h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('strong', null, 'Agent Backend Routing'),
+          h('strong', null, t.pbBackendRouting ?? 'Agent backend routing'),
           ...Object.entries(PB_BACKEND_COMPAT).map(([backend, compatApis]) => {
             const compatRoutes = Object.entries(providers).filter(([, s]) => compatApis.includes(s?.api));
             const cur = bindings[backend] ?? null;
@@ -166,7 +216,7 @@ export function createVisualProfileBuilder({ React, Button }) {
                   d.model_config.backend_bindings[backend] = { provider: nextRoute, model: (typeof firstM === 'string' ? firstM : firstM?.id) || 'default' };
                 }),
               },
-                h('option', { value: '' }, '(unbound)'),
+                h('option', { value: '' }, t.pbUnbound ?? '(unbound)'),
                 ...compatRoutes.map(([rk]) => h('option', { key: rk, value: rk }, rk))),
               cur ? h('select', {
                 className: 'as-input as-mono as-grow', value: cur.model ?? '', disabled,
@@ -179,7 +229,7 @@ export function createVisualProfileBuilder({ React, Button }) {
                   else delete d.model_config.backend_bindings[backend].reasoningEffort;
                 }),
               },
-                h('option', { value: '' }, 'Effort: Auto'),
+                h('option', { value: '' }, t.pbEffortAuto ?? 'Thinking: Auto'),
                 h('option', { value: 'low' }, 'Low'),
                 h('option', { value: 'medium' }, 'Medium'),
                 h('option', { value: 'high' }, 'High')) : null);
@@ -211,19 +261,19 @@ export function createVisualProfileBuilder({ React, Button }) {
       sec === 'egress' ? h('div', { className: 'as-section', style: { gap: '8px' } },
         h('div', { className: 'as-actions' },
           h(Button, {
-            label: '+ Allow provider domains', small: true, disabled,
+            label: t.pbAllowProviderDomains ?? '+ Allow provider domains', small: true, disabled,
             onClick: () => patch(d => {
               const doms = Object.values(d.model_config?.providers ?? {}).map(s => pbHostFromUrl(s?.baseURL)).filter(Boolean);
               d.egress_rules = pbMergeEgress(d.egress_rules, doms);
             }),
           }),
           h(Button, {
-            label: '+ Allow GitHub / npm / PyPI / Go / Crates', small: true, disabled,
+            label: t.pbAllowDevHosts ?? '+ Allow GitHub / npm / PyPI / Go / Crates', small: true, disabled,
             onClick: () => patch(d => { d.egress_rules = pbMergeEgress(d.egress_rules, PB_DEV_HOSTS); }),
             testId: 'visual-egress-dev-bundle',
           }),
           h(Button, {
-            label: '+ Rule', small: true, variant: 'ghost', disabled,
+            label: t.pbAddRule ?? '+ Add rule', small: true, variant: 'ghost', disabled,
             onClick: () => patch(d => { d.egress_rules = [...(d.egress_rules ?? []), { match: 'example.com', action: 'direct' }]; }),
           })),
         ...egress.map((rule, idx) => h('div', { key: `${idx}:${rule.match}`, className: 'as-list-row' },
@@ -249,73 +299,8 @@ export function createVisualProfileBuilder({ React, Button }) {
           }) : null,
           h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { d.egress_rules.splice(idx, 1); }) })))) : null,
 
-      sec === 'gitmcp' ? h('div', { className: 'as-section', style: { gap: '8px' } },
-        h('div', { className: 'as-grid-2' },
-          h('label', { className: 'as-field' },
-            h('span', { className: 'as-label' }, 'Git hosts (comma-separated)'),
-            h('input', {
-              className: 'as-input as-mono', value: (doc.git?.hosts ?? []).join(', '), placeholder: 'github.com, gitlab.com', disabled,
-              onChange: e => patch(d => {
-                const list = e.target.value.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-                if (!list.length) { delete d.git; return; }
-                d.git = { hosts: list, credentials: { token: d.git?.credentials?.token ?? 'AGENT_STUDIO_GIT_TOKEN' } };
-              }),
-            })),
-          h('label', { className: 'as-field' },
-            h('span', { className: 'as-label' }, 'Skills (comma-separated)'),
-            h('input', {
-              className: 'as-input as-mono', value: (doc.skills ?? []).join(', '), placeholder: 'github:org/skills/review', disabled,
-              onChange: e => patch(d => {
-                const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
-                if (list.length) d.skills = list; else delete d.skills;
-              }),
-            }))),
-        h('div', { className: 'as-actions' },
-          h(Button, {
-            label: '+ Add HTTP MCP Server', small: true, variant: 'ghost', disabled,
-            onClick: () => patch(d => {
-              d.mcp_servers ??= {};
-              d.mcp_servers[`mcp-${Object.keys(d.mcp_servers).length + 1}`] = { transport: 'http', url: 'https://mcp.example.com/sse', credentials: { AUTHORIZATION: 'AGENT_STUDIO_MCP_TOKEN' } };
-            }),
-          })),
-        ...Object.entries(mcp).map(([mName, mSpec]) => h('div', { key: mName, className: 'as-list-row' },
-          h('code', { className: 'as-mono' }, mName),
-          h('input', {
-            className: 'as-input as-mono as-grow', value: mSpec.url ?? '', placeholder: 'https://mcp.example.com', disabled,
-            onChange: e => patch(d => { d.mcp_servers[mName].url = e.target.value; }),
-          }),
-          h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { delete d.mcp_servers[mName]; if (!Object.keys(d.mcp_servers).length) delete d.mcp_servers; }) })))) : null,
-
-      sec === 'sandbox' ? h('div', { className: 'as-grid-2' },
-        h('label', { className: 'as-field' },
-          h('span', { className: 'as-label' }, t.sandboxImage ?? 'Default Sandbox Image'),
-          h('input', {
-            className: 'as-input as-mono', value: sandbox.image ?? '', placeholder: 'agent-studio-sandbox:local', disabled,
-            onChange: e => patch(d => {
-              d.sandbox_spec ??= {};
-              if (e.target.value.trim()) d.sandbox_spec.image = e.target.value.trim(); else delete d.sandbox_spec.image;
-            }),
-          })),
-        h('div', { className: 'as-grid-2' },
-          h('label', { className: 'as-field' },
-            h('span', { className: 'as-label' }, 'CPU Cores'),
-            h('input', {
-              className: 'as-input as-mono', type: 'number', min: 1, max: 128, value: sandbox.cpus ?? '', placeholder: '4', disabled,
-              onChange: e => patch(d => {
-                d.sandbox_spec ??= {};
-                const v = Number(e.target.value);
-                if (v > 0) d.sandbox_spec.cpus = v; else delete d.sandbox_spec.cpus;
-              }),
-            })),
-          h('label', { className: 'as-field' },
-            h('span', { className: 'as-label' }, 'Memory (MB)'),
-            h('input', {
-              className: 'as-input as-mono', type: 'number', min: 256, step: 256, value: sandbox.memory_mb ?? '', placeholder: '4096', disabled,
-              onChange: e => patch(d => {
-                d.sandbox_spec ??= {};
-                const v = Number.parseInt(e.target.value, 10);
-                if (v >= 256) d.sandbox_spec.memory_mb = v; else delete d.sandbox_spec.memory_mb;
-              }),
-            })))) : null);
+      sec === 'gitmcp' ? pbeRenderGitMcp({ h, Button, SecretRefInput, t, doc, mcp, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
+      sec === 'plugins' ? pbeRenderPlugins({ h, Button, SecretRefInput, t, plugins, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null,
+      sec === 'sandbox' ? pbeRenderSandbox({ h, SecretRefInput, t, sandbox, disabled, patch, credMap, secretDrafts, setDraftVal, markSaved }) : null);
   };
 }

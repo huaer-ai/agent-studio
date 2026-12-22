@@ -73,7 +73,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
   const QuickSetupCard = createQuickSetupCard({ React, call, Button, Problem });
-  const VisualProfileBuilder = createVisualProfileBuilder({ React, Button });
+  const VisualProfileBuilder = createVisualProfileBuilder({ React, call, Button });
 
   function CredentialRows({ t, profile, boundHosts, run, busy, onDone, callWithFeedback, credVersion, onCredChanged, staleCheck }) {
     const [check, setCheck] = useState(null);
@@ -253,7 +253,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h('div', { className: 'as-actions', style: { marginTop: '6px' } },
             h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', disabled: saving, onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
         invalid === null ? h(VisualProfileBuilder, {
-          t, jsonText: text, hosts, disabled: saving,
+          t, jsonText: text, hosts, disabled: saving, onCredChanged, probeCreds: true,
           onChangeJson: nextJson => setActiveDraft({ text: nextJson, baseDigest, keptDraft, conflict: serverConflict }),
         }) : null,
         h('div', { className: 'as-advanced-json' },
@@ -308,7 +308,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           ...[['claude', t.templateClaude], ['codex', t.templateCodex], ['both', t.templateBoth], ['git', t.templateGit], ['enterprise', t.templateEnterprise]].map(([key, label]) =>
             h(Button, { key, label, small: true, disabled: creating, onClick: () => setCur({ ...cur, text: template(key) }), testId: `profile-template-${key}` }))),
         invalid === null ? h(VisualProfileBuilder, {
-          t, jsonText: text, hosts, disabled: creating,
+          t, jsonText: text, hosts, disabled: creating, probeCreds: hosts.length > 0,
           onChangeJson: nextJson => setCur({ ...cur, text: nextJson }),
         }) : null,
         h('div', { className: 'as-advanced-json' },

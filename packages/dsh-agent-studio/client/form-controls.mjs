@@ -25,10 +25,10 @@ export function createFormControls(React) {
       help ? createElement('span', { id: `${id}-hint`, style: invalid ? { color: 'var(--as-danger)' } : undefined }, help) : null);
   }
 
-  function TextInput({ value, onChange, testId, placeholder, type, autoFocus, ariaLabel, required }) {
+  function TextInput({ value, onChange, testId, placeholder, type, autoFocus, ariaLabel, required, list }) {
     const field = React.useContext(FieldContext);
     return createElement('input', {
-      className: 'as-input', type: type ?? 'text', value, placeholder, autoFocus, required, ...field,
+      className: 'as-input', type: type ?? 'text', value, placeholder, autoFocus, required, list, ...field,
       'aria-label': ariaLabel, onChange: event => onChange(event.target.value), 'data-testid': testId, autoComplete: 'off', spellCheck: false,
     });
   }

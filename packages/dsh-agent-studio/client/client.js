@@ -101,7 +101,7 @@ function loadModules() {
         const deps={React,call,parseTags,Badge,Button,Problem,Icon,Empty,SectionHead,...hostsMod.createFormControls(React)};
         return {
           dictionary:i18n.dictionary,hostAvailability:hostsMod.hostAvailability,sessionReady:workspacesMod.sessionReady,
-          triggerCommandPalette:workspacesMod.triggerCommandPalette,
+          triggerCommandPalette:workspacesMod.triggerCommandPalette,openQuickModelSetup:workspacesMod.openQuickModelSetup,
           HostsTab:hostsMod.createHostsTab(deps),WorkspacesTab:workspacesMod.createWorkspacesTab(deps),
           RunsTab:workspacesMod.createRunsTab({...deps,requestId,timeoutMs:READ_TIMEOUT_MS}),ProfilesTab:profilesMod.createProfilesTab(deps),
           AutopilotTab:profilesMod.createAutopilotTab?.(deps)??(()=>null),NotifyTab:profilesMod.createNotifyTab?.(deps)??(()=>null),
@@ -345,7 +345,7 @@ function Panel({useWorkspaces}={}) {
           ...TABS.map(name=>h(`div`,{key:name,role:`tabpanel`,id:`${tabId}-panel-${name}`,'aria-labelledby':`${tabId}-tab-${name}`,
             hidden:tab!==name,tabIndex:0,'aria-busy':!data.loaded&&!loadError},tab!==name?null:
             tab===`workspaces`?h(mods.WorkspacesTab,{...common,hostName,openSession,hasSessions,workspaceDraft,setWorkspaceDraft})
-            :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
+            :tab===`hosts`?h(mods.HostsTab,{...common,openSession,hostDraft,setHostDraft,onQuickSetup:mods.openQuickModelSetup,openHere:hostId=>go(`workspaces`,{openDirectory:true,host_id:hostId})})
             :tab===`runs`?h(mods.RunsTab,{...common,hostName,eventsMode:eventsState.mode===`idle`?null:eventsState.mode,openRunSession,knownSessionIds,notifyEnabled,notifyPermission,onToggleNotify})
             :tab===`autopilot`?h(mods.AutopilotTab,{...common})
             :tab===`notify`?h(mods.NotifyTab,{...common})

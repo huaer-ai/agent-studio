@@ -6,10 +6,10 @@
 export const DEFAULT_AUDIT_RETENTION_DAYS = 30;
 export const AUDIT_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-export const READ_ONLY_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|presets|history|replay|usage)$/;
+export const READ_ONLY_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|select|export|info|inspect|presets|history|replay|usage|diagnose)$/;
 // External write audit (`rpc.external` on success) skips read-only calls and per-chunk upload data windows
 // (upload writes are audited at file.upload.begin / file.upload.commit), while failed chunks remain audited as rpc.failed (#200).
-export const SKIP_EXTERNAL_AUDIT_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|presets|history|replay|usage)$/;
+export const SKIP_EXTERNAL_AUDIT_RPC = /^status$|\.(?:list|get|check|describe|browse|status|log|branches|diff|download|chunk|select|export|info|inspect|presets|history|replay|usage|diagnose)$/;
 
 export const AUTH_DENIED_CODES = Object.freeze(new Set([
   'unauthorized',
