@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import { toAnchorPath } from '../router/agent-routing.mjs';
 import { ChannelState, StudioError } from '../store.mjs';
 import { BACKEND_PROTOCOLS, PROVIDER_ROUTE } from '../profiles/schema.mjs';
+import { OPENCODE_BUILTIN_FREE_MODELS } from './code-agents-auth.mjs';
 import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 
 // dsh 0.3 moved the login URL to the token provider. Do not write an arbitrary
@@ -172,6 +173,12 @@ export function listCatalogModelsForBackend(profiles, principal, backend, { host
           ...(m && typeof m === 'object' && Array.isArray(m.reasoningEfforts) ? { reasoningEfforts: m.reasoningEfforts } : {}),
         });
       }
+    }
+  }
+  if (backend === 'opencode') {
+    const scopeIds = hostId ? [hostId] : hostIds;
+    for (const bm of codeAgents?.getOpencodeBuiltinModels?.(scopeIds) ?? OPENCODE_BUILTIN_FREE_MODELS) {
+      push({ id: bm.id, name: `${bm.name || bm.id} (Free)`, reasoningEfforts: bm.reasoningEfforts });
     }
   }
   return items;

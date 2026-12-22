@@ -276,6 +276,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                     ? (hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
                 hostInfo?.sandbox_proxy_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓') : null,
+                hostInfo?.proxy_hint ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `🌐 ${hostInfo.proxy_hint}`) : null,
                 h('span', { className: 'as-chip' }, t.agentsModelsAvailable ? t.agentsModelsAvailable(agent.models.length) : `${agent.models.length} models`)),
 
               h('div', { className: 'as-actions' },
@@ -306,8 +307,8 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                   ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.agentsNoModelsHint ? t.agentsNoModelsHint((agent.protocols ?? []).join(', ')) : (agent.protocols ?? []).join(', '))
                   : agent.models.map(m => h('div', { key: `${m.dsh_provider}:${m.id}`, className: 'as-list-row' },
                       h('span', { className: 'as-name as-mono' }, m.label || m.id),
-                      h('span', { className: 'as-chip', 'data-tone': m.source === 'subscription' ? 'ok' : undefined },
-                        m.source === 'subscription' ? (t.agentsSourceSub ?? 'Sub') : m.source === 'dsh' ? (t.agentsSourceDsh ?? 'DSH') : (t.agentsSourceProfile ?? 'Profile'))))) : null);
+                      h('span', { className: 'as-chip', 'data-tone': (m.source === 'subscription' || m.source === 'builtin') ? 'ok' : undefined },
+                        m.source === 'subscription' ? (t.agentsSourceSub ?? 'Sub') : m.source === 'builtin' ? (t.agentsSourceBuiltin ?? 'Free') : m.source === 'dsh' ? (t.agentsSourceDsh ?? 'DSH') : (t.agentsSourceProfile ?? 'Profile'))))) : null);
           })));
   };
 }

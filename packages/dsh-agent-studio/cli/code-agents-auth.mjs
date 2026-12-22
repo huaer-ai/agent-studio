@@ -1,4 +1,5 @@
 // Headless remote Subscription / OAuth Login (BYOS) flow primitives & Code Agent specifications.
+import { randomUUID } from 'node:crypto';
 import { dirname, posix } from 'node:path';
 import { StudioError, requireThat } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
@@ -9,6 +10,93 @@ const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 export const URL_RE = /https:\/\/[^\s"'<>)\]]+/g;
 export const DEVICE_CODE_RE = /\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/;
 const SECRET_SCRUB_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|"(?:access_token|refresh_token|id_token|api_key|apiKey)"\s*:\s*"[^"]+"|[?&#](?:access_token|refresh_token|id_token|token)=[^\s&#"']+|[?&#]code=(?!true\b|false\b)[A-Za-z0-9._~+/=-]{8,})/gi;
+
+export const OPENCODE_BUILTIN_FREE_MODELS = Object.freeze([
+  { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/big-pickle', name: 'Big Pickle (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/mimo-v2.6-flash-free', name: 'MiMo V2.6 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/flint-40b-free', name: 'Flint 40B (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/hy4-flash-free', name: 'HY4 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/iceman-free', name: 'Iceman (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/nemotron-3.5-super-vl-free', name: 'Nemotron 3.5 Super VL (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/nemotron-3.5-lightning-free', name: 'Nemotron 3.5 Lightning (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+]);
+
+export function parseOpencodeBuiltinModels(stdout) {
+  const seen = new Set();
+  const out = [];
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!/^opencode\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/.test(line) || seen.has(line)) continue;
+    seen.add(line);
+    const bare = line.slice('opencode/'.length);
+    out.push({ id: line, name: bare, reasoningEfforts: ['low', 'medium', 'high'] });
+  }
+  return out;
+}
+
+export async function probeHostOpencodeModels(client, cliPath) {
+  if (!client || client.closed || !cliPath || typeof client.onNotification !== 'function') return [];
+  const execId = `probe-oc-${randomUUID().slice(0, 8)}`;
+  let out = '';
+  let settled = false;
+  await new Promise(resolve => {
+    const done = () => { if (settled) return; settled = true; clearTimeout(timer); unsub?.(); resolve(); };
+    const timer = setTimeout(done, 4000);
+    timer.unref?.();
+    const unsub = client.onNotification('exec.event', ev => {
+      if (!ev || (ev.id ?? ev.exec_id) !== execId) return;
+      if (ev.kind === 'stdout') {
+        const b64 = typeof ev.data_b64 === 'string' ? ev.data_b64 : (typeof ev.data?.base64 === 'string' ? ev.data.base64 : '');
+        out += b64 ? Buffer.from(b64, 'base64').toString('utf8') : (typeof ev.data?.text === 'string' ? ev.data.text : '');
+      } else if (ev.kind === 'exit' || ev.kind === 'exited') done();
+    });
+    const startParams = { id: execId, argv: [cliPath, 'models'], cwd: '/tmp' };
+    const p = typeof client.execStart === 'function' ? client.execStart(startParams, { timeoutMs: 4000 }) : client.call('exec.start', startParams, { timeoutMs: 4000 });
+    p.catch(done);
+  });
+  return parseOpencodeBuiltinModels(out);
+}
+
+export function resolveBareHostBackendEnv(profileContent, backend) {
+  const backends = profileContent?.backends;
+  if (!backends || typeof backends !== 'object') return null;
+  const raw = backends[backend]?.env ?? (backend === 'claude-code' ? backends.claude?.env : undefined);
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string' && v.length > 0) out[k] = v;
+  }
+  const httpP = out.HTTP_PROXY ?? out.http_proxy ?? '';
+  const httpsP = out.HTTPS_PROXY ?? out.https_proxy ?? '';
+  const allP = out.ALL_PROXY ?? out.all_proxy ?? '';
+  if (httpP) { out.HTTP_PROXY = httpP; out.http_proxy = httpP; }
+  if (httpsP) { out.HTTPS_PROXY = httpsP; out.https_proxy = httpsP; }
+  if (allP) { out.ALL_PROXY = allP; out.all_proxy = allP; }
+  if (httpP || httpsP || allP) {
+    const noP = out.NO_PROXY ?? out.no_proxy ?? '';
+    const parts = noP ? noP.split(',').map(s => s.trim()).filter(Boolean) : [];
+    for (const req of ['127.0.0.1', 'localhost']) {
+      if (!parts.some(p => p.toLowerCase() === req)) parts.push(req);
+    }
+    out.NO_PROXY = parts.join(',');
+    out.no_proxy = out.NO_PROXY;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function extractBackendProxyDisplay(profileContent, backend) {
+  const env = resolveBareHostBackendEnv(profileContent, backend);
+  const raw = env?.HTTPS_PROXY || env?.HTTP_PROXY || env?.ALL_PROXY || '';
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    return u.host || '';
+  } catch (err) {
+    void err;
+    return '';
+  }
+}
 
 export const CODE_AGENT_SPECS = Object.freeze([
   {
@@ -38,7 +126,7 @@ export const CODE_AGENT_SPECS = Object.freeze([
   },
   {
     id: 'agy', name: 'Antigravity', name_en: 'Antigravity', icon: '▲', dsh_provider: 'studio:agy', cli_name: 'agy',
-    supports_subscription: true, headless_login_supported: false, subscription_label: 'Google Antigravity 订阅', subscription_label_en: 'Google Antigravity Subscription',
+    supports_subscription: true, headless_login_supported: true, subscription_label: 'Google Antigravity 订阅', subscription_label_en: 'Google Antigravity Subscription',
     protocols: BACKEND_PROTOCOLS.agy,
     subscription_models: [
       { id: 'gemini-helium-high', name: 'Gemini Helium (High)', reasoningEfforts: ['low', 'medium', 'high'] },
@@ -120,6 +208,14 @@ export function buildLoginCommand(backend, cliPath, authDir, method) {
         pty: true,
         instructions_key: 'agentLoginHintCodex',
         instructions: '打开下方 OpenAI 验证链接并输入一次性验证码完成 ChatGPT 订阅登录。',
+      };
+    case 'agy':
+      return {
+        command: `${bin} login --no-browser`,
+        env: { BROWSER: 'echo', TERM: 'xterm-256color' },
+        pty: true,
+        instructions_key: 'agentLoginHintAgy',
+        instructions: '打开下方 Google 授权链接完成 Antigravity 订阅登录，然后将浏览器返回的授权码（或完整回调 URL）粘贴回下方输入框提交。',
       };
     case 'opencode':
       return {

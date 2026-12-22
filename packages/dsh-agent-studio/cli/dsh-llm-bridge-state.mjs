@@ -14,7 +14,8 @@ const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a
 
 export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
   let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
-  let dispatchEnv = envTarget.env ? { ...envTarget.env } : undefined;
+  const profileEnv = envTarget.kind !== 'sandbox' && typeof envTarget.backendEnv === 'function' ? envTarget.backendEnv(backend) : null;
+  let dispatchEnv = (profileEnv || envTarget.env) ? { ...(profileEnv ?? {}), ...(envTarget.env ?? {}) } : undefined;
   if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
     const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
     if (envTarget.kind === 'sandbox') {
@@ -25,7 +26,6 @@ export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
     } else if (backend !== 'claude-code' && backend !== 'codex') {
       effectiveModel = effectiveModel.replace(/^subscription\//, '');
     } else {
-      // Preserve subscription/<model> (and __sub_* routes) for Claude/Codex so Go Daemon routes to managed auth without models.json hijack.
       const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
       if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
     }

@@ -4,8 +4,9 @@ import { requireThat, text } from '../store.mjs';
 import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
 import { HARNESS_PRESETS } from '../profiles/harness-presets.mjs';
 import {
-  AUTH_BACKENDS, CODE_AGENT_SPECS, ambientMarkerPaths, authDirForHost, authMarkerPaths,
-  buildLoginCommand, ingestLoginOutput, sanitizeInstance, shellQuote,
+  AUTH_BACKENDS, CODE_AGENT_SPECS, OPENCODE_BUILTIN_FREE_MODELS, ambientMarkerPaths,
+  authDirForHost, authMarkerPaths, buildLoginCommand, extractBackendProxyDisplay,
+  ingestLoginOutput, probeHostOpencodeModels, resolveBareHostBackendEnv, sanitizeInstance, shellQuote,
 } from './code-agents-auth.mjs';
 export { CODE_AGENT_SPECS };
 
@@ -20,6 +21,7 @@ export class CodeAgentsService {
     this.ctx = ctx;
     this.onAuthChanged = onAuthChanged;
     this.authCache = new Map();
+    this.opencodeModelsCache = new Map();
     this.flows = new Map();
   }
 
@@ -28,6 +30,22 @@ export class CodeAgentsService {
   hasAnySubscriptionAuth(backend) {
     for (const [k, st] of this.authCache) if (k.includes(`:${backend}:`) && st?.authenticated === true) return true;
     return false;
+  }
+
+  getOpencodeBuiltinModels(hostIds) {
+    const ids = Array.isArray(hostIds) && hostIds.length > 0 ? hostIds : [...this.opencodeModelsCache.keys()];
+    const merged = [], seen = new Set();
+    for (const id of ids) {
+      for (const m of this.opencodeModelsCache.get(id) ?? []) {
+        if (m?.id && !seen.has(m.id)) { seen.add(m.id); merged.push(m); }
+      }
+    }
+    return merged.length > 0 ? merged : [...OPENCODE_BUILTIN_FREE_MODELS];
+  }
+
+  async #probeOpencodeBuiltinModels(hostId, cliPath) {
+    const parsed = await probeHostOpencodeModels(this.daemons?.getClient?.(hostId), cliPath);
+    if (parsed.length > 0) this.opencodeModelsCache.set(hostId, parsed);
   }
 
   /** Return explicit `llm_gateway` upstream hosts needed for managed sandbox subscription proxies on `hostId` (I1). */
@@ -161,6 +179,13 @@ export class CodeAgentsService {
 
     const authDir = authDirForHost(host, backend, inst);
     const spec = buildLoginCommand(backend, cliPath, authDir, method);
+    let profileBackendEnv = null;
+    try {
+      const pid = this.profiles?.assigned?.(host_id);
+      const prof = pid ? this.profiles?.get?.(principal, pid) : null;
+      profileBackendEnv = resolveBareHostBackendEnv(prof?.content, backend);
+    } catch (err) { void err; }
+    const startEnv = profileBackendEnv ? { ...profileBackendEnv, ...spec.env } : spec.env;
     const flowId = `auth-${randomUUID().slice(0, 12)}`;
     const flow = {
       flow_id: flowId, principal, host_id, host_name: host.name, backend, instance: inst, exec_id: flowId,
@@ -207,7 +232,7 @@ export class CodeAgentsService {
     });
 
     const startParams = {
-      id: flowId, argv: ['/bin/sh', '-c', spec.command], cwd: '/tmp', env: spec.env,
+      id: flowId, argv: ['/bin/sh', '-c', spec.command], cwd: '/tmp', env: startEnv,
       ...(spec.pty ? { pty: true, cols: 2048, rows: 32 } : { stdin_pipe: true }),
     };
     try {
@@ -294,16 +319,21 @@ export class CodeAgentsService {
     const scopedHosts = host_id ? allHosts.filter(h => h.host_id === host_id) : allHosts;
     for (const h of scopedHosts) {
       if (this.daemons?.getClient?.(h.host_id) && (probe_auth || !this.authCache.has(`${h.host_id}:agy:default`))) {
-        await Promise.all(['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })));
+        await Promise.all([
+          ...['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })),
+          ...(typeof h.tools?.opencode === 'string' && (probe_auth || !this.opencodeModelsCache.has(h.host_id))
+            ? [this.#probeOpencodeBuiltinModels(h.host_id, h.tools.opencode).catch(err => { void err; })] : []),
+        ]);
       }
     }
 
-    const profileProviders = new Map(), harnesses = new Map();
+    const profileProviders = new Map(), harnesses = new Map(), hostProfiles = new Map();
     for (const h of scopedHosts) {
       const pid = this.profiles.assigned(h.host_id);
       if (!pid) continue;
       let prof;
       try { prof = this.profiles.get(principal, pid); } catch (err) { void err; continue; }
+      if (prof?.content) hostProfiles.set(h.host_id, prof.content);
       for (const [route, spec] of Object.entries(prof?.content?.model_config?.providers ?? {})) {
         if (!profileProviders.has(route)) profileProviders.set(route, { route, ...spec });
       }
@@ -319,11 +349,12 @@ export class CodeAgentsService {
       const hostStatus = scopedHosts.map(h => {
         const cliPath = spec.cli_name ? (typeof h.tools?.[spec.cli_name] === 'string' ? h.tools[spec.cli_name] : null) : 'central';
         const auth = spec.supports_subscription ? this.getCachedAuth(h.host_id, spec.id) : null;
+        const proxyHint = extractBackendProxyDisplay(hostProfiles.get(h.host_id), spec.id);
         return {
           host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
           cli_installed: spec.id === 'dsh' ? true : Boolean(cliPath), cli_path: cliPath,
           subscription_authenticated: Boolean(auth?.authenticated), subscription_source: auth?.source ?? 'none',
-          sandbox_proxy_ready: Boolean(auth?.sandbox_proxy_ready),
+          sandbox_proxy_ready: Boolean(auth?.sandbox_proxy_ready), ...(proxyHint ? { proxy_hint: proxyHint } : {}),
         };
       });
       const anySubscription = hostStatus.some(hs => hs.subscription_authenticated);
@@ -368,6 +399,15 @@ export class CodeAgentsService {
               id: `${route}/${mid}`, qualified_id: `${route}/${mid}`, label: (typeof rawM === 'object' && rawM?.name) ? rawM.name : mid,
               route, provider_label: p.displayName || route, dsh_provider: spec.dsh_provider, dsh_model: `${route}/${mid}`,
               source: 'profile', configured: true, reasoningEfforts: Array.isArray(p.reasoningEfforts) && p.reasoningEfforts.length ? p.reasoningEfforts : ['low', 'medium', 'high'],
+            });
+          }
+        }
+        if (spec.id === 'opencode') {
+          for (const bm of this.getOpencodeBuiltinModels(scopedHosts.map(h => h.host_id))) {
+            pushModel({
+              id: bm.id, qualified_id: bm.id, label: bm.name || bm.id, route: 'opencode',
+              provider_label: 'OpenCode Free', dsh_provider: spec.dsh_provider, dsh_model: bm.id,
+              source: 'builtin', configured: true, reasoningEfforts: bm.reasoningEfforts,
             });
           }
         }

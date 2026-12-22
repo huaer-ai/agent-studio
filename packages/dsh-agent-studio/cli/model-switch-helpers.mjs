@@ -73,6 +73,12 @@ export function validateBackendModel(profileContent, backend, model) {
     return;
   }
 
+  // 0b) OpenCode built-in free provider "opencode/<model>" (preserved alongside managed gateway routes).
+  if (norm === AgentBackend.opencode && hasRoutePrefix && routePrefix === 'opencode' && !Object.hasOwn(providers, 'opencode')) {
+    requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed opencode model id');
+    return;
+  }
+
   // 1) Known provider route prefix "route/bare" -> require non-empty bare model id & compatible protocol.
   if (hasRoutePrefix && Object.hasOwn(providers, routePrefix)) {
     requireThat(bareModel.trim().length > 0, 'invalid-model', `empty model id for provider route "${routePrefix}"`);
@@ -145,6 +151,7 @@ export async function checkRouteCredential(profileContent, backend, model, check
   if (typeof checkCredentialConfigured !== 'function' || !profileContent?.model_config?.providers) return;
   const providers = profileContent.model_config.providers;
   const norm = normalizeBackend(backend);
+  if (norm === AgentBackend.opencode && typeof model === 'string' && model.startsWith('opencode/') && !Object.hasOwn(providers, 'opencode')) return;
   let route = resolveModelRoute(profileContent, norm, model);
   if (!route) {
     const allowed = BACKEND_PROTOCOLS[norm] ?? [];

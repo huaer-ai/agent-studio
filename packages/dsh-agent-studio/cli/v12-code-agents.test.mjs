@@ -176,6 +176,15 @@ describe('v1.2 DSH Single-Source-of-Truth Model Sync & First-Class Code Agents',
         // Real Go Host Daemon exec.start takes { id, argv, cwd, env, pty } and emits { id, kind: 'stdout'|'exit', data_b64, exit_code }.
         async execStart(params) {
           assert.ok(params.id && Array.isArray(params.argv));
+          if (params.argv[1] === 'models') {
+            setTimeout(() => {
+              for (const fn of execEvents) {
+                fn({ id: params.id, kind: 'stdout', data_b64: Buffer.from('opencode/deepseek-v4.1-flash-free\nopencode/big-pickle\nclaude-custom/ignored\n', 'utf8').toString('base64') });
+                fn({ id: params.id, kind: 'exit', exit_code: 0 });
+              }
+            }, 5);
+            return { pid: 1235 };
+          }
           setTimeout(() => {
             for (const fn of execEvents) {
               fn({ id: params.id, kind: 'stdout', data_b64: Buffer.from('Open https://auth.openai.com/device and enter code ABCD-EFGH\n', 'utf8').toString('base64') });

@@ -224,6 +224,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                       && !['claude-code', 'codex'].includes(selectedAgent?.id);
                     const tag = sandboxSubBlocked ? (t.hostKind ?? 'Host only')
                       : item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub')
+                      : item.source === 'builtin' ? (t.cockpitTagFree ?? 'Free')
                       : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
                     const carryEffort = policy.reasoning_effort && Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.includes(policy.reasoning_effort)
                       ? policy.reasoning_effort : '';

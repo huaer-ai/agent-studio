@@ -33,6 +33,7 @@ import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
+import { resolveBareHostBackendEnv } from './cli/code-agents-auth.mjs';
 import { getExplicitSessionPermission } from './cli/studio-ux-cockpit-rpc.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
@@ -294,6 +295,10 @@ export async function apply(ctx, config = {}) {
           environment_id: ws.workspace_id, kind: ws.kind, permission_mode: getExplicitSessionPermission(store, sessionId),
           sandbox_subscription_proxy: Boolean(dInfo?.subscription_proxy_support),
           subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
+          backendEnv: ws.kind === 'sandbox' ? undefined : (b => {
+            try { return resolveBareHostBackendEnv(profiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }
+            catch (err) { void err; return null; }
+          }),
         };
       },
     });
