@@ -4,9 +4,13 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
   const { useState, useRef, useEffect } = React;
 
   return function VerifierDrawer({ t, workspace, onClose }) {
+    const isZhUi = /[\u4e00-\u9fff]/.test(String(t?.verifierSubmit ?? ''));
+    const defaultPrompt = isZhUi
+      ? '请审查近期改动，必要时在 /tmp 中运行测试，并汇报任何正确性或安全隐患。'
+      : 'Review recent changes, run tests in /tmp if needed, and report any correctness or security issues.';
     const [backend, setBackend] = useState('codex');
     const [model, setModel] = useState('');
-    const [prompt, setPrompt] = useState('Review recent changes, run tests in /tmp if needed, and report any correctness or security issues.');
+    const [prompt, setPrompt] = useState(defaultPrompt);
     const [running, setRunning] = useState(false);
     const [result, setResult] = useState(null);
     const [error, setError] = useState(null);
@@ -45,8 +49,8 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'verifier-close-drawer' })),
       h('div', { className: 'as-muted' }, t.verifierHint ?? 'Mounts /workspace physically read-only (:ro) inside a separate --network none container.'),
       error ? h(Problem, { t, error, testId: 'verifier-error' }) : null,
-      h('div', { className: 'as-actions' },
-        h('select', { className: 'as-input', value: backend, onChange: e => setBackend(e.target.value), 'data-testid': 'verifier-backend' },
+      h('div', { className: 'as-row', style: { flexWrap: 'nowrap' } },
+        h('select', { className: 'as-input', style: { width: 'auto', flex: 'none' }, value: backend, onChange: e => setBackend(e.target.value), 'data-testid': 'verifier-backend' },
           ...['codex', 'claude-code', 'dsh', 'agy', 'opencode'].map(b => h('option', { key: b, value: b }, b))),
         h('input', {
           className: 'as-input as-grow', value: model, placeholder: t.verifierModelPlaceholder ?? 'Model (optional override)',

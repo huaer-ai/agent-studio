@@ -206,7 +206,9 @@ export const RUN_TEXT = {
     agentLoginHintAgy: 'Open the Google link below to sign in to Antigravity, then paste the authorization code or full callback URL below.',
     agentLoginHintOpencode: 'Follow the prompt below to finish OpenCode provider login.',
     dshModelKeyMissing: 'Selected DSH model has no API key yet (and no sandbox subscription is signed in).',
-    agentsKeyMissing: 'API Key unset', agentsSetKeyBtn: 'Set API key',
+    agentsKeyMissing: 'API Key unset', agentsSetKeyBtn: 'Set API key', agentsLoadingPool: 'Loading Unified Model Pool & Code Agents…',
+    agentLoginCopyUrl: 'Copy link', pbBackendProxyTitle: 'Bare-host Backend Proxy (HTTP/HTTPS_PROXY)',
+    pbBackendProxyHint: 'Optional local proxy (e.g. http://127.0.0.1:10080) for bare-host CLI runs & login; never leaks into --network none sandboxes.',
   },
   zh: {
     runs: '代理与网关', noRuns: '暂无任务。可从总控或远程会话启动任务。',
@@ -415,6 +417,8 @@ export const RUN_TEXT = {
     agentLoginHintAgy: '打开下方 Google 授权链接完成 Antigravity 订阅登录，然后将浏览器返回的授权码（或完整回调 URL）粘贴回下方输入框提交。',
     agentLoginHintOpencode: '按终端提示完成 OpenCode 提供方登录。',
     dshModelKeyMissing: '当前模型尚未填写 API Key（也未登录沙箱订阅）。',
-    agentsKeyMissing: '未配密钥', agentsSetKeyBtn: '填写密钥',
+    agentsKeyMissing: '未配密钥', agentsSetKeyBtn: '填写密钥', agentsLoadingPool: '正在加载统一模型池与智能体状态…',
+    agentLoginCopyUrl: '复制链接', pbBackendProxyTitle: '裸机后端代理（HTTP / HTTPS_PROXY）',
+    pbBackendProxyHint: '可选为裸机 CLI 与订阅登录注入本地代理（如 http://127.0.0.1:10080，自动补齐 NO_PROXY），绝不注入 --network none 沙箱。',
   },
 };

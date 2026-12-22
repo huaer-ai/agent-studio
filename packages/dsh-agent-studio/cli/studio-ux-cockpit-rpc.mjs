@@ -356,7 +356,7 @@ export async function handleSessionPolicySet(principal, input, {
   };
 }
 
-export async function handleHostDiagnose(principal, input, { hosts, profiles, daemons, workspaces }) {
+export async function handleHostDiagnose(principal, input, { hosts, profiles, daemons, workspaces, dshModelSync = null }) {
   fields(input, ['host_id'], ['host_id']);
   const hostId = text(input.host_id, 'host_id');
   const host = hosts.get(principal, hostId);
@@ -377,14 +377,17 @@ export async function handleHostDiagnose(principal, input, { hosts, profiles, da
     findings.push({ level: 'bad', code: 'daemon_offline' });
   }
 
+  const dshSyncedCount = dshModelSync?.getSnapshot?.()?.providers
+    ?.filter(p => p?.sync_enabled && p?.configured && p?.routable && (p.models?.length ?? 0) > 0)?.length ?? 0;
   let profileHealth = null;
   let configuredHarnesses = [];
   if (!profileId) {
-    findings.push({ level: 'warn', code: 'no_profile', action: 'quick_setup' });
+    if (dshSyncedCount === 0) findings.push({ level: 'warn', code: 'no_profile', action: 'quick_setup' });
   } else {
     const prof = profiles.get(principal, profileId);
     const check = await profiles.check(principal, profileId);
     const providers = Object.entries(prof.content?.model_config?.providers ?? {});
+    const totalProvidersCount = providers.length + dshSyncedCount;
     const missingCreds = (check.credentials ?? []).filter(c => !c.configured).map(c => c.ref);
     const hasSample = providers.some(([, s]) => /^https?:\/\/models\.example\.com(?:\/|$)/i.test(s?.baseURL ?? ''));
     configuredHarnesses = Object.entries(prof.content?.harnesses ?? {}).map(([id, spec]) => ({
@@ -394,13 +397,14 @@ export async function handleHostDiagnose(principal, input, { hosts, profiles, da
       profile_id: prof.profile_id,
       name: prof.name,
       compatible: check.compatible !== false,
-      providers_count: providers.length,
+      providers_count: totalProvidersCount,
+      dsh_synced_providers_count: dshSyncedCount,
       missing_credentials: missingCreds,
       has_sample_endpoint: hasSample,
       sandbox_image: prof.content?.sandbox_spec?.image ?? null,
     };
     if (check.compatible === false) findings.push({ level: 'bad', code: 'profile_incompatible', action: 'edit_profile' });
-    if (providers.length === 0) findings.push({ level: 'warn', code: 'no_model_providers', action: 'quick_setup' });
+    if (totalProvidersCount === 0) findings.push({ level: 'warn', code: 'no_model_providers', action: 'quick_setup' });
     if (hasSample) findings.push({ level: 'warn', code: 'sample_endpoint', action: 'quick_setup' });
     if (missingCreds.length > 0) findings.push({ level: 'warn', code: 'missing_credentials', refs: missingCreds, action: 'edit_profile' });
   }

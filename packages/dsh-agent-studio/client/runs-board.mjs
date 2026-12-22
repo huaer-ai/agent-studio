@@ -136,7 +136,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
       entry.error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'kanban-run-error' }, String(entry.error)) : null,
       h('div', { className: 'as-chips' },
         h('span', { className: 'as-chip' }, entry.backend),
-        entry.model ? h('span', { className: 'as-chip' }, entry.model) : null,
+        entry.model ? h('span', { className: 'as-chip', title: entry.model }, entry.model) : null,
         needsApproval ? h('span', { className: 'as-chip', 'data-tone': 'bad' }, t.runApprovalTag ?? 'Approval') : null,
         usageText ? h('span', { className: 'as-chip', 'data-testid': 'kanban-usage-pill' }, usageText) : null,
         ds ? h('span', { className: 'as-chip', 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${ds.additions ?? 0}/-${ds.deletions ?? 0}`) : null),

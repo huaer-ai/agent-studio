@@ -82,7 +82,7 @@ async function rpc(method, payload = {}) {
   const res = await fetch('/agent-studio-rpc/' + method, {
     method: 'POST', credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ rpcId, payload }),
+    body: JSON.stringify({ type: 'client-request', rpcId, method, payload }),
   });
   const json = await res.json();
   if (!json?.result?.ok) throw new Error(json?.result?.error?.message || ('RPC failed: ' + res.status));

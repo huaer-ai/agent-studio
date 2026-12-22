@@ -237,6 +237,9 @@ const OPENCODE_STARTUP_PROGRESS = new Set([
   'sqlite-migration:done',
   'Database migration complete.',
 ]);
+const CODEX_STARTUP_PROGRESS = new Set([
+  'Reading additional input from stdin...',
+]);
 
 /** Format a non-terminal daemon event into observational text / metadata updates (never local tool-call blocks). */
 export function formatEventObservation(ev, observedTools, startupBackend) {
@@ -250,6 +253,7 @@ export function formatEventObservation(ev, observedTools, startupBackend) {
   if (ev.kind === 'stderr') {
     const text = ev.data?.text ?? '';
     if (startupBackend === AgentBackend.opencode && OPENCODE_STARTUP_PROGRESS.has(text)) return {};
+    if (startupBackend === AgentBackend.codex && CODEX_STARTUP_PROGRESS.has(text.trim())) return {};
     return text ? { text: `[stderr] ${text}\n` } : {};
   }
   if (ev.kind === 'approval_request') {
