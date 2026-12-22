@@ -374,13 +374,14 @@ export class CodeAgentsService {
           }
         }
       }
+      const hasConfiguredModel = models.some(m => m.configured !== false);
       agents.push({
         id: spec.id, name: spec.name, name_en: spec.name_en, icon: spec.icon, dsh_provider: spec.dsh_provider,
         cli_name: spec.cli_name, protocols: spec.protocols, supports_subscription: spec.supports_subscription,
         headless_login_supported: spec.headless_login_supported === true,
         subscription_label: spec.subscription_label, subscription_label_en: spec.subscription_label_en,
         cli_installed: anyCli, subscription_authenticated: anySubscription,
-        ready: anyCli && models.length > 0, models, hosts: hostStatus,
+        ready: anyCli && (anySubscription || hasConfiguredModel), models, hosts: hostStatus,
       });
     }
 

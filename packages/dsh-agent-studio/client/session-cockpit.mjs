@@ -186,11 +186,12 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button: ScButton, Problem: ScProblem });
 
-  return function SessionEnvironment({ sessionId }) {
+  return function SessionEnvironment({ sessionId, useProjection }) {
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
     const [diffRefreshing, setDiffRefreshing] = useState(false);
+    const dshSelection = useProjection?.('modelSelection')?.next ?? null;
 
     useEffect(() => {
       setDrawer(null);
@@ -301,7 +302,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         h('span', { style: { flex: '1 1 auto' } }),
         ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
           h(CockpitModelPicker, {
-            t, sessionId, rich,
+            t, sessionId, rich, dshSelection,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             onPolicyChanged: res => {
               if (res?.policy) setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));

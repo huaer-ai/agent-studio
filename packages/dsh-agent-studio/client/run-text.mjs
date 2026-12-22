@@ -204,6 +204,8 @@ export const RUN_TEXT = {
     agentLoginHintClaude: 'Open the Anthropic link below to sign in; if a code is shown, paste it below.',
     agentLoginHintCodex: 'Open the OpenAI link below and enter the one-time device code to sign in.',
     agentLoginHintOpencode: 'Follow the prompt below to finish OpenCode provider login.',
+    dshModelKeyMissing: 'Selected DSH model has no API key yet (and no sandbox subscription is signed in).',
+    agentsKeyMissing: 'API Key unset', agentsSetKeyBtn: 'Set API key',
   },
   zh: {
     runs: '代理与网关', noRuns: '暂无任务。可从总控或远程会话启动任务。',
@@ -410,5 +412,7 @@ export const RUN_TEXT = {
     agentLoginHintClaude: '打开下方 Anthropic 授权链接完成登录；若页面给出授权码，粘贴回下方输入框提交。',
     agentLoginHintCodex: '打开下方 OpenAI 验证链接并输入一次性验证码完成 ChatGPT 订阅登录。',
     agentLoginHintOpencode: '按终端提示完成 OpenCode 提供方登录。',
+    dshModelKeyMissing: '当前模型尚未填写 API Key（也未登录沙箱订阅）。',
+    agentsKeyMissing: '未配密钥', agentsSetKeyBtn: '填写密钥',
   },
 };

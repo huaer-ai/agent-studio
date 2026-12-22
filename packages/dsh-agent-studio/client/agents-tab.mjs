@@ -198,11 +198,12 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     };
 
     const dsh = catalog?.dsh_models ?? { auto_sync: true, providers: [], dsh_settings_writable: false };
+    const visibleDshProviders = dsh.providers.filter(p => p.routable || (p.models?.length ?? 0) > 0);
     const agents = catalog?.agents ?? [];
-    const totalDshModels = dsh.providers.reduce((sum, p) => sum + (p.models?.length ?? 0), 0);
+    const totalDshModels = visibleDshProviders.reduce((sum, p) => sum + (p.models?.length ?? 0), 0);
 
     return h('div', { className: 'as-section', 'data-testid': 'agents-tab' },
-      h(SectionHead, { title: t.agentsUnifiedModelsTitle ?? 'Unified Model Pool', count: dsh.providers.length },
+      h(SectionHead, { title: t.agentsUnifiedModelsTitle ?? 'Unified Model Pool', count: visibleDshProviders.length },
         h('div', { className: 'as-actions' },
           h(Button, { label: syncing ? (t.agentsSyncing ?? 'Syncing…') : (t.agentsSyncNow ?? 'Sync all hosts'), small: true, disabled: syncing, onClick: () => toggleAutoSync(dsh.auto_sync), testId: 'dsh-models-sync-now' }),
           h(Button, { label: t.agentsAddProvider ?? '+ Add model provider', small: true, variant: 'primary', onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh' }), testId: 'dsh-models-add-btn' }))),
@@ -214,14 +215,20 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
             h('strong', null, t.agentsAutoSyncLabel ?? 'Auto-sync DSH Settings → Models to all remote hosts')),
           h('span', { className: 'as-chip', 'data-tone': totalDshModels > 0 ? 'ok' : 'warn' }, `${totalDshModels} ${t.qsModelsCount ?? 'models'}`)),
         h('div', { className: 'as-muted' }, t.agentsAutoSyncDesc ?? ''),
-        dsh.providers.length === 0
+        visibleDshProviders.length === 0
           ? h('div', { className: 'as-note', 'data-tone': 'warn' }, t.agentsNoDshProviders ?? 'No DSH providers yet.')
           : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
-            ...dsh.providers.map(p => h('div', { key: p.route, className: 'as-list-row', 'data-testid': `dsh-provider-row-${p.route}` },
+            ...visibleDshProviders.map(p => h('div', { key: p.route, className: 'as-list-row', 'data-testid': `dsh-provider-row-${p.route}` },
               h('span', { className: 'as-dot', 'data-tone': p.configured ? 'ok' : 'warn' }),
               h('strong', { className: 'as-mono' }, p.displayName || p.route),
               h('span', { className: 'as-chip' }, p.api),
+              !p.configured ? h('span', { className: 'as-chip', 'data-tone': 'warn' }, t.agentsKeyMissing ?? 'API Key unset') : null,
               h('span', { className: 'as-muted as-name' }, `${p.models.length} ${t.qsModelsCount ?? 'models'} · ${p.baseURL || 'builtin'}`),
+              !p.configured ? h(Button, {
+                label: t.agentsSetKeyBtn ?? 'Set key', small: true, variant: 'primary',
+                onClick: () => onOpenQuickSetup?.({ hostId: selectedHostId, targetMode: 'dsh' }),
+                testId: `dsh-provider-set-key-${p.route}`,
+              }) : null,
               p.routable
                 ? h('label', { className: 'as-muted', style: { display: 'inline-flex', gap: '5px', alignItems: 'center', cursor: 'pointer' } },
                     h('input', { type: 'checkbox', checked: p.sync_enabled, disabled: syncing || !dsh.auto_sync, onChange: e => toggleRouteSync(p.route, e.target.checked) }),

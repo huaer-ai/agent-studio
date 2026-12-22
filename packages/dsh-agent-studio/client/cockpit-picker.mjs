@@ -54,24 +54,34 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, onPolicyChanged, onOpenSetup }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const wrapRef = useRef(null);
 
-    const policy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
+    const rawPolicy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
+    const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
+    const dshBackend = dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : '');
+    const policy = {
+      ...rawPolicy,
+      backend: dshBackend || rawPolicy.backend || 'dsh',
+      model: (typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : (rawPolicy.model || ''),
+      reasoning_effort: (typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
+        ? dshSelection.reasoningEffort : (rawPolicy.reasoning_effort || ''),
+    };
     const codeAgents = (Array.isArray(rich?.code_agents) && rich.code_agents.length > 0)
       ? rich.code_agents
       : cpFallbackAgentsFromProfile(rich);
 
     const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
+    const [openBelow, setOpenBelow] = useState(false);
     useEffect(() => {
       if (open && policy.backend && codeAgents.some(a => a.id === policy.backend)) {
         setAgentFilter(policy.backend);
       }
-    }, [open]);
+    }, [open, policy.backend]);
 
     const activePerm = CP_PERMS.find(p => p[0] === policy.permission_mode) ?? CP_PERMS[1];
 
@@ -146,14 +156,28 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
       : `${agentBadge} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
 
+    const toggleOpen = () => {
+      setOpen(v => {
+        const next = !v;
+        if (next && typeof wrapRef.current?.getBoundingClientRect === 'function') {
+          setOpenBelow(wrapRef.current.getBoundingClientRect().top < 360);
+        }
+        return next;
+      });
+    };
+
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
       h('button', {
         type: 'button', className: 'as-cockpit-pill',
         'aria-expanded': String(open), 'data-active': String(open),
         'data-testid': 'cockpit-model-picker-toggle',
-        onClick: () => setOpen(v => !v),
+        onClick: toggleOpen,
       }, triggerLabel),
-      open ? h('div', { className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker', 'data-testid': 'cockpit-model-picker' },
+      open ? h('div', {
+        className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker',
+        'data-testid': 'cockpit-model-picker',
+        style: openBelow ? { top: 'calc(100% + 6px)', bottom: 'auto' } : undefined,
+      },
         h('div', { className: 'as-picker-grid' },
           // Column 1: First-Class Code Agents Rail (T3 Code Style!)
           h('div', { className: 'as-picker-rail' },

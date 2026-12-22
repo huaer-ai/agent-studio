@@ -87,7 +87,13 @@ export function ambientMarkerPaths(home, backend) {
   switch (backend) {
     case 'claude-code': return [posix.join(home, '.claude', '.credentials.json')];
     case 'codex': return [posix.join(home, '.codex', 'auth.json')];
-    case 'agy': return [posix.join(home, '.gemini', 'antigravity-oauth-token'), posix.join(home, '.gemini', 'oauth_creds.json')];
+    case 'agy':
+      return [
+        posix.join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        posix.join(home, '.gemini', 'antigravity-acp', 'antigravity-oauth-token'),
+        posix.join(home, '.gemini', 'antigravity-oauth-token'),
+        posix.join(home, '.gemini', 'oauth_creds.json'),
+      ];
     case 'opencode': return [posix.join(home, '.local', 'share', 'opencode', 'auth.json')];
     default: return [];
   }
