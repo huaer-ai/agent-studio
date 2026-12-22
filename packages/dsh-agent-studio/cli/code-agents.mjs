@@ -292,11 +292,9 @@ export class CodeAgentsService {
     const dshSnap = this.dshModelSync?.getSnapshot?.() ?? { auto_sync: true, providers: [], dsh_settings_writable: false };
     const allHosts = this.hosts.list(principal).filter(h => h.state !== 'removed');
     const scopedHosts = host_id ? allHosts.filter(h => h.host_id === host_id) : allHosts;
-    if (probe_auth) {
-      for (const h of scopedHosts) {
-        if (this.daemons?.getClient?.(h.host_id)) {
-          await Promise.all(['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })));
-        }
+    for (const h of scopedHosts) {
+      if (this.daemons?.getClient?.(h.host_id) && (probe_auth || !this.authCache.has(`${h.host_id}:agy:default`))) {
+        await Promise.all(['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })));
       }
     }
 
