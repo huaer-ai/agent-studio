@@ -182,7 +182,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, openAgentsTab }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, openAgentsTab, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
@@ -200,6 +200,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
+    const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
 
     useEffect(() => {
       setDrawer(null);
@@ -213,9 +214,19 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         try {
           const target = await call('session.environment.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
           if (ctrl.signal.aborted) return;
-          stopped = !target || target.removed;
+          if (!target) {
+            setSnapshot({ sessionId, target: null });
+            const orch = await call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
+            if (!ctrl.signal.aborted && orch?.central_orchestrator) {
+              setCockpit({ sessionId, data: orch });
+            } else {
+              stopped = true;
+            }
+            return;
+          }
+          stopped = Boolean(target.removed);
           setSnapshot({ sessionId, target });
-          if (target && !target.removed && target.connected) {
+          if (!target.removed && target.connected) {
             call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
               .then(rich => { if (!ctrl.signal.aborted && rich?.workspace) setCockpit({ sessionId, data: rich }); })
               .catch(err => { void err; });
@@ -240,12 +251,48 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       };
     }, [sessionId]);
 
+    // Instant SSE-driven cockpit refresh on approval / run state changes (zero 3s polling lag!).
+    useEffect(() => {
+      if (!sessionId || !events.lastEventAt) return;
+      call('session.cockpit.status', { session_id: sessionId }, { timeoutMs: readTimeoutMs })
+        .then(rich => { if (rich?.workspace || rich?.central_orchestrator) setCockpit({ sessionId, data: rich }); })
+        .catch(err => { void err; });
+    }, [sessionId, events.lastEventAt, events.pendingApprovals?.length]);
+
     const target = snapshot?.sessionId === sessionId ? snapshot?.target : null;
-    if (!target) return null;
     const rich = cockpit?.sessionId === sessionId ? cockpit?.data : null;
-    const ws = rich?.workspace ?? null;
     const t = scDictionary();
     const tr = (zh, en) => (isZh() ? zh : en);
+    const openRunSessionById = sid => { const uiWs = getUiWorkspace?.(); if (sid && uiWs?.openSession) void uiWs.openSession(sid); };
+    const refreshCockpitStatus = async (refreshDiff = false) => {
+      try {
+        const fresh = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
+        if (fresh?.workspace || fresh?.central_orchestrator) setCockpit({ sessionId, data: fresh });
+      } catch (err) {
+        void err;
+      }
+    };
+
+    if (!target) {
+      if (!rich?.central_orchestrator) return null;
+      const cRuns = Array.isArray(rich.session_runs) ? rich.session_runs : [];
+      if (cRuns.length === 0) return null;
+      return h('div', {
+        role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit', style: {
+          position: 'relative', boxSizing: 'border-box', margin: '0 auto',
+          width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)',
+          fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))', lineHeight: 1.5, padding: '5px 14px',
+        },
+      },
+        h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
+          h('strong', null, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 子任务编排', 'Super Agent Child Runs')}`),
+          h('span', { style: { flex: '1 1 auto' } }),
+          h(ScButton, { label: `⚡ ${t.cockpitRunsBtn ?? tr('运行', 'Runs')} (${cRuns.length})`, small: true, pressed: drawer === 'runs', onClick: () => setDrawer(d => (d === 'runs' ? null : 'runs')), testId: 'cockpit-runs-toggle' })),
+        h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel }),
+        drawer === 'runs' ? h(CockpitRunsDrawer, { t, sessionRuns: cRuns, currentSessionId: sessionId, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onClose: () => setDrawer(null) }) : null);
+    }
+    const ws = rich?.workspace ?? null;
     const kind = target.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('远程目录', 'Remote folder');
     const location = `${kind} · ${target.host} / ${target.name}`;
     const ok = !snapshot.unknown && target.connected;
@@ -264,14 +311,6 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
     const pendingRunsCount = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
     const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
-    const refreshCockpitStatus = async (refreshDiff = false) => {
-      try {
-        const fresh = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
-        if (fresh?.workspace) setCockpit({ sessionId, data: fresh });
-      } catch (err) {
-        void err;
-      }
-    };
     const pillBtnStyle = active => ({
       font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer',
       border: `1px solid ${active ? 'var(--dsw-alias-state-business-primary,#3b82c4)' : 'var(--dsw-alias-border-l2,rgba(128,128,128,.3))'}`,
@@ -282,6 +321,19 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const openSpawnedSession = createdWs => {
       const uiWs = getUiWorkspace?.();
       if (createdWs?.dsh_workspace_id && uiWs?.openWorkspace) void uiWs.openWorkspace(createdWs.dsh_workspace_id);
+    };
+    const forkSessionWithPolicy = async offer => {
+      const uiWs = getUiWorkspace?.();
+      const targetWsId = ws?.dsh_workspace_id;
+      if (!targetWsId) return;
+      let nextSid = null;
+      if (typeof uiWs?.openWorkspace === 'function') await uiWs.openWorkspace(targetWsId, sid => { nextSid = sid; });
+      else if (typeof uiWs?.startSession === 'function') uiWs.startSession(targetWsId, { clearPreviousDraft: false });
+      const prov = offer?.backend === 'dsh' ? offer.dsh_provider : (offer?.backend ? `studio:${offer.backend}` : '');
+      if (nextSid && prov && offer?.model && typeof selectDshModel === 'function') {
+        try { await selectDshModel({ sessionId: nextSid, provider: prov, model: offer.model, ...(offer.reasoning_effort ? { reasoningEffort: offer.reasoning_effort } : {}) }); }
+        catch (err) { console.warn('agent-studio: fork session model select skipped', err); }
+      }
     };
 
     return h('div', {
@@ -308,8 +360,9 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         h('span', { style: { flex: '1 1 auto' } }),
         ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
           h(CockpitModelPicker, {
-            t, sessionId, rich, dshSelection,
+            key: sessionId, t, sessionId, rich, dshSelection,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
+            onForkSession: ws?.dsh_workspace_id ? forkSessionWithPolicy : null,
             onPolicyChanged: res => {
               if (res?.policy) setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));
             },
@@ -343,8 +396,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
 
       ok && ws ? h(CockpitLiveRunStrip, {
-        t, activeRun: rich?.active_run ?? null, sessionRuns,
-        onActionDone: () => refreshCockpitStatus(false),
+        key: sessionId, t, activeRun: rich?.active_run ?? null, sessionRuns,
+        onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel,
       }) : null,
 
       drawer === 'diff' && ws ? h(CockpitDiffDrawer, {
@@ -353,7 +406,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       }) : null,
 
       drawer === 'runs' && ws ? h(CockpitRunsDrawer, {
-        t, sessionRuns, onActionDone: () => refreshCockpitStatus(false), onClose: () => setDrawer(null),
+        t, sessionRuns, currentSessionId: sessionId, onActionDone: () => refreshCockpitStatus(false),
+        onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onClose: () => setDrawer(null),
       }) : null,
 
       drawer === 'worktree' && ws ? (ws.worktree

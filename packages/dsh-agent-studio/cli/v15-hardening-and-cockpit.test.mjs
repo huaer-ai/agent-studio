@@ -10,6 +10,8 @@ import { Store } from '../store.mjs';
 import { SubscriptionAuthHub } from './subscription-auth-hub.mjs';
 import { buildAgySandboxEgressRules, subMetaKey } from './subscription-auth-parse.mjs';
 import { handleSessionCockpitStatus } from './studio-ux-cockpit-rpc.mjs';
+import { dispatchV07Rpc } from './v07-rpc.mjs';
+import { RunLineageStore } from './run-lineage.mjs';
 import { createCockpitDiffDrawer } from '../client/cockpit-diff-drawer.mjs';
 import { createCockpitLiveRunStrip, createCockpitRunsDrawer } from '../client/cockpit-run-strip.mjs';
 import { createCockpitModelPicker } from '../client/cockpit-picker.mjs';
@@ -371,6 +373,76 @@ describe('v1.5 Desktop Cockpit UX Leap (Diff/Commit, Live Steer/Approve & Run Tr
     });
     assert.equal(cockpit.session_runs.length, 2);
     assert.equal(cockpit.session_runs[1].parent_run_id, 'r-root');
+
+    // #162 guard: truncated or detail-free approval hides inline Allow and routes to Review details!
+    let openedRuns = 0;
+    const truncRuns = [{ run_id: 'r-tr', backend: 'codex', state: 'running', pending_approval_id: 'ap-tr', pending_approval: { approval_id: 'ap-tr', tool_name: 'Bash', summary: 'rm -rf ...', truncated: true, has_details: true } }];
+    const tNodes = render(React.createElement(LiveStrip, { t: TEXT.en, activeRun: truncRuns[0], sessionRuns: truncRuns, onOpenRuns: () => { openedRuns += 1; } }));
+    assert.equal(byId(tNodes, 'cockpit-approve-allow-r-tr'), undefined, '#162 truncated approval must hide inline Allow');
+    byId(tNodes, 'cockpit-approve-review-r-tr').props.onClick();
+    assert.equal(openedRuns, 1);
+
+    // Central Super Agent session without Studio anchor still receives central_orchestrator child runs!
+    const orchCockpit = await handleSessionCockpitStatus('owner', { session_id: 's1' }, null, {
+      ctx: { sessions: new Map([['s1', { header: { cwd: '/tmp/super-agent' } }]]) },
+      router: { locate: () => null },
+      workspaces: { anchorsRoot: '/anchors' },
+      coordinator: { list: () => runs, activeForSession: () => null },
+      runLineage: { decorateRuns: x => x, decorateRun: x => x },
+    });
+    assert.equal(orchCockpit.central_orchestrator, true);
+    assert.equal(orchCockpit.session_runs.length, 2);
+
+    // runLineage captures pending_approval details & super_agent.ensure_workspace creates a central non-Studio workspace!
+    const dir = mkdtempSync(join(tmpdir(), 'as-v15-sa-'));
+    const store = new Store(dir);
+    try {
+      const lineage = new RunLineageStore({ store });
+      lineage.recordEvent('r-ap1', { seq: 4, kind: 'approval_request', data: { approval_id: 'ap-1', request: { tool_name: 'Bash', input: { command: 'npm test' } } } });
+      const dec = lineage.decorateRun({ run_id: 'r-ap1', state: 'running', pending_approval_id: 'ap-1' });
+      assert.equal(dec.pending_approval.tool_name, 'Bash');
+      assert.equal(dec.pending_approval.summary, 'npm test');
+      lineage.recordEvent('r-ap1', { seq: 5, kind: 'approval_resolved', data: { approval_id: 'ap-1' } });
+      assert.equal(lineage.decorateRun({ run_id: 'r-ap1', state: 'running', pending_approval_id: 'ap-1' }).pending_approval, undefined);
+      lineage.dispose();
+
+      const regList = [{ id: 'dsh-studio-1', cwd: join(dir, 'anchors', 'ws-1') }];
+      const ctxReg = { list: () => regList, async create(p, name) { const it = { id: 'dsh-super-1', cwd: p, name }; regList.push(it); return it; } };
+      const ensured1 = await dispatchV07Rpc('super_agent.ensure_workspace', {}, null, 'owner', {
+        ctx: { workspaceRegistry: ctxReg }, store,
+        workspaces: { list: () => [{ dsh_workspace_id: 'dsh-studio-1' }], anchorsRoot: join(dir, 'anchors') },
+      });
+      assert.equal(ensured1.dsh_workspace_id, 'dsh-super-1');
+      assert.equal(ensured1.created, true);
+      const ensured2 = await dispatchV07Rpc('super_agent.ensure_workspace', {}, null, 'owner', {
+        ctx: { workspaceRegistry: ctxReg }, store,
+        workspaces: { list: () => [{ dsh_workspace_id: 'dsh-studio-1' }], anchorsRoot: join(dir, 'anchors') },
+      });
+      assert.equal(ensured2.dsh_workspace_id, 'dsh-super-1');
+      assert.equal(ensured2.created, false);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // CockpitModelPicker offers 1-click fork & switch when backend switch hits fork_required!
+    let forked = null;
+    const Picker = createCockpitModelPicker({
+      React, Button,
+      call: async () => ({ model_switch: { mode: 'fork_required', reason: 'backend_changed', previous_backend: 'codex', backend: 'agy', model: 'subscription/gemini-helium-high' } }),
+    });
+    const pickerRich = {
+      session_policy: { backend: 'codex', model: 'm1', permission_mode: 'auto_edit' },
+      code_agents: [{ id: 'agy', name: 'Antigravity', icon: '▲', ready: true, models: [{ id: 'subscription/gemini-helium-high', label: 'Gemini Helium', dsh_provider: 'studio:agy', dsh_model: 'subscription/gemini-helium-high', source: 'subscription' }] }],
+    };
+    const mountP = () => render(React.createElement(Picker, { t: TEXT.en, sessionId: 's1', rich: pickerRich, onForkSession: o => { forked = o; } }));
+    let pNodes = mountP();
+    byId(pNodes, 'cockpit-model-picker-toggle').props.onClick();
+    pNodes = mountP();
+    await byId(pNodes, 'picker-model-Gemini Helium').props.onClick();
+    pNodes = mountP();
+    byId(pNodes, 'picker-fork-switch-btn').props.onClick();
+    assert.equal(forked.backend, 'agy');
     } finally {
       cleanup();
     }

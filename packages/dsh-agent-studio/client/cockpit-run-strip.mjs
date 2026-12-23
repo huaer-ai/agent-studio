@@ -21,12 +21,19 @@ function crFormatUsage(u) {
   return [tokStr, cost].filter(Boolean).join(' · ');
 }
 
-function crApprovalLabel(run) {
+function crApprovalLabel(run, fallback) {
   const ap = run?.pending_approval;
-  if (!ap || typeof ap !== 'object') return run?.pending_approval_id ?? '';
+  if (!ap || typeof ap !== 'object') return fallback || '';
   const tool = ap.tool_name || ap.tool || ap.kind || '';
   const summary = ap.summary || ap.command || ap.reason || '';
-  return [tool, summary].filter(Boolean).join(': ').slice(0, 140);
+  return [tool, summary].filter(Boolean).join(': ').slice(0, 140) || fallback || '';
+}
+
+function crCanInlineAllow(run) {
+  const ap = run?.pending_approval;
+  if (!ap || typeof ap !== 'object' || ap.truncated === true) return false;
+  if (ap.has_details === false) return false;
+  return Boolean(ap.tool_name || ap.tool || ap.summary || ap.command);
 }
 
 function crBuildRunTree(runs) {
@@ -47,7 +54,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
 
-  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone }) {
+  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone, onOpenRuns }) {
     const [steerText, setSteerText] = useState('');
     const [busy, setBusy] = useState(null);
     const [feedback, setFeedback] = useState(null);
@@ -98,23 +105,30 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     const usage = liveRun ? crFormatUsage(liveRun.usage_summary) : '';
 
     return h('div', { className: 'as-live-strip', 'data-testid': 'cockpit-live-strip' },
-      ...pendingRuns.map(pr => h('div', {
-        key: `ap:${pr.run_id}`, className: 'as-live-approval', 'data-testid': `cockpit-inline-approval-${pr.run_id}`,
-      },
-        h('span', { className: 'as-dot', 'data-tone': 'bad' }),
-        h('strong', { style: { flex: 'none' } }, `${t.pendingApproval ?? 'Approval'} · ${pr.label || pr.backend}`),
-        h('span', { className: 'as-mono as-name', title: crApprovalLabel(pr) }, crApprovalLabel(pr)),
-        h('div', { className: 'as-actions', style: { flex: 'none' } },
-          h(Button, {
-            label: `✓ ${t.runApprove ?? 'Allow'}`, small: true, variant: 'primary', disabled: Boolean(busy),
-            onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
-            testId: `cockpit-approve-allow-${pr.run_id}`,
-          }),
-          h(Button, {
-            label: `✕ ${t.runDeny ?? 'Deny'}`, small: true, danger: true, disabled: Boolean(busy),
-            onClick: () => sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny' }),
-            testId: `cockpit-approve-deny-${pr.run_id}`,
-          })))),
+      ...pendingRuns.map(pr => {
+        const inlineAllowOk = crCanInlineAllow(pr);
+        const detail = crApprovalLabel(pr, t.cockpitApprovalNeedsReview ?? 'Open Runs to review full command details (#162)');
+        return h('div', {
+          key: `ap:${pr.run_id}`, className: 'as-live-approval', 'data-testid': `cockpit-inline-approval-${pr.run_id}`,
+        },
+          h('span', { className: 'as-dot', 'data-tone': 'bad' }),
+          h('strong', { style: { flex: 'none' } }, `${t.pendingApproval ?? 'Approval'} · ${pr.label || pr.backend}`),
+          h('span', { className: 'as-mono as-name', title: detail }, detail),
+          h('div', { className: 'as-actions', style: { flex: 'none' } },
+            inlineAllowOk ? h(Button, {
+              label: `✓ ${t.runApprove ?? 'Allow'}`, small: true, variant: 'primary', disabled: Boolean(busy),
+              onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
+              testId: `cockpit-approve-allow-${pr.run_id}`,
+            }) : h(Button, {
+              label: `🔍 ${t.cockpitApprovalReviewBtn ?? 'Review details'}`, small: true, variant: 'primary',
+              onClick: () => onOpenRuns?.(), testId: `cockpit-approve-review-${pr.run_id}`,
+            }),
+            h(Button, {
+              label: `✕ ${t.runDeny ?? 'Deny'}`, small: true, danger: true, disabled: Boolean(busy),
+              onClick: () => sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny' }),
+              testId: `cockpit-approve-deny-${pr.run_id}`,
+            })));
+      }),
 
       liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
         h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }),
@@ -145,7 +159,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
 
-  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onClose }) {
+  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onOpenRuns, onOpenSession, currentSessionId, onClose }) {
     const [logsRunId, setLogsRunId] = useState(null);
     const [logLines, setLogLines] = useState([]);
     const [logLoading, setLogLoading] = useState(false);
@@ -211,14 +225,21 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
           dur ? h('span', { className: 'as-muted as-mono' }, dur) : null,
           usage ? h('span', { className: 'as-muted as-mono' }, usage) : null,
           node.pending_approval_id ? h(React.Fragment, null,
-            h(Button, {
+            crCanInlineAllow(node) ? h(Button, {
               label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy),
               onClick: () => runAction(`allow-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'allow' }),
+            }) : h(Button, {
+              label: t.cockpitApprovalReviewBtn ?? 'Review', small: true, variant: 'primary',
+              onClick: () => onOpenRuns?.(),
             }),
             h(Button, {
               label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
               onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
             })) : null,
+          onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, {
+            label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost',
+            onClick: () => onOpenSession(node.session_id),
+          }) : null,
           node.state === 'running' ? h(Button, {
             label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy),
             onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),

@@ -78,6 +78,30 @@ function normalizeModelIds(models) {
     .filter(id => typeof id === 'string' && id.trim().length > 0);
 }
 
+function collectSessionRuns(principal, sessionId, coordinator, runLineage) {
+  const rawAll = coordinator?.list?.(principal, {}) ?? [];
+  const all = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAll) : rawAll;
+  const rawSessionRuns = all.filter(r => r.session_id === sessionId || r.parent_session_id === sessionId);
+  const ownRuns = rawSessionRuns.filter(r => r.session_id === sessionId);
+  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? ownRuns.find(r => r.state === 'running') ?? null;
+  const rawLatest = rawActive ?? ownRuns.at(-1) ?? null;
+  const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
+  const activeRun = decorate(rawActive);
+  const latestRun = activeRun ?? decorate(rawLatest);
+  const sessionRuns = rawSessionRuns.slice(-12).map(r => {
+    const d = (r.run_id === activeRun?.run_id) ? activeRun : (r.run_id === latestRun?.run_id ? latestRun : decorate(r));
+    return {
+      run_id: d.run_id, session_id: d.session_id, parent_session_id: d.parent_session_id ?? null,
+      parent_run_id: d.parent_run_id ?? null, backend: d.backend, model: d.model ?? '',
+      label: d.label ?? '', state: d.state, exit_code: d.exit_code ?? null,
+      started_at: d.started_at ?? null, finished_at: d.finished_at ?? null, last_seq: d.last_seq ?? 0,
+      pending_approval_id: d.pending_approval_id ?? null, pending_approval: d.pending_approval ?? null,
+      usage_summary: d.usage_summary ?? null,
+    };
+  });
+  return { activeRun, latestRun, sessionRuns };
+}
+
 export async function handleSessionCockpitStatus(principal, input, signal, {
   ctx, router, hosts, workspaces, profiles, coordinator, runLineage, previews, prReactions,
   git, store, sessionDefaults, getSessionPersistence, dshModelSync, codeAgents,
@@ -88,6 +112,10 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   const hit = cwd && router?.locate?.(cwd);
   if (!hit) {
     if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
+    const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage);
+    if (sessionRuns.length > 0) {
+      return { central_orchestrator: true, session_id: sessionId, active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns };
+    }
     return null;
   }
   const ws = workspaces.byAnchor(principal, hit.anchor);
@@ -130,26 +158,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     };
   }
 
-  const rawAllRuns = coordinator?.list?.(principal, {}) ?? [];
-  const allRuns = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAllRuns) : rawAllRuns;
-  const rawSessionRuns = allRuns.filter(r => r.session_id === sessionId || r.parent_session_id === sessionId);
-  const ownRuns = rawSessionRuns.filter(r => r.session_id === sessionId);
-  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? ownRuns.find(r => r.state === 'running') ?? null;
-  const rawLatest = rawActive ?? ownRuns.at(-1) ?? null;
-  const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
-  const activeRun = decorate(rawActive);
-  const latestRun = activeRun ?? decorate(rawLatest);
-  const sessionRuns = rawSessionRuns.slice(-12).map(r => {
-    const d = (r.run_id === activeRun?.run_id) ? activeRun : (r.run_id === latestRun?.run_id ? latestRun : decorate(r));
-    return {
-      run_id: d.run_id, session_id: d.session_id, parent_session_id: d.parent_session_id ?? null,
-      parent_run_id: d.parent_run_id ?? null, backend: d.backend, model: d.model ?? '',
-      label: d.label ?? '', state: d.state, exit_code: d.exit_code ?? null,
-      started_at: d.started_at ?? null, finished_at: d.finished_at ?? null, last_seq: d.last_seq ?? 0,
-      pending_approval_id: d.pending_approval_id ?? null, pending_approval: d.pending_approval ?? null,
-      usage_summary: d.usage_summary ?? null,
-    };
-  });
+  const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage);
 
   let diffSummary = latestRun?.diff_summary ?? null;
   let diffSource = diffSummary ? 'run' : null;

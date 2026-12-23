@@ -158,9 +158,24 @@ export class RunLineageStore {
     if (ev.kind === 'approval_request') {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.approval_seq) rec.approval_seq = nextSeq;
+      const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+      const req = d.request && typeof d.request === 'object' ? d.request : d;
+      const toolName = String(req.tool_name ?? req.tool ?? d.tool_name ?? d.tool ?? req.kind ?? '').trim();
+      const cmd = String(req.command ?? req.cmd ?? req.input?.command ?? req.input?.cmd ?? d.cmd ?? d.command ?? '').trim();
+      const summary = String(req.summary ?? req.description ?? d.summary ?? cmd ?? '').trim();
+      rec.pending_approval = {
+        approval_id: String(d.approval_id ?? ''),
+        tool_name: toolName.slice(0, 80),
+        summary: summary.slice(0, 200),
+        truncated: Boolean(d.truncated || req.truncated || d.incomplete || req.incomplete),
+        has_details: Boolean(toolName || summary),
+      };
+    } else if (ev.kind === 'approval_resolved') {
+      if (!ev.data?.approval_id || rec.pending_approval?.approval_id === ev.data.approval_id) rec.pending_approval = null;
     } else if (ev.kind === 'exited') {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.exit_seq) rec.exit_seq = nextSeq;
+      rec.pending_approval = null;
     }
     if (isFresh) applyEventToUsageAccumulator(rec.usage, ev);
     try { this.journal?.appendEvent(runId, ev); }
@@ -381,6 +396,7 @@ export class RunLineageStore {
       ...(rootRun ? { root_run_id: rootRun } : {}),
       ...(label ? { label } : {}),
       ...(rec?.approval_seq > 0 ? { approval_seq: rec.approval_seq } : {}),
+      ...(view.pending_approval_id && rec?.pending_approval?.approval_id === view.pending_approval_id ? { pending_approval: rec.pending_approval } : {}),
       ...(rec?.exit_seq > 0 ? { exit_seq: rec.exit_seq } : {}),
       ...(hist?.diff_summary ? { diff_summary: hist.diff_summary } : {}),
       ...(usageSummary ? { usage_summary: usageSummary } : {}),

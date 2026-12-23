@@ -109,6 +109,10 @@ export const AUTOMATION_TEXT = {
     cockpitSteerSent: 'Input delivered to running agent.',
     cockpitStopRun: 'Stop',
     cockpitRunStopped: 'Interrupt signal sent.',
+    cockpitApprovalReviewBtn: 'Review details',
+    cockpitApprovalNeedsReview: 'Full command details require review in Runs (#162).',
+    cockpitForkAndSwitchBtn: 'New session & switch',
+    cockpitSuperAgentDockTitle: 'Super Agent Child Runs',
   },
   zh: {
     autopilot: '自动化',
@@ -219,5 +223,9 @@ export const AUTOMATION_TEXT = {
     cockpitSteerSent: '已送达运行中的智能体。',
     cockpitStopRun: '停止',
     cockpitRunStopped: '已发送中断信号。',
+    cockpitApprovalReviewBtn: '审阅详情',
+    cockpitApprovalNeedsReview: '高危或截断审批需展开审阅完整命令后方可批准（#162）。',
+    cockpitForkAndSwitchBtn: '新建会话并切换',
+    cockpitSuperAgentDockTitle: 'Super Agent 子任务编排',
   },
 };

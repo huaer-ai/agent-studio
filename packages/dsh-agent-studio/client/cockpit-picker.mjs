@@ -54,11 +54,12 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup, onForkSession }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
+    const [forkOffer, setForkOffer] = useState(null);
     const wrapRef = useRef(null);
 
     const rawPolicy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
@@ -110,6 +111,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       if (busy) return;
       setBusy(true);
       setFeedback(null);
+      setForkOffer(null);
       try {
         const res = await call('session.policy.set', { session_id: sessionId, ...patch });
         const dshTarget = res?.dsh_select_model ?? null;
@@ -139,6 +141,9 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
         } else if (ms) {
           const msg = t.switchOutcome ? t.switchOutcome(ms) : `${ms.mode}: ${ms.model ?? ''}`;
           setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg });
+          if (ms.mode === 'fork_required') {
+            setForkOffer({ backend: patch.backend, dsh_provider: patch.dsh_provider, model: patch.model, reasoning_effort: patch.reasoning_effort });
+          }
         } else if (patch.permission_mode) {
           const pInfo = CP_PERMS.find(p => p[0] === patch.permission_mode);
           setFeedback({ tone: 'ok', text: `${pInfo?.[1] ?? ''} ${t[pInfo?.[2]] ?? pInfo?.[4] ?? patch.permission_mode}` });
@@ -276,6 +281,12 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 onClick: () => applyPolicy({ permission_mode: mode }),
               }))),
             h('div', { className: 'as-muted', style: { fontSize: '11.5px', lineHeight: 1.4 } }, t[activePerm[3]] ?? activePerm[5]))),
-        feedback ? h('div', { className: 'as-note', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' }, feedback.text) : null) : null);
+        feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' },
+          h('span', { className: 'as-grow' }, feedback.text),
+          forkOffer && onForkSession ? h(Button, {
+            label: `⚡ ${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',
+            testId: 'picker-fork-switch-btn',
+            onClick: () => { setOpen(false); void onForkSession(forkOffer); },
+          }) : null) : null) : null);
   };
 }

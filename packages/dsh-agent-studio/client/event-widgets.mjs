@@ -81,7 +81,7 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
 }
 
 /** Build safe navigation/palette actions that respect I5 non-anchor Super Agent targeting & #47 readiness checks. */
-export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspace, getDshWorkspaces, openStudioTab, sessionReady }) {
+export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspace, getDshWorkspaces, openStudioTab, sessionReady, selectDshModel }) {
   return {
     async startSuperAgent() {
       const uiWs = getUiWorkspace?.();
@@ -94,6 +94,12 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
       } catch { /* proceed with best available dsh workspace snapshot */ }
       const snapItems = dshWs?.list?.getSnapshot?.()?.items ?? [];
       let centralId = snapItems.find(it => it?.workspaceId && !studioDshIds.has(it.workspaceId))?.workspaceId;
+      if (!centralId) {
+        try {
+          const ensured = await call('super_agent.ensure_workspace', {}, { timeoutMs: readTimeoutMs });
+          if (ensured?.dsh_workspace_id && !studioDshIds.has(ensured.dsh_workspace_id)) centralId = ensured.dsh_workspace_id;
+        } catch { /* fall back below */ }
+      }
       if (!centralId && typeof dshWs?.initializeDefault === 'function') {
         try {
           const init = await dshWs.initializeDefault();
@@ -102,6 +108,22 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
         } catch { /* fall back below */ }
       }
       if (centralId) {
+        if (typeof uiWs.openWorkspace === 'function' && typeof selectDshModel === 'function') {
+          let targetSel = null;
+          try {
+            const snap = await call('dsh.models.list', { refresh: false }, { timeoutMs: readTimeoutMs });
+            const prov = (snap?.providers ?? []).find(p => p?.configured && Array.isArray(p.models) && p.models.length > 0 && !String(p.route ?? '').startsWith('studio:'));
+            const firstModel = prov?.models?.[0];
+            const modelId = typeof firstModel === 'string' ? firstModel : firstModel?.id;
+            if (prov?.route && modelId) targetSel = { provider: prov.route, model: modelId };
+          } catch (err) { console.warn('agent-studio: super-agent native model lookup skipped', err); }
+          let openedSessionId = null;
+          await uiWs.openWorkspace(centralId, sid => { openedSessionId = sid; }, { agentPreset: 'super-agent' });
+          if (openedSessionId && targetSel) {
+            await selectDshModel({ sessionId: openedSessionId, ...targetSel }).catch(err => console.warn('agent-studio: super-agent model select skipped', err));
+          }
+          return;
+        }
         uiWs.startSession(centralId, { clearPreviousDraft: false, agentPreset: 'super-agent' });
         return;
       }
@@ -144,7 +166,7 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
   const h = React.createElement;
   const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
   const SessionEnvironment = createSessionCockpit({
-    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel,
+    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, useGlobalEvents, openRunsPanel,
     openAgentsTab: () => openStudioTab?.('agents'),
   });
   const SidebarSessionBadge = createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces });
