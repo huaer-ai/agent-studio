@@ -12,7 +12,7 @@ import {
   isConfirmedTerminalFinish, isNormalCompletion, mergeAndSortEvents,
   normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
-import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
+import { createInterruptController, createNativeCursorTracker, resolveEffectiveTurnModel, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { maybeAutoTurnCheckpoint, prepareTurnPrompt } from './dsh-llm-bridge-attachments.mjs';
 
 const MAX_PENDING_TURNS = 512;
@@ -56,7 +56,7 @@ export class DshLlmBridgeAdapter {
     const backend = PROVIDER_TO_BACKEND[provider];
     const items = backend ? await this.modelsForBackend(backend) : [];
     const found = items.find(item => item?.id === model);
-    return found ? normalizeModelMetadata(provider, found) : { provider, id: model, name: model };
+    return normalizeModelMetadata(provider, found ?? { id: model, name: model });
   }
 
   async prepareCall(provider, model, signal) {
@@ -88,12 +88,10 @@ export class DshLlmBridgeAdapter {
     const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
-    const defaults = this.sessionDefaults.get(sessionId);
-    const rawModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
+    const { rawModel, effectiveEffort } = resolveEffectiveTurnModel(this.sessionDefaults, sessionId, backend, options);
     const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
+    if (typeof envTarget.assertBackendAvailable === 'function') await envTarget.assertBackendAvailable(backend);
     if (isSubscription && typeof envTarget.ensureFreshSubscription === 'function') await envTarget.ensureFreshSubscription(backend);
-    const rawEffort = (defaults?.backend === backend && (Boolean(defaults.model) || defaults.reasoning_effort !== undefined)) ? (defaults.reasoning_effort ?? '') : (options.reasoningEffort ?? '');
-    const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
 
     const turnIdentity = resolveTurnIdentity({
       options, sessionId, backend, messages: options.messages, userIndex, userMessage,
@@ -149,7 +147,7 @@ export class DshLlmBridgeAdapter {
         if (!prevPending) await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal });
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
-          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (options.signal?.aborted) interrupt.triggerBg(id); },
+          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
         run = envTarget.permission_mode && this.withDispatchMeta
           ? await this.withDispatchMeta({ permission_mode: envTarget.permission_mode }, dispatchRun)
@@ -185,7 +183,7 @@ export class DshLlmBridgeAdapter {
       } finally {
         options.signal?.removeEventListener('abort', onAbortDuringDispatch);
       }
-      thisRunId = run.run_id;
+      thisRunId = run.run_id; envTarget.onRunDispatched?.(run);
       pendingEntry.run_id = run.run_id;
       const fallbackOrder = this.runOrderByRunId.get(run.run_id) ?? pendingEntry.localOrderSeq;
       const runOrderSeq = resolveRunOrderSeq(this.coordinator?.store, this.coordinator, run.run_id, envTarget.environment_id, fallbackOrder);
@@ -217,7 +215,7 @@ export class DshLlmBridgeAdapter {
       let wake = null, finished = false, replayedDone = false, deliveredSeq = 0, incompleteAtSeq = null;
       let gapDetected = false, gapDetail = '', tailReplayRunning = false, gapReplayTimer = null, stalledGapReplays = 0;
       const bufferedEvents = new Map();
-      let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '';
+      let nextBlockIndex = 0, openTextIndex = null, lastErrorMessage = '', lastStderrLine = '';
       const observedTools = new Map();
       const clearGapTimer = () => { if (gapReplayTimer !== null) { clearTimeout(gapReplayTimer); gapReplayTimer = null; } };
       const scheduleGapReplay = () => {
@@ -243,7 +241,7 @@ export class DshLlmBridgeAdapter {
         const nativeId = this.coordinator.get(this.principal, run.run_id)?.native_session_id;
         if (nativeId) recordNative(nativeId);
         return buildTerminalFinishChunk({
-          runId: run.run_id, nativeId, state, exitCode, lastErrorMessage,
+          runId: run.run_id, nativeId, state, exitCode, lastErrorMessage, lastStderrLine,
           aborted: Boolean(options.signal?.aborted), confirmedCancelState: interrupt.state.cancelState, lastInterruptError: interrupt.state.lastError,
         });
       };
@@ -262,6 +260,7 @@ export class DshLlmBridgeAdapter {
         const obs = formatEventObservation(ev, observedTools, openTextIndex === null ? backend : undefined);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
+        if (obs.stderrError) lastStderrLine = obs.stderrError;
         if (obs.text) {
           // Tool observations have one newline on each side. Markdown folds
           // that newline into prose unless we separate the paragraphs (#99).
@@ -431,6 +430,7 @@ export class DshLlmBridgeAdapter {
         liveBuffer.length = 0;
         const initLastSeq = typeof replayed.run?.last_seq === 'number' ? replayed.run.last_seq : 0;
         if (replayed.truncated !== true && merged.length === 0 && initLastSeq > deliveredSeq) deliveredSeq = initLastSeq;
+        envTarget.onRunObserved?.(replayed.run, merged);
         for (const ev of merged) ingestEvent(ev, { deferGap: true });
         const initOutcome = finalizeBatch({
           truncated: replayed.truncated === true, fromSeq: 0, runState: replayed.run.state,

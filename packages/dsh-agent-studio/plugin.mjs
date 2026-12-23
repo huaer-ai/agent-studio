@@ -36,6 +36,7 @@ import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
 import { resolveBareHostBackendEnv } from './cli/code-agents-auth.mjs';
 import { getExplicitSessionPermission, readDshPermissionPreset } from './cli/studio-ux-cockpit-rpc.mjs';
 import { createWorkspaceImageStager } from './cli/dsh-llm-bridge-attachments.mjs';
+import { assertSandboxBackendInstalled, createBridgeRunLifecycleHooks } from './cli/sandbox-tools-probe.mjs';
 import { consumeSessionForkCarry, consumeWorkspaceHandoff } from './cli/worktree-handoff.mjs';
 import { createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
@@ -305,6 +306,10 @@ export async function apply(ctx, config = {}) {
           createTurnCheckpoint: git ? (({ label, signal }) => createWorkspaceCheckpoint(git.for(ws.anchor_path), store, ws.workspace_id, { label, auto: true, signal })) : undefined,
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
+          ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),
+          assertBackendAvailable: ws.kind === 'sandbox' && ws.container_id
+            ? (b => assertSandboxBackendInstalled({ daemonClient: dc, containerId: ws.container_id, image: ws.image || ws.name, backend: b }))
+            : undefined,
           backendEnv: ws.kind === 'sandbox' ? undefined : (b => {
             try { return resolveBareHostBackendEnv(profiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }
             catch (err) { void err; return null; }

@@ -162,7 +162,13 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       }
     };
 
+    const selectedCliMissing = Boolean(selectedAgent?.workspace_cli_missing);
+    const availableInWorkspaceLabels = codeAgents
+      .filter(a => !a.workspace_cli_missing && (a.ready || a.id === 'dsh'))
+      .map(a => (t.cockpitPermFullAccess === 'Full access' && a.name_en ? a.name_en : a.name));
+
     const isItemBlocked = item => {
+      if (selectedCliMissing) return true;
       const hostAgySandboxOk = selectedAgent?.id === 'agy' && Boolean(selectedAgent?.hosts?.some(x => x.agy_sandbox_token_support));
       return rich?.kind === 'sandbox' && item.source === 'subscription'
         && !['claude-code', 'codex'].includes(selectedAgent?.id)
@@ -213,11 +219,14 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const agLabel = ag => (isEn && ag?.name_en ? ag.name_en : (ag?.name ?? ''));
     const currentModelObj = (currentAgent?.models ?? []).find(x => x.id === policy.model || x.dsh_model === policy.model || x.label === policy.model) ?? null;
     const efforts = currentModelObj?.reasoningEfforts?.length ? currentModelObj.reasoningEfforts : ['low', 'medium', 'high'];
-    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${agLabel(currentAgent)}` : '✦';
+    const currentCliMissing = Boolean(currentAgent?.workspace_cli_missing);
+    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${agLabel(currentAgent)}${currentCliMissing ? ' !' : ''}` : '✦';
     const shortModel = currentModelObj?.label || (policy.model ? policy.model.split('/').pop() : '');
-    const triggerLabel = shortModel
-      ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
-      : `${agentBadge} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
+    const triggerLabel = currentCliMissing
+      ? `${agentBadge} · ${t.cockpitTagNotInSandbox ?? 'Not in sandbox'}`
+      : shortModel
+        ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
+        : `${agentBadge} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
     const shownTrigger = compact ? `${agentBadge} ▾` : triggerLabel;
 
     const toggleOpen = () => {
@@ -233,7 +242,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
       h('button', {
         type: 'button', className: 'as-cockpit-pill',
-        title: compact ? triggerLabel : undefined,
+        title: compact || currentCliMissing ? triggerLabel : undefined,
+        'data-warn': currentCliMissing ? 'true' : undefined,
         'aria-expanded': String(open), 'data-active': String(open),
         'data-testid': 'cockpit-model-picker-toggle',
         onClick: toggleOpen,
@@ -250,11 +260,15 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             ...codeAgents.map(ag => h('button', {
               key: ag.id, type: 'button',
               className: `as-picker-rail-btn${selectedAgent?.id === ag.id ? ' is-active' : ''}`,
+              style: ag.workspace_cli_missing ? { opacity: 0.6 } : undefined,
+              title: ag.workspace_cli_missing
+                ? (t.cockpitTagNotInSandbox ?? 'Not in sandbox')
+                : undefined,
               onClick: () => { setAgentFilter(ag.id); setActiveIdx(0); }, 'data-testid': `picker-agent-${ag.id}`,
             },
               h('span', { 'aria-hidden': true, style: { flex: 'none' } }, ag.icon || '⚙'),
               h('span', { className: 'as-name' }, agLabel(ag)),
-              h('span', { className: 'as-dot', 'data-tone': ag.ready ? 'ok' : (ag.cli_installed ? 'warn' : 'bad') }))),
+              h('span', { className: 'as-dot', 'data-tone': ag.workspace_cli_missing ? 'bad' : (ag.ready ? 'ok' : (ag.cli_installed ? 'warn' : 'bad')) }))),
             h('span', { className: 'as-grow' }),
             h('button', {
               type: 'button', className: 'as-picker-rail-btn',
@@ -272,6 +286,12 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               value: query, placeholder: t.cockpitModelSearch ?? '搜索模型…',
               onChange: e => { setQuery(e.target.value); setActiveIdx(0); }, 'data-testid': 'picker-model-search',
             }),
+            selectedCliMissing ? h('div', {
+              className: 'as-note', 'data-tone': 'warn', 'data-testid': 'picker-sandbox-cli-missing',
+              style: { fontSize: '11.5px', lineHeight: 1.45, marginBottom: '4px', padding: '6px 8px' },
+            }, t.cockpitSandboxCliMissing
+              ? t.cockpitSandboxCliMissing(selectedAgent.cli_name || selectedAgent.id, selectedAgent.workspace_image || rich?.name || '', availableInWorkspaceLabels.join(' / ') || 'DSH')
+              : `CLI "${selectedAgent.cli_name || selectedAgent.id}" is not installed in this sandbox.`) : null,
             h('div', { className: 'as-picker-list' },
               visibleModels.length === 0
                 ? h('div', { className: 'as-muted', style: { padding: '12px 6px', lineHeight: 1.5 } },
@@ -283,7 +303,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                       && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
                     const kbdFocus = idx === safeActiveIdx;
                     const sandboxSubBlocked = isItemBlocked(item);
-                    const tag = sandboxSubBlocked ? (t.hostKind ?? 'Host only')
+                    const tag = selectedCliMissing ? (t.cockpitTagNotInSandbox ?? 'Not in sandbox')
+                      : sandboxSubBlocked ? (t.hostKind ?? 'Host only')
                       : item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub')
                       : item.source === 'builtin' ? (t.cockpitTagFree ?? 'Free')
                       : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
@@ -296,7 +317,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                       onClick: () => pickModelItem(item, false),
                     },
                       h('span', { className: 'as-name as-mono' }, `${selected ? '✓ ' : ''}${item.label || item.id}`),
-                      h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, idx < 5 ? `${tag} · Alt+${idx + 1}` : tag));
+                      h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, !sandboxSubBlocked && idx < 5 ? `${tag} · Alt+${idx + 1}` : tag));
                   }))),
 
           // Column 3: Thinking Level + Real Permission Mode

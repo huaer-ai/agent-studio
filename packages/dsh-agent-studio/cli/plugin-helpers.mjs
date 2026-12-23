@@ -141,7 +141,7 @@ export function listCatalogModelsForBackend(profiles, principal, backend, { host
   const push = item => { if (item?.id && !seen.has(item.id)) { seen.add(item.id); items.push(item); } };
   if (codeAgents?.hasAnySubscriptionAuth?.(backend)) {
     const subModels = (codeAgents.constructor?.SPECS ?? []).find(s => s.id === backend)?.subscription_models ?? [];
-    for (const sm of subModels) push({ id: `subscription/${sm.id}`, name: `${sm.name || sm.id} (订阅)`, reasoningEfforts: sm.reasoningEfforts });
+    for (const sm of subModels) push({ id: `subscription/${sm.id}`, name: `${sm.name || sm.id} (订阅)`, ...(sm.contextWindow ? { contextWindow: sm.contextWindow } : {}), reasoningEfforts: sm.reasoningEfforts });
   }
   for (const m of dshModelSync?.listSyncedModelsForBackend?.(backend) ?? []) {
     push({ id: m.id, name: m.name || m.id, ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}), ...(m.reasoningEfforts?.length ? { reasoningEfforts: m.reasoningEfforts } : {}) });
@@ -177,7 +177,7 @@ export function listCatalogModelsForBackend(profiles, principal, backend, { host
   if (backend === 'opencode' && codeAgents?.getOpencodeBuiltinModels) {
     const scopeIds = hostId ? [hostId] : hostIds;
     for (const bm of codeAgents.getOpencodeBuiltinModels(scopeIds, principal)) {
-      push({ id: bm.id, name: `${bm.name || bm.id} (Free)`, reasoningEfforts: bm.reasoningEfforts });
+      push({ id: bm.id, name: `${bm.name || bm.id} (Free)`, ...(bm.contextWindow ? { contextWindow: bm.contextWindow } : {}), reasoningEfforts: bm.reasoningEfforts });
     }
   }
   return items;

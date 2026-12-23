@@ -11,6 +11,23 @@ const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
 const ALL_BACKENDS = Object.values(AgentBackend);
 
 const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
+export function resolveEffectiveTurnModel(sessionDefaults, sessionId, backend, options) {
+  const defaults = sessionDefaults?.get?.(sessionId);
+  const sameBackend = Boolean(defaults && defaults.backend === backend && defaults.model);
+  const optModel = typeof options?.model === 'string' ? options.model.trim() : '';
+  const optEffort = typeof options?.reasoningEffort === 'string' ? options.reasoningEffort.trim() : '';
+  if (sameBackend && defaults.dsh_synced === true && ((optModel && optModel !== defaults.model) || (optEffort && optEffort !== (defaults.reasoning_effort ?? '')))) {
+    const nextModel = optModel || defaults.model;
+    sessionDefaults.set(sessionId, { ...defaults, model: nextModel, reasoning_effort: optEffort || undefined, dsh_synced: true });
+    return { rawModel: nextModel, effectiveEffort: optEffort };
+  }
+  const rawModel = sameBackend ? defaults.model : (options?.model ?? '');
+  const rawEffort = (defaults?.backend === backend && (Boolean(defaults.model) || defaults.reasoning_effort !== undefined))
+    ? (defaults.reasoning_effort ?? '')
+    : (options?.reasoningEffort ?? '');
+  return { rawModel, effectiveEffort: typeof rawEffort === 'string' ? rawEffort.trim() : '' };
+}
+
 export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
   let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
   const profileEnv = envTarget.kind !== 'sandbox' && typeof envTarget.backendEnv === 'function' ? envTarget.backendEnv(backend) : null;

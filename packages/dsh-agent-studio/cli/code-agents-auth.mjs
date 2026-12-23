@@ -12,14 +12,14 @@ export const DEVICE_CODE_RE = /\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/;
 const SECRET_SCRUB_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|"(?:access_token|refresh_token|id_token|api_key|apiKey)"\s*:\s*"[^"]+"|[?&#](?:access_token|refresh_token|id_token|token)=[^\s&#"']+|[?&#]code=(?!true\b|false\b)[A-Za-z0-9._~+/=-]{8,})/gi;
 
 export const OPENCODE_BUILTIN_FREE_MODELS = Object.freeze([
-  { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/big-pickle', name: 'Big Pickle (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/mimo-v2.6-flash-free', name: 'MiMo V2.6 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/flint-40b-free', name: 'Flint 40B (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/hy4-flash-free', name: 'HY4 Flash (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/iceman-free', name: 'Iceman (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/nemotron-3.5-super-vl-free', name: 'Nemotron 3.5 Super VL (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
-  { id: 'opencode/nemotron-3.5-lightning-free', name: 'Nemotron 3.5 Lightning (Free)', reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/big-pickle', name: 'Big Pickle (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/mimo-v2.6-flash-free', name: 'MiMo V2.6 Flash (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/flint-40b-free', name: 'Flint 40B (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/hy4-flash-free', name: 'HY4 Flash (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/iceman-free', name: 'Iceman (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/nemotron-3.5-super-vl-free', name: 'Nemotron 3.5 Super VL (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
+  { id: 'opencode/nemotron-3.5-lightning-free', name: 'Nemotron 3.5 Lightning (Free)', contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] },
 ]);
 
 export function parseOpencodeBuiltinModels(stdout) {
@@ -30,7 +30,7 @@ export function parseOpencodeBuiltinModels(stdout) {
     if (!/^opencode\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/.test(line) || seen.has(line)) continue;
     seen.add(line);
     const bare = line.slice('opencode/'.length);
-    out.push({ id: line, name: bare, reasoningEfforts: ['low', 'medium', 'high'] });
+    out.push({ id: line, name: bare, contextWindow: 128000, reasoningEfforts: ['low', 'medium', 'high'] });
   }
   return out;
 }
@@ -109,9 +109,9 @@ export const CODE_AGENT_SPECS = Object.freeze([
     supports_subscription: true, headless_login_supported: true, subscription_label: 'Claude Pro / Max 订阅', subscription_label_en: 'Claude Pro / Max Subscription',
     protocols: BACKEND_PROTOCOLS['claude-code'],
     subscription_models: [
-      { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
     ],
   },
   {
@@ -119,9 +119,9 @@ export const CODE_AGENT_SPECS = Object.freeze([
     supports_subscription: true, headless_login_supported: true, subscription_label: 'ChatGPT Plus / Pro 订阅', subscription_label_en: 'ChatGPT Plus / Pro Subscription',
     protocols: BACKEND_PROTOCOLS.codex,
     subscription_models: [
-      { id: 'gpt-5.4', name: 'GPT-5.4', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'gpt-5-codex', name: 'GPT-5 Codex', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'o3', name: 'o3', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gpt-5.4', name: 'GPT-5.4', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gpt-5-codex', name: 'GPT-5 Codex', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'o3', name: 'o3', contextWindow: 200000, reasoningEfforts: ['low', 'medium', 'high'] },
     ],
   },
   {
@@ -129,10 +129,10 @@ export const CODE_AGENT_SPECS = Object.freeze([
     supports_subscription: true, headless_login_supported: true, subscription_label: 'Google Antigravity 订阅', subscription_label_en: 'Google Antigravity Subscription',
     protocols: BACKEND_PROTOCOLS.agy,
     subscription_models: [
-      { id: 'gemini-helium-high', name: 'Gemini Helium (High)', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)', reasoningEfforts: ['low', 'medium', 'high'] },
-      { id: 'gemini-4-hydrogen-medium', name: 'Gemini Hydrogen (Medium)', reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-helium-high', name: 'Gemini Helium (High)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen-high', name: 'Gemini Hydrogen (High)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
+      { id: 'gemini-4-hydrogen-medium', name: 'Gemini Hydrogen (Medium)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
     ],
   },
   {

@@ -8,6 +8,8 @@ import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { collectSessionRuns } from './cockpit-session-runs.mjs';
 import { markSessionForkCarry } from './worktree-handoff.mjs';
+import { recordExplicitSessionDefault } from './session-defaults.mjs';
+import { assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -84,7 +86,7 @@ function normalizeModelIds(models) {
 }
 
 export async function handleSessionCockpitStatus(principal, input, signal, {
-  ctx, router, hosts, workspaces, profiles, coordinator, runLineage, previews, prReactions,
+  ctx, router, hosts, workspaces, profiles, daemons, coordinator, runLineage, previews, prReactions,
   git, store, sessionDefaults, getSessionPersistence, dshModelSync, codeAgents,
 }) {
   fields(input, ['session_id', 'refresh_diff'], ['session_id']);
@@ -171,8 +173,18 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     try { codeAgentsCatalog = await codeAgents.buildCatalog(principal, { host_id: ws.host_id }); }
     catch (err) { void err; codeAgentsCatalog = null; }
   }
+  let projectedAgents = codeAgentsCatalog?.agents ?? [];
+  let sandboxTools = null;
+  if (ws.kind === 'sandbox' && ws.container_id && connected) {
+    const extraClis = projectedAgents.map(a => a?.cli_name).filter(Boolean);
+    const sbProbe = await probeSandboxTools(daemons?.getClient?.(ws.host_id), ws.container_id, extraClis);
+    if (sbProbe.probed) {
+      sandboxTools = sbProbe.tools;
+      projectedAgents = projectAgentsForSandbox(projectedAgents, { sandboxTools: sbProbe, image: ws.image || ws.name || null });
+    }
+  }
   const dshModelsCount = (codeAgentsCatalog?.dsh_models?.providers ?? []).reduce((n, p) => n + (p.models?.length ?? 0), 0);
-  const anyReadyAgent = Boolean(codeAgentsCatalog?.agents?.some(a => a.ready));
+  const anyReadyAgent = Boolean(projectedAgents.some(a => a.ready));
   if (needsModelSetup && (dshModelsCount > 0 || anyReadyAgent)) {
     needsModelSetup = false;
     setupReason = null;
@@ -201,7 +213,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     container_id: ws.container_id ?? null, worktree: ws.worktree ?? null,
     connected, offline: !connected && ws.connection?.code === 'daemon-offline',
     host_id: host.host_id, host: host.name, host_arch: host.arch ?? null, docker_ready: Boolean(host.docker_ready),
-    profile: profileSummary, code_agents: codeAgentsCatalog?.agents ?? [],
+    profile: profileSummary, code_agents: projectedAgents, ...(sandboxTools ? { sandbox_tools: sandboxTools } : {}),
     dsh_models: codeAgentsCatalog?.dsh_models ?? null, dsh_models_count: dshModelsCount,
     needs_model_setup: needsModelSetup, setup_reason: setupReason, session_policy: sessionPolicy,
     active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns,
@@ -210,7 +222,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 }
 
 export async function handleSessionPolicySet(principal, input, {
-  ctx, router, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, dshModelSync,
+  ctx, router, workspaces, daemons, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, getSessionPersistence, dshModelSync,
 }) {
   fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id', 'fork_carry_context'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
@@ -278,6 +290,17 @@ export async function handleSessionPolicySet(principal, input, {
         ...(effortVal ? { reasoningEffort: effortVal } : {}),
       };
     } else {
+      if (router?.locate && workspaces?.byAnchor) {
+        const sessCwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId);
+        const sessHit = sessCwd ? router.locate(sessCwd) : null;
+        const sessWs = sessHit ? workspaces.byAnchor(principal, sessHit.anchor) : null;
+        if (sessWs?.kind === 'sandbox' && sessWs.container_id) {
+          await assertSandboxBackendInstalled({
+            daemonClient: daemons?.getClient?.(sessWs.host_id), containerId: sessWs.container_id,
+            image: sessWs.image || sessWs.name || null, backend: requestedBackend,
+          });
+        }
+      }
       const mergedProfileForSession = async (p, sid, act) => {
         const baseProf = await profileForSession?.(p, sid, act);
         const synced = dshModelSync?.getCachedProviders?.()?.filter(x => x.routable && x.sync_enabled) ?? [];
@@ -299,10 +322,22 @@ export async function handleSessionPolicySet(principal, input, {
         reasoning_effort: input.reasoning_effort,
         expected_run_id: input.expected_run_id,
       }, { coordinator, store, profileForSession: mergedProfileForSession, checkCredentialConfigured, sessionDefaults });
-      const applied = modelSwitch?.mode === 'switched' || modelSwitch?.mode === 'configured' || modelSwitch?.mode === 'next_turn';
       const normRemote = requestedBackend === 'claude' ? 'claude-code' : requestedBackend;
+      const activeNow = coordinator?.activeForSession?.(principal, sessionId);
+      if (!active && !activeNow && modelSwitch?.mode === 'fork_required' && modelSwitch.reason === 'backend_changed' && ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
+        const effortVal = typeof input.reasoning_effort === 'string' ? (input.reasoning_effort.trim() || undefined) : undefined;
+        if (sessionDefaults) recordExplicitSessionDefault(sessionDefaults, sessionId, { backend: normRemote, model: effectiveModelInput, reasoning_effort: effortVal });
+        modelSwitch = {
+          mode: 'configured', cross_backend: true, session_id: sessionId,
+          previous_backend: modelSwitch.previous_backend, backend: normRemote,
+          model: effectiveModelInput, ...(effortVal ? { reasoning_effort: effortVal } : {}),
+        };
+      }
+      const applied = modelSwitch?.mode === 'switched' || modelSwitch?.mode === 'configured' || modelSwitch?.mode === 'next_turn';
       if (applied && ['claude-code', 'codex', 'agy', 'opencode'].includes(normRemote)) {
         const effortVal = modelSwitch?.reasoning_effort ?? (typeof input.reasoning_effort === 'string' ? input.reasoning_effort.trim() : '');
+        const curSaved = sessionDefaults?.get?.(sessionId);
+        if (curSaved && curSaved.backend === normRemote) sessionDefaults.set(sessionId, { ...curSaved, dsh_synced: true });
         dshSelectModel = {
           provider: `studio:${normRemote}`,
           model: modelSwitch?.model ?? effectiveModelInput,

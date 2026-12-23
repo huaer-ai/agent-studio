@@ -4,6 +4,27 @@ import { AgentBackend, StudioError } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 
 const NON_TERMINAL_FINISH_CODES = new Set(['REPLAY_INCOMPLETE', 'ABORT_UNCONFIRMED']);
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const STDERR_SECRET_RE = /(?:sk-[A-Za-z0-9_-]{10,}|sk_[A-Za-z0-9_-]{10,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+)?|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._~+/=-]{12,})/gi;
+
+export function defaultContextWindowForModel(providerOrBackend, modelId = '') {
+  const prov = String(providerOrBackend ?? '').toLowerCase();
+  const id = String(modelId ?? '').toLowerCase();
+  if (prov.includes('agy') || /gemini|helium|hydrogen/.test(id)) return 1_000_000;
+  if (prov.includes('claude') || /claude/.test(id)) return 200_000;
+  if (prov.includes('codex') || /\b(?:gpt-5|gpt-4\.1|o[134]|codex)/.test(id)) return 200_000;
+  return 128_000;
+}
+
+export function extractConciseStderrError(raw) {
+  const cleaned = String(raw ?? '').replace(ANSI_ESCAPE_RE, '').replace(STDERR_SECRET_RE, '[redacted]');
+  for (const part of cleaned.split(/\r?\n/)) {
+    const line = part.replace(/\s+/g, ' ').trim();
+    if (!line || line.length < 3) continue;
+    return line.length > 240 ? `${line.slice(0, 240)}…` : line;
+  }
+  return '';
+}
 
 export const PROVIDER_TO_BACKEND = Object.freeze({
   'studio:claude-code': AgentBackend.claudeCode,
@@ -208,15 +229,16 @@ export function withControlReceiptWarning(chunk, err, runId) {
   };
 }
 
-export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, aborted, confirmedCancelState, lastInterruptError }) {
+export function buildTerminalFinishChunk({ runId, nativeId, state, exitCode, lastErrorMessage, lastStderrLine, aborted, confirmedCancelState, lastInterruptError }) {
   if (state === RunState.interrupted) return buildAbortedFinish();
   if (isNormalCompletion(state, exitCode)) {
     return { type: 'finish', reason: { kind: 'stop' }, replayState: { response: { run_id: runId, native_session_id: nativeId } } };
   }
-  if (state === RunState.failed) return buildProviderErrorFinish(lastErrorMessage || `agent exited (${exitCode ?? state})`);
+  const failDetail = lastErrorMessage || (lastStderrLine ? `agent exited (${exitCode ?? state}): ${lastStderrLine}` : `agent exited (${exitCode ?? state})`);
+  if (state === RunState.failed) return buildProviderErrorFinish(failDetail);
   if (aborted && confirmedCancelState === RunState.interrupted) return buildAbortedFinish();
   if (aborted && lastInterruptError) return buildAbortUnconfirmedFinish(lastInterruptError, runId);
-  return buildProviderErrorFinish(lastErrorMessage || `agent exited (${exitCode ?? state})`);
+  return buildProviderErrorFinish(failDetail);
 }
 
 export function isConfirmedTerminalFinish(chunk) {
@@ -265,7 +287,9 @@ export function formatEventObservation(ev, observedTools, startupBackend) {
     const text = ev.data?.text ?? '';
     if (startupBackend === AgentBackend.opencode && OPENCODE_STARTUP_PROGRESS.has(text)) return {};
     if (startupBackend === AgentBackend.codex && CODEX_STARTUP_PROGRESS.has(text.trim())) return {};
-    return text ? { text: `[stderr] ${text}\n` } : {};
+    if (!text) return {};
+    const stderrError = extractConciseStderrError(text);
+    return stderrError ? { text: `[stderr] ${text}\n`, stderrError } : { text: `[stderr] ${text}\n` };
   }
   if (ev.kind === 'approval_request') {
     return { text: `\n[approval required: ${ev.data?.approval_id ?? ev.data?.id ?? `seq-${ev.seq}`}]\n` };
@@ -273,6 +297,14 @@ export function formatEventObservation(ev, observedTools, startupBackend) {
   if (ev.kind === 'error') {
     const errorMessage = String(ev.data?.message ?? ev.data?.error ?? 'agent error');
     return { errorMessage, text: `\n[error] ${errorMessage}\n` };
+  }
+  if (ev.kind === 'result') {
+    const rawErr = ev.data?.result?.error ?? ev.data?.error;
+    if (typeof rawErr === 'string' && rawErr.trim()) {
+      const errorMessage = extractConciseStderrError(rawErr) || rawErr.trim().slice(0, 240);
+      return { errorMessage };
+    }
+    return {};
   }
   if (ev.kind === 'tool_call') {
     // #24: Render remote tool lifecycle strictly from metadata {name, id, status} — NEVER expand raw inputs/args/output/diffs.
@@ -300,9 +332,10 @@ export function formatEventObservation(ev, observedTools, startupBackend) {
 
 export function normalizeModelMetadata(provider, item) {
   const out = { provider, id: item.id, name: item.name || item.id };
-  if (Number.isInteger(item.contextWindow) && item.contextWindow > 0) {
-    out.context = { contextWindow: item.contextWindow };
-  }
+  const contextWindow = Number.isInteger(item.contextWindow) && item.contextWindow > 0
+    ? item.contextWindow
+    : defaultContextWindowForModel(provider, item.id);
+  out.context = { contextWindow };
   if (Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.length > 0) {
     const seen = new Set();
     const efforts = [];
