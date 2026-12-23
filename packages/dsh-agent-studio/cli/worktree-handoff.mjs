@@ -1,0 +1,236 @@
+// v1.9 Worktree Handoff & One-Shot Session Context Persistence:
+// Transfers uncommitted tracked diffs + bounded untracked files + recent session context into a fresh
+// isolated managed Worktree / Sandbox Clone, with automatic undoable Git Checkpoint on source reset.
+import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
+import { createWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
+
+const HANDOFF_KV_PREFIX = 'workspace_handoff:';
+const FORK_CARRY_KV_PREFIX = 'session_fork_carry:';
+const MAX_UNTRACKED_FILES = 30;
+const MAX_UNTRACKED_TOTAL_BYTES = 512 * 1024;
+const MAX_SINGLE_UNTRACKED_BYTES = 128 * 1024;
+const MAX_PATCH_BYTES = 2 * 1024 * 1024;
+const SKIP_UNTRACKED_RE = /^(?:\.git\/|node_modules\/|\.agent-studio-attachments\/)/;
+
+export function markSessionForkCarry(store, sessionId) {
+  if (!store?.db || !sessionId) return false;
+  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(`${FORK_CARRY_KV_PREFIX}${sessionId}`, new Date().toISOString());
+  return true;
+}
+
+export function consumeSessionForkCarry(store, sessionId) {
+  if (!store?.db || !sessionId) return false;
+  const key = `${FORK_CARRY_KV_PREFIX}${sessionId}`;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(key);
+    if (!row?.value) return false;
+    store.db.prepare('DELETE FROM deployment WHERE key=?').run(key);
+    return true;
+  } catch (err) {
+    console.warn('agent-studio: consumeSessionForkCarry skipped:', err?.message ?? err);
+    return false;
+  }
+}
+
+export function saveWorkspaceHandoff(store, workspaceId, digest) {
+  if (!store?.db || !workspaceId || !digest) return false;
+  const payload = JSON.stringify({ digest: String(digest).slice(0, 6000), saved_at: new Date().toISOString() });
+  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(`${HANDOFF_KV_PREFIX}${workspaceId}`, payload);
+  return true;
+}
+
+/** Read and atomically clear a pending one-shot handoff context digest for a newly handed-off worktree. */
+export function consumeWorkspaceHandoff(store, workspaceId) {
+  if (!store?.db || !workspaceId) return null;
+  const key = `${HANDOFF_KV_PREFIX}${workspaceId}`;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(key);
+    if (!row?.value) return null;
+    store.db.prepare('DELETE FROM deployment WHERE key=?').run(key);
+    const parsed = JSON.parse(row.value);
+    return typeof parsed?.digest === 'string' && parsed.digest.trim() ? parsed.digest : null;
+  } catch (err) {
+    console.warn('agent-studio: consumeWorkspaceHandoff skipped:', err?.message ?? err);
+    return null;
+  }
+}
+
+async function runGit(gitSvc, args, { maxBytes = MAX_PATCH_BYTES, signal } = {}) {
+  return gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', ...args], {
+    cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes, signal,
+  });
+}
+
+async function spawnPiped(subprocess, { argv, cwd, stdinBuf, timeoutMs = 20_000, signal }) {
+  const limit = AbortSignal.timeout(timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, limit]) : limit;
+  const hasStdin = stdinBuf && stdinBuf.length > 0;
+  const handle = subprocess.spawn({
+    argv, cwd,
+    stdio: { stdin: hasStdin ? 'pipe' : 'ignore', stdout: { maxBytes: 256 * 1024 }, stderr: { maxBytes: 32 * 1024 } },
+    graceMs: 1500, signal: combined,
+  });
+  if (hasStdin && handle.stdin) {
+    handle.stdin.on?.('error', err => console.warn('agent-studio: worktree-handoff stdin closed early:', err?.code ?? err?.message));
+    handle.stdin.write(stdinBuf);
+    handle.stdin.end();
+  }
+  const outcome = await handle.done;
+  const stdout = handle.collected?.stdout?.readFrom?.(0)?.text ?? '';
+  const stderr = handle.collected?.stderr?.readFrom?.(0)?.text ?? '';
+  return { exitCode: outcome?.exitCode ?? -1, stdout, stderr };
+}
+
+/** Capture tracked diff (relative to baseRef or HEAD) and bounded untracked non-ignored files from a workspace. */
+export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subprocess = null, signal } = {}) {
+  const ref = baseRef || 'HEAD';
+  const diffRes = await runGit(gitSvc, ['diff', '--binary', ref], { maxBytes: MAX_PATCH_BYTES, signal });
+  requireThat(diffRes.exitCode === 0, 'git-failed', diffRes.stderr?.trim() || 'failed to capture git diff');
+  const patch = diffRes.stdout ?? '';
+
+  const nameRes = await runGit(gitSvc, ['diff', '--name-only', ref], { maxBytes: 64 * 1024, signal });
+  const trackedFiles = nameRes.exitCode === 0 ? nameRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : [];
+
+  const untrackedRes = await runGit(gitSvc, ['ls-files', '--others', '--exclude-standard', '-z'], { maxBytes: 64 * 1024, signal });
+  const rawUntracked = untrackedRes.exitCode === 0
+    ? untrackedRes.stdout.split('\0').map(s => s.trim()).filter(p => p && !SKIP_UNTRACKED_RE.test(p) && !p.startsWith('/') && !p.includes('..'))
+    : [];
+
+  const untracked = [];
+  let totalBytes = 0;
+  for (const relPath of rawUntracked.slice(0, MAX_UNTRACKED_FILES)) {
+    const readRes = subprocess
+      ? await spawnPiped(subprocess, {
+          argv: ['/bin/sh', '-c', 'base64 "$1" 2>/dev/null | tr -d "\\n"', '--', relPath],
+          cwd: gitSvc.root, stdinBuf: Buffer.alloc(0), timeoutMs: 4000, signal,
+        })
+      : await gitSvc.run(['/bin/sh', '-c', 'base64 "$1" 2>/dev/null | tr -d "\\n"', '--', relPath], { cwd: gitSvc.root, env: {}, maxBytes: MAX_SINGLE_UNTRACKED_BYTES * 2, signal });
+    if (readRes.exitCode !== 0) continue;
+    const bytes = Buffer.from(String(readRes.stdout ?? '').trim(), 'base64');
+    if (bytes.length > MAX_SINGLE_UNTRACKED_BYTES || totalBytes + bytes.length > MAX_UNTRACKED_TOTAL_BYTES) continue;
+    totalBytes += bytes.length;
+    untracked.push({ path: relPath, b64: bytes.toString('base64'), bytes: bytes.length });
+  }
+  return {
+    patch,
+    tracked_files: trackedFiles,
+    untracked,
+    all_files: [...new Set([...trackedFiles, ...untracked.map(u => u.path)])],
+  };
+}
+
+/** Apply captured tracked binary patch + untracked files onto a target workspace cleanly (zero temp files left). */
+export async function applyWorkspacePatch({ subprocess, root }, patchPack, { signal } = {}) {
+  requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');
+  if (patchPack.patch && patchPack.patch.trim().length > 0) {
+    const res = await spawnPiped(subprocess, {
+      argv: ['git', '-c', 'core.hooksPath=/dev/null', 'apply', '--whitespace=nowarn', '-'],
+      cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 25_000, signal,
+    });
+    requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || res.stdout || 'git apply failed').trim().slice(0, 400));
+  }
+  for (const file of patchPack.untracked ?? []) {
+    requireThat(!file.path.startsWith('/') && !file.path.includes('..'), 'invalid-input', `unsafe relative path: ${file.path}`);
+    const res = await spawnPiped(subprocess, {
+      argv: ['/bin/sh', '-c', 'mkdir -p "$(dirname "$1")" && base64 -d > "$1"', '--', file.path],
+      cwd: root, stdinBuf: Buffer.from(file.b64, 'utf8'), timeoutMs: 8000, signal,
+    });
+    requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || `failed writing ${file.path}`).trim().slice(0, 300));
+  }
+  return { applied_files: patchPack.all_files ?? [] };
+}
+
+function buildHandoffDigest({ sourceWs, sourceBranch, targetBranch, transferredFiles, note, sessionRuns }) {
+  const lines = [
+    `Handed off from workspace "${sourceWs.name}" (branch: ${sourceBranch || 'HEAD'}) to isolated worktree branch "${targetBranch}".`,
+  ];
+  if (transferredFiles.length > 0) {
+    lines.push(`Transferred ${transferredFiles.length} uncommitted file(s): ${transferredFiles.slice(0, 15).join(', ')}${transferredFiles.length > 15 ? '…' : ''}.`);
+  }
+  if (note) lines.push(`Operator handoff note: ${note}`);
+  const recent = (Array.isArray(sessionRuns) ? sessionRuns : []).slice(0, 4);
+  if (recent.length > 0) {
+    lines.push('Recent session activity:');
+    for (const r of recent) {
+      const promptSnippet = String(r.prompt ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      lines.push(`- [${r.backend}/${r.state}] ${promptSnippet || r.run_id}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+/** Create an isolated Worktree/Sandbox Clone and hand off uncommitted changes + session context cleanly. */
+export async function handoffToWorktree(principal, input, { workspaces, router, git, store, runLineage, signal }) {
+  const wsId = text(input.workspace_id, 'workspace_id');
+  const ws = workspaces.get(principal, wsId);
+  requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
+  const gitSvc = git.for(ws.anchor_path);
+  const srcEntry = router?.serving?.(ws.anchor_path) ?? null;
+
+  const branchRes = await runGit(gitSvc, ['rev-parse', '--abbrev-ref', 'HEAD'], { maxBytes: 1024, signal });
+  const sourceBranch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : (ws.worktree?.branch ?? 'HEAD');
+
+  const transferChanges = input.transfer_changes !== false;
+  const cleanSource = input.clean_source === true;
+  const patchPack = transferChanges ? await captureWorkspacePatch(gitSvc, { baseRef: 'HEAD', subprocess: srcEntry?.subprocess ?? null, signal }) : { patch: '', tracked_files: [], untracked: [], all_files: [] };
+
+  const parentRoot = ws.worktree?.parent_repo_root || ws.remote_root;
+  const cleanBranch = input.branch ? text(input.branch, 'branch', 190) : '';
+  const cleanBase = input.base_ref ? text(input.base_ref, 'base_ref', 190) : '';
+  const stem = ws.name.replace(/-wt-[a-z0-9._-]+$/i, '');
+  const slug = cleanBranch
+    ? cleanBranch.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(-28)
+    : `ho-${Math.random().toString(36).slice(2, 6)}`;
+
+  const created = await workspaces.create(principal, {
+    host_id: ws.host_id,
+    root: parentRoot,
+    name: `${stem}-${slug}`.slice(0, 96),
+    kind: ws.kind ?? 'host',
+    ...(ws.kind === 'sandbox' && ws.image ? { image: ws.image } : {}),
+    worktree: {
+      ...(cleanBranch ? { branch: cleanBranch } : {}),
+      ...(cleanBase ? { base_ref: cleanBase } : {}),
+    },
+  });
+
+  let appliedFiles = [];
+  let checkpointBackupId = null;
+  if (transferChanges && patchPack.all_files.length > 0) {
+    const dstEntry = router?.serving?.(created.anchor_path) ?? { subprocess: srcEntry?.subprocess, root: created.remote_root };
+    const applied = await applyWorkspacePatch(dstEntry, patchPack, { signal });
+    appliedFiles = applied.applied_files;
+    if (cleanSource) {
+      const cp = await createWorkspaceCheckpoint(gitSvc, store, ws.workspace_id, {
+        label: `Before handoff to ${created.worktree?.branch ?? created.name}`, auto: true, signal,
+      });
+      checkpointBackupId = cp.id;
+      await runGit(gitSvc, ['reset', '-q', 'HEAD'], { signal });
+      await runGit(gitSvc, ['checkout', '--', '.'], { signal });
+      if (patchPack.untracked.length > 0) {
+        await runGit(gitSvc, ['clean', '-fd', '--', ...patchPack.untracked.map(u => u.path)], { signal });
+      }
+    }
+  }
+
+  const sessionRuns = input.session_id && runLineage?.journal?.hasTables?.()
+    ? runLineage.journal.listHistory(principal, { session_id: text(input.session_id, 'session_id', 120), limit: 6 })
+    : [];
+  const digest = buildHandoffDigest({
+    sourceWs: ws, sourceBranch, targetBranch: created.worktree?.branch ?? created.name,
+    transferredFiles: appliedFiles, note: input.note ? text(input.note, 'note', 1000) : '', sessionRuns,
+  });
+  saveWorkspaceHandoff(store, created.workspace_id, digest);
+  store?.audit?.(principal, 'worktree.handoff', created.workspace_id, 'done', {
+    source_workspace_id: ws.workspace_id, transferred_files: appliedFiles.length, clean_source: cleanSource, checkpoint_backup_id: checkpointBackupId,
+  });
+
+  return {
+    workspace: created,
+    transferred_files: appliedFiles,
+    checkpoint_backup_id: checkpointBackupId,
+    handoff_saved: true,
+  };
+}

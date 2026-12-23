@@ -15,6 +15,10 @@ import {
   handleHostDiagnose, handleSessionCockpitStatus, handleSessionPolicySet,
 } from './studio-ux-cockpit-rpc.mjs';
 import { CODE_AGENT_RPC_METHODS, dispatchCodeAgentRpc } from './code-agents-wire.mjs';
+import { handoffToWorktree } from './worktree-handoff.mjs';
+import {
+  adoptRaceCandidate, cleanupParallelRace, getRaceCandidateDiff, listParallelRaces, startParallelRace,
+} from './parallel-race.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -24,6 +28,12 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'session.cockpit.status',
   'session.policy.set',
   'host.diagnose',
+  'worktree.handoff',
+  'race.start',
+  'race.list',
+  'race.diff',
+  'race.adopt',
+  'race.cleanup',
   ...CODE_AGENT_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
@@ -331,6 +341,24 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       return handleSessionPolicySet(principal, input, deps);
     case 'host.diagnose':
       return handleHostDiagnose(principal, input, deps);
+    case 'worktree.handoff':
+      fields(input, ['workspace_id', 'branch', 'base_ref', 'transfer_changes', 'clean_source', 'session_id', 'note'], ['workspace_id']);
+      return handoffToWorktree(principal, input, { ...deps, signal });
+    case 'race.start':
+      fields(input, ['workspace_id', 'prompt', 'candidates', 'base_ref', 'session_id'], ['workspace_id', 'prompt', 'candidates']);
+      return startParallelRace(principal, input, { ...deps, signal });
+    case 'race.list':
+      fields(input, ['workspace_id'], ['workspace_id']);
+      return listParallelRaces(principal, input, { ...deps, signal });
+    case 'race.diff':
+      fields(input, ['workspace_id', 'race_id', 'candidate_id'], ['workspace_id', 'race_id', 'candidate_id']);
+      return getRaceCandidateDiff(principal, input, { ...deps, signal });
+    case 'race.adopt':
+      fields(input, ['workspace_id', 'race_id', 'candidate_id', 'cleanup_losers', 'confirm'], ['workspace_id', 'race_id', 'candidate_id']);
+      return adoptRaceCandidate(principal, input, { ...deps, signal });
+    case 'race.cleanup':
+      fields(input, ['workspace_id', 'race_id'], ['workspace_id', 'race_id']);
+      return cleanupParallelRace(principal, input, deps);
     default:
       throw new StudioError('unknown-method');
   }

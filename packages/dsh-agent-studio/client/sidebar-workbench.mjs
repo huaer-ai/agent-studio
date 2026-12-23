@@ -6,13 +6,14 @@ import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
 import { createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
 import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
 import { createCockpitScriptsDrawer } from './cockpit-scripts-drawer.mjs';
+import { createCockpitRaceDrawer } from './cockpit-race-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 
 export const WB_TAB_ID = 'agent-studio:workbench';
 export const WB_TAB_KIND = 'agent-studio-workbench';
-export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'scripts', 'preview', 'runs', 'worktree', 'verify']);
+export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
 const wbSectionBySession = new Map();
@@ -98,6 +99,7 @@ function wbSectionTitle(t, section) {
     case 'scripts': return t.wbTabScripts ?? 'Scripts';
     case 'preview': return t.wbTabPreview ?? 'Preview';
     case 'runs': return t.wbTabRuns ?? 'Runs';
+    case 'race': return t.wbTabRace ?? 'Race';
     case 'worktree': return t.wbTabWorktree ?? 'Worktree';
     case 'verify': return t.wbTabVerify ?? 'Verify :ro';
     default: return t.wbTitle ?? 'Studio';
@@ -110,6 +112,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const CockpitPrDrawer = createCockpitPrDrawer({ React, call, Button, Problem });
   const CockpitScriptsDrawer = createCockpitScriptsDrawer({ React, call, Button, Problem });
   const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button, Problem });
+  const CockpitRaceDrawer = createCockpitRaceDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
@@ -125,10 +128,11 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onChanged: () => onChanged?.(false), onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onOpenPreviewPort, onClose });
     if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onClose });
+    if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, onChanged, onOpenWorktree: onSpawnedSession, onClose });
     if (section === 'worktree') {
       return ws.worktree
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
-        : h(WorktreeSpawnDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
+        : h(WorktreeSpawnDrawer, { t, workspace: ws, sessionId, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
     }
     if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, onClose });
     return null;
@@ -251,6 +255,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
           { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
           { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
           { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
+          { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
           { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
           ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: `🛡️ ${t.wbTabVerify ?? 'Verify :ro'}` }] : []),
         ];

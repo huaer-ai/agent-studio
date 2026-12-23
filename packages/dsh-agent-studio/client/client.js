@@ -17,7 +17,7 @@ const TAB_GLYPH={workspaces:`📁`,hosts:`🖥️`,agents:`🤖`,profiles:`🔑`
 const TONE={ready:`ok`,connected:`ok`,completed:`ok`,enabled:`ok`,active:`ok`,registering:`warn`,creating:`warn`,connecting:`warn`,unknown:`warn`,running:`warn`,paused:`warn`,awaiting_human:`warn`,queued:`warn`,coding:`warn`,verifying:`warn`,suspended:`bad`,failed:`bad`,interrupted:`bad`,cancelled:`bad`};
 const isZh=()=>/^zh/i.test(globalThis.navigator?.language??``);
 
-let activeUiWorkspace=null,activeDshWorkspaces=null,activeLayout=null,activeRemote=null,activeRemoteSession=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
+let activeUiWorkspace=null,activeDshWorkspaces=null,activeDshSessions=null,activeLayout=null,activeRemote=null,activeRemoteSession=null,activeEventRuntime=null,activePaletteHandlers=null,pendingTabIntent=null;
 const uiWorkspaceListeners=new Set(),tabRequestListeners=new Set(),eventStreamListeners=new Set(),eventChangeListeners=new Set(),runtimeReadyListeners=new Set();
 const setUiWorkspace=next=>{activeUiWorkspace=next??null;for(const fn of uiWorkspaceListeners) fn(activeUiWorkspace);};
 const remembered={
@@ -375,6 +375,7 @@ function apply(ctx) {
         }
         if(typeof mod.installGlobalWidgets===`function`) {
           const selectDshModel=sel=>activeRemoteSession?.selectModel?.(sel);
+          const forkDshSession=sid=>activeDshSessions?.fork?.({sessionId:sid,increaseTitle:true});
           const paletteHandlers=mod.createStudioPaletteHandlers({
             call,readTimeoutMs:READ_TIMEOUT_MS,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
             openStudioTab,sessionReady:mod.sessionReady,selectDshModel,
@@ -382,7 +383,7 @@ function apply(ctx) {
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
-            selectDshModel,
+            selectDshModel,forkDshSession,
             getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
@@ -396,6 +397,7 @@ function apply(ctx) {
   }
   ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
   ctx.inject?.([`workspaces`],scope=>{activeDshWorkspaces=scope.get(`workspaces`);return ()=>{activeDshWorkspaces=null;};});
+  ctx.inject?.([`sessions`],scope=>{activeDshSessions=scope.get(`sessions`);return ()=>{activeDshSessions=null;};});
   ctx.inject?.([`sidebarRight`],scope=>{let closed=false,stop;
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
     return ()=>{closed=true;stop?.();};});

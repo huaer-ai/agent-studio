@@ -13,7 +13,7 @@ import {
   normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
 import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
-import { maybeAutoTurnCheckpoint, stageTurnImages } from './dsh-llm-bridge-attachments.mjs';
+import { maybeAutoTurnCheckpoint, prepareTurnPrompt } from './dsh-llm-bridge-attachments.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
@@ -84,9 +84,6 @@ export class DshLlmBridgeAdapter {
     const envTarget = await this.resolveSessionEnv(sessionId);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
-    const { prompt } = images.length > 0
-      ? await stageTurnImages({ images, stageImage: envTarget.stageImage, prompt: rawPrompt, signal: options.signal })
-      : { prompt: rawPrompt };
 
     const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
@@ -108,6 +105,10 @@ export class DshLlmBridgeAdapter {
       store: this.coordinator?.store, principal: this.principal, prevPending,
       turnIdentity, envId: envTarget.environment_id, continuationNativeId,
     });
+    const { prompt, handoffDigest, forkCarry } = await prepareTurnPrompt({
+      messages: options.messages, userIndex, images, stageImage: envTarget.stageImage, rawPrompt,
+      currentProvider: options.provider, hasNativeSession: Boolean(effectiveNativeId), prevPending, envTarget, signal: options.signal,
+    });
     const opId = prevPending?.dispatchParams?.op_id ?? turnIdentity.opId ?? `turn:${sessionId}:${randomUUID()}`;
     const currentDispatchParams = {
       op_id: opId, environment_id: envTarget.environment_id, session_id: sessionId, backend,
@@ -124,7 +125,7 @@ export class DshLlmBridgeAdapter {
       );
     }
     const pendingEntry = prevPending ?? {
-      turnKey, dispatchParams: currentDispatchParams, run_id: null, receiptRepaired: true,
+      turnKey, dispatchParams: currentDispatchParams, handoffDigest, forkCarry, run_id: null, receiptRepaired: true,
       unknownState: false, confirmedTerminal: false, activeStreams: 0, localOrderSeq: ++this.localOrderSeq,
     };
     if (!prevPending) this.#putPendingTurn(turnKey, pendingEntry);

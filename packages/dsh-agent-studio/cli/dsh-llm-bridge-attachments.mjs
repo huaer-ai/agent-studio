@@ -147,3 +147,92 @@ export async function maybeAutoTurnCheckpoint(envTarget, { backend, prompt, sign
     return null;
   }
 }
+
+function extractReadableMessageText(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.content === 'string') return msg.content.trim();
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter(b => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+      .map(b => b.text.trim())
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
+/**
+ * Build a bounded `<prior_conversation_context>` preamble for a backend's very first turn after a
+ * cross-backend switch or native DSH session fork (when no native continuation cursor exists yet).
+ * Returns '' for normal same-backend turns so existing prompts remain 100% verbatim.
+ */
+export function buildPriorContextPreamble(messages, userIndex, { currentProvider = '', force = false, maxTurns = 8, maxBytes = 6000 } = {}) {
+  if (!Array.isArray(messages) || userIndex <= 0) return '';
+  const prior = messages.slice(0, userIndex);
+  const hasCrossBackend = Boolean(currentProvider) && prior.some(msg => (
+    msg?.role === 'assistant'
+    && typeof msg.source?.provider === 'string'
+    && msg.source.provider.length > 0
+    && msg.source.provider !== currentProvider
+  ));
+  if (!force && !hasCrossBackend) return '';
+
+  const turns = [];
+  for (const msg of prior) {
+    if (msg?.role === 'user') {
+      if (msg.source !== undefined && msg.source?.kind !== 'user') continue;
+      const body = extractReadableMessageText(msg).replace(/\s+/g, ' ').slice(0, 600);
+      if (body) turns.push(`User: ${body}`);
+    } else if (msg?.role === 'assistant') {
+      const body = extractReadableMessageText(msg).replace(/\s+/g, ' ').slice(0, 800);
+      if (body) turns.push(`Assistant: ${body}`);
+    }
+  }
+  if (turns.length === 0) return '';
+  const recent = turns.slice(-maxTurns);
+  const kept = [];
+  let bytes = 0;
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const line = recent[i];
+    const cost = Buffer.byteLength(line, 'utf8') + 1;
+    if (kept.length > 0 && bytes + cost > maxBytes) break;
+    kept.unshift(line);
+    bytes += cost;
+  }
+  if (kept.length === 0) return '';
+  return [
+    '<prior_conversation_context>',
+    'The conversation below happened earlier in this session (before switching coding agents or forking). Continue seamlessly without repeating completed work.',
+    ...kept,
+    '</prior_conversation_context>',
+  ].join('\n');
+}
+
+/**
+ * Assemble the final remote turn prompt: optional multimodal image staging, one-shot worktree handoff digest,
+ * and cross-backend / forked-session prior context digest (deterministic across idempotent retries via prevPending).
+ */
+export async function prepareTurnPrompt({
+  messages, userIndex, images, stageImage, rawPrompt, currentProvider, hasNativeSession, prevPending, envTarget, signal,
+}) {
+  const { prompt: stagedPrompt } = Array.isArray(images) && images.length > 0
+    ? await stageTurnImages({ images, stageImage, prompt: rawPrompt, signal })
+    : { prompt: rawPrompt };
+
+  const handoffDigest = prevPending
+    ? (prevPending.handoffDigest ?? null)
+    : (typeof envTarget?.consumeHandoff === 'function' ? envTarget.consumeHandoff() : null);
+  const forkCarry = prevPending
+    ? Boolean(prevPending.forkCarry)
+    : Boolean(envTarget?.carryPriorContext || envTarget?.consumeForkCarry?.());
+
+  const preambles = [];
+  if (handoffDigest) preambles.push(`<worktree_handoff_context>\n${handoffDigest}\n</worktree_handoff_context>`);
+  if (!hasNativeSession) {
+    const prior = buildPriorContextPreamble(messages, userIndex, { currentProvider, force: forkCarry });
+    if (prior) preambles.push(prior);
+  }
+  const prompt = preambles.length > 0 ? `${preambles.join('\n\n')}\n\n${stagedPrompt}` : stagedPrompt;
+  return { prompt, handoffDigest, forkCarry };
+}

@@ -7,6 +7,7 @@ import { storedSessionCwd } from './plugin-helpers.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { collectSessionRuns } from './cockpit-session-runs.mjs';
+import { markSessionForkCarry } from './worktree-handoff.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -211,8 +212,9 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 export async function handleSessionPolicySet(principal, input, {
   ctx, router, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, dshModelSync,
 }) {
-  fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id'], ['session_id']);
+  fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id', 'fork_carry_context'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
+  if (input.fork_carry_context === true) markSessionForkCarry(store, sessionId);
   const owner = store ?? coordinator;
 
   let permissionMode = getSessionPermission(owner, sessionId);
