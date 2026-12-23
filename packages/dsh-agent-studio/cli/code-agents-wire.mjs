@@ -139,6 +139,7 @@ export function createModelSyncAndCodeAgents({
   };
   const ensureFreshSubscription = async (hostId, backend) => {
     if (!subAuthHub.hasClusterAuth(backend)) return;
+    subAuthHub.markUsed(backend);
     const before = subAuthHub.getMeta(backend)?.updated_at;
     const wasHydrated = subAuthHub.hydrated;
     await subAuthHub.ensureFreshProjection(backend);

@@ -3,6 +3,8 @@
 import { dictionary as scDictionary } from './i18n.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
+import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
+import { createCockpitLiveRunStrip, createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
@@ -185,6 +187,9 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
   const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton, selectDshModel, openAgentsTab });
+  const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
+  const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
@@ -194,7 +199,6 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
-    const [diffRefreshing, setDiffRefreshing] = useState(false);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
 
     useEffect(() => {
@@ -257,17 +261,15 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const diffAdds = diff ? (diff.additions ?? diff.insertions ?? 0) : 0;
     const diffDels = diff ? (diff.deletions ?? 0) : 0;
     const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
+    const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
+    const pendingRunsCount = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
     const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
-    const refreshLiveDiff = async () => {
-      if (diffRefreshing) return;
-      setDiffRefreshing(true);
+    const refreshCockpitStatus = async (refreshDiff = false) => {
       try {
-        const fresh = await call('session.cockpit.status', { session_id: sessionId, refresh_diff: true }, { timeoutMs: readTimeoutMs });
+        const fresh = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
         if (fresh?.workspace) setCockpit({ sessionId, data: fresh });
       } catch (err) {
         void err;
-      } finally {
-        setDiffRefreshing(false);
       }
     };
     const pillBtnStyle = active => ({
@@ -317,9 +319,17 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             'data-testid': 'cockpit-quick-model',
           }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null,
-          diff ? h('button', {
+          h('button', {
             type: 'button', style: pillBtnStyle(drawer === 'diff'), onClick: () => toggleDrawer('diff'), 'data-testid': 'cockpit-diff-toggle',
-          }, `± ${diffCount}`) : null,
+          }, diff ? `± ${diffCount}` : `± ${t.cockpitGitBtn ?? 'Git'}`),
+          sessionRuns.length > 0 ? h('button', {
+            type: 'button',
+            style: {
+              ...pillBtnStyle(drawer === 'runs'),
+              ...(pendingRunsCount > 0 ? { borderColor: 'var(--as-danger,#d6453d)', color: 'var(--as-danger,#d6453d)', fontWeight: 600 } : {}),
+            },
+            onClick: () => toggleDrawer('runs'), 'data-testid': 'cockpit-runs-toggle',
+          }, `${pendingRunsCount > 0 ? '!' : '⚡'} ${t.cockpitRunsBtn ?? tr('任务', 'Runs')} (${sessionRuns.length})`) : null,
           h('button', {
             type: 'button', style: pillBtnStyle(drawer === 'worktree'), onClick: () => toggleDrawer('worktree'), 'data-testid': 'cockpit-worktree-toggle',
           }, `🌿 ${ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))}`),
@@ -332,24 +342,19 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
 
-      drawer === 'diff' && diff ? h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
-        h('div', { className: 'as-head' },
-          h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
-          rich?.diff_source ? h('span', { className: 'as-chip' }, rich.diff_source === 'workspace' ? (t.cockpitDiffWorkspace ?? 'Live git') : (t.cockpitDiffRun ?? 'Run diff')) : null,
-          h(ScButton, { label: diffRefreshing ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: diffRefreshing, onClick: refreshLiveDiff, testId: 'cockpit-diff-refresh' }),
-          h(ScButton, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: () => setDrawer(null) })),
-        Array.isArray(diff.files) && diff.files.length > 0
-          ? h('div', { className: 'as-scroll', style: { maxHeight: '140px', marginTop: '4px' } },
-            ...diff.files.map(f => {
-              const fa = f.additions ?? f.insertions ?? 0;
-              const fd = f.deletions ?? 0;
-              return h('div', { key: f.path, className: 'as-list-row as-mono' },
-                h('span', { className: 'as-name' }, f.path),
-                f.binary ? h('span', { className: 'as-muted' }, 'bin') : h(React.Fragment, null,
-                  h('span', { style: { color: '#2e9d57' } }, `+${fa}`),
-                  h('span', { style: { color: '#d6453d' } }, `-${fd}`)));
-            }))
-          : h('div', { className: 'as-muted' }, t.runDiffClean ?? 'Working tree is clean.')) : null,
+      ok && ws ? h(CockpitLiveRunStrip, {
+        t, activeRun: rich?.active_run ?? null, sessionRuns,
+        onActionDone: () => refreshCockpitStatus(false),
+      }) : null,
+
+      drawer === 'diff' && ws ? h(CockpitDiffDrawer, {
+        t, workspaceId: ws.workspace_id, initialDiff: diff, diffSource: rich?.diff_source ?? null,
+        onChanged: () => refreshCockpitStatus(true), onClose: () => setDrawer(null),
+      }) : null,
+
+      drawer === 'runs' && ws ? h(CockpitRunsDrawer, {
+        t, sessionRuns, onActionDone: () => refreshCockpitStatus(false), onClose: () => setDrawer(null),
+      }) : null,
 
       drawer === 'worktree' && ws ? (ws.worktree
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: async () => {}, onClose: () => setDrawer(null) })

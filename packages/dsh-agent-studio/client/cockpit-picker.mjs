@@ -20,7 +20,7 @@ function cpFallbackAgentsFromProfile(rich) {
   const providers = Array.isArray(rich?.profile?.providers) ? rich.profile.providers : [];
   if (providers.length === 0) return [];
   const byBackend = new Map([
-    ['dsh', { id: 'dsh', name: 'DSH 原生', icon: '◈', dsh_provider: null, ready: true, models: [] }],
+    ['dsh', { id: 'dsh', name: 'DSH 原生', name_en: 'DSH Native', icon: '◈', dsh_provider: null, ready: true, models: [] }],
     ['claude-code', { id: 'claude-code', name: 'Claude Code', icon: '✴', dsh_provider: 'studio:claude-code', ready: false, models: [] }],
     ['codex', { id: 'codex', name: 'Codex', icon: '◎', dsh_provider: 'studio:codex', ready: false, models: [] }],
     ['opencode', { id: 'opencode', name: 'OpenCode', icon: '▣', dsh_provider: 'studio:opencode', ready: false, models: [] }],
@@ -152,9 +152,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     };
 
     const currentAgent = codeAgents.find(a => a.id === policy.backend) ?? selectedAgent;
+    const isEn = t.cockpitPermFullAccess === 'Full access';
+    const agLabel = ag => (isEn && ag?.name_en ? ag.name_en : (ag?.name ?? ''));
     const currentModelObj = (currentAgent?.models ?? []).find(x => x.id === policy.model || x.dsh_model === policy.model || x.label === policy.model) ?? null;
     const efforts = currentModelObj?.reasoningEfforts?.length ? currentModelObj.reasoningEfforts : ['low', 'medium', 'high'];
-    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${currentAgent.name}` : '✦';
+    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${agLabel(currentAgent)}` : '✦';
     const shortModel = currentModelObj?.label || (policy.model ? policy.model.split('/').pop() : '');
     const triggerLabel = shortModel
       ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
@@ -192,7 +194,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               onClick: () => setAgentFilter(ag.id), 'data-testid': `picker-agent-${ag.id}`,
             },
               h('span', { 'aria-hidden': true, style: { flex: 'none' } }, ag.icon || '⚙'),
-              h('span', { className: 'as-name' }, ag.name),
+              h('span', { className: 'as-name' }, agLabel(ag)),
               h('span', { className: 'as-dot', 'data-tone': ag.ready ? 'ok' : (ag.cli_installed ? 'warn' : 'bad') }))),
             h('span', { className: 'as-grow' }),
             h('button', {
@@ -215,7 +217,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               visibleModels.length === 0
                 ? h('div', { className: 'as-muted', style: { padding: '12px 6px', lineHeight: 1.5 } },
                     selectedAgent?.supports_subscription && !selectedAgent?.subscription_authenticated
-                      ? (t.cockpitNoSubModels ? t.cockpitNoSubModels(selectedAgent.name) : `${selectedAgent.name} is not signed in.`)
+                      ? (t.cockpitNoSubModels ? t.cockpitNoSubModels(agLabel(selectedAgent)) : `${agLabel(selectedAgent)} is not signed in.`)
                       : (t.cockpitSetupModel ?? 'Set up models'))
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id

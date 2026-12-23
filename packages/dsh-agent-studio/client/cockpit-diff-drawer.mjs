@@ -1,0 +1,267 @@
+// v1.5 Interactive In-Session Diff Viewer, Per-File Stage/Unstage/Discard & Quick Commit/Push Drawer.
+// Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
+
+const CD_MAX_DIFF_LINES = 400;
+
+function cdLineKind(line) {
+  if (line.startsWith('@@')) return 'hunk';
+  if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) return 'meta';
+  if (line.startsWith('+')) return 'add';
+  if (line.startsWith('-')) return 'del';
+  return 'ctx';
+}
+
+function cdMergeFileList(gitStatus, initialDiff) {
+  const stats = new Map();
+  for (const f of (Array.isArray(initialDiff?.files) ? initialDiff.files : [])) {
+    if (f?.path) stats.set(f.path, f);
+  }
+  if (gitStatus?.repository === true && Array.isArray(gitStatus.entries)) {
+    const out = [];
+    for (const e of gitStatus.entries) {
+      const s = stats.get(e.path);
+      out.push({
+        path: e.path,
+        kind: e.kind || 'modified',
+        staged: Boolean(e.staged),
+        unstaged: Boolean(e.unstaged),
+        untracked: e.kind === 'untracked',
+        additions: s ? (s.additions ?? s.insertions ?? 0) : null,
+        deletions: s ? (s.deletions ?? 0) : null,
+        binary: Boolean(s?.binary),
+      });
+    }
+    return out;
+  }
+  return (Array.isArray(initialDiff?.files) ? initialDiff.files : []).map(f => ({
+    path: f.path,
+    kind: f.status || 'modified',
+    staged: false,
+    unstaged: true,
+    untracked: f.status === 'untracked' || f.untracked === true,
+    additions: f.additions ?? f.insertions ?? 0,
+    deletions: f.deletions ?? 0,
+    binary: Boolean(f.binary),
+  }));
+}
+
+export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CockpitDiffDrawer({ t, workspaceId, initialDiff, diffSource, onChanged, onClose }) {
+    const [status, setStatus] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [busy, setBusy] = useState(null);
+    const [selectedPath, setSelectedPath] = useState(null);
+    const [diffScope, setDiffScope] = useState('unstaged');
+    const [fileDiff, setFileDiff] = useState(null);
+    const [diffLoading, setDiffLoading] = useState(false);
+    const [confirmDiscard, setConfirmDiscard] = useState(null);
+    const [commitMsg, setCommitMsg] = useState('');
+    const [feedback, setFeedback] = useState(null);
+    const [error, setError] = useState(null);
+    const aliveRef = useRef(true);
+    const diffSeqRef = useRef(0);
+
+    const loadStatus = async (notifyParent = false) => {
+      if (!workspaceId) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await call('git.status', { workspace_id: workspaceId });
+        if (aliveRef.current) setStatus(res);
+        if (notifyParent) await onChanged?.();
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setLoading(false);
+      }
+    };
+
+    const loadFileDiff = async (entry, scope) => {
+      if (!workspaceId || !entry) return;
+      const seq = ++diffSeqRef.current;
+      const useStaged = scope === 'staged' || (entry.staged && !entry.unstaged && !entry.untracked);
+      setDiffLoading(true);
+      setError(null);
+      try {
+        const res = await call('git.diff', {
+          workspace_id: workspaceId,
+          path: entry.path,
+          staged: useStaged,
+          untracked: !useStaged && entry.untracked,
+        });
+        if (aliveRef.current && diffSeqRef.current === seq) setFileDiff(res);
+      } catch (err) {
+        if (aliveRef.current && diffSeqRef.current === seq) setError(err);
+      } finally {
+        if (aliveRef.current && diffSeqRef.current === seq) setDiffLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      aliveRef.current = true;
+      void loadStatus(false);
+      return () => { aliveRef.current = false; };
+    }, [workspaceId]);
+
+    const files = cdMergeFileList(status, initialDiff);
+    const stagedFiles = files.filter(f => f.staged);
+    const unstagedFiles = files.filter(f => f.unstaged || f.untracked);
+    const branch = status?.branch ?? null;
+    const isRepo = status ? status.repository !== false : true;
+
+    const toggleFile = entry => {
+      if (selectedPath === entry.path) {
+        setSelectedPath(null);
+        setFileDiff(null);
+        return;
+      }
+      const nextScope = entry.unstaged || entry.untracked ? 'unstaged' : 'staged';
+      setSelectedPath(entry.path);
+      setDiffScope(nextScope);
+      setFileDiff(null);
+      void loadFileDiff(entry, nextScope);
+    };
+
+    const runGitAction = async (key, fn, okMsg) => {
+      if (busy) return;
+      setBusy(key);
+      setError(null);
+      setFeedback(null);
+      try {
+        const res = await fn();
+        if (!aliveRef.current) return;
+        if (res && typeof res.repository === 'boolean') setStatus(res);
+        else await loadStatus(false);
+        if (selectedPath) {
+          const updated = cdMergeFileList(res?.repository !== undefined ? res : status, initialDiff).find(f => f.path === selectedPath);
+          if (updated) void loadFileDiff(updated, diffScope);
+          else { setSelectedPath(null); setFileDiff(null); }
+        }
+        if (okMsg) setFeedback(typeof okMsg === 'function' ? okMsg(res) : okMsg);
+        await onChanged?.();
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const submitCommit = async ev => {
+      ev?.preventDefault?.();
+      const msg = commitMsg.trim();
+      if (!msg || busy || files.length === 0) return;
+      await runGitAction('commit', async () => {
+        if (stagedFiles.length === 0 && unstagedFiles.length > 0) {
+          await call('git.stage', { workspace_id: workspaceId, paths: unstagedFiles.map(f => f.path) });
+        }
+        const res = await call('git.commit', { workspace_id: workspaceId, message: msg });
+        if (aliveRef.current) setCommitMsg('');
+        return res;
+      }, res => (t.cockpitCommitDone ? t.cockpitCommitDone(res?.commit?.hash ?? '') : `Committed ${res?.commit?.hash ?? ''}.`));
+    };
+
+    const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.split('\n') : [];
+    const shownLines = rawLines.slice(0, CD_MAX_DIFF_LINES);
+    const linesClipped = rawLines.length > CD_MAX_DIFF_LINES || fileDiff?.truncated === true;
+
+    return h('div', { className: 'as-note as-diff-drawer', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
+        branch?.head ? h('span', { className: 'as-chip as-mono' }, `⎇ ${branch.head}`) : null,
+        branch && (branch.ahead > 0 || branch.behind > 0)
+          ? h('span', { className: 'as-chip as-mono', 'data-tone': branch.ahead > 0 ? 'ok' : 'warn' },
+              `${branch.ahead > 0 ? `↑${branch.ahead}` : ''}${branch.ahead > 0 && branch.behind > 0 ? ' ' : ''}${branch.behind > 0 ? `↓${branch.behind}` : ''}`) : null,
+        diffSource ? h('span', { className: 'as-chip' }, diffSource === 'workspace' ? (t.cockpitDiffWorkspace ?? 'Live git') : (t.cockpitDiffRun ?? 'Run diff')) : null,
+        unstagedFiles.length > 0 && isRepo ? h(Button, {
+          label: t.cockpitStageAllBtn ?? 'Stage all', small: true, disabled: Boolean(busy),
+          onClick: () => runGitAction('stage-all', () => call('git.stage', { workspace_id: workspaceId, paths: unstagedFiles.map(f => f.path) })),
+          testId: 'cockpit-stage-all',
+        }) : null,
+        h(Button, {
+          label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost',
+          disabled: loading || Boolean(busy), onClick: () => loadStatus(true), testId: 'cockpit-diff-refresh',
+        }),
+        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-diff-close' })),
+
+      error ? h(Problem, { t, error, testId: 'cockpit-diff-error' }) : null,
+      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, feedback) : null,
+
+      !isRepo ? h('div', { className: 'as-muted' }, t.cockpitNotGitRepo ?? 'Not a Git repository.')
+        : files.length === 0 ? h('div', { className: 'as-muted' }, t.runDiffClean ?? 'Working tree is clean.')
+        : h('div', { className: 'as-scroll', style: { maxHeight: '300px', marginTop: '4px' } },
+            ...files.map(f => {
+              const expanded = selectedPath === f.path;
+              const discarding = confirmDiscard === f.path;
+              const badge = f.untracked ? '?' : (f.staged && f.unstaged ? 'S·M' : (f.staged ? 'S' : 'M'));
+              return h('div', { key: f.path, className: 'as-diff-file', 'data-expanded': String(expanded) },
+                h('div', {
+                  className: 'as-list-row as-mono as-diff-row', 'data-testid': `cockpit-diff-file-${f.path}`,
+                  onClick: () => toggleFile(f),
+                },
+                  h('span', { style: { flex: 'none', opacity: 0.7 } }, expanded ? '▾' : '▸'),
+                  h('span', { className: 'as-chip', 'data-tone': f.staged && !f.unstaged ? 'ok' : 'warn', style: { fontSize: '10.5px', padding: '0 6px' } }, badge),
+                  h('span', { className: 'as-name', title: f.path }, f.path),
+                  f.binary ? h('span', { className: 'as-muted' }, 'bin')
+                    : (f.additions !== null || f.deletions !== null) ? h('span', { style: { flex: 'none' } },
+                        h('span', { style: { color: '#2e9d57' } }, `+${f.additions ?? 0}`), ' ',
+                        h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`)) : null,
+                  h('div', { className: 'as-actions', style: { flex: 'none' }, onClick: e => e.stopPropagation() },
+                    (f.unstaged || f.untracked) ? h(Button, {
+                      label: '+', small: true, variant: 'ghost', title: t.cockpitStageBtn ?? 'Stage', disabled: Boolean(busy),
+                      onClick: () => runGitAction(`stage:${f.path}`, () => call('git.stage', { workspace_id: workspaceId, paths: [f.path] })),
+                      testId: `cockpit-stage-${f.path}`,
+                    }) : null,
+                    f.staged ? h(Button, {
+                      label: '−', small: true, variant: 'ghost', title: t.cockpitUnstageBtn ?? 'Unstage', disabled: Boolean(busy),
+                      onClick: () => runGitAction(`unstage:${f.path}`, () => call('git.unstage', { workspace_id: workspaceId, paths: [f.path] })),
+                      testId: `cockpit-unstage-${f.path}`,
+                    }) : null,
+                    (f.unstaged || f.untracked) && !discarding ? h(Button, {
+                      label: '↶', small: true, variant: 'ghost', title: t.cockpitDiscardBtn ?? 'Discard', disabled: Boolean(busy),
+                      onClick: () => setConfirmDiscard(f.path), testId: `cockpit-discard-${f.path}`,
+                    }) : null,
+                    discarding ? h(React.Fragment, null,
+                      h(Button, {
+                        label: t.cockpitDiscardConfirm ?? 'Discard?', small: true, danger: true, disabled: Boolean(busy),
+                        onClick: () => { setConfirmDiscard(null); void runGitAction(`discard:${f.path}`, () => call('git.discard', { workspace_id: workspaceId, paths: [f.path], confirm: true }), t.cockpitDiscardDone ?? 'Discarded.'); },
+                        testId: `cockpit-discard-confirm-${f.path}`,
+                      }),
+                      h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmDiscard(null) })) : null)),
+                expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'cockpit-diff-viewer' },
+                  f.staged && f.unstaged ? h('div', { className: 'as-row', style: { marginBottom: '4px' } },
+                    h(Button, { label: t.cockpitDiffUnstaged ?? 'Unstaged', small: true, pressed: diffScope === 'unstaged', onClick: () => { setDiffScope('unstaged'); void loadFileDiff(f, 'unstaged'); } }),
+                    h(Button, { label: t.cockpitDiffStaged ?? 'Staged', small: true, pressed: diffScope === 'staged', onClick: () => { setDiffScope('staged'); void loadFileDiff(f, 'staged'); } })) : null,
+                  diffLoading ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.loading ?? 'Loading…')
+                    : shownLines.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
+                    : h('pre', { className: 'as-diff-view as-mono' },
+                        ...shownLines.map((line, i) => h('div', { key: i, className: 'as-diff-line', 'data-kind': cdLineKind(line) }, line || ' ')),
+                        linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null)) : null);
+            })),
+
+      isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0) ? h('form', {
+        className: 'as-row', style: { marginTop: '6px', flexWrap: 'nowrap' }, onSubmit: submitCommit, 'data-testid': 'cockpit-commit-form',
+      },
+        files.length > 0 ? h(React.Fragment, null,
+          h('input', {
+            className: 'as-input as-grow', value: commitMsg, disabled: Boolean(busy),
+            placeholder: t.cockpitCommitPlaceholder ?? 'Commit message…',
+            onChange: e => setCommitMsg(e.target.value), 'data-testid': 'cockpit-commit-input',
+          }),
+          h(Button, {
+            label: busy === 'commit' ? (t.loading ?? '…') : (stagedFiles.length > 0
+              ? (t.cockpitCommitStagedBtn ? t.cockpitCommitStagedBtn(stagedFiles.length) : `Commit (${stagedFiles.length})`)
+              : (t.cockpitStageCommitBtn ?? 'Stage & Commit')),
+            small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !commitMsg.trim(),
+            testId: 'cockpit-commit-btn',
+          })) : h('span', { className: 'as-grow' }),
+        branch?.ahead > 0 ? h(Button, {
+          label: busy === 'push' ? (t.loading ?? '…') : `${t.cockpitPushBtn ?? 'Push'} ↑${branch.ahead}`,
+          small: true, disabled: Boolean(busy),
+          onClick: () => runGitAction('push', () => call('git.push', { workspace_id: workspaceId }), t.cockpitPushDone ?? 'Pushed to remote.'),
+          testId: 'cockpit-push-btn',
+        }) : null) : null);
+  };
+}

@@ -1,0 +1,249 @@
+// v1.5 In-Session Live Turn Control Strip (Inline Approval, Steer/Input, Stop) & Session/Subagent Run Tree Drawer.
+// Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
+
+function crOpId(prefix) {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function crFormatDuration(startedAt, finishedAt) {
+  const start = startedAt ? Date.parse(startedAt) : 0;
+  if (!start || !Number.isFinite(start)) return '';
+  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  const sec = Math.max(0, Math.floor((end - start) / 1000));
+  return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
+}
+
+function crFormatUsage(u) {
+  if (!u || typeof u !== 'object') return '';
+  const tok = (u.input_tokens ?? 0) + (u.output_tokens ?? 0) || (u.total_tokens ?? 0);
+  const cost = typeof u.cost_usd === 'number' && u.cost_usd > 0 ? `$${u.cost_usd.toFixed(u.cost_usd < 0.01 ? 4 : 3)}` : '';
+  const tokStr = tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : (tok > 0 ? `${tok} tok` : '');
+  return [tokStr, cost].filter(Boolean).join(' · ');
+}
+
+function crApprovalLabel(run) {
+  const ap = run?.pending_approval;
+  if (!ap || typeof ap !== 'object') return run?.pending_approval_id ?? '';
+  const tool = ap.tool_name || ap.tool || ap.kind || '';
+  const summary = ap.summary || ap.command || ap.reason || '';
+  return [tool, summary].filter(Boolean).join(': ').slice(0, 140);
+}
+
+function crBuildRunTree(runs) {
+  const list = Array.isArray(runs) ? runs : [];
+  const byId = new Map(list.map(r => [r.run_id, { ...r, children: [] }]));
+  const roots = [];
+  for (const node of byId.values()) {
+    if (node.parent_run_id && byId.has(node.parent_run_id)) {
+      byId.get(node.parent_run_id).children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
+export function createCockpitLiveRunStrip({ React, call, Button }) {
+  const h = React.createElement;
+  const { useState, useEffect } = React;
+
+  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone }) {
+    const [steerText, setSteerText] = useState('');
+    const [busy, setBusy] = useState(null);
+    const [feedback, setFeedback] = useState(null);
+    const [, setTick] = useState(0);
+
+    const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
+    const liveRun = (activeRun && (activeRun.state === 'running' || activeRun.state === 'starting'))
+      ? activeRun
+      : runs.find(r => r.state === 'running' || r.state === 'starting') ?? null;
+    const pendingRuns = runs.filter(r => Boolean(r?.pending_approval_id));
+    if (activeRun?.pending_approval_id && !pendingRuns.some(r => r.run_id === activeRun.run_id)) {
+      pendingRuns.unshift(activeRun);
+    }
+
+    useEffect(() => {
+      if (!liveRun) return undefined;
+      const id = setInterval(() => setTick(n => n + 1), 1000);
+      id.unref?.();
+      return () => clearInterval(id);
+    }, [liveRun?.run_id]);
+
+    if (!liveRun && pendingRuns.length === 0) return null;
+
+    const sendControl = async (key, payload, okMsg) => {
+      if (busy) return;
+      setBusy(key);
+      setFeedback(null);
+      try {
+        await call('agent.control', { op_id: crOpId(key), ...payload });
+        if (okMsg) setFeedback({ tone: 'ok', text: okMsg });
+        await onActionDone?.();
+      } catch (err) {
+        setFeedback({ tone: 'bad', text: err?.message || err?.code || String(err) });
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const submitSteer = async ev => {
+      ev?.preventDefault?.();
+      const val = steerText.trim();
+      if (!val || !liveRun || busy) return;
+      await sendControl('steer', { run_id: liveRun.run_id, command: 'input', text: val }, t.cockpitSteerSent ?? 'Sent to running agent.');
+      setSteerText('');
+    };
+
+    const elapsed = liveRun ? crFormatDuration(liveRun.started_at, null) : '';
+    const usage = liveRun ? crFormatUsage(liveRun.usage_summary) : '';
+
+    return h('div', { className: 'as-live-strip', 'data-testid': 'cockpit-live-strip' },
+      ...pendingRuns.map(pr => h('div', {
+        key: `ap:${pr.run_id}`, className: 'as-live-approval', 'data-testid': `cockpit-inline-approval-${pr.run_id}`,
+      },
+        h('span', { className: 'as-dot', 'data-tone': 'bad' }),
+        h('strong', { style: { flex: 'none' } }, `${t.pendingApproval ?? 'Approval'} · ${pr.label || pr.backend}`),
+        h('span', { className: 'as-mono as-name', title: crApprovalLabel(pr) }, crApprovalLabel(pr)),
+        h('div', { className: 'as-actions', style: { flex: 'none' } },
+          h(Button, {
+            label: `✓ ${t.runApprove ?? 'Allow'}`, small: true, variant: 'primary', disabled: Boolean(busy),
+            onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
+            testId: `cockpit-approve-allow-${pr.run_id}`,
+          }),
+          h(Button, {
+            label: `✕ ${t.runDeny ?? 'Deny'}`, small: true, danger: true, disabled: Boolean(busy),
+            onClick: () => sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny' }),
+            testId: `cockpit-approve-deny-${pr.run_id}`,
+          })))),
+
+      liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
+        h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }),
+        h('span', { className: 'as-chip as-mono', style: { flex: 'none' } },
+          `${liveRun.backend}${liveRun.model ? ` · ${liveRun.model.split('/').pop()}` : ''}${elapsed ? ` · ${elapsed}` : ''}`),
+        usage ? h('span', { className: 'as-muted as-mono', style: { flex: 'none' } }, usage) : null,
+        h('input', {
+          className: 'as-input as-grow', style: { padding: '3px 8px', fontSize: '12px' },
+          value: steerText, disabled: Boolean(busy),
+          placeholder: t.cockpitSteerPlaceholder ?? 'Steer / send input to running agent…',
+          onChange: e => setSteerText(e.target.value), 'data-testid': 'cockpit-steer-input',
+        }),
+        h(Button, {
+          label: t.runSendInput ?? 'Send', small: true, submit: true,
+          disabled: Boolean(busy) || !steerText.trim(), testId: 'cockpit-steer-send',
+        }),
+        h(Button, {
+          label: `■ ${t.cockpitStopRun ?? 'Stop'}`, small: true, danger: true, disabled: Boolean(busy),
+          onClick: () => sendControl('stop', { run_id: liveRun.run_id, command: 'interrupt' }, t.cockpitRunStopped ?? 'Interrupt sent.'),
+          testId: 'cockpit-stop-run',
+        })) : null,
+
+      feedback ? h('div', { className: 'as-muted', style: { fontSize: '11.5px', color: feedback.tone === 'bad' ? 'var(--as-danger)' : 'var(--as-ok)' }, 'data-testid': 'cockpit-live-feedback' }, feedback.text) : null);
+  };
+}
+
+export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onClose }) {
+    const [logsRunId, setLogsRunId] = useState(null);
+    const [logLines, setLogLines] = useState([]);
+    const [logLoading, setLogLoading] = useState(false);
+    const [busy, setBusy] = useState(null);
+    const [error, setError] = useState(null);
+
+    const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
+    const tree = crBuildRunTree(runs);
+    const totalTokens = runs.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
+    const totalCost = runs.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
+
+    const toggleLogs = async run => {
+      if (logsRunId === run.run_id) { setLogsRunId(null); setLogLines([]); return; }
+      setLogsRunId(run.run_id);
+      setLogLines([]);
+      setLogLoading(true);
+      setError(null);
+      try {
+        const res = run.state === 'running' || run.state === 'starting'
+          ? await call('agent.control', { op_id: crOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 })
+          : await call('agent.replay', { run_id: run.run_id, limit: 80 }).catch(() => call('agent.control', { op_id: crOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 }));
+        const evs = Array.isArray(res?.events) ? res.events : [];
+        const lines = evs.slice(-60).map(ev => `#${ev.seq ?? '?'} [${ev.kind ?? 'ev'}] ${ev.data?.text ?? ev.data?.delta ?? ev.data?.message ?? JSON.stringify(ev.data ?? {})}`);
+        setLogLines(lines);
+      } catch (err) {
+        setError(err);
+      } finally {
+        setLogLoading(false);
+      }
+    };
+
+    const runAction = async (key, payload) => {
+      if (busy) return;
+      setBusy(key);
+      setError(null);
+      try {
+        await call('agent.control', { op_id: crOpId(key), ...payload });
+        await onActionDone?.();
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const renderNode = (node, depth = 0) => {
+      const tone = node.pending_approval_id ? 'bad' : node.state === 'running' ? 'ok' : node.state === 'failed' ? 'bad' : undefined;
+      const dur = crFormatDuration(node.started_at, node.finished_at);
+      const usage = crFormatUsage(node.usage_summary);
+      const showLogs = logsRunId === node.run_id;
+      return h('div', {
+        key: node.run_id,
+        className: depth > 0 ? 'as-run-tree-child' : undefined,
+        style: depth > 0 ? { marginLeft: `${Math.min(depth, 3) * 14}px` } : undefined,
+        'data-testid': `cockpit-run-node-${node.run_id}`,
+      },
+        h('div', { className: 'as-list-row' },
+          h('span', { className: `as-dot${node.state === 'running' ? ' as-pulse' : ''}`, 'data-tone': tone }),
+          h('strong', { className: 'as-mono' }, node.backend),
+          node.label ? h('span', { className: 'as-chip' }, node.label) : null,
+          node.model ? h('span', { className: 'as-muted as-mono as-name', title: node.model }, node.model.split('/').pop()) : h('span', { className: 'as-grow' }),
+          h('span', { className: 'as-chip', 'data-tone': tone }, node.state),
+          dur ? h('span', { className: 'as-muted as-mono' }, dur) : null,
+          usage ? h('span', { className: 'as-muted as-mono' }, usage) : null,
+          node.pending_approval_id ? h(React.Fragment, null,
+            h(Button, {
+              label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy),
+              onClick: () => runAction(`allow-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'allow' }),
+            }),
+            h(Button, {
+              label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
+              onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
+            })) : null,
+          node.state === 'running' ? h(Button, {
+            label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy),
+            onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),
+          }) : null,
+          h(Button, {
+            label: showLogs ? (t.runHideLogs ?? 'Hide') : (t.runAttach ?? 'Logs'), small: true, variant: 'ghost',
+            onClick: () => toggleLogs(node), testId: `cockpit-run-logs-${node.run_id}`,
+          })),
+        showLogs ? h('pre', {
+          className: 'as-diff-view as-mono', style: { maxHeight: '150px', margin: '2px 0 6px' },
+          'data-testid': 'cockpit-run-logs-output',
+        }, logLoading ? (t.loading ?? 'Loading…') : (logLines.length > 0 ? logLines.join('\n') : '—')) : null,
+        ...node.children.map(ch => renderNode(ch, depth + 1)));
+    };
+
+    return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-runs-drawer' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-grow' }, t.cockpitRunsTitle ?? 'Session & Subagent Runs'),
+        totalTokens > 0 || totalCost > 0
+          ? h('span', { className: 'as-chip as-mono' }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost })) : null,
+        h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => onActionDone?.(), testId: 'cockpit-runs-refresh' }),
+        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' })),
+      error ? h(Problem, { t, error }) : null,
+      tree.length === 0
+        ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs in this session yet.')
+        : h('div', { className: 'as-scroll', style: { maxHeight: '240px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0))));
+  };
+}

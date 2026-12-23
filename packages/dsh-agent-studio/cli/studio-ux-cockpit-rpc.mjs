@@ -130,12 +130,26 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     };
   }
 
-  const sessionRuns = (coordinator?.list?.(principal, { session_id: sessionId }) ?? []).filter(r => r.session_id === sessionId);
-  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? sessionRuns.find(r => r.state === 'running') ?? null;
-  const rawLatest = rawActive ?? sessionRuns.at(-1) ?? null;
+  const rawAllRuns = coordinator?.list?.(principal, {}) ?? [];
+  const allRuns = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAllRuns) : rawAllRuns;
+  const rawSessionRuns = allRuns.filter(r => r.session_id === sessionId || r.parent_session_id === sessionId);
+  const ownRuns = rawSessionRuns.filter(r => r.session_id === sessionId);
+  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? ownRuns.find(r => r.state === 'running') ?? null;
+  const rawLatest = rawActive ?? ownRuns.at(-1) ?? null;
   const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
   const activeRun = decorate(rawActive);
   const latestRun = activeRun ?? decorate(rawLatest);
+  const sessionRuns = rawSessionRuns.slice(-12).map(r => {
+    const d = (r.run_id === activeRun?.run_id) ? activeRun : (r.run_id === latestRun?.run_id ? latestRun : decorate(r));
+    return {
+      run_id: d.run_id, session_id: d.session_id, parent_session_id: d.parent_session_id ?? null,
+      parent_run_id: d.parent_run_id ?? null, backend: d.backend, model: d.model ?? '',
+      label: d.label ?? '', state: d.state, exit_code: d.exit_code ?? null,
+      started_at: d.started_at ?? null, finished_at: d.finished_at ?? null, last_seq: d.last_seq ?? 0,
+      pending_approval_id: d.pending_approval_id ?? null, pending_approval: d.pending_approval ?? null,
+      usage_summary: d.usage_summary ?? null,
+    };
+  });
 
   let diffSummary = latestRun?.diff_summary ?? null;
   let diffSource = diffSummary ? 'run' : null;
@@ -189,41 +203,19 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   return {
     session_id: sessionId,
     workspace: {
-      workspace_id: ws.workspace_id,
-      dsh_workspace_id: ws.dsh_workspace_id ?? null,
-      host_id: ws.host_id,
-      name: ws.name,
-      kind: ws.kind,
-      remote_root: ws.remote_root,
-      image: ws.image ?? null,
-      container_id: ws.container_id ?? null,
-      worktree: ws.worktree ?? null,
+      workspace_id: ws.workspace_id, dsh_workspace_id: ws.dsh_workspace_id ?? null, host_id: ws.host_id,
+      name: ws.name, kind: ws.kind, remote_root: ws.remote_root, image: ws.image ?? null,
+      container_id: ws.container_id ?? null, worktree: ws.worktree ?? null,
     },
-    workspace_id: ws.workspace_id,
-    name: ws.name,
-    kind: ws.kind,
-    remote_root: ws.remote_root,
-    container_id: ws.container_id ?? null,
-    worktree: ws.worktree ?? null,
-    connected,
-    offline: !connected && ws.connection?.code === 'daemon-offline',
-    host_id: host.host_id,
-    host: host.name,
-    host_arch: host.arch ?? null,
-    docker_ready: Boolean(host.docker_ready),
-    profile: profileSummary,
-    code_agents: codeAgentsCatalog?.agents ?? [],
-    dsh_models: codeAgentsCatalog?.dsh_models ?? null,
-    dsh_models_count: dshModelsCount,
-    needs_model_setup: needsModelSetup,
-    setup_reason: setupReason,
-    session_policy: sessionPolicy,
-    active_run: activeRun ?? null,
-    latest_run: latestRun ?? null,
-    diff_summary: diffSummary,
-    diff_source: diffSource,
-    previews: activePreviews,
-    pr_binding: prBinding,
+    workspace_id: ws.workspace_id, name: ws.name, kind: ws.kind, remote_root: ws.remote_root,
+    container_id: ws.container_id ?? null, worktree: ws.worktree ?? null,
+    connected, offline: !connected && ws.connection?.code === 'daemon-offline',
+    host_id: host.host_id, host: host.name, host_arch: host.arch ?? null, docker_ready: Boolean(host.docker_ready),
+    profile: profileSummary, code_agents: codeAgentsCatalog?.agents ?? [],
+    dsh_models: codeAgentsCatalog?.dsh_models ?? null, dsh_models_count: dshModelsCount,
+    needs_model_setup: needsModelSetup, setup_reason: setupReason, session_policy: sessionPolicy,
+    active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns,
+    diff_summary: diffSummary, diff_source: diffSource, previews: activePreviews, pr_binding: prBinding,
   };
 }
 
