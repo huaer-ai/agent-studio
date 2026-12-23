@@ -1,0 +1,198 @@
+// v2.3 Daily / Project / Model Cost & Usage Trend Analytics + Soft Budget Alerts (P2-6B).
+// Aggregates persisted SQLite RunJournal history (`run_history`) + live runs into daily series,
+// workspace/project breakdowns, backend/model breakdowns, and configurable daily/monthly USD alerts.
+import { requireThat, text } from '../store.mjs';
+
+const BUDGET_KV_KEY = 'studio_usage_budget';
+const DAY_MS = 86_400_000;
+
+function roundUsd(n) {
+  return Math.round((Number(n) || 0) * 1e6) / 1e6;
+}
+
+function posNum(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+function utcDayKey(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+export function readUsageBudget(store) {
+  const empty = { daily_usd: 0, monthly_usd: 0, updated_at: null };
+  if (!store?.db) return empty;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BUDGET_KV_KEY);
+    if (!row?.value) return empty;
+    const parsed = JSON.parse(row.value);
+    return {
+      daily_usd: posNum(Number(parsed?.daily_usd)),
+      monthly_usd: posNum(Number(parsed?.monthly_usd)),
+      updated_at: typeof parsed?.updated_at === 'string' ? parsed.updated_at : null,
+    };
+  } catch (err) {
+    console.warn('agent-studio: usage budget read fallback:', err?.message ?? err);
+    return empty;
+  }
+}
+
+export function saveUsageBudget(principal, input, { store }) {
+  requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
+  const prev = readUsageBudget(store);
+  const daily = input.daily_usd !== undefined ? Number(input.daily_usd) : prev.daily_usd;
+  const monthly = input.monthly_usd !== undefined ? Number(input.monthly_usd) : prev.monthly_usd;
+  requireThat(Number.isFinite(daily) && daily >= 0 && daily <= 100_000, 'invalid-input', 'daily_usd must be between 0 and 100000');
+  requireThat(Number.isFinite(monthly) && monthly >= 0 && monthly <= 1_000_000, 'invalid-input', 'monthly_usd must be between 0 and 1000000');
+  const next = { daily_usd: roundUsd(daily), monthly_usd: roundUsd(monthly), updated_at: new Date().toISOString() };
+  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(BUDGET_KV_KEY, JSON.stringify(next));
+  store?.audit?.(principal, 'usage.budget.set', 'global', 'done', { daily_usd: next.daily_usd, monthly_usd: next.monthly_usd });
+  return { budget: next };
+}
+
+function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter }) {
+  const byId = new Map();
+  if (runLineage?.journal?.hasTables?.()) {
+    const hist = runLineage.journal.listHistory(principal, {
+      ...(envFilter ? { environment_id: envFilter } : {}),
+      ...(hostFilter ? { host_id: hostFilter } : {}),
+      include_read: true,
+      limit: 1000,
+    }) ?? [];
+    for (const r of hist) if (r?.run_id) byId.set(r.run_id, r);
+  }
+  const live = coordinator?.listAgentRuns?.(principal) ?? [];
+  for (const r of live) {
+    if (!r?.run_id) continue;
+    if (envFilter && r.environment_id !== envFilter) continue;
+    if (hostFilter && r.host_id !== hostFilter) continue;
+    byId.set(r.run_id, { ...(byId.get(r.run_id) ?? {}), ...r });
+  }
+  return [...byId.values()];
+}
+
+function extractUsage(run) {
+  const u = run?.usage_summary ?? {};
+  const tokens = posNum(u.total_tokens) || (posNum(u.input_tokens) + posNum(u.output_tokens));
+  const cost = posNum(u.cost_usd);
+  const start = run?.started_at ? Date.parse(run.started_at) : 0;
+  const end = run?.finished_at ? Date.parse(run.finished_at) : 0;
+  const durationMs = posNum(u.duration_ms) || (start > 0 && end >= start ? (end - start) : 0);
+  return { tokens, cost, durationMs };
+}
+
+/** Build daily trend series, workspace/project breakdown, backend/model breakdown & soft budget status. */
+export function buildUsageAnalytics(principal, input, { store, workspaces, runLineage, coordinator, nowMsFn = () => Date.now() }) {
+  const rawDays = Number(input?.days ?? 14);
+  const days = [7, 14, 30].includes(rawDays) ? rawDays : Math.max(1, Math.min(90, Math.floor(rawDays) || 14));
+  const envFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
+  const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
+
+  const nowMs = nowMsFn();
+  const todayKey = utcDayKey(nowMs);
+  const monthPrefix = todayKey.slice(0, 7);
+  const startMs = Date.parse(`${todayKey}T00:00:00.000Z`) - (days - 1) * DAY_MS;
+
+  const dailyMap = new Map();
+  for (let i = 0; i < days; i++) {
+    const k = utcDayKey(startMs + i * DAY_MS);
+    dailyMap.set(k, { date: k, runs: 0, completed: 0, failed: 0, tokens: 0, cost_usd: 0 });
+  }
+
+  const wsNameById = new Map();
+  for (const w of workspaces?.list?.(principal, { include_failed: true }) ?? []) {
+    if (w?.workspace_id) wsNameById.set(w.workspace_id, w.name || w.workspace_id);
+  }
+
+  const allRuns = collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter });
+  const wsAgg = new Map();
+  const modelAgg = new Map();
+  let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0;
+  let todayCost = 0, monthCost = 0;
+
+  for (const r of allRuns) {
+    const ts = Date.parse(r.started_at || r.updated_at || r.finished_at || '') || 0;
+    const dayKey = ts > 0 ? utcDayKey(ts) : '';
+    const { tokens, cost, durationMs } = extractUsage(r);
+    if (dayKey === todayKey) todayCost += cost;
+    if (dayKey.startsWith(monthPrefix)) monthCost += cost;
+    if (ts > 0 && ts < startMs) continue;
+
+    totalRuns += 1;
+    if (r.state === 'completed') completedRuns += 1;
+    if (r.state === 'failed') failedRuns += 1;
+    totalTokens += tokens;
+    totalCost += cost;
+
+    const dBucket = dailyMap.get(dayKey);
+    if (dBucket) {
+      dBucket.runs += 1;
+      if (r.state === 'completed') dBucket.completed += 1;
+      if (r.state === 'failed') dBucket.failed += 1;
+      dBucket.tokens += tokens;
+      dBucket.cost_usd = roundUsd(dBucket.cost_usd + cost);
+    }
+
+    const wsId = r.environment_id || 'unknown';
+    const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? wsId, runs: 0, failed: 0, tokens: 0, cost_usd: 0 };
+    wsCur.runs += 1;
+    if (r.state === 'failed') wsCur.failed += 1;
+    wsCur.tokens += tokens;
+    wsCur.cost_usd = roundUsd(wsCur.cost_usd + cost);
+    wsAgg.set(wsId, wsCur);
+
+    const backend = r.backend || 'unknown';
+    const model = r.model || 'default';
+    const mKey = `${backend}::${model}`;
+    const mCur = modelAgg.get(mKey) ?? { backend, model, runs: 0, failed: 0, tokens: 0, cost_usd: 0, total_duration_ms: 0 };
+    mCur.runs += 1;
+    if (r.state === 'failed') mCur.failed += 1;
+    mCur.tokens += tokens;
+    mCur.cost_usd = roundUsd(mCur.cost_usd + cost);
+    mCur.total_duration_ms += durationMs;
+    modelAgg.set(mKey, mCur);
+  }
+
+  const budgetCfg = readUsageBudget(store);
+  const dailyPct = budgetCfg.daily_usd > 0 ? Math.round((todayCost / budgetCfg.daily_usd) * 100) : 0;
+  const monthlyPct = budgetCfg.monthly_usd > 0 ? Math.round((monthCost / budgetCfg.monthly_usd) * 100) : 0;
+  const maxPct = Math.max(dailyPct, monthlyPct);
+  const budgetStatus = (budgetCfg.daily_usd > 0 || budgetCfg.monthly_usd > 0)
+    ? (maxPct >= 100 ? 'over' : maxPct >= 80 ? 'warn' : 'ok')
+    : 'unset';
+
+  const sortDesc = (a, b) => (b.cost_usd - a.cost_usd) || (b.tokens - a.tokens) || (b.runs - a.runs);
+  const finishedCount = completedRuns + failedRuns;
+
+  return {
+    days,
+    generated_at: new Date(nowMs).toISOString(),
+    summary: {
+      total_runs: totalRuns,
+      completed_runs: completedRuns,
+      failed_runs: failedRuns,
+      success_rate_pct: finishedCount > 0 ? Math.round((completedRuns / finishedCount) * 100) : 100,
+      total_tokens: totalTokens,
+      total_cost_usd: roundUsd(totalCost),
+      today_cost_usd: roundUsd(todayCost),
+      month_cost_usd: roundUsd(monthCost),
+    },
+    budget: {
+      ...budgetCfg,
+      daily_pct: dailyPct,
+      monthly_pct: monthlyPct,
+      status: budgetStatus,
+    },
+    daily: [...dailyMap.values()],
+    by_workspace: [...wsAgg.values()].sort(sortDesc).slice(0, 12),
+    by_model: [...modelAgg.values()].sort(sortDesc).slice(0, 12).map(m => ({
+      backend: m.backend,
+      model: m.model,
+      runs: m.runs,
+      failed: m.failed,
+      tokens: m.tokens,
+      cost_usd: m.cost_usd,
+      avg_duration_ms: m.runs > 0 ? Math.round(m.total_duration_ms / m.runs) : 0,
+    })),
+  };
+}

@@ -1,0 +1,172 @@
+// v2.3 Daily / Project / Model Cost & Usage Trend Dashboard + Soft Budget Alert Panel for RunsTab (P2-6B).
+// Inlined into workspaces-tab.mjs via assets.mjs (`ran` / `RAN_` prefix).
+
+function ranFmtUsd(v) {
+  const n = Number(v) || 0;
+  if (n <= 0) return '$0.00';
+  if (n < 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+function ranFmtTok(v) {
+  const n = Number(v) || 0;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function RunsAnalyticsPanel({ t }) {
+    const [days, setDays] = useState(14);
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [dailyInput, setDailyInput] = useState('');
+    const [monthlyInput, setMonthlyInput] = useState('');
+    const [saving, setSaving] = useState(false);
+    const [notice, setNotice] = useState(null);
+    const [error, setError] = useState(null);
+    const aliveRef = useRef(true);
+
+    const loadAnalytics = async (nextDays = days) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await call('usage.analytics', { days: nextDays });
+        if (!aliveRef.current) return;
+        setData(res ?? null);
+        setDailyInput(res?.budget?.daily_usd > 0 ? String(res.budget.daily_usd) : '');
+        setMonthlyInput(res?.budget?.monthly_usd > 0 ? String(res.budget.monthly_usd) : '');
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      aliveRef.current = true;
+      void loadAnalytics(days);
+      return () => { aliveRef.current = false; };
+    }, [days]);
+
+    const saveBudget = async ev => {
+      ev?.preventDefault?.();
+      if (saving) return;
+      setSaving(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const d = dailyInput.trim() ? Number(dailyInput.trim()) : 0;
+        const m = monthlyInput.trim() ? Number(monthlyInput.trim()) : 0;
+        await call('usage.budget.set', { daily_usd: d, monthly_usd: m });
+        if (!aliveRef.current) return;
+        setNotice(t.analyticsBudgetSaved ?? 'Soft budget alert thresholds saved.');
+        await loadAnalytics(days);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setSaving(false);
+      }
+    };
+
+    const sum = data?.summary ?? { total_runs: 0, completed_runs: 0, failed_runs: 0, success_rate_pct: 100, total_tokens: 0, total_cost_usd: 0, today_cost_usd: 0, month_cost_usd: 0 };
+    const budget = data?.budget ?? { daily_usd: 0, monthly_usd: 0, daily_pct: 0, monthly_pct: 0, status: 'unset' };
+    const daily = Array.isArray(data?.daily) ? data.daily : [];
+    const byWs = Array.isArray(data?.by_workspace) ? data.by_workspace : [];
+    const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
+    const maxMetric = Math.max(1, ...daily.map(d => (d.cost_usd > 0 ? d.cost_usd * 1000 : d.runs)));
+    const useCostBars = daily.some(d => d.cost_usd > 0);
+
+    return h('div', { className: 'as-section', 'data-testid': 'runs-analytics-panel' },
+      h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '8px' } },
+        h('div', { className: 'as-seg' },
+          ...[7, 14, 30].map(d => h(Button, {
+            key: d, label: `${d}d`, small: true, pressed: days === d,
+            onClick: () => setDays(d), testId: `analytics-days-${d}`,
+          }))),
+        h(Button, {
+          label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost',
+          disabled: loading, onClick: () => void loadAnalytics(days), testId: 'analytics-refresh',
+        })),
+
+      error ? h(Problem, { t, error, className: 'as-note', testId: 'analytics-error' }) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'analytics-notice' }, notice) : null,
+
+      budget.status === 'over' || budget.status === 'warn' ? h('div', {
+        className: 'as-note', 'data-tone': budget.status === 'over' ? 'bad' : 'warn', role: 'status', 'data-testid': 'analytics-budget-alert',
+      }, budget.status === 'over'
+        ? (t.analyticsBudgetOver ? t.analyticsBudgetOver(ranFmtUsd(sum.today_cost_usd), ranFmtUsd(sum.month_cost_usd)) : `Soft budget exceeded · Today ${ranFmtUsd(sum.today_cost_usd)} / Month ${ranFmtUsd(sum.month_cost_usd)}`)
+        : (t.analyticsBudgetWarn ? t.analyticsBudgetWarn(Math.max(budget.daily_pct, budget.monthly_pct)) : `Approaching soft budget (${Math.max(budget.daily_pct, budget.monthly_pct)}% used).`)) : null,
+
+      h('div', { className: 'as-kpi-grid', 'data-testid': 'analytics-kpis' },
+        h('div', { className: 'as-kpi-card' },
+          h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsRunsKpi ?? `Runs (${days}d)`),
+          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, String(sum.total_runs)),
+          h('div', { className: 'as-muted', style: { fontSize: '11px' } }, `${sum.completed_runs} ✓ · ${sum.failed_runs} ✕`)),
+        h('div', { className: 'as-kpi-card' },
+          h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsSuccessKpi ?? 'Success rate'),
+          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, `${sum.success_rate_pct}%`),
+          h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.analyticsFinishedRuns ?? 'completed runs')),
+        h('div', { className: 'as-kpi-card' },
+          h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsTokensKpi ?? 'Total tokens'),
+          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, ranFmtTok(sum.total_tokens)),
+          h('div', { className: 'as-muted', style: { fontSize: '11px' } }, `${days}d window`)),
+        h('div', { className: 'as-kpi-card' },
+          h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsCostKpi ?? 'Est. cost'),
+          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, ranFmtUsd(sum.total_cost_usd)),
+          h('div', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${t.analyticsToday ?? 'Today'} ${ranFmtUsd(sum.today_cost_usd)}`))),
+
+      h('div', { className: 'as-card' },
+        h('div', { className: 'as-head' },
+          h('strong', { className: 'as-grow' }, t.analyticsDailyTitle ?? 'Daily Activity & Cost Trend'),
+          h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, useCostBars ? 'USD / day' : 'Runs / day')),
+        h('div', { className: 'as-bar-chart', 'data-testid': 'usage-daily-chart' },
+          ...daily.map(d => {
+            const val = useCostBars ? d.cost_usd * 1000 : d.runs;
+            const pct = val > 0 ? Math.max(8, Math.round((val / maxMetric) * 100)) : 3;
+            return h('div', {
+              key: d.date, className: 'as-bar-col',
+              title: `${d.date}: ${d.runs} run(s), ${ranFmtTok(d.tokens)} tok, ${ranFmtUsd(d.cost_usd)}`,
+            },
+              h('div', { className: 'as-bar-fill', 'data-empty': String(val <= 0), 'data-warn': d.failed > 0 ? 'true' : undefined, style: { height: `${pct}%` } }),
+              h('span', { className: 'as-bar-lbl as-mono' }, d.date.slice(8)));
+          }))),
+
+      h('div', { className: 'as-card' },
+        h('form', { className: 'as-row', style: { gap: '8px', flexWrap: 'wrap' }, onSubmit: saveBudget },
+          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsBudgetTitle ?? 'Soft Budget Alert (USD)'),
+          h('input', {
+            className: 'as-input as-mono', type: 'number', step: '0.5', min: '0', style: { width: '155px' },
+            value: dailyInput, placeholder: t.analyticsDailyLimitPh ?? 'Daily $ (0=off)',
+            onChange: e => setDailyInput(e.target.value), 'data-testid': 'usage-budget-daily',
+          }),
+          h('input', {
+            className: 'as-input as-mono', type: 'number', step: '1', min: '0', style: { width: '165px' },
+            value: monthlyInput, placeholder: t.analyticsMonthlyLimitPh ?? 'Monthly $ (0=off)',
+            onChange: e => setMonthlyInput(e.target.value), 'data-testid': 'usage-budget-monthly',
+          }),
+          h(Button, { label: saving ? (t.loading ?? '…') : (t.save ?? 'Save'), small: true, variant: 'primary', submit: true, disabled: saving, testId: 'usage-budget-save' }))),
+
+      h('div', { className: 'as-form-grid' },
+        h('div', { className: 'as-card', 'data-testid': 'analytics-by-workspace' },
+          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByProject ?? 'By Project / Workspace'),
+          byWs.length === 0 ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs recorded yet.')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
+                ...byWs.map(w => h('div', { key: w.workspace_id, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
+                  h('span', { className: 'as-name', title: w.workspace_id }, w.name),
+                  h('span', { className: 'as-muted as-mono' }, `${w.runs}r · ${ranFmtTok(w.tokens)}`),
+                  h('strong', { className: 'as-mono' }, ranFmtUsd(w.cost_usd)))))),
+        h('div', { className: 'as-card', 'data-testid': 'analytics-by-model' },
+          h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByModel ?? 'By Backend / Model'),
+          byModel.length === 0 ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs recorded yet.')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
+                ...byModel.map(m => h('div', { key: `${m.backend}:${m.model}`, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
+                  h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, m.backend),
+                  h('span', { className: 'as-name as-mono', title: m.model }, m.model.split('/').pop()),
+                  h('span', { className: 'as-muted as-mono' }, `${m.runs}r · ${ranFmtTok(m.tokens)}`),
+                  h('strong', { className: 'as-mono' }, ranFmtUsd(m.cost_usd))))))));
+  };
+}

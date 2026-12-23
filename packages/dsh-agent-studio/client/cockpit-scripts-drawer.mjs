@@ -1,13 +1,15 @@
-// v1.8 Workspace Scripts Runner Drawer for Right Sidebar Workbench:
+// v1.8 Workspace Scripts Runner Drawer + v2.3 Skills/Rules/Prompt Templates Sub-Tab for Right Sidebar Workbench.
 // Auto-discovers package.json / Makefile / pyproject.toml / Cargo.toml scripts, supports custom saved scripts,
-// streams bounded output, stops running scripts, and links detected preview ports straight to Embedded Preview.
+// streams bounded output, stops running scripts, links preview ports, and syncs reusable skills/rules/templates.
 // Inlined into workspaces-tab.mjs via assets.mjs (`cs` / `CS_` prefix).
+import { createCockpitSkillsDrawer } from './cockpit-skills-drawer.mjs';
 
 export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const CockpitSkillsDrawer = createCockpitSkillsDrawer({ React, call, Button, Problem });
 
-  return function CockpitScriptsDrawer({ t, workspace, onOpenPreviewPort, onClose }) {
+  return function CockpitScriptsDrawer({ t, workspace, onOpenPreviewPort, onSendPrompt, onClose }) {
     const [scripts, setScripts] = useState([]);
     const [runs, setRuns] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -19,6 +21,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const [newPort, setNewPort] = useState('');
     const [newWorktreeHook, setNewWorktreeHook] = useState(false);
     const [activeRunId, setActiveRunId] = useState(null);
+    const [subTab, setSubTab] = useState('scripts');
     const aliveRef = useRef(true);
 
     const loadAll = async (silent = false) => {
@@ -130,11 +133,17 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-scripts-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, t.scriptsTitle ?? 'Workspace Scripts'),
-        h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }),
-        h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }),
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
+          h(Button, { label: `📚 ${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),
+        h('span', { className: 'as-grow' }),
+        subTab === 'scripts' ? h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }) : null,
+        subTab === 'scripts' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }) : null,
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'scripts-close' })),
 
+      subTab === 'skills'
+        ? h(CockpitSkillsDrawer, { t, workspace, onSendPrompt })
+        : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'scripts-error' }) : null,
 
       adding ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitAdd, 'data-testid': 'scripts-add-form' },
@@ -200,6 +209,6 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
                 onClick: () => void stopRun(activeRun.run_id), testId: 'script-active-stop',
               }) : null)),
           h('pre', { className: 'as-ri-tool-out as-mono', style: { maxHeight: '220px', borderTop: '1px solid var(--as-soft)', paddingTop: '6px' }, 'data-testid': 'script-log-output' },
-            activeRun.output || (activeRun.state === 'running' ? (t.loading ?? 'Running…') : '(no output)'))) : null) : null);
+            activeRun.output || (activeRun.state === 'running' ? (t.loading ?? 'Running…') : '(no output)'))) : null) : null));
   };
 }
