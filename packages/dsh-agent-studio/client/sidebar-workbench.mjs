@@ -121,7 +121,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, onOpenPreviewPort, onOpenPrTab, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'inbox') {
       return h(CockpitInboxDrawer, { t, eventTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onOpenPrTab, onCounts: onInboxCounts, onClose });
@@ -130,8 +130,8 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
       return h(CockpitRunsDrawer, { t, sessionRuns, currentSessionId: sessionId, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
     }
     if (!ws) return null;
-    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onChanged: () => onChanged?.(true), onClose });
-    if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onChanged: () => onChanged?.(false), onClose });
+    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onChanged: () => onChanged?.(true), onClose });
+    if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onOpenPreviewPort, onClose });
     if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onClose });
     if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, onChanged, onOpenWorktree: onSpawnedSession, onClose });
@@ -140,12 +140,12 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
         : h(WorktreeSpawnDrawer, { t, workspace: ws, sessionId, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
     }
-    if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, onClose });
+    if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, onSendPrompt, onClose });
     return null;
   };
 }
 
-export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, getUiWorkspace }) {
+export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, sendDshPrompt, getUiWorkspace }) {
   if (!slots || !sidebarRight || !sidebarRightTabs) return () => {};
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -298,6 +298,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
               eventTick: events.lastEventAt ?? 0,
               initialPreviewPort: pendingPort,
+              onSendPrompt: typeof sendDshPrompt === 'function' ? text => sendDshPrompt(sessionId, text) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
               onOpenPrTab: () => pickSection('pr'),
               onInboxCounts: setInboxCounts,

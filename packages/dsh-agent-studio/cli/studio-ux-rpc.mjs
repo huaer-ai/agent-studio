@@ -20,6 +20,9 @@ import {
   adoptRaceCandidate, cleanupParallelRace, getRaceCandidateDiff, listParallelRaces, startParallelRace,
 } from './parallel-race.mjs';
 import { buildAttentionInbox, settleInboxItems } from './attention-inbox.mjs';
+import {
+  getWorkspaceIssue, handleLinkWorkspaceIssue, listWorkspaceIssues, startIssueWorktree,
+} from './issue-tracker.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -37,6 +40,10 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'race.cleanup',
   'inbox.summary',
   'inbox.settle',
+  'issues.list',
+  'issues.get',
+  'issues.link',
+  'issues.start_worktree',
   ...CODE_AGENT_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
@@ -368,6 +375,18 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
     case 'inbox.settle':
       fields(input, ['run_ids', 'all_unread'], []);
       return settleInboxItems(principal, input, deps);
+    case 'issues.list':
+      fields(input, ['workspace_id', 'state', 'query', 'limit'], ['workspace_id']);
+      return listWorkspaceIssues(principal, input, { ...deps, signal });
+    case 'issues.get':
+      fields(input, ['workspace_id', 'issue_number'], ['workspace_id', 'issue_number']);
+      return getWorkspaceIssue(principal, input, { ...deps, signal });
+    case 'issues.link':
+      fields(input, ['workspace_id', 'issue_number', 'title', 'url', 'provider', 'repo', 'labels', 'unlink'], ['workspace_id']);
+      return handleLinkWorkspaceIssue(principal, input, deps);
+    case 'issues.start_worktree':
+      fields(input, ['workspace_id', 'issue_number', 'issue', 'branch', 'base_ref'], ['workspace_id']);
+      return startIssueWorktree(principal, input, { ...deps, signal });
     default:
       throw new StudioError('unknown-method');
   }

@@ -38,6 +38,12 @@ function useGlobalEvents() {
 
 // randomUUID requires a secure context; getRandomValues also works on LAN HTTP.
 const requestId=()=>globalThis.crypto.randomUUID?.()??Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,`0`)).join(``);
+const sendDshPrompt=async(sessionId,promptText,mode=`queue`)=>{
+  if(!sessionId||!promptText||typeof activeRemoteSession?.prompt!==`function`) return {ok:false,reason:`unavailable`};
+  let tz;try {tz=Intl.DateTimeFormat().resolvedOptions().timeZone;} catch(err) {console.warn(err);}
+  const res=await activeRemoteSession.prompt({requestId:requestId(),sessionId,mode,content:[{type:`text`,text:promptText}],...(tz?{clientTimeZone:tz}:{})});
+  return res?.ok===false?{ok:false,error:res.error}:{ok:true};
+};
 
 async function call(method,payload={},opts={}) {
   const ms=opts.timeoutMs??0;
@@ -383,7 +389,7 @@ function apply(ctx) {
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
-            selectDshModel,forkDshSession,
+            selectDshModel,forkDshSession,sendDshPrompt,
             getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
@@ -402,7 +408,7 @@ function apply(ctx) {
     import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
     return ()=>{closed=true;stop?.();};});
   ctx.inject?.([`sidebarRightTabs`,`sidebarRight`],scope=>{let closed=false,stop;const sidebarRight=scope.get(`sidebarRight`),sidebarRightTabs=scope.get(`sidebarRightTabs`);
-    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,sendDshPrompt,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
     return ()=>{closed=true;stop?.();};});
   // Optional services: keep Hosts independent of Better Sidebar and its load order.
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{

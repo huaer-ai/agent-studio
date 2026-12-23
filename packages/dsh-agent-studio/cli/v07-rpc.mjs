@@ -395,7 +395,7 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, ['workspace_id'], ['workspace_id']);
       const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
       requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected');
-      return { workspace_id: ws.workspace_id, ...(await draftPullRequest(git.for(ws.anchor_path), { ws, signal })) };
+      return { workspace_id: ws.workspace_id, ...(await draftPullRequest(git.for(ws.anchor_path), { ws, store, signal })) };
     }
     case 'pr.create': {
       fields(input, ['workspace_id', 'environment_id', 'title', 'body', 'base', 'branch', 'draft', 'push'], []);
