@@ -17,6 +17,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const [newName, setNewName] = useState('');
     const [newCmd, setNewCmd] = useState('');
     const [newPort, setNewPort] = useState('');
+    const [newWorktreeHook, setNewWorktreeHook] = useState(false);
     const [activeRunId, setActiveRunId] = useState(null);
     const aliveRef = useRef(true);
 
@@ -99,9 +100,10 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
           name: newName.trim(),
           command: newCmd.trim(),
           ...(newPort.trim() ? { preview_port: Number(newPort.trim()) } : {}),
+          ...(newWorktreeHook ? { run_on_worktree: true } : {}),
         });
         if (!aliveRef.current) return;
-        setNewName(''); setNewCmd(''); setNewPort(''); setAdding(false);
+        setNewName(''); setNewCmd(''); setNewPort(''); setNewWorktreeHook(false); setAdding(false);
         await loadAll(false);
       } catch (err) {
         if (aliveRef.current) setError(err);
@@ -154,7 +156,10 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
             value: newCmd, placeholder: t.scriptsCmdPlaceholder ?? 'Shell command (e.g. npm run dev)…',
             onChange: e => setNewCmd(e.target.value), 'data-testid': 'scripts-cmd-input',
           }),
-          h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !newName.trim() || !newCmd.trim(), testId: 'scripts-save-submit' }))) : null,
+          h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !newName.trim() || !newCmd.trim(), testId: 'scripts-save-submit' })),
+        h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', cursor: 'pointer' } },
+          h('input', { type: 'checkbox', checked: newWorktreeHook, onChange: e => setNewWorktreeHook(e.target.checked), 'data-testid': 'scripts-worktree-hook-input' }),
+          t.scriptsWorktreeHook ?? 'Auto-run on new Worktree / Race creation')) : null,
 
       scripts.length === 0 && !loading
         ? h('div', { className: 'as-muted', 'data-testid': 'scripts-empty' }, t.scriptsEmpty ?? 'No package.json / Makefile scripts detected. Save a custom script above to run dev servers or tests in 1 click.')
@@ -163,13 +168,14 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
               const running = runs.find(r => r.script_id === sc.id && r.state === 'running');
               return h('div', { key: sc.id, className: 'as-list-row', 'data-testid': `script-row-${sc.id}` },
                 h('strong', { style: { fontSize: '12.5px', flex: 'none' } }, sc.name),
-                h('span', { className: 'as-chip', style: { fontSize: '10.5px', padding: '0 6px' } }, sc.source),
+                h('span', { className: 'as-chip', style: { fontSize: '10.5px', padding: '0 6px' } }, sc.inherited ? (t.scriptsInheritedBadge ?? 'inherited') : sc.source),
+                sc.run_on_worktree ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px', padding: '0 6px' }, 'data-testid': `script-hook-badge-${sc.id}` }, `🌿 ${t.scriptsWorktreeBadge ?? 'worktree hook'}`) : null,
                 sc.preview_port ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10.5px', padding: '0 6px' } }, `:${sc.preview_port}`) : null,
                 h('span', { className: 'as-name as-mono as-muted', style: { fontSize: '11.5px' }, title: sc.raw_command || sc.command }, sc.raw_command || sc.command),
                 running
                   ? h(Button, { label: `■ ${t.cockpitStopRun ?? 'Stop'}`, small: true, danger: true, disabled: Boolean(busy), onClick: () => void stopRun(running.run_id), testId: `script-stop-${sc.id}` })
                   : h(Button, { label: `▶ ${t.scriptsRunBtn ?? 'Run'}`, small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => void runScript(sc), testId: `script-run-${sc.id}` }),
-                sc.source === 'saved'
+                sc.source === 'saved' && !sc.inherited
                   ? h(Button, { label: '×', small: true, variant: 'ghost', danger: true, disabled: Boolean(busy), onClick: () => void removeScript(sc.id), testId: `script-rm-${sc.id}` })
                   : null);
             })),
@@ -178,12 +184,12 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
         h('div', { className: 'as-row', style: { gap: '4px', flexWrap: 'wrap' } },
           ...runs.slice(0, 6).map(r => h(Button, {
             key: r.run_id, small: true, pressed: activeRun?.run_id === r.run_id,
-            label: `${r.state === 'running' ? '● ' : (r.exit_code === 0 ? '✓ ' : '✕ ')}${r.name}`,
+            label: `${r.state === 'running' ? '● ' : (r.exit_code === 0 ? '✓ ' : '✕ ')}${r.trigger === 'worktree_setup' ? '⚡ ' : ''}${r.name}`,
             onClick: () => setActiveRunId(r.run_id), testId: `script-run-tab-${r.run_id}`,
           }))),
         activeRun ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
           h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },
-            h('span', { className: 'as-mono', style: { fontSize: '11.5px' } }, `${activeRun.name} · ${activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? ` (exit ${activeRun.exit_code})` : ''}`),
+            h('span', { className: 'as-mono', style: { fontSize: '11.5px' } }, `${activeRun.trigger === 'worktree_setup' ? `⚡ ${t.scriptsSetupTriggerBadge ?? 'setup hook'} · ` : ''}${activeRun.name} · ${activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? ` (exit ${activeRun.exit_code})` : ''}`),
             h('div', { className: 'as-actions' },
               activeRun.preview_port && onOpenPreviewPort ? h(Button, {
                 label: `🌐 ${t.wbTabPreview ?? 'Preview'} :${activeRun.preview_port}`, small: true, variant: 'primary',

@@ -3,6 +3,7 @@
 import { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 import { createCommandPalette } from './command-palette.mjs';
 import { createQuickModelSetupModal, createSessionCockpit, createSidebarSessionBadge, openQuickModelSetup } from './session-cockpit.mjs';
+import { openSidebarWorkbench } from './sidebar-workbench.mjs';
 import { installDshNativeSlots } from './dsh-slots.mjs';
 export { openQuickModelSetup };
 
@@ -135,6 +136,7 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
       openStudioTab?.('runs');
     },
     openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),
+    openInbox: () => { if (!openSidebarWorkbench(null, 'inbox')) openStudioTab?.('runs'); },
     openRunsBoard: () => openStudioTab?.('runs', { view: 'board' }),
     openRun(r) {
       const uiWs = getUiWorkspace?.();

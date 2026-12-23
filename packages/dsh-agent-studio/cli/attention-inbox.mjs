@@ -1,0 +1,192 @@
+// v2.0 Global Fleet Attention Inbox & Session Triage:
+// Aggregates actionable items across all connected hosts & workspaces into 4 prioritized buckets
+// (Pending Approvals, Running Tasks, PRs needing attention, and Unread Completed Runs) with 1-click settle.
+// Strictly preserves #162: approval items link to review details rather than approving inline.
+import { HostState, requireThat, text } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
+
+const TERMINAL_STATES = new Set([RunState.completed, RunState.failed, RunState.interrupted, RunState.cancelled]);
+const ATTENTION_PR_STATES = new Set(['awaiting_human', 'ready_to_merge']);
+const FAILING_CI_STATES = new Set(['failing', 'failed']);
+const MAX_UNREAD_ITEMS = 30;
+const MAX_SETTLE_BATCH = 100;
+
+function isUnreadTerminalRun(run) {
+  if (!run || !TERMINAL_STATES.has(run.state)) return false;
+  return !run.read_at && run.read !== true;
+}
+
+function runTimestamp(run) {
+  return run.finished_at || run.updated_at || run.started_at || run.created_at || '';
+}
+
+function buildRunItem(kind, run, wsById, hostById) {
+  const ws = wsById.get(run.environment_id) ?? null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : (run.host_id ? (hostById.get(run.host_id) ?? null) : null);
+  return {
+    id: `${kind}:${run.run_id}`,
+    kind,
+    run_id: run.run_id,
+    session_id: run.session_id ?? null,
+    parent_session_id: run.parent_session_id ?? null,
+    workspace_id: run.environment_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? run.workspace_name ?? run.environment_id ?? '',
+    workspace_kind: ws?.kind ?? 'host',
+    host_id: host?.host_id ?? ws?.host_id ?? run.host_id ?? null,
+    host_name: host?.name ?? run.host_name ?? '',
+    backend: run.backend ?? '',
+    model: run.model ?? '',
+    state: run.state ?? '',
+    label: run.label ?? '',
+    pending_approval_id: run.pending_approval_id ?? null,
+    usage_summary: run.usage_summary ?? null,
+    diff_summary: run.diff_summary ?? null,
+    timestamp: runTimestamp(run),
+  };
+}
+
+function buildPrItem(binding, wsById, hostById) {
+  const ws = wsById.get(binding.environment_id) ?? null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : null;
+  return {
+    id: `pr:${binding.binding_id}`,
+    kind: 'pr',
+    binding_id: binding.binding_id,
+    workspace_id: binding.environment_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? binding.environment_id ?? '',
+    host_id: host?.host_id ?? ws?.host_id ?? null,
+    host_name: host?.name ?? '',
+    pr_number: binding.pr_number,
+    repo: binding.repo ?? '',
+    branch: binding.branch ?? '',
+    url: binding.url ?? '',
+    state: binding.state ?? 'open',
+    ci_state: binding.ci_state ?? 'unknown',
+    auto_rounds_used: binding.auto_rounds_used ?? 0,
+    max_auto_rounds: binding.max_auto_rounds ?? 0,
+    timestamp: binding.updated_at || binding.created_at || '',
+  };
+}
+
+/** Build the unified cross-host Fleet Attention Inbox snapshot. */
+export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, prReactions } = {}) {
+  const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
+  const wsFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
+
+  const allHosts = (hosts?.list?.(principal) ?? []).filter(h => h && h.state !== HostState.removed);
+  const hostById = new Map(allHosts.map(h => [h.host_id, h]));
+  const allWs = workspaces?.list?.(principal, { include_failed: true }) ?? [];
+  const wsById = new Map(allWs.map(w => [w.workspace_id, w]));
+
+  const rawLive = coordinator?.list?.(principal) ?? [];
+  const liveRuns = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
+  const liveRunIds = new Set(liveRuns.map(r => r?.run_id).filter(Boolean));
+
+  const mergedRuns = new Map();
+  const journal = runLineage?.journal;
+  if (journal?.hasTables?.()) {
+    try { journal.reconcileStaleRunning?.(principal, liveRunIds); }
+    catch (err) { console.warn('agent-studio: inbox reconcileStaleRunning skipped:', err?.message ?? err); }
+    const history = journal.listHistory(principal, { limit: 120, include_read: true }) ?? [];
+    for (const r of history) if (r?.run_id) mergedRuns.set(r.run_id, r);
+  }
+  for (const r of liveRuns) {
+    if (!r?.run_id) continue;
+    const prev = mergedRuns.get(r.run_id);
+    mergedRuns.set(r.run_id, prev ? { ...prev, ...r } : r);
+  }
+
+  const hasLiveWsCatalog = allWs.length > 0;
+  const isKnownOrCentral = wsId => !hasLiveWsCatalog || !wsId || wsId === 'central' || wsById.has(wsId);
+  const matchesFilter = (wsId, hostId) => {
+    if (wsFilter && wsId !== wsFilter) return false;
+    if (hostFilter) {
+      const resolvedHost = hostId || wsById.get(wsId)?.host_id || '';
+      if (resolvedHost !== hostFilter) return false;
+    }
+    return true;
+  };
+
+  const approvals = [];
+  const running = [];
+  const unread = [];
+  for (const run of mergedRuns.values()) {
+    if (!matchesFilter(run.environment_id, run.host_id)) continue;
+    const isLive = liveRunIds.has(run.run_id);
+    if (!isLive && !wsFilter && !isKnownOrCentral(run.environment_id)) continue;
+    if (isLive && run.state === RunState.running && run.pending_approval_id) {
+      approvals.push(buildRunItem('approval', run, wsById, hostById));
+    } else if (isLive && (run.state === RunState.running || run.state === RunState.queued)) {
+      running.push(buildRunItem('running', run, wsById, hostById));
+    } else if (!isLive && (run.state === RunState.running || run.state === RunState.queued)) {
+      const orphaned = { ...run, state: RunState.interrupted };
+      if (isUnreadTerminalRun(orphaned)) unread.push(buildRunItem('unread', orphaned, wsById, hostById));
+    } else if (isUnreadTerminalRun(run)) {
+      unread.push(buildRunItem('unread', run, wsById, hostById));
+    }
+  }
+
+  const prs = [];
+  const bindings = prReactions?.list?.(principal) ?? [];
+  for (const b of bindings) {
+    if (!b || b.state === 'merged' || b.state === 'closed') continue;
+    if (!matchesFilter(b.environment_id, null)) continue;
+    if (!wsFilter && !isKnownOrCentral(b.environment_id)) continue;
+    if (FAILING_CI_STATES.has(b.ci_state) || ATTENTION_PR_STATES.has(b.state)) {
+      prs.push(buildPrItem(b, wsById, hostById));
+    }
+  }
+
+  const byNewest = (a, b) => String(b.timestamp ?? '').localeCompare(String(a.timestamp ?? ''));
+  approvals.sort(byNewest);
+  running.sort(byNewest);
+  prs.sort((a, b) => {
+    const score = p => (FAILING_CI_STATES.has(p.ci_state) ? 2 : p.state === 'awaiting_human' ? 1 : 0);
+    return (score(b) - score(a)) || byNewest(a, b);
+  });
+  unread.sort(byNewest);
+  const clippedUnread = unread.slice(0, MAX_UNREAD_ITEMS);
+
+  return {
+    counts: {
+      approvals: approvals.length,
+      running: running.length,
+      prs: prs.length,
+      unread: clippedUnread.length,
+      total_attention: approvals.length + prs.length + clippedUnread.length,
+    },
+    approvals,
+    running,
+    prs,
+    unread: clippedUnread,
+    generated_at: new Date().toISOString(),
+  };
+}
+
+/** Mark one, several, or all unread completed runs as read / settled cleanly. */
+export function settleInboxItems(principal, input = {}, { runLineage } = {}) {
+  const journal = runLineage?.journal;
+  requireThat(Boolean(journal?.hasTables?.()), 'journal-unavailable', 'run journal tables are not initialized');
+  let targetIds = [];
+  if (input.all_unread === true) {
+    const history = journal.listHistory(principal, { limit: MAX_SETTLE_BATCH, include_read: false }) ?? [];
+    targetIds = history.filter(isUnreadTerminalRun).map(r => r.run_id);
+  } else {
+    requireThat(Array.isArray(input.run_ids) && input.run_ids.length > 0 && input.run_ids.length <= MAX_SETTLE_BATCH,
+      'invalid-input', `run_ids must contain 1 to ${MAX_SETTLE_BATCH} run IDs (or set all_unread: true)`);
+    targetIds = input.run_ids.map((v, i) => text(v, `run_ids[${i}]`));
+  }
+  const settled = [];
+  for (const rid of targetIds) {
+    try {
+      journal.markRead(principal, rid, true);
+      settled.push(rid);
+    } catch (err) {
+      if (input.all_unread !== true) throw err;
+      console.warn('agent-studio: inbox settle skipped for %s: %s', rid, err?.message ?? err);
+    }
+  }
+  return { settled_ids: settled, settled_count: settled.length };
+}

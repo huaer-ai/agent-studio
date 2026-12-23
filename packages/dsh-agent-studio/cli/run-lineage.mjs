@@ -418,6 +418,8 @@ export class RunLineageStore {
       }
     }
     this.order = this.order.filter(id => this.entries.has(id));
+    try { this.journal?.archiveWorkspace?.(environmentId); }
+    catch (err) { console.warn('run_journal archiveWorkspace failed:', err?.message ?? err); }
   }
 
   dispose() {

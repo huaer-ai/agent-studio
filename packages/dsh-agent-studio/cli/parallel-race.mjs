@@ -9,6 +9,7 @@ import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { applyWorkspacePatch, captureWorkspacePatch } from './worktree-handoff.mjs';
+import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 
 const RACE_KV_PREFIX = 'parallel_races:';
 const MAX_RACES_PER_WS = 10;
@@ -43,7 +44,7 @@ function findRace(store, workspaceId, raceId) {
 }
 
 /** Launch 2-4 parallel Code Agent candidates in isolated managed Worktrees for side-by-side comparison. */
-export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, coordinator, runLineage, store }) {
+export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const prompt = text(input.prompt, 'prompt', 8000);
   requireThat(Array.isArray(input.candidates) && input.candidates.length >= 2 && input.candidates.length <= MAX_CANDIDATES,
@@ -94,6 +95,9 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         ...(ws.kind === 'sandbox' && ws.image ? { image: ws.image } : {}),
         worktree: { branch, ...(cleanBase ? { base_ref: cleanBase } : {}) },
       });
+      const setupRuns = triggerWorktreeSetupHooks(principal, wt, {
+        store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
+      });
       const { effectiveModel, dispatchEnv } = resolveSubscriptionModelDispatch(cand.model, cand.backend, envTarget);
       const sessId = parentSessionId ?? `race:${raceId}:${cand.id}`;
       const meta = { parent_session_id: parentSessionId, label: `Race: ${cand.label}` };
@@ -127,6 +131,7 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
         branch: wt.worktree?.branch ?? branch,
         base_commit: wt.worktree?.base_commit ?? 'HEAD',
         run_id: run?.id ?? run?.run_id ?? null,
+        setup_run_ids: setupRuns.map(r => r.run_id),
         spawn_error: null,
         removed: false,
       };

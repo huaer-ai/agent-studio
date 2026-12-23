@@ -293,15 +293,17 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
           });
           setCreated(ws);
         }
-        await onDone?.();
+        setBusy(false);
+        void Promise.resolve(onDone?.()).catch(err => console.warn('agent-studio: worktree refresh warning', err));
       } catch (err) {
         setError(err);
-      } finally {
         setBusy(false);
       }
     };
 
     const transferredCount = Array.isArray(handoffMeta?.transferred_files) ? handoffMeta.transferred_files.length : 0;
+    const setupRunsCount = Array.isArray(handoffMeta?.setup_runs) ? handoffMeta.setup_runs.length
+      : (Array.isArray(created?.setup_runs) ? created.setup_runs.length : 0);
 
     return h('form', {
       className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' },
@@ -339,6 +341,8 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
         h('span', { className: 'as-chip', 'data-tone': 'ok' }, `✓ ${created.name}${created.worktree?.branch ? ` (⎇ ${created.worktree.branch})` : ''}`),
         handoffMeta ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'worktree-handoff-summary' },
           typeof t.worktreeHandoffDone === 'function' ? t.worktreeHandoffDone(transferredCount, handoffMeta.checkpoint_backup_id) : `Transferred ${transferredCount} file(s) · Context ready`) : null,
+        setupRunsCount > 0 ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'worktree-setup-hooks-badge' },
+          `⚡ ${typeof t.worktreeSetupHooksRunning === 'function' ? t.worktreeSetupHooksRunning(setupRunsCount) : `Running ${setupRunsCount} setup hook(s)`}`) : null,
         openSession && created.dsh_workspace_id ? h(Button, {
           label: t.openSession, small: true, variant: 'primary',
           onClick: () => { onClose?.(); openSession(created); }, testId: 'worktree-spawn-open-session',

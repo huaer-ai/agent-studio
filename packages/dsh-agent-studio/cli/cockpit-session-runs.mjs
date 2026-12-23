@@ -23,7 +23,7 @@ function extractLatestStep(journal, principal, run) {
       return { kind: ev.kind, name, summary, status, seq: ev.seq ?? 0 };
     }
   } catch (err) {
-    void err;
+    console.warn('agent-studio: cockpit latest step probe skipped:', err?.message ?? err);
   }
   return null;
 }
@@ -60,22 +60,31 @@ function runSortTs(r) {
 export function collectSessionRuns(principal, sessionId, coordinator, runLineage) {
   const rawAll = coordinator?.list?.(principal, {}) ?? [];
   const allLive = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAll) : rawAll;
+  const liveIds = new Set(allLive.map(r => r?.run_id).filter(Boolean));
   const decorate = r => (r && runLineage?.decorateRun ? runLineage.decorateRun(r, { includeJournal: true }) : r);
 
   const byId = new Map();
   // 1. Seed with persisted SQLite run_history for this session & its delegated child runs.
   const journal = runLineage?.journal;
   if (journal?.hasTables?.()) {
+    try { journal.reconcileStaleRunning?.(principal, liveIds); }
+    catch (err) { console.warn('agent-studio: cockpit reconcileStaleRunning skipped:', err?.message ?? err); }
     const directHist = journal.listHistory(principal, { session_id: sessionId, limit: 25 }) ?? [];
     const childHist = journal.listHistory(principal, { parent_session_id: sessionId, limit: 25 }) ?? [];
     for (const row of [...directHist, ...childHist]) {
-      if (row?.run_id && !byId.has(row.run_id)) byId.set(row.run_id, decorate(row));
+      if (row?.run_id && !byId.has(row.run_id)) {
+        const dec = decorate(row);
+        byId.set(row.run_id, (!liveIds.has(row.run_id) && (dec.state === 'running' || dec.state === 'starting')) ? { ...dec, state: 'interrupted' } : dec);
+      }
     }
     const rootIds = [...new Set([...byId.values()].map(r => r.root_run_id || r.run_id).filter(Boolean))].slice(0, 6);
     for (const rootId of rootIds) {
       const descendants = journal.listHistory(principal, { root_run_id: rootId, limit: 25 }) ?? [];
       for (const row of descendants) {
-        if (row?.run_id && !byId.has(row.run_id)) byId.set(row.run_id, decorate(row));
+        if (row?.run_id && !byId.has(row.run_id)) {
+          const dec = decorate(row);
+          byId.set(row.run_id, (!liveIds.has(row.run_id) && (dec.state === 'running' || dec.state === 'starting')) ? { ...dec, state: 'interrupted' } : dec);
+        }
       }
     }
   }
@@ -96,7 +105,7 @@ export function collectSessionRuns(principal, sessionId, coordinator, runLineage
   });
   const ownRuns = merged.filter(r => r.session_id === sessionId);
   const rawActive = coordinator?.activeForSession?.(principal, sessionId)
-    ?? ownRuns.find(r => r.state === 'running' || r.state === 'starting')
+    ?? ownRuns.find(r => liveIds.has(r.run_id) && (r.state === 'running' || r.state === 'starting'))
     ?? null;
   const rawActiveObj = rawActive ? decorate(rawActive) : null;
   const activeStep = rawActiveObj ? extractLatestStep(journal, principal, rawActiveObj) : null;
