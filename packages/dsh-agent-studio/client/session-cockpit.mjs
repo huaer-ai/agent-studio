@@ -179,7 +179,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, openAgentsTab, useGlobalEvents, openRunsPanel }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
@@ -453,6 +453,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
       drawer && ws ? h(WorkbenchSectionView, {
         section: drawer, t, sessionId, ws, rich, sessionRuns,
+        onSendPrompt: typeof sendDshPrompt === 'function' ? text => sendDshPrompt(sessionId, text) : undefined,
         onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
         onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),
       }) : null);

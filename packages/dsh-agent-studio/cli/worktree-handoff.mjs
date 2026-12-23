@@ -7,6 +7,7 @@ import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scrip
 
 const HANDOFF_KV_PREFIX = 'workspace_handoff:';
 const FORK_CARRY_KV_PREFIX = 'session_fork_carry:';
+const ISSUE_LINK_KV_PREFIX = 'workspace_issue:';
 const MAX_UNTRACKED_FILES = 30;
 const MAX_UNTRACKED_TOTAL_BYTES = 512 * 1024;
 const MAX_SINGLE_UNTRACKED_BYTES = 128 * 1024;
@@ -54,6 +55,44 @@ export function consumeWorkspaceHandoff(store, workspaceId) {
     return typeof parsed?.digest === 'string' && parsed.digest.trim() ? parsed.digest : null;
   } catch (err) {
     console.warn('agent-studio: consumeWorkspaceHandoff skipped:', err?.message ?? err);
+    return null;
+  }
+}
+
+/** Persist or clear (when `issue === null`) a linked Forge Issue for a workspace so `pr.draft` auto-appends `Closes #N`. */
+export function linkWorkspaceIssue(store, workspaceId, issue) {
+  if (!store?.db || !workspaceId) return null;
+  const key = `${ISSUE_LINK_KV_PREFIX}${workspaceId}`;
+  if (issue === null) {
+    store.db.prepare('DELETE FROM deployment WHERE key=?').run(key);
+    return null;
+  }
+  const num = Number(issue?.number);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  const clean = {
+    number: num,
+    title: String(issue.title ?? '').trim().slice(0, 240),
+    url: typeof issue.url === 'string' && /^https?:\/\//i.test(issue.url) ? issue.url.slice(0, 500) : null,
+    provider: issue.provider === 'gitlab' ? 'gitlab' : (issue.provider === 'github' ? 'github' : null),
+    repo: typeof issue.repo === 'string' ? issue.repo.slice(0, 200) : null,
+    labels: Array.isArray(issue.labels) ? issue.labels.map(l => String(l).slice(0, 64)).filter(Boolean).slice(0, 10) : [],
+    linked_at: new Date().toISOString(),
+  };
+  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(key, JSON.stringify(clean));
+  return clean;
+}
+
+export function getWorkspaceLinkedIssue(store, workspaceId) {
+  if (!store?.db || !workspaceId) return null;
+  const key = `${ISSUE_LINK_KV_PREFIX}${workspaceId}`;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(key);
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value);
+    return Number.isInteger(parsed?.number) && parsed.number > 0 ? parsed : null;
+  } catch (err) {
+    console.warn('agent-studio: getWorkspaceLinkedIssue skipped:', err?.message ?? err);
     return null;
   }
 }

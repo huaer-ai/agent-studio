@@ -1,5 +1,6 @@
-// v1.7 Interactive In-Session PR / CI & Review Reactions Drawer for Session Cockpit.
+// v1.7 Interactive In-Session PR / CI & Review Reactions Drawer (+ v2.1 Issues Browser sub-tab).
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cpr` / `CPR_`.
+import { createCockpitIssuesDrawer } from './cockpit-issues-drawer.mjs';
 
 function cprBuildCompareUrl(upstreamUrl, branch) {
   if (!upstreamUrl || !branch || branch === 'HEAD') return null;
@@ -39,8 +40,10 @@ function cprToneForCi(ci) {
 export function createCockpitPrDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const CockpitIssuesDrawer = createCockpitIssuesDrawer({ React, call, Button, Problem });
 
-  return function CockpitPrDrawer({ t, workspace, initialBinding = null, onChanged, onClose }) {
+  return function CockpitPrDrawer({ t, workspace, initialBinding = null, initialSubTab = 'pr', onSendPrompt, onSpawnedSession, onChanged, onClose }) {
+    const [subTab, setSubTab] = useState(initialSubTab === 'issues' ? 'issues' : 'pr');
     const [binding, setBinding] = useState(initialBinding);
     const [events, setEvents] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -195,13 +198,25 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, t.cockpitPrDrawerTitle ?? 'Pull Request & CI Reactions'),
-        binding && prUrl ? h('a', {
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, {
+            label: binding ? `🔀 #${binding.pr_number}` : `🔀 ${t.cockpitPrSubTabPr ?? 'Pull Request'}`,
+            small: true, pressed: subTab === 'pr', onClick: () => setSubTab('pr'), testId: 'cockpit-pr-subtab-pr',
+          }),
+          h(Button, {
+            label: `🏷️ ${t.cockpitPrSubTabIssues ?? 'Issues'}`,
+            small: true, pressed: subTab === 'issues', onClick: () => setSubTab('issues'), testId: 'cockpit-pr-subtab-issues',
+          })),
+        h('span', { className: 'as-grow' }),
+        subTab === 'pr' && binding && prUrl ? h('a', {
           href: prUrl, target: '_blank', rel: 'noopener noreferrer', className: 'as-chip as-mono', 'data-testid': 'cockpit-pr-link',
         }, `PR #${binding.pr_number} ↗`) : null,
-        h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading || Boolean(busy), onClick: loadPr, testId: 'cockpit-pr-refresh' }),
+        subTab === 'pr' ? h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading || Boolean(busy), onClick: loadPr, testId: 'cockpit-pr-refresh' }) : null,
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-pr-close' })),
 
+      subTab === 'issues'
+        ? h(CockpitIssuesDrawer, { t, workspace, onSendPrompt, onSpawnedSession, onChanged })
+        : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'cockpit-pr-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-pr-feedback' }, feedback) : null,
 
@@ -316,6 +331,6 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 h('strong', { className: 'as-mono' }, ev.event_kind),
                 ev.actor_login ? h('span', { className: 'as-muted' }, `@${ev.actor_login}`) : null,
                 h('span', { className: 'as-name as-muted' }, ev.summary?.title || ev.summary?.check_name || ev.summary?.preview || ev.source_id))))
-              : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitPrNoEvents ?? 'No CI or review events recorded yet.')));
+              : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitPrNoEvents ?? 'No CI or review events recorded yet.'))));
   };
 }

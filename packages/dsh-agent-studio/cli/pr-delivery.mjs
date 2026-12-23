@@ -3,6 +3,7 @@
 import { EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from '../profiles/host-guard.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
+import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
 
 const MERGE_METHODS = new Set(['squash', 'merge', 'rebase']);
 const LOG_TAIL_LINES = 80;
@@ -46,7 +47,8 @@ async function runGitSafe(gitSvc, args, { signal } = {}) {
 }
 
 /** Generate an offline-capable PR title, Markdown body, base branch & compare URL from live workspace git history. */
-export async function draftPullRequest(gitSvc, { ws = null, signal } = {}) {
+export async function draftPullRequest(gitSvc, { ws = null, store = null, signal } = {}) {
+  const linkedIssue = getWorkspaceLinkedIssue(store, ws?.workspace_id);
   const branchRes = await runGitSafe(gitSvc, ['rev-parse', '--abbrev-ref', 'HEAD'], { signal });
   const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : (ws?.worktree?.branch ?? '');
   const remoteRes = await runGitSafe(gitSvc, ['remote', 'get-url', 'origin'], { signal });
@@ -80,6 +82,9 @@ export async function draftPullRequest(gitSvc, { ws = null, signal } = {}) {
       const suggested = await suggestCommitMessage(gitSvc, { signal });
       title = suggested?.message ?? '';
     } catch { /* ignore */ }
+    if (!title && linkedIssue?.title) {
+      title = `${linkedIssue.title} (#${linkedIssue.number})`;
+    }
     if (!title && branch && branch !== 'HEAD') {
       title = branch.replace(/^(?:feat|fix|chore|docs|refactor)\//, '').replace(/[-_]+/g, ' ').trim();
     }
@@ -100,6 +105,9 @@ export async function draftPullRequest(gitSvc, { ws = null, signal } = {}) {
     bodyLines.push(`- Changes from branch \`${branch || 'HEAD'}\``);
   }
   if (diffStat) bodyLines.push('', '## Files', '```', diffStat, '```');
+  if (linkedIssue?.number && !bodyLines.some(l => new RegExp(`(?:closes|fixes|resolves)\\s+#${linkedIssue.number}\\b`, 'i').test(l))) {
+    bodyLines.push('', `Closes #${linkedIssue.number}`);
+  }
 
   return {
     provider: parsed?.provider ?? null,
@@ -112,10 +120,11 @@ export async function draftPullRequest(gitSvc, { ws = null, signal } = {}) {
     commits,
     ahead: commits.length,
     compare_url: buildCompareUrl(parsed, branch, base),
+    ...(linkedIssue ? { linked_issue: linkedIssue } : {}),
   };
 }
 
-function resolveProfileHostSpec(principal, hostId, host, profiles) {
+export function resolveProfileHostSpec(principal, hostId, host, profiles) {
   try {
     const assigned = profiles?.assignedForExecution?.(principal, hostId)
       ?? (profiles?.assigned?.(hostId) ? profiles.get(principal, profiles.assigned(hostId)) : null);
@@ -123,10 +132,13 @@ function resolveProfileHostSpec(principal, hostId, host, profiles) {
       hostSpec: assigned?.content?.forge?.hosts?.[host] ?? null,
       gitTokenRef: assigned?.content?.git?.token_ref ?? null,
     };
-  } catch { return { hostSpec: null, gitTokenRef: null }; }
+  } catch (err) {
+    console.warn('agent-studio: resolveProfileHostSpec failed:', err?.message ?? err);
+    return { hostSpec: null, gitTokenRef: null };
+  }
 }
 
-async function resolveForgeToken({ hostSpec, gitTokenRef, provider, getCredentialProvider }) {
+export async function resolveForgeToken({ hostSpec, gitTokenRef, provider, getCredentialProvider }) {
   const providerObj = typeof getCredentialProvider === 'function' ? getCredentialProvider() : getCredentialProvider;
   if (!providerObj || typeof providerObj.resolve !== 'function') return null;
   const refs = [
@@ -139,7 +151,9 @@ async function resolveForgeToken({ hostSpec, gitTokenRef, provider, getCredentia
     try {
       const hit = await providerObj.resolve(ref);
       if (hit?.value) return { ref, token: hit.value };
-    } catch { /* try next ref */ }
+    } catch (err) {
+      console.warn(`agent-studio: resolveForgeToken(${ref}) skipped:`, err?.message ?? err);
+    }
   }
   return null;
 }
@@ -176,7 +190,7 @@ export async function createPullRequest(principal, input, {
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready, 'environment-unavailable', 'workspace must be ready');
   const gitSvc = git.for(ws.anchor_path);
-  const draftInfo = await draftPullRequest(gitSvc, { ws, signal });
+  const draftInfo = await draftPullRequest(gitSvc, { ws, store, signal });
   requireThat(Boolean(draftInfo.provider && draftInfo.host && draftInfo.repo), 'forge-unavailable', 'could not detect GitHub/GitLab origin remote for this workspace');
   const branch = input.branch ? text(input.branch, 'branch', 200) : draftInfo.branch;
   const base = input.base ? text(input.base, 'base', 200) : draftInfo.base;

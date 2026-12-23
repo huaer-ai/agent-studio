@@ -78,18 +78,40 @@ export function cdhParseSplitRows(lines) {
   return rows;
 }
 
-export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel }) {
+export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath, comments = [], activeTarget = null, onPickLine, renderComposer, renderComments }) {
   const rows = cdhParseSplitRows(lines);
   return h('div', { className: 'as-split-diff as-mono', 'data-testid': 'cockpit-split-diff' },
-    ...rows.map((row, idx) => {
+    ...rows.flatMap((row, idx) => {
       if (row.type === 'hunk') {
-        return h('div', { key: idx, className: 'as-split-hunk' }, row.text);
+        return [h('div', { key: `h-${idx}`, className: 'as-split-hunk' }, row.text)];
       }
-      return h('div', { key: idx, className: 'as-split-row' },
+      const leftOk = Boolean(onPickLine && filePath && row.leftNo && row.leftKind !== 'pad');
+      const rightOk = Boolean(onPickLine && filePath && row.rightNo && row.rightKind !== 'pad');
+      const rowComments = comments.filter(c =>
+        c.path === filePath
+        && ((c.side === 'old' && c.line === row.leftNo) || (c.side !== 'old' && c.line === row.rightNo)));
+      const composerHere = activeTarget && activeTarget.path === filePath
+        && ((activeTarget.side === 'old' && activeTarget.line === row.leftNo) || (activeTarget.side !== 'old' && activeTarget.line === row.rightNo));
+      const nodes = [h('div', { key: `r-${idx}`, className: 'as-split-row' },
         h('span', { className: 'as-split-no', 'data-kind': row.leftKind }, row.leftNo),
-        h('span', { className: 'as-split-cell', 'data-kind': row.leftKind }, row.leftText || ' '),
+        h('span', {
+          className: 'as-split-cell', 'data-kind': row.leftKind, 'data-commentable': leftOk ? 'true' : undefined,
+          'data-testid': leftOk ? `diff-split-old-${row.leftNo}` : undefined,
+          onClick: leftOk ? () => onPickLine({ path: filePath, line: row.leftNo, side: 'old', snippet: row.leftText }) : undefined,
+        }, row.leftText || ' '),
         h('span', { className: 'as-split-no', 'data-kind': row.rightKind }, row.rightNo),
-        h('span', { className: 'as-split-cell', 'data-kind': row.rightKind }, row.rightText || ' '));
+        h('span', {
+          className: 'as-split-cell', 'data-kind': row.rightKind, 'data-commentable': rightOk ? 'true' : undefined,
+          'data-testid': rightOk ? `diff-split-new-${row.rightNo}` : undefined,
+          onClick: rightOk ? () => onPickLine({ path: filePath, line: row.rightNo, side: 'new', snippet: row.rightText }) : undefined,
+        }, row.rightText || ' '))];
+      if (rowComments.length > 0 && renderComments) {
+        nodes.push(h('div', { key: `c-${idx}` }, renderComments(rowComments)));
+      }
+      if (composerHere && renderComposer) {
+        nodes.push(h('div', { key: `f-${idx}` }, renderComposer()));
+      }
+      return nodes;
     }),
     clipped ? h('div', { className: 'as-split-hunk' }, truncatedLabel) : null);
 }
