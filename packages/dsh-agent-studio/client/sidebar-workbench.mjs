@@ -133,7 +133,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onChanged: () => onChanged?.(true), onClose });
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onOpenPreviewPort, onClose });
-    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onClose });
+    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onSendPrompt, onClose });
     if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, onChanged, onOpenWorktree: onSpawnedSession, onClose });
     if (section === 'worktree') {
       return ws.worktree

@@ -1,4 +1,6 @@
-// Inline Port Preview Drawer with Embedded Responsive Viewport Frame (Phase B · M5 + v1.7; inlined into /agent-studio-assets/workspaces-tab.mjs).
+// Inline Port Preview Drawer with Embedded Responsive Viewport Frame & Live Diagnostics Feedback (Phase B · M5 + v1.7 + v2.2; inlined into /agent-studio-assets/workspaces-tab.mjs).
+import { createPreviewFeedbackPanel, pvfBuildFrameUrl } from './preview-feedback.mjs';
+
 const PV_VIEWPORTS = Object.freeze([
   ['desktop', '🖥️', '100%'],
   ['tablet', '▭', '768px'],
@@ -8,8 +10,9 @@ const PV_VIEWPORTS = Object.freeze([
 export function createPreviewDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const PreviewFeedbackPanel = createPreviewFeedbackPanel({ React, call, Button, Problem });
 
-  return function PreviewDrawer({ t, workspace, initialPort = null, onClose }) {
+  return function PreviewDrawer({ t, workspace, initialPort = null, onSendPrompt, onClose }) {
     const [items, setItems] = useState([]);
     const [detectedPorts, setDetectedPorts] = useState([]);
     const [showAllPorts, setShowAllPorts] = useState(false);
@@ -20,8 +23,12 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const [copiedId, setCopiedId] = useState(null);
     const [embedId, setEmbedId] = useState(null);
     const [viewport, setViewport] = useState('desktop');
+    const [routeInput, setRouteInput] = useState('/');
+    const [activeRoute, setActiveRoute] = useState('/');
+    const [clientErrors, setClientErrors] = useState([]);
     const [reloadKey, setReloadKey] = useState(0);
     const alive = useRef(true);
+    const iframeRef = useRef(null);
 
     const loadList = async () => {
       setLoading(true);
@@ -53,6 +60,35 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       if (initialPort) setPort(String(initialPort));
     }, [initialPort]);
+
+    useEffect(() => {
+      if (!embedId || typeof globalThis.addEventListener !== 'function') return undefined;
+      const onMessage = ev => {
+        if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
+        const d = ev.data;
+        if (!d || d.type !== 'agent-studio:preview-error' || !d.message) return;
+        setClientErrors(prev => [...prev.slice(-19), { kind: String(d.kind || 'error').slice(0, 24), message: String(d.message).slice(0, 320) }]);
+      };
+      globalThis.addEventListener('message', onMessage);
+      return () => globalThis.removeEventListener('message', onMessage);
+    }, [embedId]);
+
+    const attachSameOriginErrorHooks = () => {
+      try {
+        const win = iframeRef.current?.contentWindow;
+        if (!win || !win.addEventListener) return;
+        win.addEventListener('error', e => {
+          const msg = e?.message || e?.error?.message || 'Uncaught script error';
+          setClientErrors(prev => [...prev.slice(-19), { kind: 'error', message: String(msg).slice(0, 320) }]);
+        });
+        win.addEventListener('unhandledrejection', e => {
+          const msg = e?.reason?.message || String(e?.reason ?? 'Unhandled promise rejection');
+          setClientErrors(prev => [...prev.slice(-19), { kind: 'rejection', message: String(msg).slice(0, 320) }]);
+        });
+      } catch (err) {
+        if (err?.name !== 'SecurityError') console.warn('agent-studio: preview iframe hook skipped:', err?.message ?? err);
+      }
+    };
 
     const openPort = async (overridePort = null, { autoEmbed = false } = {}) => {
       if (busy) return;
@@ -158,27 +194,41 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
             h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
             h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => { if (isEmbedded) setEmbedId(null); void runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }); }, testId: 'preview-close' })),
           isEmbedded ? h('div', { className: 'as-preview-embed', 'data-testid': 'preview-embed-box' },
-            h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '6px' } },
+            h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '6px', gap: '6px' } },
               h('div', { className: 'as-seg' },
-                ...PV_VIEWPORTS.map(([id, icon, width]) => h(Button, {
+                ...PV_VIEWPORTS.map(([id, icon]) => h(Button, {
                   key: id, label: `${icon} ${id === 'desktop' ? (t.previewVpDesktop ?? 'Desktop') : id === 'tablet' ? (t.previewVpTablet ?? 'Tablet') : (t.previewVpMobile ?? 'Mobile')}`,
                   small: true, pressed: viewport === id, onClick: () => setViewport(id), testId: `preview-vp-${id}`,
                 }))),
+              h('form', {
+                className: 'as-row as-grow', style: { flexWrap: 'nowrap', gap: '4px', minWidth: '120px' },
+                onSubmit: e => { e.preventDefault(); const clean = routeInput.trim() || '/'; const norm = clean.startsWith('/') ? clean : `/${clean}`; setRouteInput(norm); setActiveRoute(norm); setClientErrors([]); setReloadKey(k => k + 1); },
+              },
+                h('input', {
+                  className: 'as-input as-mono as-grow', style: { padding: '2px 7px', fontSize: '11.5px', minWidth: 0 },
+                  value: routeInput, placeholder: '/path', onChange: e => setRouteInput(e.target.value), 'data-testid': 'preview-route-input',
+                })),
               h('div', { className: 'as-actions' },
-                h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => setReloadKey(k => k + 1), testId: 'preview-embed-reload' }),
-                h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗'))),
+                h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => { setClientErrors([]); setReloadKey(k => k + 1); }, testId: 'preview-embed-reload' }),
+                h('a', { href: pvfBuildFrameUrl(it.url, activeRoute), target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗'))),
             h('div', { className: 'as-preview-stage' },
               h('iframe', {
-                key: `${it.preview_id}:${reloadKey}`,
-                src: it.url,
+                ref: iframeRef,
+                key: `${it.preview_id}:${activeRoute}:${reloadKey}`,
+                src: pvfBuildFrameUrl(it.url, activeRoute),
                 title: `Preview :${it.target_port}`,
                 className: 'as-preview-iframe',
                 style: { width: PV_VIEWPORTS.find(v => v[0] === viewport)?.[2] ?? '100%' },
                 sandbox: it.mode === 'isolated_domain'
                   ? 'allow-scripts allow-forms allow-same-origin allow-popups'
                   : 'allow-scripts allow-forms allow-downloads',
+                onLoad: attachSameOriginErrorHooks,
                 'data-testid': 'preview-embed-frame',
-              }))) : null);
+              })),
+            h(PreviewFeedbackPanel, {
+              t, preview: it, path: activeRoute, viewport, clientErrors,
+              onClearClientErrors: () => setClientErrors([]), onSendPrompt,
+            })) : null);
       }));
   };
 }

@@ -30,6 +30,7 @@ export class SubscriptionAuthHub {
       store, hosts, profiles, daemons, getCredentialProvider, logger, onTokensChanged, fetchImpl,
       nowSec: nowSecFn, activeRenewWindowSec, manualRefreshCooldownSec,
       projections: new Map(), refreshInFlight: new Map(), lastRefreshAt: new Map(), lastUsedWriteAt: new Map(),
+      activeSlotResolver: null, slotListResolver: null,
       hydrated: false, disposed: false, timer: null,
     });
     if (proactiveIntervalMs > 0) {
@@ -39,6 +40,14 @@ export class SubscriptionAuthHub {
   }
 
   dispose() { this.disposed = true; if (this.timer !== null) { clearInterval(this.timer); this.timer = null; } }
+  setPoolResolvers({ activeSlotResolver = null, slotListResolver = null } = {}) {
+    this.activeSlotResolver = activeSlotResolver;
+    this.slotListResolver = slotListResolver;
+  }
+  getActiveInstance(backend) {
+    const raw = typeof this.activeSlotResolver === 'function' ? this.activeSlotResolver(backend) : 'default';
+    return raw ? sanitizeInstance(raw) : 'default';
+  }
   #key(backend, instance = 'default') { return `${backend}:${sanitizeInstance(instance)}`; }
 
   #readMeta(backend, instance = 'default') {
@@ -81,9 +90,10 @@ export class SubscriptionAuthHub {
     } catch (err) { void err; return { proxyEnv: {}, proxyHost: '' }; }
   }
 
-  getMeta(backend, instance = 'default') {
+  getMeta(backend, instance = undefined) {
     if (!SUB_AUTH_BACKENDS.includes(backend)) return null;
-    const meta = this.#readMeta(backend, instance);
+    const inst = instance === undefined ? this.getActiveInstance(backend) : sanitizeInstance(instance);
+    const meta = this.#readMeta(backend, inst);
     if (!meta) return null;
     const now = this.nowSec();
     const ttlSec = meta.expires_at > 0 ? Math.max(0, meta.expires_at - now) : null;
@@ -97,13 +107,14 @@ export class SubscriptionAuthHub {
     };
   }
 
-  hasClusterAuth(backend, instance = 'default') {
-    return Boolean(this.getMeta(backend, instance) || this.projections.has(this.#key(backend, instance)));
+  hasClusterAuth(backend, instance = undefined) {
+    const inst = instance === undefined ? this.getActiveInstance(backend) : sanitizeInstance(instance);
+    return Boolean(this.getMeta(backend, inst) || this.projections.has(this.#key(backend, inst)));
   }
 
-  markUsed(backend, instance = 'default') {
+  markUsed(backend, instance = undefined) {
     if (!SUB_AUTH_BACKENDS.includes(backend)) return;
-    const inst = sanitizeInstance(instance);
+    const inst = instance === undefined ? this.getActiveInstance(backend) : sanitizeInstance(instance);
     const key = this.#key(backend, inst);
     const now = this.nowSec();
     const prevWrite = this.lastUsedWriteAt.get(key) ?? 0;
@@ -161,6 +172,29 @@ export class SubscriptionAuthHub {
     if (proj) this.projections.set(this.#key(backend, inst), proj);
     this.onTokensChanged(backend, inst);
     return this.getMeta(backend, inst);
+  }
+
+  /** Copy one CredentialStore subscription slot into another slot without exposing tokens outside CredentialStore. */
+  async copyInstanceRecord(backend, fromInstance, toInstance) {
+    const fromInst = sanitizeInstance(fromInstance);
+    const toInst = sanitizeInstance(toInstance);
+    requireThat(SUB_AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported cluster subscription backend: ${backend}`);
+    const rec = await this.#readSecretRecord(backend, fromInst);
+    requireThat(Boolean(rec), 'subscription-auth-missing', `no ${backend} credential found in slot "${fromInst}"`);
+    const prevMeta = this.#readMeta(backend, fromInst);
+    await this.#writeSecretRecord(backend, toInst, { ...rec, updated_at: new Date().toISOString() });
+    this.#writeMeta(backend, toInst, {
+      ...(prevMeta ?? {}),
+      email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
+      expires_at: rec.expires_at, has_refresh: Boolean(rec.refresh_token),
+      origin_host_id: rec.origin_host_id ?? prevMeta?.origin_host_id ?? '',
+      origin_proxy_hint: rec.origin_proxy_hint ?? prevMeta?.origin_proxy_hint ?? '',
+      ...(rec.installation_id ? { installation_id: rec.installation_id } : {}),
+      updated_at: new Date().toISOString(),
+    });
+    const proj = toWireProjection(rec);
+    if (proj) this.projections.set(this.#key(backend, toInst), proj);
+    return this.getMeta(backend, toInst);
   }
 
   async #readHostTextFile(client, path) {
@@ -248,12 +282,14 @@ export class SubscriptionAuthHub {
 
   async hydrateAll() {
     for (const backend of SUB_AUTH_BACKENDS) {
-      const rec = await this.#readSecretRecord(backend, 'default');
-      if (rec) {
+      const slotIds = typeof this.slotListResolver === 'function' ? this.slotListResolver(backend) : ['default'];
+      for (const inst of new Set(['default', ...(slotIds ?? [])])) {
+        const rec = await this.#readSecretRecord(backend, inst);
+        if (!rec) continue;
         const proj = toWireProjection(rec);
-        if (proj) this.projections.set(this.#key(backend, 'default'), proj);
-        if (!this.#readMeta(backend, 'default')) {
-          this.#writeMeta(backend, 'default', {
+        if (proj) this.projections.set(this.#key(backend, inst), proj);
+        if (!this.#readMeta(backend, inst)) {
+          this.#writeMeta(backend, inst, {
             email: rec.email, account_id: rec.account_id, auth_method: rec.auth_method,
             expires_at: rec.expires_at, has_refresh: Boolean(rec.refresh_token),
             origin_host_id: rec.origin_host_id ?? '', origin_proxy_hint: rec.origin_proxy_hint ?? '',
@@ -268,21 +304,20 @@ export class SubscriptionAuthHub {
   async buildSyncSubscriptionTokens() {
     if (!this.hydrated) await this.hydrateAll();
     const out = {};
-    for (const [k, proj] of this.projections) {
+    for (const backend of SUB_AUTH_BACKENDS) {
+      const activeInst = this.getActiveInstance(backend);
+      const proj = this.projections.get(this.#key(backend, activeInst)) ?? this.projections.get(this.#key(backend, 'default'));
       if (!proj?.access_token) continue;
-      const [backend, inst] = k.split(':');
-      const wireKey = inst === 'default' ? backend : k;
-      // Strip once more defensively to guarantee refresh_token can NEVER cross the wire!
       const clean = toWireProjection(proj);
-      if (clean) out[wireKey] = clean;
+      if (clean) out[backend] = clean;
     }
     return out;
   }
 
-  ensureFreshProjection(backend, instance = 'default', {
+  ensureFreshProjection(backend, instance = undefined, {
     force = false, minTtlSec = DISPATCH_RENEW_MARGIN_SEC, fromProactive = false, bypassCooldown = false,
   } = {}) {
-    const inst = sanitizeInstance(instance);
+    const inst = instance === undefined ? this.getActiveInstance(backend) : sanitizeInstance(instance);
     requireThat(SUB_AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported cluster subscription backend: ${backend}`);
     const key = this.#key(backend, inst);
     if (!fromProactive) this.markUsed(backend, inst);

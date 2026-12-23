@@ -4,6 +4,7 @@ import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { DshModelSyncService } from './dsh-model-sync.mjs';
 import { CodeAgentsService } from './code-agents.mjs';
 import { SubscriptionAuthHub } from './subscription-auth-hub.mjs';
+import { SubscriptionPoolService } from './subscription-pool.mjs';
 import { emptyHostSyncReport } from './plugin-helpers.mjs';
 
 export const CODE_AGENT_RPC_METHODS = Object.freeze([
@@ -19,6 +20,11 @@ export const CODE_AGENT_RPC_METHODS = Object.freeze([
   'agent_auth.logout',
   'agent_auth.adopt_cluster',
   'agent_auth.refresh_cluster',
+  'agent_auth.pool.list',
+  'agent_auth.pool.save_slot',
+  'agent_auth.pool.activate',
+  'agent_auth.pool.failover',
+  'agent_auth.pool.remove_slot',
 ]);
 
 export function createModelSyncAndCodeAgents({
@@ -54,8 +60,21 @@ export function createModelSyncAndCodeAgents({
     logger: ctx.logger,
     onTokensChanged: () => {
       emitStudioModelsUpdated();
-      void syncAllOnlineHosts().catch(err => { void err; });
+      void syncAllOnlineHosts().catch(err => console.warn('agent-studio: sub token host sync:', err?.message ?? err));
     },
+  });
+
+  const subPool = new SubscriptionPoolService({
+    store: store ?? hosts?.store,
+    subAuthHub,
+    onPoolChanged: () => {
+      emitStudioModelsUpdated();
+      void syncAllOnlineHosts().catch(err => console.warn('agent-studio: sub pool host sync:', err?.message ?? err));
+    },
+  });
+  subAuthHub.setPoolResolvers({
+    activeSlotResolver: backend => subPool.getActiveSlotId(backend),
+    slotListResolver: backend => subPool.listSlotIds(backend),
   });
 
   const codeAgents = new CodeAgentsService({
@@ -64,11 +83,12 @@ export function createModelSyncAndCodeAgents({
     daemons,
     dshModelSync,
     subAuthHub,
+    subPool,
     ctx,
     onAuthChanged: (_backend, hostId) => {
       emitStudioModelsUpdated();
       if (hostId && !isDisposed()) {
-        void syncBoundHosts([hostId], { reconnect: false }).catch(err => { void err; });
+        void syncBoundHosts([hostId], { reconnect: false }).catch(err => console.warn('agent-studio: auth host sync:', err?.message ?? err));
       }
     },
   });
@@ -139,22 +159,40 @@ export function createModelSyncAndCodeAgents({
   };
   const ensureFreshSubscription = async (hostId, backend) => {
     if (!subAuthHub.hasClusterAuth(backend)) return;
-    subAuthHub.markUsed(backend);
-    const before = subAuthHub.getMeta(backend)?.updated_at;
+    const principal = store?.principal ?? hosts.store?.principal ?? ctx?.principal;
+    const prevSlot = subPool.getActiveSlotId(backend);
+    const activeSlot = await subPool.ensureHealthyActiveSlot(principal, backend) ?? prevSlot;
+    subAuthHub.markUsed(backend, activeSlot);
+    const before = subAuthHub.getMeta(backend, activeSlot)?.updated_at;
     const wasHydrated = subAuthHub.hydrated;
-    await subAuthHub.ensureFreshProjection(backend);
-    if (!wasHydrated || subAuthHub.getMeta(backend)?.updated_at !== before) {
+    await subAuthHub.ensureFreshProjection(backend, activeSlot);
+    if (!wasHydrated || activeSlot !== prevSlot || subAuthHub.getMeta(backend, activeSlot)?.updated_at !== before) {
       await syncBoundHosts([hostId], { reconnect: false });
     }
+  };
+  const attachCoordinator = coordinator => {
+    if (typeof coordinator?.subscribeAll !== 'function') return;
+    const principal = store?.principal ?? hosts.store?.principal ?? ctx?.principal;
+    const off = coordinator.subscribeAll(change => {
+      if (isDisposed() || !change) return;
+      const run = change.run;
+      const errText = change.detail?.error ?? change.detail?.message ?? change.detail?.text ?? run?.error ?? '';
+      if ((change.kind === 'run_state' && run?.state === 'failed') || (change.kind === 'error' && errText)) {
+        void subPool.handleFailedRunEvent(principal, {
+          runId: run?.run_id ?? change.run_id, backend: run?.backend ?? change.backend, errorText: errText,
+        }).catch(err => console.warn('agent-studio: auto 429 failover skipped:', err?.message ?? err));
+      }
+    });
+    if (typeof off === 'function') unsubs.push(off);
   };
   const onCredentialsMounted = () => {
     if (isDisposed()) return;
     void subAuthHub.hydrateAll().then(() => {
       if (!isDisposed() && subAuthHub.projections.size > 0) return syncAllOnlineHosts();
       return undefined;
-    }).catch(err => { void err; });
+    }).catch(err => console.warn('agent-studio: sub hydrate skipped:', err?.message ?? err));
   };
-  return { dshModelSync, codeAgents, subAuthHub, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, emitStudioModelsUpdated, dispose };
+  return { dshModelSync, codeAgents, subAuthHub, subPool, augmentSyncPayload, ensureFreshSubscription, attachCoordinator, onCredentialsMounted, emitStudioModelsUpdated, dispose };
 }
 
 export async function dispatchCodeAgentRpc(method, input, principal, {
@@ -290,6 +328,46 @@ export async function dispatchCodeAgentRpc(method, input, principal, {
       const host_sync = await syncOnlineHosts();
       store?.audit?.(principal, 'agent_auth.refresh_cluster', `${backend}:${instance}`, 'done', {});
       return { refreshed: true, backend, instance, meta: hub.getMeta(backend, instance), host_sync };
+    }
+    case 'agent_auth.pool.list': {
+      fields(input, ['backend'], []);
+      const pool = codeAgents?.subPool;
+      requireThat(Boolean(pool), 'sub-pool-unavailable', 'subscription account pool is not mounted');
+      return input.backend
+        ? { pool: pool.describeBackend(text(input.backend, 'backend', 32)) }
+        : { pools: pool.listAll() };
+    }
+    case 'agent_auth.pool.save_slot': {
+      fields(input, ['backend', 'slot_id', 'label', 'host_id', 'source_instance', 'activate'], ['backend']);
+      const pool = codeAgents?.subPool;
+      requireThat(Boolean(pool), 'sub-pool-unavailable', 'subscription account pool is not mounted');
+      const saved = await pool.saveSlot(principal, input);
+      const host_sync = await syncOnlineHosts();
+      return { ...saved, host_sync };
+    }
+    case 'agent_auth.pool.activate': {
+      fields(input, ['backend', 'slot_id', 'clear_cooldown'], ['backend', 'slot_id']);
+      const pool = codeAgents?.subPool;
+      requireThat(Boolean(pool), 'sub-pool-unavailable', 'subscription account pool is not mounted');
+      const res = await pool.activateSlot(principal, input);
+      const host_sync = await syncOnlineHosts();
+      return { ...res, host_sync };
+    }
+    case 'agent_auth.pool.failover': {
+      fields(input, ['backend', 'slot_id', 'reason', 'cooldown_sec', 'clear_cooldown'], ['backend']);
+      const pool = codeAgents?.subPool;
+      requireThat(Boolean(pool), 'sub-pool-unavailable', 'subscription account pool is not mounted');
+      const res = await pool.failoverOnRateLimit(principal, input);
+      const host_sync = res?.failed_over ? await syncOnlineHosts() : emptyHostSyncReport();
+      return { ...res, host_sync };
+    }
+    case 'agent_auth.pool.remove_slot': {
+      fields(input, ['backend', 'slot_id'], ['backend', 'slot_id']);
+      const pool = codeAgents?.subPool;
+      requireThat(Boolean(pool), 'sub-pool-unavailable', 'subscription account pool is not mounted');
+      const res = await pool.removeSlot(principal, input);
+      const host_sync = await syncOnlineHosts();
+      return { ...res, host_sync };
     }
     default:
       throw new StudioError('unknown-method');

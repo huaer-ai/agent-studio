@@ -1,9 +1,11 @@
-// v1.2 First-Class Code Agents (T3 Code ProviderInstance view) + DSH Single-Source-of-Truth Model Pool + Subscription Login (BYOS).
+// v1.2 First-Class Code Agents (T3 Code ProviderInstance view) + DSH Single-Source-of-Truth Model Pool + Subscription Login (BYOS) + v2.2 Account Pool.
 // Inlined into profiles-tab.mjs via assets.mjs to keep the exact 5-asset contract.
+import { createSubscriptionPoolPanel } from './agents-pool-ui.mjs';
 
 export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
+  const SubscriptionPoolPanel = createSubscriptionPoolPanel({ React, call, Button, Problem });
 
   function SubscriptionLoginBox({ t, agent, hostId, onDone, onCancel }) {
     const [flow, setFlow] = useState(null);
@@ -142,6 +144,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     const [syncing, setSyncing] = useState(false);
     const [loginAgentId, setLoginAgentId] = useState(null);
     const [expandedAgent, setExpandedAgent] = useState(null);
+    const [poolAgentId, setPoolAgentId] = useState(null);
     const [clusterBusy, setClusterBusy] = useState(null);
     const [notice, setNotice] = useState(null);
     const [err, setErr] = useState(null);
@@ -292,6 +295,8 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
             const canLogin = agent.supports_subscription && headlessOk && hostInfo?.daemon_online && hostInfo?.cli_installed;
             const isLoggingIn = loginAgentId === agent.id;
             const isExpanded = expandedAgent === agent.id;
+            const isPoolOpen = poolAgentId === agent.id;
+            const poolInfo = agent.subscription_pool ?? null;
             const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
             const subLabel = (isEn && agent.subscription_label_en) ? agent.subscription_label_en : agent.subscription_label;
             return h('div', { key: agent.id, className: 'as-agent-card', 'data-ready': String(agent.ready), 'data-testid': `agent-card-${agent.id}` },
@@ -338,6 +343,10 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                   className: 'as-chip as-mono', 'data-testid': `agent-install-id-${agent.id}`,
                   title: `${t.agentsStableDeviceHint ?? 'Pinned device ID + active-2h auto-renew'}: ${agent.cluster_auth.installation_id}`,
                 }, `${agent.cluster_auth.active_window ? '⟳' : '⏸'} ID ${agent.cluster_auth.installation_id.slice(0, 8)}`) : null,
+                poolInfo && poolInfo.total_slots > 1 ? h('span', {
+                  className: 'as-chip', 'data-tone': poolInfo.cooldown_slots > 0 ? 'warn' : 'ok',
+                  'data-testid': `agent-pool-chip-${agent.id}`,
+                }, `👥 ${poolInfo.ready_slots}/${poolInfo.total_slots}`) : null,
                 h('span', { className: 'as-chip' }, t.agentsModelsAvailable ? t.agentsModelsAvailable(agent.models.length) : `${agent.models.length} models`)),
 
               h('div', { className: 'as-actions' },
@@ -362,10 +371,20 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 hostInfo?.subscription_authenticated && (hostInfo?.subscription_source === 'managed' || hostInfo?.subscription_source === 'cluster') ? h(Button, {
                   label: t.agentsLogoutBtn ?? 'Sign out', small: true, variant: 'danger', onClick: () => logoutAgent(agent), testId: `agent-logout-btn-${agent.id}`,
                 }) : null,
+                agent.supports_subscription ? h(Button, {
+                  label: `👥 ${t.agentPoolToggleBtn ?? 'Accounts'}${poolInfo?.total_slots ? ` (${poolInfo.total_slots})` : ''}`,
+                  small: true, variant: 'ghost', pressed: isPoolOpen,
+                  onClick: () => setPoolAgentId(isPoolOpen ? null : agent.id),
+                  testId: `agent-pool-toggle-${agent.id}`,
+                }) : null,
                 h(Button, {
                   label: isExpanded ? (t.agentsHideModels ?? 'Hide models') : (t.agentsShowModels ? t.agentsShowModels(agent.models.length) : `Models (${agent.models.length})`),
                   small: true, variant: 'ghost', onClick: () => setExpandedAgent(isExpanded ? null : agent.id),
                 })),
+
+              isPoolOpen && agent.supports_subscription ? h(SubscriptionPoolPanel, {
+                t, agent, hostId: selectedHostId, onChanged: () => loadCatalog(false),
+              }) : null,
 
               isLoggingIn && selectedHostId ? h(SubscriptionLoginBox, {
                 t, agent, hostId: selectedHostId,
