@@ -165,7 +165,12 @@ export function authMarkerPaths(authDir, backend) {
     case 'codex':
       return [posix.join(authDir, 'auth.json')];
     case 'agy':
-      return [posix.join(authDir, 'antigravity-acp', 'antigravity-oauth-token'), posix.join(authDir, 'antigravity-oauth-token'), posix.join(authDir, 'oauth_creds.json')];
+      return [
+        posix.join(authDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        posix.join(authDir, 'antigravity-acp', 'antigravity-oauth-token'),
+        posix.join(authDir, 'antigravity-oauth-token'),
+        posix.join(authDir, 'oauth_creds.json'),
+      ];
     case 'opencode':
       return [posix.join(authDir, 'opencode', 'auth.json'), posix.join(authDir, 'auth.json')];
     default:
@@ -211,8 +216,8 @@ export function buildLoginCommand(backend, cliPath, authDir, method) {
       };
     case 'agy':
       return {
-        command: `${bin} login --no-browser`,
-        env: { BROWSER: 'echo', TERM: 'xterm-256color' },
+        command: `mkdir -p ${dir} && chmod 700 ${dir} && ${bin} login --no-browser`,
+        env: { HOME: authDir, BROWSER: 'echo', TERM: 'xterm-256color' },
         pty: true,
         instructions_key: 'agentLoginHintAgy',
         instructions: '打开下方 Google 授权链接完成 Antigravity 订阅登录，然后将浏览器返回的授权码（或完整回调 URL）粘贴回下方输入框提交。',

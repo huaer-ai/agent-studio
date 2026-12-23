@@ -106,6 +106,7 @@ type DaemonInfoResult struct {
 	SandboxReadOnlySupport bool              `json:"sandbox_read_only_support,omitempty"`
 	HarnessSupport           bool              `json:"harness_support,omitempty"`
 	SubscriptionProxySupport bool              `json:"subscription_proxy_support,omitempty"`
+	AgySandboxTokenSupport   bool              `json:"agy_sandbox_token_support,omitempty"`
 	PermissionModeSupport    bool              `json:"permission_mode_support,omitempty"`
 	EgressSocket           string            `json:"egress_socket"`
 }
@@ -189,10 +190,11 @@ type ProfileContent struct {
 
 // ProfileSyncParams is the request of profile.sync.
 type ProfileSyncParams struct {
-	ProfileID       string            `json:"profile_id"`
-	Digest          string            `json:"digest"`
-	Content         ProfileContent    `json:"content"`
-	ResolvedSecrets map[string]string `json:"resolved_secrets,omitempty"`
+	ProfileID          string                                 `json:"profile_id"`
+	Digest             string                                 `json:"digest"`
+	Content            ProfileContent                         `json:"content"`
+	ResolvedSecrets    map[string]string                      `json:"resolved_secrets,omitempty"`
+	SubscriptionTokens map[string]SubscriptionTokenProjection `json:"subscription_tokens,omitempty"`
 }
 
 // PluginSyncFailure reports a per-plugin fetch failure or degraded cache reuse during profile.sync (#48).

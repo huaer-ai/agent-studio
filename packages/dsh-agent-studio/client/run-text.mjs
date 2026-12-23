@@ -209,6 +209,11 @@ export const RUN_TEXT = {
     agentsKeyMissing: 'API Key unset', agentsSetKeyBtn: 'Set API key', agentsLoadingPool: 'Loading Unified Model Pool & Code Agents…',
     agentLoginCopyUrl: 'Copy link', pbBackendProxyTitle: 'Bare-host Backend Proxy (HTTP/HTTPS_PROXY)',
     pbBackendProxyHint: 'Optional local proxy (e.g. http://127.0.0.1:10080) for bare-host CLI runs & login; never leaks into --network none sandboxes.',
+    agentsSubCluster: '🌐 Cluster-shared', agentsSandboxShortTokenOk: 'Sandbox short-lived token ✓',
+    agentsAdoptClusterBtn: 'Promote to cluster', agentsAdoptingCluster: 'Promoting…',
+    agentsRefreshClusterBtn: 'Refresh token', agentsRefreshingCluster: 'Refreshing…',
+    agentsAdoptDone: (name, n) => `Promoted ${name} subscription to central vault & pushed short-lived token to ${n} host(s).`,
+    agentsRefreshDone: (name, n) => `Refreshed ${name} short-lived token & pushed to ${n} host(s).`,
   },
   zh: {
     runs: '代理与网关', noRuns: '暂无任务。可从总控或远程会话启动任务。',
@@ -420,5 +425,10 @@ export const RUN_TEXT = {
     agentsKeyMissing: '未配密钥', agentsSetKeyBtn: '填写密钥', agentsLoadingPool: '正在加载统一模型池与智能体状态…',
     agentLoginCopyUrl: '复制链接', pbBackendProxyTitle: '裸机后端代理（HTTP / HTTPS_PROXY）',
     pbBackendProxyHint: '可选为裸机 CLI 与订阅登录注入本地代理（如 http://127.0.0.1:10080，自动补齐 NO_PROXY），绝不注入 --network none 沙箱。',
+    agentsSubCluster: '🌐 集群共享', agentsSandboxShortTokenOk: '沙箱短期令牌 ✓',
+    agentsAdoptClusterBtn: '托管到集群共享', agentsAdoptingCluster: '托管中…',
+    agentsRefreshClusterBtn: '刷新令牌', agentsRefreshingCluster: '刷新中…',
+    agentsAdoptDone: (name, n) => `已将 ${name} 订阅托管到中央加密凭据库，并向 ${n} 台在线主机下发短期令牌。`,
+    agentsRefreshDone: (name, n) => `已刷新 ${name} 短期令牌并同步至 ${n} 台在线主机。`,
   },
 };

@@ -94,7 +94,8 @@ export class DshLlmBridgeAdapter {
     reconcileSessionDefault(this.sessionDefaults, this.coordinator, this.principal, sessionId);
     const defaults = this.sessionDefaults.get(sessionId);
     const rawModel = (defaults?.backend === backend && defaults.model) ? defaults.model : (options.model ?? '');
-    const { effectiveModel, dispatchEnv } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
+    const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(rawModel, backend, envTarget);
+    if (isSubscription && typeof envTarget.ensureFreshSubscription === 'function') await envTarget.ensureFreshSubscription(backend);
     const rawEffort = (defaults?.backend === backend && (Boolean(defaults.model) || defaults.reasoning_effort !== undefined)) ? (defaults.reasoning_effort ?? '') : (options.reasoningEffort ?? '');
     const effectiveEffort = typeof rawEffort === 'string' ? rawEffort.trim() : '';
 

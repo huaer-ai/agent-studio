@@ -291,15 +291,14 @@ func (s *Server) handleProfileSync(ctx context.Context, rawParams json.RawMessag
 		// If the new Profile already committed to disk and only post-commit plugin revocation cleanup
 		// failed, immediately tighten the Egress Gateway policy so disk and gateway never drift on v1/v2.
 		if errors.Is(err, syncer.ErrRevocationIncomplete) {
-			pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
-			s.Gateway.UpdatePolicy(pol)
-			s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
+			_, _ = s.installSyncedPolicy(p)
 		}
 		return nil, internalErr(err)
 	}
-	pol := egress.BuildPolicy(p.Content, p.ResolvedSecrets)
-	s.Gateway.UpdatePolicy(pol)
-	s.Supervisor.SetWhitelistedSecrets(extractWhitelistedBusinessSecrets(p.Content, p.ResolvedSecrets))
+	pol, subErr := s.installSyncedPolicy(p)
+	if subErr != nil {
+		return nil, internalErr(subErr)
+	}
 	return proto.ProfileSyncResult{
 		Digest:           p.Digest,
 		ManagedDir:       s.Syncer.ManagedDir(),
@@ -335,7 +334,7 @@ func (s *Server) dispatch(ctx context.Context, connID string, req proto.Request,
 			Tools:            hostfs.ProbeTools(),
 			Docker:           s.Sandbox.Probe(ctx),
 			ManagedConfigDir:       s.Syncer.ManagedDir(),
-			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, PermissionModeSupport: true,
+			SandboxRootGuard:       true, SandboxReadOnlySupport: true, HarnessSupport: true, SubscriptionProxySupport: true, AgySandboxTokenSupport: true, PermissionModeSupport: true,
 			EgressSocket:           s.Gateway.Status().SocketPath,
 		}, nil
 

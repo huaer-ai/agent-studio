@@ -62,7 +62,7 @@ export function validateBackendModel(profileContent, backend, model) {
   const bareModel = hasRoutePrefix ? rawModel.slice(slash + 1) : rawModel;
 
   // 0) Subscription route prefix "subscription/<model>" or "__sub_<backend>[__<inst>]/<model>" (BYOS OAuth login).
-  const isNamedSub = /^__sub_(claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?$/.exec(routePrefix);
+  const isNamedSub = /^__sub_(claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?$/.exec(routePrefix);
   if (hasRoutePrefix && (routePrefix === 'subscription' || isNamedSub)) {
     requireThat(bareModel.trim().length > 0 && bareModel === bareModel.trim(), 'invalid-model', 'empty or malformed subscription model id');
     if (isNamedSub) {
@@ -118,7 +118,7 @@ export function resolveModelRoute(profileContent, backend, model) {
   const providers = profileContent?.model_config?.providers ?? {};
   const names = Object.keys(providers).sort();
   if (names.length === 0) return '';
-  if (typeof model === 'string' && /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//.test(model)) {
+  if (typeof model === 'string' && /^(?:subscription|__sub_(?:claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//.test(model)) {
     return model.slice(0, model.indexOf('/'));
   }
   if (typeof model === 'string' && model.includes('/')) {

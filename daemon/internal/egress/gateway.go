@@ -38,6 +38,7 @@ type Gateway struct {
 	transport     *http.Transport
 	authRoot      string
 	subUpstreams  map[string]string
+	subTokens     map[string]proto.SubscriptionTokenProjection
 	deniedCount   atomic.Int64
 	proxiedCount  atomic.Int64
 }

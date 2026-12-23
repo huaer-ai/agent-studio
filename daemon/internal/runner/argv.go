@@ -17,6 +17,10 @@ func promptExceedsArgvLimit(p proto.AgentStartParams) bool {
 }
 
 func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc) ([]string, error) {
+	return resolveArgvWithSub(p, backend, managedDir, selectedRoute, hostGW, nil)
+}
+
+func resolveArgvWithSub(p proto.AgentStartParams, backend proto.BackendName, managedDir, selectedRoute string, hostGW HostGatewayFunc, hasSubToken HasSubTokenFunc) ([]string, error) {
 	if err := ValidatePermissionMode(p.PermissionMode); err != nil {
 		return nil, err
 	}
@@ -64,6 +68,10 @@ func resolveArgvForManaged(p proto.AgentStartParams, backend proto.BackendName, 
 		var providerFlags []string
 		if p.ContainerID != "" && isSubscriptionRoute(selectedRoute) {
 			providerFlags = codexSubscriptionFlags(selectedRoute)
+		} else if p.ContainerID == "" && isSubscriptionRoute(selectedRoute) && hasSubToken != nil && hasSubToken(selectedRoute) && hostGW != nil {
+			if baseURL, _ := hostGW(); strings.TrimSpace(baseURL) != "" {
+				providerFlags = codexHostLoopbackSubscriptionFlags(selectedRoute, baseURL)
+			}
 		} else if !isSubscriptionRoute(selectedRoute) {
 			providerFlags = codexProviderFlags(managedDir, selectedRoute, p.ContainerID != "", hostGW, p.Env)
 		}

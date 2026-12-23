@@ -10,27 +10,30 @@ const NATIVE_CURSOR_PREFIX = 'agent_bridge_native_cursor:';
 const ACTIVE_BACKEND_PREFIX = 'agent_bridge_active_backend:';
 const ALL_BACKENDS = Object.values(AgentBackend);
 
-const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
-
+const SUB_ROUTE_PREFIX_RE = /^(?:subscription|__sub_(?:claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?)\//;
 export function resolveSubscriptionModelDispatch(rawModel, backend, envTarget) {
   let effectiveModel = typeof rawModel === 'string' ? rawModel.trim() : '';
   const profileEnv = envTarget.kind !== 'sandbox' && typeof envTarget.backendEnv === 'function' ? envTarget.backendEnv(backend) : null;
   let dispatchEnv = (profileEnv || envTarget.env) ? { ...(profileEnv ?? {}), ...(envTarget.env ?? {}) } : undefined;
-  if (SUB_ROUTE_PREFIX_RE.test(effectiveModel)) {
-    const canSandboxProxy = envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex');
+  const isSubscription = SUB_ROUTE_PREFIX_RE.test(effectiveModel);
+  if (isSubscription) {
+    const canSandbox = (envTarget.sandbox_subscription_proxy === true && (backend === 'claude-code' || backend === 'codex'))
+      || (envTarget.agy_sandbox_token_support === true && backend === 'agy');
     if (envTarget.kind === 'sandbox') {
-      const reason = (backend !== 'claude-code' && backend !== 'codex')
-        ? `${backend} subscription uses host credentials and only runs on bare-host workspaces; for --network none sandboxes, use a synced DSH model route or Claude/Codex subscription`
-        : 'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route';
-      requireThat(canSandboxProxy, 'subscription-sandbox-unsupported', reason);
-    } else if (backend !== 'claude-code' && backend !== 'codex') {
+      const reason = backend === 'agy'
+        ? 'agy sandbox short-lived token requires upgraded Go Host Daemon (agy_sandbox_token_support) and cluster-synced Antigravity login'
+        : (backend !== 'claude-code' && backend !== 'codex')
+          ? `${backend} subscription uses host credentials and only runs on bare-host workspaces`
+          : 'subscription login runs on bare-host workspaces directly; for --network none sandboxes, upgrade the Go Host Daemon (subscription_proxy_support) or use a synced DSH model route';
+      requireThat(canSandbox, 'subscription-sandbox-unsupported', reason);
+    } else if (backend !== 'claude-code' && backend !== 'codex' && !(backend === 'agy' && envTarget.agy_sandbox_token_support === true)) {
       effectiveModel = effectiveModel.replace(/^subscription\//, '');
     } else {
       const authEnv = typeof envTarget.subscriptionEnv === 'function' ? envTarget.subscriptionEnv(backend) : null;
       if (authEnv && Object.keys(authEnv).length > 0) dispatchEnv = { ...(dispatchEnv ?? {}), ...authEnv };
     }
   }
-  return { effectiveModel, dispatchEnv };
+  return { effectiveModel, dispatchEnv, isSubscription };
 }
 
 const cursorKey = (principal, sessionKey) => `${NATIVE_CURSOR_PREFIX}${principal}:${sessionKey}`;
@@ -49,12 +52,8 @@ function parseCursor(raw) {
       run_id: typeof rec.run_id === 'string' ? rec.run_id : '',
       environment_id: typeof rec.environment_id === 'string' ? rec.environment_id : '',
     };
-  } catch (err) {
-    console.warn('dsh-llm-bridge corrupt native cursor ignored', err);
-    return null;
-  }
+  } catch (err) { console.warn('dsh-llm-bridge corrupt native cursor ignored', err); return null; }
 }
-
 function parseActiveBackend(raw) {
   if (typeof raw !== 'string' || !raw) return null;
   try {
@@ -63,10 +62,7 @@ function parseActiveBackend(raw) {
     const order_seq = typeof rec.order_seq === 'number' && Number.isFinite(rec.order_seq) ? rec.order_seq : 0;
     const backend_since_seq = typeof rec.backend_since_seq === 'number' && Number.isFinite(rec.backend_since_seq) ? rec.backend_since_seq : order_seq;
     return { backend: rec.backend, order_seq, backend_since_seq, run_id: typeof rec.run_id === 'string' ? rec.run_id : '' };
-  } catch (err) {
-    console.warn('dsh-llm-bridge corrupt active backend ignored', err);
-    return null;
-  }
+  } catch (err) { console.warn('dsh-llm-bridge corrupt active backend ignored', err); return null; }
 }
 
 const isSupersededByActive = (active, backend, orderSeq) => Boolean(

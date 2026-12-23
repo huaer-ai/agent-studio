@@ -220,8 +220,10 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id
                       && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
+                    const hostAgySandboxOk = selectedAgent?.id === 'agy' && Boolean(selectedAgent?.hosts?.some(x => x.agy_sandbox_token_support));
                     const sandboxSubBlocked = rich?.kind === 'sandbox' && item.source === 'subscription'
-                      && !['claude-code', 'codex'].includes(selectedAgent?.id);
+                      && !['claude-code', 'codex'].includes(selectedAgent?.id)
+                      && !hostAgySandboxOk;
                     const tag = sandboxSubBlocked ? (t.hostKind ?? 'Host only')
                       : item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub')
                       : item.source === 'builtin' ? (t.cockpitTagFree ?? 'Free')

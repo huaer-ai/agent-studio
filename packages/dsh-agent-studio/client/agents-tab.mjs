@@ -142,6 +142,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
     const [syncing, setSyncing] = useState(false);
     const [loginAgentId, setLoginAgentId] = useState(null);
     const [expandedAgent, setExpandedAgent] = useState(null);
+    const [clusterBusy, setClusterBusy] = useState(null);
     const [notice, setNotice] = useState(null);
     const [err, setErr] = useState(null);
     const reqSeqRef = useRef(0);
@@ -205,6 +206,30 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
         setNotice(t.agentsLogoutDone ? t.agentsLogoutDone(label) : `Signed out ${label}.`);
         await loadCatalog(true);
       } catch (e) { setErr(e); }
+    };
+
+    const adoptCluster = async agent => {
+      if (!selectedHostId || clusterBusy) return;
+      setClusterBusy(`adopt:${agent.id}`); setErr(null); setNotice(null);
+      try {
+        const res = await call('agent_auth.adopt_cluster', { host_id: selectedHostId, backend: agent.id });
+        const n = res?.host_sync?.synced?.length ?? 0;
+        const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
+        setNotice(t.agentsAdoptDone ? t.agentsAdoptDone(label, n) : `Promoted ${label} to cluster (${n} host(s)).`);
+        await loadCatalog(true);
+      } catch (e) { setErr(e); } finally { setClusterBusy(null); }
+    };
+
+    const refreshCluster = async agent => {
+      if (clusterBusy) return;
+      setClusterBusy(`refresh:${agent.id}`); setErr(null); setNotice(null);
+      try {
+        const res = await call('agent_auth.refresh_cluster', { backend: agent.id, force: true });
+        const n = res?.host_sync?.synced?.length ?? 0;
+        const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
+        setNotice(t.agentsRefreshDone ? t.agentsRefreshDone(label, n) : `Refreshed ${label} (${n} host(s)).`);
+        await loadCatalog(true);
+      } catch (e) { setErr(e); } finally { setClusterBusy(null); }
     };
 
     const dsh = catalog?.dsh_models ?? { auto_sync: true, providers: [], dsh_settings_writable: false };
@@ -282,13 +307,17 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 agent.cli_name ? h('span', { className: 'as-chip', 'data-tone': hostInfo?.cli_installed ? 'ok' : undefined },
                   hostInfo?.cli_installed ? `CLI ✓ ${agent.cli_name}` : `${t.agentsMissingCli ?? 'Missing'} ${agent.cli_name}`) : h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.agentsDshNative ?? 'DSH Native'),
                 agent.supports_subscription ? h('span', {
-                  className: 'as-chip', 'data-tone': hostInfo?.subscription_authenticated ? 'ok' : 'warn',
-                  title: hostInfo?.subscription_source === 'ambient' ? (t.agentsSubAmbientHint ?? '') : undefined,
+                  className: 'as-chip', 'data-tone': hostInfo?.subscription_authenticated ? (agent.cluster_auth?.expired ? 'warn' : 'ok') : 'warn',
+                  title: hostInfo?.subscription_source === 'ambient' ? (t.agentsSubAmbientHint ?? '') : (agent.cluster_auth?.email || undefined),
+                  'data-testid': `agent-sub-chip-${agent.id}`,
                 },
                   hostInfo?.subscription_authenticated
-                    ? (hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
+                    ? (hostInfo.subscription_source === 'cluster'
+                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${agent.cluster_auth?.ttl_sec != null ? ` · ${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m` : ''}`
+                      : hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
-                hostInfo?.sandbox_proxy_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓') : null,
+                hostInfo?.sandbox_proxy_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': `agent-sandbox-chip-${agent.id}` },
+                  agent.id === 'agy' ? (t.agentsSandboxShortTokenOk ?? 'Sandbox short-lived token ✓') : (t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓')) : null,
                 hostInfo?.proxy_hint ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `🌐 ${hostInfo.proxy_hint}`) : null,
                 h('span', { className: 'as-chip' }, t.agentsModelsAvailable ? t.agentsModelsAvailable(agent.models.length) : `${agent.models.length} models`)),
 
@@ -300,8 +329,18 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                   onClick: () => setLoginAgentId(isLoggingIn ? null : agent.id),
                   testId: `agent-login-btn-${agent.id}`,
                 }) : null,
+                hostInfo?.local_adoptable ? h(Button, {
+                  label: clusterBusy === `adopt:${agent.id}` ? (t.agentsAdoptingCluster ?? 'Promoting…') : (t.agentsAdoptClusterBtn ?? 'Promote to cluster'),
+                  small: true, variant: 'primary', disabled: Boolean(clusterBusy),
+                  onClick: () => adoptCluster(agent), testId: `agent-adopt-btn-${agent.id}`,
+                }) : null,
+                agent.cluster_auth?.has_refresh ? h(Button, {
+                  label: clusterBusy === `refresh:${agent.id}` ? (t.agentsRefreshingCluster ?? 'Refreshing…') : (t.agentsRefreshClusterBtn ?? 'Refresh token'),
+                  small: true, disabled: Boolean(clusterBusy),
+                  onClick: () => refreshCluster(agent), testId: `agent-refresh-cluster-btn-${agent.id}`,
+                }) : null,
                 agent.supports_subscription && !headlessOk ? h('span', { className: 'as-muted', style: { fontSize: '12px' } }, t.agentsManualLoginHint ?? '') : null,
-                hostInfo?.subscription_authenticated && hostInfo?.subscription_source === 'managed' ? h(Button, {
+                hostInfo?.subscription_authenticated && (hostInfo?.subscription_source === 'managed' || hostInfo?.subscription_source === 'cluster') ? h(Button, {
                   label: t.agentsLogoutBtn ?? 'Sign out', small: true, variant: 'danger', onClick: () => logoutAgent(agent), testId: `agent-logout-btn-${agent.id}`,
                 }) : null,
                 h(Button, {

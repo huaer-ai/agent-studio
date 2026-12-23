@@ -279,11 +279,12 @@ func (g *Gateway) snapshotReverseRoute(escPath, reqQuery string) reverseSnapshot
 	tr := g.transport
 	authRoot := g.authRoot
 	subUpstreams := g.subUpstreams
+	subTokens := g.subTokens
 	routeKind, routeName, restEsc, route, ok := lookupReverseRoute(pol, escPath)
 	if !ok && routeKind == "llm" && strings.HasPrefix(routeName, SubscriptionRoutePrefix) {
 		g.mu.RUnlock()
 		subBackend, _, _ := parseSubscriptionRoute(routeName)
-		subRoute, subOK := resolveSubscriptionRoute(authRoot, subUpstreams, routeName)
+		subRoute, subOK := resolveSubscriptionRoute(authRoot, subUpstreams, subTokens, routeName)
 		if !subOK || subRoute.TargetBase == nil {
 			return reverseSnapshot{pol: pol, tr: tr, notFound: true}
 		}

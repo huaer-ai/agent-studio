@@ -3,6 +3,7 @@ import { HostState, StudioError, fields, requireThat, text } from '../store.mjs'
 import { REMOTE_PROVIDERS } from '../router/remote-adapter.mjs';
 import { DshModelSyncService } from './dsh-model-sync.mjs';
 import { CodeAgentsService } from './code-agents.mjs';
+import { SubscriptionAuthHub } from './subscription-auth-hub.mjs';
 import { emptyHostSyncReport } from './plugin-helpers.mjs';
 
 export const CODE_AGENT_RPC_METHODS = Object.freeze([
@@ -16,16 +17,25 @@ export const CODE_AGENT_RPC_METHODS = Object.freeze([
   'agent_auth.login_submit',
   'agent_auth.login_cancel',
   'agent_auth.logout',
+  'agent_auth.adopt_cluster',
+  'agent_auth.refresh_cluster',
 ]);
 
 export function createModelSyncAndCodeAgents({
-  root, ctx, hosts, profiles, daemons, getCredentialProvider, syncBoundHosts, isDisposed,
+  root, store, ctx, hosts, profiles, daemons, getCredentialProvider, syncBoundHosts, isDisposed,
 }) {
   const emitStudioModelsUpdated = () => {
     if (isDisposed()) return;
     for (const provider of REMOTE_PROVIDERS) {
       try { ctx.emit?.('llm/models-updated', provider); } catch (err) { void err; }
     }
+  };
+  const syncAllOnlineHosts = () => {
+    if (isDisposed()) return Promise.resolve();
+    const onlineIds = hosts.list(store?.principal ?? hosts.store?.principal ?? ctx?.principal)
+      .filter(h => h.state === HostState.ready && daemons?.getClient?.(h.host_id))
+      .map(h => h.host_id);
+    return onlineIds.length > 0 ? syncBoundHosts(onlineIds, { reconnect: false }) : Promise.resolve();
   };
 
   const dshModelSync = new DshModelSyncService({
@@ -35,11 +45,25 @@ export function createModelSyncAndCodeAgents({
     logger: ctx.logger,
   });
 
+  const subAuthHub = new SubscriptionAuthHub({
+    store: store ?? hosts?.store,
+    hosts,
+    profiles,
+    daemons,
+    getCredentialProvider,
+    logger: ctx.logger,
+    onTokensChanged: () => {
+      emitStudioModelsUpdated();
+      void syncAllOnlineHosts().catch(err => { void err; });
+    },
+  });
+
   const codeAgents = new CodeAgentsService({
     hosts,
     profiles,
     daemons,
     dshModelSync,
+    subAuthHub,
     ctx,
     onAuthChanged: (_backend, hostId) => {
       emitStudioModelsUpdated();
@@ -98,13 +122,38 @@ export function createModelSyncAndCodeAgents({
   const dispose = () => {
     clearTimeout(initTimer);
     if (debounceTimer !== null) { clearTimeout(debounceTimer); debounceTimer = null; }
+    subAuthHub.dispose();
     codeAgents.dispose();
     for (const off of unsubs) { try { off(); } catch (err) { void err; } }
   };
 
   dshModelSync.suppressNextEventSync = (ms = 600) => { suppressEventSyncUntil = Date.now() + ms; };
   dshModelSync.emitStudioModelsUpdated = emitStudioModelsUpdated;
-  return { dshModelSync, codeAgents, emitStudioModelsUpdated, dispose };
+  const augmentSyncPayload = async (hostId, payload) => {
+    const subscriptionTokens = await subAuthHub.buildSyncSubscriptionTokens();
+    return dshModelSync.augmentHostSyncPayload(payload, {
+      extraLlmGatewayHosts: codeAgents.getManagedSubEgressHosts(hostId),
+      extraEgressRules: codeAgents.getManagedSubEgressRules(hostId, payload?.content),
+      subscriptionTokens,
+    });
+  };
+  const ensureFreshSubscription = async (hostId, backend) => {
+    if (!subAuthHub.hasClusterAuth(backend)) return;
+    const before = subAuthHub.getMeta(backend)?.updated_at;
+    const wasHydrated = subAuthHub.hydrated;
+    await subAuthHub.ensureFreshProjection(backend);
+    if (!wasHydrated || subAuthHub.getMeta(backend)?.updated_at !== before) {
+      await syncBoundHosts([hostId], { reconnect: false });
+    }
+  };
+  const onCredentialsMounted = () => {
+    if (isDisposed()) return;
+    void subAuthHub.hydrateAll().then(() => {
+      if (!isDisposed() && subAuthHub.projections.size > 0) return syncAllOnlineHosts();
+      return undefined;
+    }).catch(err => { void err; });
+  };
+  return { dshModelSync, codeAgents, subAuthHub, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, emitStudioModelsUpdated, dispose };
 }
 
 export async function dispatchCodeAgentRpc(method, input, principal, {
@@ -216,6 +265,30 @@ export async function dispatchCodeAgentRpc(method, input, principal, {
       });
       store?.audit?.(principal, 'agent_auth.logout', `${input.host_id}:${input.backend}`, 'done', {});
       return res;
+    }
+    case 'agent_auth.adopt_cluster': {
+      fields(input, ['host_id', 'backend', 'instance'], ['host_id', 'backend']);
+      const hub = codeAgents?.subAuthHub;
+      requireThat(hub !== undefined && hub !== null, 'sub-auth-hub-unavailable');
+      const hostId = text(input.host_id, 'host_id');
+      const backend = text(input.backend, 'backend', 32);
+      const instance = input.instance ? text(input.instance, 'instance', 32) : 'default';
+      const adopted = await hub.adoptFromHost(principal, hostId, backend, instance, { deleteManagedHostCopy: false });
+      const host_sync = await syncOnlineHosts();
+      await codeAgents.probeHostBackendAuth(principal, hostId, backend, instance).catch(err => { void err; });
+      store?.audit?.(principal, 'agent_auth.adopt_cluster', `${hostId}:${backend}`, 'done', { source: adopted.source_kind });
+      return { ...adopted, host_sync };
+    }
+    case 'agent_auth.refresh_cluster': {
+      fields(input, ['backend', 'instance', 'force'], ['backend']);
+      const hub = codeAgents?.subAuthHub;
+      requireThat(hub !== undefined && hub !== null, 'sub-auth-hub-unavailable');
+      const backend = text(input.backend, 'backend', 32);
+      const instance = input.instance ? text(input.instance, 'instance', 32) : 'default';
+      await hub.ensureFreshProjection(backend, instance, { force: input.force !== false });
+      const host_sync = await syncOnlineHosts();
+      store?.audit?.(principal, 'agent_auth.refresh_cluster', `${backend}:${instance}`, 'done', {});
+      return { refreshed: true, backend, instance, meta: hub.getMeta(backend, instance), host_sync };
     }
     default:
       throw new StudioError('unknown-method');

@@ -8,26 +8,23 @@ import {
   authDirForHost, authMarkerPaths, buildLoginCommand, extractBackendProxyDisplay,
   ingestLoginOutput, probeHostOpencodeModels, resolveBareHostBackendEnv, sanitizeInstance, shellQuote,
 } from './code-agents-auth.mjs';
+import { SUB_AUTH_BACKENDS, buildAgySandboxEgressRules } from './subscription-auth-parse.mjs';
 export { CODE_AGENT_SPECS };
 
 export class CodeAgentsService {
   static SPECS = CODE_AGENT_SPECS;
 
-  constructor({ hosts, profiles, daemons, dshModelSync, ctx, onAuthChanged = () => {} } = {}) {
-    this.hosts = hosts;
-    this.profiles = profiles;
-    this.daemons = daemons;
-    this.dshModelSync = dshModelSync;
-    this.ctx = ctx;
+  constructor({ hosts, profiles, daemons, dshModelSync, subAuthHub, ctx, onAuthChanged = () => {} } = {}) {
+    this.hosts = hosts; this.profiles = profiles; this.daemons = daemons;
+    this.dshModelSync = dshModelSync; this.subAuthHub = subAuthHub ?? null; this.ctx = ctx;
     this.onAuthChanged = onAuthChanged;
-    this.authCache = new Map();
-    this.opencodeModelsCache = new Map();
-    this.flows = new Map();
+    this.authCache = new Map(); this.opencodeModelsCache = new Map(); this.flows = new Map();
   }
 
   #cacheKey(hostId, backend, instance = 'default') { return `${hostId}:${backend}:${instance}`; }
   getCachedAuth(hostId, backend, instance = 'default') { return this.authCache.get(this.#cacheKey(hostId, backend, instance)) ?? null; }
   hasAnySubscriptionAuth(backend) {
+    if (this.subAuthHub?.hasClusterAuth?.(backend)) return true;
     for (const [k, st] of this.authCache) if (k.includes(`:${backend}:`) && st?.authenticated === true) return true;
     return false;
   }
@@ -47,12 +44,18 @@ export class CodeAgentsService {
     if (parsed.length > 0) this.opencodeModelsCache.set(hostId, parsed);
   }
 
-  /** Return explicit `llm_gateway` upstream hosts needed for managed sandbox subscription proxies on `hostId` (I1). */
+  /** Return explicit `llm_gateway` upstream hosts needed for managed/cluster sandbox subscription proxies on `hostId` (I1). */
   getManagedSubEgressHosts(hostId) {
     const out = [];
-    if (this.getCachedAuth(hostId, 'claude-code')?.source === 'managed') out.push('api.anthropic.com');
-    if (this.getCachedAuth(hostId, 'codex')?.source === 'managed') out.push('chatgpt.com', 'api.openai.com');
+    if (this.subAuthHub?.hasClusterAuth?.('claude-code') || this.getCachedAuth(hostId, 'claude-code')?.source === 'managed') out.push('api.anthropic.com');
+    if (this.subAuthHub?.hasClusterAuth?.('codex') || this.getCachedAuth(hostId, 'codex')?.source === 'managed') out.push('chatgpt.com', 'api.openai.com');
     return out;
+  }
+
+  /** Return explicit Egress rules (direct or host upstream_proxy) for Antigravity short-lived sandbox tokens (I1). */
+  getManagedSubEgressRules(_hostId, profileContent) {
+    if (!this.subAuthHub?.hasClusterAuth?.('agy')) return [];
+    return buildAgySandboxEgressRules(profileContent);
   }
 
   dispose() {
@@ -62,10 +65,7 @@ export class CodeAgentsService {
         flow.status = 'cancelled';
         const client = this.daemons?.getClient?.(flow.host_id);
         if (client && !client.closed) {
-          const killCall = typeof client.execKill === 'function'
-            ? client.execKill(flow.exec_id, 1500)
-            : client.call('exec.kill', { id: flow.exec_id, grace_ms: 1500 });
-          killCall.catch(err => { void err; });
+          (typeof client.execKill === 'function' ? client.execKill(flow.exec_id, 1500) : client.call('exec.kill', { id: flow.exec_id, grace_ms: 1500 })).catch(err => { void err; });
         }
       }
     }
@@ -86,19 +86,13 @@ export class CodeAgentsService {
 
   async #probeFileExists(client, path) {
     try {
-      // Real Go Host Daemon `fs.lstat(path, '/')` returns `{ info: { type: 'file', size, ... } }`.
-      const st = typeof client.fsLstat === 'function'
-        ? await client.fsLstat(path, '/')
-        : await client.fsStat(path);
+      const st = typeof client.fsLstat === 'function' ? await client.fsLstat(path, '/') : await client.fsStat(path);
       const info = st?.info ?? st;
       return Boolean(info && info.exists !== false && (info.type === 'file' || info.isFile === true));
     } catch (err) { void err; return false; }
   }
 
-  #resolveHostHome(host) {
-    const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//);
-    return m ? m[1] : '';
-  }
+  #resolveHostHome(host) { const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//); return m ? m[1] : ''; }
 
   async probeHostBackendAuth(principal, hostId, backend, instance = 'default') {
     const inst = sanitizeInstance(instance);
@@ -117,30 +111,26 @@ export class CodeAgentsService {
     }
 
     let managedHit = false;
-    if (authDir) {
-      for (const marker of authMarkerPaths(authDir, backend)) {
-        if (await this.#probeFileExists(client, marker)) { managedHit = true; break; }
-      }
-    }
+    if (authDir) for (const m of authMarkerPaths(authDir, backend)) if (await this.#probeFileExists(client, m)) { managedHit = true; break; }
     let ambientHit = false;
     if (!managedHit && cliPath) {
       const home = this.#resolveHostHome(host);
-      if (home) {
-        for (const p of ambientMarkerPaths(home, backend)) {
-          if (await this.#probeFileExists(client, p)) { ambientHit = true; break; }
-        }
-      }
+      if (home) for (const p of ambientMarkerPaths(home, backend)) if (await this.#probeFileExists(client, p)) { ambientHit = true; break; }
     }
     let info = client.sandboxInfo ?? null;
     if (!info && typeof client.info === 'function') {
       try { info = await client.info(); if (info) client.sandboxInfo = info; } catch (err) { void err; }
     }
-    const sandboxProxyReady = Boolean(info?.subscription_proxy_support) && (backend === 'claude-code' || backend === 'codex');
+    const clusterMeta = this.subAuthHub?.getMeta?.(backend, inst) ?? null;
+    const agySandboxReady = Boolean(info?.agy_sandbox_token_support) && backend === 'agy';
+    const sandboxProxyReady = (Boolean(info?.subscription_proxy_support) && (backend === 'claude-code' || backend === 'codex')) || agySandboxReady;
+    const localSource = managedHit ? 'managed' : (ambientHit ? 'ambient' : 'none');
     const result = {
       host_id: hostId, backend, instance: inst, cli_installed: Boolean(cliPath), cli_path: cliPath,
-      daemon_online: true, authenticated: managedHit || ambientHit,
-      source: managedHit ? 'managed' : (ambientHit ? 'ambient' : 'none'),
-      sandbox_proxy_ready: sandboxProxyReady, checked_at: new Date().toISOString(),
+      daemon_online: true, authenticated: Boolean(clusterMeta) || managedHit || ambientHit,
+      source: clusterMeta ? 'cluster' : localSource, local_source: localSource,
+      sandbox_proxy_ready: sandboxProxyReady, agy_sandbox_token_support: Boolean(info?.agy_sandbox_token_support),
+      ...(clusterMeta ? { cluster_auth: clusterMeta } : {}), checked_at: new Date().toISOString(),
     };
     this.authCache.set(this.#cacheKey(hostId, backend, inst), result);
     return result;
@@ -221,7 +211,10 @@ export class CodeAgentsService {
         const code = ev.exit_code ?? ev.data?.exit_code ?? -1;
         if (code === 0) {
           flow.status = 'authorized'; flow.needs_input = false;
-          void this.probeHostBackendAuth(principal, host_id, backend, inst)
+          const promote = (this.subAuthHub && SUB_AUTH_BACKENDS.includes(backend))
+            ? this.subAuthHub.adoptFromHost(principal, host_id, backend, inst, { deleteManagedHostCopy: true }).catch(err => { void err; })
+            : Promise.resolve();
+          void promote.then(() => this.probeHostBackendAuth(principal, host_id, backend, inst))
             .then(() => this.onAuthChanged(backend, host_id)).catch(err => { void err; });
         } else {
           flow.status = 'failed';
@@ -294,6 +287,7 @@ export class CodeAgentsService {
   async logout(principal, { host_id, backend, instance = 'default' }) {
     const inst = sanitizeInstance(instance);
     requireThat(AUTH_BACKENDS.includes(backend), 'invalid-backend', `unsupported auth backend: ${backend}`);
+    if (this.subAuthHub?.hasClusterAuth?.(backend, inst)) await this.subAuthHub.revoke(backend, inst);
     const host = this.hosts.get(principal, host_id);
     const client = this.daemons?.getClient?.(host_id);
     requireThat(Boolean(client && !client.closed), 'daemon-offline', `host ${host.name} daemon is offline`);
@@ -345,18 +339,24 @@ export class CodeAgentsService {
     for (const spec of CODE_AGENT_SPECS) {
       const models = [], seen = new Set();
       const pushModel = item => { const k = `${item.dsh_provider}:${item.id}`; if (!seen.has(k)) { seen.add(k); models.push(item); } };
+      const clusterMeta = spec.supports_subscription ? (this.subAuthHub?.getMeta?.(spec.id) ?? null) : null;
       const hostStatus = scopedHosts.map(h => {
         const cliPath = spec.cli_name ? (typeof h.tools?.[spec.cli_name] === 'string' ? h.tools[spec.cli_name] : null) : 'central';
         const auth = spec.supports_subscription ? this.getCachedAuth(h.host_id, spec.id) : null;
         const proxyHint = extractBackendProxyDisplay(hostProfiles.get(h.host_id), spec.id);
+        const dcInfo = this.daemons?.getClient?.(h.host_id)?.sandboxInfo;
+        const agySb = Boolean(auth?.agy_sandbox_token_support ?? dcInfo?.agy_sandbox_token_support);
+        const sbReady = Boolean(auth?.sandbox_proxy_ready) || (spec.id === 'agy' && agySb);
+        const subSrc = clusterMeta ? 'cluster' : (auth?.source ?? 'none');
         return {
           host_id: h.host_id, host_name: h.name, daemon_online: Boolean(this.daemons?.getClient?.(h.host_id)),
           cli_installed: spec.id === 'dsh' ? true : Boolean(cliPath), cli_path: cliPath,
-          subscription_authenticated: Boolean(auth?.authenticated), subscription_source: auth?.source ?? 'none',
-          sandbox_proxy_ready: Boolean(auth?.sandbox_proxy_ready), ...(proxyHint ? { proxy_hint: proxyHint } : {}),
+          subscription_authenticated: Boolean(clusterMeta || auth?.authenticated), subscription_source: subSrc,
+          local_adoptable: Boolean(!clusterMeta && auth?.authenticated && (auth.local_source === 'ambient' || auth.local_source === 'managed' || auth.source === 'ambient' || auth.source === 'managed')),
+          sandbox_proxy_ready: sbReady, agy_sandbox_token_support: agySb, ...(proxyHint ? { proxy_hint: proxyHint } : {}),
         };
       });
-      const anySubscription = hostStatus.some(hs => hs.subscription_authenticated);
+      const anySubscription = Boolean(clusterMeta) || hostStatus.some(hs => hs.subscription_authenticated);
       const anyCli = spec.id === 'dsh' || hostStatus.some(hs => hs.cli_installed);
 
       if (spec.id === 'dsh') {
@@ -417,6 +417,7 @@ export class CodeAgentsService {
         cli_name: spec.cli_name, protocols: spec.protocols, supports_subscription: spec.supports_subscription,
         headless_login_supported: spec.headless_login_supported === true,
         subscription_label: spec.subscription_label, subscription_label_en: spec.subscription_label_en,
+        ...(clusterMeta ? { cluster_auth: clusterMeta } : {}),
         cli_installed: anyCli, subscription_authenticated: anySubscription,
         ready: anyCli && (anySubscription || hasConfiguredModel), models, hosts: hostStatus,
       });
