@@ -225,3 +225,70 @@ func TestSubscriptionOAuthProxyClaudeAndCodex(t *testing.T) {
 		t.Fatalf("want 503 when only ambient $HOME exists, got %d", resp7.StatusCode)
 	}
 }
+
+func TestPushedClusterSubscriptionTokensAndRevocation(t *testing.T) {
+	var gotClaudeAuth, gotCodexAuth, gotCodexAcct string
+	claudeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotClaudeAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer claudeSrv.Close()
+	codexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCodexAuth = r.Header.Get("Authorization")
+		gotCodexAcct = r.Header.Get("chatgpt-account-id")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer codexSrv.Close()
+
+	sock := shortUDSPath(t, "subpush.sock")
+	gw := NewGateway(sock).WithSubscriptionUpstreams(map[string]string{"claude-code": claudeSrv.URL, "codex": codexSrv.URL})
+	gw.UpdatePolicy(BuildPolicy(proto.ProfileContent{EgressRules: []proto.EgressRule{{Match: "127.0.0.1", Action: "llm_gateway"}}}, nil))
+	if err := gw.Start(); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = gw.Close(context.Background()) }()
+
+	freshExp := time.Now().Add(time.Hour).Unix()
+	codexJWT := makeTestJWT(freshExp)
+	gw.SetSubscriptionTokens(map[string]proto.SubscriptionTokenProjection{
+		"claude-code": {AccessToken: "sk-ant-pushed-1", ExpiresAt: freshExp},
+		"codex":       {AccessToken: codexJWT, ExpiresAt: freshExp, AccountID: "acct-cluster"},
+	})
+	if !gw.HasSubscriptionToken("__sub_claude-code") || !gw.HasSubscriptionToken("__sub_codex") {
+		t.Fatal("expected HasSubscriptionToken true for pushed claude-code & codex")
+	}
+
+	client := udsHTTPClient(sock)
+	r1, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil || r1.StatusCode != http.StatusOK || gotClaudeAuth != "Bearer sk-ant-pushed-1" {
+		t.Fatalf("pushed claude failed: err=%v resp=%v auth=%q", err, r1, gotClaudeAuth)
+	}
+	_ = r1.Body.Close()
+
+	r2, err := client.Post("http://"+GatewayHost+"/_llm/__sub_codex/responses", "application/json", strings.NewReader(`{}`))
+	if err != nil || r2.StatusCode != http.StatusOK || gotCodexAuth != "Bearer "+codexJWT || gotCodexAcct != "acct-cluster" {
+		t.Fatalf("pushed codex failed: err=%v resp=%v auth=%q acct=%q", err, r2, gotCodexAuth, gotCodexAcct)
+	}
+	_ = r2.Body.Close()
+
+	// Expired pushed token fails closed with 503.
+	gw.SetSubscriptionTokens(map[string]proto.SubscriptionTokenProjection{
+		"claude-code": {AccessToken: "sk-ant-expired", ExpiresAt: time.Now().Add(-time.Minute).Unix()},
+	})
+	r3, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil || r3.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on expired pushed token, err=%v resp=%v", err, r3)
+	}
+	_ = r3.Body.Close()
+
+	// Empty/nil map immediately revokes all pushed tokens.
+	gw.SetSubscriptionTokens(nil)
+	if gw.HasSubscriptionToken("__sub_claude-code") || gw.HasSubscriptionToken("__sub_codex") {
+		t.Fatal("expected HasSubscriptionToken false after revocation")
+	}
+	r4, err := client.Post("http://"+GatewayHost+"/_llm/__sub_claude-code/v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil || r4.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 after revocation, err=%v resp=%v", err, r4)
+	}
+	_ = r4.Body.Close()
+}

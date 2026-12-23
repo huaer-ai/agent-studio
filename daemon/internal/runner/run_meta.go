@@ -123,3 +123,15 @@ func (s *Supervisor) WithSandboxCodexSetup(fn SandboxCodexSetupFunc) *Supervisor
 	s.sandboxCodexSetup = fn
 	return s
 }
+
+// WithSandboxAgySetup configures symlink-safe projection of the managed Antigravity short-lived token inside sandboxes.
+func (s *Supervisor) WithSandboxAgySetup(fn SandboxAgySetupFunc) *Supervisor {
+	s.sandboxAgySetup = fn
+	return s
+}
+
+// WithSubTokenCheck reports whether an active centrally pushed subscription token exists in Gateway RAM.
+func (s *Supervisor) WithSubTokenCheck(fn HasSubTokenFunc) *Supervisor {
+	s.hasSubToken = fn
+	return s
+}

@@ -7,8 +7,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/syncer"
 )
 
 func TestPermissionModeNativeCLIFlagsAndFailClosed(t *testing.T) {
@@ -163,13 +165,13 @@ func TestContainerSubscriptionRouteZeroManagedProfile(t *testing.T) {
 		t.Fatalf("expected codex subscription provider flags & proxy env, got: %v", cmdCodex.Args)
 	}
 
-	// 3. Agy inside sandbox rejects subscription/ fail-closed.
+	// 3. Agy inside sandbox without synced short-lived token fails closed with subscription-auth-missing:agy.
 	if _, err := sup.BuildCommand(ctx, proto.AgentStartParams{
 		RunID: "r-sub-a", EnvID: "e1", Backend: proto.BackendAgy,
 		Workdir: "/workspace", ContainerID: "abc123def456",
 		Model: "subscription/gemini-2.5-pro", Prompt: "hello",
-	}); err == nil || !strings.Contains(err.Error(), "subscription-sandbox-unsupported") {
-		t.Fatalf("expected subscription-sandbox-unsupported for agy, got %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "subscription-auth-missing:agy") {
+		t.Fatalf("expected subscription-auth-missing:agy for agy, got %v", err)
 	}
 }
 
@@ -212,5 +214,80 @@ func TestBareHostSubscriptionSkipsManagedAPIKeyOverride(t *testing.T) {
 		if strings.HasPrefix(kv, "CODEX_HOME=") && strings.Contains(kv, "runtime/codex-home") {
 			t.Fatalf("bare-host ambient subscription clobbered CODEX_HOME: %s", kv)
 		}
+	}
+}
+
+func TestAgySandboxShortLivedTokenAndBareHostClusterSub(t *testing.T) {
+	stateDir := t.TempDir()
+	managedDir := filepath.Join(stateDir, "managed")
+	s := syncer.New(managedDir)
+	exp := time.Now().Add(45 * time.Minute).Unix()
+	if err := s.SyncSubscriptionTokens(map[string]proto.SubscriptionTokenProjection{
+		"agy": {AccessToken: "ya29.sb-fresh", ExpiresAt: exp, Email: "dev@example.com"},
+	}); err != nil {
+		t.Fatalf("SyncSubscriptionTokens failed: %v", err)
+	}
+
+	var setupCalledEnv string
+	sup := NewSupervisor().
+		WithManagedDir(managedDir).
+		WithHostGateway(func() (string, string) { return "http://127.0.0.1:19999", "loop-tok" }).
+		WithSandboxAgySetup(func(_ context.Context, envID string) error { setupCalledEnv = envID; return nil }).
+		WithSubTokenCheck(func(route string) bool { return route == "__sub_claude-code" || route == "__sub_codex" })
+
+	// 1. Sandbox agy succeeds with fresh projected token and invokes sandboxAgySetup.
+	cmdSb, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		RunID: "r-agy-sb", EnvID: "env-agy-1", Backend: proto.BackendAgy,
+		Workdir: "/workspace", ContainerID: "abc123def456",
+		Model: "subscription/gemini-helium-medium", Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("sandbox agy build failed: %v", err)
+	}
+	if setupCalledEnv != "env-agy-1" {
+		t.Fatalf("expected sandboxAgySetup(env-agy-1), got %q", setupCalledEnv)
+	}
+	if !slices.Contains(cmdSb.Args, "gemini-helium-medium") {
+		t.Fatalf("expected stripped agy model id, got %v", cmdSb.Args)
+	}
+
+	// 2. Expired projected agy token fails closed.
+	_ = s.SyncSubscriptionTokens(map[string]proto.SubscriptionTokenProjection{
+		"agy": {AccessToken: "ya29.sb-old", ExpiresAt: time.Now().Add(-5 * time.Minute).Unix()},
+	})
+	if _, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		RunID: "r-agy-exp", EnvID: "env-agy-1", Backend: proto.BackendAgy,
+		Workdir: "/workspace", ContainerID: "abc123def456",
+		Model: "subscription/gemini-helium-medium", Prompt: "hi",
+	}); err == nil || !strings.Contains(err.Error(), "subscription-token-expired:agy") {
+		t.Fatalf("expected subscription-token-expired:agy, got %v", err)
+	}
+
+	// 3. Bare-host agy uses isolated runtime/agy-home when fresh projected token exists.
+	_ = s.SyncSubscriptionTokens(map[string]proto.SubscriptionTokenProjection{
+		"agy": {AccessToken: "ya29.bare-fresh", ExpiresAt: exp},
+	})
+	cmdBareAgy, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		RunID: "r-agy-bare", EnvID: "e1", Backend: proto.BackendAgy,
+		Workdir: "/tmp", Model: "subscription/gemini-helium-medium", Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("bare-host agy build failed: %v", err)
+	}
+	wantHome := "HOME=" + filepath.Join(stateDir, "runtime", "agy-home")
+	if !slices.Contains(cmdBareAgy.Env, wantHome) {
+		t.Fatalf("expected %s in bare-host agy env", wantHome)
+	}
+
+	// 4. Bare-host cluster-pushed Claude & Codex route through host loopback gateway (zero refresh_token on worker).
+	cmdBareCodex, err := sup.BuildCommand(context.Background(), proto.AgentStartParams{
+		RunID: "r-codex-cluster", EnvID: "e1", Backend: proto.BackendCodex,
+		Workdir: "/tmp", Model: "subscription/gpt-5.4", Prompt: "hi",
+	})
+	if err != nil {
+		t.Fatalf("bare-host cluster codex failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(cmdBareCodex.Args, " "), "http://127.0.0.1:19999/_llm/__sub_codex") || !slices.Contains(cmdBareCodex.Env, "OPENAI_API_KEY=loop-tok") {
+		t.Fatalf("expected bare-host cluster codex loopback routing, args=%v", cmdBareCodex.Args)
 	}
 }

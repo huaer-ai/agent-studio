@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 )
 
 const (
@@ -43,6 +45,66 @@ func (g *Gateway) WithSubscriptionUpstreams(upstreams map[string]string) *Gatewa
 	g.subUpstreams = cp
 	g.mu.Unlock()
 	return g
+}
+
+func hasHeaderControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSubTokenKey(raw string) (string, bool) {
+	r := strings.TrimSpace(raw)
+	if strings.HasPrefix(r, SubscriptionRoutePrefix) {
+		if b, inst, ok := parseSubscriptionRoute(r); ok {
+			return b + ":" + inst, true
+		}
+		return "", false
+	}
+	b, inst, hasColon := strings.Cut(r, ":")
+	if !hasColon {
+		inst = "default"
+	}
+	if (b != "claude-code" && b != "codex") || !subInstanceRe.MatchString(inst) {
+		return "", false
+	}
+	return b + ":" + inst, true
+}
+
+// SetSubscriptionTokens hot-swaps centrally pushed short-lived OAuth access tokens in host RAM.
+// Passing nil or an empty map immediately revokes all centrally pushed tokens (I1/I10).
+func (g *Gateway) SetSubscriptionTokens(tokens map[string]proto.SubscriptionTokenProjection) {
+	cp := make(map[string]proto.SubscriptionTokenProjection, len(tokens))
+	for k, v := range tokens {
+		canon, ok := normalizeSubTokenKey(k)
+		if !ok {
+			continue
+		}
+		v.AccessToken = strings.TrimSpace(v.AccessToken)
+		v.AccountID = strings.TrimSpace(v.AccountID)
+		if v.AccessToken == "" || hasHeaderControl(v.AccessToken) || hasHeaderControl(v.AccountID) {
+			continue
+		}
+		cp[canon] = v
+	}
+	g.mu.Lock()
+	g.subTokens = cp
+	g.mu.Unlock()
+}
+
+// HasSubscriptionToken reports whether a centrally pushed short-lived token is active for routeName.
+func (g *Gateway) HasSubscriptionToken(routeName string) bool {
+	b, inst, ok := parseSubscriptionRoute(routeName)
+	if !ok {
+		return false
+	}
+	g.mu.RLock()
+	tok, exists := g.subTokens[b+":"+inst]
+	g.mu.RUnlock()
+	return exists && tok.AccessToken != ""
 }
 
 func parseSubscriptionRoute(routeName string) (backend, instance string, ok bool) {
@@ -214,8 +276,17 @@ func parseSubUpstreamURL(upstreams map[string]string, key, fallback string) *url
 	return u
 }
 
-func resolveClaudeSubRoute(authRoot string, upstreams map[string]string, instance string, now time.Time) GatewayRoute {
+func resolveClaudeSubRoute(authRoot string, upstreams map[string]string, subTokens map[string]proto.SubscriptionTokenProjection, instance string, now time.Time) GatewayRoute {
 	target := parseSubUpstreamURL(upstreams, "claude-code", defaultAnthropicSubBase)
+	if pushed, ok := subTokens["claude-code:"+instance]; ok && pushed.AccessToken != "" {
+		if isUnixTimestampExpired(pushed.ExpiresAt, now) {
+			return GatewayRoute{TargetBase: target, MissingCredential: "subscription-token-expired:claude-code"}
+		}
+		return GatewayRoute{
+			TargetBase: target,
+			Headers:    map[string]string{"Authorization": "Bearer " + pushed.AccessToken, "anthropic-beta": claudeOAuthBetaHeader},
+		}
+	}
 	raw, ok := loadSubscriptionCredFile(authRoot, "claude-code", instance, []string{".credentials.json", "credentials.json"})
 	if !ok {
 		return GatewayRoute{TargetBase: target, MissingCredential: "subscription-auth-missing:claude-code"}
@@ -256,8 +327,18 @@ func resolveClaudeSubRoute(authRoot string, upstreams map[string]string, instanc
 	}
 }
 
-func resolveCodexSubRoute(authRoot string, upstreams map[string]string, instance string, now time.Time) GatewayRoute {
+func resolveCodexSubRoute(authRoot string, upstreams map[string]string, subTokens map[string]proto.SubscriptionTokenProjection, instance string, now time.Time) GatewayRoute {
 	chatgptTarget := parseSubUpstreamURL(upstreams, "codex", defaultCodexChatGPTBase)
+	if pushed, ok := subTokens["codex:"+instance]; ok && pushed.AccessToken != "" {
+		if isUnixTimestampExpired(pushed.ExpiresAt, now) || isJWTExpired(pushed.AccessToken, now) {
+			return GatewayRoute{TargetBase: chatgptTarget, MissingCredential: "subscription-token-expired:codex"}
+		}
+		hdrs := map[string]string{"Authorization": "Bearer " + pushed.AccessToken}
+		if pushed.AccountID != "" {
+			hdrs["chatgpt-account-id"] = pushed.AccountID
+		}
+		return GatewayRoute{TargetBase: chatgptTarget, Headers: hdrs}
+	}
 	raw, ok := loadSubscriptionCredFile(authRoot, "codex", instance, []string{"auth.json"})
 	if !ok {
 		return GatewayRoute{TargetBase: chatgptTarget, MissingCredential: "subscription-auth-missing:codex"}
@@ -293,7 +374,7 @@ func resolveCodexSubRoute(authRoot string, upstreams map[string]string, instance
 	return GatewayRoute{TargetBase: chatgptTarget, MissingCredential: "subscription-auth-missing:codex"}
 }
 
-func resolveSubscriptionRoute(authRoot string, upstreams map[string]string, routeName string) (GatewayRoute, bool) {
+func resolveSubscriptionRoute(authRoot string, upstreams map[string]string, subTokens map[string]proto.SubscriptionTokenProjection, routeName string) (GatewayRoute, bool) {
 	backend, instance, ok := parseSubscriptionRoute(routeName)
 	if !ok {
 		return GatewayRoute{}, false
@@ -301,9 +382,9 @@ func resolveSubscriptionRoute(authRoot string, upstreams map[string]string, rout
 	now := time.Now()
 	switch backend {
 	case "claude-code":
-		return resolveClaudeSubRoute(authRoot, upstreams, instance, now), true
+		return resolveClaudeSubRoute(authRoot, upstreams, subTokens, instance, now), true
 	case "codex":
-		return resolveCodexSubRoute(authRoot, upstreams, instance, now), true
+		return resolveCodexSubRoute(authRoot, upstreams, subTokens, instance, now), true
 	default:
 		return GatewayRoute{}, false
 	}

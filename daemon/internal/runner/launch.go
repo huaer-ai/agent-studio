@@ -152,6 +152,9 @@ func buildCommand(ctx context.Context, p proto.AgentStartParams, backend proto.B
 }
 
 func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc, pgidFile string) (*exec.Cmd, string, string, error) {
+	return buildCommandWithSub(setupCtx, runCtx, p, backend, argv, managedDir, selectedRoute, upstreamModel, hostGW, dockerHost, sandboxCodexSetup, launchSubOpts{}, pgidFile)
+}
+func buildCommandWithSub(setupCtx, runCtx context.Context, p proto.AgentStartParams, backend proto.BackendName, argv []string, managedDir, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, dockerHost DockerHostFunc, sandboxCodexSetup SandboxCodexSetupFunc, subOpts launchSubOpts, pgidFile string) (*exec.Cmd, string, string, error) {
 	inContainer := p.ContainerID != ""
 	// The container id is placed before argv in `docker exec`; a value starting with "-" would be read as a flag.
 	if inContainer && !proto.ValidContainerID(p.ContainerID) {
@@ -174,7 +177,7 @@ func buildCommandWithRoute(setupCtx, runCtx context.Context, p proto.AgentStartP
 		}
 		sanitizedExplicit[k] = v
 	}
-	managedEnv, err := managedEnvForBackendWithSetup(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, sanitizedExplicit)
+	managedEnv, err := managedEnvForBackendSub(setupCtx, managedDir, backend, inContainer, p.EnvID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, subOpts, sanitizedExplicit)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -274,12 +277,16 @@ func managedEnvForBackend(managedDir string, backend proto.BackendName, inContai
 }
 
 func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backend proto.BackendName, inContainer bool, envID, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, sandboxCodexSetup SandboxCodexSetupFunc, explicitEnv map[string]string) (map[string]string, error) {
+	return managedEnvForBackendSub(ctx, managedDir, backend, inContainer, envID, selectedRoute, upstreamModel, hostGW, sandboxCodexSetup, launchSubOpts{}, explicitEnv)
+}
+func managedEnvForBackendSub(ctx context.Context, managedDir string, backend proto.BackendName, inContainer bool, envID, selectedRoute, upstreamModel string, hostGW HostGatewayFunc, sandboxCodexSetup SandboxCodexSetupFunc, subOpts launchSubOpts, explicitEnv map[string]string) (map[string]string, error) {
 	out := make(map[string]string)
 	if managedDir == "" {
 		if inContainer && isSubscriptionRoute(selectedRoute) {
-			if subEntry, ok := subscriptionManagedEntry(selectedRoute); ok {
-				applyModelRouteEnv(out, subEntry, true)
-			}
+			if backend == proto.BackendAgy { return nil, prepareSandboxAgyAuth(ctx, "", envID, subOpts.sandboxAgySetup) }
+			if subEntry, ok := subscriptionManagedEntry(selectedRoute); ok { applyModelRouteEnv(out, subEntry, true) }
+		} else if !inContainer && isSubscriptionRoute(selectedRoute) {
+			if _, err := applyBareHostSubAuth(out, "", backend, selectedRoute, hostGW, subOpts.hasSubToken, explicitEnv); err != nil { return nil, err }
 		}
 		return out, nil
 	}
@@ -289,13 +296,7 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	}
 	mf := loadManagedManifest(managedDir)
 	for k, v := range mf.Env {
-		if !validEnvKey(k) {
-			continue
-		}
-		if inContainer && isProtectedContainerEnv(k) {
-			continue
-		}
-		if !inContainer && isProtectedBareHostManagedKey(k) {
+		if !validEnvKey(k) || (inContainer && isProtectedContainerEnv(k)) || (!inContainer && isProtectedBareHostManagedKey(k)) {
 			continue
 		}
 		out[k] = v
@@ -304,7 +305,8 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	if !inContainer {
 		out["AGENT_STUDIO_MANAGED_DIR"] = managedDir
 		var selectedHostEntry *managedModelEntry
-		bareSub := applyBareHostSubscriptionAuthEnv(out, managedDir, backend, selectedRoute, explicitEnv)
+		bareSub, subErr := applyBareHostSubAuth(out, managedDir, backend, selectedRoute, hostGW, subOpts.hasSubToken, explicitEnv)
+		if subErr != nil { return nil, subErr }
 		if selectedRoute != "" && !bareSub {
 			if entry, ok := models[selectedRoute]; ok {
 				hostEntry := entry
@@ -420,9 +422,10 @@ func managedEnvForBackendWithSetup(ctx context.Context, managedDir string, backe
 	case proto.BackendClaudeCode:
 		out["CLAUDE_SETTINGS_PATH"] = root + "/backends/claude-code/settings.json"
 	case proto.BackendAgy:
-		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "agy", "config.json")); stErr == nil {
-			out["AGENT_STUDIO_AGY_CONFIG"] = root + "/backends/agy/config.json"
+		if isSubscriptionRoute(selectedRoute) {
+			if err := prepareSandboxAgyAuth(ctx, managedDir, envID, subOpts.sandboxAgySetup); err != nil { return nil, err }
 		}
+		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "agy", "config.json")); stErr == nil { out["AGENT_STUDIO_AGY_CONFIG"] = root + "/backends/agy/config.json" }
 	case proto.BackendDsh:
 		if _, stErr := os.Stat(filepath.Join(managedDir, "backends", "dsh", "config.json")); stErr == nil {
 			out["AGENT_STUDIO_DSH_CONFIG"] = root + "/backends/dsh/config.json"

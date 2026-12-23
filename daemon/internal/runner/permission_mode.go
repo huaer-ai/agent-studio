@@ -21,7 +21,7 @@ const (
 	codexSubscriptionProviderID = "as_sub_codex"
 )
 
-var validSubRouteRe = regexp.MustCompile(`^__sub_(claude-code|codex)(?:__[a-z0-9][a-z0-9_-]{0,31})?$`)
+var validSubRouteRe = regexp.MustCompile(`^__sub_(claude-code|codex|agy)(?:__[a-z0-9][a-z0-9_-]{0,31})?$`)
 
 // ValidatePermissionMode enforces the closed permission_mode enum on agent.start (fail-closed).
 func ValidatePermissionMode(mode string) error {
@@ -140,6 +140,8 @@ func subscriptionRouteForBackend(route string, backend proto.BackendName) (strin
 			return subscriptionRoutePrefix + "claude-code", nil
 		case proto.BackendCodex:
 			return subscriptionRoutePrefix + "codex", nil
+		case proto.BackendAgy:
+			return subscriptionRoutePrefix + "agy", nil
 		default:
 			return "", fmt.Errorf("subscription-sandbox-unsupported: backend %s does not support egress subscription proxy", backend)
 		}
@@ -153,11 +155,14 @@ func subscriptionRouteForBackend(route string, backend proto.BackendName) (strin
 	if strings.HasPrefix(route, "__sub_codex") && backend != proto.BackendCodex {
 		return "", fmt.Errorf("subscription route %q is incompatible with backend %s", route, backend)
 	}
+	if strings.HasPrefix(route, "__sub_agy") && backend != proto.BackendAgy {
+		return "", fmt.Errorf("subscription route %q is incompatible with backend %s", route, backend)
+	}
 	return route, nil
 }
 
 func subscriptionManagedEntry(route string) (managedModelEntry, bool) {
-	if !isSubscriptionRoute(route) {
+	if !isSubscriptionRoute(route) || strings.HasPrefix(route, "__sub_agy") {
 		return managedModelEntry{}, false
 	}
 	api := "anthropic-messages"

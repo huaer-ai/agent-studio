@@ -149,7 +149,7 @@ func run(args []string) int {
 		Sandbox:    sb,
 		Worktree:   wt,
 		Preview:    prevMgr,
-		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig),
+		Supervisor: runner.NewSupervisor().WithManagedDir(managedDir).WithHostGateway(gw.HostLoopback).WithDockerHost(sb.DockerHost).WithSandboxCodexSetup(sb.EnsureCodexConfig).WithSandboxAgySetup(sb.EnsureAgyTokenProjection).WithSubTokenCheck(gw.HasSubscriptionToken),
 		Exec:       hostexec.NewManager().WithDockerHost(sb.DockerHost),
 		Uploads:    hostfs.NewUploadManager(),
 	}

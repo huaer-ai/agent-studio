@@ -135,18 +135,16 @@ export async function apply(ctx, config = {}) {
     await hosts.closeHost(host_id);
     if (!disposed) hosts.emit({ type: 'generation', host_id, generation });
   };
-  let dshModelSync, codeAgents, disposeCodeAgents;
+  let dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, disposeCodeAgents;
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
     store, profiles, distDir: daemonDistDir,
     connectFn: config.daemonConnect ?? createSshDaemonConnector({ distDir: daemonDistDir }),
     onIdentityMismatch,
-    augmentSyncPayload: (host_id, payload) => (dshModelSync
-      ? dshModelSync.augmentHostSyncPayload(payload, { extraLlmGatewayHosts: codeAgents?.getManagedSubEgressHosts?.(host_id) ?? [] })
-      : payload),
+    augmentSyncPayload: (host_id, payload) => (augmentSyncPayload ? augmentSyncPayload(host_id, payload) : payload),
   });
-  ({ dshModelSync, codeAgents, dispose: disposeCodeAgents } = createModelSyncAndCodeAgents({
-    root, ctx, hosts, profiles, daemons, getCredentialProvider: () => credentialProvider, syncBoundHosts, isDisposed: () => disposed,
+  ({ dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, dispose: disposeCodeAgents } = createModelSyncAndCodeAgents({
+    root, store, ctx, hosts, profiles, daemons, getCredentialProvider: () => credentialProvider, syncBoundHosts, isDisposed: () => disposed,
   }));
 
   let ownerEvents;
@@ -175,6 +173,7 @@ export async function apply(ctx, config = {}) {
 
   ctx.inject(['credentials'], scope => {
     credentialProvider = scope.credentials;
+    onCredentialsMounted?.();
     scope.on('credentials/reference-updated', () => {
       if (disposed) return;
       const bound = store.db.prepare('SELECT host_id FROM host_profiles').all().map(row => row.host_id);
@@ -294,6 +293,8 @@ export async function apply(ctx, config = {}) {
         return {
           environment_id: ws.workspace_id, kind: ws.kind, permission_mode: getExplicitSessionPermission(store, sessionId),
           sandbox_subscription_proxy: Boolean(dInfo?.subscription_proxy_support),
+          agy_sandbox_token_support: Boolean(dInfo?.agy_sandbox_token_support),
+          ensureFreshSubscription: b => ensureFreshSubscription?.(ws.host_id, b),
           subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
           backendEnv: ws.kind === 'sandbox' ? undefined : (b => {
             try { return resolveBareHostBackendEnv(profiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }

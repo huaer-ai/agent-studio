@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { requireThat, text } from '../store.mjs';
 import { BACKEND_PROTOCOLS, MODEL_PROTOCOLS, canonical, credentialValue, digestOf } from '../profiles/schema.mjs';
 import { mergeDirectEgressHosts } from './studio-ux-presets.mjs';
+import { fingerprintSubscriptionTokens, mergeExplicitEgressRules } from './subscription-auth-parse.mjs';
 import {
   CATALOG_DEFAULT_APIS, FORBIDDEN_API_KEY_ENV_RE, POSIX_REF_RE, SENSITIVE_HEADER_NAME_RE,
   SENSITIVE_HEADER_VALUE_RE, SYNC_PREFS_FILE, egressMatchForBaseURL, isPlainObj,
@@ -303,12 +304,15 @@ export class DshModelSyncService {
     return { route, apiKeyEnv: apiKeyEnv || null, models: models.map(m => m.id), written_to_dsh: true };
   }
 
-  /** Merge DSH-synced model routes + in-memory credentials into `daemon.sync_profile` (secrets stay strictly in RAM). */
-  async augmentHostSyncPayload(basePayload, { extraLlmGatewayHosts = [] } = {}) {
+  /** Merge DSH-synced model routes + in-memory credentials + cluster subscription tokens into `daemon.sync_profile`. */
+  async augmentHostSyncPayload(basePayload, { extraLlmGatewayHosts = [], extraEgressRules = [], subscriptionTokens = null } = {}) {
     if (this.lastRefreshedAt === 0) await this.refresh();
     const synced = this.cachedProviders.filter(p => p.routable && this.isRouteSyncEnabled(p.route));
     const subHosts = Array.isArray(extraLlmGatewayHosts) ? extraLlmGatewayHosts.filter(Boolean) : [];
-    if (synced.length === 0 && subHosts.length === 0) return basePayload;
+    const extraRules = Array.isArray(extraEgressRules) ? extraEgressRules.filter(r => r && typeof r.match === 'string' && r.match.trim()) : [];
+    const hasSubToksObj = subscriptionTokens !== null && typeof subscriptionTokens === 'object';
+    const subTokFp = hasSubToksObj ? fingerprintSubscriptionTokens(subscriptionTokens) : '';
+    if (synced.length === 0 && subHosts.length === 0 && extraRules.length === 0 && !hasSubToksObj) return basePayload;
 
     const content = structuredClone(basePayload?.content && isPlainObj(basePayload.content) ? basePayload.content : { backends: {} });
     if (!isPlainObj(content.backends)) content.backends = {};
@@ -317,7 +321,7 @@ export class DshModelSyncService {
     const resolvedSecrets = { ...(basePayload?.resolved_secrets ?? {}) };
     const egressHosts = [...subHosts];
     const digestRoutes = [];
-    let addedAny = subHosts.length > 0;
+    let addedAny = subHosts.length > 0 || extraRules.length > 0 || hasSubToksObj;
 
     for (const p of synced) {
       if (Object.hasOwn(providers, p.route)) continue;
@@ -352,11 +356,20 @@ export class DshModelSyncService {
       content.model_config = { providers, ...(Object.keys(bindings).length > 0 ? { backend_bindings: bindings } : {}) };
     }
     if (egressHosts.length > 0) content.egress_rules = mergeDirectEgressHosts(content.egress_rules, egressHosts, 'llm_gateway');
+    if (extraRules.length > 0) content.egress_rules = mergeExplicitEgressRules(content.egress_rules, extraRules);
     const mergedDigest = digestOf(canonical({
       base: basePayload?.digest ?? 'empty',
       dsh_routes: digestRoutes,
       egress_hosts: egressHosts,
+      extra_rules: extraRules.map(r => `${r.match}|${r.action}|${r.upstream ?? ''}`),
+      sub_tok_fp: subTokFp,
     }));
-    return { profile_id: basePayload?.profile_id || 'dsh-synced', digest: mergedDigest, content, resolved_secrets: resolvedSecrets };
+    return {
+      profile_id: basePayload?.profile_id || 'dsh-synced',
+      digest: mergedDigest,
+      content,
+      resolved_secrets: resolvedSecrets,
+      ...(hasSubToksObj ? { subscription_tokens: subscriptionTokens } : {}),
+    };
   }
 }

@@ -93,6 +93,8 @@ type Supervisor struct {
 	hostGateway       HostGatewayFunc
 	dockerHost        DockerHostFunc
 	sandboxCodexSetup  SandboxCodexSetupFunc
+	sandboxAgySetup    SandboxAgySetupFunc
+	hasSubToken        HasSubTokenFunc
 	whitelistedSecrets map[string]string
 	switchTimeout      time.Duration
 	acpInitTimeout     time.Duration
@@ -123,14 +125,14 @@ func (s *Supervisor) BuildCommand(ctx context.Context, p proto.AgentStartParams)
 	launchParams := p
 	launchParams.Model = upstreamModel
 	launchParams.ReasoningEffort = effectiveEffort
-	argv, argvErr := resolveArgvForManaged(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway)
+	argv, argvErr := resolveArgvWithSub(launchParams, backend, s.managedDir, selectedRoute, s.hostGateway, s.hasSubToken)
 	if argvErr != nil {
 		return nil, argvErr
 	}
 	if len(argv) == 0 {
 		return nil, errors.New("empty command argv")
 	}
-	cmd, _, _, err := buildCommandWithRoute(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, "")
+	cmd, _, _, err := buildCommandWithSub(ctx, ctx, launchParams, backend, argv, s.managedDir, selectedRoute, upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken}, "")
 	if err == nil {
 		applyWhitelistedSecrets(cmd, launchParams.ContainerID, s.snapshotWhitelistedSecrets())
 	}
@@ -192,7 +194,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	}
 
 	// Perform slow setup (Docker probe, host config) OUTSIDE s.mu with a cancellable bounded timeout.
-	argv, argvErr := resolveArgvForManaged(res.launchParams, res.backend, s.managedDir, res.selectedRoute, s.hostGateway)
+	argv, argvErr := resolveArgvWithSub(res.launchParams, res.backend, s.managedDir, res.selectedRoute, s.hostGateway, s.hasSubToken)
 	if argvErr != nil {
 		return proto.AgentRunSummary{}, argvErr
 	}
@@ -205,7 +207,7 @@ func (s *Supervisor) RunReserved(res *StartReservation) (summary proto.AgentRunS
 	if p.ContainerID != "" && p.RunID != "" {
 		pgidFile = containerPGIDFile(p.RunID)
 	}
-	cmd, boundRoute, resolvedDockerHost, cmdErr := buildCommandWithRoute(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, pgidFile)
+	cmd, boundRoute, resolvedDockerHost, cmdErr := buildCommandWithSub(res.setupCtx, runCtx, res.launchParams, res.backend, argv, s.managedDir, res.selectedRoute, res.upstreamModel, s.hostGateway, s.dockerHost, s.sandboxCodexSetup, launchSubOpts{sandboxAgySetup: s.sandboxAgySetup, hasSubToken: s.hasSubToken}, pgidFile)
 	if cmdErr != nil {
 		cancel()
 		if s.isStartingCanceled(sr) {
