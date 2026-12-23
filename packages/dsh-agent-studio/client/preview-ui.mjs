@@ -9,9 +9,11 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function PreviewDrawer({ t, workspace, onClose }) {
+  return function PreviewDrawer({ t, workspace, initialPort = null, onClose }) {
     const [items, setItems] = useState([]);
-    const [port, setPort] = useState('3000');
+    const [detectedPorts, setDetectedPorts] = useState([]);
+    const [showAllPorts, setShowAllPorts] = useState(false);
+    const [port, setPort] = useState(() => (initialPort ? String(initialPort) : '3000'));
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
@@ -24,8 +26,17 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const loadList = async () => {
       setLoading(true);
       try {
-        const res = await call('preview.list', { workspace_id: workspace.workspace_id });
-        if (alive.current) setItems(Array.isArray(res) ? res : []);
+        const [res, portRes] = await Promise.all([
+          call('preview.list', { workspace_id: workspace.workspace_id }),
+          call('workspace.ports', { workspace_id: workspace.workspace_id }).catch(err => {
+            if (err?.code !== 'unknown-method') console.warn('agent-studio: workspace.ports skipped:', err?.message ?? err);
+            return null;
+          }),
+        ]);
+        if (alive.current) {
+          setItems(Array.isArray(res) ? res : []);
+          if (Array.isArray(portRes?.ports)) setDetectedPorts(portRes.ports);
+        }
       } catch (err) {
         if (alive.current) setError(err);
       } finally {
@@ -39,14 +50,22 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       return () => { alive.current = false; };
     }, [workspace.workspace_id]);
 
-    const openPort = async () => {
+    useEffect(() => {
+      if (initialPort) setPort(String(initialPort));
+    }, [initialPort]);
+
+    const openPort = async (overridePort = null, { autoEmbed = false } = {}) => {
       if (busy) return;
+      const targetPort = Number(overridePort ?? port);
+      if (!Number.isInteger(targetPort) || targetPort < 1024) return;
+      setPort(String(targetPort));
       setBusy('open');
       setError(null);
       try {
-        const created = await call('preview.open', { workspace_id: workspace.workspace_id, port: Number(port) });
+        const created = await call('preview.open', { workspace_id: workspace.workspace_id, port: targetPort });
         if (!alive.current) return;
         setItems(prev => [created, ...prev.filter(x => x.preview_id !== created.preview_id)]);
+        if (autoEmbed && created?.preview_id) setEmbedId(created.preview_id);
       } catch (err) {
         if (alive.current) setError(err);
       } finally {
@@ -77,6 +96,10 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
 
     const hasCspMode = items.some(it => it.mode === 'csp_sandbox');
     const QUICK_PORTS = ['3000', '5173', '8000', '8080'];
+    const namedPorts = detectedPorts.filter(dp => dp.from_script || dp.process);
+    const primaryPorts = namedPorts.length > 0 ? namedPorts.slice(0, 6) : detectedPorts.slice(0, 6);
+    const shownPorts = showAllPorts ? detectedPorts : primaryPorts;
+    const hiddenPortCount = detectedPorts.length - shownPorts.length;
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' }, 'data-testid': 'preview-drawer' },
       h('div', { className: 'as-head' },
@@ -84,6 +107,23 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         h(Button, { label: t.refresh ?? 'Refresh', small: true, disabled: loading || Boolean(busy), onClick: loadList, testId: 'preview-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'preview-close-drawer' })),
       error ? h(Problem, { t, error, testId: 'preview-error' }) : null,
+      detectedPorts.length > 0 ? h('div', { className: 'as-row', style: { gap: '5px', flexWrap: 'wrap' }, 'data-testid': 'preview-detected-ports' },
+        h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.previewDetectedLabel ?? 'Listening:'),
+        ...shownPorts.map(dp => h(Button, {
+          key: dp.port, small: true,
+          label: `● :${dp.port}${dp.process ? ` ${dp.process}` : ''}`,
+          disabled: Boolean(busy),
+          title: t.previewDetectedHint ?? 'Click to open & embed preview immediately',
+          onClick: () => void openPort(dp.port, { autoEmbed: true }),
+          testId: `preview-detected-${dp.port}`,
+        })),
+        hiddenPortCount > 0 ? h(Button, {
+          label: `+${hiddenPortCount}`, small: true, variant: 'ghost',
+          onClick: () => setShowAllPorts(true), testId: 'preview-ports-more',
+        }) : showAllPorts && detectedPorts.length > primaryPorts.length ? h(Button, {
+          label: '−', small: true, variant: 'ghost',
+          onClick: () => setShowAllPorts(false), testId: 'preview-ports-less',
+        }) : null) : null,
       h('div', { className: 'as-actions' },
         h('input', {
           className: 'as-input as-mono', style: { maxWidth: '140px' }, type: 'number', min: 1024, max: 65535, value: port,
@@ -96,7 +136,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         h(Button, {
           label: busy === 'open' ? (t.loading ?? 'Opening…') : (t.previewOpenBtn ?? 'Open preview'),
           small: true, variant: 'primary', disabled: Boolean(busy) || !port.trim(),
-          onClick: openPort, testId: 'preview-open-submit',
+          onClick: () => void openPort(null, { autoEmbed: false }), testId: 'preview-open-submit',
         })),
       hasCspMode ? h('div', { className: 'as-muted', 'data-testid': 'preview-csp-notice' },
         t.previewCspNotice ?? 'Mode 5B (CSP Sandbox · opaque null Origin): cookies & storage are disabled.') : null,

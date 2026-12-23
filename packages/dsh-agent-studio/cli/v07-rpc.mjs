@@ -12,6 +12,11 @@ import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
 import { createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
+import {
+  discoverProjectScripts, discoverWorkspacePorts, loadSavedScripts, removeWorkspaceScript,
+  resolveServingWorkspace, saveWorkspaceScript, sharedScriptRunner,
+} from './workspace-scripts.mjs';
+import { createPullRequest, draftPullRequest, fetchPrCiLogs, mergePullRequest } from './pr-delivery.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -27,6 +32,16 @@ export const V07_RPC_METHODS = new Set([
   'git.checkpoint.list',
   'git.checkpoint.restore',
   'git.suggest_commit',
+  'workspace.ports',
+  'workspace.scripts.list',
+  'workspace.scripts.save',
+  'workspace.scripts.remove',
+  'workspace.scripts.run',
+  'workspace.scripts.stop',
+  'pr.draft',
+  'pr.create',
+  'pr.ci_logs',
+  'pr.merge',
   'super_agent.status',
   'super_agent.ensure_workspace',
   ...STUDIO_UX_RPC_METHODS,
@@ -331,6 +346,68 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
       requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected to suggest a commit message');
       return { workspace_id: ws.workspace_id, ...(await suggestCommitMessage(git.for(ws.anchor_path), { signal })) };
+    }
+    case 'workspace.ports': {
+      fields(input, ['workspace_id'], ['workspace_id']);
+      const { ws, entry } = resolveServingWorkspace(principal, text(input.workspace_id, 'workspace_id'), { workspaces, router: deps.router });
+      const ports = await discoverWorkspacePorts(entry, { workspaceId: ws.workspace_id, runner: deps.scriptRunner ?? sharedScriptRunner, signal });
+      return { workspace_id: ws.workspace_id, ports };
+    }
+    case 'workspace.scripts.list': {
+      fields(input, ['workspace_id'], ['workspace_id']);
+      const { ws, entry } = resolveServingWorkspace(principal, text(input.workspace_id, 'workspace_id'), { workspaces, router: deps.router });
+      const detected = await discoverProjectScripts(entry, { signal });
+      const saved = loadSavedScripts(store, ws.workspace_id);
+      const runner = deps.scriptRunner ?? sharedScriptRunner;
+      return { workspace_id: ws.workspace_id, scripts: [...saved, ...detected], runs: runner.list(ws.workspace_id) };
+    }
+    case 'workspace.scripts.save': {
+      fields(input, ['workspace_id', 'id', 'name', 'command', 'preview_port', 'run_on_worktree'], ['workspace_id', 'name', 'command']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      const saved = saveWorkspaceScript(store, ws.workspace_id, input);
+      return { workspace_id: ws.workspace_id, script: saved, scripts: loadSavedScripts(store, ws.workspace_id) };
+    }
+    case 'workspace.scripts.remove': {
+      fields(input, ['workspace_id', 'script_id'], ['workspace_id', 'script_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      return { workspace_id: ws.workspace_id, ...removeWorkspaceScript(store, ws.workspace_id, text(input.script_id, 'script_id', 64)) };
+    }
+    case 'workspace.scripts.run': {
+      fields(input, ['workspace_id', 'script_id', 'name', 'command', 'preview_port'], ['workspace_id', 'command']);
+      const { ws, entry } = resolveServingWorkspace(principal, text(input.workspace_id, 'workspace_id'), { workspaces, router: deps.router });
+      const runner = deps.scriptRunner ?? sharedScriptRunner;
+      const run = runner.start(entry, {
+        workspace_id: ws.workspace_id,
+        script_id: input.script_id ? text(input.script_id, 'script_id', 64) : '',
+        name: input.name ? text(input.name, 'name', 64) : text(input.command, 'command', 64),
+        command: text(input.command, 'command', 1000),
+        preview_port: input.preview_port ?? null,
+      });
+      store?.audit?.(principal, 'workspace.scripts.run', ws.workspace_id, 'started', { run_id: run.run_id, name: run.name });
+      return run;
+    }
+    case 'workspace.scripts.stop': {
+      fields(input, ['run_id'], ['run_id']);
+      const runner = deps.scriptRunner ?? sharedScriptRunner;
+      return runner.stop(text(input.run_id, 'run_id', 64));
+    }
+    case 'pr.draft': {
+      fields(input, ['workspace_id'], ['workspace_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected');
+      return { workspace_id: ws.workspace_id, ...(await draftPullRequest(git.for(ws.anchor_path), { ws, signal })) };
+    }
+    case 'pr.create': {
+      fields(input, ['workspace_id', 'environment_id', 'title', 'body', 'base', 'branch', 'draft', 'push'], []);
+      return createPullRequest(principal, input, { workspaces, profiles, git, prReactions: deps.prReactions, getCredentialProvider: deps.getCredentialProvider, store, fetchImpl: deps.fetchImpl, signal });
+    }
+    case 'pr.ci_logs': {
+      fields(input, ['binding_id'], ['binding_id']);
+      return fetchPrCiLogs(principal, input, { workspaces, profiles, prReactions: deps.prReactions, signal });
+    }
+    case 'pr.merge': {
+      fields(input, ['binding_id', 'expected_head_sha', 'method', 'confirm'], ['binding_id', 'expected_head_sha']);
+      return mergePullRequest(principal, input, { workspaces, profiles, prReactions: deps.prReactions, getCredentialProvider: deps.getCredentialProvider, store, fetchImpl: deps.fetchImpl, signal });
     }
     case 'super_agent.status': {
       fields(input, []);

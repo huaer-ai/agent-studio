@@ -47,6 +47,14 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const [prInput, setPrInput] = useState('');
     const [busy, setBusy] = useState(null);
     const [confirmUnbind, setConfirmUnbind] = useState(false);
+    const [confirmMerge, setConfirmMerge] = useState(false);
+    const [mergeMethod, setMergeMethod] = useState('squash');
+    const [ciLogs, setCiLogs] = useState(null);
+    const [createOpen, setCreateOpen] = useState(false);
+    const [draftTitle, setDraftTitle] = useState('');
+    const [draftBase, setDraftBase] = useState('');
+    const [draftBody, setDraftBody] = useState('');
+    const [fallbackUrl, setFallbackUrl] = useState(null);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
@@ -108,6 +116,77 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       setPrInput('');
     };
 
+    const loadDraft = async () => {
+      if (busy || !workspace?.workspace_id) return;
+      setBusy('draft'); setError(null); setFallbackUrl(null);
+      try {
+        const res = await call('pr.draft', { workspace_id: workspace.workspace_id });
+        if (!aliveRef.current) return;
+        setCreateOpen(true);
+        if (res?.title) setDraftTitle(res.title);
+        if (res?.base) setDraftBase(res.base);
+        if (res?.body) setDraftBody(res.body);
+        if (res?.compare_url) setFallbackUrl(res.compare_url);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const submitCreatePr = async ev => {
+      ev?.preventDefault?.();
+      if (busy || !draftTitle.trim()) return;
+      setBusy('create'); setError(null); setFeedback(null); setFallbackUrl(null);
+      try {
+        const res = await call('pr.create', {
+          workspace_id: workspace.workspace_id,
+          title: draftTitle.trim(),
+          ...(draftBase.trim() ? { base: draftBase.trim() } : {}),
+          body: draftBody,
+          push: true,
+        });
+        if (!aliveRef.current) return;
+        if (res?.created) {
+          setCreateOpen(false); setDraftTitle(''); setDraftBody('');
+          setFeedback(t.cockpitPrCreatedDone ? t.cockpitPrCreatedDone(res.pr_number) : `PR #${res.pr_number} created and bound.`);
+          await loadPr();
+          await onChanged?.();
+        } else if (res?.needs_token) {
+          if (res.compare_url) setFallbackUrl(res.compare_url);
+          setFeedback(t.cockpitPrTokenFallback ?? 'Branch pushed. Configure AGENT_STUDIO_GIT_TOKEN to create PRs via API, or open the pre-filled link below.');
+        }
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const loadCiLogs = async () => {
+      if (busy || !binding?.binding_id) return;
+      setBusy('logs'); setError(null);
+      try {
+        const res = await call('pr.ci_logs', { binding_id: binding.binding_id });
+        if (aliveRef.current) setCiLogs(res);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const submitMerge = async () => {
+      if (busy || !binding?.binding_id || !binding?.last_head_sha) return;
+      setConfirmMerge(false);
+      await runAction('merge', 'pr.merge', {
+        binding_id: binding.binding_id,
+        expected_head_sha: binding.last_head_sha,
+        method: mergeMethod,
+        confirm: true,
+      }, t.cockpitPrMergedDone ?? 'Pull request merged.');
+    };
+
     const prUrl = cprPrWebUrl(binding);
     const compareUrl = cprBuildCompareUrl(workspace?.worktree?.upstream_url, workspace?.worktree?.branch);
     const maxRounds = binding?.auto_policy?.max_auto_rounds ?? binding?.max_auto_rounds ?? 3;
@@ -127,7 +206,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-pr-feedback' }, feedback) : null,
 
       !binding
-        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
             h('div', { className: 'as-muted' }, t.cockpitPrUnboundHint ?? 'Bind an open GitHub PR or GitLab MR to track CI checks, review comments, and trigger 1-click fixes.'),
             h('form', { className: 'as-row', style: { flexWrap: 'nowrap' }, onSubmit: submitBind },
               h('input', {
@@ -139,10 +218,40 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
               h(Button, {
                 label: busy === 'bind' ? (t.loading ?? '…') : (t.cockpitPrBindBtn ?? 'Bind PR'),
                 small: true, variant: 'primary', submit: true, disabled: Boolean(busy), testId: 'cockpit-pr-bind',
+              })),
+            h('div', { className: 'as-actions' },
+              h(Button, {
+                label: busy === 'draft' ? (t.loading ?? '…') : `✨ ${t.cockpitPrDraftBtn ?? 'Draft & Create PR'}`,
+                small: true, disabled: Boolean(busy), onClick: () => void loadDraft(), testId: 'cockpit-pr-draft',
               }),
-              compareUrl ? h('a', {
-                href: compareUrl, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small',
-              }, `${t.cockpitPrCreateLink ?? 'Create PR'} ↗`) : null))
+              (fallbackUrl || compareUrl) ? h('a', {
+                href: fallbackUrl || compareUrl, target: '_blank', rel: 'noopener noreferrer',
+                className: 'as-btn as-btn-small as-btn-ghost', 'data-testid': 'cockpit-pr-fallback-link',
+              }, `${t.cockpitPrCreateLink ?? 'Open in Browser'} ↗`) : null),
+            createOpen ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitCreatePr, 'data-testid': 'cockpit-pr-create-form' },
+              h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' } },
+                h('input', {
+                  className: 'as-input as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
+                  value: draftTitle, placeholder: t.cockpitPrTitlePlaceholder ?? 'PR title…',
+                  onChange: e => setDraftTitle(e.target.value), 'data-testid': 'cockpit-pr-title-input',
+                }),
+                h('input', {
+                  className: 'as-input as-mono', style: { width: '110px', flex: 'none', padding: '4px 8px', fontSize: '12px' },
+                  value: draftBase, placeholder: 'main',
+                  onChange: e => setDraftBase(e.target.value), 'data-testid': 'cockpit-pr-base-input',
+                })),
+              h('textarea', {
+                className: 'as-input as-mono', rows: 4, style: { padding: '6px 8px', fontSize: '11.5px', resize: 'vertical' },
+                value: draftBody, placeholder: t.cockpitPrBodyPlaceholder ?? 'Summary of changes…',
+                onChange: e => setDraftBody(e.target.value), 'data-testid': 'cockpit-pr-body-input',
+              }),
+              h('div', { className: 'as-actions' },
+                h(Button, {
+                  label: busy === 'create' ? (t.loading ?? '…') : (t.cockpitPrCreateSubmit ?? 'Push & Create PR'),
+                  small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !draftTitle.trim(),
+                  testId: 'cockpit-pr-create',
+                }),
+                h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setCreateOpen(false) }))) : null)
         : h(React.Fragment, null,
             h('div', { className: 'as-chips' },
               h('span', { className: 'as-chip as-mono' }, `${binding.repo} · ${binding.branch}`),
@@ -159,6 +268,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 testId: 'cockpit-pr-fix',
               }),
               h(Button, {
+                label: busy === 'logs' ? (t.loading ?? '…') : `📋 ${t.cockpitPrLogsBtn ?? 'CI Logs'}`, small: true, disabled: Boolean(busy),
+                onClick: () => void loadCiLogs(), testId: 'cockpit-pr-ci-logs',
+              }),
+              h(Button, {
                 label: `⟳ ${t.cockpitPrSyncBtn ?? 'Sync CI'}`, small: true, disabled: Boolean(busy),
                 onClick: () => runAction('sync', 'pr.sync_now', { binding_id: binding.binding_id }, t.cockpitPrSynced ?? 'PR/CI status synced.'),
                 testId: 'cockpit-pr-sync',
@@ -167,11 +280,35 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 ? h(Button, { label: `▶ ${t.autopilotResume ?? 'Resume'}`, small: true, disabled: Boolean(busy), onClick: () => runAction('resume', 'pr.resume', { binding_id: binding.binding_id }), testId: 'cockpit-pr-resume' })
                 : h(Button, { label: `⏸ ${t.autopilotPause ?? 'Pause'}`, small: true, disabled: Boolean(busy), onClick: () => runAction('pause', 'pr.pause', { binding_id: binding.binding_id }), testId: 'cockpit-pr-pause' }),
               exhausted ? h(Button, { label: `↻ ${t.cockpitPrResetBudget ?? 'Reset rounds'}`, small: true, disabled: Boolean(busy), onClick: () => runAction('reset', 'pr.reset_budget', { binding_id: binding.binding_id }) }) : null,
+              binding.last_head_sha && !confirmMerge
+                ? h(Button, { label: `🔀 ${t.cockpitPrMergeBtn ?? 'Merge'}`, small: true, disabled: Boolean(busy), onClick: () => setConfirmMerge(true), testId: 'cockpit-pr-merge' })
+                : null,
+              confirmMerge ? h(React.Fragment, null,
+                h('select', {
+                  className: 'as-input', style: { width: 'auto', padding: '2px 6px', fontSize: '11.5px' },
+                  value: mergeMethod, onChange: e => setMergeMethod(e.target.value), 'data-testid': 'cockpit-pr-merge-method',
+                }, h('option', { value: 'squash' }, 'Squash'), h('option', { value: 'merge' }, 'Merge'), h('option', { value: 'rebase' }, 'Rebase')),
+                h(Button, { label: t.cockpitPrMergeConfirm ?? 'Confirm Merge?', small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => void submitMerge(), testId: 'cockpit-pr-merge-confirm' }),
+                h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmMerge(false) })) : null,
               !confirmUnbind
                 ? h(Button, { label: t.cockpitPrUnbindBtn ?? 'Unbind', small: true, variant: 'ghost', danger: true, disabled: Boolean(busy), onClick: () => setConfirmUnbind(true), testId: 'cockpit-pr-unbind' })
                 : h(React.Fragment, null,
                     h(Button, { label: t.cockpitPrUnbindConfirm ?? 'Unbind PR?', small: true, danger: true, disabled: Boolean(busy), onClick: () => { setConfirmUnbind(false); void runAction('unbind', 'pr.unbind', { binding_id: binding.binding_id }, t.cockpitPrUnboundDone ?? 'PR unbound.'); }, testId: 'cockpit-pr-unbind-confirm' }),
                     h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmUnbind(false) }))),
+
+            ciLogs ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-logs-panel' },
+              h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },
+                h('strong', { style: { fontSize: '12px' } }, `${t.cockpitPrLogsBtn ?? 'CI Logs'} · ${ciLogs.ci_state}`),
+                h(Button, { label: '×', small: true, variant: 'ghost', onClick: () => setCiLogs(null) })),
+              ciLogs.failed_checks?.length > 0
+                ? ciLogs.failed_checks.map(chk => h('details', { key: chk.source_id, open: true, className: 'as-ri-tool', 'data-tone': 'bad' },
+                    h('summary', { className: 'as-ri-tool-head' },
+                      h('span', { className: 'as-ri-tool-badge', 'data-tone': 'bad' }, '✕'),
+                      h('strong', { className: 'as-mono' }, chk.name),
+                      h('span', { className: 'as-muted' }, chk.conclusion)),
+                    chk.summary ? h('div', { className: 'as-muted', style: { padding: '2px 8px 4px', fontSize: '11.5px' } }, chk.summary) : null,
+                    chk.log_tail ? h('pre', { className: 'as-ri-tool-out as-mono', 'data-testid': 'cockpit-pr-log-tail' }, chk.log_tail) : null))
+                : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitPrNoFailedChecks ?? 'No failing CI checks on current HEAD.')) : null,
 
             events.length > 0 ? h('div', { className: 'as-scroll', style: { maxHeight: '160px' }, 'data-testid': 'cockpit-pr-events' },
               ...events.map(ev => h('div', { key: ev.event_id ?? `${ev.event_kind}-${ev.source_id}`, className: 'as-list-row', style: { fontSize: '12px' } },

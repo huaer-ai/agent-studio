@@ -1,0 +1,199 @@
+// v1.8 Workspace Scripts Runner Drawer for Right Sidebar Workbench:
+// Auto-discovers package.json / Makefile / pyproject.toml / Cargo.toml scripts, supports custom saved scripts,
+// streams bounded output, stops running scripts, and links detected preview ports straight to Embedded Preview.
+// Inlined into workspaces-tab.mjs via assets.mjs (`cs` / `CS_` prefix).
+
+export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CockpitScriptsDrawer({ t, workspace, onOpenPreviewPort, onClose }) {
+    const [scripts, setScripts] = useState([]);
+    const [runs, setRuns] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [busy, setBusy] = useState(null);
+    const [error, setError] = useState(null);
+    const [adding, setAdding] = useState(false);
+    const [newName, setNewName] = useState('');
+    const [newCmd, setNewCmd] = useState('');
+    const [newPort, setNewPort] = useState('');
+    const [activeRunId, setActiveRunId] = useState(null);
+    const aliveRef = useRef(true);
+
+    const loadAll = async (silent = false) => {
+      if (!workspace?.workspace_id) return;
+      if (!silent) setLoading(true);
+      try {
+        const res = await call('workspace.scripts.list', { workspace_id: workspace.workspace_id });
+        if (!aliveRef.current) return;
+        setScripts(Array.isArray(res?.scripts) ? res.scripts : []);
+        const nextRuns = Array.isArray(res?.runs) ? res.runs : [];
+        setRuns(nextRuns);
+        setActiveRunId(cur => (cur && nextRuns.some(r => r.run_id === cur) ? cur : (nextRuns[0]?.run_id ?? null)));
+        setError(null);
+      } catch (err) {
+        if (aliveRef.current && !silent) setError(err);
+      } finally {
+        if (aliveRef.current && !silent) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      aliveRef.current = true;
+      void loadAll(false);
+      return () => { aliveRef.current = false; };
+    }, [workspace?.workspace_id]);
+
+    const hasRunning = runs.some(r => r.state === 'running');
+    useEffect(() => {
+      if (!hasRunning) return undefined;
+      const timer = setInterval(() => { void loadAll(true); }, 1200);
+      return () => clearInterval(timer);
+    }, [hasRunning, workspace?.workspace_id]);
+
+    const runScript = async script => {
+      if (busy) return;
+      setBusy(`run:${script.id}`);
+      setError(null);
+      try {
+        const started = await call('workspace.scripts.run', {
+          workspace_id: workspace.workspace_id,
+          script_id: script.id,
+          name: script.name,
+          command: script.command,
+          ...(script.preview_port ? { preview_port: script.preview_port } : {}),
+        });
+        if (!aliveRef.current) return;
+        setRuns(prev => [started, ...prev.filter(r => r.run_id !== started.run_id)]);
+        setActiveRunId(started.run_id);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const stopRun = async runId => {
+      if (busy) return;
+      setBusy(`stop:${runId}`);
+      setError(null);
+      try {
+        const stopped = await call('workspace.scripts.stop', { run_id: runId });
+        if (!aliveRef.current) return;
+        setRuns(prev => prev.map(r => (r.run_id === runId ? stopped : r)));
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const submitAdd = async ev => {
+      ev?.preventDefault?.();
+      if (busy || !newName.trim() || !newCmd.trim()) return;
+      setBusy('save');
+      setError(null);
+      try {
+        await call('workspace.scripts.save', {
+          workspace_id: workspace.workspace_id,
+          name: newName.trim(),
+          command: newCmd.trim(),
+          ...(newPort.trim() ? { preview_port: Number(newPort.trim()) } : {}),
+        });
+        if (!aliveRef.current) return;
+        setNewName(''); setNewCmd(''); setNewPort(''); setAdding(false);
+        await loadAll(false);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const removeScript = async scriptId => {
+      if (busy) return;
+      setBusy(`rm:${scriptId}`);
+      setError(null);
+      try {
+        await call('workspace.scripts.remove', { workspace_id: workspace.workspace_id, script_id: scriptId });
+        if (aliveRef.current) await loadAll(false);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const activeRun = runs.find(r => r.run_id === activeRunId) ?? runs[0] ?? null;
+
+    return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-scripts-drawer' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-grow' }, t.scriptsTitle ?? 'Workspace Scripts'),
+        h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }),
+        h(Button, { label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadAll(false), testId: 'scripts-refresh' }),
+        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'scripts-close' })),
+
+      error ? h(Problem, { t, error, testId: 'scripts-error' }) : null,
+
+      adding ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitAdd, 'data-testid': 'scripts-add-form' },
+        h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' } },
+          h('input', {
+            className: 'as-input as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
+            value: newName, placeholder: t.scriptsNamePlaceholder ?? 'Script name (e.g. dev, test)…',
+            onChange: e => setNewName(e.target.value), 'data-testid': 'scripts-name-input',
+          }),
+          h('input', {
+            className: 'as-input as-mono', style: { width: '110px', flex: 'none', padding: '4px 8px', fontSize: '12px' },
+            type: 'number', min: 1024, max: 65535, value: newPort,
+            placeholder: t.scriptsPortPlaceholder ?? 'Port (opt)',
+            onChange: e => setNewPort(e.target.value), 'data-testid': 'scripts-port-input',
+          })),
+        h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' } },
+          h('input', {
+            className: 'as-input as-mono as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
+            value: newCmd, placeholder: t.scriptsCmdPlaceholder ?? 'Shell command (e.g. npm run dev)…',
+            onChange: e => setNewCmd(e.target.value), 'data-testid': 'scripts-cmd-input',
+          }),
+          h(Button, { label: t.save ?? 'Save', small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !newName.trim() || !newCmd.trim(), testId: 'scripts-save-submit' }))) : null,
+
+      scripts.length === 0 && !loading
+        ? h('div', { className: 'as-muted', 'data-testid': 'scripts-empty' }, t.scriptsEmpty ?? 'No package.json / Makefile scripts detected. Save a custom script above to run dev servers or tests in 1 click.')
+        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            ...scripts.map(sc => {
+              const running = runs.find(r => r.script_id === sc.id && r.state === 'running');
+              return h('div', { key: sc.id, className: 'as-list-row', 'data-testid': `script-row-${sc.id}` },
+                h('strong', { style: { fontSize: '12.5px', flex: 'none' } }, sc.name),
+                h('span', { className: 'as-chip', style: { fontSize: '10.5px', padding: '0 6px' } }, sc.source),
+                sc.preview_port ? h('span', { className: 'as-chip as-mono', style: { fontSize: '10.5px', padding: '0 6px' } }, `:${sc.preview_port}`) : null,
+                h('span', { className: 'as-name as-mono as-muted', style: { fontSize: '11.5px' }, title: sc.raw_command || sc.command }, sc.raw_command || sc.command),
+                running
+                  ? h(Button, { label: `■ ${t.cockpitStopRun ?? 'Stop'}`, small: true, danger: true, disabled: Boolean(busy), onClick: () => void stopRun(running.run_id), testId: `script-stop-${sc.id}` })
+                  : h(Button, { label: `▶ ${t.scriptsRunBtn ?? 'Run'}`, small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => void runScript(sc), testId: `script-run-${sc.id}` }),
+                sc.source === 'saved'
+                  ? h(Button, { label: '×', small: true, variant: 'ghost', danger: true, disabled: Boolean(busy), onClick: () => void removeScript(sc.id), testId: `script-rm-${sc.id}` })
+                  : null);
+            })),
+
+      runs.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+        h('div', { className: 'as-row', style: { gap: '4px', flexWrap: 'wrap' } },
+          ...runs.slice(0, 6).map(r => h(Button, {
+            key: r.run_id, small: true, pressed: activeRun?.run_id === r.run_id,
+            label: `${r.state === 'running' ? '● ' : (r.exit_code === 0 ? '✓ ' : '✕ ')}${r.name}`,
+            onClick: () => setActiveRunId(r.run_id), testId: `script-run-tab-${r.run_id}`,
+          }))),
+        activeRun ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },
+            h('span', { className: 'as-mono', style: { fontSize: '11.5px' } }, `${activeRun.name} · ${activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? ` (exit ${activeRun.exit_code})` : ''}`),
+            h('div', { className: 'as-actions' },
+              activeRun.preview_port && onOpenPreviewPort ? h(Button, {
+                label: `🌐 ${t.wbTabPreview ?? 'Preview'} :${activeRun.preview_port}`, small: true, variant: 'primary',
+                onClick: () => onOpenPreviewPort(activeRun.preview_port), testId: 'script-open-preview',
+              }) : null,
+              activeRun.state === 'running' ? h(Button, {
+                label: `■ ${t.cockpitStopRun ?? 'Stop'}`, small: true, danger: true,
+                onClick: () => void stopRun(activeRun.run_id), testId: 'script-active-stop',
+              }) : null)),
+          h('pre', { className: 'as-ri-tool-out as-mono', style: { maxHeight: '220px', borderTop: '1px solid var(--as-soft)', paddingTop: '6px' }, 'data-testid': 'script-log-output' },
+            activeRun.output || (activeRun.state === 'running' ? (t.loading ?? 'Running…') : '(no output)'))) : null) : null);
+  };
+}
