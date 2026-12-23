@@ -13,7 +13,7 @@ import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
 import { createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import {
-  discoverProjectScripts, discoverWorkspacePorts, loadSavedScripts, removeWorkspaceScript,
+  discoverProjectScripts, discoverWorkspacePorts, loadEffectiveSavedScripts, loadSavedScripts, removeWorkspaceScript,
   resolveServingWorkspace, saveWorkspaceScript, sharedScriptRunner,
 } from './workspace-scripts.mjs';
 import { createPullRequest, draftPullRequest, fetchPrCiLogs, mergePullRequest } from './pr-delivery.mjs';
@@ -357,7 +357,7 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, ['workspace_id'], ['workspace_id']);
       const { ws, entry } = resolveServingWorkspace(principal, text(input.workspace_id, 'workspace_id'), { workspaces, router: deps.router });
       const detected = await discoverProjectScripts(entry, { signal });
-      const saved = loadSavedScripts(store, ws.workspace_id);
+      const saved = loadEffectiveSavedScripts(store, ws, { workspaces, principal });
       const runner = deps.scriptRunner ?? sharedScriptRunner;
       return { workspace_id: ws.workspace_id, scripts: [...saved, ...detected], runs: runner.list(ws.workspace_id) };
     }

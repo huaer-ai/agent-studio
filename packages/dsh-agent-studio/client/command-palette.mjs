@@ -28,6 +28,17 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
       run: () => handlers.startSuperAgent(),
     });
   }
+  if (handlers.openInbox) {
+    items.push({
+      id: 'act-fleet-inbox',
+      group: tr('快捷操作', 'Quick Actions'),
+      title: tr('📥 多机注意力收件箱（待审批 / 失败 PR / 未阅收尾）', '📥 Fleet Attention Inbox (Approvals / PRs / Unread)'),
+      subtitle: tr('在右侧工作台集中分诊并一键跳转会话或收尾已阅任务', 'Triage approvals, failing PRs & unread runs in right sidebar'),
+      keywords: 'inbox triage attention unread approvals pr settle 收件箱 待审批 待阅 收尾 通知',
+      tone: 'ok',
+      run: () => handlers.openInbox(),
+    });
+  }
   nav('nav-runs-board', tr('任务看板（多主机 Kanban）', 'Runs · Multi-Host Kanban Board'),
     tr('按待审批 / 运行中 / 待审阅 / 已完成分列浏览', '4-column board across all hosts'),
     'kanban board runs tasks 看板 任务', () => handlers.openRunsBoard?.());
@@ -87,13 +98,14 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   const runs = [...runMap.values()];
 
   const sortedRuns = [...runs].sort((a, b) => {
-    const score = r => (r.pending_approval_id ? 3 : r.state === 'running' ? 2 : r.state === 'failed' ? 1 : 0);
+    const score = r => (r.pending_approval_id ? 4 : r.state === 'running' ? 3 : r.state === 'failed' ? 2 : (!r.read_at && r.state === 'completed' ? 1 : 0));
     return score(b) - score(a);
   });
   for (const r of sortedRuns.slice(0, 15)) {
     const ws = wsById.get(r.environment_id);
     const host = ws ? hostById.get(ws.host_id) : null;
-    const tag = r.pending_approval_id ? tr('待审批', 'APPROVAL') : (r.state ?? 'run');
+    const isUnreadDone = !r.read_at && r.state === 'completed';
+    const tag = r.pending_approval_id ? tr('待审批', 'APPROVAL') : (isUnreadDone ? tr('未阅完成', 'UNREAD') : (r.state ?? 'run'));
     items.push({
       id: `run:${r.run_id}`,
       group: tr('代理运行', 'Runs'),

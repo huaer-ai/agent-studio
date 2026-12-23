@@ -7,13 +7,14 @@ import { createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
 import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
 import { createCockpitScriptsDrawer } from './cockpit-scripts-drawer.mjs';
 import { createCockpitRaceDrawer } from './cockpit-race-drawer.mjs';
+import { createCockpitInboxDrawer } from './cockpit-inbox-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 
 export const WB_TAB_ID = 'agent-studio:workbench';
 export const WB_TAB_KIND = 'agent-studio-workbench';
-export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
+export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
 const wbSectionBySession = new Map();
@@ -94,6 +95,7 @@ function wbCreateMiniPrimitives(React) {
 
 function wbSectionTitle(t, section) {
   switch (section) {
+    case 'inbox': return t.wbTabInbox ?? 'Inbox';
     case 'diff': return t.wbTabGit ?? 'Git';
     case 'pr': return t.wbTabPr ?? 'PR';
     case 'scripts': return t.wbTabScripts ?? 'Scripts';
@@ -113,13 +115,17 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const CockpitScriptsDrawer = createCockpitScriptsDrawer({ React, call, Button, Problem });
   const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button, Problem });
   const CockpitRaceDrawer = createCockpitRaceDrawer({ React, call, Button, Problem });
+  const CockpitInboxDrawer = createCockpitInboxDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, initialPreviewPort = null, onOpenPreviewPort, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, onOpenPreviewPort, onOpenPrTab, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
+    if (section === 'inbox') {
+      return h(CockpitInboxDrawer, { t, eventTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onOpenPrTab, onCounts: onInboxCounts, onClose });
+    }
     if (section === 'runs') {
       return h(CockpitRunsDrawer, { t, sessionRuns, currentSessionId: sessionId, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
     }
@@ -175,6 +181,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const navRev = tabInfo?.tab?.navigation?.revision ?? 0;
     const [section, setSection] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
     const [pendingPort, setPendingPort] = useState(null);
+    const [inboxCounts, setInboxCounts] = useState(null);
     const [rich, setRich] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -247,19 +254,29 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       if (createdWs?.dsh_workspace_id && uiWs?.openWorkspace) void uiWs.openWorkspace(createdWs.dsh_workspace_id);
     };
 
+    const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
+    const inboxBadge = inboxCounts ? inboxCounts.total_attention : globalApprovals;
+    const inboxTab = {
+      id: 'inbox',
+      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxBadge > 0 ? ` (${inboxBadge})` : ''}`,
+      warn: globalApprovals > 0 || (inboxCounts?.approvals ?? 0) > 0,
+    };
     const tabs = isOrchOnly
-      ? [{ id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
-      : [
-          { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
-          { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
-          { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
-          { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
-          { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
-          { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
-          { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
-          ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: `🛡️ ${t.wbTabVerify ?? 'Verify :ro'}` }] : []),
-        ];
-    const effectiveSection = tabs.some(it => it.id === section) ? section : tabs[0].id;
+      ? [inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
+      : !ws
+        ? [inboxTab]
+        : [
+            inboxTab,
+            { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
+            { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
+            { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
+            { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
+            { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
+            { id: 'race', label: `🏁 ${t.wbTabRace ?? 'Race'}` },
+            { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
+            ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: `🛡️ ${t.wbTabVerify ?? 'Verify :ro'}` }] : []),
+          ];
+    const effectiveSection = tabs.some(it => it.id === section) ? section : (ws ? 'diff' : tabs[0].id);
 
     return h('div', { className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
       h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
@@ -274,13 +291,16 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         h(WbButton, { label: '↻', small: true, variant: 'ghost', title: t.refresh ?? 'Refresh', onClick: () => void loadStatus(effectiveSection === 'diff'), testId: 'wb-refresh' })),
       h('div', { className: 'as-wb-body' },
         error ? h(WbProblem, { error, testId: 'wb-error' }) : null,
-        loading && !rich ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
-          : !ws && !isOrchOnly ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
+        loading && !rich && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
+          : !ws && !isOrchOnly && effectiveSection !== 'inbox' ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
+              eventTick: events.lastEventAt ?? 0,
               initialPreviewPort: pendingPort,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
+              onOpenPrTab: () => pickSection('pr'),
+              onInboxCounts: setInboxCounts,
               onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
               onSpawnedSession: openSpawnedSession, onClose: closeTab,
             })));

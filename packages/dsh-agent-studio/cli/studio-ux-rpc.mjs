@@ -19,6 +19,7 @@ import { handoffToWorktree } from './worktree-handoff.mjs';
 import {
   adoptRaceCandidate, cleanupParallelRace, getRaceCandidateDiff, listParallelRaces, startParallelRace,
 } from './parallel-race.mjs';
+import { buildAttentionInbox, settleInboxItems } from './attention-inbox.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -34,6 +35,8 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'race.diff',
   'race.adopt',
   'race.cleanup',
+  'inbox.summary',
+  'inbox.settle',
   ...CODE_AGENT_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
@@ -359,6 +362,12 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
     case 'race.cleanup':
       fields(input, ['workspace_id', 'race_id'], ['workspace_id', 'race_id']);
       return cleanupParallelRace(principal, input, deps);
+    case 'inbox.summary':
+      fields(input, ['host_id', 'workspace_id'], []);
+      return buildAttentionInbox(principal, input, deps);
+    case 'inbox.settle':
+      fields(input, ['run_ids', 'all_unread'], []);
+      return settleInboxItems(principal, input, deps);
     default:
       throw new StudioError('unknown-method');
   }

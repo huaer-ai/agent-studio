@@ -7,6 +7,7 @@ const MIN_PORT = 1024;
 const MAX_PORT = 65535;
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const MAX_CONCURRENT_PER_WS = 4;
+const MAX_WORKTREE_SETUP_HOOKS = 2;
 const MAX_SAVED_SCRIPTS = 24;
 const PORT_URL_RE = /(?:https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])|listening(?:\s+on)?(?:\s+port)?(?:\s+[\w.:-]+)?):(\d{4,5})\b/i;
 
@@ -203,7 +204,68 @@ export function loadSavedScripts(store, workspaceId) {
     const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(kvKey(workspaceId));
     const parsed = row?.value ? JSON.parse(row.value) : [];
     return Array.isArray(parsed) ? parsed : [];
-  } catch { return []; }
+  } catch (err) {
+    console.warn('agent-studio: loadSavedScripts skipped:', err?.message ?? err);
+    return [];
+  }
+}
+
+const stripTrailingSlash = p => String(p ?? '').replace(/\/+$/, '');
+
+/** Locate the parent repo workspace for a managed Git worktree / sandbox clone on the same host. */
+export function findParentWorkspace(principal, ws, workspaces) {
+  const parentRoot = stripTrailingSlash(ws?.worktree?.parent_repo_root);
+  if (!parentRoot || !workspaces?.list) return null;
+  const list = workspaces.list(principal, { host_id: ws.host_id, include_failed: true }) ?? [];
+  return list.find(cand => cand.workspace_id !== ws.workspace_id && !cand.worktree && stripTrailingSlash(cand.remote_root) === parentRoot)
+    ?? list.find(cand => cand.workspace_id !== ws.workspace_id && stripTrailingSlash(cand.remote_root) === parentRoot)
+    ?? null;
+}
+
+/** Merge workspace's own saved scripts with parent repo saved scripts inherited by managed worktrees. */
+export function loadEffectiveSavedScripts(store, ws, { workspaces, principal } = {}) {
+  const own = loadSavedScripts(store, ws?.workspace_id);
+  if (!ws?.worktree || !workspaces) return own;
+  const parent = findParentWorkspace(principal, ws, workspaces);
+  if (!parent) return own;
+  const ownIds = new Set(own.map(s => s.id));
+  const ownNames = new Set(own.map(s => String(s.name ?? '').toLowerCase()));
+  const inherited = loadSavedScripts(store, parent.workspace_id)
+    .filter(s => !ownIds.has(s.id) && !ownNames.has(String(s.name ?? '').toLowerCase()))
+    .map(s => ({ ...s, inherited: true, inherited_from: parent.workspace_id }));
+  return [...own, ...inherited];
+}
+
+/** Automatically execute up to 2 saved `run_on_worktree` setup scripts inside a newly created worktree. */
+export function triggerWorktreeSetupHooks(principal, createdWs, { store, workspaces, router, runner = sharedScriptRunner } = {}) {
+  if (!createdWs?.worktree || !store?.db || !router?.serving) return [];
+  if (createdWs.state !== EnvironmentState.ready || createdWs.connection?.state !== ChannelState.connected) return [];
+  const hooks = loadEffectiveSavedScripts(store, createdWs, { workspaces, principal })
+    .filter(s => s?.run_on_worktree === true && typeof s.command === 'string' && s.command.trim().length > 0)
+    .slice(0, MAX_WORKTREE_SETUP_HOOKS);
+  if (hooks.length === 0) return [];
+  let entry;
+  try { entry = router.serving(createdWs.anchor_path); }
+  catch (err) { console.warn('agent-studio: worktree setup hook serving lookup skipped:', err?.message ?? err); return []; }
+  if (!entry?.subprocess) return [];
+  const started = [];
+  for (const sc of hooks) {
+    try {
+      const run = runner.start(entry, {
+        workspace_id: createdWs.workspace_id,
+        script_id: sc.id,
+        name: sc.name,
+        command: sc.command,
+        preview_port: sc.preview_port ?? null,
+        trigger: 'worktree_setup',
+      });
+      started.push(run);
+      store.audit?.(principal, 'worktree.setup_hook', createdWs.workspace_id, 'started', { script_id: sc.id, name: sc.name, run_id: run.run_id });
+    } catch (err) {
+      console.warn('agent-studio: worktree setup hook start skipped (%s): %s', sc.name, err?.message ?? err);
+    }
+  }
+  return started;
 }
 
 export function saveWorkspaceScript(store, workspaceId, input) {
@@ -262,6 +324,7 @@ export class WorkspaceScriptRunner {
       script_id: rec.script_id,
       name: rec.name,
       command: rec.command,
+      trigger: rec.trigger ?? 'manual',
       state: rec.state,
       exit_code: rec.exit_code,
       preview_port: rec.detected_port ?? rec.preview_port ?? null,
@@ -285,7 +348,7 @@ export class WorkspaceScriptRunner {
     return this.#view(rec);
   }
 
-  start(entry, { workspace_id, script_id = '', name, command, preview_port = null }) {
+  start(entry, { workspace_id, script_id = '', name, command, preview_port = null, trigger = 'manual' }) {
     const activeCount = [...this.runs.values()].filter(r => r.workspace_id === workspace_id && r.state === 'running').length;
     requireThat(activeCount < MAX_CONCURRENT_PER_WS, 'script-quota-exceeded', `at most ${MAX_CONCURRENT_PER_WS} running scripts per workspace`);
     const runId = id('srun');
@@ -296,6 +359,7 @@ export class WorkspaceScriptRunner {
       script_id,
       name,
       command,
+      trigger,
       state: 'running',
       exit_code: null,
       preview_port: preview_port ?? inferPreviewPort(name, command),

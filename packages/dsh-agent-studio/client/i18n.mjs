@@ -7,6 +7,8 @@ import { EXTRA_ERRORS } from './error-text.mjs';
 export { EXTRA_ERRORS };
 import { AUTOMATION_TEXT } from './automation-text.mjs';
 export { AUTOMATION_TEXT };
+import { INBOX_TEXT } from './inbox-text.mjs';
+export { INBOX_TEXT };
 
 const refreshStatus = { en: 'Refresh status', zh: '刷新并恢复' };
 
@@ -45,6 +47,7 @@ export const TEXT = {
     sandboxImageDefault: image => `Leave blank to use the profile image: ${image}`,
     ...RUN_TEXT.en,
     ...AUTOMATION_TEXT.en,
+    ...INBOX_TEXT.en,
     refresh: 'Refresh', remove: 'Remove', saveTags: 'Save tags', editTags: 'Edit tags', cancel: 'Cancel',
     addWorkspace: 'Open a directory as a workspace', host: 'Host', root: 'Directory on the host (absolute path)', workspaceName: 'Workspace name',
     open: 'Open', opening: 'Opening…', reconnect: 'Reconnect', confirmRemoveHost: name => `Remove host “${name}”?`,
@@ -257,6 +260,7 @@ export const TEXT = {
     sandboxImageDefault: image => `留空将使用档案中的镜像：${image}`,
     ...RUN_TEXT.zh,
     ...AUTOMATION_TEXT.zh,
+    ...INBOX_TEXT.zh,
     refresh: '刷新', remove: '移除', saveTags: '保存标签', editTags: '编辑标签', cancel: '取消',
     addWorkspace: '把目录打开为工作区', host: '主机', root: '主机上的目录（绝对路径）', workspaceName: '工作区名称',
     open: '打开', opening: '正在打开…', reconnect: '重新连接', confirmRemoveHost: name => `移除主机「${name}」？`,

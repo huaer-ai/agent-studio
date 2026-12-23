@@ -259,7 +259,11 @@ textarea.as-input{resize:vertical}
 .as-wb-body>.as-note{margin-top:0!important;border:0;padding:0;background:transparent}
 .as-wb-body .as-scroll{max-height:none!important}
 .as-wb-body .as-preview-iframe{height:520px}
-.as-wb-body [data-testid=cockpit-diff-close],.as-wb-body [data-testid=cockpit-pr-close],.as-wb-body [data-testid=preview-close-drawer],.as-wb-body [data-testid=cockpit-runs-close],.as-wb-body [data-testid=scripts-close],.as-wb-body [data-testid=race-close],.as-wb-body [data-testid=worktree-spawn-close],.as-wb-body [data-testid=worktree-close]{display:none}
+.as-wb-body [data-testid=cockpit-diff-close],.as-wb-body [data-testid=cockpit-pr-close],.as-wb-body [data-testid=preview-close-drawer],.as-wb-body [data-testid=cockpit-runs-close],.as-wb-body [data-testid=scripts-close],.as-wb-body [data-testid=race-close],.as-wb-body [data-testid=inbox-close],.as-wb-body [data-testid=worktree-spawn-close],.as-wb-body [data-testid=worktree-close]{display:none}
+.as-ibx-card{border:1px solid var(--as-border);border-left:3px solid var(--as-border);border-radius:8px;padding:8px 10px;background:var(--as-layer);display:flex;flex-direction:column;gap:5px;min-width:0}
+.as-ibx-card[data-tone=bad]{border-left-color:var(--as-danger)}
+.as-ibx-card[data-tone=warn]{border-left-color:var(--as-warn)}
+.as-ibx-card[data-tone=ok]{border-left-color:var(--as-ok)}
 .as-race-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:8px;min-width:0}
 .as-race-card{border:1px solid var(--as-border);border-radius:8px;padding:9px 10px;background:var(--as-layer);display:flex;flex-direction:column;gap:6px;min-width:0}
 .as-race-card[data-winner=true]{border-color:color-mix(in srgb,var(--as-ok) 55%,var(--as-border));background:color-mix(in srgb,var(--as-ok) 5%,var(--as-layer))}

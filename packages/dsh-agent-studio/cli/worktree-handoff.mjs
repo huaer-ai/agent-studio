@@ -3,6 +3,7 @@
 // isolated managed Worktree / Sandbox Clone, with automatic undoable Git Checkpoint on source reset.
 import { ChannelState, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
 import { createWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
+import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 
 const HANDOFF_KV_PREFIX = 'workspace_handoff:';
 const FORK_CARRY_KV_PREFIX = 'session_fork_carry:';
@@ -162,7 +163,7 @@ function buildHandoffDigest({ sourceWs, sourceBranch, targetBranch, transferredF
 }
 
 /** Create an isolated Worktree/Sandbox Clone and hand off uncommitted changes + session context cleanly. */
-export async function handoffToWorktree(principal, input, { workspaces, router, git, store, runLineage, signal }) {
+export async function handoffToWorktree(principal, input, { workspaces, router, git, store, runLineage, scriptRunner, signal }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const ws = workspaces.get(principal, wsId);
   requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'source workspace must be connected');
@@ -223,8 +224,12 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
     transferredFiles: appliedFiles, note: input.note ? text(input.note, 'note', 1000) : '', sessionRuns,
   });
   saveWorkspaceHandoff(store, created.workspace_id, digest);
+  const setupRuns = triggerWorktreeSetupHooks(principal, created, {
+    store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
+  });
   store?.audit?.(principal, 'worktree.handoff', created.workspace_id, 'done', {
-    source_workspace_id: ws.workspace_id, transferred_files: appliedFiles.length, clean_source: cleanSource, checkpoint_backup_id: checkpointBackupId,
+    source_workspace_id: ws.workspace_id, transferred_files: appliedFiles.length, clean_source: cleanSource,
+    checkpoint_backup_id: checkpointBackupId, setup_hooks_started: setupRuns.length,
   });
 
   return {
@@ -232,5 +237,6 @@ export async function handoffToWorktree(principal, input, { workspaces, router, 
     transferred_files: appliedFiles,
     checkpoint_backup_id: checkpointBackupId,
     handoff_saved: true,
+    setup_runs: setupRuns,
   };
 }

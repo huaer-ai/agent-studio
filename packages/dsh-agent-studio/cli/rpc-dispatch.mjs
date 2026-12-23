@@ -10,6 +10,7 @@ import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineag
 import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
 import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
+import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -270,14 +271,17 @@ export function createRpcDispatcher({
       case 'editor.status':
         fields(input, ['session_id'], ['session_id']);
         return editorStatus(principal, text(input.session_id, 'session_id'));
-      case 'workspace.create':
+      case 'workspace.create': {
         fields(input, ['host_id', 'root', 'name', 'kind', 'image', 'worktree'], ['host_id', 'root', 'name']);
-        return workspaces.create(principal, {
+        const created = await workspaces.create(principal, {
           host_id: text(input.host_id, 'host_id'), root: text(input.root, 'root', 4096), name: text(input.name, 'name', 100),
           ...(input.kind !== undefined ? { kind: input.kind } : {}),
           ...(input.image !== undefined ? { image: text(input.image, 'image', 500) } : {}),
           ...(input.worktree !== undefined ? { worktree: input.worktree } : {}),
         });
+        const setupRuns = created?.worktree ? triggerWorktreeSetupHooks(principal, created, { store, workspaces, router }) : [];
+        return setupRuns.length > 0 ? { ...created, setup_runs: setupRuns } : created;
+      }
       case 'workspace.worktree.status':
       case 'workspace.worktree.settle':
         return dispatchWorkspaceWorktreeRpc(method, input, signal, principal, { workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store });
