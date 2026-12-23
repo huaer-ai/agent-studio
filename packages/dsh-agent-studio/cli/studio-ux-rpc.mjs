@@ -23,6 +23,11 @@ import { buildAttentionInbox, settleInboxItems } from './attention-inbox.mjs';
 import {
   getWorkspaceIssue, handleLinkWorkspaceIssue, listWorkspaceIssues, startIssueWorktree,
 } from './issue-tracker.mjs';
+import {
+  listLibraryItems, removeLibraryItem, saveLibraryItem, syncLibraryToWorkspace,
+} from './skills-templates.mjs';
+import { listSessionPromptQueue, mutateSessionPromptQueue } from './prompt-queue.mjs';
+import { buildUsageAnalytics, saveUsageBudget } from './usage-analytics.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -44,6 +49,14 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'issues.get',
   'issues.link',
   'issues.start_worktree',
+  'skills.list',
+  'skills.save',
+  'skills.remove',
+  'skills.sync_workspace',
+  'queue.list',
+  'queue.mutate',
+  'usage.analytics',
+  'usage.budget.set',
   ...CODE_AGENT_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
@@ -387,6 +400,30 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
     case 'issues.start_worktree':
       fields(input, ['workspace_id', 'issue_number', 'issue', 'branch', 'base_ref'], ['workspace_id']);
       return startIssueWorktree(principal, input, { ...deps, signal });
+    case 'skills.list':
+      fields(input, ['kind', 'workspace_id'], []);
+      return listLibraryItems(principal, input, deps);
+    case 'skills.save':
+      fields(input, ['id', 'slug', 'name', 'kind', 'description', 'content', 'tags', 'auto_sync'], ['name', 'content']);
+      return saveLibraryItem(principal, input, deps);
+    case 'skills.remove':
+      fields(input, ['id'], ['id']);
+      return removeLibraryItem(principal, input, deps);
+    case 'skills.sync_workspace':
+      fields(input, ['workspace_id', 'ids', 'include_claude_commands'], ['workspace_id']);
+      return syncLibraryToWorkspace(principal, input, { ...deps, signal });
+    case 'queue.list':
+      fields(input, ['session_id'], ['session_id']);
+      return listSessionPromptQueue(principal, input, deps);
+    case 'queue.mutate':
+      fields(input, ['session_id', 'action', 'item_id', 'text', 'mode', 'direction'], ['session_id', 'action']);
+      return mutateSessionPromptQueue(principal, input, deps);
+    case 'usage.analytics':
+      fields(input, ['days', 'workspace_id', 'host_id'], []);
+      return buildUsageAnalytics(principal, input, deps);
+    case 'usage.budget.set':
+      fields(input, ['daily_usd', 'monthly_usd'], []);
+      return saveUsageBudget(principal, input, deps);
     default:
       throw new StudioError('unknown-method');
   }

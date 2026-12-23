@@ -7,6 +7,7 @@ export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByPare
 import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs';
 import { createFleetUsageBar, createRunsBoard, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
 import { createCockpitRunInspector, riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
+import { createRunsAnalyticsPanel } from './runs-analytics-ui.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -19,6 +20,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const RunHistoryPanel = createRunHistoryPanel({ React, call, Badge, Button, Problem });
   const FleetUsageBar = createFleetUsageBar({ React });
   const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspector });
+  const RunsAnalyticsPanel = createRunsAnalyticsPanel({ React, call, Button, Problem });
 
   function RunRow({
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
@@ -353,7 +355,8 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     }) : null;
     const viewToggle = h('div', { className: 'as-actions as-seg', role: 'group', 'aria-label': 'Runs view' },
       h(Button, { label: t.runsViewList ?? 'List', small: true, pressed: viewMode === 'list', onClick: () => switchView('list'), testId: 'runs-view-list' }),
-      h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }));
+      h(Button, { label: t.runsViewBoard ?? 'Kanban board', small: true, pressed: viewMode === 'board', onClick: () => switchView('board'), testId: 'runs-view-board' }),
+      h(Button, { label: `📊 ${t.runsViewAnalytics ?? 'Analytics'}`, small: true, pressed: viewMode === 'analytics', onClick: () => setViewMode('analytics'), testId: 'runs-view-analytics' }));
 
     const profileModels = [...new Set((data.profiles ?? []).flatMap(p =>
       Object.values(p?.content?.model_config?.providers ?? {}).flatMap(s =>
@@ -366,7 +369,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
       eventsMode === 'degraded' ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'events-degraded' }, t.eventsDegraded ?? 'Live stream disconnected; polling every 3s.') : null,
       eventsMode === 'unauthorized' ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'events-unauthorized' }, t.eventsUnauthorized ?? 'Session expired; live updates stopped.') : null,
       staleRuns ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'runs-stale' }, t.staleRuns) : null,
-      runs.length > 0 ? h('div', { className: 'as-runs-toolbar', 'data-testid': 'runs-toolbar' },
+      runs.length > 0 && viewMode !== 'analytics' ? h('div', { className: 'as-runs-toolbar', 'data-testid': 'runs-toolbar' },
         viewMode === 'list' ? h('div', { className: 'as-chips', role: 'group', 'aria-label': t.runs },
           h(Button, { label: `${t.runsFilterAll ?? 'All'} (${scopedRuns.length})`, small: true, pressed: bucketFilter === 'all', onClick: () => setBucketFilter('all'), testId: 'runs-bucket-all' }),
           ...RUN_BUCKETS.map(name => h(Button, { key: name, label: `${bucketTitles[name]} (${grouped[name].length})`, small: true, pressed: bucketFilter === name, onClick: () => setBucketFilter(name), testId: `runs-bucket-${name}` }))) : null,
@@ -386,7 +389,9 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
             ? (bucketFilter === 'needs_attention' ? grouped.needs_attention.length : 0)
             : grouped.needs_attention.length,
         })) : null,
-      runs.length === 0
+      viewMode === 'analytics'
+        ? h(RunsAnalyticsPanel, { t })
+        : runs.length === 0
         ? h(Empty, { text: t.noRuns })
         : viewMode === 'board'
           ? h(RunsBoard, {

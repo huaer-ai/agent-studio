@@ -453,7 +453,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
 
       drawer && ws ? h(WorkbenchSectionView, {
         section: drawer, t, sessionId, ws, rich, sessionRuns,
-        onSendPrompt: typeof sendDshPrompt === 'function' ? text => sendDshPrompt(sessionId, text) : undefined,
+        onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
         onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
         onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),
       }) : null);

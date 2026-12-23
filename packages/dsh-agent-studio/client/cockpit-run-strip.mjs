@@ -1,6 +1,7 @@
 // v1.5/v1.6 In-Session Live Turn Control Strip (Inline Approval, Steer/Input, Stop) & Structured Session/Subagent Run Tree Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
 import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
+import { createCockpitQueueDrawer } from './cockpit-queue-drawer.mjs';
 
 function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -165,11 +166,13 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
+  const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
 
-  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onOpenRuns, onOpenSession, currentSessionId, onClose }) {
+  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onOpenRuns, onOpenSession, onSendPrompt, currentSessionId, onClose }) {
     const [inspectedRunId, setInspectedRunId] = useState(null);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
+    const [subTab, setSubTab] = useState('runs');
 
     const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
     const tree = crBuildRunTree(runs);
@@ -244,14 +247,20 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
 
     return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'cockpit-runs-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, t.cockpitRunsTitle ?? 'Session & Subagent Runs'),
-        totalTokens > 0 || totalCost > 0
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, { label: `⚡ ${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
+          h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
+        h('span', { className: 'as-grow' }),
+        subTab === 'runs' && (totalTokens > 0 || totalCost > 0)
           ? h('span', { className: 'as-chip as-mono' }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost })) : null,
-        h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => onActionDone?.(), testId: 'cockpit-runs-refresh' }),
+        subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => onActionDone?.(), testId: 'cockpit-runs-refresh' }) : null,
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' })),
-      error ? h(Problem, { t, error }) : null,
-      tree.length === 0
-        ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs in this session yet.')
-        : h('div', { className: 'as-scroll', style: { maxHeight: '240px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0))));
+      subTab === 'queue'
+        ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, onSendPrompt })
+        : h(React.Fragment, null,
+            error ? h(Problem, { t, error }) : null,
+            tree.length === 0
+              ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs in this session yet.')
+              : h('div', { className: 'as-scroll', style: { maxHeight: '240px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0)))));
   };
 }
