@@ -21,6 +21,8 @@ import { createCockpitDiffDrawer } from '../client/cockpit-diff-drawer.mjs';
 import { createCockpitLiveRunStrip } from '../client/cockpit-run-strip.mjs';
 import { createPreviewDrawer } from '../client/preview-ui.mjs';
 import { buildPaletteCommands } from '../client/command-palette.mjs';
+import { installSidebarWorkbench, hasSidebarWorkbench, WB_TAB_ID, WB_TAB_KIND } from '../client/sidebar-workbench.mjs';
+import { createSessionCockpit } from '../client/session-cockpit.mjs';
 import { AUTOMATION_TEXT } from '../client/automation-text.mjs';
 import { installClientAssets } from '../client/assets.mjs';
 
@@ -256,5 +258,110 @@ test('v1.7 Live Step Pill, Embedded Preview Viewports, Cmd+K Upgrade, EN/ZH pari
     }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v1.7.1 Native Right Sidebar Workbench: chat dock links open sidebarRight with ZERO inline drawer bloat', async () => {
+  const registeredDefs = [];
+  const registeredSlots = new Map();
+  const openedTabs = [];
+  const fakeSidebarRight = {
+    mounted: { getSnapshot: () => 'sess-wb-1' },
+    openTab: (kind, opts) => { openedTabs.push({ kind, opts }); },
+  };
+  const fakeSidebarRightTabs = {
+    register: def => { registeredDefs.push(def); return () => {}; },
+  };
+  const fakeSlots = {
+    inject: (_name, fn) => fn(),
+    register: (meta, comp) => { registeredSlots.set(`${meta.name}:${meta.key}`, comp); return () => {}; },
+  };
+  const wbHost = makeMiniReact();
+  const richSnap = {
+    host_id: 'h1',
+    workspace: { workspace_id: 'ws-1', dsh_workspace_id: 'dsh-ws-1', host_id: 'h1', kind: 'host', name: 'demo' },
+    diff_summary: { additions: 5, deletions: 1, total_files: 1, files: [{ path: 'README.md', additions: 5, deletions: 1 }] },
+    pr_binding: { pr_number: 275, state: 'open', ci_state: 'passed', url: 'https://github.com/org/repo/pull/275' },
+    previews: [],
+    session_runs: [],
+    active_run: null,
+  };
+  const call = async m => {
+    if (m === 'session.environment.status') return { name: 'demo', host: 'rb-arm64', kind: 'host', connected: true };
+    if (m === 'session.cockpit.status') return richSnap;
+    if (m === 'git.status') return { repository: true, branch: { name: 'main', ahead: 0, behind: 0 }, entries: [{ path: 'README.md', kind: 'modified', staged: false, unstaged: true }] };
+    if (m === 'git.checkpoint.list') return { checkpoints: [] };
+    if (m === 'pr.list') return [richSnap.pr_binding];
+    if (m === 'pr.events') return { events: [] };
+    if (m === 'preview.list') return [];
+    return {};
+  };
+
+  const dispose = installSidebarWorkbench({
+    slots: fakeSlots, sidebarRight: fakeSidebarRight, sidebarRightTabs: fakeSidebarRightTabs,
+    React: wbHost.React, call, isZh: () => false, readTimeoutMs: 2000,
+    useGlobalEvents: () => ({ lastEventAt: 0, pendingApprovals: [] }),
+    openRunsPanel: () => {}, getUiWorkspace: () => null,
+  });
+
+  try {
+    assert.equal(hasSidebarWorkbench(), true);
+    assert.equal(registeredDefs.length, 1);
+    assert.equal(registeredDefs[0].id, WB_TAB_ID);
+    assert.equal(registeredDefs[0].kind, WB_TAB_KIND);
+    const BodyComp = registeredSlots.get(`sidebar.right.pane.tab:${WB_TAB_ID}`);
+    const TitleComp = registeredSlots.get(`sidebar.right.pane.tab.title:${WB_TAB_ID}`);
+    assert.ok(BodyComp && TitleComp, 'must register both sidebar body and live title slots');
+
+    // Mount slim chat dock and click Git / PR / Preview links -> must route to sidebarRight & render ZERO inline drawers!
+    const dockHost = makeMiniReact();
+    const Dock = createSessionCockpit({
+      React: dockHost.React, call, isZh: () => false, readTimeoutMs: 2000, pollMs: 60_000,
+      getUiWorkspace: () => null, selectDshModel: () => {}, openAgentsTab: () => {},
+      useGlobalEvents: () => ({ lastEventAt: 0, pendingApprovals: [] }), openRunsPanel: () => {},
+    });
+    const origDoc = globalThis.document;
+    globalThis.document = { hidden: false, addEventListener() {}, removeEventListener() {} };
+    try {
+      dockHost.render(Dock, { sessionId: 'sess-wb-1' });
+      await new Promise(r => setTimeout(r, 20));
+      let dockTree = dockHost.rerender();
+      byTestId(dockTree, 'cockpit-diff-toggle').props.onClick();
+      byTestId(dockTree, 'cockpit-pr-toggle').props.onClick();
+      byTestId(dockTree, 'cockpit-preview-toggle').props.onClick();
+      dockTree = dockHost.rerender();
+      assert.deepEqual(openedTabs.map(x => [x.kind, x.opts?.params?.section]), [
+        [WB_TAB_KIND, 'diff'], [WB_TAB_KIND, 'pr'], [WB_TAB_KIND, 'preview'],
+      ]);
+      assert.equal(byTestId(dockTree, 'cockpit-diff-drawer'), null, 'chat dock must NOT mount inline diff drawer when sidebarRight exists');
+      assert.equal(byTestId(dockTree, 'cockpit-pr-drawer'), null, 'chat dock must NOT mount inline PR drawer when sidebarRight exists');
+      assert.equal(byTestId(dockTree, 'preview-drawer'), null, 'chat dock must NOT mount inline preview drawer when sidebarRight exists');
+    } finally {
+      dockHost.cleanupAll();
+      globalThis.document = origDoc;
+    }
+
+    // Mount WorkbenchBody inside Right Sidebar -> switches cleanly between PR and Git!
+    wbHost.render(BodyComp, {
+      sessionId: 'sess-wb-1',
+      useTabInfo: () => ({ tab: { navigation: { params: { section: 'pr' }, revision: 1 }, actions: { close: () => {} } } }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    let wbTree = wbHost.rerender();
+    const wbRoot = byTestId(wbTree, 'studio-sidebar-workbench');
+    assert.equal(wbRoot?.props?.['data-section'], 'pr');
+    const secNode = findAll(wbTree, n => typeof n.type === 'function' && n.props?.section === 'pr')[0];
+    assert.ok(secNode, 'Right Sidebar Workbench must render WorkbenchSectionView for section=pr');
+    assert.equal(secNode.type(secNode.props)?.type?.name, 'CockpitPrDrawer');
+    byTestId(wbTree, 'wb-tab-diff').props.onClick();
+    await new Promise(r => setTimeout(r, 15));
+    wbTree = wbHost.rerender();
+    assert.equal(byTestId(wbTree, 'studio-sidebar-workbench')?.props?.['data-section'], 'diff');
+    const diffSec = findAll(wbTree, n => typeof n.type === 'function' && n.props?.section === 'diff')[0];
+    assert.equal(diffSec?.type(diffSec.props)?.type?.name, 'CockpitDiffDrawer');
+    wbHost.cleanupAll();
+  } finally {
+    dispose();
+    assert.equal(hasSidebarWorkbench(), false);
   }
 });

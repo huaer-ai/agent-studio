@@ -1,0 +1,305 @@
+// Native DSH Right Sidebar Workbench (v1.7.1): hosts Git/Diff, PR/CI, Embedded Preview, Subagent Runs,
+// Worktree & :ro Verifier inside DSH's resizable/split-pane Right Sidebar (`sidebarRight` + `sidebarRightTabs`),
+// keeping the center chat dock clean and link-driven. Inlined into workspaces-tab.mjs via assets.mjs (`wb` / `WB_` prefix).
+import { dictionary as wbDictionary } from './i18n.mjs';
+import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
+import { createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
+import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
+import { createPreviewDrawer } from './preview-ui.mjs';
+import { createVerifierDrawer } from './verifier-ui.mjs';
+import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
+
+export const WB_TAB_ID = 'agent-studio:workbench';
+export const WB_TAB_KIND = 'agent-studio-workbench';
+export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'preview', 'runs', 'worktree', 'verify']);
+
+let wbActiveSidebar = null;
+const wbSectionBySession = new Map();
+const wbSectionListeners = new Set();
+const wbCockpitListeners = new Set();
+
+function wbNormalizeSection(raw, fallback = 'diff') {
+  return WB_SECTIONS.includes(raw) ? raw : fallback;
+}
+
+export function hasSidebarWorkbench() {
+  return Boolean(wbActiveSidebar);
+}
+
+export function notifyCockpitChanged(sessionId, opts = {}) {
+  const payload = { sessionId: sessionId ?? null, refreshDiff: Boolean(opts.refreshDiff), source: opts.source ?? null, ts: Date.now() };
+  for (const fn of wbCockpitListeners) {
+    try { fn(payload); } catch (err) { console.warn(err); }
+  }
+}
+
+export function subscribeCockpitChanged(fn) {
+  if (typeof fn !== 'function') return () => {};
+  wbCockpitListeners.add(fn);
+  return () => { wbCockpitListeners.delete(fn); };
+}
+
+function wbSetSection(sessionId, section) {
+  const next = wbNormalizeSection(section, 'diff');
+  if (sessionId) wbSectionBySession.set(sessionId, next);
+  for (const fn of wbSectionListeners) {
+    try { fn({ sessionId, section: next }); } catch (err) { console.warn(err); }
+  }
+  return next;
+}
+
+/** Open or focus the Agent Studio Workbench in DSH's native Right Sidebar at the requested section. */
+export function openSidebarWorkbench(sessionId, section = 'diff') {
+  const sr = wbActiveSidebar;
+  if (!sr) return false;
+  const next = wbSetSection(sessionId, section);
+  try {
+    const mounted = typeof sr.mounted?.getSnapshot === 'function' ? sr.mounted.getSnapshot() : undefined;
+    if (sessionId && mounted !== undefined && mounted !== sessionId && typeof sr.openTabIn === 'function') {
+      sr.openTabIn(sessionId, WB_TAB_KIND, { params: { section: next } });
+      return true;
+    }
+    if (typeof sr.openTab === 'function') {
+      sr.openTab(WB_TAB_KIND, { params: { section: next } });
+      return true;
+    }
+    if (sessionId && typeof sr.openTabIn === 'function') {
+      sr.openTabIn(sessionId, WB_TAB_KIND, { params: { section: next } });
+      return true;
+    }
+  } catch (err) {
+    console.warn('agent-studio: failed to open right sidebar workbench', err);
+    return false;
+  }
+  return false;
+}
+
+function wbCreateMiniPrimitives(React) {
+  const h = React.createElement;
+  function WbButton({ label, onClick, disabled, testId, variant, small, pressed, title, submit, danger }) {
+    const cls = ['as-btn', variant && `as-btn-${variant}`, danger && 'as-btn-danger', small && 'as-btn-small'].filter(Boolean).join(' ');
+    return h('button', {
+      type: submit ? 'submit' : 'button', className: cls, disabled, onClick, title, 'data-testid': testId,
+      ...(pressed === undefined ? {} : { 'aria-pressed': String(pressed) }),
+    }, label);
+  }
+  function WbProblem({ error, testId }) {
+    const msg = error?.message || error?.code || String(error);
+    return h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': testId }, msg);
+  }
+  return { WbButton, WbProblem };
+}
+
+function wbSectionTitle(t, section) {
+  switch (section) {
+    case 'diff': return t.wbTabGit ?? 'Git';
+    case 'pr': return t.wbTabPr ?? 'PR';
+    case 'preview': return t.wbTabPreview ?? 'Preview';
+    case 'runs': return t.wbTabRuns ?? 'Runs';
+    case 'worktree': return t.wbTabWorktree ?? 'Worktree';
+    case 'verify': return t.wbTabVerify ?? 'Verify :ro';
+    default: return t.wbTitle ?? 'Studio';
+  }
+}
+
+export function createWorkbenchSectionView({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button, Problem });
+  const CockpitPrDrawer = createCockpitPrDrawer({ React, call, Button, Problem });
+  const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button, Problem });
+  const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
+  const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
+  const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
+  const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
+
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+    if (!section) return null;
+    if (section === 'runs') {
+      return h(CockpitRunsDrawer, { t, sessionRuns, currentSessionId: sessionId, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
+    }
+    if (!ws) return null;
+    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onChanged: () => onChanged?.(true), onClose });
+    if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onChanged: () => onChanged?.(false), onClose });
+    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, onClose });
+    if (section === 'worktree') {
+      return ws.worktree
+        ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
+        : h(WorktreeSpawnDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
+    }
+    if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, onClose });
+    return null;
+  };
+}
+
+export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs, React, call, isZh, readTimeoutMs, useGlobalEvents, openRunsPanel, getUiWorkspace }) {
+  if (!slots || !sidebarRight || !sidebarRightTabs) return () => {};
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+  const { WbButton, WbProblem } = wbCreateMiniPrimitives(React);
+  const WorkbenchSectionView = createWorkbenchSectionView({ React, call, Button: WbButton, Problem: WbProblem });
+
+  const GuideIcon = ({ size = 16 }) => h('svg', {
+    width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.35,
+    strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+  }, h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 1.8 }), h('path', { d: 'M6.2 2.5v11M9 6h2.8M9 9.5h2.2' }));
+
+  function WorkbenchTitle({ sessionId, useTabInfo }) {
+    const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null;
+    const navSec = tabInfo?.tab?.navigation?.params?.section;
+    const [sec, setSec] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
+    useEffect(() => {
+      if (navSec && WB_SECTIONS.includes(navSec)) setSec(navSec);
+    }, [navSec, tabInfo?.tab?.navigation?.revision]);
+    useEffect(() => {
+      const onSec = ev => { if (!sessionId || ev.sessionId === sessionId) setSec(ev.section); };
+      wbSectionListeners.add(onSec);
+      return () => { wbSectionListeners.delete(onSec); };
+    }, [sessionId]);
+    const t = wbDictionary();
+    return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' }, 'data-testid': 'studio-workbench-tab-title' },
+      h(GuideIcon, { size: 13 }),
+      h('span', null, `${t.wbShortTitle ?? 'Studio'} · ${wbSectionTitle(t, sec)}`));
+  }
+
+  function WorkbenchBody({ sessionId, useTabInfo }) {
+    const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null;
+    const navSec = tabInfo?.tab?.navigation?.params?.section;
+    const navRev = tabInfo?.tab?.navigation?.revision ?? 0;
+    const [section, setSection] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
+    const [rich, setRich] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
+    const aliveRef = useRef(true);
+    const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
+
+    useEffect(() => {
+      if (navSec && WB_SECTIONS.includes(navSec)) {
+        setSection(navSec);
+        if (sessionId) wbSectionBySession.set(sessionId, navSec);
+      }
+    }, [navSec, navRev, sessionId]);
+
+    useEffect(() => {
+      const onSec = ev => { if (!sessionId || ev.sessionId === sessionId) setSection(ev.section); };
+      wbSectionListeners.add(onSec);
+      return () => { wbSectionListeners.delete(onSec); };
+    }, [sessionId]);
+
+    const loadStatus = async (refreshDiff = false) => {
+      if (!sessionId) { setRich(null); setLoading(false); return; }
+      try {
+        const res = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
+        if (!aliveRef.current) return;
+        setRich(res ?? null);
+        setError(null);
+        if (res?.central_orchestrator && !res?.workspace) setSection('runs');
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      aliveRef.current = true;
+      setLoading(true);
+      void loadStatus(false);
+      const offChanged = subscribeCockpitChanged(ev => {
+        if (ev.source === 'workbench') return;
+        if (!ev.sessionId || ev.sessionId === sessionId) void loadStatus(ev.refreshDiff);
+      });
+      return () => { aliveRef.current = false; offChanged(); };
+    }, [sessionId]);
+
+    useEffect(() => {
+      if (!sessionId || !events.lastEventAt) return;
+      void loadStatus(false);
+    }, [sessionId, events.lastEventAt, events.pendingApprovals?.length]);
+
+    const t = wbDictionary();
+    const ws = rich?.workspace ?? null;
+    const isOrchOnly = Boolean(rich?.central_orchestrator && !ws);
+    const diff = rich?.diff_summary ?? null;
+    const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
+    const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
+    const pendingRuns = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
+    const prBinding = rich?.pr_binding ?? null;
+    const previewsCount = Array.isArray(rich?.previews) ? rich.previews.length : 0;
+
+    const pickSection = next => { setSection(next); wbSetSection(sessionId, next); };
+    const closeTab = () => { tabInfo?.tab?.actions?.close?.(); };
+    const handleChanged = async (refreshDiff = false) => {
+      await loadStatus(refreshDiff);
+      notifyCockpitChanged(sessionId, { refreshDiff, source: 'workbench' });
+    };
+    const openRunSessionById = sid => { const uiWs = getUiWorkspace?.(); if (sid && uiWs?.openSession) void uiWs.openSession(sid); };
+    const openSpawnedSession = createdWs => {
+      const uiWs = getUiWorkspace?.();
+      if (createdWs?.dsh_workspace_id && uiWs?.openWorkspace) void uiWs.openWorkspace(createdWs.dsh_workspace_id);
+    };
+
+    const tabs = isOrchOnly
+      ? [{ id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
+      : [
+          { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
+          { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
+          { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
+          { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
+          { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
+          ...(ws?.kind === 'sandbox' ? [{ id: 'verify', label: `🛡️ ${t.wbTabVerify ?? 'Verify :ro'}` }] : []),
+        ];
+    const effectiveSection = tabs.some(it => it.id === section) ? section : tabs[0].id;
+
+    return h('div', { className: 'as-wb-root', 'data-testid': 'studio-sidebar-workbench', 'data-section': effectiveSection },
+      h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
+      h('div', { className: 'as-wb-head' },
+        h('div', { className: 'as-wb-tabs', role: 'tablist', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench' },
+          ...tabs.map(item => h('button', {
+            key: item.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveSection === item.id),
+            className: 'as-wb-tab', 'data-active': String(effectiveSection === item.id),
+            'data-warn': item.warn ? 'true' : undefined, 'data-testid': `wb-tab-${item.id}`,
+            onClick: () => pickSection(item.id),
+          }, item.label))),
+        h(WbButton, { label: '↻', small: true, variant: 'ghost', title: t.refresh ?? 'Refresh', onClick: () => void loadStatus(effectiveSection === 'diff'), testId: 'wb-refresh' })),
+      h('div', { className: 'as-wb-body' },
+        error ? h(WbProblem, { error, testId: 'wb-error' }) : null,
+        loading && !rich ? h('div', { className: 'as-muted', style: { padding: '12px' } }, t.loading ?? 'Loading…')
+          : !ws && !isOrchOnly ? h('div', { className: 'as-muted', style: { padding: '12px' }, 'data-testid': 'wb-empty' },
+              t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
+          : h(WorkbenchSectionView, {
+              section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
+              onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
+              onSpawnedSession: openSpawnedSession, onClose: closeTab,
+            })));
+  }
+
+  wbActiveSidebar = sidebarRight;
+  const disposers = [];
+  if (typeof sidebarRightTabs.register === 'function') {
+    disposers.push(sidebarRightTabs.register({
+      id: WB_TAB_ID,
+      kind: WB_TAB_KIND,
+      multiple: false,
+      priority: 'extension',
+      title: () => (isZh() ? 'Agent Studio 工作台' : 'Agent Studio'),
+      guide: [{
+        id: 'workbench',
+        order: 45,
+        title: () => (isZh() ? 'Agent Studio 工作台' : 'Agent Studio'),
+        description: () => (isZh() ? 'Git 差异与分支、PR/CI、内嵌端口预览、子任务与工作树' : 'Git diff & branches, PR/CI, embedded preview, runs & worktrees'),
+        icon: GuideIcon,
+      }],
+    }));
+  }
+  if (typeof slots.inject === 'function') {
+    disposers.push(slots.inject('sidebar.right.pane.tab', () =>
+      slots.register({ name: 'sidebar.right.pane.tab', key: WB_TAB_ID }, WorkbenchBody)));
+    disposers.push(slots.inject('sidebar.right.pane.tab.title', () =>
+      slots.register({ name: 'sidebar.right.pane.tab.title', key: WB_TAB_ID }, WorkbenchTitle)));
+  }
+
+  return () => {
+    if (wbActiveSidebar === sidebarRight) wbActiveSidebar = null;
+    for (const d of disposers) { try { d?.(); } catch (err) { void err; } }
+  };
+}
