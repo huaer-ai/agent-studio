@@ -3,11 +3,8 @@
 import { dictionary as scDictionary } from './i18n.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
-import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
-import { createCockpitLiveRunStrip, createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
-import { createPreviewDrawer } from './preview-ui.mjs';
-import { createVerifierDrawer } from './verifier-ui.mjs';
-import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
+import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
+import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
 
 const scModalListeners = new Set();
 let scModalState = null;
@@ -187,13 +184,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
   const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton, selectDshModel, openAgentsTab });
-  const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
-  const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button: ScButton, Problem: ScProblem });
-  const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
-  const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
-  const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
-  const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const WorkbenchSectionView = createWorkbenchSectionView({ React, call, Button: ScButton, Problem: ScProblem });
 
   return function SessionEnvironment({ sessionId, useProjection }) {
     const [snapshot, setSnapshot] = useState(null);
@@ -241,11 +233,15 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         }
       }
       const onQuickSaved = () => { void refresh(); };
+      const offWb = subscribeCockpitChanged(ev => {
+        if (ev.source === 'cockpit') return;
+        if (!ev.sessionId || ev.sessionId === sessionId) void refreshCockpitStatus(ev.refreshDiff);
+      });
       document.addEventListener('visibilitychange', refresh);
       globalThis.addEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
       void refresh();
       return () => {
-        ctrl.abort(); clearTimeout(timer);
+        ctrl.abort(); clearTimeout(timer); offWb();
         document.removeEventListener('visibilitychange', refresh);
         globalThis.removeEventListener?.('agent-studio:profile-quick-saved', onQuickSaved);
       };
@@ -273,6 +269,11 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       }
     };
 
+    const openSection = name => {
+      if (openSidebarWorkbench(sessionId, name)) { setDrawer(null); return; }
+      setDrawer(cur => (cur === name ? null : name));
+    };
+
     if (!target) {
       if (!rich?.central_orchestrator) return null;
       const cRuns = Array.isArray(rich.session_runs) ? rich.session_runs : [];
@@ -281,16 +282,20 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit', style: {
           position: 'relative', boxSizing: 'border-box', margin: '0 auto',
           width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)',
-          fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))', lineHeight: 1.5, padding: '5px 14px',
+          fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))', lineHeight: 1.5, padding: '4px 12px',
         },
       },
         h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
-          h('strong', null, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 子任务编排', 'Super Agent Child Runs')}`),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('strong', { style: { fontWeight: 550 } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 子任务编排', 'Super Agent Child Runs')}`),
           h('span', { style: { flex: '1 1 auto' } }),
-          h(ScButton, { label: `⚡ ${t.cockpitRunsBtn ?? tr('运行', 'Runs')} (${cRuns.length})`, small: true, pressed: drawer === 'runs', onClick: () => setDrawer(d => (d === 'runs' ? null : 'runs')), testId: 'cockpit-runs-toggle' })),
+          h('button', {
+            type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'),
+            title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'),
+            onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle',
+          }, `${t.cockpitRunsBtn ?? tr('任务', 'Runs')} (${cRuns.length}) ↗`)),
         h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel }),
-        drawer === 'runs' ? h(CockpitRunsDrawer, { t, sessionRuns: cRuns, currentSessionId: sessionId, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onClose: () => setDrawer(null) }) : null);
+        drawer === 'runs' ? h(WorkbenchSectionView, { section: 'runs', t, sessionId, ws: null, rich, sessionRuns: cRuns, onChanged: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onClose: () => setDrawer(null) }) : null);
     }
     const ws = rich?.workspace ?? null;
     const kind = target.kind === 'sandbox' ? tr('沙箱', 'Sandbox') : tr('远程目录', 'Remote folder');
@@ -316,13 +321,13 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       sessTokens >= 1000 ? `${(sessTokens / 1000).toFixed(1)}k` : (sessTokens > 0 ? `${sessTokens}` : ''),
       sessCost > 0 ? `$${sessCost.toFixed(sessCost < 0.01 ? 4 : 3)}` : '',
     ].filter(Boolean).join(' · ');
-    const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
-    const pillBtnStyle = active => ({
-      font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer',
-      border: `1px solid ${active ? 'var(--dsw-alias-state-business-primary,#3b82c4)' : 'var(--dsw-alias-border-l2,rgba(128,128,128,.3))'}`,
-      background: active ? 'color-mix(in srgb, var(--dsw-alias-state-business-primary,#3b82c4) 14%, transparent)' : 'transparent',
+    const sbTip = label => `${label} · ${t.wbOpenSidebarHint ?? tr('点击在右侧边栏打开', 'Open in right sidebar')}`;
+    const setupPillStyle = {
+      font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer', fontWeight: 600,
+      border: '1px solid var(--dsw-alias-state-business-primary,#3b82c4)',
+      background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary,#3b82c4) 14%, transparent)',
       color: 'inherit', whiteSpace: 'nowrap',
-    });
+    };
 
     const openSpawnedSession = createdWs => {
       const uiWs = getUiWorkspace?.();
@@ -346,30 +351,60 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       role: 'status', className: 'as-cockpit-dock', 'data-testid': 'session-environment', style: {
         position: 'relative',
         boxSizing: 'border-box', margin: '0 auto', width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))',
-        maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))',
-        lineHeight: 1.5, padding: '5px 14px', borderRadius: 'var(--dsw-radius-md,8px)',
+        maxWidth: 'var(--dsh-composer-card-max-width,100%)', fontSize: 'calc(12.5px + var(--dsh-content-font-delta-secondary,0px))',
+        lineHeight: 1.45, padding: '4px 12px', borderRadius: 'var(--dsw-radius-md,8px)',
         background: ok ? undefined : `color-mix(in srgb, ${accent} 12%, transparent)`, overflowWrap: 'anywhere',
       },
     },
       ok && ws ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' } },
+      h('div', { className: 'as-cockpit-bar' },
         h('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
         h('strong', { style: { flex: 'none', fontWeight: 550 } }, status),
-        target.removed ? null : h('bdi', { title: location, style: { overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, location),
-        ws?.worktree?.branch ? h('span', { style: { fontSize: '11.5px', opacity: 0.8, fontFamily: 'ui-monospace,monospace' } }, `⎇ ${ws.worktree.branch}`) : null,
-        diff && (diffAdds > 0 || diffDels > 0) ? h('span', {
-          style: { fontSize: '11.5px', fontFamily: 'ui-monospace,monospace' }, 'data-testid': 'cockpit-diff-stat',
+        target.removed ? null : h('bdi', { title: location, className: 'as-cockpit-loc' }, location),
+        ws?.worktree?.branch ? h('button', {
+          type: 'button', className: 'as-cockpit-link as-mono', title: sbTip(t.wbTabGit ?? 'Git'),
+          onClick: () => openSection('diff'),
+        }, `⎇ ${ws.worktree.branch}`) : null,
+        diff && (diffAdds > 0 || diffDels > 0) ? h('button', {
+          type: 'button', className: 'as-cockpit-link as-mono', 'data-testid': 'cockpit-diff-stat',
+          title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff'),
         },
           h('span', { style: { color: '#2e9d57' } }, `+${diffAdds}`), ' ',
           h('span', { style: { color: '#d6453d' } }, `-${diffDels}`)) : null,
-        rich?.pr_binding ? h('span', { style: { fontSize: '11.5px', opacity: 0.85 } }, `PR #${rich.pr_binding.pr_number}`) : null,
-        sessUsageLabel ? h('button', {
-          type: 'button', style: { ...pillBtnStyle(drawer === 'runs'), fontFamily: 'ui-monospace,monospace' },
-          title: t.cockpitUsagePillHint ?? 'Session token & cost usage (click to inspect runs)',
-          onClick: () => toggleDrawer('runs'), 'data-testid': 'cockpit-usage-pill',
-        }, `🪙 ${sessUsageLabel}`) : null,
         h('span', { style: { flex: '1 1 auto' } }),
-        ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
+        ok && ws ? h('div', { className: 'as-cockpit-right' },
+          h('nav', { className: 'as-cockpit-links', 'aria-label': t.wbTitle ?? 'Agent Studio Workbench' },
+            h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'diff'),
+              title: sbTip(t.wbTabGit ?? 'Git'), onClick: () => openSection('diff'), 'data-testid': 'cockpit-diff-toggle',
+            }, diff && diffCount > 0 ? `${t.cockpitGitBtn ?? 'Git'}(${diffCount})` : (t.cockpitGitBtn ?? 'Git')),
+            h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'pr'),
+              'data-warn': rich?.pr_binding?.ci_state === 'failed' ? 'true' : undefined,
+              title: sbTip(t.wbTabPr ?? 'PR'), onClick: () => openSection('pr'), 'data-testid': 'cockpit-pr-toggle',
+            }, rich?.pr_binding ? `#${rich.pr_binding.pr_number}${rich.pr_binding.ci_state === 'failed' ? '!' : (rich.pr_binding.ci_state === 'passed' ? '✓' : '')}` : (t.cockpitPrBtn ?? 'PR')),
+            h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'preview'),
+              title: sbTip(t.wbTabPreview ?? 'Preview'), onClick: () => openSection('preview'), 'data-testid': 'cockpit-preview-toggle',
+            }, `${t.cockpitPreviewBtn ?? tr('预览', 'Preview')}${rich?.previews?.length ? `(${rich.previews.length})` : ''}`),
+            h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'worktree'),
+              title: sbTip(t.wbTabWorktree ?? 'Worktree'), onClick: () => openSection('worktree'), 'data-testid': 'cockpit-worktree-toggle',
+            }, ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))),
+            sessionRuns.length > 0 ? h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'),
+              'data-warn': pendingRunsCount > 0 ? 'true' : undefined,
+              title: sbTip(t.wbTabRuns ?? 'Runs'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle',
+            }, `${pendingRunsCount > 0 ? '!' : ''}${t.cockpitRunsBtn ?? tr('任务', 'Runs')}(${sessionRuns.length})`) : null,
+            ws.kind === 'sandbox' ? h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'verify'),
+              title: sbTip(t.wbTabVerify ?? 'Verify :ro'), onClick: () => openSection('verify'), 'data-testid': 'cockpit-verify-toggle',
+            }, ':ro') : null,
+            sessUsageLabel ? h('button', {
+              type: 'button', className: 'as-cockpit-link as-mono', 'data-active': String(drawer === 'runs'),
+              title: t.cockpitUsagePillHint ?? 'Session token & cost usage (click to inspect runs)',
+              onClick: () => openSection('runs'), 'data-testid': 'cockpit-usage-pill',
+            }, `🪙${sessUsageLabel}`) : null),
           h(CockpitModelPicker, {
             key: sessionId, t, sessionId, rich, dshSelection,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
@@ -379,30 +414,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             },
           }),
           rich?.needs_model_setup ? h('button', {
-            type: 'button', style: { ...pillBtnStyle(true), fontWeight: 600 },
+            type: 'button', style: setupPillStyle,
             onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             'data-testid': 'cockpit-quick-model',
-          }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null,
-          h('button', {
-            type: 'button', style: pillBtnStyle(drawer === 'diff'), onClick: () => toggleDrawer('diff'), 'data-testid': 'cockpit-diff-toggle',
-          }, diff ? `± ${diffCount}` : `± ${t.cockpitGitBtn ?? 'Git'}`),
-          sessionRuns.length > 0 ? h('button', {
-            type: 'button',
-            style: {
-              ...pillBtnStyle(drawer === 'runs'),
-              ...(pendingRunsCount > 0 ? { borderColor: 'var(--as-danger,#d6453d)', color: 'var(--as-danger,#d6453d)', fontWeight: 600 } : {}),
-            },
-            onClick: () => toggleDrawer('runs'), 'data-testid': 'cockpit-runs-toggle',
-          }, `${pendingRunsCount > 0 ? '!' : '⚡'} ${t.cockpitRunsBtn ?? tr('任务', 'Runs')} (${sessionRuns.length})`) : null,
-          h('button', {
-            type: 'button', style: pillBtnStyle(drawer === 'worktree'), onClick: () => toggleDrawer('worktree'), 'data-testid': 'cockpit-worktree-toggle',
-          }, `🌿 ${ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))}`),
-          h('button', {
-            type: 'button', style: pillBtnStyle(drawer === 'preview'), onClick: () => toggleDrawer('preview'), 'data-testid': 'cockpit-preview-toggle',
-          }, `🌐 ${t.cockpitPreviewBtn ?? tr('预览', 'Preview')}${rich?.previews?.length ? ` (${rich.previews.length})` : ''}`),
-          ws.kind === 'sandbox' ? h('button', {
-            type: 'button', style: pillBtnStyle(drawer === 'verify'), onClick: () => toggleDrawer('verify'), 'data-testid': 'cockpit-verify-toggle',
-          }, `🛡️ ${t.cockpitVerifyBtn ?? tr(':ro 验证', 'Verify :ro')}`) : null) : null),
+          }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null) : null),
 
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
 
@@ -411,21 +426,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel,
       }) : null,
 
-      drawer === 'diff' && ws ? h(CockpitDiffDrawer, {
-        t, workspaceId: ws.workspace_id, initialDiff: diff, diffSource: rich?.diff_source ?? null,
-        onChanged: () => refreshCockpitStatus(true), onClose: () => setDrawer(null),
-      }) : null,
-
-      drawer === 'runs' && ws ? h(CockpitRunsDrawer, {
-        t, sessionRuns, currentSessionId: sessionId, onActionDone: () => refreshCockpitStatus(false),
-        onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById, onClose: () => setDrawer(null),
-      }) : null,
-
-      drawer === 'worktree' && ws ? (ws.worktree
-        ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: async () => {}, onClose: () => setDrawer(null) })
-        : h(WorktreeSpawnDrawer, { t, workspace: ws, onDone: async () => {}, openSession: openSpawnedSession, onClose: () => setDrawer(null) })) : null,
-
-      drawer === 'preview' && ws ? h(PreviewDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null,
-      drawer === 'verify' && ws && ws.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null);
+      drawer && ws ? h(WorkbenchSectionView, {
+        section: drawer, t, sessionId, ws, rich, sessionRuns,
+        onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
+        onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),
+      }) : null);
   };
 }

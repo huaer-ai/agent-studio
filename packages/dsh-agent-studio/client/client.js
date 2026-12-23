@@ -396,13 +396,12 @@ function apply(ctx) {
   }
   ctx.inject?.([`uiWorkspace`],scope=>{setUiWorkspace(scope.get(`uiWorkspace`));return ()=>{setUiWorkspace(null);};});
   ctx.inject?.([`workspaces`],scope=>{activeDshWorkspaces=scope.get(`workspaces`);return ()=>{activeDshWorkspaces=null;};});
-  ctx.inject?.([`sidebarRight`],scope=>{
-    let closed=false,stop;
-    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{
-      if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));
-    }).catch(error=>console.warn(`agent-studio: could not load sidebar resize support`,error));
-    return ()=>{closed=true;stop?.();};
-  });
+  ctx.inject?.([`sidebarRight`],scope=>{let closed=false,stop;
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({watchSidebarResize})=>{if(!closed) stop=watchSidebarResize(scope.get(`sidebarRight`));}).catch(e=>console.warn(`agent-studio: sidebar resize`,e));
+    return ()=>{closed=true;stop?.();};});
+  ctx.inject?.([`sidebarRightTabs`,`sidebarRight`],scope=>{let closed=false,stop;const sidebarRight=scope.get(`sidebarRight`),sidebarRightTabs=scope.get(`sidebarRightTabs`);
+    import(`/agent-studio-assets/workspaces-tab.mjs`).then(({installSidebarWorkbench})=>{if(!closed&&installSidebarWorkbench) stop=installSidebarWorkbench({slots:scope.slots,sidebarRight,sidebarRightTabs,React,call,isZh,readTimeoutMs:READ_TIMEOUT_MS,useGlobalEvents,openRunsPanel,getUiWorkspace:()=>activeUiWorkspace});}).catch(e=>console.warn(`agent-studio: sidebar workbench`,e));
+    return ()=>{closed=true;stop?.();};});
   // Optional services: keep Hosts independent of Better Sidebar and its load order.
   ctx.inject?.([`betterSidebar`,`sidebarRight`],scope=>{
     const sidebar=scope.get(`betterSidebar`),seat=scope.get(`sidebarRight`);

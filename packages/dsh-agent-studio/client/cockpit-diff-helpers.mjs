@@ -180,3 +180,55 @@ export function createCheckpointsSection({ React, call, Button }) {
             })));
   };
 }
+
+export function createBranchPanel({ React, call, Button }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function BranchPanel({ t, workspaceId, branches, loading, busy, setBusy, onSwitched, onError, onFeedback }) {
+    const [newName, setNewName] = useState('');
+    const list = (Array.isArray(branches) ? branches : []).filter(b => !b.remote);
+
+    const switchTo = async (branch, create = false) => {
+      const clean = String(branch ?? '').trim();
+      if (!clean || busy || !workspaceId) return;
+      setBusy(`branch:${clean}`);
+      onError?.(null);
+      onFeedback?.(null);
+      try {
+        const st = await call('git.switch', { workspace_id: workspaceId, branch: clean, ...(create ? { create: true } : {}) });
+        if (create) setNewName('');
+        onFeedback?.(t.cockpitBranchSwitched ? t.cockpitBranchSwitched(clean) : `Switched to branch ${clean}.`);
+        await onSwitched?.(st);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    return h('div', { className: 'as-branch-panel', 'data-testid': 'cockpit-branch-panel' },
+      h('form', { className: 'as-row', style: { flexWrap: 'nowrap', marginBottom: '5px' }, onSubmit: e => { e.preventDefault(); void switchTo(newName, true); } },
+        h('input', {
+          className: 'as-input as-grow as-mono', style: { padding: '3px 8px', fontSize: '12px' },
+          value: newName, disabled: Boolean(busy),
+          placeholder: t.cockpitNewBranchPlaceholder ?? 'New branch name (e.g. feat/fix-ui)…',
+          onChange: e => setNewName(e.target.value), 'data-testid': 'cockpit-new-branch-input',
+        }),
+        h(Button, {
+          label: `+ ${t.cockpitCreateBranchBtn ?? 'Create'}`, small: true, variant: 'primary', submit: true,
+          disabled: Boolean(busy) || !newName.trim(), testId: 'cockpit-create-branch-btn',
+        })),
+      loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
+        : list.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitNoBranches ?? 'No local branches.')
+        : h('div', { className: 'as-scroll', style: { maxHeight: '140px' } },
+            ...list.map(b => h('div', { key: b.name, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
+              h('span', { style: { flex: 'none', color: b.current ? 'var(--as-ok)' : 'var(--as-muted)' } }, b.current ? '✓' : '⎇'),
+              h('span', { className: 'as-name', style: b.current ? { fontWeight: 600 } : undefined }, b.name),
+              b.commit ? h('span', { className: 'as-muted' }, b.commit) : null,
+              !b.current ? h(Button, {
+                label: t.cockpitSwitchBranchBtn ?? 'Switch', small: true, variant: 'ghost', disabled: Boolean(busy),
+                onClick: () => switchTo(b.name, false), testId: `cockpit-switch-${b.name}`,
+              }) : h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10px', padding: '0 6px' } }, t.cockpitCurrentBranch ?? 'Current')))));
+  };
+}

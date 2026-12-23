@@ -135,6 +135,11 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
         h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }),
         h('span', { className: 'as-chip as-mono', style: { flex: 'none' } },
           `${liveRun.backend}${liveRun.model ? ` · ${liveRun.model.split('/').pop()}` : ''}${elapsed ? ` · ${elapsed}` : ''}`),
+        liveRun.latest_step ? h('span', {
+          className: 'as-chip as-mono as-live-step', 'data-tone': liveRun.latest_step.status === 'error' ? 'bad' : 'warn',
+          title: `${liveRun.latest_step.name}${liveRun.latest_step.summary ? `: ${liveRun.latest_step.summary}` : ''}`,
+          'data-testid': 'cockpit-live-step',
+        }, `⚙ ${liveRun.latest_step.name}${liveRun.latest_step.summary ? ` · ${liveRun.latest_step.summary.slice(0, 32)}` : ''}`) : null,
         usage ? h('span', { className: 'as-muted as-mono', style: { flex: 'none' } }, usage) : null,
         h('input', {
           className: 'as-input as-grow', style: { padding: '3px 8px', fontSize: '12px' },

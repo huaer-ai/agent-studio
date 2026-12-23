@@ -10,6 +10,7 @@ export { createSessionFolder } from './session-folder.mjs';
 export { createRunsTab, mergeAttachLogState, classifyRunBucket } from './runs-tab.mjs';
 export { createEventStreamController, createApprovalNotifier } from './event-stream.mjs';
 export { buildPaletteCommands, filterPaletteCommands, triggerCommandPalette } from './command-palette.mjs';
+export { installSidebarWorkbench, openSidebarWorkbench, hasSidebarWorkbench, WB_TAB_ID, WB_TAB_KIND } from './sidebar-workbench.mjs';
 export { createEventRuntime, createStudioPaletteHandlers, installGlobalWidgets, openQuickModelSetup } from './event-widgets.mjs';
 
 // The persistent Environment can remain ready while its runtime channel is suspended.
