@@ -34,7 +34,9 @@ import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AU
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
 import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
 import { resolveBareHostBackendEnv } from './cli/code-agents-auth.mjs';
-import { getExplicitSessionPermission } from './cli/studio-ux-cockpit-rpc.mjs';
+import { getExplicitSessionPermission, readDshPermissionPreset } from './cli/studio-ux-cockpit-rpc.mjs';
+import { createWorkspaceImageStager } from './cli/dsh-llm-bridge-attachments.mjs';
+import { createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -291,11 +293,14 @@ export async function apply(ctx, config = {}) {
           try { dInfo = await dc.info(); if (dInfo) dc.sandboxInfo = dInfo; } catch (err) { ctx.logger?.debug?.('agent-studio: daemon info probe failed: %s', err?.message ?? String(err)); }
         }
         return {
-          environment_id: ws.workspace_id, kind: ws.kind, permission_mode: getExplicitSessionPermission(store, sessionId),
+          environment_id: ws.workspace_id, kind: ws.kind,
+          permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getExplicitSessionPermission(store, sessionId),
           sandbox_subscription_proxy: Boolean(dInfo?.subscription_proxy_support),
           agy_sandbox_token_support: Boolean(dInfo?.agy_sandbox_token_support),
           ensureFreshSubscription: b => ensureFreshSubscription?.(ws.host_id, b),
           subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
+          stageImage: transfers ? createWorkspaceImageStager({ ctx, transfers, anchorPath: ws.anchor_path }) : undefined,
+          createTurnCheckpoint: git ? (({ label, signal }) => createWorkspaceCheckpoint(git.for(ws.anchor_path), store, ws.workspace_id, { label, auto: true, signal })) : undefined,
           backendEnv: ws.kind === 'sandbox' ? undefined : (b => {
             try { return resolveBareHostBackendEnv(profiles.assignedForExecution(store.principal, ws.host_id)?.content, b); }
             catch (err) { void err; return null; }

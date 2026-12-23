@@ -13,6 +13,7 @@ import {
   normalizeModelMetadata, resolveGapReplayPolicy, resolveTurnIdentity,
 } from './dsh-llm-bridge-format.mjs';
 import { createInterruptController, createNativeCursorTracker, resolveInitialNativeId, resolveRunOrderSeq, resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
+import { maybeAutoTurnCheckpoint, stageTurnImages } from './dsh-llm-bridge-attachments.mjs';
 
 const MAX_PENDING_TURNS = 512;
 
@@ -20,18 +21,13 @@ const MAX_PENDING_TURNS = 512;
 export class DshLlmBridgeAdapter {
   constructor({ coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults = new Map(),
     withDispatchMeta, maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs }) {
-    this.coordinator = coordinator;
-    this.principal = principal;
-    this.modelsForBackend = modelsForBackend;
-    this.resolveSessionEnv = resolveSessionEnv;
-    this.sessionDefaults = sessionDefaults;
+    Object.assign(this, { coordinator, principal, modelsForBackend, resolveSessionEnv, sessionDefaults, localOrderSeq: 0 });
     this.withDispatchMeta = typeof withDispatchMeta === 'function' ? withDispatchMeta : null;
     this.gapPolicy = resolveGapReplayPolicy({ maxBufferedGapEvents, maxStalledGapReplays, gapReplayBaseMs, gapReplayMaxMs });
     this.nativeSessions = new Map();
     this.cursors = createNativeCursorTracker({ coordinator, principal, nativeSessions: this.nativeSessions });
     this.runOrderByRunId = new Map();
     this.pendingTurns = new Map();
-    this.localOrderSeq = 0;
   }
 
   providerInfo(provider) { return { id: provider, name: PROVIDER_LABELS[provider] ?? provider }; }
@@ -82,12 +78,15 @@ export class DshLlmBridgeAdapter {
     const backend = PROVIDER_TO_BACKEND[options.provider];
     requireThat(backend !== undefined, 'invalid-backend', `unknown remote provider: ${String(options.provider)}`);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
-    const { prompt, userIndex, userMessage } = extractLatestUserTurn(options.messages);
-    requireThat(prompt.trim().length > 0, 'unsupported-input', 'remote code agent requires a non-empty user prompt in the current turn');
+    const { prompt: rawPrompt, images, userIndex, userMessage } = extractLatestUserTurn(options.messages, { allowImages: true });
+    requireThat(rawPrompt.trim().length > 0 || images.length > 0, 'unsupported-input', 'remote code agent requires a non-empty user prompt in the current turn');
     const sessionId = options.sessionId ?? `ephemeral-${randomUUID()}`;
     const envTarget = await this.resolveSessionEnv(sessionId);
     if (options.signal?.aborted) { yield buildAbortedFinish(); return; }
     requireThat(envTarget?.environment_id, 'workspace-not-found', `session ${sessionId} is not bound to a remote environment`);
+    const { prompt } = images.length > 0
+      ? await stageTurnImages({ images, stageImage: envTarget.stageImage, prompt: rawPrompt, signal: options.signal })
+      : { prompt: rawPrompt };
 
     const continuationNativeId = this.cursors.readContinuation(sessionId, backend, envTarget);
 
@@ -146,6 +145,7 @@ export class DshLlmBridgeAdapter {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
       try {
+        if (!prevPending) await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal });
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
           onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (options.signal?.aborted) interrupt.triggerBg(id); },

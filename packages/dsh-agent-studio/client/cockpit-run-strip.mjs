@@ -1,5 +1,6 @@
-// v1.5 In-Session Live Turn Control Strip (Inline Approval, Steer/Input, Stop) & Session/Subagent Run Tree Drawer.
+// v1.5/v1.6 In-Session Live Turn Control Strip (Inline Approval, Steer/Input, Stop) & Structured Session/Subagent Run Tree Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
+import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
 
 function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -158,11 +159,10 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
 export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
+  const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
 
   return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onOpenRuns, onOpenSession, currentSessionId, onClose }) {
-    const [logsRunId, setLogsRunId] = useState(null);
-    const [logLines, setLogLines] = useState([]);
-    const [logLoading, setLogLoading] = useState(false);
+    const [inspectedRunId, setInspectedRunId] = useState(null);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
 
@@ -171,24 +171,9 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     const totalTokens = runs.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
     const totalCost = runs.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
 
-    const toggleLogs = async run => {
-      if (logsRunId === run.run_id) { setLogsRunId(null); setLogLines([]); return; }
-      setLogsRunId(run.run_id);
-      setLogLines([]);
-      setLogLoading(true);
+    const toggleInspect = run => {
+      setInspectedRunId(prev => (prev === run.run_id ? null : run.run_id));
       setError(null);
-      try {
-        const res = run.state === 'running' || run.state === 'starting'
-          ? await call('agent.control', { op_id: crOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 })
-          : await call('agent.replay', { run_id: run.run_id, limit: 80 }).catch(() => call('agent.control', { op_id: crOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 }));
-        const evs = Array.isArray(res?.events) ? res.events : [];
-        const lines = evs.slice(-60).map(ev => `#${ev.seq ?? '?'} [${ev.kind ?? 'ev'}] ${ev.data?.text ?? ev.data?.delta ?? ev.data?.message ?? JSON.stringify(ev.data ?? {})}`);
-        setLogLines(lines);
-      } catch (err) {
-        setError(err);
-      } finally {
-        setLogLoading(false);
-      }
     };
 
     const runAction = async (key, payload) => {
@@ -209,7 +194,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       const tone = node.pending_approval_id ? 'bad' : node.state === 'running' ? 'ok' : node.state === 'failed' ? 'bad' : undefined;
       const dur = crFormatDuration(node.started_at, node.finished_at);
       const usage = crFormatUsage(node.usage_summary);
-      const showLogs = logsRunId === node.run_id;
+      const showInspect = inspectedRunId === node.run_id;
       return h('div', {
         key: node.run_id,
         className: depth > 0 ? 'as-run-tree-child' : undefined,
@@ -245,13 +230,10 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
             onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),
           }) : null,
           h(Button, {
-            label: showLogs ? (t.runHideLogs ?? 'Hide') : (t.runAttach ?? 'Logs'), small: true, variant: 'ghost',
-            onClick: () => toggleLogs(node), testId: `cockpit-run-logs-${node.run_id}`,
+            label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost',
+            onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}`,
           })),
-        showLogs ? h('pre', {
-          className: 'as-diff-view as-mono', style: { maxHeight: '150px', margin: '2px 0 6px' },
-          'data-testid': 'cockpit-run-logs-output',
-        }, logLoading ? (t.loading ?? 'Loading…') : (logLines.length > 0 ? logLines.join('\n') : '—')) : null,
+        showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, onActionDone, onOpenRuns }) : null,
         ...node.children.map(ch => renderNode(ch, depth + 1)));
     };
 

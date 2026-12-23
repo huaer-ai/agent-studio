@@ -1,0 +1,182 @@
+// v1.6 Split (Side-by-Side) Diff Parser/Renderer & Turn Git Checkpoints Section for CockpitDiffDrawer.
+// Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cdh` / `CDH_`.
+
+const CDH_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+function cdhRelTime(iso) {
+  const ts = iso ? Date.parse(iso) : 0;
+  if (!ts || !Number.isFinite(ts)) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
+  return `${Math.floor(sec / 86400)}d`;
+}
+
+/** Parse unified diff text lines into side-by-side paired rows with old/new line numbers. */
+export function cdhParseSplitRows(lines) {
+  const arr = Array.isArray(lines) ? lines : [];
+  const rows = [];
+  let oldNo = 0;
+  let newNo = 0;
+  let dels = [];
+  let adds = [];
+
+  const flushChanges = () => {
+    const count = Math.max(dels.length, adds.length);
+    for (let i = 0; i < count; i++) {
+      const d = dels[i] ?? null;
+      const a = adds[i] ?? null;
+      rows.push({
+        type: 'pair',
+        leftNo: d ? d.no : '',
+        leftText: d ? d.text : '',
+        leftKind: d ? 'del' : 'pad',
+        rightNo: a ? a.no : '',
+        rightText: a ? a.text : '',
+        rightKind: a ? 'add' : 'pad',
+      });
+    }
+    dels = [];
+    adds = [];
+  };
+
+  for (const line of arr) {
+    const hm = CDH_HUNK_RE.exec(line);
+    if (hm) {
+      flushChanges();
+      oldNo = Number(hm[1]);
+      newNo = Number(hm[2]);
+      rows.push({ type: 'hunk', text: line });
+      continue;
+    }
+    if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('\\ ')) {
+      flushChanges();
+      continue;
+    }
+    if (line.startsWith('-')) {
+      dels.push({ no: oldNo++, text: line.slice(1) });
+      continue;
+    }
+    if (line.startsWith('+')) {
+      adds.push({ no: newNo++, text: line.slice(1) });
+      continue;
+    }
+    flushChanges();
+    const body = line.startsWith(' ') ? line.slice(1) : line;
+    rows.push({
+      type: 'pair',
+      leftNo: oldNo ? oldNo++ : '',
+      leftText: body,
+      leftKind: 'ctx',
+      rightNo: newNo ? newNo++ : '',
+      rightText: body,
+      rightKind: 'ctx',
+    });
+  }
+  flushChanges();
+  return rows;
+}
+
+export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel }) {
+  const rows = cdhParseSplitRows(lines);
+  return h('div', { className: 'as-split-diff as-mono', 'data-testid': 'cockpit-split-diff' },
+    ...rows.map((row, idx) => {
+      if (row.type === 'hunk') {
+        return h('div', { key: idx, className: 'as-split-hunk' }, row.text);
+      }
+      return h('div', { key: idx, className: 'as-split-row' },
+        h('span', { className: 'as-split-no', 'data-kind': row.leftKind }, row.leftNo),
+        h('span', { className: 'as-split-cell', 'data-kind': row.leftKind }, row.leftText || ' '),
+        h('span', { className: 'as-split-no', 'data-kind': row.rightKind }, row.rightNo),
+        h('span', { className: 'as-split-cell', 'data-kind': row.rightKind }, row.rightText || ' '));
+    }),
+    clipped ? h('div', { className: 'as-split-hunk' }, truncatedLabel) : null);
+}
+
+export function createCheckpointsSection({ React, call, Button }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function CheckpointsSection({ t, workspaceId, checkpoints, loading, busy, setBusy, onRestored, onCreated, onError, onFeedback }) {
+    const [label, setLabel] = useState('');
+    const [confirmId, setConfirmId] = useState(null);
+    const list = Array.isArray(checkpoints) ? checkpoints : [];
+
+    const createCp = async ev => {
+      ev?.preventDefault?.();
+      if (busy || !workspaceId) return;
+      setBusy('cp-create');
+      onError?.(null);
+      onFeedback?.(null);
+      try {
+        const res = await call('git.checkpoint.create', { workspace_id: workspaceId, ...(label.trim() ? { label: label.trim() } : {}) });
+        setLabel('');
+        onCreated?.(res?.checkpoints ?? []);
+        onFeedback?.(t.cockpitCheckpointSaved ? t.cockpitCheckpointSaved(res?.checkpoint?.short_oid ?? '') : `Checkpoint saved (${res?.checkpoint?.short_oid ?? ''}).`);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const restoreCp = async cp => {
+      if (busy || !workspaceId) return;
+      setConfirmId(null);
+      setBusy(`cp-restore:${cp.id}`);
+      onError?.(null);
+      onFeedback?.(null);
+      try {
+        const res = await call('git.checkpoint.restore', { workspace_id: workspaceId, checkpoint_id: cp.id, confirm: true });
+        await onRestored?.(res);
+        onFeedback?.(t.cockpitCheckpointRestored ? t.cockpitCheckpointRestored(cp.label) : `Restored "${cp.label}" (auto-backup saved).`);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    return h('div', { className: 'as-cp-box', 'data-testid': 'cockpit-checkpoints-panel' },
+      h('form', { className: 'as-row', style: { flexWrap: 'nowrap', marginTop: '4px' }, onSubmit: createCp },
+        h('input', {
+          className: 'as-input as-grow', style: { padding: '4px 8px', fontSize: '12px' },
+          value: label, disabled: Boolean(busy),
+          placeholder: t.cockpitCheckpointPlaceholder ?? 'Save snapshot note (optional)…',
+          onChange: e => setLabel(e.target.value), 'data-testid': 'cockpit-checkpoint-input',
+        }),
+        h(Button, {
+          label: busy === 'cp-create' ? (t.loading ?? '…') : `+ ${t.cockpitCheckpointSaveBtn ?? 'Save Checkpoint'}`,
+          small: true, variant: 'primary', submit: true, disabled: Boolean(busy),
+          testId: 'cockpit-checkpoint-save',
+        })),
+      h('div', { className: 'as-muted', style: { fontSize: '11.5px', margin: '4px 0' } },
+        t.cockpitCheckpointHint ?? 'Zero-pollution snapshots (never touches git stash). Restoring auto-saves your current state first.'),
+      loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
+        : list.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitCheckpointEmpty ?? 'No checkpoints yet. Auto-saved before remote turns, or click Save Checkpoint.')
+        : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
+            ...list.map(cp => {
+              const confirming = confirmId === cp.id;
+              return h('div', { key: cp.id, className: 'as-list-row', 'data-testid': `cockpit-cp-${cp.id}` },
+                h('span', { className: 'as-chip', 'data-tone': cp.auto ? undefined : 'ok', style: { fontSize: '10.5px', padding: '0 6px' } },
+                  cp.auto ? (t.cockpitCheckpointAuto ?? 'Auto') : (t.cockpitCheckpointManual ?? 'Saved')),
+                h('span', { className: 'as-name', title: cp.label }, cp.label),
+                h('span', { className: 'as-muted as-mono', style: { flex: 'none' } },
+                  `${cp.short_oid}${cp.dirty ? ` · ${cp.changed_files}f` : ''}${cp.created_at ? ` · ${cdhRelTime(cp.created_at)}` : ''}`),
+                !confirming
+                  ? h(Button, {
+                      label: `⟲ ${t.cockpitCheckpointRestoreBtn ?? 'Restore'}`, small: true, variant: 'ghost',
+                      disabled: Boolean(busy), onClick: () => setConfirmId(cp.id),
+                      testId: `cockpit-cp-restore-${cp.id}`,
+                    })
+                  : h('div', { className: 'as-actions', style: { flex: 'none' } },
+                      h(Button, {
+                        label: t.cockpitCheckpointRestoreConfirm ?? 'Confirm restore?', small: true, variant: 'primary',
+                        disabled: Boolean(busy), onClick: () => restoreCp(cp),
+                        testId: `cockpit-cp-confirm-${cp.id}`,
+                      }),
+                      h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmId(null) })));
+            })));
+  };
+}

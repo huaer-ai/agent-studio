@@ -19,20 +19,23 @@ const diffCacheByOwner = new WeakMap();
 function mapFor(weakMap, owner) {
   const key = owner && typeof owner === 'object' ? owner : globalThis;
   let m = weakMap.get(key);
-  if (!m) {
-    m = new Map();
-    weakMap.set(key, m);
-  }
+  if (!m) { m = new Map(); weakMap.set(key, m); }
   return m;
 }
-
 function setBounded(map, key, val, limit = MAX_POLICY_ENTRIES) {
   if (map.has(key)) map.delete(key);
   map.set(key, val);
-  while (map.size > limit) {
-    const oldest = map.keys().next().value;
-    map.delete(oldest);
-  }
+  while (map.size > limit) map.delete(map.keys().next().value);
+}
+
+export function readDshPermissionPreset(ctx, sessionId) {
+  const permSvc = ctx?.get?.('permissionPresets') ?? ctx?.permissionPresets;
+  const liveSess = ctx?.sessions?.get?.(sessionId);
+  if (!permSvc || typeof permSvc.current !== 'function' || !liveSess) return null;
+  try {
+    const cur = permSvc.current(liveSess);
+    return cur === 'read-only' ? 'read_only' : (cur === 'danger-full-access' ? 'full_access' : (cur === 'workspace-write' ? 'auto_edit' : null));
+  } catch (err) { void err; return null; }
 }
 
 export function getSessionPermission(owner, sessionId) {
@@ -182,7 +185,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
     model: activeRun?.model ?? savedDefault?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
     reasoning_effort: activeRun?.reasoning_effort ?? savedDefault?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
-    permission_mode: getSessionPermission(store ?? coordinator, sessionId),
+    permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
 
   let codeAgentsCatalog = null;

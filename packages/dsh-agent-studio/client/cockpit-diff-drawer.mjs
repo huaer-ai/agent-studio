@@ -1,5 +1,7 @@
-// v1.5 Interactive In-Session Diff Viewer, Per-File Stage/Unstage/Discard & Quick Commit/Push Drawer.
+// v1.5/v1.6 Interactive In-Session Diff Viewer (Unified + Split), Per-File Stage/Unstage/Discard,
+// Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
+import { cdhRenderSplitDiff, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
 
@@ -48,13 +50,19 @@ function cdMergeFileList(gitStatus, initialDiff) {
 export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
+  const CheckpointsSection = createCheckpointsSection({ React, call, Button });
 
   return function CockpitDiffDrawer({ t, workspaceId, initialDiff, diffSource, onChanged, onClose }) {
+    const [tab, setTab] = useState('changes');
     const [status, setStatus] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [checkpoints, setCheckpoints] = useState([]);
+    const [cpLoading, setCpLoading] = useState(false);
     const [busy, setBusy] = useState(null);
     const [selectedPath, setSelectedPath] = useState(null);
     const [diffScope, setDiffScope] = useState('unstaged');
+    const [diffMode, setDiffMode] = useState('unified');
+    const [fileFilter, setFileFilter] = useState('');
     const [fileDiff, setFileDiff] = useState(null);
     const [diffLoading, setDiffLoading] = useState(false);
     const [confirmDiscard, setConfirmDiscard] = useState(null);
@@ -63,6 +71,19 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const aliveRef = useRef(true);
     const diffSeqRef = useRef(0);
+
+    const loadCheckpoints = async () => {
+      if (!workspaceId) return;
+      setCpLoading(true);
+      try {
+        const res = await call('git.checkpoint.list', { workspace_id: workspaceId });
+        if (aliveRef.current && Array.isArray(res?.checkpoints)) setCheckpoints(res.checkpoints);
+      } catch (err) {
+        void err;
+      } finally {
+        if (aliveRef.current) setCpLoading(false);
+      }
+    };
 
     const loadStatus = async (notifyParent = false) => {
       if (!workspaceId) return;
@@ -103,10 +124,13 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     useEffect(() => {
       aliveRef.current = true;
       void loadStatus(false);
+      void loadCheckpoints();
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
 
     const files = cdMergeFileList(status, initialDiff);
+    const filterQ = fileFilter.trim().toLowerCase();
+    const visibleFiles = filterQ ? files.filter(f => f.path.toLowerCase().includes(filterQ)) : files;
     const stagedFiles = files.filter(f => f.staged);
     const unstagedFiles = files.filter(f => f.unstaged || f.untracked);
     const branch = status?.branch ?? null;
@@ -163,26 +187,36 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       }, res => (t.cockpitCommitDone ? t.cockpitCommitDone(res?.commit?.hash ?? '') : `Committed ${res?.commit?.hash ?? ''}.`));
     };
 
-    const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.split('\n') : [];
+    const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.replace(/\n$/, '').split('\n') : [];
     const shownLines = rawLines.slice(0, CD_MAX_DIFF_LINES);
     const linesClipped = rawLines.length > CD_MAX_DIFF_LINES || fileDiff?.truncated === true;
 
     return h('div', { className: 'as-note as-diff-drawer', style: { marginTop: '6px' }, 'data-testid': 'cockpit-diff-drawer' },
       h('div', { className: 'as-head' },
-        h('strong', { className: 'as-grow' }, t.runDiffTitle ?? 'Workspace diff summary'),
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, {
+            label: `${t.cockpitChangesTab ?? 'Changes'} (${files.length})`, small: true, pressed: tab === 'changes',
+            onClick: () => setTab('changes'), testId: 'cockpit-diff-tab-changes',
+          }),
+          h(Button, {
+            label: `⟲ ${t.cockpitCheckpointsTab ?? 'Checkpoints'}${checkpoints.length > 0 ? ` (${checkpoints.length})` : ''}`, small: true,
+            pressed: tab === 'checkpoints', onClick: () => { setTab('checkpoints'); void loadCheckpoints(); },
+            testId: 'cockpit-diff-tab-checkpoints',
+          })),
+        h('span', { className: 'as-grow' }),
         branch?.head ? h('span', { className: 'as-chip as-mono' }, `⎇ ${branch.head}`) : null,
         branch && (branch.ahead > 0 || branch.behind > 0)
           ? h('span', { className: 'as-chip as-mono', 'data-tone': branch.ahead > 0 ? 'ok' : 'warn' },
               `${branch.ahead > 0 ? `↑${branch.ahead}` : ''}${branch.ahead > 0 && branch.behind > 0 ? ' ' : ''}${branch.behind > 0 ? `↓${branch.behind}` : ''}`) : null,
-        diffSource ? h('span', { className: 'as-chip' }, diffSource === 'workspace' ? (t.cockpitDiffWorkspace ?? 'Live git') : (t.cockpitDiffRun ?? 'Run diff')) : null,
-        unstagedFiles.length > 0 && isRepo ? h(Button, {
+        diffSource && tab === 'changes' ? h('span', { className: 'as-chip' }, diffSource === 'workspace' ? (t.cockpitDiffWorkspace ?? 'Live git') : (t.cockpitDiffRun ?? 'Run diff')) : null,
+        tab === 'changes' && unstagedFiles.length > 0 && isRepo ? h(Button, {
           label: t.cockpitStageAllBtn ?? 'Stage all', small: true, disabled: Boolean(busy),
           onClick: () => runGitAction('stage-all', () => call('git.stage', { workspace_id: workspaceId, paths: unstagedFiles.map(f => f.path) })),
           testId: 'cockpit-stage-all',
         }) : null,
         h(Button, {
           label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost',
-          disabled: loading || Boolean(busy), onClick: () => loadStatus(true), testId: 'cockpit-diff-refresh',
+          disabled: loading || Boolean(busy), onClick: () => { void loadStatus(true); void loadCheckpoints(); }, testId: 'cockpit-diff-refresh',
         }),
         h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-diff-close' })),
 
@@ -190,58 +224,83 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, feedback) : null,
 
       !isRepo ? h('div', { className: 'as-muted' }, t.cockpitNotGitRepo ?? 'Not a Git repository.')
+        : tab === 'checkpoints'
+          ? h(CheckpointsSection, {
+              t, workspaceId, checkpoints, loading: cpLoading, busy, setBusy,
+              onCreated: next => { if (Array.isArray(next)) setCheckpoints(next); },
+              onRestored: async res => {
+                if (res?.status) setStatus(res.status);
+                if (Array.isArray(res?.checkpoints)) setCheckpoints(res.checkpoints);
+                setSelectedPath(null);
+                setFileDiff(null);
+                await onChanged?.();
+              },
+              onError: setError, onFeedback: setFeedback,
+            })
         : files.length === 0 ? h('div', { className: 'as-muted' }, t.runDiffClean ?? 'Working tree is clean.')
-        : h('div', { className: 'as-scroll', style: { maxHeight: '300px', marginTop: '4px' } },
-            ...files.map(f => {
-              const expanded = selectedPath === f.path;
-              const discarding = confirmDiscard === f.path;
-              const badge = f.untracked ? '?' : (f.staged && f.unstaged ? 'S·M' : (f.staged ? 'S' : 'M'));
-              return h('div', { key: f.path, className: 'as-diff-file', 'data-expanded': String(expanded) },
-                h('div', {
-                  className: 'as-list-row as-mono as-diff-row', 'data-testid': `cockpit-diff-file-${f.path}`,
-                  onClick: () => toggleFile(f),
-                },
-                  h('span', { style: { flex: 'none', opacity: 0.7 } }, expanded ? '▾' : '▸'),
-                  h('span', { className: 'as-chip', 'data-tone': f.staged && !f.unstaged ? 'ok' : 'warn', style: { fontSize: '10.5px', padding: '0 6px' } }, badge),
-                  h('span', { className: 'as-name', title: f.path }, f.path),
-                  f.binary ? h('span', { className: 'as-muted' }, 'bin')
-                    : (f.additions !== null || f.deletions !== null) ? h('span', { style: { flex: 'none' } },
-                        h('span', { style: { color: '#2e9d57' } }, `+${f.additions ?? 0}`), ' ',
-                        h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`)) : null,
-                  h('div', { className: 'as-actions', style: { flex: 'none' }, onClick: e => e.stopPropagation() },
-                    (f.unstaged || f.untracked) ? h(Button, {
-                      label: '+', small: true, variant: 'ghost', title: t.cockpitStageBtn ?? 'Stage', disabled: Boolean(busy),
-                      onClick: () => runGitAction(`stage:${f.path}`, () => call('git.stage', { workspace_id: workspaceId, paths: [f.path] })),
-                      testId: `cockpit-stage-${f.path}`,
-                    }) : null,
-                    f.staged ? h(Button, {
-                      label: '−', small: true, variant: 'ghost', title: t.cockpitUnstageBtn ?? 'Unstage', disabled: Boolean(busy),
-                      onClick: () => runGitAction(`unstage:${f.path}`, () => call('git.unstage', { workspace_id: workspaceId, paths: [f.path] })),
-                      testId: `cockpit-unstage-${f.path}`,
-                    }) : null,
-                    (f.unstaged || f.untracked) && !discarding ? h(Button, {
-                      label: '↶', small: true, variant: 'ghost', title: t.cockpitDiscardBtn ?? 'Discard', disabled: Boolean(busy),
-                      onClick: () => setConfirmDiscard(f.path), testId: `cockpit-discard-${f.path}`,
-                    }) : null,
-                    discarding ? h(React.Fragment, null,
-                      h(Button, {
-                        label: t.cockpitDiscardConfirm ?? 'Discard?', small: true, danger: true, disabled: Boolean(busy),
-                        onClick: () => { setConfirmDiscard(null); void runGitAction(`discard:${f.path}`, () => call('git.discard', { workspace_id: workspaceId, paths: [f.path], confirm: true }), t.cockpitDiscardDone ?? 'Discarded.'); },
-                        testId: `cockpit-discard-confirm-${f.path}`,
-                      }),
-                      h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmDiscard(null) })) : null)),
-                expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'cockpit-diff-viewer' },
-                  f.staged && f.unstaged ? h('div', { className: 'as-row', style: { marginBottom: '4px' } },
-                    h(Button, { label: t.cockpitDiffUnstaged ?? 'Unstaged', small: true, pressed: diffScope === 'unstaged', onClick: () => { setDiffScope('unstaged'); void loadFileDiff(f, 'unstaged'); } }),
-                    h(Button, { label: t.cockpitDiffStaged ?? 'Staged', small: true, pressed: diffScope === 'staged', onClick: () => { setDiffScope('staged'); void loadFileDiff(f, 'staged'); } })) : null,
-                  diffLoading ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.loading ?? 'Loading…')
-                    : shownLines.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
-                    : h('pre', { className: 'as-diff-view as-mono' },
-                        ...shownLines.map((line, i) => h('div', { key: i, className: 'as-diff-line', 'data-kind': cdLineKind(line) }, line || ' ')),
-                        linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null)) : null);
-            })),
+        : h(React.Fragment, null,
+            files.length >= 4 ? h('input', {
+              className: 'as-input', style: { padding: '4px 8px', fontSize: '12px', marginTop: '4px' },
+              value: fileFilter, placeholder: t.cockpitDiffFilterPlaceholder ?? 'Filter changed files…',
+              onChange: e => setFileFilter(e.target.value), 'data-testid': 'cockpit-diff-filter',
+            }) : null,
+            h('div', { className: 'as-scroll', style: { maxHeight: '300px', marginTop: '4px' } },
+              ...visibleFiles.map(f => {
+                const expanded = selectedPath === f.path;
+                const discarding = confirmDiscard === f.path;
+                const badge = f.untracked ? '?' : (f.staged && f.unstaged ? 'S·M' : (f.staged ? 'S' : 'M'));
+                return h('div', { key: f.path, className: 'as-diff-file', 'data-expanded': String(expanded) },
+                  h('div', {
+                    className: 'as-list-row as-mono as-diff-row', 'data-testid': `cockpit-diff-file-${f.path}`,
+                    onClick: () => toggleFile(f),
+                  },
+                    h('span', { style: { flex: 'none', opacity: 0.7 } }, expanded ? '▾' : '▸'),
+                    h('span', { className: 'as-chip', 'data-tone': f.staged && !f.unstaged ? 'ok' : 'warn', style: { fontSize: '10.5px', padding: '0 6px' } }, badge),
+                    h('span', { className: 'as-name', title: f.path }, f.path),
+                    f.binary ? h('span', { className: 'as-muted' }, 'bin')
+                      : (f.additions !== null || f.deletions !== null) ? h('span', { style: { flex: 'none' } },
+                          h('span', { style: { color: '#2e9d57' } }, `+${f.additions ?? 0}`), ' ',
+                          h('span', { style: { color: '#d6453d' } }, `-${f.deletions ?? 0}`)) : null,
+                    h('div', { className: 'as-actions', style: { flex: 'none' }, onClick: e => e.stopPropagation() },
+                      (f.unstaged || f.untracked) ? h(Button, {
+                        label: '+', small: true, variant: 'ghost', title: t.cockpitStageBtn ?? 'Stage', disabled: Boolean(busy),
+                        onClick: () => runGitAction(`stage:${f.path}`, () => call('git.stage', { workspace_id: workspaceId, paths: [f.path] })),
+                        testId: `cockpit-stage-${f.path}`,
+                      }) : null,
+                      f.staged ? h(Button, {
+                        label: '−', small: true, variant: 'ghost', title: t.cockpitUnstageBtn ?? 'Unstage', disabled: Boolean(busy),
+                        onClick: () => runGitAction(`unstage:${f.path}`, () => call('git.unstage', { workspace_id: workspaceId, paths: [f.path] })),
+                        testId: `cockpit-unstage-${f.path}`,
+                      }) : null,
+                      (f.unstaged || f.untracked) && !discarding ? h(Button, {
+                        label: '↶', small: true, variant: 'ghost', title: t.cockpitDiscardBtn ?? 'Discard', disabled: Boolean(busy),
+                        onClick: () => setConfirmDiscard(f.path), testId: `cockpit-discard-${f.path}`,
+                      }) : null,
+                      discarding ? h(React.Fragment, null,
+                        h(Button, {
+                          label: t.cockpitDiscardConfirm ?? 'Discard?', small: true, danger: true, disabled: Boolean(busy),
+                          onClick: () => { setConfirmDiscard(null); void runGitAction(`discard:${f.path}`, () => call('git.discard', { workspace_id: workspaceId, paths: [f.path], confirm: true }), t.cockpitDiscardDone ?? 'Discarded.'); },
+                          testId: `cockpit-discard-confirm-${f.path}`,
+                        }),
+                        h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmDiscard(null) })) : null)),
+                  expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'cockpit-diff-viewer' },
+                    h('div', { className: 'as-row', style: { marginBottom: '4px', justifyContent: 'space-between' } },
+                      f.staged && f.unstaged ? h('div', { className: 'as-row', style: { gap: '4px' } },
+                        h(Button, { label: t.cockpitDiffUnstaged ?? 'Unstaged', small: true, pressed: diffScope === 'unstaged', onClick: () => { setDiffScope('unstaged'); void loadFileDiff(f, 'unstaged'); } }),
+                        h(Button, { label: t.cockpitDiffStaged ?? 'Staged', small: true, pressed: diffScope === 'staged', onClick: () => { setDiffScope('staged'); void loadFileDiff(f, 'staged'); } })) : h('span', null),
+                      h('div', { className: 'as-seg' },
+                        h(Button, { label: t.cockpitDiffUnified ?? 'Unified', small: true, pressed: diffMode === 'unified', onClick: () => setDiffMode('unified'), testId: 'cockpit-diff-mode-unified' }),
+                        h(Button, { label: t.cockpitDiffSplit ?? 'Split', small: true, pressed: diffMode === 'split', onClick: () => setDiffMode('split'), testId: 'cockpit-diff-mode-split' }))),
+                    diffLoading ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.loading ?? 'Loading…')
+                      : shownLines.length === 0 ? h('div', { className: 'as-muted', style: { padding: '6px 8px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
+                      : diffMode === 'split'
+                        ? cdhRenderSplitDiff(h, shownLines, { clipped: linesClipped, truncatedLabel: t.cockpitDiffTruncated ?? '… (diff truncated)' })
+                        : h('pre', { className: 'as-diff-view as-mono' },
+                            ...shownLines.map((line, i) => h('div', { key: i, className: 'as-diff-line', 'data-kind': cdLineKind(line) }, line || ' ')),
+                            linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null)) : null);
+              }))),
 
-      isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0) ? h('form', {
+      tab === 'changes' && isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0) ? h('form', {
         className: 'as-row', style: { marginTop: '6px', flexWrap: 'nowrap' }, onSubmit: submitCommit, 'data-testid': 'cockpit-commit-form',
       },
         files.length > 0 ? h(React.Fragment, null,

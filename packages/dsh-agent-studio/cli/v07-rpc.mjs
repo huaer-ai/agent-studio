@@ -10,6 +10,7 @@ import {
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
+import { createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -21,6 +22,9 @@ export const V07_RPC_METHODS = new Set([
   'agent.diff',
   'agent.usage',
   'workspace.worktree.batch_remove',
+  'git.checkpoint.create',
+  'git.checkpoint.list',
+  'git.checkpoint.restore',
   'super_agent.status',
   'super_agent.ensure_workspace',
   ...STUDIO_UX_RPC_METHODS,
@@ -294,6 +298,32 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
     }
     case 'workspace.worktree.batch_remove':
       return handleBatchRemoveWorktrees(principal, input, signal, deps);
+    case 'git.checkpoint.list': {
+      fields(input, ['workspace_id'], ['workspace_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      return { workspace_id: ws.workspace_id, checkpoints: listWorkspaceCheckpoints(store, ws.workspace_id) };
+    }
+    case 'git.checkpoint.create': {
+      fields(input, ['workspace_id', 'label'], ['workspace_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected to create a checkpoint');
+      const label = input.label !== undefined ? text(input.label, 'label', 120) : '';
+      const checkpoint = await createWorkspaceCheckpoint(git.for(ws.anchor_path), store, ws.workspace_id, { label, auto: false, signal });
+      store?.audit?.(principal, 'git.checkpoint.create', ws.workspace_id, 'done', { checkpoint_id: checkpoint.id, oid: checkpoint.short_oid });
+      return { workspace_id: ws.workspace_id, checkpoint, checkpoints: listWorkspaceCheckpoints(store, ws.workspace_id) };
+    }
+    case 'git.checkpoint.restore': {
+      fields(input, ['workspace_id', 'checkpoint_id', 'confirm'], ['workspace_id', 'checkpoint_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected to restore a checkpoint');
+      const res = await restoreWorkspaceCheckpoint(git.for(ws.anchor_path), store, ws.workspace_id, {
+        checkpoint_id: text(input.checkpoint_id, 'checkpoint_id', 64),
+        confirm: input.confirm === true,
+        signal,
+      });
+      store?.audit?.(principal, 'git.checkpoint.restore', ws.workspace_id, 'done', { checkpoint_id: res.restored.id, backup_id: res.backup_checkpoint.id });
+      return { workspace_id: ws.workspace_id, ...res };
+    }
     case 'super_agent.status': {
       fields(input, []);
       if (typeof deps.getSuperAgentStatus === 'function') return deps.getSuperAgentStatus(principal);

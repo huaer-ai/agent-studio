@@ -40,15 +40,22 @@ const stableIdValue = value => nonEmptyStr(value) ?? (typeof value === 'number' 
  * Only the human producer supplies the remote command; a model reply or tool result ends the search.
  * Source-less user inputs remain valid for direct/legacy callers. Never interpret the text as metadata.
  */
-export function extractLatestUserTurn(messages = []) {
+export function extractLatestUserTurn(messages = [], { allowImages = false } = {}) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg?.role === 'assistant' || msg?.role === 'tool') break;
     if (msg?.role !== 'user' || (msg.source !== undefined && msg.source?.kind !== 'user')) continue;
-    if ((Array.isArray(msg.attachments) && msg.attachments.length > 0) || (Array.isArray(msg.images) && msg.images.length > 0)) {
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
       throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts; attachments/images are not supported');
     }
-    if (typeof msg.content === 'string') return { prompt: msg.content, userIndex: i, userMessage: msg };
+    const images = [];
+    if (Array.isArray(msg.images) && msg.images.length > 0) {
+      if (!allowImages) {
+        throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts; attachments/images are not supported');
+      }
+      images.push(...msg.images);
+    }
+    if (typeof msg.content === 'string') return { prompt: msg.content, images, userIndex: i, userMessage: msg };
     if (Array.isArray(msg.content)) {
       const parts = [];
       for (const block of msg.content) {
@@ -57,18 +64,22 @@ export function extractLatestUserTurn(messages = []) {
           parts.push(block.text);
           continue;
         }
+        if (allowImages && typeof block === 'object' && block.type === 'image' && block.attachment && typeof block.attachment === 'object') {
+          images.push(block.attachment);
+          continue;
+        }
         const kind = typeof block === 'object' && typeof block.type === 'string' ? block.type : typeof block;
         throw new StudioError(
           'unsupported-input',
           `remote code agent backends only support text prompts; unsupported content block "${kind}" in latest user message`,
         );
       }
-      return { prompt: parts.join('\n'), userIndex: i, userMessage: msg };
+      return { prompt: parts.join('\n'), images, userIndex: i, userMessage: msg };
     }
-    if (msg.content === null || msg.content === undefined) return { prompt: '', userIndex: i, userMessage: msg };
+    if (msg.content === null || msg.content === undefined) return { prompt: '', images, userIndex: i, userMessage: msg };
     throw new StudioError('unsupported-input', 'latest user message content is not representable as text');
   }
-  return { prompt: '', userIndex: -1, userMessage: null };
+  return { prompt: '', images: [], userIndex: -1, userMessage: null };
 }
 
 export function latestPromptText(messages = []) {
