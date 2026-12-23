@@ -227,9 +227,9 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
           const tl = riBuildTimeline(logState.events);
           return tl.length > 0 ? h('div', { className: 'as-ri-timeline', 'data-testid': 'run-log-structured' }, ...riRenderTimelineItems(h, { timeline: tl, run: entry, t })) : null;
         })(),
-        h('details', { className: 'as-muted', style: { fontSize: '11px' } },
+        h('details', { open: true, className: 'as-muted', style: { fontSize: '11px' } },
           h('summary', { style: { cursor: 'pointer' } }, `Raw events (${logState.events.length})`),
-          h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
+          h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '120px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
             logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—'))) : null);
   }
 
