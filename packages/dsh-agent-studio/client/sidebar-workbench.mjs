@@ -5,13 +5,14 @@ import { dictionary as wbDictionary } from './i18n.mjs';
 import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
 import { createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
 import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
+import { createCockpitScriptsDrawer } from './cockpit-scripts-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 
 export const WB_TAB_ID = 'agent-studio:workbench';
 export const WB_TAB_KIND = 'agent-studio-workbench';
-export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'preview', 'runs', 'worktree', 'verify']);
+export const WB_SECTIONS = Object.freeze(['diff', 'pr', 'scripts', 'preview', 'runs', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
 const wbSectionBySession = new Map();
@@ -94,6 +95,7 @@ function wbSectionTitle(t, section) {
   switch (section) {
     case 'diff': return t.wbTabGit ?? 'Git';
     case 'pr': return t.wbTabPr ?? 'PR';
+    case 'scripts': return t.wbTabScripts ?? 'Scripts';
     case 'preview': return t.wbTabPreview ?? 'Preview';
     case 'runs': return t.wbTabRuns ?? 'Runs';
     case 'worktree': return t.wbTabWorktree ?? 'Worktree';
@@ -106,13 +108,14 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const h = React.createElement;
   const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button, Problem });
   const CockpitPrDrawer = createCockpitPrDrawer({ React, call, Button, Problem });
+  const CockpitScriptsDrawer = createCockpitScriptsDrawer({ React, call, Button, Problem });
   const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, initialPreviewPort = null, onOpenPreviewPort, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'runs') {
       return h(CockpitRunsDrawer, { t, sessionRuns, currentSessionId: sessionId, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
@@ -120,7 +123,8 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
     if (!ws) return null;
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onChanged: () => onChanged?.(true), onClose });
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onChanged: () => onChanged?.(false), onClose });
-    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, onClose });
+    if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onOpenPreviewPort, onClose });
+    if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onClose });
     if (section === 'worktree') {
       return ws.worktree
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
@@ -166,6 +170,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const navSec = tabInfo?.tab?.navigation?.params?.section;
     const navRev = tabInfo?.tab?.navigation?.revision ?? 0;
     const [section, setSection] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
+    const [pendingPort, setPendingPort] = useState(null);
     const [rich, setRich] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -243,6 +248,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       : [
           { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
           { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
+          { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
           { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
           { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
           { id: 'worktree', label: `🌿 ${ws?.worktree ? (t.worktreeSettle ?? 'Settle') : (t.wbTabWorktree ?? 'Worktree')}` },
@@ -268,6 +274,8 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
               t.wbNoWorkspace ?? 'Open a registered Agent Studio workspace session to inspect Git, PR/CI, Preview, Runs & Worktrees here.')
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
+              initialPreviewPort: pendingPort,
+              onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
               onChanged: handleChanged, onOpenRuns: openRunsPanel, onOpenSession: openRunSessionById,
               onSpawnedSession: openSpawnedSession, onClose: closeTab,
             })));

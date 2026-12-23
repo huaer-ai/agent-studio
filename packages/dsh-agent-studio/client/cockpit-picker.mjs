@@ -54,7 +54,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup, onForkSession }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, compact = false, onPolicyChanged, onOpenSetup, onForkSession }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
@@ -218,6 +218,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const triggerLabel = shortModel
       ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
       : `${agentBadge} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`;
+    const shownTrigger = compact ? `${agentBadge} ▾` : triggerLabel;
 
     const toggleOpen = () => {
       setOpen(v => {
@@ -232,10 +233,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     return h('div', { className: 'as-picker-wrap', ref: wrapRef },
       h('button', {
         type: 'button', className: 'as-cockpit-pill',
+        title: compact ? triggerLabel : undefined,
         'aria-expanded': String(open), 'data-active': String(open),
         'data-testid': 'cockpit-model-picker-toggle',
         onClick: toggleOpen,
-      }, triggerLabel),
+      }, shownTrigger),
       open ? h('div', {
         className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker',
         'data-testid': 'cockpit-model-picker', onKeyDown: onPopoverKeyDown,

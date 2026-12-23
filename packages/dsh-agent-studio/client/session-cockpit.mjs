@@ -406,7 +406,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               onClick: () => openSection('runs'), 'data-testid': 'cockpit-usage-pill',
             }, `🪙${sessUsageLabel}`) : null),
           h(CockpitModelPicker, {
-            key: sessionId, t, sessionId, rich, dshSelection,
+            key: sessionId, t, sessionId, rich, dshSelection, compact: true,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             onForkSession: ws?.dsh_workspace_id ? forkSessionWithPolicy : null,
             onPolicyChanged: res => {

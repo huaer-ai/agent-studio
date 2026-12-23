@@ -147,6 +147,7 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
 
   // 2b) Verify 390x844 phone viewport has ZERO horizontal scrolling on Hosts tab (panel.test.mjs:231)
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForFunction(() => (document.querySelector('[data-testid="agent-studio-panel"]')?.clientWidth ?? 0) >= 300, null, { timeout: 3000 });
   const phoneLayout = await ui('agent-studio-panel').evaluate(el => ({ scroll: el.scrollWidth, client: el.clientWidth }));
   assert.ok(phoneLayout.scroll <= phoneLayout.client, `no horizontal scrolling on a 390px phone (${JSON.stringify(phoneLayout)})`);
   await page.setViewportSize({ width: 1280, height: 800 });

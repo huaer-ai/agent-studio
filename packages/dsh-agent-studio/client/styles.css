@@ -259,7 +259,7 @@ textarea.as-input{resize:vertical}
 .as-wb-body>.as-note{margin-top:0!important;border:0;padding:0;background:transparent}
 .as-wb-body .as-scroll{max-height:none!important}
 .as-wb-body .as-preview-iframe{height:520px}
-.as-wb-body [data-testid=cockpit-diff-close],.as-wb-body [data-testid=cockpit-pr-close],.as-wb-body [data-testid=preview-close-drawer],.as-wb-body [data-testid=cockpit-runs-close]{display:none}
+.as-wb-body [data-testid=cockpit-diff-close],.as-wb-body [data-testid=cockpit-pr-close],.as-wb-body [data-testid=preview-close-drawer],.as-wb-body [data-testid=cockpit-runs-close],.as-wb-body [data-testid=scripts-close]{display:none}
 @keyframes asPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .as-pulse{animation:asPulse 1.4s ease-in-out infinite}
 .as-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px;align-items:start;min-width:0}
