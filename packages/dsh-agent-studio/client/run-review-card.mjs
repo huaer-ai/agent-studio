@@ -1,5 +1,6 @@
-// D6-B Per-Turn Diff Review Card & Persisted Cross-Restart Run History Tree / Replay panel.
-// Inlined into /agent-studio-assets/hosts-tab.mjs via runs-tab.mjs; prefix top-level helpers with `rc`.
+// D6-B Per-Turn Diff Review Card & Persisted Cross-Restart Run History Tree / Structured Replay panel.
+// Inlined into /agent-studio-assets/workspaces-tab.mjs via runs-tab.mjs; prefix top-level helpers with `rc`.
+import { riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
 
 export function createRunDiffPanel({ React, call, Button, Problem }) {
   const h = React.createElement;
@@ -74,16 +75,26 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
           label: isReplaying ? (t.runHideLogs ?? 'Hide logs') : (t.runHistoryReplay ?? 'Replay'),
           small: true, onClick: () => onReplay(node.run_id), testId: `history-replay-${node.run_id}`,
         })),
-      isReplaying && replayData ? h('pre', {
-        className: 'as-mono as-scroll',
-        style: { maxHeight: '160px', fontSize: '11px', margin: '0 0 6px', whiteSpace: 'pre-wrap' },
-        'data-testid': 'run-history-replay-output',
-      }, (replayData.events ?? []).map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—') : null,
+      isReplaying && replayData ? h('div', { className: 'as-ri-box', style: { margin: '2px 0 6px' }, 'data-testid': 'run-history-structured' },
+        (() => {
+          const evs = replayData.events ?? [];
+          const tl = riBuildTimeline(evs);
+          return tl.length > 0
+            ? h('div', { className: 'as-ri-timeline' }, ...riRenderTimelineItems(h, { timeline: tl, run: node, t }))
+            : h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.');
+        })(),
+        h('details', { className: 'as-muted', style: { fontSize: '11px' } },
+          h('summary', { style: { cursor: 'pointer' } }, `Raw events (${(replayData.events ?? []).length})`),
+          h('pre', {
+            className: 'as-mono as-scroll',
+            style: { maxHeight: '140px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' },
+            'data-testid': 'run-history-replay-output',
+          }, (replayData.events ?? []).map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—'))) : null,
       ...(Array.isArray(node.children) ? node.children.map(child => rcRenderNode({ node: child, depth: depth + 1, t, replayingId, replayData, onReplay, onMarkRead })) : []));
   }
 
-  return function RunHistoryPanel({ t }) {
-    const [open, setOpen] = useState(false);
+  return function RunHistoryPanel({ t, defaultOpen = false }) {
+    const [open, setOpen] = useState(Boolean(defaultOpen));
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
     const [tree, setTree] = useState(null);
@@ -91,7 +102,11 @@ export function createRunHistoryPanel({ React, call, Badge, Button, Problem }) {
     const [replayData, setReplayData] = useState(null);
     const alive = useRef(true);
     const replaySeqRef = useRef(0);
-    useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+    useEffect(() => {
+      alive.current = true;
+      if (defaultOpen && !tree) void loadTree();
+      return () => { alive.current = false; };
+    }, [defaultOpen]);
 
     const loadTree = async () => {
       setLoading(true);

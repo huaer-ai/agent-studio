@@ -126,6 +126,45 @@ function riMergeEvents(prev, incoming) {
   return [...bySeq.values()].sort((a, b) => (a?.seq ?? 0) - (b?.seq ?? 0)).slice(-300);
 }
 
+/** Render structured timeline cards (coalesced prose, collapsible tool steps, #162-safe approval, errors, exit). */
+export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, Button = null, sendControl = null, onOpenRuns = null }) {
+  return timeline.map((item, idx) => {
+    if (item.type === 'text') {
+      return h('div', { key: `t-${idx}`, className: 'as-ri-prose' }, item.text);
+    }
+    if (item.type === 'tool') {
+      const icon = item.failed ? '✕' : (item.status === 'done' ? '✓' : '⋯');
+      const tone = item.failed ? 'bad' : (item.status === 'done' ? 'ok' : 'warn');
+      return h('details', { key: `tool-${item.id}-${idx}`, className: 'as-ri-tool', 'data-tone': tone, 'data-testid': `ri-tool-${item.id}` },
+        h('summary', { className: 'as-ri-tool-head as-mono' },
+          h('span', { className: 'as-ri-tool-badge', 'data-tone': tone }, icon),
+          h('strong', null, item.name),
+          item.summary ? h('span', { className: 'as-muted as-name' }, item.summary) : null,
+          h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10px', padding: '0 6px' } }, item.status)),
+        item.output ? h('pre', { className: 'as-ri-tool-out as-mono' }, item.output) : null);
+    }
+    if (item.type === 'approval') {
+      const isPending = Boolean(run?.pending_approval_id && run.pending_approval_id === item.approval_id);
+      const safeAllow = isPending && !item.truncated && item.has_details && Boolean(item.tool || item.summary);
+      return h('div', { key: `ap-${idx}`, className: 'as-live-approval', style: { fontSize: '12px' } },
+        h('strong', null, `⚠ ${item.tool}`),
+        h('span', { className: 'as-mono as-grow' }, item.summary || item.approval_id),
+        isPending && Button && sendControl ? h('div', { className: 'as-actions' },
+          safeAllow ? h(Button, { label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => sendControl('allow', { command: 'approve', approval_id: item.approval_id, decision: 'allow' }) })
+            : h(Button, { label: t.cockpitApprovalReviewBtn ?? 'Review details', small: true, variant: 'primary', onClick: () => onOpenRuns?.() }),
+          h(Button, { label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy), onClick: () => sendControl('deny', { command: 'approve', approval_id: item.approval_id, decision: 'deny' }) })) : null);
+    }
+    if (item.type === 'error') {
+      return h('div', { key: `err-${idx}`, className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '4px 8px' } }, item.text);
+    }
+    if (item.type === 'exit') {
+      return h('div', { key: `ex-${idx}`, className: 'as-muted as-mono', style: { fontSize: '11px' } },
+        `■ ${item.state}${item.exit_code !== null ? ` (exit ${item.exit_code})` : ''}`);
+    }
+    return null;
+  });
+}
+
 export function createCockpitRunInspector({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -251,41 +290,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
         ? h('div', { className: 'as-ri-timeline', 'data-testid': 'cockpit-run-logs-output' },
             loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
               : timeline.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.')
-              : timeline.map((item, idx) => {
-                  if (item.type === 'text') {
-                    return h('div', { key: `t-${idx}`, className: 'as-ri-prose' }, item.text);
-                  }
-                  if (item.type === 'tool') {
-                    const icon = item.failed ? '✕' : (item.status === 'done' ? '✓' : '⋯');
-                    const tone = item.failed ? 'bad' : (item.status === 'done' ? 'ok' : 'warn');
-                    return h('details', { key: `tool-${item.id}-${idx}`, className: 'as-ri-tool', 'data-tone': tone, 'data-testid': `ri-tool-${item.id}` },
-                      h('summary', { className: 'as-ri-tool-head as-mono' },
-                        h('span', { className: 'as-ri-tool-badge', 'data-tone': tone }, icon),
-                        h('strong', null, item.name),
-                        item.summary ? h('span', { className: 'as-muted as-name' }, item.summary) : null,
-                        h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10px', padding: '0 6px' } }, item.status)),
-                      item.output ? h('pre', { className: 'as-ri-tool-out as-mono' }, item.output) : null);
-                  }
-                  if (item.type === 'approval') {
-                    const isPending = run.pending_approval_id && run.pending_approval_id === item.approval_id;
-                    const safeAllow = isPending && !item.truncated && item.has_details && Boolean(item.tool || item.summary);
-                    return h('div', { key: `ap-${idx}`, className: 'as-live-approval', style: { fontSize: '12px' } },
-                      h('strong', null, `⚠ ${item.tool}`),
-                      h('span', { className: 'as-mono as-grow' }, item.summary || item.approval_id),
-                      isPending ? h('div', { className: 'as-actions' },
-                        safeAllow ? h(Button, { label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => sendControl('allow', { command: 'approve', approval_id: item.approval_id, decision: 'allow' }) })
-                          : h(Button, { label: t.cockpitApprovalReviewBtn ?? 'Review details', small: true, variant: 'primary', onClick: () => onOpenRuns?.() }),
-                        h(Button, { label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy), onClick: () => sendControl('deny', { command: 'approve', approval_id: item.approval_id, decision: 'deny' }) })) : null);
-                  }
-                  if (item.type === 'error') {
-                    return h('div', { key: `err-${idx}`, className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '4px 8px' } }, item.text);
-                  }
-                  if (item.type === 'exit') {
-                    return h('div', { key: `ex-${idx}`, className: 'as-muted as-mono', style: { fontSize: '11px' } },
-                      `■ ${item.state}${item.exit_code !== null ? ` (exit ${item.exit_code})` : ''}`);
-                  }
-                  return null;
-                }))
+              : riRenderTimelineItems(h, { timeline, run, t, busy, Button, sendControl, onOpenRuns }))
         : h('div', { className: 'as-ri-diff', 'data-testid': 'ri-diff-output' },
             diffLoading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
               : !diffData || diffFiles.length === 0 ? h('div', { className: 'as-muted' }, t.runDiffClean ?? 'No file changes recorded.')

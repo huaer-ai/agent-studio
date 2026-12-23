@@ -17,6 +17,8 @@ import { createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCh
 import { DshLlmBridgeAdapter } from './dsh-llm-bridge.mjs';
 import { createWorkspaceImageStager, stageTurnImages } from './dsh-llm-bridge-attachments.mjs';
 import { handleSessionCockpitStatus, readDshPermissionPreset } from './studio-ux-cockpit-rpc.mjs';
+import { collectSessionRuns } from './cockpit-session-runs.mjs';
+import { createRunsBoard } from '../client/runs-board.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 import { riBuildTimeline, createCockpitRunInspector } from '../client/cockpit-run-inspector.mjs';
 import { cdhParseSplitRows } from '../client/cockpit-diff-helpers.mjs';
@@ -69,54 +71,30 @@ function walkTree(node, fn) {
 }
 
 function makeMiniReact() {
-  const hooks = [];
-  const effects = [];
-  let cursor = 0;
-  let componentFn = null;
-  let lastProps = null;
-  let tree = null;
+  const hooks = [], effects = [];
+  let cursor = 0, componentFn = null, lastProps = null;
   const React = {
     Fragment: Symbol('Fragment'),
     createElement: (type, props, ...children) => ({ type, props: { ...(props ?? {}), children: children.length <= 1 ? children[0] : children } }),
     useState(init) {
       const idx = cursor++;
       if (!(idx in hooks)) hooks[idx] = typeof init === 'function' ? init() : init;
-      const set = v => { hooks[idx] = typeof v === 'function' ? v(hooks[idx]) : v; };
-      return [hooks[idx], set];
+      return [hooks[idx], v => { hooks[idx] = typeof v === 'function' ? v(hooks[idx]) : v; }];
     },
-    useRef(init) {
-      const idx = cursor++;
-      if (!(idx in hooks)) hooks[idx] = { current: init };
-      return hooks[idx];
-    },
+    useRef(init) { const idx = cursor++; if (!(idx in hooks)) hooks[idx] = { current: init }; return hooks[idx]; },
     useEffect(fn, deps) {
-      const idx = cursor++;
-      const prev = hooks[idx];
-      const changed = !prev || !deps || deps.some((d, i) => d !== prev.deps?.[i]);
-      if (changed) {
-        effects.push({ idx, fn, deps, prevCleanup: prev?.cleanup });
-      }
+      const idx = cursor++, prev = hooks[idx];
+      if (!prev || !deps || deps.some((d, i) => d !== prev.deps?.[i])) effects.push({ idx, fn, deps, prevCleanup: prev?.cleanup });
       hooks[idx] = { deps, cleanup: prev?.cleanup };
     },
   };
   const render = (Comp, props) => {
-    componentFn = Comp;
-    lastProps = props;
-    cursor = 0;
-    effects.length = 0;
-    tree = Comp(props);
-    for (const ef of effects) {
-      ef.prevCleanup?.();
-      const cleanup = ef.fn();
-      hooks[ef.idx] = { deps: ef.deps, cleanup: typeof cleanup === 'function' ? cleanup : null };
-    }
+    componentFn = Comp; lastProps = props; cursor = 0; effects.length = 0;
+    const tree = Comp(props);
+    for (const ef of effects) { ef.prevCleanup?.(); const cleanup = ef.fn(); hooks[ef.idx] = { deps: ef.deps, cleanup: typeof cleanup === 'function' ? cleanup : null }; }
     return tree;
   };
-  const rerender = () => render(componentFn, lastProps);
-  const cleanupAll = () => {
-    for (const h of hooks) if (typeof h?.cleanup === 'function') h.cleanup();
-  };
-  return { React, render, rerender, cleanupAll };
+  return { React, render, rerender: () => render(componentFn, lastProps), cleanupAll: () => { for (const h of hooks) if (typeof h?.cleanup === 'function') h.cleanup(); } };
 }
 
 test('v1.6 Git Checkpoints: create, list, zero git stash pollution, and undoable restore with auto-backup', async t => {
@@ -286,6 +264,53 @@ test('v1.6 Bidirectional Permission Sync: DSH permissionPresets.current reflects
     coordinator: { list: () => [], activeForSession: () => null },
   });
   assert.equal(status.session_policy.permission_mode, 'full_access');
+});
+
+test('v1.6 Cross-Restart Subagent Tree & Kanban Inspect: merges persisted SQLite run_history and inspects subagent-* cards', () => {
+  const persisted = [
+    { run_id: 'r-parent', session_id: 'sess-main', backend: 'codex', state: 'completed', created_at: '2026-12-23T01:00:00Z' },
+    { run_id: 'r-child', session_id: 'subagent-1', parent_session_id: 'sess-main', parent_run_id: 'r-parent', root_run_id: 'r-parent', backend: 'claude-code', label: 'audit', state: 'completed', created_at: '2026-12-23T01:01:00Z' },
+    { run_id: 'r-grand', session_id: 'subagent-2', parent_run_id: 'r-child', root_run_id: 'r-parent', backend: 'opencode', label: 'fix', state: 'completed', created_at: '2026-12-23T01:02:00Z' },
+  ];
+  const fakeLineage = {
+    journal: {
+      hasTables: () => true,
+      listHistory: (_p, f) => persisted.filter(r => (f.session_id && r.session_id === f.session_id) || (f.parent_session_id && r.parent_session_id === f.parent_session_id) || (f.root_run_id && r.root_run_id === f.root_run_id)),
+    },
+    decorateRun: r => r,
+    decorateRuns: list => list,
+  };
+  // Empty in-memory coordinator simulates fresh restart!
+  const { sessionRuns } = collectSessionRuns('owner', 'sess-main', { list: () => [], activeForSession: () => null }, fakeLineage);
+  assert.deepEqual(sessionRuns.map(r => r.run_id), ['r-parent', 'r-child', 'r-grand']);
+
+  // Kanban card for subagent-* has kanban-inspect-toggle even when canOpenSession is false
+  const host = makeMiniReact();
+  const Button = props => host.React.createElement('button', { 'data-testid': props.testId, onClick: props.onClick }, props.label);
+  const Badge = props => host.React.createElement('span', null, props.label);
+  const FakeInspector = props => host.React.createElement('div', { 'data-testid': 'kanban-inspector-mounted' }, props.run.run_id);
+  const Board = createRunsBoard({ React: host.React, Badge, Button, RunDiffPanel: null, RunInspector: FakeInspector });
+  const tree = host.render(Board, {
+    t: AUTOMATION_TEXT.en,
+    columns: [{ key: 'completed', title: 'Done' }],
+    grouped: { completed: [persisted[1]] },
+    workspaceLabelFor: () => 'demo', hostLabelFor: () => 'rb',
+    readSet: new Set(), canOpenFor: () => false, onOpenSession: () => {}, onToggleRead: () => {}, onInterrupt: () => {},
+  });
+  let inspectBtn = null;
+  const expandAndWalk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { for (const c of node) expandAndWalk(c); return; }
+    if (typeof node.type === 'function' && node.type !== Button && node.type !== Badge) {
+      expandAndWalk(node.type(node.props));
+      return;
+    }
+    if (node.props?.testId === 'kanban-inspect-toggle' || node.props?.['data-testid'] === 'kanban-inspect-toggle') inspectBtn = node;
+    if (node.props?.children) expandAndWalk(node.props.children);
+  };
+  expandAndWalk(tree);
+  assert.ok(inspectBtn, 'Kanban card must expose Inspect button for subagent-* runs');
+  host.cleanupAll();
 });
 
 test('v1.6 Structured Run Inspector: coalesces prose, pairs tool cards, enforces #162, streams live & renders Run Diff', async () => {
