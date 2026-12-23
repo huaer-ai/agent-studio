@@ -234,6 +234,11 @@ textarea.as-input{resize:vertical}
 .as-ri-tool-badge{font-weight:700;flex:none}.as-ri-tool-badge[data-tone=ok]{color:var(--as-ok)}.as-ri-tool-badge[data-tone=bad]{color:var(--as-danger)}.as-ri-tool-badge[data-tone=warn]{color:var(--as-warn)}
 .as-ri-tool-out{margin:0;padding:6px 8px;border-top:1px dashed var(--as-soft);max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;color:var(--as-muted)}
 .as-cp-box{display:flex;flex-direction:column;gap:4px}
+.as-branch-panel{margin:4px 0 6px;padding:8px 10px;border-radius:8px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas)}
+.as-live-step{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+.as-preview-embed{margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas)}
+.as-preview-stage{display:flex;justify-content:center;width:100%;overflow:auto;border-radius:6px;background:color-mix(in srgb,var(--as-hover) 50%,transparent);padding:4px}
+.as-preview-iframe{height:380px;max-width:100%;border:1px solid var(--as-border);border-radius:6px;background:#fff}
 @keyframes asPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .as-pulse{animation:asPulse 1.4s ease-in-out infinite}
 .as-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px;align-items:start;min-width:0}

@@ -2,7 +2,33 @@
 // Merges live in-memory AgentRunCoordinator runs with persisted Schema-19 run_history records
 // (matching session_id, parent_session_id, and descendant root_run_id trees) so subagents survive restarts.
 
-function toCockpitRun(d) {
+function extractLatestStep(journal, principal, run) {
+  if (!run || (run.state !== 'running' && run.state !== 'starting')) return null;
+  if (!journal?.hasTables?.() || typeof journal.replayEvents !== 'function') return null;
+  try {
+    const afterSeq = Math.max(0, (run.last_seq ?? 0) - 25);
+    const res = journal.replayEvents(principal, run.run_id, { after_seq: afterSeq, limit: 25 });
+    const evs = Array.isArray(res?.events) ? res.events : [];
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const ev = evs[i];
+      if (!ev || (ev.kind !== 'tool_call' && ev.kind !== 'tool_result')) continue;
+      const d = ev.data ?? {};
+      const part = d.part;
+      const name = String(part?.tool ?? d.name ?? d.tool ?? d.type ?? 'tool');
+      const rawSummary = part?.state?.title ?? d.summary ?? d.command ?? d.path ?? '';
+      const summary = String(rawSummary).replace(/\s+/g, ' ').trim().slice(0, 72);
+      const status = ev.kind === 'tool_result'
+        ? (d.is_error || d.error || (typeof d.exit_code === 'number' && d.exit_code !== 0) ? 'error' : 'done')
+        : String(part?.state?.status ?? d.status ?? 'running');
+      return { kind: ev.kind, name, summary, status, seq: ev.seq ?? 0 };
+    }
+  } catch (err) {
+    void err;
+  }
+  return null;
+}
+
+function toCockpitRun(d, latestStep = null) {
   return {
     run_id: d.run_id,
     session_id: d.session_id,
@@ -21,6 +47,7 @@ function toCockpitRun(d) {
     pending_approval: d.pending_approval ?? null,
     usage_summary: d.usage_summary ?? null,
     diff_summary: d.diff_summary ?? null,
+    ...(latestStep ? { latest_step: latestStep } : {}),
   };
 }
 
@@ -71,10 +98,14 @@ export function collectSessionRuns(principal, sessionId, coordinator, runLineage
   const rawActive = coordinator?.activeForSession?.(principal, sessionId)
     ?? ownRuns.find(r => r.state === 'running' || r.state === 'starting')
     ?? null;
-  const activeRun = rawActive ? decorate(rawActive) : null;
+  const rawActiveObj = rawActive ? decorate(rawActive) : null;
+  const activeStep = rawActiveObj ? extractLatestStep(journal, principal, rawActiveObj) : null;
+  const activeRun = rawActiveObj ? toCockpitRun(rawActiveObj, activeStep) : null;
   const latestRun = activeRun ?? ownRuns.at(-1) ?? merged.at(-1) ?? null;
-  const sessionRuns = merged.slice(-20).map(r => toCockpitRun(
-    r.run_id === activeRun?.run_id ? activeRun : (r.run_id === latestRun?.run_id ? latestRun : r),
-  ));
+  const sessionRuns = merged.slice(-20).map(r => {
+    const src = r.run_id === rawActiveObj?.run_id ? rawActiveObj : (r.run_id === latestRun?.run_id ? latestRun : r);
+    const step = r.run_id === rawActiveObj?.run_id ? activeStep : extractLatestStep(journal, principal, src);
+    return toCockpitRun(src, step);
+  });
   return { activeRun, latestRun, sessionRuns };
 }

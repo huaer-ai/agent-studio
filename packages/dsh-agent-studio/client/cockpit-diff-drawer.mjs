@@ -1,7 +1,7 @@
 // v1.5/v1.6 Interactive In-Session Diff Viewer (Unified + Split), Per-File Stage/Unstage/Discard,
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
-import { cdhRenderSplitDiff, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
+import { cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
 
@@ -51,6 +51,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const CheckpointsSection = createCheckpointsSection({ React, call, Button });
+  const BranchPanel = createBranchPanel({ React, call, Button });
 
   return function CockpitDiffDrawer({ t, workspaceId, initialDiff, diffSource, onChanged, onClose }) {
     const [tab, setTab] = useState('changes');
@@ -58,6 +59,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [loading, setLoading] = useState(true);
     const [checkpoints, setCheckpoints] = useState([]);
     const [cpLoading, setCpLoading] = useState(false);
+    const [branchOpen, setBranchOpen] = useState(false);
+    const [branches, setBranches] = useState([]);
+    const [branchesLoading, setBranchesLoading] = useState(false);
     const [busy, setBusy] = useState(null);
     const [selectedPath, setSelectedPath] = useState(null);
     const [diffScope, setDiffScope] = useState('unstaged');
@@ -82,6 +86,39 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         void err;
       } finally {
         if (aliveRef.current) setCpLoading(false);
+      }
+    };
+
+    const loadBranches = async () => {
+      if (!workspaceId) return;
+      setBranchesLoading(true);
+      try {
+        const res = await call('git.branches', { workspace_id: workspaceId });
+        if (aliveRef.current && Array.isArray(res?.branches)) setBranches(res.branches);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBranchesLoading(false);
+      }
+    };
+
+    const toggleBranches = () => {
+      const next = !branchOpen;
+      setBranchOpen(next);
+      if (next) void loadBranches();
+    };
+
+    const suggestCommit = async () => {
+      if (busy || !workspaceId) return;
+      setBusy('suggest');
+      setError(null);
+      try {
+        const res = await call('git.suggest_commit', { workspace_id: workspaceId });
+        if (aliveRef.current && res?.message) setCommitMsg(res.message);
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
       }
     };
 
@@ -204,7 +241,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
             testId: 'cockpit-diff-tab-checkpoints',
           })),
         h('span', { className: 'as-grow' }),
-        branch?.head ? h('span', { className: 'as-chip as-mono' }, `⎇ ${branch.head}`) : null,
+        branch?.head ? h('button', {
+          type: 'button', className: 'as-chip as-mono as-topo-linkchip', 'aria-expanded': String(branchOpen),
+          onClick: toggleBranches, 'data-testid': 'cockpit-branch-toggle',
+        }, `⎇ ${branch.head} ${branchOpen ? '▴' : '▾'}`) : null,
         branch && (branch.ahead > 0 || branch.behind > 0)
           ? h('span', { className: 'as-chip as-mono', 'data-tone': branch.ahead > 0 ? 'ok' : 'warn' },
               `${branch.ahead > 0 ? `↑${branch.ahead}` : ''}${branch.ahead > 0 && branch.behind > 0 ? ' ' : ''}${branch.behind > 0 ? `↓${branch.behind}` : ''}`) : null,
@@ -222,6 +262,16 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
       error ? h(Problem, { t, error, testId: 'cockpit-diff-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, feedback) : null,
+      branchOpen && isRepo ? h(BranchPanel, {
+        t, workspaceId, branches, loading: branchesLoading, busy, setBusy,
+        onSwitched: async st => {
+          setBranchOpen(false);
+          if (st?.repository !== undefined) setStatus(st); else await loadStatus(false);
+          setSelectedPath(null); setFileDiff(null);
+          await onChanged?.();
+        },
+        onError: setError, onFeedback: setFeedback,
+      }) : null,
 
       !isRepo ? h('div', { className: 'as-muted' }, t.cockpitNotGitRepo ?? 'Not a Git repository.')
         : tab === 'checkpoints'
@@ -300,7 +350,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                             linesClipped ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null)) : null);
               }))),
 
-      tab === 'changes' && isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0) ? h('form', {
+      tab === 'changes' && isRepo && (files.length > 0 || (branch?.ahead ?? 0) > 0 || (branch?.behind ?? 0) > 0) ? h('form', {
         className: 'as-row', style: { marginTop: '6px', flexWrap: 'nowrap' }, onSubmit: submitCommit, 'data-testid': 'cockpit-commit-form',
       },
         files.length > 0 ? h(React.Fragment, null,
@@ -310,12 +360,23 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
             onChange: e => setCommitMsg(e.target.value), 'data-testid': 'cockpit-commit-input',
           }),
           h(Button, {
+            label: busy === 'suggest' ? (t.loading ?? '…') : `✨ ${t.cockpitSuggestCommitBtn ?? 'Suggest'}`,
+            small: true, variant: 'ghost', disabled: Boolean(busy),
+            onClick: suggestCommit, testId: 'cockpit-suggest-commit',
+          }),
+          h(Button, {
             label: busy === 'commit' ? (t.loading ?? '…') : (stagedFiles.length > 0
               ? (t.cockpitCommitStagedBtn ? t.cockpitCommitStagedBtn(stagedFiles.length) : `Commit (${stagedFiles.length})`)
               : (t.cockpitStageCommitBtn ?? 'Stage & Commit')),
             small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !commitMsg.trim(),
             testId: 'cockpit-commit-btn',
           })) : h('span', { className: 'as-grow' }),
+        branch?.behind > 0 ? h(Button, {
+          label: busy === 'pull' ? (t.loading ?? '…') : `${t.cockpitPullBtn ?? 'Pull'} ↓${branch.behind}`,
+          small: true, disabled: Boolean(busy),
+          onClick: () => runGitAction('pull', () => call('git.pull', { workspace_id: workspaceId }), t.cockpitPullDone ?? 'Pulled from remote.'),
+          testId: 'cockpit-pull-btn',
+        }) : null,
         branch?.ahead > 0 ? h(Button, {
           label: busy === 'push' ? (t.loading ?? '…') : `${t.cockpitPushBtn ?? 'Push'} ↑${branch.ahead}`,
           small: true, disabled: Boolean(busy),

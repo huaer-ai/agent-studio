@@ -11,6 +11,7 @@ import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
 import { createWorkspaceCheckpoint, listWorkspaceCheckpoints, restoreWorkspaceCheckpoint } from '../git/checkpoint-ops.mjs';
+import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
 
 export const V07_RPC_METHODS = new Set([
@@ -25,6 +26,7 @@ export const V07_RPC_METHODS = new Set([
   'git.checkpoint.create',
   'git.checkpoint.list',
   'git.checkpoint.restore',
+  'git.suggest_commit',
   'super_agent.status',
   'super_agent.ensure_workspace',
   ...STUDIO_UX_RPC_METHODS,
@@ -323,6 +325,12 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       });
       store?.audit?.(principal, 'git.checkpoint.restore', ws.workspace_id, 'done', { checkpoint_id: res.restored.id, backup_id: res.backup_checkpoint.id });
       return { workspace_id: ws.workspace_id, ...res };
+    }
+    case 'git.suggest_commit': {
+      fields(input, ['workspace_id'], ['workspace_id']);
+      const ws = workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+      requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected, 'environment-unavailable', 'workspace must be connected to suggest a commit message');
+      return { workspace_id: ws.workspace_id, ...(await suggestCommitMessage(git.for(ws.anchor_path), { signal })) };
     }
     case 'super_agent.status': {
       fields(input, []);

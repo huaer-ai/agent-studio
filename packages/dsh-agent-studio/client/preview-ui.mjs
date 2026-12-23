@@ -1,4 +1,10 @@
-// Inline Port Preview Drawer for WorkspacesTab (Phase B · M5; inlined into /agent-studio-assets/workspaces-tab.mjs).
+// Inline Port Preview Drawer with Embedded Responsive Viewport Frame (Phase B · M5 + v1.7; inlined into /agent-studio-assets/workspaces-tab.mjs).
+const PV_VIEWPORTS = Object.freeze([
+  ['desktop', '🖥️', '100%'],
+  ['tablet', '▭', '768px'],
+  ['mobile', '📱', '390px'],
+]);
+
 export function createPreviewDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
@@ -10,6 +16,9 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
     const [copiedId, setCopiedId] = useState(null);
+    const [embedId, setEmbedId] = useState(null);
+    const [viewport, setViewport] = useState('desktop');
+    const [reloadKey, setReloadKey] = useState(0);
     const alive = useRef(true);
 
     const loadList = async () => {
@@ -92,12 +101,44 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       hasCspMode ? h('div', { className: 'as-muted', 'data-testid': 'preview-csp-notice' },
         t.previewCspNotice ?? 'Mode 5B (CSP Sandbox · opaque null Origin): cookies & storage are disabled.') : null,
       items.length === 0 && !loading ? h('div', { className: 'as-muted' }, t.previewEmpty ?? 'No active port previews for this workspace.') : null,
-      ...items.map(it => h('div', { key: it.preview_id, className: 'as-list-row', 'data-testid': 'preview-item' },
-        h('span', { className: 'as-chip as-mono' }, `:${it.target_port}`),
-        h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? '5A' : '5B'),
-        h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow', 'data-testid': 'preview-link' }, it.base_url ?? it.url),
-        h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
-        h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
-        h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }), testId: 'preview-close' }))));
+      ...items.map(it => {
+        const isEmbedded = embedId === it.preview_id;
+        return h('div', { key: it.preview_id, style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('div', { className: 'as-list-row', 'data-testid': 'preview-item' },
+            h('span', { className: 'as-chip as-mono' }, `:${it.target_port}`),
+            h('span', { className: 'as-chip', 'data-tone': it.mode === 'isolated_domain' ? 'ok' : 'warn' }, it.mode === 'isolated_domain' ? '5A' : '5B'),
+            h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-mono as-grow', 'data-testid': 'preview-link' }, it.base_url ?? it.url),
+            h(Button, {
+              label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
+              small: true, variant: isEmbedded ? 'primary' : 'ghost',
+              onClick: () => setEmbedId(cur => (cur === it.preview_id ? null : it.preview_id)),
+              testId: 'preview-embed-toggle',
+            }),
+            h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
+            h(Button, { label: t.previewExtendBtn ?? '+30m', small: true, disabled: Boolean(busy), onClick: () => runAction(`ext:${it.preview_id}`, 'preview.extend', { preview_id: it.preview_id, ttl_minutes: 30 }), testId: 'preview-extend' }),
+            h(Button, { label: t.close ?? 'Close', small: true, danger: true, disabled: Boolean(busy), onClick: () => { if (isEmbedded) setEmbedId(null); void runAction(`cls:${it.preview_id}`, 'preview.close', { preview_id: it.preview_id }); }, testId: 'preview-close' })),
+          isEmbedded ? h('div', { className: 'as-preview-embed', 'data-testid': 'preview-embed-box' },
+            h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '6px' } },
+              h('div', { className: 'as-seg' },
+                ...PV_VIEWPORTS.map(([id, icon, width]) => h(Button, {
+                  key: id, label: `${icon} ${id === 'desktop' ? (t.previewVpDesktop ?? 'Desktop') : id === 'tablet' ? (t.previewVpTablet ?? 'Tablet') : (t.previewVpMobile ?? 'Mobile')}`,
+                  small: true, pressed: viewport === id, onClick: () => setViewport(id), testId: `preview-vp-${id}`,
+                }))),
+              h('div', { className: 'as-actions' },
+                h(Button, { label: `↻ ${t.refresh ?? 'Reload'}`, small: true, variant: 'ghost', onClick: () => setReloadKey(k => k + 1), testId: 'preview-embed-reload' }),
+                h('a', { href: it.url, target: '_blank', rel: 'noopener noreferrer', className: 'as-btn as-btn-small as-btn-ghost' }, '↗'))),
+            h('div', { className: 'as-preview-stage' },
+              h('iframe', {
+                key: `${it.preview_id}:${reloadKey}`,
+                src: it.url,
+                title: `Preview :${it.target_port}`,
+                className: 'as-preview-iframe',
+                style: { width: PV_VIEWPORTS.find(v => v[0] === viewport)?.[2] ?? '100%' },
+                sandbox: it.mode === 'isolated_domain'
+                  ? 'allow-scripts allow-forms allow-same-origin allow-popups'
+                  : 'allow-scripts allow-forms allow-downloads',
+                'data-testid': 'preview-embed-frame',
+              }))) : null);
+      }));
   };
 }

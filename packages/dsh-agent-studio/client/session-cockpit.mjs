@@ -5,6 +5,7 @@ import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
 import { createCockpitLiveRunStrip, createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
+import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
@@ -190,6 +191,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
   const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button: ScButton, Problem: ScProblem });
+  const CockpitPrDrawer = createCockpitPrDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button: ScButton, Problem: ScProblem });
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button: ScButton, Problem: ScProblem });
@@ -362,7 +364,6 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         },
           h('span', { style: { color: '#2e9d57' } }, `+${diffAdds}`), ' ',
           h('span', { style: { color: '#d6453d' } }, `-${diffDels}`)) : null,
-        rich?.pr_binding ? h('span', { style: { fontSize: '11.5px', opacity: 0.85 } }, `PR #${rich.pr_binding.pr_number}`) : null,
         sessUsageLabel ? h('button', {
           type: 'button', style: { ...pillBtnStyle(drawer === 'runs'), fontFamily: 'ui-monospace,monospace' },
           title: t.cockpitUsagePillHint ?? 'Session token & cost usage (click to inspect runs)',
@@ -386,6 +387,14 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           h('button', {
             type: 'button', style: pillBtnStyle(drawer === 'diff'), onClick: () => toggleDrawer('diff'), 'data-testid': 'cockpit-diff-toggle',
           }, diff ? `± ${diffCount}` : `± ${t.cockpitGitBtn ?? 'Git'}`),
+          h('button', {
+            type: 'button',
+            style: {
+              ...pillBtnStyle(drawer === 'pr'),
+              ...(rich?.pr_binding?.ci_state === 'failed' ? { borderColor: 'var(--as-danger,#d6453d)', color: 'var(--as-danger,#d6453d)', fontWeight: 600 } : {}),
+            },
+            onClick: () => toggleDrawer('pr'), 'data-testid': 'cockpit-pr-toggle',
+          }, rich?.pr_binding ? `🔀 #${rich.pr_binding.pr_number}${rich.pr_binding.ci_state === 'failed' ? ' !' : (rich.pr_binding.ci_state === 'passed' ? ' ✓' : '')}` : `🔀 ${t.cockpitPrBtn ?? 'PR'}`),
           sessionRuns.length > 0 ? h('button', {
             type: 'button',
             style: {
@@ -425,6 +434,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: async () => {}, onClose: () => setDrawer(null) })
         : h(WorktreeSpawnDrawer, { t, workspace: ws, onDone: async () => {}, openSession: openSpawnedSession, onClose: () => setDrawer(null) })) : null,
 
+      drawer === 'pr' && ws ? h(CockpitPrDrawer, {
+        t, workspace: ws, initialBinding: rich?.pr_binding ?? null,
+        onChanged: () => refreshCockpitStatus(false), onClose: () => setDrawer(null),
+      }) : null,
       drawer === 'preview' && ws ? h(PreviewDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null,
       drawer === 'verify' && ws && ws.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace: ws, onClose: () => setDrawer(null) }) : null);
   };

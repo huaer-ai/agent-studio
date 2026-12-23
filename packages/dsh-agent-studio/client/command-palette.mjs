@@ -40,6 +40,9 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   nav('nav-hosts', tr('执行主机池', 'Execution Hosts'),
     tr('查看在线主机、架构、Docker 与接入命令', 'Inspect connected hosts, arch & bootstrap'),
     'hosts daemon ssh ws 主机', () => handlers.openTab?.('hosts'));
+  nav('nav-agents', tr('代码智能体与订阅登录', 'Code Agents & Subscriptions'),
+    tr('管理 Claude Code / Codex / Antigravity / OpenCode 订阅、代理对齐与模型同步', 'Manage Claude/Codex/Antigravity/OpenCode auth & model sync'),
+    'agents subscriptions login claude codex agy opencode 订阅 登录 智能体', () => handlers.openTab?.('agents'));
   nav('nav-profiles', tr('配置档案与 M8 Harness 预设', 'Profiles & M8 Harness Presets'),
     tr('配置模型、MCP、出网分流与 grok-build / muse-code 等预设', 'Models, MCP, egress & harness presets'),
     'profiles harness grok muse cursor kimi pi 配置 档案', () => handlers.openTab?.('profiles'));
@@ -76,7 +79,12 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   const hostById = new Map(hosts.map(x => [x.host_id, x]));
   const workspaces = Array.isArray(data.workspaces) ? data.workspaces : [];
   const wsById = new Map(workspaces.map(w => [w.workspace_id, w]));
-  const runs = Array.isArray(data.runs) ? data.runs : [];
+  const liveRuns = Array.isArray(data.runs) ? data.runs : [];
+  const histRuns = Array.isArray(data.historyRuns) ? data.historyRuns : [];
+  const runMap = new Map();
+  for (const r of histRuns) if (r?.run_id) runMap.set(r.run_id, r);
+  for (const r of liveRuns) if (r?.run_id) runMap.set(r.run_id, r);
+  const runs = [...runMap.values()];
 
   const sortedRuns = [...runs].sort((a, b) => {
     const score = r => (r.pending_approval_id ? 3 : r.state === 'running' ? 2 : r.state === 'failed' ? 1 : 0);
