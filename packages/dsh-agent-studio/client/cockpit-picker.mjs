@@ -20,7 +20,7 @@ function cpFallbackAgentsFromProfile(rich) {
   const providers = Array.isArray(rich?.profile?.providers) ? rich.profile.providers : [];
   if (providers.length === 0) return [];
   const byBackend = new Map([
-    ['dsh', { id: 'dsh', name: 'DSH 原生', icon: '◈', dsh_provider: null, ready: true, models: [] }],
+    ['dsh', { id: 'dsh', name: 'DSH 原生', name_en: 'DSH Native', icon: '◈', dsh_provider: null, ready: true, models: [] }],
     ['claude-code', { id: 'claude-code', name: 'Claude Code', icon: '✴', dsh_provider: 'studio:claude-code', ready: false, models: [] }],
     ['codex', { id: 'codex', name: 'Codex', icon: '◎', dsh_provider: 'studio:codex', ready: false, models: [] }],
     ['opencode', { id: 'opencode', name: 'OpenCode', icon: '▣', dsh_provider: 'studio:opencode', ready: false, models: [] }],
@@ -54,7 +54,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, onPolicyChanged, onOpenSetup, onForkSession }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
@@ -138,7 +138,10 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
           setFeedback({ tone: 'warn', text: dshWarn });
         } else if (ms) {
           const msg = t.switchOutcome ? t.switchOutcome(ms) : `${ms.mode}: ${ms.model ?? ''}`;
-          setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg });
+          const forkOffer = ms.mode === 'fork_required'
+            ? { backend: patch.backend, dsh_provider: patch.dsh_provider, model: patch.model, reasoning_effort: patch.reasoning_effort }
+            : null;
+          setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg, forkOffer });
         } else if (patch.permission_mode) {
           const pInfo = CP_PERMS.find(p => p[0] === patch.permission_mode);
           setFeedback({ tone: 'ok', text: `${pInfo?.[1] ?? ''} ${t[pInfo?.[2]] ?? pInfo?.[4] ?? patch.permission_mode}` });
@@ -152,9 +155,11 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     };
 
     const currentAgent = codeAgents.find(a => a.id === policy.backend) ?? selectedAgent;
+    const isEn = t.cockpitPermFullAccess === 'Full access';
+    const agLabel = ag => (isEn && ag?.name_en ? ag.name_en : (ag?.name ?? ''));
     const currentModelObj = (currentAgent?.models ?? []).find(x => x.id === policy.model || x.dsh_model === policy.model || x.label === policy.model) ?? null;
     const efforts = currentModelObj?.reasoningEfforts?.length ? currentModelObj.reasoningEfforts : ['low', 'medium', 'high'];
-    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${currentAgent.name}` : '✦';
+    const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${agLabel(currentAgent)}` : '✦';
     const shortModel = currentModelObj?.label || (policy.model ? policy.model.split('/').pop() : '');
     const triggerLabel = shortModel
       ? `${agentBadge} · ${shortModel}${policy.reasoning_effort ? ` · ${policy.reasoning_effort}` : ''} · ${activePerm[1]} ${t[activePerm[2]] ?? activePerm[4]}`
@@ -192,7 +197,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               onClick: () => setAgentFilter(ag.id), 'data-testid': `picker-agent-${ag.id}`,
             },
               h('span', { 'aria-hidden': true, style: { flex: 'none' } }, ag.icon || '⚙'),
-              h('span', { className: 'as-name' }, ag.name),
+              h('span', { className: 'as-name' }, agLabel(ag)),
               h('span', { className: 'as-dot', 'data-tone': ag.ready ? 'ok' : (ag.cli_installed ? 'warn' : 'bad') }))),
             h('span', { className: 'as-grow' }),
             h('button', {
@@ -215,7 +220,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
               visibleModels.length === 0
                 ? h('div', { className: 'as-muted', style: { padding: '12px 6px', lineHeight: 1.5 } },
                     selectedAgent?.supports_subscription && !selectedAgent?.subscription_authenticated
-                      ? (t.cockpitNoSubModels ? t.cockpitNoSubModels(selectedAgent.name) : `${selectedAgent.name} is not signed in.`)
+                      ? (t.cockpitNoSubModels ? t.cockpitNoSubModels(agLabel(selectedAgent)) : `${agLabel(selectedAgent)} is not signed in.`)
                       : (t.cockpitSetupModel ?? 'Set up models'))
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id
@@ -274,6 +279,12 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 onClick: () => applyPolicy({ permission_mode: mode }),
               }))),
             h('div', { className: 'as-muted', style: { fontSize: '11.5px', lineHeight: 1.4 } }, t[activePerm[3]] ?? activePerm[5]))),
-        feedback ? h('div', { className: 'as-note', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' }, feedback.text) : null) : null);
+        feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' },
+          h('span', { className: 'as-grow' }, feedback.text),
+          feedback.forkOffer && onForkSession ? h(Button, {
+            label: `⚡ ${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',
+            testId: 'picker-fork-switch-btn',
+            onClick: () => { setOpen(false); void onForkSession(feedback.forkOffer); },
+          }) : null) : null) : null);
   };
 }

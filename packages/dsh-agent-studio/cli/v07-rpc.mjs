@@ -1,6 +1,9 @@
 // v0.7 Owner RPC handlers: M8 Declarative Harnesses, D6-B Persistent Run History/Replay/Diff, and Safe Batch Worktree Prune.
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
+import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import {
   HARNESS_PRESETS, listAvailableHarnesses, resolveHarnessForDispatch,
 } from '../profiles/harness-presets.mjs';
@@ -19,6 +22,7 @@ export const V07_RPC_METHODS = new Set([
   'agent.usage',
   'workspace.worktree.batch_remove',
   'super_agent.status',
+  'super_agent.ensure_workspace',
   ...STUDIO_UX_RPC_METHODS,
 ]);
 
@@ -294,6 +298,26 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, []);
       if (typeof deps.getSuperAgentStatus === 'function') return deps.getSuperAgentStatus(principal);
       return { preset_id: 'super-agent', registered: false, approval_self_allow: false, central_host_writes: false };
+    }
+    case 'super_agent.ensure_workspace': {
+      fields(input, []);
+      const registry = deps.ctx?.workspaceRegistry;
+      requireThat(Boolean(registry && typeof registry.list === 'function'), 'workspace-registry-unavailable', 'dsh workspaceRegistry is not mounted');
+      const studioRows = workspaces?.list?.(principal, { include_failed: true }) ?? [];
+      const studioDshIds = new Set(studioRows.map(w => w?.dsh_workspace_id).filter(Boolean));
+      const anchorsRoot = workspaces?.anchorsRoot ?? '';
+      const existing = (registry.list() ?? []).find(item => {
+        const id = item?.id ?? item?.workspaceId;
+        const cwd = item?.cwd ?? item?.root ?? item?.path ?? '';
+        return Boolean(id) && !studioDshIds.has(id) && (!cwd || !isUnderAnchorsRoot(anchorsRoot, cwd));
+      });
+      if (existing) return { dsh_workspace_id: existing.id ?? existing.workspaceId, created: false };
+      const rootDir = typeof store?.path === 'string' && store.path.length > 0 ? dirname(store.path) : (typeof store?.root === 'string' ? store.root : '');
+      requireThat(typeof registry.create === 'function' && rootDir.length > 0, 'workspace-create-unavailable', 'cannot create Super Agent central workspace');
+      const superDir = join(rootDir, 'super-agent');
+      mkdirSync(superDir, { recursive: true, mode: 0o700 });
+      const created = await registry.create(superDir, 'Super Agent');
+      return { dsh_workspace_id: created?.id ?? created?.workspaceId, created: true };
     }
     default:
       return undefined;

@@ -11,6 +11,33 @@ export const AGY_EGRESS_DOMAINS = Object.freeze([
   'aicode.googleapis.com',
   'www.googleapis.com',
 ]);
+const INSTALL_ID_RE = /^[a-zA-Z0-9._-]{8,96}$/;
+
+export function normalizeInstallationId(raw) {
+  const s = String(raw ?? '').trim();
+  return INSTALL_ID_RE.test(s) ? s : '';
+}
+
+/** Extract sanitized `http(s)://host:port` origin from `backends.<backend>.env` proxy (never embeds credentials). */
+export function extractBackendProxyOrigin(profileContent, backend) {
+  const env = resolveBareHostBackendEnv(profileContent, backend);
+  const rawProxy = env?.HTTPS_PROXY || env?.HTTP_PROXY || '';
+  if (!rawProxy) return '';
+  try {
+    const u = new URL(rawProxy);
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname && !u.username && !u.password) {
+      return u.origin;
+    }
+  } catch (err) { void err; }
+  return '';
+}
+
+/** Extract sanitized `host:port` display hint matching `extractBackendProxyDisplay` for proxy-consistency checks. */
+export function extractBackendProxyHost(profileContent, backend) {
+  const origin = extractBackendProxyOrigin(profileContent, backend);
+  if (!origin) return '';
+  try { return new URL(origin).host || ''; } catch (err) { void err; return ''; }
+}
 
 export function subCredRef(backend, instance = 'default') {
   const inst = sanitizeInstance(instance);
@@ -156,17 +183,7 @@ export function fingerprintSubscriptionTokens(tokens) {
 
 /** Build Egress Gateway rules for Google Antigravity inference domains, honoring host's HTTP(S) proxy if configured. */
 export function buildAgySandboxEgressRules(profileContent) {
-  const env = resolveBareHostBackendEnv(profileContent, 'agy');
-  const rawProxy = env?.HTTPS_PROXY || env?.HTTP_PROXY || '';
-  let upstream = '';
-  if (rawProxy) {
-    try {
-      const u = new URL(rawProxy);
-      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname && !u.username && !u.password) {
-        upstream = u.origin;
-      }
-    } catch (err) { void err; }
-  }
+  const upstream = extractBackendProxyOrigin(profileContent, 'agy');
   return AGY_EGRESS_DOMAINS.map(match => (
     upstream ? { match, action: 'upstream_proxy', upstream } : { match, action: 'direct' }
   ));
@@ -192,45 +209,62 @@ export function mergeExplicitEgressRules(existingRules = [], extraRules = []) {
   return [...rules, ...additions, { match: '*', action: 'deny' }];
 }
 
-const OPENAI_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token';
-const OPENAI_CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
-const ANTHROPIC_OAUTH_TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
-const ANTHROPIC_CLAUDE_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+export const OPENAI_OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token';
+export const OPENAI_CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
+export const ANTHROPIC_OAUTH_TOKEN_URL = 'https://console.anthropic.com/v1/oauth/token';
+export const ANTHROPIC_CLAUDE_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+
+export function buildOAuthRefreshRequest(backend, refreshToken) {
+  if (backend === 'codex') {
+    return {
+      url: OPENAI_OAUTH_TOKEN_URL,
+      contentType: 'application/x-www-form-urlencoded',
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: OPENAI_CODEX_CLIENT_ID, refresh_token: refreshToken }).toString(),
+    };
+  }
+  requireThat(backend === 'claude-code', 'invalid-backend', `unsupported HTTP OAuth refresh backend: ${backend}`);
+  return {
+    url: ANTHROPIC_OAUTH_TOKEN_URL,
+    contentType: 'application/json',
+    body: JSON.stringify({ grant_type: 'refresh_token', client_id: ANTHROPIC_CLAUDE_CLIENT_ID, refresh_token: refreshToken }),
+  };
+}
+
+export function parseOAuthRefreshResponse(backend, data, rec, nowSec = () => Math.floor(Date.now() / 1000)) {
+  const accessToken = String(data?.access_token ?? '').trim();
+  requireThat(accessToken.length > 0, 'subscription-refresh-failed', `${backend} refresh response missing access_token`);
+  if (backend === 'codex') {
+    const claims = parseJwtClaims(accessToken);
+    const expiresAt = typeof claims.exp === 'number' && claims.exp > 0
+      ? claims.exp
+      : (typeof data.expires_in === 'number' ? nowSec() + Math.floor(data.expires_in) : rec.expires_at);
+    return {
+      access_token: accessToken,
+      refresh_token: String(data?.refresh_token ?? '').trim() || rec.refresh_token,
+      expires_at: expiresAt,
+      account_id: String(claims['https://api.openai.com/auth']?.chatgpt_account_id ?? rec.account_id ?? '').trim(),
+    };
+  }
+  const expiresAt = typeof data?.expires_in === 'number' && data.expires_in > 0 ? nowSec() + Math.floor(data.expires_in) : rec.expires_at;
+  return { access_token: accessToken, refresh_token: String(data?.refresh_token ?? '').trim() || rec.refresh_token, expires_at: expiresAt };
+}
 
 export async function refreshCodexOAuthToken(rec, { fetchImpl = globalThis.fetch, nowSec = () => Math.floor(Date.now() / 1000) } = {}) {
   requireThat(typeof fetchImpl === 'function', 'fetch-unavailable', 'HTTPS fetch is unavailable for codex token refresh');
-  const body = new URLSearchParams({ grant_type: 'refresh_token', client_id: OPENAI_CODEX_CLIENT_ID, refresh_token: rec.refresh_token });
-  const resp = await fetchImpl(OPENAI_OAUTH_TOKEN_URL, {
-    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString(), signal: AbortSignal.timeout(15000),
+  const req = buildOAuthRefreshRequest('codex', rec.refresh_token);
+  const resp = await fetchImpl(req.url, {
+    method: 'POST', headers: { 'content-type': req.contentType }, body: req.body, signal: AbortSignal.timeout(15000),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} from OpenAI OAuth token endpoint`);
-  const data = await resp.json();
-  const accessToken = String(data?.access_token ?? '').trim();
-  requireThat(accessToken.length > 0, 'subscription-refresh-failed', 'OpenAI refresh response missing access_token');
-  const claims = parseJwtClaims(accessToken);
-  const expiresAt = typeof claims.exp === 'number' && claims.exp > 0
-    ? claims.exp
-    : (typeof data.expires_in === 'number' ? nowSec() + Math.floor(data.expires_in) : rec.expires_at);
-  return {
-    access_token: accessToken,
-    refresh_token: String(data?.refresh_token ?? '').trim() || rec.refresh_token,
-    expires_at: expiresAt,
-    account_id: String(claims['https://api.openai.com/auth']?.chatgpt_account_id ?? rec.account_id ?? '').trim(),
-  };
+  return parseOAuthRefreshResponse('codex', await resp.json(), rec, nowSec);
 }
 
 export async function refreshClaudeOAuthToken(rec, { fetchImpl = globalThis.fetch, nowSec = () => Math.floor(Date.now() / 1000) } = {}) {
   requireThat(typeof fetchImpl === 'function', 'fetch-unavailable', 'HTTPS fetch is unavailable for claude-code token refresh');
-  const resp = await fetchImpl(ANTHROPIC_OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ grant_type: 'refresh_token', client_id: ANTHROPIC_CLAUDE_CLIENT_ID, refresh_token: rec.refresh_token }),
-    signal: AbortSignal.timeout(15000),
+  const req = buildOAuthRefreshRequest('claude-code', rec.refresh_token);
+  const resp = await fetchImpl(req.url, {
+    method: 'POST', headers: { 'content-type': req.contentType }, body: req.body, signal: AbortSignal.timeout(15000),
   });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} from Anthropic OAuth token endpoint`);
-  const data = await resp.json();
-  const accessToken = String(data?.access_token ?? '').trim();
-  requireThat(accessToken.length > 0, 'subscription-refresh-failed', 'Anthropic refresh response missing access_token');
-  const expiresAt = typeof data?.expires_in === 'number' && data.expires_in > 0 ? nowSec() + Math.floor(data.expires_in) : rec.expires_at;
-  return { access_token: accessToken, refresh_token: String(data?.refresh_token ?? '').trim() || rec.refresh_token, expires_at: expiresAt };
+  return parseOAuthRefreshResponse('claude-code', await resp.json(), rec, nowSec);
 }

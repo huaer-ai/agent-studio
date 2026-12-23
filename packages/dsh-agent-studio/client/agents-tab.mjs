@@ -318,7 +318,26 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
                 hostInfo?.sandbox_proxy_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': `agent-sandbox-chip-${agent.id}` },
                   agent.id === 'agy' ? (t.agentsSandboxShortTokenOk ?? 'Sandbox short-lived token ✓') : (t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓')) : null,
-                hostInfo?.proxy_hint ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `🌐 ${hostInfo.proxy_hint}`) : null,
+                hostInfo?.proxy_hint ? h('span', {
+                  className: 'as-chip',
+                  'data-tone': (agent.cluster_auth?.origin_proxy_hint && agent.cluster_auth.origin_proxy_hint !== hostInfo.proxy_hint) ? 'warn' : 'ok',
+                  title: agent.cluster_auth?.origin_proxy_hint === hostInfo.proxy_hint
+                    ? (t.agentsProxyAlignedHint ?? 'Token refresh & sandbox egress share this proxy')
+                    : (agent.cluster_auth?.origin_proxy_hint
+                      ? (t.agentsProxyMismatchHint ? t.agentsProxyMismatchHint(hostInfo.proxy_hint, agent.cluster_auth.origin_proxy_hint) : `Proxy differs from refresh host (${agent.cluster_auth.origin_proxy_hint})`)
+                      : undefined),
+                  'data-testid': `agent-proxy-chip-${agent.id}`,
+                }, agent.cluster_auth?.origin_proxy_hint === hostInfo.proxy_hint
+                  ? `🌐 ${hostInfo.proxy_hint} · ${t.agentsProxyAligned ?? 'Same proxy ✓'}`
+                  : `🌐 ${hostInfo.proxy_hint}`) : null,
+                !hostInfo?.proxy_hint && agent.cluster_auth?.origin_proxy_hint ? h('span', {
+                  className: 'as-chip', 'data-tone': 'warn', 'data-testid': `agent-proxy-warn-${agent.id}`,
+                  title: t.agentsProxyMismatchHint ? t.agentsProxyMismatchHint('direct', agent.cluster_auth.origin_proxy_hint) : `Refresh uses ${agent.cluster_auth.origin_proxy_hint}`,
+                }, `⚠ ${t.agentsProxyDirectWarn ? t.agentsProxyDirectWarn(agent.cluster_auth.origin_proxy_hint) : `Direct ≠ ${agent.cluster_auth.origin_proxy_hint}`}`) : null,
+                agent.cluster_auth?.installation_id ? h('span', {
+                  className: 'as-chip as-mono', 'data-testid': `agent-install-id-${agent.id}`,
+                  title: `${t.agentsStableDeviceHint ?? 'Pinned device ID + active-2h auto-renew'}: ${agent.cluster_auth.installation_id}`,
+                }, `${agent.cluster_auth.active_window ? '⟳' : '⏸'} ID ${agent.cluster_auth.installation_id.slice(0, 8)}`) : null,
                 h('span', { className: 'as-chip' }, t.agentsModelsAvailable ? t.agentsModelsAvailable(agent.models.length) : `${agent.models.length} models`)),
 
               h('div', { className: 'as-actions' },

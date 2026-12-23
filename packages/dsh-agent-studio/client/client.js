@@ -374,14 +374,15 @@ function apply(ctx) {
           runtime.start();
         }
         if(typeof mod.installGlobalWidgets===`function`) {
+          const selectDshModel=sel=>activeRemoteSession?.selectModel?.(sel);
           const paletteHandlers=mod.createStudioPaletteHandlers({
             call,readTimeoutMs:READ_TIMEOUT_MS,getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
-            openStudioTab,sessionReady:mod.sessionReady,
+            openStudioTab,sessionReady:mod.sessionReady,selectDshModel,
           });
           activePaletteHandlers=paletteHandlers;
           disposeWidgets=mod.installGlobalWidgets(ctx.slots,{
             React,call,isZh,panelId:PANEL_ID,readTimeoutMs:READ_TIMEOUT_MS,pollMs:POLL_MS,useGlobalEvents,openRunsPanel,openStudioTab,paletteHandlers,
-            selectDshModel:sel=>activeRemoteSession?.selectModel?.(sel),
+            selectDshModel,
             getUiWorkspace:()=>activeUiWorkspace,getDshWorkspaces:()=>activeDshWorkspaces,
           });
         }
