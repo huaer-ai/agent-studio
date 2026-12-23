@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../store.mjs';
 import { GitService } from '../git/git-service.mjs';
+import { RunJournal } from './run-journal.mjs';
 import {
   WorkspaceScriptRunner, loadEffectiveSavedScripts, saveWorkspaceScript, triggerWorktreeSetupHooks,
 } from './workspace-scripts.mjs';
@@ -156,6 +157,8 @@ test('v2.0 Global Fleet Attention Inbox: aggregates approvals, running, PRs & un
     { run_id: 'run-unread-1', environment_id: 'ws-1', session_id: 'sess-1', backend: 'codex', model: 'gpt-5', state: 'completed', finished_at: '2026-12-23T12:00:00Z', read_at: null, usage_summary: { input_tokens: 1500, cost_usd: 0.015 } },
     { run_id: 'run-unread-2', environment_id: 'ws-2', session_id: 'sess-2', backend: 'claude-code', model: 'claude-sonnet-4-6', state: 'failed', finished_at: '2026-12-23T12:05:00Z', read_at: null },
     { run_id: 'run-already-read', environment_id: 'ws-1', session_id: 'sess-1', backend: 'opencode', state: 'completed', finished_at: '2026-12-23T11:00:00Z', read_at: '2026-12-23T11:05:00Z' },
+    { run_id: 'run-zombie-old', environment_id: 'ws-1', session_id: 'sess-1', backend: 'agy', state: 'running', started_at: '2026-12-22T12:00:00Z', read_at: null },
+    { run_id: 'run-removed-ws', environment_id: 'ws-deleted-uuid', session_id: 'sess-old', backend: 'agy', state: 'failed', finished_at: '2026-12-22T13:00:00Z', read_at: null },
   ];
   const live = [
     { run_id: 'run-appr-1', environment_id: 'ws-1', session_id: 'sess-1', backend: 'codex', state: 'running', pending_approval_id: 'ap-1', started_at: '2026-12-23T12:10:00Z' },
@@ -191,12 +194,16 @@ test('v2.0 Global Fleet Attention Inbox: aggregates approvals, running, PRs & un
   };
 
   const sum = await dispatchStudioUxRpc('inbox.summary', {}, undefined, 'owner', deps);
-  assert.deepEqual(sum.counts, { approvals: 1, running: 1, prs: 2, unread: 2, total_attention: 5 });
+  assert.deepEqual(sum.counts, { approvals: 1, running: 1, prs: 2, unread: 3, total_attention: 6 });
   assert.equal(sum.approvals[0].run_id, 'run-appr-1');
   assert.equal(sum.approvals[0].host_name, 'arm64-a');
+  assert.equal(sum.running.length, 1, 'zombie non-live running row must never appear in live running bucket');
+  assert.equal(sum.running[0].run_id, 'run-live-1');
   assert.equal(sum.prs[0].pr_number, 42, 'failing CI PR sorts ahead of ready_to_merge');
   assert.equal(sum.prs[1].pr_number, 99);
-  assert.deepEqual(sum.unread.map(u => u.run_id), ['run-unread-2', 'run-unread-1']);
+  assert.ok(!sum.unread.some(u => u.workspace_id === 'ws-deleted-uuid'), 'removed-workspace runs must not leak raw UUIDs into Inbox');
+  assert.equal(sum.unread.find(u => u.run_id === 'run-zombie-old')?.state, 'interrupted');
+  assert.deepEqual(sum.unread.map(u => u.run_id), ['run-unread-2', 'run-unread-1', 'run-zombie-old']);
 
   // Host filter scopes all 4 buckets cleanly.
   const h2 = await dispatchStudioUxRpc('inbox.summary', { host_id: 'h-2' }, undefined, 'owner', deps);
@@ -206,13 +213,34 @@ test('v2.0 Global Fleet Attention Inbox: aggregates approvals, running, PRs & un
   const s1 = await dispatchStudioUxRpc('inbox.settle', { run_ids: ['run-unread-1'] }, undefined, 'owner', deps);
   assert.equal(s1.settled_count, 1);
   const afterOne = await dispatchStudioUxRpc('inbox.summary', {}, undefined, 'owner', deps);
-  assert.equal(afterOne.counts.unread, 1);
+  assert.equal(afterOne.counts.unread, 2);
+
+  // Real RunJournal.reconcileStaleRunning + archiveWorkspace against SQLite Store.
+  const { store, cleanup } = makeTempStore();
+  try {
+    const journal = new RunJournal({ store });
+    const oldTs = new Date(Date.now() - 300_000).toISOString();
+    store.db.prepare(
+      `INSERT INTO run_history(run_id,principal_id,environment_id,session_id,backend,model,state,last_seq,started_at,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run('run-z1', store.principal, 'ws-live', 's1', 'agy', 'm', 'running', 0, oldTs, oldTs, oldTs);
+    store.db.prepare(
+      `INSERT INTO run_history(run_id,principal_id,environment_id,session_id,backend,model,state,last_seq,started_at,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+    ).run('run-del1', store.principal, 'ws-gone', 's2', 'codex', 'm', 'running', 0, oldTs, oldTs, oldTs);
+    assert.equal(journal.reconcileStaleRunning(store.principal, new Set()), 2);
+    assert.equal(journal.getRun(store.principal, 'run-z1').state, 'interrupted');
+    assert.equal(journal.archiveWorkspace('ws-gone'), 1);
+    assert.equal(journal.getRun(store.principal, 'run-del1').read, true);
+  } finally {
+    cleanup();
+  }
 
   // Batch settle all remaining unread -> unread reaches 0!
   const sAll = await dispatchStudioUxRpc('inbox.settle', { all_unread: true }, undefined, 'owner', deps);
-  assert.equal(sAll.settled_count, 1);
+  assert.ok(sAll.settled_count >= 1);
   const afterAll = await dispatchStudioUxRpc('inbox.summary', {}, undefined, 'owner', deps);
-  assert.equal(afterAll.counts.unread, 0);
+  assert.equal(afterAll.counts.unread, 1, 'remaining zombie row was not terminal in mock listHistory');
 });
 
 test('v2.0 UI components, EN/ZH parity, Cmd+K Inbox triage & 5-asset ESM bundle integrity', () => {

@@ -80,20 +80,26 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
   const allWs = workspaces?.list?.(principal, { include_failed: true }) ?? [];
   const wsById = new Map(allWs.map(w => [w.workspace_id, w]));
 
+  const rawLive = coordinator?.list?.(principal) ?? [];
+  const liveRuns = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
+  const liveRunIds = new Set(liveRuns.map(r => r?.run_id).filter(Boolean));
+
   const mergedRuns = new Map();
   const journal = runLineage?.journal;
   if (journal?.hasTables?.()) {
+    try { journal.reconcileStaleRunning?.(principal, liveRunIds); }
+    catch (err) { console.warn('agent-studio: inbox reconcileStaleRunning skipped:', err?.message ?? err); }
     const history = journal.listHistory(principal, { limit: 120, include_read: true }) ?? [];
     for (const r of history) if (r?.run_id) mergedRuns.set(r.run_id, r);
   }
-  const rawLive = coordinator?.list?.(principal) ?? [];
-  const liveRuns = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
   for (const r of liveRuns) {
     if (!r?.run_id) continue;
     const prev = mergedRuns.get(r.run_id);
     mergedRuns.set(r.run_id, prev ? { ...prev, ...r } : r);
   }
 
+  const hasLiveWsCatalog = allWs.length > 0;
+  const isKnownOrCentral = wsId => !hasLiveWsCatalog || !wsId || wsId === 'central' || wsById.has(wsId);
   const matchesFilter = (wsId, hostId) => {
     if (wsFilter && wsId !== wsFilter) return false;
     if (hostFilter) {
@@ -108,10 +114,15 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
   const unread = [];
   for (const run of mergedRuns.values()) {
     if (!matchesFilter(run.environment_id, run.host_id)) continue;
-    if (run.state === RunState.running && run.pending_approval_id) {
+    const isLive = liveRunIds.has(run.run_id);
+    if (!isLive && !wsFilter && !isKnownOrCentral(run.environment_id)) continue;
+    if (isLive && run.state === RunState.running && run.pending_approval_id) {
       approvals.push(buildRunItem('approval', run, wsById, hostById));
-    } else if (run.state === RunState.running || run.state === RunState.queued) {
+    } else if (isLive && (run.state === RunState.running || run.state === RunState.queued)) {
       running.push(buildRunItem('running', run, wsById, hostById));
+    } else if (!isLive && (run.state === RunState.running || run.state === RunState.queued)) {
+      const orphaned = { ...run, state: RunState.interrupted };
+      if (isUnreadTerminalRun(orphaned)) unread.push(buildRunItem('unread', orphaned, wsById, hostById));
     } else if (isUnreadTerminalRun(run)) {
       unread.push(buildRunItem('unread', run, wsById, hostById));
     }
@@ -122,6 +133,7 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
   for (const b of bindings) {
     if (!b || b.state === 'merged' || b.state === 'closed') continue;
     if (!matchesFilter(b.environment_id, null)) continue;
+    if (!wsFilter && !isKnownOrCentral(b.environment_id)) continue;
     if (FAILING_CI_STATES.has(b.ci_state) || ATTENTION_PR_STATES.has(b.state)) {
       prs.push(buildPrItem(b, wsById, hostById));
     }

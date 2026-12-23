@@ -388,6 +388,42 @@ export class RunJournal {
     return this.getRun(principal, runId);
   }
 
+  /** Archive removed-workspace runs so deleted temp worktrees/sandboxes never pollute live Inbox or show zombie running state. */
+  archiveWorkspace(environmentId) {
+    if (!this.hasTables() || !environmentId) return 0;
+    const ts = now();
+    return this.#store.db.prepare(
+      `UPDATE run_history
+          SET read_at = COALESCE(read_at, ?),
+              state = CASE WHEN state = 'running' THEN 'interrupted' ELSE state END,
+              error_code = CASE WHEN state = 'running' THEN COALESCE(error_code, 'workspace-removed') ELSE error_code END,
+              finished_at = CASE WHEN state = 'running' THEN COALESCE(finished_at, ?) ELSE finished_at END,
+              updated_at = ?
+        WHERE environment_id = ?`,
+    ).run(ts, ts, ts, environmentId).changes;
+  }
+
+  /** Reconcile stale pre-restart running rows absent from live coordinator runs so zombie tasks never linger. */
+  reconcileStaleRunning(principal, liveRunIds, { minAgeMs = 60_000, nowMs = Date.now() } = {}) {
+    if (!this.hasTables() || !principal) return 0;
+    const cutoff = new Date(nowMs - minAgeMs).toISOString();
+    const stale = this.#store.db.prepare(
+      `SELECT run_id FROM run_history WHERE principal_id=? AND state='running' AND updated_at < ?`,
+    ).all(principal, cutoff);
+    if (stale.length === 0) return 0;
+    const live = liveRunIds instanceof Set ? liveRunIds : new Set(liveRunIds ?? []);
+    const ts = now();
+    let changed = 0;
+    const upd = this.#store.db.prepare(
+      `UPDATE run_history SET state='interrupted', error_code=COALESCE(error_code,'daemon-restarted'),
+         finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=? AND principal_id=? AND state='running'`,
+    );
+    for (const row of stale) {
+      if (!live.has(row.run_id)) changed += upd.run(ts, ts, row.run_id, principal).changes;
+    }
+    return changed;
+  }
+
   /** K11 bounded retention: prune aged terminal rows + stale zombie running rows older than retentionDays. */
   pruneOldHistory(retentionDays = 30, nowMs = Date.now()) {
     if (!this.hasTables()) return 0;

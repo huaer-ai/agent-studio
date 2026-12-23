@@ -293,10 +293,10 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
           });
           setCreated(ws);
         }
-        await onDone?.();
+        setBusy(false);
+        void Promise.resolve(onDone?.()).catch(err => console.warn('agent-studio: worktree refresh warning', err));
       } catch (err) {
         setError(err);
-      } finally {
         setBusy(false);
       }
     };
