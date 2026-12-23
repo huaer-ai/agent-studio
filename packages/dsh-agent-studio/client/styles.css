@@ -195,7 +195,8 @@ textarea.as-input{resize:vertical}
 .as-picker-models{display:flex;flex-direction:column;gap:6px;min-width:0}
 .as-picker-list{display:flex;flex-direction:column;gap:2px;max-height:240px;overflow-y:auto}
 .as-picker-item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;border:0;background:transparent;color:inherit;font:inherit;font-size:12.5px;padding:6px 8px;border-radius:6px;cursor:pointer;min-width:0}
-.as-picker-item:hover:not(:disabled),.as-picker-item.is-active{background:var(--as-hover)}
+.as-picker-item:hover:not(:disabled),.as-picker-item.is-active,.as-picker-item.is-kbd-focus{background:var(--as-hover)}
+.as-picker-item.is-kbd-focus{outline:1px solid color-mix(in srgb,var(--as-accent) 55%,transparent);outline-offset:-1px}
 .as-picker-item.is-active{font-weight:600;color:var(--as-accent)}
 .as-picker-item:disabled{opacity:.5;cursor:default}
 .as-picker-side{display:flex;flex-direction:column;gap:6px;border-left:1px solid var(--as-soft);padding-left:10px;min-width:0}
@@ -215,6 +216,24 @@ textarea.as-input{resize:vertical}
 .as-live-strip{display:flex;flex-direction:column;gap:5px;margin-top:6px;padding:6px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--as-accent) 35%,var(--as-border));background:color-mix(in srgb,var(--as-accent) 6%,transparent)}
 .as-live-approval{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--as-danger) 45%,transparent);background:color-mix(in srgb,var(--as-danger) 9%,transparent)}
 .as-run-tree-child{border-left:2px solid var(--as-soft);padding-left:6px}
+.as-split-diff{max-height:240px;overflow:auto;border-radius:6px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas);font-size:11px;line-height:1.45}
+.as-split-hunk{padding:2px 8px;background:color-mix(in srgb,var(--as-accent) 13%,transparent);color:var(--as-accent);font-weight:600;white-space:pre}
+.as-split-row{display:grid;grid-template-columns:34px minmax(0,1fr) 34px minmax(0,1fr);border-top:1px solid color-mix(in srgb,var(--as-soft) 50%,transparent)}
+.as-split-no{padding:0 5px;text-align:right;color:var(--as-muted);user-select:none;border-right:1px solid var(--as-soft);font-size:10.5px}
+.as-split-cell{padding:0 6px;white-space:pre-wrap;word-break:break-all;border-right:1px solid var(--as-soft);min-height:1.45em}
+.as-split-cell:last-child{border-right:0}
+.as-split-no[data-kind=del],.as-split-cell[data-kind=del]{background:color-mix(in srgb,var(--as-danger) 14%,transparent);color:var(--as-danger)}
+.as-split-no[data-kind=add],.as-split-cell[data-kind=add]{background:color-mix(in srgb,var(--as-ok) 14%,transparent);color:var(--as-ok)}
+.as-split-no[data-kind=pad],.as-split-cell[data-kind=pad]{background:color-mix(in srgb,var(--as-hover) 45%,transparent)}
+.as-ri-box{margin:4px 0 8px;padding:8px 10px;border-radius:8px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas);display:flex;flex-direction:column;gap:6px}
+.as-ri-timeline{display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto}
+.as-ri-prose{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px;line-height:1.5;padding:4px 6px;border-radius:6px;background:color-mix(in srgb,var(--as-hover) 45%,transparent)}
+.as-ri-tool{border:1px solid var(--as-soft);border-radius:6px;background:var(--as-layer);font-size:12px}
+.as-ri-tool[data-tone=bad]{border-color:color-mix(in srgb,var(--as-danger) 45%,transparent)}
+.as-ri-tool-head{display:flex;align-items:center;gap:6px;padding:4px 8px;cursor:pointer;list-style:none}
+.as-ri-tool-badge{font-weight:700;flex:none}.as-ri-tool-badge[data-tone=ok]{color:var(--as-ok)}.as-ri-tool-badge[data-tone=bad]{color:var(--as-danger)}.as-ri-tool-badge[data-tone=warn]{color:var(--as-warn)}
+.as-ri-tool-out{margin:0;padding:6px 8px;border-top:1px dashed var(--as-soft);max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;color:var(--as-muted)}
+.as-cp-box{display:flex;flex-direction:column;gap:4px}
 @keyframes asPulse{0%,100%{opacity:1}50%{opacity:.35}}
 .as-pulse{animation:asPulse 1.4s ease-in-out infinite}
 .as-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px;align-items:start;min-width:0}

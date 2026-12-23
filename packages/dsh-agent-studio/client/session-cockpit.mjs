@@ -310,6 +310,12 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
     const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
     const pendingRunsCount = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
+    const sessTokens = sessionRuns.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
+    const sessCost = sessionRuns.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
+    const sessUsageLabel = [
+      sessTokens >= 1000 ? `${(sessTokens / 1000).toFixed(1)}k` : (sessTokens > 0 ? `${sessTokens}` : ''),
+      sessCost > 0 ? `$${sessCost.toFixed(sessCost < 0.01 ? 4 : 3)}` : '',
+    ].filter(Boolean).join(' · ');
     const toggleDrawer = name => setDrawer(cur => (cur === name ? null : name));
     const pillBtnStyle = active => ({
       font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer',
@@ -357,6 +363,11 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           h('span', { style: { color: '#2e9d57' } }, `+${diffAdds}`), ' ',
           h('span', { style: { color: '#d6453d' } }, `-${diffDels}`)) : null,
         rich?.pr_binding ? h('span', { style: { fontSize: '11.5px', opacity: 0.85 } }, `PR #${rich.pr_binding.pr_number}`) : null,
+        sessUsageLabel ? h('button', {
+          type: 'button', style: { ...pillBtnStyle(drawer === 'runs'), fontFamily: 'ui-monospace,monospace' },
+          title: t.cockpitUsagePillHint ?? 'Session token & cost usage (click to inspect runs)',
+          onClick: () => toggleDrawer('runs'), 'data-testid': 'cockpit-usage-pill',
+        }, `🪙 ${sessUsageLabel}`) : null,
         h('span', { style: { flex: '1 1 auto' } }),
         ok && ws ? h('div', { style: { display: 'inline-flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' } },
           h(CockpitModelPicker, {

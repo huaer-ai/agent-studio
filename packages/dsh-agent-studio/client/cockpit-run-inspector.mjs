@@ -1,0 +1,317 @@
+// v1.6 Structured Live Subagent / Run Inspector Drawer (Timeline + Collapsible Tool Cards + Live Streaming + Run Diff + Per-Run Steer).
+// Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `ri` / `RI_`.
+
+const RI_MAX_TEXT_BLOCK = 12000;
+const RI_MAX_OUTPUT_PREVIEW = 600;
+const RI_POLL_MS = 1200;
+const RI_NOISE_STDERR = new Set([
+  'Performing one time database migration, may take a few minutes...',
+  'sqlite-migration:done',
+  'Database migration complete.',
+  'Reading additional input from stdin...',
+]);
+
+function riOpId(prefix) {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function riClip(val, max = 180) {
+  const s = typeof val === 'string' ? val : (val == null ? '' : JSON.stringify(val));
+  const clean = s.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+function riExtractToolOutput(data) {
+  if (!data || typeof data !== 'object') return '';
+  if (data.error) return riClip(typeof data.error === 'object' ? (data.error.message ?? data.error) : data.error, RI_MAX_OUTPUT_PREVIEW);
+  for (const key of ['aggregated_output', 'output', 'text', 'result', 'content']) {
+    if (data[key] !== undefined && data[key] !== null && data[key] !== '') {
+      return riClip(data[key], RI_MAX_OUTPUT_PREVIEW);
+    }
+  }
+  return '';
+}
+
+function riToolFailed(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (data.is_error === true || Boolean(data.error)) return true;
+  if (typeof data.exit_code === 'number' && data.exit_code !== 0) return true;
+  const st = typeof data.status === 'string' ? data.status.toLowerCase() : '';
+  return ['failed', 'error', 'denied', 'cancelled', 'aborted', 'timeout'].includes(st);
+}
+
+/** Merge raw daemon/journal run events into structured timeline items (coalesced prose + paired tool cards). */
+export function riBuildTimeline(events) {
+  const list = Array.isArray(events) ? events : [];
+  const items = [];
+  const toolById = new Map();
+
+  for (const ev of list) {
+    if (!ev || typeof ev !== 'object') continue;
+    const seq = ev.seq ?? 0;
+    const d = ev.data ?? {};
+    if (ev.kind === 'assistant_delta' || ev.kind === 'stdout') {
+      const chunk = ev.kind === 'stdout' ? `${d.text ?? d.delta ?? ''}\n` : (d.text ?? d.delta ?? '');
+      if (!chunk) continue;
+      const last = items[items.length - 1];
+      if (last && last.type === 'text') {
+        if (last.text.length < RI_MAX_TEXT_BLOCK) last.text += chunk.slice(0, RI_MAX_TEXT_BLOCK - last.text.length);
+      } else {
+        items.push({ type: 'text', seq, text: chunk.slice(0, RI_MAX_TEXT_BLOCK) });
+      }
+      continue;
+    }
+    if (ev.kind === 'tool_call') {
+      const part = d.part;
+      const id = String(part?.callID ?? d.id ?? d.tool_use_id ?? d.call_id ?? `tc-${seq}`);
+      const name = String(part?.tool ?? d.name ?? d.tool ?? d.type ?? 'tool');
+      const status = String(part?.state?.status ?? d.status ?? 'running');
+      const summary = riClip(part?.state?.title ?? d.summary ?? d.command ?? d.path ?? d.input ?? '', 180);
+      const existing = toolById.get(id);
+      if (existing) {
+        existing.status = status;
+        if (summary && !existing.summary) existing.summary = summary;
+      } else {
+        const card = { type: 'tool', seq, id, name, status, summary, output: '', failed: riToolFailed(part?.state ?? d) };
+        toolById.set(id, card);
+        items.push(card);
+      }
+      continue;
+    }
+    if (ev.kind === 'tool_result') {
+      const id = String(d.tool_use_id ?? d.tool_call_id ?? d.id ?? `tr-${seq}`);
+      const failed = riToolFailed(d);
+      const output = riExtractToolOutput(d);
+      const status = failed ? (typeof d.exit_code === 'number' ? `exit ${d.exit_code}` : 'error') : 'done';
+      const existing = toolById.get(id);
+      if (existing) {
+        existing.status = status;
+        existing.failed = failed;
+        if (output) existing.output = output;
+      } else {
+        items.push({ type: 'tool', seq, id, name: String(d.name ?? d.tool ?? 'tool'), status, summary: '', output, failed });
+      }
+      continue;
+    }
+    if (ev.kind === 'approval_request') {
+      items.push({
+        type: 'approval', seq,
+        approval_id: String(d.approval_id ?? d.id ?? `seq-${seq}`),
+        tool: String(d.tool_name ?? d.tool ?? d.kind ?? 'action'),
+        summary: riClip(d.summary ?? d.command ?? d.reason ?? '', 200),
+        truncated: d.truncated === true,
+        has_details: d.has_details !== false,
+      });
+      continue;
+    }
+    if (ev.kind === 'stderr' || ev.kind === 'error') {
+      const txt = String(d.message ?? d.error ?? d.text ?? '').trim();
+      if (!txt || (ev.kind === 'stderr' && RI_NOISE_STDERR.has(txt))) continue;
+      items.push({ type: 'error', seq, kind: ev.kind, text: riClip(txt, RI_MAX_OUTPUT_PREVIEW) });
+      continue;
+    }
+    if (ev.kind === 'exited') {
+      items.push({ type: 'exit', seq, state: String(d.state ?? 'completed'), exit_code: d.exit_code ?? null });
+    }
+  }
+  return items;
+}
+
+function riMergeEvents(prev, incoming) {
+  if (!Array.isArray(incoming) || incoming.length === 0) return prev;
+  const bySeq = new Map();
+  let synthetic = -1;
+  for (const ev of prev) bySeq.set(typeof ev?.seq === 'number' ? ev.seq : synthetic--, ev);
+  for (const ev of incoming) bySeq.set(typeof ev?.seq === 'number' ? ev.seq : synthetic--, ev);
+  return [...bySeq.values()].sort((a, b) => (a?.seq ?? 0) - (b?.seq ?? 0)).slice(-300);
+}
+
+/** Render structured timeline cards (coalesced prose, collapsible tool steps, #162-safe approval, errors, exit). */
+export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, Button = null, sendControl = null, onOpenRuns = null }) {
+  return timeline.map((item, idx) => {
+    if (item.type === 'text') {
+      return h('div', { key: `t-${idx}`, className: 'as-ri-prose' }, item.text);
+    }
+    if (item.type === 'tool') {
+      const icon = item.failed ? '✕' : (item.status === 'done' ? '✓' : '⋯');
+      const tone = item.failed ? 'bad' : (item.status === 'done' ? 'ok' : 'warn');
+      return h('details', { key: `tool-${item.id}-${idx}`, className: 'as-ri-tool', 'data-tone': tone, 'data-testid': `ri-tool-${item.id}` },
+        h('summary', { className: 'as-ri-tool-head as-mono' },
+          h('span', { className: 'as-ri-tool-badge', 'data-tone': tone }, icon),
+          h('strong', null, item.name),
+          item.summary ? h('span', { className: 'as-muted as-name' }, item.summary) : null,
+          h('span', { className: 'as-chip', 'data-tone': tone, style: { fontSize: '10px', padding: '0 6px' } }, item.status)),
+        item.output ? h('pre', { className: 'as-ri-tool-out as-mono' }, item.output) : null);
+    }
+    if (item.type === 'approval') {
+      const isPending = Boolean(run?.pending_approval_id && run.pending_approval_id === item.approval_id);
+      const safeAllow = isPending && !item.truncated && item.has_details && Boolean(item.tool || item.summary);
+      return h('div', { key: `ap-${idx}`, className: 'as-live-approval', style: { fontSize: '12px' } },
+        h('strong', null, `⚠ ${item.tool}`),
+        h('span', { className: 'as-mono as-grow' }, item.summary || item.approval_id),
+        isPending && Button && sendControl ? h('div', { className: 'as-actions' },
+          safeAllow ? h(Button, { label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => sendControl('allow', { command: 'approve', approval_id: item.approval_id, decision: 'allow' }) })
+            : h(Button, { label: t.cockpitApprovalReviewBtn ?? 'Review details', small: true, variant: 'primary', onClick: () => onOpenRuns?.() }),
+          h(Button, { label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy), onClick: () => sendControl('deny', { command: 'approve', approval_id: item.approval_id, decision: 'deny' }) })) : null);
+    }
+    if (item.type === 'error') {
+      return h('div', { key: `err-${idx}`, className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '4px 8px' } }, item.text);
+    }
+    if (item.type === 'exit') {
+      return h('div', { key: `ex-${idx}`, className: 'as-muted as-mono', style: { fontSize: '11px' } },
+        `■ ${item.state}${item.exit_code !== null ? ` (exit ${item.exit_code})` : ''}`);
+    }
+    return null;
+  });
+}
+
+export function createCockpitRunInspector({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CockpitRunInspector({ t, run, onActionDone, onOpenRuns }) {
+    const [tab, setTab] = useState('timeline');
+    const [events, setEvents] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [diffData, setDiffData] = useState(null);
+    const [diffLoading, setDiffLoading] = useState(false);
+    const [steerText, setSteerText] = useState('');
+    const [busy, setBusy] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [error, setError] = useState(null);
+    const lastSeqRef = useRef(0);
+    const isLive = run?.state === 'running' || run?.state === 'starting';
+
+    useEffect(() => {
+      let alive = true;
+      let timer = null;
+      lastSeqRef.current = 0;
+      setEvents([]);
+      setDiffData(null);
+      setError(null);
+      setNotice(null);
+      setLoading(true);
+
+      const fetchEvents = async initial => {
+        try {
+          let res;
+          if (isLive || !initial) {
+            res = await call('agent.control', { op_id: riOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: lastSeqRef.current });
+          } else {
+            try {
+              res = await call('agent.replay', { run_id: run.run_id, limit: 150 });
+            } catch (replayErr) {
+              void replayErr;
+              res = await call('agent.control', { op_id: riOpId('attach'), run_id: run.run_id, command: 'attach', last_seq: 0 });
+            }
+          }
+          if (!alive) return;
+          const evs = Array.isArray(res?.events) ? res.events : [];
+          if (evs.length > 0) {
+            const maxSeq = evs.reduce((m, e) => (typeof e?.seq === 'number' && e.seq > m ? e.seq : m), lastSeqRef.current);
+            lastSeqRef.current = maxSeq;
+            setEvents(prev => riMergeEvents(prev, evs));
+          }
+        } catch (err) {
+          if (alive && initial) setError(err);
+        } finally {
+          if (alive && initial) setLoading(false);
+        }
+      };
+
+      void fetchEvents(true);
+      if (isLive) {
+        timer = setInterval(() => { void fetchEvents(false); }, RI_POLL_MS);
+        timer.unref?.();
+      }
+      return () => {
+        alive = false;
+        if (timer !== null) clearInterval(timer);
+      };
+    }, [run.run_id, isLive]);
+
+    const loadDiff = async (refresh = false) => {
+      setDiffLoading(true);
+      setError(null);
+      try {
+        const res = await call('agent.diff', { run_id: run.run_id, ...(refresh ? { refresh: true } : {}) });
+        setDiffData(res?.diff_summary ?? null);
+      } catch (err) {
+        setError(err);
+      } finally {
+        setDiffLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      if (tab === 'diff' && !diffData && !diffLoading) void loadDiff(false);
+    }, [tab, run.run_id]);
+
+    const sendControl = async (key, payload, okMsg) => {
+      if (busy) return;
+      setBusy(key);
+      setError(null);
+      setNotice(null);
+      try {
+        await call('agent.control', { op_id: riOpId(key), run_id: run.run_id, ...payload });
+        if (okMsg) setNotice(okMsg);
+        await onActionDone?.();
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const submitSteer = async ev => {
+      ev?.preventDefault?.();
+      const val = steerText.trim();
+      if (!val || busy) return;
+      await sendControl('steer', { command: 'input', text: val }, t.cockpitSteerSent ?? 'Input delivered.');
+      setSteerText('');
+    };
+
+    const timeline = riBuildTimeline(events);
+    const diffFiles = Array.isArray(diffData?.files) ? diffData.files : [];
+
+    return h('div', { className: 'as-ri-box', 'data-testid': 'cockpit-run-inspector' },
+      h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '4px' } },
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, { label: `${t.cockpitInspectorTimeline ?? 'Timeline'} (${timeline.length})`, small: true, pressed: tab === 'timeline', onClick: () => setTab('timeline'), testId: 'ri-tab-timeline' }),
+          h(Button, { label: `${t.cockpitInspectorDiff ?? 'Changes'}${diffData ? ` (${diffFiles.length})` : ''}`, small: true, pressed: tab === 'diff', onClick: () => setTab('diff'), testId: 'ri-tab-diff' })),
+        h('div', { className: 'as-row', style: { gap: '6px' } },
+          isLive ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px' } }, `● ${t.cockpitInspectorLive ?? 'Streaming'}`) : null,
+          tab === 'diff' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: diffLoading, onClick: () => loadDiff(true) }) : null)),
+
+      error ? h(Problem, { t, error }) : null,
+      notice ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)', fontSize: '11.5px' } }, notice) : null,
+
+      tab === 'timeline'
+        ? h('div', { className: 'as-ri-timeline', 'data-testid': 'cockpit-run-logs-output' },
+            loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
+              : timeline.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.')
+              : riRenderTimelineItems(h, { timeline, run, t, busy, Button, sendControl, onOpenRuns }))
+        : h('div', { className: 'as-ri-diff', 'data-testid': 'ri-diff-output' },
+            diffLoading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
+              : !diffData || diffFiles.length === 0 ? h('div', { className: 'as-muted' }, t.runDiffClean ?? 'No file changes recorded.')
+              : h(React.Fragment, null,
+                  h('div', { className: 'as-row as-mono', style: { fontSize: '11.5px', marginBottom: '4px' } },
+                    h('span', { style: { color: 'var(--as-ok)' } }, `+${diffData.additions ?? diffData.insertions ?? 0}`),
+                    h('span', { style: { color: 'var(--as-danger)' } }, `-${diffData.deletions ?? 0}`),
+                    h('span', { className: 'as-muted' }, `${diffFiles.length} file(s)`)),
+                  ...diffFiles.map(f => h('div', { key: f.path, className: 'as-list-row as-mono', style: { minHeight: '26px', fontSize: '11.5px' } },
+                    h('span', { className: 'as-name', title: f.path }, f.path),
+                    h('span', { style: { color: 'var(--as-ok)' } }, `+${f.additions ?? f.insertions ?? 0}`),
+                    h('span', { style: { color: 'var(--as-danger)' } }, `-${f.deletions ?? 0}`))))),
+
+      isLive ? h('form', { className: 'as-row', style: { marginTop: '6px', flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
+        h('input', {
+          className: 'as-input as-grow', style: { padding: '3px 7px', fontSize: '12px' },
+          value: steerText, disabled: Boolean(busy),
+          placeholder: t.cockpitSteerPlaceholder ?? 'Steer this run…',
+          onChange: e => setSteerText(e.target.value), 'data-testid': `ri-steer-input-${run.run_id}`,
+        }),
+        h(Button, { label: t.runSendInput ?? 'Send', small: true, submit: true, disabled: Boolean(busy) || !steerText.trim(), testId: `ri-steer-send-${run.run_id}` }),
+        h(Button, { label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy), onClick: () => sendControl('stop', { command: 'interrupt' }, t.cockpitRunStopped ?? 'Interrupt sent.') })) : null);
+  };
+}

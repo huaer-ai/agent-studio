@@ -6,6 +6,7 @@ import { switchSessionModel } from './orchestrator-tools.mjs';
 import { storedSessionCwd } from './plugin-helpers.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
+import { collectSessionRuns } from './cockpit-session-runs.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -19,20 +20,23 @@ const diffCacheByOwner = new WeakMap();
 function mapFor(weakMap, owner) {
   const key = owner && typeof owner === 'object' ? owner : globalThis;
   let m = weakMap.get(key);
-  if (!m) {
-    m = new Map();
-    weakMap.set(key, m);
-  }
+  if (!m) { m = new Map(); weakMap.set(key, m); }
   return m;
 }
-
 function setBounded(map, key, val, limit = MAX_POLICY_ENTRIES) {
   if (map.has(key)) map.delete(key);
   map.set(key, val);
-  while (map.size > limit) {
-    const oldest = map.keys().next().value;
-    map.delete(oldest);
-  }
+  while (map.size > limit) map.delete(map.keys().next().value);
+}
+
+export function readDshPermissionPreset(ctx, sessionId) {
+  const permSvc = ctx?.get?.('permissionPresets') ?? ctx?.permissionPresets;
+  const liveSess = ctx?.sessions?.get?.(sessionId);
+  if (!permSvc || typeof permSvc.current !== 'function' || !liveSess) return null;
+  try {
+    const cur = permSvc.current(liveSess);
+    return cur === 'read-only' ? 'read_only' : (cur === 'danger-full-access' ? 'full_access' : (cur === 'workspace-write' ? 'auto_edit' : null));
+  } catch (err) { void err; return null; }
 }
 
 export function getSessionPermission(owner, sessionId) {
@@ -76,30 +80,6 @@ function normalizeModelIds(models) {
   return models
     .map(m => (typeof m === 'string' ? m : (m && typeof m === 'object' ? m.id : '')))
     .filter(id => typeof id === 'string' && id.trim().length > 0);
-}
-
-function collectSessionRuns(principal, sessionId, coordinator, runLineage) {
-  const rawAll = coordinator?.list?.(principal, {}) ?? [];
-  const all = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAll) : rawAll;
-  const rawSessionRuns = all.filter(r => r.session_id === sessionId || r.parent_session_id === sessionId);
-  const ownRuns = rawSessionRuns.filter(r => r.session_id === sessionId);
-  const rawActive = coordinator?.activeForSession?.(principal, sessionId) ?? ownRuns.find(r => r.state === 'running') ?? null;
-  const rawLatest = rawActive ?? ownRuns.at(-1) ?? null;
-  const decorate = r => (r && runLineage ? runLineage.decorateRun(r, { includeJournal: true }) : r);
-  const activeRun = decorate(rawActive);
-  const latestRun = activeRun ?? decorate(rawLatest);
-  const sessionRuns = rawSessionRuns.slice(-12).map(r => {
-    const d = (r.run_id === activeRun?.run_id) ? activeRun : (r.run_id === latestRun?.run_id ? latestRun : decorate(r));
-    return {
-      run_id: d.run_id, session_id: d.session_id, parent_session_id: d.parent_session_id ?? null,
-      parent_run_id: d.parent_run_id ?? null, backend: d.backend, model: d.model ?? '',
-      label: d.label ?? '', state: d.state, exit_code: d.exit_code ?? null,
-      started_at: d.started_at ?? null, finished_at: d.finished_at ?? null, last_seq: d.last_seq ?? 0,
-      pending_approval_id: d.pending_approval_id ?? null, pending_approval: d.pending_approval ?? null,
-      usage_summary: d.usage_summary ?? null,
-    };
-  });
-  return { activeRun, latestRun, sessionRuns };
 }
 
 export async function handleSessionCockpitStatus(principal, input, signal, {
@@ -182,7 +162,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
     model: activeRun?.model ?? savedDefault?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
     reasoning_effort: activeRun?.reasoning_effort ?? savedDefault?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
-    permission_mode: getSessionPermission(store ?? coordinator, sessionId),
+    permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
 
   let codeAgentsCatalog = null;

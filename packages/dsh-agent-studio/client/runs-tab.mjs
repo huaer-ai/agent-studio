@@ -6,6 +6,7 @@ import {
 export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByParentSession, mergeAttachLogState, transitionInputState };
 import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs';
 import { createFleetUsageBar, createRunsBoard, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
+import { createCockpitRunInspector, riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -14,9 +15,10 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
   const Approval = createApprovalCard({ React, call, Button, Problem, timeoutMs });
   const RunDiffPanel = createRunDiffPanel({ React, call, Button, Problem });
+  const RunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const RunHistoryPanel = createRunHistoryPanel({ React, call, Badge, Button, Problem });
   const FleetUsageBar = createFleetUsageBar({ React });
-  const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel });
+  const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspector });
 
   function RunRow({
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
@@ -221,8 +223,14 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         h('div', { className: 'as-actions' },
           h('span', { className: 'as-muted as-grow', 'data-testid': 'run-log-cursor' }, tailing ? t.loading : logError && !logState.lastSeq ? null : t.runLogsCursor(logState.lastSeq)),
           h(Button, { label: t.runLogsRefresh(logState.lastSeq), small: true, disabled: tailing, onClick: () => fetchLogs(logState.lastSeq, true), testId: 'run-log-refresh' })),
-        h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '180px', fontSize: '11px', margin: 0, whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
-          logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—')) : null);
+        (() => {
+          const tl = riBuildTimeline(logState.events);
+          return tl.length > 0 ? h('div', { className: 'as-ri-timeline', 'data-testid': 'run-log-structured' }, ...riRenderTimelineItems(h, { timeline: tl, run: entry, t })) : null;
+        })(),
+        h('details', { open: true, className: 'as-muted', style: { fontSize: '11px' } },
+          h('summary', { style: { cursor: 'pointer' } }, `Raw events (${logState.events.length})`),
+          h('pre', { className: 'as-mono as-scroll', style: { maxHeight: '120px', fontSize: '11px', margin: '4px 0 0', whiteSpace: 'pre-wrap' }, 'data-testid': 'run-log-output' },
+            logState.events.map(ev => `#${ev.seq} [${ev.kind}] ${ev.data?.text ?? ev.data?.delta ?? JSON.stringify(ev.data ?? {})}`).join('\n') || '—'))) : null);
   }
 
   return function RunsTab({
@@ -416,7 +424,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
                     summary.completed > 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${summary.completed} ${t.state?.completed ?? 'done'}`) : null),
                   h('div', { className: 'as-parent-group-children' }, ...children.map(renderRow)));
               }))),
-      h(RunHistoryPanel, { t }),
+      h(RunHistoryPanel, { t, defaultOpen: runs.length === 0 }),
       h(SectionHead, { title: t.egressTitle, count: gateways.length }),
       gateways.length === 0
         ? (Object.keys(staleEgress).length > 0

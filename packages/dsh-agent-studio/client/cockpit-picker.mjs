@@ -60,6 +60,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const wrapRef = useRef(null);
+    const searchRef = useRef(null);
 
     const rawPolicy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
     const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
@@ -77,9 +78,14 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
 
     const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
     const [openBelow, setOpenBelow] = useState(false);
+    const [activeIdx, setActiveIdx] = useState(0);
     useEffect(() => {
       if (open && policy.backend && codeAgents.some(a => a.id === policy.backend)) {
         setAgentFilter(policy.backend);
+      }
+      if (open) {
+        setActiveIdx(0);
+        setTimeout(() => { searchRef.current?.focus?.(); }, 0);
       }
     }, [open, policy.backend]);
 
@@ -111,7 +117,8 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       setBusy(true);
       setFeedback(null);
       try {
-        const res = await call('session.policy.set', { session_id: sessionId, ...patch });
+        const { _closeOnSuccess, ...rpcPatch } = patch;
+        const res = await call('session.policy.set', { session_id: sessionId, ...rpcPatch });
         const dshTarget = res?.dsh_select_model ?? null;
         let dshSwitched = false;
         let dshWarn = '';
@@ -142,6 +149,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             ? { backend: patch.backend, dsh_provider: patch.dsh_provider, model: patch.model, reasoning_effort: patch.reasoning_effort }
             : null;
           setFeedback({ tone: ms.mode === 'switched' || ms.mode === 'configured' ? 'ok' : 'warn', text: dshSwitched ? `✓ ${msg}` : msg, forkOffer });
+          if (patch._closeOnSuccess && (ms.mode === 'switched' || ms.mode === 'configured')) setOpen(false);
         } else if (patch.permission_mode) {
           const pInfo = CP_PERMS.find(p => p[0] === patch.permission_mode);
           setFeedback({ tone: 'ok', text: `${pInfo?.[1] ?? ''} ${t[pInfo?.[2]] ?? pInfo?.[4] ?? patch.permission_mode}` });
@@ -151,6 +159,52 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
         setFeedback({ tone: 'bad', text: err?.message || err?.code || String(err) });
       } finally {
         setBusy(false);
+      }
+    };
+
+    const isItemBlocked = item => {
+      const hostAgySandboxOk = selectedAgent?.id === 'agy' && Boolean(selectedAgent?.hosts?.some(x => x.agy_sandbox_token_support));
+      return rich?.kind === 'sandbox' && item.source === 'subscription'
+        && !['claude-code', 'codex'].includes(selectedAgent?.id)
+        && !hostAgySandboxOk;
+    };
+
+    const pickModelItem = (item, closeOnSuccess = false) => {
+      if (!item || busy || isItemBlocked(item)) return;
+      const carryEffort = policy.reasoning_effort && Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.includes(policy.reasoning_effort)
+        ? policy.reasoning_effort : '';
+      void applyPolicy({
+        backend: selectedAgent?.id ?? 'dsh',
+        ...(selectedAgent?.id === 'dsh' && item.dsh_provider ? { dsh_provider: item.dsh_provider } : {}),
+        model: item.dsh_model || item.id,
+        ...(carryEffort ? { reasoning_effort: carryEffort } : {}),
+        ...(closeOnSuccess ? { _closeOnSuccess: true } : {}),
+      });
+    };
+
+    const safeActiveIdx = visibleModels.length > 0 ? Math.min(activeIdx, visibleModels.length - 1) : -1;
+    const onPopoverKeyDown = ev => {
+      if (ev.key === 'ArrowDown' && visibleModels.length > 0) {
+        ev.preventDefault();
+        setActiveIdx(i => (i + 1) % visibleModels.length);
+      } else if (ev.key === 'ArrowUp' && visibleModels.length > 0) {
+        ev.preventDefault();
+        setActiveIdx(i => (i - 1 + visibleModels.length) % visibleModels.length);
+      } else if (ev.key === 'Enter' && safeActiveIdx >= 0 && ev.target === searchRef.current) {
+        ev.preventDefault();
+        pickModelItem(visibleModels[safeActiveIdx], true);
+      } else if (ev.key === 'Tab' && codeAgents.length > 1) {
+        ev.preventDefault();
+        const cur = Math.max(0, codeAgents.findIndex(a => a.id === selectedAgent?.id));
+        const next = (cur + (ev.shiftKey ? -1 : 1) + codeAgents.length) % codeAgents.length;
+        setAgentFilter(codeAgents[next].id);
+        setActiveIdx(0);
+      } else if ((ev.altKey || ev.metaKey) && /^[1-5]$/.test(ev.key)) {
+        const idx = Number(ev.key) - 1;
+        if (visibleModels[idx]) {
+          ev.preventDefault();
+          pickModelItem(visibleModels[idx], true);
+        }
       }
     };
 
@@ -184,7 +238,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       }, triggerLabel),
       open ? h('div', {
         className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker',
-        'data-testid': 'cockpit-model-picker',
+        'data-testid': 'cockpit-model-picker', onKeyDown: onPopoverKeyDown,
         style: openBelow ? { top: 'calc(100% + 6px)', bottom: 'auto' } : undefined,
       },
         h('div', { className: 'as-picker-grid' },
@@ -194,7 +248,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             ...codeAgents.map(ag => h('button', {
               key: ag.id, type: 'button',
               className: `as-picker-rail-btn${selectedAgent?.id === ag.id ? ' is-active' : ''}`,
-              onClick: () => setAgentFilter(ag.id), 'data-testid': `picker-agent-${ag.id}`,
+              onClick: () => { setAgentFilter(ag.id); setActiveIdx(0); }, 'data-testid': `picker-agent-${ag.id}`,
             },
               h('span', { 'aria-hidden': true, style: { flex: 'none' } }, ag.icon || '⚙'),
               h('span', { className: 'as-name' }, agLabel(ag)),
@@ -212,9 +266,9 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
           // Column 2: Searchable Model List for the selected Code Agent
           h('div', { className: 'as-picker-models' },
             h('input', {
-              className: 'as-input', style: { padding: '5px 8px', fontSize: '12.5px' },
+              ref: searchRef, className: 'as-input', style: { padding: '5px 8px', fontSize: '12.5px' },
               value: query, placeholder: t.cockpitModelSearch ?? '搜索模型…',
-              onChange: e => setQuery(e.target.value), 'data-testid': 'picker-model-search',
+              onChange: e => { setQuery(e.target.value); setActiveIdx(0); }, 'data-testid': 'picker-model-search',
             }),
             h('div', { className: 'as-picker-list' },
               visibleModels.length === 0
@@ -225,30 +279,22 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 : visibleModels.map((item, idx) => {
                     const selected = policy.backend === selectedAgent?.id
                       && (item.id === policy.model || item.dsh_model === policy.model || item.label === policy.model);
-                    const hostAgySandboxOk = selectedAgent?.id === 'agy' && Boolean(selectedAgent?.hosts?.some(x => x.agy_sandbox_token_support));
-                    const sandboxSubBlocked = rich?.kind === 'sandbox' && item.source === 'subscription'
-                      && !['claude-code', 'codex'].includes(selectedAgent?.id)
-                      && !hostAgySandboxOk;
+                    const kbdFocus = idx === safeActiveIdx;
+                    const sandboxSubBlocked = isItemBlocked(item);
                     const tag = sandboxSubBlocked ? (t.hostKind ?? 'Host only')
                       : item.source === 'subscription' ? (t.cockpitTagSub ?? 'Sub')
                       : item.source === 'builtin' ? (t.cockpitTagFree ?? 'Free')
                       : item.source === 'dsh' ? item.route : (t.cockpitTagProfile ?? 'Profile');
-                    const carryEffort = policy.reasoning_effort && Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.includes(policy.reasoning_effort)
-                      ? policy.reasoning_effort : '';
                     return h('button', {
                       key: `${selectedAgent?.id}:${item.dsh_provider}:${item.id}`, type: 'button', disabled: busy || sandboxSubBlocked,
-                      className: `as-picker-item${selected ? ' is-active' : ''}`,
+                      className: `as-picker-item${selected ? ' is-active' : ''}${kbdFocus ? ' is-kbd-focus' : ''}`,
                       title: sandboxSubBlocked ? (t.agentsManualLoginHint ?? 'Host workspace only') : undefined,
                       'data-testid': `picker-model-${item.label || item.id}`,
-                      onClick: () => applyPolicy({
-                        backend: selectedAgent?.id ?? 'dsh',
-                        ...(selectedAgent?.id === 'dsh' && item.dsh_provider ? { dsh_provider: item.dsh_provider } : {}),
-                        model: item.dsh_model || item.id,
-                        ...(carryEffort ? { reasoning_effort: carryEffort } : {}),
-                      }),
+                      onMouseEnter: () => setActiveIdx(idx),
+                      onClick: () => pickModelItem(item, false),
                     },
                       h('span', { className: 'as-name as-mono' }, `${selected ? '✓ ' : ''}${item.label || item.id}`),
-                      h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, idx < 5 ? `${tag} · #${idx + 1}` : tag));
+                      h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, idx < 5 ? `${tag} · Alt+${idx + 1}` : tag));
                   }))),
 
           // Column 3: Thinking Level + Real Permission Mode
@@ -279,6 +325,9 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
                 onClick: () => applyPolicy({ permission_mode: mode }),
               }))),
             h('div', { className: 'as-muted', style: { fontSize: '11.5px', lineHeight: 1.4 } }, t[activePerm[3]] ?? activePerm[5]))),
+        h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '6px', paddingTop: '5px', borderTop: '1px solid var(--as-soft)', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
+          h('span', null, t.cockpitPickerKbdHint ?? '↑↓ Navigate · Enter Select · Tab Agent · Esc Close'),
+          h('span', { className: 'as-mono' }, 'Alt+1..5')),
         feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' },
           h('span', { className: 'as-grow' }, feedback.text),
           feedback.forkOffer && onForkSession ? h(Button, {

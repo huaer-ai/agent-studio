@@ -106,7 +106,7 @@ export function createFleetUsageBar({ React }) {
   };
 }
 
-export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
+export function createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspector = null }) {
   const h = React.createElement;
   const { useState } = React;
 
@@ -115,6 +115,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
     onOpenSession, onToggleRead, onInterrupt, onReviewApproval, busyInterrupt,
   }) {
     const [diffOpen, setDiffOpen] = useState(false);
+    const [inspectOpen, setInspectOpen] = useState(false);
     const active = entry.state === 'running';
     const needsApproval = active && Boolean(entry.pending_approval_id);
     const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
@@ -143,6 +144,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
       h('div', { className: 'as-actions' },
         needsApproval && onReviewApproval ? h(Button, { label: t.globalApprovalsReview ?? 'Review', small: true, variant: 'primary', onClick: () => onReviewApproval(entry), testId: 'kanban-review-approval' }) : null,
         canOpenSession ? h(Button, { label: t.runsOpenSession ?? 'Open session', small: true, variant: 'ghost', onClick: () => onOpenSession(entry), testId: 'kanban-open-session' }) : null,
+        RunInspector ? h(Button, { label: inspectOpen ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost', onClick: () => setInspectOpen(v => !v), testId: 'kanban-inspect-toggle' }) : null,
         h(Button, { label: diffOpen ? (t.runDiffHide ?? 'Hide diff') : (t.runDiffBtn ?? 'Diff'), small: true, variant: 'ghost', onClick: () => setDiffOpen(v => !v), testId: 'kanban-diff-toggle' }),
         canAcknowledge ? h(Button, {
           label: acknowledged ? (t.runsUnmarkRead ?? 'Mark unread') : (t.runsMarkRead ?? 'Mark read'),
@@ -152,6 +154,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel }) {
           label: t.runInterrupt ?? 'Interrupt', small: true, variant: 'danger', disabled: busyInterrupt,
           onClick: () => onInterrupt(entry.run_id), testId: 'kanban-interrupt',
         }) : null),
+      inspectOpen && RunInspector ? h(RunInspector, { t, run: entry, onOpenRuns: onReviewApproval ? () => onReviewApproval(entry) : undefined }) : null,
       diffOpen && RunDiffPanel ? h(RunDiffPanel, { t, runId: entry.run_id, initialDiff: ds ?? null }) : null);
   }
 
