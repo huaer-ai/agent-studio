@@ -239,42 +239,60 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
   };
 }
 
-/** 1-click parallel Git Worktree / Sandbox Clone spawner from any connected workspace card (v1.0). */
+/** 1-click parallel Git Worktree / Sandbox Clone spawner + v1.9 Handoff from any connected workspace (v1.0/v1.9). */
 export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
 
-  return function WorktreeSpawnDrawer({ t, workspace, onDone, onClose, openSession }) {
+  return function WorktreeSpawnDrawer({ t, workspace, sessionId = '', onDone, onClose, openSession }) {
     const [branch, setBranch] = useState('');
     const [baseRef, setBaseRef] = useState('');
+    const [handoff, setHandoff] = useState(false);
+    const [cleanSource, setCleanSource] = useState(false);
+    const [note, setNote] = useState('');
     const [busy, setBusy] = useState(false);
     const [created, setCreated] = useState(null);
+    const [handoffMeta, setHandoffMeta] = useState(null);
     const [error, setError] = useState(null);
 
     const submit = async ev => {
       ev?.preventDefault?.();
       if (busy) return;
-      setBusy(true); setError(null);
+      setBusy(true); setError(null); setHandoffMeta(null);
       try {
-        const parentRoot = workspace.worktree?.parent_repo_root || workspace.remote_root;
         const cleanBranch = branch.trim();
         const cleanBase = baseRef.trim();
-        const stem = workspace.name.replace(/-wt-[a-z0-9._-]+$/i, '');
-        const slug = cleanBranch
-          ? cleanBranch.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(-28)
-          : `wt-${Math.random().toString(36).slice(2, 6)}`;
-        const ws = await call('workspace.create', {
-          host_id: workspace.host_id,
-          root: parentRoot,
-          name: `${stem}-${slug}`.slice(0, 96),
-          kind: workspace.kind ?? 'host',
-          ...(workspace.kind === 'sandbox' && workspace.image ? { image: workspace.image } : {}),
-          worktree: {
+        if (handoff) {
+          const res = await call('worktree.handoff', {
+            workspace_id: workspace.workspace_id,
             ...(cleanBranch ? { branch: cleanBranch } : {}),
             ...(cleanBase ? { base_ref: cleanBase } : {}),
-          },
-        });
-        setCreated(ws);
+            transfer_changes: true,
+            clean_source: cleanSource,
+            ...(sessionId ? { session_id: sessionId } : {}),
+            ...(note.trim() ? { note: note.trim() } : {}),
+          });
+          setCreated(res?.workspace ?? null);
+          setHandoffMeta(res ?? null);
+        } else {
+          const parentRoot = workspace.worktree?.parent_repo_root || workspace.remote_root;
+          const stem = workspace.name.replace(/-wt-[a-z0-9._-]+$/i, '');
+          const slug = cleanBranch
+            ? cleanBranch.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(-28)
+            : `wt-${Math.random().toString(36).slice(2, 6)}`;
+          const ws = await call('workspace.create', {
+            host_id: workspace.host_id,
+            root: parentRoot,
+            name: `${stem}-${slug}`.slice(0, 96),
+            kind: workspace.kind ?? 'host',
+            ...(workspace.kind === 'sandbox' && workspace.image ? { image: workspace.image } : {}),
+            worktree: {
+              ...(cleanBranch ? { branch: cleanBranch } : {}),
+              ...(cleanBase ? { base_ref: cleanBase } : {}),
+            },
+          });
+          setCreated(ws);
+        }
         await onDone?.();
       } catch (err) {
         setError(err);
@@ -282,6 +300,8 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
         setBusy(false);
       }
     };
+
+    const transferredCount = Array.isArray(handoffMeta?.transferred_files) ? handoffMeta.transferred_files.length : 0;
 
     return h('form', {
       className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '8px' },
@@ -302,16 +322,30 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
           placeholder: t.worktreeSpawnBase ?? 'Base ref (optional, e.g. main)',
           onChange: e => setBaseRef(e.target.value), 'data-testid': 'worktree-spawn-base',
         })),
+      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' } },
+        h('input', { type: 'checkbox', checked: handoff, onChange: e => setHandoff(e.target.checked), 'data-testid': 'worktree-handoff-toggle' }),
+        t.worktreeHandoffToggle ?? 'Carry uncommitted changes & session context (Handoff)'),
+      handoff ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', paddingLeft: '18px' } },
+        h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', cursor: 'pointer' } },
+          h('input', { type: 'checkbox', checked: cleanSource, onChange: e => setCleanSource(e.target.checked), 'data-testid': 'worktree-handoff-clean' }),
+          t.worktreeHandoffClean ?? 'Reset source workspace after auto-checkpoint (undoable)'),
+        h('input', {
+          className: 'as-input', value: note,
+          placeholder: t.worktreeHandoffNote ?? 'Optional handoff note for the new worktree agent…',
+          onChange: e => setNote(e.target.value), 'data-testid': 'worktree-handoff-note',
+        })) : null,
       error ? h(Problem, { t, error, testId: 'worktree-spawn-error' }) : null,
-      created ? h('div', { className: 'as-head', 'data-testid': 'worktree-spawn-created' },
+      created ? h('div', { className: 'as-head', style: { flexWrap: 'wrap' }, 'data-testid': 'worktree-spawn-created' },
         h('span', { className: 'as-chip', 'data-tone': 'ok' }, `✓ ${created.name}${created.worktree?.branch ? ` (⎇ ${created.worktree.branch})` : ''}`),
+        handoffMeta ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'worktree-handoff-summary' },
+          typeof t.worktreeHandoffDone === 'function' ? t.worktreeHandoffDone(transferredCount, handoffMeta.checkpoint_backup_id) : `Transferred ${transferredCount} file(s) · Context ready`) : null,
         openSession && created.dsh_workspace_id ? h(Button, {
           label: t.openSession, small: true, variant: 'primary',
           onClick: () => { onClose?.(); openSession(created); }, testId: 'worktree-spawn-open-session',
         }) : null) : null,
       h('div', { className: 'as-actions' },
         h(Button, {
-          label: busy ? (t.opening ?? 'Creating…') : `🌿 ${t.worktreeSpawnCreate ?? 'Create worktree'}`,
+          label: busy ? (t.opening ?? 'Creating…') : (handoff ? `🚀 ${t.worktreeHandoffSubmit ?? 'Handoff to worktree'}` : `🌿 ${t.worktreeSpawnCreate ?? 'Create worktree'}`),
           small: true, variant: 'primary', submit: true, disabled: busy, testId: 'worktree-spawn-submit',
         })));
   };

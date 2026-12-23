@@ -179,7 +179,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, openAgentsTab, useGlobalEvents, openRunsPanel }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, openAgentsTab, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
@@ -338,9 +338,34 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       const targetWsId = ws?.dsh_workspace_id;
       if (!targetWsId) return;
       let nextSid = null;
-      if (typeof uiWs?.openWorkspace === 'function') await uiWs.openWorkspace(targetWsId, sid => { nextSid = sid; });
-      else if (typeof uiWs?.startSession === 'function') uiWs.startSession(targetWsId, { clearPreviousDraft: false });
+      let forkedNative = false;
+      if (sessionId && typeof forkDshSession === 'function') {
+        try {
+          const forked = await forkDshSession(sessionId);
+          if (typeof forked === 'string' && forked) {
+            nextSid = forked;
+            forkedNative = true;
+            if (typeof uiWs?.openSession === 'function') await uiWs.openSession(forked);
+          }
+        } catch (err) {
+          console.warn('agent-studio: native session fork fell back to fresh session', err);
+        }
+      }
+      if (!nextSid) {
+        if (typeof uiWs?.openWorkspace === 'function') await uiWs.openWorkspace(targetWsId, sid => { nextSid = sid; });
+        else if (typeof uiWs?.startSession === 'function') uiWs.startSession(targetWsId, { clearPreviousDraft: false });
+      }
       const prov = offer?.backend === 'dsh' ? offer.dsh_provider : (offer?.backend ? `studio:${offer.backend}` : '');
+      if (nextSid && forkedNative && offer?.backend) {
+        try {
+          await call('session.policy.set', {
+            session_id: nextSid, backend: offer.backend, fork_carry_context: true,
+            ...(offer.dsh_provider ? { dsh_provider: offer.dsh_provider } : {}),
+            ...(offer.model ? { model: offer.model } : {}),
+            ...(offer.reasoning_effort ? { reasoning_effort: offer.reasoning_effort } : {}),
+          });
+        } catch (err) { console.warn('agent-studio: forked session policy init skipped', err); }
+      }
       if (nextSid && prov && offer?.model && typeof selectDshModel === 'function') {
         try { await selectDshModel({ sessionId: nextSid, provider: prov, model: offer.model, ...(offer.reasoning_effort ? { reasoningEffort: offer.reasoning_effort } : {}) }); }
         catch (err) { console.warn('agent-studio: fork session model select skipped', err); }

@@ -162,11 +162,11 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
 }
 
 /** Register M1/v1.0 global sidebar badges, conversation cockpit dock, quick model modal, and Cmd+K palette. */
-export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, openStudioTab, selectDshModel, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
+export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTimeoutMs, pollMs, useGlobalEvents, openRunsPanel, openStudioTab, selectDshModel, forkDshSession, paletteHandlers, getUiWorkspace, getDshWorkspaces }) {
   const h = React.createElement;
   const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
   const SessionEnvironment = createSessionCockpit({
-    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, useGlobalEvents, openRunsPanel,
+    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, useGlobalEvents, openRunsPanel,
     openAgentsTab: () => openStudioTab?.('agents'),
   });
   const SidebarSessionBadge = createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces });

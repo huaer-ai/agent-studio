@@ -1,0 +1,324 @@
+// v1.9 Multi-Agent Parallel Race & Side-by-Side Diff Compare Drawer:
+// Launches 2-4 Code Agent / Model candidates in isolated managed Worktrees on the same task,
+// live-polls status/cost/+A -D stats, previews unified diffs, and adopts the winner onto the
+// source workspace with an automatic undoable Git Checkpoint + optional loser cleanup.
+// Inlined into workspaces-tab.mjs via assets.mjs (`prace` / `PRACE_` prefix).
+
+const PRACE_POLL_MS = 2500;
+const PRACE_MAX_CANDS = 4;
+const PRACE_FALLBACK_BACKENDS = Object.freeze([
+  { id: 'claude-code', name: 'Claude Code', icon: '✴' },
+  { id: 'codex', name: 'Codex', icon: '◎' },
+  { id: 'opencode', name: 'OpenCode', icon: '▣' },
+  { id: 'agy', name: 'Antigravity', icon: '▲' },
+]);
+
+function praceBuildCandidatePool(rich) {
+  const agents = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
+  const pool = [];
+  const seen = new Set();
+  const push = (backend, model, label, icon, ready) => {
+    const key = `${backend}::${model || ''}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) });
+  };
+  for (const ag of agents) {
+    const models = Array.isArray(ag.models) ? ag.models : [];
+    const seenShort = new Set();
+    let added = 0;
+    for (const m of models) {
+      if (added >= 2) break;
+      const mid = m.dsh_model || m.id || '';
+      const shortM = mid.replace(/^subscription\//, '').split('/').pop() || m.label || mid;
+      const normShort = shortM.toLowerCase();
+      if (seenShort.has(normShort)) continue;
+      seenShort.add(normShort);
+      push(ag.id, mid, `${ag.name || ag.id} · ${shortM}`, ag.icon, ag.ready !== false);
+      added += 1;
+    }
+    if (added === 0) {
+      push(ag.id, '', ag.name || ag.id, ag.icon, ag.ready === true);
+    }
+  }
+  if (pool.length < 2) {
+    for (const fb of PRACE_FALLBACK_BACKENDS) push(fb.id, '', fb.name, fb.icon, false);
+  }
+  return pool;
+}
+
+function praceFormatDuration(startedAt, finishedAt) {
+  if (!startedAt) return '';
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return '';
+  const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+  const sec = Math.max(0, Math.round(((Number.isFinite(end) ? end : Date.now()) - start) / 1000));
+  return sec >= 60 ? `${Math.floor(sec / 60)}m${sec % 60}s` : `${sec}s`;
+}
+
+function praceFormatUsage(u) {
+  if (!u || typeof u !== 'object') return '';
+  const tok = ((u.input_tokens ?? 0) + (u.output_tokens ?? 0)) || (u.total_tokens ?? 0);
+  const parts = [];
+  if (tok > 0) parts.push(tok >= 1000 ? `${(tok / 1000).toFixed(1)}k` : `${tok}`);
+  if (typeof u.cost_usd === 'number' && u.cost_usd > 0) parts.push(`$${u.cost_usd.toFixed(u.cost_usd < 0.01 ? 4 : 3)}`);
+  return parts.join(' · ');
+}
+
+function praceStateTone(state, adopted) {
+  if (adopted) return 'ok';
+  if (state === 'completed') return 'ok';
+  if (state === 'failed') return 'bad';
+  if (state === 'running' || state === 'queued') return 'warn';
+  return undefined;
+}
+
+export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenWorktree, onClose }) {
+    const pool = praceBuildCandidatePool(rich);
+    const defaultKeys = () => {
+      const ready = pool.filter(c => c.ready);
+      const src = ready.length >= 2 ? ready : pool;
+      const picked = [];
+      const seenB = new Set();
+      for (const item of src) {
+        if (picked.length >= 2) break;
+        if (!seenB.has(item.backend)) { picked.push(item.key); seenB.add(item.backend); }
+      }
+      for (const item of src) {
+        if (picked.length >= 2) break;
+        if (!picked.includes(item.key)) picked.push(item.key);
+      }
+      return picked;
+    };
+
+    const [prompt, setPrompt] = useState('');
+    const [baseRef, setBaseRef] = useState('');
+    const [selectedKeys, setSelectedKeys] = useState(defaultKeys);
+    const [races, setRaces] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [notice, setNotice] = useState(null);
+    const [cleanupLosers, setCleanupLosers] = useState(true);
+    const [confirmAdoptKey, setConfirmAdoptKey] = useState('');
+    const [diffByKey, setDiffByKey] = useState({});
+    const [openDiffKey, setOpenDiffKey] = useState('');
+    const alive = useRef(true);
+
+    const loadRaces = async (silent = false) => {
+      if (!workspace?.workspace_id) return;
+      if (!silent) setLoading(true);
+      try {
+        const res = await call('race.list', { workspace_id: workspace.workspace_id });
+        if (alive.current) {
+          setRaces(Array.isArray(res?.races) ? res.races : []);
+          setError(null);
+        }
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current && !silent) setLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      alive.current = true;
+      setConfirmAdoptKey('');
+      setOpenDiffKey('');
+      void loadRaces(false);
+      return () => { alive.current = false; };
+    }, [workspace?.workspace_id]);
+
+    const hasRunning = races.some(r => r.status === 'running');
+    useEffect(() => {
+      if (!hasRunning) return undefined;
+      const timer = setInterval(() => { void loadRaces(true); }, PRACE_POLL_MS);
+      return () => clearInterval(timer);
+    }, [hasRunning, workspace?.workspace_id]);
+
+    const toggleCandidate = key => {
+      setSelectedKeys(prev => {
+        if (prev.includes(key)) return prev.filter(k => k !== key);
+        if (prev.length >= PRACE_MAX_CANDS) return prev;
+        return [...prev, key];
+      });
+    };
+
+    const launchRace = async ev => {
+      ev?.preventDefault?.();
+      const textPrompt = prompt.trim();
+      const chosen = selectedKeys.map(k => pool.find(c => c.key === k)).filter(Boolean);
+      if (!textPrompt || chosen.length < 2 || busy) return;
+      setBusy(true); setError(null); setNotice(null);
+      try {
+        await call('race.start', {
+          workspace_id: workspace.workspace_id,
+          prompt: textPrompt,
+          candidates: chosen.map(c => ({ backend: c.backend, ...(c.model ? { model: c.model } : {}), label: c.label })),
+          ...(baseRef.trim() ? { base_ref: baseRef.trim() } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
+        });
+        if (!alive.current) return;
+        setPrompt('');
+        await loadRaces(true);
+        onChanged?.(false);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusy(false);
+      }
+    };
+
+    const toggleDiff = async (raceId, candId) => {
+      const k = `${raceId}:${candId}`;
+      if (openDiffKey === k) { setOpenDiffKey(''); return; }
+      setOpenDiffKey(k);
+      setDiffByKey(prev => ({ ...prev, [k]: { loading: true } }));
+      try {
+        const res = await call('race.diff', { workspace_id: workspace.workspace_id, race_id: raceId, candidate_id: candId });
+        if (alive.current) setDiffByKey(prev => ({ ...prev, [k]: { loading: false, ...res } }));
+      } catch (err) {
+        if (alive.current) setDiffByKey(prev => ({ ...prev, [k]: { loading: false, error: err?.message || String(err) } }));
+      }
+    };
+
+    const adoptWinner = async (raceId, cand) => {
+      const k = `${raceId}:${cand.id}`;
+      if (confirmAdoptKey !== k) { setConfirmAdoptKey(k); return; }
+      setBusy(true); setError(null); setNotice(null); setConfirmAdoptKey('');
+      try {
+        const res = await call('race.adopt', {
+          workspace_id: workspace.workspace_id,
+          race_id: raceId,
+          candidate_id: cand.id,
+          cleanup_losers: cleanupLosers,
+          confirm: true,
+        });
+        if (!alive.current) return;
+        const nFiles = Array.isArray(res?.applied_files) ? res.applied_files.length : 0;
+        const cpId = res?.backup_checkpoint?.id ?? '';
+        setNotice(typeof t.raceAdoptedDone === 'function' ? t.raceAdoptedDone(cand.label, nFiles, cpId) : `Adopted ${cand.label} (${nFiles} files; backup ${cpId}).`);
+        await loadRaces(true);
+        onChanged?.(true);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusy(false);
+      }
+    };
+
+    const cleanupRace = async raceId => {
+      if (busy) return;
+      setBusy(true); setError(null);
+      try {
+        await call('race.cleanup', { workspace_id: workspace.workspace_id, race_id: raceId });
+        if (alive.current) { await loadRaces(true); onChanged?.(false); }
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusy(false);
+      }
+    };
+
+    const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k)).length;
+
+    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '8px' }, 'data-testid': 'race-drawer' },
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-title as-grow' }, `🏁 ${t.raceTitle ?? 'Parallel Agent Race'}`),
+        h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: loading || busy, onClick: () => void loadRaces(false), testId: 'race-refresh' }),
+        h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'race-close' })),
+      h('form', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, onSubmit: launchRace, 'data-testid': 'race-form' },
+        h('textarea', {
+          className: 'as-input', rows: 2, value: prompt,
+          placeholder: t.racePromptPlaceholder ?? 'Describe a task to run simultaneously across 2–4 isolated agent worktrees…',
+          onChange: e => setPrompt(e.target.value), 'data-testid': 'race-prompt',
+        }),
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.raceCandidatesLabel ?? 'Candidates (pick 2–4)'} · ${validSelectedCount}/${PRACE_MAX_CANDS}`),
+          h('div', { className: 'as-chips', 'data-testid': 'race-candidate-pool' },
+            ...pool.map(item => {
+              const checked = selectedKeys.includes(item.key);
+              return h('button', {
+                key: item.key, type: 'button', className: 'as-chip',
+                'data-tone': checked ? 'ok' : undefined,
+                'aria-pressed': String(checked),
+                style: { cursor: 'pointer', fontWeight: checked ? 600 : 400 },
+                onClick: () => toggleCandidate(item.key),
+                'data-testid': `race-pick-${item.backend}`,
+              }, `${checked ? '✓ ' : ''}${item.icon} ${item.label}`);
+            }))),
+        h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+          h('input', {
+            className: 'as-input as-mono', value: baseRef, style: { flex: '1 1 auto', width: 'auto', minWidth: 0 },
+            placeholder: t.worktreeSpawnBase ?? 'Base ref (optional, e.g. main)',
+            onChange: e => setBaseRef(e.target.value), 'data-testid': 'race-base-ref',
+          }),
+          h(Button, {
+            label: busy ? (t.loading ?? 'Launching…') : `🏁 ${t.raceLaunchBtn ?? 'Launch Race'}`,
+            small: true, variant: 'primary', submit: true,
+            disabled: busy || !prompt.trim() || validSelectedCount < 2,
+            testId: 'race-launch-submit',
+          }))),
+      error ? h(Problem, { t, error, testId: 'race-error' }) : null,
+      notice ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'race-notice' }, notice) : null,
+      loading && races.length === 0 ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
+        : races.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'race-empty' }, t.raceEmpty ?? 'No parallel races yet. Pick 2–4 candidates above to compare implementations side-by-side in isolated worktrees.')
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' }, 'data-testid': 'race-list' },
+              h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
+                h('input', { type: 'checkbox', checked: cleanupLosers, onChange: e => setCleanupLosers(e.target.checked), 'data-testid': 'race-cleanup-losers-toggle' }),
+                t.raceCleanupLosers ?? 'Auto-remove losing worktrees on Adopt'),
+              ...races.map(race => h('div', { key: race.race_id, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': `race-card-${race.race_id}` },
+                h('div', { className: 'as-head' },
+                  h('span', { className: 'as-chip', 'data-tone': praceStateTone(race.status, Boolean(race.adopted_candidate_id)) }, race.adopted_candidate_id ? '🏆 adopted' : race.status),
+                  h('span', { className: 'as-grow', style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: race.prompt }, race.prompt),
+                  race.candidates?.some(c => c.workspace_id && !c.removed) ? h(Button, {
+                    label: t.raceCleanupBtn ?? 'Cleanup', small: true, variant: 'ghost', disabled: busy,
+                    onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-${race.race_id}`,
+                  }) : null),
+                h('div', { className: 'as-race-grid' },
+                  ...(race.candidates ?? []).map(c => {
+                    const isWinner = race.adopted_candidate_id === c.id;
+                    const key = `${race.race_id}:${c.id}`;
+                    const diffState = diffByKey[key];
+                    const ds = c.diff_summary;
+                    const adds = ds ? (ds.additions ?? ds.insertions ?? 0) : 0;
+                    const dels = ds ? (ds.deletions ?? 0) : 0;
+                    const files = ds ? (ds.total_files ?? ds.changed_files ?? ds.files?.length ?? 0) : 0;
+                    const usage = praceFormatUsage(c.usage_summary);
+                    const dur = praceFormatDuration(c.started_at, c.finished_at);
+                    return h('div', { key: c.id, className: 'as-race-card', 'data-winner': isWinner ? 'true' : undefined, 'data-testid': `race-cand-${c.id}` },
+                      h('div', { className: 'as-head' },
+                        h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '🏆 ' : ''}${c.label}`),
+                        h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, c.state)),
+                      h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
+                        dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
+                        usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,
+                        ds ? h('span', { className: 'as-chip' },
+                          h('span', { style: { color: '#2e9d57' } }, `+${adds}`), ' ',
+                          h('span', { style: { color: '#d6453d' } }, `-${dels}`), ` (${files})`) : null),
+                      c.spawn_error ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' } }, c.spawn_error) : null,
+                      h('div', { className: 'as-actions' },
+                        c.workspace_id && !c.removed ? h(Button, {
+                          label: openDiffKey === key ? (t.previewEmbedHide ?? 'Hide') : (t.raceDiffBtn ?? 'Diff'),
+                          small: true, variant: 'ghost', onClick: () => void toggleDiff(race.race_id, c.id), testId: `race-diff-${c.id}`,
+                        }) : null,
+                        c.dsh_workspace_id && !c.removed && onOpenWorktree ? h(Button, {
+                          label: t.raceOpenWorktree ?? 'Open', small: true, variant: 'ghost',
+                          onClick: () => onOpenWorktree({ dsh_workspace_id: c.dsh_workspace_id }), testId: `race-open-${c.id}`,
+                        }) : null,
+                        c.workspace_id && !c.removed && !isWinner ? h(Button, {
+                          label: confirmAdoptKey === key ? (t.raceAdoptConfirm ?? 'Confirm Adopt?') : `🏆 ${t.raceAdoptBtn ?? 'Adopt'}`,
+                          small: true, variant: confirmAdoptKey === key ? 'primary' : undefined, disabled: busy,
+                          onClick: () => void adoptWinner(race.race_id, c), testId: `race-adopt-${c.id}`,
+                        }) : null),
+                      openDiffKey === key ? h('div', { className: 'as-race-diff as-mono', 'data-testid': `race-diff-body-${c.id}` },
+                        diffState?.loading ? (t.loading ?? 'Loading…')
+                          : diffState?.error ? diffState.error
+                            : (diffState?.diff?.trim() || (diffState?.status_lines?.join('\n') || (t.cockpitDiffEmpty ?? 'No diff yet.')))) : null);
+                  }))))));
+  };
+}
