@@ -14,9 +14,9 @@ export { CODE_AGENT_SPECS };
 export class CodeAgentsService {
   static SPECS = CODE_AGENT_SPECS;
 
-  constructor({ hosts, profiles, daemons, dshModelSync, subAuthHub, ctx, onAuthChanged = () => {} } = {}) {
+  constructor({ hosts, profiles, daemons, dshModelSync, subAuthHub, subPool, ctx, onAuthChanged = () => {} } = {}) {
     this.hosts = hosts; this.profiles = profiles; this.daemons = daemons;
-    this.dshModelSync = dshModelSync; this.subAuthHub = subAuthHub ?? null; this.ctx = ctx;
+    this.dshModelSync = dshModelSync; this.subAuthHub = subAuthHub ?? null; this.subPool = subPool ?? null; this.ctx = ctx;
     this.onAuthChanged = onAuthChanged;
     this.authCache = new Map(); this.opencodeModelsCache = new Map(); this.flows = new Map();
   }
@@ -418,6 +418,7 @@ export class CodeAgentsService {
         headless_login_supported: spec.headless_login_supported === true,
         subscription_label: spec.subscription_label, subscription_label_en: spec.subscription_label_en,
         ...(clusterMeta ? { cluster_auth: clusterMeta } : {}),
+        ...(this.subPool && spec.supports_subscription ? { subscription_pool: this.subPool.describeBackend(spec.id) } : {}),
         cli_installed: anyCli, subscription_authenticated: anySubscription,
         ready: anyCli && (anySubscription || hasConfiguredModel), models, hosts: hostStatus,
       });

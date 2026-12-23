@@ -138,7 +138,7 @@ export async function apply(ctx, config = {}) {
     await hosts.closeHost(host_id);
     if (!disposed) hosts.emit({ type: 'generation', host_id, generation });
   };
-  let dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, disposeCodeAgents;
+  let dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, attachCoordinator, onCredentialsMounted, disposeCodeAgents;
   const daemonDistDir = config.daemonDistDir ?? process.env.AGENT_STUDIO_DAEMON_DIST ?? new URL('../../daemon/dist', import.meta.url).pathname;
   daemons = new DaemonDeployer({
     store, profiles, distDir: daemonDistDir,
@@ -146,7 +146,7 @@ export async function apply(ctx, config = {}) {
     onIdentityMismatch,
     augmentSyncPayload: (host_id, payload) => (augmentSyncPayload ? augmentSyncPayload(host_id, payload) : payload),
   });
-  ({ dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, onCredentialsMounted, dispose: disposeCodeAgents } = createModelSyncAndCodeAgents({
+  ({ dshModelSync, codeAgents, augmentSyncPayload, ensureFreshSubscription, attachCoordinator, onCredentialsMounted, dispose: disposeCodeAgents } = createModelSyncAndCodeAgents({
     root, store, ctx, hosts, profiles, daemons, getCredentialProvider: () => credentialProvider, syncBoundHosts, isDisposed: () => disposed,
   }));
 
@@ -223,6 +223,7 @@ export async function apply(ctx, config = {}) {
     checkModel: (profileContent, backend, model) => validateBackendModel(profileContent, backend, model),
     resolveEnv: createCoordinatorEnvResolver({ workspaces, daemons, profiles, dshModelSync }),
   });
+  attachCoordinator?.(coordinator);
   const runLineage = createRunLineage({ coordinator, workspaces, store, daemons, ctx, getSessionPersistence: () => sessionPersistence });
 
   const routing = routeWorkspaceFiles(ctx.workspaceFiles, workspaceFileScopes(ctx.sessions, router));
