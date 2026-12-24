@@ -211,7 +211,8 @@ textarea.as-input{resize:vertical}
 .as-diff-line{padding:0 4px;min-height:1.45em}
 .as-diff-line[data-kind=add]{background:color-mix(in srgb,var(--as-ok) 15%,transparent);color:var(--as-ok)}
 .as-diff-line[data-kind=del]{background:color-mix(in srgb,var(--as-danger) 15%,transparent);color:var(--as-danger)}
-.as-diff-line[data-kind=hunk]{background:color-mix(in srgb,var(--as-accent) 13%,transparent);color:var(--as-accent);font-weight:600}
+.as-diff-line[data-kind=hunk]{background:color-mix(in srgb,var(--as-accent) 13%,transparent);color:var(--as-accent);font-weight:600;display:flex;align-items:center;gap:6px;padding:2px 6px}
+.as-hunk-actions .as-btn{padding:1px 6px;font-size:10.5px;line-height:1.3}
 .as-diff-line[data-kind=meta]{color:var(--as-muted)}
 .as-live-strip{display:flex;flex-direction:column;gap:5px;margin-top:6px;padding:6px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--as-accent) 35%,var(--as-border));background:color-mix(in srgb,var(--as-accent) 6%,transparent)}
 .as-live-approval{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 8px;border-radius:6px;border:1px solid color-mix(in srgb,var(--as-danger) 45%,transparent);background:color-mix(in srgb,var(--as-danger) 9%,transparent)}

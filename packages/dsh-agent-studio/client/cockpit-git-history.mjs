@@ -1,0 +1,207 @@
+// v2.8 Git Commit History Browser & Hunk-Level Stage/Unstage/Revert Controls for CockpitDiffDrawer.
+// Inlined into workspaces-tab.mjs via assets.mjs (`cgh` / `CGH_` prefix).
+
+export function cghMergeFileList(gitStatus, initialDiff) {
+  const stats = new Map();
+  for (const f of (Array.isArray(initialDiff?.files) ? initialDiff.files : [])) {
+    if (f?.path) stats.set(f.path, f);
+  }
+  if (gitStatus?.repository === true && Array.isArray(gitStatus.entries)) {
+    return gitStatus.entries.map(e => {
+      const s = stats.get(e.path);
+      return {
+        path: e.path, kind: e.kind || 'modified', staged: Boolean(e.staged), unstaged: Boolean(e.unstaged),
+        untracked: e.kind === 'untracked', additions: s ? (s.additions ?? s.insertions ?? 0) : null,
+        deletions: s ? (s.deletions ?? 0) : null, binary: Boolean(s?.binary),
+      };
+    });
+  }
+  return (Array.isArray(initialDiff?.files) ? initialDiff.files : []).map(f => ({
+    path: f.path, kind: f.status || 'modified', staged: false, unstaged: true,
+    untracked: f.status === 'untracked' || f.untracked === true,
+    additions: f.additions ?? f.insertions ?? 0, deletions: f.deletions ?? 0, binary: Boolean(f.binary),
+  }));
+}
+
+function cghClassifyDiffLine(raw) {
+  if (raw.startsWith('@@ ')) return 'hunk';
+  if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('\\ ')) return 'meta';
+  if (raw.startsWith('+')) return 'add';
+  if (raw.startsWith('-')) return 'del';
+  return 'ctx';
+}
+
+/** Render inline hunk action buttons (`+ Stage`, `− Unstage`, `↩ Revert` with 2-click confirm) on a `@@` hunk row. */
+export function cghRenderHunkControls(h, Button, {
+  t, path, hunkIndex, isStaged, isUntracked, busy, confirmRevertKey,
+  onApplyHunk, onConfirmRevert, onCancelRevert,
+}) {
+  if (isUntracked || typeof hunkIndex !== 'number' || hunkIndex < 0) return null;
+  const revKey = `${path}:${hunkIndex}`;
+  const confirming = confirmRevertKey === revKey;
+  const controls = isStaged
+    ? [h(Button, {
+        label: `− ${t.gitHunkUnstageBtn ?? 'Unstage'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+        onClick: () => onApplyHunk(path, hunkIndex, 'unstage', false),
+        testId: `diff-hunk-unstage-${hunkIndex}`,
+      })]
+    : [
+        h(Button, {
+          label: `+ ${t.gitHunkStageBtn ?? 'Stage'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+          onClick: () => onApplyHunk(path, hunkIndex, 'stage', false),
+          testId: `diff-hunk-stage-${hunkIndex}`,
+        }),
+        ...(confirming
+          ? [
+              h(Button, {
+                label: t.gitHunkRevertConfirm ?? 'Revert?', small: true, danger: true, disabled: Boolean(busy),
+                onClick: () => onApplyHunk(path, hunkIndex, 'revert', true),
+                testId: `diff-hunk-revert-confirm-${hunkIndex}`,
+              }),
+              h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: onCancelRevert }),
+            ]
+          : [
+              h(Button, {
+                label: `↶ ${t.gitHunkRevertBtn ?? 'Revert'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+                onClick: () => onConfirmRevert(revKey),
+                testId: `diff-hunk-revert-${hunkIndex}`,
+              }),
+            ]),
+      ];
+  return h('span', {
+    className: 'as-hunk-actions',
+    style: { marginLeft: 'auto', display: 'inline-flex', gap: '4px', alignItems: 'center', flex: 'none' },
+    onClick: e => e.stopPropagation(),
+  }, ...controls);
+}
+
+export function createCommitHistorySection({ React, call, Button }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CommitHistorySection({ t, workspaceId, onSendPrompt, onError, onFeedback }) {
+    const [commits, setCommits] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [selectedHash, setSelectedHash] = useState(null);
+    const [detail, setDetail] = useState(null);
+    const [detailLoading, setDetailLoading] = useState(false);
+    const [filePathFilter, setFilePathFilter] = useState('');
+    const aliveRef = useRef(true);
+
+    const loadLog = async () => {
+      if (!workspaceId) return;
+      setLoading(true);
+      try {
+        const res = await call('git.commits', { workspace_id: workspaceId, limit: 25 });
+        if (aliveRef.current) setCommits(Array.isArray(res?.commits) ? res.commits : []);
+      } catch (err) {
+        if (aliveRef.current) onError?.(err);
+      } finally {
+        if (aliveRef.current) setLoading(false);
+      }
+    };
+
+    const loadCommit = async (hash, filePath = '') => {
+      if (!workspaceId || !hash) return;
+      setDetailLoading(true);
+      try {
+        const res = await call('git.commit.show', { workspace_id: workspaceId, hash, ...(filePath ? { path: filePath } : {}) });
+        if (aliveRef.current) setDetail(res ?? null);
+      } catch (err) {
+        if (aliveRef.current) onError?.(err);
+      } finally {
+        if (aliveRef.current) setDetailLoading(false);
+      }
+    };
+
+    useEffect(() => {
+      aliveRef.current = true;
+      void loadLog();
+      return () => { aliveRef.current = false; };
+    }, [workspaceId]);
+
+    const toggleCommit = hash => {
+      if (selectedHash === hash) {
+        setSelectedHash(null);
+        setDetail(null);
+        setFilePathFilter('');
+        return;
+      }
+      setSelectedHash(hash);
+      setFilePathFilter('');
+      setDetail(null);
+      void loadCommit(hash, '');
+    };
+
+    const sendCommitToAgent = async () => {
+      if (!detail || !onSendPrompt) return;
+      const snippet = String(detail.diff ?? '').slice(0, 6000);
+      const prompt = `Please inspect commit \`${detail.short_hash}\` (${detail.subject}) by ${detail.author}:\n\`\`\`diff\n${snippet}\n\`\`\`\nSummarize key changes and flag any bugs or edge cases.`;
+      try {
+        await onSendPrompt(prompt, 'queue');
+        if (aliveRef.current) onFeedback?.(t.gitCommitSentAgent ?? 'Sent commit diff to Agent.');
+      } catch (err) {
+        if (aliveRef.current) onError?.(err);
+      }
+    };
+
+    if (loading && commits.length === 0) {
+      return h('div', { className: 'as-muted', style: { padding: '8px 2px' } }, t.loading ?? 'Loading…');
+    }
+    if (commits.length === 0) {
+      return h('div', { className: 'as-muted', style: { padding: '8px 2px' }, 'data-testid': 'git-history-empty' }, t.gitHistoryEmpty ?? 'No commits yet.');
+    }
+
+    const diffLines = detail?.diff ? detail.diff.replace(/\n$/, '').split('\n').slice(0, 320) : [];
+    return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px', marginTop: '4px' }, 'data-testid': 'git-history-list' },
+      ...commits.map(c => {
+        const expanded = selectedHash === c.hash;
+        return h('div', { key: c.hash, className: 'as-diff-file', 'data-expanded': String(expanded) },
+          h('div', {
+            className: 'as-list-row as-diff-row',
+            style: { alignItems: 'center', gap: '6px' },
+            'data-testid': `git-commit-${c.short_hash}`,
+            onClick: () => toggleCommit(c.hash),
+          },
+            h('span', { style: { opacity: 0.7, flex: 'none' } }, expanded ? '▾' : '▸'),
+            h('code', { className: 'as-chip as-mono', style: { fontSize: '11px', flex: 'none' } }, c.short_hash),
+            ...c.refs.slice(0, 2).map(ref => h('span', {
+              key: ref, className: 'as-chip as-mono', 'data-tone': ref.includes('HEAD') ? 'ok' : undefined,
+              style: { fontSize: '10px', padding: '0 5px', flex: 'none' },
+            }, ref)),
+            h('span', { className: 'as-name', style: { fontWeight: 500 }, title: c.subject }, c.subject),
+            c.files_changed > 0 ? h('span', { className: 'as-mono', style: { fontSize: '11px', flex: 'none' } },
+              h('span', { style: { color: '#2e9d57' } }, `+${c.insertions}`), ' ',
+              h('span', { style: { color: '#d6453d' } }, `-${c.deletions}`)) : null,
+            h('span', { className: 'as-muted', style: { fontSize: '11px', flex: 'none' } }, c.relative_time)),
+          expanded ? h('div', { className: 'as-diff-panel', 'data-testid': 'git-commit-detail' },
+            detailLoading && !detail
+              ? h('div', { className: 'as-muted', style: { padding: '6px' } }, t.loading ?? 'Loading…')
+              : detail ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center' } },
+                    h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${detail.author} · ${detail.date.slice(0, 19).replace('T', ' ')}`),
+                    onSendPrompt ? h(Button, {
+                      label: `✨ ${t.gitCommitSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost',
+                      onClick: () => void sendCommitToAgent(), testId: 'git-commit-send-agent',
+                    }) : null),
+                  detail.body ? h('pre', { className: 'as-mono', style: { margin: 0, fontSize: '11.5px', whiteSpace: 'pre-wrap', opacity: 0.85 } }, detail.body) : null,
+                  detail.files?.length > 0 ? h('div', { className: 'as-chips' },
+                    h('button', {
+                      type: 'button', className: 'as-chip', 'data-tone': !filePathFilter ? 'ok' : undefined,
+                      style: { cursor: 'pointer', fontSize: '11px' },
+                      onClick: () => { setFilePathFilter(''); void loadCommit(c.hash, ''); },
+                    }, `${t.gitHistoryAllFiles ?? 'All'} (${detail.files.length})`),
+                    ...detail.files.slice(0, 12).map(f => h('button', {
+                      key: f.path, type: 'button', className: 'as-chip as-mono',
+                      'data-tone': filePathFilter === f.path ? 'ok' : undefined,
+                      style: { cursor: 'pointer', fontSize: '11px' },
+                      onClick: () => { setFilePathFilter(f.path); void loadCommit(c.hash, f.path); },
+                    }, `${f.path} (+${f.additions}/-${f.deletions})`))) : null,
+                  diffLines.length > 0 ? h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '260px' }, 'data-testid': 'git-commit-diff-view' },
+                    ...diffLines.map((line, i) => h('div', { key: i, className: 'as-diff-line', 'data-kind': cghClassifyDiffLine(line) },
+                      h('span', { className: 'as-diff-code' }, line || ' '))),
+                    detail.truncated ? h('div', { className: 'as-diff-line', 'data-kind': 'meta' }, t.cockpitDiffTruncated ?? '… (diff truncated)') : null)
+                    : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')) : null) : null);
+      }));
+  };
+}
