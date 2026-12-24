@@ -2,7 +2,7 @@
 // Streams real-time Linux PTY output over authenticated SSE (/agent-studio-terminal/stream),
 // supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
-import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans } from './terminal-ansi.mjs';
+import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSplitLocalUrlSegments } from './terminal-ansi.mjs';
 
 const CTM_CHAR_W = 7.4;
 const CTM_LINE_H = 17;
@@ -28,11 +28,16 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(null);
     const [focused, setFocused] = useState(false);
+    const [autoFollow, setAutoFollow] = useState(true);
+    const [expanded, setExpanded] = useState(false);
     const [quickCmd, setQuickCmd] = useState('');
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
 
     const aliveRef = useRef(true);
+    const autoFollowRef = useRef(true);
+    autoFollowRef.current = autoFollow;
+    const composingRef = useRef(false);
     const buffersRef = useRef(new Map()); // term_id -> { buf, lastSeq }
     const screenRef = useRef(null);
     const writeQueueRef = useRef([]);
@@ -51,9 +56,9 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const bump = () => { if (aliveRef.current) setRenderTick(v => v + 1); };
 
-    const scrollToBottom = () => {
+    const scrollToBottom = (force = false) => {
       const el = screenRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      if (el && (force || autoFollowRef.current)) el.scrollTop = el.scrollHeight;
     };
 
     const flushWrites = async () => {
@@ -277,7 +282,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     void renderTick;
 
     const handleKeyDown = ev => {
-      if (!activeId || !isRunning) return;
+      if (!activeId || !isRunning || composingRef.current || ev.isComposing || ev.keyCode === 229) return;
       // Preserve native copy when text is selected on Ctrl+C / Cmd+C.
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
         const sel = globalThis.getSelection?.()?.toString?.() ?? '';
@@ -294,6 +299,20 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         ev.preventDefault();
         enqueueWrite(activeId, seq);
       }
+    };
+
+    const handleCompositionEnd = ev => {
+      composingRef.current = false;
+      if (!activeId || !isRunning) return;
+      const text = ev?.data ?? '';
+      if (text) enqueueWrite(activeId, text);
+    };
+
+    const handleScreenScroll = ev => {
+      const el = ev.currentTarget;
+      if (!el) return;
+      const atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 32;
+      if (atBottom !== autoFollowRef.current) setAutoFollow(atBottom);
     };
 
     const handlePaste = ev => {
@@ -355,6 +374,15 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
             label: `🌐 :${activeTerm.detected_port}`, small: true, variant: 'primary',
             onClick: () => onOpenPreviewPort(activeTerm.detected_port), testId: 'terminal-open-port',
           }) : null,
+          !autoFollow ? h(Button, {
+            label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'primary',
+            onClick: () => { setAutoFollow(true); scrollToBottom(true); }, testId: 'terminal-follow-btn',
+          }) : null,
+          h(Button, {
+            label: expanded ? '⤡' : '⤢', small: true, variant: 'ghost',
+            title: expanded ? (t.terminalCompactBtn ?? 'Compact height') : (t.terminalExpandBtn ?? 'Expand height'),
+            onClick: () => setExpanded(v => !v), testId: 'terminal-expand-btn',
+          }),
           isRunning ? h(Button, { label: 'Ctrl+C', small: true, variant: 'ghost', onClick: () => void sendSigint(), testId: 'terminal-sigint-btn' }) : null,
           h(Button, { label: t.terminalClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: !activeId, onClick: clearScreen, testId: 'terminal-clear-btn' }),
           onSendPrompt ? h(Button, { label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
@@ -382,28 +410,40 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
                 role: 'textbox',
                 'aria-label': t.wbTabShell ?? 'Shell',
                 className: 'as-term-screen',
+                style: expanded ? { minHeight: 'min(62vh, 560px)', maxHeight: 'min(68vh, 620px)' } : undefined,
                 'data-focused': String(focused),
+                'data-expanded': String(expanded),
                 'data-testid': 'terminal-screen',
                 onFocus: () => setFocused(true),
                 onBlur: () => setFocused(false),
                 onClick: () => { screenRef.current?.focus?.(); },
+                onScroll: handleScreenScroll,
                 onKeyDown: handleKeyDown,
+                onCompositionStart: () => { composingRef.current = true; },
+                onCompositionEnd: handleCompositionEnd,
                 onPaste: handlePaste,
               },
                 ...lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
                   spans.length === 0
                     ? '\u00A0'
                     : spans.map((sp, j) => {
-                        if (!sp.fg && !sp.bg && !sp.bold && !sp.dim) return sp.text;
-                        return h('span', {
-                          key: j,
-                          style: {
-                            ...(sp.fg ? { color: sp.fg } : {}),
-                            ...(sp.bg ? { backgroundColor: sp.bg } : {}),
-                            ...(sp.bold ? { fontWeight: 600 } : {}),
-                            ...(sp.dim ? { opacity: 0.7 } : {}),
-                          },
-                        }, sp.text);
+                        const styleObj = (sp.fg || sp.bg || sp.bold || sp.dim) ? {
+                          ...(sp.fg ? { color: sp.fg } : {}),
+                          ...(sp.bg ? { backgroundColor: sp.bg } : {}),
+                          ...(sp.bold ? { fontWeight: 600 } : {}),
+                          ...(sp.dim ? { opacity: 0.7 } : {}),
+                        } : undefined;
+                        const segs = onOpenPreviewPort ? taSplitLocalUrlSegments(sp.text) : [{ text: sp.text, port: null }];
+                        if (segs.length === 1 && !segs[0].port) return styleObj ? h('span', { key: j, style: styleObj }, sp.text) : sp.text;
+                        return h('span', { key: j, style: styleObj }, ...segs.map((sg, k) => (sg.port
+                          ? h('button', {
+                              key: `p-${k}`, type: 'button',
+                              style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
+                              title: `Open :${sg.port} in Preview`,
+                              'data-testid': `terminal-port-link-${sg.port}`,
+                              onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(sg.port); },
+                            }, sg.text)
+                          : sg.text)));
                       })))),
               h('form', { className: 'as-row', style: { gap: '5px', flexWrap: 'nowrap' }, onSubmit: submitQuickCmd, 'data-testid': 'terminal-cmd-form' },
                 h('input', {

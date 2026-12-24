@@ -29,6 +29,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
     const [reloadKey, setReloadKey] = useState(0);
     const alive = useRef(true);
     const iframeRef = useRef(null);
+    const autoOpenedPortRef = useRef(null);
 
     const loadList = async () => {
       setLoading(true);
@@ -40,12 +41,15 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
             return null;
           }),
         ]);
+        const list = Array.isArray(res) ? res : [];
         if (alive.current) {
-          setItems(Array.isArray(res) ? res : []);
+          setItems(list);
           if (Array.isArray(portRes?.ports)) setDetectedPorts(portRes.ports);
         }
+        return list;
       } catch (err) {
         if (alive.current) setError(err);
+        return [];
       } finally {
         if (alive.current) setLoading(false);
       }
@@ -53,13 +57,20 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       alive.current = true;
-      void loadList();
+      const p = Number(initialPort);
+      const wantAuto = Number.isInteger(p) && p >= 1024 && p <= 65535;
+      if (wantAuto) setPort(String(p));
+      void loadList().then(list => {
+        if (!alive.current || !wantAuto) return;
+        const key = `${workspace.workspace_id}:${p}`;
+        if (autoOpenedPortRef.current === key) return;
+        autoOpenedPortRef.current = key;
+        const existing = list.find(x => Number(x?.target_port) === p);
+        if (existing?.preview_id) setEmbedId(existing.preview_id);
+        else void openPort(p, { autoEmbed: true });
+      });
       return () => { alive.current = false; };
-    }, [workspace.workspace_id]);
-
-    useEffect(() => {
-      if (initialPort) setPort(String(initialPort));
-    }, [initialPort]);
+    }, [workspace.workspace_id, initialPort]);
 
     useEffect(() => {
       if (!embedId || typeof globalThis.addEventListener !== 'function') return undefined;
@@ -226,7 +237,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 'data-testid': 'preview-embed-frame',
               })),
             h(PreviewFeedbackPanel, {
-              t, preview: it, path: activeRoute, viewport, clientErrors,
+              t, preview: it, path: activeRoute, viewport, iframeRef, clientErrors,
               onClearClientErrors: () => setClientErrors([]), onSendPrompt,
             })) : null);
       }));

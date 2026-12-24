@@ -2,6 +2,28 @@
 // and Inline Review UI Primitives. Inlined into workspaces-tab.mjs via assets.mjs (`cdr` / `CDR_` prefix).
 
 const CDR_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const CDR_STORAGE_PREFIX = 'as_diff_review:';
+
+export function cdrLoadReviewDraft(workspaceId) {
+  if (!workspaceId) return [];
+  try {
+    const raw = globalThis.sessionStorage?.getItem?.(`${CDR_STORAGE_PREFIX}${workspaceId}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, 50) : [];
+  } catch (err) {
+    void err;
+    return [];
+  }
+}
+
+export function cdrSaveReviewDraft(workspaceId, comments) {
+  if (!workspaceId) return;
+  try {
+    const key = `${CDR_STORAGE_PREFIX}${workspaceId}`;
+    if (!Array.isArray(comments) || comments.length === 0) globalThis.sessionStorage?.removeItem?.(key);
+    else globalThis.sessionStorage?.setItem?.(key, JSON.stringify(comments.slice(0, 50)));
+  } catch (err) { void err; }
+}
 
 /** Annotate unified diff lines with exact old/new line numbers and commentability metadata. */
 export function cdrAnnotateUnifiedLines(lines) {

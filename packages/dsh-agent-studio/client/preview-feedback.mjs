@@ -32,8 +32,8 @@ export function pvfBuildFrameUrl(rawBaseUrl, rawPath = '/') {
   }
 }
 
-/** Format live preview diagnostics, runtime/dev-server errors, viewport context & visual note for the coding agent. */
-export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'desktop', inspect = null, clientErrors = [], note = '' } = {}) {
+/** Format live preview diagnostics, visual/DOM snapshot, runtime/dev-server errors, viewport context & visual note for the coding agent. */
+export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'desktop', inspect = null, snapshot = null, clientErrors = [], note = '' } = {}) {
   const port = preview?.target_port ?? inspect?.target_port ?? '';
   const vpLabel = PVF_VP_LABELS[viewport] ?? viewport;
   const lines = [
@@ -41,6 +41,14 @@ export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'deskto
   ];
   if (note && String(note).trim()) {
     lines.push('', `### User Feedback`, String(note).trim());
+  }
+  if (snapshot) {
+    lines.push('', '### Visual / DOM Snapshot');
+    if (snapshot.frameSize) lines.push(`- Rendered frame: ${snapshot.frameSize}`);
+    if (snapshot.domTitle) lines.push(`- Document title: ${snapshot.domTitle}`);
+    if (snapshot.brokenImages > 0) lines.push(`- Broken images: ${snapshot.brokenImages}`);
+    if (snapshot.headings?.length > 0) lines.push(`- Visible headings: ${snapshot.headings.join(' | ')}`);
+    if (snapshot.textExcerpt) lines.push('```text', snapshot.textExcerpt.slice(0, 1200), '```');
   }
   if (inspect) {
     const statusLine = inspect.http_status
@@ -69,19 +77,45 @@ export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'deskto
   return lines.join('\n').slice(0, 8000);
 }
 
+function pvfCaptureFrameSnapshot(iframeEl, inspect = null) {
+  const rect = iframeEl?.getBoundingClientRect?.();
+  const snap = {
+    frameSize: rect ? `${Math.round(rect.width)}×${Math.round(rect.height)}px` : '',
+    domTitle: inspect?.title || '',
+    headings: [],
+    brokenImages: 0,
+    textExcerpt: '',
+    capturedAt: new Date().toISOString(),
+  };
+  try {
+    const doc = iframeEl?.contentDocument;
+    if (doc?.body) {
+      if (doc.title) snap.domTitle = doc.title;
+      snap.headings = [...doc.querySelectorAll('h1,h2,h3')].map(el => el.textContent?.trim()).filter(Boolean).slice(0, 6);
+      snap.brokenImages = [...doc.querySelectorAll('img')].filter(img => img.complete && img.naturalWidth === 0).length;
+      snap.textExcerpt = String(doc.body.innerText ?? '').replace(/\s+\n/g, '\n').trim().slice(0, 1200);
+    }
+  } catch (err) {
+    // Mode 5B opaque CSP sandbox isolates iframe DOM; fall back to server-side preview.inspect metadata.
+    void err;
+  }
+  return snap;
+}
+
 export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
 
-  return function PreviewFeedbackPanel({ t, preview, path, viewport, clientErrors = [], onClearClientErrors, onSendPrompt }) {
+  return function PreviewFeedbackPanel({ t, preview, path, viewport, iframeRef = null, clientErrors = [], onClearClientErrors, onSendPrompt }) {
     const [inspect, setInspect] = useState(null);
+    const [snapshot, setSnapshot] = useState(null);
     const [inspecting, setInspecting] = useState(false);
     const [note, setNote] = useState('');
     const [sending, setSending] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
 
-    const runInspect = async () => {
+    const runInspect = async (captureVisual = false) => {
       if (inspecting || !preview?.preview_id) return;
       setInspecting(true);
       setError(null);
@@ -89,6 +123,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       try {
         const res = await call('preview.inspect', { preview_id: preview.preview_id, path: path || '/' });
         setInspect(res ?? null);
+        if (captureVisual) setSnapshot(pvfCaptureFrameSnapshot(iframeRef?.current ?? null, res ?? null));
       } catch (err) {
         setError(err);
       } finally {
@@ -113,7 +148,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
           setInspecting(false);
         }
       }
-      const prompt = pvfFormatPreviewPrompt({ preview, path, viewport, inspect: latestInspect, clientErrors, note });
+      const prompt = pvfFormatPreviewPrompt({ preview, path, viewport, inspect: latestInspect, snapshot, clientErrors, note });
       if (!prompt) return;
       setSending(true);
       setError(null);
@@ -122,6 +157,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
         const out = await cdrDeliverPrompt(onSendPrompt, prompt, t);
         if (out?.message) setFeedback(out.message);
         setNote('');
+        setSnapshot(null);
       } catch (err) {
         setError(err);
       } finally {
@@ -143,8 +179,15 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
         h('div', { className: 'as-chips' },
           h(Button, {
             label: inspecting ? (t.loading ?? 'Inspecting…') : `🔍 ${t.previewInspectBtn ?? 'Inspect Errors'}`,
-            small: true, disabled: inspecting || sending, onClick: () => void runInspect(), testId: 'preview-inspect-btn',
+            small: true, disabled: inspecting || sending, onClick: () => void runInspect(false), testId: 'preview-inspect-btn',
           }),
+          h(Button, {
+            label: `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
+            small: true, variant: snapshot ? 'primary' : 'ghost', disabled: inspecting || sending,
+            onClick: () => void runInspect(true), testId: 'preview-snapshot-btn',
+          }),
+          snapshot ? h('span', { className: 'as-chip as-mono', 'data-tone': 'ok', 'data-testid': 'preview-snapshot-summary' },
+            `✓ ${snapshot.frameSize || viewport}${snapshot.brokenImages > 0 ? ` · ${snapshot.brokenImages} broken img` : ''}`) : null,
           inspect ? h('span', { className: 'as-chip as-mono', 'data-tone': statusTone, 'data-testid': 'preview-inspect-status' },
             inspect.http_status ? `HTTP ${inspect.http_status} · ${inspect.latency_ms}ms` : (t.previewUnreachable ?? 'Unreachable')) : null,
           inspect?.title ? h('span', { className: 'as-muted', style: { fontSize: '11.5px', maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: inspect.title }, inspect.title) : null,

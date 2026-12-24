@@ -3,6 +3,7 @@
 // streams bounded output, stops running scripts, links preview ports, and syncs reusable skills/rules/templates.
 // Inlined into workspaces-tab.mjs via assets.mjs (`cs` / `CS_` prefix).
 import { createCockpitSkillsDrawer } from './cockpit-skills-drawer.mjs';
+import { taStripAnsi } from './terminal-ansi.mjs';
 
 export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
@@ -22,6 +23,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     const [newWorktreeHook, setNewWorktreeHook] = useState(false);
     const [activeRunId, setActiveRunId] = useState(null);
     const [subTab, setSubTab] = useState('scripts');
+    const [feedback, setFeedback] = useState(null);
     const aliveRef = useRef(true);
 
     const loadAll = async (silent = false) => {
@@ -130,6 +132,22 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
     };
 
     const activeRun = runs.find(r => r.run_id === activeRunId) ?? runs[0] ?? null;
+    const cleanScriptOutput = activeRun?.output ? taStripAnsi(activeRun.output) : '';
+
+    const sendScriptToAgent = async () => {
+      if (!activeRun || !onSendPrompt) return;
+      const snippet = cleanScriptOutput.slice(-6000) || '(no output)';
+      const prompt = `Script "${activeRun.name}" (${activeRun.state}${activeRun.exit_code !== null && activeRun.exit_code !== undefined ? `, exit ${activeRun.exit_code}` : ''}) output:\n\`\`\`\n${snippet}\n\`\`\`\nPlease inspect and fix any errors shown above.`;
+      try {
+        await onSendPrompt(prompt, 'queue');
+        if (aliveRef.current) {
+          setFeedback(t.scriptsSentToAgent ?? 'Sent script output to Agent.');
+          setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 2500);
+        }
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      }
+    };
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'cockpit-scripts-drawer' },
       h('div', { className: 'as-head' },
@@ -145,6 +163,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
         ? h(CockpitSkillsDrawer, { t, workspace, onSendPrompt })
         : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'scripts-error' }) : null,
+      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'scripts-feedback' }, feedback) : null,
 
       adding ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitAdd, 'data-testid': 'scripts-add-form' },
         h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' } },
@@ -204,11 +223,16 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
                 label: `🌐 ${t.wbTabPreview ?? 'Preview'} :${activeRun.preview_port}`, small: true, variant: 'primary',
                 onClick: () => onOpenPreviewPort(activeRun.preview_port), testId: 'script-open-preview',
               }) : null,
+              onSendPrompt && cleanScriptOutput ? h(Button, {
+                label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true,
+                variant: activeRun.exit_code && activeRun.exit_code !== 0 ? 'primary' : 'ghost',
+                onClick: () => void sendScriptToAgent(), testId: 'script-send-agent',
+              }) : null,
               activeRun.state === 'running' ? h(Button, {
                 label: `■ ${t.cockpitStopRun ?? 'Stop'}`, small: true, danger: true,
                 onClick: () => void stopRun(activeRun.run_id), testId: 'script-active-stop',
               }) : null)),
           h('pre', { className: 'as-ri-tool-out as-mono', style: { maxHeight: '220px', borderTop: '1px solid var(--as-soft)', paddingTop: '6px' }, 'data-testid': 'script-log-output' },
-            activeRun.output || (activeRun.state === 'running' ? (t.loading ?? 'Running…') : '(no output)'))) : null) : null));
+            cleanScriptOutput || (activeRun.state === 'running' ? (t.loading ?? 'Running…') : '(no output)'))) : null) : null));
   };
 }

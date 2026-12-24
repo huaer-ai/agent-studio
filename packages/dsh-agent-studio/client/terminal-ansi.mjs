@@ -40,6 +40,30 @@ function taStyleKey(s) {
   return `${s.fg || ''}|${s.bg || ''}|${s.bold ? 1 : 0}|${s.dim ? 1 : 0}`;
 }
 
+const TA_LOCAL_URL_RE = /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:\/[^\s"'<>)\]]*)?)/gi;
+const TA_ANSI_STRIP_RE = /\x1b(?:\[[0-9;?=>]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=><78c])/g;
+
+export function taStripAnsi(raw) {
+  return String(raw ?? '').replace(TA_ANSI_STRIP_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '');
+}
+
+export function taSplitLocalUrlSegments(text) {
+  const str = String(text ?? '');
+  if (!str.includes(':')) return [{ text: str, port: null }];
+  const out = [];
+  let last = 0;
+  TA_LOCAL_URL_RE.lastIndex = 0;
+  let m;
+  while ((m = TA_LOCAL_URL_RE.exec(str)) !== null) {
+    if (m.index > last) out.push({ text: str.slice(last, m.index), port: null });
+    const port = Number(m[2]);
+    out.push({ text: m[1], port: (port >= 1024 && port <= 65535) ? port : null });
+    last = m.index + m[1].length;
+  }
+  if (last < str.length) out.push({ text: str.slice(last), port: null });
+  return out.length > 0 ? out : [{ text: str, port: null }];
+}
+
 export function taCreateBuffer() {
   return {
     lines: [[]], // array of cell arrays: { ch, fg, bg, bold, dim }
@@ -48,6 +72,9 @@ export function taCreateBuffer() {
     style: { fg: null, bg: null, bold: false, dim: false },
     title: '',
     pendingEsc: '',
+    altActive: false,
+    savedMain: null,
+    savedCursor: null,
   };
 }
 
@@ -111,8 +138,22 @@ export function taFeed(buf, rawText) {
         const params = input.slice(i + 2, j);
         const cmd = input[j];
         const clean = params.replace(/^[?>=]/, '');
+        const isPrivate = params.startsWith('?');
         const firstNum = Math.max(1, Number(clean.split(';')[0] || 1) || 1);
-        if (cmd === 'm') taApplySgr(buf.style, clean);
+        if (isPrivate && (cmd === 'h' || cmd === 'l')) {
+          const modes = clean.split(';');
+          if (modes.some(m => m === '1049' || m === '47' || m === '1047')) {
+            if (cmd === 'h' && !buf.altActive) {
+              buf.savedMain = { lines: buf.lines, row: buf.row, col: buf.col };
+              buf.lines = [[]]; buf.row = 0; buf.col = 0; buf.altActive = true;
+            } else if (cmd === 'l' && buf.altActive && buf.savedMain) {
+              buf.lines = buf.savedMain.lines; buf.row = buf.savedMain.row; buf.col = buf.savedMain.col;
+              buf.savedMain = null; buf.altActive = false;
+            }
+          }
+        } else if (cmd === 'm') taApplySgr(buf.style, clean);
+        else if (cmd === 's') buf.savedCursor = { row: buf.row, col: buf.col };
+        else if (cmd === 'u' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); }
         else if (cmd === 'K') {
           taEnsureLine(buf, buf.row);
           const mode = Number(clean || 0) || 0;
@@ -132,8 +173,13 @@ export function taFeed(buf, rawText) {
           const [rStr, cStr] = clean.split(';');
           const r = Math.max(1, Number(rStr || 1) || 1) - 1;
           const c = Math.max(1, Number(cStr || 1) || 1) - 1;
-          if (r === 0 && c === 0 && buf.lines.length > 0 && buf.lines.every(l => l.length === 0)) { buf.row = 0; buf.col = 0; }
-          else { buf.col = c; }
+          if (buf.altActive || buf.lines.length <= 80) {
+            buf.row = Math.min(r, 120);
+            buf.col = c;
+            taEnsureLine(buf, buf.row);
+          } else {
+            buf.col = c;
+          }
         } else if (cmd === 'C') buf.col += firstNum;
         else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
         else if (cmd === 'G') buf.col = Math.max(0, firstNum - 1);
@@ -146,6 +192,8 @@ export function taFeed(buf, rawText) {
         i = j + 1;
         continue;
       }
+      if (next === '7') { buf.savedCursor = { row: buf.row, col: buf.col }; i += 2; continue; }
+      if (next === '8' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); i += 2; continue; }
       if (next === ']') {
         // OSC sequence terminated by BEL (\x07) or ST (\x1b\\)
         let j = i + 2;
