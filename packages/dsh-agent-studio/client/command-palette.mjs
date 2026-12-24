@@ -39,6 +39,24 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
       run: () => handlers.openInbox(),
     });
   }
+  if (handlers.openWorkbenchSection) {
+    for (const [sec, zhTitle, enTitle, kw] of [
+      ['scripts', '▶ 打开工作区脚本 (Scripts)', '▶ Open Workspace Scripts', 'scripts dev build test 脚本 命令'],
+      ['race', '🏁 打开并行赛马对比 (Race)', '🏁 Open Parallel Agent Race', 'race compare parallel multi 赛马 并行 对比'],
+      ['worktree', '🌿 打开工作树派生/结算 (Worktree)', '🌿 Open Git Worktree Spawn/Settle', 'worktree branch settle 工作树 分支'],
+      ['preview', '🌐 打开零打洞端口预览 (Preview)', '🌐 Open Zero-Hole Port Preview', 'preview port web localhost 预览 端口'],
+      ['terminal', '>_ 打开工作区 PTY 终端 (Shell)', '>_ Open Workspace PTY Shell', 'shell terminal pty bash 终端'],
+    ]) {
+      items.push({
+        id: `wb-${sec}`,
+        group: tr('右侧工作台', 'Workbench'),
+        title: tr(zhTitle, enTitle),
+        subtitle: tr('在右侧边栏打开当前会话工作台', 'Open in right sidebar workbench'),
+        keywords: kw,
+        run: () => handlers.openWorkbenchSection(sec),
+      });
+    }
+  }
   nav('nav-runs-board', tr('任务看板（多主机 Kanban）', 'Runs · Multi-Host Kanban Board'),
     tr('按待审批 / 运行中 / 待审阅 / 已完成分列浏览', '4-column board across all hosts'),
     'kanban board runs tasks 看板 任务', () => handlers.openRunsBoard?.());

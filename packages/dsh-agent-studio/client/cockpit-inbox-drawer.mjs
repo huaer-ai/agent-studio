@@ -4,6 +4,21 @@
 // Strictly preserves #162: approval rows jump to session / Runs review, never approving inline.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ibx` / `IBX_` prefix).
 
+const IBX_SYNTHETIC_SESS_RE = /^(?:subagent|pr-fix|autopilot|race|verifier)-/i;
+const IBX_CHIME_KEY = 'agent-studio-chime';
+
+export function ibxIsSyntheticSession(sid) {
+  return typeof sid === 'string' && IBX_SYNTHETIC_SESS_RE.test(sid.trim());
+}
+
+function ibxLoadChime() {
+  try { return globalThis.localStorage?.getItem(IBX_CHIME_KEY) === '1'; } catch { return false; }
+}
+
+function ibxSaveChime(on) {
+  try { globalThis.localStorage?.setItem(IBX_CHIME_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+}
+
 function ibxRelativeTime(iso) {
   if (!iso) return '';
   const ts = Date.parse(iso);
@@ -28,9 +43,10 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitInboxDrawer({ t, eventTick = 0, onOpenSession, onOpenWorkspace, onOpenRuns, onOpenPrTab, onCounts, onClose }) {
+  return function CockpitInboxDrawer({ t, eventTick = 0, onOpenSession, onOpenWorkspace, onOpenRuns, onInspectRun, onOpenPrTab, onCounts, onClose }) {
     const [data, setData] = useState(null);
     const [filter, setFilter] = useState('all');
+    const [chimeOn, setChimeOn] = useState(ibxLoadChime);
     const [loading, setLoading] = useState(true);
     const [busyId, setBusyId] = useState('');
     const [error, setError] = useState(null);
@@ -49,7 +65,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           onCounts?.({
             ...res.counts,
             failed_unread: failedUnread,
-            actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + failedUnread,
+            actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0) + failedUnread,
           });
         }
       } catch (err) {
@@ -96,8 +112,30 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       }
     };
 
+    const releaseAutopilot = async apRunId => {
+      if (!apRunId || busyId) return;
+      setBusyId(apRunId); setError(null);
+      try {
+        await call('autopilot.trigger', { ap_run_id: apRunId });
+        if (alive.current) await loadInbox(true);
+      } catch (err) {
+        if (alive.current) setError(err);
+      } finally {
+        if (alive.current) setBusyId('');
+      }
+    };
+
     const jumpToRun = item => {
-      if (item.session_id && onOpenSession) { onOpenSession(item.session_id); return; }
+      if (item.session_id && !ibxIsSyntheticSession(item.session_id) && onOpenSession) {
+        onOpenSession(item.session_id);
+        return;
+      }
+      if (item.parent_session_id && !ibxIsSyntheticSession(item.parent_session_id) && onOpenSession) {
+        onOpenSession(item.parent_session_id);
+        if (item.run_id) onInspectRun?.(item.run_id);
+        return;
+      }
+      if (item.run_id && onInspectRun) { onInspectRun(item.run_id); return; }
       if (item.dsh_workspace_id && onOpenWorkspace) { onOpenWorkspace({ dsh_workspace_id: item.dsh_workspace_id }); return; }
       onOpenRuns?.();
     };
@@ -111,26 +149,29 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       if (item.url) globalThis.window?.open?.(item.url, '_blank', 'noopener,noreferrer');
     };
 
-    const counts = data?.counts ?? { approvals: 0, running: 0, prs: 0, unread: 0, total_attention: 0 };
+    const counts = data?.counts ?? { approvals: 0, running: 0, prs: 0, autopilot: 0, unread: 0, total_attention: 0 };
     const approvals = Array.isArray(data?.approvals) ? data.approvals : [];
     const running = Array.isArray(data?.running) ? data.running : [];
     const prs = Array.isArray(data?.prs) ? data.prs : [];
+    const autopilotItems = Array.isArray(data?.autopilot) ? data.autopilot : [];
     const unread = Array.isArray(data?.unread) ? data.unread : [];
     const failedUnread = unread.filter(u => u?.state === 'failed' || u?.state === 'interrupted');
     const completedUnreadCount = unread.filter(u => u?.state === 'completed').length;
-    const actionableItems = [...approvals, ...prs, ...failedUnread];
+    const actionableItems = [...approvals, ...autopilotItems, ...prs, ...failedUnread];
 
     const visible = filter === 'actionable' ? actionableItems
       : filter === 'approvals' ? approvals
+      : filter === 'autopilot' ? autopilotItems
       : filter === 'running' ? running
       : filter === 'prs' ? prs
       : filter === 'unread' ? unread
-      : [...approvals, ...prs, ...running, ...unread];
+      : [...approvals, ...autopilotItems, ...prs, ...running, ...unread];
 
     const filters = [
       { id: 'actionable', label: `! ${t.inboxFilterActionable ?? 'Needs action'} (${actionableItems.length})`, warn: actionableItems.length > 0 },
-      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + prs.length + running.length + unread.length})` },
+      { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + autopilotItems.length + prs.length + running.length + unread.length})` },
       { id: 'approvals', label: `! ${t.inboxFilterApprovals ?? 'Approvals'} (${counts.approvals})`, warn: counts.approvals > 0 },
+      ...(autopilotItems.length > 0 ? [{ id: 'autopilot', label: `🤖 ${t.autopilot ?? 'Autopilot'} (${autopilotItems.length})`, warn: true }] : []),
       { id: 'prs', label: `🔀 ${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
       { id: 'running', label: `⚡ ${t.inboxFilterRunning ?? 'Running'} (${counts.running})` },
       { id: 'unread', label: `✓ ${t.inboxFilterUnread ?? 'Unread'} (${counts.unread})` },
@@ -139,6 +180,25 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const renderItem = item => {
       const where = [item.host_name, item.workspace_name].filter(Boolean).join(' / ');
       const ago = ibxRelativeTime(item.timestamp);
+      if (item.kind === 'autopilot') {
+        const held = item.state === 'awaiting_human';
+        return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
+          h('div', { className: 'as-head' },
+            h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🤖 ${item.ap_run_id}${item.trigger_kind ? ` · ${item.trigger_kind}` : ''}`),
+            h('span', { className: 'as-chip', 'data-tone': held ? 'warn' : 'bad' }, item.state),
+            ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
+          item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
+          h('div', { className: 'as-actions' },
+            where ? h('span', { className: 'as-chip as-mono', style: { fontSize: '11px' } }, where) : null,
+            held ? h(Button, {
+              label: busyId === item.ap_run_id ? '…' : `▶ ${t.autopilotRelease ?? 'Release'}`, small: true, variant: 'primary',
+              disabled: Boolean(busyId), onClick: () => void releaseAutopilot(item.ap_run_id), testId: `inbox-ap-release-${item.ap_run_id}`,
+            }) : null,
+            item.coder_run_id && onInspectRun ? h(Button, {
+              label: t.cockpitInspectBtn ?? 'Logs', small: true, variant: 'ghost',
+              onClick: () => onInspectRun(item.coder_run_id), testId: `inbox-open-${item.id}`,
+            }) : null));
+      }
       if (item.kind === 'pr') {
         const failing = item.ci_state === 'failing' || item.ci_state === 'failed';
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': failing ? 'bad' : 'ok', 'data-testid': `inbox-item-${item.id}` },
@@ -187,6 +247,12 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }, 'data-testid': 'cockpit-inbox-drawer' },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, `📥 ${t.inboxTitle ?? 'Fleet Attention Inbox'}`),
+        h(Button, {
+          label: chimeOn ? '🔔' : '🔕', small: true, variant: 'ghost', pressed: chimeOn,
+          title: t.inboxChimeToggle ?? 'Toggle subtle sound chime on background alerts',
+          onClick: () => { const next = !chimeOn; setChimeOn(next); ibxSaveChime(next); },
+          testId: 'inbox-chime-toggle',
+        }),
         completedUnreadCount > 0 && failedUnread.length > 0 ? h(Button, {
           label: busyId === '__completed__' ? '…' : (t.inboxClearCompleted ?? 'Clear completed'),
           small: true, variant: 'ghost', disabled: Boolean(busyId),

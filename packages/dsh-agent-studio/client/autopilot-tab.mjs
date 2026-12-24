@@ -222,7 +222,7 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'autopilot-save' }))));
   }
 
-  return function AutopilotTab({ t, data, run, busy }) {
+  return function AutopilotTab({ t, data, run, busy, eventTick = 0 }) {
     const [rules, setRules] = useState([]);
     const [runs, setRuns] = useState([]);
     const [loaded, setLoaded] = useState(false);
@@ -230,6 +230,8 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const [notice, setNotice] = useState(null);
     const [editing, setEditing] = useState(null); // null | 'new' | rule object
     const [copiedId, setCopiedId] = useState(null);
+    const [logOpenId, setLogOpenId] = useState(null);
+    const [logById, setLogById] = useState({});
     const alive = useRef(true);
     const seqRef = useRef(0);
     const ctrlRef = useRef(null);
@@ -263,6 +265,34 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
       refresh();
       return () => { alive.current = false; ctrlRef.current?.abort(); };
     }, [refresh]);
+
+    useEffect(() => {
+      if (eventTick) void refresh();
+    }, [eventTick, refresh]);
+
+    const toggleRunLog = async item => {
+      const id = item.ap_run_id;
+      if (logOpenId === id) { setLogOpenId(null); return; }
+      setLogOpenId(id);
+      const runIds = [item.coder_run_id, item.verifier_run_id].filter(Boolean);
+      if (runIds.length === 0) return;
+      setLogById(prev => ({ ...prev, [id]: { loading: true, lines: [] } }));
+      try {
+        const blocks = await Promise.all(runIds.map(async rid => {
+          const res = await call('agent.replay', { run_id: rid, after_seq: 0, limit: 80 });
+          const evs = Array.isArray(res?.events) ? res.events : [];
+          const txt = evs.map(e => {
+            const d = e?.data ?? {};
+            const body = d.text ?? d.delta ?? d.message ?? d.command ?? d.summary ?? (e.kind === 'exited' ? `exit=${d.exit_code ?? 0}` : '');
+            return body ? `[${e.kind}] ${String(body).slice(0, 260)}` : '';
+          }).filter(Boolean).join('\n');
+          return `=== ${rid} ===\n${txt || '(no events)'}`;
+        }));
+        if (alive.current) setLogById(prev => ({ ...prev, [id]: { loading: false, text: blocks.join('\n\n') } }));
+      } catch (err) {
+        if (alive.current) setLogById(prev => ({ ...prev, [id]: { loading: false, text: err?.message || String(err) } }));
+      }
+    };
 
     const copyUrl = async (id, path) => {
       const full = apOriginUrl(path);
@@ -365,6 +395,10 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
                 await refresh();
               }),
             }) : null,
+            (item.coder_run_id || item.verifier_run_id) ? h(Button, {
+              label: logOpenId === item.ap_run_id ? (t.runHideLogs ?? 'Hide') : `🔍 ${t.autopilotLogsBtn ?? 'Logs'}`,
+              small: true, variant: 'ghost', onClick: () => void toggleRunLog(item), testId: `autopilot-log-${item.ap_run_id}`,
+            }) : null,
             active ? h(Button, {
               label: t.autopilotCancelRun, small: true, variant: 'danger', disabled: busy !== null,
               testId: `autopilot-cancel-${item.ap_run_id}`,
@@ -374,7 +408,11 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
               }),
             }) : null),
           item.summary ? h('div', { className: 'as-muted', style: { marginTop: '4px' } }, item.summary) : null,
-          item.error_code ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, item.error_code) : null);
+          item.error_code ? h('div', { className: 'as-mono as-muted', style: { marginTop: '4px' } }, item.error_code) : null,
+          logOpenId === item.ap_run_id ? h('pre', {
+            className: 'as-ri-tool-out as-mono', style: { maxHeight: '200px', marginTop: '6px', whiteSpace: 'pre-wrap' },
+            'data-testid': `autopilot-log-view-${item.ap_run_id}`,
+          }, logById[item.ap_run_id]?.loading ? (t.loading ?? 'Loading…') : (logById[item.ap_run_id]?.text || '')) : null);
       }));
   };
 }
