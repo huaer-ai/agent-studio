@@ -192,8 +192,8 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
     const cands = [];
     for (const c of race.candidates ?? []) {
       let run = c.run_id ? (liveRuns.get(c.run_id) ?? null) : null;
-      if (!run && c.run_id && runLineage?.journal?.hasTables?.()) {
-        try { run = runLineage.journal.getHistory(principal, c.run_id); }
+      if (!run && c.run_id && runLineage?.journal?.hasTables?.() && typeof runLineage.journal.getRun === 'function') {
+        try { run = runLineage.journal.getRun(principal, c.run_id); }
         catch (err) { console.warn('race history lookup skipped:', err?.message ?? err); }
       }
       let diffSummary = run?.diff_summary ?? null;

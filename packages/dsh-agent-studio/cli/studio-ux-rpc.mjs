@@ -386,7 +386,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       fields(input, ['host_id', 'workspace_id'], []);
       return buildAttentionInbox(principal, input, deps);
     case 'inbox.settle':
-      fields(input, ['run_ids', 'all_unread'], []);
+      fields(input, ['run_ids', 'all_unread', 'completed_only'], []);
       return settleInboxItems(principal, input, deps);
     case 'issues.list':
       fields(input, ['workspace_id', 'state', 'query', 'limit'], ['workspace_id']);
