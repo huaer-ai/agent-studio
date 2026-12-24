@@ -36,7 +36,7 @@ export const BACKEND_PROTOCOLS = Object.freeze({
   claude: ['anthropic-messages'],
   'claude-code': ['anthropic-messages'],
   codex: ['openai-responses'],
-  agy: ['google-generative-ai'],
+  agy: MODEL_PROTOCOLS,
   opencode: MODEL_PROTOCOLS,
 });
 const EGRESS_ACTIONS = Object.freeze(['upstream_proxy', 'direct', 'llm_gateway', 'deny']);

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { BACKEND_PROTOCOLS } from '../profiles/schema.mjs';
+import { CODE_AGENT_SPECS } from './code-agents-auth.mjs';
 import { adaptDefaultPolicyForSandbox } from './sandbox-tools-probe.mjs';
 import { computeSessionContextMeter } from './session-search.mjs';
 import { collectPreviewServerErrors } from './preview-inspect.mjs';
@@ -12,11 +12,12 @@ import { createPullRequest, fetchPrCiLogs } from './pr-delivery.mjs';
 import { GitService } from '../git/git-service.mjs';
 
 describe('v3.1 Stage 6 P0 closure & delivery loop fixes', () => {
-  it('excludes non-Google gateways from BACKEND_PROTOCOLS.agy', () => {
-    assert.deepEqual(BACKEND_PROTOCOLS.agy, ['google-generative-ai']);
-    assert.equal(BACKEND_PROTOCOLS.agy.includes('anthropic-messages'), false);
-    assert.equal(BACKEND_PROTOCOLS.agy.includes('openai-responses'), false);
-    assert.equal(BACKEND_PROTOCOLS.agy.includes('openai-completions'), false);
+  it('excludes non-Google gateways from Antigravity UI Code Agent spec', () => {
+    const agySpec = CODE_AGENT_SPECS.find(s => s.id === 'agy');
+    assert.deepEqual(agySpec.protocols, ['google-generative-ai']);
+    assert.equal(agySpec.protocols.includes('anthropic-messages'), false);
+    assert.equal(agySpec.protocols.includes('openai-responses'), false);
+    assert.equal(agySpec.protocols.includes('openai-completions'), false);
   });
 
   it('adaptDefaultPolicyForSandbox preserves exact API model on opencode instead of picking agy subscription', () => {
