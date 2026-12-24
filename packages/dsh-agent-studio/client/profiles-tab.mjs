@@ -2,6 +2,7 @@
 import { createHostSyncFeedback } from './hosts-tab.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createVisualProfileBuilder } from './profile-builder.mjs';
+import { edCollectProfileDenied } from './egress-denied-card.mjs';
 
 const anthropic = { api: 'anthropic-messages', baseURL: 'https://models.example.com/anthropic', apiKeyRef: 'AGENT_STUDIO_CLAUDE_TOKEN', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] };
 const openai = { api: 'openai-responses', baseURL: 'https://models.example.com/openai', apiKeyRef: 'AGENT_STUDIO_CODEX_KEY', models: ['gpt-5-codex'] };
@@ -181,7 +182,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h(Button, { label: t.cancel, onClick: () => setPlan(null), testId: 'profile-import-cancel' }))) : null);
   }
 
-  function ProfileRow({ t, profile, hosts = [], boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
+  function ProfileRow({ t, profile, hosts = [], egress = {}, boundHosts, hostNames, run, busy, onDone, draft, setDraft, credVersion, onCredChanged, staleCheck }) {
     const [localDraft, setLocalDraft] = useState(null);
     const [showJson, setShowJson] = useState(true);
     const activeDraft = draft !== undefined ? draft : localDraft;
@@ -253,7 +254,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
           h('div', { className: 'as-actions', style: { marginTop: '6px' } },
             h(Button, { label: t.profileConflictReload, small: true, variant: 'primary', disabled: saving, onClick: reloadLatestKeepingDraft, testId: 'profile-conflict-reload' }))) : null,
         invalid === null ? h(VisualProfileBuilder, {
-          t, jsonText: text, hosts, disabled: saving, onCredChanged, probeCreds: true,
+          t, jsonText: text, hosts, recentDenied: edCollectProfileDenied(profile, hosts, egress), disabled: saving, onCredChanged, probeCreds: true,
           onChangeJson: nextJson => setActiveDraft({ text: nextJson, baseDigest, keptDraft, conflict: serverConflict }),
         }) : null,
         h('div', { className: 'as-advanced-json' },
@@ -378,7 +379,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noProfiles }))
         : data.profiles.map(profile => h(ProfileRow, {
-          key: profile.profile_id, t, profile, hosts: data.hosts ?? [], boundHosts, hostNames: hostName, run, busy, onDone: load,
+          key: profile.profile_id, t, profile, hosts: data.hosts ?? [], egress: data.egress ?? {}, boundHosts, hostNames: hostName, run, busy, onDone: load,
           draft: setProfileDrafts ? (profileDrafts?.[profile.profile_id] ?? null) : undefined,
           setDraft: setProfileDrafts ? setDraftFor(profile.profile_id) : undefined,
           credVersion, onCredChanged: () => setCredVersion(n => n + 1),

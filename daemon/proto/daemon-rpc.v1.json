@@ -228,6 +228,32 @@
           },
           "proxied_count": {
             "type": "integer"
+          },
+          "recent_denied": {
+            "type": "array",
+            "description": "Bounded ring buffer of the most recent egress denials (newest first, max 50 unique host/reason pairs; sanitized host only, never paths or credentials).",
+            "items": {
+              "type": "object",
+              "required": [
+                "host",
+                "reason",
+                "timestamp"
+              ],
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "timestamp": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         }
       }

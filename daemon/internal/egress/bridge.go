@@ -106,12 +106,12 @@ func (g *Gateway) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	target := normalizeConnectTarget(rawTarget)
 	rule := pol.Match(target)
-	if !g.allowProxyRule(w, rule) {
+	if !g.allowProxyRule(w, target, rule) {
 		return
 	}
 	upConn, err := g.dialRule(r.Context(), pol, rule, target)
 	if err != nil {
-		g.writeDialError(w, err, "dial upstream failed")
+		g.writeDialError(w, target, err, "dial upstream failed")
 		return
 	}
 	hijacker, ok := w.(http.Hijacker)

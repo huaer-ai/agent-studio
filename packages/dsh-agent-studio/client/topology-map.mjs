@@ -161,7 +161,17 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                     host.docker_ready ? h('span', { className: 'as-chip', 'data-tone': host.docker_rootless ? 'ok' : 'warn' }, host.docker_rootless ? '🔒 Rootless Docker' : '🐳 Docker') : null,
                     prof ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `📋 ${prof.name}`)
                       : h('button', { type: 'button', className: 'as-chip as-topo-linkchip', 'data-tone': 'warn', onClick: () => go?.('profiles') }, `⚡ ${t.setUpModels ?? 'Set up models'}`),
-                    eg ? h('span', { className: 'as-chip as-mono' }, `⇄ ${eg.proxied_count ?? 0} / ⊘ ${eg.denied_count ?? 0}`) : null,
+                    eg ? ((eg.denied_count ?? 0) > 0 && go
+                      ? h('button', {
+                          type: 'button', className: 'as-chip as-mono as-topo-linkchip', 'data-tone': 'warn',
+                          'data-testid': `topo-egress-denied-${host.name}`,
+                          title: (() => {
+                            const blocked = (Array.isArray(eg.recent_denied) ? eg.recent_denied : []).map(x => x.host).filter(Boolean).slice(0, 4);
+                            return t.egressTopoDeniedTooltip ? t.egressTopoDeniedTooltip(blocked) : `Blocked: ${blocked.join(', ') || eg.denied_count}`;
+                          })(),
+                          onClick: () => go('runs'),
+                        }, `⇄ ${eg.proxied_count ?? 0} / ⊘ ${eg.denied_count ?? 0}`)
+                      : h('span', { className: 'as-chip as-mono' }, `⇄ ${eg.proxied_count ?? 0} / ⊘ ${eg.denied_count ?? 0}`)) : null,
                     ...cliTools.map(tool => h('span', { key: tool, className: 'as-chip as-mono' }, tool))),
                   res ? h('div', { className: 'as-topo-meter-box', 'data-testid': `topo-resources-${host.name}` },
                     h('div', { className: 'as-muted as-mono' }, [
