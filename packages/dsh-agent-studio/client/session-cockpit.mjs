@@ -7,6 +7,7 @@ import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
 import { createCockpitContextMeter } from './cockpit-context-meter.mjs';
 import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
 import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
+export { createSidebarSessionBadge } from './sidebar-session-badge.mjs';
 
 const scModalListeners = new Set();
 let scModalState = null;
@@ -98,86 +99,6 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
             setTimeout(() => { if (scModalState.ts === openedTs) closeQuickModelSetup(); }, 650);
           },
         })));
-  };
-}
-
-export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces }) {
-  const h = React.createElement;
-  const { useState, useEffect } = React;
-  let sharedSnap = { hosts: [], workspaces: [], runs: [], fetchedAt: 0, inflight: null };
-  const snapSubs = new Set();
-
-  function fetchSharedFleet(force = false) {
-    const now = Date.now();
-    if (sharedSnap.inflight) return sharedSnap.inflight;
-    if (!force && now - sharedSnap.fetchedAt < 4000) return Promise.resolve(sharedSnap);
-    sharedSnap.inflight = Promise.all([
-      call('host.list', {}, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.hosts; }),
-      call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.workspaces; }),
-      call('agent.list', {}, { timeoutMs: readTimeoutMs }).then(v => v?.runs ?? []).catch(err => { void err; return sharedSnap.runs; }),
-    ]).then(([hosts, workspaces, runs]) => {
-      sharedSnap = {
-        hosts: Array.isArray(hosts) ? hosts : [],
-        workspaces: Array.isArray(workspaces) ? workspaces : [],
-        runs: Array.isArray(runs) ? runs : [],
-        fetchedAt: Date.now(),
-        inflight: null,
-      };
-      for (const fn of snapSubs) {
-        try { fn(sharedSnap); } catch (err) { console.warn(err); }
-      }
-      return sharedSnap;
-    });
-    return sharedSnap.inflight;
-  }
-
-  return function SidebarSessionBadge({ sessionId, useWorkspaces }) {
-    const events = useGlobalEvents();
-    const [fleet, setFleet] = useState(() => sharedSnap);
-    const [, setWsTick] = useState(0);
-
-    useEffect(() => {
-      const listObs = getDshWorkspaces?.()?.list;
-      if (typeof listObs?.subscribe !== 'function') return undefined;
-      return listObs.subscribe(() => setWsTick(n => n + 1));
-    }, []);
-
-    useEffect(() => {
-      if (events.mode === 'unauthorized') return;
-      const onNext = next => setFleet(next);
-      snapSubs.add(onNext);
-      void fetchSharedFleet(events.lastEventAt > sharedSnap.fetchedAt);
-      return () => { snapSubs.delete(onNext); };
-    }, [events.lastEventAt, events.resyncSeq, events.mode]);
-
-    if (!sessionId || events.mode === 'unauthorized') return null;
-    const dshItems = getDshWorkspaces?.()?.list?.getSnapshot?.()?.items
-      ?? (typeof useWorkspaces === 'function' ? useWorkspaces(s => s?.items) : null)
-      ?? [];
-    const ownerId = dshItems.find(it => Array.isArray(it?.sessionIds) && it.sessionIds.includes(sessionId))?.workspaceId;
-    if (!ownerId) return null;
-    const ws = fleet.workspaces.find(w => w?.dsh_workspace_id === ownerId);
-    if (!ws) return null;
-    const host = fleet.hosts.find(x => x?.host_id === ws.host_id);
-    const hostLabel = host?.name ?? ws.host_id;
-    const activeRun = fleet.runs.find(r => r?.session_id === sessionId && (r.state === 'running' || r.state === 'queued'));
-    const hasApproval = Boolean(activeRun?.pending_approval_id) || (events.pendingApprovals ?? []).some(a => a?.session_id === sessionId);
-
-    return h('span', {
-      'data-testid': 'studio-sidebar-session-badge',
-      title: `${ws.kind === 'sandbox' ? 'Sandbox' : 'Host'} · ${hostLabel}:${ws.remote_root}`,
-      style: {
-        display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', lineHeight: 1.2,
-        padding: '1px 6px', borderRadius: '999px', maxWidth: '118px', flex: 'none',
-        border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.22))',
-        color: 'var(--dsw-alias-label-secondary, inherit)',
-      },
-    },
-      h('span', { 'aria-hidden': true }, ws.kind === 'sandbox' ? '🔒' : '☁️'),
-      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, hostLabel),
-      ws.worktree ? h('span', { 'aria-hidden': true }, '⎇') : null,
-      hasApproval ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary,#d6453d)', fontWeight: 700 } }, '!')
-        : activeRun ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary,#2e9d57)', fontWeight: 700 } }, '⚡') : null);
   };
 }
 

@@ -71,8 +71,31 @@ function buildPrItem(binding, wsById, hostById) {
   };
 }
 
+function buildAutopilotItem(apRun, wsById, hostById) {
+  const ws = wsById.get(apRun.target_env_id) ?? null;
+  const host = ws ? (hostById.get(ws.host_id) ?? null) : null;
+  return {
+    id: `autopilot:${apRun.ap_run_id}`,
+    kind: 'autopilot',
+    ap_run_id: apRun.ap_run_id,
+    rule_id: apRun.rule_id ?? null,
+    coder_run_id: apRun.coder_run_id ?? null,
+    verifier_run_id: apRun.verifier_run_id ?? null,
+    workspace_id: apRun.target_env_id ?? null,
+    dsh_workspace_id: ws?.dsh_workspace_id ?? null,
+    workspace_name: ws?.name ?? apRun.target_env_id ?? '',
+    host_id: host?.host_id ?? ws?.host_id ?? null,
+    host_name: host?.name ?? '',
+    state: apRun.state ?? 'awaiting_human',
+    verdict: apRun.verdict ?? null,
+    trigger_kind: apRun.trigger_kind ?? '',
+    summary: apRun.summary ?? apRun.error_code ?? '',
+    timestamp: apRun.updated_at || apRun.finished_at || apRun.created_at || '',
+  };
+}
+
 /** Build the unified cross-host Fleet Attention Inbox snapshot. */
-export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, prReactions } = {}) {
+export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, coordinator, runLineage, prReactions, autopilot } = {}) {
   const hostFilter = input?.host_id ? text(input.host_id, 'host_id') : '';
   const wsFilter = input?.workspace_id ? text(input.workspace_id, 'workspace_id') : '';
 
@@ -140,6 +163,15 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     }
   }
 
+  const autopilotItems = [];
+  const apRuns = autopilot?.listRuns?.(principal, { limit: 30 }) ?? [];
+  for (const ap of apRuns) {
+    if (!ap || (ap.state !== 'awaiting_human' && ap.state !== 'failed')) continue;
+    if (!matchesFilter(ap.target_env_id, null)) continue;
+    if (!wsFilter && !isKnownOrCentral(ap.target_env_id)) continue;
+    autopilotItems.push(buildAutopilotItem(ap, wsById, hostById));
+  }
+
   const byNewest = (a, b) => String(b.timestamp ?? '').localeCompare(String(a.timestamp ?? ''));
   approvals.sort(byNewest);
   running.sort(byNewest);
@@ -147,6 +179,7 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
     const score = p => (FAILING_CI_STATES.has(p.ci_state) ? 2 : p.state === 'awaiting_human' ? 1 : 0);
     return (score(b) - score(a)) || byNewest(a, b);
   });
+  autopilotItems.sort((a, b) => (Number(b.state === 'awaiting_human') - Number(a.state === 'awaiting_human')) || byNewest(a, b));
   unread.sort(byNewest);
   const clippedUnread = unread.slice(0, MAX_UNREAD_ITEMS);
 
@@ -155,12 +188,14 @@ export function buildAttentionInbox(principal, input = {}, { hosts, workspaces, 
       approvals: approvals.length,
       running: running.length,
       prs: prs.length,
+      ...(autopilotItems.length > 0 ? { autopilot: autopilotItems.length } : {}),
       unread: clippedUnread.length,
-      total_attention: approvals.length + prs.length + clippedUnread.length,
+      total_attention: approvals.length + prs.length + autopilotItems.length + clippedUnread.length,
     },
     approvals,
     running,
     prs,
+    autopilot: autopilotItems,
     unread: clippedUnread,
     generated_at: new Date().toISOString(),
   };

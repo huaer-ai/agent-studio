@@ -33,6 +33,8 @@ export const ONBOARDING = {
     cloneParentLabel: 'Parent directory (default: host $HOME)', cloneBranchLabel: 'Branch (optional)',
     cloneShallowLabel: 'Shallow clone (--depth 1)', cloneAndOpen: 'Clone & open', cloningOpening: 'Cloning & opening…',
     qsBoundProfileChip: 'Profile', qsEgressChip: 'Egress rules',
+    wbTabMore: 'More', inboxChimeToggle: 'Toggle subtle sound chime on background alerts',
+    raceCompareBtn: 'Compare diffs', raceCompareHide: 'Hide compare', autopilotLogsBtn: 'Logs',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -67,5 +69,7 @@ export const ONBOARDING = {
     cloneParentLabel: '克隆到父目录（留空默认主机 $HOME）', cloneBranchLabel: '分支（可选）',
     cloneShallowLabel: '浅克隆 (--depth 1)', cloneAndOpen: '克隆并打开工作区', cloningOpening: '正在克隆并打开…',
     qsBoundProfileChip: '绑定档案', qsEgressChip: '出网规则',
+    wbTabMore: '更多', inboxChimeToggle: '切换后台任务/审批提示音',
+    raceCompareBtn: '并排对比 Diff', raceCompareHide: '收起对比', autopilotLogsBtn: '查看日志',
   },
 };

@@ -8,6 +8,8 @@ import { installDshNativeSlots } from './dsh-slots.mjs';
 export { openQuickModelSetup };
 
 const EW_NOTIFY_STORAGE_KEY = 'agent-studio-desktop-alerts';
+const EW_CHIME_STORAGE_KEY = 'agent-studio-chime';
+const EW_TITLE_PREFIX_RE = /^\(\d+\)\s+/;
 
 function ewLoadNotifyPref() {
   try { return globalThis.localStorage?.getItem(EW_NOTIFY_STORAGE_KEY) === '1'; } catch { return false; }
@@ -17,10 +19,82 @@ function ewSaveNotifyPref(on) {
   try { globalThis.localStorage?.setItem(EW_NOTIFY_STORAGE_KEY, on ? '1' : '0'); } catch { /* ignore */ }
 }
 
+function ewIsChimeEnabled() {
+  try { return globalThis.localStorage?.getItem(EW_CHIME_STORAGE_KEY) === '1'; } catch { return false; }
+}
+
+export function ewUpdateTitleBadge(count, doc = globalThis.document) {
+  if (!doc || typeof doc.title !== 'string') return;
+  const base = doc.title.replace(EW_TITLE_PREFIX_RE, '');
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  const next = n > 0 ? `(${n}) ${base}` : base;
+  if (doc.title !== next) doc.title = next;
+}
+
+function ewPlayChime(kind = 'done') {
+  if (!ewIsChimeEnabled()) return;
+  try {
+    const AC = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+    if (typeof AC !== 'function') return;
+    const ctx = new AC();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    const freqs = kind === 'warn' ? [523.25, 392.0] : [587.33, 880.0];
+    osc.frequency.setValueAtTime(freqs[0], ctx.currentTime);
+    osc.frequency.setValueAtTime(freqs[1], ctx.currentTime + 0.07);
+    gain.gain.setValueAtTime(0.05, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.22);
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + 0.22);
+    setTimeout(() => { try { void ctx.close?.(); } catch { /* ignore */ } }, 300);
+  } catch (err) { void err; }
+}
+
+function ewBackgroundAlertForChange(payload, isZh) {
+  if (!payload || typeof payload !== 'object') return null;
+  const kind = String(payload.kind ?? payload.entity ?? '').toLowerCase();
+  const action = String(payload.action ?? payload.state ?? payload.status ?? '').toLowerCase();
+  const zh = Boolean(isZh);
+  if (kind === 'run' && (action === 'completed' || action === 'failed')) {
+    return {
+      tone: action === 'failed' ? 'warn' : 'done',
+      title: zh ? (action === 'failed' ? '代理运行失败' : '代理任务已完成') : (action === 'failed' ? 'Agent run failed' : 'Agent run completed'),
+      body: payload.label || payload.id || payload.run_id || '',
+    };
+  }
+  if (kind === 'pr' && (action === 'failing' || action === 'failed' || action === 'ci_failed')) {
+    return {
+      tone: 'warn',
+      title: zh ? 'PR CI 检查失败' : 'PR CI checks failed',
+      body: payload.id || payload.repo || '',
+    };
+  }
+  if (kind === 'autopilot' && (action === 'awaiting_human' || action === 'failed' || action === 'held')) {
+    return {
+      tone: 'warn',
+      title: zh ? 'Autopilot 需要人工确认' : 'Autopilot requires attention',
+      body: payload.id || payload.ap_run_id || '',
+    };
+  }
+  return null;
+}
+
 export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
   let notifyEnabled = ewLoadNotifyPref();
+  let bgUnread = 0;
+  let lastApprovalsCount = 0;
   const prefListeners = new Set();
   const notifier = createApprovalNotifier({ onSelect: () => onOpenRuns?.() });
+
+  const syncTitle = () => ewUpdateTitleBadge(lastApprovalsCount + bgUnread);
+  const onVis = () => {
+    if (globalThis.document && !globalThis.document.hidden && bgUnread > 0) {
+      bgUnread = 0;
+      syncTitle();
+    }
+  };
+  globalThis.document?.addEventListener?.('visibilitychange', onVis);
 
   function setNotifyEnabled(next) {
     notifyEnabled = Boolean(next);
@@ -33,9 +107,14 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
       onSnapshot?.(next);
       if (next.mode === 'unauthorized') {
         notifier.reset();
+        lastApprovalsCount = 0; bgUnread = 0; syncTitle();
         return;
       }
       if (next.mode === 'live') {
+        const prevCount = lastApprovalsCount;
+        lastApprovalsCount = Array.isArray(next.pendingApprovals) ? next.pendingApprovals.length : 0;
+        syncTitle();
+        if (lastApprovalsCount > prevCount) ewPlayChime('warn');
         const zh = isZh();
         notifier.notify(next.pendingApprovals, {
           enabled: notifyEnabled,
@@ -51,14 +130,34 @@ export function createEventRuntime({ isZh, onOpenRuns, onSnapshot, onChange }) {
         });
       }
     },
-    onChange: (payload, next) => onChange?.('change', { payload, state: next }),
+    onChange: (payload, next) => {
+      const alert = ewBackgroundAlertForChange(payload, isZh?.());
+      if (alert) {
+        if (globalThis.document?.hidden) {
+          bgUnread += 1;
+          syncTitle();
+          if (notifyEnabled && typeof globalThis.Notification === 'function' && globalThis.Notification.permission === 'granted') {
+            try {
+              const n = new globalThis.Notification(alert.title, { body: alert.body || undefined, tag: `as-bg-${alert.title}` });
+              n.onclick = () => { try { globalThis.window?.focus?.(); onOpenRuns?.(); } catch { /* ignore */ } };
+            } catch (err) { void err; }
+          }
+        }
+        ewPlayChime(alert.tone);
+      }
+      onChange?.('change', { payload, state: next });
+    },
     onResync: (payload, next) => onChange?.('resync', { payload, state: next }),
     onAuthRevoked: status => onChange?.('auth_revoked', { status }),
   });
 
   return {
     start: () => controller.start(),
-    stop: () => { controller.stop(); notifier.reset(); },
+    stop: () => {
+      globalThis.document?.removeEventListener?.('visibilitychange', onVis);
+      controller.stop(); notifier.reset();
+      lastApprovalsCount = 0; bgUnread = 0; syncTitle();
+    },
     getNotifyEnabled: () => notifyEnabled,
     onNotifyChange: fn => { prefListeners.add(fn); return () => prefListeners.delete(fn); },
     async toggleNotify(pendingApprovals = []) {
@@ -137,6 +236,7 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
     },
     openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),
     openInbox: () => { if (!openSidebarWorkbench(null, 'inbox')) openStudioTab?.('runs'); },
+    openWorkbenchSection: section => { if (!openSidebarWorkbench(null, section)) openStudioTab?.('workspaces'); },
     openRunsBoard: () => openStudioTab?.('runs', { view: 'board' }),
     openSession(sessionId) {
       const uiWs = getUiWorkspace?.();

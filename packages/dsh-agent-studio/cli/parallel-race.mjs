@@ -185,7 +185,9 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
   const wsId = text(input.workspace_id, 'workspace_id');
   workspaces.get(principal, wsId);
   const races = loadWorkspaceRaces(store, wsId);
-  const liveRuns = new Map((coordinator?.list?.(principal) ?? []).map(r => [r.run_id ?? r.id, r]));
+  const rawLive = coordinator?.list?.(principal) ?? [];
+  const decoratedLive = runLineage?.decorateRuns ? runLineage.decorateRuns(rawLive) : rawLive;
+  const liveRuns = new Map(decoratedLive.map(r => [r.run_id ?? r.id, r]));
 
   const enriched = [];
   for (const race of races) {
@@ -218,6 +220,7 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
         exit_code: run?.exit_code ?? null,
         error_code: run?.error_code ?? null,
         pending_approval_id: run?.pending_approval_id ?? null,
+        pending_approval: run?.pending_approval ?? null,
         usage_summary: run?.usage_summary ?? null,
         started_at: run?.started_at ?? race.created_at,
         finished_at: run?.finished_at ?? null,

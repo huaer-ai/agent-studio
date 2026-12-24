@@ -87,7 +87,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenWorktree, onClose }) {
+  return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
     const pool = praceBuildCandidatePool(rich);
     const defaultKeys = () => {
       const ready = pool.filter(c => c.ready && !c.cliMissing);
@@ -118,6 +118,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     const [confirmAdoptKey, setConfirmAdoptKey] = useState('');
     const [diffByKey, setDiffByKey] = useState({});
     const [openDiffKey, setOpenDiffKey] = useState('');
+    const [compareRaceId, setCompareRaceId] = useState('');
     const alive = useRef(true);
 
     const loadRaces = async (silent = false) => {
@@ -197,6 +198,22 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       } catch (err) {
         if (alive.current) setDiffByKey(prev => ({ ...prev, [k]: { loading: false, error: err?.message || String(err) } }));
       }
+    };
+
+    const toggleCompare = async race => {
+      if (compareRaceId === race.race_id) { setCompareRaceId(''); return; }
+      setCompareRaceId(race.race_id);
+      const targets = (race.candidates ?? []).filter(c => c.workspace_id && !c.removed);
+      await Promise.all(targets.map(async c => {
+        const k = `${race.race_id}:${c.id}`;
+        setDiffByKey(prev => ({ ...prev, [k]: { loading: true } }));
+        try {
+          const res = await call('race.diff', { workspace_id: workspace.workspace_id, race_id: race.race_id, candidate_id: c.id });
+          if (alive.current) setDiffByKey(prev => ({ ...prev, [k]: { loading: false, ...res } }));
+        } catch (err) {
+          if (alive.current) setDiffByKey(prev => ({ ...prev, [k]: { loading: false, error: err?.message || String(err) } }));
+        }
+      }));
     };
 
     const adoptWinner = async (raceId, cand) => {
@@ -290,10 +307,27 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                 h('div', { className: 'as-head' },
                   h('span', { className: 'as-chip', 'data-tone': praceStateTone(race.status, Boolean(race.adopted_candidate_id)) }, race.adopted_candidate_id ? '🏆 adopted' : race.status),
                   h('span', { className: 'as-grow', style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: race.prompt }, race.prompt),
+                  (race.candidates ?? []).filter(c => c.workspace_id && !c.removed).length >= 2 ? h(Button, {
+                    label: compareRaceId === race.race_id ? (t.raceCompareHide ?? 'Hide compare') : `⇄ ${t.raceCompareBtn ?? 'Compare diffs'}`,
+                    small: true, variant: compareRaceId === race.race_id ? 'primary' : 'ghost',
+                    onClick: () => void toggleCompare(race), testId: `race-compare-${race.race_id}`,
+                  }) : null,
                   race.candidates?.some(c => c.workspace_id && !c.removed) ? h(Button, {
                     label: t.raceCleanupBtn ?? 'Cleanup', small: true, variant: 'ghost', disabled: busy,
                     onClick: () => void cleanupRace(race.race_id), testId: `race-cleanup-${race.race_id}`,
                   }) : null),
+                compareRaceId === race.race_id ? h('div', {
+                  style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' },
+                  'data-testid': `race-compare-grid-${race.race_id}`,
+                }, ...(race.candidates ?? []).filter(c => c.workspace_id && !c.removed).map(c => {
+                  const st = diffByKey[`${race.race_id}:${c.id}`];
+                  return h('div', { key: `cmp:${c.id}`, className: 'as-card', style: { padding: '6px', gap: '4px' } },
+                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${c.state})`),
+                    h('pre', { className: 'as-race-diff as-mono', style: { maxHeight: '220px', margin: 0, overflow: 'auto', fontSize: '11px' } },
+                      st?.loading ? (t.loading ?? 'Loading…')
+                        : st?.error ? st.error
+                          : (st?.diff?.trim() || (st?.status_lines?.join('\n') || (t.cockpitDiffEmpty ?? 'No diff yet.')))));
+                })) : null,
                 h('div', { className: 'as-race-grid' },
                   ...(race.candidates ?? []).map(c => {
                     const isWinner = race.adopted_candidate_id === c.id;
@@ -308,6 +342,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                     return h('div', { key: c.id, className: 'as-race-card', 'data-winner': isWinner ? 'true' : undefined, 'data-testid': `race-cand-${c.id}` },
                       h('div', { className: 'as-head' },
                         h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '🏆 ' : ''}${c.label}`),
+                        c.pending_approval_id ? h('span', { className: 'as-chip', 'data-tone': 'bad', title: c.pending_approval?.summary || '', 'data-testid': `race-approval-badge-${c.id}` }, `! ${t.pendingApproval ?? 'Approval'}`) : null,
                         h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, c.state)),
                       h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
                         dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
@@ -317,6 +352,11 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                           h('span', { style: { color: '#d6453d' } }, `-${dels}`), ` (${files})`) : null),
                       c.spawn_error ? h('div', { className: 'as-muted', style: { color: 'var(--as-danger)', fontSize: '11.5px' } }, c.spawn_error) : null,
                       h('div', { className: 'as-actions' },
+                        c.pending_approval_id ? h(Button, {
+                          label: `🔍 ${t.inboxReviewBtn ?? 'Review'}`, small: true, variant: 'primary',
+                          onClick: () => (c.run_id && onInspectRun ? onInspectRun(c.run_id) : onOpenRuns?.()),
+                          testId: `race-review-${c.id}`,
+                        }) : null,
                         c.workspace_id && !c.removed ? h(Button, {
                           label: openDiffKey === key ? (t.previewEmbedHide ?? 'Hide') : (t.raceDiffBtn ?? 'Diff'),
                           small: true, variant: 'ghost', onClick: () => void toggleDiff(race.race_id, c.id), testId: `race-diff-${c.id}`,
