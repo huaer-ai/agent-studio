@@ -19,6 +19,7 @@ export function cdhParseSplitRows(lines) {
   const rows = [];
   let oldNo = 0;
   let newNo = 0;
+  let hunkIdx = -1;
   let dels = [];
   let adds = [];
 
@@ -47,7 +48,8 @@ export function cdhParseSplitRows(lines) {
       flushChanges();
       oldNo = Number(hm[1]);
       newNo = Number(hm[2]);
-      rows.push({ type: 'hunk', text: line });
+      hunkIdx += 1;
+      rows.push({ type: 'hunk', text: line, hunkIndex: hunkIdx });
       continue;
     }
     if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('\\ ')) {
@@ -78,12 +80,14 @@ export function cdhParseSplitRows(lines) {
   return rows;
 }
 
-export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath, comments = [], activeTarget = null, onPickLine, renderComposer, renderComments }) {
+export function cdhRenderSplitDiff(h, lines, { clipped, truncatedLabel, filePath, comments = [], activeTarget = null, onPickLine, renderComposer, renderComments, renderHunkControls }) {
   const rows = cdhParseSplitRows(lines);
   return h('div', { className: 'as-split-diff as-mono', 'data-testid': 'cockpit-split-diff' },
     ...rows.flatMap((row, idx) => {
       if (row.type === 'hunk') {
-        return [h('div', { key: `h-${idx}`, className: 'as-split-hunk' }, row.text)];
+        return [h('div', { key: `h-${idx}`, className: 'as-split-hunk', style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+          h('span', { style: { flex: '1 1 auto' } }, row.text),
+          renderHunkControls ? renderHunkControls(row.hunkIndex) : null)];
       }
       const leftOk = Boolean(onPickLine && filePath && row.leftNo && row.leftKind !== 'pad');
       const rightOk = Boolean(onPickLine && filePath && row.rightNo && row.rightKind !== 'pad');
@@ -209,16 +213,20 @@ export function createBranchPanel({ React, call, Button }) {
 
   return function BranchPanel({ t, workspaceId, branches, loading, busy, setBusy, onSwitched, onError, onFeedback }) {
     const [newName, setNewName] = useState('');
-    const list = (Array.isArray(branches) ? branches : []).filter(b => !b.remote);
+    const all = Array.isArray(branches) ? branches : [];
+    const localList = all.filter(b => !b.remote);
+    const localNames = new Set(localList.map(b => b.name));
+    const remoteList = all.filter(b => b.remote && !localNames.has(String(b.name).replace(/^[^/]+\//, '')));
+    const list = [...localList, ...remoteList];
 
-    const switchTo = async (branch, create = false) => {
+    const switchTo = async (branch, create = false, track = false) => {
       const clean = String(branch ?? '').trim();
       if (!clean || busy || !workspaceId) return;
       setBusy(`branch:${clean}`);
       onError?.(null);
       onFeedback?.(null);
       try {
-        const st = await call('git.switch', { workspace_id: workspaceId, branch: clean, ...(create ? { create: true } : {}) });
+        const st = await call('git.switch', { workspace_id: workspaceId, branch: clean, ...(create ? { create: true } : {}), ...(track ? { track: true } : {}) });
         if (create) setNewName('');
         onFeedback?.(t.cockpitBranchSwitched ? t.cockpitBranchSwitched(clean) : `Switched to branch ${clean}.`);
         await onSwitched?.(st);
@@ -243,14 +251,16 @@ export function createBranchPanel({ React, call, Button }) {
         })),
       loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
         : list.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitNoBranches ?? 'No local branches.')
-        : h('div', { className: 'as-scroll', style: { maxHeight: '140px' } },
-            ...list.map(b => h('div', { key: b.name, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
-              h('span', { style: { flex: 'none', color: b.current ? 'var(--as-ok)' : 'var(--as-muted)' } }, b.current ? '✓' : '⎇'),
+        : h('div', { className: 'as-scroll', style: { maxHeight: '160px' } },
+            ...list.map(b => h('div', { key: `${b.remote ? 'r:' : ''}${b.name}`, className: 'as-list-row as-mono', style: { minHeight: '28px', fontSize: '12px' }, 'data-testid': `cockpit-branch-${b.name}` },
+              h('span', { style: { flex: 'none', color: b.current ? 'var(--as-ok)' : 'var(--as-muted)' } }, b.current ? '✓' : (b.remote ? '☁' : '⎇')),
               h('span', { className: 'as-name', style: b.current ? { fontWeight: 600 } : undefined }, b.name),
+              b.remote ? h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, 'remote') : null,
               b.commit ? h('span', { className: 'as-muted' }, b.commit) : null,
               !b.current ? h(Button, {
-                label: t.cockpitSwitchBranchBtn ?? 'Switch', small: true, variant: 'ghost', disabled: Boolean(busy),
-                onClick: () => switchTo(b.name, false), testId: `cockpit-switch-${b.name}`,
+                label: b.remote ? (t.cockpitCheckoutRemoteBtn ?? 'Checkout') : (t.cockpitSwitchBranchBtn ?? 'Switch'),
+                small: true, variant: 'ghost', disabled: Boolean(busy),
+                onClick: () => switchTo(b.name, false, Boolean(b.remote)), testId: `cockpit-switch-${b.name}`,
               }) : h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10px', padding: '0 6px' } }, t.cockpitCurrentBranch ?? 'Current')))));
   };
 }

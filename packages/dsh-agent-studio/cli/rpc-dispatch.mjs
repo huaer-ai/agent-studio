@@ -391,25 +391,28 @@ export function createRpcDispatcher({
       case 'git.diff': fields(input, ['workspace_id', 'path', 'staged', 'untracked'], ['workspace_id', 'path']); return gitOf(principal, input).diff({ path: input.path, staged: input.staged === true, untracked: input.untracked === true }, signal);
       case 'git.log': fields(input, ['workspace_id', 'limit', 'ref'], ['workspace_id']); return gitOf(principal, input).log({ limit: input.limit, ref: input.ref }, signal);
       case 'git.branches': fields(input, ['workspace_id'], ['workspace_id']); return gitOf(principal, input).branches(signal);
-      case 'git.push': case 'git.pull': {
-        fields(input, ['workspace_id'], ['workspace_id']);
+      case 'git.push': case 'git.pull': case 'git.fetch': {
+        fields(input, ['workspace_id', 'set_upstream'], ['workspace_id']);
         const ws = workspaceOf(principal, input);
         const service = git.for(ws.anchor_path);
         const creds = ws.kind === EnvironmentKind.sandbox
           ? profiles.gitHosts(ws.host_id).map(host => ({ host }))
           : await profiles.gitCredentials(ws.host_id);
-        const result = method === 'git.push' ? await service.push({ credentials: creds }, signal) : await service.pull({ credentials: creds }, signal);
+        const result = method === 'git.push'
+          ? await service.push({ credentials: creds, setUpstream: input.set_upstream === true }, signal)
+          : method === 'git.fetch' ? await service.fetch({ credentials: creds }, signal)
+          : await service.pull({ credentials: creds }, signal);
         store.audit(principal, method, ws.workspace_id, 'done', {});
         return result;
       }
       case 'git.stage': case 'git.unstage': case 'git.discard': case 'git.commit': case 'git.switch': case 'git.init': {
-        fields(input, ['workspace_id', 'paths', 'confirm', 'message', 'amend', 'identity', 'branch', 'create'], ['workspace_id']);
+        fields(input, ['workspace_id', 'paths', 'confirm', 'message', 'amend', 'identity', 'branch', 'create', 'track'], ['workspace_id']);
         const service = gitOf(principal, input), op = method.slice(4);
         const result = op === 'stage' ? await service.stage(input.paths, signal)
           : op === 'unstage' ? await service.unstage(input.paths, signal)
           : op === 'discard' ? await service.discard({ paths: input.paths, confirm: input.confirm }, signal)
           : op === 'commit' ? await service.commit({ message: input.message, amend: input.amend === true, identity: input.identity }, signal)
-          : op === 'switch' ? await service.switchBranch({ branch: input.branch, create: input.create === true }, signal)
+          : op === 'switch' ? await service.switchBranch({ branch: input.branch, create: input.create === true, track: input.track === true }, signal)
           : await service.init(signal);
         store.audit(principal, method, input.workspace_id, 'done', { paths: Array.isArray(input.paths) ? input.paths.length : undefined, branch: input.branch, message_length: typeof input.message === 'string' ? input.message.length : undefined });
         return result;

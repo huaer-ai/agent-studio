@@ -63,7 +63,9 @@ function findCatalogContextWindow(codeAgentsCatalog, backend, model) {
   if (!model) return null;
   const normBackend = String(backend ?? '').toLowerCase();
   const bare = model.includes('/') ? model.split('/').pop() : model;
-  const agents = Array.isArray(codeAgentsCatalog?.code_agents) ? codeAgentsCatalog.code_agents : [];
+  const agents = Array.isArray(codeAgentsCatalog?.agents)
+    ? codeAgentsCatalog.agents
+    : (Array.isArray(codeAgentsCatalog?.code_agents) ? codeAgentsCatalog.code_agents : []);
   for (const ag of agents) {
     const agId = String(ag?.id ?? '').toLowerCase();
     if (normBackend && agId && agId !== normBackend && !(normBackend === 'claude' && agId === 'claude-code')) continue;

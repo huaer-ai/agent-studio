@@ -178,23 +178,38 @@ export function adaptDefaultPolicyForSandbox(sessionPolicy, projectedAgents, { b
     if (m.source === 'subscription' && !['claude-code', 'codex'].includes(ag.id) && !agyOk) return false;
     return true;
   };
+  const isApiModel = m => m && m.configured !== false && (m.source === 'dsh' || m.source === 'profile');
+  const wantedModel = String(sessionPolicy.model ?? '').trim();
+  const findExactModel = ag => {
+    if (!wantedModel) return null;
+    const models = (ag?.models ?? []).filter(m => isUsableModel(ag, m));
+    return models.find(m => m.dsh_model === wantedModel || m.id === wantedModel || m.qualified_id === wantedModel) ?? null;
+  };
   const pickModelFor = ag => {
     const models = (ag?.models ?? []).filter(m => isUsableModel(ag, m));
     if (models.length === 0) return null;
+    const same = findExactModel(ag);
+    if (same) return same;
     const bound = bindings?.[ag.id]?.model;
     if (bound) {
       const exact = models.find(m => m.dsh_model === bound || m.id === bound || m.id.endsWith(`/${bound}`));
       if (exact) return exact;
     }
-    return models.find(m => m.configured !== false && m.source !== 'free')
+    return models.find(isApiModel)
+      ?? models.find(m => m.configured !== false && m.source !== 'free' && m.source !== 'builtin')
       ?? models.find(m => m.configured !== false)
       ?? models[0];
   };
 
   const candidates = projectedAgents.filter(a => a && a.id !== 'dsh' && !a.workspace_cli_missing && a.ready);
+  const rankAgent = ag => {
+    if (findExactModel(ag)) return 0;
+    if (bindings?.[ag.id]?.model) return 1;
+    if ((ag.models ?? []).some(m => isUsableModel(ag, m) && isApiModel(m))) return 2;
+    return 3;
+  };
   const ordered = [
-    ...candidates.filter(a => Boolean(bindings?.[a.id]?.model)),
-    ...candidates.filter(a => !bindings?.[a.id]?.model),
+    ...[...candidates].sort((a, b) => rankAgent(a) - rankAgent(b)),
     ...projectedAgents.filter(a => a && a.id === 'dsh'),
   ];
   for (const ag of ordered) {

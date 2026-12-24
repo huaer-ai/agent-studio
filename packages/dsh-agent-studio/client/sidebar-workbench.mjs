@@ -134,7 +134,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
       return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
     }
     if (!ws) return null;
-    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onChanged: () => onChanged?.(true), onClose });
+    if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onOpenPrTab, onChanged: () => onChanged?.(true), onClose });
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
     if (section === 'terminal') return h(CockpitTerminalDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
@@ -285,7 +285,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         : [
             inboxTab,
             { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
-            { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
+            { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' || prBinding?.ci_state === 'failing' },
             { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` },
             { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
             { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },

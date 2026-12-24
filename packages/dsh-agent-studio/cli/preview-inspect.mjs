@@ -125,7 +125,7 @@ export function collectPreviewServerErrors(workspaceId, targetPort, scriptRunner
   const errors = [];
   const seen = new Set();
   for (const r of ranked.slice(0, 3)) {
-    const tail = String(r?.output_tail ?? '');
+    const tail = String(r?.output_tail ?? r?.output ?? '');
     if (!tail) continue;
     const lines = tail.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
     for (let i = lines.length - 1; i >= 0 && errors.length < 8; i--) {

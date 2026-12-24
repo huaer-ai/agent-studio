@@ -59,6 +59,25 @@ export function buildDispatchFeedback(eventRows, snap) {
       });
     }
   }
+  if (eventRows.length === 0) {
+    for (const live of (snap?.failed_checks ?? []).slice(0, 8)) {
+      checks.push({
+        name: live?.name ?? 'check',
+        conclusion: live?.conclusion ?? 'failure',
+        summary: live?.summary ?? '',
+        log_excerpt: live?.log_excerpt ?? '',
+      });
+    }
+    for (const live of (snap?.feedback ?? []).slice(0, 12)) {
+      comments.push({
+        source_id: live?.source_id ?? '',
+        actor_login: live?.actor_login ?? 'reviewer',
+        path: live?.path,
+        line: live?.line,
+        body: live?.body ?? '',
+      });
+    }
+  }
   return { checks, comments };
 }
 

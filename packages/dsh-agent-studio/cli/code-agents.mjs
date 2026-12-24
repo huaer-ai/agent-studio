@@ -312,11 +312,14 @@ export class CodeAgentsService {
     const scopedHosts = host_id ? allHosts.filter(h => h.host_id === host_id) : allHosts;
     for (const h of scopedHosts) {
       if (this.daemons?.getClient?.(h.host_id) && (probe_auth || !this.authCache.has(`${h.host_id}:agy:default`))) {
-        await Promise.all([
-          ...['claude-code', 'codex', 'agy'].map(b => this.probeHostBackendAuth(principal, h.host_id, b).catch(err => { void err; })),
-          ...(typeof h.tools?.opencode === 'string' && (probe_auth || !this.opencodeModelsCache.has(h.host_id))
-            ? [this.#probeOpencodeBuiltinModels(h.host_id, h.tools.opencode).catch(err => { void err; })] : []),
-        ]);
+        const probeTasks = ['claude-code', 'codex', 'agy'].map(b =>
+          this.probeHostBackendAuth(principal, h.host_id, b).catch(err => console.warn('code-agents: auth probe skipped:', err?.message ?? err)));
+        if (typeof h.tools?.opencode === 'string' && (probe_auth || !this.opencodeModelsCache.has(h.host_id))) {
+          const ocTask = this.#probeOpencodeBuiltinModels(h.host_id, h.tools.opencode)
+            .catch(err => console.warn('code-agents: opencode builtin probe skipped:', err?.message ?? err));
+          if (probe_auth) probeTasks.push(ocTask);
+        }
+        await Promise.all(probeTasks);
       }
     }
 
@@ -365,7 +368,9 @@ export class CodeAgentsService {
             pushModel({
               id: m.id, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
               provider_label: p.displayName || p.route, dsh_provider: p.route, dsh_model: m.id,
-              source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
+              source: 'dsh', configured: p.configured,
+              ...(Number.isInteger(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: m.contextWindow } : {}),
+              reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
             });
           }
         }
@@ -375,7 +380,9 @@ export class CodeAgentsService {
             pushModel({
               id: `subscription/${sm.id}`, qualified_id: `subscription/${sm.id}`, label: sm.name, route: 'subscription',
               provider_label: spec.subscription_label, dsh_provider: spec.dsh_provider, dsh_model: `subscription/${sm.id}`,
-              source: 'subscription', configured: true, reasoningEfforts: sm.reasoningEfforts,
+              source: 'subscription', configured: true,
+              ...(Number.isInteger(sm.contextWindow) && sm.contextWindow > 0 ? { contextWindow: sm.contextWindow } : {}),
+              reasoningEfforts: sm.reasoningEfforts,
             });
           }
         }
@@ -385,7 +392,9 @@ export class CodeAgentsService {
             pushModel({
               id: `${p.route}/${m.id}`, qualified_id: `${p.route}/${m.id}`, label: m.name || m.id, route: p.route,
               provider_label: p.displayName || p.route, dsh_provider: spec.dsh_provider, dsh_model: `${p.route}/${m.id}`,
-              source: 'dsh', configured: p.configured, reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
+              source: 'dsh', configured: p.configured,
+              ...(Number.isInteger(m.contextWindow) && m.contextWindow > 0 ? { contextWindow: m.contextWindow } : {}),
+              reasoningEfforts: m.reasoningEfforts?.length ? m.reasoningEfforts : p.reasoningEfforts,
             });
           }
         }
@@ -397,7 +406,9 @@ export class CodeAgentsService {
             pushModel({
               id: `${route}/${mid}`, qualified_id: `${route}/${mid}`, label: (typeof rawM === 'object' && rawM?.name) ? rawM.name : mid,
               route, provider_label: p.displayName || route, dsh_provider: spec.dsh_provider, dsh_model: `${route}/${mid}`,
-              source: 'profile', configured: true, reasoningEfforts: Array.isArray(p.reasoningEfforts) && p.reasoningEfforts.length ? p.reasoningEfforts : ['low', 'medium', 'high'],
+              source: 'profile', configured: true,
+              ...(rawM && typeof rawM === 'object' && Number.isInteger(rawM.contextWindow) && rawM.contextWindow > 0 ? { contextWindow: rawM.contextWindow } : {}),
+              reasoningEfforts: Array.isArray(p.reasoningEfforts) && p.reasoningEfforts.length ? p.reasoningEfforts : ['low', 'medium', 'high'],
             });
           }
         }
@@ -406,7 +417,9 @@ export class CodeAgentsService {
             pushModel({
               id: bm.id, qualified_id: bm.id, label: bm.name || bm.id, route: 'opencode',
               provider_label: 'OpenCode Free', dsh_provider: spec.dsh_provider, dsh_model: bm.id,
-              source: 'builtin', configured: true, reasoningEfforts: bm.reasoningEfforts,
+              source: 'builtin', configured: true,
+              ...(Number.isInteger(bm.contextWindow) && bm.contextWindow > 0 ? { contextWindow: bm.contextWindow } : {}),
+              reasoningEfforts: bm.reasoningEfforts,
             });
           }
         }

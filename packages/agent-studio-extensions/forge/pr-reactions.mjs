@@ -326,10 +326,24 @@ export class PrReactionService {
       const held = this.store.db.prepare(
         `SELECT * FROM pr_reaction_events WHERE binding_id=? AND disposition IN ('held_for_human','queued') ORDER BY created_at ASC LIMIT 20`,
       ).all(bindingId);
+      let snap = { head_sha: row.last_head_sha ?? '', failed_checks: [], feedback: [] };
+      try {
+        const hostSpec = this.#profileHostSpec(principal, ws.host_id, row.host);
+        const adapter = this.adapterFactory(row.provider, this.requester);
+        if (typeof adapter?.fetchPullRequestSnapshot === 'function') {
+          const liveSnap = await adapter.fetchPullRequestSnapshot({
+            host_id: ws.host_id, host: row.host, repo: row.repo, prNumber: row.pr_number,
+            api_route: policy.api_route, hostSpec, fetchLogs: true,
+          });
+          if (liveSnap && !liveSnap.unchanged) snap = liveSnap;
+        }
+      } catch (err) {
+        console.warn('pr-reactions: live snapshot fetch during trigger_fix skipped:', err?.message ?? err);
+      }
       this.#setBindingState(bindingId, PrBindingState.reacting, { errorCode: null });
       const fresh = this.#row(principal, bindingId);
-      const dispatched = await this.#dispatchReactionRun(principal, fresh, ws, policy, { head_sha: fresh.last_head_sha ?? '', failed_checks: [], feedback: [] }, held);
-      this.store.audit(principal, 'pr.trigger_fix', bindingId, PrBindingState.reacting, { run_id: dispatched.run_id, events: held.length });
+      const dispatched = await this.#dispatchReactionRun(principal, fresh, ws, policy, snap, held);
+      this.store.audit(principal, 'pr.trigger_fix', bindingId, PrBindingState.reacting, { run_id: dispatched.run_id, events: held.length, checks: snap.failed_checks?.length ?? 0 });
       return { run_id: dispatched.run_id, binding: this.get(principal, bindingId) };
     }
     throw new StudioError('invalid-input', `unsupported pr control command: ${cmd}`);

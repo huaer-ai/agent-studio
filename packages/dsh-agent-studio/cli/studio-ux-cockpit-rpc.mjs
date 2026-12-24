@@ -169,23 +169,23 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
 
-  let codeAgentsCatalog = null;
-  if (codeAgents) {
-    try { codeAgentsCatalog = await codeAgents.buildCatalog(principal, { host_id: ws.host_id }); }
-    catch (err) { void err; codeAgentsCatalog = null; }
-  }
-  let projectedAgents = codeAgentsCatalog?.agents ?? [];
-  let sandboxTools = null;
-  if (ws.kind === 'sandbox' && ws.container_id && connected) {
+  const catalogTask = codeAgents
+    ? codeAgents.buildCatalog(principal, { host_id: ws.host_id }).catch(err => { console.warn('session-cockpit: buildCatalog skipped:', err?.message ?? err); return null; })
+    : Promise.resolve(null);
+  const sbActive = ws.kind === 'sandbox' && Boolean(ws.container_id) && connected;
+  let [codeAgentsCatalog, sbProbe] = await Promise.all([
+    catalogTask,
+    sbActive ? probeSandboxTools(daemons?.getClient?.(ws.host_id), ws.container_id) : Promise.resolve(null),
+  ]);
+  let projectedAgents = codeAgentsCatalog?.agents ?? [], sandboxTools = null;
+  if (sbActive) {
     const extraClis = projectedAgents.map(a => a?.cli_name).filter(Boolean);
-    const sbProbe = await probeSandboxTools(daemons?.getClient?.(ws.host_id), ws.container_id, extraClis);
-    if (sbProbe.probed) {
+    if (extraClis.some(c => !['claude', 'codex', 'opencode', 'agy'].includes(c))) sbProbe = await probeSandboxTools(daemons?.getClient?.(ws.host_id), ws.container_id, extraClis);
+    if (sbProbe?.probed) {
       sandboxTools = sbProbe.tools;
       projectedAgents = projectAgentsForSandbox(projectedAgents, { sandboxTools: sbProbe, image: ws.image || ws.name || null });
       sessionPolicy = adaptDefaultPolicyForSandbox(sessionPolicy, projectedAgents, {
-        bindings: profileSummary?.bindings ?? {},
-        hasExplicitDefault: Boolean(savedDefault),
-        hasRuns: Boolean(activeRun || latestRun || sessionRuns.length > 0),
+        bindings: profileSummary?.bindings ?? {}, hasExplicitDefault: Boolean(savedDefault), hasRuns: Boolean(activeRun || latestRun || sessionRuns.length > 0),
       });
     }
   }
