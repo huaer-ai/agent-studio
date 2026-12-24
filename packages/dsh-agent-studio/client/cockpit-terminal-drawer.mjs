@@ -1,0 +1,422 @@
+// v2.7 Interactive Remote/Sandbox PTY Terminal Drawer for Right Sidebar Workbench (`>_ Shell`).
+// Streams real-time Linux PTY output over authenticated SSE (/agent-studio-terminal/stream),
+// supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
+// Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
+import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans } from './terminal-ansi.mjs';
+
+const CTM_CHAR_W = 7.4;
+const CTM_LINE_H = 17;
+
+function ctmMeasureGrid(el) {
+  if (!el) return { cols: 90, rows: 24 };
+  const w = Math.max(200, (el.clientWidth || 540) - 20);
+  const h = Math.max(140, (el.clientHeight || 380) - 16);
+  return {
+    cols: Math.max(40, Math.min(240, Math.floor(w / CTM_CHAR_W))),
+    rows: Math.max(10, Math.min(80, Math.floor(h / CTM_LINE_H))),
+  };
+}
+
+export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function CockpitTerminalDrawer({ t, workspace, onOpenPreviewPort, onSendPrompt, onClose }) {
+    const [terms, setTerms] = useState([]);
+    const [activeId, setActiveId] = useState(null);
+    const [renderTick, setRenderTick] = useState(0);
+    const [loading, setLoading] = useState(true);
+    const [busy, setBusy] = useState(null);
+    const [focused, setFocused] = useState(false);
+    const [quickCmd, setQuickCmd] = useState('');
+    const [feedback, setFeedback] = useState(null);
+    const [error, setError] = useState(null);
+
+    const aliveRef = useRef(true);
+    const buffersRef = useRef(new Map()); // term_id -> { buf, lastSeq }
+    const screenRef = useRef(null);
+    const writeQueueRef = useRef([]);
+    const writingRef = useRef(false);
+    const activeIdRef = useRef(null);
+    activeIdRef.current = activeId;
+
+    const getBufEntry = termId => {
+      let entry = buffersRef.current.get(termId);
+      if (!entry) {
+        entry = { buf: taCreateBuffer(), lastSeq: 0 };
+        buffersRef.current.set(termId, entry);
+      }
+      return entry;
+    };
+
+    const bump = () => { if (aliveRef.current) setRenderTick(v => v + 1); };
+
+    const scrollToBottom = () => {
+      const el = screenRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    };
+
+    const flushWrites = async () => {
+      if (writingRef.current) return;
+      writingRef.current = true;
+      try {
+        while (writeQueueRef.current.length > 0 && aliveRef.current) {
+          const first = writeQueueRef.current.shift();
+          let data = first.data;
+          while (writeQueueRef.current.length > 0 && writeQueueRef.current[0].termId === first.termId && data.length < 4096) {
+            data += writeQueueRef.current.shift().data;
+          }
+          try {
+            await call('terminal.write', { term_id: first.termId, data });
+          } catch (err) {
+            if (aliveRef.current) setError(err);
+            break;
+          }
+        }
+      } finally {
+        writingRef.current = false;
+      }
+    };
+
+    const enqueueWrite = (termId, data) => {
+      if (!termId || !data) return;
+      writeQueueRef.current.push({ termId, data });
+      void flushWrites();
+    };
+
+    const openNewShell = async () => {
+      if (!workspace?.workspace_id) return null;
+      setBusy('open');
+      setError(null);
+      try {
+        const { cols, rows } = ctmMeasureGrid(screenRef.current);
+        const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
+        if (!aliveRef.current) return null;
+        getBufEntry(created.term_id);
+        setTerms(prev => [created, ...prev.filter(x => x.term_id !== created.term_id)]);
+        setActiveId(created.term_id);
+        setTimeout(() => { screenRef.current?.focus?.(); }, 40);
+        return created;
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+        return null;
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const closeShell = async termId => {
+      if (!termId || busy) return;
+      setBusy(`close:${termId}`);
+      setError(null);
+      try {
+        await call('terminal.close', { term_id: termId });
+        if (!aliveRef.current) return;
+        buffersRef.current.delete(termId);
+        setTerms(prev => {
+          const next = prev.filter(x => x.term_id !== termId);
+          if (activeIdRef.current === termId) setActiveId(next[0]?.term_id ?? null);
+          return next;
+        });
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      } finally {
+        if (aliveRef.current) setBusy(null);
+      }
+    };
+
+    const sendSigint = async () => {
+      const tid = activeIdRef.current;
+      if (!tid) return;
+      setError(null);
+      try {
+        await call('terminal.signal', { term_id: tid, signal: 'SIGINT' });
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      }
+    };
+
+    // Load existing shells for workspace on mount/workspace change; auto-open Shell 1 when none running.
+    useEffect(() => {
+      aliveRef.current = true;
+      setLoading(true);
+      setError(null);
+      setActiveId(null);
+      let cancelled = false;
+      (async () => {
+        if (!workspace?.workspace_id) { setLoading(false); return; }
+        try {
+          const res = await call('terminal.list', { workspace_id: workspace.workspace_id });
+          if (cancelled || !aliveRef.current) return;
+          const list = Array.isArray(res?.terminals) ? res.terminals : [];
+          setTerms(list);
+          const running = list.find(x => x.state === 'running');
+          if (running) {
+            setActiveId(running.term_id);
+          } else if (list.length > 0) {
+            setActiveId(list[0].term_id);
+          } else {
+            await openNewShell();
+          }
+        } catch (err) {
+          if (!cancelled && aliveRef.current) setError(err);
+        } finally {
+          if (!cancelled && aliveRef.current) setLoading(false);
+        }
+      })();
+      return () => { cancelled = true; aliveRef.current = false; };
+    }, [workspace?.workspace_id]);
+
+    // Subscribe to real-time SSE stream for active terminal (with automatic fallback to terminal.read).
+    useEffect(() => {
+      if (!activeId) return undefined;
+      let stopped = false;
+      let es = null;
+      let pollTimer = null;
+      const entry = getBufEntry(activeId);
+
+      const applyChunks = (chunks, termMeta) => {
+        let changed = false;
+        for (const ch of (Array.isArray(chunks) ? chunks : [])) {
+          if (ch.seq > entry.lastSeq) {
+            taFeed(entry.buf, ch.data);
+            entry.lastSeq = ch.seq;
+            changed = true;
+          }
+        }
+        if (termMeta) {
+          setTerms(prev => prev.map(x => (x.term_id === termMeta.term_id ? { ...x, ...termMeta } : x)));
+        }
+        if (changed) { bump(); setTimeout(scrollToBottom, 0); }
+      };
+
+      const startPollingFallback = () => {
+        if (stopped || pollTimer) return;
+        const pollOnce = async () => {
+          if (stopped || !aliveRef.current) return;
+          try {
+            const res = await call('terminal.read', { term_id: activeId, after_seq: entry.lastSeq });
+            if (stopped || !aliveRef.current) return;
+            applyChunks(res?.chunks, res?.terminal);
+          } catch (err) { void err; }
+        };
+        void pollOnce();
+        pollTimer = setInterval(pollOnce, 600);
+      };
+
+      if (typeof globalThis.EventSource === 'function') {
+        const url = `/agent-studio-terminal/stream?term_id=${encodeURIComponent(activeId)}&after_seq=${entry.lastSeq}`;
+        try {
+          es = new globalThis.EventSource(url);
+          es.addEventListener('init', ev => {
+            if (stopped) return;
+            try {
+              const payload = JSON.parse(ev.data);
+              applyChunks(payload.chunks, payload.terminal);
+            } catch (err) { void err; }
+          });
+          es.addEventListener('chunk', ev => {
+            if (stopped) return;
+            try {
+              const payload = JSON.parse(ev.data);
+              applyChunks([{ seq: payload.seq, data: payload.data }], payload.detected_port ? { term_id: activeId, detected_port: payload.detected_port } : null);
+            } catch (err) { void err; }
+          });
+          es.addEventListener('exit', ev => {
+            if (stopped) return;
+            try {
+              const meta = JSON.parse(ev.data);
+              setTerms(prev => prev.map(x => (x.term_id === meta.term_id ? { ...x, ...meta } : x)));
+              bump();
+            } catch (err) { void err; }
+          });
+          es.onerror = () => {
+            if (stopped) return;
+            if (es?.readyState === 2) { startPollingFallback(); }
+          };
+        } catch {
+          startPollingFallback();
+        }
+      } else {
+        startPollingFallback();
+      }
+
+      return () => {
+        stopped = true;
+        if (es) { try { es.close(); } catch { /* ignore */ } }
+        if (pollTimer) clearInterval(pollTimer);
+      };
+    }, [activeId]);
+
+    // Sync PTY dimensions immediately on attach and whenever sidebar width/height changes.
+    useEffect(() => {
+      if (!activeId || !screenRef.current) return undefined;
+      let timer = null;
+      let lastKey = '';
+      const pushSize = () => {
+        const { cols, rows } = ctmMeasureGrid(screenRef.current);
+        const key = `${cols}x${rows}`;
+        if (key === lastKey) return;
+        lastKey = key;
+        void call('terminal.resize', { term_id: activeId, cols, rows }).catch(err => { void err; });
+      };
+      pushSize();
+      if (typeof globalThis.ResizeObserver !== 'function') return undefined;
+      const ro = new globalThis.ResizeObserver(() => {
+        clearTimeout(timer);
+        timer = setTimeout(pushSize, 200);
+      });
+      ro.observe(screenRef.current);
+      return () => { clearTimeout(timer); ro.disconnect(); };
+    }, [activeId]);
+
+    const activeTerm = terms.find(x => x.term_id === activeId) ?? null;
+    const activeEntry = activeId ? getBufEntry(activeId) : null;
+    const isRunning = activeTerm?.state === 'running';
+    const lines = activeEntry ? taRenderSpans(activeEntry.buf) : [[]];
+    void renderTick;
+
+    const handleKeyDown = ev => {
+      if (!activeId || !isRunning) return;
+      // Preserve native copy when text is selected on Ctrl+C / Cmd+C.
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
+        const sel = globalThis.getSelection?.()?.toString?.() ?? '';
+        if (sel) return;
+        if (ev.ctrlKey) {
+          ev.preventDefault();
+          void sendSigint();
+          return;
+        }
+      }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return; // let onPaste handle it
+      const seq = taEncodeKeyEvent(ev);
+      if (seq !== null) {
+        ev.preventDefault();
+        enqueueWrite(activeId, seq);
+      }
+    };
+
+    const handlePaste = ev => {
+      if (!activeId || !isRunning) return;
+      const pasted = ev.clipboardData?.getData?.('text') ?? '';
+      if (!pasted) return;
+      ev.preventDefault();
+      enqueueWrite(activeId, pasted);
+    };
+
+    const submitQuickCmd = ev => {
+      ev?.preventDefault?.();
+      if (!activeId || !isRunning) return;
+      const cmd = quickCmd;
+      setQuickCmd('');
+      enqueueWrite(activeId, `${cmd}\r`);
+      setTimeout(() => { screenRef.current?.focus?.(); }, 10);
+    };
+
+    const clearScreen = () => {
+      if (!activeEntry) return;
+      activeEntry.buf = taCreateBuffer();
+      bump();
+      if (activeId && isRunning) enqueueWrite(activeId, '\x0c');
+    };
+
+    const sendToAgent = async () => {
+      if (!activeEntry || !onSendPrompt) return;
+      const sel = globalThis.getSelection?.()?.toString?.().trim() ?? '';
+      const snippet = sel || taPlainText(activeEntry.buf, 60);
+      if (!snippet) return;
+      const where = `${workspace?.name ?? 'workspace'} (${workspace?.kind === 'sandbox' ? 'sandbox' : 'host'})`;
+      const prompt = `Here is output from the interactive shell in ${where}:\n\`\`\`\n${snippet.slice(-6000)}\n\`\`\`\nPlease inspect and help resolve any issues shown above.`;
+      try {
+        await onSendPrompt(prompt, 'queue');
+        if (aliveRef.current) {
+          setFeedback(t.terminalSentToAgent ?? 'Sent terminal output to Agent.');
+          setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 2500);
+        }
+      } catch (err) {
+        if (aliveRef.current) setError(err);
+      }
+    };
+
+    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }, 'data-testid': 'cockpit-terminal-drawer' },
+      h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '4px' } },
+        h('div', { className: 'as-chips', style: { flex: '1 1 auto', minWidth: 0 } },
+          ...terms.map(item => h('button', {
+            key: item.term_id, type: 'button',
+            className: 'as-chip as-mono',
+            'data-tone': item.term_id === activeId ? (item.state === 'running' ? 'ok' : 'warn') : undefined,
+            style: { cursor: 'pointer', fontWeight: item.term_id === activeId ? 600 : 400 },
+            onClick: () => { setActiveId(item.term_id); setTimeout(() => { screenRef.current?.focus?.(); }, 20); },
+            'data-testid': `terminal-tab-${item.term_id}`,
+          }, `${item.state === 'running' ? '● ' : '○ '}${item.name}`)),
+          h(Button, { label: busy === 'open' ? '…' : `+ ${t.terminalNewBtn ?? 'New'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void openNewShell(), testId: 'terminal-new-btn' })),
+        h('div', { className: 'as-actions', style: { gap: '3px' } },
+          activeTerm?.detected_port && onOpenPreviewPort ? h(Button, {
+            label: `🌐 :${activeTerm.detected_port}`, small: true, variant: 'primary',
+            onClick: () => onOpenPreviewPort(activeTerm.detected_port), testId: 'terminal-open-port',
+          }) : null,
+          isRunning ? h(Button, { label: 'Ctrl+C', small: true, variant: 'ghost', onClick: () => void sendSigint(), testId: 'terminal-sigint-btn' }) : null,
+          h(Button, { label: t.terminalClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: !activeId, onClick: clearScreen, testId: 'terminal-clear-btn' }),
+          onSendPrompt ? h(Button, { label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
+          activeId ? h(Button, { label: '✕', small: true, variant: 'ghost', title: t.terminalCloseBtn ?? 'Close shell', disabled: Boolean(busy), onClick: () => void closeShell(activeId), testId: 'terminal-close-shell-btn' }) : null,
+          h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'terminal-close' }))),
+
+      error ? h(Problem, { t, error, testId: 'terminal-error' }) : null,
+      feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'terminal-feedback' }, feedback) : null,
+
+      loading && !activeTerm
+        ? h('div', { className: 'as-muted', style: { padding: '12px 4px' } }, t.terminalConnecting ?? 'Starting interactive PTY shell…')
+        : !activeTerm
+          ? h('div', { className: 'as-note', style: { padding: '12px', textAlign: 'center' } },
+              h('div', { className: 'as-muted', style: { marginBottom: '8px' } }, t.terminalEmpty ?? 'No active terminal in this workspace.'),
+              h(Button, { label: `>_ ${t.terminalOpenBtn ?? 'Start Shell'}`, small: true, variant: 'primary', onClick: () => void openNewShell(), testId: 'terminal-start-empty' }))
+          : h(React.Fragment, null,
+              h('div', { className: 'as-row as-mono', style: { justifyContent: 'space-between', fontSize: '11px', color: 'var(--as-muted)' } },
+                h('span', null, `${workspace?.kind === 'sandbox' ? '🔒 sandbox · /workspace' : `🖥 host · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}`),
+                h('span', { 'data-testid': 'terminal-status-label' }, isRunning
+                  ? (focused ? (t.terminalFocusedHint ?? 'PTY active · type directly') : (t.terminalClickHint ?? 'Click terminal to type'))
+                  : `${t.terminalExited ?? 'Exited'}${activeTerm.exit_code !== null && activeTerm.exit_code !== undefined ? ` (${activeTerm.exit_code})` : ''}`)),
+              h('div', {
+                ref: screenRef,
+                tabIndex: 0,
+                role: 'textbox',
+                'aria-label': t.wbTabShell ?? 'Shell',
+                className: 'as-term-screen',
+                'data-focused': String(focused),
+                'data-testid': 'terminal-screen',
+                onFocus: () => setFocused(true),
+                onBlur: () => setFocused(false),
+                onClick: () => { screenRef.current?.focus?.(); },
+                onKeyDown: handleKeyDown,
+                onPaste: handlePaste,
+              },
+                ...lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
+                  spans.length === 0
+                    ? '\u00A0'
+                    : spans.map((sp, j) => {
+                        if (!sp.fg && !sp.bg && !sp.bold && !sp.dim) return sp.text;
+                        return h('span', {
+                          key: j,
+                          style: {
+                            ...(sp.fg ? { color: sp.fg } : {}),
+                            ...(sp.bg ? { backgroundColor: sp.bg } : {}),
+                            ...(sp.bold ? { fontWeight: 600 } : {}),
+                            ...(sp.dim ? { opacity: 0.7 } : {}),
+                          },
+                        }, sp.text);
+                      })))),
+              h('form', { className: 'as-row', style: { gap: '5px', flexWrap: 'nowrap' }, onSubmit: submitQuickCmd, 'data-testid': 'terminal-cmd-form' },
+                h('input', {
+                  className: 'as-input as-mono as-grow',
+                  style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
+                  value: quickCmd,
+                  disabled: !isRunning,
+                  placeholder: isRunning
+                    ? (t.terminalCmdPlaceholder ?? 'Run a command or click above to type interactively…')
+                    : (t.terminalExitedPlaceholder ?? 'Shell exited — click + New to start another'),
+                  onChange: ev => setQuickCmd(ev.target.value),
+                  'data-testid': 'terminal-cmd-input',
+                }),
+                h(Button, { label: t.terminalSendBtn ?? 'Run', small: true, variant: 'primary', submit: true, disabled: !isRunning, testId: 'terminal-cmd-send' }))));
+  };
+}

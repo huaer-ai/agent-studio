@@ -6,6 +6,7 @@ import { createCockpitDiffDrawer } from './cockpit-diff-drawer.mjs';
 import { createCockpitRunsDrawer } from './cockpit-run-strip.mjs';
 import { createCockpitPrDrawer } from './cockpit-pr-drawer.mjs';
 import { createCockpitScriptsDrawer } from './cockpit-scripts-drawer.mjs';
+import { createCockpitTerminalDrawer } from './cockpit-terminal-drawer.mjs';
 import { createCockpitRaceDrawer } from './cockpit-race-drawer.mjs';
 import { createCockpitInboxDrawer } from './cockpit-inbox-drawer.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
@@ -14,7 +15,7 @@ import { createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktre
 
 export const WB_TAB_ID = 'agent-studio:workbench';
 export const WB_TAB_KIND = 'agent-studio-workbench';
-export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
+export const WB_SECTIONS = Object.freeze(['inbox', 'diff', 'pr', 'terminal', 'scripts', 'preview', 'runs', 'race', 'worktree', 'verify']);
 
 let wbActiveSidebar = null;
 const wbSectionBySession = new Map();
@@ -98,6 +99,7 @@ function wbSectionTitle(t, section) {
     case 'inbox': return t.wbTabInbox ?? 'Inbox';
     case 'diff': return t.wbTabGit ?? 'Git';
     case 'pr': return t.wbTabPr ?? 'PR';
+    case 'terminal': return t.wbTabShell ?? 'Shell';
     case 'scripts': return t.wbTabScripts ?? 'Scripts';
     case 'preview': return t.wbTabPreview ?? 'Preview';
     case 'runs': return t.wbTabRuns ?? 'Runs';
@@ -113,6 +115,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const CockpitDiffDrawer = createCockpitDiffDrawer({ React, call, Button, Problem });
   const CockpitPrDrawer = createCockpitPrDrawer({ React, call, Button, Problem });
   const CockpitScriptsDrawer = createCockpitScriptsDrawer({ React, call, Button, Problem });
+  const CockpitTerminalDrawer = createCockpitTerminalDrawer({ React, call, Button, Problem });
   const CockpitRunsDrawer = createCockpitRunsDrawer({ React, call, Button, Problem });
   const CockpitRaceDrawer = createCockpitRaceDrawer({ React, call, Button, Problem });
   const CockpitInboxDrawer = createCockpitInboxDrawer({ React, call, Button, Problem });
@@ -132,6 +135,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
     if (!ws) return null;
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onChanged: () => onChanged?.(true), onClose });
     if (section === 'pr') return h(CockpitPrDrawer, { t, workspace: ws, initialBinding: rich?.pr_binding ?? null, onSendPrompt, onSpawnedSession, onChanged: () => onChanged?.(false), onClose });
+    if (section === 'terminal') return h(CockpitTerminalDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
     if (section === 'scripts') return h(CockpitScriptsDrawer, { t, workspace: ws, onSendPrompt, onOpenPreviewPort, onClose });
     if (section === 'preview') return h(PreviewDrawer, { t, workspace: ws, initialPort: initialPreviewPort, onSendPrompt, onClose });
     if (section === 'race') return h(CockpitRaceDrawer, { t, workspace: ws, sessionId, rich, onChanged, onOpenWorktree: onSpawnedSession, onClose });
@@ -273,6 +277,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             inboxTab,
             { id: 'diff', label: `± ${t.wbTabGit ?? 'Git'}${diffCount > 0 ? ` (${diffCount})` : ''}` },
             { id: 'pr', label: prBinding ? `🔀 #${prBinding.pr_number}` : `🔀 ${t.wbTabPr ?? 'PR'}`, warn: prBinding?.ci_state === 'failed' },
+            { id: 'terminal', label: `>_ ${t.wbTabShell ?? 'Shell'}` },
             { id: 'scripts', label: `▶ ${t.wbTabScripts ?? 'Scripts'}` },
             { id: 'preview', label: `🌐 ${t.wbTabPreview ?? 'Preview'}${previewsCount > 0 ? ` (${previewsCount})` : ''}` },
             { id: 'runs', label: `${pendingRuns > 0 ? '!' : '⚡'} ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length > 0 ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 },
