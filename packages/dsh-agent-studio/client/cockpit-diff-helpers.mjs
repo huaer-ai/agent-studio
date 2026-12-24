@@ -127,7 +127,23 @@ export function createCheckpointsSection({ React, call, Button }) {
   return function CheckpointsSection({ t, workspaceId, checkpoints, loading, busy, setBusy, onRestored, onCreated, onError, onFeedback }) {
     const [label, setLabel] = useState('');
     const [confirmId, setConfirmId] = useState(null);
+    const [diffOpenId, setDiffOpenId] = useState(null);
+    const [cpDiff, setCpDiff] = useState(null);
+    const [cpDiffLoading, setCpDiffLoading] = useState(false);
     const list = Array.isArray(checkpoints) ? checkpoints : [];
+
+    const toggleCpDiff = async cp => {
+      if (diffOpenId === cp.id) { setDiffOpenId(null); setCpDiff(null); return; }
+      setDiffOpenId(cp.id); setCpDiff(null); setCpDiffLoading(true);
+      try {
+        const res = await call('git.checkpoint.diff', { workspace_id: workspaceId, checkpoint_id: cp.id });
+        setCpDiff(res);
+      } catch (err) {
+        onError?.(err);
+      } finally {
+        setCpDiffLoading(false);
+      }
+    };
 
     const createCp = async ev => {
       ev?.preventDefault?.();
@@ -184,25 +200,41 @@ export function createCheckpointsSection({ React, call, Button }) {
         : h('div', { className: 'as-scroll', style: { maxHeight: '220px' } },
             ...list.map(cp => {
               const confirming = confirmId === cp.id;
-              return h('div', { key: cp.id, className: 'as-list-row', 'data-testid': `cockpit-cp-${cp.id}` },
-                h('span', { className: 'as-chip', 'data-tone': cp.auto ? undefined : 'ok', style: { fontSize: '10.5px', padding: '0 6px' } },
-                  cp.auto ? (t.cockpitCheckpointAuto ?? 'Auto') : (t.cockpitCheckpointManual ?? 'Saved')),
-                h('span', { className: 'as-name', title: cp.label }, cp.label),
-                h('span', { className: 'as-muted as-mono', style: { flex: 'none' } },
-                  `${cp.short_oid}${cp.dirty ? ` · ${cp.changed_files}f` : ''}${cp.created_at ? ` · ${cdhRelTime(cp.created_at)}` : ''}`),
-                !confirming
-                  ? h(Button, {
-                      label: `⟲ ${t.cockpitCheckpointRestoreBtn ?? 'Restore'}`, small: true, variant: 'ghost',
-                      disabled: Boolean(busy), onClick: () => setConfirmId(cp.id),
-                      testId: `cockpit-cp-restore-${cp.id}`,
-                    })
-                  : h('div', { className: 'as-actions', style: { flex: 'none' } },
-                      h(Button, {
-                        label: t.cockpitCheckpointRestoreConfirm ?? 'Confirm restore?', small: true, variant: 'primary',
-                        disabled: Boolean(busy), onClick: () => restoreCp(cp),
-                        testId: `cockpit-cp-confirm-${cp.id}`,
-                      }),
-                      h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmId(null) })));
+              const showingDiff = diffOpenId === cp.id;
+              return h('div', { key: cp.id, style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('div', { className: 'as-list-row', 'data-testid': `cockpit-cp-${cp.id}` },
+                  h('span', { className: 'as-chip', 'data-tone': cp.auto ? undefined : 'ok', style: { fontSize: '10.5px', padding: '0 6px' } },
+                    cp.auto ? (t.cockpitCheckpointAuto ?? 'Auto') : (t.cockpitCheckpointManual ?? 'Saved')),
+                  h('span', { className: 'as-name', title: cp.label }, cp.label),
+                  h('span', { className: 'as-muted as-mono', style: { flex: 'none' } },
+                    `${cp.short_oid}${cp.dirty ? ` · ${cp.changed_files}f` : ''}${cp.created_at ? ` · ${cdhRelTime(cp.created_at)}` : ''}`),
+                  h(Button, {
+                    label: showingDiff ? `▾ ${t.cockpitCpDiffBtn ?? 'Diff'}` : (t.cockpitCpDiffBtn ?? 'Diff'), small: true, variant: 'ghost',
+                    disabled: Boolean(busy), onClick: () => void toggleCpDiff(cp), testId: `cockpit-cp-diff-${cp.id}`,
+                  }),
+                  !confirming
+                    ? h(Button, {
+                        label: `⟲ ${t.cockpitCheckpointRestoreBtn ?? 'Restore'}`, small: true, variant: 'ghost',
+                        disabled: Boolean(busy), onClick: () => setConfirmId(cp.id),
+                        testId: `cockpit-cp-restore-${cp.id}`,
+                      })
+                    : h('div', { className: 'as-actions', style: { flex: 'none' } },
+                        h(Button, {
+                          label: t.cockpitCheckpointRestoreConfirm ?? 'Confirm restore?', small: true, variant: 'primary',
+                          disabled: Boolean(busy), onClick: () => restoreCp(cp),
+                          testId: `cockpit-cp-confirm-${cp.id}`,
+                        }),
+                        h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmId(null) }))),
+                showingDiff ? h('div', { className: 'as-diff-panel', 'data-testid': `cockpit-cp-diff-view-${cp.id}` },
+                  cpDiffLoading ? h('div', { className: 'as-muted', style: { padding: '4px 6px' } }, t.loading ?? 'Loading…')
+                    : (!cpDiff?.diff_text && !(cpDiff?.added_untracked?.length > 0))
+                      ? h('div', { className: 'as-muted', style: { padding: '4px 6px' } }, t.runDiffClean ?? 'No differences from this checkpoint.')
+                      : h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '160px', margin: 0 } },
+                          ...(cpDiff?.added_untracked ?? []).map(p => h('div', { key: `u:${p}`, className: 'as-diff-line', 'data-kind': 'del' }, `- [untracked] ${p}`)),
+                          ...String(cpDiff?.diff_text ?? '').split('\n').slice(0, 120).map((line, i) => h('div', {
+                            key: `d:${i}`, className: 'as-diff-line',
+                            'data-kind': line.startsWith('@@ ') ? 'hunk' : (line.startsWith('+') ? 'add' : (line.startsWith('-') ? 'del' : 'ctx')),
+                          }, line || ' ')))) : null);
             })));
   };
 }

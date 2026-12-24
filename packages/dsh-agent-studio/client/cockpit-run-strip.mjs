@@ -56,10 +56,14 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
 
-  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone, onOpenRuns, onInspectRun }) {
+  return function CockpitLiveRunStrip({ t, activeRun, latestRun = null, sessionRuns, onActionDone, onOpenRuns, onInspectRun, onOpenAgents = null, onOpenPicker = null }) {
     const [steerText, setSteerText] = useState('');
     const [busy, setBusy] = useState(null);
     const [feedback, setFeedback] = useState(null);
+    const [expandedAp, setExpandedAp] = useState(null);
+    const [denyTarget, setDenyTarget] = useState(null);
+    const [denyReason, setDenyReason] = useState('');
+    const [dismissedFailedId, setDismissedFailedId] = useState(null);
     const [, setTick] = useState(0);
 
     const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
@@ -70,6 +74,8 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     if (activeRun?.pending_approval_id && !pendingRuns.some(r => r.run_id === activeRun.run_id)) {
       pendingRuns.unshift(activeRun);
     }
+    const failedRun = (!liveRun && pendingRuns.length === 0 && latestRun?.state === 'failed' && latestRun.run_id !== dismissedFailedId)
+      ? latestRun : null;
 
     useEffect(() => {
       if (!liveRun) return undefined;
@@ -77,8 +83,6 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       id.unref?.();
       return () => clearInterval(id);
     }, [liveRun?.run_id]);
-
-    if (!liveRun && pendingRuns.length === 0) return null;
 
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return;
@@ -95,6 +99,29 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
       }
     };
 
+    // Keyboard Y/N quick approval when a single reviewable approval is waiting and no input is focused.
+    useEffect(() => {
+      if (pendingRuns.length !== 1 || busy) return undefined;
+      const pr = pendingRuns[0];
+      if (!crCanInlineAllow(pr)) return undefined;
+      const onKey = ev => {
+        if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+        const tag = String(ev.target?.tagName ?? '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return;
+        if (ev.key === 'y' || ev.key === 'Y') {
+          ev.preventDefault();
+          void sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' });
+        } else if (ev.key === 'n' || ev.key === 'N') {
+          ev.preventDefault();
+          setDenyTarget(pr.run_id);
+        }
+      };
+      globalThis.addEventListener?.('keydown', onKey);
+      return () => { globalThis.removeEventListener?.('keydown', onKey); };
+    }, [pendingRuns.length, pendingRuns[0]?.run_id, pendingRuns[0]?.pending_approval_id, busy]);
+
+    if (!liveRun && pendingRuns.length === 0 && !failedRun) return null;
+
     const submitSteer = async ev => {
       ev?.preventDefault?.();
       const val = steerText.trim();
@@ -104,36 +131,75 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     };
 
     const elapsed = liveRun ? crFormatDuration(liveRun.started_at, null) : '';
+    const lastEvTs = liveRun ? Date.parse(liveRun.last_event_at || liveRun.started_at || '') : 0;
+    const idleSec = liveRun && Number.isFinite(lastEvTs) && lastEvTs > 0 ? Math.max(0, Math.floor((Date.now() - lastEvTs) / 1000)) : 0;
+    const stalled = Boolean(liveRun && idleSec >= 45);
     const usage = liveRun ? crFormatUsage(liveRun.usage_summary) : '';
 
     return h('div', { className: 'as-live-strip', 'data-testid': 'cockpit-live-strip' },
       ...pendingRuns.map(pr => {
         const inlineAllowOk = crCanInlineAllow(pr);
         const detail = crApprovalLabel(pr, t.cockpitApprovalNeedsReview ?? 'Open Runs to review full command details (#162)');
+        const fullText = pr.pending_approval?.detail_text || pr.pending_approval?.summary || '';
+        const showDetail = expandedAp === pr.run_id;
+        const denyingHere = denyTarget === pr.run_id;
         return h('div', {
-          key: `ap:${pr.run_id}`, className: 'as-live-approval', 'data-testid': `cockpit-inline-approval-${pr.run_id}`,
+          key: `ap:${pr.run_id}`, className: 'as-live-approval', style: { flexDirection: 'column', alignItems: 'stretch', gap: '4px' },
+          'data-testid': `cockpit-inline-approval-${pr.run_id}`,
         },
-          h('span', { className: 'as-dot', 'data-tone': 'bad' }),
-          h('strong', { style: { flex: 'none' } }, `${t.pendingApproval ?? 'Approval'} · ${pr.label || pr.backend}`),
-          h('span', { className: 'as-mono as-name', title: detail }, detail),
-          h('div', { className: 'as-actions', style: { flex: 'none' } },
-            inlineAllowOk ? h(Button, {
-              label: `✓ ${t.runApprove ?? 'Allow'}`, small: true, variant: 'primary', disabled: Boolean(busy),
-              onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
-              testId: `cockpit-approve-allow-${pr.run_id}`,
-            }) : h(Button, {
-              label: `🔍 ${t.cockpitApprovalReviewBtn ?? 'Review details'}`, small: true, variant: 'primary',
-              onClick: () => onOpenRuns?.(), testId: `cockpit-approve-review-${pr.run_id}`,
+          h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'wrap' } },
+            h('span', { className: 'as-dot', 'data-tone': 'bad' }),
+            h('strong', { style: { flex: 'none' } }, `${t.pendingApproval ?? 'Approval'} · ${pr.label || pr.backend}`),
+            h('span', { className: 'as-mono as-name', title: fullText || detail }, detail),
+            fullText && fullText.length > 60 ? h(Button, {
+              label: showDetail ? '▾' : `▸ ${t.cockpitApprovalDetails ?? 'Details'}`, small: true, variant: 'ghost',
+              onClick: () => setExpandedAp(cur => (cur === pr.run_id ? null : pr.run_id)),
+              testId: `cockpit-approve-expand-${pr.run_id}`,
+            }) : null,
+            h('div', { className: 'as-actions', style: { flex: 'none' } },
+              inlineAllowOk ? h(Button, {
+                label: `✓ ${t.runApprove ?? 'Allow'} (Y)`, small: true, variant: 'primary', disabled: Boolean(busy),
+                onClick: () => sendControl(`allow-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'allow' }),
+                testId: `cockpit-approve-allow-${pr.run_id}`,
+              }) : h(Button, {
+                label: `🔍 ${t.cockpitApprovalReviewBtn ?? 'Review details'}`, small: true, variant: 'primary',
+                onClick: () => onOpenRuns?.(), testId: `cockpit-approve-review-${pr.run_id}`,
+              }),
+              h(Button, {
+                label: `✕ ${t.runDeny ?? 'Deny'}`, small: true, danger: true, disabled: Boolean(busy),
+                onClick: () => {
+                  if (denyingHere) {
+                    const r = denyReason.trim();
+                    setDenyTarget(null); setDenyReason('');
+                    void sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny', ...(r ? { reason: r } : {}) });
+                  } else { setDenyTarget(pr.run_id); }
+                },
+                testId: `cockpit-approve-deny-${pr.run_id}`,
+              }))),
+          showDetail && fullText ? h('pre', {
+            className: 'as-ri-tool-out as-mono', style: { maxHeight: '140px', margin: 0, whiteSpace: 'pre-wrap' },
+            'data-testid': `cockpit-approve-detail-${pr.run_id}`,
+          }, fullText) : null,
+          denyingHere ? h('form', {
+            className: 'as-row', style: { gap: '4px', flexWrap: 'nowrap' },
+            onSubmit: e => {
+              e.preventDefault();
+              const r = denyReason.trim();
+              setDenyTarget(null); setDenyReason('');
+              void sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny', ...(r ? { reason: r } : {}) });
+            },
+          },
+            h('input', {
+              className: 'as-input as-grow', style: { padding: '2px 8px', fontSize: '11.5px' },
+              value: denyReason, placeholder: t.cockpitDenyReasonPlaceholder ?? 'Optional deny reason (Enter to confirm)…',
+              onChange: e => setDenyReason(e.target.value), 'data-testid': `cockpit-deny-reason-${pr.run_id}`,
             }),
-            h(Button, {
-              label: `✕ ${t.runDeny ?? 'Deny'}`, small: true, danger: true, disabled: Boolean(busy),
-              onClick: () => sendControl(`deny-${pr.run_id}`, { run_id: pr.run_id, command: 'approve', approval_id: pr.pending_approval_id, decision: 'deny' }),
-              testId: `cockpit-approve-deny-${pr.run_id}`,
-            })));
+            h(Button, { label: t.runDeny ?? 'Deny', small: true, danger: true, submit: true, disabled: Boolean(busy), testId: `cockpit-deny-confirm-${pr.run_id}` }),
+            h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => { setDenyTarget(null); setDenyReason(''); } })) : null);
       }),
 
       liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
-        h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }),
+        h('span', { className: 'as-dot as-pulse', 'data-tone': stalled ? 'warn' : 'ok' }),
         h('button', {
           type: 'button', className: 'as-chip as-mono',
           style: { flex: 'none', cursor: onInspectRun ? 'pointer' : 'default' },
@@ -141,6 +207,10 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
           onClick: onInspectRun ? () => onInspectRun(liveRun.run_id) : undefined,
           'data-testid': 'cockpit-live-inspect-btn',
         }, `${liveRun.backend}${liveRun.model ? ` · ${liveRun.model.split('/').pop()}` : ''}${elapsed ? ` · ${elapsed}` : ''}${onInspectRun ? ' ↗' : ''}`),
+        stalled ? h('span', {
+          className: 'as-chip', 'data-tone': 'warn', style: { flex: 'none', fontSize: '11px' },
+          'data-testid': 'cockpit-live-stalled',
+        }, `⚠ ${typeof t.cockpitStalledHint === 'function' ? t.cockpitStalledHint(idleSec) : `Idle ${idleSec}s (possible rate limit)`}`) : null,
         liveRun.latest_step ? h('span', {
           className: 'as-chip as-mono as-live-step', 'data-tone': liveRun.latest_step.status === 'error' ? 'bad' : 'warn',
           title: `${liveRun.latest_step.name}${liveRun.latest_step.summary ? `: ${liveRun.latest_step.summary}` : ''}`,
@@ -162,6 +232,35 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
           onClick: () => sendControl('stop', { run_id: liveRun.run_id, command: 'interrupt' }, t.cockpitRunStopped ?? 'Interrupt sent.'),
           testId: 'cockpit-stop-run',
         })) : null,
+
+      failedRun ? h('div', {
+        className: 'as-live-approval', style: { flexWrap: 'wrap', gap: '6px' }, 'data-testid': 'cockpit-failed-recovery',
+      },
+        h('span', { className: 'as-dot', 'data-tone': 'bad' }),
+        h('strong', { style: { flex: 'none' } }, `${failedRun.backend}${failedRun.model ? ` · ${failedRun.model.split('/').pop()}` : ''}`),
+        h('span', { className: 'as-name as-mono', style: { fontSize: '11.5px' }, title: failedRun.error || '' },
+          (failedRun.error || `Exited (${failedRun.exit_code ?? 'failed'})`).slice(0, 140)),
+        h('div', { className: 'as-actions', style: { flex: 'none' } },
+          failedRun.error_url ? h('a', {
+            href: failedRun.error_url, target: '_blank', rel: 'noopener noreferrer',
+            className: 'as-btn as-btn-small as-btn-primary', 'data-testid': 'cockpit-recovery-link',
+          }, `🔗 ${t.cockpitRecoveryVerify ?? 'Verify / Open'} ↗`) : null,
+          failedRun.error_kind === 'auth' && onOpenAgents ? h(Button, {
+            label: `🔑 ${t.cockpitRecoveryAgents ?? 'Re-login'}`, small: true,
+            onClick: () => onOpenAgents(), testId: 'cockpit-recovery-agents',
+          }) : null,
+          onOpenPicker ? h(Button, {
+            label: `⇄ ${t.cockpitRecoverySwitch ?? 'Switch model'}`, small: true,
+            onClick: () => onOpenPicker(), testId: 'cockpit-recovery-switch',
+          }) : null,
+          onInspectRun ? h(Button, {
+            label: `🔍 ${t.cockpitInspectBtn ?? 'Logs'}`, small: true, variant: 'ghost',
+            onClick: () => onInspectRun(failedRun.run_id), testId: 'cockpit-recovery-logs',
+          }) : null,
+          h(Button, {
+            label: '×', small: true, variant: 'ghost',
+            onClick: () => setDismissedFailedId(failedRun.run_id), testId: 'cockpit-recovery-dismiss',
+          }))) : null,
 
       feedback ? h('div', { className: 'as-muted', style: { fontSize: '11.5px', color: feedback.tone === 'bad' ? 'var(--as-danger)' : 'var(--as-ok)' }, 'data-testid': 'cockpit-live-feedback' }, feedback.text) : null);
   };

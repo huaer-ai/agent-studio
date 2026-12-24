@@ -194,6 +194,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
+    const [pickerOpenTick, setPickerOpenTick] = useState(0);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
     let dshTurnOpen = false;
     let dshHasTurns = false;
@@ -439,7 +440,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               onOpenUsage: openRunsPanel,
             })),
           h(CockpitModelPicker, {
-            key: sessionId, t, sessionId, rich, dshSelection, dshTurnOpen, dshHasTurns, compact: true,
+            key: sessionId, t, sessionId, rich, dshSelection, dshTurnOpen, dshHasTurns, openTick: pickerOpenTick, compact: true,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             onForkSession: ws?.dsh_workspace_id ? forkSessionWithPolicy : null,
             onPolicyChanged: res => {
@@ -455,9 +456,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
 
       ok && ws ? h(CockpitLiveRunStrip, {
-        key: sessionId, t, activeRun: rich?.active_run ?? null, sessionRuns,
+        key: sessionId, t, activeRun: rich?.active_run ?? null, latestRun: rich?.latest_run ?? null, sessionRuns,
         onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel,
         onInspectRun: runId => openSection('runs', { runId }),
+        onOpenAgents: openAgentsTab, onOpenPicker: () => setPickerOpenTick(n => n + 1),
       }) : null,
 
       drawer && ws ? h(WorkbenchSectionView, {

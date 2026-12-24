@@ -126,6 +126,18 @@ function riMergeEvents(prev, incoming) {
   return [...bySeq.values()].sort((a, b) => (a?.seq ?? 0) - (b?.seq ?? 0)).slice(-300);
 }
 
+function riRenderLinkified(h, raw) {
+  const str = String(raw ?? '');
+  const parts = str.split(/(https:\/\/[^\s"'<>)\]]+)/g);
+  if (parts.length === 1) return str;
+  return parts.map((p, i) => {
+    if (!p.startsWith('https://')) return p;
+    const clean = p.replace(/[.,;]+$/, '');
+    const tail = p.slice(clean.length);
+    return h('span', { key: `u-${i}` }, h('a', { href: clean, target: '_blank', rel: 'noopener noreferrer', style: { textDecoration: 'underline', wordBreak: 'break-all' } }, clean), tail);
+  });
+}
+
 /** Render structured timeline cards (coalesced prose, collapsible tool steps, #162-safe approval, errors, exit). */
 export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, Button = null, sendControl = null, onOpenRuns = null }) {
   return timeline.map((item, idx) => {
@@ -155,7 +167,7 @@ export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, B
           h(Button, { label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy), onClick: () => sendControl('deny', { command: 'approve', approval_id: item.approval_id, decision: 'deny' }) })) : null);
     }
     if (item.type === 'error') {
-      return h('div', { key: `err-${idx}`, className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '4px 8px' } }, item.text);
+      return h('div', { key: `err-${idx}`, className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '4px 8px', wordBreak: 'break-word' } }, riRenderLinkified(h, item.text));
     }
     if (item.type === 'exit') {
       return h('div', { key: `ex-${idx}`, className: 'as-muted as-mono', style: { fontSize: '11px' } },
@@ -193,6 +205,7 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
 
   return function CockpitRunInspector({ t, run, workspaceId = null, onSendPrompt = null, onActionDone, onOpenRuns }) {
     const [tab, setTab] = useState('timeline');
+    const [undoConfirm, setUndoConfirm] = useState(false);
     const [filter, setFilter] = useState('all');
     const [follow, setFollow] = useState(true);
     const [events, setEvents] = useState([]);
@@ -372,6 +385,23 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
             label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'ghost', pressed: follow,
             onClick: () => setFollow(v => !v), testId: 'ri-follow-toggle',
           }) : null,
+          run?.checkpoint_id && (workspaceId || run?.environment_id) && !undoConfirm ? h(Button, {
+            label: `⟲ ${t.riUndoTurnBtn ?? 'Undo turn'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+            onClick: () => setUndoConfirm(true), testId: 'ri-undo-turn-btn',
+          }) : null,
+          undoConfirm && run?.checkpoint_id ? h(React.Fragment, null,
+            h(Button, {
+              label: t.cockpitCheckpointRestoreConfirm ?? 'Confirm undo?', small: true, variant: 'primary', disabled: Boolean(busy), testId: 'ri-undo-turn-confirm',
+              onClick: async () => {
+                setUndoConfirm(false); setBusy('undo'); setError(null);
+                try {
+                  await call('git.checkpoint.restore', { workspace_id: workspaceId || run.environment_id, checkpoint_id: run.checkpoint_id, confirm: true });
+                  setNotice(t.cockpitCheckpointRestored ? t.cockpitCheckpointRestored(run.label || run.backend) : 'Restored pre-turn checkpoint (backup saved).');
+                  await onActionDone?.(true);
+                } catch (err) { setError(err); } finally { setBusy(null); }
+              },
+            }),
+            h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setUndoConfirm(false) })) : null,
           onSendPrompt && timeline.length > 0 ? h(Button, {
             label: `✨ ${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
             onClick: () => void sendRunToAgent(), testId: 'ri-send-agent',

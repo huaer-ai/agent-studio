@@ -22,6 +22,10 @@ export const ONBOARDING = {
     cockpitFetchBtn: 'Fetch', cockpitFetchDone: 'Fetched remote refs.', cockpitOpenPrBtn: 'PR →',
     cockpitCheckoutRemoteBtn: 'Checkout', cockpitPrDraftOnly: 'Draft PR', cockpitPrFixCheckBtn: 'Fix',
     pbRouteViaHostProxy: url => `↳ Route direct rules via ${url}`,
+    cockpitStalledHint: s => `Idle ${s}s (possible rate limit)`,
+    cockpitRecoveryVerify: 'Verify / Open', cockpitRecoveryAgents: 'Re-login', cockpitRecoverySwitch: 'Switch model',
+    cockpitApprovalDetails: 'Details', cockpitDenyReasonPlaceholder: 'Optional deny reason (Enter to confirm)…',
+    cockpitStopAndSwitchBtn: 'Stop & switch here', cockpitCpDiffBtn: 'Diff', riUndoTurnBtn: 'Undo turn',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -45,5 +49,9 @@ export const ONBOARDING = {
     cockpitFetchBtn: '拉取远端', cockpitFetchDone: '已拉取远端分支引用。', cockpitOpenPrBtn: '去提 PR →',
     cockpitCheckoutRemoteBtn: '检出', cockpitPrDraftOnly: '草稿 PR', cockpitPrFixCheckBtn: '修复',
     pbRouteViaHostProxy: url => `↳ 直连规则一键改走代理 ${url}`,
+    cockpitStalledHint: s => `已静默 ${s}s（可能触发限流）`,
+    cockpitRecoveryVerify: '去验证 / 打开链接', cockpitRecoveryAgents: '重新登录', cockpitRecoverySwitch: '切换模型',
+    cockpitApprovalDetails: '展开详情', cockpitDenyReasonPlaceholder: '可选拒绝原因（回车确认）…',
+    cockpitStopAndSwitchBtn: '停止当前轮并切换', cockpitCpDiffBtn: '预览差异', riUndoTurnBtn: '撤销本轮',
   },
 };

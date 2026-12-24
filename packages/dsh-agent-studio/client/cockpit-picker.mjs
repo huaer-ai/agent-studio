@@ -54,8 +54,9 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, dshTurnOpen = false, dshHasTurns = false, compact = false, onPolicyChanged, onOpenSetup, onForkSession }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, dshTurnOpen = false, dshHasTurns = false, openTick = 0, compact = false, onPolicyChanged, onOpenSetup, onForkSession }) {
     const [open, setOpen] = useState(false);
+    useEffect(() => { if (openTick > 0) setOpen(true); }, [openTick]);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
@@ -398,8 +399,13 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
         h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '6px', paddingTop: '5px', borderTop: '1px solid var(--as-soft)', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
           h('span', null, t.cockpitPickerKbdHint ?? '↑↓ Navigate · Enter Select · Tab Agent · Esc Close'),
           h('span', { className: 'as-mono' }, 'Alt+1..5')),
-        feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px' }, 'data-testid': 'picker-feedback' },
+        feedback ? h('div', { className: 'as-note as-row', 'data-tone': feedback.tone, style: { marginTop: '6px', fontSize: '12px', flexWrap: 'wrap' }, 'data-testid': 'picker-feedback' },
           h('span', { className: 'as-grow' }, feedback.text),
+          feedback.forkOffer ? h(Button, {
+            label: `■ ${t.cockpitStopAndSwitchBtn ?? 'Stop & switch here'}`, small: true, danger: true, disabled: busy,
+            testId: 'picker-stop-switch-btn',
+            onClick: () => void applyPolicy({ ...feedback.forkOffer, stop_active: true }, true),
+          }) : null,
           feedback.forkOffer && onForkSession ? h(Button, {
             label: `⚡ ${t.cockpitForkAndSwitchBtn ?? 'New session & switch'}`, small: true, variant: 'primary',
             testId: 'picker-fork-switch-btn',
