@@ -4,6 +4,7 @@
 import { PB_PROVIDERS } from './quick-setup-card.mjs';
 import { createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 import { pbeRenderGitMcp, pbeRenderPlugins, pbeRenderSandbox } from './profile-builder-extras.mjs';
+import { edApplyEgressRule, edCanQuickAllow, edDetectProfileProxy } from './egress-denied-card.mjs';
 
 const PB_BACKEND_COMPAT = Object.freeze({
   'claude-code': ['anthropic-messages'],
@@ -79,7 +80,7 @@ export function createVisualProfileBuilder({ React, call, Button }) {
   const { useState, useEffect = () => {} } = React;
   const SecretRefInput = createSecretRefInput({ React, call, Button });
 
-  return function VisualProfileBuilder({ t, jsonText, onChangeJson, hosts = [], disabled = false, onCredChanged = null, probeCreds = false }) {
+  return function VisualProfileBuilder({ t, jsonText, onChangeJson, hosts = [], recentDenied = [], disabled = false, onCredChanged = null, probeCreds = false }) {
     const [sec, setSec] = useState('providers');
     const [credMap, setCredMap] = useState({});
     const [secretDrafts, setSecretDrafts] = useState({});
@@ -259,6 +260,25 @@ export function createVisualProfileBuilder({ React, call, Button }) {
           })))) : null,
 
       sec === 'egress' ? h('div', { className: 'as-section', style: { gap: '8px' } },
+        (() => {
+          const allowedSet = new Set(egress.filter(r => r && r.action !== 'deny' && r.match !== '*').map(r => String(r.match ?? '').trim().toLowerCase().replace(/\.+$/, '')));
+          const pendingDenied = recentDenied.filter(item => edCanQuickAllow(item) && !allowedSet.has(String(item.host).trim().toLowerCase()));
+          if (!pendingDenied.length) return null;
+          const proxyInfo = edDetectProfileProxy(doc);
+          return h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'visual-egress-denied-strip', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('strong', null, t.egressPbDeniedTitle ? t.egressPbDeniedTitle(pendingDenied.length) : `Recently blocked on bound hosts (${pendingDenied.length})`),
+            ...pendingDenied.map(item => h('div', { key: item.host, className: 'as-list-row' },
+              h('code', { className: 'as-mono as-grow' }, item.host),
+              Number(item.count) > 1 ? h('span', { className: 'as-chip as-mono', 'data-tone': 'warn' }, `×${item.count}`) : null,
+              h(Button, {
+                label: `+ ${t.egressAllowDirectBtn ?? 'Allow direct'}`, small: true, disabled, testId: `visual-egress-allow-direct-${item.host}`,
+                onClick: () => onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'direct'), null, 2)),
+              }),
+              h(Button, {
+                label: `+ ${t.egressAllowProxyBtn ?? 'Via proxy'}`, small: true, variant: 'ghost', disabled, testId: `visual-egress-allow-proxy-${item.host}`,
+                onClick: () => onChangeJson(JSON.stringify(edApplyEgressRule(doc, item.host, 'upstream_proxy', proxyInfo?.upstream || 'http://127.0.0.1:10080', proxyInfo?.credential_ref || ''), null, 2)),
+              }))));
+        })(),
         h('div', { className: 'as-actions' },
           h(Button, {
             label: t.pbAllowProviderDomains ?? '+ Allow provider domains', small: true, disabled,

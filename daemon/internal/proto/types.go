@@ -216,13 +216,22 @@ type ProfileSyncResult struct {
 	PluginFailures   []PluginSyncFailure `json:"plugin_failures,omitempty"`
 }
 
+// EgressDeniedEntry records one recently denied egress target in a bounded ring buffer (host/reason only, never paths or secrets).
+type EgressDeniedEntry struct {
+	Host      string `json:"host"`
+	Reason    string `json:"reason"`
+	Timestamp string `json:"timestamp"`
+	Count     int64  `json:"count,omitempty"`
+}
+
 // EgressStatusResult is the response of egress.status.
 type EgressStatusResult struct {
-	SocketPath   string `json:"socket_path"`
-	Listening    bool   `json:"listening"`
-	RulesCount   int    `json:"rules_count"`
-	DeniedCount  int64  `json:"denied_count"`
-	ProxiedCount int64  `json:"proxied_count"`
+	SocketPath   string              `json:"socket_path"`
+	Listening    bool                `json:"listening"`
+	RulesCount   int                 `json:"rules_count"`
+	DeniedCount  int64               `json:"denied_count"`
+	ProxiedCount int64               `json:"proxied_count"`
+	RecentDenied []EgressDeniedEntry `json:"recent_denied,omitempty"`
 }
 
 // RegistryAuth carries transient host-side Docker registry login credentials (never passed to container).

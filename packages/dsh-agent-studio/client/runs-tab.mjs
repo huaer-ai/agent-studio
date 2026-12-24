@@ -8,6 +8,7 @@ import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs
 import { createFleetUsageBar, createRunsBoard, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
 import { createCockpitRunInspector, riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
 import { createRunsAnalyticsPanel } from './runs-analytics-ui.mjs';
+import { createEgressGatewayCard } from './egress-denied-card.mjs';
 
 const EMPTY_INPUT_STATE = Object.freeze({ draft: { text: '' }, unconfirmed: [] });
 
@@ -21,6 +22,7 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
   const FleetUsageBar = createFleetUsageBar({ React });
   const RunsBoard = createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspector });
   const RunsAnalyticsPanel = createRunsAnalyticsPanel({ React, call, Button, Problem });
+  const EgressGatewayCard = createEgressGatewayCard({ React, call, Badge, Button, Problem });
 
   function RunRow({
     t, entry, workspaceLabel, sessionTargetId, run, busy, onDone, stale, canOpenSession, onOpenSession,
@@ -435,14 +437,13 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
         ? (Object.keys(staleEgress).length > 0
           ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'egress-stale' }, t.staleEgress)
           : h('div', { className: 'as-muted' }, t.noEgress))
-        : gateways.map(([hostId, st]) => h('div', { key: hostId, className: 'as-card', 'data-testid': 'egress-card' },
-          h('div', { className: 'as-head' },
-            h('span', { className: 'as-title' }, hostName(hostId) ?? hostId),
-            h(Badge, { state: st.listening ? 'connected' : 'suspended', label: st.listening ? t.state.connected : t.state.disconnected }),
-            staleEgress[hostId] ? h('span', { className: 'as-chip', 'data-tone': 'warn', 'data-testid': 'egress-stale' }, t.staleEgress) : null,
-            h('span', { className: 'as-chip' }, t.egressRules(st.rules_count ?? 0)),
-            h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.egressProxied(st.proxied_count ?? 0)),
-            h('span', { className: 'as-chip', 'data-tone': (st.denied_count ?? 0) > 0 ? 'warn' : undefined }, t.egressDenied(st.denied_count ?? 0)),
-            st.socket_path ? h('details', { className: 'as-muted' }, h('summary', null, t.details), h('code', { className: 'as-mono' }, st.socket_path)) : null))));
+        : gateways.map(([hostId, st]) => {
+          const hostObj = (data.hosts ?? []).find(x => x.host_id === hostId) ?? null;
+          const profObj = hostObj?.profile_id ? (data.profiles ?? []).find(p => p.profile_id === hostObj.profile_id) ?? null : null;
+          return h(EgressGatewayCard, {
+            key: hostId, t, hostId, host: hostObj, profile: profObj, st, stale: Boolean(staleEgress[hostId]),
+            hostLabel: hostName(hostId) ?? hostId, onDone: load,
+          });
+        }));
   };
 }

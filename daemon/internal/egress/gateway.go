@@ -41,6 +41,8 @@ type Gateway struct {
 	subTokens     map[string]proto.SubscriptionTokenProjection
 	deniedCount   atomic.Int64
 	proxiedCount  atomic.Int64
+	deniedMu      sync.Mutex
+	recentDenied  []proto.EgressDeniedEntry
 }
 
 // NewGateway constructs an Egress Gateway bound to socketPath with an initial default-deny policy.
@@ -68,6 +70,7 @@ func (g *Gateway) UpdatePolicy(policy *Policy) {
 	if oldTr != nil { oldTr.CloseIdleConnections() }
 	for _, cancel := range evictedSSE { cancel() }
 	closeTunnels(revokedTunnels)
+	g.pruneAllowedDenied(policy)
 }
 
 func (g *Gateway) currentPolicy() *Policy {
@@ -187,6 +190,7 @@ func (g *Gateway) Status() proto.EgressStatusResult {
 		RulesCount:   rules,
 		DeniedCount:  g.deniedCount.Load(),
 		ProxiedCount: g.proxiedCount.Load(),
+		RecentDenied: g.snapshotRecentDenied(),
 	}
 }
 
@@ -283,7 +287,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	if rule != nil {
 		if rule.Raw.Action == "deny" && rule.MatchLower != "*" {
-			g.deniedCount.Add(1)
+			g.recordDenied(target.Host, "denied")
 			w.Header().Set("X-Agent-Studio-Egress", "denied")
 			http.Error(w, "egress target denied by policy", http.StatusForbidden)
 			return
@@ -302,7 +306,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := pol.checkUpstreamProxyTarget(target.Host); err != nil {
-				g.writeDialError(w, err, "upstream error")
+				g.writeDialError(w, target.Host, err, "upstream error")
 				return
 			}
 			pt := newUpstreamProxyTransport(rule)
@@ -316,7 +320,7 @@ func (g *Gateway) handleReverseGateway(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		g.writeDialError(w, err, "upstream error")
+		g.writeDialError(w, target.Host, err, "upstream error")
 		return
 	}
 	defer resp.Body.Close()
@@ -343,7 +347,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 		targetHost = r.Host
 	}
 	rule := pol.Match(targetHost)
-	if !g.allowProxyRule(w, rule) {
+	if !g.allowProxyRule(w, targetHost, rule) {
 		return
 	}
 	outURL := *r.URL
@@ -377,7 +381,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := pol.checkUpstreamProxyTarget(targetHost); err != nil {
-			g.writeDialError(w, err, "proxy upstream error")
+			g.writeDialError(w, targetHost, err, "proxy upstream error")
 			return
 		}
 		tr = newUpstreamProxyTransport(rule)
@@ -393,7 +397,7 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
-		g.writeDialError(w, err, "proxy upstream error")
+		g.writeDialError(w, targetHost, err, "proxy upstream error")
 		return
 	}
 	defer resp.Body.Close()
@@ -409,15 +413,15 @@ func (g *Gateway) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (g *Gateway) writeDialError(w http.ResponseWriter, err error, prefix string) {
+func (g *Gateway) writeDialError(w http.ResponseWriter, target string, err error, prefix string) {
 	if errors.Is(err, ErrSSRFBlocked) {
-		g.deniedCount.Add(1)
+		g.recordDenied(target, "ssrf-blocked")
 		w.Header().Set("X-Agent-Studio-Egress", "ssrf-blocked")
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 	if errors.Is(err, ErrPolicyDenied) {
-		g.deniedCount.Add(1)
+		g.recordDenied(target, "denied")
 		w.Header().Set("X-Agent-Studio-Egress", "denied")
 		http.Error(w, "egress target denied by policy", http.StatusForbidden)
 		return
@@ -425,21 +429,21 @@ func (g *Gateway) writeDialError(w http.ResponseWriter, err error, prefix string
 	http.Error(w, fmt.Sprintf("%s: %v", prefix, err), http.StatusBadGateway)
 }
 
-func (g *Gateway) allowProxyRule(w http.ResponseWriter, rule *CompiledRule) bool {
+func (g *Gateway) allowProxyRule(w http.ResponseWriter, target string, rule *CompiledRule) bool {
 	if rule == nil || rule.Raw.Action == "deny" {
-		g.deniedCount.Add(1)
+		g.recordDenied(target, "denied")
 		w.Header().Set("X-Agent-Studio-Egress", "denied")
 		http.Error(w, "egress target denied by policy", http.StatusForbidden)
 		return false
 	}
 	if rule.Raw.Action == "llm_gateway" {
-		g.deniedCount.Add(1)
+		g.recordDenied(target, "use-llm-gateway")
 		w.Header().Set("X-Agent-Studio-Egress", "use-llm-gateway")
 		http.Error(w, "direct proxy blocked for llm_gateway target; use /_llm/<provider> reverse gateway", http.StatusForbidden)
 		return false
 	}
 	if rule.MissingCredential != "" {
-		g.deniedCount.Add(1)
+		g.recordDenied(target, "credential-missing")
 		w.Header().Set("X-Agent-Studio-Egress", "credential-missing")
 		http.Error(w, "credential-missing: "+rule.MissingCredential, http.StatusServiceUnavailable)
 		return false
