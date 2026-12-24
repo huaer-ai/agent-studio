@@ -377,7 +377,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
             h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'agent-studio-sandbox:local', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' }),
             localImages.length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '4px' } },
               ...localImages.slice(0, 6).map(img => h(Button, {
-                key: img.image, label: `${img.recommended ? '★ ' : ''}${img.image}`, small: true,
+                key: img.image, label: `${img.recommended ? '★ ' : ''}${img.image}${img.clis?.length ? ` [${img.clis.join('·')}]` : ''}`, small: true,
                 pressed: sandboxImage.trim() === img.image, variant: img.recommended ? undefined : 'ghost',
                 onClick: () => setSandboxImage(img.image),
               }))) : null))) : null,

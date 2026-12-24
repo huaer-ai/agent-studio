@@ -76,21 +76,56 @@ function resolveCloneProxyEnv(profiles, principal, host) {
   return env;
 }
 
-export function parseDockerImagesOutput(stdout) {
+const CLI_TOKEN_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+
+export function parseDockerCliLabels(stdout) {
+  const byId = new Map();
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
+    const idx = rawLine.indexOf('\t');
+    if (idx <= 0) continue;
+    const rawId = rawLine.slice(0, idx).trim();
+    const rawJson = rawLine.slice(idx + 1).trim();
+    if (!rawId || !rawJson.startsWith('{')) continue;
+    try {
+      const cfg = JSON.parse(rawJson);
+      const rawClis = cfg?.Labels?.['org.agent-studio.sandbox.clis'];
+      if (typeof rawClis !== 'string' || !rawClis.trim()) continue;
+      const clis = rawClis.split(',').map(s => s.trim().toLowerCase()).filter(s => CLI_TOKEN_RE.test(s));
+      if (clis.length > 0) byId.set(rawId.replace(/^sha256:/, ''), [...new Set(clis)]);
+    } catch (err) {
+      void err;
+    }
+  }
+  return byId;
+}
+
+export function parseDockerImagesOutput(stdout, clisById = null) {
   const seen = new Set();
   const list = [];
   for (const rawLine of String(stdout ?? '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    const [refRaw = '', size = '', id = ''] = line.split('\t');
+    const [refRaw = '', size = '', idRaw = ''] = line.split('\t');
     const image = refRaw.trim();
     if (!image || image.includes('<none>')) continue;
     if (seen.has(image)) continue;
     seen.add(image);
+    const id = idRaw.trim();
     const recommended = /agent-studio-sandbox/i.test(image);
-    list.push({ image, size: size.trim(), id: id.trim(), recommended });
+    let clis = [];
+    if (clisById && id) {
+      const cleanId = id.replace(/^sha256:/, '');
+      for (const [fullId, found] of clisById.entries()) {
+        if (fullId === cleanId || fullId.startsWith(cleanId) || cleanId.startsWith(fullId)) { clis = found; break; }
+      }
+    }
+    list.push({ image, size: size.trim(), id, recommended, ...(clis.length > 0 ? { clis } : {}) });
   }
-  list.sort((a, b) => Number(b.recommended) - Number(a.recommended) || a.image.localeCompare(b.image));
+  list.sort((a, b) =>
+    Number(b.recommended) - Number(a.recommended)
+    || (b.clis?.length ?? 0) - (a.clis?.length ?? 0)
+    || a.image.localeCompare(b.image),
+  );
   return list;
 }
 
@@ -164,7 +199,14 @@ export async function handleHostDockerImages(principal, input, deps, execCmd) {
   if (res.timedOut || res.exitCode !== 0) {
     return { host_id: hostId, docker_ready: true, images: [], error: (res.stderr || '').trim().slice(0, 200) || 'docker images failed' };
   }
-  return { host_id: hostId, docker_ready: true, images: parseDockerImagesOutput(res.stdout) };
+  const baseImages = parseDockerImagesOutput(res.stdout);
+  const recRefs = baseImages.filter(x => x.recommended && !x.image.startsWith('-')).map(x => x.image).slice(0, 10);
+  if (recRefs.length === 0) return { host_id: hostId, docker_ready: true, images: baseImages };
+  const insp = await execCmd(daemon, [
+    'docker', 'image', 'inspect', '--format', '{{.Id}}\t{{json .Config}}', ...recRefs,
+  ], { timeoutMs: 5_000 });
+  const clisById = !insp.timedOut && insp.exitCode === 0 ? parseDockerCliLabels(insp.stdout) : null;
+  return { host_id: hostId, docker_ready: true, images: clisById && clisById.size > 0 ? parseDockerImagesOutput(res.stdout, clisById) : baseImages };
 }
 
 export async function dispatchHostOnboardingRpc(method, input, principal, deps, execCmd) {

@@ -119,7 +119,7 @@ agent-studio workspace list
 - **Mode 5A（独立泛域名，可选）**：在 HTTPS 反代将 `*.preview.example.com` 指向中央 dsh，并在启动环境变量设置 `AGENT_STUDIO_PREVIEW_DOMAIN=preview.example.com`；访问时以 30 秒一次性 `handoff_code` 换取隔离 Cookie，环境挂起或移除瞬间返回 `410`；端口 `18080` 全链路硬禁。
 
 ### M6 · Autopilot 与只读 Verifier
-1. 在执行主机构建沙箱镜像（`bash daemon/sandbox/build-multiarch.sh` 或本机 `docker build -t agent-studio-sandbox:local -f daemon/sandbox/Dockerfile daemon`）。
+1. 在执行主机构建沙箱镜像（基础镜像 `bash daemon/sandbox/build-multiarch.sh`；或一键构建含 `claude` / `codex` / `opencode` / `agy` 全家桶镜像：`bash daemon/sandbox/build-all-in-one.sh --bundle-host-clis agent-studio-sandbox:all-in-one` 或 `--npm <image:tag> --load|--push`）。
 2. 在桌面面板切到 **「Autopilot」** 标签（或用 `agent-studio autopilot create`）：支持 `>=5 分钟` Cron 定时或验签 Webhook（GitHub / GitLab / Generic HMAC-SHA256，HTTPS 反代转发 `/agent-studio/webhooks/` 到中央机），`approval_on_timeout` 仅允许 `deny` 或 `interrupt`（禁止 `auto_allow`）。
 3. 选择 `coder_verifier` 模板或独立运行 `agent-studio verifier run` 时，Go Host Daemon 以 Linux VFS `:ro` 物理只读挂载源工作区，Verifer 无法篡改代码，运行结束自动销毁临时容器。
 
