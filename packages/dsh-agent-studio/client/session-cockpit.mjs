@@ -447,7 +447,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               if (res?.policy) setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, session_policy: res.policy } } : prev));
             },
           }),
-          rich?.needs_model_setup ? h('button', {
+          rich?.needs_model_setup && dshSelection?.provider ? h('button', {
             type: 'button', style: setupPillStyle,
             onClick: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             'data-testid': 'cockpit-quick-model',

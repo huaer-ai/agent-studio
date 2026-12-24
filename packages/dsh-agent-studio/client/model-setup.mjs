@@ -5,9 +5,10 @@ import { openQuickModelSetup } from './session-cockpit.mjs';
 // Studio workspace and its assigned profile instead of relying on another host's models.
 async function probeUnifiedModelStatus(call, hostId, wsKind, api, provider, opts) {
   let hasUnconfiguredDsh = false;
+  const nativeDshSelected = Boolean(provider && !provider.startsWith('studio:'));
   try {
     const dshModels = await call('dsh.models.list', { refresh: false }, opts);
-    const matching = (dshModels?.providers ?? []).filter(p => p?.sync_enabled && (!api || p.api === api) && (p.models?.length ?? 0) > 0);
+    const matching = (dshModels?.providers ?? []).filter(p => (nativeDshSelected || p?.sync_enabled) && (!api || p.api === api) && (p.models?.length ?? 0) > 0);
     if (matching.some(p => p.configured !== false)) return 'ready';
     if (matching.length > 0) hasUnconfiguredDsh = true;
   } catch (err) { void err; }

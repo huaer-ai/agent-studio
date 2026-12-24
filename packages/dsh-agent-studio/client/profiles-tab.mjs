@@ -359,7 +359,7 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
     return h('div', { className: 'as-section' },
       h(SectionHead, { title: t.profiles, count: data.profiles.length },
         h('div', { className: 'as-actions' },
-          !empty ? h(Button, { label: `⚡ ${t.quickSetupTitle ?? 'Quick Setup'}`, variant: 'primary', pressed: quickOpen, onClick: () => setQuickOpen(v => !v), testId: 'quick-setup-toggle' }) : null,
+          !empty ? h(Button, { label: `⚡ ${t.quickSetupTitle ?? 'Quick Setup'}`, variant: quickOpen ? undefined : 'primary', pressed: quickOpen, onClick: () => setQuickOpen(v => !v), testId: 'quick-setup-toggle' }) : null,
           h(ProfileDocuments, { t, run, busy, onDone: load, callWithFeedback }),
           adding ? null : open)),
       importFeedback,

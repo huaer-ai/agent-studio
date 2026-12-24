@@ -9,6 +9,7 @@ import { existingSandboxGuard, sandboxProtection } from '../providers/sandbox-ro
 import { localHostIdentity } from '../hosts/ssh-host.mjs';
 import { clearSandboxToolsProbeCache } from './sandbox-tools-probe.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
+import { HOST_ONBOARDING_RPC_METHODS, dispatchHostOnboardingRpc } from './host-onboarding-rpc.mjs';
 
 export const FLEET_OPS_RPC_METHODS = Object.freeze([
   'fleet.telemetry',
@@ -16,7 +17,9 @@ export const FLEET_OPS_RPC_METHODS = Object.freeze([
   'workspace.sandbox.inspect_image',
   'workspace.sandbox.restart',
   'workspace.sandbox.rebuild',
+  ...HOST_ONBOARDING_RPC_METHODS,
 ]);
+const HOST_ONBOARDING_SET = new Set(HOST_ONBOARDING_RPC_METHODS);
 
 const CONTAINER_ID_RE = /^[a-f0-9]{12,64}$/;
 const DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,254}$/;
@@ -29,7 +32,7 @@ function parseExecText(ev) {
   return typeof ev?.data?.text === 'string' ? ev.data.text : '';
 }
 
-export async function execDaemonCommand(daemon, argv, { cwd, timeoutMs = 15_000 } = {}) {
+export async function execDaemonCommand(daemon, argv, { cwd, env, timeoutMs = 15_000 } = {}) {
   requireThat(daemon && !daemon.closed, 'daemon-offline', 'host daemon is not connected');
   const execId = `fleet-${randomUUID().slice(0, 10)}`;
   let stdout = '';
@@ -57,7 +60,7 @@ export async function execDaemonCommand(daemon, argv, { cwd, timeoutMs = 15_000 
         finish();
       }
     });
-    const params = { id: execId, argv, ...(cwd ? { cwd } : {}) };
+    const params = { id: execId, argv, ...(cwd ? { cwd } : {}), ...(env ? { env } : {}) };
     const start = typeof daemon.execStart === 'function'
       ? daemon.execStart(params, { timeoutMs })
       : daemon.call('exec.start', params, { timeoutMs });
@@ -404,6 +407,7 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
 }
 
 export async function dispatchFleetOpsRpc(method, input, principal, deps) {
+  if (HOST_ONBOARDING_SET.has(method)) return dispatchHostOnboardingRpc(method, input, principal, deps, execDaemonCommand);
   switch (method) {
     case 'fleet.telemetry': return getFleetTelemetry(principal, input, deps);
     case 'host.daemon.upgrade': return upgradeHostDaemon(principal, input, deps);
