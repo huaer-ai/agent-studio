@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
-import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, now } from '../../dsh-agent-studio/ext-sdk.mjs';
+import { ChannelState, EnvironmentKind, EnvironmentState, HostState, Store, StudioError, now } from '../../dsh-agent-studio/ext-sdk.mjs';
 import {
   FRAME_DATA, FRAME_HALF_CLOSE, FRAME_OPEN, FRAME_OPEN_OK, FRAME_WINDOW_UPDATE,
   MAX_FRAME_PAYLOAD, PreviewMuxSession,
@@ -326,5 +326,63 @@ describe('M5 Zero-Hole Preview Proxy (Mode 5A/5B, Quotas, Fail-Closed & RPC)', (
     // 5) Verify createPreviewRuntime wires host & workspace revocation hooks cleanly.
     const rt = createPreviewRuntime({ store: fx.store, hosts: fx.hosts, workspaces: fx.workspaces, daemons: { getClient: () => undefined } });
     rt.dispose();
+  });
+
+  it('tears down half-open preview-ws channels on peer FIN (no EPIPE zombie) and transparently reopens stale channels', async t => {
+    const fx = makeProxyFixture(t);
+    const hub = new PreviewWsHub({ store: fx.store, daemonHub: { verifyToken: () => true } });
+    let upgradeFn;
+    hub.mount({ registerUpgrade: ({ handler }) => { upgradeFn = handler; return () => {}; } });
+    const srv = http.createServer();
+    srv.on('upgrade', (req, sock, head) => upgradeFn(req, sock, head));
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    t.after(() => { hub.dispose(); srv.closeAllConnections?.(); srv.close(); });
+
+    const clientSock = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: srv.address().port, path: '/agent-studio/preview-ws',
+        headers: {
+          upgrade: 'websocket', connection: 'Upgrade',
+          authorization: 'Bearer ' + 'a'.repeat(40),
+          'x-agent-studio-host-id': 'h1',
+          'sec-websocket-key': createHash('sha1').update('half-open-test').digest('base64'),
+          'sec-websocket-version': '13',
+        },
+      });
+      req.on('upgrade', (_res, sock) => resolve(sock));
+      req.on('error', reject);
+      req.end();
+    });
+    assert.ok(hub.getSession('h1'), 'preview-ws session should be registered after upgrade');
+
+    // Simulate Go daemon 60s idle reap or restart: raw TCP FIN without WS Close frame.
+    const closedPromise = new Promise(resolve => hub.getSession('h1').onClose(resolve));
+    clientSock.end();
+    await Promise.race([
+      closedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('half-open preview-ws session lingered after peer FIN')), 1500)),
+    ]);
+    assert.equal(hub.getSession('h1'), null, 'stale preview-ws session must be evicted immediately on peer FIN');
+    clientSock.destroy();
+
+    // Also verify openTargetStream retries once when a reused cached mux closes right at openStream time.
+    let reopenCalls = 0;
+    const staleMux = { closed: false, async openStream() { this.closed = true; throw new StudioError('preview-unavailable', 'preview channel closed: write EPIPE'); } };
+    const freshStream = { once() {}, destroy() {} };
+    const freshMux = { closed: false, async openStream() { return freshStream; } };
+    const fakeWsHub = {
+      getSession: () => (reopenCalls === 0 ? staleMux : freshMux),
+      async ensureHostChannel() { reopenCalls += 1; return freshMux; },
+    };
+    const svc = new PreviewService({
+      store: fx.store, workspaces: fx.workspaces, wsHub: fakeWsHub,
+      daemons: { getClient: () => ({ previewChannelOpen: async () => ({ connected: true }) }) },
+      getCentralOrigin: () => 'http://127.0.0.1:4100',
+    });
+    t.after(() => svc.dispose());
+    const dummyLease = { state: PreviewState.active, host_id: 'h1', environment_id: 'env1', kind: 'sandbox', target_port: 18925, activeSockets: new Set() };
+    const st = await svc.openTargetStream(dummyLease);
+    assert.equal(st, freshStream);
+    assert.equal(reopenCalls, 1);
   });
 });

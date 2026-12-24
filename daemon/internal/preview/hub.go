@@ -208,8 +208,13 @@ func (m *Manager) HasBridge(envID string) bool {
 	return ep.sess != nil && !ep.sess.IsClosed()
 }
 
-// CloseEnv immediately closes envID's preview.sock listener, container bridge, and all active preview streams (Fail-Closed).
+// CloseEnv immediately closes envID's preview.sock listener, container bridge, and all active preview streams (Fail-Closed),
+// and removes any temporary host preview directory created for that environment.
 func (m *Manager) CloseEnv(envID string) {
+	m.closeEnv(envID, true)
+}
+
+func (m *Manager) closeEnv(envID string, removeTempDir bool) {
 	m.mu.Lock()
 	ep := m.envs[envID]
 	delete(m.envs, envID)
@@ -236,13 +241,15 @@ func (m *Manager) CloseEnv(envID string) {
 		if cur, err := os.Lstat(ep.sockPath); err == nil && ep.ownInfo != nil && os.SameFile(ep.ownInfo, cur) {
 			_ = os.Remove(ep.sockPath)
 		}
-		if ep.usesTempDir {
+		if removeTempDir && ep.usesTempDir {
 			_ = os.RemoveAll(ep.dirPath)
 		}
 	}
 }
 
 // Close terminates all environment listeners, active streams, and any open /agent-studio/preview-ws channel.
+// It preserves per-env temp mount directories (removing only preview.sock) so surviving --network none
+// sandbox containers keep a valid bind-mount inode and auto-reconnect after daemon restart.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	if m.closed {
@@ -263,7 +270,7 @@ func (m *Manager) Close() {
 		_ = ch.Close()
 	}
 	for _, id := range envIDs {
-		m.CloseEnv(id)
+		m.closeEnv(id, false)
 	}
 }
 
