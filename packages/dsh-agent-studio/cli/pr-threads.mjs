@@ -29,6 +29,7 @@ query($owner:String!, $name:String!, $number:Int!) {
             nodes {
               id
               body
+              diffHunk
               createdAt
               url
               author { login }
@@ -166,20 +167,25 @@ export async function listPrReviewThreads(principal, input, { prReactions, getCr
       signal,
     });
     const nodes = data?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
-    threads = nodes.filter(Boolean).map(th => ({
-      id: String(th.id),
-      is_resolved: Boolean(th.isResolved),
-      is_outdated: Boolean(th.isOutdated),
-      path: th.path || '',
-      line: th.line ?? th.originalLine ?? null,
-      comments: (th.comments?.nodes ?? []).filter(Boolean).map(c => ({
-        id: String(c.id),
-        author: c.author?.login || 'reviewer',
-        body: String(c.body ?? '').slice(0, 4000),
-        created_at: c.createdAt || '',
-        url: c.url || '',
-      })),
-    }));
+    threads = nodes.filter(Boolean).map(th => {
+      const commentNodes = (th.comments?.nodes ?? []).filter(Boolean);
+      const rawHunk = commentNodes.find(c => typeof c.diffHunk === 'string' && c.diffHunk.trim())?.diffHunk ?? '';
+      return {
+        id: String(th.id),
+        is_resolved: Boolean(th.isResolved),
+        is_outdated: Boolean(th.isOutdated),
+        path: th.path || '',
+        line: th.line ?? th.originalLine ?? null,
+        ...(rawHunk ? { diff_hunk: rawHunk.slice(-1200) } : {}),
+        comments: commentNodes.map(c => ({
+          id: String(c.id),
+          author: c.author?.login || 'reviewer',
+          body: String(c.body ?? '').slice(0, 4000),
+          created_at: c.createdAt || '',
+          url: c.url || '',
+        })),
+      };
+    });
   }
 
   const totalCount = threads.length;

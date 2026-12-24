@@ -35,6 +35,9 @@ export const ONBOARDING = {
     qsBoundProfileChip: 'Profile', qsEgressChip: 'Egress rules',
     wbTabMore: 'More', inboxChimeToggle: 'Toggle subtle sound chime on background alerts',
     raceCompareBtn: 'Compare diffs', raceCompareHide: 'Hide compare', autopilotLogsBtn: 'Logs',
+    terminalExpandBtn: 'Expand height', terminalCompactBtn: 'Compact height',
+    prThreadCodeContext: 'Code context (diff hunk)', prThreadSentOne: 'Sent review thread to Agent.',
+    scriptsSentToAgent: 'Sent script output to Agent.', previewSnapshotBtn: 'Snapshot',
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -71,5 +74,8 @@ export const ONBOARDING = {
     qsBoundProfileChip: '绑定档案', qsEgressChip: '出网规则',
     wbTabMore: '更多', inboxChimeToggle: '切换后台任务/审批提示音',
     raceCompareBtn: '并排对比 Diff', raceCompareHide: '收起对比', autopilotLogsBtn: '查看日志',
+    terminalExpandBtn: '展开终端高度', terminalCompactBtn: '紧凑终端高度',
+    prThreadCodeContext: '代码上下文 (Diff Hunk)', prThreadSentOne: '已将此评审讨论发送给 Agent。',
+    scriptsSentToAgent: '已将脚本输出发送给 Agent。', previewSnapshotBtn: '视觉快照',
   },
 };

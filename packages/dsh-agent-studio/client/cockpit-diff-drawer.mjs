@@ -2,7 +2,7 @@
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
 import { cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
-import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrRenderInlineComments, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
+import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
 import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
@@ -36,7 +36,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [confirmHunkRevert, setConfirmHunkRevert] = useState(null);
     const [commitMsg, setCommitMsg] = useState('');
     const [commitAmend, setCommitAmend] = useState(false);
-    const [reviewComments, setReviewComments] = useState([]);
+    const [reviewComments, setReviewComments] = useState(() => cdrLoadReviewDraft(workspaceId));
     const [commentTarget, setCommentTarget] = useState(null);
     const [sendingReview, setSendingReview] = useState(false);
     const [feedback, setFeedback] = useState(null);
@@ -131,10 +131,13 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       aliveRef.current = true;
+      setReviewComments(cdrLoadReviewDraft(workspaceId));
       void loadStatus(false);
       void loadCheckpoints();
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
+
+    useEffect(() => { cdrSaveReviewDraft(workspaceId, reviewComments); }, [workspaceId, reviewComments]);
 
     const files = cghMergeFileList(status, initialDiff);
     const filterQ = fileFilter.trim().toLowerCase();
