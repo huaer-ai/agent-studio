@@ -2,7 +2,8 @@
 import { createHostSyncFeedback } from './host-sync-feedback.mjs';
 import { createTopologySection, tmLoadPlacementPrefs, tmSavePlacementPrefs } from './topology-map.mjs';
 import { createHostDiagnoseDrawer } from './host-diagnose.mjs';
-export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs };
+import { createHostTelemetryBar, createSandboxRebuildDrawer } from './fleet-ops-ui.mjs';
+export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs, createSandboxRebuildDrawer };
 export { createFormControls } from './form-controls.mjs';
 
 // Registration can remain ready after a reverse connection drops; SSH has no such prerequisite.
@@ -234,10 +235,13 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
   const useHostSyncFeedback = createHostSyncFeedback({ React, call, Button });
   const TopologySection = createTopologySection({ React, call, Button, hostAvailability });
   const HostDiagnoseDrawer = createHostDiagnoseDrawer({ React, call, Button });
+  const HostTelemetryBar = createHostTelemetryBar({ React, Button });
 
-  function HostRow({ t, host, workspaces, profiles, checks, run, busy, onDone, go, openHere, onQuickSetup }) {
+  function HostRow({ t, host, workspaces, profiles, checks, telemetry, telemetryLoading, onRefreshTelemetry, run, busy, onDone, go, openHere, onQuickSetup }) {
     const [editing, setEditing] = useState(false);
     const [diagOpen, setDiagOpen] = useState(false);
+    const [upgrading, setUpgrading] = useState(false);
+    const [upgradeNote, setUpgradeNote] = useState(null);
     const [tags, setTags] = useState(host.tags.join(', '));
     const { callWithFeedback, feedback } = useHostSyncFeedback({ t, run, busy, onDone, hostName: id => id === host.host_id ? host.name : id });
     const mine = workspaces.filter(workspace => workspace.host_id === host.host_id).length;
@@ -249,6 +253,29 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const facts = [host.alias, host.hostname, host.platform, host.arch, host.node?.version ? `node ${host.node.version}` : null].filter(Boolean).join(' · ');
     const profile = profiles.find(item => item.profile_id === host.profile_id);
     const missing = host.profile_id ? (checks[host.profile_id]?.credentials ?? []).filter(entry => !entry.configured).length : 0;
+    const runDaemonUpgrade = async (force = false) => {
+      if (upgrading) return;
+      if (force && !globalThis.confirm(t.fleetConfirmDaemonUpgrade ? t.fleetConfirmDaemonUpgrade(host.name) : `Upgrade/restart daemon on ${host.name}?`)) return;
+      setUpgrading(true);
+      setUpgradeNote({ tone: 'warn', text: t.fleetDaemonUpgrading ?? 'Streaming verified binary & restarting host daemon…' });
+      try {
+        const res = await call('host.daemon.upgrade', { host_id: host.host_id, ...(force ? { force: true } : {}) });
+        if (res?.already_up_to_date) {
+          setUpgradeNote({ tone: 'ok', text: t.fleetDaemonAlreadyCurrent ?? 'Host daemon is already up to date.' });
+        } else if (res?.reconnecting) {
+          setUpgradeNote({ tone: 'warn', text: t.fleetDaemonReconnecting ?? 'Daemon restarted and is reconnecting…' });
+        } else {
+          const sha8 = (res?.sha256 ?? '').slice(0, 8);
+          setUpgradeNote({ tone: 'ok', text: t.fleetDaemonUpgraded ? t.fleetDaemonUpgraded(sha8, res?.reconnect_ms ?? 0) : `Daemon upgraded (${sha8}) & reconnected.` });
+        }
+        await onDone();
+        await onRefreshTelemetry?.();
+      } catch (err) {
+        setUpgradeNote({ tone: 'bad', text: err?.message || err?.code || String(err) });
+      } finally {
+        setUpgrading(false);
+      }
+    };
     const profileControl = h('div', { className: 'as-actions' },
       h('span', { className: 'as-muted' }, t.profileOf),
       h('select', {
@@ -257,10 +284,16 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
         onChange: event => run(key('profile'), async () => { await callWithFeedback('host.profile', { host_id: host.host_id, profile_id: event.target.value || null }); await onDone(); }),
       },
       h('option', { value: '' }, t.noProfile), ...profiles.map(item => h('option', { key: item.profile_id, value: item.profile_id }, item.name))));
-    const menuItems = [{
-      label: t.remove, danger: true, testId: 'host-remove', disabled: busy === key('remove'),
-      onClick: () => { if (globalThis.confirm(t.confirmRemoveHost(host.name))) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
-    }];
+    const menuItems = [
+      ...(availability === 'ready' ? [{
+        label: `⬆ ${t.fleetDaemonUpgradeMenu ?? 'Upgrade / Restart daemon'}`, testId: 'host-upgrade-daemon-menu', disabled: upgrading || busy !== null,
+        onClick: () => void runDaemonUpgrade(true),
+      }] : []),
+      {
+        label: t.remove, danger: true, testId: 'host-remove', disabled: busy === key('remove'),
+        onClick: () => { if (globalThis.confirm(t.confirmRemoveHost(host.name))) run(key('remove'), async () => { await call('host.remove', { host_id: host.host_id }); await onDone(); }); },
+      },
+    ];
     // B4: only offer offline retirement when the host daemon is genuinely offline (never for an online host with e.g. host-profile-sync-failed).
     if (mine > 0 && host.daemon_online === false && t.retireOfflineHost) {
       menuItems.push({
@@ -314,7 +347,8 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             host.state === 'ready' ? h(Button, { label: t.openHere, disabled: availability !== 'ready', small: true, variant: 'ghost', onClick: () => openHere(host.host_id), testId: 'host-open-directory' }) : null,
             !host.profile_id && onQuickSetup ? h(Button, { label: `⚡ ${t.hostQuickSetupBtn ?? 'Quick setup models'}`, small: true, variant: 'primary', onClick: () => onQuickSetup({ hostId: host.host_id }), testId: 'host-quick-setup' }) : null,
             h('span', { className: 'as-grow' }),
-            profileControl)),
+            profileControl),
+          h(HostTelemetryBar, { t, host, telemetry, loading: telemetryLoading, upgrading, upgradeNote, onUpgrade: runDaemonUpgrade })),
       diagOpen ? h(HostDiagnoseDrawer, { t, host, onClose: () => setDiagOpen(false), onQuickSetup, go }) : null);
   }
 
@@ -322,18 +356,38 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
     const hasActiveDraft = Boolean(hostDraft?.boot || hostDraft?.adding);
     const [addingLocal, setAddingLocal] = useState(Boolean(intent?.register) || hasActiveDraft);
     const [viewMode, setViewMode] = useState('split');
+    const [telemetryByHost, setTelemetryByHost] = useState({});
+    const [telemetryLoading, setTelemetryLoading] = useState(false);
+    const aliveRef = useRef(true);
     const adding = setHostDraft ? Boolean(hostDraft?.adding ?? addingLocal) : addingLocal;
     const setAdding = next => {
       setAddingLocal(next);
       if (setHostDraft) setHostDraft(prev => ({ ...(prev ?? {}), adding: next }));
     };
     const [regSync, setRegSync] = useState(null);
+    const refreshTelemetry = async () => {
+      if (!data.loaded || data.hosts.length === 0) return;
+      setTelemetryLoading(true);
+      try {
+        const res = await call('fleet.telemetry', {});
+        if (aliveRef.current && res?.hosts) setTelemetryByHost(res.hosts);
+      } catch { /* non-blocking telemetry */ }
+      finally { if (aliveRef.current) setTelemetryLoading(false); }
+    };
+    useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
+    useEffect(() => { if (data.loaded && data.hosts.length > 0) void refreshTelemetry(); }, [data.loaded, data.hosts.length]);
     useEffect(() => { if (intent) { if (intent.register) setAdding(true); consumeIntent?.(); } }, [intent]);
     const opener = useFormOpener?.(adding);
     const open = h(Button, { buttonRef: opener, label: t.registerHost, variant: 'primary', onClick: () => setAdding(true), testId: 'register-host-open' });
     const empty = data.loaded && data.hosts.length === 0;
     return h('div', { className: 'as-section' },
-      h(SectionHead, { title: t.hosts, count: data.hosts.length }, adding || empty ? null : open),
+      h(SectionHead, { title: t.hosts, count: data.hosts.length },
+        data.hosts.length > 0 ? h(Button, {
+          label: telemetryLoading ? '…' : `📊 ${t.fleetTelemetryRefreshBtn ?? 'Telemetry'}`,
+          small: true, variant: 'ghost', disabled: telemetryLoading,
+          onClick: () => void refreshTelemetry(), testId: 'fleet-telemetry-refresh',
+        }) : null,
+        adding || empty ? null : open),
       regSync && !regSync.all_synced ? h('div', { className: 'as-note', 'data-tone': 'warn', role: 'status', 'data-testid': 'register-sync-note', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
         h('span', { className: 'as-grow' }, `${t.profileSync?.centralSaved ?? ''} (${(regSync.hosts ?? []).map(e => {
           const label = data.hosts.find(item => item.host_id === e.host_id)?.name || e.host_id;
@@ -345,7 +399,11 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
       !data.loaded ? h('div', { className: 'as-muted' }, t.loading)
         : empty ? (adding ? null : h(Empty, { text: t.noHosts }, open))
         : h(React.Fragment, null,
-          h(TopologySection, { t, data, viewMode, setViewMode, go, openHere, openSession }),
-          ...(viewMode === 'map' ? [] : data.hosts.map(host => h(HostRow, { key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks, run, busy, onDone: load, go, openHere, onQuickSetup })))));
+          h(TopologySection, { t, data, telemetryByHost, viewMode, setViewMode, go, openHere, openSession }),
+          ...(viewMode === 'map' ? [] : data.hosts.map(host => h(HostRow, {
+            key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks,
+            telemetry: telemetryByHost[host.host_id] ?? null, telemetryLoading, onRefreshTelemetry: refreshTelemetry,
+            run, busy, onDone: load, go, openHere, onQuickSetup,
+          })))));
   };
 }

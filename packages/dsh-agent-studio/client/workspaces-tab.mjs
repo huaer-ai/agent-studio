@@ -1,5 +1,5 @@
 // Workspaces tab components: workspace cards, direct session entry (#47), host directory picker, tag-based host ranking, and onboarding steps.
-import { hostAvailability, tmLoadPlacementPrefs } from './hosts-tab.mjs';
+import { hostAvailability, tmLoadPlacementPrefs, createSandboxRebuildDrawer } from './hosts-tab.mjs';
 import { createWorktreePruneBar, createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
@@ -42,12 +42,14 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
+  const SandboxRebuildDrawer = createSandboxRebuildDrawer({ React, call, Button, Problem });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const [settleOpen, setSettleOpen] = useState(false);
     const [spawnOpen, setSpawnOpen] = useState(false);
     const [previewOpen, setPreviewOpen] = useState(false);
     const [verifierOpen, setVerifierOpen] = useState(false);
+    const [sandboxOpsOpen, setSandboxOpsOpen] = useState(false);
     const envState = workspace.state ?? 'ready';
     const isEnvReady = envState === 'ready';
     const code = workspace.error_code ?? (isEnvReady ? workspace.connection?.code : undefined);
@@ -70,9 +72,24 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       label: t.worktreeForceRemove ?? 'Force remove (discard worktree)', danger: true, testId: 'workspace-force-remove', disabled: busy === key('remove'),
       onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace(workspace.name, where))) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id, force: true }); await onDone(); }); },
     } : null;
+    const canManageSandbox = workspace.kind === 'sandbox' && isEnvReady && !destroyed && code !== 'unsafe-sandbox-root' && Boolean(workspace.container_id);
+    const sandboxRestart = canManageSandbox ? {
+      label: `↻ ${t.sandboxRestartBtn ?? 'Restart container'}`, testId: 'workspace-sandbox-restart', disabled: busy === key('sb-restart'),
+      onClick: () => run(key('sb-restart'), async () => { await call('workspace.sandbox.restart', { workspace_id: workspace.workspace_id }); await onDone(); }),
+    } : null;
+    const sandboxRebuild = canManageSandbox ? {
+      label: `🛠 ${t.sandboxRebuildMenu ?? 'Container lifecycle / Rebuild…'}`, testId: 'workspace-sandbox-ops',
+      onClick: () => setSandboxOpsOpen(v => !v),
+    } : null;
     const where = `${hostName ?? workspace.host_id}:${workspace.remote_root}`;
     const canOpenDirect = Boolean(openSession && isEnvReady && workspace.dsh_workspace_id);
-    const menuItems = [...(connected ? [reconnect] : []), remove, ...(forceRemove ? [forceRemove] : [])];
+    const menuItems = [
+      ...(connected ? [reconnect] : []),
+      ...(sandboxRestart ? [sandboxRestart] : []),
+      ...(sandboxRebuild ? [sandboxRebuild] : []),
+      remove,
+      ...(forceRemove ? [forceRemove] : []),
+    ];
     return h('div', { className: 'as-card', 'data-tone': (state === 'suspended' || state === 'failed') ? 'bad' : state === 'unknown' ? 'warn' : undefined, 'data-testid': 'workspace', 'data-workspace': workspace.name },
       h('div', { className: 'as-head' },
         h('span', { className: 'as-title' }, workspace.name), h(Badge, { state, label: `${t.state[state] ?? state}${code ? ` (${code})` : ''}` }),
@@ -110,6 +127,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       spawnOpen && connected ? h(WorktreeSpawnDrawer, { t, workspace, onDone, openSession, onClose: () => setSpawnOpen(false) }) : null,
       previewOpen && connected ? h(PreviewDrawer, { t, workspace, onClose: () => setPreviewOpen(false) }) : null,
       verifierOpen && connected && workspace.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace, onClose: () => setVerifierOpen(false) }) : null,
+      sandboxOpsOpen && canManageSandbox ? h(SandboxRebuildDrawer, { t, workspace, onDone, onClose: () => setSandboxOpsOpen(false) }) : null,
       settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,
