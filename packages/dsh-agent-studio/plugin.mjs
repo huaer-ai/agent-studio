@@ -38,7 +38,7 @@ import { getExplicitSessionPermission, readDshPermissionPreset } from './cli/stu
 import { createWorkspaceImageStager } from './cli/dsh-llm-bridge-attachments.mjs';
 import { assertSandboxBackendInstalled, createBridgeRunLifecycleHooks } from './cli/sandbox-tools-probe.mjs';
 import { consumeSessionForkCarry, consumeWorkspaceHandoff } from './cli/worktree-handoff.mjs';
-import { createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
+import { attachCheckpointRunId, createWorkspaceCheckpoint } from './git/checkpoint-ops.mjs';
 import { OwnerEventHub, buildStudioEventSnapshot, createAutopilotRuntime, createNotifyRuntime, createPrReactions, createPreviewRuntime, createRunLineage, installOwnerEvents, publishMutatingRpcEvent, wireOwnerEvents } from './cli/owner-events.mjs';
 import { resolveDshHome, resolveAgentsHome } from '@deepseek-ai/dsh-home-paths';
 import { applyHunks } from '@deepseek-ai/dsh-fs-patch';
@@ -304,6 +304,7 @@ export async function apply(ctx, config = {}) {
           subscriptionEnv: b => codeAgents?.getBareHostAuthEnv(hostRow, b),
           stageImage: transfers ? createWorkspaceImageStager({ ctx, transfers, anchorPath: ws.anchor_path }) : undefined,
           createTurnCheckpoint: git ? (({ label, signal }) => createWorkspaceCheckpoint(git.for(ws.anchor_path), store, ws.workspace_id, { label, auto: true, signal })) : undefined,
+          attachCheckpointRun: (cpId, runId) => attachCheckpointRunId(store, ws.workspace_id, cpId, runId),
           consumeHandoff: () => consumeWorkspaceHandoff(store, ws.workspace_id),
           consumeForkCarry: () => consumeSessionForkCarry(store, sessionId),
           ...createBridgeRunLifecycleHooks({ runLineage, principal: store.principal, environmentId: ws.workspace_id }),

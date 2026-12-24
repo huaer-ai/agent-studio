@@ -144,10 +144,10 @@ export class DshLlmBridgeAdapter {
       options.signal?.addEventListener('abort', onAbortDuringDispatch, { once: true });
       let run;
       try {
-        if (!prevPending) await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal });
+        const autoCp = !prevPending ? await maybeAutoTurnCheckpoint(envTarget, { backend, prompt: rawPrompt, signal: options.signal }) : null;
         const dispatchRun = () => this.coordinator.dispatchAgentRun(this.principal, {
           ...baseDispatchParams,
-          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
+          onRunRegistered: id => { thisRunId = id; if (!pendingEntry.run_id) pendingEntry.run_id = id; if (autoCp?.id) envTarget.attachCheckpointRun?.(autoCp.id, id); envTarget.onRunRegistered?.(id); if (options.signal?.aborted) interrupt.triggerBg(id); },
         });
         run = envTarget.permission_mode && this.withDispatchMeta
           ? await this.withDispatchMeta({ permission_mode: envTarget.permission_mode }, dispatchRun)
@@ -260,7 +260,7 @@ export class DshLlmBridgeAdapter {
         const obs = formatEventObservation(ev, observedTools, openTextIndex === null ? backend : undefined);
         if (obs.nativeSessionId) recordNative(obs.nativeSessionId);
         if (obs.errorMessage) lastErrorMessage = obs.errorMessage;
-        if (obs.stderrError) lastStderrLine = obs.stderrError;
+        if (obs.stderrError) lastStderrLine = lastStderrLine ? `${lastStderrLine}\n${obs.stderrError}`.slice(0, 600) : obs.stderrError;
         if (obs.text) {
           // Tool observations have one newline on each side. Markdown folds
           // that newline into prose unless we separate the paragraphs (#99).

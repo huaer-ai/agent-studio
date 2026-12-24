@@ -2,6 +2,62 @@
 // Merges live in-memory AgentRunCoordinator runs with persisted Schema-19 run_history records
 // (matching session_id, parent_session_id, and descendant root_run_id trees) so subagents survive restarts.
 
+import { findCheckpointForRun } from '../git/checkpoint-ops.mjs';
+
+const SAFE_URL_RE = /https:\/\/[^\s"'<>)\]]+/;
+
+function classifyRunError(text) {
+  const s = String(text ?? '').toLowerCase();
+  if (!s) return 'generic';
+  if (/eligib|verify your account|unauthorized|401|not logged in|token expired|invalid_grant|login/.test(s)) return 'auth';
+  if (/429|rate.?limit|quota|freeusagelimit|too many requests|retry-after/.test(s)) return 'rate_limit';
+  if (/not installed inside this sandbox|cli.*not installed|enoent|127/.test(s)) return 'cli_missing';
+  if (/egress|ssrf|403.*policy|proxy/.test(s)) return 'egress';
+  return 'generic';
+}
+
+function extractRunRecoveryMeta(journal, principal, run) {
+  if (!run || !principal || !journal?.hasTables?.() || typeof journal.replayEvents !== 'function') return null;
+  const runId = resolveRunId(run);
+  if (!runId) return null;
+  const isRunning = run.state === 'running' || run.state === 'starting';
+  const isFailed = run.state === 'failed';
+  if (!isRunning && !isFailed) return null;
+  try {
+    const afterSeq = Math.max(0, (run.last_seq ?? 0) - 25);
+    const res = journal.replayEvents(principal, runId, { after_seq: afterSeq, limit: 25 });
+    const evs = Array.isArray(res?.events) ? res.events : [];
+    const lastEv = evs.at(-1);
+    const lastEventAt = lastEv?.timestamp ?? lastEv?.created_at ?? lastEv?.ts ?? run.updated_at ?? run.started_at ?? null;
+    if (!isFailed) return { last_event_at: lastEventAt };
+    const chunks = [];
+    for (const ev of evs) {
+      const d = ev?.data ?? {};
+      if (ev.kind === 'error' || ev.kind === 'stderr' || ev.kind === 'exited') {
+        const raw = d.text ?? d.message ?? (typeof d.error === 'object' ? d.error?.message : d.error) ?? d.reason ?? '';
+        const t = String(raw).trim();
+        if (t) chunks.push(t);
+      } else if (ev.kind === 'result' && d.result?.error) {
+        const re = typeof d.result.error === 'object' ? d.result.error?.message : d.result.error;
+        if (re) chunks.push(String(re).trim());
+      }
+    }
+    if (chunks.length === 0 && run.error_code) chunks.push(String(run.error_code).trim());
+    const combined = chunks.join('\n').trim();
+    const urlMatch = SAFE_URL_RE.exec(combined);
+    const cleanUrl = urlMatch ? urlMatch[0].replace(/[.,;]+$/, '') : null;
+    const concise = combined.replace(/\s*\n+\s*/g, ' ').slice(0, 320);
+    return {
+      last_event_at: lastEventAt,
+      ...(concise ? { error: concise, error_kind: classifyRunError(combined) } : {}),
+      ...(cleanUrl ? { error_url: cleanUrl } : {}),
+    };
+  } catch (err) {
+    if (err?.code !== 'run-not-found') console.warn('agent-studio: cockpit recovery meta probe skipped:', err?.message ?? err);
+    return null;
+  }
+}
+
 function resolveRunId(run) {
   const id = run?.run_id ?? run?.id;
   return typeof id === 'string' && id.trim() ? id.trim() : '';
@@ -37,7 +93,7 @@ function extractLatestStep(journal, principal, run) {
   return null;
 }
 
-function toCockpitRun(d, latestStep = null) {
+function toCockpitRun(d, latestStep = null, recovery = null, checkpointId = null) {
   return {
     run_id: resolveRunId(d),
     session_id: d.session_id,
@@ -57,6 +113,10 @@ function toCockpitRun(d, latestStep = null) {
     usage_summary: d.usage_summary ?? null,
     diff_summary: d.diff_summary ?? null,
     ...(latestStep ? { latest_step: latestStep } : {}),
+    ...(recovery?.last_event_at ? { last_event_at: recovery.last_event_at } : {}),
+    ...(recovery?.error ? { error: recovery.error, error_kind: recovery.error_kind ?? 'generic' } : {}),
+    ...(recovery?.error_url ? { error_url: recovery.error_url } : {}),
+    ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
   };
 }
 
@@ -66,7 +126,7 @@ function runSortTs(r) {
   return Number.isFinite(ts) ? ts : 0;
 }
 
-export function collectSessionRuns(principal, sessionId, coordinator, runLineage) {
+export function collectSessionRuns(principal, sessionId, coordinator, runLineage, { store = null, workspaceId = null } = {}) {
   const rawAll = coordinator?.list?.(principal, {}) ?? [];
   const allLive = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAll) : rawAll;
   const liveIds = new Set(allLive.map(resolveRunId).filter(Boolean));
@@ -126,12 +186,19 @@ export function collectSessionRuns(principal, sessionId, coordinator, runLineage
     ?? null;
   const rawActiveObj = rawActive ? decorate(rawActive) : null;
   const activeStep = rawActiveObj ? extractLatestStep(journal, principal, rawActiveObj) : null;
-  const activeRun = rawActiveObj ? toCockpitRun(rawActiveObj, activeStep) : null;
-  const latestRun = activeRun ?? ownRuns.at(-1) ?? merged.at(-1) ?? null;
+  const cpFor = r => (store && workspaceId && r ? (findCheckpointForRun(store, workspaceId, resolveRunId(r))?.id ?? null) : null);
+  const activeRecovery = rawActiveObj ? extractRunRecoveryMeta(journal, principal, rawActiveObj) : null;
+  const activeRun = rawActiveObj ? toCockpitRun(rawActiveObj, activeStep, activeRecovery, cpFor(rawActiveObj)) : null;
+  const rawLatest = activeRun ? null : (ownRuns.at(-1) ?? merged.at(-1) ?? null);
+  const latestRecovery = rawLatest ? extractRunRecoveryMeta(journal, principal, rawLatest) : null;
+  const latestRun = activeRun ?? (rawLatest ? toCockpitRun(rawLatest, null, latestRecovery, cpFor(rawLatest)) : null);
   const sessionRuns = merged.slice(-20).map(r => {
-    const src = r.run_id === rawActiveObj?.run_id ? rawActiveObj : (r.run_id === latestRun?.run_id ? latestRun : r);
-    const step = r.run_id === rawActiveObj?.run_id ? activeStep : extractLatestStep(journal, principal, src);
-    return toCockpitRun(src, step);
+    const rid = resolveRunId(r);
+    if (rid && rid === activeRun?.run_id) return activeRun;
+    if (rid && rid === latestRun?.run_id) return latestRun;
+    const step = extractLatestStep(journal, principal, r);
+    const rec = extractRunRecoveryMeta(journal, principal, r);
+    return toCockpitRun(r, step, rec, cpFor(r));
   });
   return { activeRun, latestRun, sessionRuns };
 }

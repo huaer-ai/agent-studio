@@ -52,8 +52,28 @@ async function runSafeGit(gitService, args, { ok = [0], readOnly = false, signal
   return res;
 }
 
+async function listUntrackedFiles(gitService, signal) {
+  const res = await runSafeGit(gitService, ['ls-files', '--others', '--exclude-standard', '-z'], { ok: [0, 1], readOnly: true, signal });
+  return String(res.stdout || '').split('\0').map(s => s.trim()).filter(Boolean).slice(0, 500);
+}
+
 export function listWorkspaceCheckpoints(store, workspaceId) {
   return readStoredCheckpoints(store, workspaceId);
+}
+
+export function attachCheckpointRunId(store, workspaceId, checkpointId, runId) {
+  if (!store?.db || !workspaceId || !checkpointId || !runId) return false;
+  const list = readStoredCheckpoints(store, workspaceId);
+  const idx = list.findIndex(c => c?.id === checkpointId);
+  if (idx < 0) return false;
+  list[idx] = { ...list[idx], run_id: runId };
+  writeStoredCheckpoints(store, workspaceId, list);
+  return true;
+}
+
+export function findCheckpointForRun(store, workspaceId, runId) {
+  if (!store?.db || !workspaceId || !runId) return null;
+  return readStoredCheckpoints(store, workspaceId).find(c => c?.run_id === runId) ?? null;
 }
 
 /**
@@ -77,6 +97,7 @@ export async function createWorkspaceCheckpoint(gitService, store, workspaceId, 
   const stashOid = String(stashRes.stdout || '').trim();
   const dirty = OID.test(stashOid);
   const oid = dirty ? stashOid : headOid;
+  const untrackedFiles = await listUntrackedFiles(gitService, signal);
 
   let changedFiles = 0;
   if (dirty) {
@@ -100,6 +121,7 @@ export async function createWorkspaceCheckpoint(gitService, store, workspaceId, 
     branch,
     dirty,
     changed_files: changedFiles,
+    untracked_files: untrackedFiles,
     auto: Boolean(auto),
     created_at: new Date().toISOString(),
   };
@@ -118,8 +140,32 @@ export async function createWorkspaceCheckpoint(gitService, store, workspaceId, 
   return entry;
 }
 
+/** Preview exact changes between a saved checkpoint and the current working tree before restoring. */
+export async function diffWorkspaceCheckpoint(gitService, store, workspaceId, { checkpoint_id, signal } = {}) {
+  requireThat(typeof checkpoint_id === 'string' && CP_ID_RE.test(checkpoint_id), 'invalid-input', 'invalid checkpoint_id');
+  const target = readStoredCheckpoints(store, workspaceId).find(c => c.id === checkpoint_id);
+  requireThat(Boolean(target), 'checkpoint-not-found', `checkpoint ${checkpoint_id} not found`);
+  await gitService.guard(signal, { fresh: true });
+  const refCheck = await runSafeGit(gitService, ['rev-parse', '--verify', '--quiet', `${REF_PREFIX}${target.id}^{commit}`], { ok: [0, 1], readOnly: true, signal });
+  let resolvedOid = String(refCheck.stdout || '').trim();
+  if (!OID.test(resolvedOid) && OID.test(target.oid ?? '')) {
+    const oidCheck = await runSafeGit(gitService, ['rev-parse', '--verify', '--quiet', `${target.oid}^{commit}`], { ok: [0, 1], readOnly: true, signal });
+    resolvedOid = String(oidCheck.stdout || '').trim();
+  }
+  requireThat(OID.test(resolvedOid), 'checkpoint-missing', 'checkpoint commit object is no longer present in Git');
+  const diffRes = await runSafeGit(
+    gitService,
+    ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '-U3', resolvedOid, '--', '.'],
+    { ok: [0, 1], readOnly: true, maxBytes: LIMITS.diff, signal },
+  );
+  const curUntracked = await listUntrackedFiles(gitService, signal);
+  const prevUntracked = new Set(Array.isArray(target.untracked_files) ? target.untracked_files : []);
+  const addedUntracked = Array.isArray(target.untracked_files) ? curUntracked.filter(p => !prevUntracked.has(p)) : [];
+  return { checkpoint: target, diff_text: String(diffRes.stdout || ''), truncated: Boolean(diffRes.truncated), added_untracked: addedUntracked };
+}
+
 /**
- * Restore tracked workspace files to a saved checkpoint.
+ * Restore tracked workspace files to a saved checkpoint and remove new untracked files created after it.
  * Always auto-saves a safety backup checkpoint of the current working tree first so rollbacks are 100% undoable.
  */
 export async function restoreWorkspaceCheckpoint(gitService, store, workspaceId, { checkpoint_id, confirm = false, signal } = {}) {
@@ -151,10 +197,23 @@ export async function restoreWorkspaceCheckpoint(gitService, store, workspaceId,
   await runSafeGit(gitService, ['restore', '--source', resolvedOid, '--staged', '--worktree', '--no-recurse-submodules', '--', '.'], { ok: [0], signal });
   await runSafeGit(gitService, ['reset', '-q', 'HEAD', '--', '.'], { ok: [0, 1], signal });
 
+  let removedUntracked = [];
+  if (Array.isArray(target.untracked_files)) {
+    const prevSet = new Set(target.untracked_files);
+    const curUntracked = await listUntrackedFiles(gitService, signal);
+    const toRemove = curUntracked.filter(p => !prevSet.has(p));
+    for (let i = 0; i < toRemove.length; i += 64) {
+      const chunk = toRemove.slice(i, i + 64);
+      await runSafeGit(gitService, ['clean', '-f', '-q', '-d', '--', ...chunk], { ok: [0, 1], signal });
+    }
+    removedUntracked = toRemove;
+  }
+
   const status = await gitService.status(signal, { trusted: true });
   return {
     restored: target,
     backup_checkpoint: backup,
+    removed_untracked: removedUntracked,
     checkpoints: listWorkspaceCheckpoints(store, workspaceId),
     status,
   };

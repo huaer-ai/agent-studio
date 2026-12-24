@@ -18,12 +18,15 @@ export function defaultContextWindowForModel(providerOrBackend, modelId = '') {
 
 export function extractConciseStderrError(raw) {
   const cleaned = String(raw ?? '').replace(ANSI_ESCAPE_RE, '').replace(STDERR_SECRET_RE, '[redacted]');
+  const lines = [];
   for (const part of cleaned.split(/\r?\n/)) {
     const line = part.replace(/\s+/g, ' ').trim();
     if (!line || line.length < 3) continue;
-    return line.length > 240 ? `${line.slice(0, 240)}…` : line;
+    lines.push(line);
+    if (lines.join('\n').length >= 580) break;
   }
-  return '';
+  const joined = lines.join('\n');
+  return joined.length > 600 ? `${joined.slice(0, 600)}…` : joined;
 }
 
 export const PROVIDER_TO_BACKEND = Object.freeze({
@@ -67,7 +70,7 @@ export function extractLatestUserTurn(messages = [], { allowImages = false } = {
     if (msg?.role === 'assistant' || msg?.role === 'tool') break;
     if (msg?.role !== 'user' || (msg.source !== undefined && msg.source?.kind !== 'user')) continue;
     if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
-      throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts; attachments/images are not supported');
+      throw new StudioError('unsupported-input', 'remote code agent backends only support text prompts and PNG/JPEG/WebP/GIF images; file attachments are not yet supported');
     }
     const images = [];
     if (Array.isArray(msg.images) && msg.images.length > 0) {

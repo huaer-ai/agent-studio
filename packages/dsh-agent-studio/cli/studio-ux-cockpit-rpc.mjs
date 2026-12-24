@@ -96,7 +96,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   const hit = cwd && router?.locate?.(cwd);
   if (!hit) {
     if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
-    const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage);
+    const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store });
     if (sessionRuns.length > 0) {
       return { central_orchestrator: true, session_id: sessionId, active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns };
     }
@@ -142,7 +142,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     };
   }
 
-  const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage);
+  const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store, workspaceId: ws.workspace_id });
 
   let diffSummary = latestRun?.diff_summary ?? null;
   let diffSource = diffSummary ? 'run' : null;
@@ -232,7 +232,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 export async function handleSessionPolicySet(principal, input, {
   ctx, router, workspaces, daemons, coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults, getSessionPersistence, dshModelSync,
 }) {
-  fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id', 'fork_carry_context'], ['session_id']);
+  fields(input, ['session_id', 'backend', 'dsh_provider', 'model', 'reasoning_effort', 'permission_mode', 'expected_run_id', 'fork_carry_context', 'stop_active'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
   if (input.fork_carry_context === true) markSessionForkCarry(store, sessionId);
   const owner = store ?? coordinator;
@@ -261,7 +261,11 @@ export async function handleSessionPolicySet(principal, input, {
 
   let modelSwitch = null;
   let dshSelectModel = null;
-  const active = coordinator?.activeForSession?.(principal, sessionId);
+  let active = coordinator?.activeForSession?.(principal, sessionId);
+  if (input.stop_active === true && active && typeof coordinator?.controlAgentRun === 'function') {
+    await coordinator.controlAgentRun(principal, { op_id: `stop-sw-${Date.now().toString(36)}`, run_id: active.run_id, command: 'interrupt' });
+    active = coordinator?.activeForSession?.(principal, sessionId);
+  }
   const saved = sessionDefaults?.get?.(sessionId);
   const effectiveModelInput = input.model !== undefined
     ? text(input.model, 'model', 256).trim()
@@ -278,25 +282,23 @@ export async function handleSessionPolicySet(principal, input, {
       const bareModel = effectiveModelInput.startsWith(`${dshProvider}/`)
         ? effectiveModelInput.slice(dshProvider.length + 1)
         : effectiveModelInput;
-      sessionDefaults?.set?.(sessionId, {
-        backend: 'dsh',
-        dsh_provider: dshProvider,
-        model: bareModel,
-        ...(effortVal ? { reasoning_effort: effortVal } : {}),
-      });
-      modelSwitch = {
-        mode: 'configured',
-        session_id: sessionId,
-        backend: 'dsh',
-        dsh_provider: dshProvider,
-        model: bareModel,
-        ...(effortVal ? { reasoning_effort: effortVal } : {}),
-      };
-      dshSelectModel = {
-        provider: dshProvider,
-        model: bareModel,
-        ...(effortVal ? { reasoningEffort: effortVal } : {}),
-      };
+      if (active && active.backend !== 'dsh' && input.stop_active !== true) {
+        modelSwitch = {
+          mode: 'fork_required', reason: 'backend_changed', session_id: sessionId,
+          active_run_id: active.run_id, previous_backend: active.backend, backend: 'dsh',
+          dsh_provider: dshProvider, model: bareModel, ...(effortVal ? { reasoning_effort: effortVal } : {}),
+        };
+      } else {
+        sessionDefaults?.set?.(sessionId, {
+          backend: 'dsh', dsh_provider: dshProvider, model: bareModel,
+          ...(effortVal ? { reasoning_effort: effortVal } : {}),
+        });
+        modelSwitch = {
+          mode: 'configured', session_id: sessionId, backend: 'dsh', dsh_provider: dshProvider,
+          model: bareModel, ...(effortVal ? { reasoning_effort: effortVal } : {}),
+        };
+        dshSelectModel = { provider: dshProvider, model: bareModel, ...(effortVal ? { reasoningEffort: effortVal } : {}) };
+      }
     } else {
       if (router?.locate && workspaces?.byAnchor) {
         const sessCwd = ctx?.sessions?.get?.(sessionId)?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), sessionId);

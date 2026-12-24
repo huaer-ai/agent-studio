@@ -131,7 +131,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
       return h(CockpitInboxDrawer, { t, eventTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onOpenPrTab, onCounts: onInboxCounts, onClose });
     }
     if (section === 'runs') {
-      return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
+      return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: (refreshDiff = false) => onChanged?.(Boolean(refreshDiff)), onOpenRuns, onOpenSession, onClose });
     }
     if (!ws) return null;
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onOpenPrTab, onChanged: () => onChanged?.(true), onClose });
