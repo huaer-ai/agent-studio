@@ -36,7 +36,7 @@ export function createSidebarSessionBadge({ React, call, readTimeoutMs, useGloba
       call('workspace.list', { include_failed: true }, { timeoutMs: readTimeoutMs }).catch(err => { void err; return sharedSnap.workspaces; }),
       call('agent.list', {}, { timeoutMs: readTimeoutMs }).then(v => v?.runs ?? []).catch(err => { void err; return sharedSnap.runs; }),
       call('agent.history', { include_read: false, limit: 60 }, { timeoutMs: readTimeoutMs }).then(v => v?.runs ?? (Array.isArray(v) ? v : [])).catch(err => { void err; return sharedSnap.historyRuns; }),
-      call('sessions.search', { limit: 80 }, { timeoutMs: readTimeoutMs }).then(v => v?.sessions ?? []).catch(err => { void err; return null; }),
+      call('session.search', { limit: 80 }, { timeoutMs: readTimeoutMs }).then(v => v?.sessions ?? []).catch(err => { void err; return null; }),
     ]).then(([hosts, workspaces, runs, historyRuns, sessions]) => {
       const sessionsById = Array.isArray(sessions)
         ? new Map(sessions.filter(s => s?.session_id).map(s => [s.session_id, s]))
