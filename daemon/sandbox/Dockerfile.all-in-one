@@ -3,41 +3,55 @@
 # container-external Egress Gateway UDS + per-env preview.sock bridge) and bakes in coding-agent CLIs.
 #
 # Modes (CLI_SOURCE):
-#   - npm (default): installs @anthropic-ai/claude-code, @openai/codex, and opencode-ai from npm registry
-#     (requires Node >= 20 in build or uses NodeSource / base node; works with docker buildx --platform linux/amd64,linux/arm64).
-#   - staged: copies verified host-staged native ELF binaries from build context ./staged-bin/
-#     (claude, codex, codex-code-mode-host, opencode, agy, optional agent-studio-daemon) without external network access.
+#   - npm (default): upgrades Node.js to pinned Node 22 LTS (multi-arch Bookworm) and installs
+#     @anthropic-ai/claude-code, @openai/codex, and opencode-ai from npm registry.
+#   - staged: offline-friendly build copying verified host-staged native ELF binaries from ./staged-bin/
+#     (claude, codex, codex-code-mode-host, opencode, agy, optional agent-studio-daemon).
 
 ARG BASE_IMAGE=agent-studio-sandbox:local
-FROM ${BASE_IMAGE}
-
 ARG CLI_SOURCE=npm
-ARG INSTALL_NPM_PKGS="@anthropic-ai/claude-code @openai/codex opencode-ai"
-ARG BAKED_CLIS="claude,codex,opencode"
 
+FROM ${BASE_IMAGE} AS base
+
+FROM base AS source-staged
 USER root
-
-# Optional staged native binaries directory (empty placeholder in npm mode; populated by build-all-in-one.sh in staged mode).
 COPY staged-bin/ /tmp/as-staged-bin/
-
 RUN set -eux; \
-    if [ "${CLI_SOURCE}" = "staged" ]; then \
-      for bin in agent-studio-daemon claude codex codex-code-mode-host opencode agy; do \
-        if [ -f "/tmp/as-staged-bin/${bin}" ]; then \
-          install -m 0755 "/tmp/as-staged-bin/${bin}" "/usr/local/bin/${bin}"; \
-        fi; \
-      done; \
-    elif [ "${CLI_SOURCE}" = "npm" ]; then \
-      npm install -g --no-audit --no-fund ${INSTALL_NPM_PKGS}; \
-      npm cache clean --force; \
-    else \
-      echo "Unsupported CLI_SOURCE=${CLI_SOURCE} (expected npm or staged)" >&2; \
-      exit 2; \
-    fi; \
-    rm -rf /tmp/as-staged-bin; \
-    chown -R agent:agent /workspace /var/lib/agent-studio/state
+    for bin in agent-studio-daemon claude codex codex-code-mode-host opencode agy; do \
+      if [ -f "/tmp/as-staged-bin/${bin}" ]; then \
+        install -m 0755 "/tmp/as-staged-bin/${bin}" "/usr/local/bin/${bin}"; \
+      fi; \
+    done; \
+    rm -rf /tmp/as-staged-bin
 
-LABEL org.agent-studio.sandbox.variant="all-in-one" \
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node22
+
+FROM base AS source-npm
+ARG INSTALL_NPM_PKGS="@anthropic-ai/claude-code @openai/codex opencode-ai"
+USER root
+COPY --from=node22 /usr/local/bin/node /usr/local/bin/node
+COPY --from=node22 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN set -eux; \
+    if [ "${HTTP_PROXY:-}" = "http://127.0.0.1:18080" ]; then unset HTTP_PROXY http_proxy; fi; \
+    if [ "${HTTPS_PROXY:-}" = "http://127.0.0.1:18080" ]; then unset HTTPS_PROXY https_proxy; fi; \
+    apt-get purge -y --auto-remove nodejs npm >/dev/null 2>&1 || true; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -sf /usr/local/bin/node /usr/bin/node; \
+    ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx; \
+    node --version; \
+    npm install -g --no-audit --no-fund ${INSTALL_NPM_PKGS}; \
+    npm cache clean --force; \
+    chmod -R a+rX /usr/local/lib/node_modules /usr/local/bin
+
+FROM source-${CLI_SOURCE} AS final
+ARG BAKED_CLIS="claude,codex,opencode"
+USER root
+RUN chown -R agent:agent /workspace /var/lib/agent-studio/state
+
+LABEL org.opencontainers.image.source="https://github.com/huaer-ai/agent-studio" \
+      org.opencontainers.image.description="Agent Studio hardened --network none multi-arch sandbox image with coding-agent CLIs" \
+      org.agent-studio.sandbox.variant="all-in-one" \
       org.agent-studio.sandbox.clis="${BAKED_CLIS}"
 
 USER agent

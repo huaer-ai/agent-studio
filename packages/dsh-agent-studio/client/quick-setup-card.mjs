@@ -60,14 +60,27 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     const [gitToken, setGitToken] = useState('');
     const [sandboxImage, setSandboxImage] = useState(() => String(boundProfile?.content?.sandbox_spec?.image ?? '').trim());
     const [localImages, setLocalImages] = useState([]);
+    const [prebuiltImages, setPrebuiltImages] = useState([]);
     const [imagesBusy, setImagesBusy] = useState(false);
+    const [pullingImage, setPullingImage] = useState('');
     const detectImages = async () => {
       if (imagesBusy || !targetHost?.host_id || !targetHost.docker_ready) return;
       setImagesBusy(true);
       try {
         const res = await call('host.docker.images', { host_id: targetHost.host_id });
         if (Array.isArray(res?.images)) setLocalImages(res.images);
+        if (Array.isArray(res?.prebuilt)) setPrebuiltImages(res.prebuilt);
       } catch (err) { void err; } finally { setImagesBusy(false); }
+    };
+    const pullPrebuiltImage = async imageRef => {
+      if (pullingImage || !targetHost?.host_id || !targetHost.docker_ready) return;
+      setPullingImage(imageRef); setError(null);
+      try {
+        const res = await call('host.docker.pull', { host_id: targetHost.host_id, image: imageRef });
+        if (Array.isArray(res?.images)) setLocalImages(res.images);
+        if (Array.isArray(res?.prebuilt)) setPrebuiltImages(res.prebuilt);
+        setSandboxImage(imageRef);
+      } catch (err) { setError(err); } finally { setPullingImage(''); }
     };
     const [bindMode, setBindMode] = useState(defaultHostId ? 'explicit' : 'all');
     const [credStatus, setCredStatus] = useState({});
@@ -374,12 +387,19 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
                 label: imagesBusy ? (t.loading ?? '…') : `🐳 ${t.dockerImagesDetectBtn ?? 'Detect local images'}`,
                 small: true, variant: 'ghost', disabled: imagesBusy, onClick: () => void detectImages(), testId: 'quick-detect-images',
               }) : null),
-            h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'agent-studio-sandbox:local', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' }),
+            h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'ghcr.io/huaer-ai/agent-studio-sandbox:all-in-one-v0.8.0', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' }),
             localImages.length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '4px' } },
               ...localImages.slice(0, 6).map(img => h(Button, {
                 key: img.image, label: `${img.recommended ? '★ ' : ''}${img.image}${img.clis?.length ? ` [${img.clis.join('·')}]` : ''}`, small: true,
                 pressed: sandboxImage.trim() === img.image, variant: img.recommended ? undefined : 'ghost',
                 onClick: () => setSandboxImage(img.image),
+              }))) : null,
+            prebuiltImages.filter(p => !localImages.some(l => l.image === p.image)).length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '4px' } },
+              ...prebuiltImages.filter(p => !localImages.some(l => l.image === p.image)).map(p => h(Button, {
+                key: p.image,
+                label: pullingImage === p.image ? (t.dockerImagePulling ?? 'Pulling…') : `⬇ ${t.dockerImagePullBtn ?? 'Pull'} ${p.image}${p.clis?.length ? ` [${p.clis.join('·')}]` : ''}`,
+                small: true, variant: p.recommended ? 'primary' : 'ghost', disabled: Boolean(pullingImage),
+                onClick: () => void pullPrebuiltImage(p.image),
               }))) : null))) : null,
 
       probe ? h('div', { className: 'as-note', 'data-tone': probe.ok ? 'ok' : 'warn', 'data-testid': 'quick-probe-result' },

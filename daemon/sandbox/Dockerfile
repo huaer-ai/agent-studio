@@ -25,6 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=daemon-builder /out/agent-studio-daemon /usr/local/bin/agent-studio-daemon
 RUN chmod 0755 /usr/local/bin/agent-studio-daemon
 
+LABEL org.opencontainers.image.source="https://github.com/huaer-ai/agent-studio" \
+      org.opencontainers.image.description="Agent Studio hardened --network none multi-arch sandbox base image" \
+      org.agent-studio.sandbox.variant="base"
+
 USER agent
 WORKDIR /workspace
 ENV HOME=/var/lib/agent-studio/state \
