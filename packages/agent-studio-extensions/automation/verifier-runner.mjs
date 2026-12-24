@@ -174,10 +174,21 @@ export async function runReadOnlyVerifier({
   requireThat(host.docker_ready === true, 'docker-unavailable', `host ${host.name} does not have Docker ready for :ro Verifier`);
 
   const assignedProfile = profiles?.assignedForExecution?.(principal, resolvedHostId)?.content;
-  const resolvedImage = String(image ?? assignedProfile?.sandbox_spec?.image ?? '').trim();
-  requireThat(resolvedImage.length > 0, 'invalid-input', 'sandbox image is required for read-only verifier');
-
   const daemon = await daemons.ensureConnected(resolvedHostId);
+  let sourceImage = '';
+  if (!image && sourceEnvId) {
+    try {
+      const src = workspaces.get(principal, sourceEnvId);
+      if (src?.container_id && typeof daemon.inspectSandbox === 'function') {
+        const info = await daemon.inspectSandbox(src.container_id);
+        if (typeof info?.image === 'string' && info.image.trim()) sourceImage = info.image.trim();
+      }
+    } catch (err) {
+      console.warn('verifier source sandbox image probe skipped:', err?.message ?? err);
+    }
+  }
+  const resolvedImage = String(image ?? (sourceImage || assignedProfile?.sandbox_spec?.image || '')).trim();
+  requireThat(resolvedImage.length > 0, 'invalid-input', 'sandbox image is required for read-only verifier');
   const verifierEnvId = id('verify');
 
   // Mechanical :ro mount enforced by Go Host Daemon + DaemonClient fail-closed capability guard (I15).
@@ -198,6 +209,8 @@ export async function runReadOnlyVerifier({
 
   const runId = id('run');
   const chunks = [];
+  const stderrLines = [];
+  const errorMsgs = [];
   let approvalTimedOut = false;
   let exitCode = null;
   let unsub = null;
@@ -231,13 +244,18 @@ export async function runReadOnlyVerifier({
         seenSeqs.add(ev.seq);
       }
       watchdog.observeEvent(ev);
-      if (ev.kind === 'assistant_delta' || ev.kind === 'stdout' || ev.kind === 'stderr') {
-        const chunk = ev.data?.text ?? ev.data?.delta ?? '';
-        if (chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
-      } else if (ev.kind === 'output' && typeof ev.data === 'string') {
-        chunks.push(ev.data);
-      } else if (ev.kind === 'delta' && typeof ev.text === 'string') {
-        chunks.push(ev.text);
+      if (ev.kind === 'assistant_delta' || ev.kind === 'delta' || ev.kind === 'result' || ev.kind === 'stdout') {
+        const chunk = ev.data?.text ?? ev.data?.delta ?? ev.data?.result ?? ev.text ?? '';
+        if (typeof chunk === 'string' && chunk) chunks.push(ev.kind === 'stdout' ? `${chunk}\n` : chunk);
+      } else if (ev.kind === 'stderr') {
+        const line = String(ev.data?.text ?? ev.data?.delta ?? ev.text ?? '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+        if (line) stderrLines.push(line.slice(0, 260));
+      } else if (ev.kind === 'error') {
+        const msg = String(ev.data?.message ?? ev.data?.error ?? ev.message ?? '').trim();
+        if (msg) errorMsgs.push(msg.slice(0, 260));
+      } else if (ev.kind === 'output') {
+        const chunk = typeof ev.data === 'string' ? ev.data : (ev.data?.text ?? '');
+        if (chunk) chunks.push(chunk);
       } else if (ev.kind === 'exited') {
         done = true;
         if (hardTimer) clearTimeout(hardTimer);
@@ -256,12 +274,17 @@ export async function runReadOnlyVerifier({
       unsub = daemon.onEvent?.(handleEvent);
     });
 
+    const verifierEnv = backend === 'opencode'
+      ? { OPENCODE_PERMISSION: JSON.stringify({ external_directory: 'allow', bash: 'allow', read: 'allow', edit: 'deny' }) }
+      : undefined;
+
     await daemon.startAgent({
       run_id: runId,
       env_id: verifierEnvId,
       session_id: `verifier:${apRunId}`,
       backend,
       ...(model ? { model } : {}),
+      ...(verifierEnv ? { env: verifierEnv } : {}),
       container_id: created.container_id,
       workdir: '/workspace',
       prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),
@@ -275,7 +298,15 @@ export async function runReadOnlyVerifier({
     }
 
     await donePromise;
-    const verdict = parseVerifierVerdict(chunks.join(''));
+    const verdict = parseVerifierVerdict(chunks.join('') || stderrLines.join('\n'));
+    if (verdict.parse_error) {
+      const diag = errorMsgs.at(-1)
+        || [...stderrLines].reverse().find(l => /error|fail|not found|denied|reject|127|429|permission/i.test(l))
+        || (exitCode && exitCode !== 0 ? `backend "${backend}" exited with code ${exitCode}` : '');
+      if (diag) {
+        verdict.summary = `${verdict.summary} (${diag})`;
+      }
+    }
     if (approvalTimedOut && verdict.verdict === VerifierVerdict.pass) {
       verdict.verdict = VerifierVerdict.needsHuman;
       verdict.summary = `Approval timed out during verification; human review required. ${verdict.summary}`;

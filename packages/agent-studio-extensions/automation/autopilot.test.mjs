@@ -302,4 +302,54 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     const ids = store.db.prepare('SELECT ap_run_id FROM autopilot_runs ORDER BY ap_run_id').all().map(r => r.ap_run_id);
     assert.deepEqual(ids, ['aprun-fresh-done', 'aprun-old-active']);
   });
+
+  it('runReadOnlyVerifier injects OpenCode /tmp permission, inspects source sandbox image, parses delta/result & surfaces stderr diagnostics (v2.5)', async t => {
+    const startCalls = [];
+    const createCalls = [];
+    const listeners = new Set();
+    let scenario = 'pass';
+    const daemon = {
+      onEvent(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+      async inspectSandbox() { return { image: 'agent-studio-sandbox:rb-opencode-arm64' }; },
+      async createSandbox(p) { createCalls.push(p); return { container_id: 'ctr-ver-v25', workspace_read_only: true }; },
+      async removeSandbox() { return { removed: true }; },
+      async startAgent(p) {
+        startCalls.push(p);
+        setTimeout(() => {
+          const emit = ev => { for (const fn of listeners) fn({ run_id: p.run_id, ...ev }); };
+          if (scenario === 'pass') {
+            emit({ seq: 1, kind: 'delta', data: { text: '<verifier_verdict>{"verdict":"pass","summary":"RO verified","findings":[]}</verifier_verdict>' } });
+            emit({ seq: 2, kind: 'exited', data: { exit_code: 0 } });
+          } else {
+            emit({ seq: 1, kind: 'stderr', data: { text: 'permission requested: external_directory (/tmp/*); auto-rejecting' } });
+            emit({ seq: 2, kind: 'exited', data: { exit_code: 1 } });
+          }
+        }, 5);
+        return { started: true };
+      },
+      async attachAndReplay() { return { events: [] }; },
+    };
+    const { store, service } = makeFixture(t, { withDaemon: daemon });
+    store.db.prepare("UPDATE workspaces SET container_id='ctr-src-opencode' WHERE workspace_id='ws-coder'").run();
+    const res1 = await service.runStandaloneVerifier(store.principal, {
+      workspace_id: 'ws-coder',
+      backend: 'opencode',
+      model: 'hroze-anthropic/deepseek-v4.1-flash',
+      prompt: 'Check /workspace:ro',
+    });
+    assert.equal(res1.verdict, 'pass');
+    assert.equal(res1.summary, 'RO verified');
+    assert.equal(createCalls[0].image, 'agent-studio-sandbox:rb-opencode-arm64');
+    assert.equal(JSON.parse(startCalls[0].env.OPENCODE_PERMISSION).external_directory, 'allow');
+    assert.equal(JSON.parse(startCalls[0].env.OPENCODE_PERMISSION).edit, 'deny');
+
+    scenario = 'fail-diag';
+    const res2 = await service.runStandaloneVerifier(store.principal, {
+      workspace_id: 'ws-coder',
+      backend: 'opencode',
+      prompt: 'Check failure diagnostics',
+    });
+    assert.equal(res2.verdict, 'needs_human');
+    assert.match(res2.summary, /permission requested: external_directory/);
+  });
 });

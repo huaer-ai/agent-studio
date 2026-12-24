@@ -4,6 +4,7 @@ import { dictionary as scDictionary } from './i18n.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
+import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
 import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
 
 const scModalListeners = new Set();
@@ -192,7 +193,11 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
+    let dshTurnOpen = false;
+    try { const tb = useProjection?.('turnBoundary'); dshTurnOpen = tb?.openTurnStartSeq !== null && tb?.openTurnStartSeq !== undefined; } catch { dshTurnOpen = false; }
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
+    const isTurnBusy = Boolean(dshTurnOpen || cockpit?.data?.active_run);
+    usePromptQueueAutoDrain({ React, call, sessionId, isBusy: isTurnBusy, sendDshPrompt });
 
     useEffect(() => {
       setDrawer(null);
