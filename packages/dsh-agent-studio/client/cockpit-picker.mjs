@@ -63,22 +63,54 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const searchRef = useRef(null);
 
     const rawPolicy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
-    const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
-    const dshBackend = dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : '');
-    const policy = {
-      ...rawPolicy,
-      backend: dshBackend || rawPolicy.backend || 'dsh',
-      model: (typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : (rawPolicy.model || ''),
-      reasoning_effort: (typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
-        ? dshSelection.reasoningEffort : (rawPolicy.reasoning_effort || ''),
-    };
     const codeAgents = (Array.isArray(rich?.code_agents) && rich.code_agents.length > 0)
       ? rich.code_agents
       : cpFallbackAgentsFromProfile(rich);
+    const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
+    const dshBackend = dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : '');
+    const dshBackendMissing = Boolean(dshBackend && codeAgents.find(a => a.id === dshBackend)?.workspace_cli_missing);
+    const preferAdapted = Boolean(rawPolicy.auto_adapted_for_sandbox && (!rich?.session_runs || rich.session_runs.length === 0) && (!dshProvider || dshBackendMissing));
+    const policy = {
+      ...rawPolicy,
+      backend: (preferAdapted ? rawPolicy.backend : (dshBackend || rawPolicy.backend)) || 'dsh',
+      model: (preferAdapted ? rawPolicy.model : ((typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : rawPolicy.model)) || '',
+      reasoning_effort: (preferAdapted ? rawPolicy.reasoning_effort : ((typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
+        ? dshSelection.reasoningEffort : rawPolicy.reasoning_effort)) || '',
+    };
 
     const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
     const [openBelow, setOpenBelow] = useState(false);
     const [activeIdx, setActiveIdx] = useState(0);
+    const autoAdaptedRef = useRef(new Set());
+    useEffect(() => {
+      if (!preferAdapted || !sessionId || !rawPolicy.model || autoAdaptedRef.current.has(sessionId)) return;
+      const targetProvider = rawPolicy.dsh_provider || (rawPolicy.backend && rawPolicy.backend !== 'dsh' ? `studio:${rawPolicy.backend}` : '');
+      if (!targetProvider) return;
+      autoAdaptedRef.current.add(sessionId);
+      setAgentFilter(rawPolicy.backend || 'dsh');
+      void (async () => {
+        try {
+          if (typeof selectDshModel === 'function') {
+            await selectDshModel({
+              sessionId,
+              provider: targetProvider,
+              model: rawPolicy.model,
+              ...(rawPolicy.reasoning_effort ? { reasoningEffort: rawPolicy.reasoning_effort } : {}),
+            });
+          }
+          const res = await call('session.policy.set', {
+            session_id: sessionId,
+            backend: rawPolicy.backend,
+            ...(rawPolicy.backend === 'dsh' ? { dsh_provider: targetProvider } : {}),
+            model: rawPolicy.model,
+            ...(rawPolicy.reasoning_effort ? { reasoning_effort: rawPolicy.reasoning_effort } : {}),
+          });
+          onPolicyChanged?.(res);
+        } catch (err) {
+          void err;
+        }
+      })();
+    }, [preferAdapted, sessionId, rawPolicy.backend, rawPolicy.dsh_provider, rawPolicy.model, rawPolicy.reasoning_effort]);
     useEffect(() => {
       if (open && policy.backend && codeAgents.some(a => a.id === policy.backend)) {
         setAgentFilter(policy.backend);

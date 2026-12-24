@@ -9,7 +9,7 @@ import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { collectSessionRuns } from './cockpit-session-runs.mjs';
 import { markSessionForkCarry } from './worktree-handoff.mjs';
 import { recordExplicitSessionDefault } from './session-defaults.mjs';
-import { assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
+import { adaptDefaultPolicyForSandbox, assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -160,7 +160,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   const dshDefBackend = typeof dshDef?.provider === 'string' && dshDef.provider.startsWith('studio:') ? dshDef.provider.slice(7) : '';
   const effectiveBackend = activeRun?.backend ?? savedDefault?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
   const boundForBackend = profileSummary?.bindings?.[effectiveBackend] ?? firstBindingEntry?.[1] ?? null;
-  const sessionPolicy = {
+  let sessionPolicy = {
     backend: effectiveBackend,
     ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
     model: activeRun?.model ?? savedDefault?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
@@ -181,6 +181,11 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     if (sbProbe.probed) {
       sandboxTools = sbProbe.tools;
       projectedAgents = projectAgentsForSandbox(projectedAgents, { sandboxTools: sbProbe, image: ws.image || ws.name || null });
+      sessionPolicy = adaptDefaultPolicyForSandbox(sessionPolicy, projectedAgents, {
+        bindings: profileSummary?.bindings ?? {},
+        hasExplicitDefault: Boolean(savedDefault),
+        hasRuns: Boolean(activeRun || latestRun || sessionRuns.length > 0),
+      });
     }
   }
   const dshModelsCount = (codeAgentsCatalog?.dsh_models?.providers ?? []).reduce((n, p) => n + (p.models?.length ?? 0), 0);

@@ -160,6 +160,64 @@ export async function assertSandboxBackendInstalled({ daemonClient, containerId,
   }));
 }
 
+/**
+ * When opening a brand-new sandbox session (no explicit saved default and no prior runs),
+ * automatically adapt the default backend/model if the host-level default CLI is absent inside
+ * this sandbox container (e.g. an opencode-only sandbox image shouldn't default to missing claude-code).
+ */
+export function adaptDefaultPolicyForSandbox(sessionPolicy, projectedAgents, { bindings = {}, hasExplicitDefault = false, hasRuns = false } = {}) {
+  if (!sessionPolicy || hasExplicitDefault || hasRuns || !Array.isArray(projectedAgents) || projectedAgents.length === 0) {
+    return sessionPolicy;
+  }
+  const cur = projectedAgents.find(a => a && a.id === sessionPolicy.backend);
+  if (!cur || !cur.workspace_cli_missing) return sessionPolicy;
+
+  const isUsableModel = (ag, m) => {
+    if (!m?.id) return false;
+    const agyOk = ag.id === 'agy' && Boolean(ag.hosts?.some(x => x.agy_sandbox_token_support));
+    if (m.source === 'subscription' && !['claude-code', 'codex'].includes(ag.id) && !agyOk) return false;
+    return true;
+  };
+  const pickModelFor = ag => {
+    const models = (ag?.models ?? []).filter(m => isUsableModel(ag, m));
+    if (models.length === 0) return null;
+    const bound = bindings?.[ag.id]?.model;
+    if (bound) {
+      const exact = models.find(m => m.dsh_model === bound || m.id === bound || m.id.endsWith(`/${bound}`));
+      if (exact) return exact;
+    }
+    return models.find(m => m.configured !== false && m.source !== 'free')
+      ?? models.find(m => m.configured !== false)
+      ?? models[0];
+  };
+
+  const candidates = projectedAgents.filter(a => a && a.id !== 'dsh' && !a.workspace_cli_missing && a.ready);
+  const ordered = [
+    ...candidates.filter(a => Boolean(bindings?.[a.id]?.model)),
+    ...candidates.filter(a => !bindings?.[a.id]?.model),
+    ...projectedAgents.filter(a => a && a.id === 'dsh'),
+  ];
+  for (const ag of ordered) {
+    const picked = pickModelFor(ag);
+    if (!picked) continue;
+    const nextProvider = ag.id === 'dsh'
+      ? (picked.dsh_provider || picked.route || '')
+      : (ag.dsh_provider || `studio:${ag.id}`);
+    const boundEffort = bindings?.[ag.id]?.reasoningEffort || '';
+    const effort = (boundEffort && Array.isArray(picked.reasoningEfforts) && picked.reasoningEfforts.includes(boundEffort))
+      ? boundEffort : '';
+    return {
+      ...sessionPolicy,
+      backend: ag.id,
+      ...(nextProvider ? { dsh_provider: nextProvider } : {}),
+      model: picked.dsh_model || picked.id,
+      reasoning_effort: effort,
+      auto_adapted_for_sandbox: true,
+    };
+  }
+  return sessionPolicy;
+}
+
 /** Bridge lifecycle hooks persisting every interactive DshLlmBridgeAdapter run & event to Schema-19 RunJournal. */
 export function createBridgeRunLifecycleHooks({ runLineage, principal, environmentId }) {
   if (!runLineage) return {};

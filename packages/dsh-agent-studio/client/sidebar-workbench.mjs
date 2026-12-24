@@ -255,11 +255,15 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     };
 
     const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
-    const inboxBadge = inboxCounts ? inboxCounts.total_attention : globalApprovals;
+    const inboxActionable = inboxCounts
+      ? (typeof inboxCounts.actionable === 'number' ? inboxCounts.actionable : (inboxCounts.approvals ?? 0) + (inboxCounts.prs ?? 0))
+      : globalApprovals;
+    const inboxUnreadOnly = inboxActionable === 0 && (inboxCounts?.unread ?? 0) > 0;
     const inboxTab = {
       id: 'inbox',
-      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxBadge > 0 ? ` (${inboxBadge})` : ''}`,
-      warn: globalApprovals > 0 || (inboxCounts?.approvals ?? 0) > 0,
+      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxActionable > 0 ? ` (${inboxActionable})` : (inboxUnreadOnly ? ' ·' : '')}`,
+      title: inboxUnreadOnly ? `${inboxCounts.unread} ${t.inboxFilterUnread ?? 'Unread'}` : undefined,
+      warn: globalApprovals > 0 || (inboxCounts?.approvals ?? 0) > 0 || (inboxCounts?.failed_unread ?? 0) > 0,
     };
     const tabs = isOrchOnly
       ? [inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]
@@ -286,6 +290,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
             key: item.id, type: 'button', role: 'tab', 'aria-selected': String(effectiveSection === item.id),
             className: 'as-wb-tab', 'data-active': String(effectiveSection === item.id),
             'data-warn': item.warn ? 'true' : undefined, 'data-testid': `wb-tab-${item.id}`,
+            ...(item.title ? { title: item.title } : {}),
             onClick: () => pickSection(item.id),
           }, item.label))),
         h(WbButton, { label: '↻', small: true, variant: 'ghost', title: t.refresh ?? 'Refresh', onClick: () => void loadStatus(effectiveSection === 'diff'), testId: 'wb-refresh' })),

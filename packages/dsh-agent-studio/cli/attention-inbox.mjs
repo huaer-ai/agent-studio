@@ -10,6 +10,7 @@ const ATTENTION_PR_STATES = new Set(['awaiting_human', 'ready_to_merge']);
 const FAILING_CI_STATES = new Set(['failing', 'failed']);
 const MAX_UNREAD_ITEMS = 30;
 const MAX_SETTLE_BATCH = 100;
+const MAX_ALL_UNREAD_SETTLE = 500;
 
 function isUnreadTerminalRun(run) {
   if (!run || !TERMINAL_STATES.has(run.state)) return false;
@@ -171,8 +172,11 @@ export function settleInboxItems(principal, input = {}, { runLineage } = {}) {
   requireThat(Boolean(journal?.hasTables?.()), 'journal-unavailable', 'run journal tables are not initialized');
   let targetIds = [];
   if (input.all_unread === true) {
-    const history = journal.listHistory(principal, { limit: MAX_SETTLE_BATCH, include_read: false }) ?? [];
-    targetIds = history.filter(isUnreadTerminalRun).map(r => r.run_id);
+    const history = journal.listHistory(principal, { limit: MAX_ALL_UNREAD_SETTLE, include_read: false }) ?? [];
+    const completedOnly = input.completed_only === true;
+    targetIds = history
+      .filter(r => isUnreadTerminalRun(r) && (!completedOnly || r.state === RunState.completed))
+      .map(r => r.run_id);
   } else {
     requireThat(Array.isArray(input.run_ids) && input.run_ids.length > 0 && input.run_ids.length <= MAX_SETTLE_BATCH,
       'invalid-input', `run_ids must contain 1 to ${MAX_SETTLE_BATCH} run IDs (or set all_unread: true)`);

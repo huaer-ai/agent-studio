@@ -43,7 +43,15 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         if (!alive.current) return;
         setData(res ?? null);
         setError(null);
-        if (res?.counts) onCounts?.(res.counts);
+        if (res?.counts) {
+          const failedUnread = (Array.isArray(res.unread) ? res.unread : [])
+            .filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
+          onCounts?.({
+            ...res.counts,
+            failed_unread: failedUnread,
+            actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + failedUnread,
+          });
+        }
       } catch (err) {
         if (alive.current && !silent) setError(err);
       } finally {
@@ -75,11 +83,11 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    const settleAll = async () => {
+    const settleAll = async (completedOnly = false) => {
       if (busyId) return;
-      setBusyId('__all__'); setError(null);
+      setBusyId(completedOnly ? '__completed__' : '__all__'); setError(null);
       try {
-        await call('inbox.settle', { all_unread: true });
+        await call('inbox.settle', completedOnly ? { all_unread: true, completed_only: true } : { all_unread: true });
         if (alive.current) await loadInbox(true);
       } catch (err) {
         if (alive.current) setError(err);
@@ -108,14 +116,19 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     const running = Array.isArray(data?.running) ? data.running : [];
     const prs = Array.isArray(data?.prs) ? data.prs : [];
     const unread = Array.isArray(data?.unread) ? data.unread : [];
+    const failedUnread = unread.filter(u => u?.state === 'failed' || u?.state === 'interrupted');
+    const completedUnreadCount = unread.filter(u => u?.state === 'completed').length;
+    const actionableItems = [...approvals, ...prs, ...failedUnread];
 
-    const visible = filter === 'approvals' ? approvals
+    const visible = filter === 'actionable' ? actionableItems
+      : filter === 'approvals' ? approvals
       : filter === 'running' ? running
       : filter === 'prs' ? prs
       : filter === 'unread' ? unread
       : [...approvals, ...prs, ...running, ...unread];
 
     const filters = [
+      { id: 'actionable', label: `! ${t.inboxFilterActionable ?? 'Needs action'} (${actionableItems.length})`, warn: actionableItems.length > 0 },
       { id: 'all', label: `${t.inboxFilterAll ?? 'All'} (${approvals.length + prs.length + running.length + unread.length})` },
       { id: 'approvals', label: `! ${t.inboxFilterApprovals ?? 'Approvals'} (${counts.approvals})`, warn: counts.approvals > 0 },
       { id: 'prs', label: `🔀 ${t.inboxFilterPrs ?? 'PRs'} (${counts.prs})`, warn: prs.some(p => p.ci_state === 'failing' || p.ci_state === 'failed') },
@@ -174,10 +187,15 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }, 'data-testid': 'cockpit-inbox-drawer' },
       h('div', { className: 'as-head' },
         h('strong', { className: 'as-title as-grow' }, `📥 ${t.inboxTitle ?? 'Fleet Attention Inbox'}`),
+        completedUnreadCount > 0 && failedUnread.length > 0 ? h(Button, {
+          label: busyId === '__completed__' ? '…' : (t.inboxClearCompleted ?? 'Clear completed'),
+          small: true, variant: 'ghost', disabled: Boolean(busyId),
+          onClick: () => void settleAll(true), testId: 'inbox-clear-completed',
+        }) : null,
         counts.unread > 0 ? h(Button, {
           label: busyId === '__all__' ? '…' : (t.inboxMarkAllRead ?? 'Mark all read'),
           small: true, variant: 'ghost', disabled: Boolean(busyId),
-          onClick: () => void settleAll(), testId: 'inbox-mark-all-read',
+          onClick: () => void settleAll(false), testId: 'inbox-mark-all-read',
         }) : null,
         h(Button, { label: loading ? '…' : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadInbox(false), testId: 'inbox-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'inbox-close' })),
