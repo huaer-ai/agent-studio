@@ -1,6 +1,7 @@
 // v1.7 Interactive In-Session PR / CI & Review Reactions Drawer (+ v2.1 Issues Browser sub-tab).
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cpr` / `CPR_`.
 import { createCockpitIssuesDrawer } from './cockpit-issues-drawer.mjs';
+import { createPrThreadsPanel } from './cockpit-pr-threads.mjs';
 
 function cprBuildCompareUrl(upstreamUrl, branch) {
   if (!upstreamUrl || !branch || branch === 'HEAD') return null;
@@ -41,6 +42,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const CockpitIssuesDrawer = createCockpitIssuesDrawer({ React, call, Button, Problem });
+  const PrThreadsPanel = createPrThreadsPanel({ React, call, Button, Problem });
 
   return function CockpitPrDrawer({ t, workspace, initialBinding = null, initialSubTab = 'pr', onSendPrompt, onSpawnedSession, onChanged, onClose }) {
     const [subTab, setSubTab] = useState(initialSubTab === 'issues' ? 'issues' : 'pr');
@@ -53,6 +55,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const [confirmMerge, setConfirmMerge] = useState(false);
     const [mergeMethod, setMergeMethod] = useState('squash');
     const [ciLogs, setCiLogs] = useState(null);
+    const [threadsOpen, setThreadsOpen] = useState(false);
     const [createOpen, setCreateOpen] = useState(false);
     const [draftTitle, setDraftTitle] = useState('');
     const [draftBase, setDraftBase] = useState('');
@@ -287,6 +290,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 onClick: () => void loadCiLogs(), testId: 'cockpit-pr-ci-logs',
               }),
               h(Button, {
+                label: `💬 ${t.prThreadsTitle ?? 'Review Threads'}`, small: true, pressed: threadsOpen, disabled: Boolean(busy),
+                onClick: () => setThreadsOpen(v => !v), testId: 'cockpit-pr-threads-toggle',
+              }),
+              h(Button, {
                 label: `⟳ ${t.cockpitPrSyncBtn ?? 'Sync CI'}`, small: true, disabled: Boolean(busy),
                 onClick: () => runAction('sync', 'pr.sync_now', { binding_id: binding.binding_id }, t.cockpitPrSynced ?? 'PR/CI status synced.'),
                 testId: 'cockpit-pr-sync',
@@ -310,6 +317,10 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 : h(React.Fragment, null,
                     h(Button, { label: t.cockpitPrUnbindConfirm ?? 'Unbind PR?', small: true, danger: true, disabled: Boolean(busy), onClick: () => { setConfirmUnbind(false); void runAction('unbind', 'pr.unbind', { binding_id: binding.binding_id }, t.cockpitPrUnboundDone ?? 'PR unbound.'); }, testId: 'cockpit-pr-unbind-confirm' }),
                     h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setConfirmUnbind(false) }))),
+
+            threadsOpen ? h(PrThreadsPanel, {
+              t, binding, onSendPrompt, onFeedback: setFeedback, onClose: () => setThreadsOpen(false),
+            }) : null,
 
             ciLogs ? h('div', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-logs-panel' },
               h('div', { className: 'as-row', style: { justifyContent: 'space-between' } },

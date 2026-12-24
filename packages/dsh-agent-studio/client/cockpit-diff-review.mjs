@@ -9,13 +9,14 @@ export function cdrAnnotateUnifiedLines(lines) {
   const out = [];
   let oldNo = 0;
   let newNo = 0;
+  let hunkIdx = 0;
   for (let idx = 0; idx < arr.length; idx++) {
     const raw = String(arr[idx] ?? '');
     const hm = CDR_HUNK_RE.exec(raw);
     if (hm) {
       oldNo = Number(hm[1]);
       newNo = Number(hm[2]);
-      out.push({ idx, raw, kind: 'hunk', oldNo: '', newNo: '', lineNo: null, side: null, snippet: '', commentable: false });
+      out.push({ idx, raw, kind: 'hunk', hunkIndex: hunkIdx++, oldNo: '', newNo: '', lineNo: null, side: null, snippet: '', commentable: false });
       continue;
     }
     if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('\\ ')) {

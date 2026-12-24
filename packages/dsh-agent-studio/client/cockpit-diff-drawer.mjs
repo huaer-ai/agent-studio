@@ -3,47 +3,15 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
 import { cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
 import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrRenderInlineComments, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
+import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
-
-function cdMergeFileList(gitStatus, initialDiff) {
-  const stats = new Map();
-  for (const f of (Array.isArray(initialDiff?.files) ? initialDiff.files : [])) {
-    if (f?.path) stats.set(f.path, f);
-  }
-  if (gitStatus?.repository === true && Array.isArray(gitStatus.entries)) {
-    const out = [];
-    for (const e of gitStatus.entries) {
-      const s = stats.get(e.path);
-      out.push({
-        path: e.path,
-        kind: e.kind || 'modified',
-        staged: Boolean(e.staged),
-        unstaged: Boolean(e.unstaged),
-        untracked: e.kind === 'untracked',
-        additions: s ? (s.additions ?? s.insertions ?? 0) : null,
-        deletions: s ? (s.deletions ?? 0) : null,
-        binary: Boolean(s?.binary),
-      });
-    }
-    return out;
-  }
-  return (Array.isArray(initialDiff?.files) ? initialDiff.files : []).map(f => ({
-    path: f.path,
-    kind: f.status || 'modified',
-    staged: false,
-    unstaged: true,
-    untracked: f.status === 'untracked' || f.untracked === true,
-    additions: f.additions ?? f.insertions ?? 0,
-    deletions: f.deletions ?? 0,
-    binary: Boolean(f.binary),
-  }));
-}
 
 export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const CheckpointsSection = createCheckpointsSection({ React, call, Button });
+  const CommitHistorySection = createCommitHistorySection({ React, call, Button });
   const BranchPanel = createBranchPanel({ React, call, Button });
   const DiffReviewBar = createDiffReviewBar({ React, Button });
   const InlineCommentBox = createInlineCommentBox({ React, Button });
@@ -65,6 +33,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
     const [fileDiff, setFileDiff] = useState(null);
     const [diffLoading, setDiffLoading] = useState(false);
     const [confirmDiscard, setConfirmDiscard] = useState(null);
+    const [confirmHunkRevert, setConfirmHunkRevert] = useState(null);
     const [commitMsg, setCommitMsg] = useState('');
     const [reviewComments, setReviewComments] = useState([]);
     const [commentTarget, setCommentTarget] = useState(null);
@@ -164,7 +133,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       return () => { aliveRef.current = false; };
     }, [workspaceId]);
 
-    const files = cdMergeFileList(status, initialDiff);
+    const files = cghMergeFileList(status, initialDiff);
     const filterQ = fileFilter.trim().toLowerCase();
     const visibleFiles = filterQ ? files.filter(f => f.path.toLowerCase().includes(filterQ)) : files;
     const stagedFiles = files.filter(f => f.staged);
@@ -196,9 +165,14 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
         if (res && typeof res.repository === 'boolean') setStatus(res);
         else await loadStatus(false);
         if (selectedPath) {
-          const updated = cdMergeFileList(res?.repository !== undefined ? res : status, initialDiff).find(f => f.path === selectedPath);
-          if (updated) void loadFileDiff(updated, diffScope);
-          else { setSelectedPath(null); setFileDiff(null); }
+          const updated = cghMergeFileList(res?.repository !== undefined ? res : status, initialDiff).find(f => f.path === selectedPath);
+          if (updated) {
+            const nextScope = diffScope === 'staged'
+              ? (updated.staged ? 'staged' : 'unstaged')
+              : (updated.unstaged || updated.untracked ? 'unstaged' : 'staged');
+            if (nextScope !== diffScope) setDiffScope(nextScope);
+            void loadFileDiff(updated, nextScope);
+          } else { setSelectedPath(null); setFileDiff(null); }
         }
         if (okMsg) setFeedback(typeof okMsg === 'function' ? okMsg(res) : okMsg);
         await onChanged?.();
@@ -267,6 +241,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
             onClick: () => setTab('changes'), testId: 'cockpit-diff-tab-changes',
           }),
           h(Button, {
+            label: `🕘 ${t.gitHistoryTab ?? 'History'}`, small: true, pressed: tab === 'history',
+            onClick: () => setTab('history'), testId: 'cockpit-diff-tab-history',
+          }),
+          h(Button, {
             label: `⟲ ${t.cockpitCheckpointsTab ?? 'Checkpoints'}${checkpoints.length > 0 ? ` (${checkpoints.length})` : ''}`, small: true,
             pressed: tab === 'checkpoints', onClick: () => { setTab('checkpoints'); void loadCheckpoints(); },
             testId: 'cockpit-diff-tab-checkpoints',
@@ -286,10 +264,10 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           testId: 'cockpit-stage-all',
         }) : null,
         h(Button, {
-          label: loading ? (t.loading ?? '…') : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost',
+          label: loading ? '…' : '↻', small: true, variant: 'ghost', title: t.refresh ?? 'Refresh',
           disabled: loading || Boolean(busy), onClick: () => { void loadStatus(true); void loadCheckpoints(); }, testId: 'cockpit-diff-refresh',
         }),
-        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-diff-close' })),
+        onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-diff-close' }) : null),
 
       error ? h(Problem, { t, error, testId: 'cockpit-diff-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'cockpit-diff-feedback' }, feedback) : null,
@@ -312,6 +290,8 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       }) : null,
 
       !isRepo ? h('div', { className: 'as-muted' }, t.cockpitNotGitRepo ?? 'Not a Git repository.')
+        : tab === 'history'
+          ? h(CommitHistorySection, { t, workspaceId, onSendPrompt, onError: setError, onFeedback: setFeedback })
         : tab === 'checkpoints'
           ? h(CheckpointsSection, {
               t, workspaceId, checkpoints, loading: cpLoading, busy, setBusy,
@@ -409,7 +389,13 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                                     item.commentable ? h('span', { className: 'as-diff-gutter' },
                                       h('span', { className: 'as-diff-plus', 'aria-hidden': true }, '+'),
                                       h('span', null, item.side === 'old' ? item.oldNo : item.newNo)) : null,
-                                    h('span', { className: 'as-diff-code' }, item.raw || ' '))];
+                                    h('span', { className: 'as-diff-code' }, item.raw || ' '),
+                                    item.kind === 'hunk' ? cghRenderHunkControls(h, Button, {
+                                      t, path: f.path, hunkIndex: item.hunkIndex, isStaged: diffScope === 'staged' || (f.staged && !f.unstaged),
+                                      isUntracked: f.untracked, busy, confirmRevertKey: confirmHunkRevert,
+                                      onConfirmRevert: setConfirmHunkRevert, onCancelRevert: () => setConfirmHunkRevert(null),
+                                      onApplyHunk: (p, hi, act, conf) => { setConfirmHunkRevert(null); void runGitAction(`hunk:${act}:${hi}`, () => call('git.hunk.apply', { workspace_id: workspaceId, path: p, hunk_index: hi, action: act, ...(conf ? { confirm: true } : {}) }).then(r => r?.status ?? r)); },
+                                    }) : null)];
                                   if (lineComments.length > 0) {
                                     nodes.push(h('div', { key: `c-${item.idx}` }, cdrRenderInlineComments(h, Button, lineComments, removeReviewComment, t)));
                                   }
