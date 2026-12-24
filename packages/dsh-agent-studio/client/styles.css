@@ -264,6 +264,15 @@ textarea.as-input{resize:vertical}
 .as-term-screen{background:#0d1117;color:#e6edf3;border:1px solid var(--as-border);border-radius:8px;padding:8px 10px;height:380px;overflow-y:auto;overflow-x:auto;font:12px/17px var(--dsw-font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);white-space:pre;outline:none;cursor:text;user-select:text}
 .as-term-screen[data-focused=true]{border-color:var(--as-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--as-accent) 22%,transparent)}
 .as-term-line{min-height:17px}
+.as-telemetry-wrap{display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px dashed var(--as-soft)}
+.as-telemetry-grid{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.as-meter-item{display:flex;flex-direction:column;gap:3px;min-width:150px;flex:0 1 190px}
+.as-meter-head{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:11.5px}
+.as-meter-label{font-weight:600;color:var(--as-ink)}
+.as-meter-track{height:5px;border-radius:999px;background:color-mix(in srgb,var(--as-border) 65%,transparent);overflow:hidden}
+.as-meter-fill{height:100%;border-radius:999px;transition:width .25s ease;background:var(--as-ok)}
+.as-meter-fill[data-tone=warn]{background:var(--as-warn)}
+.as-meter-fill[data-tone=bad]{background:var(--as-danger)}
 .as-ibx-card{border:1px solid var(--as-border);border-left:3px solid var(--as-border);border-radius:8px;padding:8px 10px;background:var(--as-layer);display:flex;flex-direction:column;gap:5px;min-width:0}
 .as-ibx-card[data-tone=bad]{border-left-color:var(--as-danger)}
 .as-ibx-card[data-tone=warn]{border-left-color:var(--as-warn)}

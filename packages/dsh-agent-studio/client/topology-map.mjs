@@ -42,7 +42,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
   const h = React.createElement;
   const { useState } = React;
 
-  return function TopologySection({ t, data, viewMode, setViewMode, go, openHere, openSession }) {
+  return function TopologySection({ t, data, telemetryByHost = {}, viewMode, setViewMode, go, openHere, openSession }) {
     const [query, setQuery] = useState('');
     const [zoom, setZoom] = useState(100);
     const [probing, setProbing] = useState(false);
@@ -139,7 +139,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
               const transportLabel = host.transport === 'daemon' ? '反向 WS' : 'SSH';
               const prof = profiles.find(p => p.profile_id === host.profile_id);
               const eg = egressMap[host.host_id];
-              const res = resourcesByHost[host.host_id];
+              const res = resourcesByHost[host.host_id] ?? telemetryByHost?.[host.host_id]?.resources ?? null;
               const cliTools = ['claude', 'codex', 'opencode', 'agy'].filter(k => Boolean(host.tools?.[k]));
               const loadPct = res?.cores && res?.load1 !== null ? Math.min(100, Math.round((Number(res.load1) / Math.max(1, Number(res.cores))) * 100)) : null;
 
