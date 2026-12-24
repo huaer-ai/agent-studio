@@ -138,6 +138,11 @@ export function createStudioPaletteHandlers({ call, readTimeoutMs, getUiWorkspac
     openTab: (name, nextIntent = null) => openStudioTab?.(name, nextIntent),
     openInbox: () => { if (!openSidebarWorkbench(null, 'inbox')) openStudioTab?.('runs'); },
     openRunsBoard: () => openStudioTab?.('runs', { view: 'board' }),
+    openSession(sessionId) {
+      const uiWs = getUiWorkspace?.();
+      if (sessionId && uiWs?.openSession) { void uiWs.openSession(sessionId); return; }
+      openStudioTab?.('runs');
+    },
     openRun(r) {
       const uiWs = getUiWorkspace?.();
       const dshWs = getDshWorkspaces?.();

@@ -43,32 +43,33 @@ export function subscribeCockpitChanged(fn) {
   return () => { wbCockpitListeners.delete(fn); };
 }
 
-function wbSetSection(sessionId, section) {
+function wbSetSection(sessionId, section, opts = {}) {
   const next = wbNormalizeSection(section, 'diff');
   if (sessionId) wbSectionBySession.set(sessionId, next);
   for (const fn of wbSectionListeners) {
-    try { fn({ sessionId, section: next }); } catch (err) { console.warn(err); }
+    try { fn({ sessionId, section: next, runId: opts?.runId ?? null }); } catch (err) { console.warn(err); }
   }
   return next;
 }
 
 /** Open or focus the Agent Studio Workbench in DSH's native Right Sidebar at the requested section. */
-export function openSidebarWorkbench(sessionId, section = 'diff') {
+export function openSidebarWorkbench(sessionId, section = 'diff', opts = {}) {
   const sr = wbActiveSidebar;
   if (!sr) return false;
-  const next = wbSetSection(sessionId, section);
+  const next = wbSetSection(sessionId, section, opts);
+  const navParams = { section: next, ...(opts?.runId ? { runId: opts.runId } : {}) };
   try {
     const mounted = typeof sr.mounted?.getSnapshot === 'function' ? sr.mounted.getSnapshot() : undefined;
     if (sessionId && mounted !== undefined && mounted !== sessionId && typeof sr.openTabIn === 'function') {
-      sr.openTabIn(sessionId, WB_TAB_KIND, { params: { section: next } });
+      sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams });
       return true;
     }
     if (typeof sr.openTab === 'function') {
-      sr.openTab(WB_TAB_KIND, { params: { section: next } });
+      sr.openTab(WB_TAB_KIND, { params: navParams });
       return true;
     }
     if (sessionId && typeof sr.openTabIn === 'function') {
-      sr.openTabIn(sessionId, WB_TAB_KIND, { params: { section: next } });
+      sr.openTabIn(sessionId, WB_TAB_KIND, { params: navParams });
       return true;
     }
   } catch (err) {
@@ -124,13 +125,13 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
   const WorktreeSettleDrawer = createWorktreeSettleDrawer({ React, call, Button, Problem });
   const WorktreeSpawnDrawer = createWorktreeSpawnDrawer({ React, call, Button, Problem });
 
-  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
+  return function WorkbenchSectionView({ section, t, sessionId, ws, rich, sessionRuns, eventTick = 0, initialPreviewPort = null, initialRunId = null, onSendPrompt, onOpenPreviewPort, onOpenPrTab, onInboxCounts, onChanged, onOpenRuns, onOpenSession, onSpawnedSession, onClose }) {
     if (!section) return null;
     if (section === 'inbox') {
       return h(CockpitInboxDrawer, { t, eventTick, onOpenSession, onOpenWorkspace: onSpawnedSession, onOpenRuns, onOpenPrTab, onCounts: onInboxCounts, onClose });
     }
     if (section === 'runs') {
-      return h(CockpitRunsDrawer, { t, sessionRuns, currentSessionId: sessionId, onSendPrompt, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
+      return h(CockpitRunsDrawer, { t, sessionRuns, workspaceId: ws?.workspace_id ?? null, initialRunId, currentSessionId: sessionId, onSendPrompt, onActionDone: () => onChanged?.(false), onOpenRuns, onOpenSession, onClose });
     }
     if (!ws) return null;
     if (section === 'diff') return h(CockpitDiffDrawer, { t, workspaceId: ws.workspace_id, initialDiff: rich?.diff_summary ?? null, diffSource: rich?.diff_source ?? null, onSendPrompt, onChanged: () => onChanged?.(true), onClose });
@@ -182,8 +183,10 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
   function WorkbenchBody({ sessionId, useTabInfo }) {
     const tabInfo = typeof useTabInfo === 'function' ? useTabInfo() : null;
     const navSec = tabInfo?.tab?.navigation?.params?.section;
+    const navRunId = tabInfo?.tab?.navigation?.params?.runId ?? null;
     const navRev = tabInfo?.tab?.navigation?.revision ?? 0;
     const [section, setSection] = useState(() => wbNormalizeSection(navSec ?? wbSectionBySession.get(sessionId), 'diff'));
+    const [focusRunId, setFocusRunId] = useState(navRunId);
     const [pendingPort, setPendingPort] = useState(null);
     const [inboxCounts, setInboxCounts] = useState(null);
     const [rich, setRich] = useState(null);
@@ -197,10 +200,16 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         setSection(navSec);
         if (sessionId) wbSectionBySession.set(sessionId, navSec);
       }
-    }, [navSec, navRev, sessionId]);
+      if (navRunId) setFocusRunId(navRunId);
+    }, [navSec, navRunId, navRev, sessionId]);
 
     useEffect(() => {
-      const onSec = ev => { if (!sessionId || ev.sessionId === sessionId) setSection(ev.section); };
+      const onSec = ev => {
+        if (!sessionId || ev.sessionId === sessionId) {
+          setSection(ev.section);
+          if (ev.runId) setFocusRunId(ev.runId);
+        }
+      };
       wbSectionListeners.add(onSec);
       return () => { wbSectionListeners.delete(onSec); };
     }, [sessionId]);
@@ -307,7 +316,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
           : h(WorkbenchSectionView, {
               section: effectiveSection, t, sessionId, ws, rich, sessionRuns,
               eventTick: events.lastEventAt ?? 0,
-              initialPreviewPort: pendingPort,
+              initialPreviewPort: pendingPort, initialRunId: focusRunId,
               onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
               onOpenPreviewPort: p => { setPendingPort(p); pickSection('preview'); },
               onOpenPrTab: () => pickSection('pr'),
