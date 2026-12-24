@@ -44,9 +44,13 @@ export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'deskto
   }
   if (snapshot) {
     lines.push('', '### Visual / DOM Snapshot');
+    if (snapshot.dataUrl) {
+      lines.push(`- Headless screenshot captured: ${snapshot.width || '?'}×${snapshot.height || '?'}px (${Math.max(1, Math.round((snapshot.bytes || 0) / 1024))} KB ${snapshot.mimeType || 'image/png'})`);
+    }
     if (snapshot.frameSize) lines.push(`- Rendered frame: ${snapshot.frameSize}`);
     if (snapshot.domTitle) lines.push(`- Document title: ${snapshot.domTitle}`);
     if (snapshot.brokenImages > 0) lines.push(`- Broken images: ${snapshot.brokenImages}`);
+    if (snapshot.blockedExternal > 0) lines.push(`- Blocked external subresources (isolated render): ${snapshot.blockedExternal}`);
     if (snapshot.headings?.length > 0) lines.push(`- Visible headings: ${snapshot.headings.join(' | ')}`);
     if (snapshot.textExcerpt) lines.push('```text', snapshot.textExcerpt.slice(0, 1200), '```');
   }
@@ -66,10 +70,13 @@ export function pvfFormatPreviewPrompt({ preview, path = '/', viewport = 'deskto
       for (const e of inspect.server_log_errors) lines.push(`- \`${e.replace(/`/g, "'")}\``);
     }
   }
-  const cErrs = Array.isArray(clientErrors) ? clientErrors.filter(Boolean) : [];
+  const cErrs = [
+    ...(Array.isArray(clientErrors) ? clientErrors : []),
+    ...(Array.isArray(snapshot?.consoleErrors) ? snapshot.consoleErrors : []),
+  ].filter(Boolean);
   if (cErrs.length > 0) {
     lines.push('', '### Browser Runtime / Console Errors');
-    for (const e of cErrs.slice(-10)) {
+    for (const e of cErrs.slice(-12)) {
       lines.push(`- [${e.kind || 'error'}] ${String(e.message ?? e).slice(0, 320)}`);
     }
   }
@@ -102,6 +109,30 @@ function pvfCaptureFrameSnapshot(iframeEl, inspect = null) {
   return snap;
 }
 
+function pvfMergeServerSnapshot(frameSnap, shot) {
+  if (!shot || shot.available !== true) {
+    return { ...frameSnap, serverAvailable: false, serverReason: shot?.reason || null };
+  }
+  return {
+    ...frameSnap,
+    serverAvailable: true,
+    dataUrl: shot.data_url || '',
+    mimeType: shot.mime_type || 'image/png',
+    bytes: Number(shot.bytes) || 0,
+    width: shot.width || 0,
+    height: shot.height || 0,
+    frameSize: shot.width && shot.height ? `${shot.width}×${shot.height}px` : frameSnap.frameSize,
+    domTitle: shot.dom_title || frameSnap.domTitle,
+    headings: Array.isArray(shot.headings) && shot.headings.length > 0 ? shot.headings : frameSnap.headings,
+    brokenImages: Number.isFinite(shot.broken_images) ? shot.broken_images : frameSnap.brokenImages,
+    textExcerpt: shot.text_excerpt || frameSnap.textExcerpt,
+    consoleErrors: Array.isArray(shot.console_errors) ? shot.console_errors : [],
+    blockedExternal: Number(shot.blocked_external_requests) || 0,
+    latencyMs: Number(shot.latency_ms) || 0,
+    capturedAt: shot.captured_at || frameSnap.capturedAt,
+  };
+}
+
 export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
@@ -109,6 +140,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
   return function PreviewFeedbackPanel({ t, preview, path, viewport, iframeRef = null, clientErrors = [], onClearClientErrors, onSendPrompt }) {
     const [inspect, setInspect] = useState(null);
     const [snapshot, setSnapshot] = useState(null);
+    const [shotExpanded, setShotExpanded] = useState(false);
     const [inspecting, setInspecting] = useState(false);
     const [note, setNote] = useState('');
     const [sending, setSending] = useState(false);
@@ -121,9 +153,20 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       setError(null);
       setFeedback(null);
       try {
-        const res = await call('preview.inspect', { preview_id: preview.preview_id, path: path || '/' });
+        const inspectPromise = call('preview.inspect', { preview_id: preview.preview_id, path: path || '/' });
+        const shotPromise = captureVisual
+          ? call('preview.screenshot', { preview_id: preview.preview_id, path: path || '/', viewport: viewport || 'desktop' }).catch(err => ({
+              available: false,
+              reason: err?.code || err?.message || 'screenshot-failed',
+            }))
+          : Promise.resolve(null);
+        const [res, shot] = await Promise.all([inspectPromise, shotPromise]);
         setInspect(res ?? null);
-        if (captureVisual) setSnapshot(pvfCaptureFrameSnapshot(iframeRef?.current ?? null, res ?? null));
+        if (captureVisual) {
+          const baseSnap = pvfCaptureFrameSnapshot(iframeRef?.current ?? null, res ?? null);
+          setSnapshot(pvfMergeServerSnapshot(baseSnap, shot));
+          setShotExpanded(false);
+        }
       } catch (err) {
         setError(err);
       } finally {
@@ -165,12 +208,21 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       }
     };
 
-    const allErrors = [
-      ...(inspect?.probe_error ? [{ kind: 'probe', message: inspect.probe_error }] : []),
-      ...((inspect?.detected_errors ?? []).map(m => ({ kind: 'page', message: m }))),
-      ...((inspect?.server_log_errors ?? []).map(m => ({ kind: 'server', message: m }))),
-      ...clientErrors.map(e => ({ kind: e.kind || 'console', message: e.message || String(e) })),
-    ];
+    const seenErr = new Set();
+    const allErrors = [];
+    const pushErr = (kind, message) => {
+      const m = String(message ?? '').trim();
+      if (!m) return;
+      const key = `${kind}:${m}`;
+      if (seenErr.has(key)) return;
+      seenErr.add(key);
+      allErrors.push({ kind, message: m });
+    };
+    if (inspect?.probe_error) pushErr('probe', inspect.probe_error);
+    for (const m of (inspect?.detected_errors ?? [])) pushErr('page', m);
+    for (const m of (inspect?.server_log_errors ?? [])) pushErr('server', m);
+    for (const e of clientErrors) pushErr(e.kind || 'console', e.message || String(e));
+    for (const e of (snapshot?.consoleErrors ?? [])) pushErr(e.kind || 'browser', e.message || String(e));
     const hasErrors = allErrors.length > 0;
     const statusTone = inspect ? (inspect.ok && !hasErrors ? 'ok' : 'bad') : (hasErrors ? 'bad' : undefined);
 
@@ -182,12 +234,12 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
             small: true, disabled: inspecting || sending, onClick: () => void runInspect(false), testId: 'preview-inspect-btn',
           }),
           h(Button, {
-            label: `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
+            label: inspecting ? (t.loading ?? 'Capturing…') : `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
             small: true, variant: snapshot ? 'primary' : 'ghost', disabled: inspecting || sending,
             onClick: () => void runInspect(true), testId: 'preview-snapshot-btn',
           }),
-          snapshot ? h('span', { className: 'as-chip as-mono', 'data-tone': 'ok', 'data-testid': 'preview-snapshot-summary' },
-            `✓ ${snapshot.frameSize || viewport}${snapshot.brokenImages > 0 ? ` · ${snapshot.brokenImages} broken img` : ''}`) : null,
+          snapshot ? h('span', { className: 'as-chip as-mono', 'data-tone': snapshot.dataUrl ? 'ok' : undefined, 'data-testid': 'preview-snapshot-summary' },
+            `${snapshot.dataUrl ? '✓ PNG ' : '✓ DOM '}${snapshot.frameSize || viewport}${snapshot.bytes ? ` · ${Math.max(1, Math.round(snapshot.bytes / 1024))}KB` : ''}${snapshot.brokenImages > 0 ? ` · ${snapshot.brokenImages} broken img` : ''}`) : null,
           inspect ? h('span', { className: 'as-chip as-mono', 'data-tone': statusTone, 'data-testid': 'preview-inspect-status' },
             inspect.http_status ? `HTTP ${inspect.http_status} · ${inspect.latency_ms}ms` : (t.previewUnreachable ?? 'Unreachable')) : null,
           inspect?.title ? h('span', { className: 'as-muted', style: { fontSize: '11.5px', maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: inspect.title }, inspect.title) : null,
@@ -199,6 +251,34 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
 
       error ? h(Problem, { t, error, testId: 'preview-inspect-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'preview-feedback-sent' }, feedback) : null,
+
+      snapshot?.dataUrl ? h('div', { className: 'as-pv-shot-card', 'data-testid': 'preview-screenshot-card' },
+        h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
+          h('div', { className: 'as-chips' },
+            h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `${snapshot.width}×${snapshot.height}`),
+            snapshot.latencyMs ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${snapshot.latencyMs}ms`) : null,
+            snapshot.blockedExternal > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' }, title: t.previewShotBlockedExtHint ?? 'External URLs blocked during isolated capture' },
+              `${snapshot.blockedExternal} ext blocked`) : null),
+          h('div', { className: 'as-actions', style: { gap: '4px' } },
+            h(Button, {
+              label: shotExpanded ? (t.previewShotCollapse ?? 'Compact') : (t.previewShotExpand ?? 'Expand'),
+              small: true, variant: 'ghost', onClick: () => setShotExpanded(v => !v), testId: 'preview-screenshot-toggle-size',
+            }),
+            h('a', {
+              href: snapshot.dataUrl,
+              download: `preview-${preview?.target_port ?? 'shot'}.${snapshot.mimeType === 'image/jpeg' ? 'jpg' : 'png'}`,
+              className: 'as-btn as-btn-small as-btn-ghost',
+              'data-testid': 'preview-screenshot-download',
+            }, `⬇ ${snapshot.mimeType === 'image/jpeg' ? 'JPG' : 'PNG'}`),
+            h(Button, { label: '✕', small: true, variant: 'ghost', onClick: () => setSnapshot(null), testId: 'preview-screenshot-dismiss' }))),
+        h('img', {
+          src: snapshot.dataUrl,
+          alt: `Preview :${preview?.target_port ?? ''} ${path || '/'}`,
+          className: 'as-pv-shot-img',
+          style: { maxHeight: shotExpanded ? '520px' : '180px' },
+          onClick: () => setShotExpanded(v => !v),
+          'data-testid': 'preview-screenshot-img',
+        })) : null,
 
       hasErrors ? h('div', { className: 'as-pv-errors as-mono', 'data-testid': 'preview-error-list' },
         ...allErrors.slice(0, 8).map((item, idx) => h('div', { key: idx, className: 'as-pv-err-row' },

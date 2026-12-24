@@ -1,4 +1,6 @@
-// Zero-dependency VT100/ANSI terminal buffer & keyboard sequence encoder (v2.7).
+// Zero-dependency VT100/ANSI terminal buffer & keyboard sequence encoder (v2.7 + v3.4 TUI fidelity).
+// Supports 16/256/24-bit TrueColor, italic/underline/inverse/strike, DECSTBM scroll regions,
+// IL/DL/ICH/ECH/DCH/SU/SD/VPA/RI, alt-screen, bracketed paste (2004) & DECCKM app cursor keys.
 // Inlined into workspaces-tab.mjs via assets.mjs; all top-level identifiers use `ta` / `TA_` prefix.
 
 const TA_MAX_LINES = 800;
@@ -32,16 +34,25 @@ function taColor256(idx) {
   return `rgb(${scale(r)},${scale(g)},${scale(b)})`;
 }
 
-function taCloneStyle(s) {
-  return { fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim };
+function taClampByte(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v))) : 0;
+}
+
+function taEmptyStyle() {
+  return { fg: null, bg: null, bold: false, dim: false, italic: false, underline: false, inverse: false, strike: false };
+}
+
+function taBlankCell() {
+  return { ch: ' ', ...taEmptyStyle() };
 }
 
 function taStyleKey(s) {
-  return `${s.fg || ''}|${s.bg || ''}|${s.bold ? 1 : 0}|${s.dim ? 1 : 0}`;
+  return `${s.fg || ''}|${s.bg || ''}|${s.bold ? 1 : 0}${s.dim ? 1 : 0}${s.italic ? 1 : 0}${s.underline ? 1 : 0}${s.inverse ? 1 : 0}${s.strike ? 1 : 0}`;
 }
 
 const TA_LOCAL_URL_RE = /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:\/[^\s"'<>)\]]*)?)/gi;
-const TA_ANSI_STRIP_RE = /\x1b(?:\[[0-9;?=>]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=><78c])/g;
+const TA_ANSI_STRIP_RE = /\x1b(?:\[[0-9;:?=>]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|[=><78cM])/g;
 
 export function taStripAnsi(raw) {
   return String(raw ?? '').replace(TA_ANSI_STRIP_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '');
@@ -66,37 +77,70 @@ export function taSplitLocalUrlSegments(text) {
 
 export function taCreateBuffer() {
   return {
-    lines: [[]], // array of cell arrays: { ch, fg, bg, bold, dim }
+    lines: [[]],
     row: 0,
     col: 0,
-    style: { fg: null, bg: null, bold: false, dim: false },
+    style: taEmptyStyle(),
     title: '',
     pendingEsc: '',
     altActive: false,
     savedMain: null,
     savedCursor: null,
+    scrollTop: 0,
+    scrollBottom: null,
+    bracketedPaste: false,
+    appCursorKeys: false,
+    cursorHidden: false,
   };
 }
 
+function taApplyColonColor(style, rawTok) {
+  const segs = rawTok.split(':');
+  const base = Number(segs[0]);
+  if (base !== 38 && base !== 48) return false;
+  const kind = Number(segs[1]);
+  let col = null;
+  if (kind === 5 && segs.length >= 3) {
+    col = taColor256(segs[2]);
+  } else if (kind === 2) {
+    // Support both 38:2:r:g:b and ISO 8613-6 38:2:<colorspace>:r:g:b
+    const off = segs.length >= 6 ? 3 : 2;
+    if (segs.length >= off + 3) col = `rgb(${taClampByte(segs[off])},${taClampByte(segs[off + 1])},${taClampByte(segs[off + 2])})`;
+  }
+  if (!col) return false;
+  if (base === 38) style.fg = col;
+  else style.bg = col;
+  return true;
+}
+
 function taApplySgr(style, rawParams) {
-  const parts = rawParams === '' ? [0] : rawParams.split(';').map(v => (v === '' ? 0 : Number(v)));
-  for (let i = 0; i < parts.length; i += 1) {
-    const code = parts[i];
-    if (!Number.isFinite(code) || code === 0) {
-      style.fg = null; style.bg = null; style.bold = false; style.dim = false;
-    } else if (code === 1) style.bold = true;
+  const tokens = rawParams === '' ? ['0'] : rawParams.split(';');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.includes(':') && taApplyColonColor(style, tok)) continue;
+    const code = tok === '' ? 0 : Number(tok);
+    if (!Number.isFinite(code) || code === 0) Object.assign(style, taEmptyStyle());
+    else if (code === 1) style.bold = true;
     else if (code === 2) style.dim = true;
+    else if (code === 3) style.italic = true;
+    else if (code === 4) style.underline = true;
+    else if (code === 7) style.inverse = true;
+    else if (code === 9) style.strike = true;
     else if (code === 22) { style.bold = false; style.dim = false; }
+    else if (code === 23) style.italic = false;
+    else if (code === 24) style.underline = false;
+    else if (code === 27) style.inverse = false;
+    else if (code === 29) style.strike = false;
     else if (code === 39) style.fg = null;
     else if (code === 49) style.bg = null;
     else if (TA_FG_COLORS[code]) style.fg = TA_FG_COLORS[code];
     else if (TA_BG_COLORS[code]) style.bg = TA_BG_COLORS[code];
-    else if ((code === 38 || code === 48) && parts[i + 1] === 5 && i + 2 < parts.length) {
-      const col = taColor256(parts[i + 2]);
+    else if ((code === 38 || code === 48) && Number(tokens[i + 1]) === 5 && i + 2 < tokens.length) {
+      const col = taColor256(tokens[i + 2]);
       if (code === 38) style.fg = col; else style.bg = col;
       i += 2;
-    } else if ((code === 38 || code === 48) && parts[i + 1] === 2 && i + 4 < parts.length) {
-      const col = `rgb(${parts[i + 2]},${parts[i + 3]},${parts[i + 4]})`;
+    } else if ((code === 38 || code === 48) && Number(tokens[i + 1]) === 2 && i + 4 < tokens.length) {
+      const col = `rgb(${taClampByte(tokens[i + 2])},${taClampByte(tokens[i + 3])},${taClampByte(tokens[i + 4])})`;
       if (code === 38) style.fg = col; else style.bg = col;
       i += 4;
     }
@@ -112,12 +156,114 @@ function taEnsureLine(buf, r) {
   }
 }
 
+function taScrollRegion(buf, top, bot, delta) {
+  if (bot <= top) return;
+  taEnsureLine(buf, bot);
+  const count = Math.min(Math.abs(delta), bot - top + 1);
+  if (delta > 0) {
+    buf.lines.splice(top, count);
+    for (let k = 0; k < count; k += 1) buf.lines.splice(bot - count + 1, 0, []);
+  } else if (delta < 0) {
+    buf.lines.splice(bot - count + 1, count);
+    for (let k = 0; k < count; k += 1) buf.lines.splice(top, 0, []);
+  }
+}
+
 function taPutChar(buf, ch) {
   taEnsureLine(buf, buf.row);
   const line = buf.lines[buf.row];
-  while (line.length < buf.col) line.push({ ch: ' ', fg: null, bg: null, bold: false, dim: false });
-  line[buf.col] = { ch, ...taCloneStyle(buf.style) };
+  while (line.length < buf.col) line.push(taBlankCell());
+  line[buf.col] = { ch, ...buf.style };
   buf.col += 1;
+}
+
+function taHandleCsi(buf, params, cmd) {
+  const clean = params.replace(/^[?>=]/, '');
+  const isPrivate = params.startsWith('?');
+  const firstNum = Math.max(1, Number(clean.split(';')[0] || 1) || 1);
+  if (isPrivate && (cmd === 'h' || cmd === 'l')) {
+    const on = cmd === 'h';
+    for (const m of clean.split(';')) {
+      if (m === '1049' || m === '47' || m === '1047') {
+        if (on && !buf.altActive) {
+          buf.savedMain = { lines: buf.lines, row: buf.row, col: buf.col, scrollTop: buf.scrollTop, scrollBottom: buf.scrollBottom };
+          buf.lines = [[]]; buf.row = 0; buf.col = 0; buf.scrollTop = 0; buf.scrollBottom = null; buf.altActive = true;
+        } else if (!on && buf.altActive && buf.savedMain) {
+          buf.lines = buf.savedMain.lines; buf.row = buf.savedMain.row; buf.col = buf.savedMain.col;
+          buf.scrollTop = buf.savedMain.scrollTop; buf.scrollBottom = buf.savedMain.scrollBottom;
+          buf.savedMain = null; buf.altActive = false;
+        }
+      } else if (m === '2004') buf.bracketedPaste = on;
+      else if (m === '1') buf.appCursorKeys = on;
+      else if (m === '25') buf.cursorHidden = !on;
+    }
+    return;
+  }
+  if (cmd === 'm') { taApplySgr(buf.style, clean); return; }
+  if (cmd === 's') { buf.savedCursor = { row: buf.row, col: buf.col }; return; }
+  if (cmd === 'u' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); return; }
+  if (cmd === 'r') {
+    const [tStr, bStr] = clean.split(';');
+    const top = Number(tStr || 0);
+    const bot = Number(bStr || 0);
+    if (top >= 1 && bot > top && bot <= 160) { buf.scrollTop = top - 1; buf.scrollBottom = bot - 1; }
+    else { buf.scrollTop = 0; buf.scrollBottom = null; }
+    buf.row = 0; buf.col = 0; taEnsureLine(buf, 0);
+    return;
+  }
+  if (cmd === 'K') {
+    taEnsureLine(buf, buf.row);
+    const mode = Number(clean || 0) || 0;
+    const line = buf.lines[buf.row];
+    if (mode === 0) line.length = Math.min(line.length, buf.col);
+    else if (mode === 1) { for (let k = 0; k < Math.min(buf.col, line.length); k += 1) line[k] = taBlankCell(); }
+    else if (mode === 2) line.length = 0;
+    return;
+  }
+  if (cmd === 'J') {
+    const mode = Number(clean || 0) || 0;
+    if (mode === 2 || mode === 3) { buf.lines = [[]]; buf.row = 0; buf.col = 0; }
+    else if (mode === 0) { taEnsureLine(buf, buf.row); buf.lines[buf.row].length = Math.min(buf.lines[buf.row].length, buf.col); buf.lines.length = buf.row + 1; }
+    else if (mode === 1) {
+      taEnsureLine(buf, buf.row);
+      for (let r = 0; r < buf.row; r += 1) buf.lines[r] = [];
+      for (let k = 0; k <= Math.min(buf.col, buf.lines[buf.row].length - 1); k += 1) buf.lines[buf.row][k] = taBlankCell();
+    }
+    return;
+  }
+  if (cmd === 'H' || cmd === 'f') {
+    const [rStr, cStr] = clean.split(';');
+    const r = Math.max(1, Number(rStr || 1) || 1) - 1;
+    const c = Math.max(1, Number(cStr || 1) || 1) - 1;
+    if (buf.altActive || buf.lines.length <= 120) { buf.row = Math.min(r, 160); buf.col = c; taEnsureLine(buf, buf.row); }
+    else buf.col = c;
+    return;
+  }
+  if (cmd === 'C') buf.col += firstNum;
+  else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
+  else if (cmd === 'G') buf.col = Math.max(0, firstNum - 1);
+  else if (cmd === 'A') buf.row = Math.max(0, buf.row - firstNum);
+  else if (cmd === 'B') { buf.row += firstNum; taEnsureLine(buf, buf.row); }
+  else if (cmd === 'E') { buf.row += firstNum; buf.col = 0; taEnsureLine(buf, buf.row); }
+  else if (cmd === 'F') { buf.row = Math.max(0, buf.row - firstNum); buf.col = 0; }
+  else if (cmd === 'd') { buf.row = Math.min(Math.max(0, firstNum - 1), 160); taEnsureLine(buf, buf.row); }
+  else if (cmd === 'P') { taEnsureLine(buf, buf.row); buf.lines[buf.row].splice(buf.col, firstNum); }
+  else if (cmd === '@') {
+    taEnsureLine(buf, buf.row);
+    const line = buf.lines[buf.row];
+    while (line.length < buf.col) line.push(taBlankCell());
+    for (let k = 0; k < Math.min(firstNum, 120); k += 1) line.splice(buf.col, 0, taBlankCell());
+  } else if (cmd === 'X') {
+    taEnsureLine(buf, buf.row);
+    const line = buf.lines[buf.row];
+    for (let k = 0; k < firstNum && buf.col + k < line.length; k += 1) line[buf.col + k] = taBlankCell();
+  } else if (cmd === 'L' || cmd === 'M') {
+    const bot = buf.scrollBottom !== null ? buf.scrollBottom : Math.max(buf.lines.length - 1, buf.row);
+    if (buf.row >= buf.scrollTop && buf.row <= bot) taScrollRegion(buf, buf.row, bot, cmd === 'M' ? firstNum : -firstNum);
+  } else if (cmd === 'S' || cmd === 'T') {
+    const bot = buf.scrollBottom !== null ? buf.scrollBottom : Math.max(buf.lines.length - 1, 0);
+    taScrollRegion(buf, buf.scrollTop, bot, cmd === 'S' ? firstNum : -firstNum);
+  }
 }
 
 export function taFeed(buf, rawText) {
@@ -131,84 +277,28 @@ export function taFeed(buf, rawText) {
       if (i + 1 >= input.length) { buf.pendingEsc = input.slice(i); break; }
       const next = input[i + 1];
       if (next === '[') {
-        // CSI sequence: ESC [ <params> <final byte 0x40..0x7e>
         let j = i + 2;
         while (j < input.length && (input.charCodeAt(j) < 0x40 || input.charCodeAt(j) > 0x7e)) j += 1;
         if (j >= input.length) { buf.pendingEsc = input.slice(i); break; }
-        const params = input.slice(i + 2, j);
-        const cmd = input[j];
-        const clean = params.replace(/^[?>=]/, '');
-        const isPrivate = params.startsWith('?');
-        const firstNum = Math.max(1, Number(clean.split(';')[0] || 1) || 1);
-        if (isPrivate && (cmd === 'h' || cmd === 'l')) {
-          const modes = clean.split(';');
-          if (modes.some(m => m === '1049' || m === '47' || m === '1047')) {
-            if (cmd === 'h' && !buf.altActive) {
-              buf.savedMain = { lines: buf.lines, row: buf.row, col: buf.col };
-              buf.lines = [[]]; buf.row = 0; buf.col = 0; buf.altActive = true;
-            } else if (cmd === 'l' && buf.altActive && buf.savedMain) {
-              buf.lines = buf.savedMain.lines; buf.row = buf.savedMain.row; buf.col = buf.savedMain.col;
-              buf.savedMain = null; buf.altActive = false;
-            }
-          }
-        } else if (cmd === 'm') taApplySgr(buf.style, clean);
-        else if (cmd === 's') buf.savedCursor = { row: buf.row, col: buf.col };
-        else if (cmd === 'u' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); }
-        else if (cmd === 'K') {
-          taEnsureLine(buf, buf.row);
-          const mode = Number(clean || 0) || 0;
-          const line = buf.lines[buf.row];
-          if (mode === 0) line.length = Math.min(line.length, buf.col);
-          else if (mode === 1) { for (let k = 0; k < Math.min(buf.col, line.length); k += 1) line[k] = { ch: ' ', fg: null, bg: null, bold: false, dim: false }; }
-          else if (mode === 2) line.length = 0;
-        } else if (cmd === 'J') {
-          const mode = Number(clean || 0) || 0;
-          if (mode === 2 || mode === 3) { buf.lines = [[]]; buf.row = 0; buf.col = 0; }
-          else if (mode === 0) {
-            taEnsureLine(buf, buf.row);
-            buf.lines[buf.row].length = Math.min(buf.lines[buf.row].length, buf.col);
-            buf.lines.length = buf.row + 1;
-          }
-        } else if (cmd === 'H' || cmd === 'f') {
-          const [rStr, cStr] = clean.split(';');
-          const r = Math.max(1, Number(rStr || 1) || 1) - 1;
-          const c = Math.max(1, Number(cStr || 1) || 1) - 1;
-          if (buf.altActive || buf.lines.length <= 80) {
-            buf.row = Math.min(r, 120);
-            buf.col = c;
-            taEnsureLine(buf, buf.row);
-          } else {
-            buf.col = c;
-          }
-        } else if (cmd === 'C') buf.col += firstNum;
-        else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
-        else if (cmd === 'G') buf.col = Math.max(0, firstNum - 1);
-        else if (cmd === 'A') buf.row = Math.max(0, buf.row - firstNum);
-        else if (cmd === 'B') { buf.row += firstNum; taEnsureLine(buf, buf.row); }
-        else if (cmd === 'P') {
-          taEnsureLine(buf, buf.row);
-          buf.lines[buf.row].splice(buf.col, firstNum);
-        }
+        taHandleCsi(buf, input.slice(i + 2, j), input[j]);
         i = j + 1;
         continue;
       }
       if (next === '7') { buf.savedCursor = { row: buf.row, col: buf.col }; i += 2; continue; }
       if (next === '8' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); i += 2; continue; }
+      if (next === 'M') {
+        if (buf.scrollBottom !== null && buf.row === buf.scrollTop) taScrollRegion(buf, buf.scrollTop, buf.scrollBottom, -1);
+        else buf.row = Math.max(0, buf.row - 1);
+        i += 2; continue;
+      }
       if (next === ']') {
-        // OSC sequence terminated by BEL (\x07) or ST (\x1b\\)
-        let j = i + 2;
-        let end = -1;
-        let termLen = 1;
+        let j = i + 2, end = -1, termLen = 1;
         while (j < input.length) {
           if (input[j] === '\x07') { end = j; termLen = 1; break; }
           if (input[j] === '\x1b' && input[j + 1] === '\\') { end = j; termLen = 2; break; }
           j += 1;
         }
-        if (end < 0) {
-          if (input.length - i < 512) { buf.pendingEsc = input.slice(i); break; }
-          i += 2;
-          continue;
-        }
+        if (end < 0) { if (input.length - i < 512) { buf.pendingEsc = input.slice(i); break; } i += 2; continue; }
         const osc = input.slice(i + 2, end);
         const sep = osc.indexOf(';');
         if (sep > 0) {
@@ -218,18 +308,20 @@ export function taFeed(buf, rawText) {
         i = end + termLen;
         continue;
       }
-      // 2-byte ESC sequence (e.g. ESC =, ESC >, ESC ( B)
       i += (next === '(' || next === ')') ? 3 : 2;
       continue;
     }
     if (ch === '\r') { buf.col = 0; i += 1; continue; }
-    if (ch === '\n') { buf.row += 1; buf.col = 0; taEnsureLine(buf, buf.row); i += 1; continue; }
+    if (ch === '\n') {
+      if (buf.scrollBottom !== null && buf.row === buf.scrollBottom) taScrollRegion(buf, buf.scrollTop, buf.scrollBottom, 1);
+      else { buf.row += 1; taEnsureLine(buf, buf.row); }
+      buf.col = 0; i += 1; continue;
+    }
     if (ch === '\b') { buf.col = Math.max(0, buf.col - 1); i += 1; continue; }
     if (ch === '\t') {
       const spaces = 8 - (buf.col % 8);
       for (let s = 0; s < spaces; s += 1) taPutChar(buf, ' ');
-      i += 1;
-      continue;
+      i += 1; continue;
     }
     if (ch === '\x07' || ch === '\x00') { i += 1; continue; }
     taPutChar(buf, ch);
@@ -248,12 +340,31 @@ export function taRenderSpans(buf) {
       if (cur && cur.key === k) {
         cur.text += cell.ch;
       } else {
-        cur = { key: k, text: cell.ch, fg: cell.fg, bg: cell.bg, bold: cell.bold, dim: cell.dim };
+        cur = {
+          key: k, text: cell.ch, fg: cell.fg, bg: cell.bg, bold: cell.bold, dim: cell.dim,
+          italic: cell.italic, underline: cell.underline, inverse: cell.inverse, strike: cell.strike,
+        };
         spans.push(cur);
       }
     }
     return spans;
   });
+}
+
+/** Convert a rendered terminal span into inline CSS styles (supporting inverse video, italic, underline & strikethrough). */
+export function taSpanStyle(sp) {
+  if (!sp.fg && !sp.bg && !sp.bold && !sp.dim && !sp.italic && !sp.underline && !sp.inverse && !sp.strike) return undefined;
+  const fg = sp.inverse ? (sp.bg || '#0d1117') : sp.fg;
+  const bg = sp.inverse ? (sp.fg || '#c9d1d9') : sp.bg;
+  const deco = [sp.underline ? 'underline' : '', sp.strike ? 'line-through' : ''].filter(Boolean).join(' ');
+  return {
+    ...(fg ? { color: fg } : {}),
+    ...(bg ? { backgroundColor: bg } : {}),
+    ...(sp.bold ? { fontWeight: 600 } : {}),
+    ...(sp.dim ? { opacity: 0.7 } : {}),
+    ...(sp.italic ? { fontStyle: 'italic' } : {}),
+    ...(deco ? { textDecoration: deco } : {}),
+  };
 }
 
 export function taPlainText(buf, maxLines = 120) {
@@ -262,16 +373,23 @@ export function taPlainText(buf, maxLines = 120) {
   return lines.slice(-maxLines).join('\n');
 }
 
+/** Wrap pasted text in DECSET 2004 bracketed paste escapes when enabled by the remote TUI/shell. */
+export function taWrapPaste(rawText, buf = null) {
+  const s = String(rawText ?? '');
+  if (!s || !buf?.bracketedPaste) return s;
+  const safe = s.replace(/\x1b\[20[01]~/g, '');
+  return `\x1b[200~${safe}\x1b[201~`;
+}
+
 /** Encode a browser KeyboardEvent into a VT100/xterm byte string (returns null when key should be ignored). */
-export function taEncodeKeyEvent(ev) {
+export function taEncodeKeyEvent(ev, buf = null) {
   if (!ev || ev.isComposing) return null;
   const key = ev.key;
   if (!key || key === 'Shift' || key === 'Control' || key === 'Alt' || key === 'Meta' || key === 'CapsLock') return null;
   if (ev.metaKey) return null;
   if (ev.ctrlKey && !ev.altKey) {
     if (key.length === 1) {
-      const upper = key.toUpperCase();
-      const code = upper.charCodeAt(0);
+      const code = key.toUpperCase().charCodeAt(0);
       if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
       if (key === '[') return '\x1b';
       if (key === '\\') return '\x1c';
@@ -281,15 +399,16 @@ export function taEncodeKeyEvent(ev) {
     return null;
   }
   if (ev.altKey && key.length === 1) return `\x1b${key}`;
+  const pfx = buf?.appCursorKeys ? '\x1bO' : '\x1b[';
   switch (key) {
     case 'Enter': return '\r';
     case 'Backspace': return '\x7f';
     case 'Tab': return '\t';
     case 'Escape': return '\x1b';
-    case 'ArrowUp': return '\x1b[A';
-    case 'ArrowDown': return '\x1b[B';
-    case 'ArrowRight': return '\x1b[C';
-    case 'ArrowLeft': return '\x1b[D';
+    case 'ArrowUp': return `${pfx}A`;
+    case 'ArrowDown': return `${pfx}B`;
+    case 'ArrowRight': return `${pfx}C`;
+    case 'ArrowLeft': return `${pfx}D`;
     case 'Home': return '\x1b[H';
     case 'End': return '\x1b[F';
     case 'Delete': return '\x1b[3~';
