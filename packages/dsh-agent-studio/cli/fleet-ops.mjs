@@ -349,6 +349,7 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
   const row = workspaces.row(principal, workspaceId);
   requireThat(row.kind === EnvironmentKind.sandbox, 'not-a-sandbox', 'only Docker sandbox workspaces can rebuild containers');
   requireThat(row.state === EnvironmentState.ready, 'workspace-not-ready');
+  requireThat(row.error_code !== 'container-destroyed-externally', 'container-destroyed-externally', 'externally destroyed sandbox must be removed and recreated cleanly (E6)');
   assertSandboxNotBusy(coordinator, principal, workspaceId, input.force === true);
   const host = hosts.get(principal, row.host_id);
   requireThat(host.state === HostState.ready && host.docker_ready === true, 'docker-unavailable');

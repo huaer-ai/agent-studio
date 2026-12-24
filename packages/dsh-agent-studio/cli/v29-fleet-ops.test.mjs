@@ -256,10 +256,12 @@ test('v2.9 sandbox inspect_image, restart, and rebuild preserve workspace/sessio
     assert.equal(reconnects, 1);
     assert.ok(execCalls.some(a => a[0] === 'docker' && a[1] === 'restart' && a[2] === oldCid));
 
-    // 3. Rebuild requires confirm: true, replaces container, bumps generation, preserves dsh_workspace_id & anchor_path
+    // 3. Rebuild requires confirm: true, enforces E6 fail-closed on externally destroyed sandboxes,
+    //    and replaces a healthy/stopped container while preserving dsh_workspace_id & anchor_path
     await assert.rejects(() => dispatchStudioUxRpc('workspace.sandbox.rebuild', { workspace_id: 'ws-sb' }, null, OWNER, deps), err => err?.code === 'confirm-required');
-    // Simulate externally destroyed container error_code before rebuild
     store.db.prepare('UPDATE workspaces SET error_code=? WHERE workspace_id=?').run('container-destroyed-externally', 'ws-sb');
+    await assert.rejects(() => dispatchStudioUxRpc('workspace.sandbox.rebuild', { workspace_id: 'ws-sb', image: 'agent-studio-sandbox:v2', confirm: true }, null, OWNER, deps), err => err?.code === 'container-destroyed-externally');
+    store.db.prepare('UPDATE workspaces SET error_code=NULL WHERE workspace_id=?').run('ws-sb');
     const rebuilt = await dispatchStudioUxRpc('workspace.sandbox.rebuild', {
       workspace_id: 'ws-sb', image: 'agent-studio-sandbox:v2', confirm: true,
     }, null, OWNER, deps);

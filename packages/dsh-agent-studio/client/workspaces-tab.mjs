@@ -72,11 +72,12 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       label: t.worktreeForceRemove ?? 'Force remove (discard worktree)', danger: true, testId: 'workspace-force-remove', disabled: busy === key('remove'),
       onClick: () => { if (globalThis.confirm(t.confirmRemoveWorkspace(workspace.name, where))) run(key('remove'), async () => { await call('workspace.remove', { workspace_id: workspace.workspace_id, force: true }); await onDone(); }); },
     } : null;
-    const sandboxRestart = workspace.kind === 'sandbox' && isEnvReady && !destroyed && workspace.container_id ? {
+    const canManageSandbox = workspace.kind === 'sandbox' && isEnvReady && !destroyed && code !== 'unsafe-sandbox-root' && Boolean(workspace.container_id);
+    const sandboxRestart = canManageSandbox ? {
       label: `↻ ${t.sandboxRestartBtn ?? 'Restart container'}`, testId: 'workspace-sandbox-restart', disabled: busy === key('sb-restart'),
       onClick: () => run(key('sb-restart'), async () => { await call('workspace.sandbox.restart', { workspace_id: workspace.workspace_id }); await onDone(); }),
     } : null;
-    const sandboxRebuild = workspace.kind === 'sandbox' && isEnvReady ? {
+    const sandboxRebuild = canManageSandbox ? {
       label: `🛠 ${t.sandboxRebuildMenu ?? 'Container lifecycle / Rebuild…'}`, testId: 'workspace-sandbox-ops',
       onClick: () => setSandboxOpsOpen(v => !v),
     } : null;
@@ -122,12 +123,11 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
             testId: 'workspace-open-session',
           }) : null,
           isEnvReady && !connected && !destroyed && code !== 'unsafe-sandbox-root' ? h(Button, { label: reconnect.label, variant: 'primary', disabled: reconnect.disabled, onClick: reconnect.onClick, testId: reconnect.testId }) : null,
-          isEnvReady && destroyed && workspace.kind === 'sandbox' ? h(Button, { label: `🛠 ${t.sandboxRebuildBtn ?? 'Rebuild container'}`, variant: 'primary', small: true, onClick: () => setSandboxOpsOpen(v => !v), testId: 'workspace-sandbox-recover' }) : null,
           h(Menu, { label: t.moreActions, testId: 'workspace-menu', items: menuItems }))),
       spawnOpen && connected ? h(WorktreeSpawnDrawer, { t, workspace, onDone, openSession, onClose: () => setSpawnOpen(false) }) : null,
       previewOpen && connected ? h(PreviewDrawer, { t, workspace, onClose: () => setPreviewOpen(false) }) : null,
       verifierOpen && connected && workspace.kind === 'sandbox' ? h(VerifierDrawer, { t, workspace, onClose: () => setVerifierOpen(false) }) : null,
-      sandboxOpsOpen && isEnvReady && workspace.kind === 'sandbox' ? h(SandboxRebuildDrawer, { t, workspace, destroyed, onDone, onClose: () => setSandboxOpsOpen(false) }) : null,
+      sandboxOpsOpen && canManageSandbox ? h(SandboxRebuildDrawer, { t, workspace, onDone, onClose: () => setSandboxOpsOpen(false) }) : null,
       settleOpen && workspace.worktree ? h(WorktreeSettleDrawer, { t, workspace, onDone, onClose: () => setSettleOpen(false) }) : null,
       (hint || why || showFailClosed) ? h('div', { className: 'as-note', 'data-tone': showFailClosed ? 'bad' : 'warn', 'data-testid': 'workspace-note' },
         why ? h('div', null, why) : null,
