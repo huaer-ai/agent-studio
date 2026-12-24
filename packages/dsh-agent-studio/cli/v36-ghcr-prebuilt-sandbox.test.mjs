@@ -35,6 +35,7 @@ test('v3.6: Dockerfile.all-in-one pins multi-arch Node 22 LTS for npm mode and k
   assert.match(df, /FROM base AS source-staged/);
   assert.match(df, /FROM base AS source-npm/);
   assert.match(df, /FROM source-\$\{CLI_SOURCE\} AS final/);
+  assert.match(df, /unset HTTP_PROXY http_proxy/);
   assert.match(df, /org\.opencontainers\.image\.source="https:\/\/github\.com\/huaer-ai\/agent-studio"/);
 });
 

@@ -32,6 +32,8 @@ USER root
 COPY --from=node22 /usr/local/bin/node /usr/local/bin/node
 COPY --from=node22 /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN set -eux; \
+    if [ "${HTTP_PROXY:-}" = "http://127.0.0.1:18080" ]; then unset HTTP_PROXY http_proxy; fi; \
+    if [ "${HTTPS_PROXY:-}" = "http://127.0.0.1:18080" ]; then unset HTTPS_PROXY https_proxy; fi; \
     apt-get purge -y --auto-remove nodejs npm >/dev/null 2>&1 || true; \
     rm -rf /var/lib/apt/lists/*; \
     ln -sf /usr/local/bin/node /usr/bin/node; \
