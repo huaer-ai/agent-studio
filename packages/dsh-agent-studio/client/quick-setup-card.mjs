@@ -48,14 +48,27 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
     const [defaultModel, setDefaultModel] = useState(initModels[0] ?? '');
     const [effort, setEffort] = useState('high');
     const [devEgress, setDevEgress] = useState(true);
+    const targetHost = (defaultHostId ? hosts.find(x => x?.host_id === defaultHostId) : null) ?? hosts.find(x => x?.state === 'ready') ?? hosts[0] ?? null;
+    const boundProfile = targetHost?.profile_id ? (profiles.find(p => p?.profile_id === targetHost.profile_id) ?? null) : null;
+    const defaultProfName = boundProfile?.name ?? profiles[0]?.name ?? '';
     const [saveTarget, setSaveTarget] = useState(defaultTargetMode === 'dsh' ? 'dsh' : 'profile');
     const [dshWritable, setDshWritable] = useState(defaultTargetMode === 'dsh');
-    const [profileSelect, setProfileSelect] = useState(() => (profiles[0]?.name ? profiles[0].name : '__new__'));
-    const [newProfileName, setNewProfileName] = useState(() => (profiles[0]?.name ? '' : 'default'));
+    const [profileSelect, setProfileSelect] = useState(() => (defaultProfName || '__new__'));
+    const [newProfileName, setNewProfileName] = useState(() => (defaultProfName ? '' : 'default'));
     const profileTouched = useRef(false);
     const [gitHostsText, setGitHostsText] = useState('');
     const [gitToken, setGitToken] = useState('');
-    const [sandboxImage, setSandboxImage] = useState('');
+    const [sandboxImage, setSandboxImage] = useState(() => String(boundProfile?.content?.sandbox_spec?.image ?? '').trim());
+    const [localImages, setLocalImages] = useState([]);
+    const [imagesBusy, setImagesBusy] = useState(false);
+    const detectImages = async () => {
+      if (imagesBusy || !targetHost?.host_id || !targetHost.docker_ready) return;
+      setImagesBusy(true);
+      try {
+        const res = await call('host.docker.images', { host_id: targetHost.host_id });
+        if (Array.isArray(res?.images)) setLocalImages(res.images);
+      } catch (err) { void err; } finally { setImagesBusy(false); }
+    };
     const [bindMode, setBindMode] = useState(defaultHostId ? 'explicit' : 'all');
     const [credStatus, setCredStatus] = useState({});
     const [busy, setBusy] = useState(null);
@@ -65,13 +78,17 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
 
     const targetProfileName = profileSelect === '__new__'
       ? (newProfileName.trim() || 'default')
-      : (profileSelect || profiles[0]?.name || 'default');
+      : (profileSelect || defaultProfName || 'default');
+    const selectedProfileObj = profiles.find(p => p?.name === targetProfileName) ?? boundProfile ?? null;
 
     useEffect(() => {
-      if (!profileTouched.current && profiles.length > 0 && profileSelect === '__new__') {
-        setProfileSelect(profiles[0].name);
+      if (!profileTouched.current && defaultProfName && (profileSelect === '__new__' || (boundProfile && profileSelect !== boundProfile.name))) {
+        setProfileSelect(defaultProfName);
       }
-    }, [profiles.length]);
+      if (!sandboxImage && boundProfile?.content?.sandbox_spec?.image) {
+        setSandboxImage(String(boundProfile.content.sandbox_spec.image).trim());
+      }
+    }, [profiles.length, boundProfile?.profile_id]);
 
     const activePreset = PB_PROVIDERS.find(p => p.id === presetId) ?? null;
     const dshKeyRef = (initialProvider && route.trim() === initialProvider.route && initialProvider.apiKeyEnv)
@@ -229,6 +246,11 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
           h(Button, { label: t.qsTargetDsh ?? 'DSH 统一模型库', small: true, pressed: saveTarget === 'dsh', onClick: () => setSaveTarget('dsh'), testId: 'quick-target-dsh' }),
           h(Button, { label: t.qsTargetProfile ?? '环境档案', small: true, pressed: saveTarget === 'profile', onClick: () => setSaveTarget('profile'), testId: 'quick-target-profile' })) : h('span', { className: 'as-chip', 'data-tone': 'ok' }, 'Zero YAML')),
       !compact ? h('div', { className: 'as-muted' }, saveTarget === 'dsh' ? (t.qsDshHint ?? '写入 DSH 原生模型库（单一真源），DSH 原生智能体与所有远端主机/沙箱立即可用，无需配置两次。') : t.quickSetupHint) : null,
+      targetHost || selectedProfileObj ? h('div', { className: 'as-chips', style: { fontSize: '11.5px' }, 'data-testid': 'quick-context-strip' },
+        targetHost ? h('span', { className: 'as-chip' }, `☁ ${targetHost.name}`) : null,
+        selectedProfileObj ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, `${t.qsBoundProfileChip ?? '档案'}: ${selectedProfileObj.name}`) : null,
+        selectedProfileObj?.content?.egress_rules?.length ? h('span', { className: 'as-chip' }, `${t.qsEgressChip ?? '出网规则'}: ${selectedProfileObj.content.egress_rules.length}`) : null,
+        selectedProfileObj?.content?.sandbox_spec?.image ? h('span', { className: 'as-chip as-mono' }, `🐳 ${selectedProfileObj.content.sandbox_spec.image}`) : null) : null,
 
       h('div', { className: 'as-chips', role: 'group', 'aria-label': t.quickSetupProvider ?? 'Provider' },
         ...PB_PROVIDERS.map(p => h(Button, {
@@ -345,9 +367,20 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
               h('span', { className: 'as-label' }, t.quickSetupGitToken ?? 'Git 访问令牌'),
               h('span', { className: 'as-chip', 'data-tone': gitTokenConfigured ? 'ok' : undefined }, gitTokenConfigured ? `✓ ${t.secretSet ?? '已配置'}` : (t.secretUnset ?? '未配置'))),
             h('input', { type: 'password', className: 'as-input', value: gitToken, placeholder: gitTokenConfigured ? (t.secretKeepHint ?? '已配置 · 留空保持') : 'ghp_… / glpat-…', autoComplete: 'new-password', onChange: e => setGitToken(e.target.value), 'data-testid': 'quick-git-token' })),
-          h('label', { className: 'as-field as-wide' },
-            h('div', { className: 'as-field-head' }, h('span', { className: 'as-label' }, t.quickSetupSandboxImage ?? '默认沙箱 Docker 镜像')),
-            h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'agent-studio-sandbox:local', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' })))) : null,
+          h('div', { className: 'as-field as-wide' },
+            h('div', { className: 'as-field-head' },
+              h('span', { className: 'as-label' }, t.quickSetupSandboxImage ?? '默认沙箱 Docker 镜像'),
+              targetHost?.docker_ready ? h(Button, {
+                label: imagesBusy ? (t.loading ?? '…') : `🐳 ${t.dockerImagesDetectBtn ?? 'Detect local images'}`,
+                small: true, variant: 'ghost', disabled: imagesBusy, onClick: () => void detectImages(), testId: 'quick-detect-images',
+              }) : null),
+            h('input', { className: 'as-input as-mono', value: sandboxImage, placeholder: 'agent-studio-sandbox:local', onChange: e => setSandboxImage(e.target.value), 'data-testid': 'quick-sandbox-image' }),
+            localImages.length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '4px' } },
+              ...localImages.slice(0, 6).map(img => h(Button, {
+                key: img.image, label: `${img.recommended ? '★ ' : ''}${img.image}`, small: true,
+                pressed: sandboxImage.trim() === img.image, variant: img.recommended ? undefined : 'ghost',
+                onClick: () => setSandboxImage(img.image),
+              }))) : null))) : null,
 
       probe ? h('div', { className: 'as-note', 'data-tone': probe.ok ? 'ok' : 'warn', 'data-testid': 'quick-probe-result' },
         h('div', null, probe.ok ? `✓ HTTP ${probe.status} (${probe.latency_ms} ms)` : `⚠ ${probe.error || `HTTP ${probe.status}`} (${probe.latency_ms} ms)`),

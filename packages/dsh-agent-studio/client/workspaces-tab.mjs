@@ -3,6 +3,7 @@ import { hostAvailability, tmLoadPlacementPrefs, createSandboxRebuildDrawer } fr
 import { createWorktreePruneBar, createWorktreeSettleDrawer, createWorktreeSpawnDrawer } from './worktree-ui.mjs';
 import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
+import { createDirectoryPicker, createDockerImagePicker, createPickByTag, woDeriveRepoName, woValidateGitUrl } from './workspace-onboarding-helpers.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
@@ -43,6 +44,9 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
   const PreviewDrawer = createPreviewDrawer({ React, call, Button, Problem });
   const VerifierDrawer = createVerifierDrawer({ React, call, Button, Problem });
   const SandboxRebuildDrawer = createSandboxRebuildDrawer({ React, call, Button, Problem });
+  const DirectoryPicker = createDirectoryPicker({ React, call, Button, Problem, Icon, FOLDER, joinPath });
+  const DockerImagePicker = createDockerImagePicker({ React, call, Button });
+  const PickByTag = createPickByTag({ React, call, Button, Problem, hostAvailability, humanKb });
 
   function WorkspaceRow({ t, workspace, hostName, run, busy, onDone, openSession, onboarding }) {
     const [settleOpen, setSettleOpen] = useState(false);
@@ -135,73 +139,6 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         showFailClosed && t.failClosedNote ? h('div', { className: 'as-muted', style: { marginTop: (why || hint) ? '4px' : undefined }, 'data-testid': 'workspace-fail-closed' }, t.failClosedNote) : null) : null);
   }
 
-  function DirectoryPicker({ t, picker, browse, use, close }) {
-    const entries = picker.entries ?? [];
-    return h('div', { className: 'as-card', style: { background: 'transparent' }, 'data-testid': 'directory-picker' },
-      h('div', { className: 'as-head' },
-        h('code', { className: 'as-mono as-grow', 'data-testid': 'picker-path' }, picker.path ?? '…'),
-        h(Button, { label: `↑ ${t.up}`, small: true, disabled: picker.loading || !picker.parent, onClick: () => browse(picker.parent), testId: 'picker-up' }),
-        h(Button, { label: t.home, small: true, disabled: picker.loading, onClick: () => browse(picker.home), testId: 'picker-home' })),
-      h('label', { className: 'as-muted', style: { display: 'flex', gap: '6px', alignItems: 'center' } },
-        h('input', { type: 'checkbox', checked: picker.hidden, onChange: event => browse(picker.path, event.target.checked), 'data-testid': 'picker-hidden' }), t.showHidden),
-      picker.error ? h(Problem, { t, error: picker.error, testId: 'picker-error', className: 'as-note' }) : null,
-      h('div', { className: 'as-scroll', style: { maxHeight: '240px' } },
-        picker.loading && entries.length === 0 ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.loading)
-          : entries.length === 0 && !picker.error ? h('div', { className: 'as-muted', style: { padding: '8px' } }, t.noSubdirectories)
-          : entries.map(name => h('button', {
-            key: name, type: 'button', className: 'as-list-row as-menu-item', style: { width: '100%', borderRadius: 0 },
-            'data-testid': 'dir-entry', 'data-name': name, disabled: picker.loading, onClick: () => browse(joinPath(picker.path, name)),
-          }, h('span', { style: { color: 'var(--as-accent)', display: 'inline-flex' } }, h(Icon, { d: FOLDER })), h('span', { className: 'as-name' }, `${name}/`)))),
-      picker.truncated ? h('div', { className: 'as-muted' }, t.truncated) : null,
-      h('div', { className: 'as-actions' },
-        h(Button, { label: t.useDirectory, variant: 'primary', disabled: !picker.path || picker.loading, onClick: () => use(picker.path), testId: 'picker-use' }),
-        h(Button, { label: t.close, onClick: close, testId: 'picker-close' })));
-  }
-
-  function PickByTag({ t, hosts, selected, requireDocker = false, autoPick = false, onUse }) {
-    const tags = [...new Set(hosts.filter(host => hostAvailability(host) === 'ready').flatMap(host => host.tags))].sort();
-    const [choice, setChoice] = useState(null);
-    const alive = useRef(true);
-    const pick = async tag => {
-      setChoice({ tag, loading: true });
-      try {
-        const result = await call('host.select', { tags: tag === '__all__' ? [] : [tag], ...(requireDocker ? { require_docker: true } : {}) });
-        if (!alive.current) return;
-        setChoice({ tag, result });
-        if (result.chosen) onUse(result.chosen);
-      } catch (error) { if (alive.current) setChoice({ tag, error }); }
-    };
-    useEffect(() => {
-      alive.current = true;
-      if (autoPick && hosts.length > 1) void pick('__all__');
-      return () => { alive.current = false; };
-    }, []);
-    if (tags.length === 0 && hosts.length <= 1) return null;
-    const facts = resources => [
-      resources.cores !== null ? t.cores(resources.cores) : null,
-      resources.load1 !== null ? t.loadOne(resources.load1) : null,
-      humanKb(resources.memory_available_kb) ? t.memoryFree(humanKb(resources.memory_available_kb)) : null,
-      humanKb(resources.disk_free_kb) ? t.diskFree(humanKb(resources.disk_free_kb)) : null,
-    ].filter(Boolean).join(' · ');
-    const result = choice?.result;
-    return h('div', { className: 'as-wide', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': 'pick-by-tag' },
-      h('div', { className: 'as-head', title: t.pickHelp }, h('span', { className: 'as-muted' }, t.pickByTag),
-        hosts.length > 1 ? h(Button, { label: `⚖️ ${t.autoBalanceBtn ?? 'Auto-pick best host'}`, small: true, pressed: choice?.tag === '__all__', disabled: choice?.loading === true, onClick: () => pick('__all__'), testId: 'workspace-auto-balance' }) : null,
-        ...tags.map(tag => h(Button, { key: tag, label: tag, small: true, pressed: choice?.tag === tag, disabled: choice?.loading === true, onClick: () => pick(tag), testId: 'pick-tag' }))),
-      choice ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'pick-result' },
-        choice.loading ? h('div', { className: 'as-muted' }, t.loading)
-          : choice.error ? h(Problem, { t, error: choice.error, className: 'as-note' })
-          : result.candidates.length === 0 ? h('div', { className: 'as-muted' }, t.pickNone)
-          : h(React.Fragment, null,
-            h('div', { className: 'as-muted' }, t.pickRanked),
-            h('div', { className: 'as-scroll', style: { maxHeight: '180px' } }, ...result.candidates.map((candidate, index) => h('div', { key: candidate.host_id, className: 'as-list-row as-pick-row', 'data-testid': 'pick-candidate', 'data-host': candidate.name },
-              h('span', { className: 'as-title', style: { fontWeight: 500, whiteSpace: 'nowrap' } }, candidate.name),
-              index === 0 ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.pickChosen) : null,
-              h('span', { className: 'as-sub as-grow', title: facts(candidate.resources) }, facts(candidate.resources) || '—'),
-              h(Button, { label: t.pickUse, small: true, disabled: candidate.host_id === selected, onClick: () => onUse(candidate.host_id), testId: 'pick-use' }))))),
-        result && result.excluded.length > 0 ? h('div', { className: 'as-muted' }, `${t.pickSkipped}: ${result.excluded.map(entry => `${entry.name} (${entry.detail ?? entry.reason})`).join(', ')}`) : null) : null);
-  }
-
   function AddWorkspace({ t, hosts, profiles, workspaces, presetHost, draft, onDraft, run, busy, onDone, onClose, onOpened, go }) {
     const ready = hosts.filter(host => hostAvailability(host) === 'ready');
     const firstReady = ready[0]?.host_id ?? '';
@@ -241,18 +178,25 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const image = profile?.content?.sandbox_spec?.image;
     const defaultImage = typeof image === 'string' ? image.trim() : '';
     const missingImage = sandbox && !defaultImage && !form.image.trim();
-    const staleRoot = form.browsedRoot && form.browsedGeneration !== selectedHost?.generation;
+    const cloneMode = form.sourceMode === 'clone';
+    const cloneUrl = (form.cloneUrl ?? '').trim();
+    const cloneUrlErr = cloneMode ? woValidateGitUrl(cloneUrl) : null;
+    const cloneParent = canonicalRoot(form.cloneParent ?? '');
+    const cloneParentErr = cloneMode && cloneParent ? rootIssue(t, cloneParent) : null;
+    const staleRoot = !cloneMode && form.browsedRoot && form.browsedGeneration !== selectedHost?.generation;
     const root = canonicalRoot(form.root);
-    const invalidPath = rootIssue(t, root);
-    const duplicate = !invalidPath && !form.worktree && workspaces.some(ws => ws.host_id === hostId && ws.remote_root && canonicalRoot(ws.remote_root) === root);
-    const pathProblem = invalidPath || (duplicate ? t.errors['workspace-already-exists'] : null);
+    const invalidPath = cloneMode ? null : rootIssue(t, root);
+    const duplicate = !cloneMode && !invalidPath && !form.worktree && workspaces.some(ws => ws.host_id === hostId && ws.remote_root && canonicalRoot(ws.remote_root) === root);
+    const pathProblem = cloneMode ? (cloneUrlErr === 'invalid' ? (t.cloneUrlInvalid ?? 'Enter a valid https://, http://, ssh://, or git@host:org/repo URL.') : cloneParentErr) : (invalidPath || (duplicate ? t.errors['workspace-already-exists'] : null));
     const name = form.name.trim();
     const badName = name.length > 100 || /[\u0000-\u001f]/.test(form.name);
-    const missing = staleRoot || !root ? t.missingField(t.root) : !name ? t.missingField(t.workspaceName) : null;
+    const missing = cloneMode
+      ? (!cloneUrl ? t.missingField(t.cloneUrlLabel ?? 'Git Repository URL') : !name ? t.missingField(t.workspaceName) : null)
+      : (staleRoot || !root ? t.missingField(t.root) : !name ? t.missingField(t.workspaceName) : null);
     const issue = !hostReady ? t.workspaceHostUnavailable(selectedHost?.name ?? hostId)
       : missingDocker ? t.workspaceSandboxUnavailable : missingImage ? t.sandboxImageHint
       : pathProblem || (badName ? t.errors['invalid-workspace-name'] : missing);
-    const canOpen = !pending && hostReady && !missingDocker && !missingImage && !staleRoot && invalidPath === null && !duplicate && !badName && name !== '';
+    const canOpen = !pending && hostReady && !missingDocker && !missingImage && !staleRoot && !pathProblem && !duplicate && !badName && name !== '' && (cloneMode ? !cloneUrlErr : invalidPath === null);
     // A form opened before the first host poll gets one default, never a rolling fallback.
     useEffect(() => {
       if (!hostId && firstReady) setForm(current => current.host_id ? current : { ...current, host_id: firstReady });
@@ -292,10 +236,20 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
     const open = () => {
       if (!canOpen) return;
       run('open', async () => {
+        let targetRoot = root;
+        if (cloneMode) {
+          const cloned = await call('host.git.clone', {
+            host_id: hostId, repo_url: cloneUrl, folder_name: name,
+            ...(cloneParent ? { parent_dir: cloneParent } : {}),
+            ...(form.cloneBranch?.trim() ? { branch: form.cloneBranch.trim() } : {}),
+            ...(form.cloneShallow ? { shallow: true } : {}),
+          });
+          targetRoot = cloned.path;
+        }
         const wtBranch = typeof form.worktreeBranch === 'string' ? form.worktreeBranch.trim() : '';
         const wtBase = typeof form.worktreeBase === 'string' ? form.worktreeBase.trim() : '';
         const created = await call('workspace.create', {
-          host_id: hostId, root, name, kind: form.kind,
+          host_id: hostId, root: targetRoot, name, kind: form.kind,
           ...(sandbox && form.image.trim() ? { image: form.image.trim() } : {}),
           ...(form.worktree ? { worktree: { ...(wtBranch ? { branch: wtBranch } : {}), ...(wtBase ? { base_ref: wtBase } : {}) } } : {}),
         });
@@ -304,7 +258,12 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
       });
     };
     return h('form', { className: 'as-card', 'data-testid': 'add-workspace', noValidate: true, onSubmit: event => { event.preventDefault(); open(); } },
-      h('div', { className: 'as-head' }, h('strong', { className: 'as-title as-grow' }, t.addWorkspace), h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
+      h('div', { className: 'as-head' },
+        h('strong', { className: 'as-title as-grow' }, t.addWorkspace),
+        h('div', { className: 'as-seg', role: 'tablist' },
+          h(Button, { label: `📁 ${t.wsModeExisting ?? 'Existing folder'}`, small: true, pressed: !cloneMode, onClick: () => { closePicker(); set('sourceMode')('existing'); }, testId: 'ws-mode-existing' }),
+          h(Button, { label: `⎇ ${t.wsModeClone ?? 'Clone Git URL'}`, small: true, pressed: cloneMode, onClick: () => { closePicker(); set('sourceMode')('clone'); }, testId: 'ws-mode-clone' })),
+        h(Button, { label: t.cancel, variant: 'ghost', small: true, onClick: onClose, testId: 'add-workspace-close' })),
       ready.length === 0 ? h('div', { className: 'as-head' }, h('span', { className: 'as-muted' }, t.noReadyHost), h(Button, { label: t.goHosts, small: true, onClick: () => go('hosts'), testId: 'go-hosts' })) : null,
       !hostId ? null : h('div', { className: 'as-form as-workspace-form' },
         h(Field, { label: t.host }, h('select', { className: 'as-input', value: hostId, onChange: event => { setManualChoice(n => n + 1); selectHost(event.target.value); }, 'data-testid': 'workspace-host' },
@@ -316,17 +275,35 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
           h('option', { value: 'sandbox', disabled: !hostReady || !selectedHost.docker_ready }, t.kindSandbox))),
         missingDocker ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-kind-warning' }, t.workspaceSandboxUnavailable) : null,
         rootfulDocker && t.sandboxRootfulWarn ? h('div', { className: 'as-note as-wide', 'data-tone': 'warn', role: 'status', 'data-testid': 'workspace-rootful-warning' }, t.sandboxRootfulWarn) : null,
-        sandbox ? h(Field, { label: defaultImage ? t.sandboxImage : t.sandboxImageRequired, wide: true,
+        sandbox ? h(Field, { label: defaultImage ? t.sandboxImage : t.sandboxImageRequired, wide: true, asDiv: true,
           help: defaultImage ? t.sandboxImageDefault(defaultImage) : t.sandboxImageHint, invalid: missingImage },
-          h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: defaultImage || 'agent-studio-sandbox:local', required: !defaultImage })) : null,
+          h(TextInput, { value: form.image, onChange: set('image'), testId: 'workspace-image', placeholder: defaultImage || 'agent-studio-sandbox:local', required: !defaultImage }),
+          h(DockerImagePicker, { t, hostId, dockerReady: Boolean(hostReady && selectedHost?.docker_ready), selectedImage: form.image || defaultImage, onSelect: set('image') })) : null,
         h(PickByTag, { key: pickKey, t, hosts: ready, selected: hostId, requireDocker: sandbox, autoPick: Boolean(prefs.autoBalance && !presetHost && !draft && manualChoice === 0), onUse: selectHost }),
         // #63: Do not wrap input + Browse button inside one <label>.
-        h(Field, { label: t.requiredLabel(t.root), wide: true, asDiv: true, invalid: Boolean(root && pathProblem),
+        !cloneMode ? h(Field, { label: t.requiredLabel(t.root), wide: true, asDiv: true, invalid: Boolean(root && pathProblem),
           help: root && pathProblem ? pathProblem : root !== form.root ? t.normalizedRoot(root) : null },
           h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
             h(TextInput, { value: form.root, required: true, onChange: value => changeRoot(value, false), testId: 'workspace-root', ariaLabel: t.root, placeholder: '/home/me/project', autoFocus: true }),
-            h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(invalidPath ? undefined : root), testId: 'workspace-browse' }))),
-        picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, { t, picker, browse, use: path => changeRoot(path, true), close: closePicker })) : null,
+            h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(invalidPath ? undefined : root), testId: 'workspace-browse' })))
+          : h(React.Fragment, null,
+              h(Field, { label: t.requiredLabel(t.cloneUrlLabel ?? 'Git Repository URL'), wide: true, invalid: Boolean(cloneUrl && cloneUrlErr === 'invalid'), help: cloneUrl && cloneUrlErr === 'invalid' ? pathProblem : null },
+                h(TextInput, { value: form.cloneUrl ?? '', required: true, testId: 'workspace-clone-url', placeholder: 'https://github.com/org/repo.git', autoFocus: true,
+                  onChange: val => setForm(cur => ({ ...cur, cloneUrl: val, name: cur.customName ? cur.name : woDeriveRepoName(val) })) })),
+              h(Field, { label: t.cloneParentLabel ?? 'Parent directory (default: host $HOME)', wide: true, asDiv: true, invalid: Boolean(cloneParentErr), help: cloneParentErr },
+                h('div', { className: 'as-actions', style: { flexWrap: 'nowrap' } },
+                  h(TextInput, { value: form.cloneParent ?? '', onChange: set('cloneParent'), testId: 'workspace-clone-parent', placeholder: '/home/ubuntu' }),
+                  h(Button, { label: t.browse, disabled: !hostReady, onClick: () => browse(cloneParentErr ? undefined : (cloneParent || undefined)), testId: 'workspace-clone-browse' }))),
+              h(Field, { label: t.cloneBranchLabel ?? 'Branch (optional)' },
+                h(TextInput, { value: form.cloneBranch ?? '', onChange: set('cloneBranch'), testId: 'workspace-clone-branch', placeholder: 'main' })),
+              h('label', { className: 'as-muted', style: { display: 'flex', gap: '8px', alignItems: 'center', alignSelf: 'end', paddingBottom: '6px' } },
+                h('input', { type: 'checkbox', checked: Boolean(form.cloneShallow), onChange: e => set('cloneShallow')(e.target.checked), 'data-testid': 'workspace-clone-shallow' }),
+                t.cloneShallowLabel ?? 'Shallow clone (--depth 1)')),
+        picker && hostReady ? h('div', { className: 'as-wide' }, h(DirectoryPicker, {
+          t, hostId, picker, browse,
+          use: p => (cloneMode ? (set('cloneParent')(p), closePicker()) : changeRoot(p, true)),
+          close: closePicker,
+        })) : null,
         h(Field, { label: t.requiredLabel(t.workspaceName), invalid: badName, help: badName ? t.errors['invalid-workspace-name'] : null },
           h(TextInput, { value: form.name, required: true, onChange: value => setForm(current => ({ ...current, name: value, customName: true })), testId: 'workspace-name' })),
         h('label', { className: 'as-wide as-muted', style: { display: 'flex', gap: '8px', alignItems: 'center' } },
@@ -337,7 +314,7 @@ export function createWorkspacesTab({ React, useFormOpener, call, Badge, Button,
         form.worktree ? h(Field, { label: t.worktreeBaseRef ?? 'Base ref (optional)' },
           h(TextInput, { value: form.worktreeBase ?? '', onChange: set('worktreeBase'), placeholder: 'HEAD', testId: 'workspace-worktree-base-input' })) : null),
       !hostId ? null : h('div', { className: 'as-actions' },
-        h(Button, { label: pending ? t.opening : t.open, variant: 'primary', submit: true, disabled: !canOpen, title: issue, testId: 'workspace-open' }),
+        h(Button, { label: pending ? (cloneMode ? (t.cloningOpening ?? 'Cloning & opening…') : t.opening) : (cloneMode ? (t.cloneAndOpen ?? 'Clone & open') : t.open), variant: 'primary', submit: true, disabled: !canOpen, title: issue, testId: 'workspace-open' }),
         missing ? h('span', { className: 'as-muted', role: 'status', 'data-testid': 'workspace-required' }, missing) : null));
   }
 
