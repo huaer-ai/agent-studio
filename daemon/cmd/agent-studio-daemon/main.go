@@ -143,6 +143,7 @@ func run(args []string) int {
 	prevMgr := buildPreviewManager(ctx, stateDir, gw, connectURL, hostID, connectToken, allowInsecure)
 	defer prevMgr.Close()
 	sb.WithPreviewHooks(prevMgr.EnsureEnvListener, prevMgr.CloseEnv)
+	restoreRunningSandboxPreviewListeners(ctx, sb, prevMgr)
 	srv := &rpc.Server{
 		Gateway:    gw,
 		Syncer:     syncer.New(managedDir).WithCacheDir(filepath.Join(stateDir, "plugin-cache")).WithFetcher(syncer.GitFetcher{Timeout: gitFetchTimeout()}),

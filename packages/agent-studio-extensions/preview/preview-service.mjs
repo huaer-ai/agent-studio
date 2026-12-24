@@ -350,18 +350,25 @@ export class PreviewService {
     if (session.activeSockets.size >= PREVIEW_LIMITS.maxStreamsPerPreview) {
       throw new StudioError('preview-quota-exceeded', 'too many concurrent preview streams');
     }
-    let mux = this.wsHub.getSession(session.host_id);
-    if (!mux) {
+    const meta = { env_id: session.environment_id, kind: session.kind, port: session.target_port };
+    const reopenChannel = async () => {
       const client = this.daemons?.getClient?.(session.host_id);
       if (!client || typeof client.previewChannelOpen !== 'function') {
         throw new StudioError('preview-unavailable', 'host daemon offline');
       }
-      mux = await this.wsHub.ensureHostChannel(session.host_id, client, { signal });
+      return this.wsHub.ensureHostChannel(session.host_id, client, { signal });
+    };
+    let mux = this.wsHub.getSession(session.host_id);
+    const reused = Boolean(mux);
+    if (!mux) mux = await reopenChannel();
+    let stream;
+    try {
+      stream = await mux.openStream(meta, { signal });
+    } catch (err) {
+      if (!reused || !mux.closed || session.state !== PreviewState.active || signal?.aborted) throw err;
+      const fresh = await reopenChannel();
+      stream = await fresh.openStream(meta, { signal });
     }
-    const stream = await mux.openStream(
-      { env_id: session.environment_id, kind: session.kind, port: session.target_port },
-      { signal },
-    );
     session.activeSockets.add(stream);
     const untrack = () => session.activeSockets.delete(stream);
     stream.once('close', untrack);

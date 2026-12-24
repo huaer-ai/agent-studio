@@ -118,11 +118,19 @@ export function acceptBinaryWebSocket(req, socket, head) {
     buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
     drain();
   });
+  // dsh's HTTP server upgrade sockets are half-open capable (allowHalfOpen=true):
+  // a peer FIN (e.g. Go daemon 60s idle reap or daemon restart) must tear the channel down immediately, not linger into EPIPE.
+  socket.once('end', () => { finish('peer-end'); socket.destroy(); });
   socket.on('error', err => finish(err?.message ?? 'socket-error'));
   socket.on('close', () => finish('socket-closed'));
   const pingTimer = setInterval(() => {
     if (closed) return;
-    try { socket.write(encodeServerFrame(0x9, Buffer.alloc(0))); } catch (err) { void err; }
+    if (socket.destroyed || socket.writableEnded || socket.readableEnded) {
+      finish('socket-closed');
+      socket.destroy();
+      return;
+    }
+    try { socket.write(encodeServerFrame(0x9, Buffer.alloc(0))); } catch (err) { finish(err?.message ?? 'ping-error'); socket.destroy(); }
   }, PING_INTERVAL_MS);
   pingTimer.unref?.();
 
@@ -136,8 +144,16 @@ export function acceptBinaryWebSocket(req, socket, head) {
     onClose(fn) { closeHandler = fn; if (closed) fn('closed'); },
     sendBinary(payload) {
       if (closed) return;
-      try { socket.write(encodeServerFrame(0x2, Buffer.isBuffer(payload) ? payload : Buffer.from(payload))); }
-      catch (err) { finish(err?.message ?? 'write-error'); socket.destroy(); }
+      if (socket.destroyed || socket.writableEnded || socket.readableEnded) {
+        finish('socket-closed');
+        socket.destroy();
+        return;
+      }
+      try {
+        socket.write(encodeServerFrame(0x2, Buffer.isBuffer(payload) ? payload : Buffer.from(payload)), err => {
+          if (err) { finish(err?.message ?? 'write-error'); socket.destroy(); }
+        });
+      } catch (err) { finish(err?.message ?? 'write-error'); socket.destroy(); }
     },
     close() {
       if (closed) return;

@@ -10,11 +10,57 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/deepseek-ai/agent-studio-daemon/internal/egress"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/preview"
+	"github.com/deepseek-ai/agent-studio-daemon/internal/proto"
 	"github.com/deepseek-ai/agent-studio-daemon/internal/rws"
 )
+
+type runningSandboxLister interface {
+	List(ctx context.Context) (proto.SandboxListResult, error)
+}
+
+type previewListenerEnsurer interface {
+	EnsureEnvListener(envID string) (string, error)
+}
+
+const startupPreviewRestoreTimeout = 2 * time.Second
+
+// restoreRunningSandboxPreviewListeners re-binds per-env preview.sock listeners for already-running
+// managed sandboxes at daemon startup (before RPC serving begins), so surviving --network none
+// containers automatically reconnect their reverse preview bridge after daemon restarts.
+func restoreRunningSandboxPreviewListeners(ctx context.Context, sb runningSandboxLister, pm previewListenerEnsurer) int {
+	if sb == nil || pm == nil {
+		return 0
+	}
+	listCtx, cancel := context.WithTimeout(ctx, startupPreviewRestoreTimeout)
+	defer cancel()
+	res, err := sb.List(listCtx)
+	if err != nil {
+		return 0
+	}
+	restored := 0
+	seen := make(map[string]struct{}, len(res.Containers))
+	for _, c := range res.Containers {
+		if !c.Running {
+			continue
+		}
+		envID := strings.TrimSpace(c.EnvID)
+		if envID == "" {
+			continue
+		}
+		if _, dup := seen[envID]; dup {
+			continue
+		}
+		seen[envID] = struct{}{}
+		if _, err := pm.EnsureEnvListener(envID); err == nil {
+			restored++
+		}
+	}
+	return restored
+}
 
 func buildPreviewManager(ctx context.Context, stateDir string, gw *egress.Gateway, connectURL, hostID, connectToken string, allowInsecure bool) *preview.Manager {
 	return preview.NewManager(ctx, preview.ManagerConfig{
