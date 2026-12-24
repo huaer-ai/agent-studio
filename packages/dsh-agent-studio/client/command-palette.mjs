@@ -117,6 +117,21 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     });
   }
 
+  const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  for (const s of sessions.slice(0, 20)) {
+    const loc = [s.host_name, s.workspace_name, s.branch ? `⎇ ${s.branch}` : ''].filter(Boolean).join(' / ');
+    const badge = s.pending_approval ? tr('待审批', 'APPROVAL') : (s.run_state === 'running' ? tr('运行中', 'RUNNING') : (s.pinned ? '★' : ''));
+    items.push({
+      id: `sess:${s.session_id}`,
+      group: tr('跨主机对话', 'Sessions'),
+      title: `${s.pinned ? '★ ' : ''}${s.title || s.session_id.slice(0, 14)}`,
+      subtitle: `${badge ? `[${badge}] ` : ''}${loc || (s.is_super_agent ? 'Super Agent' : s.session_id.slice(0, 12))}${s.model ? ` · ${s.model.split('/').pop()}` : ''}`,
+      keywords: `session thread chat 对话 会话 ${s.session_id} ${s.title ?? ''} ${s.workspace_name ?? ''} ${s.host_name ?? ''} ${s.branch ?? ''} ${s.backend ?? ''} ${s.model ?? ''} ${s.pinned ? 'pinned star 置顶' : ''}`,
+      tone: s.pending_approval ? 'bad' : (s.run_state === 'running' ? 'ok' : (s.pinned ? 'warn' : undefined)),
+      run: () => handlers.openSession?.(s.session_id),
+    });
+  }
+
   for (const ws of workspaces.slice(0, 25)) {
     const host = hostById.get(ws.host_id);
     const connected = ws.state === 'ready' && ws.connection?.state === 'connected';
@@ -245,12 +260,14 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         wrap(call('host.list', {}, opts)),
         wrap(call('workspace.list', { include_failed: true }, opts)),
         wrap(call('agent.list', {}, opts).then(r => r?.runs ?? [])),
-      ]).then(([hostsRes, wsRes, runsRes]) => {
+        wrap(call('session.search', { limit: 25 }, opts).then(r => r?.sessions ?? [])),
+      ]).then(([hostsRes, wsRes, runsRes, sessRes]) => {
         if (cancelled) return;
         setFetchedData(prev => ({
           hosts: hostsRes.ok ? hostsRes.value : (prev?.hosts ?? []),
           workspaces: wsRes.ok ? wsRes.value : (prev?.workspaces ?? []),
           runs: runsRes.ok ? runsRes.value : (prev?.runs ?? []),
+          sessions: sessRes.ok ? sessRes.value : (prev?.sessions ?? []),
         }));
         setFetchError(!hostsRes.ok && !wsRes.ok && !runsRes.ok);
         setLoading(false);
@@ -291,7 +308,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         h('div', { className: 'as-palette-head' },
           h('input', {
             ref: inputRef, className: 'as-palette-input', type: 'search', value: query,
-            placeholder: zh ? '搜索命令、主机、工作区或运行… (↑↓ 选择，Enter 执行，Esc 关闭)' : 'Jump to command, host, workspace, or run… (↑↓ Enter Esc)',
+            placeholder: zh ? '搜索命令、跨主机对话、主机、工作区或运行… (↑↓ 选择，Enter 执行，Esc 关闭)' : 'Jump to command, session, host, workspace, or run… (↑↓ Enter Esc)',
             'data-testid': 'studio-command-palette-input',
             onChange: ev => { setQuery(ev.target.value); setSelectedIdx(0); },
             onKeyDown: onInputKeyDown,

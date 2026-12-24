@@ -165,21 +165,49 @@ export function riRenderTimelineItems(h, { timeline, run, t = {}, busy = null, B
   });
 }
 
+function riClassifyDiffLine(raw) {
+  if (raw.startsWith('@@ ')) return 'hunk';
+  if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('+++') || raw.startsWith('---')) return 'meta';
+  if (raw.startsWith('+')) return 'add';
+  if (raw.startsWith('-')) return 'del';
+  return 'ctx';
+}
+
+function riFormatRunSummaryPrompt(run, timeline, diffData) {
+  const header = `Subagent / Run summary (\`${run.backend}${run.label ? ` · ${run.label}` : ''}\`, state=${run.state}${run.model ? `, model=${run.model}` : ''}):`;
+  const parts = [header];
+  const lastProse = [...timeline].reverse().find(i => i.type === 'text' && i.text?.trim());
+  const errors = timeline.filter(i => i.type === 'error').slice(-3);
+  const files = Array.isArray(diffData?.files) ? diffData.files : [];
+  if (lastProse) parts.push('', '### Output', lastProse.text.trim().slice(-1500));
+  if (errors.length > 0) parts.push('', '### Errors', ...errors.map(e => `- ${e.text}`));
+  if (files.length > 0) {
+    parts.push('', '### Changed files', ...files.slice(0, 12).map(f => `- \`${f.path}\` (+${f.additions ?? f.insertions ?? 0}/-${f.deletions ?? 0})`));
+  }
+  return parts.join('\n');
+}
+
 export function createCockpitRunInspector({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitRunInspector({ t, run, onActionDone, onOpenRuns }) {
+  return function CockpitRunInspector({ t, run, workspaceId = null, onSendPrompt = null, onActionDone, onOpenRuns }) {
     const [tab, setTab] = useState('timeline');
+    const [filter, setFilter] = useState('all');
+    const [follow, setFollow] = useState(true);
     const [events, setEvents] = useState([]);
     const [loading, setLoading] = useState(true);
     const [diffData, setDiffData] = useState(null);
     const [diffLoading, setDiffLoading] = useState(false);
+    const [expandedFile, setExpandedFile] = useState(null);
+    const [filePatch, setFilePatch] = useState(null);
+    const [patchLoading, setPatchLoading] = useState(false);
     const [steerText, setSteerText] = useState('');
     const [busy, setBusy] = useState(null);
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
     const lastSeqRef = useRef(0);
+    const timelineRef = useRef(null);
     const isLive = run?.state === 'running' || run?.state === 'starting';
 
     useEffect(() => {
@@ -247,6 +275,48 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
       if (tab === 'diff' && !diffData && !diffLoading) void loadDiff(false);
     }, [tab, run.run_id]);
 
+    useEffect(() => {
+      if (tab !== 'timeline' || !follow || !timelineRef.current) return;
+      const el = timelineRef.current;
+      el.scrollTop = el.scrollHeight;
+    }, [events.length, tab, follow]);
+
+    const toggleFilePatch = async path => {
+      if (expandedFile === path) {
+        setExpandedFile(null);
+        setFilePatch(null);
+        return;
+      }
+      setExpandedFile(path);
+      setFilePatch(null);
+      const envId = workspaceId || run?.environment_id;
+      if (!envId) return;
+      setPatchLoading(true);
+      try {
+        const res = await call('git.diff', { workspace_id: envId, path, staged: false });
+        setFilePatch(res?.diff ?? '');
+      } catch (err) {
+        setError(err);
+      } finally {
+        setPatchLoading(false);
+      }
+    };
+
+    const sendRunToAgent = async () => {
+      if (!onSendPrompt || busy) return;
+      setBusy('send-agent');
+      setError(null);
+      try {
+        const prompt = riFormatRunSummaryPrompt(run, timeline, diffData);
+        await onSendPrompt(prompt, 'queue');
+        setNotice(t.riSentToAgent ?? 'Sent run summary to Agent.');
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
     const sendControl = async (key, payload, okMsg) => {
       if (busy) return;
       setBusy(key);
@@ -272,25 +342,61 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
     };
 
     const timeline = riBuildTimeline(events);
+    const toolCount = timeline.filter(i => i.type === 'tool').length;
+    const errCount = timeline.filter(i => i.type === 'error' || (i.type === 'tool' && i.failed)).length;
+    const shownTimeline = filter === 'tools'
+      ? timeline.filter(i => i.type === 'tool' || i.type === 'approval')
+      : filter === 'errors'
+        ? timeline.filter(i => i.type === 'error' || (i.type === 'tool' && i.failed))
+        : timeline;
     const diffFiles = Array.isArray(diffData?.files) ? diffData.files : [];
+    const patchLines = filePatch ? filePatch.replace(/\n$/, '').split('\n').slice(0, 220) : [];
 
     return h('div', { className: 'as-ri-box', 'data-testid': 'cockpit-run-inspector' },
-      h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '4px' } },
+      h('div', { className: 'as-row', style: { justifyContent: 'space-between', marginBottom: '4px', gap: '4px' } },
         h('div', { className: 'as-seg', role: 'tablist' },
           h(Button, { label: `${t.cockpitInspectorTimeline ?? 'Timeline'} (${timeline.length})`, small: true, pressed: tab === 'timeline', onClick: () => setTab('timeline'), testId: 'ri-tab-timeline' }),
           h(Button, { label: `${t.cockpitInspectorDiff ?? 'Changes'}${diffData ? ` (${diffFiles.length})` : ''}`, small: true, pressed: tab === 'diff', onClick: () => setTab('diff'), testId: 'ri-tab-diff' })),
-        h('div', { className: 'as-row', style: { gap: '6px' } },
+        h('div', { className: 'as-row', style: { gap: '4px' } },
           isLive ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { fontSize: '10.5px' } }, `● ${t.cockpitInspectorLive ?? 'Streaming'}`) : null,
+          tab === 'timeline' && isLive ? h(Button, {
+            label: `↓ ${t.riFollowBtn ?? 'Follow'}`, small: true, variant: 'ghost', pressed: follow,
+            onClick: () => setFollow(v => !v), testId: 'ri-follow-toggle',
+          }) : null,
+          onSendPrompt && timeline.length > 0 ? h(Button, {
+            label: `✨ ${t.riSendAgentBtn ?? 'To Agent'}`, small: true, variant: 'ghost', disabled: Boolean(busy),
+            onClick: () => void sendRunToAgent(), testId: 'ri-send-agent',
+          }) : null,
           tab === 'diff' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', disabled: diffLoading, onClick: () => loadDiff(true) }) : null)),
 
+      tab === 'timeline' && timeline.length > 0 ? h('div', { className: 'as-chips', style: { marginBottom: '4px' } },
+        ...([
+          ['all', `${t.riFilterAll ?? 'All'} (${timeline.length})`],
+          ['tools', `⚙ ${t.riFilterTools ?? 'Tools'} (${toolCount})`],
+          ['errors', `✕ ${t.riFilterErrors ?? 'Errors'} (${errCount})`],
+        ]).map(([id, label]) => h('button', {
+          key: id, type: 'button', className: 'as-chip',
+          'data-tone': filter === id ? 'ok' : (id === 'errors' && errCount > 0 ? 'bad' : undefined),
+          style: { cursor: 'pointer', fontSize: '10.5px' },
+          onClick: () => setFilter(id), 'data-testid': `ri-filter-${id}`,
+        }, label))) : null,
+
       error ? h(Problem, { t, error }) : null,
-      notice ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)', fontSize: '11.5px' } }, notice) : null,
+      notice ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)', fontSize: '11.5px' }, 'data-testid': 'ri-notice' }, notice) : null,
 
       tab === 'timeline'
-        ? h('div', { className: 'as-ri-timeline', 'data-testid': 'cockpit-run-logs-output' },
+        ? h('div', {
+            ref: timelineRef, className: 'as-ri-timeline', 'data-testid': 'cockpit-run-logs-output',
+            onScroll: ev => {
+              const el = ev.currentTarget;
+              if (!el) return;
+              const atBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 28;
+              if (!atBottom && follow) setFollow(false);
+            },
+          },
             loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
-              : timeline.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.')
-              : riRenderTimelineItems(h, { timeline, run, t, busy, Button, sendControl, onOpenRuns }))
+              : shownTimeline.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.')
+              : riRenderTimelineItems(h, { timeline: shownTimeline, run, t, busy, Button, sendControl, onOpenRuns }))
         : h('div', { className: 'as-ri-diff', 'data-testid': 'ri-diff-output' },
             diffLoading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
               : !diffData || diffFiles.length === 0 ? h('div', { className: 'as-muted' }, t.runDiffClean ?? 'No file changes recorded.')
@@ -299,10 +405,24 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
                     h('span', { style: { color: 'var(--as-ok)' } }, `+${diffData.additions ?? diffData.insertions ?? 0}`),
                     h('span', { style: { color: 'var(--as-danger)' } }, `-${diffData.deletions ?? 0}`),
                     h('span', { className: 'as-muted' }, `${diffFiles.length} file(s)`)),
-                  ...diffFiles.map(f => h('div', { key: f.path, className: 'as-list-row as-mono', style: { minHeight: '26px', fontSize: '11.5px' } },
-                    h('span', { className: 'as-name', title: f.path }, f.path),
-                    h('span', { style: { color: 'var(--as-ok)' } }, `+${f.additions ?? f.insertions ?? 0}`),
-                    h('span', { style: { color: 'var(--as-danger)' } }, `-${f.deletions ?? 0}`))))),
+                  ...diffFiles.map(f => {
+                    const isExp = expandedFile === f.path;
+                    return h('div', { key: f.path, className: 'as-diff-file' },
+                      h('div', {
+                        className: 'as-list-row as-diff-row as-mono', style: { minHeight: '26px', fontSize: '11.5px' },
+                        'data-testid': `ri-diff-file-${f.path}`, onClick: () => void toggleFilePatch(f.path),
+                      },
+                        h('span', { style: { opacity: 0.7, flex: 'none' } }, isExp ? '▾' : '▸'),
+                        h('span', { className: 'as-name', title: f.path }, f.path),
+                        h('span', { style: { color: 'var(--as-ok)' } }, `+${f.additions ?? f.insertions ?? 0}`),
+                        h('span', { style: { color: 'var(--as-danger)' } }, `-${f.deletions ?? 0}`)),
+                      isExp ? h('div', { className: 'as-diff-panel', 'data-testid': 'ri-diff-patch' },
+                        patchLoading ? h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.loading ?? 'Loading…')
+                          : patchLines.length === 0 ? h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.cockpitDiffEmpty ?? 'No text diff available.')
+                          : h('pre', { className: 'as-diff-view as-mono', style: { maxHeight: '200px' } },
+                              ...patchLines.map((line, idx) => h('div', { key: idx, className: 'as-diff-line', 'data-kind': riClassifyDiffLine(line) },
+                                h('span', { className: 'as-diff-code' }, line || ' '))))) : null);
+                  }))),
 
       isLive ? h('form', { className: 'as-row', style: { marginTop: '6px', flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
         h('input', {

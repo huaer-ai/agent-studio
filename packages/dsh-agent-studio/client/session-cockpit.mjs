@@ -4,6 +4,7 @@ import { dictionary as scDictionary } from './i18n.mjs';
 import { createQuickSetupCard } from './quick-setup-card.mjs';
 import { createCockpitModelPicker } from './cockpit-picker.mjs';
 import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
+import { createCockpitContextMeter } from './cockpit-context-meter.mjs';
 import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
 import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
 
@@ -186,6 +187,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
   const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton, selectDshModel, openAgentsTab });
   const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
+  const CockpitContextMeter = createCockpitContextMeter({ React, call, Button: ScButton });
   const WorkbenchSectionView = createWorkbenchSectionView({ React, call, Button: ScButton, Problem: ScProblem });
 
   return function SessionEnvironment({ sessionId, useProjection }) {
@@ -274,8 +276,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       }
     };
 
-    const openSection = name => {
-      if (openSidebarWorkbench(sessionId, name)) { setDrawer(null); return; }
+    const openSection = (name, opts = {}) => {
+      if (openSidebarWorkbench(sessionId, name, opts)) { setDrawer(null); return; }
       setDrawer(cur => (cur === name ? null : name));
     };
 
@@ -320,12 +322,6 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const diffCount = diff ? (diff.total_files ?? diff.files?.length ?? diff.changed_files ?? 0) : 0;
     const sessionRuns = Array.isArray(rich?.session_runs) ? rich.session_runs : [];
     const pendingRunsCount = sessionRuns.filter(r => Boolean(r?.pending_approval_id)).length;
-    const sessTokens = sessionRuns.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
-    const sessCost = sessionRuns.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
-    const sessUsageLabel = [
-      sessTokens >= 1000 ? `${(sessTokens / 1000).toFixed(1)}k` : (sessTokens > 0 ? `${sessTokens}` : ''),
-      sessCost > 0 ? `$${sessCost.toFixed(sessCost < 0.01 ? 4 : 3)}` : '',
-    ].filter(Boolean).join(' · ');
     const sbTip = label => `${label} · ${t.wbOpenSidebarHint ?? tr('点击在右侧边栏打开', 'Open in right sidebar')}`;
     const setupPillStyle = {
       font: 'inherit', fontSize: '11.5px', padding: '1px 8px', borderRadius: '999px', cursor: 'pointer', fontWeight: 600,
@@ -434,11 +430,12 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'verify'),
               title: sbTip(t.wbTabVerify ?? 'Verify :ro'), onClick: () => openSection('verify'), 'data-testid': 'cockpit-verify-toggle',
             }, ':ro') : null,
-            sessUsageLabel ? h('button', {
-              type: 'button', className: 'as-cockpit-link as-mono', 'data-active': String(drawer === 'runs'),
-              title: t.cockpitUsagePillHint ?? 'Session token & cost usage (click to inspect runs)',
-              onClick: () => openSection('runs'), 'data-testid': 'cockpit-usage-pill',
-            }, `🪙${sessUsageLabel}`) : null),
+            h(CockpitContextMeter, {
+              t, sessionId, meter: rich?.context_meter ?? null, pinned: Boolean(rich?.pinned),
+              onPinnedChange: nextPinned => setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
+              onCompact: typeof sendDshPrompt === 'function' ? () => sendDshPrompt(sessionId, '/compact', 'queue') : null,
+              onOpenUsage: openRunsPanel,
+            })),
           h(CockpitModelPicker, {
             key: sessionId, t, sessionId, rich, dshSelection, compact: true,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
@@ -458,6 +455,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       ok && ws ? h(CockpitLiveRunStrip, {
         key: sessionId, t, activeRun: rich?.active_run ?? null, sessionRuns,
         onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel,
+        onInspectRun: runId => openSection('runs', { runId }),
       }) : null,
 
       drawer && ws ? h(WorkbenchSectionView, {

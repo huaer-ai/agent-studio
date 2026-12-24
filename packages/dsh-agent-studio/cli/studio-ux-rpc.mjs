@@ -31,6 +31,7 @@ import { buildUsageAnalytics, saveUsageBudget } from './usage-analytics.mjs';
 import { TERMINAL_RPC_METHODS, dispatchTerminalRpc } from './workspace-terminal.mjs';
 import { GIT_PR_EXT_RPC_METHODS, dispatchGitPrExtRpc } from './pr-threads.mjs';
 import { FLEET_OPS_RPC_METHODS, dispatchFleetOpsRpc } from './fleet-ops.mjs';
+import { SESSION_SEARCH_RPC_METHODS, dispatchSessionSearchRpc } from './session-search.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -64,11 +65,13 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   ...TERMINAL_RPC_METHODS,
   ...GIT_PR_EXT_RPC_METHODS,
   ...FLEET_OPS_RPC_METHODS,
+  ...SESSION_SEARCH_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
 const TERMINAL_METHOD_SET = new Set(TERMINAL_RPC_METHODS);
 const GIT_PR_EXT_METHOD_SET = new Set(GIT_PR_EXT_RPC_METHODS);
 const FLEET_OPS_METHOD_SET = new Set(FLEET_OPS_RPC_METHODS);
+const SESSION_SEARCH_METHOD_SET = new Set(SESSION_SEARCH_RPC_METHODS);
 
 export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
 
@@ -437,6 +440,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       if (TERMINAL_METHOD_SET.has(method)) return dispatchTerminalRpc(method, input, principal, deps);
       if (GIT_PR_EXT_METHOD_SET.has(method)) return dispatchGitPrExtRpc(method, input, signal, principal, deps);
       if (FLEET_OPS_METHOD_SET.has(method)) return dispatchFleetOpsRpc(method, input, principal, deps);
+      if (SESSION_SEARCH_METHOD_SET.has(method)) return dispatchSessionSearchRpc(method, input, principal, deps);
       throw new StudioError('unknown-method');
   }
 }

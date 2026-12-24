@@ -9,6 +9,7 @@ import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { collectSessionRuns } from './cockpit-session-runs.mjs';
 import { markSessionForkCarry } from './worktree-handoff.mjs';
 import { recordExplicitSessionDefault } from './session-defaults.mjs';
+import { computeSessionContextMeter, isSessionPinned } from './session-search.mjs';
 import { adaptDefaultPolicyForSandbox, assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
@@ -222,6 +223,8 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     dsh_models: codeAgentsCatalog?.dsh_models ?? null, dsh_models_count: dshModelsCount,
     needs_model_setup: needsModelSetup, setup_reason: setupReason, session_policy: sessionPolicy,
     active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns,
+    context_meter: computeSessionContextMeter({ sessionRuns, activeRun, latestRun, sessionPolicy, codeAgentsCatalog }),
+    pinned: isSessionPinned(store, principal, sessionId),
     diff_summary: diffSummary, diff_source: diffSource, previews: activePreviews, pr_binding: prBinding,
   };
 }

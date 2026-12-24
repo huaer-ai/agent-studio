@@ -56,7 +56,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
 
-  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone, onOpenRuns }) {
+  return function CockpitLiveRunStrip({ t, activeRun, sessionRuns, onActionDone, onOpenRuns, onInspectRun }) {
     const [steerText, setSteerText] = useState('');
     const [busy, setBusy] = useState(null);
     const [feedback, setFeedback] = useState(null);
@@ -134,8 +134,13 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
 
       liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
         h('span', { className: 'as-dot as-pulse', 'data-tone': 'ok' }),
-        h('span', { className: 'as-chip as-mono', style: { flex: 'none' } },
-          `${liveRun.backend}${liveRun.model ? ` · ${liveRun.model.split('/').pop()}` : ''}${elapsed ? ` · ${elapsed}` : ''}`),
+        h('button', {
+          type: 'button', className: 'as-chip as-mono',
+          style: { flex: 'none', cursor: onInspectRun ? 'pointer' : 'default' },
+          title: t.cockpitInspectBtn ?? 'Inspect live output',
+          onClick: onInspectRun ? () => onInspectRun(liveRun.run_id) : undefined,
+          'data-testid': 'cockpit-live-inspect-btn',
+        }, `${liveRun.backend}${liveRun.model ? ` · ${liveRun.model.split('/').pop()}` : ''}${elapsed ? ` · ${elapsed}` : ''}${onInspectRun ? ' ↗' : ''}`),
         liveRun.latest_step ? h('span', {
           className: 'as-chip as-mono as-live-step', 'data-tone': liveRun.latest_step.status === 'error' ? 'bad' : 'warn',
           title: `${liveRun.latest_step.name}${liveRun.latest_step.summary ? `: ${liveRun.latest_step.summary}` : ''}`,
@@ -164,15 +169,19 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
 
 export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect } = React;
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
 
-  return function CockpitRunsDrawer({ t, sessionRuns, onActionDone, onOpenRuns, onOpenSession, onSendPrompt, currentSessionId, onClose }) {
-    const [inspectedRunId, setInspectedRunId] = useState(null);
+  return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onSendPrompt, currentSessionId, onClose }) {
+    const [inspectedRunId, setInspectedRunId] = useState(initialRunId);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
     const [subTab, setSubTab] = useState('runs');
+
+    useEffect(() => {
+      if (initialRunId) { setSubTab('runs'); setInspectedRunId(initialRunId); }
+    }, [initialRunId]);
 
     const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
     const tree = crBuildRunTree(runs);
@@ -241,7 +250,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
             label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost',
             onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}`,
           })),
-        showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, onActionDone, onOpenRuns }) : null,
+        showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, workspaceId, onSendPrompt, onActionDone, onOpenRuns }) : null,
         ...node.children.map(ch => renderNode(ch, depth + 1)));
     };
 
@@ -254,13 +263,13 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
         subTab === 'runs' && (totalTokens > 0 || totalCost > 0)
           ? h('span', { className: 'as-chip as-mono' }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost })) : null,
         subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => onActionDone?.(), testId: 'cockpit-runs-refresh' }) : null,
-        h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' })),
+        onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' }) : null),
       subTab === 'queue'
         ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, onSendPrompt })
         : h(React.Fragment, null,
             error ? h(Problem, { t, error }) : null,
             tree.length === 0
               ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs in this session yet.')
-              : h('div', { className: 'as-scroll', style: { maxHeight: '240px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0)))));
+              : h('div', { className: 'as-scroll', style: { maxHeight: '520px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0)))));
   };
 }
