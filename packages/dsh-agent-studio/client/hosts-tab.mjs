@@ -3,6 +3,7 @@ import { createHostSyncFeedback } from './host-sync-feedback.mjs';
 import { createTopologySection, tmLoadPlacementPrefs, tmSavePlacementPrefs } from './topology-map.mjs';
 import { createHostDiagnoseDrawer } from './host-diagnose.mjs';
 import { createHostTelemetryBar, createSandboxRebuildDrawer } from './fleet-ops-ui.mjs';
+import { createOpsAuditPanel } from './ops-audit-panel.mjs';
 export { createHostSyncFeedback, tmLoadPlacementPrefs, tmSavePlacementPrefs, createSandboxRebuildDrawer };
 export { createFormControls } from './form-controls.mjs';
 
@@ -236,6 +237,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
   const TopologySection = createTopologySection({ React, call, Button, hostAvailability });
   const HostDiagnoseDrawer = createHostDiagnoseDrawer({ React, call, Button });
   const HostTelemetryBar = createHostTelemetryBar({ React, Button });
+  const OpsAuditPanel = createOpsAuditPanel({ React, call, Button });
 
   function HostRow({ t, host, workspaces, profiles, checks, telemetry, telemetryLoading, onRefreshTelemetry, run, busy, onDone, go, openHere, onQuickSetup }) {
     const [editing, setEditing] = useState(false);
@@ -404,6 +406,7 @@ export function createHostsTab({ React, useFormOpener, call, parseTags, Badge, B
             key: host.host_id, t, host, workspaces: data.workspaces, profiles: data.profiles, checks: data.checks,
             telemetry: telemetryByHost[host.host_id] ?? null, telemetryLoading, onRefreshTelemetry: refreshTelemetry,
             run, busy, onDone: load, go, openHere, onQuickSetup,
-          })))));
+          })))),
+      data.loaded ? h(OpsAuditPanel, { t }) : null);
   };
 }

@@ -10,6 +10,7 @@ import { localHostIdentity } from '../hosts/ssh-host.mjs';
 import { clearSandboxToolsProbeCache } from './sandbox-tools-probe.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
 import { HOST_ONBOARDING_RPC_METHODS, dispatchHostOnboardingRpc } from './host-onboarding-rpc.mjs';
+import { OPS_AUDIT_RPC_METHODS, dispatchOpsAuditRpc } from './ops-audit-rpc.mjs';
 
 export const FLEET_OPS_RPC_METHODS = Object.freeze([
   'fleet.telemetry',
@@ -18,8 +19,10 @@ export const FLEET_OPS_RPC_METHODS = Object.freeze([
   'workspace.sandbox.restart',
   'workspace.sandbox.rebuild',
   ...HOST_ONBOARDING_RPC_METHODS,
+  ...OPS_AUDIT_RPC_METHODS,
 ]);
 const HOST_ONBOARDING_SET = new Set(HOST_ONBOARDING_RPC_METHODS);
+const OPS_AUDIT_SET = new Set(OPS_AUDIT_RPC_METHODS);
 
 const CONTAINER_ID_RE = /^[a-f0-9]{12,64}$/;
 const DOCKER_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,254}$/;
@@ -408,6 +411,7 @@ export async function rebuildWorkspaceSandbox(principal, input, { workspaces, ho
 
 export async function dispatchFleetOpsRpc(method, input, principal, deps) {
   if (HOST_ONBOARDING_SET.has(method)) return dispatchHostOnboardingRpc(method, input, principal, deps, execDaemonCommand);
+  if (OPS_AUDIT_SET.has(method)) return dispatchOpsAuditRpc(method, input, principal, deps);
   switch (method) {
     case 'fleet.telemetry': return getFleetTelemetry(principal, input, deps);
     case 'host.daemon.upgrade': return upgradeHostDaemon(principal, input, deps);
