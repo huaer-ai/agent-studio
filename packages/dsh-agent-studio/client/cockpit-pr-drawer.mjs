@@ -32,8 +32,8 @@ function cprPrWebUrl(binding) {
 }
 
 function cprToneForCi(ci) {
-  if (ci === 'passed' || ci === 'success') return 'ok';
-  if (ci === 'failed' || ci === 'failure' || ci === 'error') return 'bad';
+  if (ci === 'passed' || ci === 'passing' || ci === 'success') return 'ok';
+  if (ci === 'failed' || ci === 'failing' || ci === 'failure' || ci === 'error') return 'bad';
   if (ci === 'pending' || ci === 'running') return 'warn';
   return undefined;
 }
@@ -60,6 +60,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const [draftTitle, setDraftTitle] = useState('');
     const [draftBase, setDraftBase] = useState('');
     const [draftBody, setDraftBody] = useState('');
+    const [draftPr, setDraftPr] = useState(false);
     const [fallbackUrl, setFallbackUrl] = useState(null);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
@@ -150,6 +151,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
           title: draftTitle.trim(),
           ...(draftBase.trim() ? { base: draftBase.trim() } : {}),
           body: draftBody,
+          draft: draftPr,
           push: true,
         });
         if (!aliveRef.current) return;
@@ -264,6 +266,9 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 onChange: e => setDraftBody(e.target.value), 'data-testid': 'cockpit-pr-body-input',
               }),
               h('div', { className: 'as-actions' },
+                h('label', { className: 'as-row', style: { gap: '4px', fontSize: '11.5px', cursor: 'pointer', flex: 'none' } },
+                  h('input', { type: 'checkbox', checked: draftPr, onChange: e => setDraftPr(e.target.checked), 'data-testid': 'cockpit-pr-draft-checkbox' }),
+                  h('span', null, t.cockpitPrDraftOnly ?? 'Draft PR')),
                 h(Button, {
                   label: busy === 'create' ? (t.loading ?? '…') : (t.cockpitPrCreateSubmit ?? 'Push & Create PR'),
                   small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !draftTitle.trim(),
@@ -331,7 +336,17 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                     h('summary', { className: 'as-ri-tool-head' },
                       h('span', { className: 'as-ri-tool-badge', 'data-tone': 'bad' }, '✕'),
                       h('strong', { className: 'as-mono' }, chk.name),
-                      h('span', { className: 'as-muted' }, chk.conclusion)),
+                      h('span', { className: 'as-muted as-grow' }, chk.conclusion),
+                      onSendPrompt ? h(Button, {
+                        label: `🔧 ${t.cockpitPrFixCheckBtn ?? 'Fix'}`, small: true, variant: 'ghost',
+                        testId: `cockpit-pr-fix-check-${chk.source_id}`,
+                        onClick: async e => {
+                          e.preventDefault(); e.stopPropagation();
+                          const msg = `Please investigate and fix failing CI check "${chk.name}" (${chk.conclusion || 'failure'}) on PR #${binding.pr_number}:\n${chk.summary ? `${chk.summary}\n` : ''}${chk.log_tail ? `\n\`\`\`\n${chk.log_tail}\n\`\`\`` : ''}`;
+                          const res = await onSendPrompt(msg, 'queue');
+                          if (res?.ok !== false) setFeedback(`Sent CI check "${chk.name}" to Agent.`);
+                        },
+                      }) : null),
                     chk.summary ? h('div', { className: 'as-muted', style: { padding: '2px 8px 4px', fontSize: '11.5px' } }, chk.summary) : null,
                     chk.log_tail ? h('pre', { className: 'as-ri-tool-out as-mono', 'data-testid': 'cockpit-pr-log-tail' }, chk.log_tail) : null))
                 : h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.cockpitPrNoFailedChecks ?? 'No failing CI checks on current HEAD.')) : null,

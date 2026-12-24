@@ -1,6 +1,6 @@
 // v1.8 Full PR Delivery Closure: offline-capable PR Draft, HTTPS SSRF-guarded PR Create + Auto-Bind,
 // Live Failing CI Job Log Tail viewer (`pr.ci_logs`), and SHA-pinned Confirmed PR Merge (`pr.merge`).
-import { EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
+import { EnvironmentKind, EnvironmentState, StudioError, requireThat, text } from '../store.mjs';
 import { isLoopbackOrMetadataPluginHost, isPrivateOrLoopbackPluginHost } from '../profiles/host-guard.mjs';
 import { suggestCommitMessage } from '../git/commit-suggest.mjs';
 import { getWorkspaceLinkedIssue } from './worktree-handoff.mjs';
@@ -200,7 +200,10 @@ export async function createPullRequest(principal, input, {
   requireThat(branch !== base, 'invalid-input', `source branch (${branch}) must differ from base branch (${base})`);
 
   if (input.push !== false && typeof gitSvc.push === 'function') {
-    await gitSvc.push({ setUpstream: true, signal });
+    const pushCreds = ws.kind === EnvironmentKind.sandbox
+      ? (typeof profiles?.gitHosts === 'function' ? profiles.gitHosts(ws.host_id).map(host => ({ host })) : [])
+      : (typeof profiles?.gitCredentials === 'function' ? await profiles.gitCredentials(ws.host_id) : []);
+    await gitSvc.push({ credentials: pushCreds, setUpstream: true }, signal);
   }
 
   const { hostSpec, gitTokenRef } = resolveProfileHostSpec(principal, ws.host_id, draftInfo.host, profiles);
@@ -257,7 +260,7 @@ export async function fetchPrCiLogs(principal, input, { workspaces, profiles, pr
   const adapter = prReactions.adapterFactory(binding.provider, prReactions.requester);
   const snap = await adapter.fetchPullRequestSnapshot({
     host_id: ws.host_id, host: binding.host, repo: binding.repo,
-    prNumber: binding.pr_number, api_route: binding.auto_policy?.api_route ?? 'host_egress',
+    prNumber: binding.pr_number, api_route: binding.policy?.api_route ?? binding.auto_policy?.api_route ?? 'host_egress',
     hostSpec, fetchLogs: true, signal,
   });
   const failedChecks = (snap.failed_checks ?? []).slice(0, MAX_FAILED_CHECKS).map(chk => {

@@ -10,9 +10,9 @@ const CP_PERMS = Object.freeze([
 ]);
 
 const CP_API_BACKENDS = Object.freeze({
-  'anthropic-messages': ['claude-code', 'opencode', 'agy', 'dsh'],
-  'openai-responses': ['codex', 'opencode', 'agy', 'dsh'],
-  'openai-completions': ['opencode', 'agy', 'dsh'],
+  'anthropic-messages': ['claude-code', 'opencode', 'dsh'],
+  'openai-responses': ['codex', 'opencode', 'dsh'],
+  'openai-completions': ['opencode', 'dsh'],
   'google-generative-ai': ['opencode', 'agy', 'dsh'],
 });
 
@@ -54,13 +54,15 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
-  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, compact = false, onPolicyChanged, onOpenSetup, onForkSession }) {
+  return function CockpitModelPicker({ t, sessionId, rich, dshSelection, dshTurnOpen = false, dshHasTurns = false, compact = false, onPolicyChanged, onOpenSetup, onForkSession }) {
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState('');
     const [busy, setBusy] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const wrapRef = useRef(null);
     const searchRef = useRef(null);
+    const hadTurnRef = useRef(false);
+    if (dshTurnOpen || dshHasTurns) hadTurnRef.current = true;
 
     const rawPolicy = rich?.session_policy ?? { backend: 'dsh', model: '', reasoning_effort: '', permission_mode: 'auto_edit' };
     const codeAgents = (Array.isArray(rich?.code_agents) && rich.code_agents.length > 0)
@@ -69,13 +71,19 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const dshProvider = typeof dshSelection?.provider === 'string' ? dshSelection.provider : '';
     const dshBackend = dshProvider.startsWith('studio:') ? dshProvider.slice(7) : (dshProvider ? 'dsh' : '');
     const dshBackendMissing = Boolean(dshBackend && codeAgents.find(a => a.id === dshBackend)?.workspace_cli_missing);
-    const preferAdapted = Boolean(rawPolicy.auto_adapted_for_sandbox && (!rich?.session_runs || rich.session_runs.length === 0) && (!dshProvider || dshBackendMissing));
+    const canAutoAdapt = Boolean(
+      rawPolicy.auto_adapted_for_sandbox
+      && !hadTurnRef.current && !dshTurnOpen && !dshHasTurns
+      && (!rich?.session_runs || rich.session_runs.length === 0)
+      && (!dshProvider || dshBackendMissing),
+    );
+    // Always display the ACTUAL backend/model DSH will execute (never speculatively show an unapplied sandbox adapt).
     const policy = {
       ...rawPolicy,
-      backend: (preferAdapted ? rawPolicy.backend : (dshBackend || rawPolicy.backend)) || 'dsh',
-      model: (preferAdapted ? rawPolicy.model : ((typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : rawPolicy.model)) || '',
-      reasoning_effort: (preferAdapted ? rawPolicy.reasoning_effort : ((typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
-        ? dshSelection.reasoningEffort : rawPolicy.reasoning_effort)) || '',
+      backend: (dshBackend || rawPolicy.backend) || 'dsh',
+      model: ((typeof dshSelection?.model === 'string' && dshSelection.model) ? dshSelection.model : rawPolicy.model) || '',
+      reasoning_effort: ((typeof dshSelection?.reasoningEffort === 'string' && dshSelection.reasoningEffort)
+        ? dshSelection.reasoningEffort : rawPolicy.reasoning_effort) || '',
     };
 
     const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
@@ -83,7 +91,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const [activeIdx, setActiveIdx] = useState(0);
     const autoAdaptedRef = useRef(new Set());
     useEffect(() => {
-      if (!preferAdapted || !sessionId || !rawPolicy.model || autoAdaptedRef.current.has(sessionId)) return;
+      if (!canAutoAdapt || !sessionId || !rawPolicy.model || autoAdaptedRef.current.has(sessionId)) return;
       const targetProvider = rawPolicy.dsh_provider || (rawPolicy.backend && rawPolicy.backend !== 'dsh' ? `studio:${rawPolicy.backend}` : '');
       if (!targetProvider) return;
       autoAdaptedRef.current.add(sessionId);
@@ -107,10 +115,10 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
           });
           onPolicyChanged?.(res);
         } catch (err) {
-          void err;
+          console.warn('cockpit-picker: sandbox auto-adapt skipped:', err?.message ?? err);
         }
       })();
-    }, [preferAdapted, sessionId, rawPolicy.backend, rawPolicy.dsh_provider, rawPolicy.model, rawPolicy.reasoning_effort]);
+    }, [canAutoAdapt, sessionId, rawPolicy.backend, rawPolicy.dsh_provider, rawPolicy.model, rawPolicy.reasoning_effort]);
     useEffect(() => {
       if (open && policy.backend && codeAgents.some(a => a.id === policy.backend)) {
         setAgentFilter(policy.backend);
@@ -250,7 +258,12 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     const isEn = t.cockpitPermFullAccess === 'Full access';
     const agLabel = ag => (isEn && ag?.name_en ? ag.name_en : (ag?.name ?? ''));
     const currentModelObj = (currentAgent?.models ?? []).find(x => x.id === policy.model || x.dsh_model === policy.model || x.label === policy.model) ?? null;
-    const efforts = currentModelObj?.reasoningEfforts?.length ? currentModelObj.reasoningEfforts : ['low', 'medium', 'high'];
+    const sideAgent = selectedAgent ?? currentAgent;
+    const sameSideAgent = Boolean(sideAgent && sideAgent.id === policy.backend);
+    const sideModelObj = sameSideAgent
+      ? currentModelObj
+      : ((sideAgent?.models ?? []).find(m => !isItemBlocked(m)) ?? sideAgent?.models?.[0] ?? null);
+    const efforts = sideModelObj?.reasoningEfforts?.length ? sideModelObj.reasoningEfforts : ['low', 'medium', 'high'];
     const currentCliMissing = Boolean(currentAgent?.workspace_cli_missing);
     const agentBadge = currentAgent ? `${currentAgent.icon || '✦'} ${agLabel(currentAgent)}${currentCliMissing ? ' !' : ''}` : '✦';
     const shortModel = currentModelObj?.label || (policy.model ? policy.model.split('/').pop() : '');
@@ -357,16 +370,18 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
             h('div', { className: 'as-picker-sec-title' }, t.cockpitThinkingTitle ?? 'Thinking Level'),
             h('div', { className: 'as-picker-efforts' },
               ...['', ...efforts].map(lvl => {
-                const selected = (policy.reasoning_effort || '') === lvl;
+                const selected = sameSideAgent && (policy.reasoning_effort || '') === lvl;
                 const label = lvl ? lvl[0].toUpperCase() + lvl.slice(1) : 'Auto';
+                const targetModel = sameSideAgent ? policy.model : (sideModelObj?.dsh_model || sideModelObj?.id || '');
+                const targetProvider = sameSideAgent ? policy.dsh_provider : (sideModelObj?.dsh_provider || sideAgent?.dsh_provider || '');
                 return h('button', {
-                  key: lvl || 'auto', type: 'button', disabled: busy || !policy.model,
+                  key: lvl || 'auto', type: 'button', disabled: busy || !targetModel || Boolean(sideAgent?.workspace_cli_missing),
                   className: `as-picker-item${selected ? ' is-active' : ''}`,
                   'data-testid': `picker-effort-${lvl || 'auto'}`,
                   onClick: () => applyPolicy({
-                    backend: policy.backend,
-                    ...(policy.dsh_provider ? { dsh_provider: policy.dsh_provider } : {}),
-                    model: policy.model,
+                    backend: sideAgent?.id || policy.backend,
+                    ...(targetProvider ? { dsh_provider: targetProvider } : {}),
+                    model: targetModel,
                     reasoning_effort: lvl,
                   }),
                 }, h('span', null, label), selected ? h('span', null, '✓') : null);

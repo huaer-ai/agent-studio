@@ -366,4 +366,25 @@ describe('M4 I12/I13: PrReactionService core loop, budget, trust allowlist, auto
       { code: 'forge-egress-denied' },
     );
   });
+
+  it('manual trigger_fix fetches live CI log tails even when no held events exist', async () => {
+    const fx = makePrFixture({
+      remoteResponses: async p => {
+        if (p.path.endsWith('/pulls/42')) return { status: 200, headers: {}, body: JSON.stringify({ state: 'open', head: { sha: 'a'.repeat(40), ref: 'task/fix-ci' }, mergeable_state: 'clean' }) };
+        if (p.path.includes('/check-runs')) return { status: 200, headers: {}, body: JSON.stringify({ check_runs: [{ id: 901, name: 'offline', status: 'completed', conclusion: 'failure', output: { title: 'offline', summary: 'unit test failed', text: 'AssertionError: boom-live-log' } }] }) };
+        if (p.path.includes('/actions/jobs/901/logs')) return { status: 200, headers: {}, body: 'FAIL test_x\nAssertionError: boom-live-log\n' };
+        return { status: 200, headers: {}, body: '[]' };
+      },
+    });
+    try {
+      const bound = await fx.service.bind(fx.store.principal, {
+        environment_id: fx.wsId, provider: 'github', host: 'github.com', repo: 'org/repo', pr_number: 42, branch: 'task/fix-ci',
+      });
+      await fx.service.control(fx.store.principal, bound.binding_id, { command: 'trigger_fix' });
+      assert.equal(fx.dispatches.length, 1);
+      assert.match(fx.dispatches[0].prompt, /AssertionError: boom-live-log/);
+    } finally {
+      fx.cleanup();
+    }
+  });
 });

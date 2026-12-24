@@ -19,6 +19,9 @@ export const ONBOARDING = {
     noModelCatalog: 'The host profile has no compatible external models. Check model_config.providers.',
     modelCredentials: 'Some external models need credentials. Set them in Profiles.',
     sampleEndpoint: 'Replace the example model endpoint in Profiles before using external models.',
+    cockpitFetchBtn: 'Fetch', cockpitFetchDone: 'Fetched remote refs.', cockpitOpenPrBtn: 'PR →',
+    cockpitCheckoutRemoteBtn: 'Checkout', cockpitPrDraftOnly: 'Draft PR', cockpitPrFixCheckBtn: 'Fix',
+    pbRouteViaHostProxy: url => `↳ Route direct rules via ${url}`,
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -39,5 +42,8 @@ export const ONBOARDING = {
     noModelCatalog: '主机档案中没有兼容的外部模型，请检查 model_config.providers。',
     modelCredentials: '部分外部模型缺少凭据，请在“档案”中设置。',
     sampleEndpoint: '当前仍在使用示例模型地址，请在“档案”中替换后再使用外部模型。',
+    cockpitFetchBtn: '拉取远端', cockpitFetchDone: '已拉取远端分支引用。', cockpitOpenPrBtn: '去提 PR →',
+    cockpitCheckoutRemoteBtn: '检出', cockpitPrDraftOnly: '草稿 PR', cockpitPrFixCheckBtn: '修复',
+    pbRouteViaHostProxy: url => `↳ 直连规则一键改走代理 ${url}`,
   },
 };

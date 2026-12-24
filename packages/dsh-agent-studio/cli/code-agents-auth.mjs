@@ -127,7 +127,7 @@ export const CODE_AGENT_SPECS = Object.freeze([
   {
     id: 'agy', name: 'Antigravity', name_en: 'Antigravity', icon: '▲', dsh_provider: 'studio:agy', cli_name: 'agy',
     supports_subscription: true, headless_login_supported: true, subscription_label: 'Google Antigravity 订阅', subscription_label_en: 'Google Antigravity Subscription',
-    protocols: BACKEND_PROTOCOLS.agy,
+    protocols: ['google-generative-ai'],
     subscription_models: [
       { id: 'gemini-helium-high', name: 'Gemini Helium (High)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },
       { id: 'gemini-helium-medium', name: 'Gemini Helium (Medium)', contextWindow: 1000000, reasoningEfforts: ['low', 'medium', 'high'] },

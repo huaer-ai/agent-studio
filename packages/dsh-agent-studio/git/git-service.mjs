@@ -236,12 +236,13 @@ export class GitService {
     },{signal});
   }
 
-  /** Switch branch, or create one and switch to it. */
-  async switchBranch({branch,create=false},signal) {
+  /** Switch branch, create a new branch, or create a local tracking branch from a remote ref. */
+  async switchBranch({branch,create=false,track=false},signal) {
     requireThat(typeof branch==='string' && BRANCH.test(branch),'invalid-git-ref');
     return this.#write(async()=>{
       await this.#git(['check-ref-format','--branch',branch],{signal});
-      await this.#git(['switch','-q','--no-recurse-submodules',...(create?['-c']:[]),branch],{signal});
+      const mode=track?['--track']:create?['-c']:[];
+      await this.#git(['switch','-q','--no-recurse-submodules',...mode,branch],{signal});
       return this.status(signal,{trusted:true});
     },{signal});
   }
@@ -402,10 +403,24 @@ export class GitService {
   }
 
   /**
-   * Push the current branch to its upstream (`git push`); a branch without one fails with git's own message, as in a terminal.
-   * `credentials` ([{host, username, token}], from the host's profile) are offered to https remotes on those hosts only.
+   * Push the current branch to its upstream (`git push`); when `setUpstream` is true and the branch has no upstream yet,
+   * binds `-u <remote> <branch>` automatically so newly created local/worktree branches can be pushed cleanly.
    */
-  async push({credentials=[],gatewayHosts}={},signal) {return this.#network(['push','--no-recurse-submodules'],credentials,gatewayHosts,signal);}
+  async push({credentials=[],gatewayHosts,setUpstream=false}={},signal) {
+    let args=['push','--no-recurse-submodules'];
+    if(setUpstream) {
+      const cur=await this.status(signal);
+      if(cur.branch?.head && !cur.branch?.upstream && cur.branch.head!=='HEAD') {
+        const remotesRes=await this.#git(['remote'],{readOnly:true,ok:[0,1],signal});
+        const remotes=String(remotesRes.stdout).split('\n').map(s=>s.trim()).filter(Boolean);
+        const remote=remotes.includes('origin')?'origin':(remotes[0] ?? 'origin');
+        args=['push','--no-recurse-submodules','-u',remote,cur.branch.head];
+      }
+    }
+    return this.#network(args,credentials,gatewayHosts,signal);
+  }
+  /** Fetch remote refs (`git fetch --prune`) so ahead/behind counts and remote branches stay up to date. */
+  async fetch({credentials=[],gatewayHosts}={},signal) {return this.#network(['fetch','--prune','--no-recurse-submodules'],credentials,gatewayHosts,signal);}
   /** Bring the upstream's changes in by fast-forward only (`git pull --ff-only`): a diverged branch fails, it is never merged here. */
   async pull({credentials=[],gatewayHosts}={},signal) {return this.#network(['pull','--ff-only','--no-recurse-submodules'],credentials,gatewayHosts,signal);}
 

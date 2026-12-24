@@ -274,8 +274,32 @@ export function createVisualProfileBuilder({ React, call, Button }) {
           }),
           h(Button, {
             label: t.pbAddRule ?? '+ Add rule', small: true, variant: 'ghost', disabled,
-            onClick: () => patch(d => { d.egress_rules = [...(d.egress_rules ?? []), { match: 'example.com', action: 'direct' }]; }),
-          })),
+            testId: 'visual-egress-add-rule',
+            onClick: () => patch(d => {
+              const list = [...(d.egress_rules ?? [])];
+              const catchAll = list.findIndex(r => r?.match === '*' && r?.action === 'deny');
+              const rule = { match: 'example.com', action: 'direct' };
+              if (catchAll >= 0) list.splice(catchAll, 0, rule);
+              else list.push(rule);
+              d.egress_rules = list;
+            }),
+          }),
+          (() => {
+            const hostProxy = ['agy', 'opencode', 'claude-code', 'codex']
+              .map(b => doc.backends?.[b]?.env?.HTTPS_PROXY ?? doc.backends?.[b]?.env?.HTTP_PROXY ?? '')
+              .find(Boolean) || '';
+            return hostProxy ? h(Button, {
+              label: typeof t.pbRouteViaHostProxy === 'function' ? t.pbRouteViaHostProxy(hostProxy) : `↳ Route direct rules via ${hostProxy}`, small: true, variant: 'ghost', disabled,
+              testId: 'visual-egress-apply-proxy',
+              onClick: () => patch(d => {
+                d.egress_rules = (d.egress_rules ?? []).map(r => (
+                  r && r.action === 'direct' && r.match !== '*'
+                    ? { match: r.match, action: 'upstream_proxy', upstream: hostProxy }
+                    : r
+                ));
+              }),
+            }) : null;
+          })()),
         ...egress.map((rule, idx) => h('div', { key: `${idx}:${rule.match}`, className: 'as-list-row' },
           h('input', {
             className: 'as-input as-mono as-grow', value: rule.match ?? '', placeholder: 'api.openai.com or *', disabled,
@@ -292,13 +316,20 @@ export function createVisualProfileBuilder({ React, call, Button }) {
           },
             h('option', { value: 'direct' }, 'direct'),
             h('option', { value: 'llm_gateway' }, 'llm_gateway'),
-            h('option', { value: 'git_gateway' }, 'git_gateway'),
             h('option', { value: 'upstream_proxy' }, 'upstream_proxy'),
             h('option', { value: 'deny' }, 'deny')),
           rule.action === 'upstream_proxy' ? h('input', {
             className: 'as-input as-mono', style: { flex: '1 1 210px', minWidth: '210px' }, value: rule.upstream ?? '', placeholder: 'http://127.0.0.1:10080', disabled,
             onChange: e => patch(d => { d.egress_rules[idx].upstream = e.target.value; }),
           }) : null,
+          h(Button, {
+            label: '↑', small: true, variant: 'ghost', disabled: disabled || idx === 0, testId: `visual-egress-up-${idx}`,
+            onClick: () => patch(d => { const [m] = d.egress_rules.splice(idx, 1); d.egress_rules.splice(idx - 1, 0, m); }),
+          }),
+          h(Button, {
+            label: '↓', small: true, variant: 'ghost', disabled: disabled || idx >= egress.length - 1, testId: `visual-egress-down-${idx}`,
+            onClick: () => patch(d => { const [m] = d.egress_rules.splice(idx, 1); d.egress_rules.splice(idx + 1, 0, m); }),
+          }),
           h(Button, { label: '✕', small: true, variant: 'ghost', disabled, onClick: () => patch(d => { d.egress_rules.splice(idx, 1); }) }))),
         h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
           h('strong', null, t.pbBackendProxyTitle ?? 'Bare-host Backend Proxy (HTTP/HTTPS_PROXY)'),

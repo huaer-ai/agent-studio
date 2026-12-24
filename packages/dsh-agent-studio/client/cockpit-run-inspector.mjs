@@ -293,8 +293,17 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
       if (!envId) return;
       setPatchLoading(true);
       try {
-        const res = await call('git.diff', { workspace_id: envId, path, staged: false });
-        setFilePatch(res?.diff ?? '');
+        let res = await call('git.diff', { workspace_id: envId, path, staged: false });
+        let patchText = res?.text ?? res?.diff ?? '';
+        if (!patchText) {
+          res = await call('git.diff', { workspace_id: envId, path, staged: true });
+          patchText = res?.text ?? res?.diff ?? '';
+        }
+        if (!patchText) {
+          res = await call('git.diff', { workspace_id: envId, path, staged: false, untracked: true });
+          patchText = res?.text ?? res?.diff ?? '';
+        }
+        setFilePatch(patchText);
       } catch (err) {
         setError(err);
       } finally {

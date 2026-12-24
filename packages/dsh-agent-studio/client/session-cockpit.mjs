@@ -196,7 +196,12 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [drawer, setDrawer] = useState(null);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
     let dshTurnOpen = false;
-    try { const tb = useProjection?.('turnBoundary'); dshTurnOpen = tb?.openTurnStartSeq !== null && tb?.openTurnStartSeq !== undefined; } catch { dshTurnOpen = false; }
+    let dshHasTurns = false;
+    try {
+      const tb = useProjection?.('turnBoundary');
+      dshTurnOpen = tb?.openTurnStartSeq !== null && tb?.openTurnStartSeq !== undefined;
+      dshHasTurns = dshTurnOpen || tb?.lastTurnEndSeq != null || (tb?.turnCount ?? 0) > 0;
+    } catch (err) { console.warn('session-cockpit: turnBoundary projection unavailable:', err?.message ?? err); }
     const events = useGlobalEvents?.() ?? { lastEventAt: 0, pendingApprovals: [] };
     const isTurnBusy = Boolean(dshTurnOpen || cockpit?.data?.active_run);
     usePromptQueueAutoDrain({ React, call, sessionId, isBusy: isTurnBusy, sendDshPrompt });
@@ -211,24 +216,21 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         if (stopped || pending || document.hidden) return;
         clearTimeout(timer); pending = true;
         try {
+          const cockpitReq = call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
+            .catch(err => { if (!ctrl.signal.aborted) console.warn('session-cockpit: cockpit status skipped:', err?.message ?? err); return null; });
           const target = await call('session.environment.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
           if (ctrl.signal.aborted) return;
           if (!target) {
             setSnapshot({ sessionId, target: null });
-            const orch = await call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs });
-            if (!ctrl.signal.aborted && orch?.central_orchestrator) {
-              setCockpit({ sessionId, data: orch });
-            } else {
-              stopped = true;
-            }
+            const orch = await cockpitReq;
+            if (!ctrl.signal.aborted && orch?.central_orchestrator) setCockpit({ sessionId, data: orch });
+            else stopped = true;
             return;
           }
           stopped = Boolean(target.removed);
           setSnapshot({ sessionId, target });
           if (!target.removed && target.connected) {
-            call('session.cockpit.status', { session_id: sessionId }, { signal: ctrl.signal, timeoutMs: readTimeoutMs })
-              .then(rich => { if (!ctrl.signal.aborted && rich?.workspace) setCockpit({ sessionId, data: rich }); })
-              .catch(err => { void err; });
+            void cockpitReq.then(rich => { if (!ctrl.signal.aborted && rich?.workspace) setCockpit({ sessionId, data: rich }); });
           }
         } catch (error) {
           if (ctrl.signal.aborted) return;
@@ -406,9 +408,9 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             }, diff && diffCount > 0 ? `${t.cockpitGitBtn ?? 'Git'}(${diffCount})` : (t.cockpitGitBtn ?? 'Git')),
             h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'pr'),
-              'data-warn': rich?.pr_binding?.ci_state === 'failed' ? 'true' : undefined,
+              'data-warn': (rich?.pr_binding?.ci_state === 'failed' || rich?.pr_binding?.ci_state === 'failing') ? 'true' : undefined,
               title: sbTip(t.wbTabPr ?? 'PR'), onClick: () => openSection('pr'), 'data-testid': 'cockpit-pr-toggle',
-            }, rich?.pr_binding ? `#${rich.pr_binding.pr_number}${rich.pr_binding.ci_state === 'failed' ? '!' : (rich.pr_binding.ci_state === 'passed' ? '✓' : '')}` : (t.cockpitPrBtn ?? 'PR')),
+            }, rich?.pr_binding ? `#${rich.pr_binding.pr_number}${(rich.pr_binding.ci_state === 'failed' || rich.pr_binding.ci_state === 'failing') ? '!' : ((rich.pr_binding.ci_state === 'passed' || rich.pr_binding.ci_state === 'passing') ? '✓' : '')}` : (t.cockpitPrBtn ?? 'PR')),
             h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'preview'),
               title: sbTip(t.wbTabPreview ?? 'Preview'), onClick: () => openSection('preview'), 'data-testid': 'cockpit-preview-toggle',
@@ -437,7 +439,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               onOpenUsage: openRunsPanel,
             })),
           h(CockpitModelPicker, {
-            key: sessionId, t, sessionId, rich, dshSelection, compact: true,
+            key: sessionId, t, sessionId, rich, dshSelection, dshTurnOpen, dshHasTurns, compact: true,
             onOpenSetup: () => openQuickModelSetup({ hostId: rich.host_id ?? ws.host_id }),
             onForkSession: ws?.dsh_workspace_id ? forkSessionWithPolicy : null,
             onPolicyChanged: res => {
@@ -461,6 +463,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       drawer && ws ? h(WorkbenchSectionView, {
         section: drawer, t, sessionId, ws, rich, sessionRuns,
         onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
+        onOpenPrTab: () => openSection('pr'),
         onChanged: refreshDiff => refreshCockpitStatus(refreshDiff), onOpenRuns: openRunsPanel,
         onOpenSession: openRunSessionById, onSpawnedSession: openSpawnedSession, onClose: () => setDrawer(null),
       }) : null);
