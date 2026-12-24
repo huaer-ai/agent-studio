@@ -140,7 +140,7 @@ export function createWorkbenchSectionView({ React, call, Button, Problem }) {
         ? h(WorktreeSettleDrawer, { t, workspace: ws, onDone: () => onChanged?.(true), onClose })
         : h(WorktreeSpawnDrawer, { t, workspace: ws, sessionId, onDone: () => onChanged?.(true), openSession: onSpawnedSession, onClose });
     }
-    if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, onSendPrompt, onClose });
+    if (section === 'verify' && ws.kind === 'sandbox') return h(VerifierDrawer, { t, workspace: ws, rich, onSendPrompt, onClose });
     return null;
   };
 }

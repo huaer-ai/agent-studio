@@ -2,12 +2,19 @@
 // Merges live in-memory AgentRunCoordinator runs with persisted Schema-19 run_history records
 // (matching session_id, parent_session_id, and descendant root_run_id trees) so subagents survive restarts.
 
+function resolveRunId(run) {
+  const id = run?.run_id ?? run?.id;
+  return typeof id === 'string' && id.trim() ? id.trim() : '';
+}
+
 function extractLatestStep(journal, principal, run) {
   if (!run || (run.state !== 'running' && run.state !== 'starting')) return null;
+  const runId = resolveRunId(run);
+  if (!runId || !principal) return null;
   if (!journal?.hasTables?.() || typeof journal.replayEvents !== 'function') return null;
   try {
     const afterSeq = Math.max(0, (run.last_seq ?? 0) - 25);
-    const res = journal.replayEvents(principal, run.run_id, { after_seq: afterSeq, limit: 25 });
+    const res = journal.replayEvents(principal, runId, { after_seq: afterSeq, limit: 25 });
     const evs = Array.isArray(res?.events) ? res.events : [];
     for (let i = evs.length - 1; i >= 0; i--) {
       const ev = evs[i];
@@ -23,14 +30,16 @@ function extractLatestStep(journal, principal, run) {
       return { kind: ev.kind, name, summary, status, seq: ev.seq ?? 0 };
     }
   } catch (err) {
-    console.warn('agent-studio: cockpit latest step probe skipped:', err?.message ?? err);
+    if (err?.code !== 'run-not-found') {
+      console.warn('agent-studio: cockpit latest step probe skipped:', err?.message ?? err);
+    }
   }
   return null;
 }
 
 function toCockpitRun(d, latestStep = null) {
   return {
-    run_id: d.run_id,
+    run_id: resolveRunId(d),
     session_id: d.session_id,
     parent_session_id: d.parent_session_id ?? null,
     parent_run_id: d.parent_run_id ?? null,
@@ -60,8 +69,16 @@ function runSortTs(r) {
 export function collectSessionRuns(principal, sessionId, coordinator, runLineage) {
   const rawAll = coordinator?.list?.(principal, {}) ?? [];
   const allLive = runLineage?.decorateRuns ? runLineage.decorateRuns(rawAll) : rawAll;
-  const liveIds = new Set(allLive.map(r => r?.run_id).filter(Boolean));
-  const decorate = r => (r && runLineage?.decorateRun ? runLineage.decorateRun(r, { includeJournal: true }) : r);
+  const liveIds = new Set(allLive.map(resolveRunId).filter(Boolean));
+  const normalize = r => {
+    if (!r) return r;
+    const rid = resolveRunId(r);
+    return rid && !r.run_id ? { ...r, run_id: rid } : r;
+  };
+  const decorate = r => {
+    const norm = normalize(r);
+    return norm && runLineage?.decorateRun ? normalize(runLineage.decorateRun(norm, { includeJournal: true })) : norm;
+  };
 
   const byId = new Map();
   // 1. Seed with persisted SQLite run_history for this session & its delegated child runs.

@@ -3,12 +3,86 @@
 // Inlined into workspaces-tab.mjs via assets.mjs (`cqu` / `CQU_` prefix).
 import { cdrDeliverPrompt } from './cockpit-diff-review.mjs';
 
+const CQU_QUEUE_EVENT = 'agent-studio:queue-changed';
+const cquAutoDrainBySession = new Map();
+
+export function cquGetAutoDrain(sessionId) {
+  if (!sessionId) return true;
+  return cquAutoDrainBySession.has(sessionId) ? cquAutoDrainBySession.get(sessionId) : true;
+}
+
+export function cquSetAutoDrain(sessionId, enabled) {
+  if (!sessionId) return;
+  cquAutoDrainBySession.set(sessionId, Boolean(enabled));
+}
+
+function cquNotifyQueueChanged(sessionId, items) {
+  try {
+    globalThis.dispatchEvent?.(new CustomEvent(CQU_QUEUE_EVENT, { detail: { sessionId, items } }));
+  } catch (err) {
+    console.warn('agent-studio: queue event dispatch skipped:', err?.message ?? err);
+  }
+}
+
+/** Auto-dispatch the next queued prompt when an active turn transitions back to idle. */
+export function usePromptQueueAutoDrain({ React, call, sessionId, isBusy, sendDshPrompt }) {
+  const { useEffect, useRef } = React;
+  const wasBusyRef = useRef(false);
+  const busyNowRef = useRef(Boolean(isBusy));
+  const drainingRef = useRef(false);
+  const lastDrainedIdRef = useRef('');
+
+  busyNowRef.current = Boolean(isBusy);
+
+  useEffect(() => {
+    wasBusyRef.current = Boolean(isBusy);
+    drainingRef.current = false;
+    lastDrainedIdRef.current = '';
+  }, [sessionId]);
+
+  useEffect(() => {
+    const prevBusy = wasBusyRef.current;
+    wasBusyRef.current = Boolean(isBusy);
+    if (!sessionId || typeof sendDshPrompt !== 'function') return undefined;
+    if (!prevBusy || isBusy || drainingRef.current || !cquGetAutoDrain(sessionId)) return undefined;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (cancelled || busyNowRef.current || drainingRef.current || !cquGetAutoDrain(sessionId)) return;
+      drainingRef.current = true;
+      try {
+        const listed = await call('queue.list', { session_id: sessionId });
+        if (cancelled || busyNowRef.current || !cquGetAutoDrain(sessionId)) return;
+        const items = Array.isArray(listed?.items) ? listed.items : [];
+        const head = items[0];
+        if (!head || !head.id || !head.text || head.id === lastDrainedIdRef.current) return;
+        lastDrainedIdRef.current = head.id;
+        const delivered = await sendDshPrompt(sessionId, head.text, 'queue');
+        if (delivered?.ok === false) {
+          lastDrainedIdRef.current = '';
+          return;
+        }
+        const next = await call('queue.mutate', { session_id: sessionId, action: 'remove', item_id: head.id });
+        if (Array.isArray(next?.items)) cquNotifyQueueChanged(sessionId, next.items);
+      } catch (err) {
+        lastDrainedIdRef.current = '';
+        console.warn('agent-studio: prompt queue auto-drain skipped:', err?.message ?? err);
+      } finally {
+        drainingRef.current = false;
+      }
+    }, 300);
+    timer.unref?.();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [sessionId, isBusy]);
+}
+
 export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
   return function CockpitQueueDrawer({ t, sessionId, onSendPrompt }) {
     const [items, setItems] = useState([]);
+    const [autoDrain, setAutoDrain] = useState(() => cquGetAutoDrain(sessionId));
     const [loading, setLoading] = useState(true);
     const [draft, setDraft] = useState('');
     const [editingId, setEditingId] = useState(null);
@@ -36,8 +110,17 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
       aliveRef.current = true;
       setEditingId(null);
       setFeedback(null);
+      setAutoDrain(cquGetAutoDrain(sessionId));
       void loadQueue();
-      return () => { aliveRef.current = false; };
+      const onChanged = ev => {
+        if (!aliveRef.current || ev?.detail?.sessionId !== sessionId) return;
+        if (Array.isArray(ev.detail.items)) setItems(ev.detail.items);
+      };
+      globalThis.addEventListener?.(CQU_QUEUE_EVENT, onChanged);
+      return () => {
+        aliveRef.current = false;
+        globalThis.removeEventListener?.(CQU_QUEUE_EVENT, onChanged);
+      };
     }, [sessionId]);
 
     const mutate = async (key, payload) => {
@@ -96,6 +179,13 @@ export function createCockpitQueueDrawer({ React, call, Button, Problem }) {
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' }, 'data-testid': 'cockpit-queue-drawer' },
       h('div', { className: 'as-muted', style: { fontSize: '11.5px' } },
         t.queueHint ?? 'Stage follow-up instructions while the agent runs. Edit, reorder, send in order, or promote directly to steer.'),
+      h('label', { className: 'as-muted', style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', cursor: 'pointer' } },
+        h('input', {
+          type: 'checkbox', checked: autoDrain,
+          onChange: e => { const v = e.target.checked; setAutoDrain(v); cquSetAutoDrain(sessionId, v); },
+          'data-testid': 'queue-autodrain-toggle',
+        }),
+        t.queueAutoDrainLabel ?? 'Auto-send next queued prompt when the current turn finishes'),
       error ? h(Problem, { t, error, testId: 'queue-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'queue-feedback' }, feedback) : null,
 

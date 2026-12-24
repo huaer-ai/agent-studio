@@ -17,32 +17,42 @@ function praceBuildCandidatePool(rich) {
   const agents = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
   const pool = [];
   const seen = new Set();
-  const push = (backend, model, label, icon, ready) => {
+  const push = (backend, model, label, icon, ready, cliMissing = false) => {
     const key = `${backend}::${model || ''}`;
     if (seen.has(key)) return;
     seen.add(key);
-    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) });
+    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) && !cliMissing, cliMissing: Boolean(cliMissing) });
   };
   for (const ag of agents) {
+    const cliMissing = Boolean(ag.workspace_cli_missing);
     const models = Array.isArray(ag.models) ? ag.models : [];
-    const seenShort = new Set();
-    let added = 0;
+    const shortCounts = new Map();
     for (const m of models) {
-      if (added >= 2) break;
-      const mid = m.dsh_model || m.id || '';
-      const shortM = mid.replace(/^subscription\//, '').split('/').pop() || m.label || mid;
-      const normShort = shortM.toLowerCase();
-      if (seenShort.has(normShort)) continue;
-      seenShort.add(normShort);
-      push(ag.id, mid, `${ag.name || ag.id} · ${shortM}`, ag.icon, ag.ready !== false);
+      const mid = String(m?.dsh_model || m?.id || '');
+      const s = (mid.replace(/^subscription\//, '').split('/').pop() || m?.label || mid).toLowerCase();
+      shortCounts.set(s, (shortCounts.get(s) ?? 0) + 1);
+    }
+    const seenMid = new Set();
+    let added = 0;
+    const cap = ag.id === 'opencode' ? 3 : 2;
+    for (const m of models) {
+      if (added >= cap) break;
+      const mid = String(m?.dsh_model || m?.id || '');
+      const normMid = mid.toLowerCase();
+      if (!normMid || seenMid.has(normMid)) continue;
+      seenMid.add(normMid);
+      const shortM = mid.replace(/^subscription\//, '').split('/').pop() || m?.label || mid;
+      const dupShort = (shortCounts.get(shortM.toLowerCase()) ?? 0) > 1;
+      const displayM = dupShort ? mid.replace(/^subscription\//, '') : shortM;
+      push(ag.id, mid, `${ag.name || ag.id} · ${displayM}`, ag.icon, ag.ready !== false, cliMissing);
       added += 1;
     }
     if (added === 0) {
-      push(ag.id, '', ag.name || ag.id, ag.icon, ag.ready === true);
+      push(ag.id, '', ag.name || ag.id, ag.icon, ag.ready === true, cliMissing);
     }
   }
   if (pool.length < 2) {
-    for (const fb of PRACE_FALLBACK_BACKENDS) push(fb.id, '', fb.name, fb.icon, false);
+    for (const fb of PRACE_FALLBACK_BACKENDS) push(fb.id, '', fb.name, fb.icon, false, false);
   }
   return pool;
 }
@@ -80,8 +90,9 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenWorktree, onClose }) {
     const pool = praceBuildCandidatePool(rich);
     const defaultKeys = () => {
-      const ready = pool.filter(c => c.ready);
-      const src = ready.length >= 2 ? ready : pool;
+      const ready = pool.filter(c => c.ready && !c.cliMissing);
+      const installed = pool.filter(c => !c.cliMissing);
+      const src = ready.length >= 2 ? ready : (installed.length >= 2 ? installed : pool);
       const picked = [];
       const seenB = new Set();
       for (const item of src) {
@@ -141,6 +152,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
     }, [hasRunning, workspace?.workspace_id]);
 
     const toggleCandidate = key => {
+      const target = pool.find(c => c.key === key);
+      if (target?.cliMissing) return;
       setSelectedKeys(prev => {
         if (prev.includes(key)) return prev.filter(k => k !== key);
         if (prev.length >= PRACE_MAX_CANDS) return prev;
@@ -224,7 +237,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k)).length;
+    const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k && !c.cliMissing)).length;
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '8px' }, 'data-testid': 'race-drawer' },
       h('div', { className: 'as-head' },
@@ -241,15 +254,17 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
           h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.raceCandidatesLabel ?? 'Candidates (pick 2–4)'} · ${validSelectedCount}/${PRACE_MAX_CANDS}`),
           h('div', { className: 'as-chips', 'data-testid': 'race-candidate-pool' },
             ...pool.map(item => {
-              const checked = selectedKeys.includes(item.key);
+              const checked = !item.cliMissing && selectedKeys.includes(item.key);
               return h('button', {
                 key: item.key, type: 'button', className: 'as-chip',
-                'data-tone': checked ? 'ok' : undefined,
+                disabled: item.cliMissing,
+                'data-tone': item.cliMissing ? 'bad' : (checked ? 'ok' : undefined),
                 'aria-pressed': String(checked),
-                style: { cursor: 'pointer', fontWeight: checked ? 600 : 400 },
+                title: item.cliMissing ? (t.cockpitTagNotInSandbox ?? 'Not in sandbox') : undefined,
+                style: { cursor: item.cliMissing ? 'not-allowed' : 'pointer', opacity: item.cliMissing ? 0.5 : 1, fontWeight: checked ? 600 : 400 },
                 onClick: () => toggleCandidate(item.key),
                 'data-testid': `race-pick-${item.backend}`,
-              }, `${checked ? '✓ ' : ''}${item.icon} ${item.label}`);
+              }, `${checked ? '✓ ' : ''}${item.icon} ${item.label}${item.cliMissing ? ` (${t.cockpitTagNotInSandbox ?? 'not in sandbox'})` : ''}`);
             }))),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
           h('input', {

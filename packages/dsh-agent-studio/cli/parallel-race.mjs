@@ -10,6 +10,7 @@ import { resolveSubscriptionModelDispatch } from './dsh-llm-bridge-state.mjs';
 import { resolveBareHostBackendEnv } from './code-agents-auth.mjs';
 import { applyWorkspacePatch, captureWorkspacePatch } from './worktree-handoff.mjs';
 import { sharedScriptRunner, triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { assertSandboxBackendInstalled } from './sandbox-tools-probe.mjs';
 
 const RACE_KV_PREFIX = 'parallel_races:';
 const MAX_RACES_PER_WS = 10;
@@ -82,6 +83,13 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
     const label = c.label ? text(c.label, `candidates[${idx}].label`, 80) : `${backend}${model ? ` · ${model.split('/').pop()}` : ''}`;
     return { id: `cand-${idx + 1}`, idx, backend, model, reasoning_effort: reasoningEffort, label };
   });
+
+  if (ws.kind === 'sandbox' && ws.container_id && daemons) {
+    const daemonClient = daemons.getClient?.(ws.host_id);
+    for (const cand of normalized) {
+      await assertSandboxBackendInstalled({ daemonClient, containerId: ws.container_id, image: ws.image || ws.name, backend: cand.backend });
+    }
+  }
 
   const spawned = await Promise.all(normalized.map(async cand => {
     const slug = `${shortRace}-${cand.idx + 1}-${cand.backend.replace(/[^a-z0-9]+/gi, '').slice(0, 12)}`.toLowerCase();
@@ -222,6 +230,49 @@ export async function listParallelRaces(principal, input, { workspaces, coordina
   return { workspace_id: wsId, races: enriched };
 }
 
+async function buildUntrackedDiffs(gitSvc, statusLines, budgetBytes, signal) {
+  const untracked = statusLines
+    .filter(l => l.startsWith('?? '))
+    .map(l => l.slice(3).trim().replace(/^"(.*)"$/, '$1'))
+    .filter(p => p && !p.startsWith('/') && !p.includes('..') && !p.endsWith('/'))
+    .slice(0, 6);
+  const blocks = [];
+  let used = 0;
+  for (const relPath of untracked) {
+    if (used >= budgetBytes) break;
+    const maxChunk = Math.min(8192, budgetBytes - used);
+    const res = await gitSvc.run(['/bin/sh', '-c', 'head -c "$2" "$1" 2>/dev/null', '--', relPath, String(maxChunk)], {
+      cwd: gitSvc.root, env: {}, maxBytes: maxChunk + 256, signal,
+    });
+    if (res.exitCode !== 0) continue;
+    const raw = String(res.stdout ?? '');
+    if (raw.includes('\0')) {
+      blocks.push(`diff --git a/${relPath} b/${relPath}\nnew file\nBinary file ${relPath}`);
+      continue;
+    }
+    const lines = raw.split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    const header = `diff --git a/${relPath} b/${relPath}\nnew file\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${Math.max(1, lines.length)} @@`;
+    const body = lines.map(l => `+${l}`).join('\n');
+    const block = body ? `${header}\n${body}` : header;
+    blocks.push(block);
+    used += Buffer.byteLength(block, 'utf8');
+  }
+  return blocks.join('\n');
+}
+
+async function pruneRaceBranch(git, srcWs, branch, signal) {
+  if (!git || !srcWs?.anchor_path || !branch || !String(branch).startsWith('race/')) return;
+  try {
+    const srcGit = git.for(srcWs.anchor_path);
+    await srcGit.run([srcGit.git, '-c', 'core.hooksPath=/dev/null', 'branch', '-D', branch], {
+      cwd: srcGit.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 4096, signal,
+    });
+  } catch (err) {
+    console.warn('race branch prune skipped:', err?.message ?? err);
+  }
+}
+
 /** Fetch bounded unified diff text for one candidate worktree for side-by-side comparison. */
 export async function getRaceCandidateDiff(principal, input, { workspaces, git, store, signal }) {
   const wsId = text(input.workspace_id, 'workspace_id');
@@ -239,13 +290,20 @@ export async function getRaceCandidateDiff(principal, input, { workspaces, git, 
   const statRes = await gitSvc.run([gitSvc.git, '-c', 'core.hooksPath=/dev/null', 'status', '--porcelain'], {
     cwd: gitSvc.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, maxBytes: 16 * 1024, signal,
   });
+  const statusLines = statRes.exitCode === 0 ? statRes.stdout.split('\n').filter(Boolean) : [];
+  let diff = diffRes.exitCode === 0 ? diffRes.stdout : '';
+  const remaining = MAX_DIFF_PREVIEW_BYTES - Buffer.byteLength(diff, 'utf8');
+  if (remaining > 512 && statusLines.some(l => l.startsWith('?? '))) {
+    const extra = await buildUntrackedDiffs(gitSvc, statusLines, Math.min(remaining, 24 * 1024), signal);
+    if (extra) diff = diff ? `${diff.replace(/\n$/, '')}\n${extra}` : extra;
+  }
   return {
     race_id: raceId,
     candidate_id: candId,
     branch: cand.branch,
-    diff: diffRes.exitCode === 0 ? diffRes.stdout : '',
+    diff,
     truncated: diffRes.truncated === true,
-    status_lines: statRes.exitCode === 0 ? statRes.stdout.split('\n').filter(Boolean) : [],
+    status_lines: statusLines,
   };
 }
 
@@ -293,6 +351,7 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
         if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
         coordinator?.pruneWorkspace?.(c.workspace_id);
         runLineage?.pruneWorkspace?.(c.workspace_id);
+        await pruneRaceBranch(git, srcWs, c.branch, signal);
         c.removed = true;
         cleanedLosers.push(c.id);
       } catch (err) {
@@ -319,10 +378,12 @@ export async function adoptRaceCandidate(principal, input, { workspaces, router,
 }
 
 /** Stop any running race candidates and remove all temporary race worktrees for a race. */
-export async function cleanupParallelRace(principal, input, { workspaces, git, transfers, coordinator, runLineage, store }) {
+export async function cleanupParallelRace(principal, input, { workspaces, git, transfers, coordinator, runLineage, store, signal }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const raceId = text(input.race_id, 'race_id');
   const { races, idx, race } = findRace(store, wsId, raceId);
+  let srcWs = null;
+  try { srcWs = workspaces.get(principal, wsId); } catch { srcWs = null; }
   const removed = [];
   for (const c of race.candidates ?? []) {
     if (c.run_id && coordinator?.controlAgentRun) {
@@ -336,6 +397,7 @@ export async function cleanupParallelRace(principal, input, { workspaces, git, t
         if (anchor) { git?.forget?.(anchor); transfers?.forget?.(anchor, c.workspace_id); }
         coordinator?.pruneWorkspace?.(c.workspace_id);
         runLineage?.pruneWorkspace?.(c.workspace_id);
+        await pruneRaceBranch(git, srcWs, c.branch, signal);
         c.removed = true;
         removed.push(c.id);
       } catch (err) {
@@ -346,5 +408,6 @@ export async function cleanupParallelRace(principal, input, { workspaces, git, t
   race.cleaned_at = new Date().toISOString();
   races[idx] = race;
   saveWorkspaceRaces(store, wsId, races);
+  store?.audit?.(principal, 'race.cleanup', raceId, 'cleaned', { workspace_id: wsId, removed });
   return { race_id: raceId, removed };
 }
