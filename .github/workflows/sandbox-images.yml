@@ -1,0 +1,294 @@
+name: sandbox-images
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  pull_request:
+    paths:
+      - 'daemon/sandbox/Dockerfile'
+      - 'daemon/sandbox/Dockerfile.all-in-one'
+      - 'daemon/sandbox/build-multiarch.sh'
+      - 'daemon/sandbox/build-all-in-one.sh'
+      - '.github/workflows/sandbox-images.yml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Immutable version tag to publish (e.g. v0.8.0; latest/local refused)'
+        required: true
+        type: string
+        default: 'v0.8.0'
+      publish_base:
+        description: 'Publish base hardened sandbox image'
+        required: false
+        type: boolean
+        default: true
+      publish_all_in_one:
+        description: 'Publish all-in-one 3-CLI (claude, codex, opencode + Node 22) sandbox image'
+        required: false
+        type: boolean
+        default: true
+      npm_packages:
+        description: 'Global npm CLI packages to bake into all-in-one image'
+        required: false
+        type: string
+        default: '@anthropic-ai/claude-code @openai/codex opencode-ai'
+
+concurrency:
+  group: sandbox-images-${{ github.ref }}-${{ inputs.tag || github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  resolve-meta:
+    runs-on: ubuntu-latest
+    outputs:
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+      tag: ${{ steps.meta.outputs.tag }}
+      publish: ${{ steps.meta.outputs.publish }}
+      publish_base: ${{ steps.meta.outputs.publish_base }}
+      publish_all_in_one: ${{ steps.meta.outputs.publish_all_in_one }}
+      npm_packages: ${{ steps.meta.outputs.npm_packages }}
+    steps:
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_BASE: ${{ inputs.publish_base }}
+          INPUT_ALL: ${{ inputs.publish_all_in_one }}
+          INPUT_PKGS: ${{ inputs.npm_packages }}
+        run: |
+          repo_lc="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          image_repo="ghcr.io/${repo_lc}-sandbox"
+          publish="false"
+          publish_base="true"
+          publish_all="true"
+          npm_pkgs="@anthropic-ai/claude-code @openai/codex opencode-ai"
+
+          if [ "${EVENT_NAME}" = "push" ]; then
+            tag="${REF_NAME}"
+            publish="true"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+            publish="true"
+            publish_base="${INPUT_BASE:-true}"
+            publish_all="${INPUT_ALL:-true}"
+            npm_pkgs="${INPUT_PKGS:-${npm_pkgs}}"
+          else
+            tag="pr-${PR_NUMBER:-smoke}"
+            publish="false"
+          fi
+
+          if [ "${publish}" = "true" ]; then
+            case "${tag}" in
+              ""|latest|local)
+                echo "Refusing mutable or empty tag: '${tag}'" >&2
+                exit 2
+                ;;
+            esac
+            if ! printf '%s' "${tag}" | grep -Eq '^v?[0-9A-Za-z][0-9A-Za-z._-]{0,63}$'; then
+              echo "Invalid tag format: '${tag}'" >&2
+              exit 2
+            fi
+          fi
+
+          {
+            echo "image_repo=${image_repo}"
+            echo "tag=${tag}"
+            echo "publish=${publish}"
+            echo "publish_base=${publish_base}"
+            echo "publish_all_in_one=${publish_all}"
+            echo "npm_packages=${npm_pkgs}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-and-smoke:
+    needs: resolve-meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GitHub Container Registry
+        if: needs.resolve-meta.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build hardened base sandbox image (${{ matrix.platform }})
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build \
+            -f daemon/sandbox/Dockerfile \
+            -t "${IMAGE_REPO}:${TAG}-${ARCH}" \
+            daemon
+
+      - name: Smoke-test base image under --network none (non-root agent, zero sshd)
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh "${IMAGE_REPO}:${TAG}-${ARCH}" -c '
+            set -eu
+            echo "arch=$(uname -m) uid=$(id -u) user=$(whoami)"
+            [ "$(id -u)" = "10001" ]
+            [ "$(whoami)" = "agent" ]
+            ! command -v sshd >/dev/null 2>&1
+            [ -x /usr/local/bin/agent-studio-daemon ]
+            git --version
+            rg --version | head -n 1
+            python3 --version
+          '
+
+      - name: Build all-in-one 3-CLI sandbox image (${{ matrix.platform }})
+        if: needs.resolve-meta.outputs.publish_all_in_one == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          NPM_PKGS: ${{ needs.resolve-meta.outputs.npm_packages }}
+        run: |
+          ctx="$(mktemp -d)"
+          trap 'rm -rf "$ctx"' EXIT
+          mkdir -p "$ctx/staged-bin"
+          cp daemon/sandbox/Dockerfile.all-in-one "$ctx/Dockerfile.all-in-one"
+          DOCKER_BUILDKIT=1 docker build \
+            -f "$ctx/Dockerfile.all-in-one" \
+            --build-arg "BASE_IMAGE=${IMAGE_REPO}:${TAG}-${ARCH}" \
+            --build-arg "CLI_SOURCE=npm" \
+            --build-arg "INSTALL_NPM_PKGS=${NPM_PKGS}" \
+            --build-arg "BAKED_CLIS=claude,codex,opencode" \
+            -t "${IMAGE_REPO}:all-in-one-${TAG}-${ARCH}" \
+            "$ctx"
+
+      - name: Smoke-test all-in-one image under --network none (Node 22 + claude/codex/opencode)
+        if: needs.resolve-meta.outputs.publish_all_in_one == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          labels="$(docker image inspect --format '{{json .Config.Labels}}' "${IMAGE_REPO}:all-in-one-${TAG}-${ARCH}")"
+          echo "OCI Labels: ${labels}"
+          printf '%s' "${labels}" | grep -q '"org.agent-studio.sandbox.clis":"claude,codex,opencode"'
+          docker run --rm --network none --entrypoint /bin/sh "${IMAGE_REPO}:all-in-one-${TAG}-${ARCH}" -c '
+            set -eu
+            echo "arch=$(uname -m) uid=$(id -u) user=$(whoami)"
+            [ "$(id -u)" = "10001" ]
+            [ "$(whoami)" = "agent" ]
+            ! command -v sshd >/dev/null 2>&1
+            node_ver="$(node --version)"
+            echo "node=${node_ver}"
+            printf "%s" "${node_ver}" | grep -Eq "^v22\."
+            for cli in claude codex opencode; do
+              bin="$(command -v "$cli")"
+              ver="$("$bin" --version 2>&1 | head -n 1 || true)"
+              echo "OK ${cli} -> ${bin} (${ver})"
+            done
+          '
+
+      - name: Push per-arch verified images and record digests
+        if: needs.resolve-meta.outputs.publish == 'true'
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+          PUB_BASE: ${{ needs.resolve-meta.outputs.publish_base }}
+          PUB_ALL: ${{ needs.resolve-meta.outputs.publish_all_in_one }}
+        run: |
+          mkdir -p /tmp/as-digests
+          if [ "${PUB_BASE}" = "true" ]; then
+            docker push "${IMAGE_REPO}:${TAG}-${ARCH}"
+            docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:${TAG}-${ARCH}" > "/tmp/as-digests/base-${ARCH}.txt"
+            cat "/tmp/as-digests/base-${ARCH}.txt"
+          fi
+          if [ "${PUB_ALL}" = "true" ]; then
+            docker push "${IMAGE_REPO}:all-in-one-${TAG}-${ARCH}"
+            docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE_REPO}:all-in-one-${TAG}-${ARCH}" > "/tmp/as-digests/all-in-one-${ARCH}.txt"
+            cat "/tmp/as-digests/all-in-one-${ARCH}.txt"
+          fi
+
+      - name: Upload per-arch digest receipts
+        if: needs.resolve-meta.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/as-digests/*.txt
+          retention-days: 5
+
+  merge-manifest:
+    needs: [resolve-meta, build-and-smoke]
+    if: needs.resolve-meta.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download per-arch digest receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          path: /tmp/as-digests
+          merge-multiple: true
+
+      - name: Create & verify multi-arch OCI manifest indexes on GHCR
+        env:
+          IMAGE_REPO: ${{ needs.resolve-meta.outputs.image_repo }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          PUB_BASE: ${{ needs.resolve-meta.outputs.publish_base }}
+          PUB_ALL: ${{ needs.resolve-meta.outputs.publish_all_in_one }}
+        run: |
+          {
+            echo "## Multi-Arch Sandbox Images Published (GHCR)"
+            echo ""
+            echo "| Variant | Multi-Arch Image | Platforms | Built-in CLIs |"
+            echo "| --- | --- | --- | --- |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [ "${PUB_BASE}" = "true" ]; then
+            base_amd64="$(tr -d '\r\n' < /tmp/as-digests/base-amd64.txt)"
+            base_arm64="$(tr -d '\r\n' < /tmp/as-digests/base-arm64.txt)"
+            docker buildx imagetools create -t "${IMAGE_REPO}:${TAG}" "${base_amd64}" "${base_arm64}"
+            inspect_base="$(docker buildx imagetools inspect "${IMAGE_REPO}:${TAG}")"
+            echo "${inspect_base}"
+            printf '%s' "${inspect_base}" | grep -q 'linux/amd64'
+            printf '%s' "${inspect_base}" | grep -q 'linux/arm64'
+            echo "| base | \`${IMAGE_REPO}:${TAG}\` | linux/amd64, linux/arm64 | DSH Native |" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+          if [ "${PUB_ALL}" = "true" ]; then
+            all_amd64="$(tr -d '\r\n' < /tmp/as-digests/all-in-one-amd64.txt)"
+            all_arm64="$(tr -d '\r\n' < /tmp/as-digests/all-in-one-arm64.txt)"
+            docker buildx imagetools create -t "${IMAGE_REPO}:all-in-one-${TAG}" "${all_amd64}" "${all_arm64}"
+            inspect_all="$(docker buildx imagetools inspect "${IMAGE_REPO}:all-in-one-${TAG}")"
+            echo "${inspect_all}"
+            printf '%s' "${inspect_all}" | grep -q 'linux/amd64'
+            printf '%s' "${inspect_all}" | grep -q 'linux/arm64'
+            echo "| all-in-one | \`${IMAGE_REPO}:all-in-one-${TAG}\` | linux/amd64, linux/arm64 | claude, codex, opencode (Node 22) |" >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -7,7 +7,60 @@ export const HOST_ONBOARDING_RPC_METHODS = Object.freeze([
   'host.mkdir',
   'host.git.clone',
   'host.docker.images',
+  'host.docker.pull',
 ]);
+
+export const DEFAULT_PREBUILT_SANDBOX_IMAGES = Object.freeze([
+  Object.freeze({
+    image: 'ghcr.io/huaer-ai/agent-studio-sandbox:all-in-one-v0.8.0',
+    variant: 'all-in-one',
+    clis: Object.freeze(['claude', 'codex', 'opencode']),
+    platforms: Object.freeze(['linux/amd64', 'linux/arm64']),
+    recommended: true,
+  }),
+  Object.freeze({
+    image: 'ghcr.io/huaer-ai/agent-studio-sandbox:v0.8.0',
+    variant: 'base',
+    clis: Object.freeze([]),
+    platforms: Object.freeze(['linux/amd64', 'linux/arm64']),
+    recommended: false,
+  }),
+]);
+
+const DOCKER_PULL_IMAGE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,254}$/;
+
+export function validatePullImageRef(raw) {
+  const image = text(raw, 'image', 255).trim();
+  requireThat(
+    image.length > 0 && !image.startsWith('-') && !/\s/.test(image) && !CTRL_RE.test(image) && !image.includes('..') && DOCKER_PULL_IMAGE_RE.test(image),
+    'invalid-input',
+    'image must be a valid OCI image reference',
+  );
+  if (image.includes('@sha256:')) {
+    requireThat(/@sha256:[a-f0-9]{64}$/.test(image), 'invalid-input', 'invalid image digest format');
+    return image;
+  }
+  const lastSlash = image.lastIndexOf('/');
+  const tail = lastSlash >= 0 ? image.slice(lastSlash + 1) : image;
+  const colon = tail.indexOf(':');
+  const tag = colon > 0 ? tail.slice(colon + 1) : '';
+  requireThat(tag.length > 0 && tag !== 'latest' && tag !== 'local', 'invalid-input', 'image must specify an immutable version tag (not :latest or :local)');
+  return image;
+}
+
+export function getPrebuiltSandboxImages(env = process.env) {
+  const custom = String(env?.AGENT_STUDIO_PREBUILT_SANDBOX_IMAGE ?? '').trim();
+  if (!custom) return DEFAULT_PREBUILT_SANDBOX_IMAGES.map(x => ({ ...x, clis: [...x.clis], platforms: [...x.platforms] }));
+  try {
+    const valid = validatePullImageRef(custom);
+    const base = DEFAULT_PREBUILT_SANDBOX_IMAGES
+      .filter(x => x.image !== valid)
+      .map(x => ({ ...x, clis: [...x.clis], platforms: [...x.platforms] }));
+    return [{ image: valid, variant: 'custom', clis: ['claude', 'codex', 'opencode'], platforms: ['linux/amd64', 'linux/arm64'], recommended: true }, ...base];
+  } catch {
+    return DEFAULT_PREBUILT_SANDBOX_IMAGES.map(x => ({ ...x, clis: [...x.clis], platforms: [...x.platforms] }));
+  }
+}
 
 const CTRL_RE = /[\u0000-\u001f\u007f]/;
 const SCP_GIT_RE = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+:[a-zA-Z0-9._/@-]+$/;
@@ -193,20 +246,40 @@ export async function handleHostGitClone(principal, input, deps, execCmd) {
 export async function handleHostDockerImages(principal, input, deps, execCmd) {
   fields(input, ['host_id'], ['host_id']);
   const hostId = text(input.host_id, 'host_id');
+  const prebuilt = getPrebuiltSandboxImages();
   const { host, daemon } = resolveReadyHostDaemon(principal, hostId, deps);
-  if (!host.docker_ready) return { host_id: hostId, docker_ready: false, images: [] };
+  if (!host.docker_ready) return { host_id: hostId, docker_ready: false, images: [], prebuilt };
   const res = await execCmd(daemon, ['docker', 'images', '--format', '{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.ID}}'], { timeoutMs: 10_000 });
   if (res.timedOut || res.exitCode !== 0) {
-    return { host_id: hostId, docker_ready: true, images: [], error: (res.stderr || '').trim().slice(0, 200) || 'docker images failed' };
+    return { host_id: hostId, docker_ready: true, images: [], prebuilt, error: (res.stderr || '').trim().slice(0, 200) || 'docker images failed' };
   }
   const baseImages = parseDockerImagesOutput(res.stdout);
   const recRefs = baseImages.filter(x => x.recommended && !x.image.startsWith('-')).map(x => x.image).slice(0, 10);
-  if (recRefs.length === 0) return { host_id: hostId, docker_ready: true, images: baseImages };
+  if (recRefs.length === 0) return { host_id: hostId, docker_ready: true, images: baseImages, prebuilt };
   const insp = await execCmd(daemon, [
     'docker', 'image', 'inspect', '--format', '{{.Id}}\t{{json .Config}}', ...recRefs,
   ], { timeoutMs: 5_000 });
   const clisById = !insp.timedOut && insp.exitCode === 0 ? parseDockerCliLabels(insp.stdout) : null;
-  return { host_id: hostId, docker_ready: true, images: clisById && clisById.size > 0 ? parseDockerImagesOutput(res.stdout, clisById) : baseImages };
+  return { host_id: hostId, docker_ready: true, images: clisById && clisById.size > 0 ? parseDockerImagesOutput(res.stdout, clisById) : baseImages, prebuilt };
+}
+
+export async function handleHostDockerPull(principal, input, deps, execCmd) {
+  fields(input, ['host_id', 'image'], ['host_id', 'image']);
+  const hostId = text(input.host_id, 'host_id');
+  const image = validatePullImageRef(input.image);
+  const { host, daemon } = resolveReadyHostDaemon(principal, hostId, deps);
+  requireThat(Boolean(host.docker_ready), 'docker-unavailable', `Docker is not ready on host ${host.name}`);
+  const env = resolveCloneProxyEnv(deps.profiles, principal, host);
+  const pulled = await execCmd(daemon, ['docker', 'pull', image], { env, timeoutMs: 300_000 });
+  if (pulled.timedOut) throw new StudioError('docker-pull-timeout', `docker pull timed out after 300s for ${image}`);
+  requireThat(
+    pulled.exitCode === 0,
+    'docker-pull-failed',
+    (pulled.stderr || pulled.stdout).trim().slice(-400) || `docker pull exited ${pulled.exitCode}`,
+  );
+  deps.store?.audit?.(principal, 'host.docker.pull', hostId, 'pulled', { image });
+  const refreshed = await handleHostDockerImages(principal, { host_id: hostId }, deps, execCmd);
+  return { host_id: hostId, image, pulled: true, images: refreshed.images, prebuilt: refreshed.prebuilt };
 }
 
 export async function dispatchHostOnboardingRpc(method, input, principal, deps, execCmd) {
@@ -214,6 +287,7 @@ export async function dispatchHostOnboardingRpc(method, input, principal, deps, 
     case 'host.mkdir': return handleHostMkdir(principal, input, deps, execCmd);
     case 'host.git.clone': return handleHostGitClone(principal, input, deps, execCmd);
     case 'host.docker.images': return handleHostDockerImages(principal, input, deps, execCmd);
+    case 'host.docker.pull': return handleHostDockerPull(principal, input, deps, execCmd);
     default: throw new StudioError('unknown-method');
   }
 }

@@ -98,33 +98,63 @@ export function createDockerImagePicker({ React, call, Button }) {
   const { useState, useEffect } = React;
 
   return function DockerImagePicker({ t, hostId, dockerReady, selectedImage, onSelect }) {
-    const [state, setState] = useState({ hostId: '', loaded: false, loading: false, images: [], error: null });
+    const [state, setState] = useState({ hostId: '', loaded: false, loading: false, pullingImage: '', images: [], prebuilt: [], error: null, notice: null });
 
     const load = async targetId => {
       if (!targetId || !dockerReady) return;
-      setState(prev => ({ ...prev, hostId: targetId, loading: true, error: null }));
+      setState(prev => ({ ...prev, hostId: targetId, loading: true, error: null, notice: null }));
       try {
         const res = await call('host.docker.images', { host_id: targetId });
-        setState({ hostId: targetId, loaded: true, loading: false, images: Array.isArray(res?.images) ? res.images : [], error: res?.error ?? null });
+        setState(prev => ({
+          ...prev,
+          hostId: targetId,
+          loaded: true,
+          loading: false,
+          images: Array.isArray(res?.images) ? res.images : [],
+          prebuilt: Array.isArray(res?.prebuilt) ? res.prebuilt : [],
+          error: res?.error ?? null,
+        }));
       } catch (err) {
-        setState({ hostId: targetId, loaded: true, loading: false, images: [], error: err?.message || String(err) });
+        setState(prev => ({ ...prev, hostId: targetId, loaded: true, loading: false, images: [], error: err?.message || String(err) }));
+      }
+    };
+
+    const pullImage = async imageRef => {
+      if (!hostId || !dockerReady || !imageRef || state.pullingImage) return;
+      setState(prev => ({ ...prev, pullingImage: imageRef, error: null, notice: null }));
+      try {
+        const res = await call('host.docker.pull', { host_id: hostId, image: imageRef });
+        setState(prev => ({
+          ...prev,
+          loaded: true,
+          pullingImage: '',
+          images: Array.isArray(res?.images) ? res.images : prev.images,
+          prebuilt: Array.isArray(res?.prebuilt) ? res.prebuilt : prev.prebuilt,
+          notice: t.dockerImagePulled ? t.dockerImagePulled(imageRef) : `Pulled ${imageRef}`,
+        }));
+        onSelect(imageRef);
+      } catch (err) {
+        setState(prev => ({ ...prev, pullingImage: '', error: err?.message || err?.code || String(err) }));
       }
     };
 
     useEffect(() => {
-      setState(prev => (prev.hostId === hostId ? prev : { hostId: '', loaded: false, loading: false, images: [], error: null }));
+      setState(prev => (prev.hostId === hostId ? prev : { hostId: '', loaded: false, loading: false, pullingImage: '', images: [], prebuilt: [], error: null, notice: null }));
     }, [hostId, dockerReady]);
 
     if (!hostId || !dockerReady) return null;
+    const localSet = new Set(state.images.map(x => x.image));
+    const missingPrebuilt = state.prebuilt.filter(p => p?.image && !localSet.has(p.image));
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' }, 'data-testid': 'docker-images-picker' },
       h('div', { className: 'as-row', style: { gap: '6px', fontSize: '11.5px' } },
         h(Button, {
           label: state.loading ? (t.dockerImagesDetecting ?? 'Detecting…') : `🐳 ${state.loaded ? (t.dockerImagesFound ? t.dockerImagesFound(state.images.length) : `Installed (${state.images.length})`) : (t.dockerImagesDetectBtn ?? 'Detect local images')}`,
-          small: true, variant: 'ghost', disabled: state.loading,
+          small: true, variant: 'ghost', disabled: state.loading || Boolean(state.pullingImage),
           onClick: () => void load(hostId), testId: 'docker-images-detect',
         }),
-        state.error ? h('span', { className: 'as-muted', style: { color: 'var(--as-danger)' } }, state.error) : null,
+        state.error ? h('span', { className: 'as-muted', style: { color: 'var(--as-danger)' }, 'data-testid': 'docker-images-error' }, state.error) : null,
+        state.notice ? h('span', { className: 'as-muted', style: { color: 'var(--as-ok)' }, 'data-testid': 'docker-images-notice' }, state.notice) : null,
         state.loaded && !state.loading && state.images.length === 0 && !state.error
           ? h('span', { className: 'as-muted' }, t.dockerImagesNone ?? 'No local images found.') : null),
       state.images.length > 0 ? h('div', { className: 'as-chips' },
@@ -136,6 +166,19 @@ export function createDockerImagePicker({ React, call, Button }) {
           variant: img.recommended ? undefined : 'ghost',
           onClick: () => onSelect(img.image),
           testId: `docker-image-chip-${img.image.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
+        }))) : null,
+      state.loaded && missingPrebuilt.length > 0 ? h('div', { className: 'as-chips', style: { marginTop: '2px' }, 'data-testid': 'docker-prebuilt-strip' },
+        h('span', { className: 'as-muted', style: { fontSize: '11px' } }, t.dockerPrebuiltLabel ?? 'Prebuilt multi-arch (GHCR):'),
+        ...missingPrebuilt.map(p => h(Button, {
+          key: p.image,
+          label: state.pullingImage === p.image
+            ? (t.dockerImagePulling ?? 'Pulling…')
+            : `⬇ ${t.dockerImagePullBtn ?? 'Pull'} ${p.image}${p.clis?.length ? ` [${p.clis.join('·')}]` : ''}`,
+          small: true,
+          variant: p.recommended ? 'primary' : 'ghost',
+          disabled: Boolean(state.pullingImage) || state.loading,
+          onClick: () => void pullImage(p.image),
+          testId: `docker-image-pull-${p.image.replace(/[^a-zA-Z0-9._-]/g, '_')}`,
         }))) : null);
   };
 }
