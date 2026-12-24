@@ -50,9 +50,20 @@ export function saveUsageBudget(principal, input, { store }) {
   return { budget: next };
 }
 
+function canonicalModelName(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return 'default';
+  const parts = s.split('/').filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : s;
+}
+
 function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter }) {
   const byId = new Map();
+  const live = (typeof coordinator?.list === 'function' ? coordinator.list(principal) : coordinator?.listAgentRuns?.(principal)) ?? [];
   if (runLineage?.journal?.hasTables?.()) {
+    const activeIds = new Set(live.filter(r => r?.state === 'running').map(r => r.run_id));
+    try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds); }
+    catch (err) { console.warn('usage.analytics reconcileStaleRunning skipped:', err?.message ?? err); }
     const hist = runLineage.journal.listHistory(principal, {
       ...(envFilter ? { environment_id: envFilter } : {}),
       ...(hostFilter ? { host_id: hostFilter } : {}),
@@ -61,7 +72,6 @@ function collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter
     }) ?? [];
     for (const r of hist) if (r?.run_id) byId.set(r.run_id, r);
   }
-  const live = coordinator?.listAgentRuns?.(principal) ?? [];
   for (const r of live) {
     if (!r?.run_id) continue;
     if (envFilter && r.environment_id !== envFilter) continue;
@@ -107,7 +117,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
   const allRuns = collectRuns(principal, { runLineage, coordinator, envFilter, hostFilter });
   const wsAgg = new Map();
   const modelAgg = new Map();
-  let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0;
+  let totalRuns = 0, completedRuns = 0, failedRuns = 0, totalTokens = 0, totalCost = 0, unpricedTokens = 0;
   let todayCost = 0, monthCost = 0;
 
   for (const r of allRuns) {
@@ -123,6 +133,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     if (r.state === 'failed') failedRuns += 1;
     totalTokens += tokens;
     totalCost += cost;
+    if (tokens > 0 && cost === 0) unpricedTokens += tokens;
 
     const dBucket = dailyMap.get(dayKey);
     if (dBucket) {
@@ -134,21 +145,25 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     }
 
     const wsId = r.environment_id || 'unknown';
-    const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? wsId, runs: 0, failed: 0, tokens: 0, cost_usd: 0 };
+    const wsCur = wsAgg.get(wsId) ?? { workspace_id: wsId, name: wsNameById.get(wsId) ?? wsId, runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0 };
     wsCur.runs += 1;
     if (r.state === 'failed') wsCur.failed += 1;
     wsCur.tokens += tokens;
     wsCur.cost_usd = roundUsd(wsCur.cost_usd + cost);
+    if (tokens > 0 && cost === 0) wsCur.unpriced_tokens += tokens;
     wsAgg.set(wsId, wsCur);
 
     const backend = r.backend || 'unknown';
-    const model = r.model || 'default';
+    const rawModel = r.model || 'default';
+    const model = canonicalModelName(rawModel);
     const mKey = `${backend}::${model}`;
-    const mCur = modelAgg.get(mKey) ?? { backend, model, runs: 0, failed: 0, tokens: 0, cost_usd: 0, total_duration_ms: 0 };
+    const mCur = modelAgg.get(mKey) ?? { backend, model, raw_models: new Set(), runs: 0, failed: 0, tokens: 0, cost_usd: 0, unpriced_tokens: 0, total_duration_ms: 0 };
+    mCur.raw_models.add(rawModel);
     mCur.runs += 1;
     if (r.state === 'failed') mCur.failed += 1;
     mCur.tokens += tokens;
     mCur.cost_usd = roundUsd(mCur.cost_usd + cost);
+    if (tokens > 0 && cost === 0) mCur.unpriced_tokens += tokens;
     mCur.total_duration_ms += durationMs;
     modelAgg.set(mKey, mCur);
   }
@@ -174,6 +189,7 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
       success_rate_pct: finishedCount > 0 ? Math.round((completedRuns / finishedCount) * 100) : 100,
       total_tokens: totalTokens,
       total_cost_usd: roundUsd(totalCost),
+      unpriced_tokens: unpricedTokens,
       today_cost_usd: roundUsd(todayCost),
       month_cost_usd: roundUsd(monthCost),
     },
@@ -188,10 +204,12 @@ export function buildUsageAnalytics(principal, input, { store, workspaces, runLi
     by_model: [...modelAgg.values()].sort(sortDesc).slice(0, 12).map(m => ({
       backend: m.backend,
       model: m.model,
+      routes: [...m.raw_models].sort(),
       runs: m.runs,
       failed: m.failed,
       tokens: m.tokens,
       cost_usd: m.cost_usd,
+      unpriced_tokens: m.unpriced_tokens,
       avg_duration_ms: m.runs > 0 ? Math.round(m.total_duration_ms / m.runs) : 0,
     })),
   };

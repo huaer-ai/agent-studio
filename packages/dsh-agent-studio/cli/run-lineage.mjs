@@ -375,9 +375,19 @@ export class RunLineageStore {
     const rec = this.entries.get(view.run_id);
     const principal = rec?.principal ?? this.store?.principal;
     let hist = null;
+    const viewTerminal = view.state === RunState.completed || view.state === RunState.failed || view.state === RunState.interrupted;
     if (includeJournal && this.journal?.hasTables() && view.run_id && principal) {
-      try { hist = this.journal.getRun(principal, view.run_id); }
-      catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
+      try {
+        hist = this.journal.getRun(principal, view.run_id);
+        if (hist && viewTerminal && hist.state === RunState.running) {
+          const histTs = Date.parse(hist.updated_at || hist.started_at || '') || 0;
+          const viewTs = Date.parse(view.updated_at || '') || 0;
+          const useHistTs = (view.last_seq ?? 0) === 0 || (histTs > 0 && viewTs > histTs + 60_000);
+          const healedFinished = useHistTs ? (hist.updated_at ?? hist.started_at) : (view.updated_at ?? hist.updated_at ?? hist.started_at);
+          this.journal.upsertRun(principal, { ...view, finished_at: healedFinished });
+          hist = this.journal.getRun(principal, view.run_id);
+        }
+      } catch (err) { console.warn('run_journal getRun failed:', err?.message ?? err); hist = null; }
     }
     const hostId = hist?.host_id ?? (principal && view.environment_id ? this.#hostIdForEnv(principal, view.environment_id) : null);
     if (!rec && !hist && !hostId) return view;
@@ -387,10 +397,16 @@ export class RunLineageStore {
     const label = rec?.label ?? hist?.label;
     let usageSummary = null;
     if (includeJournal) {
+      const effStarted = hist?.started_at ?? view.created_at;
+      const effFinished = hist?.finished_at ?? (viewTerminal ? (view.updated_at ?? hist?.updated_at ?? effStarted) : null);
+      const effState = viewTerminal ? view.state : (hist?.state ?? view.state);
       const liveUsage = rec?.usage
-        ? finalizeUsageSummary(rec.usage, { started_at: hist?.started_at ?? view.created_at, finished_at: hist?.finished_at, state: view.state })
+        ? finalizeUsageSummary(rec.usage, { started_at: effStarted, finished_at: effFinished, state: effState })
         : null;
-      const histUsage = hist?.usage_summary ?? null;
+      const rawHistUsage = hist?.usage_summary ?? null;
+      const histUsage = rawHistUsage && viewTerminal && hist?.state === RunState.running
+        ? { ...rawHistUsage, duration_ms: finalizeUsageSummary(null, { started_at: effStarted, finished_at: effFinished, state: effState }).duration_ms }
+        : rawHistUsage;
       const pickHist = histUsage && (!liveUsage || histUsage.total_tokens > liveUsage.total_tokens
         || (histUsage.total_tokens === liveUsage.total_tokens && (histUsage.cost_usd ?? 0) >= (liveUsage.cost_usd ?? 0)));
       usageSummary = pickHist

@@ -200,7 +200,8 @@ export class RunJournal {
     const lastSeq = Math.max(Number(existing?.last_seq ?? 0), Number(runView.last_seq ?? 0));
     const exitCode = runView.exit_code !== undefined && runView.exit_code !== null ? runView.exit_code : (existing?.exit_code ?? null);
     const errorCode = runView.error ? redactText(String(runView.error)).slice(0, 500) : (existing?.error_code ?? null);
-    const finishedAt = TERMINAL_STATES.has(state) ? (existing?.finished_at ?? ts) : existing?.finished_at ?? null;
+    const explicitFinished = typeof runView.finished_at === 'string' && runView.finished_at ? runView.finished_at : null;
+    const finishedAt = TERMINAL_STATES.has(state) ? (existing?.finished_at ?? explicitFinished ?? ts) : existing?.finished_at ?? null;
     const createdAt = existing?.created_at ?? runView.created_at ?? ts;
     const startedAt = existing?.started_at ?? runView.created_at ?? ts;
 
@@ -416,7 +417,8 @@ export class RunJournal {
     let changed = 0;
     const upd = this.#store.db.prepare(
       `UPDATE run_history SET state='interrupted', error_code=COALESCE(error_code,'daemon-restarted'),
-         finished_at=COALESCE(finished_at,?), updated_at=? WHERE run_id=? AND principal_id=? AND state='running'`,
+         finished_at=COALESCE(finished_at,(SELECT MAX(created_at) FROM run_events WHERE run_id=run_history.run_id),updated_at,started_at,?),
+         updated_at=? WHERE run_id=? AND principal_id=? AND state='running'`,
     );
     for (const row of stale) {
       if (!live.has(row.run_id)) changed += upd.run(ts, ts, row.run_id, principal).changes;

@@ -76,6 +76,9 @@ export function createOpsAuditPanel({ React, call, Button }) {
     const [backupsData, setBackupsData] = useState(null);
     const [backupsLoading, setBackupsLoading] = useState(false);
     const [backupLabel, setBackupLabel] = useState('');
+    const [schedEnabled, setSchedEnabled] = useState(false);
+    const [schedHours, setSchedHours] = useState(24);
+    const [schedKeep, setSchedKeep] = useState(15);
     const [busy, setBusy] = useState(null);
     const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
@@ -113,11 +116,46 @@ export function createOpsAuditPanel({ React, call, Button }) {
       setError(null);
       try {
         const res = await call('state.backup.list', {});
-        if (aliveRef.current && res) setBackupsData(res);
+        if (aliveRef.current && res) {
+          setBackupsData(res);
+          if (res.schedule) {
+            setSchedEnabled(Boolean(res.schedule.enabled));
+            setSchedHours(Number(res.schedule.interval_hours) || 24);
+            setSchedKeep(Number(res.schedule.keep) || 15);
+          }
+        }
       } catch (err) {
         if (aliveRef.current) setError(err?.message || err?.code || String(err));
       } finally {
         if (aliveRef.current) setBackupsLoading(false);
+      }
+    };
+
+    const saveSchedule = async ev => {
+      ev?.preventDefault?.();
+      if (busy) return;
+      setBusy('backup-schedule');
+      setNotice(null);
+      setError(null);
+      try {
+        const res = await call('state.backup.schedule.set', {
+          enabled: Boolean(schedEnabled),
+          interval_hours: Number(schedHours) || 24,
+          keep: Number(schedKeep) || 15,
+        });
+        if (!aliveRef.current) return;
+        const sc = res?.schedule;
+        setBackupsData(prev => ({ ...(prev ?? {}), schedule: sc ?? prev?.schedule }));
+        setNotice({
+          tone: 'ok',
+          text: sc?.enabled
+            ? (t.opsBackupSchedSavedOn ? t.opsBackupSchedSavedOn(sc.interval_hours, sc.keep) : `Auto-backup enabled every ${sc.interval_hours}h (keep ${sc.keep}).`)
+            : (t.opsBackupSchedSavedOff ?? 'Scheduled auto-backup disabled.'),
+        });
+      } catch (err) {
+        if (aliveRef.current) setError(err?.message || err?.code || String(err));
+      } finally {
+        if (aliveRef.current) setBusy(null);
       }
     };
 
@@ -276,6 +314,33 @@ export function createOpsAuditPanel({ React, call, Button }) {
           })) : null) : null,
 
       openTab === 'backups' ? h('div', { className: 'as-section', style: { gap: '8px', marginTop: '6px' }, 'data-testid': 'ops-backups-view' },
+        h('form', { className: 'as-list-row', style: { flexWrap: 'wrap', gap: '8px', padding: '6px 8px', borderRadius: '8px', background: 'var(--as-layer)' }, onSubmit: saveSchedule, 'data-testid': 'ops-backup-schedule-form' },
+          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', fontWeight: 550, cursor: 'pointer' } },
+            h('input', { type: 'checkbox', checked: schedEnabled, disabled: Boolean(busy), onChange: e => setSchedEnabled(e.target.checked), 'data-testid': 'ops-backup-sched-enabled' }),
+            t.opsBackupSchedLabel ?? 'Auto Backup'),
+          h('select', {
+            className: 'as-input', style: { width: 'auto', minWidth: '105px' }, value: String(schedHours), disabled: Boolean(busy),
+            'aria-label': t.opsBackupSchedFreq ?? 'Interval', 'data-testid': 'ops-backup-sched-interval',
+            onChange: e => setSchedHours(Number(e.target.value)),
+          },
+            h('option', { value: '6' }, t.opsBackupEvery6h ?? 'Every 6h'),
+            h('option', { value: '12' }, t.opsBackupEvery12h ?? 'Every 12h'),
+            h('option', { value: '24' }, t.opsBackupDaily ?? 'Daily (24h)'),
+            h('option', { value: '168' }, t.opsBackupWeekly ?? 'Weekly (7d)')),
+          h('select', {
+            className: 'as-input', style: { width: 'auto', minWidth: '92px' }, value: String(schedKeep), disabled: Boolean(busy),
+            'aria-label': t.opsBackupSchedKeep ?? 'Retention', 'data-testid': 'ops-backup-sched-keep',
+            onChange: e => setSchedKeep(Number(e.target.value)),
+          },
+            h('option', { value: '7' }, t.opsBackupKeepN ? t.opsBackupKeepN(7) : 'Keep 7'),
+            h('option', { value: '15' }, t.opsBackupKeepN ? t.opsBackupKeepN(15) : 'Keep 15'),
+            h('option', { value: '30' }, t.opsBackupKeepN ? t.opsBackupKeepN(30) : 'Keep 30')),
+          h(Button, { label: busy === 'backup-schedule' ? '…' : (t.save ?? 'Save'), small: true, submit: true, disabled: Boolean(busy), testId: 'ops-backup-sched-save' }),
+          backupsData?.schedule?.enabled && backupsData?.schedule?.next_run_at
+            ? h('span', { className: 'as-chip as-mono', 'data-tone': backupsData.schedule.last_status === 'failed' ? 'bad' : 'ok', 'data-testid': 'ops-backup-sched-status' },
+                `${t.opsBackupNextRun ?? 'Next'}: ${opsFormatTime(backupsData.schedule.next_run_at)}`)
+            : h('span', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'ops-backup-sched-status' }, t.opsBackupSchedOffHint ?? 'Scheduled backup is off')),
+
         h('form', { className: 'as-actions', onSubmit: runBackupNow },
           h('input', {
             className: 'as-input as-mono', style: { maxWidth: '220px' }, value: backupLabel, disabled: Boolean(busy),

@@ -62,10 +62,12 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         if (res?.counts) {
           const failedUnread = (Array.isArray(res.unread) ? res.unread : [])
             .filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
+          const urgent = (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0);
           onCounts?.({
             ...res.counts,
+            urgent,
             failed_unread: failedUnread,
-            actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0) + failedUnread,
+            actionable: urgent + failedUnread,
           });
         }
       } catch (err) {
@@ -222,7 +224,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         h('div', { className: 'as-head' },
           h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
             `${isApproval ? '! ' : isRunning ? '⚡ ' : ''}${item.label || item.backend || 'agent'}${item.model ? ` · ${item.model.split('/').pop()}` : ''}`),
-          h('span', { className: 'as-chip', 'data-tone': tone }, isApproval ? (t.inboxFilterApprovals ?? 'Approval') : item.state),
+          h('span', { className: 'as-chip', 'data-tone': tone }, isApproval ? (t.inboxFilterApprovals ?? 'Approval') : (t.state?.[item.state] ?? item.state)),
           ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
         h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
           where ? h('span', { className: 'as-chip' }, where) : null,
@@ -230,7 +232,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           (adds > 0 || dels > 0) ? h('span', { className: 'as-chip' },
             h('span', { style: { color: '#2e9d57' } }, `+${adds}`), ' ',
             h('span', { style: { color: '#d6453d' } }, `-${dels}`)) : null),
-        isApproval ? h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.inboxApprovalHint ?? 'Full command review required before approval (#162).') : null,
+        isApproval ? h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.inboxApprovalHint ?? 'Full command review required before approval.') : null,
         h('div', { className: 'as-actions' },
           h(Button, {
             label: isApproval ? (t.inboxReviewBtn ?? 'Review') : (t.inboxOpenBtn ?? 'Open'),
@@ -265,6 +267,12 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         }) : null,
         h(Button, { label: loading ? '…' : (t.refresh ?? 'Refresh'), small: true, variant: 'ghost', disabled: loading, onClick: () => void loadInbox(false), testId: 'inbox-refresh' }),
         h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'inbox-close' })),
+      (counts.approvals > 0 || failedUnread.length > 0 || completedUnreadCount > 0) ? h('div', { className: 'as-muted', style: { fontSize: '11px' }, 'data-testid': 'inbox-breakdown' },
+        [
+          counts.approvals > 0 ? `${t.inboxFilterApprovals ?? 'Approvals'} ${counts.approvals}` : null,
+          failedUnread.length > 0 ? `${t.inboxFailedUnreadShort ?? 'Historical failed unread'} ${failedUnread.length}` : null,
+          completedUnreadCount > 0 ? `${t.inboxCompletedUnreadShort ?? 'Completed unread'} ${completedUnreadCount}` : null,
+        ].filter(Boolean).join(' · ')) : null,
       h('div', { className: 'as-chips', role: 'tablist', 'data-testid': 'inbox-filters' },
         ...filters.map(f => h('button', {
           key: f.id, type: 'button', role: 'tab', 'aria-selected': String(filter === f.id),

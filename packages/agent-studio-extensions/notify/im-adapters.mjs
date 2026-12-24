@@ -77,7 +77,7 @@ export function formatImCardPayload({ channel, event, pwaUrl, nonces = null, ris
   const interactive = channel.callback_mode === ApprovalCallbackMode.interactiveCallback && nonces;
   const allowInIm = interactive && !(risk.highRisk && channel.high_risk_require_pwa !== false);
   const riskNote = risk.highRisk && interactive && !allowInIm
-    ? 'High-risk or truncated approval: open PWA to inspect full command before allowing (#162).'
+    ? 'High-risk or truncated approval: open PWA to inspect full command before allowing.'
     : '';
 
   if (channel.kind === NotificationChannelKind.feishu) {

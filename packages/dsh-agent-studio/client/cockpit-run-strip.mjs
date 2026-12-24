@@ -139,7 +139,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
     return h('div', { className: 'as-live-strip', 'data-testid': 'cockpit-live-strip' },
       ...pendingRuns.map(pr => {
         const inlineAllowOk = crCanInlineAllow(pr);
-        const detail = crApprovalLabel(pr, t.cockpitApprovalNeedsReview ?? 'Open Runs to review full command details (#162)');
+        const detail = crApprovalLabel(pr, t.cockpitApprovalNeedsReview ?? 'Open Runs to review full command details.');
         const fullText = pr.pending_approval?.detail_text || pr.pending_approval?.summary || '';
         const showDetail = expandedAp === pr.run_id;
         const denyingHere = denyTarget === pr.run_id;

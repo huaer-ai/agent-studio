@@ -110,7 +110,9 @@ export function createProfilesTab({ React, useFormOpener, call, Button, Field, T
       check?.compatibility_error ? h('div', { className: 'as-note', 'data-tone': 'bad', role: 'alert', 'data-testid': 'profile-compat-error' },
         h('div', null, t.profileIncompatible ?? 'Incompatible profile:'),
         h('div', { className: 'as-mono' }, `${check.compatibility_error.code ?? ''}: ${check.compatibility_error.message ?? ''}`)) : null,
-      check && refs.length === 0 ? h('div', { className: 'as-muted' }, t.noCredentials)
+      check && refs.length === 0 ? h('div', { className: 'as-muted', 'data-testid': 'profile-no-creds-hint' },
+        t.noCredentials,
+        t.noCredentialsUnifiedHint ? ` ${t.noCredentialsUnifiedHint}` : '')
         : refs.map(entry => h('div', { key: entry.ref, className: 'as-cred', 'data-testid': 'credential-row', 'data-ref': entry.ref },
           h('code', { className: 'as-mono' }, entry.ref),
           h('span', { className: 'as-chip', 'data-tone': entry.configured ? 'ok' : 'warn', 'data-testid': 'credential-state', 'data-configured': String(entry.configured) }, entry.configured ? t.isSet : t.notSet),

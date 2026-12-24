@@ -8,6 +8,12 @@ function ranFmtUsd(v) {
   return `$${n.toFixed(2)}`;
 }
 
+function ranFmtCostCell(cost, tokens) {
+  const c = Number(cost) || 0;
+  if (c > 0) return ranFmtUsd(c);
+  return '—';
+}
+
 function ranFmtTok(v) {
   const n = Number(v) || 0;
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
@@ -72,19 +78,23 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
       }
     };
 
-    const sum = data?.summary ?? { total_runs: 0, completed_runs: 0, failed_runs: 0, success_rate_pct: 100, total_tokens: 0, total_cost_usd: 0, today_cost_usd: 0, month_cost_usd: 0 };
+    const sum = data?.summary ?? { total_runs: 0, completed_runs: 0, failed_runs: 0, success_rate_pct: 100, total_tokens: 0, total_cost_usd: 0, unpriced_tokens: 0, today_cost_usd: 0, month_cost_usd: 0 };
     const budget = data?.budget ?? { daily_usd: 0, monthly_usd: 0, daily_pct: 0, monthly_pct: 0, status: 'unset' };
     const daily = Array.isArray(data?.daily) ? data.daily : [];
     const byWs = Array.isArray(data?.by_workspace) ? data.by_workspace : [];
     const byModel = Array.isArray(data?.by_model) ? data.by_model : [];
     const maxMetric = Math.max(1, ...daily.map(d => (d.cost_usd > 0 ? d.cost_usd * 1000 : d.runs)));
     const useCostBars = daily.some(d => d.cost_usd > 0);
+    const fmtDaysBtn = d => (t.analyticsDaysBtn ? t.analyticsDaysBtn(d) : `${d}d`);
+    const fmtWindow = d => (t.analyticsWindow ? t.analyticsWindow(d) : `${d}d window`);
+    const fmtRunsShort = n => (t.analyticsRunsShort ? t.analyticsRunsShort(n) : `${n}r`);
+    const unpricedHint = t.analyticsUnpricedHint ?? 'Provider or subscription did not report USD pricing';
 
     return h('div', { className: 'as-section', 'data-testid': 'runs-analytics-panel' },
       h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '8px' } },
         h('div', { className: 'as-seg' },
           ...[7, 14, 30].map(d => h(Button, {
-            key: d, label: `${d}d`, small: true, pressed: days === d,
+            key: d, label: fmtDaysBtn(d), small: true, pressed: days === d,
             onClick: () => setDays(d), testId: `analytics-days-${d}`,
           }))),
         h(Button, {
@@ -113,23 +123,26 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
         h('div', { className: 'as-kpi-card' },
           h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsTokensKpi ?? 'Total tokens'),
           h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, ranFmtTok(sum.total_tokens)),
-          h('div', { className: 'as-muted', style: { fontSize: '11px' } }, `${days}d window`)),
-        h('div', { className: 'as-kpi-card' },
+          h('div', { className: 'as-muted', style: { fontSize: '11px' } }, fmtWindow(days))),
+        h('div', { className: 'as-kpi-card', title: sum.unpriced_tokens > 0 ? unpricedHint : undefined },
           h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, t.analyticsCostKpi ?? 'Est. cost'),
-          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, ranFmtUsd(sum.total_cost_usd)),
-          h('div', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${t.analyticsToday ?? 'Today'} ${ranFmtUsd(sum.today_cost_usd)}`))),
+          h('strong', { className: 'as-mono', style: { fontSize: '18px' } }, sum.total_cost_usd > 0 ? ranFmtUsd(sum.total_cost_usd) : (sum.total_tokens > 0 ? '—' : '$0.00')),
+          h('div', { className: 'as-muted as-mono', style: { fontSize: '11px' } },
+            sum.total_cost_usd === 0 && sum.total_tokens > 0
+              ? (t.analyticsNoBillingShort ?? 'unpriced')
+              : `${t.analyticsToday ?? 'Today'} ${ranFmtUsd(sum.today_cost_usd)}`))),
 
       h('div', { className: 'as-card' },
         h('div', { className: 'as-head' },
           h('strong', { className: 'as-grow' }, t.analyticsDailyTitle ?? 'Daily Activity & Cost Trend'),
-          h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, useCostBars ? 'USD / day' : 'Runs / day')),
+          h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, useCostBars ? (t.analyticsUsdPerDay ?? 'USD / day') : (t.analyticsRunsPerDay ?? 'Runs / day'))),
         h('div', { className: 'as-bar-chart', 'data-testid': 'usage-daily-chart' },
           ...daily.map(d => {
             const val = useCostBars ? d.cost_usd * 1000 : d.runs;
             const pct = val > 0 ? Math.max(8, Math.round((val / maxMetric) * 100)) : 3;
             return h('div', {
               key: d.date, className: 'as-bar-col',
-              title: `${d.date}: ${d.runs} run(s), ${ranFmtTok(d.tokens)} tok, ${ranFmtUsd(d.cost_usd)}`,
+              title: `${d.date}: ${fmtRunsShort(d.runs)}, ${ranFmtTok(d.tokens)} tok, ${ranFmtCostCell(d.cost_usd, d.tokens)}`,
             },
               h('div', { className: 'as-bar-fill', 'data-empty': String(val <= 0), 'data-warn': d.failed > 0 ? 'true' : undefined, style: { height: `${pct}%` } }),
               h('span', { className: 'as-bar-lbl as-mono' }, d.date.slice(8)));
@@ -157,16 +170,16 @@ export function createRunsAnalyticsPanel({ React, call, Button, Problem }) {
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
                 ...byWs.map(w => h('div', { key: w.workspace_id, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
                   h('span', { className: 'as-name', title: w.workspace_id }, w.name),
-                  h('span', { className: 'as-muted as-mono' }, `${w.runs}r · ${ranFmtTok(w.tokens)}`),
-                  h('strong', { className: 'as-mono' }, ranFmtUsd(w.cost_usd)))))),
+                  h('span', { className: 'as-muted as-mono' }, `${fmtRunsShort(w.runs)} · ${ranFmtTok(w.tokens)}`),
+                  h('strong', { className: `as-mono${w.cost_usd > 0 ? '' : ' as-muted'}`, title: w.cost_usd === 0 && w.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(w.cost_usd, w.tokens)))))),
         h('div', { className: 'as-card', 'data-testid': 'analytics-by-model' },
           h('strong', { style: { fontSize: '12.5px' } }, t.analyticsByModel ?? 'By Backend / Model'),
           byModel.length === 0 ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs recorded yet.')
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '6px' } },
                 ...byModel.map(m => h('div', { key: `${m.backend}:${m.model}`, className: 'as-list-row', style: { fontSize: '12px', minHeight: '26px' } },
                   h('span', { className: 'as-chip', style: { fontSize: '10px', padding: '0 5px' } }, m.backend),
-                  h('span', { className: 'as-name as-mono', title: m.model }, m.model.split('/').pop()),
-                  h('span', { className: 'as-muted as-mono' }, `${m.runs}r · ${ranFmtTok(m.tokens)}`),
-                  h('strong', { className: 'as-mono' }, ranFmtUsd(m.cost_usd))))))));
+                  h('span', { className: 'as-name as-mono', title: Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : m.model }, m.model.split('/').pop()),
+                  h('span', { className: 'as-muted as-mono' }, `${fmtRunsShort(m.runs)} · ${ranFmtTok(m.tokens)}`),
+                  h('strong', { className: `as-mono${m.cost_usd > 0 ? '' : ' as-muted'}`, title: m.cost_usd === 0 && m.tokens > 0 ? unpricedHint : undefined }, ranFmtCostCell(m.cost_usd, m.tokens))))))));
   };
 }
