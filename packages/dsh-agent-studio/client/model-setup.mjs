@@ -103,14 +103,6 @@ function createModelSetup({ React, call, openProfiles, timeoutMs }) {
       padding: '2px 6px', borderRadius: 'var(--dsw-radius-md, 8px)', background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #3b82c4) 9%, transparent)',
     } },
       configure,
-      h('button', {
-        type: 'button', 'data-testid': 'studio-quick-model-btn', disabled: locked,
-        style: {
-          ...button, flex: 'none', fontSize: '12px', fontWeight: 600, padding: '4px 9px', whiteSpace: 'nowrap',
-          background: 'var(--dsw-alias-state-business-primary, #3b82c4)', color: 'var(--dsw-alias-label-primary-foreground, #fff)',
-        },
-        onClick: () => openQuickModelSetup({ hostId: hint.hostId || '' }),
-      }, `⚡ ${t.cockpitSetupModel ?? t.setUpModels}`),
       h('button', { type: 'button', 'aria-label': t.dismiss, title: t.dismiss, 'data-testid': 'studio-model-dismiss',
         style: { ...button, flex: 'none', width: 32, height: 32, fontSize: 18 }, onClick: () => setHint(null) }, '×'));
   };
