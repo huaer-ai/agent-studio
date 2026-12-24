@@ -2,7 +2,7 @@
 // Streams real-time Linux PTY output over authenticated SSE (/agent-studio-terminal/stream),
 // supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
-import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSplitLocalUrlSegments } from './terminal-ansi.mjs';
+import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSpanStyle, taSplitLocalUrlSegments, taWrapPaste } from './terminal-ansi.mjs';
 
 const CTM_CHAR_W = 7.4;
 const CTM_LINE_H = 17;
@@ -294,7 +294,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         }
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') return; // let onPaste handle it
-      const seq = taEncodeKeyEvent(ev);
+      const seq = taEncodeKeyEvent(ev, activeEntry?.buf ?? null);
       if (seq !== null) {
         ev.preventDefault();
         enqueueWrite(activeId, seq);
@@ -320,7 +320,26 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       const pasted = ev.clipboardData?.getData?.('text') ?? '';
       if (!pasted) return;
       ev.preventDefault();
-      enqueueWrite(activeId, pasted);
+      enqueueWrite(activeId, taWrapPaste(pasted, activeEntry?.buf ?? null));
+    };
+
+    const copyOutput = async () => {
+      if (!activeEntry) return;
+      const sel = globalThis.getSelection?.()?.toString?.() ?? '';
+      const text = sel || taPlainText(activeEntry.buf, 120);
+      if (!text) return;
+      try {
+        await globalThis.navigator?.clipboard?.writeText?.(text);
+        if (aliveRef.current) { setFeedback(t.copied ?? 'Copied'); setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 1800); }
+      } catch (err) { void err; }
+    };
+
+    const pasteClipboard = async () => {
+      if (!activeId || !isRunning) return;
+      try {
+        const text = await globalThis.navigator?.clipboard?.readText?.();
+        if (text) enqueueWrite(activeId, taWrapPaste(text, activeEntry?.buf ?? null));
+      } catch (err) { void err; }
     };
 
     const submitQuickCmd = ev => {
@@ -384,6 +403,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
             onClick: () => setExpanded(v => !v), testId: 'terminal-expand-btn',
           }),
           isRunning ? h(Button, { label: 'Ctrl+C', small: true, variant: 'ghost', onClick: () => void sendSigint(), testId: 'terminal-sigint-btn' }) : null,
+          h(Button, { label: t.terminalCopyBtn ?? 'Copy', small: true, variant: 'ghost', disabled: !activeId, onClick: () => void copyOutput(), testId: 'terminal-copy-btn' }),
+          isRunning ? h(Button, { label: t.terminalPasteBtn ?? 'Paste', small: true, variant: 'ghost', onClick: () => void pasteClipboard(), testId: 'terminal-paste-btn' }) : null,
           h(Button, { label: t.terminalClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: !activeId, onClick: clearScreen, testId: 'terminal-clear-btn' }),
           onSendPrompt ? h(Button, { label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
           activeId ? h(Button, { label: '✕', small: true, variant: 'ghost', title: t.terminalCloseBtn ?? 'Close shell', disabled: Boolean(busy), onClick: () => void closeShell(activeId), testId: 'terminal-close-shell-btn' }) : null,
@@ -427,12 +448,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
                   spans.length === 0
                     ? '\u00A0'
                     : spans.map((sp, j) => {
-                        const styleObj = (sp.fg || sp.bg || sp.bold || sp.dim) ? {
-                          ...(sp.fg ? { color: sp.fg } : {}),
-                          ...(sp.bg ? { backgroundColor: sp.bg } : {}),
-                          ...(sp.bold ? { fontWeight: 600 } : {}),
-                          ...(sp.dim ? { opacity: 0.7 } : {}),
-                        } : undefined;
+                        const styleObj = taSpanStyle(sp);
                         const segs = onOpenPreviewPort ? taSplitLocalUrlSegments(sp.text) : [{ text: sp.text, port: null }];
                         if (segs.length === 1 && !segs[0].port) return styleObj ? h('span', { key: j, style: styleObj }, sp.text) : sp.text;
                         return h('span', { key: j, style: styleObj }, ...segs.map((sg, k) => (sg.port
