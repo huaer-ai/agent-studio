@@ -379,16 +379,24 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }, 'data-testid': 'cockpit-terminal-drawer' },
       h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '4px' } },
         h('div', { className: 'as-chips', style: { flex: '1 1 auto', minWidth: 0 } },
-          ...terms.map(item => h('button', {
-            key: item.term_id, type: 'button',
-            className: 'as-chip as-mono',
+          ...terms.map(item => h('span', {
+            key: item.term_id, className: 'as-chip as-mono',
             'data-tone': item.term_id === activeId ? (item.state === 'running' ? 'ok' : 'warn') : undefined,
-            style: { cursor: 'pointer', fontWeight: item.term_id === activeId ? 600 : 400 },
-            onClick: () => { setActiveId(item.term_id); setTimeout(() => { screenRef.current?.focus?.(); }, 20); },
-            'data-testid': `terminal-tab-${item.term_id}`,
-          }, `${item.state === 'running' ? '● ' : '○ '}${item.name}`)),
+            style: { display: 'inline-flex', alignItems: 'center', gap: '4px', paddingRight: '3px', fontWeight: item.term_id === activeId ? 600 : 400 },
+          },
+            h('button', {
+              type: 'button', style: { background: 'none', border: 0, padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' },
+              onClick: () => { setActiveId(item.term_id); setTimeout(() => { screenRef.current?.focus?.(); }, 20); },
+              'data-testid': `terminal-tab-${item.term_id}`,
+            }, `${item.state === 'running' ? '● ' : '○ '}${item.name}`),
+            h('button', {
+              type: 'button', disabled: Boolean(busy), title: t.terminalCloseBtn ?? 'Close shell',
+              style: { background: 'none', border: 0, padding: '0 2px', color: 'inherit', opacity: 0.72, cursor: 'pointer', fontSize: '11px', lineHeight: 1 },
+              onClick: ev => { ev.stopPropagation(); void closeShell(item.term_id); },
+              'data-testid': item.term_id === activeId ? 'terminal-close-shell-btn' : `terminal-close-shell-${item.term_id}`,
+            }, '×'))),
           h(Button, { label: busy === 'open' ? '…' : `+ ${t.terminalNewBtn ?? 'New'}`, small: true, variant: 'ghost', disabled: Boolean(busy), onClick: () => void openNewShell(), testId: 'terminal-new-btn' })),
-        h('div', { className: 'as-actions', style: { gap: '3px' } },
+        h('div', { className: 'as-actions', style: { gap: '2px', flexWrap: 'wrap' } },
           activeTerm?.detected_port && onOpenPreviewPort ? h(Button, {
             label: `🌐 :${activeTerm.detected_port}`, small: true, variant: 'primary',
             onClick: () => onOpenPreviewPort(activeTerm.detected_port), testId: 'terminal-open-port',
@@ -407,7 +415,6 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
           isRunning ? h(Button, { label: t.terminalPasteBtn ?? 'Paste', small: true, variant: 'ghost', onClick: () => void pasteClipboard(), testId: 'terminal-paste-btn' }) : null,
           h(Button, { label: t.terminalClearBtn ?? 'Clear', small: true, variant: 'ghost', disabled: !activeId, onClick: clearScreen, testId: 'terminal-clear-btn' }),
           onSendPrompt ? h(Button, { label: `✨ ${t.terminalSendAgentBtn ?? 'Send to Agent'}`, small: true, variant: 'ghost', disabled: !activeId, onClick: () => void sendToAgent(), testId: 'terminal-send-agent-btn' }) : null,
-          activeId ? h(Button, { label: '✕', small: true, variant: 'ghost', title: t.terminalCloseBtn ?? 'Close shell', disabled: Boolean(busy), onClick: () => void closeShell(activeId), testId: 'terminal-close-shell-btn' }) : null,
           h(Button, { label: t.close ?? 'Close', small: true, variant: 'ghost', onClick: onClose, testId: 'terminal-close' }))),
 
       error ? h(Problem, { t, error, testId: 'terminal-error' }) : null,
@@ -426,52 +433,32 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
                   ? (focused ? (t.terminalFocusedHint ?? 'PTY active · type directly') : (t.terminalClickHint ?? 'Click terminal to type'))
                   : `${t.terminalExited ?? 'Exited'}${activeTerm.exit_code !== null && activeTerm.exit_code !== undefined ? ` (${activeTerm.exit_code})` : ''}`)),
               h('div', {
-                ref: screenRef,
-                tabIndex: 0,
-                role: 'textbox',
-                'aria-label': t.wbTabShell ?? 'Shell',
-                className: 'as-term-screen',
+                ref: screenRef, tabIndex: 0, role: 'textbox', 'aria-label': t.wbTabShell ?? 'Shell', className: 'as-term-screen',
                 style: expanded ? { minHeight: 'min(62vh, 560px)', maxHeight: 'min(68vh, 620px)' } : undefined,
-                'data-focused': String(focused),
-                'data-expanded': String(expanded),
-                'data-testid': 'terminal-screen',
-                onFocus: () => setFocused(true),
-                onBlur: () => setFocused(false),
-                onClick: () => { screenRef.current?.focus?.(); },
-                onScroll: handleScreenScroll,
-                onKeyDown: handleKeyDown,
-                onCompositionStart: () => { composingRef.current = true; },
-                onCompositionEnd: handleCompositionEnd,
-                onPaste: handlePaste,
+                'data-focused': String(focused), 'data-expanded': String(expanded), 'data-testid': 'terminal-screen',
+                onFocus: () => setFocused(true), onBlur: () => setFocused(false), onClick: () => { screenRef.current?.focus?.(); },
+                onScroll: handleScreenScroll, onKeyDown: handleKeyDown,
+                onCompositionStart: () => { composingRef.current = true; }, onCompositionEnd: handleCompositionEnd, onPaste: handlePaste,
               },
                 ...lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
-                  spans.length === 0
-                    ? '\u00A0'
-                    : spans.map((sp, j) => {
-                        const styleObj = taSpanStyle(sp);
-                        const segs = onOpenPreviewPort ? taSplitLocalUrlSegments(sp.text) : [{ text: sp.text, port: null }];
-                        if (segs.length === 1 && !segs[0].port) return styleObj ? h('span', { key: j, style: styleObj }, sp.text) : sp.text;
-                        return h('span', { key: j, style: styleObj }, ...segs.map((sg, k) => (sg.port
-                          ? h('button', {
-                              key: `p-${k}`, type: 'button',
-                              style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
-                              title: `Open :${sg.port} in Preview`,
-                              'data-testid': `terminal-port-link-${sg.port}`,
-                              onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(sg.port); },
-                            }, sg.text)
-                          : sg.text)));
-                      })))),
+                  spans.length === 0 ? '\u00A0' : spans.map((sp, j) => {
+                    const styleObj = taSpanStyle(sp);
+                    const segs = onOpenPreviewPort ? taSplitLocalUrlSegments(sp.text) : [{ text: sp.text, port: null }];
+                    if (segs.length === 1 && !segs[0].port) return styleObj ? h('span', { key: j, style: styleObj }, sp.text) : sp.text;
+                    return h('span', { key: j, style: styleObj }, ...segs.map((sg, k) => (sg.port
+                      ? h('button', {
+                          key: `p-${k}`, type: 'button', title: `Open :${sg.port} in Preview`, 'data-testid': `terminal-port-link-${sg.port}`,
+                          style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
+                          onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(sg.port); },
+                        }, sg.text)
+                      : sg.text)));
+                  })))),
               h('form', { className: 'as-row', style: { gap: '5px', flexWrap: 'nowrap' }, onSubmit: submitQuickCmd, 'data-testid': 'terminal-cmd-form' },
                 h('input', {
-                  className: 'as-input as-mono as-grow',
-                  style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
-                  value: quickCmd,
-                  disabled: !isRunning,
-                  placeholder: isRunning
-                    ? (t.terminalCmdPlaceholder ?? 'Run a command or click above to type interactively…')
-                    : (t.terminalExitedPlaceholder ?? 'Shell exited — click + New to start another'),
+                  className: 'as-input as-mono as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
+                  value: quickCmd, disabled: !isRunning, 'data-testid': 'terminal-cmd-input',
+                  placeholder: isRunning ? (t.terminalCmdPlaceholder ?? 'Run a command or click above to type interactively…') : (t.terminalExitedPlaceholder ?? 'Shell exited — click + New to start another'),
                   onChange: ev => setQuickCmd(ev.target.value),
-                  'data-testid': 'terminal-cmd-input',
                 }),
                 h(Button, { label: t.terminalSendBtn ?? 'Run', small: true, variant: 'primary', submit: true, disabled: !isRunning, testId: 'terminal-cmd-send' }))));
   };

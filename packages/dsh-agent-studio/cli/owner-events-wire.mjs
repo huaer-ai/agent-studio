@@ -8,6 +8,7 @@ import {
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
+import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
 
 export function createPrReactions(opts = {}) {
@@ -210,9 +211,10 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
     verifySessionOwner: createCentralSessionOwnerVerifier({ store, ctx, getSessionPersistence }),
   });
   lineage.journal?.start?.();
+  const stopBackupScheduler = startBackupScheduler({ store, logger: ctx?.logger });
   const unhook = lineage.hookDaemons(daemons);
   const origDispose = lineage.dispose.bind(lineage);
-  lineage.dispose = () => { unhook(); origDispose(); };
+  lineage.dispose = () => { stopBackupScheduler(); unhook(); origDispose(); };
   return lineage;
 }
 

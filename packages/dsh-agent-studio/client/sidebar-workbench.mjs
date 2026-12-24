@@ -215,14 +215,29 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       return () => { wbSectionListeners.delete(onSec); };
     }, [sessionId]);
 
+    const loadInboxBadge = async () => {
+      try {
+        const res = await call('inbox.summary', {}, { timeoutMs: readTimeoutMs });
+        if (!aliveRef.current || !res?.counts) return;
+        const failedUnread = (Array.isArray(res.unread) ? res.unread : []).filter(u => u?.state === 'failed' || u?.state === 'interrupted').length;
+        setInboxCounts({
+          ...res.counts,
+          failed_unread: failedUnread,
+          urgent: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0),
+          actionable: (res.counts.approvals ?? 0) + (res.counts.prs ?? 0) + (res.counts.autopilot ?? 0) + failedUnread,
+        });
+      } catch (err) { void err; }
+    };
+
     const loadStatus = async (refreshDiff = false) => {
-      if (!sessionId) { setRich(null); setLoading(false); return; }
+      if (!sessionId) { setRich(null); setLoading(false); void loadInboxBadge(); return; }
       try {
         const res = await call('session.cockpit.status', { session_id: sessionId, ...(refreshDiff ? { refresh_diff: true } : {}) }, { timeoutMs: readTimeoutMs });
         if (!aliveRef.current) return;
         setRich(res ?? null);
         setError(null);
         if (res?.central_orchestrator && !res?.workspace) setSection('runs');
+        void loadInboxBadge();
       } catch (err) {
         if (aliveRef.current) setError(err);
       } finally {
@@ -270,15 +285,22 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
     const inspectRunInWb = runId => { if (runId) setFocusRunId(runId); pickSection('runs'); };
 
     const globalApprovals = Array.isArray(events.pendingApprovals) ? events.pendingApprovals.length : 0;
-    const inboxActionable = inboxCounts
-      ? (typeof inboxCounts.actionable === 'number' ? inboxCounts.actionable : (inboxCounts.approvals ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
+    const inboxUrgent = inboxCounts
+      ? (typeof inboxCounts.urgent === 'number' ? inboxCounts.urgent : (inboxCounts.approvals ?? 0) + (inboxCounts.prs ?? 0) + (inboxCounts.autopilot ?? 0))
       : globalApprovals;
-    const inboxUnreadOnly = inboxActionable === 0 && (inboxCounts?.unread ?? 0) > 0;
+    const inboxFailedUnread = inboxCounts?.failed_unread ?? 0;
+    const inboxTotalUnread = inboxCounts?.unread ?? 0;
+    const inboxBadgeNum = inboxUrgent > 0 ? inboxUrgent : inboxFailedUnread;
+    const inboxUnreadOnly = inboxBadgeNum === 0 && inboxTotalUnread > 0;
+    const inboxTipParts = [];
+    if (inboxUrgent > 0) inboxTipParts.push(`${t.inboxFilterApprovals ?? 'Urgent'}: ${inboxUrgent}`);
+    if (inboxFailedUnread > 0) inboxTipParts.push(`${t.inboxFailedUnreadShort ?? 'Failed unread'}: ${inboxFailedUnread}`);
+    if (inboxTotalUnread > inboxFailedUnread) inboxTipParts.push(`${t.inboxFilterUnread ?? 'Unread'}: ${inboxTotalUnread - inboxFailedUnread}`);
     const inboxTab = {
       id: 'inbox',
-      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxActionable > 0 ? ` (${inboxActionable})` : (inboxUnreadOnly ? ' ·' : '')}`,
-      title: inboxUnreadOnly ? `${inboxCounts.unread} ${t.inboxFilterUnread ?? 'Unread'}` : undefined,
-      warn: globalApprovals > 0 || (inboxCounts?.approvals ?? 0) > 0 || (inboxCounts?.failed_unread ?? 0) > 0 || (inboxCounts?.autopilot ?? 0) > 0,
+      label: `📥 ${t.wbTabInbox ?? 'Inbox'}${inboxBadgeNum > 0 ? ` (${inboxBadgeNum})` : (inboxUnreadOnly ? ` (${inboxTotalUnread})` : '')}`,
+      title: inboxTipParts.length > 0 ? inboxTipParts.join(' · ') : undefined,
+      warn: globalApprovals > 0 || inboxUrgent > 0 || inboxFailedUnread > 0,
     };
     const primaryTabs = isOrchOnly
       ? [inboxTab, { id: 'runs', label: `⚡ ${t.wbTabRuns ?? 'Runs'}${sessionRuns.length ? ` (${sessionRuns.length})` : ''}`, warn: pendingRuns > 0 }]

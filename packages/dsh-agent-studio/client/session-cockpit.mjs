@@ -308,8 +308,8 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     },
       ok && ws ? h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }) : null,
       h('div', { className: 'as-cockpit-bar' },
-        h('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
-        h('strong', { style: { flex: 'none', fontWeight: 550 } }, status),
+        h('span', { 'aria-hidden': true, title: `${status} · ${location}`, style: { width: 7, height: 7, borderRadius: '50%', background: accent, flex: 'none' } }),
+        h('strong', { className: 'as-cockpit-status-text', 'data-ok': String(ok), style: { flex: 'none', fontWeight: 550 } }, status),
         target.removed ? null : h('bdi', { title: location, className: 'as-cockpit-loc' }, location),
         ws?.worktree?.branch ? h('button', {
           type: 'button', className: 'as-cockpit-link as-mono', title: sbTip(t.wbTabGit ?? 'Git'),
@@ -336,22 +336,22 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'preview'),
               title: sbTip(t.wbTabPreview ?? 'Preview'), onClick: () => openSection('preview'), 'data-testid': 'cockpit-preview-toggle',
-            }, `${t.cockpitPreviewBtn ?? tr('预览', 'Preview')}${rich?.previews?.length ? `(${rich.previews.length})` : ''}`),
+            }, `${t.wbTabPreview ?? tr('预览', 'Preview')}${rich?.previews?.length ? `(${rich.previews.length})` : ''}`),
             h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'terminal'),
               title: sbTip(t.wbTabShell ?? 'Shell'), onClick: () => openSection('terminal'), 'data-testid': 'cockpit-terminal-toggle',
             }, t.wbTabShell ?? 'Shell'),
             h('button', {
-              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'worktree'),
+              type: 'button', className: 'as-cockpit-link as-cockpit-secondary', 'data-active': String(drawer === 'worktree'),
               title: sbTip(t.wbTabWorktree ?? 'Worktree'), onClick: () => openSection('worktree'), 'data-testid': 'cockpit-worktree-toggle',
-            }, ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))),
+            }, ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.wbTabWorktree ?? tr('工作树', 'Worktree'))),
             sessionRuns.length > 0 ? h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'),
               'data-warn': pendingRunsCount > 0 ? 'true' : undefined,
               title: sbTip(t.wbTabRuns ?? 'Runs'), onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle',
             }, `${pendingRunsCount > 0 ? '!' : ''}${t.cockpitRunsBtn ?? tr('任务', 'Runs')}(${sessionRuns.length})`) : null,
             ws.kind === 'sandbox' ? h('button', {
-              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'verify'),
+              type: 'button', className: 'as-cockpit-link as-cockpit-secondary', 'data-active': String(drawer === 'verify'),
               title: sbTip(t.wbTabVerify ?? 'Verify :ro'), onClick: () => openSection('verify'), 'data-testid': 'cockpit-verify-toggle',
             }, ':ro') : null,
             h(CockpitContextMeter, {

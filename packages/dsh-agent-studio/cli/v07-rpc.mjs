@@ -230,6 +230,9 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
     case 'agent.history': {
       fields(input, ['environment_id', 'session_id', 'parent_session_id', 'parent_run_id', 'root_run_id', 'state', 'include_read', 'limit', 'tree']);
       requireThat(Boolean(journal?.hasTables()), 'journal-unavailable', 'run journal tables are not initialized');
+      const liveRunningIds = new Set((coordinator?.list?.(principal) ?? []).filter(r => r?.state === RunState.running).map(r => r.run_id));
+      try { journal.reconcileStaleRunning?.(principal, liveRunningIds); }
+      catch (err) { console.warn('agent.history reconcileStaleRunning skipped:', err?.message ?? err); }
       const opts = {
         ...(input.environment_id !== undefined ? { environment_id: text(input.environment_id, 'environment_id') } : {}),
         ...(input.session_id !== undefined ? { session_id: text(input.session_id, 'session_id') } : {}),

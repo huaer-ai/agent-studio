@@ -22,7 +22,7 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
       id: 'act-super-agent',
       group: tr('快捷操作', 'Quick Actions'),
       title: tr('新建 Super Agent 总控会话', 'New Super Agent Fleet Session'),
-      subtitle: tr('跨主机/沙箱编排模式（免选本地目录、中央宿主只读、内置预算与 #162 护栏）', 'Fleet orchestrator preset (no local folder, read-only central host, budget & #162 guardrails)'),
+      subtitle: tr('跨主机/沙箱编排模式（免选本地目录、中央宿主只读、内置预算与安全审批护栏）', 'Fleet orchestrator preset (no local folder, read-only central host, budget & approval guardrails)'),
       keywords: 'super agent orchestrator fleet 总控 超级 编排 舰队',
       tone: 'ok',
       run: () => handlers.startSuperAgent(),
@@ -257,10 +257,11 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
           else openPalette(null);
         }
       };
-      globalThis.window?.addEventListener?.('keydown', onKey);
+      // Capture phase ensures Cmd/Ctrl+K works even while the DSH chat composer textarea has focus.
+      globalThis.window?.addEventListener?.('keydown', onKey, true);
       return () => {
         PALETTE_LISTENERS.delete(onTrigger);
-        globalThis.window?.removeEventListener?.('keydown', onKey);
+        globalThis.window?.removeEventListener?.('keydown', onKey, true);
       };
     }, []);
 

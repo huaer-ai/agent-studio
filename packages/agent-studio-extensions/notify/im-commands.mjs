@@ -24,7 +24,7 @@ export const IM_COMMAND_HELP = [
   '• /dispatch <workspace> [backend=...] [model=...] <prompt> — start a run',
   '• /ask <run_id> <message> — send follow-up input to a running agent',
   '• /cancel <run_id> — interrupt a running agent',
-  'Note: High-risk or pending approvals (#162) cannot be approved via plain text; use signed cards or the Mobile PWA.',
+  'Note: High-risk or pending approvals cannot be approved via plain text; use signed cards or the Mobile PWA.',
 ].join('\n');
 
 /** Strip platform @Bot mention wrappers (Feishu <at ...>, Slack <@U...>, plain @bot) and unsafe control characters. */
@@ -140,7 +140,7 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       status: 403,
       command: 'forbidden_approval',
       auditOutcome: 'rejected_approval_via_text',
-      reply: reply('Approvals via plain text are forbidden (#162). Use the signed approval card button or open the Mobile PWA.'),
+      reply: reply('Approvals via plain text are forbidden. Use the signed approval card button or open the Mobile PWA.'),
     };
   }
   if (parsed.command === 'unknown') {
@@ -253,7 +253,7 @@ export async function executeImCommand({ parsed, channel, actorUserId, messageId
       if (targetRun?.pending_approval_id) {
         return {
           ok: false, status: 403, command: 'ask', auditOutcome: 'approval_pending',
-          reply: reply(`Run ${parsed.runId} has pending approval ${targetRun.pending_approval_id}; cannot send /ask input until approval is resolved (#162).`),
+          reply: reply(`Run ${parsed.runId} has pending approval ${targetRun.pending_approval_id}; cannot send /ask input until approval is resolved.`),
         };
       }
       const res = await commandHost.askRun(principal, { op_id: opId, run_id: parsed.runId, text: parsed.message });

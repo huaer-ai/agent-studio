@@ -11,6 +11,8 @@ export const OPS_AUDIT_RPC_METHODS = Object.freeze([
   'state.backup.run',
   'state.backup.verify',
   'state.backup.remove',
+  'state.backup.schedule.get',
+  'state.backup.schedule.set',
 ]);
 
 const BACKUP_ID_RE = /^backup-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z(?:-[a-z0-9][a-z0-9-]{0,31})?$/;
@@ -19,6 +21,10 @@ const DEFAULT_BACKUP_KEEP = 15;
 const MAX_BACKUP_KEEP = 50;
 const MAX_AUDIT_LIMIT = 500;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|api[_-]?key|authorization|cookie|private[_-]?key)/i;
+const BACKUP_SCHEDULE_KEY = 'studio_backup_schedule';
+const ALLOWED_INTERVAL_HOURS = new Set([6, 12, 24, 168]);
+const SCHEDULER_TICK_MS = 15 * 60 * 1000;
+const SCHEDULER_BOOT_DELAY_MS = 10_000;
 
 function resolveStateDir(store) {
   requireThat(typeof store?.path === 'string' && store.path.length > 0, 'state-unavailable', 'store path is not initialized');
@@ -170,6 +176,135 @@ function resolveManagedBackupTarget(store, rawId) {
   return { backupId, backupsDir, target };
 }
 
+function computeNextRunAt(enabled, intervalHours, baseMs) {
+  if (!enabled) return null;
+  const hrs = ALLOWED_INTERVAL_HOURS.has(intervalHours) ? intervalHours : 24;
+  return new Date(baseMs + hrs * 3_600_000).toISOString();
+}
+
+export function readBackupSchedule(store) {
+  const defaults = {
+    enabled: false, interval_hours: 24, keep: DEFAULT_BACKUP_KEEP,
+    last_run_at: null, next_run_at: null, last_backup_id: null, last_status: null, last_error: null, updated_at: null,
+  };
+  if (!store?.db) return defaults;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(BACKUP_SCHEDULE_KEY);
+    if (!row?.value) return defaults;
+    const p = JSON.parse(row.value);
+    const interval = ALLOWED_INTERVAL_HOURS.has(Number(p?.interval_hours)) ? Number(p.interval_hours) : 24;
+    const keep = Number.isInteger(Number(p?.keep)) && Number(p.keep) >= 3 && Number(p.keep) <= MAX_BACKUP_KEEP ? Number(p.keep) : DEFAULT_BACKUP_KEEP;
+    return {
+      enabled: p?.enabled === true,
+      interval_hours: interval,
+      keep,
+      last_run_at: typeof p?.last_run_at === 'string' ? p.last_run_at : null,
+      next_run_at: typeof p?.next_run_at === 'string' ? p.next_run_at : null,
+      last_backup_id: typeof p?.last_backup_id === 'string' ? p.last_backup_id : null,
+      last_status: typeof p?.last_status === 'string' ? p.last_status : null,
+      last_error: typeof p?.last_error === 'string' ? p.last_error : null,
+      updated_at: typeof p?.updated_at === 'string' ? p.updated_at : null,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function writeBackupSchedule(store, next) {
+  store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(BACKUP_SCHEDULE_KEY, JSON.stringify(next));
+}
+
+export function getBackupSchedule(_principal, input, { store }) {
+  fields(input ?? {}, [], []);
+  requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
+  return { schedule: readBackupSchedule(store) };
+}
+
+export function setBackupSchedule(principal, input, { store, clock = () => new Date() }) {
+  fields(input ?? {}, ['enabled', 'interval_hours', 'keep'], []);
+  requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
+  const prev = readBackupSchedule(store);
+  const enabled = input?.enabled !== undefined ? Boolean(input.enabled) : prev.enabled;
+  const interval_hours = input?.interval_hours !== undefined ? Number(input.interval_hours) : prev.interval_hours;
+  const keep = input?.keep !== undefined ? Number(input.keep) : prev.keep;
+  requireThat(ALLOWED_INTERVAL_HOURS.has(interval_hours), 'invalid-input', 'interval_hours must be 6, 12, 24, or 168');
+  requireThat(Number.isInteger(keep) && keep >= 3 && keep <= MAX_BACKUP_KEEP, 'invalid-input', `keep must be 3..${MAX_BACKUP_KEEP}`);
+  const nowDate = clock();
+  const baseMs = prev.last_run_at && Number.isFinite(Date.parse(prev.last_run_at)) ? Date.parse(prev.last_run_at) : nowDate.getTime();
+  const next = {
+    ...prev,
+    enabled,
+    interval_hours,
+    keep,
+    next_run_at: enabled ? computeNextRunAt(true, interval_hours, Math.max(baseMs, nowDate.getTime() - interval_hours * 3_600_000)) : null,
+    updated_at: nowDate.toISOString(),
+  };
+  writeBackupSchedule(store, next);
+  store.audit(principal, 'state.backup.schedule.set', 'global', enabled ? 'enabled' : 'disabled', { interval_hours, keep });
+  return { schedule: next };
+}
+
+export function runScheduledBackupIfDue({ store, clock = () => new Date(), logger = null } = {}) {
+  if (!store?.db || !store?.path) return { ran: false, reason: 'store-unavailable' };
+  const sched = readBackupSchedule(store);
+  if (!sched.enabled) return { ran: false, reason: 'disabled' };
+  const nowMs = clock().getTime();
+  const dueMs = sched.next_run_at ? Date.parse(sched.next_run_at) : 0;
+  if (Number.isFinite(dueMs) && dueMs > nowMs) return { ran: false, reason: 'not-due', next_run_at: sched.next_run_at };
+  const principal = store.principal ?? 'owner';
+  const nowIso = new Date(nowMs).toISOString();
+  try {
+    const res = runStateBackup(principal, { label: 'auto', keep: sched.keep }, { store, clock: () => new Date(nowMs) });
+    const next = {
+      ...sched,
+      last_run_at: nowIso,
+      next_run_at: computeNextRunAt(true, sched.interval_hours, nowMs),
+      last_backup_id: res.backup?.backup_id ?? null,
+      last_status: 'verified',
+      last_error: null,
+      updated_at: nowIso,
+    };
+    writeBackupSchedule(store, next);
+    return { ran: true, backup: res.backup, schedule: next };
+  } catch (err) {
+    const msg = String(err?.message ?? err?.code ?? 'backup-failed').slice(0, 240);
+    const next = {
+      ...sched,
+      last_run_at: nowIso,
+      next_run_at: computeNextRunAt(true, sched.interval_hours, nowMs),
+      last_status: 'failed',
+      last_error: msg,
+      updated_at: nowIso,
+    };
+    try { writeBackupSchedule(store, next); } catch (wErr) { void wErr; }
+    logger?.warn?.('agent-studio: scheduled SQLite backup failed: %s', msg);
+    return { ran: true, error: msg, schedule: next };
+  }
+}
+
+export function startBackupScheduler({ store, logger = null, tickMs = SCHEDULER_TICK_MS, bootDelayMs = SCHEDULER_BOOT_DELAY_MS } = {}) {
+  if (!store?.db) return () => {};
+  let disposed = false;
+  let running = false;
+  const tick = () => {
+    if (disposed || running) return;
+    running = true;
+    try { runScheduledBackupIfDue({ store, logger }); }
+    catch (err) { logger?.warn?.('agent-studio: backup scheduler tick error: %s', err?.message ?? String(err)); }
+    finally { running = false; }
+  };
+  const bootTimer = setTimeout(tick, bootDelayMs);
+  bootTimer.unref?.();
+  const intervalTimer = setInterval(tick, tickMs);
+  intervalTimer.unref?.();
+  return () => {
+    disposed = true;
+    clearTimeout(bootTimer);
+    clearInterval(intervalTimer);
+  };
+}
+
 export function listStateBackups(_principal, input, { store }) {
   fields(input ?? {}, [], []);
   const stateDir = resolveStateDir(store);
@@ -179,6 +314,7 @@ export function listStateBackups(_principal, input, { store }) {
     backups_dir: backupsDir,
     schema_version: CURRENT_SCHEMA_VERSION,
     backups: scanManagedBackups(backupsDir),
+    schedule: readBackupSchedule(store),
   };
 }
 
@@ -283,6 +419,8 @@ export async function dispatchOpsAuditRpc(method, input, principal, deps) {
     case 'state.backup.run': return runStateBackup(principal, input, deps);
     case 'state.backup.verify': return verifyStateBackup(principal, input, deps);
     case 'state.backup.remove': return removeStateBackup(principal, input, deps);
+    case 'state.backup.schedule.get': return getBackupSchedule(principal, input, deps);
+    case 'state.backup.schedule.set': return setBackupSchedule(principal, input, deps);
     default: throw new StudioError('unknown-method');
   }
 }

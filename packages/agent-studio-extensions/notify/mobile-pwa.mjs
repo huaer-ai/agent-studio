@@ -43,30 +43,44 @@ const MOBILE_HTML = `<!doctype html>
 <title>Agent Studio · Mobile Approvals</title>
 <link rel="manifest" href="${MOBILE_PWA_PREFIX}/manifest.json" />
 <style>
-  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 16px; }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; padding: 16px; max-width: 640px; margin-inline: auto; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
   h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #94a3b8; margin: 16px 0 8px; }
   .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
   .meta { font-size: 12px; color: #94a3b8; margin-bottom: 8px; }
   pre { background: #020617; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-  button { flex: 1 1 90px; min-height: 44px; border-radius: 10px; border: 1px solid #475569; background: #334155; color: #f8fafc; font-size: 15px; font-weight: 600; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; align-items: center; }
+  .hdr-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  button, a.pill { min-height: 36px; border-radius: 10px; border: 1px solid #475569; background: #334155; color: #f8fafc; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 0 11px; box-sizing: border-box; }
+  .row button { flex: 1 1 90px; min-height: 44px; font-size: 15px; }
   button.allow { background: #16a34a; border-color: #22c55e; }
   button.deny { background: #dc2626; border-color: #ef4444; }
   button:disabled { opacity: 0.5; }
   .muted { color: #94a3b8; font-size: 14px; }
+  .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 12px; background: #0f172a; border: 1px solid #334155; color: #cbd5e1; white-space: nowrap; flex: none; }
+  .chip.ok { border-color: #22c55e66; color: #86efac; }
+  .chip.bad { border-color: #ef444466; color: #fca5a5; }
+  .chip.warn { border-color: #eab30866; color: #fde047; }
+  .run-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid #33415588; font-size: 13px; }
+  .run-item:first-child { border-top: 0; padding-top: 0; }
+  .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Studio Approvals</h1>
-  <div style="display:flex;gap:8px;">
-    <button id="push-btn" style="flex:0 0 auto;min-height:36px;padding:0 12px;font-size:13px;">Enable Push</button>
-    <button id="refresh-btn" style="flex:0 0 auto;min-height:36px;padding:0 12px;font-size:13px;">Refresh</button>
+  <h1 id="page-title">Studio Approvals</h1>
+  <div class="hdr-acts">
+    <a id="console-link" class="pill" href="/">Console</a>
+    <button id="lang-btn" type="button">中文</button>
+    <button id="push-btn" type="button">Enable Push</button>
+    <button id="refresh-btn" type="button">Refresh</button>
   </div>
 </header>
 <div id="status" class="muted" style="margin-bottom:12px;">Loading pending approvals…</div>
 <main id="list"></main>
+<section id="overview"></section>
 <script type="module" src="${MOBILE_PWA_PREFIX}/app.mjs"></script>
 </body>
 </html>`;
@@ -74,8 +88,60 @@ const MOBILE_HTML = `<!doctype html>
 const MOBILE_APP_JS = `
 const statusEl = document.getElementById('status');
 const listEl = document.getElementById('list');
+const overviewEl = document.getElementById('overview');
+const titleEl = document.getElementById('page-title');
+const consoleLink = document.getElementById('console-link');
+const langBtn = document.getElementById('lang-btn');
 const pushBtn = document.getElementById('push-btn');
 const refreshBtn = document.getElementById('refresh-btn');
+
+const COPY = {
+  en: {
+    title: 'Studio Approvals', console: 'Console', langToggle: '中文', enablePush: 'Enable Push', refresh: 'Refresh',
+    loading: 'Loading pending approvals…', allClear: 'All clear — no pending approvals.',
+    pendingCount: n => n + ' pending approval(s)', submitted: d => 'Decision submitted (' + d + ').',
+    allow: 'Allow', deny: 'Deny', interrupt: 'Interrupt',
+    fetchingPreview: 'Fetching reviewed preview…', pushEnabled: 'WebPush enabled on this device.',
+    fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
+    runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
+    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console to start tasks or edit profiles.',
+    state: { running: 'running', completed: 'done', failed: 'failed', interrupted: 'stopped' },
+  },
+  zh: {
+    title: '随身审批 · Studio', console: '桌面端', langToggle: 'EN', enablePush: '开启推送', refresh: '刷新',
+    loading: '正在加载待审批任务…', allClear: '全部已清空 — 当前无待审批任务。',
+    pendingCount: n => '有 ' + n + ' 项任务等待审批', submitted: d => '已提交裁决（' + d + '）。',
+    allow: '批准执行', deny: '拒绝', interrupt: '中止任务',
+    fetchingPreview: '正在加载完整命令预览…', pushEnabled: '当前设备已启用 WebPush 推送。',
+    fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
+    runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
+    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击右上角进入桌面端。',
+    state: { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止' },
+  },
+};
+
+function detectLang() {
+  try {
+    const q = new URLSearchParams(location.search).get('lang');
+    if (q === 'zh' || q === 'en') return q;
+    const saved = localStorage.getItem('agent-studio-pwa-lang');
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch (err) { console.warn('[agent-studio-pwa] lang read skipped', err); }
+  return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+let lang = detectLang();
+const tr = () => COPY[lang] || COPY.en;
+
+function applyChromeCopy() {
+  const c = tr();
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  document.title = lang === 'zh' ? 'Agent Studio · 移动随身审批' : 'Agent Studio · Mobile Approvals';
+  titleEl.textContent = c.title;
+  consoleLink.textContent = c.console;
+  langBtn.textContent = c.langToggle;
+  pushBtn.textContent = c.enablePush;
+  refreshBtn.textContent = c.refresh;
+}
 
 async function rpc(method, payload = {}) {
   const rpcId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)).replace(/-/g, '').slice(0, 32);
@@ -96,6 +162,16 @@ function makeOpId(approvalId) {
 
 function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
+function relTime(iso) {
+  const ts = Date.parse(iso || '');
+  if (!Number.isFinite(ts)) return '';
+  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (sec < 60) return sec + 's';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm';
+  if (sec < 86400) return Math.floor(sec / 3600) + 'h';
+  return Math.floor(sec / 86400) + 'd';
+}
+
 async function decide(runId, approvalId, command, decision, card) {
   card.querySelectorAll('button').forEach(b => { b.disabled = true; });
   try {
@@ -103,7 +179,7 @@ async function decide(runId, approvalId, command, decision, card) {
       ? { op_id: makeOpId(approvalId), run_id: runId, command: 'interrupt' }
       : { op_id: makeOpId(approvalId), run_id: runId, command: 'approve', approval_id: approvalId, decision };
     await rpc('agent.control', payload);
-    statusEl.textContent = 'Decision submitted (' + (decision || command) + ').';
+    statusEl.textContent = tr().submitted(decision || command);
     await load();
   } catch (err) {
     statusEl.textContent = 'Error: ' + err.message;
@@ -111,17 +187,52 @@ async function decide(runId, approvalId, command, decision, card) {
   }
 }
 
+function renderOverview(hosts, runs) {
+  const c = tr();
+  const hostList = Array.isArray(hosts) ? hosts : [];
+  const onlineHosts = hostList.filter(h => h && h.state === 'ready' && !h.error_code && h.daemon_online !== false).length;
+  const runList = Array.isArray(runs) ? runs : [];
+  const runningCount = runList.filter(r => r.state === 'running').length;
+  const failedCount = runList.filter(r => r.state === 'failed').length;
+  const recent = runList.slice().sort((a, b) => String(b.updated_at || b.started_at || '').localeCompare(String(a.updated_at || a.started_at || ''))).slice(0, 6);
+  const rowsHtml = recent.length
+    ? recent.map(r => {
+        const tone = r.state === 'failed' ? 'bad' : (r.state === 'running' ? 'warn' : 'ok');
+        const mod = r.model ? String(r.model).split('/').pop() : 'default';
+        const stLbl = (c.state && c.state[r.state]) || r.state || '';
+        return '<div class="run-item"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + '</span></div>'
+          + '<span class="chip ' + tone + '">' + esc(stLbl) + '</span>'
+          + '<span class="muted" style="font-size:12px;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>';
+      }).join('')
+    : '<div class="muted">' + esc(c.noRecentRuns) + '</div>';
+  overviewEl.innerHTML = '<h2>' + esc(c.fleetTitle) + '</h2>'
+    + '<div class="card" data-testid="mobile-overview-card">'
+    + '<div class="stat-row">'
+    + (hostList.length ? '<span class="chip ' + (onlineHosts === hostList.length ? 'ok' : 'warn') + '">' + esc(c.hostsOnline(onlineHosts, hostList.length)) + '</span>' : '')
+    + (runningCount > 0 ? '<span class="chip warn">' + esc(c.runningRuns(runningCount)) + '</span>' : '')
+    + (failedCount > 0 ? '<span class="chip bad">' + esc(c.failedRuns(failedCount)) + '</span>' : '')
+    + '</div>' + rowsHtml
+    + '<div class="muted" style="font-size:12px;margin-top:10px;">' + esc(c.desktopTip) + '</div></div>';
+}
+
 async function load() {
+  applyChromeCopy();
+  const c = tr();
   try {
-    const data = await rpc('agent.list', {});
-    const pending = (data?.runs ?? []).filter(r => r.state === 'running' && r.pending_approval_id);
-    statusEl.textContent = pending.length ? (pending.length + ' pending approval(s)') : 'All clear — no pending approvals.';
+    const [data, hosts, hist] = await Promise.all([
+      rpc('agent.list', {}),
+      rpc('host.list', {}).catch(() => []),
+      rpc('agent.history', { limit: 12 }).catch(() => ({ runs: [] })),
+    ]);
+    const liveRuns = data?.runs ?? [];
+    const pending = liveRuns.filter(r => r.state === 'running' && r.pending_approval_id);
+    statusEl.textContent = pending.length ? c.pendingCount(pending.length) : c.allClear;
     listEl.innerHTML = '';
     for (const run of pending) {
       const card = document.createElement('section');
       card.className = 'card';
       card.dataset.testid = 'mobile-approval-card';
-      let detailText = 'Fetching reviewed preview…';
+      let detailText = c.fetchingPreview;
       try {
         const attached = await rpc('agent.control', { op_id: makeOpId(run.pending_approval_id), run_id: run.run_id, command: 'attach', last_seq: 0 });
         const reqEv = (attached?.events ?? []).slice().reverse().find(e => e.kind === 'approval_request' && (e.approval_id ?? e.data?.approval_id) === run.pending_approval_id);
@@ -130,16 +241,26 @@ async function load() {
       card.innerHTML = '<div class="meta">' + esc(run.backend) + ' · ' + esc(run.environment_id) + ' · ' + esc(run.pending_approval_id) + '</div>'
         + '<pre>' + esc(detailText) + '</pre>'
         + '<div class="row">'
-        + '<button class="allow" data-act="allow">Allow</button>'
-        + '<button class="deny" data-act="deny">Deny</button>'
-        + '<button data-act="interrupt">Interrupt</button></div>';
+        + '<button class="allow" data-act="allow">' + esc(c.allow) + '</button>'
+        + '<button class="deny" data-act="deny">' + esc(c.deny) + '</button>'
+        + '<button data-act="interrupt">' + esc(c.interrupt) + '</button></div>';
       card.querySelector('[data-act=allow]').onclick = () => decide(run.run_id, run.pending_approval_id, 'approve', 'allow', card);
       card.querySelector('[data-act=deny]').onclick = () => decide(run.run_id, run.pending_approval_id, 'approve', 'deny', card);
       card.querySelector('[data-act=interrupt]').onclick = () => decide(run.run_id, run.pending_approval_id, 'interrupt', null, card);
       listEl.appendChild(card);
     }
+    const mergedMap = new Map();
+    for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
+    for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
+    renderOverview(hosts, [...mergedMap.values()]);
   } catch (err) { statusEl.textContent = 'Load error: ' + err.message; }
 }
+
+langBtn.onclick = () => {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  try { localStorage.setItem('agent-studio-pwa-lang', lang); } catch (err) { console.warn('[agent-studio-pwa] lang save skipped', err); }
+  void load();
+};
 
 pushBtn.onclick = async () => {
   try {
@@ -153,11 +274,12 @@ pushBtn.onclick = async () => {
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
     const json = sub.toJSON();
     await rpc('notify.push.subscribe', { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth_secret: json.keys.auth, label: navigator.platform || 'Mobile' });
-    statusEl.textContent = 'WebPush enabled on this device.';
+    statusEl.textContent = tr().pushEnabled;
   } catch (err) { statusEl.textContent = 'Push error: ' + err.message; }
 };
 
 refreshBtn.onclick = () => void load();
+applyChromeCopy();
 void load();
 try {
   const es = new EventSource('/agent-studio-events');

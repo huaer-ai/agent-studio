@@ -313,16 +313,42 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       }
       const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
       // Register run_history & coordinator listener BEFORE daemon.startAgent emits seq 1..N (prevents startup event loss).
+      let registeredRunId = null;
       const onRunRegistered = runLineage
-        ? runId => runLineage.recordDispatched(principal, {
-          run_id: runId, environment_id: input.environment_id, session_id: input.session_id,
-          backend: input.backend, model: input.model ?? '', state: RunState.running, last_seq: 0,
-        }, meta)
+        ? runId => {
+          registeredRunId = runId;
+          runLineage.recordDispatched(principal, {
+            run_id: runId, environment_id: input.environment_id, session_id: input.session_id,
+            backend: input.backend, model: input.model ?? '', state: RunState.running, last_seq: 0,
+          }, meta);
+        }
         : undefined;
       const dispatchReq = { ...input, ...(harness ? { harness } : {}), ...(onRunRegistered ? { onRunRegistered } : {}) };
-      const run = runLineage
-        ? await runLineage.withDispatchMeta(meta, () => coordinator.dispatchAgentRun(principal, dispatchReq))
-        : await coordinator.dispatchAgentRun(principal, dispatchReq);
+      let run;
+      try {
+        run = runLineage
+          ? await runLineage.withDispatchMeta(meta, () => coordinator.dispatchAgentRun(principal, dispatchReq))
+          : await coordinator.dispatchAgentRun(principal, dispatchReq);
+      } catch (err) {
+        const failId = registeredRunId ?? err?.run_id ?? null;
+        if (failId && runLineage) {
+          let liveView = null;
+          try { liveView = coordinator.get(principal, failId); } catch { /* run may not be published */ }
+          runLineage.recordDispatched(principal, {
+            run_id: failId,
+            environment_id: liveView?.environment_id ?? input.environment_id,
+            session_id: liveView?.session_id ?? input.session_id,
+            backend: liveView?.backend ?? input.backend,
+            model: liveView?.model ?? input.model ?? '',
+            state: RunState.failed,
+            exit_code: liveView?.exit_code ?? null,
+            error: liveView?.error ?? err?.message ?? err?.code ?? 'dispatch-failed',
+            last_seq: liveView?.last_seq ?? 0,
+            finished_at: liveView?.updated_at ?? new Date().toISOString(),
+          }, meta);
+        }
+        throw err;
+      }
       runLineage?.recordDispatched(principal, run, meta);
       return runLineage ? runLineage.decorateRun(run) : run;
     }
@@ -346,6 +372,11 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         ...(input.environment_id !== undefined ? { environment_id: input.environment_id } : {}),
         ...(input.session_id !== undefined ? { session_id: input.session_id } : {}),
       });
+      if (runLineage?.journal?.hasTables?.()) {
+        const activeIds = new Set(runs.filter(r => r?.state === RunState.running).map(r => r.run_id));
+        try { runLineage.journal.reconcileStaleRunning?.(principal, activeIds); }
+        catch (err) { console.warn('agent.list reconcileStaleRunning skipped:', err?.message ?? err); }
+      }
       if (runLineage) runs = runLineage.decorateRuns(runs);
       if (input.parent_session_id !== undefined) {
         const want = text(input.parent_session_id, 'parent_session_id');
