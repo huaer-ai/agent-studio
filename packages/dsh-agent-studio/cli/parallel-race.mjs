@@ -45,7 +45,7 @@ function findRace(store, workspaceId, raceId) {
 }
 
 /** Launch 2-4 parallel Code Agent candidates in isolated managed Worktrees for side-by-side comparison. */
-export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store }) {
+export async function startParallelRace(principal, input, { workspaces, hosts, profiles, daemons, codeAgents, router, coordinator, runLineage, scriptRunner, store, ensureFreshSubscription }) {
   const wsId = text(input.workspace_id, 'workspace_id');
   const prompt = text(input.prompt, 'prompt', 8000);
   requireThat(Array.isArray(input.candidates) && input.candidates.length >= 2 && input.candidates.length <= MAX_CANDIDATES,
@@ -106,7 +106,8 @@ export async function startParallelRace(principal, input, { workspaces, hosts, p
       const setupRuns = triggerWorktreeSetupHooks(principal, wt, {
         store, workspaces, router, runner: scriptRunner ?? sharedScriptRunner,
       });
-      const { effectiveModel, dispatchEnv } = resolveSubscriptionModelDispatch(cand.model, cand.backend, envTarget);
+      const { effectiveModel, dispatchEnv, isSubscription } = resolveSubscriptionModelDispatch(cand.model, cand.backend, envTarget);
+      if (isSubscription && typeof ensureFreshSubscription === 'function') await ensureFreshSubscription(ws.host_id, cand.backend);
       const sessId = parentSessionId ?? `race:${raceId}:${cand.id}`;
       const meta = { parent_session_id: parentSessionId, label: `Race: ${cand.label}` };
       const onRunRegistered = runLineage?.recordDispatched

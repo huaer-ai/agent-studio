@@ -397,7 +397,7 @@ export async function apply(ctx, config = {}) {
     editorStatus: async (principal, sessionId) => editorGuard.status(await sidebarSession(principal, sessionId)),
     daemons, daemonHub, bootstrap, coordinator, sessionDefaults, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, notify: notifyRuntime.service, syncBoundHosts,
     getCredentialProvider: () => credentialProvider, getSessionPersistence: () => sessionPersistence,
-    getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents,
+    getSuperAgentStatus: p => superAgentLayer?.getStatus(p), dshModelSync, codeAgents, ensureFreshSubscription,
     loadPreStepModules: () => Promise.all([import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-scope')]), diagnosticSessions, diagnosticWatches,
   });
 

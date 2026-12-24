@@ -301,12 +301,16 @@ const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'mo
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
+      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (input.backend === 'agy' || String(input.model ?? '').startsWith('subscription/'))) {
+        const ws = workspaces.get(principal, input.environment_id);
+        if (ws?.host_id) await ensureFreshSubscription(ws.host_id, input.backend);
+      }
       const meta = runLineage ? await runLineage.validateDispatchLineage(principal, input) : null;
       // Register run_history & coordinator listener BEFORE daemon.startAgent emits seq 1..N (prevents startup event loss).
       const onRunRegistered = runLineage

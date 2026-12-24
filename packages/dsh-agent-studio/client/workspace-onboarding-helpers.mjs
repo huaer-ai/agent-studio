@@ -130,7 +130,7 @@ export function createDockerImagePicker({ React, call, Button }) {
       state.images.length > 0 ? h('div', { className: 'as-chips' },
         ...state.images.slice(0, 8).map(img => h(Button, {
           key: img.image,
-          label: `${img.recommended ? '★ ' : ''}${img.image}${img.size ? ` (${img.size})` : ''}`,
+          label: `${img.recommended ? '★ ' : ''}${img.image}${img.clis?.length ? ` [${img.clis.join('·')}]` : ''}${img.size ? ` (${img.size})` : ''}`,
           small: true,
           pressed: selectedImage?.trim() === img.image,
           variant: img.recommended ? undefined : 'ghost',

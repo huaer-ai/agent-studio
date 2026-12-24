@@ -1,0 +1,44 @@
+# All-in-one multi-arch (linux/amd64 + linux/arm64) hardened sandbox image for Agent Studio (Q11=B, I10).
+# Builds atop the base hardened sandbox image (zero sshd, --network none, non-root agent UID 10001,
+# container-external Egress Gateway UDS + per-env preview.sock bridge) and bakes in coding-agent CLIs.
+#
+# Modes (CLI_SOURCE):
+#   - npm (default): installs @anthropic-ai/claude-code, @openai/codex, and opencode-ai from npm registry
+#     (requires Node >= 20 in build or uses NodeSource / base node; works with docker buildx --platform linux/amd64,linux/arm64).
+#   - staged: copies verified host-staged native ELF binaries from build context ./staged-bin/
+#     (claude, codex, codex-code-mode-host, opencode, agy, optional agent-studio-daemon) without external network access.
+
+ARG BASE_IMAGE=agent-studio-sandbox:local
+FROM ${BASE_IMAGE}
+
+ARG CLI_SOURCE=npm
+ARG INSTALL_NPM_PKGS="@anthropic-ai/claude-code @openai/codex opencode-ai"
+ARG BAKED_CLIS="claude,codex,opencode"
+
+USER root
+
+# Optional staged native binaries directory (empty placeholder in npm mode; populated by build-all-in-one.sh in staged mode).
+COPY staged-bin/ /tmp/as-staged-bin/
+
+RUN set -eux; \
+    if [ "${CLI_SOURCE}" = "staged" ]; then \
+      for bin in agent-studio-daemon claude codex codex-code-mode-host opencode agy; do \
+        if [ -f "/tmp/as-staged-bin/${bin}" ]; then \
+          install -m 0755 "/tmp/as-staged-bin/${bin}" "/usr/local/bin/${bin}"; \
+        fi; \
+      done; \
+    elif [ "${CLI_SOURCE}" = "npm" ]; then \
+      npm install -g --no-audit --no-fund ${INSTALL_NPM_PKGS}; \
+      npm cache clean --force; \
+    else \
+      echo "Unsupported CLI_SOURCE=${CLI_SOURCE} (expected npm or staged)" >&2; \
+      exit 2; \
+    fi; \
+    rm -rf /tmp/as-staged-bin; \
+    chown -R agent:agent /workspace /var/lib/agent-studio/state
+
+LABEL org.agent-studio.sandbox.variant="all-in-one" \
+      org.agent-studio.sandbox.clis="${BAKED_CLIS}"
+
+USER agent
+WORKDIR /workspace
