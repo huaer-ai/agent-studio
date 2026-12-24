@@ -28,6 +28,7 @@ import {
 } from './skills-templates.mjs';
 import { listSessionPromptQueue, mutateSessionPromptQueue } from './prompt-queue.mjs';
 import { buildUsageAnalytics, saveUsageBudget } from './usage-analytics.mjs';
+import { TERMINAL_RPC_METHODS, dispatchTerminalRpc } from './workspace-terminal.mjs';
 export { DEV_ESSENTIAL_EGRESS_HOSTS, PROVIDER_PRESETS };
 
 export const STUDIO_UX_RPC_METHODS = new Set([
@@ -58,8 +59,10 @@ export const STUDIO_UX_RPC_METHODS = new Set([
   'usage.analytics',
   'usage.budget.set',
   ...CODE_AGENT_RPC_METHODS,
+  ...TERMINAL_RPC_METHODS,
 ]);
 const CODE_AGENT_METHOD_SET = new Set(CODE_AGENT_RPC_METHODS);
+const TERMINAL_METHOD_SET = new Set(TERMINAL_RPC_METHODS);
 
 export const isStudioUxRpc = method => STUDIO_UX_RPC_METHODS.has(method);
 
@@ -425,6 +428,7 @@ export async function dispatchStudioUxRpc(method, input, signal, principal, deps
       fields(input, ['daily_usd', 'monthly_usd'], []);
       return saveUsageBudget(principal, input, deps);
     default:
+      if (TERMINAL_METHOD_SET.has(method)) return dispatchTerminalRpc(method, input, principal, deps);
       throw new StudioError('unknown-method');
   }
 }

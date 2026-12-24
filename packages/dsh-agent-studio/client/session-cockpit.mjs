@@ -418,6 +418,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               title: sbTip(t.wbTabPreview ?? 'Preview'), onClick: () => openSection('preview'), 'data-testid': 'cockpit-preview-toggle',
             }, `${t.cockpitPreviewBtn ?? tr('预览', 'Preview')}${rich?.previews?.length ? `(${rich.previews.length})` : ''}`),
             h('button', {
+              type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'terminal'),
+              title: sbTip(t.wbTabShell ?? 'Shell'), onClick: () => openSection('terminal'), 'data-testid': 'cockpit-terminal-toggle',
+            }, t.wbTabShell ?? 'Shell'),
+            h('button', {
               type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'worktree'),
               title: sbTip(t.wbTabWorktree ?? 'Worktree'), onClick: () => openSection('worktree'), 'data-testid': 'cockpit-worktree-toggle',
             }, ws.worktree ? (t.worktreeSettle ?? tr('结算', 'Settle')) : (t.cockpitWorktreeBtn ?? tr('工作树', 'Worktree'))),

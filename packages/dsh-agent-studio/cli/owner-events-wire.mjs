@@ -8,6 +8,7 @@ import {
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
+import { sharedTerminalManager } from './workspace-terminal.mjs';
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
@@ -341,6 +342,9 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
   }
   if (typeof workspaces?.onEvent === 'function') {
     unsubs.push(workspaces.onEvent(ev => {
+      if (ev?.workspace_id && (ev.type === 'removed' || (ev.type === 'connection' && ev.state === ChannelState.suspended))) {
+        sharedTerminalManager.closeWorkspace(ev.workspace_id);
+      }
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));
   }
