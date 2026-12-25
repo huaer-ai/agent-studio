@@ -13,17 +13,29 @@ function vuiPickDefaultModel(agent) {
 }
 
 function vuiResolveBackends(rich) {
+  const isSandbox = rich?.kind === 'sandbox';
   const list = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
   if (list.length === 0) {
-    return VUI_FALLBACK_BACKENDS.map(id => ({ id, label: id, missing: false, ready: true, models: [] }));
+    return VUI_FALLBACK_BACKENDS.map(id => ({ id, label: id, missing: false, subBlocked: false, ready: true, models: [] }));
   }
-  return list.map(a => ({
-    id: a.id,
-    label: a.name || a.id,
-    missing: Boolean(a.workspace_cli_missing),
-    ready: !a.workspace_cli_missing && a.ready !== false,
-    models: Array.isArray(a.models) ? a.models : [],
-  }));
+  return list.map(a => {
+    const rawModels = Array.isArray(a.models) ? a.models : [];
+    const hostAgySandboxOk = a.id === 'agy' && Boolean(a.hosts?.some(x => x.agy_sandbox_token_support));
+    const runnableModels = isSandbox
+      ? rawModels.filter(m => !(m?.source === 'subscription' && !['claude-code', 'codex'].includes(a.id) && !hostAgySandboxOk))
+      : rawModels;
+    const subBlocked = isSandbox && rawModels.length > 0 && runnableModels.length === 0;
+    const missing = Boolean(a.workspace_cli_missing);
+    return {
+      id: a.id,
+      label: a.name || a.id,
+      missing,
+      subBlocked,
+      disabled: missing || subBlocked,
+      ready: !missing && !subBlocked && a.ready !== false,
+      models: runnableModels,
+    };
+  });
 }
 
 export function createVerifierDrawer({ React, call, Button, Problem }) {
@@ -36,8 +48,8 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
       ? '请审查近期改动，必要时在 /tmp 中运行测试，并汇报任何正确性或安全隐患。'
       : 'Review recent changes, run tests in /tmp if needed, and report any correctness or security issues.';
     const backends = vuiResolveBackends(rich);
-    const defaultAgent = backends.find(b => !b.missing && b.ready)
-      ?? backends.find(b => !b.missing)
+    const defaultAgent = backends.find(b => !b.disabled && b.ready)
+      ?? backends.find(b => !b.disabled)
       ?? backends[0];
     const [backend, setBackend] = useState(() => defaultAgent?.id ?? 'codex');
     const [model, setModel] = useState(() => vuiPickDefaultModel(defaultAgent));
@@ -56,14 +68,14 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
 
     useEffect(() => {
       const cur = backends.find(b => b.id === backend);
-      if ((!cur || cur.missing) && defaultAgent && !defaultAgent.missing && defaultAgent.id !== backend) {
+      if ((!cur || cur.disabled) && defaultAgent && !defaultAgent.disabled && defaultAgent.id !== backend) {
         setBackend(defaultAgent.id);
         setModel(vuiPickDefaultModel(defaultAgent));
-      } else if (cur && !cur.missing && !model) {
+      } else if (cur && !cur.disabled && !model) {
         const picked = vuiPickDefaultModel(cur);
         if (picked) setModel(picked);
       }
-    }, [workspace.workspace_id, backends.map(b => `${b.id}:${b.missing ? 0 : 1}`).join(',')]);
+    }, [workspace.workspace_id, backends.map(b => `${b.id}:${b.disabled ? 0 : 1}`).join(',')]);
 
     const onBackendChange = nextId => {
       setBackend(nextId);
@@ -123,8 +135,9 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
       error ? h(Problem, { t, error, testId: 'verifier-error' }) : null,
       h('div', { className: 'as-row', style: { flexWrap: 'nowrap' } },
         h('select', { className: 'as-input', style: { width: 'auto', flex: 'none' }, value: backend, onChange: e => onBackendChange(e.target.value), 'data-testid': 'verifier-backend' },
-          ...backends.map(b => h('option', { key: b.id, value: b.id, disabled: b.missing },
-            b.missing ? `${b.label} (${t.cockpitTagNotInSandbox ?? 'not in sandbox'})` : b.label))),
+          ...backends.map(b => h('option', { key: b.id, value: b.id, disabled: b.disabled },
+            b.missing ? `${b.label} (${t.cockpitTagNotInSandbox ?? 'not in sandbox'})`
+              : b.subBlocked ? `${b.label} (${t.cockpitTagSubHostOnly ?? 'Host only'})` : b.label))),
         h('input', {
           className: 'as-input as-grow', value: model, list: modelOptions.length > 0 ? datalistId : undefined,
           placeholder: t.verifierModelPlaceholder ?? 'Model (optional override)',
@@ -134,7 +147,7 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
           ...modelOptions.map(m => h('option', { key: m, value: m }))) : null,
         h(Button, {
           label: running ? (t.loading ?? 'Verifying…') : (t.verifierSubmit ?? 'Run :ro Verifier'),
-          small: true, variant: 'primary', disabled: running || Boolean(activeAgent?.missing),
+          small: true, variant: 'primary', disabled: running || Boolean(activeAgent?.disabled),
           onClick: startVerify, testId: 'verifier-submit',
         })),
       h('textarea', {
@@ -143,7 +156,11 @@ export function createVerifierDrawer({ React, call, Button, Problem }) {
       }),
       result ? h('div', { className: 'as-note', 'data-tone': tone, 'data-testid': 'verifier-result' },
         h('div', { className: 'as-head' },
-          h('strong', null, t.verifierVerdictLabel ? t.verifierVerdictLabel(String(result.verdict ?? 'needs_human').toUpperCase()) : `Verdict: ${String(result.verdict ?? 'needs_human').toUpperCase()}`),
+          h('strong', null, (() => {
+            const vKey = String(result.verdict ?? 'needs_human').toLowerCase();
+            const vLabel = t.verifierVerdicts?.[vKey] ?? vKey.toUpperCase();
+            return t.verifierVerdictLabel ? t.verifierVerdictLabel(vLabel) : `Verdict: ${vLabel}`;
+          })()),
           h('span', { className: 'as-chip as-mono' }, result.workspace_read_only ? '/workspace:ro' : 'unknown')),
         h('div', { style: { marginTop: '4px' } }, result.summary),
         Array.isArray(result.findings) && result.findings.length > 0
