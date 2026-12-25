@@ -355,7 +355,7 @@ export function createRpcDispatcher({
       case 'agent.list':
       case 'agent.get':
       case 'agent.wait':
-        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription });
+        return dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription, store });
       case 'session.switch_model':
         fields(input, ['session_id', 'backend', 'model', 'reasoning_effort', 'expected_run_id'], ['session_id', 'backend', 'model']);
         return switchSessionModel(principal, input, { coordinator, store, profileForSession, checkCredentialConfigured, sessionDefaults });

@@ -19,7 +19,7 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   const { workspace: superWsDsh } = await dsh.rpc('diag.native', { namespace: 'workspace', method: 'create', args: { request: { path: superDir } } });
   const { workspace: demoWsDsh } = await dsh.rpc('diag.native', { namespace: 'workspace', method: 'create', args: { request: { path: demoDir } } });
 
-  const host = { host_id: 'h-1', name: 'rb-arm64', arch: 'arm64', state: 'ready', transport: 'daemon', daemon_online: true, docker_ready: true };
+  const host = { host_id: 'h-1', name: 'rb-arm64', arch: 'arm64', state: 'ready', transport: 'daemon', daemon_online: true, docker_ready: true, tags: [] };
   const wsTarget = { workspace_id: 'ws-t', dsh_workspace_id: demoWsDsh.workspaceId, host_id: 'h-1', name: 'demo-main', kind: 'sandbox', remote_root: '/srv/demo', state: 'ready', connection: { state: 'connected' } };
   const wsSrcA = { workspace_id: 'ws-a', dsh_workspace_id: null, host_id: 'h-1', name: 'demo-wt-a', kind: 'sandbox', remote_root: '/srv/demo-a', branch: 'feat/a', worktree: { branch: 'feat/a' }, state: 'ready', connection: { state: 'connected' } };
   const wsSrcB = { workspace_id: 'ws-b', dsh_workspace_id: null, host_id: 'h-1', name: 'demo-wt-b', kind: 'sandbox', remote_root: '/srv/demo-b', branch: 'feat/b', worktree: { branch: 'feat/b' }, state: 'ready', connection: { state: 'connected' } };
@@ -53,6 +53,9 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
     if (method === 'host.list') return ok(route, [host]);
     if (method === 'workspace.list') return ok(route, [wsTarget, wsSrcA, wsSrcB]);
     if (method === 'profile.list') return ok(route, []);
+    if (method === 'credentials.list') return ok(route, []);
+    if (method === 'agent.list') return ok(route, { runs: [] });
+    if (method === 'fleet.telemetry') return ok(route, { hosts: {} });
     if (method === 'inbox.summary') return ok(route, { counts: { urgent: 0, unread: unreadRuns.length, failed_unread: unreadRuns.length }, items: [] });
     if (method === 'session.environment.status') {
       return ok(route, mode === 'super' ? null : { name: wsTarget.name, host: host.name, kind: 'sandbox', connected: true, offline: false });
@@ -243,6 +246,38 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   // Regular workspace Runs tab also displays MissionBoardCard!
   await ui('cockpit-runs-toggle').click();
   await ui('mb-mission-board').waitFor({ timeout: 10000 });
+
+  // Narrow 3-column layout regression check: center dock must NEVER overflow right edge when diff + autocheck + picker are all visible!
+  const narrowDock = await page.evaluate(() => {
+    const dock = document.querySelector('[data-testid="session-environment"]');
+    const bar = dock?.querySelector('.as-cockpit-bar');
+    const picker = dock?.querySelector('[data-testid="cockpit-model-picker-toggle"]');
+    if (!dock || !bar || !picker) return null;
+    const dr = dock.getBoundingClientRect();
+    const pr = picker.getBoundingClientRect();
+    return { overflowPx: Math.round(pr.right - dr.right), barScrollOverflow: Math.round(bar.scrollWidth - bar.clientWidth) };
+  });
+  assert.ok(narrowDock, 'narrow dock metrics must be present');
+  assert.ok(narrowDock.overflowPx <= 2 && narrowDock.barScrollOverflow <= 2, `narrow 3-col dock overflowed: ${JSON.stringify(narrowDock)}`);
+
+  // Mobile 390px Hosts tab layout regression check: section & Register button must stay within 390px viewport!
+  await page.getByRole('button', { name: '主机', exact: true }).click();
+  await ui('tab-hosts').waitFor({ timeout: 10000 });
+  await ui('tab-hosts').click();
+  await ui('register-host-open').waitFor({ timeout: 10000 });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(300);
+  const mobileHosts = await page.evaluate(() => {
+    const sec = document.querySelector('.as-section')?.getBoundingClientRect();
+    const reg = document.querySelector('[data-testid="register-host-open"]')?.getBoundingClientRect();
+    return {
+      secRight: sec ? Math.round(sec.right) : 0,
+      regRight: reg ? Math.round(reg.right) : 0,
+      vw: window.innerWidth,
+    };
+  });
+  assert.ok(mobileHosts.secRight <= mobileHosts.vw + 2 && mobileHosts.regRight <= mobileHosts.vw + 2,
+    `mobile 390px Hosts tab overflowed: ${JSON.stringify(mobileHosts)}`);
 
   assert.deepEqual(pageErrors, []);
 });

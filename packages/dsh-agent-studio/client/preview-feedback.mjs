@@ -141,7 +141,8 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
     const [inspect, setInspect] = useState(null);
     const [snapshot, setSnapshot] = useState(null);
     const [shotExpanded, setShotExpanded] = useState(false);
-    const [inspecting, setInspecting] = useState(false);
+    const [inspectingMode, setInspectingMode] = useState(null);
+    const inspecting = inspectingMode !== null;
     const [note, setNote] = useState('');
     const [sending, setSending] = useState(false);
     const [feedback, setFeedback] = useState(null);
@@ -149,7 +150,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
 
     const runInspect = async (captureVisual = false) => {
       if (inspecting || !preview?.preview_id) return;
-      setInspecting(true);
+      setInspectingMode(captureVisual ? 'snapshot' : 'inspect');
       setError(null);
       setFeedback(null);
       try {
@@ -170,7 +171,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       } catch (err) {
         setError(err);
       } finally {
-        setInspecting(false);
+        setInspectingMode(null);
       }
     };
 
@@ -179,16 +180,16 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       if (sending) return;
       let latestInspect = inspect;
       if (!latestInspect && !note.trim() && clientErrors.length === 0 && preview?.preview_id) {
-        setInspecting(true);
+        setInspectingMode('inspect');
         try {
           latestInspect = await call('preview.inspect', { preview_id: preview.preview_id, path: path || '/' });
           setInspect(latestInspect ?? null);
         } catch (err) {
           setError(err);
-          setInspecting(false);
+          setInspectingMode(null);
           return;
         } finally {
-          setInspecting(false);
+          setInspectingMode(null);
         }
       }
       const prompt = pvfFormatPreviewPrompt({ preview, path, viewport, inspect: latestInspect, snapshot, clientErrors, note });
@@ -230,11 +231,11 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
       h('div', { className: 'as-row', style: { justifyContent: 'space-between', gap: '6px' } },
         h('div', { className: 'as-chips' },
           h(Button, {
-            label: inspecting ? (t.loading ?? 'Inspecting…') : `🔍 ${t.previewInspectBtn ?? 'Inspect Errors'}`,
+            label: inspectingMode === 'inspect' ? (t.loading ?? 'Inspecting…') : `🔍 ${t.previewInspectBtn ?? 'Inspect Errors'}`,
             small: true, disabled: inspecting || sending, onClick: () => void runInspect(false), testId: 'preview-inspect-btn',
           }),
           h(Button, {
-            label: inspecting ? (t.loading ?? 'Capturing…') : `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
+            label: inspectingMode === 'snapshot' ? (t.loading ?? 'Capturing…') : `📸 ${t.previewSnapshotBtn ?? 'Snapshot'}`,
             small: true, variant: snapshot ? 'primary' : 'ghost', disabled: inspecting || sending,
             onClick: () => void runInspect(true), testId: 'preview-snapshot-btn',
           }),

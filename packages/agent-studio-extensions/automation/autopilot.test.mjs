@@ -351,5 +351,18 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     });
     assert.equal(res2.verdict, 'needs_human');
     assert.match(res2.summary, /permission requested: external_directory/);
+
+    // Codex inside :ro Verifier must pass permission_mode: 'full_access' so Codex skips nested Linux bwrap
+    // while Docker VFS :ro mechanically protects /workspace.
+    scenario = 'pass';
+    const res3 = await service.runStandaloneVerifier(store.principal, {
+      workspace_id: 'ws-coder',
+      backend: 'codex',
+      prompt: 'Run unittest inside :ro container',
+    });
+    assert.equal(res3.verdict, 'pass');
+    assert.equal(startCalls[2].backend, 'codex');
+    assert.equal(startCalls[2].permission_mode, 'full_access');
+    assert.equal(createCalls[2].workspace_read_only, true);
   });
 });

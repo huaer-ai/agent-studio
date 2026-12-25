@@ -13,7 +13,8 @@ import { RunState } from '../router/agent-run.mjs';
 import { GitService } from '../git/git-service.mjs';
 import { integrateWorktrees } from './worktree-integrate.mjs';
 import { WorkspaceScriptRunner } from './workspace-scripts.mjs';
-import { dispatchCollabRpc, saveRunPromptDigest } from './collab-rpc.mjs';
+import { dispatchCollabRpc, loadRunPromptDigest, saveRunPromptDigest } from './collab-rpc.mjs';
+import { createRpcDispatcher } from './rpc-dispatch.mjs';
 import { runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { RunLineageStore } from './run-lineage.mjs';
 import { createSuperAgentGuard } from './super-agent.mjs';
@@ -372,6 +373,26 @@ describe('Area 3: agent.retry & Super Agent guardrails exhaustive scenarios', ()
         principal: 'owner',
       });
       assert.throws(() => budgetGuard(saExec, { method: 'agent.retry', args: { run_id: 'r-fail' } }), err => err.code === 'super-agent-budget-exceeded');
+
+      // 5. rpc-dispatch passes `store` to dispatchAgentRpc so live agent.dispatch persists redacted prompt digests for agent.retry!
+      const rpcDispatch = createRpcDispatcher({
+        store,
+        workspaces: workspacesRepo,
+        coordinator: {
+          ...coordinator,
+          dispatchAgentRun: async (_p, req) => ({ run_id: 'r-rpc-1', ...req, state: RunState.running, last_seq: 0 }),
+        },
+        runLineage,
+      });
+      await rpcDispatch('agent.dispatch', {
+        op_id: 'op-rpc-prompt', environment_id: 'ws-1', session_id: 'sess-1', backend: 'codex',
+        prompt: 'Fix auth token leak sk-ant-rpcsecret12345678901234567890 in middleware',
+      }, undefined, 'owner');
+      const savedPrompt = loadRunPromptDigest(store, 'owner', 'r-rpc-1');
+      assert.ok(savedPrompt, 'rpc-dispatch agent.dispatch must persist prompt digest to SQLite deployment KV');
+      assert.match(savedPrompt, /Fix auth token leak/);
+      assert.ok(!savedPrompt.includes('sk-ant-rpcsecret12345678901234567890'), 'persisted prompt digest must redact secrets');
+      assert.equal(loadRunPromptDigest(store, 'other-user', 'r-rpc-1'), null, 'prompt digest must be principal-scoped');
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
