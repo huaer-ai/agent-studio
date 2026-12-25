@@ -14,18 +14,22 @@ const PRACE_FALLBACK_BACKENDS = Object.freeze([
 ]);
 
 function praceBuildCandidatePool(rich) {
+  const isSandbox = rich?.kind === 'sandbox';
   const agents = Array.isArray(rich?.code_agents) ? rich.code_agents.filter(a => a && a.id && a.id !== 'dsh') : [];
   const pool = [];
   const seen = new Set();
-  const push = (backend, model, label, icon, ready, cliMissing = false) => {
+  const push = (backend, model, label, icon, ready, cliMissing = false, subBlocked = false) => {
     const key = `${backend}::${model || ''}`;
     if (seen.has(key)) return;
     seen.add(key);
-    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) && !cliMissing, cliMissing: Boolean(cliMissing) });
+    const disabledReason = cliMissing ? 'cli' : (subBlocked ? 'sub' : '');
+    pool.push({ key, backend, model: model || '', label, icon: icon || '⚡', ready: Boolean(ready) && !disabledReason, cliMissing: Boolean(cliMissing), disabledReason });
   };
   for (const ag of agents) {
     const cliMissing = Boolean(ag.workspace_cli_missing);
+    const hostAgySandboxOk = ag.id === 'agy' && Boolean(ag.hosts?.some(x => x.agy_sandbox_token_support));
     const models = Array.isArray(ag.models) ? ag.models : [];
+    const isSubBlocked = m => isSandbox && m?.source === 'subscription' && !['claude-code', 'codex'].includes(ag.id) && !hostAgySandboxOk;
     const shortCounts = new Map();
     for (const m of models) {
       const mid = String(m?.dsh_model || m?.id || '');
@@ -41,18 +45,19 @@ function praceBuildCandidatePool(rich) {
       const normMid = mid.toLowerCase();
       if (!normMid || seenMid.has(normMid)) continue;
       seenMid.add(normMid);
+      const subBlocked = isSubBlocked(m);
       const shortM = mid.replace(/^subscription\//, '').split('/').pop() || m?.label || mid;
       const dupShort = (shortCounts.get(shortM.toLowerCase()) ?? 0) > 1;
       const displayM = dupShort ? mid.replace(/^subscription\//, '') : shortM;
-      push(ag.id, mid, `${ag.name || ag.id} · ${displayM}`, ag.icon, ag.ready !== false, cliMissing);
+      push(ag.id, mid, `${ag.name || ag.id} · ${displayM}`, ag.icon, ag.ready !== false, cliMissing, subBlocked);
       added += 1;
     }
     if (added === 0) {
-      push(ag.id, '', ag.name || ag.id, ag.icon, ag.ready === true, cliMissing);
+      push(ag.id, '', ag.name || ag.id, ag.icon, ag.ready === true, cliMissing, false);
     }
   }
   if (pool.length < 2) {
-    for (const fb of PRACE_FALLBACK_BACKENDS) push(fb.id, '', fb.name, fb.icon, false, false);
+    for (const fb of PRACE_FALLBACK_BACKENDS) push(fb.id, '', fb.name, fb.icon, false, false, false);
   }
   return pool;
 }
@@ -83,15 +88,26 @@ function praceStateTone(state, adopted) {
   return undefined;
 }
 
+function praceStateLabel(t, state, adopted = false) {
+  if (adopted) return `🏆 ${t?.raceStateAdopted ?? 'Adopted'}`;
+  if (state === 'running') return t?.raceStateRunning ?? 'Running';
+  if (state === 'queued') return t?.raceStateQueued ?? 'Queued';
+  if (state === 'completed') return t?.raceStateCompleted ?? 'Completed';
+  if (state === 'failed') return t?.raceStateFailed ?? 'Failed';
+  if (state === 'cancelled') return t?.raceStateCancelled ?? 'Cancelled';
+  return state || '';
+}
+
 export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
 
   return function CockpitRaceDrawer({ t, workspace, sessionId, rich, onChanged, onOpenRuns, onInspectRun, onOpenWorktree, onClose }) {
     const pool = praceBuildCandidatePool(rich);
+    const poolSig = pool.map(c => `${c.key}:${c.disabledReason}`).join('|');
     const defaultKeys = () => {
-      const ready = pool.filter(c => c.ready && !c.cliMissing);
-      const installed = pool.filter(c => !c.cliMissing);
+      const ready = pool.filter(c => c.ready && !c.disabledReason);
+      const installed = pool.filter(c => !c.disabledReason);
       const src = ready.length >= 2 ? ready : (installed.length >= 2 ? installed : pool);
       const picked = [];
       const seenB = new Set();
@@ -152,9 +168,16 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       return () => clearInterval(timer);
     }, [hasRunning, workspace?.workspace_id]);
 
+    useEffect(() => {
+      setSelectedKeys(prev => {
+        const kept = prev.filter(k => pool.some(c => c.key === k && !c.disabledReason));
+        return kept.length > 0 ? kept : defaultKeys();
+      });
+    }, [workspace?.workspace_id, poolSig]);
+
     const toggleCandidate = key => {
       const target = pool.find(c => c.key === key);
-      if (target?.cliMissing) return;
+      if (target?.disabledReason) return;
       setSelectedKeys(prev => {
         if (prev.includes(key)) return prev.filter(k => k !== key);
         if (prev.length >= PRACE_MAX_CANDS) return prev;
@@ -254,7 +277,8 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k && !c.cliMissing)).length;
+    const validSelectedCount = selectedKeys.filter(k => pool.some(c => c.key === k && !c.disabledReason)).length;
+    const backendPickCounts = new Map();
 
     return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '8px' }, 'data-testid': 'race-drawer' },
       h('div', { className: 'as-head' },
@@ -271,17 +295,26 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
           h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.raceCandidatesLabel ?? 'Candidates (pick 2–4)'} · ${validSelectedCount}/${PRACE_MAX_CANDS}`),
           h('div', { className: 'as-chips', 'data-testid': 'race-candidate-pool' },
             ...pool.map(item => {
-              const checked = !item.cliMissing && selectedKeys.includes(item.key);
+              const disabled = Boolean(item.disabledReason);
+              const checked = !disabled && selectedKeys.includes(item.key);
+              const bIdx = backendPickCounts.get(item.backend) ?? 0;
+              backendPickCounts.set(item.backend, bIdx + 1);
+              const pickTestId = bIdx === 0 ? `race-pick-${item.backend}` : `race-pick-${item.backend}-${bIdx}`;
+              const reasonTag = item.disabledReason === 'cli'
+                ? (t.cockpitTagNotInSandbox ?? 'not in sandbox')
+                : item.disabledReason === 'sub'
+                  ? (t.cockpitTagSubHostOnly ?? 'host only')
+                  : '';
               return h('button', {
                 key: item.key, type: 'button', className: 'as-chip',
-                disabled: item.cliMissing,
-                'data-tone': item.cliMissing ? 'bad' : (checked ? 'ok' : undefined),
+                disabled,
+                'data-tone': disabled ? 'bad' : (checked ? 'ok' : undefined),
                 'aria-pressed': String(checked),
-                title: item.cliMissing ? (t.cockpitTagNotInSandbox ?? 'Not in sandbox') : undefined,
-                style: { cursor: item.cliMissing ? 'not-allowed' : 'pointer', opacity: item.cliMissing ? 0.5 : 1, fontWeight: checked ? 600 : 400 },
+                title: reasonTag || undefined,
+                style: { cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.5 : 1, fontWeight: checked ? 600 : 400 },
                 onClick: () => toggleCandidate(item.key),
-                'data-testid': `race-pick-${item.backend}`,
-              }, `${checked ? '✓ ' : ''}${item.icon} ${item.label}${item.cliMissing ? ` (${t.cockpitTagNotInSandbox ?? 'not in sandbox'})` : ''}`);
+                'data-testid': pickTestId,
+              }, `${checked ? '✓ ' : ''}${item.icon} ${item.label}${reasonTag ? ` (${reasonTag})` : ''}`);
             }))),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
           h('input', {
@@ -305,7 +338,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                 t.raceCleanupLosers ?? 'Auto-remove losing worktrees on Adopt'),
               ...races.map(race => h('div', { key: race.race_id, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '8px' }, 'data-testid': `race-card-${race.race_id}` },
                 h('div', { className: 'as-head' },
-                  h('span', { className: 'as-chip', 'data-tone': praceStateTone(race.status, Boolean(race.adopted_candidate_id)) }, race.adopted_candidate_id ? '🏆 adopted' : race.status),
+                  h('span', { className: 'as-chip', 'data-tone': praceStateTone(race.status, Boolean(race.adopted_candidate_id)) }, praceStateLabel(t, race.status, Boolean(race.adopted_candidate_id))),
                   h('span', { className: 'as-grow', style: { fontWeight: 550, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: race.prompt }, race.prompt),
                   (race.candidates ?? []).filter(c => c.workspace_id && !c.removed).length >= 2 ? h(Button, {
                     label: compareRaceId === race.race_id ? (t.raceCompareHide ?? 'Hide compare') : `⇄ ${t.raceCompareBtn ?? 'Compare diffs'}`,
@@ -322,7 +355,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                 }, ...(race.candidates ?? []).filter(c => c.workspace_id && !c.removed).map(c => {
                   const st = diffByKey[`${race.race_id}:${c.id}`];
                   return h('div', { key: `cmp:${c.id}`, className: 'as-card', style: { padding: '6px', gap: '4px' } },
-                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${c.state})`),
+                    h('strong', { style: { fontSize: '12px' } }, `${c.label} (${praceStateLabel(t, c.state, false)})`),
                     h('pre', { className: 'as-race-diff as-mono', style: { maxHeight: '220px', margin: 0, overflow: 'auto', fontSize: '11px' } },
                       st?.loading ? (t.loading ?? 'Loading…')
                         : st?.error ? st.error
@@ -343,7 +376,7 @@ export function createCockpitRaceDrawer({ React, call, Button, Problem }) {
                       h('div', { className: 'as-head' },
                         h('strong', { className: 'as-grow', style: { fontSize: '12.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: c.label }, `${isWinner ? '🏆 ' : ''}${c.label}`),
                         c.pending_approval_id ? h('span', { className: 'as-chip', 'data-tone': 'bad', title: c.pending_approval?.summary || '', 'data-testid': `race-approval-badge-${c.id}` }, `! ${t.pendingApproval ?? 'Approval'}`) : null,
-                        h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, c.state)),
+                        h('span', { className: 'as-chip', 'data-tone': praceStateTone(c.state, isWinner) }, praceStateLabel(t, c.state, false))),
                       h('div', { className: 'as-chips as-mono', style: { fontSize: '11px' } },
                         dur ? h('span', { className: 'as-chip' }, `⏱ ${dur}`) : null,
                         usage ? h('span', { className: 'as-chip' }, `🪙 ${usage}`) : null,

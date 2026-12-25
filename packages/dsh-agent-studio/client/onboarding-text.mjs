@@ -127,6 +127,11 @@ export const ONBOARDING = {
     acDockFixBtn: 'Fix with Agent', acDockRerunBtn: 'Re-run', acDockLogsBtn: 'Logs', acDockFixSent: 'Sent fix brief',
     saIntegrateUseSourceBtn: 'Use source', saIntegrateKeepTargetBtn: 'Keep target',
     saIntegrateResolvedSource: 'Using source', saIntegrateResolvedTarget: 'Keeping target', saIntegrateUndoResBtn: 'Undo',
+    saIntegrateNoDerived: 'No derived worktrees yet. Spawn a worktree (🌿) or launch Quick Orchestrate (🚀) first, or manually check another workspace below.',
+    raceStateAdopted: 'Adopted', raceStateRunning: 'Running', raceStateQueued: 'Queued',
+    raceStateCompleted: 'Completed', raceStateFailed: 'Failed', raceStateCancelled: 'Cancelled',
+    cockpitTagSubHostOnly: 'Host only',
+    worktreeExistingTitle: n => `Active derived worktrees (${n})`,
     saRetryTakeoverBackend: b => `Switch to ${b}`,
   },
   zh: {
@@ -256,6 +261,11 @@ export const ONBOARDING = {
     acDockFixBtn: '发给 Agent 修复', acDockRerunBtn: '重跑', acDockLogsBtn: '日志', acDockFixSent: '已发送修复指令',
     saIntegrateUseSourceBtn: '采用此源', saIntegrateKeepTargetBtn: '保留目标',
     saIntegrateResolvedSource: '已采用此源', saIntegrateResolvedTarget: '已保留目标', saIntegrateUndoResBtn: '撤销',
+    saIntegrateNoDerived: '暂无派生工作树。请先通过「派生工作树」或「🚀 快捷编排」创建隔离分支；如需跨工作区合入，也可在下方手动勾选。',
+    raceStateAdopted: '已采纳', raceStateRunning: '运行中', raceStateQueued: '排队中',
+    raceStateCompleted: '已完成', raceStateFailed: '失败', raceStateCancelled: '已取消',
+    cockpitTagSubHostOnly: '仅宿主机',
+    worktreeExistingTitle: n => `当前仓库已派生工作树 (${n})`,
     saRetryTakeoverBackend: b => `换 ${b} 接盘`,
   },
 };

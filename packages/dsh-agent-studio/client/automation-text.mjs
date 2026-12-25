@@ -421,7 +421,7 @@ export const AUTOMATION_TEXT = {
     cockpitPrMergeBtn: '合并',
     cockpitPrMergeConfirm: '确认合并？',
     cockpitPrMergedDone: 'PR 已合并。',
-    wbTabRace: '赛马对比',
+    wbTabRace: '赛马',
     raceTitle: '多代理并行赛马与差异对比',
     racePromptPlaceholder: '输入任务目标，将在 2–4 个独立隔离 Worktree 中同时派发代理并行实现…',
     raceCandidatesLabel: '参赛候选（选择 2–4 个）',

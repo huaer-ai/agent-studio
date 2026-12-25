@@ -44,14 +44,23 @@ function wtiRenderDiffPatch(h, patch) {
 }
 
 function wtiDefaultTargetId(workspaces = []) {
-  const nonWt = workspaces.find(w => w && !w.branch);
+  const derivedParents = new Set(workspaces.filter(w => w && w.branch && w.parent_repo_root).map(w => w.parent_repo_root));
+  const withDerived = derivedParents.size > 0
+    ? workspaces.find(w => w && !w.branch && w.remote_root && derivedParents.has(w.remote_root))
+    : null;
+  const nonWt = withDerived ?? workspaces.find(w => w && !w.branch);
   return (nonWt ?? workspaces[0])?.workspace_id ?? '';
 }
 
 function wtiDefaultSourceIds(workspaces = [], targetId = '') {
-  const derived = workspaces.filter(w => w && w.workspace_id !== targetId && Boolean(w.branch)).map(w => w.workspace_id);
-  if (derived.length > 0) return derived;
-  return workspaces.filter(w => w && w.workspace_id !== targetId).slice(0, 1).map(w => w.workspace_id);
+  const target = workspaces.find(w => w && w.workspace_id === targetId);
+  const derived = workspaces.filter(w => w && w.workspace_id !== targetId && Boolean(w.branch));
+  if (derived.length === 0) return [];
+  if (target?.remote_root) {
+    const matching = derived.filter(w => w.parent_repo_root === target.remote_root);
+    if (matching.length > 0) return matching.map(w => w.workspace_id);
+  }
+  return derived.map(w => w.workspace_id);
 }
 
 export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
@@ -96,7 +105,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       setExcludedFiles(new Set());
       setFileResolutions({});
       setCleanupNote(null);
-      setSourceIds(prev => prev.filter(id => id !== next));
+      setSourceIds(wtiDefaultSourceIds(list, next));
     };
 
     const buildFileSelections = () => {
@@ -180,7 +189,10 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       }
     };
 
-    const candidates = list.filter(w => w.workspace_id !== targetId);
+    const candidates = list
+      .filter(w => w.workspace_id !== targetId)
+      .sort((a, b) => Number(Boolean(b.branch)) - Number(Boolean(a.branch)));
+    const hasDerived = candidates.some(w => Boolean(w.branch));
     if (list.length < 2) {
       return h('div', { className: 'as-note', style: { marginTop: '6px' }, 'data-testid': 'wti-panel' },
         h('div', { className: 'as-muted' }, t.saIntegrateNeedTwo ?? 'Connect at least 2 workspaces (target + 1 derived worktree) to integrate patches.'));
@@ -199,15 +211,18 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
         }, ...list.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.name}${w.branch ? ` (⎇ ${w.branch})` : ''}`)))),
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
         h('span', { className: 'as-muted', style: { fontSize: '11.5px' } }, `${t.saIntegrateSources ?? 'Source worktrees'}:`),
+        !hasDerived ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'wti-no-derived-hint' },
+          t.saIntegrateNoDerived ?? 'No derived worktrees yet. Spawn a worktree (🌿) or launch Quick Orchestrate (🚀) first, or manually check another workspace below.') : null,
         h('div', { className: 'as-chips' },
           ...candidates.map(w => {
             const checked = sourceIds.includes(w.workspace_id);
+            const prefix = w.branch ? '🌿 ' : (w.kind === 'sandbox' ? '🔒 ' : '📁 ');
             return h('label', {
               key: w.workspace_id, className: 'as-chip', style: { cursor: 'pointer', gap: '4px' },
               'data-tone': checked ? 'ok' : undefined,
             },
               h('input', { type: 'checkbox', checked, onChange: () => toggleSource(w.workspace_id) }),
-              `${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`);
+              `${prefix}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`);
           }))),
       h('div', { className: 'as-actions' },
         h(Button, {
