@@ -401,7 +401,7 @@ export class RunLineageStore {
       const effFinished = hist?.finished_at ?? (viewTerminal ? (view.updated_at ?? hist?.updated_at ?? effStarted) : null);
       const effState = viewTerminal ? view.state : (hist?.state ?? view.state);
       const liveUsage = rec?.usage
-        ? finalizeUsageSummary(rec.usage, { started_at: effStarted, finished_at: effFinished, state: effState })
+        ? finalizeUsageSummary(rec.usage, { started_at: effStarted, finished_at: effFinished, state: effState, model: view.model ?? hist?.model })
         : null;
       const rawHistUsage = hist?.usage_summary ?? null;
       const histUsage = rawHistUsage && viewTerminal && hist?.state === RunState.running

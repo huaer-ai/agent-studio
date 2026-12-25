@@ -5,6 +5,45 @@ const MAX_TOKENS = 1e12;
 const MAX_COST_USD = 1e6;
 const MAX_DURATION_MS = 86_400_000 * 30;
 
+// Reference API rates ($ per 1M tokens: [input, output, cacheRead]) used ONLY when a backend reports
+// token counts with cost_usd === 0 (e.g. Codex / OpenCode / Agy). Free/local models always return 0.
+const MODEL_PRICE_RULES = Object.freeze([
+  [/deepseek[-_.]?r1|deepseek[-_.]?reasoner/i, [0.55, 2.19, 0.14]],
+  [/deepseek[-_.]?(?:v4|v3|chat|coder)/i, [0.27, 1.10, 0.07]],
+  [/claude[-_.]?(?:opus|4[-_.]?opus)/i, [15.0, 75.0, 1.50]],
+  [/claude[-_.]?(?:sonnet|4[-_.]?sonnet|3[-_.]?[57][-_.]?sonnet)/i, [3.0, 15.0, 0.30]],
+  [/claude[-_.]?haiku/i, [0.80, 4.0, 0.08]],
+  [/gpt[-_.]?5|codex[-_.]?mini|\bo3\b/i, [2.0, 8.0, 0.50]],
+  [/gpt[-_.]?4\.1[-_.]?mini|gpt[-_.]?4o[-_.]?mini|\bo4[-_.]?mini/i, [0.40, 1.60, 0.10]],
+  [/gpt[-_.]?4\.1|gpt[-_.]?4o/i, [2.5, 10.0, 1.25]],
+  [/gemini[-_.]?(?:2\.5[-_.]?pro|pro|helium|ultra)/i, [1.25, 10.0, 0.31]],
+  [/gemini[-_.]?(?:2\.5[-_.]?flash|flash|neon)/i, [0.15, 0.60, 0.04]],
+  [/grok[-_.]?[34]|grok/i, [3.0, 15.0, 0.75]],
+  [/kimi|moonshot/i, [0.60, 2.50, 0.15]],
+  [/qwen/i, [0.40, 1.20, 0.10]],
+]);
+
+/** Estimate reference USD cost from token counts + model name when a backend omits cost_usd. */
+export function estimateTokenCostUsd({
+  model, input_tokens = 0, output_tokens = 0, cache_read_tokens = 0, cache_write_tokens = 0, total_tokens = 0,
+} = {}) {
+  const m = typeof model === 'string' ? model.trim() : '';
+  if (!m || /(?:^|[-_:/])(?:free|local|ollama)(?:$|\b)/i.test(m)) return 0;
+  const matched = MODEL_PRICE_RULES.find(([re]) => re.test(m));
+  if (!matched) return 0;
+  const [inRate, outRate, cacheRate] = matched[1];
+  let inTok = Math.max(0, Number(input_tokens) || 0);
+  let outTok = Math.max(0, Number(output_tokens) || 0);
+  const cacheR = Math.max(0, Number(cache_read_tokens) || 0);
+  const cacheW = Math.max(0, Number(cache_write_tokens) || 0);
+  if (inTok === 0 && outTok === 0 && total_tokens > 0) {
+    inTok = Math.round(total_tokens * 0.8);
+    outTok = Math.max(0, total_tokens - inTok);
+  }
+  const usd = ((inTok + cacheW) * inRate + outTok * outRate + cacheR * cacheRate) / 1_000_000;
+  return Number.isFinite(usd) && usd > 0 ? Math.min(MAX_COST_USD, Math.round(usd * 1e6) / 1e6) : 0;
+}
+
 function finiteNonNeg(raw, limit) {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > limit) return null;
   return raw;
@@ -143,7 +182,7 @@ export function applyEventToUsageAccumulator(acc, ev) {
   return acc;
 }
 
-export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowMs = Date.now() } = {}) {
+export function finalizeUsageSummary(acc, { started_at, finished_at, state, model, nowMs = Date.now() } = {}) {
   const safe = acc ?? createUsageAccumulator();
   const input_tokens = Math.max(safe.incIn, safe.cumIn);
   const output_tokens = Math.max(safe.incOut, safe.cumOut);
@@ -154,6 +193,9 @@ export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowM
     + (safe.cacheIsSubset ? 0 : cache_read_tokens) + cache_write_tokens;
   const total_tokens = safe.hasExplicitTotal && trackedTotal > 0 ? trackedTotal : Math.max(trackedTotal, derivedTotal);
   const cost_usd = Math.round(Math.max(safe.incCost, safe.cumCost) * 1e6) / 1e6;
+  const estimated_cost_usd = cost_usd === 0 && total_tokens > 0
+    ? estimateTokenCostUsd({ model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, total_tokens })
+    : 0;
   const turns = Math.max(safe.incTurns, safe.cumTurns);
   let wallMs = 0;
   const startMs = started_at ? Date.parse(started_at) : NaN;
@@ -169,6 +211,7 @@ export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowM
     cache_write_tokens,
     total_tokens,
     cost_usd,
+    ...(estimated_cost_usd > 0 ? { estimated_cost_usd, cost_estimated: true } : {}),
     turns,
     tool_calls: safe.toolCalls,
     duration_ms,
@@ -176,18 +219,19 @@ export function finalizeUsageSummary(acc, { started_at, finished_at, state, nowM
   };
 }
 
-export function summarizeRunUsage({ started_at, finished_at, state, events = [], nowMs = Date.now() } = {}) {
+export function summarizeRunUsage({ started_at, finished_at, state, model, events = [], nowMs = Date.now() } = {}) {
   const acc = createUsageAccumulator();
   for (const ev of events) applyEventToUsageAccumulator(acc, ev);
-  return finalizeUsageSummary(acc, { started_at, finished_at, state, nowMs });
+  return finalizeUsageSummary(acc, { started_at, finished_at, state, model, nowMs });
 }
 
 export function aggregateFleetUsage(runs = []) {
-  const total = {
-    run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0,
+  const mkBucket = extra => ({
+    ...extra, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0,
-    cost_usd: 0, tool_calls: 0, duration_ms: 0,
-  };
+    cost_usd: 0, estimated_cost_usd: 0, effective_cost_usd: 0, tool_calls: 0, duration_ms: 0,
+  });
+  const total = mkBucket({});
   const byHost = new Map();
   const byBackend = new Map();
   const addTo = (bucket, u, active) => {
@@ -198,7 +242,11 @@ export function aggregateFleetUsage(runs = []) {
     bucket.cache_read_tokens += u.cache_read_tokens ?? 0;
     bucket.cache_write_tokens += u.cache_write_tokens ?? 0;
     bucket.total_tokens += u.total_tokens ?? 0;
-    bucket.cost_usd = Math.round((bucket.cost_usd + (u.cost_usd ?? 0)) * 1e6) / 1e6;
+    const rep = Number(u.cost_usd ?? 0) || 0;
+    const est = rep === 0 ? (Number(u.estimated_cost_usd ?? 0) || 0) : 0;
+    bucket.cost_usd = Math.round((bucket.cost_usd + rep) * 1e6) / 1e6;
+    bucket.estimated_cost_usd = Math.round((bucket.estimated_cost_usd + est) * 1e6) / 1e6;
+    bucket.effective_cost_usd = Math.round((bucket.cost_usd + bucket.estimated_cost_usd) * 1e6) / 1e6;
     bucket.tool_calls += u.tool_calls ?? 0;
     bucket.duration_ms += u.duration_ms ?? 0;
   };
@@ -207,10 +255,10 @@ export function aggregateFleetUsage(runs = []) {
     const active = r?.state === 'running';
     addTo(total, u, active);
     const hKey = r?.host_id || 'unknown';
-    if (!byHost.has(hKey)) byHost.set(hKey, { host_id: hKey, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, cost_usd: 0, tool_calls: 0, duration_ms: 0 });
+    if (!byHost.has(hKey)) byHost.set(hKey, mkBucket({ host_id: hKey }));
     addTo(byHost.get(hKey), u, active);
     const bKey = r?.backend || 'unknown';
-    if (!byBackend.has(bKey)) byBackend.set(bKey, { backend: bKey, run_count: 0, active_runs: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, total_tokens: 0, cost_usd: 0, tool_calls: 0, duration_ms: 0 });
+    if (!byBackend.has(bKey)) byBackend.set(bKey, mkBucket({ backend: bKey }));
     addTo(byBackend.get(bKey), u, active);
   }
   return {

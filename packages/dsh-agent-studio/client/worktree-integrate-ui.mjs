@@ -1,5 +1,6 @@
 // Visual multi-worktree conflict preflight & checkpoint-backed atomic integration panel for Super Agent Workbench.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `wti` / `WTI_`.
+import { buildWorktreeConflictPrompt, createSuperAgentLauncherPanel } from './super-agent-launcher-ui.mjs';
 
 function wtiFormatNextSteps(t, resume) {
   if (!resume || typeof resume !== 'object') return [];
@@ -55,7 +56,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
 
-  return function WorktreeIntegratePanel({ t, workspaces = [], onDone, onClose }) {
+  return function WorktreeIntegratePanel({ t, workspaces = [], onSendPrompt, onDone, onClose }) {
     const list = Array.isArray(workspaces) ? workspaces : [];
     const [targetId, setTargetId] = useState(() => wtiDefaultTargetId(list));
     const [sourceIds, setSourceIds] = useState(() => wtiDefaultSourceIds(list, wtiDefaultTargetId(list)));
@@ -64,6 +65,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const [preflight, setPreflight] = useState(null);
     const [applied, setApplied] = useState(null);
     const [openDiffKey, setOpenDiffKey] = useState(null);
+    const [resolveSent, setResolveSent] = useState(false);
 
     useEffect(() => {
       if (!list.some(w => w.workspace_id === targetId)) {
@@ -101,6 +103,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           setPreflight(res);
           setApplied(null);
           setOpenDiffKey(null);
+          setResolveSent(false);
         } else {
           setApplied(res);
           setPreflight(null);
@@ -156,9 +159,23 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
         })),
       error ? h(Problem, { t, error, testId: 'wti-error' }) : null,
       preflight ? h('div', { className: 'as-note', 'data-tone': preflight.can_apply_cleanly ? 'ok' : 'bad', 'data-testid': 'wti-preflight-result' },
-        h('div', null, preflight.can_apply_cleanly
-          ? (typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`)
-          : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap(preflight.overlaps?.length ?? 0, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+          h('span', { style: { flex: '1 1 auto' } }, preflight.can_apply_cleanly
+            ? (typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`)
+            : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap(preflight.overlaps?.length ?? 0, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
+          !preflight.can_apply_cleanly && typeof onSendPrompt === 'function' ? h(Button, {
+            label: `🤝 ${t.saIntegrateResolveBtn ?? 'Ask Super Agent to resolve'}`,
+            small: true, variant: 'primary',
+            onClick: () => {
+              const targetName = list.find(w => w.workspace_id === targetId)?.name ?? targetId;
+              const zh = typeof t?.saIntegrateResolveBtn === 'string' && /[\u4e00-\u9fff]/.test(t.saIntegrateResolveBtn);
+              void onSendPrompt(buildWorktreeConflictPrompt({ preflight, targetName, zh }), 'queue');
+              setResolveSent(true);
+            },
+            testId: 'wti-resolve-conflict-btn',
+          }) : null),
+        resolveSent ? h('div', { className: 'as-muted', style: { fontSize: '11.5px', marginTop: '3px' }, 'data-testid': 'wti-resolve-sent' },
+          t.saIntegrateResolveSent ?? 'Sent conflict details to Super Agent.') : null,
         Array.isArray(preflight.overlaps) && preflight.overlaps.length > 0
           ? h('div', { className: 'as-mono', style: { fontSize: '11px', marginTop: '3px' } },
               preflight.overlaps.slice(0, 6).map(o => `${o.path} (${o.workspace_ids.length}×)`).join(', ')) : null,
@@ -212,14 +229,21 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState } = React;
   const WorktreeIntegratePanel = createWorktreeIntegratePanel({ React, call, Button, Problem });
+  const SuperAgentLauncherPanel = createSuperAgentLauncherPanel({ React, Button });
 
   return function SuperAgentFleetCard({ t, fleet, resume, runScope, onScopeChange, onOpenWorkspace, onSendPrompt, onRefresh }) {
-    const [showIntegrate, setShowIntegrate] = useState(false);
+    const [activeTool, setActiveTool] = useState(null); // 'integrate' | 'launcher' | null
     if (!fleet) return null;
     const wsList = Array.isArray(fleet.workspaces) ? fleet.workspaces : [];
     const nextSteps = wtiFormatNextSteps(t, resume);
     const canIntegrate = wsList.length >= 2;
     const fleetRunCount = Array.isArray(resume?.recent_runs) ? resume.recent_runs.length : null;
+    const estCost = Number(fleet.fleet_estimated_cost_usd ?? 0) || 0;
+    const repCost = Number(fleet.fleet_cost_usd ?? 0) || 0;
+    const budgetText = `$${repCost.toFixed(2)}${estCost >= 0.005 ? (typeof t.saBudgetEstSuffix === 'function' ? t.saBudgetEstSuffix(estCost) : ` +~$${estCost.toFixed(2)} est`) : ''} / $${Number(fleet.hard_cost_usd ?? 25)}`;
+    const budgetTip = estCost > 0
+      ? (typeof t.saCostEstimatedTotalTip === 'function' ? t.saCostEstimatedTotalTip(repCost, estCost) : `Reported $${repCost.toFixed(3)} + est ~$${estCost.toFixed(3)}`)
+      : undefined;
 
     const triggerResume = () => {
       if (typeof onSendPrompt !== 'function') return;
@@ -228,14 +252,18 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
 
     return h(React.Fragment, null,
       h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'wb-super-agent-fleet' },
-        h('div', { className: 'as-head', style: { gap: '6px' } },
+        h('div', { className: 'as-head', style: { gap: '6px', flexWrap: 'wrap' } },
           h('div', { className: 'as-seg' },
             h(Button, { label: t.saScopeSession ?? 'Session', small: true, pressed: runScope === 'session', onClick: () => onScopeChange('session'), testId: 'sa-scope-session' }),
             h(Button, { label: `${t.saScopeFleet ?? 'Fleet'}${fleetRunCount !== null ? ` (${fleetRunCount})` : ''}`, small: true, pressed: runScope === 'fleet', onClick: () => onScopeChange('fleet'), testId: 'sa-scope-fleet' })),
           h('span', { className: 'as-grow' }),
+          typeof onSendPrompt === 'function' ? h(Button, {
+            label: `🚀 ${t.saLaunchBtn ?? 'Orchestrate'}`, small: true, variant: activeTool === 'launcher' ? 'primary' : 'ghost',
+            onClick: () => setActiveTool(v => (v === 'launcher' ? null : 'launcher')), testId: 'sa-toggle-launcher',
+          }) : null,
           canIntegrate ? h(Button, {
-            label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: showIntegrate ? 'primary' : 'ghost',
-            onClick: () => setShowIntegrate(v => !v), testId: 'sa-toggle-integrate',
+            label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost',
+            onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate',
           }) : null,
           typeof onSendPrompt === 'function' && nextSteps.length > 0 ? h(Button, {
             label: `↻ ${t.saResumeBtn ?? 'Resume pending'}`, small: true, variant: 'ghost',
@@ -245,7 +273,7 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
           h('span', { className: 'as-chip', 'data-tone': fleet.hosts_ready > 0 ? 'ok' : 'warn' }, t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`),
           h('span', { className: 'as-chip' }, t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`),
           h('span', { className: 'as-chip as-mono' }, t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`),
-          h('span', { className: 'as-chip as-mono', 'data-tone': fleet.hard_budget_reached ? 'bad' : (fleet.soft_budget_reached ? 'warn' : undefined) }, `$${Number(fleet.fleet_cost_usd ?? 0).toFixed(2)} / $${Number(fleet.hard_cost_usd ?? 25)}`)),
+          h('span', { className: 'as-chip as-mono', title: budgetTip, 'data-tone': fleet.hard_budget_reached ? 'bad' : (fleet.soft_budget_reached ? 'warn' : undefined) }, budgetText)),
         wsList.length > 0 ? h('div', { className: 'as-chips' },
           ...wsList.map(w => h('button', {
             key: w.workspace_id, type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
@@ -255,6 +283,7 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
           }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null,
         nextSteps.length > 0 ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'sa-next-steps' },
           nextSteps.slice(0, 2).join(' · ')) : null),
-      showIntegrate ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onDone: onRefresh, onClose: () => setShowIntegrate(false) }) : null);
+      activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
+      activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null);
   };
 }

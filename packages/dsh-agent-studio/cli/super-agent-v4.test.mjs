@@ -270,7 +270,7 @@ test('workspace.worktree.integrate include_diffs returns real-Git per-file patch
 
     // UI panel renders cleanly with preflight diffs expanded
     let hookIdx = 0;
-    const states = ['ws-main', ['ws-a', 'ws-b'], null, null, withDiffs, null, 'ws-a:app.txt'];
+    const states = ['ws-main', ['ws-a', 'ws-b'], null, null, withDiffs, null, 'ws-a:app.txt', false];
     const fakeReact = {
       Fragment: Symbol('Fragment'),
       createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
