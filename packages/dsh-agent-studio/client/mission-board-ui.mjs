@@ -3,13 +3,32 @@
 
 const MB_CHECK_PRESETS = ['npm test', 'pytest -q', 'go test ./...'];
 
+const MB_PHASE_ZH = {
+  coding: '编码中', reviewing: '审阅中', verifying: ':ro 验证中', integrating: '汇合中',
+  approved: '已通过', approve: '已通过', request_changes: '需修改', changes_requested: '需修改',
+  completed: '已完成', failed: '失败', error: '失败', aborted: '已中止', interrupted: '已中断', budget_stopped: '预算停止',
+};
+
+function mbFmtToken(t, raw) {
+  const s = String(raw ?? '').trim();
+  const zh = typeof t?.mbKindReviewLoop === 'string' && /[\u4e00-\u9fff]/.test(t.mbKindReviewLoop);
+  return s && zh && Object.hasOwn(MB_PHASE_ZH, s) ? MB_PHASE_ZH[s] : s;
+}
+
+function mbFormatSummary(raw) {
+  const s = String(raw ?? '').trim();
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const p = JSON.parse(s), e = p?.error && typeof p.error === 'object' ? p.error : p;
+      if (typeof e?.message === 'string' && e.message.trim()) return e.code ? `${e.code}: ${e.message.trim()}` : e.message.trim();
+    } catch { /* keep raw */ }
+  }
+  return s;
+}
+
 function mbPhaseLabel(t, mission) {
-  const step = `${mission.current_step ?? 1}/${mission.total_steps ?? 1}`;
-  const kindLabel = mission.kind === 'review_loop'
-    ? (t?.mbKindReviewLoop ?? 'Round')
-    : (t?.mbKindPipeline ?? 'Stage');
-  const phase = mission.phase ? ` · ${mission.phase}` : '';
-  return `${kindLabel} ${step}${phase}`;
+  const kindLabel = mission.kind === 'review_loop' ? (t?.mbKindReviewLoop ?? 'Round') : (t?.mbKindPipeline ?? 'Stage');
+  return `${kindLabel} ${mission.current_step ?? 1}/${mission.total_steps ?? 1}${mission.phase ? ` · ${mbFmtToken(t, mission.phase)}` : ''}`;
 }
 
 function mbStateTone(state) {
@@ -120,7 +139,11 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
             }) : null,
             m.guidance_count > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' } },
               typeof t?.mbGuidanceCount === 'function' ? t.mbGuidanceCount(m.guidance_count) : `${m.guidance_count} steer(s)`) : null),
-          m.summary && !running ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, m.summary) : null,
+          m.summary && !running ? h('div', {
+            className: 'as-muted',
+            style: bbOpen ? { fontSize: '11.5px' } : { fontSize: '11.5px', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
+            title: mbFormatSummary(m.summary),
+          }, mbFormatSummary(m.summary)) : null,
           steerOpen && running ? h('form', {
             onSubmit: ev => void sendSteer(ev, m.mission_id),
             style: { display: 'flex', gap: '6px', alignItems: 'center', marginTop: '2px' },
@@ -146,8 +169,8 @@ export function createMissionBoardCard({ React, call, Button, Problem }) {
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
               entry.round ? h('strong', { className: 'as-mono' }, `R${entry.round}`) : null,
               entry.stage ? h('strong', { className: 'as-mono' }, entry.stage) : null,
-              entry.verdict ? h('span', { className: 'as-chip', 'data-tone': entry.verdict === 'approve' || entry.verdict === 'approved' || entry.verdict === 'completed' ? 'ok' : 'warn' }, entry.verdict) : null,
-              entry.summary ? h('span', null, entry.summary) : null),
+              entry.verdict ? h('span', { className: 'as-chip', 'data-tone': entry.verdict === 'approve' || entry.verdict === 'approved' || entry.verdict === 'completed' ? 'ok' : 'warn' }, mbFmtToken(t, entry.verdict)) : null,
+              entry.summary ? h('span', null, mbFormatSummary(entry.summary)) : null),
             Array.isArray(entry.issues) && entry.issues.length > 0 ? h('div', {
               className: 'as-mono', style: { fontSize: '11px', marginTop: '2px', opacity: 0.9 },
             }, ...entry.issues.map((iss, j) => h('div', { key: j },
@@ -391,26 +414,13 @@ export function createAutoCheckDockPill({ React, call }) {
     }, [cfg, running]);
 
     if (!cfg?.enabled) return null;
-    const last = cfg.last_result ?? null;
-    const failed = Boolean(last && last.passed === false);
-    const passed = Boolean(last && last.passed === true);
-    const label = running
-      ? `⏳ ${t?.acDockRunning ?? 'Checking'}`
-      : failed
-        ? `✗ ${t?.acDockFail ?? 'Check failed'}`
-        : passed
-          ? `✓ ${t?.acDockPass ?? 'Checks'}`
-          : `⚡ ${t?.acDockRun ?? 'Check'}`;
-    const tip = `${cfg.command}${last ? ` · exit ${last.exit_code} (${last.duration_ms}ms)` : ''}`;
+    const last = cfg.last_result ?? null, failed = Boolean(last && last.passed === false), passed = Boolean(last && last.passed === true);
+    const label = running ? `⏳ ${t?.acDockRunning ?? 'Checking'}` : failed ? `✗ ${t?.acDockFail ?? 'Check failed'}` : passed ? `✓ ${t?.acDockPass ?? 'Checks'}` : `⚡ ${t?.acDockRun ?? 'Check'}`;
     return h('button', {
-      type: 'button',
-      className: 'as-cockpit-link',
-      'data-warn': failed ? 'true' : undefined,
+      type: 'button', className: 'as-cockpit-link', 'data-warn': failed ? 'true' : undefined,
       style: passed ? { color: 'var(--dsw-alias-state-success-primary,#2e9d57)' } : undefined,
-      title: tip,
-      disabled: running,
-      onClick: () => void runNow(),
-      'data-testid': 'cockpit-autocheck-pill',
+      title: `${cfg.command}${last ? ` · exit ${last.exit_code} (${last.duration_ms}ms)` : ''}`,
+      disabled: running, onClick: () => void runNow(), 'data-testid': 'cockpit-autocheck-pill',
     }, label);
   };
 }

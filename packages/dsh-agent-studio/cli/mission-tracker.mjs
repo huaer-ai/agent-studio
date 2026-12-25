@@ -15,20 +15,38 @@ function makeMissionId(kind) {
   return `msn_${String(kind ?? 'run').slice(0, 6)}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
 }
 
+function clipMissionText(raw, maxLen) {
+  let s = redactSubagentText(String(raw ?? '')).trim();
+  if (s.startsWith('{') && s.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(s);
+      const errObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : parsed;
+      const msg = typeof errObj?.message === 'string' ? errObj.message.trim() : '';
+      const code = typeof errObj?.code === 'string' ? errObj.code.trim() : '';
+      if (msg) s = code && !msg.includes(code) ? `${code}: ${msg}` : msg;
+    } catch { /* keep raw string */ }
+  }
+  s = s.replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, Math.max(1, maxLen - 1));
+  const sep = Math.max(cut.lastIndexOf(' '), cut.lastIndexOf('，'), cut.lastIndexOf('。'), cut.lastIndexOf(';'));
+  return `${(sep > maxLen * 0.6 ? cut.slice(0, sep) : cut).trimEnd()}…`;
+}
+
 function sanitizeBlackboardEntry(entry) {
   if (!entry || typeof entry !== 'object') return null;
   const issues = Array.isArray(entry.issues)
     ? entry.issues.slice(0, 8).map(i => ({
         severity: String(i?.severity ?? 'major').slice(0, 16),
         ...(typeof i?.file === 'string' && i.file.trim() ? { file: i.file.trim().slice(0, 160) } : {}),
-        detail: redactSubagentText(String(i?.detail ?? '')).slice(0, 260),
+        detail: clipMissionText(i?.detail ?? '', 380),
       }))
     : [];
   return {
     ...(Number.isInteger(entry.round) ? { round: entry.round } : {}),
     ...(typeof entry.stage === 'string' && entry.stage ? { stage: entry.stage.slice(0, 64) } : {}),
     ...(typeof entry.verdict === 'string' && entry.verdict ? { verdict: entry.verdict.slice(0, 32) } : {}),
-    ...(typeof entry.summary === 'string' && entry.summary ? { summary: redactSubagentText(entry.summary).slice(0, 320) } : {}),
+    ...(typeof entry.summary === 'string' && entry.summary ? { summary: clipMissionText(entry.summary, 480) } : {}),
     ...(issues.length > 0 ? { issues } : {}),
     ts: entry.ts || new Date().toISOString(),
   };
@@ -76,7 +94,7 @@ export class MissionTracker {
           blackboard: Array.isArray(item.blackboard) ? item.blackboard.map(sanitizeBlackboardEntry).filter(Boolean).slice(-MAX_BLACKBOARD_ITEMS) : [],
           guidance: Array.from({ length: Math.min(MAX_GUIDANCE_ITEMS, Number(item.guidance_count) || 0) }, () => ({ text: '', added_at: item.updated_at || '' })),
           pendingGuidance: [],
-          summary: staleRunning ? 'Interrupted by control-plane restart' : (item.summary ? redactSubagentDiagnostic(String(item.summary), 320) : null),
+          summary: staleRunning ? 'Interrupted by control-plane restart' : (item.summary ? clipMissionText(redactSubagentDiagnostic(String(item.summary), 520), 480) : null),
           started_at: item.started_at || new Date().toISOString(),
           updated_at: item.updated_at || item.started_at || new Date().toISOString(),
           finished_at: item.finished_at || item.updated_at || new Date().toISOString(),
@@ -252,7 +270,7 @@ export class MissionTracker {
     if (!rec || rec.state !== 'running') return rec ? this.#view(rec) : null;
     rec.state = String(state || 'completed').slice(0, 32);
     rec.phase = rec.state;
-    if (summary) rec.summary = redactSubagentDiagnostic(summary, 320);
+    if (summary) rec.summary = clipMissionText(redactSubagentDiagnostic(summary, 520), 480);
     rec.active_run_ids.clear();
     rec.finished_at = new Date().toISOString();
     rec.updated_at = rec.finished_at;
