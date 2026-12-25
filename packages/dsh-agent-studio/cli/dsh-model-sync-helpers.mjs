@@ -117,3 +117,21 @@ export function mergeDshModelsIntoProfile(baseContent, dshModelSync) {
   base.model_config = { ...(base.model_config ?? {}), providers: mergedProviders };
   return base;
 }
+
+/** Return a read-through ProfileService view whose `assignedForExecution` merges synced DSH model pool providers. */
+export function withDshModelSyncProfiles(profiles, dshModelSync) {
+  if (!profiles || !dshModelSync || typeof profiles.assignedForExecution !== 'function') return profiles;
+  return new Proxy(profiles, {
+    get(target, prop, receiver) {
+      if (prop === 'assignedForExecution') {
+        return (principal, hostId) => {
+          const base = target.assignedForExecution(principal, hostId);
+          const merged = mergeDshModelsIntoProfile(base?.content, dshModelSync);
+          return merged ? { ...(base ?? {}), content: merged } : base;
+        };
+      }
+      const val = Reflect.get(target, prop, receiver);
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+  });
+}

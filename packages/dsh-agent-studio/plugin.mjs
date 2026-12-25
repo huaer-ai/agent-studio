@@ -32,6 +32,7 @@ import { ORCHESTRATOR_TOOL_NAMES, installOrchestratorTools, validateBackendModel
 import { installSuperAgentLayer } from './cli/super-agent.mjs';
 import { AUDIT_PRUNE_INTERVAL_MS, DEFAULT_AUDIT_RETENTION_DAYS, SKIP_EXTERNAL_AUDIT_RPC, auditRpcFailure, pruneAuditEvents } from './cli/audit-hygiene.mjs';
 import { createCoordinatorEnvResolver, createHostProfileSyncer, listCatalogModelsForBackend, mountOwnerRpc, storedSessionCwd, studioLoginUrl, workspaceFileScopes } from './cli/plugin-helpers.mjs';
+import { withDshModelSyncProfiles } from './cli/dsh-model-sync-helpers.mjs';
 import { createModelSyncAndCodeAgents } from './cli/code-agents-wire.mjs';
 import { resolveBareHostBackendEnv } from './cli/code-agents-auth.mjs';
 import { getExplicitSessionPermission, readDshPermissionPreset } from './cli/studio-ux-cockpit-rpc.mjs';
@@ -389,7 +390,7 @@ export async function apply(ctx, config = {}) {
 
   const prReactions = createPrReactions({ store, workspaces, profiles, daemons, git, coordinator, runLineage, credentials: () => credentialProvider });
   const previewRuntime = createPreviewRuntime({ store, hosts, workspaces, daemons, daemonHub, previewDomain: config.previewDomain ?? process.env.AGENT_STUDIO_PREVIEW_DOMAIN ?? '', getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', admit: admitRequest, logger: ctx.logger });
-  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
+  const autopilotRuntime = createAutopilotRuntime({ store, hosts, workspaces, profiles: withDshModelSyncProfiles(profiles, dshModelSync), daemons, coordinator, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', logger: ctx.logger });
   const notifyRuntime = createNotifyRuntime({ store, hosts, workspaces, profiles, daemons, coordinator, runLineage, credentials: () => credentialProvider, getCentralOrigin: () => ctx.webServer?.getOrigin?.() ?? '', getDesktopClientCount: () => ownerEvents?.clientCount ?? 0, admit: admitRequest, logger: ctx.logger });
   let superAgentLayer = null;
   const dispatch = createRpcDispatcher({
