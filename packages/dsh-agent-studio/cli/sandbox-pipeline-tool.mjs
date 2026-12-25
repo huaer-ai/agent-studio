@@ -7,6 +7,7 @@ import {
   assertNotInWorkspaceSession, redactSubagentDiagnostic, redactSubagentText, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
+import { sharedMissionTracker } from './mission-tracker.mjs';
 
 export const STUDIO_SANDBOX_PIPELINE_TOOL = 'studio_sandbox_pipeline';
 const MAX_STAGES = 8;
@@ -75,7 +76,7 @@ function buildTaskSchema() {
  */
 export function createSandboxPipelineTool({
   ctx, providerName = 'studio-sandbox', limits, router, acts, anchorsRoot, store, principal,
-  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator,
+  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator, missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_PIPELINE_TOOL,
@@ -127,25 +128,37 @@ export function createSandboxPipelineTool({
 
       const stopOnStageError = args.stop_on_stage_error !== false;
       const defaultCap = Math.max(1, Math.min(args.max_concurrency ?? limits.maxConcurrentRuns, limits.maxConcurrentRuns));
+      const mission = missionTracker.start({
+        principal, kind: 'pipeline',
+        title: args.stages.map((s, i) => s.name || `stage-${i + 1}`).join(' → '),
+        totalSteps: args.stages.length,
+      });
+      const rootSignal = exec?.signal ? AbortSignal.any([exec.signal, mission.signal]) : mission.signal;
       const prevByLabel = new Map();
       const stageReports = [];
       const allResults = [];
       let halted = false;
 
+      try {
       for (let sIdx = 0; sIdx < args.stages.length; sIdx += 1) {
         const stage = args.stages[sIdx];
         const stageName = sanitizeSubagentLabel(stage.name) ?? `stage-${sIdx + 1}`;
-        if (halted || exec?.signal?.aborted) {
+        if (halted || rootSignal?.aborted) {
           stageReports.push({ index: sIdx, name: stageName, status: 'skipped', results: [] });
           continue;
         }
+        const stageGuidance = missionTracker.consumeGuidance(mission.mission_id);
+        const guidanceSuffix = stageGuidance.length > 0
+          ? `\n\n[Operator Mid-Flight Guidance]\n${stageGuidance.map(g => `- ${g.text}`).join('\n')}` : '';
+        const liveRunIds = new Set();
+        missionTracker.update(mission.mission_id, { current_step: sIdx + 1, phase: `stage:${stageName}`, active_run_ids: [] });
 
         const stageCap = Math.max(1, Math.min(stage.max_concurrency ?? defaultCap, limits.maxConcurrentRuns));
         const stopOnTaskError = stage.stop_on_error === true;
         const stageAc = new AbortController();
-        const onParentAbort = () => stageAc.abort(exec.signal?.reason ?? 'pipeline aborted');
-        if (exec?.signal?.aborted) stageAc.abort(exec.signal.reason);
-        else exec?.signal?.addEventListener?.('abort', onParentAbort, { once: true });
+        const onParentAbort = () => stageAc.abort(rootSignal?.reason ?? 'pipeline aborted');
+        if (rootSignal?.aborted) stageAc.abort(rootSignal.reason);
+        else rootSignal?.addEventListener?.('abort', onParentAbort, { once: true });
 
         const stageResults = new Array(stage.tasks.length);
         let cursor = 0;
@@ -162,12 +175,14 @@ export function createSandboxPipelineTool({
                 `inherit_workspace_from "${refLabel}" has no available workspace_id`);
               resolvedWorkspace = prior.workspace_id;
             }
-            const prompt = interpolatePipelinePrompt(rawTask.prompt, prevByLabel);
+            const prompt = `${interpolatePipelinePrompt(rawTask.prompt, prevByLabel)}${guidanceSuffix}`;
             const task = { ...rawTask, label, workspace: resolvedWorkspace, prompt };
             const res = await runSandboxDelegationTask({
               task, index: tIdx, fallbackLabel, parent, signal: stageAc.signal, subagents, providerName,
               workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store,
+              onChildStarted: rid => { liveRunIds.add(rid); missionTracker.update(mission.mission_id, { active_run_ids: [...liveRunIds] }); },
             });
+            if (res?.run_id) { liveRunIds.delete(res.run_id); missionTracker.update(mission.mission_id, { active_run_ids: [...liveRunIds] }); }
             stageResults[tIdx] = res;
             if (stopOnTaskError && res.stop_reason !== 'completed') stageAc.abort('stop_on_error');
           } catch (err) {
@@ -188,7 +203,7 @@ export function createSandboxPipelineTool({
           });
           await Promise.all(workers);
         } finally {
-          exec?.signal?.removeEventListener?.('abort', onParentAbort);
+          rootSignal?.removeEventListener?.('abort', onParentAbort);
         }
 
         for (const r of stageResults) {
@@ -202,7 +217,7 @@ export function createSandboxPipelineTool({
         let integration = null;
 
         // Optional stage-end preflight + atomic checkpoint integration of derived worktrees into target workspace.
-        if (typeof stage.integrate_into === 'string' && stage.integrate_into.trim() && failedCount === 0 && typeof invoke === 'function' && !exec?.signal?.aborted) {
+        if (typeof stage.integrate_into === 'string' && stage.integrate_into.trim() && failedCount === 0 && typeof invoke === 'function' && !rootSignal?.aborted) {
           const targetId = stage.integrate_into.trim();
           const sourceIds = [...new Set(
             stageResults
@@ -216,7 +231,7 @@ export function createSandboxPipelineTool({
                 source_workspace_ids: sourceIds,
                 dry_run: true,
                 allow_overlap: stage.allow_overlap === true,
-              }, exec?.signal);
+              }, rootSignal);
               if (pre?.can_apply_cleanly) {
                 integration = await invoke('workspace.worktree.integrate', {
                   target_workspace_id: targetId,
@@ -224,7 +239,7 @@ export function createSandboxPipelineTool({
                   dry_run: false,
                   allow_overlap: stage.allow_overlap === true,
                   label: `Pipeline stage ${stageName} (${sourceIds.length} worktrees)`,
-                }, exec?.signal);
+                }, rootSignal);
               } else {
                 integration = { ...pre, applied: false, blocked: true };
               }
@@ -235,6 +250,10 @@ export function createSandboxPipelineTool({
         }
 
         const stageFailed = failedCount > 0 || integration?.blocked === true;
+        missionTracker.update(mission.mission_id, {
+          active_run_ids: [],
+          blackboard_entry: { stage: stageName, verdict: stageFailed ? 'failed' : 'completed', summary: `${stageResults.length - failedCount}/${stageResults.length} completed` },
+        });
         stageReports.push({
           index: sIdx,
           name: stageName,
@@ -247,13 +266,21 @@ export function createSandboxPipelineTool({
         if (stageFailed && stopOnStageError) halted = true;
       }
 
+      const finalStatus = rootSignal?.aborted ? 'aborted' : (stageReports.every(s => s.status === 'completed') ? 'completed' : 'failed');
       return {
-        status: stageReports.every(s => s.status === 'completed') ? 'completed' : 'failed',
+        mission_id: mission.mission_id,
+        status: finalStatus,
         stages_total: stageReports.length,
         stages_completed: stageReports.filter(s => s.status === 'completed').length,
         totals: aggregateBatchTotals(allResults),
         stages: stageReports,
       };
+      } finally {
+        missionTracker.complete(mission.mission_id, {
+          state: rootSignal?.aborted ? 'aborted' : (stageReports.every(s => s.status === 'completed') ? 'completed' : 'failed'),
+          summary: `${stageReports.filter(s => s.status === 'completed').length}/${args.stages.length} stages completed`,
+        });
+      }
     },
   };
 }

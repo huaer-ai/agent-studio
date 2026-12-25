@@ -7,6 +7,7 @@ import {
   assertNotInWorkspaceSession, redactSubagentDiagnostic, redactSubagentText, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
 import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
+import { sharedMissionTracker } from './mission-tracker.mjs';
 
 export const STUDIO_SANDBOX_REVIEW_LOOP_TOOL = 'studio_sandbox_review_loop';
 
@@ -124,7 +125,7 @@ function checkFleetBudget({ limits, collectMetrics, store, principal }) {
  */
 export function createSandboxReviewLoopTool({
   ctx, limits, router, acts, anchorsRoot, store, principal, workspaces, hosts, invoke,
-  collectMetrics, slotTracker, coordinator, providerName = 'studio-sandbox',
+  collectMetrics, slotTracker, coordinator, providerName = 'studio-sandbox', missionTracker = sharedMissionTracker,
 }) {
   return {
     name: STUDIO_SANDBOX_REVIEW_LOOP_TOOL,
@@ -188,7 +189,12 @@ export function createSandboxReviewLoopTool({
       requireThat(Boolean(subagents && typeof subagents.startActivation === 'function'),
         'subagents-unavailable', 'dsh subagents service is unavailable');
 
-      const signal = exec?.signal;
+      const mission = missionTracker.start({
+        principal, kind: 'review_loop',
+        title: coderSpec.label || String(coderSpec.prompt).trim().slice(0, 80),
+        totalSteps: maxRounds, workspaceId: args?.workspace || null,
+      });
+      const signal = exec?.signal ? AbortSignal.any([exec.signal, mission.signal]) : mission.signal;
       const allRuns = [];
       const blackboard = [];
       let activeWorkspaceId = args?.workspace;
@@ -202,14 +208,19 @@ export function createSandboxReviewLoopTool({
       let verifier = null;
       let integration = null;
 
+      try {
       for (let round = 1; round <= maxRounds; round += 1) {
         if (signal?.aborted) { finalStatus = 'aborted'; break; }
         const budgetErr = checkFleetBudget({ limits, collectMetrics, store, principal });
         if (budgetErr) { finalStatus = 'budget_stopped'; stopReasonDetail = budgetErr; break; }
 
         const prevEntry = blackboard[blackboard.length - 1] ?? null;
-        const coderPrompt = round === 1 ? coderSpec.prompt : buildCoderRevisionPrompt(coderSpec.prompt, round, prevEntry);
+        const steerBeforeCoder = missionTracker.consumeGuidance(mission.mission_id);
+        const steerSuffix = steerBeforeCoder.length > 0
+          ? `\n\n[Operator Mid-Flight Guidance]\n${steerBeforeCoder.map(g => `- ${g.text}`).join('\n')}` : '';
+        const coderPrompt = `${round === 1 ? coderSpec.prompt : buildCoderRevisionPrompt(coderSpec.prompt, round, prevEntry)}${steerSuffix}`;
         const coderLabel = sanitizeSubagentLabel(coderSpec.label ? `${coderSpec.label}-r${round}` : `coder-r${round}`) ?? `coder-r${round}`;
+        missionTracker.update(mission.mission_id, { current_step: round, phase: 'coding', active_run_ids: [] });
         const coderTask = {
           label: coderLabel,
           prompt: coderPrompt,
@@ -226,6 +237,7 @@ export function createSandboxReviewLoopTool({
           task: coderTask, index: (round - 1) * 2, fallbackLabel: coderLabel,
           parent: exec?.agent, signal, subagents, providerName,
           workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store,
+          onChildStarted: rid => missionTracker.update(mission.mission_id, { active_run_ids: [rid] }),
         });
         allRuns.push(coderRes);
         if (coderRes.workspace_id) activeWorkspaceId = coderRes.workspace_id;
@@ -233,6 +245,9 @@ export function createSandboxReviewLoopTool({
         if (coderRes.branch) activeBranch = coderRes.branch;
         if (coderRes.derived_worktree) derivedWorktree = true;
         if (coderRes.diff_summary) lastDiffSummary = coderRes.diff_summary;
+        missionTracker.update(mission.mission_id, {
+          workspace_id: activeWorkspaceId, workspace_name: activeWorkspaceName, branch: activeBranch, active_run_ids: [],
+        });
 
         if (coderRes.stop_reason !== 'completed') {
           finalStatus = coderRes.stop_reason === 'aborted' ? 'aborted' : 'error';
@@ -250,11 +265,16 @@ export function createSandboxReviewLoopTool({
         }
 
         const revLabel = sanitizeSubagentLabel(reviewerSpec.label ? `${reviewerSpec.label}-r${round}` : `reviewer-r${round}`) ?? `reviewer-r${round}`;
+        const steerBeforeRev = missionTracker.consumeGuidance(mission.mission_id);
+        const revSteer = steerBeforeRev.length > 0
+          ? `\n\n[Operator Mid-Flight Guidance]\n${steerBeforeRev.map(g => `- ${g.text}`).join('\n')}` : '';
+        missionTracker.update(mission.mission_id, { current_step: round, phase: 'reviewing', active_run_ids: [] });
         const revTask = {
           label: revLabel,
-          prompt: buildReviewerPrompt({
+          auto_check: false,
+          prompt: `${buildReviewerPrompt({
             customPrompt: reviewerSpec.prompt, round, maxRounds, coderResult: coderRes, verifyCommands: reviewerSpec.verify_commands,
-          }),
+          })}${revSteer}`,
           workspace: activeWorkspaceId,
           ...(reviewerSpec.backend ? { backend: reviewerSpec.backend } : {}),
           ...(reviewerSpec.model ? { model: reviewerSpec.model } : {}),
@@ -267,6 +287,7 @@ export function createSandboxReviewLoopTool({
           task: revTask, index: (round - 1) * 2 + 1, fallbackLabel: revLabel,
           parent: exec?.agent, signal, subagents, providerName,
           workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store,
+          onChildStarted: rid => missionTracker.update(mission.mission_id, { active_run_ids: [rid] }),
         });
         allRuns.push(revRes);
         const parsed = normalizeReviewVerdict(revRes);
@@ -280,6 +301,10 @@ export function createSandboxReviewLoopTool({
           issues: parsed.issues,
         };
         blackboard.push(entry);
+        missionTracker.update(mission.mission_id, {
+          active_run_ids: [],
+          blackboard_entry: { round, verdict: parsed.verdict, summary: parsed.summary, issues: parsed.issues },
+        });
         finalVerdict = parsed.verdict;
 
         if (revRes.stop_reason !== 'completed' || !parsed.ok) {
@@ -343,6 +368,7 @@ export function createSandboxReviewLoopTool({
       }
 
       return {
+        mission_id: mission.mission_id,
         status: finalStatus,
         rounds_completed: blackboard.length,
         max_rounds: maxRounds,
@@ -358,6 +384,12 @@ export function createSandboxReviewLoopTool({
         blackboard,
         totals: aggregateBatchTotals(allRuns),
       };
+      } finally {
+        missionTracker.complete(mission.mission_id, {
+          state: finalStatus,
+          summary: stopReasonDetail || blackboard[blackboard.length - 1]?.review_summary || finalStatus,
+        });
+      }
     },
   };
 }
