@@ -84,7 +84,7 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
         host_id: { type: 'string' },
         workspace_root: { type: 'string' },
         image: { type: 'string' },
-        backend: { type: 'string', enum: ['dsh', 'claude-code', 'codex', 'agy', 'opencode'] },
+        backend: { type: 'string', enum: ['claude-code', 'codex', 'agy', 'opencode'] },
         model: { type: 'string' },
         prompt: { type: 'string' },
         approval_timeout_sec: { type: 'integer', minimum: 30, maximum: 3600 },

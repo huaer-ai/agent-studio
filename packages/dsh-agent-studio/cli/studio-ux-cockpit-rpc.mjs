@@ -100,7 +100,7 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
     const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store });
     const isSuper = isSuperAgentSession(ctx, sessionId, cwd);
     if (isSuper || sessionRuns.length > 0) {
-      const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus });
+      const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus, store });
       return { central_orchestrator: true, is_super_agent: isSuper, session_id: sessionId, active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns, fleet };
     }
     return null;

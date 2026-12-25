@@ -175,6 +175,7 @@ export async function runReadOnlyVerifier({
   apRunId = id('vrun'), onEvent,
 }) {
   const approvalPolicy = normalizeApprovalPolicy({ timeoutSec: approvalTimeoutSec, onTimeout: approvalOnTimeout });
+  requireThat(backend !== 'dsh', 'invalid-backend', 'backend "dsh" cannot run inside a :ro verifier container; use "codex", "claude-code", "opencode", or "agy"');
 
   let resolvedHostId = hostId;
   let resolvedRoot = workspaceRoot;

@@ -18,6 +18,7 @@ import { createRpcDispatcher } from './rpc-dispatch.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { withDshModelSyncProfiles } from './dsh-model-sync-helpers.mjs';
+import { assertValidSandboxBackend } from './sandbox-subagent-helpers.mjs';
 import { runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { RunLineageStore } from './run-lineage.mjs';
 import { createSuperAgentGuard } from './super-agent.mjs';
@@ -419,6 +420,13 @@ describe('Area 3: agent.retry & Super Agent guardrails exhaustive scenarios', ()
       assert.equal(poolDispatched[0].model, 'hroze-openai/deepseek-v4.1-flash');
       const wrapped = withDshModelSyncProfiles({ assignedForExecution: () => ({ content: { sandbox_spec: { image: 'img' } } }) }, mockDshSync);
       assert.equal(resolveDefaultBackendModel(wrapped.assignedForExecution('owner', 'h-1').content, 'codex'), 'hroze-openai/deepseek-v4.1-flash');
+
+      // 7. Reject backend "dsh" fail-closed on remote/sandbox dispatch, retry, and subagent providers (zero remote exit 127).
+      await assert.rejects(() => dispatchAgentRpc('agent.dispatch', {
+        op_id: 'op-dsh-reject', environment_id: 'ws-1', session_id: 's-1', backend: 'dsh', prompt: 'hi',
+      }, undefined, 'owner', deps), err => err.code === 'invalid-backend');
+      await assert.rejects(() => dispatchCollabRpc('agent.retry', { run_id: 'r-fail', backend: 'dsh' }, undefined, 'owner', deps), /unsupported backend: dsh/);
+      assert.throws(() => assertValidSandboxBackend('dsh'), err => err.code === 'invalid-backend');
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

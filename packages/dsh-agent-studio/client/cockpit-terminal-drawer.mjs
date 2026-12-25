@@ -4,12 +4,12 @@
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
 import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSpanStyle, taSplitLocalUrlSegments, taWrapPaste } from './terminal-ansi.mjs';
 
-const CTM_CHAR_W = 7.4;
+const CTM_CHAR_W = 7.6;
 const CTM_LINE_H = 17;
 
 function ctmMeasureGrid(el) {
-  if (!el) return { cols: 90, rows: 24 };
-  const w = Math.max(200, (el.clientWidth || 540) - 20);
+  if (!el) return { cols: 72, rows: 22 };
+  const w = Math.max(200, (el.clientWidth || 540) - 28);
   const h = Math.max(140, (el.clientHeight || 380) - 16);
   return {
     cols: Math.max(40, Math.min(240, Math.floor(w / CTM_CHAR_W))),
@@ -39,6 +39,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     autoFollowRef.current = autoFollow;
     const composingRef = useRef(false);
     const buffersRef = useRef(new Map()); // term_id -> { buf, lastSeq }
+    const rootRef = useRef(null);
     const screenRef = useRef(null);
     const writeQueueRef = useRef([]);
     const writingRef = useRef(false);
@@ -94,7 +95,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       setBusy('open');
       setError(null);
       try {
-        const { cols, rows } = ctmMeasureGrid(screenRef.current);
+        const { cols, rows } = ctmMeasureGrid(screenRef.current || rootRef.current);
         const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
         if (!aliveRef.current) return null;
         getBufEntry(created.term_id);
@@ -253,13 +254,16 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       };
     }, [activeId]);
 
-    // Sync PTY dimensions immediately on attach and whenever sidebar width/height changes.
+    const activeTerm = terms.find(x => x.term_id === activeId) ?? null;
+
+    // Sync PTY dimensions immediately once screenRef mounts and whenever sidebar width/height changes.
     useEffect(() => {
-      if (!activeId || !screenRef.current) return undefined;
+      const el = screenRef.current;
+      if (!activeId || !el) return undefined;
       let timer = null;
       let lastKey = '';
       const pushSize = () => {
-        const { cols, rows } = ctmMeasureGrid(screenRef.current);
+        const { cols, rows } = ctmMeasureGrid(el);
         const key = `${cols}x${rows}`;
         if (key === lastKey) return;
         lastKey = key;
@@ -269,13 +273,12 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       if (typeof globalThis.ResizeObserver !== 'function') return undefined;
       const ro = new globalThis.ResizeObserver(() => {
         clearTimeout(timer);
-        timer = setTimeout(pushSize, 200);
+        timer = setTimeout(pushSize, 150);
       });
-      ro.observe(screenRef.current);
+      ro.observe(el);
       return () => { clearTimeout(timer); ro.disconnect(); };
-    }, [activeId]);
+    }, [activeId, loading, Boolean(activeTerm), expanded]);
 
-    const activeTerm = terms.find(x => x.term_id === activeId) ?? null;
     const activeEntry = activeId ? getBufEntry(activeId) : null;
     const isRunning = activeTerm?.state === 'running';
     const lines = activeEntry ? taRenderSpans(activeEntry.buf) : [[]];
@@ -376,7 +379,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    return h('div', { className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }, 'data-testid': 'cockpit-terminal-drawer' },
+    return h('div', { ref: rootRef, className: 'as-note', style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }, 'data-testid': 'cockpit-terminal-drawer' },
       h('div', { className: 'as-head', style: { flexWrap: 'wrap', gap: '4px' } },
         h('div', { className: 'as-chips', style: { flex: '1 1 auto', minWidth: 0 } },
           ...terms.map(item => h('span', {

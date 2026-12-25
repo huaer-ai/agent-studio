@@ -105,7 +105,7 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
 
 export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, openStudioTab, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
-  const { useState, useEffect } = React;
+  const { useState, useEffect, useRef = init => ({ current: init }) } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);
   const CockpitModelPicker = createCockpitModelPicker({ React, call, Button: ScButton, selectDshModel, openAgentsTab });
   const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
@@ -121,6 +121,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
     const [pickerOpenTick, setPickerOpenTick] = useState(0);
     const [acState, setAcState] = useState(null);
     const [acDismissedAt, setAcDismissedAt] = useState(null);
+    const seenMissionIdsRef = useRef(new Set());
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
     let dshTurnOpen = false;
     let dshHasTurns = false;
@@ -191,6 +192,23 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         .catch(err => { void err; });
     }, [sessionId, events.lastEventAt, events.pendingApprovals?.length]);
 
+    // Auto-reclaim Agent Studio's `Runs` workbench tab once when a new collaborative mission starts
+    // (prevents DSH's native subagent manager tab from hiding MissionBoardCard & mid-flight steer).
+    const activeMissionKey = (cockpit?.sessionId === sessionId && cockpit?.data?.central_orchestrator && Array.isArray(cockpit?.data?.fleet?.active_missions))
+      ? cockpit.data.fleet.active_missions.map(m => m?.mission_id).filter(Boolean).join(',')
+      : '';
+    useEffect(() => {
+      if (!sessionId || !activeMissionKey) return undefined;
+      const ids = activeMissionKey.split(',');
+      let hasNew = false;
+      for (const id of ids) {
+        if (!seenMissionIdsRef.current.has(id)) { seenMissionIdsRef.current.add(id); hasNew = true; }
+      }
+      if (!hasNew) return undefined;
+      const t = setTimeout(() => { openSidebarWorkbench(sessionId, 'runs', {}); }, 450);
+      return () => clearTimeout(t);
+    }, [sessionId, activeMissionKey]);
+
     const target = snapshot?.sessionId === sessionId ? snapshot?.target : null;
     const rich = cockpit?.sessionId === sessionId ? cockpit?.data : null;
     const t = scDictionary();
@@ -228,6 +246,10 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`,
         costText,
       ].filter(Boolean).join(' · ') : '';
+      const activeMissions = Array.isArray(fleet?.active_missions) ? fleet.active_missions : [];
+      const liveMissionLabel = activeMissions.length === 1
+        ? `🧭 ${activeMissions[0].kind === 'review_loop' ? tr('轮次', 'Round') : tr('阶段', 'Stage')} ${activeMissions[0].current_step ?? 1}/${activeMissions[0].total_steps ?? 1}${activeMissions[0].phase ? ` · ${activeMissions[0].phase}` : ''} · ${tr('纠偏', 'Steer')} ↗`
+        : (activeMissions.length > 1 ? `🧭 ${tr(`协作进行中 (${activeMissions.length})`, `Missions (${activeMissions.length})`)} · ${tr('纠偏', 'Steer')} ↗` : '');
       return h('div', {
         role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit', style: {
           position: 'relative', boxSizing: 'border-box', margin: '0 auto',
@@ -236,7 +258,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
         },
       },
         h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap', minWidth: 0 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '3px 6px', flexWrap: 'wrap', minWidth: 0 } },
           h('span', { className: 'as-dot', 'data-tone': hostTone ?? 'ok', style: { flex: 'none' } }),
           h('strong', { style: { fontWeight: 550, whiteSpace: 'nowrap', flex: 'none' } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')}`),
           fleet ? h('span', {
@@ -244,6 +266,12 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
             style: { fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 },
           }, `${t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total}`} · ${t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected}`} · ${t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `${fleet.active_runs}/${fleet.max_concurrent_runs}`}`) : null,
           costText ? h('span', { className: 'as-chip as-mono', style: { flex: 'none' }, ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
+          liveMissionLabel ? h('button', {
+            type: 'button', className: 'as-cockpit-link', 'data-testid': 'super-agent-live-mission-pill',
+            style: { flex: 'none', whiteSpace: 'nowrap', color: 'var(--dsw-alias-state-business-primary,#3b82c4)', fontWeight: 600 },
+            title: activeMissions[0]?.title || '',
+            onClick: () => openSection('runs'),
+          }, liveMissionLabel) : null,
           h('span', { style: { flex: '1 1 auto' } }),
           h('button', {
             type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' },

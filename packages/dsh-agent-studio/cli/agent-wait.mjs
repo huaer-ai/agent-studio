@@ -325,6 +325,9 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
+      if (input.backend === 'dsh' && !Array.isArray(input.argv)) {
+        throw new StudioError('invalid-backend', 'backend "dsh" runs only in the central DSH session and cannot be dispatched as a remote/sandbox CLI; use "codex", "claude-code", "opencode", "agy", or a harness:<id>');
+      }
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
       let effectiveModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
       if (!effectiveModel && !harness && workspaces?.get && (profiles?.assignedForExecution || dshModelSync)) {
