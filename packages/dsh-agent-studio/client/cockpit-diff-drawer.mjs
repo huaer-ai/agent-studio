@@ -2,7 +2,7 @@
 // Quick Commit/Push & Undoable Turn Git Checkpoints Drawer.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cd` / `CD_`.
 import { cdhRenderSplitDiff, createBranchPanel, createCheckpointsSection } from './cockpit-diff-helpers.mjs';
-import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
+import { cdrAnnotateUnifiedLines, cdrDeliverPrompt, cdrFormatReviewPrompt, cdrIsDiffPlumbingHeader, cdrLoadReviewDraft, cdrRenderInlineComments, cdrSaveReviewDraft, createDiffReviewBar, createInlineCommentBox } from './cockpit-diff-review.mjs';
 import { cghMergeFileList, cghRenderHunkControls, createCommitHistorySection } from './cockpit-git-history.mjs';
 
 const CD_MAX_DIFF_LINES = 400;
@@ -98,7 +98,9 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
       try {
         const res = await call('git.status', { workspace_id: workspaceId });
         if (aliveRef.current) setStatus(res);
-        if (notifyParent) await onChanged?.();
+        const initCount = initialDiff?.total_files ?? initialDiff?.files?.length ?? 0;
+        const staleCount = res?.repository === true && Array.isArray(res.entries) && (res.entries.length !== initCount || (res.entries.length > 0 && diffSource !== 'workspace'));
+        if (notifyParent || staleCount) await onChanged?.(true);
         return res;
       } catch (err) {
         if (aliveRef.current) setError(err);
@@ -181,7 +183,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           } else { setSelectedPath(null); setFileDiff(null); }
         }
         if (okMsg) setFeedback(typeof okMsg === 'function' ? okMsg(res) : okMsg);
-        await onChanged?.();
+        await onChanged?.(true);
       } catch (err) {
         if (aliveRef.current) setError(err);
       } finally {
@@ -205,7 +207,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
 
     const rawLines = typeof fileDiff?.text === 'string' && fileDiff.text.length > 0 ? fileDiff.text.replace(/\n$/, '').split('\n') : [];
     const shownLines = rawLines.slice(0, CD_MAX_DIFF_LINES);
-    const annotatedLines = diffMode === 'unified' ? cdrAnnotateUnifiedLines(shownLines) : [];
+    const annotatedLines = diffMode === 'unified' ? cdrAnnotateUnifiedLines(shownLines).filter(it => !(it.kind === 'meta' && cdrIsDiffPlumbingHeader(it.raw))) : [];
     const linesClipped = rawLines.length > CD_MAX_DIFF_LINES || fileDiff?.truncated === true;
 
     const addReviewComment = entry => {
@@ -295,7 +297,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
           setBranchOpen(false);
           if (st?.repository !== undefined) setStatus(st); else await loadStatus(false);
           setSelectedPath(null); setFileDiff(null);
-          await onChanged?.();
+          await onChanged?.(true);
         },
         onError: setError, onFeedback: setFeedback,
       }) : null,
@@ -312,7 +314,7 @@ export function createCockpitDiffDrawer({ React, call, Button, Problem }) {
                 if (Array.isArray(res?.checkpoints)) setCheckpoints(res.checkpoints);
                 setSelectedPath(null);
                 setFileDiff(null);
-                await onChanged?.();
+                await onChanged?.(true);
               },
               onError: setError, onFeedback: setFeedback,
             })

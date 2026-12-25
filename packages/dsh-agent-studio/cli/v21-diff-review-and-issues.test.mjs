@@ -33,7 +33,9 @@ import {
   cdrFormatIssuePrompt,
   cdrFormatReviewPrompt,
   cdrFormatVerifierPrompt,
+  cdrIsDiffPlumbingHeader,
 } from '../client/cockpit-diff-review.mjs';
+import { cdhParseSplitRows } from '../client/cockpit-diff-helpers.mjs';
 import { INBOX_TEXT } from '../client/inbox-text.mjs';
 import { installClientAssets } from '../client/assets.mjs';
 
@@ -101,6 +103,29 @@ test('v2.1 P0-1: diff line annotator, review/verifier/issue formatters, and prom
   assert.equal(annotated[7].newNo, 11);
   assert.equal(annotated[7].side, 'new');
   assert.equal(annotated[8].newNo, 12);
+
+  // Untracked/new-file/rename/binary git header lines must stay non-commentable meta in both Unified & Split views
+  const newFileDiff = [
+    'diff --git a/src/probe.py b/src/probe.py',
+    'new file mode 100644',
+    'index 0000000..86da10b',
+    '--- /dev/null',
+    '+++ b/src/probe.py',
+    '@@ -0,0 +1,2 @@',
+    '+def greet(name):',
+    '+    return name',
+  ];
+  const newAnn = cdrAnnotateUnifiedLines(newFileDiff);
+  for (let idx = 0; idx <= 4; idx += 1) {
+    assert.equal(newAnn[idx].kind, 'meta');
+    assert.equal(newAnn[idx].commentable, false);
+    assert.equal(cdrIsDiffPlumbingHeader(newAnn[idx].raw), true);
+  }
+  assert.equal(cdrIsDiffPlumbingHeader('rename from old.py'), false);
+  assert.equal(cdrIsDiffPlumbingHeader('Binary files a/x.png and b/x.png differ'), false);
+  const splitRows = cdhParseSplitRows(newFileDiff);
+  assert.equal(splitRows.some(r => r.type === 'pair' && /new file mode/.test(r.leftText || r.rightText || '')), false);
+  assert.equal(splitRows.filter(r => r.type === 'pair').length, 2);
 
   const reviewPrompt = cdrFormatReviewPrompt([
     { path: 'src/app.js', line: 11, side: 'old', snippet: 'const oldVal = true;', body: 'Keep fallback behavior.' },

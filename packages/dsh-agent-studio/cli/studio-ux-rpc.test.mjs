@@ -311,6 +311,25 @@ describe('v1.0 Studio UX RPCs (profile.presets, profile.quick_setup, profile.tes
       assert.equal(cockpit2.session_policy.permission_mode, 'read_only');
       assert.equal(cockpit2.session_policy.reasoning_effort, 'high');
 
+      // 4b) Connected live workspace git diff (including clean 0-file working tree) takes precedence over stale latestRun.diff_summary
+      const cleanGit = {
+        for: () => ({
+          git: 'git', root: '/home/ubuntu/as-rb-demo',
+          status: async () => ({ branch: { head: 'main', oid: 'abc123' }, entries: [] }),
+          run: async () => ({ exitCode: 0, stdout: '' }),
+        }),
+      };
+      const staleRunCoord = {
+        list: () => [{ run_id: 'r-old', session_id: 'sess-lan', state: 'completed', diff_summary: { total_files: 1, additions: 2, deletions: 0, files: [{ path: 'src/math_utils.py', additions: 2, deletions: 0 }] } }],
+        activeForSession: () => null,
+      };
+      const cockpitLiveClean = await dispatchStudioUxRpc('session.cockpit.status', { session_id: 'sess-lan', refresh_diff: true }, null, 'local-owner', {
+        ...wsDeps, git: cleanGit, coordinator: staleRunCoord,
+      });
+      assert.equal(cockpitLiveClean.diff_source, 'workspace');
+      assert.equal(cockpitLiveClean.diff_summary.total_files, 0);
+      assert.equal(cockpitLiveClean.diff_summary.additions, 0);
+
       // 5) host.diagnose now reports profile healthy (zero missing_credentials)
       const diagAfter = await dispatchStudioUxRpc('host.diagnose', { host_id: 'h-lan' }, null, 'local-owner', {
         hosts, profiles, workspaces: { list: () => [] },
