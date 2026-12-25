@@ -264,18 +264,35 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 
   let needsAttention = 0, pendingApprovalsCount = 0, runningCount = 0, completedCount = 0, failedOrInterrupted = 0;
   const pendingApprovals = [];
+  const activeRuns = [];
   for (const run of runList) {
     const active = run.state === 'running';
     const hasApproval = active && Boolean(run.pending_approval_id);
+    const ws = active ? wsById.get(run.environment_id) : null;
     if (hasApproval) {
       pendingApprovalsCount += 1;
-      const ws = wsById.get(run.environment_id);
       pendingApprovals.push({
         run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
         ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
         ...(run.label ? { label: run.label } : {}),
         backend: run.backend ?? '', model: run.model ?? '', approval_id: String(run.pending_approval_id),
         workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '', updated_at: run.updated_at ?? '',
+      });
+    }
+    if (active && activeRuns.length < 32) {
+      const stepName = typeof run.latest_step?.name === 'string' ? run.latest_step.name.trim().slice(0, 48) : '';
+      const ds = run.diff_summary;
+      const diffAdds = ds ? (Number(ds.additions ?? ds.insertions ?? 0) || 0) : 0;
+      const diffDels = ds ? (Number(ds.deletions ?? 0) || 0) : 0;
+      activeRuns.push({
+        run_id: run.run_id, environment_id: run.environment_id, session_id: run.session_id ?? '',
+        ...(run.parent_session_id ? { parent_session_id: run.parent_session_id } : {}),
+        ...(run.label ? { label: run.label } : {}),
+        backend: run.backend ?? '', model: run.model ?? '',
+        workspace_name: ws?.name ?? '', host_name: ws ? (hostNameById.get(ws.host_id) ?? '') : '',
+        ...(hasApproval ? { pending_approval_id: String(run.pending_approval_id) } : {}),
+        ...(stepName ? { latest_step_name: stepName } : {}),
+        ...(diffAdds > 0 || diffDels > 0 ? { diff_adds: diffAdds, diff_dels: diffDels } : {}),
       });
     }
     if (hasApproval || run.start_uncertain === true || run.state === 'failed' || (active && Boolean(run.error))) needsAttention += 1;
@@ -311,6 +328,7 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
       prs, previews: { active: previewList.length }, autopilots,
     },
     pending_approvals: pendingApprovals,
+    active_runs: activeRuns,
   };
 }
 
@@ -350,11 +368,26 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
       if (!isDisposed()) hub.publish({ topic: 'workspace', action: ev?.type ?? 'changed', resource_id: ev?.workspace_id ?? null, detail: ev });
     }));
   }
+  const LIVE_STEP_EVENTS = new Set(['tool_call', 'tool_start', 'step']);
+  const stepLastPub = new Map();
+  const allowRunKind = (kind, runId) => {
+    if (HIGH_SIGNAL_RUN_EVENTS.has(kind)) {
+      if (kind === 'exited' && runId) stepLastPub.delete(runId);
+      return true;
+    }
+    if (!LIVE_STEP_EVENTS.has(kind) || !runId) return false;
+    const now = Date.now();
+    if (now - (stepLastPub.get(runId) ?? 0) < 1000) return false;
+    stepLastPub.set(runId, now);
+    if (stepLastPub.size > 128) stepLastPub.clear();
+    return true;
+  };
   if (typeof coordinator?.subscribeAll === 'function') {
     unsubs.push(coordinator.subscribeAll(change => {
       if (isDisposed()) return;
-      if (change?.type === 'event' && !HIGH_SIGNAL_RUN_EVENTS.has(change.kind)) return;
-      hub.publish({ topic: 'run', action: change?.kind ?? 'updated', resource_id: change?.run?.run_id ?? change?.environment_id ?? null, detail: change?.run });
+      const runId = change?.run?.run_id ?? change?.environment_id ?? null;
+      if (change?.type === 'event' && !allowRunKind(change.kind, runId)) return;
+      hub.publish({ topic: 'run', action: change?.kind ?? 'updated', resource_id: runId, detail: change?.run });
     }));
   } else if (daemons) {
     const hookedClients = new WeakSet();
@@ -365,7 +398,7 @@ export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, dae
       const prevUnsub = hostId ? clientUnsubs.get(hostId) : null;
       if (typeof prevUnsub === 'function') { try { prevUnsub(); } catch { /* ignore */ } }
       const unsub = client.onEvent(ev => {
-        if (isDisposed() || !HIGH_SIGNAL_RUN_EVENTS.has(ev?.kind)) return;
+        if (isDisposed() || !allowRunKind(ev?.kind, ev?.run_id)) return;
         queueMicrotask(() => {
           if (isDisposed()) return;
           let view;

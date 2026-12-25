@@ -13,11 +13,13 @@ import {
 import { STUDIO_SANDBOX_BATCH_TOOL, createSandboxBatchTool } from './sandbox-batch-tool.mjs';
 import { STUDIO_SANDBOX_DELEGATE_TOOL, createSandboxDelegateTool } from './sandbox-delegation.mjs';
 import { STUDIO_SANDBOX_PIPELINE_TOOL, createSandboxPipelineTool } from './sandbox-pipeline-tool.mjs';
+import { STUDIO_SANDBOX_REVIEW_LOOP_TOOL, createSandboxReviewLoopTool } from './sandbox-review-loop.mjs';
 
 export {
   STUDIO_SANDBOX_BATCH_TOOL, createSandboxBatchTool,
   STUDIO_SANDBOX_DELEGATE_TOOL, createSandboxDelegateTool,
   STUDIO_SANDBOX_PIPELINE_TOOL, createSandboxPipelineTool,
+  STUDIO_SANDBOX_REVIEW_LOOP_TOOL, createSandboxReviewLoopTool,
   extractStructuredJsonOutput, parseStudioTargetDirective, redactSubagentDiagnostic, redactSubagentText,
 };
 export const STUDIO_SANDBOX_PROVIDER_NAME = 'studio-sandbox';

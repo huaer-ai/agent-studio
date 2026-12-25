@@ -136,6 +136,7 @@ export class OwnerEventHub {
       ts: this.clock(),
       summary: snap.summary,
       pending_approvals: snap.pending_approvals,
+      active_runs: Array.isArray(snap.active_runs) ? snap.active_runs : [],
     };
   }
 
@@ -172,6 +173,7 @@ export class OwnerEventHub {
       resource_id: resource_id === null || resource_id === undefined ? null : String(resource_id),
       summary: snap.summary,
       pending_approvals: snap.pending_approvals,
+      active_runs: Array.isArray(snap.active_runs) ? snap.active_runs : [],
       ...(cleanDetail ? { detail: cleanDetail } : {}),
     };
     this.buffer.push(event);

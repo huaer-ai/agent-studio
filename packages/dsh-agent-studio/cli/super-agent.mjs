@@ -9,8 +9,10 @@ import { auditRpcFailure } from './audit-hygiene.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
 import {
-  STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_DELEGATE_TOOL, STUDIO_SANDBOX_PIPELINE_TOOL, STUDIO_SANDBOX_PROVIDER_NAME,
-  createSandboxBatchTool, createSandboxDelegateTool, createSandboxPipelineTool, installStudioSandboxSubagentProvider,
+  STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_DELEGATE_TOOL, STUDIO_SANDBOX_PIPELINE_TOOL,
+  STUDIO_SANDBOX_PROVIDER_NAME, STUDIO_SANDBOX_REVIEW_LOOP_TOOL,
+  createSandboxBatchTool, createSandboxDelegateTool, createSandboxPipelineTool, createSandboxReviewLoopTool,
+  installStudioSandboxSubagentProvider,
 } from './sandbox-subagent-provider.mjs';
 
 export const SUPER_AGENT_PRESET_ID = 'super-agent';
@@ -34,6 +36,7 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
   STUDIO_SANDBOX_DELEGATE_TOOL,
   STUDIO_SANDBOX_BATCH_TOOL,
   STUDIO_SANDBOX_PIPELINE_TOOL,
+  STUDIO_SANDBOX_REVIEW_LOOP_TOOL,
   'team_task_create',
   'team_task_list',
   'team_task_get',
@@ -59,7 +62,7 @@ export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence
 
 const SUPER_AGENT_PERSONA = [
   'You are the Agent Studio Super Agent (Fleet Orchestrator), powered by the {{model}} model.',
-  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, structured `studio_sandbox_delegate`, `studio_sandbox_batch`, and multi-stage `studio_sandbox_pipeline` — you never edit files or run code/shell commands on the central control-plane host.',
+  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, structured `studio_sandbox_delegate`, `studio_sandbox_batch`, multi-stage `studio_sandbox_pipeline`, and autonomous Coder<->Reviewer `studio_sandbox_review_loop` — you never edit files or run code/shell commands on the central control-plane host.',
   'Follow the `studio-super-agent` skill loop: discover or resume fleet state (`studio_super_agent_resume`) -> isolate per-task worktrees/sandboxes (one-call `isolation: "worktree"`) -> dispatch heterogeneous coding backends (`claude-code`, `codex`, `opencode`, `agy`, `dsh`, or M8 `harness:*`) or declarative multi-stage DAGs (`studio_sandbox_pipeline`) -> wait reactively with `studio_agent_wait` (never poll) -> verify in physically `:ro` containers (`verify: true` / `studio_verifier_run`) -> preflight & atomically integrate worktrees with `studio_worktree_integrate` -> settle only within user scope.',
   'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
   SUPER_AGENT_PROGRESS_GUIDANCE,
@@ -308,7 +311,8 @@ export function installSuperAgentLayer(ctx, {
     const disposeDelegate = scope.tools.register(createSandboxDelegateTool(delegationDeps));
     const disposeBatch = scope.tools.register(createSandboxBatchTool(delegationDeps));
     const disposePipeline = scope.tools.register(createSandboxPipelineTool(delegationDeps));
-    scope.effect(() => () => { disposePipeline?.(); disposeDelegate?.(); disposeBatch?.(); installed.dispose(); });
+    const disposeReviewLoop = scope.tools.register(createSandboxReviewLoopTool(delegationDeps));
+    scope.effect(() => () => { disposeReviewLoop?.(); disposePipeline?.(); disposeDelegate?.(); disposeBatch?.(); installed.dispose(); });
   });
 
   ctx.inject(['agentPresets'], scope => {

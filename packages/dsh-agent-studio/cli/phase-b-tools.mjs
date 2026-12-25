@@ -161,6 +161,7 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
         target_workspace_id: { type: 'string' },
         source_workspace_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
         dry_run: { type: 'boolean' },
+        include_diffs: { type: 'boolean' },
         allow_overlap: { type: 'boolean' },
         label: { type: 'string' },
       },

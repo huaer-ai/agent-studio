@@ -27,7 +27,7 @@ const remembered={
 const openStudioTab=(name,nextIntent=null)=>{remembered.set(name);if(tabRequestListeners.size===0) {pendingTabIntent=nextIntent;} else {pendingTabIntent=null;for(const fn of tabRequestListeners) fn(name,nextIntent);} activeLayout?.selectPanel?.(PANEL_ID);};
 const openRunsPanel=()=>openStudioTab(`runs`);
 const startSuperAgentSession=()=>{if(activePaletteHandlers?.startSuperAgent) void activePaletteHandlers.startSuperAgent();else openStudioTab(`runs`);};
-let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],resyncSeq:0,lastEventAt:0,isLeader:false};
+let eventStreamSnapshot={mode:`idle`,cursor:0,summary:null,pendingApprovals:[],activeRuns:[],resyncSeq:0,lastEventAt:0,isLeader:false};
 const emitEventSnapshot=next=>{eventStreamSnapshot=next;for(const fn of eventStreamListeners) { try { fn(eventStreamSnapshot); } catch(err) { console.warn(err); } }};
 const emitEventChange=(kind,payload)=>{for(const fn of eventChangeListeners) { try { fn(kind,payload); } catch(err) { console.warn(err); } }};
 function useGlobalEvents() {

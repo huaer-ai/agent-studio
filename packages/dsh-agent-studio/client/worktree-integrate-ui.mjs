@@ -18,6 +18,28 @@ function wtiFormatNextSteps(t, resume) {
   return Array.isArray(resume.recommended_next_steps) ? resume.recommended_next_steps : [];
 }
 
+function wtiRenderDiffPatch(h, patch) {
+  const lines = String(patch ?? '').split('\n');
+  return h('pre', {
+    className: 'as-mono',
+    'data-testid': 'wti-diff-preview',
+    style: {
+      margin: '4px 0 0', padding: '6px 8px', maxHeight: '220px', overflow: 'auto',
+      borderRadius: '6px', background: 'var(--as-layer)', border: '1px solid var(--as-soft)',
+      fontSize: '11px', lineHeight: '1.45', whiteSpace: 'pre',
+    },
+  }, ...lines.map((line, i) => {
+    const color = line.startsWith('+') && !line.startsWith('+++ ')
+      ? 'var(--as-ok, #30a46c)'
+      : line.startsWith('-') && !line.startsWith('--- ')
+        ? 'var(--as-danger, #e5484d)'
+        : line.startsWith('@@')
+          ? 'var(--as-accent, #3b82f6)'
+          : undefined;
+    return h('div', { key: i, style: color ? { color } : undefined }, line || ' ');
+  }));
+}
+
 function wtiDefaultTargetId(workspaces = []) {
   const nonWt = workspaces.find(w => w && !w.branch);
   return (nonWt ?? workspaces[0])?.workspace_id ?? '';
@@ -41,6 +63,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const [error, setError] = useState(null);
     const [preflight, setPreflight] = useState(null);
     const [applied, setApplied] = useState(null);
+    const [openDiffKey, setOpenDiffKey] = useState(null);
 
     useEffect(() => {
       if (!list.some(w => w.workspace_id === targetId)) {
@@ -72,10 +95,12 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           target_workspace_id: targetId,
           source_workspace_ids: sourceIds,
           dry_run: dryRun,
+          ...(dryRun ? { include_diffs: true } : {}),
         });
         if (dryRun) {
           setPreflight(res);
           setApplied(null);
+          setOpenDiffKey(null);
         } else {
           setApplied(res);
           setPreflight(null);
@@ -138,8 +163,44 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           ? h('div', { className: 'as-mono', style: { fontSize: '11px', marginTop: '3px' } },
               preflight.overlaps.slice(0, 6).map(o => `${o.path} (${o.workspace_ids.length}×)`).join(', ')) : null,
         Array.isArray(preflight.per_worktree) && preflight.per_worktree.length > 0
-          ? h('div', { className: 'as-muted as-mono', style: { fontSize: '11px', marginTop: '3px' } },
-              preflight.per_worktree.map(w => `${w.name}: ${w.files?.length ?? 0}f ${w.check_ok ? '✓' : '✗'}`).join(' · ')) : null) : null,
+          ? (() => {
+              const overlapSet = new Set((preflight.overlaps ?? []).map(o => o.path));
+              return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '5px' } },
+                ...preflight.per_worktree.map(w => {
+                  const diffs = Array.isArray(w.file_diffs) ? w.file_diffs : [];
+                  return h('div', {
+                    key: w.workspace_id,
+                    style: { paddingTop: '4px', borderTop: '1px solid var(--as-soft)' },
+                    'data-testid': `wti-wt-${w.workspace_id}`,
+                  },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', flexWrap: 'wrap' } },
+                      h('strong', { className: 'as-mono' }, w.name),
+                      w.branch ? h('span', { className: 'as-chip as-mono' }, `⎇ ${w.branch}`) : null,
+                      h('span', { className: 'as-muted as-mono' }, `${w.files?.length ?? 0}f ${w.check_ok ? '✓' : '✗'}`),
+                      w.check_error ? h('span', { style: { color: 'var(--as-danger, #e5484d)' } }, w.check_error) : null),
+                    diffs.length === 0
+                      ? h('div', { className: 'as-muted', style: { fontSize: '11px', marginTop: '2px' } }, t.saIntegrateNoChanges ?? 'No pending changes')
+                      : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '3px' } },
+                          ...diffs.map(fd => {
+                            const key = `${w.workspace_id}:${fd.path}`;
+                            const isOpen = openDiffKey === key;
+                            const isOverlap = overlapSet.has(fd.path);
+                            return h('div', { key },
+                              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', minWidth: 0 } },
+                                h('span', { className: 'as-mono as-name', title: fd.path }, fd.path),
+                                fd.status === 'untracked' ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' } }, t.saIntegrateNewTag ?? 'new') : null,
+                                isOverlap ? h('span', { className: 'as-chip', 'data-tone': 'bad', style: { flex: 'none' } }, t.saIntegrateOverlapTag ?? 'overlap') : null,
+                                h('span', { className: 'as-muted as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, `+${fd.additions ?? 0}/-${fd.deletions ?? 0}`),
+                                h(Button, {
+                                  label: isOpen ? (t.saIntegrateDiffHide ?? 'Hide diff') : (t.saIntegrateDiffShow ?? 'Diff'),
+                                  small: true, variant: 'ghost',
+                                  onClick: () => setOpenDiffKey(isOpen ? null : key),
+                                  testId: `wti-file-diff-btn-${w.workspace_id}`,
+                                })),
+                              isOpen ? wtiRenderDiffPatch(h, fd.patch) : null);
+                          })));
+                }));
+            })() : null) : null,
       applied ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'wti-applied-result' },
         typeof t.saIntegrateDone === 'function'
           ? t.saIntegrateDone(applied.applied_files?.length ?? 0, applied.backup_checkpoint?.short_oid ?? '')
