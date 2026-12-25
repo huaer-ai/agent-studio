@@ -229,7 +229,7 @@ export function createEgressGatewayCard({ React, call, Badge, Button, Problem })
             h('div', { className: 'as-list-row', 'data-testid': `egress-denied-row-${item.host}` },
               h('code', { className: 'as-mono', style: { fontWeight: 600 } }, item.host),
               Number(item.count) > 1 ? h('span', { className: 'as-chip as-mono', 'data-tone': 'warn' }, `×${item.count}`) : null,
-              h('span', { className: 'as-chip as-mono', 'data-tone': isSsrf ? 'bad' : 'warn' }, item.reason),
+              h('span', { className: 'as-chip as-mono', 'data-tone': isSsrf ? 'bad' : 'warn', title: item.reason }, t.egressReasons?.[item.reason] ?? item.reason),
               ts ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ts) : null,
               h('span', { className: 'as-grow' }),
               h('div', { className: 'as-actions' },

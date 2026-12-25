@@ -74,6 +74,31 @@ function ntOriginUrl(path) {
   return origin && origin !== 'null' ? `${origin}${path}` : path;
 }
 
+async function ntCopyText(text) {
+  const str = String(text ?? '');
+  if (!str) return false;
+  const clip = globalThis.navigator?.clipboard;
+  if (typeof clip?.writeText === 'function') {
+    try { await clip.writeText(str); return true; } catch (err) { console.debug?.('[agent-studio] clipboard write fallback', err); }
+  }
+  const doc = globalThis.document;
+  if (!doc?.body || typeof doc.execCommand !== 'function') return false;
+  const ta = doc.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;left:-9999px;top:0';
+  doc.body.appendChild(ta);
+  try {
+    ta.select();
+    return Boolean(doc.execCommand('copy'));
+  } catch (err) {
+    console.debug?.('[agent-studio] execCommand copy failed', err);
+    return false;
+  } finally {
+    ta.remove();
+  }
+}
+
 function ntEndpointHost(endpoint) {
   try { return new URL(endpoint).host; }
   catch (err) { return `${String(endpoint).slice(0, 32)} (${err.name})`; }
@@ -143,11 +168,11 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             h(TextInput, { value: form.name, onChange: v => set('name', v), placeholder: 'owner-feishu', testId: 'notify-channel-name' })),
           h(Field, { label: t.notifyChannelKind },
             h('select', { className: 'as-input', value: form.kind, 'data-testid': 'notify-channel-kind', onChange: e => set('kind', e.target.value) },
-              ...NT_KINDS.map(([v, label]) => h('option', { key: v, value: v }, label))))),
+              ...NT_KINDS.map(([v, label]) => h('option', { key: v, value: v }, t.notifyKinds?.[v] ?? label))))),
         form.kind === 'telegram'
-          ? h(Field, { label: t.notifyTelegramChat },
+          ? h(Field, { label: t.notifyTelegramChat, wide: true },
             h(TextInput, { value: form.chat_id, onChange: v => set('chat_id', v), placeholder: '123456789', mono: true, testId: 'notify-chat-id' }))
-          : h(Field, { label: t.notifyWebhookUrl },
+          : h(Field, { label: t.notifyWebhookUrl, wide: true },
             h(TextInput, { value: form.webhook_url, onChange: v => set('webhook_url', v), placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', mono: true, testId: 'notify-webhook-url' })),
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.notifySecretRef },
@@ -164,7 +189,7 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
             testIdPrefix: 'notify-inline-secret',
           }))),
-        h(Field, { label: t.notifyCallbackMode },
+        h(Field, { label: t.notifyCallbackMode, wide: true },
           h('select', { className: 'as-input', value: form.callback_mode, 'data-testid': 'notify-callback-mode', onChange: e => set('callback_mode', e.target.value) },
             h('option', { value: 'pwa_link_only' }, t.notifyMode7A),
             h('option', { value: 'interactive_callback' }, t.notifyMode7B))),
@@ -183,13 +208,13 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
             onSaved: r => setCredMap(prev => ({ ...prev, [r]: { configured: true, writable: true } })),
             testIdPrefix: 'notify-inline-signing',
           }))) : null,
-        is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
+        is7B ? h('label', { className: 'as-row as-wide', style: { gap: '8px' } },
           h('input', { type: 'checkbox', checked: form.high_risk_require_pwa, 'data-testid': 'notify-high-risk-pwa', onChange: e => set('high_risk_require_pwa', e.target.checked) }),
           h('span', null, t.notifyHighRiskPwa)) : null,
-        is7B ? h('label', { className: 'as-row', style: { gap: '8px' } },
+        is7B ? h('label', { className: 'as-row as-wide', style: { gap: '8px' } },
           h('input', { type: 'checkbox', checked: form.commands_enabled, 'data-testid': 'notify-commands-enabled', onChange: e => set('commands_enabled', e.target.checked) }),
           h('span', null, t.notifyCommandsEnabled)) : null,
-        h('div', { className: 'as-actions' },
+        h('div', { className: 'as-actions as-wide' },
           h(Button, { label: t.save, variant: 'primary', submit: true, disabled: busy !== null || !canSave, testId: 'notify-channel-save' }))));
   }
 
@@ -240,12 +265,12 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
 
     const copyUrl = async (id, path) => {
       const full = ntOriginUrl(path);
-      try {
-        await globalThis.navigator?.clipboard?.writeText?.(full);
+      const ok = await ntCopyText(full);
+      if (ok) {
         setCopiedId(id);
         setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500);
-      } catch (err) {
-        setNotice(`${t.copyManually} (${err?.message ?? full})`);
+      } else {
+        setNotice(`${t.copyManually} (${full})`);
       }
     };
 
@@ -340,9 +365,11 @@ export function createNotifyTab({ React, call, Badge, Button, Field, TextInput, 
         return h('div', { key: ch.channel_id, className: 'as-card', 'data-testid': 'notify-channel-row', 'data-channel-id': ch.channel_id },
           h('div', { className: 'as-row' },
             h('strong', null, ch.name),
-            h(Badge, { state: ch.state, label: ch.state }),
-            h('span', { className: 'as-chip' }, ch.kind),
-            h('span', { className: 'as-chip' }, ch.callback_mode === 'interactive_callback' ? (ch.config?.commands_enabled ? 'Mode 7B + Cmd' : 'Mode 7B') : 'Mode 7A'),
+            h(Badge, { state: ch.state, label: t.apStates?.[ch.state] ?? t.state?.[ch.state] ?? ch.state }),
+            h('span', { className: 'as-chip' }, t.notifyKinds?.[ch.kind] ?? ch.kind),
+            h('span', { className: 'as-chip' }, ch.callback_mode === 'interactive_callback'
+              ? (ch.config?.commands_enabled ? (t.notifyModeChip7BCmd ?? 'Mode 7B + Cmd') : (t.notifyModeChip7B ?? 'Mode 7B'))
+              : (t.notifyModeChip7A ?? 'Mode 7A')),
             h('span', { className: 'as-grow' }),
             h(Button, {
               label: t.notifySendTest, small: true, disabled: busy !== null || isPaused, testId: `notify-channel-test-${ch.channel_id}`,

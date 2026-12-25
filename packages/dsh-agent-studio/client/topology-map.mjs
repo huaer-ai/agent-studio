@@ -136,7 +136,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
               const myWs = workspaces.filter(w => w.host_id === host.host_id);
               const hostActive = myWs.some(w => activeEnvIds.has(w.workspace_id));
               const wireTone = avail !== 'ready' ? 'offline' : hostActive ? 'active' : 'ready';
-              const transportLabel = host.transport === 'daemon' ? '反向 WS' : 'SSH';
+              const transportLabel = host.transport === 'daemon' ? (t.topoTransportWs ?? 'Reverse WS') : 'SSH';
               const prof = profiles.find(p => p.profile_id === host.profile_id);
               const eg = egressMap[host.host_id];
               const res = resourcesByHost[host.host_id] ?? telemetryByHost?.[host.host_id]?.resources ?? null;
@@ -154,7 +154,7 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                     h('span', { className: 'as-dot', 'data-tone': avail === 'ready' ? 'ok' : avail === 'failed' ? 'bad' : 'warn' }),
                     h('strong', { className: 'as-title' }, host.name),
                     host.arch ? h('span', { className: 'as-chip as-mono' }, host.arch) : null,
-                    res?.best ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, '★ Best') : null,
+                    res?.best ? h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.pickChosen ? `★ ${t.pickChosen}` : '★ Best') : null,
                     h('span', { className: 'as-grow' }),
                     avail === 'ready' && openHere ? h(Button, { label: `+ ${t.openHere}`, small: true, variant: 'ghost', onClick: () => openHere(host.host_id) }) : null),
                   h('div', { className: 'as-chips' },
@@ -175,10 +175,10 @@ export function createTopologySection({ React, call, Button, hostAvailability })
                     ...cliTools.map(tool => h('span', { key: tool, className: 'as-chip as-mono' }, tool))),
                   res ? h('div', { className: 'as-topo-meter-box', 'data-testid': `topo-resources-${host.name}` },
                     h('div', { className: 'as-muted as-mono' }, [
-                      res.cores !== null ? `${res.cores} cores` : null,
-                      res.load1 !== null ? `load ${res.load1}` : null,
-                      tmHumanKb(res.memory_available_kb) ? `RAM ${tmHumanKb(res.memory_available_kb)}` : null,
-                      tmHumanKb(res.disk_free_kb) ? `Disk ${tmHumanKb(res.disk_free_kb)}` : null,
+                      res.cores !== null ? (t.cores ? t.cores(res.cores) : `${res.cores} cores`) : null,
+                      res.load1 !== null ? (t.loadOne ? t.loadOne(res.load1) : `load ${res.load1}`) : null,
+                      tmHumanKb(res.memory_available_kb) ? (t.topoRamFree ? t.topoRamFree(tmHumanKb(res.memory_available_kb)) : `RAM ${tmHumanKb(res.memory_available_kb)}`) : null,
+                      tmHumanKb(res.disk_free_kb) ? (t.topoDiskFree ? t.topoDiskFree(tmHumanKb(res.disk_free_kb)) : `Disk ${tmHumanKb(res.disk_free_kb)}`) : null,
                     ].filter(Boolean).join(' · ')),
                     loadPct !== null ? h('div', { className: 'as-meter' },
                       h('div', { className: 'as-meter-fill', 'data-tone': loadPct > 85 ? 'bad' : loadPct > 60 ? 'warn' : 'ok', style: { width: `${Math.max(6, loadPct)}%` } })) : null) : null),
@@ -222,7 +222,8 @@ export function createTopologySection({ React, call, Button, hostAvailability })
             onClick: () => setPolicyOpen(v => !v), 'data-testid': 'topo-policy-toggle',
           },
             h('strong', null, `${policyOpen ? '▾' : '▸'} ⚖️ ${t.topoLoadBalanceTitle ?? 'Load balancing & default placement'}`)),
-          h('span', { className: 'as-chip', 'data-tone': prefs.autoBalance ? 'ok' : undefined }, prefs.autoBalance ? 'Auto LB: ON' : 'Auto LB: OFF')),
+          h('span', { className: 'as-chip', 'data-tone': prefs.autoBalance ? 'ok' : undefined, 'data-testid': 'topo-auto-lb-chip' },
+            prefs.autoBalance ? (t.topoAutoLbOn ?? 'Auto LB: ON') : (t.topoAutoLbOff ?? 'Auto LB: OFF'))),
         policyOpen ? h('div', { className: 'as-section', style: { gap: '8px', paddingTop: '4px' } },
           h('label', { className: 'as-row', style: { cursor: 'pointer' } },
             h('input', { type: 'checkbox', checked: prefs.autoBalance, onChange: () => togglePref('autoBalance'), 'data-testid': 'topo-pref-auto-balance' }),
