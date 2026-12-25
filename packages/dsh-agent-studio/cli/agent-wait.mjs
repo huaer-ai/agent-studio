@@ -5,6 +5,7 @@ import { isPlainObject, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import { resolveDispatchHarness } from './v07-rpc.mjs';
 import { saveRunPromptDigest } from './collab-rpc.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -324,7 +325,17 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
-      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (input.backend === 'agy' || String(input.model ?? '').startsWith('subscription/'))) {
+      let effectiveModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+      if (!effectiveModel && !harness && workspaces?.get && profiles?.assignedForExecution) {
+        try {
+          const ws = workspaces.get(principal, input.environment_id);
+          const prof = ws?.host_id ? profiles.assignedForExecution(principal, ws.host_id)?.content : null;
+          effectiveModel = resolveDefaultBackendModel(prof, input.backend);
+        } catch (err) {
+          console.warn('agent.dispatch default model lookup skipped:', err?.message ?? err);
+        }
+      }
+      if (typeof ensureFreshSubscription === 'function' && workspaces?.get && (input.backend === 'agy' || String(effectiveModel ?? '').startsWith('subscription/'))) {
         const ws = workspaces.get(principal, input.environment_id);
         if (ws?.host_id) await ensureFreshSubscription(ws.host_id, input.backend);
       }
@@ -336,11 +347,11 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
           registeredRunId = runId;
           runLineage.recordDispatched(principal, {
             run_id: runId, environment_id: input.environment_id, session_id: input.session_id,
-            backend: input.backend, model: input.model ?? '', state: RunState.running, last_seq: 0,
+            backend: input.backend, model: effectiveModel ?? '', state: RunState.running, last_seq: 0,
           }, meta);
         }
         : undefined;
-      const dispatchReq = { ...input, ...(harness ? { harness } : {}), ...(onRunRegistered ? { onRunRegistered } : {}) };
+      const dispatchReq = { ...input, ...(effectiveModel ? { model: effectiveModel } : {}), ...(harness ? { harness } : {}), ...(onRunRegistered ? { onRunRegistered } : {}) };
       let run;
       try {
         run = runLineage

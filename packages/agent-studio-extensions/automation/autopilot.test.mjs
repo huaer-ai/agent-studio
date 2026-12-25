@@ -352,9 +352,9 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     assert.equal(res2.verdict, 'needs_human');
     assert.match(res2.summary, /permission requested: external_directory/);
 
-    // Codex inside :ro Verifier must pass permission_mode: 'full_access' so Codex skips nested Linux bwrap
-    // while Docker VFS :ro mechanically protects /workspace.
+    // Codex inside :ro Verifier must pass permission_mode: 'full_access' and auto-resolve profile default model when omitted.
     scenario = 'pass';
+    const origAssigned = service.profiles?.assignedForExecution;
     const res3 = await service.runStandaloneVerifier(store.principal, {
       workspace_id: 'ws-coder',
       backend: 'codex',
@@ -364,5 +364,29 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     assert.equal(startCalls[2].backend, 'codex');
     assert.equal(startCalls[2].permission_mode, 'full_access');
     assert.equal(createCalls[2].workspace_read_only, true);
+    void origAssigned;
+
+    // When profile configures an openai-responses provider, verifier auto-resolves default codex model if omitted.
+    const { store: s2, service: svc2 } = makeFixture(t, { withDaemon: daemon });
+    const profContent = {
+      sandbox_spec: { image: 'agent-studio-sandbox:rb-all-arm64' },
+      model_config: { providers: { 'hroze-openai': { api: 'openai-responses', models: ['deepseek-v4.1-flash'] } } },
+    };
+    const origAssignedFn = svc2.runStandaloneVerifier;
+    void origAssignedFn;
+    const { runReadOnlyVerifier } = await import('./verifier-runner.mjs');
+    const res4 = await runReadOnlyVerifier({
+      store: s2,
+      hosts: { get: () => ({ host_id: 'h-1', name: 'h1', state: 'ready', docker_ready: true, generation: 1 }) },
+      workspaces: { get: () => ({ workspace_id: 'ws-coder', host_id: 'h-1', name: 'coder', remote_root: '/srv/app', state: 'ready' }) },
+      profiles: { assignedForExecution: () => ({ content: profContent }) },
+      daemons: { ensureConnected: async () => daemon },
+      principal: s2.principal,
+      sourceEnvId: 'ws-coder',
+      backend: 'codex',
+      prompt: 'Check default model',
+    });
+    assert.equal(res4.verdict, 'pass');
+    assert.equal(startCalls[3].model, 'hroze-openai/deepseek-v4.1-flash');
   });
 });

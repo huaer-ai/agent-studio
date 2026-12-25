@@ -145,6 +145,47 @@ export function resolveModelRoute(profileContent, backend, model) {
   return '';
 }
 
+const PROFILE_MODEL_AUTO_BACKENDS = new Set([AgentBackend.claudeCode, AgentBackend.codex, AgentBackend.opencode]);
+
+/**
+ * Resolve a host profile's default `<route>/<model>` when a caller dispatches a coding backend
+ * (`claude-code`, `codex`, `opencode`) without specifying an explicit `model`.
+ * Prevents CLI built-in defaults (e.g. Codex `gpt-5.6-sol`) from failing against custom Egress Gateway routes.
+ */
+export function resolveDefaultBackendModel(profileContent, backend) {
+  const norm = normalizeBackend(backend);
+  if (!PROFILE_MODEL_AUTO_BACKENDS.has(norm)) return undefined;
+  const providers = profileContent?.model_config?.providers;
+  if (!providers || typeof providers !== 'object') return undefined;
+  const allowed = BACKEND_PROTOCOLS[norm] ?? [];
+  const firstModelOf = prov => {
+    if (!Array.isArray(prov?.models)) return '';
+    for (const item of prov.models) {
+      const id = typeof item === 'string' ? item.trim() : (typeof item?.id === 'string' ? item.id.trim() : '');
+      if (id) return id;
+    }
+    return '';
+  };
+  const bindings = profileContent?.model_config?.backend_bindings ?? {};
+  const bound = Object.hasOwn(bindings, norm)
+    ? bindings[norm]
+    : (norm === AgentBackend.claudeCode && Object.hasOwn(bindings, 'claude') ? bindings.claude : undefined);
+  if (bound?.provider && Object.hasOwn(providers, bound.provider)) {
+    const prov = providers[bound.provider];
+    if (prov && allowed.includes(prov.api)) {
+      const m = (typeof bound.model === 'string' ? bound.model.trim() : '') || firstModelOf(prov);
+      if (m) return m.includes('/') ? m : `${bound.provider}/${m}`;
+    }
+  }
+  for (const route of Object.keys(providers).sort()) {
+    const prov = providers[route];
+    if (!prov || !allowed.includes(prov.api)) continue;
+    const m = firstModelOf(prov);
+    if (m) return m.includes('/') ? m : `${route}/${m}`;
+  }
+  return undefined;
+}
+
 /** Verify F6 credential presence for the resolved model provider route before switching or saving defaults (#59). */
 export async function checkRouteCredential(profileContent, backend, model, checkCredentialConfigured) {
   if (typeof model === 'string' && model.startsWith('subscription/')) return;

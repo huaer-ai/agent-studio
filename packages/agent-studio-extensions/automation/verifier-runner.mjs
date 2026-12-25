@@ -3,6 +3,30 @@ import { EnvironmentState, HostState, StudioError, id, requireThat } from '../..
 import { AUTOPILOT_LIMITS, ApprovalOnTimeout, VerifierVerdict } from './constants.mjs';
 
 const VERDICT_VALUES = new Set(Object.values(VerifierVerdict));
+const VERIFIER_PROTOCOLS = Object.freeze({
+  'claude-code': ['anthropic-messages'],
+  codex: ['openai-responses'],
+  opencode: ['anthropic-messages', 'openai-responses', 'openai-completions'],
+});
+
+function resolveVerifierDefaultModel(profileContent, backend) {
+  const allowed = VERIFIER_PROTOCOLS[backend];
+  const providers = profileContent?.model_config?.providers;
+  if (!allowed || !providers || typeof providers !== 'object') return undefined;
+  const firstModel = prov => (Array.isArray(prov?.models) ? prov.models.map(m => (typeof m === 'string' ? m.trim() : String(m?.id ?? '').trim())).find(Boolean) : '') || '';
+  const bound = profileContent?.model_config?.backend_bindings?.[backend];
+  if (bound?.provider && Object.hasOwn(providers, bound.provider) && allowed.includes(providers[bound.provider]?.api)) {
+    const m = (typeof bound.model === 'string' ? bound.model.trim() : '') || firstModel(providers[bound.provider]);
+    if (m) return m.includes('/') ? m : `${bound.provider}/${m}`;
+  }
+  for (const route of Object.keys(providers).sort()) {
+    const prov = providers[route];
+    if (!prov || !allowed.includes(prov.api)) continue;
+    const m = firstModel(prov);
+    if (m) return m.includes('/') ? m : `${route}/${m}`;
+  }
+  return undefined;
+}
 
 /**
  * Parse a structured Verifier verdict envelope (`<verifier_verdict>{...}</verifier_verdict>`).
@@ -280,13 +304,14 @@ export async function runReadOnlyVerifier({
     // Codex CLI's nested Linux bwrap sandbox cannot run inside hardened --cap-drop=ALL Docker containers.
     // The ephemeral verifier container already enforces mechanical Linux VFS :ro on /workspace and --network none (I15).
     const verifierPermissionMode = backend === 'codex' ? 'full_access' : undefined;
+    const effectiveModel = (typeof model === 'string' && model.trim()) ? model.trim() : resolveVerifierDefaultModel(assignedProfile, backend);
 
     await daemon.startAgent({
       run_id: runId,
       env_id: verifierEnvId,
       session_id: `verifier:${apRunId}`,
       backend,
-      ...(model ? { model } : {}),
+      ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(verifierEnv ? { env: verifierEnv } : {}),
       ...(verifierPermissionMode ? { permission_mode: verifierPermissionMode } : {}),
       container_id: created.container_id,

@@ -4,6 +4,7 @@ import { PassThrough } from 'node:stream';
 import { AgentRun, RunState } from '../router/agent-run.mjs';
 import { RunLineageStore } from './run-lineage.mjs';
 import { dispatchAgentRpc, resolveWaitTimeoutLimits, waitForAgentRuns } from './agent-wait.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
 import { installOrchestratorTools } from './orchestrator-tools.mjs';
 import { DaemonClient } from '../hosts/daemon-client.mjs';
 import { groupRunsByParentSession } from '../client/run-inbox-helpers.mjs';
@@ -428,4 +429,42 @@ test('RunLineageStore.hookDaemons enables full_access for container Codex runs w
     unhook();
     lineage.dispose();
   }
+});
+
+test('resolveDefaultBackendModel & agent.dispatch auto-resolve host profile default model when omitted', async () => {
+  const profileContent = {
+    model_config: {
+      providers: {
+        'hroze-anthropic': { api: 'anthropic-messages', models: ['deepseek-v4.1-flash'] },
+        'hroze-openai': { api: 'openai-responses', models: [{ id: 'deepseek-v4.1-flash' }] },
+      },
+      backend_bindings: {
+        codex: { provider: 'hroze-openai', model: 'deepseek-v4.1-flash' },
+      },
+    },
+  };
+  assert.equal(resolveDefaultBackendModel(profileContent, 'codex'), 'hroze-openai/deepseek-v4.1-flash');
+  assert.equal(resolveDefaultBackendModel(profileContent, 'claude-code'), 'hroze-anthropic/deepseek-v4.1-flash');
+  assert.equal(resolveDefaultBackendModel(profileContent, 'opencode'), 'hroze-anthropic/deepseek-v4.1-flash');
+  assert.equal(resolveDefaultBackendModel(profileContent, 'agy'), undefined);
+
+  const dispatched = [];
+  await dispatchAgentRpc('agent.dispatch', {
+    op_id: 'op-def-1', environment_id: 'ws-1', session_id: 's-1', backend: 'codex', prompt: 'review diff',
+  }, undefined, 'owner', {
+    workspaces: { get: () => ({ workspace_id: 'ws-1', host_id: 'h-1' }) },
+    profiles: { assignedForExecution: () => ({ content: profileContent }) },
+    coordinator: { dispatchAgentRun: async (_p, req) => { dispatched.push(req); return { run_id: 'r-def-1', ...req }; } },
+  });
+  assert.equal(dispatched[0].model, 'hroze-openai/deepseek-v4.1-flash');
+
+  // Explicit model is never overridden.
+  await dispatchAgentRpc('agent.dispatch', {
+    op_id: 'op-def-2', environment_id: 'ws-1', session_id: 's-1', backend: 'codex', model: 'subscription/gpt-5', prompt: 'hi',
+  }, undefined, 'owner', {
+    workspaces: { get: () => ({ workspace_id: 'ws-1', host_id: 'h-1' }) },
+    profiles: { assignedForExecution: () => ({ content: profileContent }) },
+    coordinator: { dispatchAgentRun: async (_p, req) => { dispatched.push(req); return { run_id: 'r-def-2', ...req }; } },
+  });
+  assert.equal(dispatched[1].model, 'subscription/gpt-5');
 });
