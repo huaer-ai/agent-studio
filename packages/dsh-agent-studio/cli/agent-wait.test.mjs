@@ -369,3 +369,63 @@ test('M3 UI: RunsTab renders collapsible parent_session_id tree group and child 
   const labels = tree.filter(n => n.props?.['data-testid'] === 'run-label').map(n => n.children.join(''));
   assert.deepEqual(labels, ['api', 'web']);
 });
+
+test('resolveWaitTimeoutLimits & waitForAgentRuns survive Cordis Context proxies throwing on un-injected services', async () => {
+  const cordisProxy = new Proxy({
+    config: {},
+    get(name) {
+      if (name === 'tools') return { defaultTimeoutMs: 42_000 };
+      return undefined;
+    },
+  }, {
+    get(target, prop) {
+      if (prop === 'agent' || prop === 'tools') {
+        throw new Error(`property ${String(prop)} is not injected`);
+      }
+      return target[prop];
+    },
+  });
+  const limits = resolveWaitTimeoutLimits(cordisProxy);
+  assert.equal(limits.source, 'ctx.tools.defaultTimeoutMs');
+  assert.equal(limits.maxTimeoutMs, 32_000);
+
+  const throwingAllProxy = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === 'get') return () => undefined;
+      throw new Error(`property ${String(prop)} is not injected`);
+    },
+  });
+  const fallback = resolveWaitTimeoutLimits(throwingAllProxy);
+  assert.equal(fallback.source, 'default_conservative_50s');
+
+  const coord = makeFakeCoordinator();
+  coord.addRun('p1', { id: 'r-cordis', environment_id: 'env-1', session_id: 's1', backend: 'codex' });
+  coord.emit('r-cordis', { kind: 'exited', seq: 1, data: { exit_code: 0 } });
+  const waited = await waitForAgentRuns('p1', { run_ids: ['r-cordis'], timeout_ms: 1000 }, { coordinator: coord, ctx: throwingAllProxy });
+  assert.equal(waited.status, 'triggered');
+  assert.equal(waited.triggered[0].run_id, 'r-cordis');
+});
+
+test('RunLineageStore.hookDaemons enables full_access for container Codex runs while preserving read_only and bare-host modes', () => {
+  const lineage = new RunLineageStore({});
+  const fakeClient = { onClose() {} };
+  const unhook = lineage.hookDaemons({ clients: new Map([['h1', fakeClient]]) });
+  try {
+    // Container Codex with unset or auto_edit -> full_access (avoids nested Linux bwrap panic inside --cap-drop=ALL Docker).
+    assert.deepEqual(fakeClient.getStartMeta({ backend: 'codex', container_id: 'ctr-1' }), { permission_mode: 'full_access' });
+    lineage.withDispatchMeta({ permission_mode: 'auto_edit', label: 'c1' }, () => {
+      assert.deepEqual(fakeClient.getStartMeta({ backend: 'codex', container_id: 'ctr-1' }), { permission_mode: 'full_access', label: 'c1' });
+      // Bare-host Codex keeps auto_edit untouched.
+      assert.deepEqual(fakeClient.getStartMeta({ backend: 'codex' }), { permission_mode: 'auto_edit', label: 'c1' });
+      // Container claude-code keeps auto_edit untouched.
+      assert.deepEqual(fakeClient.getStartMeta({ backend: 'claude-code', container_id: 'ctr-1' }), { permission_mode: 'auto_edit', label: 'c1' });
+    });
+    // Explicit read_only is never weakened, even in container Codex.
+    lineage.withDispatchMeta({ permission_mode: 'read_only' }, () => {
+      assert.deepEqual(fakeClient.getStartMeta({ backend: 'codex', container_id: 'ctr-1' }), { permission_mode: 'read_only' });
+    });
+  } finally {
+    unhook();
+    lineage.dispose();
+  }
+});

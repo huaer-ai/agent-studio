@@ -277,6 +277,9 @@ export async function runReadOnlyVerifier({
     const verifierEnv = backend === 'opencode'
       ? { OPENCODE_PERMISSION: JSON.stringify({ external_directory: 'allow', bash: 'allow', read: 'allow', edit: 'deny' }) }
       : undefined;
+    // Codex CLI's nested Linux bwrap sandbox cannot run inside hardened --cap-drop=ALL Docker containers.
+    // The ephemeral verifier container already enforces mechanical Linux VFS :ro on /workspace and --network none (I15).
+    const verifierPermissionMode = backend === 'codex' ? 'full_access' : undefined;
 
     await daemon.startAgent({
       run_id: runId,
@@ -285,6 +288,7 @@ export async function runReadOnlyVerifier({
       backend,
       ...(model ? { model } : {}),
       ...(verifierEnv ? { env: verifierEnv } : {}),
+      ...(verifierPermissionMode ? { permission_mode: verifierPermissionMode } : {}),
       container_id: created.container_id,
       workdir: '/workspace',
       prompt: buildVerifierPrompt({ userPrompt: prompt, sourceLabel }),

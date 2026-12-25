@@ -17,7 +17,8 @@ export const PREVIEW_SCREENSHOT_VIEWPORTS = Object.freeze({
 
 const MAX_CONCURRENT_CAPTURES = 2;
 const MAX_PNG_BYTES = 1500 * 1024;
-const CAPTURE_TIMEOUT_MS = 14_000;
+const CAPTURE_TIMEOUT_MS = 20_000;
+const DEVTOOLS_START_TIMEOUT_MS = 12_000;
 const NAVIGATE_WAIT_MS = 7_000;
 const MAX_CONSOLE_ERRORS = 15;
 const HOP_BY_HOP = new Set([
@@ -259,7 +260,7 @@ async function runChromiumCapture({ bin, localPort, path, width, height, mobile,
         if (err) reject(err);
         else resolve(val);
       };
-      const t = setTimeout(() => done(new Error(`Chromium DevTools startup timed out: ${stderr.slice(-240)}`)), 8000);
+      const t = setTimeout(() => done(new Error(`Chromium DevTools startup timed out: ${stderr.slice(-240)}`)), DEVTOOLS_START_TIMEOUT_MS);
       t.unref?.();
       proc.once('error', err => done(err));
       proc.once('exit', code => done(new Error(`Chromium exited (${code}): ${stderr.slice(-240)}`)));

@@ -349,7 +349,15 @@ export class RunLineageStore {
       if (this.#disposed || !client || this.clientHooks.has(client)) return;
       this.clientHooks.add(client);
       this.#hookedClientSet.add(client);
-      client.getStartMeta = () => (this.#disposed ? null : this.currentDispatchMeta());
+      client.getStartMeta = params => {
+        if (this.#disposed) return null;
+        const meta = this.currentDispatchMeta();
+        if (params?.container_id && params?.backend === 'codex') {
+          const mode = params.permission_mode ?? meta?.permission_mode;
+          if (!mode || mode === 'auto_edit') return { ...(meta ?? {}), permission_mode: 'full_access' };
+        }
+        return meta;
+      };
       client.onAttachedRun = (env_id, summary, attached) => (this.#disposed ? undefined : this.ingestDaemonSummary({ env_id, summary, attached }));
       client.onClose?.(() => { this.#hookedClientSet.delete(client); });
     };

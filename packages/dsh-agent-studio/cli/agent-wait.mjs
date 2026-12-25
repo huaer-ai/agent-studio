@@ -16,16 +16,32 @@ const DEFAULT_CONSERVATIVE_MAX_TIMEOUT_MS = 50_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 25_000;
 const DSH_TIMEOUT_SAFETY_MARGIN_MS = 10_000;
 
+function readOptionalCtxValue(getter) {
+  try {
+    return getter();
+  } catch (err) {
+    // Cordis Context proxies throw synchronously when probing un-injected optional service names (e.g. ctx.agent).
+    return err instanceof Error ? undefined : undefined;
+  }
+}
+
+function readOptionalCtxService(ctx, name) {
+  if (!ctx) return undefined;
+  return readOptionalCtxValue(() => (typeof ctx.get === 'function' ? ctx.get(name) : undefined) ?? ctx[name]);
+}
+
 /**
  * Derive dynamic server-side timeout bounds from dsh runtime configuration when exposed,
  * reserving a safety margin so `studio_agent_wait` returns a structured snapshot before dsh times out the tool call.
  */
 export function resolveWaitTimeoutLimits(ctx) {
+  const tools = readOptionalCtxService(ctx, 'tools');
+  const agent = readOptionalCtxService(ctx, 'agent');
   const candidates = [
-    ['ctx.config.toolTimeoutMs', ctx?.config?.toolTimeoutMs],
-    ['ctx.tools.defaultTimeoutMs', ctx?.tools?.defaultTimeoutMs],
-    ['ctx.tools.timeoutMs', ctx?.tools?.timeoutMs],
-    ['ctx.agent.toolTimeoutMs', ctx?.agent?.toolTimeoutMs],
+    ['ctx.config.toolTimeoutMs', readOptionalCtxValue(() => ctx?.config?.toolTimeoutMs)],
+    ['ctx.tools.defaultTimeoutMs', readOptionalCtxValue(() => tools?.defaultTimeoutMs)],
+    ['ctx.tools.timeoutMs', readOptionalCtxValue(() => tools?.timeoutMs)],
+    ['ctx.agent.toolTimeoutMs', readOptionalCtxValue(() => agent?.toolTimeoutMs)],
   ];
   for (const [source, raw] of candidates) {
     if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
