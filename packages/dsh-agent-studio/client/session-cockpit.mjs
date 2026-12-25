@@ -7,6 +7,7 @@ import { createCockpitLiveRunStrip } from './cockpit-run-strip.mjs';
 import { createCockpitContextMeter } from './cockpit-context-meter.mjs';
 import { usePromptQueueAutoDrain } from './cockpit-queue-drawer.mjs';
 import { createWorkbenchSectionView, openSidebarWorkbench, subscribeCockpitChanged } from './sidebar-workbench.mjs';
+import { createAutoCheckDockPill, createAutoCheckFailureStrip } from './mission-board-ui.mjs';
 export { createSidebarSessionBadge } from './sidebar-session-badge.mjs';
 
 const scModalListeners = new Set();
@@ -110,12 +111,16 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
   const CockpitLiveRunStrip = createCockpitLiveRunStrip({ React, call, Button: ScButton });
   const CockpitContextMeter = createCockpitContextMeter({ React, call, Button: ScButton });
   const WorkbenchSectionView = createWorkbenchSectionView({ React, call, Button: ScButton, Problem: ScProblem });
+  const AutoCheckDockPill = createAutoCheckDockPill({ React, call });
+  const AutoCheckFailureStrip = createAutoCheckFailureStrip({ React, Button: ScButton });
 
   return function SessionEnvironment({ sessionId, useProjection }) {
     const [snapshot, setSnapshot] = useState(null);
     const [cockpit, setCockpit] = useState(null);
     const [drawer, setDrawer] = useState(null);
     const [pickerOpenTick, setPickerOpenTick] = useState(0);
+    const [acState, setAcState] = useState(null);
+    const [acDismissedAt, setAcDismissedAt] = useState(null);
     const dshSelection = useProjection?.('modelSelection')?.next ?? null;
     let dshTurnOpen = false;
     let dshHasTurns = false;
@@ -374,6 +379,7 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
               type: 'button', className: 'as-cockpit-link as-cockpit-secondary', 'data-active': String(drawer === 'verify'),
               title: sbTip(t.wbTabVerify ?? 'Verify :ro'), onClick: () => openSection('verify'), 'data-testid': 'cockpit-verify-toggle',
             }, ':ro') : null,
+            h(AutoCheckDockPill, { t, workspaceId: ws.workspace_id, eventTick: events.lastEventAt ?? 0, onState: setAcState }),
             h(CockpitContextMeter, {
               t, sessionId, meter: rich?.context_meter ?? null, pinned: Boolean(rich?.pinned),
               onPinnedChange: nextPinned => setCockpit(prev => (prev ? { ...prev, data: { ...prev.data, pinned: nextPinned } } : prev)),
@@ -395,6 +401,14 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
           }, `⚡ ${t.cockpitSetupModel ?? tr('一键配模型', 'Set up models')}`) : null) : null),
 
       hint ? h('div', { style: { paddingInlineStart: 14 } }, hint) : null,
+
+      ok && ws && acState?.cfg?.enabled && acState?.cfg?.last_result?.passed === false && acDismissedAt !== acState.cfg.last_result.ran_at
+        ? h(AutoCheckFailureStrip, {
+            t, result: acState.cfg.last_result, running: Boolean(acState.running),
+            onRunNow: acState.runNow,
+            onSendPrompt: typeof sendDshPrompt === 'function' ? (text, mode) => sendDshPrompt(sessionId, text, mode) : undefined,
+            onDismiss: () => setAcDismissedAt(acState.cfg.last_result.ran_at || 'dismissed'),
+          }) : null,
 
       ok && ws ? h(CockpitLiveRunStrip, {
         key: sessionId, t, activeRun: rich?.active_run ?? null, latestRun: rich?.latest_run ?? null, sessionRuns,

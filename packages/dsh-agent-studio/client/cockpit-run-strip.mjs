@@ -2,7 +2,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
 import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
 import { createCockpitQueueDrawer } from './cockpit-queue-drawer.mjs';
-import { createRunRetryBar, createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
+import { createMissionBoardCard, createRunRetryBar, createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
 
 function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -282,6 +282,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
   const SuperAgentFleetCard = createSuperAgentFleetCard({ React, call, Button, Problem });
+  const MissionBoardCard = createMissionBoardCard({ React, call, Button, Problem });
   const RunRetryBar = createRunRetryBar({ React, call, Button, Problem });
 
   return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, eventTick = 0, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
@@ -292,6 +293,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     const [subTab, setSubTab] = useState('runs');
     const [runScope, setRunScope] = useState('session');
     const [fleetResume, setFleetResume] = useState(null);
+    const [missions, setMissions] = useState([]);
 
     useEffect(() => {
       if (initialRunId) { setSubTab('runs'); setInspectedRunId(initialRunId); }
@@ -308,9 +310,9 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     };
 
     useEffect(() => {
-      if (!fleet) return undefined;
       let alive = true;
-      void loadFleetResume(() => alive);
+      if (fleet) void loadFleetResume(() => alive);
+      else call('mission.list', { include_finished: true, limit: 6 }).then(res => { if (alive && Array.isArray(res?.missions)) setMissions(res.missions); }).catch(err => console.warn('agent-studio: mission.list skipped:', err?.message ?? err));
       return () => { alive = false; };
     }, [Boolean(fleet), runScope, eventTick]);
 
@@ -358,7 +360,8 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       const diffDels = ds ? (ds.deletions ?? 0) : 0;
       const hasDiff = Boolean(ds && (diffAdds > 0 || diffDels > 0));
       const hasStep = Boolean(node.state === 'running' && node.latest_step?.name);
-      const hasMeta = Boolean(envName || envBranch || hasDiff || hasStep || dur || usage);
+      const errReason = (node.state === 'failed' || node.state === 'interrupted') ? String(node.error_code || node.error || '').trim() : '';
+      const hasMeta = Boolean(envName || envBranch || hasDiff || hasStep || errReason || dur || usage);
       return h('div', {
         key: node.run_id,
         className: depth > 0 ? 'as-run-tree-child' : undefined,
@@ -400,6 +403,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
           envName || envBranch ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, title: `${envHost ? `${envHost} / ` : ''}${envName ?? ''}${envBranch ? ` (${envBranch})` : ''}` }, envBranch ? `⎇ ${envBranch}` : envName) : null,
           hasDiff ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
           hasStep ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
+          errReason ? h('span', { style: { color: 'var(--as-danger, #e5484d)', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: errReason, 'data-testid': `cockpit-run-err-${node.run_id}` }, `⚠ ${errReason}`) : null,
           dur ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, dur) : null,
           usage ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.usage_summary?.cost_estimated ? (t.saCostEstimatedTip ?? 'Reference cost estimate (backend omitted cost_usd)') : undefined }, usage) : null) : null,
         retryRunId === node.run_id ? h(RunRetryBar, { t, run: node, onDone: () => { void onActionDone?.(); if (fleet) void loadFleetResume(); }, onClose: () => setRetryRunId(null) }) : null,
@@ -427,7 +431,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
               t, fleet: fleetResume?.fleet ?? fleet, resume: fleetResume, runScope,
               onScopeChange: next => { setRunScope(next); if (next === 'fleet') void loadFleetResume(); },
               onOpenWorkspace, onSendPrompt, onRefresh: () => { void onActionDone?.(); void loadFleetResume(); },
-            }) : null,
+            }) : (missions.length > 0 ? h(MissionBoardCard, { t, missions, onRefresh: () => void call('mission.list', { include_finished: true, limit: 6 }).then(r => { if (Array.isArray(r?.missions)) setMissions(r.missions); }).catch(e => console.warn(e)) }) : null),
             error ? h(Problem, { t, error }) : null,
             tree.length === 0
               ? h('div', { className: 'as-muted' }, fleet ? (t.cockpitSuperAgentReadyHint ?? 'Super Agent is ready on the central control plane.') : (t.noRuns ?? 'No runs in this session yet.'))

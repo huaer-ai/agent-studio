@@ -210,7 +210,9 @@ export function createRunRetryBar({ React, call, Button, Problem }) {
           'data-testid': `run-retry-note-${run.run_id}`,
         }),
         h(Button, {
-          label: busy ? (t.saRetryRunningBtn ?? 'Retrying…') : `↻ ${switched ? (t.saRetryTakeoverBtn ?? 'Switch & take over') : (t.saRetryBtn ?? 'Retry')}`,
+          label: busy
+            ? (t.saRetryRunningBtn ?? 'Retrying…')
+            : `↻ ${switched ? (typeof t.saRetryTakeoverBackend === 'function' ? t.saRetryTakeoverBackend(backend) : (t.saRetryTakeoverBtn ?? `Switch to ${backend}`)) : (t.saRetryBtn ?? 'Retry')}`,
           small: true, variant: 'primary', submit: true, disabled: busy,
           testId: `run-retry-submit-${run.run_id}`,
         }),

@@ -12,6 +12,27 @@ const MAX_TIMEOUT_SEC = 120;
 const MAX_AUTO_FIX_ROUNDS = 2;
 const MAX_OUTPUT_BYTES = 24 * 1024;
 const MAX_TAIL_CHARS = 2400;
+const MAX_CACHED_RESULTS = 64;
+
+const lastResultByWorkspace = new Map();
+
+export function getLastWorkspaceAutoCheck(workspaceId) {
+  return workspaceId ? (lastResultByWorkspace.get(workspaceId) ?? null) : null;
+}
+
+export function clearWorkspaceAutoCheckCache(workspaceId) {
+  if (workspaceId) lastResultByWorkspace.delete(workspaceId);
+  else lastResultByWorkspace.clear();
+}
+
+function recordWorkspaceAutoCheck(workspaceId, summary) {
+  if (!workspaceId || !summary) return;
+  lastResultByWorkspace.set(workspaceId, summary);
+  if (lastResultByWorkspace.size > MAX_CACHED_RESULTS) {
+    const oldest = lastResultByWorkspace.keys().next().value;
+    if (oldest) lastResultByWorkspace.delete(oldest);
+  }
+}
 
 function normalizeConfig(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -73,9 +94,12 @@ export function saveWorkspaceAutoCheck(store, principal, workspaceId, input) {
   const key = `${AUTOCHECK_KV_PREFIX}${workspaceId}`;
   if (!cfg.command) {
     store.db.prepare('DELETE FROM deployment WHERE key=?').run(key);
+    lastResultByWorkspace.delete(workspaceId);
   } else {
     store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run(key, JSON.stringify({ ...cfg, updated_at: new Date().toISOString() }));
+    const prev = lastResultByWorkspace.get(workspaceId);
+    if (prev && prev.command !== cfg.command) lastResultByWorkspace.delete(workspaceId);
   }
   store.audit?.(principal, 'workspace.autocheck.set', workspaceId, 'saved', {
     enabled: cfg.enabled, timeout_sec: cfg.timeout_sec, max_auto_fix_rounds: cfg.max_auto_fix_rounds,
@@ -119,7 +143,7 @@ export async function executeWorkspaceAutoCheck({ workspaces, router, store, pri
   const redacted = redactSubagentText(rawCombined);
   const output_tail = redacted.length > MAX_TAIL_CHARS ? `…\n${redacted.slice(-MAX_TAIL_CHARS)}` : redacted;
 
-  return {
+  const result = {
     workspace_id: workspaceId,
     ran: true,
     passed,
@@ -127,8 +151,85 @@ export async function executeWorkspaceAutoCheck({ workspaces, router, store, pri
     duration_ms,
     command,
     max_auto_fix_rounds: cfg.max_auto_fix_rounds,
+    ran_at: new Date().toISOString(),
     ...(output_tail ? { output_tail } : {}),
   };
+  recordWorkspaceAutoCheck(workspaceId, {
+    passed, exit_code, duration_ms, command, ran_at: result.ran_at,
+    ...(output_tail ? { output_tail } : {}),
+  });
+  return result;
+}
+
+/**
+ * Automatically run the workspace's configured Post-Turn Auto-Check in the background
+ * whenever a direct (non-subagent) coding run completes, caching `last_result` and notifying SSE clients.
+ */
+export function attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed = () => false }) {
+  const checkedRuns = new Set();
+  const inFlightWs = new Set();
+
+  const maybeTrigger = (runView) => {
+    if (isDisposed() || !runView?.run_id || !runView.environment_id) return;
+    if (runView.state !== 'completed') return;
+    if (String(runView.session_id ?? '').startsWith('subagent-')) return;
+    if (checkedRuns.has(runView.run_id) || inFlightWs.has(runView.environment_id)) return;
+    let ws = null;
+    try { ws = workspaces.get(principal, runView.environment_id); } catch (wsErr) {
+      console.warn('agent-studio: direct-turn autocheck workspace lookup skipped:', wsErr?.message ?? wsErr);
+      return;
+    }
+    const cfg = loadEffectiveWorkspaceAutoCheck(store, principal, ws, { workspaces });
+    if (!cfg.enabled || !cfg.command) return;
+    checkedRuns.add(runView.run_id);
+    if (checkedRuns.size > 128) checkedRuns.clear();
+    inFlightWs.add(ws.workspace_id);
+    void executeWorkspaceAutoCheck({ workspaces, router, store, principal, workspaceId: ws.workspace_id })
+      .then(res => {
+        if (!isDisposed() && res?.ran) {
+          hub?.publish?.({ topic: 'workspace', action: 'autocheck_finished', resource_id: ws.workspace_id });
+        }
+      })
+      .catch(err => {
+        console.warn('agent-studio: direct-turn autocheck skipped for %s: %s', ws.workspace_id, err?.message ?? err);
+      })
+      .finally(() => { inFlightWs.delete(ws.workspace_id); });
+  };
+
+  if (typeof coordinator?.subscribeAll === 'function') {
+    return coordinator.subscribeAll(change => {
+      if (change?.kind === 'exited' && change.run) maybeTrigger(change.run);
+    });
+  }
+  if (daemons) {
+    const unsubs = [];
+    const hooked = new WeakSet();
+    const hook = (_hostId, client) => {
+      if (!client || typeof client.onEvent !== 'function' || hooked.has(client)) return;
+      hooked.add(client);
+      const u = client.onEvent(ev => {
+        if (isDisposed() || ev?.kind !== 'exited' || !ev.run_id) return;
+        queueMicrotask(() => {
+          if (isDisposed()) return;
+          let view = null;
+          try { view = coordinator?.get?.(principal, ev.run_id) ?? null; } catch (getErr) {
+            console.warn('agent-studio: direct-turn autocheck run lookup skipped:', getErr?.message ?? getErr);
+            view = null;
+          }
+          if (view) maybeTrigger(view);
+        });
+      });
+      if (typeof u === 'function') unsubs.push(u);
+    };
+    for (const [hid, c] of daemons.clients?.entries?.() ?? []) hook(hid, c);
+    if (typeof daemons.onClient === 'function') unsubs.push(daemons.onClient(hook));
+    return () => {
+      for (const fn of unsubs.splice(0)) {
+        try { fn(); } catch (uErr) { console.warn('agent-studio: autocheck unsub failed:', uErr?.message ?? uErr); }
+      }
+    };
+  }
+  return () => {};
 }
 
 /** Format a concise self-heal prompt feeding a failed post-turn auto-check back to the coding agent. */

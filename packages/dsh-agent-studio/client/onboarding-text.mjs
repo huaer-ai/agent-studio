@@ -123,6 +123,11 @@ export const ONBOARDING = {
     acInheritedBadge: name => `↳ inherited from ${name}`,
     acSavedNotice: 'Saved post-turn auto-check settings.',
     acRunPassed: 'Passed', acRunFailed: 'Failed',
+    acDockPass: 'Checks', acDockFail: 'Check failed', acDockRun: 'Check', acDockRunning: 'Checking',
+    acDockFixBtn: 'Fix with Agent', acDockRerunBtn: 'Re-run', acDockLogsBtn: 'Logs', acDockFixSent: 'Sent fix brief',
+    saIntegrateUseSourceBtn: 'Use source', saIntegrateKeepTargetBtn: 'Keep target',
+    saIntegrateResolvedSource: 'Using source', saIntegrateResolvedTarget: 'Keeping target', saIntegrateUndoResBtn: 'Undo',
+    saRetryTakeoverBackend: b => `Switch to ${b}`,
   },
   zh: {
     requiredLabel: label => `${label}（必填）`,
@@ -247,5 +252,10 @@ export const ONBOARDING = {
     acInheritedBadge: name => `↳ 继承自 ${name}`,
     acSavedNotice: '已保存自动校验配置。',
     acRunPassed: '校验通过', acRunFailed: '校验失败',
+    acDockPass: '校验通过', acDockFail: '校验失败', acDockRun: '校验', acDockRunning: '校验中',
+    acDockFixBtn: '发给 Agent 修复', acDockRerunBtn: '重跑', acDockLogsBtn: '日志', acDockFixSent: '已发送修复指令',
+    saIntegrateUseSourceBtn: '采用此源', saIntegrateKeepTargetBtn: '保留目标',
+    saIntegrateResolvedSource: '已采用此源', saIntegrateResolvedTarget: '已保留目标', saIntegrateUndoResBtn: '撤销',
+    saRetryTakeoverBackend: b => `换 ${b} 接盘`,
   },
 };

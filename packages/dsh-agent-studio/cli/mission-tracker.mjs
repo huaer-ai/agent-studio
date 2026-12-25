@@ -6,8 +6,10 @@ import { StudioError, requireThat } from '../store.mjs';
 import { redactSubagentDiagnostic, redactSubagentText } from './sandbox-subagent-helpers.mjs';
 
 const MAX_RETAINED_MISSIONS = 24;
+const MAX_PERSISTED_MISSIONS = 10;
 const MAX_BLACKBOARD_ITEMS = 12;
 const MAX_GUIDANCE_ITEMS = 16;
+const MISSION_KV_PREFIX = 'mission_history:';
 
 function makeMissionId(kind) {
   return `msn_${String(kind ?? 'run').slice(0, 6)}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
@@ -35,6 +37,73 @@ function sanitizeBlackboardEntry(entry) {
 export class MissionTracker {
   #missions = new Map();
   #listeners = new Set();
+  #store = null;
+  #hydrated = new Set();
+
+  /** Bind SQLite StateStore so mission blackboards survive control-plane restarts (zero schema change). */
+  bindStore(store) {
+    if (store?.db && this.#store !== store) {
+      this.#store = store;
+      this.#hydrated.clear();
+    }
+  }
+
+  #hydrate(principal) {
+    const p = String(principal ?? '');
+    if (!this.#store?.db || !p || this.#hydrated.has(p)) return;
+    this.#hydrated.add(p);
+    try {
+      const row = this.#store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${MISSION_KV_PREFIX}${p}`);
+      if (!row?.value) return;
+      const items = JSON.parse(row.value);
+      if (!Array.isArray(items)) return;
+      for (const item of items.slice(0, MAX_PERSISTED_MISSIONS)) {
+        if (!item?.mission_id || this.#missions.has(item.mission_id)) continue;
+        const staleRunning = item.state === 'running';
+        this.#missions.set(item.mission_id, {
+          mission_id: String(item.mission_id),
+          principal: p,
+          kind: String(item.kind || 'pipeline').slice(0, 32),
+          title: redactSubagentText(String(item.title || 'Mission')).slice(0, 140),
+          state: staleRunning ? 'interrupted' : String(item.state || 'completed').slice(0, 32),
+          phase: staleRunning ? 'interrupted' : String(item.phase || item.state || 'completed').slice(0, 64),
+          current_step: Number.isInteger(item.current_step) ? item.current_step : 1,
+          total_steps: Number.isInteger(item.total_steps) ? item.total_steps : 1,
+          workspace_id: item.workspace_id || null,
+          workspace_name: item.workspace_name || null,
+          branch: item.branch || null,
+          active_run_ids: new Set(),
+          blackboard: Array.isArray(item.blackboard) ? item.blackboard.map(sanitizeBlackboardEntry).filter(Boolean).slice(-MAX_BLACKBOARD_ITEMS) : [],
+          guidance: Array.from({ length: Math.min(MAX_GUIDANCE_ITEMS, Number(item.guidance_count) || 0) }, () => ({ text: '', added_at: item.updated_at || '' })),
+          pendingGuidance: [],
+          summary: staleRunning ? 'Interrupted by control-plane restart' : (item.summary ? redactSubagentDiagnostic(String(item.summary), 320) : null),
+          started_at: item.started_at || new Date().toISOString(),
+          updated_at: item.updated_at || item.started_at || new Date().toISOString(),
+          finished_at: item.finished_at || item.updated_at || new Date().toISOString(),
+          ctrl: new AbortController(),
+        });
+      }
+    } catch (err) {
+      console.warn('agent-studio: mission history hydrate skipped:', err?.message ?? err);
+    }
+  }
+
+  #persist(principal) {
+    const p = String(principal ?? '');
+    if (!this.#store?.db || !p) return;
+    try {
+      const views = [];
+      for (const rec of this.#missions.values()) {
+        if (rec.principal === p) views.push(this.#view(rec));
+      }
+      views.sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1));
+      const payload = JSON.stringify(views.slice(0, MAX_PERSISTED_MISSIONS));
+      this.#store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .run(`${MISSION_KV_PREFIX}${p}`, payload);
+    } catch (err) {
+      console.warn('agent-studio: mission history persist skipped:', err?.message ?? err);
+    }
+  }
 
   onChange(fn) {
     if (typeof fn !== 'function') return () => {};
@@ -130,6 +199,7 @@ export class MissionTracker {
       if (clean) {
         rec.blackboard.push(clean);
         if (rec.blackboard.length > MAX_BLACKBOARD_ITEMS) rec.blackboard.splice(0, rec.blackboard.length - MAX_BLACKBOARD_ITEMS);
+        this.#persist(rec.principal);
       }
     }
     rec.updated_at = new Date().toISOString();
@@ -172,6 +242,7 @@ export class MissionTracker {
     rec.updated_at = rec.finished_at;
     rec.active_run_ids.clear();
     try { rec.ctrl.abort(reason); } catch { /* ignore */ }
+    this.#persist(rec.principal);
     this.#emit('aborted', rec);
     return this.#view(rec);
   }
@@ -185,17 +256,20 @@ export class MissionTracker {
     rec.active_run_ids.clear();
     rec.finished_at = new Date().toISOString();
     rec.updated_at = rec.finished_at;
+    this.#persist(rec.principal);
     this.#emit('completed', rec);
     return this.#view(rec);
   }
 
   get(principal, missionId) {
+    this.#hydrate(principal);
     const rec = this.#missions.get(missionId);
     if (!rec || rec.principal !== String(principal ?? '')) throw new StudioError('mission-not-found', `mission ${missionId} not found`);
     return this.#view(rec);
   }
 
   list(principal, { includeFinished = true, limit = 12 } = {}) {
+    this.#hydrate(principal);
     const p = String(principal ?? '');
     const out = [];
     for (const rec of this.#missions.values()) {
@@ -209,6 +283,7 @@ export class MissionTracker {
 
   reset() {
     this.#missions.clear();
+    this.#hydrated.clear();
   }
 }
 

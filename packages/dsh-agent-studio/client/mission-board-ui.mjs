@@ -288,9 +288,11 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
       }),
       !command.trim() ? h('div', { className: 'as-chips' },
         ...MB_CHECK_PRESETS.map(cmd => h('button', {
-          key: cmd, type: 'button', className: 'as-btn as-btn-small as-btn-ghost as-mono',
+          key: cmd, type: 'button', className: 'as-chip as-mono',
+          style: { cursor: 'pointer', background: 'var(--as-layer)' },
           onClick: () => { setCommand(cmd); setEnabled(true); },
-        }, cmd))) : null,
+          'data-testid': `ac-preset-${cmd.split(' ')[0]}`,
+        }, `+ ${cmd}`))) : null,
       h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', fontSize: '12px' } },
         h('label', { style: { display: 'flex', alignItems: 'center', gap: '4px', flex: '1 1 130px' } },
           h('span', { className: 'as-muted', style: { flex: 'none' } }, `${t?.acFixRoundsLabel ?? 'Self-heal'}:`),
@@ -338,5 +340,123 @@ export function createAutoCheckConfigPanel({ React, call, Button, Problem }) {
             fontSize: '11px', whiteSpace: 'pre-wrap',
           },
         }, runResult.output_tail) : null) : null);
+  };
+}
+
+function mbBuildDockFixPrompt(res) {
+  return [
+    `Post-turn Auto-Check failed for command \`${res?.command ?? ''}\` (exit ${res?.exit_code ?? -1}):`,
+    '```',
+    String(res?.output_tail || '(no output captured)').slice(-2400),
+    '```',
+    'Please fix the root cause without weakening tests or checks, then re-run the command to verify exit code 0.',
+  ].join('\n');
+}
+
+export function createAutoCheckDockPill({ React, call }) {
+  const h = React.createElement;
+  const { useState, useEffect, useRef } = React;
+
+  return function AutoCheckDockPill({ t, workspaceId, eventTick = 0, onState }) {
+    const [cfg, setCfg] = useState(null);
+    const [running, setRunning] = useState(false);
+    const runRef = useRef(null);
+
+    const load = () => {
+      if (!workspaceId) return;
+      call('workspace.autocheck.get', { workspace_id: workspaceId })
+        .then(res => { if (res) setCfg(res); })
+        .catch(err => console.warn('agent-studio: autocheck dock load skipped:', err?.message ?? err));
+    };
+
+    const runNow = async () => {
+      if (!workspaceId || running || !cfg?.command) return;
+      setRunning(true);
+      try {
+        const res = await call('workspace.autocheck.run', { workspace_id: workspaceId });
+        if (res?.ran) {
+          setCfg(prev => (prev ? { ...prev, last_result: { passed: res.passed, exit_code: res.exit_code, duration_ms: res.duration_ms, command: res.command, ran_at: res.ran_at || new Date().toISOString(), ...(res.output_tail ? { output_tail: res.output_tail } : {}) } } : prev));
+        }
+      } catch (err) {
+        console.warn('agent-studio: autocheck dock run failed:', err?.message ?? err);
+      } finally {
+        setRunning(false);
+      }
+    };
+    runRef.current = runNow;
+
+    useEffect(() => { load(); }, [workspaceId, eventTick]);
+    useEffect(() => {
+      onState?.({ cfg, running, runNow: () => void runRef.current?.() });
+    }, [cfg, running]);
+
+    if (!cfg?.enabled) return null;
+    const last = cfg.last_result ?? null;
+    const failed = Boolean(last && last.passed === false);
+    const passed = Boolean(last && last.passed === true);
+    const label = running
+      ? `⏳ ${t?.acDockRunning ?? 'Checking'}`
+      : failed
+        ? `✗ ${t?.acDockFail ?? 'Check failed'}`
+        : passed
+          ? `✓ ${t?.acDockPass ?? 'Checks'}`
+          : `⚡ ${t?.acDockRun ?? 'Check'}`;
+    const tip = `${cfg.command}${last ? ` · exit ${last.exit_code} (${last.duration_ms}ms)` : ''}`;
+    return h('button', {
+      type: 'button',
+      className: 'as-cockpit-link',
+      'data-warn': failed ? 'true' : undefined,
+      style: passed ? { color: 'var(--dsw-alias-state-success-primary,#2e9d57)' } : undefined,
+      title: tip,
+      disabled: running,
+      onClick: () => void runNow(),
+      'data-testid': 'cockpit-autocheck-pill',
+    }, label);
+  };
+}
+
+export function createAutoCheckFailureStrip({ React, Button }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function AutoCheckFailureStrip({ t, result, running, onRunNow, onSendPrompt, onDismiss }) {
+    const [showLogs, setShowLogs] = useState(false);
+    const [sent, setSent] = useState(false);
+    if (!result || result.passed !== false) return null;
+
+    const sendFix = () => {
+      if (typeof onSendPrompt !== 'function') return;
+      void onSendPrompt(mbBuildDockFixPrompt(result), 'queue');
+      setSent(true);
+    };
+
+    return h('div', {
+      className: 'as-note', 'data-tone': 'bad', 'data-testid': 'ac-dock-failure',
+      style: { marginTop: '4px', padding: '5px 8px', fontSize: '11.5px', display: 'flex', flexDirection: 'column', gap: '4px' },
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h('span', { style: { flex: '1 1 auto' } },
+          `✗ ${t?.acRunFailed ?? 'Auto-check failed'} (${result.command} · exit ${result.exit_code ?? -1} · ${result.duration_ms ?? 0}ms)`),
+        typeof onSendPrompt === 'function' ? h(Button, {
+          label: sent ? `✓ ${t?.acDockFixSent ?? 'Sent'}` : `✨ ${t?.acDockFixBtn ?? 'Fix with Agent'}`,
+          small: true, variant: 'primary', disabled: running, onClick: sendFix, testId: 'ac-dock-fix-btn',
+        }) : null,
+        h(Button, {
+          label: running ? '…' : `▶ ${t?.acDockRerunBtn ?? 'Re-run'}`,
+          small: true, variant: 'ghost', disabled: running, onClick: onRunNow, testId: 'ac-dock-rerun-btn',
+        }),
+        result.output_tail ? h(Button, {
+          label: showLogs ? (t?.saIntegrateDiffHide ?? 'Hide') : (t?.acDockLogsBtn ?? 'Logs'),
+          small: true, variant: 'ghost', onClick: () => setShowLogs(v => !v), testId: 'ac-dock-logs-btn',
+        }) : null,
+        onDismiss ? h(Button, { label: t?.close ?? '✕', small: true, variant: 'ghost', onClick: onDismiss, testId: 'ac-dock-dismiss-btn' }) : null),
+      showLogs && result.output_tail ? h('pre', {
+        className: 'as-mono',
+        style: {
+          margin: 0, padding: '5px 7px', maxHeight: '140px', overflow: 'auto',
+          borderRadius: '6px', background: 'var(--as-layer)', border: '1px solid var(--as-soft)',
+          fontSize: '11px', whiteSpace: 'pre-wrap',
+        },
+      }, result.output_tail) : null);
   };
 }

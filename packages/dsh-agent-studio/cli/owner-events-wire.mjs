@@ -11,6 +11,7 @@ import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineag
 import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
+import { attachDirectTurnAutoCheck } from './workspace-autocheck.mjs';
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
@@ -335,8 +336,10 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
-export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
+export function wireOwnerEvents({ principal, store, router, hosts, workspaces, coordinator, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
   const unsubs = [];
+  if (store) sharedMissionTracker.bindStore(store);
+  if (workspaces && router && store) unsubs.push(attachDirectTurnAutoCheck({ principal, workspaces, router, store, coordinator, daemons, hub, isDisposed }));
   unsubs.push(sharedMissionTracker.onChange(ev => { if (!isDisposed()) hub.publish({ topic: 'mission', action: ev?.action ?? 'updated', resource_id: ev?.mission?.mission_id ?? null }); }));
   if (typeof autopilot?.onEvent === 'function') {
     unsubs.push(autopilot.onEvent(ev => {
