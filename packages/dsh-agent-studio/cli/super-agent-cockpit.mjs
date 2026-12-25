@@ -1,5 +1,7 @@
-// Super Agent session detection & live fleet telemetry builder for session.cockpit.status.
+// Super Agent session detection, live fleet telemetry, durable resume summary,
+// and remote studio-sandbox subagent folder lookup (for Better Sidebar 0.36+ agentCardBadges).
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
 
 const SUPER_AGENT_CWD_RE = /(?:^|[\\/])super-agent[\\/]?$/;
@@ -68,5 +70,146 @@ export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, get
       branch: w.worktree?.branch ?? null,
       dsh_workspace_id: w.dsh_workspace_id ?? null,
     })),
+  };
+}
+
+/**
+ * Resolve `session.folder.get` for remote `studio-sandbox` subagent cards (whose id is a `run_id`
+ * or `subagent-<uuid>` session_id not present in DSH's local `ctx.sessions`), so Better Sidebar 0.36+
+ * `registerAgentCardBadge` renders the real host/sandbox pill on subagent cards too.
+ */
+export function resolveSubagentSessionFolder(principal, id, { coordinator, runLineage, workspaces, hosts }) {
+  if (!id || typeof id !== 'string') return null;
+  let envId = null;
+  if (typeof coordinator?.list === 'function') {
+    const live = coordinator.list(principal).find(r => r && (r.run_id === id || r.session_id === id));
+    if (live?.environment_id) envId = live.environment_id;
+  }
+  if (!envId && runLineage?.journal?.hasTables?.()) {
+    const byRun = typeof runLineage.journal.getRun === 'function' ? runLineage.journal.getRun(principal, id) : null;
+    if (byRun?.environment_id) envId = byRun.environment_id;
+    else if (typeof runLineage.journal.listHistory === 'function') {
+      const bySess = runLineage.journal.listHistory(principal, { session_id: id, include_read: true, limit: 1 })?.[0];
+      if (bySess?.environment_id) envId = bySess.environment_id;
+    }
+  }
+  if (!envId || typeof workspaces?.get !== 'function') return null;
+  let ws;
+  try { ws = workspaces.get(principal, envId); } catch (err) {
+    console.warn('agent-studio: subagent folder lookup skipped:', err?.message ?? err);
+    return null;
+  }
+  if (!ws || ws.tombstone || ws.state === EnvironmentState.removed) return { removed: true };
+  let hostName = '';
+  try { hostName = hosts?.get?.(principal, ws.host_id)?.name ?? ''; } catch (err) {
+    console.warn('agent-studio: subagent host lookup skipped:', err?.message ?? err);
+  }
+  const connected = ws.state === EnvironmentState.ready && !ws.error_code && ws.connection?.state === ChannelState.connected;
+  if (!connected) return { name: ws.name, kind: ws.kind, host: hostName, unavailable: true };
+  return { name: ws.name, kind: ws.kind, host: hostName, path: ws.kind === EnvironmentKind.sandbox ? '/workspace' : ws.remote_root };
+}
+
+/**
+ * Durable cross-restart orchestration recovery summary (`super_agent.resume` / `studio_super_agent_resume`):
+ * gathers live runs, pending approvals, unread persisted terminal runs (D6-B), derived worktrees,
+ * active PR reaction bindings, and actionable next-step recommendations.
+ */
+export function buildSuperAgentResumeSummary(principal, {
+  hosts, workspaces, coordinator, runLineage, prReactions, getSuperAgentStatus, limit = 30,
+}) {
+  const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus });
+  const wsRows = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: false }) : [];
+  const hostRows = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
+  const hostNameById = new Map(hostRows.map(h => [h.host_id, h.name || h.host_id]));
+  const wsById = new Map(wsRows.map(w => [w.workspace_id, w]));
+
+  const liveRaw = typeof coordinator?.list === 'function' ? coordinator.list(principal) : [];
+  const liveDecorated = runLineage ? runLineage.decorateRuns(liveRaw, { includeJournal: false }) : liveRaw;
+  const seenIds = new Set(liveDecorated.map(r => r.run_id));
+
+  const unreadTerminal = [];
+  const recentHistory = [];
+  if (runLineage?.journal?.hasTables?.() && typeof runLineage.journal.listHistory === 'function') {
+    const persisted = runLineage.journal.listHistory(principal, { include_read: true, limit: Math.min(Math.max(limit, 10), 100) }) ?? [];
+    for (const row of persisted) {
+      if (!row?.run_id) continue;
+      if (!seenIds.has(row.run_id)) recentHistory.push(row);
+      if (row.state !== RunState.running && !row.acknowledged_at) unreadTerminal.push(row);
+    }
+  }
+
+  const annotate = r => {
+    const ws = r?.environment_id ? wsById.get(r.environment_id) : null;
+    return {
+      run_id: r.run_id,
+      session_id: r.session_id,
+      parent_session_id: r.parent_session_id ?? null,
+      parent_run_id: r.parent_run_id ?? null,
+      label: r.label ?? null,
+      backend: r.backend,
+      model: r.model ?? null,
+      state: r.state,
+      environment_id: r.environment_id,
+      workspace_name: ws?.name ?? null,
+      branch: ws?.worktree?.branch ?? null,
+      host_name: ws ? (hostNameById.get(ws.host_id) ?? null) : null,
+      pending_approval_id: r.pending_approval_id ?? null,
+      pending_approval: r.pending_approval ?? null,
+      latest_step: r.latest_step ?? null,
+      diff_summary: r.diff_summary ?? null,
+      usage_summary: r.usage_summary ?? null,
+      error: r.error ?? null,
+      started_at: r.started_at ?? null,
+      finished_at: r.finished_at ?? null,
+    };
+  };
+
+  const runningRuns = liveDecorated.filter(r => r.state === RunState.running).map(annotate);
+  const pendingApprovals = runningRuns.filter(r => Boolean(r.pending_approval_id));
+  const unreadTerminalRuns = unreadTerminal.slice(0, limit).map(annotate);
+  const recentRuns = [...liveDecorated, ...recentHistory].slice(0, limit).map(annotate);
+
+  const activeWorktrees = wsRows
+    .filter(w => Boolean(w?.worktree && !w.tombstone && w.state !== EnvironmentState.removed))
+    .map(w => ({
+      workspace_id: w.workspace_id,
+      name: w.name,
+      kind: w.kind,
+      state: w.state,
+      connected: w.state === EnvironmentState.ready && !w.error_code && w.connection?.state === ChannelState.connected,
+      host_name: hostNameById.get(w.host_id) ?? '',
+      branch: w.worktree?.branch ?? null,
+      parent_repo_root: w.worktree?.parent_repo_root ?? null,
+      dsh_workspace_id: w.dsh_workspace_id ?? null,
+    }));
+
+  const rawPrs = typeof prReactions?.list === 'function' ? (prReactions.list(principal, { include_closed: false }) ?? []) : [];
+  const activePrs = rawPrs.slice(0, 20).map(p => ({
+    binding_id: p.binding_id,
+    environment_id: p.environment_id,
+    workspace_name: wsById.get(p.environment_id)?.name ?? null,
+    pr_number: p.pr_number,
+    state: p.state,
+    ci_state: p.ci_state ?? null,
+  }));
+
+  const nextSteps = [];
+  if (pendingApprovals.length > 0) nextSteps.push(`Escalate ${pendingApprovals.length} pending human approval(s) (#162).`);
+  if (runningRuns.length > 0) nextSteps.push(`Await ${runningRuns.length} active run(s) via studio_agent_wait (no polling).`);
+  const unreadFailed = unreadTerminalRuns.filter(r => r.state === RunState.failed || r.state === RunState.interrupted).length;
+  if (unreadFailed > 0) nextSteps.push(`Inspect ${unreadFailed} unread failed/interrupted run(s) via studio_agent_replay.`);
+  if (activeWorktrees.length > 0) nextSteps.push(`Review, integrate (studio_worktree_integrate), or settle ${activeWorktrees.length} active worktree(s).`);
+  const failingPrs = activePrs.filter(p => p.ci_state === 'failed' || p.ci_state === 'failing').length;
+  if (failingPrs > 0) nextSteps.push(`Investigate ${failingPrs} PR binding(s) with failing CI.`);
+
+  return {
+    fleet,
+    running_runs: runningRuns,
+    pending_approvals: pendingApprovals,
+    unread_terminal_runs: unreadTerminalRuns,
+    active_worktrees: activeWorktrees,
+    active_prs: activePrs,
+    recent_runs: recentRuns,
+    recommended_next_steps: nextSteps,
   };
 }

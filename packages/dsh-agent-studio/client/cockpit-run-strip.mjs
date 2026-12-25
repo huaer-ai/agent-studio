@@ -2,6 +2,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
 import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
 import { createCockpitQueueDrawer } from './cockpit-queue-drawer.mjs';
+import { createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
 
 function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -271,20 +272,42 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const { useState, useEffect } = React;
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
+  const SuperAgentFleetCard = createSuperAgentFleetCard({ React, call, Button, Problem });
 
   return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
     const [inspectedRunId, setInspectedRunId] = useState(initialRunId);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
     const [subTab, setSubTab] = useState('runs');
+    const [runScope, setRunScope] = useState('session');
+    const [fleetResume, setFleetResume] = useState(null);
 
     useEffect(() => {
       if (initialRunId) { setSubTab('runs'); setInspectedRunId(initialRunId); }
     }, [initialRunId]);
 
-    const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
+    const loadFleetResume = async (isAlive = () => true) => {
+      if (!fleet) return;
+      try {
+        const res = await call('super_agent.resume', { limit: 30 });
+        if (res && isAlive()) setFleetResume(res);
+      } catch (err) {
+        console.warn('agent-studio: super_agent.resume load skipped:', err?.message ?? err);
+      }
+    };
+
+    useEffect(() => {
+      if (!fleet || (runScope !== 'fleet' && fleetResume)) return undefined;
+      let alive = true;
+      void loadFleetResume(() => alive);
+      return () => { alive = false; };
+    }, [Boolean(fleet), runScope]);
+
+    const rawSessionRuns = Array.isArray(sessionRuns) ? sessionRuns : [];
+    const activeFleet = fleetResume?.fleet ?? fleet;
+    const runs = fleet && runScope === 'fleet' && Array.isArray(fleetResume?.recent_runs) ? fleetResume.recent_runs : rawSessionRuns;
     const tree = crBuildRunTree(runs);
-    const wsById = new Map((Array.isArray(fleet?.workspaces) ? fleet.workspaces : []).map(w => [w.workspace_id, w]));
+    const wsById = new Map((Array.isArray(activeFleet?.workspaces) ? activeFleet.workspaces : []).map(w => [w.workspace_id, w]));
     const totalTokens = runs.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
     const totalCost = runs.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
 
@@ -373,24 +396,16 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
         h('span', { className: 'as-grow' }),
         subTab === 'runs' && (totalTokens > 0 || totalCost > 0)
           ? h('span', { className: 'as-chip as-mono' }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost })) : null,
-        subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => onActionDone?.(), testId: 'cockpit-runs-refresh' }) : null,
+        subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => { void onActionDone?.(); if (fleet) void loadFleetResume(); }, testId: 'cockpit-runs-refresh' }) : null,
         onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' }) : null),
       subTab === 'queue'
         ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, onSendPrompt })
         : h(React.Fragment, null,
-            fleet ? h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'wb-super-agent-fleet' },
-              h('div', { className: 'as-chips' },
-                h('span', { className: 'as-chip', 'data-tone': fleet.hosts_ready > 0 ? 'ok' : 'warn' }, t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`),
-                h('span', { className: 'as-chip' }, t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`),
-                h('span', { className: 'as-chip as-mono' }, t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`),
-                h('span', { className: 'as-chip as-mono', 'data-tone': fleet.hard_budget_reached ? 'bad' : (fleet.soft_budget_reached ? 'warn' : undefined) }, `$${Number(fleet.fleet_cost_usd ?? 0).toFixed(2)} / $${Number(fleet.hard_cost_usd ?? 25)}`)),
-              Array.isArray(fleet.workspaces) && fleet.workspaces.length > 0 ? h('div', { className: 'as-chips' },
-                ...fleet.workspaces.map(w => h('button', {
-                  key: w.workspace_id, type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
-                  title: `${w.host_name ? `${w.host_name} / ` : ''}${w.name}${w.branch ? ` (${w.branch})` : ''}`,
-                  disabled: !w.dsh_workspace_id || !onOpenWorkspace,
-                  onClick: () => onOpenWorkspace?.(w),
-                }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null) : null,
+            fleet ? h(SuperAgentFleetCard, {
+              t, fleet: fleetResume?.fleet ?? fleet, resume: fleetResume, runScope,
+              onScopeChange: next => { setRunScope(next); if (next === 'fleet') void loadFleetResume(); },
+              onOpenWorkspace, onSendPrompt, onRefresh: () => { void onActionDone?.(); void loadFleetResume(); },
+            }) : null,
             error ? h(Problem, { t, error }) : null,
             tree.length === 0
               ? h('div', { className: 'as-muted' }, fleet ? (t.cockpitSuperAgentReadyHint ?? 'Super Agent is ready on the central control plane.') : (t.noRuns ?? 'No runs in this session yet.'))

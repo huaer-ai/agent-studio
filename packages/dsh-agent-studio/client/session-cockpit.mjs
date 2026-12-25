@@ -217,31 +217,36 @@ export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs,
       const costTone = fleet?.hard_budget_reached ? 'bad' : (fleet?.soft_budget_reached ? 'warn' : undefined);
       const costText = fleet ? `$${Number(fleet.fleet_cost_usd ?? 0).toFixed(2)}/$${Number(fleet.hard_cost_usd ?? 25)}` : '';
       const hostTone = fleet && fleet.hosts_ready > 0 ? 'ok' : (fleet ? 'warn' : undefined);
+      const fleetTitle = fleet ? [
+        t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`,
+        t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`,
+        t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`,
+        costText,
+      ].filter(Boolean).join(' · ') : '';
       return h('div', {
         role: 'status', className: 'as-cockpit-dock', 'data-testid': 'super-agent-cockpit', style: {
           position: 'relative', boxSizing: 'border-box', margin: '0 auto',
           width: 'calc(100% - 2 * var(--dsh-composer-side-clearance,16px))', maxWidth: 'var(--dsh-composer-card-max-width,100%)',
-          fontSize: 'calc(13px + var(--dsh-content-font-delta-secondary,0px))', lineHeight: 1.5, padding: '4px 12px',
+          fontSize: '12px', lineHeight: 1.4, padding: '4px 10px',
         },
       },
         h('link', { rel: 'stylesheet', href: '/agent-studio-assets/styles.css' }),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
-          h('span', { className: 'as-dot', 'data-tone': hostTone ?? 'ok' }),
-          h('strong', { style: { fontWeight: 550 } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')}`),
-          fleet ? h('span', { className: 'as-muted', style: { fontSize: '12px' }, 'data-testid': 'super-agent-fleet-meta' }, [
-            t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`,
-            t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`,
-            t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`,
-          ].join(' · ')) : null,
-          costText ? h('span', { className: 'as-chip as-mono', ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap', minWidth: 0 } },
+          h('span', { className: 'as-dot', 'data-tone': hostTone ?? 'ok', style: { flex: 'none' } }),
+          h('strong', { style: { fontWeight: 550, whiteSpace: 'nowrap', flex: 'none' } }, `⚡ ${t.cockpitSuperAgentDockTitle ?? tr('Super Agent 总控', 'Super Agent')}`),
+          fleet ? h('span', {
+            className: 'as-muted', title: fleetTitle, 'data-testid': 'super-agent-fleet-meta',
+            style: { fontSize: '11.5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 },
+          }, `${t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total}`} · ${t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected}`} · ${t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `${fleet.active_runs}/${fleet.max_concurrent_runs}`}`) : null,
+          costText ? h('span', { className: 'as-chip as-mono', style: { flex: 'none' }, ...(costTone ? { 'data-tone': costTone } : {}), 'data-testid': 'super-agent-budget-chip' }, costText) : null,
           h('span', { style: { flex: '1 1 auto' } }),
           h('button', {
-            type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'),
+            type: 'button', className: 'as-cockpit-link', 'data-active': String(drawer === 'runs'), style: { flex: 'none', whiteSpace: 'nowrap' },
             title: t.wbOpenSidebarHint ?? tr('在右侧边栏打开', 'Open in right sidebar'),
             onClick: () => openSection('runs'), 'data-testid': 'cockpit-runs-toggle',
           }, `${t.wbTabRuns ?? tr('任务', 'Runs')}${cRuns.length > 0 ? ` (${cRuns.length})` : ''} ↗`),
           openStudioTab ? h('button', {
-            type: 'button', className: 'as-cockpit-link',
+            type: 'button', className: 'as-cockpit-link', style: { flex: 'none', whiteSpace: 'nowrap' },
             onClick: () => openStudioTab('workspaces'), 'data-testid': 'super-agent-fleet-link',
           }, `${t.cockpitSuperAgentFleetBtn ?? tr('舰队', 'Fleet')} ↗`) : null),
         cRuns.length > 0 ? h(CockpitLiveRunStrip, { key: sessionId, t, activeRun: rich.active_run, sessionRuns: cRuns, onActionDone: () => refreshCockpitStatus(false), onOpenRuns: openRunsPanel, onInspectRun: runId => openSection('runs', { runId }) }) : null,

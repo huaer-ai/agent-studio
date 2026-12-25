@@ -18,6 +18,7 @@ import {
 } from './workspace-scripts.mjs';
 import { createPullRequest, draftPullRequest, fetchPrCiLogs, mergePullRequest } from './pr-delivery.mjs';
 import { STUDIO_UX_RPC_METHODS, dispatchStudioUxRpc, isStudioUxRpc } from './studio-ux-rpc.mjs';
+import { buildSuperAgentResumeSummary } from './super-agent-cockpit.mjs';
 
 export const V07_RPC_METHODS = new Set([
   'harness.presets',
@@ -44,6 +45,7 @@ export const V07_RPC_METHODS = new Set([
   'pr.ci_logs',
   'pr.merge',
   'super_agent.status',
+  'super_agent.resume',
   'super_agent.ensure_workspace',
   ...STUDIO_UX_RPC_METHODS,
 ]);
@@ -424,6 +426,11 @@ export async function dispatchV07Rpc(method, input, signal, principal, deps) {
       fields(input, []);
       if (typeof deps.getSuperAgentStatus === 'function') return deps.getSuperAgentStatus(principal);
       return { preset_id: 'super-agent', registered: false, approval_self_allow: false, central_host_writes: false };
+    }
+    case 'super_agent.resume': {
+      fields(input, ['limit']);
+      const limit = input.limit === undefined ? 30 : Math.max(1, Math.min(100, Math.round(Number(input.limit) || 30)));
+      return buildSuperAgentResumeSummary(principal, { hosts, workspaces, coordinator, runLineage, prReactions: deps.prReactions, getSuperAgentStatus: deps.getSuperAgentStatus, limit });
     }
     case 'super_agent.ensure_workspace': {
       fields(input, []);
