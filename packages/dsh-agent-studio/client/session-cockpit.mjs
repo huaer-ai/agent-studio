@@ -102,7 +102,7 @@ export function createQuickModelSetupModal({ React, call, isZh, readTimeoutMs, o
   };
 }
 
-export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, useGlobalEvents, openRunsPanel }) {
+export function createSessionCockpit({ React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, openAgentsTab, openStudioTab, useGlobalEvents, openRunsPanel }) {
   const h = React.createElement;
   const { useState, useEffect } = React;
   const { ScButton, ScProblem } = scCreateMiniPrimitives(React);

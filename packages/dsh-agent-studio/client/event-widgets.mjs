@@ -273,7 +273,7 @@ export function installGlobalWidgets(slots, { React, call, isZh, panelId, readTi
   const h = React.createElement;
   const GlobalPalette = createCommandPalette({ React, call, isZh, readTimeoutMs, handlers: paletteHandlers ?? {} });
   const SessionEnvironment = createSessionCockpit({
-    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, useGlobalEvents, openRunsPanel,
+    React, call, isZh, readTimeoutMs, pollMs, getUiWorkspace, selectDshModel, forkDshSession, sendDshPrompt, useGlobalEvents, openRunsPanel, openStudioTab,
     openAgentsTab: () => openStudioTab?.('agents'),
   });
   const SidebarSessionBadge = createSidebarSessionBadge({ React, call, readTimeoutMs, useGlobalEvents, getDshWorkspaces });

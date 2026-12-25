@@ -22,6 +22,7 @@ import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
 import { integrateWorktrees } from './worktree-integrate.mjs';
 import { buildSuperAgentFleetOverview, isSuperAgentSession } from './super-agent-cockpit.mjs';
 import { handleSessionCockpitStatus } from './studio-ux-cockpit-rpc.mjs';
+import { createSessionCockpit } from '../client/session-cockpit.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -372,4 +373,50 @@ test('Super Agent session.cockpit.status returns live fleet telemetry even befor
     ctx, router: { locate: () => undefined }, hosts, workspaces, coordinator: { list: () => [] }, getSuperAgentStatus,
   });
   assert.equal(localStatus, null, 'ordinary local session stays untouched');
+
+  // Render Super Agent Fleet Command Dock directly (guards against ReferenceErrors like missing openStudioTab).
+  const states = [
+    { sessionId: 's-super', target: null },
+    { sessionId: 's-super', data: superStatus },
+    null,
+    0,
+  ];
+  let stateIdx = 0;
+  const fakeReact = {
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: init => {
+      const i = stateIdx++;
+      return [i < states.length ? states[i] : (typeof init === 'function' ? init() : init), () => {}];
+    },
+    useEffect: () => {},
+    useRef: v => ({ current: v }),
+    useMemo: fn => fn(),
+  };
+  let openedTab = null;
+  const Comp = createSessionCockpit({
+    React: fakeReact,
+    call: async () => null,
+    isZh: () => false,
+    readTimeoutMs: 5000,
+    pollMs: 3000,
+    useGlobalEvents: () => ({ lastEventAt: 0, pendingApprovals: [] }),
+    openStudioTab: tab => { openedTab = tab; },
+    openRunsPanel: () => {},
+  });
+  const tree = Comp({ sessionId: 's-super' });
+  assert.equal(tree?.props?.['data-testid'], 'super-agent-cockpit');
+  const findByTestId = (node, id) => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.props?.['data-testid'] === id) return node;
+    for (const ch of node.children ?? []) {
+      const hit = findByTestId(ch, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const fleetBtn = findByTestId(tree, 'super-agent-fleet-link');
+  assert.ok(fleetBtn, 'Fleet link button rendered');
+  fleetBtn.props.onClick();
+  assert.equal(openedTab, 'workspaces');
 });
