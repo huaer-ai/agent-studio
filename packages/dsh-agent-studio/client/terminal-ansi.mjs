@@ -75,23 +75,32 @@ export function taSplitLocalUrlSegments(text) {
   return out.length > 0 ? out : [{ text: str, port: null }];
 }
 
-export function taCreateBuffer() {
+function taNormDim(val, min, max) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= min ? Math.min(max, Math.floor(n)) : null;
+}
+
+export function taCreateBuffer(opts = null) {
   return {
-    lines: [[]],
-    row: 0,
-    col: 0,
-    style: taEmptyStyle(),
-    title: '',
-    pendingEsc: '',
-    altActive: false,
-    savedMain: null,
-    savedCursor: null,
-    scrollTop: 0,
-    scrollBottom: null,
-    bracketedPaste: false,
-    appCursorKeys: false,
-    cursorHidden: false,
+    lines: [[]], row: 0, col: 0,
+    cols: taNormDim(opts?.cols, 2, 300), rows: taNormDim(opts?.rows, 2, 160),
+    autoWrap: true, wrapPending: false, style: taEmptyStyle(), title: '', pendingEsc: '',
+    altActive: false, savedMain: null, savedCursor: null, scrollTop: 0, scrollBottom: null,
+    bracketedPaste: false, appCursorKeys: false, cursorHidden: false,
   };
+}
+
+export function taResize(buf, cols, rows) {
+  if (!buf) return buf;
+  const c = taNormDim(cols, 2, 300);
+  const r = taNormDim(rows, 2, 160);
+  if (c !== null) buf.cols = c;
+  if (r !== null) buf.rows = r;
+  if (buf.cols) {
+    if (buf.col >= buf.cols) { buf.col = buf.cols - 1; buf.wrapPending = false; }
+    else if (buf.col < buf.cols - 1) buf.wrapPending = false;
+  }
+  return buf;
 }
 
 function taApplyColonColor(style, rawTok) {
@@ -169,12 +178,31 @@ function taScrollRegion(buf, top, bot, delta) {
   }
 }
 
+function taNewLine(buf) {
+  if (buf.scrollBottom !== null && buf.row === buf.scrollBottom) taScrollRegion(buf, buf.scrollTop, buf.scrollBottom, 1);
+  else { buf.row += 1; taEnsureLine(buf, buf.row); }
+}
+
+function taClampCol(buf, col) {
+  const c = Math.max(0, col);
+  return buf.cols ? Math.min(buf.cols - 1, c) : c;
+}
+
 function taPutChar(buf, ch) {
+  if (buf.wrapPending) {
+    buf.wrapPending = false;
+    if (buf.autoWrap) { taNewLine(buf); buf.col = 0; }
+  }
   taEnsureLine(buf, buf.row);
   const line = buf.lines[buf.row];
   while (line.length < buf.col) line.push(taBlankCell());
   line[buf.col] = { ch, ...buf.style };
-  buf.col += 1;
+  if (buf.cols && buf.col >= buf.cols - 1) {
+    buf.col = buf.cols - 1;
+    if (buf.autoWrap) buf.wrapPending = true;
+  } else {
+    buf.col += 1;
+  }
 }
 
 function taHandleCsi(buf, params, cmd) {
@@ -186,32 +214,41 @@ function taHandleCsi(buf, params, cmd) {
     for (const m of clean.split(';')) {
       if (m === '1049' || m === '47' || m === '1047') {
         if (on && !buf.altActive) {
-          buf.savedMain = { lines: buf.lines, row: buf.row, col: buf.col, scrollTop: buf.scrollTop, scrollBottom: buf.scrollBottom };
-          buf.lines = [[]]; buf.row = 0; buf.col = 0; buf.scrollTop = 0; buf.scrollBottom = null; buf.altActive = true;
+          buf.savedMain = {
+            lines: buf.lines, row: buf.row, col: buf.col, wrapPending: buf.wrapPending,
+            autoWrap: buf.autoWrap, scrollTop: buf.scrollTop, scrollBottom: buf.scrollBottom,
+          };
+          buf.lines = [[]]; buf.row = 0; buf.col = 0; buf.wrapPending = false; buf.scrollTop = 0; buf.scrollBottom = null; buf.altActive = true;
         } else if (!on && buf.altActive && buf.savedMain) {
           buf.lines = buf.savedMain.lines; buf.row = buf.savedMain.row; buf.col = buf.savedMain.col;
+          buf.wrapPending = Boolean(buf.savedMain.wrapPending); buf.autoWrap = buf.savedMain.autoWrap ?? true;
           buf.scrollTop = buf.savedMain.scrollTop; buf.scrollBottom = buf.savedMain.scrollBottom;
           buf.savedMain = null; buf.altActive = false;
         }
-      } else if (m === '2004') buf.bracketedPaste = on;
+      } else if (m === '7') { buf.autoWrap = on; if (!on) buf.wrapPending = false; }
+      else if (m === '2004') buf.bracketedPaste = on;
       else if (m === '1') buf.appCursorKeys = on;
       else if (m === '25') buf.cursorHidden = !on;
     }
     return;
   }
   if (cmd === 'm') { taApplySgr(buf.style, clean); return; }
-  if (cmd === 's') { buf.savedCursor = { row: buf.row, col: buf.col }; return; }
-  if (cmd === 'u' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); return; }
+  if (cmd === 's') { buf.savedCursor = { row: buf.row, col: buf.col, wrapPending: buf.wrapPending }; return; }
+  if (cmd === 'u' && buf.savedCursor) {
+    buf.row = buf.savedCursor.row; buf.col = taClampCol(buf, buf.savedCursor.col);
+    buf.wrapPending = Boolean(buf.savedCursor.wrapPending); taEnsureLine(buf, buf.row); return;
+  }
   if (cmd === 'r') {
     const [tStr, bStr] = clean.split(';');
     const top = Number(tStr || 0);
     const bot = Number(bStr || 0);
     if (top >= 1 && bot > top && bot <= 160) { buf.scrollTop = top - 1; buf.scrollBottom = bot - 1; }
     else { buf.scrollTop = 0; buf.scrollBottom = null; }
-    buf.row = 0; buf.col = 0; taEnsureLine(buf, 0);
+    buf.row = 0; buf.col = 0; buf.wrapPending = false; taEnsureLine(buf, 0);
     return;
   }
   if (cmd === 'K') {
+    buf.wrapPending = false;
     taEnsureLine(buf, buf.row);
     const mode = Number(clean || 0) || 0;
     const line = buf.lines[buf.row];
@@ -221,6 +258,7 @@ function taHandleCsi(buf, params, cmd) {
     return;
   }
   if (cmd === 'J') {
+    buf.wrapPending = false;
     const mode = Number(clean || 0) || 0;
     if (mode === 2 || mode === 3) { buf.lines = [[]]; buf.row = 0; buf.col = 0; }
     else if (mode === 0) { taEnsureLine(buf, buf.row); buf.lines[buf.row].length = Math.min(buf.lines[buf.row].length, buf.col); buf.lines.length = buf.row + 1; }
@@ -234,14 +272,16 @@ function taHandleCsi(buf, params, cmd) {
   if (cmd === 'H' || cmd === 'f') {
     const [rStr, cStr] = clean.split(';');
     const r = Math.max(1, Number(rStr || 1) || 1) - 1;
-    const c = Math.max(1, Number(cStr || 1) || 1) - 1;
+    const c = taClampCol(buf, Math.max(1, Number(cStr || 1) || 1) - 1);
+    buf.wrapPending = false;
     if (buf.altActive || buf.lines.length <= 120) { buf.row = Math.min(r, 160); buf.col = c; taEnsureLine(buf, buf.row); }
     else buf.col = c;
     return;
   }
-  if (cmd === 'C') buf.col += firstNum;
+  buf.wrapPending = false;
+  if (cmd === 'C') buf.col = taClampCol(buf, buf.col + firstNum);
   else if (cmd === 'D') buf.col = Math.max(0, buf.col - firstNum);
-  else if (cmd === 'G') buf.col = Math.max(0, firstNum - 1);
+  else if (cmd === 'G') buf.col = taClampCol(buf, firstNum - 1);
   else if (cmd === 'A') buf.row = Math.max(0, buf.row - firstNum);
   else if (cmd === 'B') { buf.row += firstNum; taEnsureLine(buf, buf.row); }
   else if (cmd === 'E') { buf.row += firstNum; buf.col = 0; taEnsureLine(buf, buf.row); }
@@ -253,6 +293,7 @@ function taHandleCsi(buf, params, cmd) {
     const line = buf.lines[buf.row];
     while (line.length < buf.col) line.push(taBlankCell());
     for (let k = 0; k < Math.min(firstNum, 120); k += 1) line.splice(buf.col, 0, taBlankCell());
+    if (buf.cols && line.length > buf.cols) line.length = buf.cols;
   } else if (cmd === 'X') {
     taEnsureLine(buf, buf.row);
     const line = buf.lines[buf.row];
@@ -284,9 +325,13 @@ export function taFeed(buf, rawText) {
         i = j + 1;
         continue;
       }
-      if (next === '7') { buf.savedCursor = { row: buf.row, col: buf.col }; i += 2; continue; }
-      if (next === '8' && buf.savedCursor) { buf.row = buf.savedCursor.row; buf.col = buf.savedCursor.col; taEnsureLine(buf, buf.row); i += 2; continue; }
+      if (next === '7') { buf.savedCursor = { row: buf.row, col: buf.col, wrapPending: buf.wrapPending }; i += 2; continue; }
+      if (next === '8' && buf.savedCursor) {
+        buf.row = buf.savedCursor.row; buf.col = taClampCol(buf, buf.savedCursor.col);
+        buf.wrapPending = Boolean(buf.savedCursor.wrapPending); taEnsureLine(buf, buf.row); i += 2; continue;
+      }
       if (next === 'M') {
+        buf.wrapPending = false;
         if (buf.scrollBottom !== null && buf.row === buf.scrollTop) taScrollRegion(buf, buf.scrollTop, buf.scrollBottom, -1);
         else buf.row = Math.max(0, buf.row - 1);
         i += 2; continue;
@@ -311,16 +356,16 @@ export function taFeed(buf, rawText) {
       i += (next === '(' || next === ')') ? 3 : 2;
       continue;
     }
-    if (ch === '\r') { buf.col = 0; i += 1; continue; }
-    if (ch === '\n') {
-      if (buf.scrollBottom !== null && buf.row === buf.scrollBottom) taScrollRegion(buf, buf.scrollTop, buf.scrollBottom, 1);
-      else { buf.row += 1; taEnsureLine(buf, buf.row); }
-      buf.col = 0; i += 1; continue;
-    }
-    if (ch === '\b') { buf.col = Math.max(0, buf.col - 1); i += 1; continue; }
+    if (ch === '\r') { buf.col = 0; buf.wrapPending = false; i += 1; continue; }
+    if (ch === '\n') { taNewLine(buf); buf.col = 0; buf.wrapPending = false; i += 1; continue; }
+    if (ch === '\b') { buf.wrapPending = false; buf.col = Math.max(0, buf.col - 1); i += 1; continue; }
     if (ch === '\t') {
-      const spaces = 8 - (buf.col % 8);
-      for (let s = 0; s < spaces; s += 1) taPutChar(buf, ' ');
+      buf.wrapPending = false;
+      const target = taClampCol(buf, buf.col + (8 - (buf.col % 8)));
+      taEnsureLine(buf, buf.row);
+      const line = buf.lines[buf.row];
+      while (line.length < target) line.push(taBlankCell());
+      buf.col = target;
       i += 1; continue;
     }
     if (ch === '\x07' || ch === '\x00') { i += 1; continue; }
@@ -400,21 +445,11 @@ export function taEncodeKeyEvent(ev, buf = null) {
   }
   if (ev.altKey && key.length === 1) return `\x1b${key}`;
   const pfx = buf?.appCursorKeys ? '\x1bO' : '\x1b[';
-  switch (key) {
-    case 'Enter': return '\r';
-    case 'Backspace': return '\x7f';
-    case 'Tab': return '\t';
-    case 'Escape': return '\x1b';
-    case 'ArrowUp': return `${pfx}A`;
-    case 'ArrowDown': return `${pfx}B`;
-    case 'ArrowRight': return `${pfx}C`;
-    case 'ArrowLeft': return `${pfx}D`;
-    case 'Home': return '\x1b[H';
-    case 'End': return '\x1b[F';
-    case 'Delete': return '\x1b[3~';
-    case 'PageUp': return '\x1b[5~';
-    case 'PageDown': return '\x1b[6~';
-    default:
-      return key.length === 1 ? key : null;
-  }
+  const fixed = {
+    Enter: '\r', Backspace: '\x7f', Tab: '\t', Escape: '\x1b',
+    ArrowUp: `${pfx}A`, ArrowDown: `${pfx}B`, ArrowRight: `${pfx}C`, ArrowLeft: `${pfx}D`,
+    Home: '\x1b[H', End: '\x1b[F', Delete: '\x1b[3~', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
+  };
+  if (Object.hasOwn(fixed, key)) return fixed[key];
+  return key.length === 1 ? key : null;
 }

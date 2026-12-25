@@ -2,7 +2,7 @@
 // Streams real-time Linux PTY output over authenticated SSE (/agent-studio-terminal/stream),
 // supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
-import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSpanStyle, taSplitLocalUrlSegments, taWrapPaste } from './terminal-ansi.mjs';
+import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taResize, taSpanStyle, taSplitLocalUrlSegments, taWrapPaste } from './terminal-ansi.mjs';
 
 const CTM_CHAR_W = 7.6;
 const CTM_LINE_H = 17;
@@ -98,7 +98,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         const { cols, rows } = ctmMeasureGrid(screenRef.current || rootRef.current);
         const created = await call('terminal.open', { workspace_id: workspace.workspace_id, cols, rows });
         if (!aliveRef.current) return null;
-        getBufEntry(created.term_id);
+        taResize(getBufEntry(created.term_id).buf, created.cols ?? cols, created.rows ?? rows);
         setTerms(prev => [created, ...prev.filter(x => x.term_id !== created.term_id)]);
         setActiveId(created.term_id);
         setTimeout(() => { screenRef.current?.focus?.(); }, 40);
@@ -182,14 +182,21 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       const entry = getBufEntry(activeId);
 
       const applyChunks = (chunks, termMeta) => {
+        const list = Array.isArray(chunks) ? chunks : [];
+        const restore = entry.lastSeq === 0 && (termMeta?.cols || termMeta?.rows)
+          ? { cols: entry.buf.cols, rows: entry.buf.rows }
+          : null;
+        if (restore) taResize(entry.buf, termMeta.cols, termMeta.rows);
+        else if (!entry.buf.cols && (termMeta?.cols || termMeta?.rows)) taResize(entry.buf, termMeta.cols, termMeta.rows);
         let changed = false;
-        for (const ch of (Array.isArray(chunks) ? chunks : [])) {
+        for (const ch of list) {
           if (ch.seq > entry.lastSeq) {
             taFeed(entry.buf, ch.data);
             entry.lastSeq = ch.seq;
             changed = true;
           }
         }
+        if (restore && (restore.cols || restore.rows)) taResize(entry.buf, restore.cols, restore.rows);
         if (termMeta) {
           setTerms(prev => prev.map(x => (x.term_id === termMeta.term_id ? { ...x, ...termMeta } : x)));
         }
@@ -267,7 +274,13 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         const key = `${cols}x${rows}`;
         if (key === lastKey) return;
         lastKey = key;
-        void call('terminal.resize', { term_id: activeId, cols, rows }).catch(err => { void err; });
+        taResize(getBufEntry(activeId).buf, cols, rows);
+        void call('terminal.resize', { term_id: activeId, cols, rows })
+          .then(res => {
+            const ent = buffersRef.current.get(activeId);
+            if (aliveRef.current && ent && (res?.cols || res?.rows)) taResize(ent.buf, res.cols, res.rows);
+          })
+          .catch(err => { void err; });
       };
       pushSize();
       if (typeof globalThis.ResizeObserver !== 'function') return undefined;
@@ -356,7 +369,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const clearScreen = () => {
       if (!activeEntry) return;
-      activeEntry.buf = taCreateBuffer();
+      activeEntry.buf = taCreateBuffer({ cols: activeEntry.buf.cols, rows: activeEntry.buf.rows });
       bump();
       if (activeId && isRunning) enqueueWrite(activeId, '\x0c');
     };
