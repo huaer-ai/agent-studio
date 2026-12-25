@@ -17,7 +17,7 @@ const HARNESS_BACKEND_RE = /^harness:[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
 export const isHarnessBackend = value => typeof value === 'string' && HARNESS_BACKEND_RE.test(value);
 export const normalizeBackend = value => value === 'claude' ? AgentBackend.claudeCode : value;
 export const isValidBackend = value => { const n = normalizeBackend(value); return VALID_BACKENDS.has(n) || isHarnessBackend(n); };
-export const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && String(err?.message ?? '').includes('run-not-found');
+export const isRunNotFoundRpcError = err => err?.code === 'daemon-rpc-error' && /(?:run-not-found|run-replay-expired)/.test(String(err?.message ?? ''));
 export const isUncertainPostSendError = err => UNCERTAIN_START_CODES.has(err?.code) && err?.unsent !== true;
 export const isExecutionEvidenceEvent = ev => Boolean(ev && (EXECUTION_EVENT_KINDS.has(ev.kind)
   || (ev.kind === 'exited' && (ev.data?.state === 'completed' || (ev.data?.state !== 'failed' && ev.data?.state !== 'interrupted' && ev.data?.exit_code === 0)))));

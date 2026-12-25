@@ -12,7 +12,8 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, StudioError } from '../store.mjs';
-import { RunState } from '../router/agent-run.mjs';
+import { AgentRunCoordinator, RunState } from '../router/agent-run.mjs';
+import { isRunNotFoundRpcError } from '../router/agent-run-helpers.mjs';
 import { RunLineageStore } from './run-lineage.mjs';
 import { dispatchAgentRpc } from './agent-wait.mjs';
 import { buildUsageAnalytics } from './usage-analytics.mjs';
@@ -196,5 +197,49 @@ test('v3.7 Gap #9 & #7: Mobile PWA serves bilingual ZH/EN overview, zero #162 le
     writeFileSync(tmp, body);
     execFileSync('node', ['--check', tmp]);
     unlinkSync(tmp);
+  }
+});
+
+test('v3.7 Gap #1: isRunNotFoundRpcError treats run-replay-expired as evicted and stops reconcile retry loops', async () => {
+  assert.equal(isRunNotFoundRpcError(new StudioError('daemon-rpc-error', 'agent.attach: run-not-found')), true);
+  assert.equal(isRunNotFoundRpcError(new StudioError('daemon-rpc-error', 'agent.attach: run-replay-expired')), true);
+  assert.equal(isRunNotFoundRpcError(new StudioError('daemon-rpc-error', 'agent.attach: busy')), false);
+  assert.equal(isRunNotFoundRpcError(new StudioError('daemon-disconnected', 'run-replay-expired')), false);
+
+  const { store, cleanup } = makeTempStore();
+  try {
+    const owner = store.principal;
+    const envId = 'ws-evict-1';
+    const runId = 'run-expired-ttl-1';
+    store.db.prepare('INSERT INTO deployment(key, value) VALUES(?, ?)').run(
+      `agent_run_binding:${runId}`,
+      JSON.stringify({
+        run_id: runId, op_id: 'op-expired-1', principal_id: owner,
+        environment_id: envId, session_id: 'sess-1', backend: 'codex',
+        model: 'gpt-5', dispatch_seq: 1, created_at: '2026-12-24T10:00:00.000Z', evicted: false,
+      }),
+    );
+    let attachCalls = 0;
+    const daemon = {
+      onEvent: () => () => {},
+      async attachActiveRuns() { return []; },
+      async listAgents() { return []; },
+      async attachAgent(id) {
+        attachCalls += 1;
+        assert.equal(id, runId);
+        throw new StudioError('daemon-rpc-error', 'agent.attach: run-replay-expired');
+      },
+    };
+    const coord = new AgentRunCoordinator({ store, resolveEnv: async () => ({ daemon }) });
+    await coord.reconcileEnvironment(envId, daemon);
+    assert.equal(attachCalls, 1);
+    const saved = JSON.parse(store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`agent_run_binding:${runId}`).value);
+    assert.equal(saved.evicted, true, 'expired binding must be marked evicted');
+
+    // Second reconcile must skip the evicted binding completely (zero repeated attach warnings).
+    await coord.reconcileEnvironment(envId, daemon);
+    assert.equal(attachCalls, 1);
+  } finally {
+    cleanup();
   }
 });
