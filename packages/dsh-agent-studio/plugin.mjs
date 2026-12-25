@@ -405,7 +405,7 @@ export async function apply(ctx, config = {}) {
     buildSnapshot: () => buildStudioEventSnapshot({ principal: store.principal, hosts, workspaces, coordinator, daemons, runLineage, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service }),
     heartbeatMs: config.eventsHeartbeatMs, maxBufferSize: config.eventsMaxBufferSize, maxClients: config.eventsMaxClients,
   });
-  const unhookEvents = wireOwnerEvents({ principal: store.principal, hosts, workspaces, coordinator, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, hub: ownerEvents, isDisposed: () => disposed });
+  const unhookEvents = wireOwnerEvents({ principal: store.principal, store, router, hosts, workspaces, coordinator, daemons, prReactions, previews: previewRuntime.service, autopilot: autopilotRuntime.service, hub: ownerEvents, isDisposed: () => disposed });
 
   const ORIGINS = new Set(['cli', 'mcp', 'orchestrator']);
   const principalOf = peer => { requireThat(peer?.principal?.kind === 'owner', 'unauthorized'); return store.principal; };

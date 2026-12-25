@@ -9,7 +9,7 @@ import { redactSubagentText } from './sandbox-subagent-helpers.mjs';
 import { sharedScriptRunner } from './workspace-scripts.mjs';
 import { sharedMissionTracker } from './mission-tracker.mjs';
 import {
-  executeWorkspaceAutoCheck, loadEffectiveWorkspaceAutoCheck, saveWorkspaceAutoCheck,
+  executeWorkspaceAutoCheck, getLastWorkspaceAutoCheck, loadEffectiveWorkspaceAutoCheck, saveWorkspaceAutoCheck,
 } from './workspace-autocheck.mjs';
 
 const PROMPT_KV_PREFIX = 'run_prompt_digest:';
@@ -214,12 +214,14 @@ export async function dispatchCollabRpc(method, input, signal, principal, deps) 
   if (method === 'mission.list') {
     fields(input, ['include_finished', 'limit']);
     const tracker = deps.missionTracker ?? sharedMissionTracker;
+    if (deps.store) tracker.bindStore?.(deps.store);
     const limit = Number.isInteger(input.limit) ? input.limit : 12;
     return { missions: tracker.list(principal, { includeFinished: input.include_finished !== false, limit }) };
   }
   if (method === 'mission.steer') {
     fields(input, ['mission_id', 'text'], ['mission_id', 'text']);
     const tracker = deps.missionTracker ?? sharedMissionTracker;
+    if (deps.store) tracker.bindStore?.(deps.store);
     const res = tracker.addGuidance(principal, text(input.mission_id, 'mission_id', 80), text(input.text, 'text', 2000));
     const delivered = [];
     if (deps.coordinator && res.active_run_ids.length > 0) {
@@ -269,7 +271,7 @@ export async function dispatchCollabRpc(method, input, signal, principal, deps) 
     fields(input, ['workspace_id'], ['workspace_id']);
     const ws = deps.workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
     const cfg = loadEffectiveWorkspaceAutoCheck(deps.store, principal, ws, { workspaces: deps.workspaces });
-    return { workspace_id: ws.workspace_id, ...cfg };
+    return { workspace_id: ws.workspace_id, ...cfg, last_result: getLastWorkspaceAutoCheck(ws.workspace_id) };
   }
   if (method === 'workspace.autocheck.set') {
     fields(input, ['workspace_id', 'enabled', 'command', 'timeout_sec', 'max_auto_fix_rounds'], ['workspace_id']);

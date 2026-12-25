@@ -2,7 +2,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `wti` / `WTI_`.
 import { buildWorktreeConflictPrompt, createRunRetryBar, createSuperAgentLauncherPanel } from './super-agent-launcher-ui.mjs';
 import { createAutoCheckConfigPanel, createMissionBoardCard } from './mission-board-ui.mjs';
-export { createRunRetryBar };
+export { createMissionBoardCard, createRunRetryBar };
 
 function wtiFormatNextSteps(t, resume) {
   if (!resume || typeof resume !== 'object') return [];
@@ -69,6 +69,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const [openDiffKey, setOpenDiffKey] = useState(null);
     const [resolveSent, setResolveSent] = useState(false);
     const [excludedFiles, setExcludedFiles] = useState(() => new Set());
+    const [fileResolutions, setFileResolutions] = useState(() => ({}));
     const [cleanupNote, setCleanupNote] = useState(null);
 
     useEffect(() => {
@@ -83,6 +84,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       setPreflight(null);
       setApplied(null);
       setExcludedFiles(new Set());
+      setFileResolutions({});
       setCleanupNote(null);
       setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
     };
@@ -92,6 +94,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       setPreflight(null);
       setApplied(null);
       setExcludedFiles(new Set());
+      setFileResolutions({});
       setCleanupNote(null);
       setSourceIds(prev => prev.filter(id => id !== next));
     };
@@ -116,18 +119,21 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       });
     };
 
-    const runIntegrate = async dryRun => {
+    const runIntegrate = async (dryRun, resolutionsOverride = null) => {
       if (busy || !targetId || sourceIds.length === 0) return;
       setBusy(dryRun ? 'preflight' : 'apply');
       setError(null);
       try {
         const fileSelections = buildFileSelections();
+        const activeResolutions = resolutionsOverride ?? fileResolutions;
+        const hasRes = activeResolutions && Object.keys(activeResolutions).length > 0;
         const res = await call('workspace.worktree.integrate', {
           target_workspace_id: targetId,
           source_workspace_ids: sourceIds,
           dry_run: dryRun,
           ...(dryRun ? { include_diffs: true } : {}),
           ...(fileSelections ? { file_selections: fileSelections } : {}),
+          ...(hasRes ? { file_resolutions: activeResolutions } : {}),
         });
         if (dryRun) {
           setPreflight(res);
@@ -139,6 +145,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           setApplied(res);
           setPreflight(null);
           setExcludedFiles(new Set());
+          setFileResolutions({});
           await onDone?.();
         }
       } catch (err) {
@@ -146,6 +153,14 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       } finally {
         setBusy(null);
       }
+    };
+
+    const pickFileResolution = (path, spec) => {
+      const next = { ...fileResolutions };
+      if (!spec) delete next[path];
+      else next[path] = spec;
+      setFileResolutions(next);
+      void runIntegrate(true, next);
     };
 
     const cleanupMerged = async () => {
@@ -251,9 +266,11 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                             const key = `${w.workspace_id}:${fd.path}`;
                             const isOpen = openDiffKey === key;
                             const ov = overlapByPath.get(fd.path) ?? null;
-                            const included = !excludedFiles.has(key);
+                            const resSpec = fileResolutions?.[fd.path] ?? null;
+                            const needsResolve = Boolean((ov && !ov.auto_mergeable) || !w.check_ok);
+                            const included = !(excludedFiles?.has?.(key));
                             return h('div', { key },
-                              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', minWidth: 0, opacity: included ? 1 : 0.5 } },
+                              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', minWidth: 0, flexWrap: 'wrap', opacity: included ? 1 : 0.5 } },
                                 h('input', {
                                   type: 'checkbox', checked: included,
                                   onChange: () => toggleFile(w.workspace_id, fd.path),
@@ -261,9 +278,29 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                                 }),
                                 h('span', { className: 'as-mono as-name', title: fd.path }, fd.path),
                                 fd.status === 'untracked' ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' } }, t.saIntegrateNewTag ?? 'new') : null,
-                                ov ? h('span', {
+                                resSpec ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' }, 'data-testid': `wti-resolved-${w.workspace_id}` },
+                                  resSpec.action === 'keep_target'
+                                    ? `✓ ${t.saIntegrateResolvedTarget ?? 'Keeping target'}`
+                                    : (resSpec.workspace_id === w.workspace_id ? `✓ ${t.saIntegrateResolvedSource ?? 'Using source'}` : `· ${t.saIntegrateResolvedSource ?? 'Resolved'}`)) : null,
+                                !resSpec && ov ? h('span', {
                                   className: 'as-chip', 'data-tone': ov.auto_mergeable ? 'ok' : 'bad', style: { flex: 'none' },
                                 }, ov.auto_mergeable ? (t.saIntegrateAuto3WayTag ?? 'auto-3way') : (t.saIntegrateOverlapTag ?? 'overlap')) : null,
+                                needsResolve && !resSpec ? h(React.Fragment, null,
+                                  h(Button, {
+                                    label: t.saIntegrateUseSourceBtn ?? 'Use source', small: true, variant: 'ghost', disabled: Boolean(busy),
+                                    onClick: () => pickFileResolution(fd.path, { action: 'use_source', workspace_id: w.workspace_id }),
+                                    testId: `wti-use-source-${w.workspace_id}`,
+                                  }),
+                                  h(Button, {
+                                    label: t.saIntegrateKeepTargetBtn ?? 'Keep target', small: true, variant: 'ghost', disabled: Boolean(busy),
+                                    onClick: () => pickFileResolution(fd.path, { action: 'keep_target' }),
+                                    testId: `wti-keep-target-${w.workspace_id}`,
+                                  })) : null,
+                                resSpec ? h(Button, {
+                                  label: t.saIntegrateUndoResBtn ?? 'Undo', small: true, variant: 'ghost', disabled: Boolean(busy),
+                                  onClick: () => pickFileResolution(fd.path, null),
+                                  testId: `wti-undo-res-${w.workspace_id}`,
+                                }) : null,
                                 h('span', { className: 'as-muted as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, `+${fd.additions ?? 0}/-${fd.deletions ?? 0}`),
                                 h(Button, {
                                   label: isOpen ? (t.saIntegrateDiffHide ?? 'Hide diff') : (t.saIntegrateDiffShow ?? 'Diff'),

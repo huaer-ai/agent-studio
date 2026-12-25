@@ -117,7 +117,7 @@ export function resolveSubagentSessionFolder(principal, id, { coordinator, runLi
  * active PR reaction bindings, and actionable next-step recommendations.
  */
 export function buildSuperAgentResumeSummary(principal, {
-  hosts, workspaces, coordinator, runLineage, prReactions, getSuperAgentStatus, limit = 30,
+  store, hosts, workspaces, coordinator, runLineage, prReactions, getSuperAgentStatus, limit = 30,
 }) {
   const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus });
   const wsRows = typeof workspaces?.list === 'function' ? workspaces.list(principal, { include_failed: false }) : [];
@@ -204,6 +204,7 @@ export function buildSuperAgentResumeSummary(principal, {
   const failingPrs = activePrs.filter(p => p.ci_state === 'failed' || p.ci_state === 'failing').length;
   if (failingPrs > 0) nextSteps.push(`Investigate ${failingPrs} PR binding(s) with failing CI.`);
 
+  if (store) sharedMissionTracker.bindStore?.(store);
   return {
     fleet,
     running_runs: runningRuns,

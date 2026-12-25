@@ -175,9 +175,10 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
       return () => { wbSectionListeners.delete(onSec); };
     }, [sessionId]);
     const t = wbDictionary();
-    return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' }, 'data-testid': 'studio-workbench-tab-title' },
+    const secLabel = wbSectionTitle(t, sec);
+    return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' }, title: `${t.wbShortTitle ?? 'Studio'} · ${secLabel}`, 'data-testid': 'studio-workbench-tab-title' },
       h(GuideIcon, { size: 13 }),
-      h('span', null, `${t.wbShortTitle ?? 'Studio'} · ${wbSectionTitle(t, sec)}`));
+      h('span', null, secLabel));
   }
 
   function WorkbenchBody({ sessionId, useTabInfo }) {

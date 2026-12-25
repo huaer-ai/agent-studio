@@ -150,6 +150,68 @@ function normalizeSourceIds(raw, targetId) {
   return out;
 }
 
+function normalizeFileResolutions(raw, sourceIds) {
+  const out = new Map();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const srcSet = new Set(sourceIds);
+  for (const [rawPath, spec] of Object.entries(raw)) {
+    const p = String(rawPath ?? '').trim();
+    requireThat(p.length > 0 && p.length <= 512 && !p.startsWith('/') && !p.includes('..') && !/[\u0000-\u001f]/.test(p),
+      'invalid-input', `invalid resolution path: ${p}`);
+    requireThat(spec && typeof spec === 'object', 'invalid-input', `invalid resolution for ${p}`);
+    if (spec.action === 'keep_target') {
+      out.set(p, { action: 'keep_target' });
+    } else if (spec.action === 'use_source') {
+      const wid = text(spec.workspace_id, `file_resolutions[${p}].workspace_id`);
+      requireThat(srcSet.has(wid), 'invalid-input', `resolution workspace_id ${wid} not in source_workspace_ids`);
+      out.set(p, { action: 'use_source', workspace_id: wid });
+    } else {
+      throw new StudioError('invalid-input', `unsupported resolution action for ${p}`);
+    }
+  }
+  return out;
+}
+
+async function applyDirectFileOverride(srcEntry, targetEntry, relPath, signal) {
+  const limit = AbortSignal.timeout(10_000);
+  const combined = signal ? AbortSignal.any([signal, limit]) : limit;
+  const readHandle = srcEntry.subprocess.spawn({
+    argv: ['/bin/sh', '-c', 'if [ -f "$1" ]; then printf "F:"; base64 "$1" | tr -d "\\n"; else printf "D"; fi', '--', relPath],
+    cwd: srcEntry.root,
+    stdio: { stdin: 'ignore', stdout: { maxBytes: 4 * 1024 * 1024 }, stderr: { maxBytes: 16 * 1024 } },
+    graceMs: 1500, signal: combined,
+  });
+  const readRes = await readHandle.done;
+  requireThat((readRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed reading resolved file ${relPath}`);
+  const out = readHandle.collected?.stdout?.readFrom?.(0)?.text ?? '';
+  if (out === 'D') {
+    const rmHandle = targetEntry.subprocess.spawn({
+      argv: ['/bin/sh', '-c', 'rm -f -- "$1"', '--', relPath],
+      cwd: targetEntry.root,
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 8192 } },
+      graceMs: 1500, signal: combined,
+    });
+    const rmRes = await rmHandle.done;
+    requireThat((rmRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed removing resolved file ${relPath}`);
+    return;
+  }
+  requireThat(out.startsWith('F:'), 'patch-apply-failed', `unexpected read payload for ${relPath}`);
+  const b64 = out.slice(2);
+  const writeHandle = targetEntry.subprocess.spawn({
+    argv: ['/bin/sh', '-c', 'mkdir -p "$(dirname "$1")" && base64 -d > "$1"', '--', relPath],
+    cwd: targetEntry.root,
+    stdio: { stdin: 'pipe', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 16 * 1024 } },
+    graceMs: 1500, signal: combined,
+  });
+  if (writeHandle.stdin) {
+    writeHandle.stdin.on?.('error', err => console.warn('agent-studio: resolve override stdin error:', err?.code ?? err?.message));
+    writeHandle.stdin.write(Buffer.from(b64, 'utf8'));
+    writeHandle.stdin.end();
+  }
+  const writeRes = await writeHandle.done;
+  requireThat((writeRes?.exitCode ?? -1) === 0, 'patch-apply-failed', `failed writing resolved file ${relPath}`);
+}
+
 /**
  * Preflight (`dry_run: true`, default) or atomically integrate patches from 1..16 parallel worktrees
  * onto a connected target workspace with an automatic undoable Git Checkpoint and rollback-on-error.
@@ -157,7 +219,7 @@ function normalizeSourceIds(raw, targetId) {
 export async function integrateWorktrees(principal, input, { workspaces, router, git, store, signal }) {
   fields(
     input,
-    ['target_workspace_id', 'source_workspace_ids', 'dry_run', 'allow_overlap', 'label', 'include_diffs', 'file_selections', 'merge_strategy'],
+    ['target_workspace_id', 'source_workspace_ids', 'dry_run', 'allow_overlap', 'label', 'include_diffs', 'file_selections', 'file_resolutions', 'merge_strategy'],
     ['target_workspace_id', 'source_workspace_ids'],
   );
   const targetId = text(input.target_workspace_id, 'target_workspace_id');
@@ -169,6 +231,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   const fileSelections = input.file_selections && typeof input.file_selections === 'object' && !Array.isArray(input.file_selections)
     ? input.file_selections
     : null;
+  const fileResolutions = normalizeFileResolutions(input.file_resolutions, sourceIds);
   const customLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 80) : '';
 
   const targetWs = workspaces.get(principal, targetId);
@@ -182,6 +245,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
 
   const captured = [];
   const fileOwners = new Map();
+  const directOverrides = [];
   const perWorktree = [];
   const conflicts = [];
 
@@ -195,7 +259,21 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     const baseRef = srcWs.worktree?.base_commit || 'HEAD';
     const rawPack = await captureWorkspacePatch(srcGit, { baseRef, subprocess: srcEntry?.subprocess ?? null, signal });
     const selected = fileSelections && Array.isArray(fileSelections[srcId]) ? fileSelections[srcId] : null;
-    const patchPack = selected ? filterWorkspacePatch(rawPack, selected) : rawPack;
+    const previewPack = selected ? filterWorkspacePatch(rawPack, selected) : rawPack;
+    const patchFiles = [];
+    for (const file of previewPack.all_files) {
+      const resSpec = fileResolutions.get(file);
+      if (resSpec?.action === 'keep_target') continue;
+      if (resSpec?.action === 'use_source') {
+        if (resSpec.workspace_id === srcId) {
+          requireThat(Boolean(srcEntry?.subprocess && srcEntry?.root), 'environment-unavailable', `source workspace ${srcId} execution channel is unavailable`);
+          directOverrides.push({ ws: srcWs, entry: srcEntry, path: file });
+        }
+        continue;
+      }
+      patchFiles.push(file);
+    }
+    const patchPack = fileResolutions.size > 0 ? filterWorkspacePatch(previewPack, patchFiles) : previewPack;
     const check = await checkWorkspacePatch(targetEntry, patchPack, { signal });
 
     for (const file of patchPack.all_files) {
@@ -210,12 +288,12 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
       workspace_id: srcId,
       name: srcWs.name,
       branch: srcWs.worktree?.branch ?? null,
-      files: patchPack.all_files,
-      tracked_count: patchPack.tracked_files.length,
-      untracked_count: patchPack.untracked.length,
+      files: previewPack.all_files,
+      tracked_count: previewPack.tracked_files.length,
+      untracked_count: previewPack.untracked.length,
       check_ok: check.ok,
       ...(check.error ? { check_error: check.error } : {}),
-      ...(includeDiffs ? { file_diffs: buildWorktreeFileDiffs(patchPack) } : {}),
+      ...(includeDiffs ? { file_diffs: buildWorktreeFileDiffs(previewPack) } : {}),
     });
     captured.push({ ws: srcWs, pack: patchPack, check });
   }
@@ -234,6 +312,8 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   const blockingOverlaps = overlaps.filter(o => !o.auto_mergeable);
   const usesThreeWay = mergeStrategy === '3way' && overlaps.some(o => o.auto_mergeable);
   const canApplyCleanly = conflicts.length === 0 && (allowOverlap || blockingOverlaps.length === 0);
+  const totalEffectiveFiles = new Set([...fileOwners.keys(), ...directOverrides.map(d => d.path)]).size;
+  const resolutionsApplied = Object.fromEntries(fileResolutions.entries());
   if (dryRun) {
     return {
       dry_run: true,
@@ -241,9 +321,10 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
       target_name: targetWs.name,
       merge_mode: usesThreeWay ? '3way' : 'standard',
       can_apply_cleanly: canApplyCleanly,
-      total_files: fileOwners.size,
+      total_files: totalEffectiveFiles,
       overlaps,
       conflicts,
+      ...(fileResolutions.size > 0 ? { resolutions_applied: resolutionsApplied } : {}),
       per_worktree: perWorktree,
     };
   }
@@ -262,7 +343,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   }
 
   const nonEmpty = captured.filter(item => item.pack.all_files.length > 0);
-  if (nonEmpty.length === 0) {
+  if (nonEmpty.length === 0 && directOverrides.length === 0) {
     return {
       dry_run: false,
       target_workspace_id: targetId,
@@ -274,21 +355,22 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
       overlaps,
     };
   }
-  const cpLabel = customLabel || `Before integrating ${nonEmpty.length} worktree(s)`;
+  const touchedCount = new Set([...nonEmpty.map(i => i.ws.workspace_id), ...directOverrides.map(d => d.ws.workspace_id)]).size;
+  const cpLabel = customLabel || `Before integrating ${touchedCount} worktree(s)`;
   const backup = await createWorkspaceCheckpoint(targetGit, store, targetId, { label: cpLabel, auto: true, signal });
 
   const appliedFiles = new Set();
-  const mergedWorktrees = [];
+  const mergedCounts = new Map();
   try {
     for (const item of nonEmpty) {
       const res = await applyWorkspacePatch(targetEntry, item.pack, { threeWay: usesThreeWay || allowOverlap, signal });
       for (const f of res.applied_files ?? []) appliedFiles.add(f);
-      mergedWorktrees.push({
-        workspace_id: item.ws.workspace_id,
-        name: item.ws.name,
-        branch: item.ws.worktree?.branch ?? null,
-        applied_count: (res.applied_files ?? []).length,
-      });
+      mergedCounts.set(item.ws.workspace_id, (mergedCounts.get(item.ws.workspace_id) ?? 0) + (res.applied_files ?? []).length);
+    }
+    for (const ov of directOverrides) {
+      await applyDirectFileOverride(ov.entry, targetEntry, ov.path, signal);
+      appliedFiles.add(ov.path);
+      mergedCounts.set(ov.ws.workspace_id, (mergedCounts.get(ov.ws.workspace_id) ?? 0) + 1);
     }
   } catch (applyErr) {
     let rolledBack = false;
@@ -309,6 +391,14 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
         : `Integration failed mid-apply (${msg}); automatic rollback failed — restore checkpoint ${backup.id} manually.`);
   }
 
+  const mergedWorktrees = captured
+    .filter(item => (mergedCounts.get(item.ws.workspace_id) ?? 0) > 0)
+    .map(item => ({
+      workspace_id: item.ws.workspace_id,
+      name: item.ws.name,
+      branch: item.ws.worktree?.branch ?? null,
+      applied_count: mergedCounts.get(item.ws.workspace_id) ?? 0,
+    }));
   const allApplied = [...appliedFiles].sort();
   store?.audit?.(principal, 'workspace.worktree.integrate', targetId, 'integrated', {
     sources: sourceIds,
