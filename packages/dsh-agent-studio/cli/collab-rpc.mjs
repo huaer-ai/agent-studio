@@ -15,7 +15,7 @@ import {
 const PROMPT_KV_PREFIX = 'run_prompt_digest:';
 const MAX_STORED_PROMPTS = 200;
 const MAX_PROMPT_CHARS = 6000;
-const ALLOWED_RETRY_BACKENDS = new Set(['claude-code', 'codex', 'opencode', 'agy', 'dsh']);
+const ALLOWED_RETRY_BACKENDS = new Set(['claude-code', 'codex', 'opencode', 'agy']);
 
 export const COLLAB_RPC_METHODS = Object.freeze([
   'workspace.scripts.wait',

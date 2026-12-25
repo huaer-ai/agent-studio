@@ -388,5 +388,10 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     });
     assert.equal(res4.verdict, 'pass');
     assert.equal(startCalls[3].model, 'hroze-openai/deepseek-v4.1-flash');
+
+    // :ro Verifier must reject central-only backend "dsh" fail-closed before creating any container.
+    await assert.rejects(() => service.runStandaloneVerifier(store.principal, {
+      workspace_id: 'ws-coder', backend: 'dsh', prompt: 'Check',
+    }), err => err.code === 'invalid-backend');
   });
 });

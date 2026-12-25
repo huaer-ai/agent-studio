@@ -2,7 +2,7 @@
 // Inlined into /agent-studio-assets/profiles-tab.mjs by assets.mjs; keep top-level names prefixed with `ap`.
 import { SI_REF_RE, createSecretRefInput, siFetchCredentialStatus } from './secret-input.mjs';
 
-const AP_BACKENDS = ['claude-code', 'codex', 'agy', 'opencode', 'dsh'];
+const AP_BACKENDS = ['claude-code', 'codex', 'agy', 'opencode'];
 const AP_DEFAULT_HARNESSES = ['harness:grok-build', 'harness:muse-code', 'harness:cursor-cli', 'harness:kimi-cli', 'harness:pi-cli'];
 const AP_SCHEDULE_PRESETS = Object.freeze([
   ['*/15 * * * *', 'apPreset15m', 'Every 15 min'],

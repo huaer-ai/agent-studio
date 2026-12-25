@@ -6,7 +6,7 @@ import { auditRpcFailure } from './audit-hygiene.mjs';
 import { isUnderAnchorsRoot } from './rpc-validators.mjs';
 
 const BUILTIN_BACKENDS = new Set([
-  AgentBackend.dsh, AgentBackend.claudeCode, AgentBackend.codex, AgentBackend.agy, AgentBackend.opencode,
+  AgentBackend.claudeCode, AgentBackend.codex, AgentBackend.agy, AgentBackend.opencode,
 ]);
 const ALLOWED_DIRECTIVE_KEYS = new Set([
   'workspace', 'env', 'environment_id', 'host', 'backend', 'model', 'reasoning_effort', 'timeout_ms',
@@ -190,7 +190,7 @@ export function normalizeSandboxBackend(raw) {
 
 export function assertValidSandboxBackend(backend) {
   const ok = BUILTIN_BACKENDS.has(backend) || HARNESS_BACKEND_RE.test(backend);
-  requireThat(ok, 'invalid-backend', `unsupported studio-sandbox backend "${backend}" (supported: dsh, claude-code, codex, agy, opencode, harness:<id>)`);
+  requireThat(ok, 'invalid-backend', `unsupported studio-sandbox backend "${backend}" (supported: claude-code, codex, agy, opencode, harness:<id>; "dsh" runs only in central sessions)`);
   return backend;
 }
 

@@ -1,7 +1,7 @@
 // Inline Mechanical Read-Only Verifier Drawer for WorkspacesTab (Phase B · M6; inlined into /agent-studio-assets/workspaces-tab.mjs).
 import { cdrDeliverPrompt, cdrFormatVerifierPrompt } from './cockpit-diff-review.mjs';
 
-const VUI_FALLBACK_BACKENDS = Object.freeze(['codex', 'claude-code', 'opencode', 'agy', 'dsh']);
+const VUI_FALLBACK_BACKENDS = Object.freeze(['codex', 'claude-code', 'opencode', 'agy']);
 
 function vuiPickDefaultModel(agent) {
   const models = Array.isArray(agent?.models) ? agent.models : [];

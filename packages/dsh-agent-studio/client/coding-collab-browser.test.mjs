@@ -38,6 +38,7 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   const fleetObj = {
     hosts_total: 1, hosts_ready: 1, workspaces_connected: 3, sandboxes_connected: 3,
     active_runs: 1, max_concurrent_runs: 6, fleet_cost_usd: 0.12, fleet_estimated_cost_usd: 0.03, hard_cost_usd: 25,
+    active_missions: [mission],
     workspaces: [wsTarget, wsSrcA, wsSrcB],
   };
   const failedRun = {
@@ -153,13 +154,20 @@ test('Waves 1–3 live Chromium E2E (zh-CN): Mission steer/abort, Retry switch, 
   await dismissPreviewNotice(page, '继续');
   await page.getByText('super-dir', { exact: true }).first().waitFor();
 
-  // --- FLOW A: Super Agent Fleet (MissionBoard steer/abort, RunRetryBar switch, Mark-Read, Worktree Integrate resolve+cleanup) ---
+  // --- FLOW A: Super Agent Fleet (Live Mission Pill, MissionBoard steer/abort, RunRetryBar switch, Mark-Read, Worktree Integrate resolve+cleanup) ---
   await page.getByText('super-dir').first().click();
-  await ui('cockpit-runs-toggle').waitFor({ timeout: 15000 });
-  await ui('cockpit-runs-toggle').click();
+  await ui('super-agent-live-mission-pill').waitFor({ timeout: 15000 });
+  assert.match(await ui('super-agent-live-mission-pill').innerText(), /轮次 2\/3 · coding · 纠偏/);
+  await ui('super-agent-live-mission-pill').click();
   await ui('wb-super-agent-fleet').waitFor({ timeout: 12000 });
   await ui('sa-scope-fleet').click();
   await ui('mb-mission-board').waitFor({ timeout: 8000 });
+
+  // Quick Orchestration backend pickers must exclude central-only "dsh"
+  await ui('sa-toggle-launcher').click();
+  const primaryOpts = await ui('sal-primary-select').locator('option').allInnerTexts();
+  assert.ok(!primaryOpts.includes('dsh'), `quick launcher must not offer central-only dsh: ${JSON.stringify(primaryOpts)}`);
+  await ui('sa-toggle-launcher').click();
 
   // Clean non-truncated tab title
   assert.equal((await ui('studio-workbench-tab-title').innerText()).trim(), '任务');

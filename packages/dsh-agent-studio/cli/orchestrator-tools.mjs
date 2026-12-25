@@ -316,7 +316,7 @@ const ORCHESTRATOR_SPECS = Object.freeze([
   },
   {
     name: 'studio_agent_dispatch',
-    description: 'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode or M8 declarative harness:<id> such as harness:grok-build, harness:muse-code, harness:cursor-cli, harness:kimi-cli, harness:pi-cli) on a host or sandbox with monotonic seq streaming, op_id idempotency, and optional D6-A/B parent-child lineage.',
+    description: 'Dispatch a managed remote/sandbox Code Agent (claude-code/codex/agy/opencode or M8 declarative harness:<id> such as harness:grok-build, harness:muse-code, harness:cursor-cli, harness:kimi-cli, harness:pi-cli; never "dsh") on a host or sandbox with monotonic seq streaming, op_id idempotency, and optional D6-A/B parent-child lineage.',
     parameters: {
       required: ['op_id', 'environment_id', 'session_id', 'backend'],
       properties: {

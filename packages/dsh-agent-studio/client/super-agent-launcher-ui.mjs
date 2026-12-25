@@ -1,7 +1,7 @@
 // Visual Super Agent Playbook Quick-Launcher & Worktree Conflict-Resolution Prompt Builder.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `sal` / `SAL_`.
 
-const SAL_BACKENDS = ['claude-code', 'codex', 'opencode', 'agy', 'dsh'];
+const SAL_BACKENDS = ['claude-code', 'codex', 'opencode', 'agy'];
 
 const SAL_TEMPLATES = [
   { id: 'review_loop', icon: '🔁', key: 'saTplReviewLoop', fallback: 'Coder ↔ Reviewer' },

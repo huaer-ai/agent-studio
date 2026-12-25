@@ -25,7 +25,9 @@ export function isSuperAgentSession(ctx, sessionId, cwd = '') {
 }
 
 /** Build a compact, secret-free fleet readiness & USD budget summary for Super Agent's live cockpit dock. */
-export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus }) {
+export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus, store }) {
+  if (store) sharedMissionTracker.bindStore?.(store);
+  const activeMissions = sharedMissionTracker.list(principal, { includeFinished: false, limit: 4 });
   const hostRows = typeof hosts?.list === 'function' ? hosts.list(principal) : [];
   const hostNameById = new Map();
   let hostsReady = 0;
@@ -64,6 +66,7 @@ export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, get
     hard_cost_usd: sa?.hard_cost_usd ?? 25,
     soft_budget_reached: Boolean(sa?.soft_budget_reached),
     hard_budget_reached: Boolean(sa?.hard_budget_reached),
+    active_missions: activeMissions,
     workspaces: connectedWs.slice(0, 12).map(w => ({
       workspace_id: w.workspace_id,
       name: w.name,
