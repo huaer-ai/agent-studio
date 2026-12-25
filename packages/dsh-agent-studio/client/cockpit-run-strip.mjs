@@ -19,7 +19,16 @@ function crFormatDuration(startedAt, finishedAt) {
 function crFormatUsage(u) {
   if (!u || typeof u !== 'object') return '';
   const tok = (u.input_tokens ?? 0) + (u.output_tokens ?? 0) || (u.total_tokens ?? 0);
-  const cost = typeof u.cost_usd === 'number' && u.cost_usd > 0 ? `$${u.cost_usd.toFixed(u.cost_usd < 0.01 ? 4 : 3)}` : '';
+  const rep = typeof u.cost_usd === 'number' && u.cost_usd > 0 ? u.cost_usd : 0;
+  const est = rep === 0 && typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0 ? u.estimated_cost_usd : 0;
+  const eff = rep + (rep > 0 && typeof u.estimated_cost_usd === 'number' && u.estimated_cost_usd > 0 ? u.estimated_cost_usd : 0);
+  const cost = rep > 0 && u.estimated_cost_usd > 0
+    ? `~$${eff.toFixed(eff < 0.01 ? 4 : 3)}`
+    : rep > 0
+      ? `$${rep.toFixed(rep < 0.01 ? 4 : 3)}`
+      : est > 0
+        ? `~$${est.toFixed(est < 0.01 ? 4 : 3)}`
+        : '';
   const tokStr = tok >= 1000 ? `${(tok / 1000).toFixed(1)}k tok` : (tok > 0 ? `${tok} tok` : '');
   return [tokStr, cost].filter(Boolean).join(' · ');
 }
@@ -310,6 +319,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     const wsById = new Map((Array.isArray(activeFleet?.workspaces) ? activeFleet.workspaces : []).map(w => [w.workspace_id, w]));
     const totalTokens = runs.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
     const totalCost = runs.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
+    const totalEstCost = runs.reduce((s, r) => s + ((r.usage_summary?.cost_usd ?? 0) === 0 && typeof r.usage_summary?.estimated_cost_usd === 'number' ? r.usage_summary.estimated_cost_usd : 0), 0);
 
     const toggleInspect = run => {
       setInspectedRunId(prev => (prev === run.run_id ? null : run.run_id));
@@ -400,7 +410,10 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
           hasDiff ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
           hasStep ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
           dur ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, dur) : null,
-          usage ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, usage) : null) : null,
+          usage ? h('span', {
+            className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' },
+            title: node.usage_summary?.cost_estimated ? (t.saCostEstimatedTip ?? 'Reference cost estimate (backend omitted cost_usd)') : undefined,
+          }, usage) : null) : null,
         showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, workspaceId, onSendPrompt, onActionDone, onOpenRuns }) : null,
         ...node.children.map(ch => renderNode(ch, depth + 1)));
     };
@@ -411,8 +424,11 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
           h(Button, { label: `⚡ ${t.wbTabRuns ?? 'Runs'} (${runs.length})`, small: true, pressed: subTab === 'runs', onClick: () => setSubTab('runs'), testId: 'runs-subtab-runs' }),
           h(Button, { label: `📋 ${t.queueSubTab ?? 'Queue'}`, small: true, pressed: subTab === 'queue', onClick: () => setSubTab('queue'), testId: 'runs-subtab-queue' })),
         h('span', { className: 'as-grow' }),
-        subTab === 'runs' && (totalTokens > 0 || totalCost > 0)
-          ? h('span', { className: 'as-chip as-mono' }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost })) : null,
+        subTab === 'runs' && (totalTokens > 0 || totalCost > 0 || totalEstCost > 0)
+          ? h('span', {
+              className: 'as-chip as-mono',
+              title: totalEstCost > 0 ? (t.saCostEstimatedTotalTip ? t.saCostEstimatedTotalTip(totalCost, totalEstCost) : `Reported $${totalCost.toFixed(3)} + est ~$${totalEstCost.toFixed(3)}`) : undefined,
+            }, crFormatUsage({ total_tokens: totalTokens, cost_usd: totalCost, estimated_cost_usd: totalEstCost })) : null,
         subTab === 'runs' ? h(Button, { label: t.refresh ?? 'Refresh', small: true, variant: 'ghost', onClick: () => { void onActionDone?.(); if (fleet) void loadFleetResume(); }, testId: 'cockpit-runs-refresh' }) : null,
         onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose, testId: 'cockpit-runs-close' }) : null),
       subTab === 'queue'

@@ -172,6 +172,7 @@ export function collectFleetMetrics({ coordinator, runLineage, principal }) {
   const activeRuns = liveRuns.filter(r => r.state === RunState.running).length;
   const pendingApprovals = liveRuns.filter(r => r.state === RunState.running && Boolean(r.pending_approval_id)).length;
   let fleetCostUsd = 0;
+  let fleetEstimatedCostUsd = 0;
   let fleetTokens = 0;
   if (runLineage?.journal?.hasTables?.()) {
     let journalTotals;
@@ -185,16 +186,18 @@ export function collectFleetMetrics({ coordinator, runLineage, principal }) {
       knownIds = new Set((agg.runs ?? []).map(r => r.run_id));
     }
     const liveOnly = liveRuns.filter(r => !knownIds.has(r.run_id));
-    const liveExtra = liveOnly.length > 0 ? aggregateFleetUsage(runLineage.decorateRuns(liveOnly)) : { cost_usd: 0, total_tokens: 0 };
+    const liveExtra = liveOnly.length > 0 ? aggregateFleetUsage(runLineage.decorateRuns(liveOnly)) : { cost_usd: 0, estimated_cost_usd: 0, total_tokens: 0 };
     fleetCostUsd = Math.round(((journalTotals.cost_usd ?? 0) + (liveExtra.cost_usd ?? 0)) * 1e6) / 1e6;
+    fleetEstimatedCostUsd = Math.round(((journalTotals.estimated_cost_usd ?? 0) + (liveExtra.estimated_cost_usd ?? 0)) * 1e6) / 1e6;
     fleetTokens = (journalTotals.total_tokens ?? 0) + (liveExtra.total_tokens ?? 0);
   } else {
     const decorated = runLineage ? runLineage.decorateRuns(liveRuns) : liveRuns;
     const agg = aggregateFleetUsage(decorated);
     fleetCostUsd = agg.cost_usd ?? 0;
+    fleetEstimatedCostUsd = agg.estimated_cost_usd ?? 0;
     fleetTokens = agg.total_tokens ?? 0;
   }
-  return { activeRuns, pendingApprovals, fleetCostUsd, fleetTokens };
+  return { activeRuns, pendingApprovals, fleetCostUsd, fleetEstimatedCostUsd, fleetTokens };
 }
 
 export function getSuperAgentStatus({
@@ -214,6 +217,7 @@ export function getSuperAgentStatus({
     max_concurrent_runs: limits.maxConcurrentRuns,
     fleet_tokens: m.fleetTokens,
     fleet_cost_usd: m.fleetCostUsd,
+    ...(m.fleetEstimatedCostUsd > 0 ? { fleet_estimated_cost_usd: m.fleetEstimatedCostUsd } : {}),
     soft_cost_usd: limits.softCostUsd,
     hard_cost_usd: limits.hardCostUsd,
     soft_budget_reached: m.fleetCostUsd >= limits.softCostUsd,

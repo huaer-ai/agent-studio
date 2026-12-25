@@ -58,6 +58,7 @@ export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, get
     max_concurrent_runs: sa?.max_concurrent_runs ?? 6,
     fleet_tokens: sa?.fleet_tokens ?? 0,
     fleet_cost_usd: sa?.fleet_cost_usd ?? 0,
+    ...(sa?.fleet_estimated_cost_usd > 0 ? { fleet_estimated_cost_usd: sa.fleet_estimated_cost_usd } : {}),
     soft_cost_usd: sa?.soft_cost_usd ?? 5,
     hard_cost_usd: sa?.hard_cost_usd ?? 25,
     soft_budget_reached: Boolean(sa?.soft_budget_reached),
