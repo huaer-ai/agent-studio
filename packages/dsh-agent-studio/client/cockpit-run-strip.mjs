@@ -208,7 +208,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
             h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => { setDenyTarget(null); setDenyReason(''); } })) : null);
       }),
 
-      liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: submitSteer },
+      liveRun ? h('form', { className: 'as-row', style: { flexWrap: 'wrap', gap: '5px 6px' }, onSubmit: submitSteer },
         h('span', { className: 'as-dot as-pulse', 'data-tone': stalled ? 'warn' : 'ok' }),
         h('button', {
           type: 'button', className: 'as-chip as-mono',
@@ -228,7 +228,7 @@ export function createCockpitLiveRunStrip({ React, call, Button }) {
         }, `⚙ ${liveRun.latest_step.name}${liveRun.latest_step.summary ? ` · ${liveRun.latest_step.summary.slice(0, 32)}` : ''}`) : null,
         usage ? h('span', { className: 'as-muted as-mono', style: { flex: 'none' } }, usage) : null,
         h('input', {
-          className: 'as-input as-grow', style: { padding: '3px 8px', fontSize: '12px' },
+          className: 'as-input as-grow', style: { padding: '3px 8px', fontSize: '12px', flex: '1 1 140px', minWidth: '110px' },
           value: steerText, disabled: Boolean(busy),
           placeholder: t.cockpitSteerPlaceholder ?? 'Steer / send input to running agent…',
           onChange: e => setSteerText(e.target.value), 'data-testid': 'cockpit-steer-input',
