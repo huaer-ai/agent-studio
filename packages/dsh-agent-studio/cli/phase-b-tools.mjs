@@ -162,11 +162,28 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
         source_workspace_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
         dry_run: { type: 'boolean' },
         include_diffs: { type: 'boolean' },
+        merge_strategy: { type: 'string', enum: ['3way', 'strict'] },
+        file_selections: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } } },
         allow_overlap: { type: 'boolean' },
         label: { type: 'string' },
       },
     },
     method: 'workspace.worktree.integrate',
+  },
+  {
+    name: 'studio_agent_retry',
+    description: 'Retry a failed or interrupted run on the same backend, or hand it off to another backend with an automatic redacted engineering handoff snapshot (original prompt, failure tail, and current git diff on disk).',
+    parameters: {
+      required: ['run_id'],
+      properties: {
+        run_id: { type: 'string' },
+        backend: { type: 'string' },
+        model: { type: 'string' },
+        carry_context: { type: 'boolean' },
+        extra_instruction: { type: 'string' },
+      },
+    },
+    method: 'agent.retry',
   },
   {
     name: 'studio_super_agent_status',

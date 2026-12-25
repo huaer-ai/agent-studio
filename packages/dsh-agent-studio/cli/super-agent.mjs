@@ -55,7 +55,7 @@ const FORBIDDEN_GOVERNANCE_METHODS = new Set([
   'profile.apply', 'profile.quick_setup', 'profile.test_provider', 'host.profile', 'host.bootstrap_token',
   'session.policy.set', 'host.daemon.upgrade', 'workspace.sandbox.rebuild',
 ]);
-const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'verifier.run', 'autopilot.trigger']);
+const RUN_SPAWN_METHODS = new Set(['agent.dispatch', 'agent.retry', 'verifier.run', 'autopilot.trigger']);
 
 // Stable KV-cache-friendly checkpoint progress guidance (aligned with DSH 0.4 progress-updates).
 export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence progress update before starting multi-host/sandbox orchestration and at natural checkpoints (after dispatching parallel runs, when key subagents finish, or when an approval/blocker occurs): state what you just found or finished, and what you are doing next.';

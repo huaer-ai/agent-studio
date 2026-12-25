@@ -224,7 +224,7 @@ export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
-  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'],
+  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
   ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
   ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],

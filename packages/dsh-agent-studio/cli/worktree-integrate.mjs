@@ -16,6 +16,69 @@ function extractPatchHeaderPath(headerLine) {
   return (m?.[3] ?? m?.[4] ?? m?.[1] ?? m?.[2] ?? '').trim();
 }
 
+function splitPatchSections(rawPatch) {
+  if (typeof rawPatch !== 'string' || !rawPatch) return [];
+  return rawPatch.split(/(?=^diff --git )/m)
+    .filter(s => s.startsWith('diff --git '))
+    .map(sec => {
+      const nl = sec.indexOf('\n');
+      const path = extractPatchHeaderPath(nl >= 0 ? sec.slice(0, nl) : sec);
+      return { path, section: sec };
+    })
+    .filter(item => Boolean(item.path));
+}
+
+/** Filter a captured patch pack down to a caller-selected subset of relative file paths (per-file cherry-pick). */
+export function filterWorkspacePatch(patchPack, selectedPaths) {
+  if (!Array.isArray(selectedPaths)) return patchPack;
+  const allow = new Set(selectedPaths.map(p => String(p ?? '').trim()).filter(Boolean));
+  const keptSections = splitPatchSections(patchPack.patch).filter(s => allow.has(s.path));
+  const tracked_files = (patchPack.tracked_files ?? []).filter(f => allow.has(f));
+  const untracked = (patchPack.untracked ?? []).filter(u => allow.has(u.path));
+  return {
+    patch: keptSections.map(s => s.section).join(''),
+    tracked_files,
+    untracked,
+    all_files: [...new Set([...tracked_files, ...untracked.map(u => u.path)])],
+  };
+}
+
+/** Extract original-file line intervals touched by unified diff hunks (for 3-way auto-merge preflight). */
+function parseHunkIntervals(section) {
+  const ranges = [];
+  for (const line of String(section ?? '').split('\n')) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/.exec(line);
+    if (!m) continue;
+    const start = Number(m[1]);
+    const count = m[2] === undefined ? 1 : Number(m[2]);
+    const end = count === 0 ? start : start + count - 1;
+    ranges.push([start, end]);
+  }
+  return ranges;
+}
+
+/** Determine whether two worktrees modifying the same tracked file touch strictly disjoint line hunks (safe for git apply --3way). */
+export function isAutoMergeableOverlap(filePath, ownerEntries) {
+  if (ownerEntries.length < 2) return true;
+  // Dual untracked creations or binary diffs on the same path always collide.
+  const allIntervals = [];
+  for (const entry of ownerEntries) {
+    if ((entry.pack.untracked ?? []).some(u => u.path === filePath)) return false;
+    const sec = splitPatchSections(entry.pack.patch).find(s => s.path === filePath)?.section ?? '';
+    if (!sec || /^GIT binary patch$/m.test(sec) || /^Binary files /m.test(sec)) return false;
+    const intervals = parseHunkIntervals(sec);
+    if (intervals.length === 0) return false;
+    for (const [s, e] of intervals) allIntervals.push({ start: s, end: e, owner: entry.ws.workspace_id });
+  }
+  allIntervals.sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < allIntervals.length; i += 1) {
+    const prev = allIntervals[i - 1];
+    const cur = allIntervals[i];
+    if (prev.owner !== cur.owner && cur.start <= prev.end + 1) return false;
+  }
+  return true;
+}
+
 function countDiffLines(text) {
   let additions = 0, deletions = 0;
   for (const line of text.split('\n')) {
@@ -92,12 +155,20 @@ function normalizeSourceIds(raw, targetId) {
  * onto a connected target workspace with an automatic undoable Git Checkpoint and rollback-on-error.
  */
 export async function integrateWorktrees(principal, input, { workspaces, router, git, store, signal }) {
-  fields(input, ['target_workspace_id', 'source_workspace_ids', 'dry_run', 'allow_overlap', 'label', 'include_diffs'], ['target_workspace_id', 'source_workspace_ids']);
+  fields(
+    input,
+    ['target_workspace_id', 'source_workspace_ids', 'dry_run', 'allow_overlap', 'label', 'include_diffs', 'file_selections', 'merge_strategy'],
+    ['target_workspace_id', 'source_workspace_ids'],
+  );
   const targetId = text(input.target_workspace_id, 'target_workspace_id');
   const sourceIds = normalizeSourceIds(input.source_workspace_ids, targetId);
   const dryRun = input.dry_run !== false;
   const allowOverlap = input.allow_overlap === true;
   const includeDiffs = dryRun && input.include_diffs === true;
+  const mergeStrategy = input.merge_strategy === 'strict' ? 'strict' : '3way';
+  const fileSelections = input.file_selections && typeof input.file_selections === 'object' && !Array.isArray(input.file_selections)
+    ? input.file_selections
+    : null;
   const customLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 80) : '';
 
   const targetWs = workspaces.get(principal, targetId);
@@ -122,7 +193,9 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     await srcGit.guard(signal, { fresh: true });
     const srcEntry = router?.serving?.(srcWs.anchor_path) ?? null;
     const baseRef = srcWs.worktree?.base_commit || 'HEAD';
-    const patchPack = await captureWorkspacePatch(srcGit, { baseRef, subprocess: srcEntry?.subprocess ?? null, signal });
+    const rawPack = await captureWorkspacePatch(srcGit, { baseRef, subprocess: srcEntry?.subprocess ?? null, signal });
+    const selected = fileSelections && Array.isArray(fileSelections[srcId]) ? fileSelections[srcId] : null;
+    const patchPack = selected ? filterWorkspacePatch(rawPack, selected) : rawPack;
     const check = await checkWorkspacePatch(targetEntry, patchPack, { signal });
 
     for (const file of patchPack.all_files) {
@@ -147,18 +220,26 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     captured.push({ ws: srcWs, pack: patchPack, check });
   }
 
+  const capturedById = new Map(captured.map(c => [c.ws.workspace_id, c]));
   const overlaps = [];
   for (const [path, owners] of fileOwners.entries()) {
-    if (owners.length > 1) overlaps.push({ path, workspace_ids: owners });
+    if (owners.length > 1) {
+      const ownerEntries = owners.map(id => capturedById.get(id)).filter(Boolean);
+      const autoMergeable = mergeStrategy === '3way' && isAutoMergeableOverlap(path, ownerEntries);
+      overlaps.push({ path, workspace_ids: owners, ...(autoMergeable ? { auto_mergeable: true } : {}) });
+    }
   }
   overlaps.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-  const canApplyCleanly = conflicts.length === 0 && (allowOverlap || overlaps.length === 0);
+  const blockingOverlaps = overlaps.filter(o => !o.auto_mergeable);
+  const usesThreeWay = mergeStrategy === '3way' && overlaps.some(o => o.auto_mergeable);
+  const canApplyCleanly = conflicts.length === 0 && (allowOverlap || blockingOverlaps.length === 0);
   if (dryRun) {
     return {
       dry_run: true,
       target_workspace_id: targetId,
       target_name: targetWs.name,
+      merge_mode: usesThreeWay ? '3way' : 'standard',
       can_apply_cleanly: canApplyCleanly,
       total_files: fileOwners.size,
       overlaps,
@@ -167,10 +248,10 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
     };
   }
 
-  if (!allowOverlap && overlaps.length > 0) {
+  if (!allowOverlap && blockingOverlaps.length > 0) {
     const err = new StudioError('worktree-overlap-conflict',
-      `Cannot integrate cleanly: ${overlaps.length} file(s) modified by multiple worktrees (${overlaps.slice(0, 5).map(o => o.path).join(', ')}). Resolve overlaps first or pass allow_overlap: true.`);
-    err.overlaps = overlaps;
+      `Cannot integrate cleanly: ${blockingOverlaps.length} file(s) have colliding edits across worktrees (${blockingOverlaps.slice(0, 5).map(o => o.path).join(', ')}). Resolve overlaps first or pass allow_overlap: true.`);
+    err.overlaps = blockingOverlaps;
     throw err;
   }
   if (conflicts.length > 0) {
@@ -186,6 +267,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
       dry_run: false,
       target_workspace_id: targetId,
       target_name: targetWs.name,
+      merge_mode: usesThreeWay ? '3way' : 'standard',
       backup_checkpoint: null,
       merged_worktrees: [],
       applied_files: [],
@@ -199,7 +281,7 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   const mergedWorktrees = [];
   try {
     for (const item of nonEmpty) {
-      const res = await applyWorkspacePatch(targetEntry, item.pack, { signal });
+      const res = await applyWorkspacePatch(targetEntry, item.pack, { threeWay: usesThreeWay || allowOverlap, signal });
       for (const f of res.applied_files ?? []) appliedFiles.add(f);
       mergedWorktrees.push({
         workspace_id: item.ws.workspace_id,
@@ -211,6 +293,10 @@ export async function integrateWorktrees(principal, input, { workspaces, router,
   } catch (applyErr) {
     let rolledBack = false;
     try {
+      // Clear any unmerged index entries (`U`) that a failed `git apply --3way` may have staged before restoring checkpoint.
+      await targetGit.run([targetGit.git, '-c', 'core.hooksPath=/dev/null', 'reset', '--hard', 'HEAD'], {
+        cwd: targetGit.root, env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }, signal,
+      });
       await restoreWorkspaceCheckpoint(targetGit, store, targetId, { checkpoint_id: backup.id, confirm: true, signal });
       rolledBack = true;
     } catch (rbErr) {

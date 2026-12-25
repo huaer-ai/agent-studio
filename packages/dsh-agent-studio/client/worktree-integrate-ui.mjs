@@ -1,6 +1,7 @@
 // Visual multi-worktree conflict preflight & checkpoint-backed atomic integration panel for Super Agent Workbench.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `wti` / `WTI_`.
-import { buildWorktreeConflictPrompt, createSuperAgentLauncherPanel } from './super-agent-launcher-ui.mjs';
+import { buildWorktreeConflictPrompt, createRunRetryBar, createSuperAgentLauncherPanel } from './super-agent-launcher-ui.mjs';
+export { createRunRetryBar };
 
 function wtiFormatNextSteps(t, resume) {
   if (!resume || typeof resume !== 'object') return [];
@@ -66,6 +67,8 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const [applied, setApplied] = useState(null);
     const [openDiffKey, setOpenDiffKey] = useState(null);
     const [resolveSent, setResolveSent] = useState(false);
+    const [excludedFiles, setExcludedFiles] = useState(() => new Set());
+    const [cleanupNote, setCleanupNote] = useState(null);
 
     useEffect(() => {
       if (!list.some(w => w.workspace_id === targetId)) {
@@ -78,6 +81,8 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
     const toggleSource = id => {
       setPreflight(null);
       setApplied(null);
+      setExcludedFiles(new Set());
+      setCleanupNote(null);
       setSourceIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
     };
 
@@ -85,7 +90,29 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       setTargetId(next);
       setPreflight(null);
       setApplied(null);
+      setExcludedFiles(new Set());
+      setCleanupNote(null);
       setSourceIds(prev => prev.filter(id => id !== next));
+    };
+
+    const buildFileSelections = () => {
+      if (!preflight?.per_worktree || excludedFiles.size === 0) return undefined;
+      const sel = {};
+      for (const w of preflight.per_worktree) {
+        const kept = (w.files ?? []).filter(p => !excludedFiles.has(`${w.workspace_id}:${p}`));
+        sel[w.workspace_id] = kept;
+      }
+      return sel;
+    };
+
+    const toggleFile = (wsId, path) => {
+      const key = `${wsId}:${path}`;
+      setExcludedFiles(prev => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
     };
 
     const runIntegrate = async dryRun => {
@@ -93,22 +120,43 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       setBusy(dryRun ? 'preflight' : 'apply');
       setError(null);
       try {
+        const fileSelections = buildFileSelections();
         const res = await call('workspace.worktree.integrate', {
           target_workspace_id: targetId,
           source_workspace_ids: sourceIds,
           dry_run: dryRun,
           ...(dryRun ? { include_diffs: true } : {}),
+          ...(fileSelections ? { file_selections: fileSelections } : {}),
         });
         if (dryRun) {
           setPreflight(res);
           setApplied(null);
           setOpenDiffKey(null);
           setResolveSent(false);
+          setCleanupNote(null);
         } else {
           setApplied(res);
           setPreflight(null);
+          setExcludedFiles(new Set());
           await onDone?.();
         }
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const cleanupMerged = async () => {
+      const ids = (applied?.merged_worktrees ?? []).map(m => m.workspace_id).filter(Boolean);
+      if (busy || ids.length === 0) return;
+      setBusy('cleanup');
+      setError(null);
+      try {
+        const res = await call('workspace.worktree.batch_remove', { workspace_ids: ids, dry_run: false });
+        const removedCount = Array.isArray(res?.removed) ? res.removed.length : (res?.removed_count ?? 0);
+        setCleanupNote(typeof t.saIntegrateCleanupDone === 'function' ? t.saIntegrateCleanupDone(removedCount) : `Removed ${removedCount} clean merged worktree(s).`);
+        await onDone?.();
       } catch (err) {
         setError(err);
       } finally {
@@ -161,8 +209,8 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       preflight ? h('div', { className: 'as-note', 'data-tone': preflight.can_apply_cleanly ? 'ok' : 'bad', 'data-testid': 'wti-preflight-result' },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
           h('span', { style: { flex: '1 1 auto' } }, preflight.can_apply_cleanly
-            ? (typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`)
-            : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap(preflight.overlaps?.length ?? 0, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
+            ? `${typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`}${preflight.merge_mode === '3way' ? (t.saIntegrate3WayNote ?? ' (3-way merge)') : ''}`
+            : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap((preflight.overlaps ?? []).filter(o => !o.auto_mergeable).length, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
           !preflight.can_apply_cleanly && typeof onSendPrompt === 'function' ? h(Button, {
             label: `🤝 ${t.saIntegrateResolveBtn ?? 'Ask Super Agent to resolve'}`,
             small: true, variant: 'primary',
@@ -181,7 +229,7 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
               preflight.overlaps.slice(0, 6).map(o => `${o.path} (${o.workspace_ids.length}×)`).join(', ')) : null,
         Array.isArray(preflight.per_worktree) && preflight.per_worktree.length > 0
           ? (() => {
-              const overlapSet = new Set((preflight.overlaps ?? []).map(o => o.path));
+              const overlapByPath = new Map((preflight.overlaps ?? []).map(o => [o.path, o]));
               return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '5px' } },
                 ...preflight.per_worktree.map(w => {
                   const diffs = Array.isArray(w.file_diffs) ? w.file_diffs : [];
@@ -201,12 +249,20 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                           ...diffs.map(fd => {
                             const key = `${w.workspace_id}:${fd.path}`;
                             const isOpen = openDiffKey === key;
-                            const isOverlap = overlapSet.has(fd.path);
+                            const ov = overlapByPath.get(fd.path) ?? null;
+                            const included = !excludedFiles.has(key);
                             return h('div', { key },
-                              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', minWidth: 0 } },
+                              h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', minWidth: 0, opacity: included ? 1 : 0.5 } },
+                                h('input', {
+                                  type: 'checkbox', checked: included,
+                                  onChange: () => toggleFile(w.workspace_id, fd.path),
+                                  'data-testid': `wti-file-check-${w.workspace_id}-${fd.path}`,
+                                }),
                                 h('span', { className: 'as-mono as-name', title: fd.path }, fd.path),
                                 fd.status === 'untracked' ? h('span', { className: 'as-chip', 'data-tone': 'ok', style: { flex: 'none' } }, t.saIntegrateNewTag ?? 'new') : null,
-                                isOverlap ? h('span', { className: 'as-chip', 'data-tone': 'bad', style: { flex: 'none' } }, t.saIntegrateOverlapTag ?? 'overlap') : null,
+                                ov ? h('span', {
+                                  className: 'as-chip', 'data-tone': ov.auto_mergeable ? 'ok' : 'bad', style: { flex: 'none' },
+                                }, ov.auto_mergeable ? (t.saIntegrateAuto3WayTag ?? 'auto-3way') : (t.saIntegrateOverlapTag ?? 'overlap')) : null,
                                 h('span', { className: 'as-muted as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, `+${fd.additions ?? 0}/-${fd.deletions ?? 0}`),
                                 h(Button, {
                                   label: isOpen ? (t.saIntegrateDiffHide ?? 'Hide diff') : (t.saIntegrateDiffShow ?? 'Diff'),
@@ -219,9 +275,16 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
                 }));
             })() : null) : null,
       applied ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'wti-applied-result' },
-        typeof t.saIntegrateDone === 'function'
-          ? t.saIntegrateDone(applied.applied_files?.length ?? 0, applied.backup_checkpoint?.short_oid ?? '')
-          : `${t.saIntegrateDone ?? 'Integrated cleanly'}: ${(applied.applied_files?.length ?? 0)} files${applied.backup_checkpoint?.short_oid ? ` · checkpoint ${applied.backup_checkpoint.short_oid}` : ''}`) : null);
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+          h('span', { style: { flex: '1 1 auto' } }, typeof t.saIntegrateDone === 'function'
+            ? t.saIntegrateDone(applied.applied_files?.length ?? 0, applied.backup_checkpoint?.short_oid ?? '')
+            : `${t.saIntegrateDone ?? 'Integrated cleanly'}: ${(applied.applied_files?.length ?? 0)} files${applied.backup_checkpoint?.short_oid ? ` · checkpoint ${applied.backup_checkpoint.short_oid}` : ''}`),
+          Array.isArray(applied.merged_worktrees) && applied.merged_worktrees.length > 0 && !cleanupNote ? h(Button, {
+            label: busy === 'cleanup' ? '…' : `🧹 ${t.saIntegrateCleanupBtn ?? 'Clean merged worktrees'}`,
+            small: true, variant: 'ghost', disabled: Boolean(busy),
+            onClick: cleanupMerged, testId: 'wti-cleanup-merged-btn',
+          }) : null),
+        cleanupNote ? h('div', { className: 'as-muted', style: { fontSize: '11.5px', marginTop: '3px' }, 'data-testid': 'wti-cleanup-done' }, cleanupNote) : null) : null);
   };
 }
 
@@ -233,9 +296,11 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
 
   return function SuperAgentFleetCard({ t, fleet, resume, runScope, onScopeChange, onOpenWorkspace, onSendPrompt, onRefresh }) {
     const [activeTool, setActiveTool] = useState(null); // 'integrate' | 'launcher' | null
+    const [markingRead, setMarkingRead] = useState(false);
     if (!fleet) return null;
     const wsList = Array.isArray(fleet.workspaces) ? fleet.workspaces : [];
     const nextSteps = wtiFormatNextSteps(t, resume);
+    const unreadIds = (Array.isArray(resume?.unread_terminal_runs) ? resume.unread_terminal_runs : []).map(r => r?.run_id).filter(Boolean);
     const canIntegrate = wsList.length >= 2;
     const fleetRunCount = Array.isArray(resume?.recent_runs) ? resume.recent_runs.length : null;
     const estCost = Number(fleet.fleet_estimated_cost_usd ?? 0) || 0;
@@ -244,6 +309,19 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
     const budgetTip = estCost > 0
       ? (typeof t.saCostEstimatedTotalTip === 'function' ? t.saCostEstimatedTotalTip(repCost, estCost) : `Reported $${repCost.toFixed(3)} + est ~$${estCost.toFixed(3)}`)
       : undefined;
+
+    const markAllUnread = async () => {
+      if (markingRead || unreadIds.length === 0) return;
+      setMarkingRead(true);
+      try {
+        await call('agent.mark_read', { run_ids: unreadIds });
+        await onRefresh?.();
+      } catch (err) {
+        console.warn('agent-studio: mark_read failed:', err?.message ?? err);
+      } finally {
+        setMarkingRead(false);
+      }
+    };
 
     const triggerResume = () => {
       if (typeof onSendPrompt !== 'function') return;
@@ -281,8 +359,13 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             disabled: !w.dsh_workspace_id || !onOpenWorkspace,
             onClick: () => onOpenWorkspace?.(w),
           }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null,
-        nextSteps.length > 0 ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' }, 'data-testid': 'sa-next-steps' },
-          nextSteps.slice(0, 2).join(' · ')) : null),
+        nextSteps.length > 0 ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+          h('span', { className: 'as-muted', style: { fontSize: '11.5px', flex: '1 1 auto' }, 'data-testid': 'sa-next-steps' }, nextSteps.slice(0, 2).join(' · ')),
+          unreadIds.length > 0 ? h(Button, {
+            label: markingRead ? '…' : `✓ ${t.saMarkAllReadBtn ?? 'Mark read'}`,
+            small: true, variant: 'ghost', disabled: markingRead,
+            onClick: markAllUnread, testId: 'sa-mark-read-btn',
+          }) : null) : null),
       activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
       activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null);
   };

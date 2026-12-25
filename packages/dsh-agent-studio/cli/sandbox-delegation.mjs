@@ -141,6 +141,21 @@ export async function runSandboxDelegationTask({
       }, signal);
       derivedWs = created;
       targetWs = created;
+      // Wait for any triggered `run_on_worktree` setup hooks to finish before dispatching the coding agent.
+      const setupIds = Array.isArray(created?.setup_runs)
+        ? created.setup_runs.map(r => r?.run_id).filter(Boolean)
+        : [];
+      if (setupIds.length > 0 && !signal?.aborted) {
+        const setupWait = await invoke('workspace.scripts.wait', {
+          workspace_id: created.workspace_id, run_ids: setupIds, timeout_ms: 45_000,
+        }, signal).catch(err => {
+          console.warn('agent-studio: worktree setup hook wait skipped:', err?.message ?? err);
+          return null;
+        });
+        if (setupWait?.failed?.length > 0) {
+          console.warn('agent-studio: worktree setup hook exited non-zero:', setupWait.failed.map(f => `${f.name}(${f.exit_code})`).join(', '));
+        }
+      }
     }
 
     const effectiveTask = derivedWs
