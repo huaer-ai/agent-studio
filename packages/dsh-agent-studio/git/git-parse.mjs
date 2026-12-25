@@ -36,6 +36,8 @@ export const HISTORY_BYTES = 8 * 1024 * 1024;
 export const GRAPH_MAX_OFFSET = 10000;
 export const GRAPH_MAX_TAGS = 5000;
 export const GRAPH_MAX_BRANCHES = 1000;
+export const GRAPH_MAX_AUTHORS = 1000;
+const AUTHOR_IDENTITY = /^([^<>]+) <([^<>]*)>$/;
 export const NETWORK_TIMEOUT_MS = 5 * 60 * 1000;
 export const NETWORK_ENV = Object.freeze({
   GIT_SSH_COMMAND: 'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes',
@@ -82,6 +84,86 @@ export function decodeCursor(value) {
     requireThat(parsed?.version === 1 && /^[a-f0-9]{64}$/.test(parsed.fingerprint) && Number.isSafeInteger(parsed.offset) && parsed.offset >= 1 && parsed.offset <= GRAPH_MAX_OFFSET, 'bad-request');
     return parsed;
   } catch { throw graphFailure('bad-request', 'Invalid graph cursor'); }
+}
+
+/** Validate a `"Name <email>"` author identity sent by the commit graph picker. */
+export function parseAuthorIdentity(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) {
+    throw graphFailure('bad-request', 'Expected an author identity "Name <email>"');
+  }
+  for (const ch of value) {
+    const code = ch.codePointAt(0);
+    if (code < 0x20 || code === 0x7f) throw graphFailure('bad-request', 'Expected an author identity "Name <email>"');
+  }
+  const match = AUTHOR_IDENTITY.exec(value);
+  if (!match) throw graphFailure('bad-request', 'Expected an author identity "Name <email>"');
+  return { name: match[1], email: match[2] };
+}
+
+/** Exact anchored ERE pattern (`git log -E --use-mailmap --author=...`) with all regex metacharacters escaped. */
+export function authorRegexPattern(name, email) {
+  const esc = text => text.replace(/[\\.[\]^$*+?(){}|]/g, ch => `\\${ch}`);
+  return `^${esc(name)} <${esc(email)}>$`;
+}
+
+/** Parse `git shortlog -s -n -e --group=author` output into deduplicated `{ name, email }` pairs. */
+export function parseShortlogAuthors(output) {
+  const authors = [], seen = new Set();
+  for (const line of String(output ?? '').split('\n')) {
+    const match = /^\s*\d+\t(.*) <([^<>]*)>$/.exec(line);
+    if (!match) continue;
+    const key = `${match[1]} <${match[2]}>`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    authors.push({ name: match[1], email: match[2] });
+    if (authors.length >= GRAPH_MAX_AUTHORS) break;
+  }
+  return authors;
+}
+
+/** Parse `for-each-ref refs/heads/ refs/remotes/` lines for the commit graph. */
+export function parseGraphBranches(raw, { enforceBranchLimit = true } = {}) {
+  const branches = String(raw).trimEnd().split('\n').filter(Boolean).map(line => {
+    const [ref, hashFull] = line.split('\0');
+    if (!ref || !OID.test(hashFull ?? '')) throw graphFailure('git-failed', 'Invalid Git reference output');
+    return { ref, name: ref.replace(/^refs\/(heads|remotes)\//, ''), hashFull };
+  });
+  if (enforceBranchLimit && branches.length > GRAPH_MAX_BRANCHES) {
+    throw graphFailure('graph-limit', `Too many branches for graph (limit ${GRAPH_MAX_BRANCHES})`);
+  }
+  return branches;
+}
+
+/** Parse `for-each-ref refs/tags/` lines for graph commit decorations. */
+export function parseGraphTags(raw) {
+  return String(raw).trimEnd().split('\n').filter(Boolean).flatMap(line => {
+    const [ref, object, type, peeled, peeledType] = line.split('\0');
+    const hashFull = peeled || object;
+    if ((peeled ? peeledType : type) !== 'commit') return [];
+    if (!ref?.startsWith('refs/tags/') || !OID.test(hashFull ?? '')) throw graphFailure('git-failed', 'Invalid Git tag output');
+    return [{ name: `tag: ${ref.slice('refs/tags/'.length)}`, hashFull }];
+  });
+}
+
+/** Build one Better Sidebar 0.36+ `GitRepository` summary row from read-only git probe outputs. */
+export function buildRepositorySummary({ root, branch, tag = '', rawRemotes = '', rawDirs = '' }) {
+  let head;
+  if (branch.head && !branch.detached) head = { type: 'branch', name: branch.head, hash: branch.oid ?? '' };
+  else if (branch.detached && branch.oid) head = tag ? { type: 'tag', name: tag, hash: branch.oid } : { type: 'commit', name: branch.oid.slice(0, 8), hash: branch.oid };
+  const dirLines = String(rawDirs).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  let kind = 'repository';
+  if (dirLines.length >= 2) {
+    const gitDir = posix.resolve(root, dirLines[0]), commonDir = posix.resolve(root, dirLines[1]);
+    if (gitDir !== commonDir) kind = gitDir.includes('/worktrees/') ? 'worktree' : 'submodule';
+  }
+  const hasRemotes = String(rawRemotes).split(/\r?\n/).some(l => l.trim() !== '');
+  const cleanRoot = root.replace(/\/+$/, '') || '/';
+  return {
+    root, name: posix.basename(cleanRoot) || cleanRoot, kind,
+    ...(head ? { head } : {}),
+    ...(branch.upstream ? { upstream: branch.upstream, ahead: branch.ahead, behind: branch.behind } : {}),
+    hasRemotes,
+  };
 }
 
 /** Records of `git log --format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00`: six NUL-terminated fields each. */

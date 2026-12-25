@@ -2,6 +2,6 @@
   "name": "agent-studio-sidebar-deps",
   "private": true,
   "dependencies": {
-    "dsh-better-sidebar": "0.35.1"
+    "dsh-better-sidebar": "0.36.0"
   }
 }

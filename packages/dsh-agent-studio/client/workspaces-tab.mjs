@@ -5,6 +5,7 @@ import { createPreviewDrawer } from './preview-ui.mjs';
 import { createVerifierDrawer } from './verifier-ui.mjs';
 import { createDirectoryPicker, createDockerImagePicker, createPickByTag, woDeriveRepoName, woValidateGitUrl } from './workspace-onboarding-helpers.mjs';
 export { watchEditorGeneration } from './editor-warning.mjs';
+export { installAgentCardBadges, formatAgentCardBadge } from './sidebar-agent-badge.mjs';
 export { watchSidebarResize } from './sidebar-resize.mjs';
 export { installModelSetup } from './model-setup.mjs';
 export { createSessionFolder } from './session-folder.mjs';

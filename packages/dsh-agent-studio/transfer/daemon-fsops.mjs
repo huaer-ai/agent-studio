@@ -99,6 +99,24 @@ export async function operateViaDaemon(daemon, root, operation, { input, signal,
       return { isFile: info.type === 'file', isDirectory: info.type === 'directory', size: info.size ?? 0, mtimeMs: info.mtimeMs ?? 0, ...(info.version ? { version: info.version } : {}) };
     }
 
+    if (op === 'realpath') {
+      const rel = normalRel(operation.path);
+      if (rel === '') return { path: '' };
+      try {
+        const { rootTarget, target } = await resolveInside(daemon, root, rel, signal, strictRoot);
+        const resolvedRel = posix.relative(rootTarget.targetKey, target.targetKey);
+        return { path: resolvedRel === '.' ? '' : resolvedRel };
+      } catch (err) {
+        const mapped = mapDaemonFsError(err);
+        if (mapped.code !== 'not-found') throw mapped;
+        for (let d = posix.dirname(rel); d && d !== '.'; d = posix.dirname(d)) {
+          try { await resolveInside(daemon, root, d, signal, strictRoot); break; }
+          catch (aErr) { const m = mapDaemonFsError(aErr); if (m.code !== 'not-found') throw m; }
+        }
+        return { path: rel };
+      }
+    }
+
     if (op === 'read') {
       const rel = normalRel(operation.path);
       requireThat(rel !== '', 'invalid-path');

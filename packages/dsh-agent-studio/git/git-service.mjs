@@ -19,10 +19,10 @@
 import { createHash } from 'node:crypto';
 import { StudioError, requireThat } from '../store.mjs';
 import {
-  BASE_CONFIG, BASE_ENV, BRANCH, GRAPH_MAX_BRANCHES, GRAPH_MAX_OFFSET, GRAPH_MAX_TAGS, GUARD_TTL_MS,
+  BASE_CONFIG, BASE_ENV, BRANCH, GRAPH_MAX_OFFSET, GRAPH_MAX_TAGS, GUARD_TTL_MS,
   HISTORY_BYTES, IDENTITY_UNKNOWN, LIMITS, LOG_FORMAT, NETWORK_ENV, NETWORK_TIMEOUT_MS, OID, SHORT_OID,
-  credentialConfig, decodeCursor, encodeCursor, gatewayGitConfig, graphFailure, literalPath, literalPaths,
-  parseConfigList, parseGraphRecords, parseLog, parseNumstat, parseStatus, redact, unsafeConfigKeys,
+  authorRegexPattern, buildRepositorySummary, credentialConfig, decodeCursor, encodeCursor, gatewayGitConfig, graphFailure, literalPath, literalPaths,
+  parseAuthorIdentity, parseConfigList, parseGraphBranches, parseGraphRecords, parseGraphTags, parseLog, parseNumstat, parseShortlogAuthors, parseStatus, redact, unsafeConfigKeys,
 } from './git-parse.mjs';
 
 export {
@@ -126,6 +126,21 @@ export class GitService {
     if(!where.repository) return {repository:false};
     const {stdout,truncated}=await this.#git(['status','--porcelain=v2','--branch','-z','--untracked-files=normal','--no-renames','--ignore-submodules=dirty','--','.'],{readOnly:true,signal});
     return {repository:true,toplevel:where.toplevel,truncated,...parseStatus(String(stdout),where.prefix)};
+  }
+
+  /** Summary row(s) for Better Sidebar 0.36+ Source Control Repositories tree. */
+  async repositories(signal) {
+    if(!(await this.repository(signal)).repository) return [];
+    const [rawStatus,rawRemotes,rawDirs]=await Promise.all([
+      this.#git(['status','--porcelain=v2','--branch','-z','--untracked-files=no','--ignore-submodules=dirty'],{readOnly:true,signal}),
+      this.#git(['remote'],{readOnly:true,ok:[0,1],signal}),
+      this.#git(['rev-parse','--git-dir','--git-common-dir'],{readOnly:true,ok:[0,1],signal}),
+    ]);
+    const {branch}=parseStatus(String(rawStatus.stdout),'');
+    const tag=branch.detached && branch.oid
+      ?String((await this.#git(['tag','--points-at','HEAD'],{readOnly:true,ok:[0,1],signal}).catch(()=>({stdout:''}))).stdout ?? '').split(/\r?\n/).map(l=>l.trim()).find(Boolean) ?? ''
+      :'';
+    return [buildRepositorySummary({root:this.root,branch,tag,rawRemotes:rawRemotes.stdout,rawDirs:rawDirs.stdout})];
   }
 
   /** Validate an untracked diff path via Git's symlink-aware pathspec resolution inside the repository (#238). */
@@ -307,29 +322,17 @@ export class GitService {
   }
 
   /** The refs and HEAD, and a fingerprint of them: a page cursor from another state of the repository is refused as stale. */
-  async #snapshot({branch,toplevel,enforceBranchLimit=true,kind='graph'},signal) {
+  async #snapshot({branch,author,toplevel,enforceBranchLimit=true,kind='graph'},signal) {
     const rawRes=await this.#git(['for-each-ref','--sort=refname','--format=%(refname)%00%(objectname)','refs/heads/','refs/remotes/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
     if(rawRes.truncated===true) throw graphFailure('graph-limit','Git reference listing exceeded size limit');
-    const raw=String(rawRes.stdout);
-    const branches=raw.trimEnd().split('\n').filter(Boolean).map(line=>{
-      const [ref,hashFull]=line.split('\0');
-      if(!ref || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git reference output');
-      return {ref,name:ref.replace(/^refs\/(heads|remotes)\//,''),hashFull};
-    });
-    if(enforceBranchLimit && branches.length>GRAPH_MAX_BRANCHES) throw graphFailure('graph-limit',`Too many branches for graph (limit ${GRAPH_MAX_BRANCHES})`);
+    const branches=parseGraphBranches(rawRes.stdout,{enforceBranchLimit});
     const head=String((await this.#git(['rev-parse','--verify','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
     const symbolic=String((await this.#git(['symbolic-ref','--quiet','HEAD'],{ok:[0,1],readOnly:true,signal})).stdout).trim();
     if(head && !OID.test(head)) throw graphFailure('git-failed','Invalid HEAD');
     if(!head && (!symbolic || branches.some(item=>item.ref===symbolic))) throw graphFailure('git-failed','Cannot resolve HEAD');
     const rawTags=String((await this.#git(['for-each-ref','--sort=refname',`--count=${GRAPH_MAX_TAGS}`,'--format=%(refname)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(*objecttype)','refs/tags/'],{readOnly:true,maxBytes:HISTORY_BYTES,signal})).stdout);
-    const tags=rawTags.trimEnd().split('\n').filter(Boolean).flatMap(line=>{
-      const [ref,object,type,peeled,peeledType]=line.split('\0');
-      const hashFull=peeled || object;
-      if((peeled?peeledType:type)!=='commit') return [];
-      if(!ref?.startsWith('refs/tags/') || !OID.test(hashFull ?? '')) throw graphFailure('git-failed','Invalid Git tag output');
-      return [{name:`tag: ${ref.slice('refs/tags/'.length)}`,hashFull}];
-    });
-    const fingerprint=createHash('sha256').update(JSON.stringify({kind,root:toplevel,branch,branches,tags:rawTags,head,symbolic})).digest('hex');
+    const tags=parseGraphTags(rawTags);
+    const fingerprint=createHash('sha256').update(JSON.stringify({kind,root:toplevel,branch,...(author!==undefined?{author}:{}),branches,tags:rawTags,head,symbolic})).digest('hex');
     const selected=branch===undefined?undefined:branches.find(item=>item.ref===branch);
     const tips=branch===undefined?[...new Set([...branches.map(item=>item.hashFull),...(head?[head]:[])])].sort():selected?[selected.hashFull]:[];
     const decorations=new Map();
@@ -339,30 +342,39 @@ export class GitService {
   }
 
   /** Commits of all branches (or one) in graph order with their parents, a page at a time; a cursor pins the state it was issued in. */
-  async graph({branch,count=50,cursor}={},signal) {
+  async graph({branch,author,count=50,cursor}={},signal) {
     requireThat(typeof count==='number' && Number.isSafeInteger(count) && count>=1,'invalid-git-limit');
     if(branch!==undefined) requireThat(typeof branch==='string' && branch.length<=1024 && /^refs\/(heads|remotes)\/.+/.test(branch),'invalid-git-ref');
+    const authorFilter=author===undefined?undefined:parseAuthorIdentity(author);
+    const authorKey=authorFilter===undefined?undefined:`${authorFilter.name} <${authorFilter.email}>`;
     const limit=Math.min(count,200),position=decodeCursor(cursor);
     const where=await this.repository(signal);
     if(!where.repository) {
       if(position) throw graphFailure('graph-stale','Graph repository changed; refresh');
-      return {isRepo:false,entries:[],branches:[],hasMore:false,snapshot:''};
+      return {isRepo:false,entries:[],branches:[],authors:[],hasMore:false,snapshot:''};
     }
-    const before=await this.#snapshot({branch,toplevel:where.toplevel},signal);
+    const before=await this.#snapshot({branch,author:authorKey,toplevel:where.toplevel},signal);
     if(position && position.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','Graph changed; refresh');
     if(branch!==undefined && !before.selected) throw graphFailure('bad-request','Unknown graph branch');
     const offset=position?.offset ?? 0;
+    const authorsPromise=offset===0 && before.tips.length
+      ?this.#git(['shortlog','-s','-n','-e','--group=author',...before.tips,'--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal})
+        .then(res=>parseShortlogAuthors(res.stdout)).catch(()=>[])
+      :Promise.resolve([]);
     let entries=[];
     if(before.tips.length) {
-      const result=await this.#git(['log','--topo-order','--no-decorate','--no-ext-diff','--no-textconv','--no-show-signature','--encoding=UTF-8',`--max-count=${limit+1}`,`--skip=${offset}`,
+      const result=await this.#git(['log','--topo-order','--no-decorate','--no-ext-diff','--no-textconv','--no-show-signature','--encoding=UTF-8',
+        ...(authorFilter?['-E','--use-mailmap',`--author=${authorRegexPattern(authorFilter.name,authorFilter.email)}`]:[]),
+        `--max-count=${limit+1}`,`--skip=${offset}`,
         '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00',...before.tips,'--'],{readOnly:true,maxBytes:HISTORY_BYTES,signal});
       entries=parseGraphRecords(result.stdout,before.decorations);
     }
-    const after=await this.#snapshot({branch,toplevel:where.toplevel},signal);
+    const authors=await authorsPromise;
+    const after=await this.#snapshot({branch,author:authorKey,toplevel:where.toplevel},signal);
     if(after.fingerprint!==before.fingerprint) throw graphFailure('graph-stale','Graph changed; refresh');
     const hasMore=entries.length>limit;
     if(hasMore && offset+limit>GRAPH_MAX_OFFSET) throw graphFailure('graph-limit',`Graph history limit reached (${GRAPH_MAX_OFFSET})`);
-    return {isRepo:true,root:where.toplevel,entries:entries.slice(0,limit),branches:before.branches,hasMore,...(hasMore?{nextCursor:encodeCursor(before.fingerprint,offset+limit)}:{}),snapshot:before.fingerprint};
+    return {isRepo:true,root:where.toplevel,entries:entries.slice(0,limit),branches:before.branches,authors,hasMore,...(hasMore?{nextCursor:encodeCursor(before.fingerprint,offset+limit)}:{}),snapshot:before.fingerprint};
   }
 
   /** The same pages without the branch list, for a repository with too many branches to draw. */
@@ -413,11 +425,20 @@ export class GitService {
       if(cur.branch?.head && !cur.branch?.upstream && cur.branch.head!=='HEAD') {
         const remotesRes=await this.#git(['remote'],{readOnly:true,ok:[0,1],signal});
         const remotes=String(remotesRes.stdout).split('\n').map(s=>s.trim()).filter(Boolean);
-        const remote=remotes.includes('origin')?'origin':(remotes[0] ?? 'origin');
-        args=['push','--no-recurse-submodules','-u',remote,cur.branch.head];
+        const remote=remotes.includes('origin')?'origin':(remotes.find(r=>!r.startsWith('-')) ?? 'origin');
+        args=['push','--no-recurse-submodules','-u','--',remote,cur.branch.head];
       }
     }
     return this.#network(args,credentials,gatewayHosts,signal);
+  }
+  /** Publish the current branch to origin (or the first configured remote) with `--set-upstream HEAD` (Better Sidebar 0.36+). */
+  async publish({credentials=[],gatewayHosts}={},signal) {
+    await this.guard(signal,{fresh:true,network:true});
+    const remotesRes=await this.#git(['remote'],{readOnly:true,ok:[0,1],signal});
+    const remotes=String(remotesRes.stdout ?? '').split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
+    const remote=remotes.includes('origin')?'origin':remotes[0];
+    requireThat(Boolean(remote) && !remote.startsWith('-'),'git-failed',remote?'invalid remote name':'no remote configured');
+    return this.#network(['push','--no-recurse-submodules','--set-upstream','--',remote,'HEAD'],credentials,gatewayHosts,signal);
   }
   /** Fetch remote refs (`git fetch --prune`) so ahead/behind counts and remote branches stay up to date. */
   async fetch({credentials=[],gatewayHosts}={},signal) {return this.#network(['fetch','--prune','--no-recurse-submodules'],credentials,gatewayHosts,signal);}

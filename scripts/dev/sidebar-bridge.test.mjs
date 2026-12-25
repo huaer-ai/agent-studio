@@ -44,7 +44,7 @@ async function call(h,method,body,options) {
 test('one exact route per session method, none for the rest of the Sidebar, all removed on dispose',()=>{
   const h=harness();
   assert.deepEqual([...h.routes.keys()].sort(),[...SESSION_METHODS,...RELAYED_METHODS].map(method=>`/sidebar/api/${method}`).sort());
-  assert.deepEqual(RELAYED_METHODS,['changes.ops'],'the Sidebar answers this one itself');
+  assert.deepEqual(RELAYED_METHODS,['changes.ops','media.list'],'the Sidebar answers these from session logs and bridge rebases workspace paths');
   assert.ok(h.routes.has('/sidebar/api/fs.trees') && h.routes.has('/sidebar/api/git.status'));
   for(const other of ['settings.get','session.phase','sidechat.prompt','git.commit-model']) assert.equal(h.routes.has(`/sidebar/api/${other}`),false,`${other} stays the Sidebar's`);
   assert.ok([...h.routes.values()].every(route=>route.kind==='exact'),'exact routes shadow the Sidebar\'s prefix route');
@@ -417,13 +417,14 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
 
     // Sync (the Sidebar's push after pull): the commit made above reaches the remote; a commit made elsewhere comes in.
     const atRemote=(...args)=>String(spawnSync('git',args,{cwd:remote}).stdout).trim();
-    await page.getByRole('button',{name:/Sync Changes/}).click({timeout:30000});
+    await page.locator('[data-repo-action="sync"]').first().waitFor({timeout:15000});
+    await page.getByRole('button',{name:/Sync Changes:/}).click({timeout:30000});
     await expectEventually(()=>atRemote('log','-1','--format=%s','main')==='change main from the sidebar','the commit was pushed to the remote');
     const elsewhere=mkdtempSync(join(tmpdir(),'agent-studio-sidebar-other-'));
     const other=(...args)=>spawnSync('git',args,{cwd:elsewhere,env:{...process.env,GIT_AUTHOR_NAME:'O',GIT_AUTHOR_EMAIL:'o@example.test',GIT_COMMITTER_NAME:'O',GIT_COMMITTER_EMAIL:'o@example.test'}});
     other('clone','-q',remote,'.');writeFileSync(join(elsewhere,'remote.txt'),'from elsewhere\n');other('add','-A');other('commit','-q','-m','made elsewhere');other('push','-q','origin','main');
     git('fetch','-q'); // the host now knows it is one behind
-    await page.getByRole('button',{name:/Sync Changes/}).click({timeout:30000});
+    await page.getByRole('button',{name:/Sync Changes:/}).click({timeout:30000});
     await expectEventually(()=>onHost('log','-1','--format=%s')==='made elsewhere' && existsSync(join(project,'remote.txt')) && readFileSync(join(project,'remote.txt'),'utf8')==='from elsewhere\n','the commit made elsewhere was pulled into the host\'s working tree');
     assert.equal(onHost('status','--porcelain'),'','and nothing was left half-merged');
     rmSync(elsewhere,{recursive:true,force:true});
@@ -456,7 +457,7 @@ test('the real Sidebar shows a host workspace: the project\'s files and its Git 
     await page.getByRole('button',{name:'Upload files'}).first().click();
     await (await chooser).setFiles({name:'uploaded.txt',mimeType:'text/plain',buffer:Buffer.from('from the browser\n')});
     await expectEventually(()=>existsSync(join(project,'uploaded.txt')) && readFileSync(join(project,'uploaded.txt'),'utf8')==='from the browser\n','the uploaded file is on the host');
-    assert.ok(calls.includes('git.status') && calls.some(call=>call.startsWith('fs.trees')),`the page asked the Sidebar's routes (${[...new Set(calls)].join(', ')})`);
+    assert.ok(calls.includes('git.status') && calls.includes('git.repositories') && calls.some(call=>call.startsWith('fs.trees')),`the page asked the Sidebar's routes (${[...new Set(calls)].join(', ')})`);
     assert.deepEqual(problems,[],'the page raised no errors');
   } finally {
     await browser.close();

@@ -28,8 +28,8 @@ const FS_TREES_MAX=64;
 
 /** Methods of the Sidebar's API that read the session's workspace; everything else (settings, side chat, …) is not ours. */
 export const SESSION_METHODS=Object.freeze([
-  'session.cwd','fs.tree','fs.trees','fs.search','fs.read','fs.readPage','fs.rename','fs.mkdir','fs.createFile','fs.remove',
-  'git.worktrees','git.init','git.status','git.diff','git.diff-head','git.stage','git.unstage','git.commit','git.push','git.pull','git.branch','git.checkout',
+  'session.cwd','fs.realpath','fs.tree','fs.trees','fs.search','fs.read','fs.readPage','fs.rename','fs.mkdir','fs.createFile','fs.remove',
+  'git.worktrees','git.repositories','git.init','git.status','git.diff','git.diff-head','git.stage','git.unstage','git.commit','git.push','git.publish','git.pull','git.branch','git.checkout',
   'git.graph','git.history','git.log','git.commit-diff','git.commit-info','git.discard','git.revert','git.cherry-pick','git.show','git.blame','git.suggest-message',
   'archive.build',
 ]);
@@ -37,7 +37,7 @@ export const SESSION_METHODS=Object.freeze([
  * Methods the Sidebar answers itself for a host workspace too, because they read dsh's own session log, not the workspace; the
  * bridge only hands the answer on with the session's directory written as the host's (see relay.mjs).
  */
-export const RELAYED_METHODS=Object.freeze(['changes.ops']);
+export const RELAYED_METHODS=Object.freeze(['changes.ops','media.list']);
 
 // ---- the Sidebar's `explorerExclude` patterns, in the subset that matters for a file tree (names and `**/name`)
 
@@ -110,6 +110,12 @@ const PAGE_BYTES=128*1024,SEARCH_MATCHES=200,SEARCH_VISITED=100000;
 export const HANDLERS=Object.freeze({
   'session.cwd':({session})=>({sessionId:session.sessionId,cwd:session.workspace.remote_root,root:session.workspace.name,parent:null}),
 
+  'fs.realpath':async({payload,session,files,signal})=>{
+    const relative=requiredPath(session,payload);
+    const resolved=await files.operate({op:'realpath',path:relative},{signal});
+    return {path:clientPath(session,typeof resolved?.path==='string'?resolved.path:relative)};
+  },
+
   'fs.tree':async({payload,session,files,signal})=>{
     const requested=payload.path===undefined?session.cwd:String(payload.path);
     const relative=clientRelative(session,requested);
@@ -160,6 +166,27 @@ export const HANDLERS=Object.freeze({
   'fs.remove':async({payload,session,files,signal})=>({path:clientPath(session,(await files.operate({op:'remove',path:requiredPath(session,payload)},{signal})).path)}),
 
   'git.worktrees':()=>[],
+  'git.repositories':async({session,git,signal})=>{
+    if(typeof git.repositories==='function') {
+      const list=await git.repositories(signal);
+      return Array.isArray(list)?list.map(entry=>({...entry,root:session.workspace.remote_root})):[];
+    }
+    const status=await git.status(signal);
+    if(!status?.repository) return [];
+    const root=session.workspace.remote_root,branch=status.branch ?? {};
+    const head=branch.head && !branch.detached
+      ?{type:'branch',name:branch.head,hash:branch.oid ?? ''}
+      :(branch.detached && branch.oid?{type:'commit',name:branch.oid.slice(0,8),hash:branch.oid}:undefined);
+    const cleanRoot=root.replace(/\/+$/,'') || '/';
+    return [{
+      root,
+      name:posix.basename(cleanRoot) || cleanRoot,
+      kind:'repository',
+      ...(head?{head}:{}),
+      ...(branch.upstream?{upstream:branch.upstream,ahead:branch.ahead,behind:branch.behind}:{}),
+      hasRemotes:Boolean(branch.upstream),
+    }];
+  },
   'git.init':async({git,signal})=>{await git.init(signal);return done();},
 
   'git.status':async({session,git,signal})=>{
@@ -174,7 +201,8 @@ export const HANDLERS=Object.freeze({
       ...(branch.upstream?{upstream:branch.upstream,ahead:branch.ahead,behind:branch.behind}:{}),
       entries:status.entries.map(entry=>statusEntry(entry,counts)),
       ...(status.truncated?{truncated:true}:{}),
-      root:session.workspace.remote_root};
+      root:session.workspace.remote_root,
+      repositories:[session.workspace.remote_root]};
   },
 
   'git.diff':async({payload,session,git,signal})=>{
@@ -212,6 +240,11 @@ export const HANDLERS=Object.freeze({
   },
   // Network: the host's own ssh keys for ssh remotes; for https remotes, the token of the host's profile for the hosts it lists.
   'git.push':async({credentials,git,signal})=>{await git.push({credentials:await credentials()},signal);return done();},
+  'git.publish':async({credentials,git,signal})=>{
+    if(typeof git.publish==='function') await git.publish({credentials:await credentials()},signal);
+    else await git.push({credentials:await credentials(),setUpstream:true},signal);
+    return done();
+  },
   'git.pull':async({credentials,git,signal})=>{await git.pull({credentials:await credentials()},signal);return done();},
   'git.revert':async({payload,git,signal})=>{await git.revert({hash:text(payload,'hash')},signal);return done();},
   'git.cherry-pick':async({payload,git,signal})=>{await git.cherryPick({hash:text(payload,'hash')},signal);return done();},
@@ -226,7 +259,7 @@ export const HANDLERS=Object.freeze({
   'git.log':({payload,git,signal})=>git.logAll({
     count:Number.isInteger(payload.count) && payload.count>0?Math.min(payload.count,200):undefined,
     skip:Number.isInteger(payload.skip) && payload.skip>=0?payload.skip:undefined},signal),
-  'git.graph':({payload,git,signal})=>git.graph({branch:payload.branch,count:payload.count,cursor:payload.cursor},signal),
+  'git.graph':({payload,git,signal})=>git.graph({branch:payload.branch,author:payload.author,count:payload.count,cursor:payload.cursor},signal),
   'git.history':({payload,git,signal})=>git.history({count:payload.count,cursor:payload.cursor},signal),
 });
 
