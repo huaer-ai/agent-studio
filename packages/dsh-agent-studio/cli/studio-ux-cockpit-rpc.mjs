@@ -147,15 +147,13 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
 
   const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store, workspaceId: ws.workspace_id });
 
-  let diffSummary = latestRun?.diff_summary ?? null;
-  let diffSource = diffSummary ? 'run' : null;
-  if ((!diffSummary || input.refresh_diff === true) && connected && git) {
+  let diffSummary = null;
+  let diffSource = null;
+  if (connected && git) {
     const liveDiff = await cachedLiveWorkspaceDiff(ws, hit.anchor, { git, store, signal, refresh: input.refresh_diff === true });
-    if (liveDiff) {
-      diffSummary = liveDiff;
-      diffSource = 'workspace';
-    }
+    if (liveDiff) { diffSummary = liveDiff; diffSource = 'workspace'; }
   }
+  if (!diffSummary && latestRun?.diff_summary) { diffSummary = latestRun.diff_summary; diffSource = 'run'; }
 
   const savedDefault = sessionDefaults?.get?.(sessionId) ?? null;
   const firstBindingEntry = Object.entries(profileSummary?.bindings ?? {})[0] ?? null;

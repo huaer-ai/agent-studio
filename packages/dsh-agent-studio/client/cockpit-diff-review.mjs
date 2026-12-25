@@ -2,7 +2,13 @@
 // and Inline Review UI Primitives. Inlined into workspaces-tab.mjs via assets.mjs (`cdr` / `CDR_` prefix).
 
 const CDR_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const CDR_META_RE = /^(?:diff --git |index |--- |\+\+\+ |\\ |new file|deleted file mode |old mode |new mode |rename (?:from|to) |copy (?:from|to) |(?:dis)?similarity index |Binary files )/;
+const CDR_PLUMBING_RE = /^(?:diff --git |index |--- |\+\+\+ |new file|deleted file mode |old mode |new mode |(?:dis)?similarity index )/;
 const CDR_STORAGE_PREFIX = 'as_diff_review:';
+
+export function cdrIsDiffPlumbingHeader(raw) {
+  return CDR_PLUMBING_RE.test(String(raw ?? ''));
+}
 
 export function cdrLoadReviewDraft(workspaceId) {
   if (!workspaceId) return [];
@@ -41,7 +47,7 @@ export function cdrAnnotateUnifiedLines(lines) {
       out.push({ idx, raw, kind: 'hunk', hunkIndex: hunkIdx++, oldNo: '', newNo: '', lineNo: null, side: null, snippet: '', commentable: false });
       continue;
     }
-    if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('\\ ')) {
+    if (CDR_META_RE.test(raw)) {
       out.push({ idx, raw, kind: 'meta', oldNo: '', newNo: '', lineNo: null, side: null, snippet: '', commentable: false });
       continue;
     }

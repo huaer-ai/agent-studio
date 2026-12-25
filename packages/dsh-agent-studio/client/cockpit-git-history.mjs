@@ -25,7 +25,7 @@ export function cghMergeFileList(gitStatus, initialDiff) {
 
 function cghClassifyDiffLine(raw) {
   if (raw.startsWith('@@ ')) return 'hunk';
-  if (raw.startsWith('diff --git') || raw.startsWith('index ') || raw.startsWith('+++') || raw.startsWith('---') || raw.startsWith('\\ ')) return 'meta';
+  if (/^(?:diff --git |index |--- |\+\+\+ |\\ |new file|deleted file mode |old mode |new mode |rename (?:from|to) |copy (?:from|to) |(?:dis)?similarity index |Binary files )/.test(raw)) return 'meta';
   if (raw.startsWith('+')) return 'add';
   if (raw.startsWith('-')) return 'del';
   return 'ctx';

@@ -52,7 +52,7 @@ export function cdhParseSplitRows(lines) {
       rows.push({ type: 'hunk', text: line, hunkIndex: hunkIdx });
       continue;
     }
-    if (line.startsWith('diff --git') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ') || line.startsWith('\\ ')) {
+    if (/^(?:diff --git |index |--- |\+\+\+ |\\ |new file|deleted file mode |old mode |new mode |rename (?:from|to) |copy (?:from|to) |(?:dis)?similarity index |Binary files )/.test(line)) {
       flushChanges();
       continue;
     }
