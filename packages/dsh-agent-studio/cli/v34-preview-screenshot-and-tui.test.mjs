@@ -5,7 +5,7 @@ import { capturePreviewScreenshot, isAllowedCaptureUrl } from './preview-screens
 import { dispatchPreviewRpc } from './preview-rpc.mjs';
 import { pvfFormatPreviewPrompt } from '../client/preview-feedback.mjs';
 import {
-  taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taSpanStyle, taWrapPaste,
+  taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taResize, taSpanStyle, taWrapPaste,
 } from '../client/terminal-ansi.mjs';
 
 function makeHttpTargetStream(onRequest) {
@@ -203,4 +203,62 @@ test('terminal-ansi supports colon TrueColor, italic/underline/inverse/strike, D
   assert.equal(taEncodeKeyEvent({ key: 'ArrowUp' }, tui), '\x1bOA');
   taFeed(tui, '\x1b[?2004l\x1b[?1l');
   assert.equal(taEncodeKeyEvent({ key: 'ArrowUp' }, tui), '\x1b[A');
+});
+
+test('terminal-ansi VT100 DECAWM deferred auto-wrap handles bash readline long lines without col-0 overwrite', () => {
+  const prompt = 'agent@01f1682928a3:/workspace$ '; // 31 cols
+
+  // 1. GNU readline char-by-char wrap at cols=77 (`- \r` forces xenl wrap onto row 1 col 0)
+  const b1 = taCreateBuffer({ cols: 77, rows: 21 });
+  taFeed(b1, `\x1b[?2004h${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls - \rla src tests\r\nTERMINAL_COLS_FIX_OK\r\n21 77\r\n`);
+  assert.equal(
+    taPlainText(b1),
+    [
+      `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -`,
+      'la src tests',
+      'TERMINAL_COLS_FIX_OK',
+      '21 77',
+    ].join('\n'),
+  );
+
+  // 2. Coalesced chunk wrap (`-l` followed by `\rla src tests` on row 1)
+  const b2 = taCreateBuffer({ cols: 77, rows: 21 });
+  taFeed(b2, `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -l\rla src tests\r\nOK`);
+  assert.equal(
+    taPlainText(b2),
+    `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -\nla src tests\nOK`,
+  );
+
+  // 3. Whole-line write without explicit CR/LF wraps cleanly at cols=77
+  const b3 = taCreateBuffer({ cols: 77, rows: 21 });
+  taFeed(b3, `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -la src tests\r\nDONE`);
+  assert.equal(
+    taPlainText(b3),
+    `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -\nla src tests\nDONE`,
+  );
+
+  // 4. Exact-width line + CRLF must NOT emit a spurious blank line (xenl deferred wrap)
+  const b4 = taCreateBuffer({ cols: 10, rows: 6 });
+  taFeed(b4, '1234567890\r\nNEXT');
+  assert.equal(taPlainText(b4), '1234567890\nNEXT');
+
+  // 5. GNU readline backspace across wrap boundary (col 77 -> col 76, and col 78 -> col 77)
+  const b5 = taCreateBuffer({ cols: 77, rows: 21 });
+  taFeed(b5, `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls - \r`);
+  const cuf76 = '\x1b[C'.repeat(76);
+  taFeed(b5, `\x1b[A${cuf76}\x1b[K\r\n\r\x1b[K\x1b[A${cuf76}`);
+  assert.equal(taPlainText(b5), `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls`);
+  taFeed(b5, '-l');
+  assert.equal(taPlainText(b5), `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -\nl`);
+  taFeed(b5, '\r\x1b[K');
+  assert.equal(taPlainText(b5), `${prompt}echo TERMINAL_COLS_FIX_OK && stty size && ls -`);
+
+  // 6. DECAWM off (?7l) clamps at right margin; ?7h re-enables wrap; taResize updates width; tab clamps
+  const b6 = taCreateBuffer({ cols: 5, rows: 4 });
+  taFeed(b6, '\x1b[?7lABCDEF\r\n\x1b[?7h123456');
+  assert.equal(taPlainText(b6), 'ABCDF\n12345\n6');
+  taResize(b6, 8, 6);
+  taFeed(b6, '\r\nA\tB');
+  assert.equal(b6.cols, 8);
+  assert.equal(b6.lines[b6.row].map(c => c.ch).join(''), 'A      B');
 });
