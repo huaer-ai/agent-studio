@@ -242,7 +242,7 @@ export function createWorktreePruneBar({ React, call, Button, Problem }) {
 /** 1-click parallel Git Worktree / Sandbox Clone spawner + v1.9 Handoff from any connected workspace (v1.0/v1.9). */
 export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
   return function WorktreeSpawnDrawer({ t, workspace, sessionId = '', onDone, onClose, openSession }) {
     const [branch, setBranch] = useState('');
@@ -254,6 +254,29 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
     const [created, setCreated] = useState(null);
     const [handoffMeta, setHandoffMeta] = useState(null);
     const [error, setError] = useState(null);
+    const [siblings, setSiblings] = useState([]);
+    const alive = useRef(true);
+    const parentRoot = workspace?.worktree?.parent_repo_root || workspace?.remote_root || '';
+
+    useEffect(() => {
+      alive.current = true;
+      if (!workspace?.workspace_id || !parentRoot || typeof call !== 'function') return () => { alive.current = false; };
+      let cancelled = false;
+      void Promise.resolve(call('workspace.list', { host_id: workspace.host_id }))
+        .then(res => {
+          if (cancelled || !alive.current) return;
+          const items = Array.isArray(res) ? res : (Array.isArray(res?.workspaces) ? res.workspaces : []);
+          const matched = items.filter(w =>
+            w && w.workspace_id !== workspace.workspace_id && w.worktree
+            && !w.tombstone && w.state !== 'removed'
+            && w.host_id === workspace.host_id
+            && (w.worktree.parent_repo_root === parentRoot || w.worktree.parent_workspace_id === workspace.workspace_id)
+          );
+          setSiblings(matched);
+        })
+        .catch(err => { console.debug?.('agent-studio: worktree sibling lookup skipped:', err?.message ?? err); });
+      return () => { cancelled = true; alive.current = false; };
+    }, [workspace?.workspace_id, workspace?.host_id, parentRoot, created?.workspace_id]);
 
     const submit = async ev => {
       ev?.preventDefault?.();
@@ -351,6 +374,23 @@ export function createWorktreeSpawnDrawer({ React, call, Button, Problem }) {
         h(Button, {
           label: busy ? (t.opening ?? 'Creating…') : (handoff ? `🚀 ${t.worktreeHandoffSubmit ?? 'Handoff to worktree'}` : `🌿 ${t.worktreeSpawnCreate ?? 'Create worktree'}`),
           small: true, variant: 'primary', submit: true, disabled: busy, testId: 'worktree-spawn-submit',
-        })));
+        })),
+      siblings.length > 0 ? h('div', {
+        style: { display: 'flex', flexDirection: 'column', gap: '4px', paddingTop: '6px', borderTop: '1px solid var(--as-soft)' },
+        'data-testid': 'worktree-spawn-existing',
+      },
+        h('div', { className: 'as-muted', style: { fontSize: '11.5px', fontWeight: 550 } },
+          typeof t.worktreeExistingTitle === 'function' ? t.worktreeExistingTitle(siblings.length) : `Active derived worktrees (${siblings.length})`),
+        ...siblings.map(w => h('div', {
+          key: w.workspace_id, className: 'as-list-row',
+          style: { alignItems: 'center', gap: '6px' },
+          'data-testid': `worktree-existing-${w.workspace_id}`,
+        },
+          h('span', { className: 'as-mono as-grow', style: { fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: w.remote_root || w.name },
+            `🌿 ${w.name}${w.worktree?.branch ? ` · ⎇ ${w.worktree.branch}` : ''}`),
+          openSession && w.dsh_workspace_id ? h(Button, {
+            label: t.openSession ?? 'Open session', small: true, variant: 'ghost',
+            onClick: () => { onClose?.(); openSession(w); }, testId: `worktree-existing-open-${w.workspace_id}`,
+          }) : null))) : null);
   };
 }

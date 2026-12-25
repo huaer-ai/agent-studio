@@ -73,6 +73,8 @@ export function buildSuperAgentFleetOverview(principal, { hosts, workspaces, get
       kind: w.kind,
       host_name: hostNameById.get(w.host_id) ?? '',
       branch: w.worktree?.branch ?? null,
+      remote_root: w.remote_root ?? null,
+      parent_repo_root: w.worktree?.parent_repo_root ?? null,
       dsh_workspace_id: w.dsh_workspace_id ?? null,
     })),
   };
