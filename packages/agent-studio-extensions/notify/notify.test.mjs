@@ -261,6 +261,11 @@ describe('M7 IM Adapters, High-Risk Guard (#162), Nonce Replay & Desktop Grace D
     const pwaApp = hitPwa('/agent-studio-mobile/app.mjs', { cookie: 'ok=1' });
     assert.equal(pwaApp.status, 200);
     assert.match(pwaApp.body, /type:\s*'client-request',\s*rpcId,\s*method,\s*payload/);
+    assert.match(pwaApp.body, /推送开启失败：/);
+    assert.match(pwaApp.body, /WebPush 需要 HTTPS/);
+    assert.match(pwaApp.body, /分钟前/);
+    assert.match(pwaApp.body, /class="run-err"/);
+    assert.match(pwaApp.body, /上方「桌面端」/);
 
     // 5) K11 startup retention pruning removes expired approval_nonces while preserving fresh ones.
     store.db.prepare(`

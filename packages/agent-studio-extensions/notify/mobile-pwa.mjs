@@ -63,9 +63,11 @@ const MOBILE_HTML = `<!doctype html>
   .chip.ok { border-color: #22c55e66; color: #86efac; }
   .chip.bad { border-color: #ef444466; color: #fca5a5; }
   .chip.warn { border-color: #eab30866; color: #fde047; }
-  .run-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-top: 1px solid #33415588; font-size: 13px; }
+  .run-item { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid #33415588; font-size: 13px; }
   .run-item:first-child { border-top: 0; padding-top: 0; }
+  .run-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .run-main { min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-err { font-size: 11.5px; color: #fca5a5; background: #450a0a66; border: 1px solid #ef444444; border-radius: 6px; padding: 4px 7px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -102,9 +104,14 @@ const COPY = {
     pendingCount: n => n + ' pending approval(s)', submitted: d => 'Decision submitted (' + d + ').',
     allow: 'Allow', deny: 'Deny', interrupt: 'Interrupt',
     fetchingPreview: 'Fetching reviewed preview…', pushEnabled: 'WebPush enabled on this device.',
+    pushUnsupported: 'WebPush requires HTTPS (or localhost) with Service Worker & PushManager support (on iOS, Add to Home Screen first).',
+    pushDenied: 'Notification permission denied.',
+    pushErr: m => 'Push error: ' + m, errPrefix: m => 'Error: ' + m, loadErr: m => 'Load error: ' + m,
+    defaultModel: 'default', decisions: { allow: 'allow', deny: 'deny', interrupt: 'interrupt' },
+    rel: (n, u) => n + u,
     fleetTitle: 'Fleet & Recent Activity', hostsOnline: (ok, tot) => ok + '/' + tot + ' hosts online',
     runningRuns: n => n + ' running', failedRuns: n => n + ' failed',
-    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console to start tasks or edit profiles.',
+    noRecentRuns: 'No recent agent runs.', desktopTip: 'Open Desktop Console above to start tasks or edit profiles.',
     state: { running: 'running', completed: 'done', failed: 'failed', interrupted: 'stopped' },
   },
   zh: {
@@ -113,9 +120,14 @@ const COPY = {
     pendingCount: n => '有 ' + n + ' 项任务等待审批', submitted: d => '已提交裁决（' + d + '）。',
     allow: '批准执行', deny: '拒绝', interrupt: '中止任务',
     fetchingPreview: '正在加载完整命令预览…', pushEnabled: '当前设备已启用 WebPush 推送。',
+    pushUnsupported: 'WebPush 需要 HTTPS（或 localhost）且浏览器支持 Service Worker 与 PushManager（iOS 需先添加到主屏幕）。',
+    pushDenied: '通知权限已被拒绝。',
+    pushErr: m => '推送开启失败：' + m, errPrefix: m => '操作失败：' + m, loadErr: m => '加载失败：' + m,
+    defaultModel: '默认模型', decisions: { allow: '批准执行', deny: '拒绝', interrupt: '中止任务' },
+    rel: (n, u) => n + ({ s: '秒前', m: '分钟前', h: '小时前', d: '天前' }[u] || u),
     fleetTitle: '主机状态与近期运行', hostsOnline: (ok, tot) => '主机在线 ' + ok + '/' + tot,
     runningRuns: n => '运行中 ' + n, failedRuns: n => '失败 ' + n,
-    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击右上角进入桌面端。',
+    noRecentRuns: '暂无近期运行记录。', desktopTip: '如需新建会话或调整档案，可随时点击上方「桌面端」进入完整控制台。',
     state: { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止' },
   },
 };
@@ -166,23 +178,26 @@ function relTime(iso) {
   const ts = Date.parse(iso || '');
   if (!Number.isFinite(ts)) return '';
   const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
-  if (sec < 60) return sec + 's';
-  if (sec < 3600) return Math.floor(sec / 60) + 'm';
-  if (sec < 86400) return Math.floor(sec / 3600) + 'h';
-  return Math.floor(sec / 86400) + 'd';
+  const fmt = tr().rel || ((n, u) => n + u);
+  if (sec < 60) return fmt(sec, 's');
+  if (sec < 3600) return fmt(Math.floor(sec / 60), 'm');
+  if (sec < 86400) return fmt(Math.floor(sec / 3600), 'h');
+  return fmt(Math.floor(sec / 86400), 'd');
 }
 
 async function decide(runId, approvalId, command, decision, card) {
   card.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  const c = tr();
   try {
     const payload = command === 'interrupt'
       ? { op_id: makeOpId(approvalId), run_id: runId, command: 'interrupt' }
       : { op_id: makeOpId(approvalId), run_id: runId, command: 'approve', approval_id: approvalId, decision };
     await rpc('agent.control', payload);
-    statusEl.textContent = tr().submitted(decision || command);
+    const key = decision || command;
+    statusEl.textContent = c.submitted((c.decisions && c.decisions[key]) || key);
     await load();
   } catch (err) {
-    statusEl.textContent = 'Error: ' + err.message;
+    statusEl.textContent = c.errPrefix(err.message);
     card.querySelectorAll('button').forEach(b => { b.disabled = false; });
   }
 }
@@ -198,11 +213,14 @@ function renderOverview(hosts, runs) {
   const rowsHtml = recent.length
     ? recent.map(r => {
         const tone = r.state === 'failed' ? 'bad' : (r.state === 'running' ? 'warn' : 'ok');
-        const mod = r.model ? String(r.model).split('/').pop() : 'default';
+        const mod = r.model ? String(r.model).split('/').pop() : c.defaultModel;
         const stLbl = (c.state && c.state[r.state]) || r.state || '';
-        return '<div class="run-item"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + '</span></div>'
+        const errLine = r.state === 'failed' && r.error
+          ? '<div class="run-err" title="' + esc(r.error) + '">⚠ ' + esc(String(r.error).slice(0, 140)) + '</div>'
+          : '';
+        return '<div class="run-item"><div class="run-top"><div class="run-main"><strong>' + esc(r.backend || 'agent') + '</strong> <span class="muted">· ' + esc(mod) + '</span></div>'
           + '<span class="chip ' + tone + '">' + esc(stLbl) + '</span>'
-          + '<span class="muted" style="font-size:12px;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>';
+          + '<span class="muted" style="font-size:12px;flex:none;">' + esc(relTime(r.finished_at || r.updated_at || r.started_at)) + '</span></div>' + errLine + '</div>';
       }).join('')
     : '<div class="muted">' + esc(c.noRecentRuns) + '</div>';
   overviewEl.innerHTML = '<h2>' + esc(c.fleetTitle) + '</h2>'
@@ -253,7 +271,7 @@ async function load() {
     for (const r of (hist?.runs ?? [])) if (r?.run_id) mergedMap.set(r.run_id, r);
     for (const r of liveRuns) if (r?.run_id) mergedMap.set(r.run_id, { ...(mergedMap.get(r.run_id) || {}), ...r });
     renderOverview(hosts, [...mergedMap.values()]);
-  } catch (err) { statusEl.textContent = 'Load error: ' + err.message; }
+  } catch (err) { statusEl.textContent = c.loadErr(err.message); }
 }
 
 langBtn.onclick = () => {
@@ -263,19 +281,20 @@ langBtn.onclick = () => {
 };
 
 pushBtn.onclick = async () => {
+  const c = tr();
   try {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('WebPush not supported in this browser (on iOS, Add to Home Screen first)');
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error(c.pushUnsupported);
     const reg = await navigator.serviceWorker.register('${MOBILE_PWA_PREFIX}/sw.js', { scope: '${MOBILE_PWA_PREFIX}/' });
     const perm = await Notification.requestPermission();
-    if (perm !== 'granted') throw new Error('Notification permission denied');
+    if (perm !== 'granted') throw new Error(c.pushDenied);
     const { public_key } = await rpc('notify.vapid_public_key', {});
     const pad = '='.repeat((4 - (public_key.length % 4)) % 4);
-    const keyBytes = Uint8Array.from(atob((public_key + pad).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+    const keyBytes = Uint8Array.from(atob((public_key + pad).replace(/-/g, '+').replace(/_/g, '/')), c0 => c0.charCodeAt(0));
     const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
     const json = sub.toJSON();
     await rpc('notify.push.subscribe', { endpoint: json.endpoint, p256dh: json.keys.p256dh, auth_secret: json.keys.auth, label: navigator.platform || 'Mobile' });
-    statusEl.textContent = tr().pushEnabled;
-  } catch (err) { statusEl.textContent = 'Push error: ' + err.message; }
+    statusEl.textContent = c.pushEnabled;
+  } catch (err) { statusEl.textContent = c.pushErr(err.message); }
 };
 
 refreshBtn.onclick = () => void load();

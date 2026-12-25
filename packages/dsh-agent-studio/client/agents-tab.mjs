@@ -2,6 +2,31 @@
 // Inlined into profiles-tab.mjs via assets.mjs to keep the exact 5-asset contract.
 import { createSubscriptionPoolPanel } from './agents-pool-ui.mjs';
 
+async function agCopyText(text) {
+  const str = String(text ?? '');
+  if (!str) return false;
+  const clip = globalThis.navigator?.clipboard;
+  if (typeof clip?.writeText === 'function') {
+    try { await clip.writeText(str); return true; } catch (err) { console.debug?.('[agent-studio] clipboard write fallback', err); }
+  }
+  const doc = globalThis.document;
+  if (!doc?.body || typeof doc.execCommand !== 'function') return false;
+  const ta = doc.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none;left:-9999px;top:0';
+  doc.body.appendChild(ta);
+  try {
+    ta.select();
+    return Boolean(doc.execCommand('copy'));
+  } catch (err) {
+    console.debug?.('[agent-studio] execCommand copy failed', err);
+    return false;
+  } finally {
+    ta.remove();
+  }
+}
+
 export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHead }) {
   const h = React.createElement;
   const { useState, useEffect, useCallback = fn => fn, useRef = init => ({ current: init }) } = React;
@@ -94,11 +119,11 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
 
     const copyDeviceCode = async () => {
       if (!flow?.device_code) return;
-      try { await globalThis.navigator?.clipboard?.writeText(flow.device_code); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch (e) { void e; }
+      if (await agCopyText(flow.device_code)) { setCopied(true); setTimeout(() => setCopied(false), 1800); }
     };
     const copyAuthUrl = async () => {
       if (!flow?.auth_url) return;
-      try { await globalThis.navigator?.clipboard?.writeText(flow.auth_url); setCopiedUrl(true); setTimeout(() => setCopiedUrl(false), 1800); } catch (e) { void e; }
+      if (await agCopyText(flow.auth_url)) { setCopiedUrl(true); setTimeout(() => setCopiedUrl(false), 1800); }
     };
 
     const isEn = t.agentsReady === 'Ready';
@@ -299,30 +324,44 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
             const poolInfo = agent.subscription_pool ?? null;
             const label = (isEn && agent.name_en) ? agent.name_en : agent.name;
             const subLabel = (isEn && agent.subscription_label_en) ? agent.subscription_label_en : agent.subscription_label;
-            return h('div', { key: agent.id, className: 'as-agent-card', 'data-ready': String(agent.ready), 'data-testid': `agent-card-${agent.id}` },
+            const subExpired = Boolean(hostInfo?.subscription_authenticated && agent.cluster_auth?.expired);
+            const subOnlyExpired = subExpired && agent.models.length > 0 && agent.models.every(m => m.source === 'subscription');
+            const effectiveReady = Boolean(agent.ready && !subOnlyExpired);
+            return h('div', { key: agent.id, className: 'as-agent-card', 'data-ready': String(effectiveReady), 'data-testid': `agent-card-${agent.id}` },
               h('div', { className: 'as-head' },
                 h('span', { className: 'as-agent-icon', 'aria-hidden': true }, agent.icon || '⚙'),
                 h('div', { className: 'as-grow', style: { minWidth: 0 } },
                   h('div', { className: 'as-title' }, label),
                   h('div', { className: 'as-sub as-mono' }, agent.dsh_provider ?? (agent.id === 'dsh' ? 'central loop + remote router' : agent.id))),
-                h('span', { className: 'as-chip', 'data-tone': agent.ready ? 'ok' : (agent.cli_installed ? 'warn' : 'bad') },
-                  agent.ready ? (t.agentsReady ?? 'Ready') : (agent.cli_installed ? (t.agentsNeedsSetup ?? 'Needs setup') : (t.agentsMissingCli ?? 'Missing CLI')))),
+                h('span', {
+                  className: 'as-chip',
+                  'data-tone': subOnlyExpired ? 'bad' : (agent.ready ? 'ok' : (agent.cli_installed ? 'warn' : 'bad')),
+                  'data-testid': `agent-status-chip-${agent.id}`,
+                },
+                  subOnlyExpired ? (t.agentsTokenExpired ?? 'Token expired')
+                    : (agent.ready ? (t.agentsReady ?? 'Ready') : (agent.cli_installed ? (t.agentsNeedsSetup ?? 'Needs setup') : (t.agentsMissingCli ?? 'Missing CLI'))))),
 
               h('div', { className: 'as-chips' },
                 agent.cli_name ? h('span', { className: 'as-chip', 'data-tone': hostInfo?.cli_installed ? 'ok' : undefined },
                   hostInfo?.cli_installed ? `CLI ✓ ${agent.cli_name}` : `${t.agentsMissingCli ?? 'Missing'} ${agent.cli_name}`) : h('span', { className: 'as-chip', 'data-tone': 'ok' }, t.agentsDshNative ?? 'DSH Native'),
                 agent.supports_subscription ? h('span', {
-                  className: 'as-chip', 'data-tone': hostInfo?.subscription_authenticated ? (agent.cluster_auth?.expired ? 'warn' : 'ok') : 'warn',
+                  className: 'as-chip', 'data-tone': hostInfo?.subscription_authenticated ? (subExpired ? 'bad' : 'ok') : 'warn',
                   title: hostInfo?.subscription_source === 'ambient' ? (t.agentsSubAmbientHint ?? '') : (agent.cluster_auth?.email || undefined),
                   'data-testid': `agent-sub-chip-${agent.id}`,
                 },
                   hostInfo?.subscription_authenticated
                     ? (hostInfo.subscription_source === 'cluster'
-                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${agent.cluster_auth?.ttl_sec != null ? ` · ${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m` : ''}`
+                      ? `${t.agentsSubCluster ?? '🌐 Cluster-shared'}${subExpired ? ` · ${t.agentPoolExpired ?? 'Expired'}` : (agent.cluster_auth?.ttl_sec != null ? ` · ${Math.ceil(agent.cluster_auth.ttl_sec / 60)}m` : '')}`
                       : hostInfo.subscription_source === 'managed' ? (t.agentsSubManaged ?? '✓ Signed in') : (t.agentsSubAmbient ?? '✓ Host signed in'))
                     : (t.agentsSubUnset ?? 'Not signed in')) : null,
-                hostInfo?.sandbox_proxy_ready ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': `agent-sandbox-chip-${agent.id}` },
-                  agent.id === 'agy' ? (t.agentsSandboxShortTokenOk ?? 'Sandbox short-lived token ✓') : (t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓')) : null,
+                hostInfo?.sandbox_proxy_ready ? h('span', {
+                  className: 'as-chip',
+                  'data-tone': agent.id === 'agy' && subExpired ? 'bad' : 'ok',
+                  'data-testid': `agent-sandbox-chip-${agent.id}`,
+                },
+                  agent.id === 'agy'
+                    ? (subExpired ? (t.agentsSandboxShortTokenExpired ?? 'Sandbox token expired') : (t.agentsSandboxShortTokenOk ?? 'Sandbox short-lived token ✓'))
+                    : (t.agentsSandboxProxyOk ?? 'Sandbox proxy ✓')) : null,
                 hostInfo?.proxy_hint ? h('span', {
                   className: 'as-chip',
                   'data-tone': (agent.cluster_auth?.origin_proxy_hint && agent.cluster_auth.origin_proxy_hint !== hostInfo.proxy_hint) ? 'warn' : 'ok',
@@ -364,7 +403,7 @@ export function createAgentsTab({ React, call, Button, Problem, Empty, SectionHe
                 }) : null,
                 agent.cluster_auth?.has_refresh ? h(Button, {
                   label: clusterBusy === `refresh:${agent.id}` ? (t.agentsRefreshingCluster ?? 'Refreshing…') : (t.agentsRefreshClusterBtn ?? 'Refresh token'),
-                  small: true, disabled: Boolean(clusterBusy),
+                  small: true, variant: subExpired ? 'primary' : undefined, disabled: Boolean(clusterBusy),
                   onClick: () => refreshCluster(agent), testId: `agent-refresh-cluster-btn-${agent.id}`,
                 }) : null,
                 agent.supports_subscription && !headlessOk ? h('span', { className: 'as-muted', style: { fontSize: '12px' } }, t.agentsManualLoginHint ?? '') : null,
