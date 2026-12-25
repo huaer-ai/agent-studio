@@ -16,6 +16,18 @@ const CP_API_BACKENDS = Object.freeze({
   'google-generative-ai': ['opencode', 'agy', 'dsh'],
 });
 
+export function cpComputePopoverPlacement(rect, viewportH) {
+  const vh = Number(viewportH) > 0 ? Number(viewportH) : 800;
+  const top = Number.isFinite(Number(rect?.top)) ? Number(rect.top) : 400;
+  const bottom = Number.isFinite(Number(rect?.bottom)) ? Number(rect.bottom) : top + 28;
+  const spaceAbove = Math.max(0, top - 14);
+  const spaceBelow = Math.max(0, vh - bottom - 14);
+  const below = spaceAbove < 390 && spaceBelow > spaceAbove;
+  const avail = below ? spaceBelow : spaceAbove;
+  const maxHeight = Math.max(200, Math.min(440, Math.floor(avail)));
+  return { below, maxHeight };
+}
+
 function cpFallbackAgentsFromProfile(rich) {
   const providers = Array.isArray(rich?.profile?.providers) ? rich.profile.providers : [];
   if (providers.length === 0) return [];
@@ -88,7 +100,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
     };
 
     const [agentFilter, setAgentFilter] = useState(() => policy.backend || 'dsh');
-    const [openBelow, setOpenBelow] = useState(false);
+    const [placement, setPlacement] = useState({ below: false, maxHeight: 440 });
     const [activeIdx, setActiveIdx] = useState(0);
     const autoAdaptedRef = useRef(new Set());
     useEffect(() => {
@@ -134,12 +146,19 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
 
     useEffect(() => {
       if (!open) return undefined;
+      const syncPlacement = () => {
+        if (typeof wrapRef.current?.getBoundingClientRect !== 'function') return;
+        setPlacement(cpComputePopoverPlacement(wrapRef.current.getBoundingClientRect(), globalThis.innerHeight));
+      };
+      syncPlacement();
       const onKey = ev => { if (ev.key === 'Escape') setOpen(false); };
       const onDown = ev => { if (wrapRef.current && !wrapRef.current.contains(ev.target)) setOpen(false); };
       globalThis.addEventListener?.('keydown', onKey);
+      globalThis.addEventListener?.('resize', syncPlacement);
       globalThis.document?.addEventListener?.('mousedown', onDown);
       return () => {
         globalThis.removeEventListener?.('keydown', onKey);
+        globalThis.removeEventListener?.('resize', syncPlacement);
         globalThis.document?.removeEventListener?.('mousedown', onDown);
       };
     }, [open]);
@@ -279,7 +298,7 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       setOpen(v => {
         const next = !v;
         if (next && typeof wrapRef.current?.getBoundingClientRect === 'function') {
-          setOpenBelow(wrapRef.current.getBoundingClientRect().top < 360);
+          setPlacement(cpComputePopoverPlacement(wrapRef.current.getBoundingClientRect(), globalThis.innerHeight));
         }
         return next;
       });
@@ -297,7 +316,10 @@ export function createCockpitModelPicker({ React, call, Button, selectDshModel, 
       open ? h('div', {
         className: 'as-picker-popover', role: 'dialog', 'aria-label': 'Code Agent & Model Picker',
         'data-testid': 'cockpit-model-picker', onKeyDown: onPopoverKeyDown,
-        style: openBelow ? { top: 'calc(100% + 6px)', bottom: 'auto' } : undefined,
+        style: {
+          ...(placement.below ? { top: 'calc(100% + 6px)', bottom: 'auto' } : {}),
+          maxHeight: `${placement.maxHeight}px`,
+        },
       },
         h('div', { className: 'as-picker-grid' },
           // Column 1: First-Class Code Agents Rail (T3 Code Style!)

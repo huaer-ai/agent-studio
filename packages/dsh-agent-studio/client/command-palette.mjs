@@ -41,6 +41,10 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
   }
   if (handlers.openWorkbenchSection) {
     for (const [sec, zhTitle, enTitle, kw] of [
+      ['diff', '± 打开 Git 变更与审阅 (Git Diff)', '± Open Git Diff & Review', 'git diff review commit stage 变更 差异 提交 审阅'],
+      ['pr', '🔀 打开 PR 交付与 CI 追踪 (PR)', '🔀 Open PR Delivery & CI Checks', 'pr pull request ci checks merge 拉取请求 交付 检查'],
+      ['runs', '⚡ 打开运行树与日志回放 (Runs)', '⚡ Open Run Tree & Live Logs', 'runs tree logs replay inspector 运行 日志 回放'],
+      ['verify', '🛡 打开只读机械验证 (:ro Verifier)', '🛡 Open Read-Only Verifier (:ro)', 'verify verifier ro audit 验证 只读 审查'],
       ['scripts', '▶ 打开工作区脚本 (Scripts)', '▶ Open Workspace Scripts', 'scripts dev build test 脚本 命令'],
       ['race', '🏁 打开并行赛马对比 (Race)', '🏁 Open Parallel Agent Race', 'race compare parallel multi 赛马 并行 对比'],
       ['worktree', '🌿 打开工作树派生/结算 (Worktree)', '🌿 Open Git Worktree Spawn/Settle', 'worktree branch settle 工作树 分支'],
@@ -119,11 +123,14 @@ export function buildPaletteCommands({ data = {}, isZh = false, handlers = {} } 
     const score = r => (r.pending_approval_id ? 4 : r.state === 'running' ? 3 : r.state === 'failed' ? 2 : (!r.read_at && r.state === 'completed' ? 1 : 0));
     return score(b) - score(a);
   });
+  const runStateZh = { running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中止', queued: '排队中' };
   for (const r of sortedRuns.slice(0, 15)) {
     const ws = wsById.get(r.environment_id);
     const host = ws ? hostById.get(ws.host_id) : null;
     const isUnreadDone = !r.read_at && r.state === 'completed';
-    const tag = r.pending_approval_id ? tr('待审批', 'APPROVAL') : (isUnreadDone ? tr('未阅完成', 'UNREAD') : (r.state ?? 'run'));
+    const rawState = r.state ?? 'run';
+    const stateLabel = isZh ? (runStateZh[rawState] ?? rawState) : rawState;
+    const tag = r.pending_approval_id ? tr('待审批', 'APPROVAL') : (isUnreadDone ? tr('未阅完成', 'UNREAD') : stateLabel);
     items.push({
       id: `run:${r.run_id}`,
       group: tr('代理运行', 'Runs'),
@@ -215,6 +222,7 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
     const [loading, setLoading] = useState(false);
     const [fetchError, setFetchError] = useState(false);
     const inputRef = useRef(null);
+    const listRef = useRef(null);
     const prevFocusRef = useRef(null);
     const openRef = useRef(false);
 
@@ -294,12 +302,19 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       return () => { cancelled = true; ctrl?.abort(); setLoading(false); };
     }, [open, liveData]);
 
+    useEffect(() => {
+      if (!open) return;
+      const activeEl = listRef.current?.querySelector?.('.as-palette-item.is-active');
+      if (typeof activeEl?.scrollIntoView === 'function') activeEl.scrollIntoView({ block: 'nearest' });
+    }, [open, selectedIdx, query]);
+
     if (!open) return null;
     const zh = typeof isZh === 'function' ? isZh() : Boolean(isZh);
     const activeData = liveData ?? fetchedData ?? {};
     const allItems = buildPaletteCommands({ data: activeData, isZh: zh, handlers });
     const filtered = filterPaletteCommands(allItems, query);
     const clampedIdx = filtered.length > 0 ? Math.min(selectedIdx, filtered.length - 1) : 0;
+    const activeOptionId = filtered[clampedIdx] ? `as-pal-opt-${clampedIdx}` : undefined;
 
     const executeItem = item => {
       closePalette();
@@ -309,6 +324,8 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'ArrowDown') { ev.preventDefault(); setSelectedIdx(filtered.length ? (clampedIdx + 1) % filtered.length : 0); }
       else if (ev.key === 'ArrowUp') { ev.preventDefault(); setSelectedIdx(filtered.length ? (clampedIdx - 1 + filtered.length) % filtered.length : 0); }
+      else if (ev.key === 'Home' && filtered.length) { ev.preventDefault(); setSelectedIdx(0); }
+      else if (ev.key === 'End' && filtered.length) { ev.preventDefault(); setSelectedIdx(filtered.length - 1); }
       else if (ev.key === 'Enter' && filtered[clampedIdx]) { ev.preventDefault(); executeItem(filtered[clampedIdx]); }
       else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closePalette(); }
     };
@@ -327,7 +344,9 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         h('div', { className: 'as-palette-head' },
           h('input', {
             ref: inputRef, className: 'as-palette-input', type: 'search', value: query,
-            placeholder: zh ? '搜索命令、跨主机对话、主机、工作区或运行… (↑↓ 选择，Enter 执行，Esc 关闭)' : 'Jump to command, session, host, workspace, or run… (↑↓ Enter Esc)',
+            role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'as-palette-listbox',
+            'aria-activedescendant': activeOptionId,
+            placeholder: zh ? '搜索命令、对话、主机、工作区或运行…' : 'Jump to command, session, host, workspace, or run…',
             'data-testid': 'studio-command-palette-input',
             onChange: ev => { setQuery(ev.target.value); setSelectedIdx(0); },
             onKeyDown: onInputKeyDown,
@@ -337,9 +356,9 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
         fetchError ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { margin: '6px 10px 0' } }, zh ? '部分实时状态拉取失败，仍可执行快捷导航命令。' : 'Failed to refresh live fleet state; navigation commands remain available.') : null,
         filtered.length === 0
           ? h('div', { className: 'as-muted as-palette-empty', 'data-testid': 'studio-command-palette-empty' }, zh ? '未找到匹配命令。' : 'No matching commands.')
-          : h('div', { className: 'as-palette-list', role: 'listbox' },
+          : h('div', { ref: listRef, id: 'as-palette-listbox', className: 'as-palette-list', role: 'listbox' },
             ...filtered.map((item, idx) => h('button', {
-              key: item.id, type: 'button', role: 'option',
+              key: item.id, id: `as-pal-opt-${idx}`, type: 'button', role: 'option',
               'aria-selected': String(idx === clampedIdx),
               className: `as-palette-item${idx === clampedIdx ? ' is-active' : ''}`,
               'data-testid': `palette-item-${item.id}`,
@@ -350,6 +369,9 @@ export function createCommandPalette({ React, call, isZh, readTimeoutMs = 5000, 
                 item.tone ? h('span', { className: 'as-dot', 'data-tone': item.tone }) : null,
                 h('span', { className: 'as-title' }, item.title),
                 h('span', { className: 'as-chip' }, item.group)),
-              item.subtitle ? h('div', { className: 'as-sub' }, item.subtitle) : null)))));
+              item.subtitle ? h('div', { className: 'as-sub' }, item.subtitle) : null))),
+        h('div', { className: 'as-palette-foot', 'data-testid': 'studio-command-palette-foot' },
+          h('span', null, zh ? '↑↓ 选择 · Home/End 首尾 · Enter 执行 · Esc 关闭' : '↑↓ Navigate · Home/End · Enter Run · Esc Close'),
+          h('span', { className: 'as-mono' }, `${filtered.length}`))));
   };
 }
