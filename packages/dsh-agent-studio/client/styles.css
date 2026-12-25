@@ -239,8 +239,8 @@ textarea.as-input{resize:vertical}
 .as-branch-panel{margin:4px 0 6px;padding:8px 10px;border-radius:8px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas)}
 .as-live-step{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
 .as-preview-embed{margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--as-soft);background:var(--dsw-alias-bg-layer-2,Canvas)}
-.as-preview-stage{display:flex;justify-content:center;width:100%;overflow:auto;border-radius:6px;background:color-mix(in srgb,var(--as-hover) 50%,transparent);padding:4px}
-.as-preview-iframe{height:380px;max-width:100%;border:1px solid var(--as-border);border-radius:6px;background:#fff}
+.as-preview-stage{display:block;width:100%;overflow:auto;border-radius:6px;background:color-mix(in srgb,var(--as-hover) 50%,transparent);padding:4px}
+.as-preview-iframe{display:block;margin:0 auto;height:380px;border:1px solid var(--as-border);border-radius:6px;background:#fff}
 .as-cockpit-dock{container-type:inline-size}
 .as-cockpit-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .as-cockpit-loc{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:205px;flex:0 1 auto;min-width:60px;color:var(--as-muted)}

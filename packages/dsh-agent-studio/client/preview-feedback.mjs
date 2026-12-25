@@ -133,11 +133,16 @@ function pvfMergeServerSnapshot(frameSnap, shot) {
   };
 }
 
+function pvfKindLabel(t, kind) {
+  const k = String(kind ?? 'error').toLowerCase();
+  return t?.previewErrKind?.[k] ?? kind ?? 'error';
+}
+
 export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
   const h = React.createElement;
-  const { useState } = React;
+  const { useState, useEffect = () => {}, useRef = init => ({ current: init }) } = React;
 
-  return function PreviewFeedbackPanel({ t, preview, path, viewport, iframeRef = null, clientErrors = [], onClearClientErrors, onSendPrompt }) {
+  return function PreviewFeedbackPanel({ t, preview, path, viewport, reloadKey = 0, iframeRef = null, clientErrors = [], onClearClientErrors, onSendPrompt }) {
     const [inspect, setInspect] = useState(null);
     const [snapshot, setSnapshot] = useState(null);
     const [shotExpanded, setShotExpanded] = useState(false);
@@ -147,6 +152,29 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
     const [sending, setSending] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
+    const navKey = `${preview?.preview_id ?? ''}|${path || '/'}|${reloadKey}`;
+    const prevNavRef = useRef(navKey);
+    const prevVpRef = useRef(viewport || 'desktop');
+
+    useEffect(() => {
+      if (prevNavRef.current !== navKey) {
+        prevNavRef.current = navKey;
+        setInspect(null);
+        setSnapshot(null);
+        setShotExpanded(false);
+        setFeedback(null);
+        setError(null);
+      }
+    }, [navKey]);
+
+    useEffect(() => {
+      const vp = viewport || 'desktop';
+      if (prevVpRef.current !== vp) {
+        prevVpRef.current = vp;
+        setSnapshot(null);
+        setShotExpanded(false);
+      }
+    }, [viewport]);
 
     const runInspect = async (captureVisual = false) => {
       if (inspecting || !preview?.preview_id) return;
@@ -240,7 +268,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
             onClick: () => void runInspect(true), testId: 'preview-snapshot-btn',
           }),
           snapshot ? h('span', { className: 'as-chip as-mono', 'data-tone': snapshot.dataUrl ? 'ok' : undefined, 'data-testid': 'preview-snapshot-summary' },
-            `${snapshot.dataUrl ? '✓ PNG ' : '✓ DOM '}${snapshot.frameSize || viewport}${snapshot.bytes ? ` · ${Math.max(1, Math.round(snapshot.bytes / 1024))}KB` : ''}${snapshot.brokenImages > 0 ? ` · ${snapshot.brokenImages} broken img` : ''}`) : null,
+            `${snapshot.dataUrl ? '✓ PNG ' : '✓ DOM '}${snapshot.frameSize || viewport}${snapshot.bytes ? ` · ${Math.max(1, Math.round(snapshot.bytes / 1024))}KB` : ''}${snapshot.brokenImages > 0 ? ` · ${typeof t.previewBrokenImg === 'function' ? t.previewBrokenImg(snapshot.brokenImages) : `${snapshot.brokenImages} broken img`}` : ''}`) : null,
           inspect ? h('span', { className: 'as-chip as-mono', 'data-tone': statusTone, 'data-testid': 'preview-inspect-status' },
             inspect.http_status ? `HTTP ${inspect.http_status} · ${inspect.latency_ms}ms` : (t.previewUnreachable ?? 'Unreachable')) : null,
           inspect?.title ? h('span', { className: 'as-muted', style: { fontSize: '11.5px', maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: inspect.title }, inspect.title) : null,
@@ -259,7 +287,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
             h('span', { className: 'as-chip as-mono', 'data-tone': 'ok' }, `${snapshot.width}×${snapshot.height}`),
             snapshot.latencyMs ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, `${snapshot.latencyMs}ms`) : null,
             snapshot.blockedExternal > 0 ? h('span', { className: 'as-muted', style: { fontSize: '11px' }, title: t.previewShotBlockedExtHint ?? 'External URLs blocked during isolated capture' },
-              `${snapshot.blockedExternal} ext blocked`) : null),
+              typeof t.previewBlockedExt === 'function' ? t.previewBlockedExt(snapshot.blockedExternal) : `${snapshot.blockedExternal} ext blocked`) : null),
           h('div', { className: 'as-actions', style: { gap: '4px' } },
             h(Button, {
               label: shotExpanded ? (t.previewShotCollapse ?? 'Compact') : (t.previewShotExpand ?? 'Expand'),
@@ -283,7 +311,7 @@ export function createPreviewFeedbackPanel({ React, call, Button, Problem }) {
 
       hasErrors ? h('div', { className: 'as-pv-errors as-mono', 'data-testid': 'preview-error-list' },
         ...allErrors.slice(0, 8).map((item, idx) => h('div', { key: idx, className: 'as-pv-err-row' },
-          h('span', { className: 'as-chip', 'data-tone': 'bad', style: { fontSize: '9.5px', padding: '0 5px', flex: 'none' } }, item.kind),
+          h('span', { className: 'as-chip', 'data-tone': 'bad', style: { fontSize: '9.5px', padding: '0 5px', flex: 'none' } }, pvfKindLabel(t, item.kind)),
           h('span', { className: 'as-grow', style: { wordBreak: 'break-word' } }, item.message)))) : null,
 
       h('form', { className: 'as-row', style: { flexWrap: 'nowrap', gap: '6px' }, onSubmit: sendToAgent },

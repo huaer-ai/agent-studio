@@ -101,7 +101,19 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       }
     };
 
-    const openPort = async (overridePort = null, { autoEmbed = false } = {}) => {
+    const selectEmbed = nextId => {
+      setEmbedId(cur => {
+        const resolved = typeof nextId === 'function' ? nextId(cur) : nextId;
+        if (resolved !== cur) {
+          setRouteInput('/');
+          setActiveRoute('/');
+          setClientErrors([]);
+        }
+        return resolved;
+      });
+    };
+
+    const openPort = async (overridePort = null, { autoEmbed = true } = {}) => {
       if (busy) return;
       const targetPort = Number(overridePort ?? port);
       if (!Number.isInteger(targetPort) || targetPort < 1024) return;
@@ -112,7 +124,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         const created = await call('preview.open', { workspace_id: workspace.workspace_id, port: targetPort });
         if (!alive.current) return;
         setItems(prev => [created, ...prev.filter(x => x.preview_id !== created.preview_id)]);
-        if (autoEmbed && created?.preview_id) setEmbedId(created.preview_id);
+        if (autoEmbed && created?.preview_id) selectEmbed(created.preview_id);
       } catch (err) {
         if (alive.current) setError(err);
       } finally {
@@ -174,7 +186,9 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
       h('div', { className: 'as-actions' },
         h('input', {
           className: 'as-input as-mono', style: { maxWidth: '140px' }, type: 'number', min: 1024, max: 65535, value: port,
-          placeholder: t.previewPortPlaceholder ?? 'Port (1024-65535)', onChange: e => setPort(e.target.value), 'data-testid': 'preview-port-input',
+          placeholder: t.previewPortPlaceholder ?? 'Port (1024-65535)', onChange: e => setPort(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter' && port.trim() && !busy) { e.preventDefault(); void openPort(null, { autoEmbed: true }); } },
+          'data-testid': 'preview-port-input',
         }),
         ...QUICK_PORTS.map(p => h(Button, {
           key: p, label: `:${p}`, small: true, variant: 'ghost', pressed: port === p,
@@ -183,7 +197,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
         h(Button, {
           label: busy === 'open' ? (t.loading ?? 'Opening…') : (t.previewOpenBtn ?? 'Open preview'),
           small: true, variant: 'primary', disabled: Boolean(busy) || !port.trim(),
-          onClick: () => void openPort(null, { autoEmbed: false }), testId: 'preview-open-submit',
+          onClick: () => void openPort(null, { autoEmbed: true }), testId: 'preview-open-submit',
         })),
       hasCspMode ? h('div', { className: 'as-muted', 'data-testid': 'preview-csp-notice' },
         t.previewCspNotice ?? 'Mode 5B (CSP Sandbox · opaque null Origin): cookies & storage are disabled.') : null,
@@ -198,7 +212,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
             h(Button, {
               label: isEmbedded ? (t.previewEmbedHide ?? 'Hide') : `👁 ${t.previewEmbedBtn ?? 'Embed'}`,
               small: true, variant: isEmbedded ? 'primary' : 'ghost',
-              onClick: () => setEmbedId(cur => (cur === it.preview_id ? null : it.preview_id)),
+              onClick: () => selectEmbed(cur => (cur === it.preview_id ? null : it.preview_id)),
               testId: 'preview-embed-toggle',
             }),
             h(Button, { label: copiedId === it.preview_id ? (t.copied ?? 'Copied') : (t.previewCopyBtn ?? 'Copy URL'), small: true, onClick: () => copyUrl(it), testId: 'preview-copy' }),
@@ -237,7 +251,7 @@ export function createPreviewDrawer({ React, call, Button, Problem }) {
                 'data-testid': 'preview-embed-frame',
               })),
             h(PreviewFeedbackPanel, {
-              t, preview: it, path: activeRoute, viewport, iframeRef, clientErrors,
+              t, preview: it, path: activeRoute, viewport, reloadKey, iframeRef, clientErrors,
               onClearClientErrors: () => setClientErrors([]), onSendPrompt,
             })) : null);
       }));

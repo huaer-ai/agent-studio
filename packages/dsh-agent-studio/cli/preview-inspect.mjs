@@ -85,6 +85,7 @@ export function analyzePreviewBody({ status = 0, statusText = '', contentType = 
     if (/__next_error__|next-error-h1/i.test(textBody)) detectedErrors.push('Next.js error page detected in response');
 
     const stripped = textBody
+      .replace(/<head[\s\S]*?<\/head>/gi, '\n')
       .replace(/<script[\s\S]*?<\/script>/gi, '\n')
       .replace(/<style[\s\S]*?<\/style>/gi, '\n')
       .replace(/<[^>]+>/g, '\n');
