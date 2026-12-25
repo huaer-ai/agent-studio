@@ -61,6 +61,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const [draftBase, setDraftBase] = useState('');
     const [draftBody, setDraftBody] = useState('');
     const [draftPr, setDraftPr] = useState(false);
+    const [draftMeta, setDraftMeta] = useState(null);
     const [fallbackUrl, setFallbackUrl] = useState(null);
     const [feedback, setFeedback] = useState(null);
     const [error, setError] = useState(null);
@@ -130,6 +131,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
         const res = await call('pr.draft', { workspace_id: workspace.workspace_id });
         if (!aliveRef.current) return;
         setCreateOpen(true);
+        setDraftMeta(res && typeof res === 'object' ? { branch: res.branch || '', hasRemote: !('repo' in res) || Boolean(res.repo || res.compare_url) } : null);
         if (res?.title) setDraftTitle(res.title);
         if (res?.base) setDraftBase(res.base);
         if (res?.body) setDraftBody(res.body);
@@ -200,6 +202,13 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
     const maxRounds = binding?.auto_policy?.max_auto_rounds ?? binding?.max_auto_rounds ?? 3;
     const usedRounds = binding?.auto_rounds_used ?? 0;
     const exhausted = usedRounds >= maxRounds;
+    const draftSameBranch = Boolean(draftMeta?.branch && draftBase.trim() && draftMeta.branch === draftBase.trim());
+    const draftNoRemote = draftMeta?.hasRemote === false;
+    const draftWarn = draftNoRemote
+      ? (t.cockpitPrNoRemoteWarn ?? 'No GitHub/GitLab origin remote detected. Add a remote before pushing or creating a PR.')
+      : draftSameBranch
+        ? (typeof t.cockpitPrSameBranchWarn === 'function' ? t.cockpitPrSameBranchWarn(draftMeta.branch) : `Currently on base branch "${draftMeta.branch}". Switch to a feature branch before creating a PR.`)
+        : null;
 
     return h('div', { className: 'as-note', style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '6px' }, 'data-testid': 'cockpit-pr-drawer' },
       h('div', { className: 'as-head' },
@@ -249,6 +258,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                 className: 'as-btn as-btn-small as-btn-ghost', 'data-testid': 'cockpit-pr-fallback-link',
               }, `${t.cockpitPrCreateLink ?? 'Open in Browser'} ↗`) : null),
             createOpen ? h('form', { className: 'as-branch-panel', style: { display: 'flex', flexDirection: 'column', gap: '6px' }, onSubmit: submitCreatePr, 'data-testid': 'cockpit-pr-create-form' },
+              draftWarn ? h('div', { className: 'as-note', 'data-tone': 'warn', style: { fontSize: '11.5px' }, 'data-testid': 'cockpit-pr-draft-warn' }, draftWarn) : null,
               h('div', { className: 'as-row', style: { gap: '6px', flexWrap: 'nowrap' } },
                 h('input', {
                   className: 'as-input as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
@@ -271,15 +281,15 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                   h('span', null, t.cockpitPrDraftOnly ?? 'Draft PR')),
                 h(Button, {
                   label: busy === 'create' ? (t.loading ?? '…') : (t.cockpitPrCreateSubmit ?? 'Push & Create PR'),
-                  small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !draftTitle.trim(),
+                  small: true, variant: 'primary', submit: true, disabled: Boolean(busy) || !draftTitle.trim() || Boolean(draftWarn),
                   testId: 'cockpit-pr-create',
                 }),
                 h(Button, { label: t.cancel ?? 'Cancel', small: true, variant: 'ghost', onClick: () => setCreateOpen(false) }))) : null)
         : h(React.Fragment, null,
             h('div', { className: 'as-chips' },
               h('span', { className: 'as-chip as-mono' }, `${binding.repo} · ${binding.branch}`),
-              h('span', { className: 'as-chip', 'data-tone': binding.state === 'ready_to_merge' ? 'ok' : (binding.state === 'awaiting_human' ? 'bad' : 'warn') }, binding.state),
-              h('span', { className: 'as-chip', 'data-tone': cprToneForCi(binding.ci_state), 'data-testid': 'cockpit-pr-ci' }, `CI: ${binding.ci_state ?? 'unknown'}`),
+              h('span', { className: 'as-chip', 'data-tone': binding.state === 'ready_to_merge' ? 'ok' : (binding.state === 'awaiting_human' ? 'bad' : 'warn') }, t.cockpitPrStates?.[binding.state] ?? binding.state),
+              h('span', { className: 'as-chip', 'data-tone': cprToneForCi(binding.ci_state), 'data-testid': 'cockpit-pr-ci' }, `CI: ${t.cockpitPrCiStates?.[binding.ci_state] ?? binding.ci_state ?? 'unknown'}`),
               binding.review_state && binding.review_state !== 'none'
                 ? h('span', { className: 'as-chip', 'data-tone': binding.review_state === 'approved' ? 'ok' : 'warn' }, `Review: ${binding.review_state}`) : null,
               h('span', { className: 'as-chip as-mono' }, `Auto ${usedRounds}/${maxRounds}`)),
@@ -344,7 +354,7 @@ export function createCockpitPrDrawer({ React, call, Button, Problem }) {
                           e.preventDefault(); e.stopPropagation();
                           const msg = `Please investigate and fix failing CI check "${chk.name}" (${chk.conclusion || 'failure'}) on PR #${binding.pr_number}:\n${chk.summary ? `${chk.summary}\n` : ''}${chk.log_tail ? `\n\`\`\`\n${chk.log_tail}\n\`\`\`` : ''}`;
                           const res = await onSendPrompt(msg, 'queue');
-                          if (res?.ok !== false) setFeedback(`Sent CI check "${chk.name}" to Agent.`);
+                          if (res?.ok !== false) setFeedback(typeof t.cockpitPrCiSent === 'function' ? t.cockpitPrCiSent(chk.name) : `Sent CI check "${chk.name}" to Agent.`);
                         },
                       }) : null),
                     chk.summary ? h('div', { className: 'as-muted', style: { padding: '2px 8px 4px', fontSize: '11.5px' } }, chk.summary) : null,

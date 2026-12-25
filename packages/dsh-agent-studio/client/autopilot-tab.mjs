@@ -111,6 +111,8 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const [credMap, setCredMap] = useState({});
     const set = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
     const readyWorkspaces = (workspaces ?? []).filter(w => w.state === 'ready');
+    const selectedWs = readyWorkspaces.find(w => w.workspace_id === form.target_env_id) ?? null;
+    const hostRoMismatch = Boolean(selectedWs && selectedWs.kind !== 'sandbox' && form.template_kind !== 'single_sandbox');
     const backendChoices = apBackendOptions(profiles, [form.coder_backend, form.verifier_backend]);
     const effWebhookRef = form.webhook_secret_ref.trim() || (webhookSecretValue.trim() ? 'AGENT_STUDIO_WEBHOOK_SECRET' : '');
     const canSave = Boolean(form.name.trim())
@@ -193,19 +195,21 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         h(Field, { label: t.autopilotTargetWorkspace },
           h('select', { className: 'as-input', value: form.target_env_id, 'data-testid': 'autopilot-target-env', onChange: e => set('target_env_id', e.target.value) },
             h('option', { value: '' }, t.autopilotTargetNone),
-            ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.name} (${w.remote_root})`)))),
+            ...readyWorkspaces.map(w => h('option', { key: w.workspace_id, value: w.workspace_id }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name} (${w.remote_root})`)))),
+        hostRoMismatch ? h('div', { className: 'as-note', 'data-tone': 'warn', 'data-testid': 'autopilot-host-ro-warn' },
+          t.apHostRoWarn ?? 'Read-only :ro Verifier requires a Docker --network none sandbox workspace.') : null,
         form.template_kind !== 'verifier_only' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotCoderBackend },
             h('select', { className: 'as-input', value: form.coder_backend, 'data-testid': 'autopilot-coder-backend', onChange: e => set('coder_backend', e.target.value) },
               ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotCoderPrompt },
-            h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' }))) : null,
+            h(TextInput, { value: form.coder_prompt, onChange: v => set('coder_prompt', v), placeholder: t.apCoderPromptPh ?? 'Run tests and fix regressions', testId: 'autopilot-coder-prompt' }))) : null,
         form.template_kind !== 'single_sandbox' ? h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotVerifierBackend },
             h('select', { className: 'as-input', value: form.verifier_backend, 'data-testid': 'autopilot-verifier-backend', onChange: e => set('verifier_backend', e.target.value) },
               ...backendChoices.map(b => h('option', { key: b, value: b }, b)))),
           h(Field, { label: t.autopilotVerifierPrompt },
-            h(TextInput, { value: form.verifier_prompt, onChange: v => set('verifier_prompt', v), placeholder: 'Verify diff read-only', testId: 'autopilot-verifier-prompt' }))) : null,
+            h(TextInput, { value: form.verifier_prompt, onChange: v => set('verifier_prompt', v), placeholder: t.apVerifierPromptPh ?? 'Verify diff read-only', testId: 'autopilot-verifier-prompt' }))) : null,
         h('div', { className: 'as-grid-2' },
           h(Field, { label: t.autopilotApprovalTimeout },
             h(TextInput, { value: form.approval_timeout_sec, onChange: v => set('approval_timeout_sec', v), testId: 'autopilot-timeout' })),
@@ -297,7 +301,17 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
     const copyUrl = async (id, path) => {
       const full = apOriginUrl(path);
       try {
-        await globalThis.navigator?.clipboard?.writeText?.(full);
+        if (typeof globalThis.navigator?.clipboard?.writeText === 'function') {
+          await globalThis.navigator.clipboard.writeText(full);
+        } else if (globalThis.document?.createElement && globalThis.document?.body) {
+          const ta = globalThis.document.createElement('textarea');
+          ta.value = full; ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+          globalThis.document.body.appendChild(ta);
+          try { ta.select(); if (!globalThis.document.execCommand?.('copy')) throw new Error('copy-failed'); }
+          finally { globalThis.document.body.removeChild(ta); }
+        } else {
+          throw new Error(full);
+        }
         setCopiedId(id);
         setTimeout(() => { if (alive.current) setCopiedId(c => (c === id ? null : c)); }, 1500);
       } catch (err) {
@@ -332,9 +346,9 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         return h('div', { key: rule.rule_id, className: 'as-card', 'data-testid': 'autopilot-rule-row', 'data-rule-id': rule.rule_id },
           h('div', { className: 'as-row' },
             h('strong', null, rule.name),
-            h(Badge, { state: rule.state, label: rule.state }),
-            h('span', { className: 'as-chip' }, rule.trigger_kind),
-            h('span', { className: 'as-chip' }, rule.template_kind),
+            h(Badge, { state: rule.state, label: t.apStates?.[rule.state] ?? rule.state }),
+            h('span', { className: 'as-chip' }, t.apTriggers?.[rule.trigger_kind] ?? rule.trigger_kind),
+            h('span', { className: 'as-chip' }, t.apTemplates?.[rule.template_kind] ?? rule.template_kind),
             rule.schedule_expr ? h('code', { className: 'as-mono' }, rule.schedule_expr) : null,
             rule.target_env_id ? h('span', { className: 'as-muted' }, wsName(rule.target_env_id)) : null,
             h('span', { className: 'as-grow' }),
@@ -382,8 +396,8 @@ export function createAutopilotTab({ React, call, Badge, Button, Field, TextInpu
         return h('div', { key: item.ap_run_id, className: 'as-card', 'data-testid': 'autopilot-run-row', 'data-ap-run-id': item.ap_run_id },
           h('div', { className: 'as-row' },
             h('code', { className: 'as-mono' }, item.ap_run_id),
-            h(Badge, { state: item.state, label: item.state }),
-            item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, item.verdict) : null,
+            h(Badge, { state: item.state, label: t.apStates?.[item.state] ?? item.state }),
+            item.verdict ? h('span', { className: 'as-chip', 'data-tone': item.verdict === 'pass' ? 'ok' : item.verdict === 'fail' ? 'bad' : 'warn' }, t.verifierVerdicts?.[item.verdict] ?? item.verdict) : null,
             h('span', { className: 'as-muted' }, `${item.trigger_kind} · ${item.trigger_key}`),
             h('span', { className: 'as-grow' }),
             held ? h(Button, {
