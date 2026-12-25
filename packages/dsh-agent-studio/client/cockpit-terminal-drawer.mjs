@@ -2,20 +2,8 @@
 // Streams real-time Linux PTY output over authenticated SSE (/agent-studio-terminal/stream),
 // supports multi-shell tabs, keyboard/IME/paste input, resize, Ctrl+C, port jump & Send-to-Agent.
 // Inlined into workspaces-tab.mjs via assets.mjs (`ctm` / `CTM_` prefix).
-import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taResize, taSpanStyle, taSplitLocalUrlSegments, taWrapPaste } from './terminal-ansi.mjs';
-
-const CTM_CHAR_W = 7.6;
-const CTM_LINE_H = 17;
-
-function ctmMeasureGrid(el) {
-  if (!el) return { cols: 72, rows: 22 };
-  const w = Math.max(200, (el.clientWidth || 540) - 28);
-  const h = Math.max(140, (el.clientHeight || 380) - 16);
-  return {
-    cols: Math.max(40, Math.min(240, Math.floor(w / CTM_CHAR_W))),
-    rows: Math.max(10, Math.min(80, Math.floor(h / CTM_LINE_H))),
-  };
-}
+import { taCreateBuffer, taEncodeKeyEvent, taFeed, taPlainText, taRenderSpans, taResize, taSpanStyle, taWrapPaste } from './terminal-ansi.mjs';
+import { ctmCopyText, ctmFormatAgentPrompt, ctmMeasureGrid, ctmPushCmdHistory, ctmRenderTerminalLines, ctmStepCmdHistory } from './terminal-helpers.mjs';
 
 export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
@@ -45,6 +33,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
     const writingRef = useRef(false);
     const activeIdRef = useRef(null);
     activeIdRef.current = activeId;
+    const cmdHistRef = useRef({ items: [], cursor: -1, draft: '' });
 
     const getBufEntry = termId => {
       let entry = buffersRef.current.get(termId);
@@ -101,7 +90,8 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
         taResize(getBufEntry(created.term_id).buf, created.cols ?? cols, created.rows ?? rows);
         setTerms(prev => [created, ...prev.filter(x => x.term_id !== created.term_id)]);
         setActiveId(created.term_id);
-        setTimeout(() => { screenRef.current?.focus?.(); }, 40);
+        setAutoFollow(true);
+        setTimeout(() => { screenRef.current?.focus?.(); scrollToBottom(true); }, 40);
         return created;
       } catch (err) {
         if (aliveRef.current) setError(err);
@@ -339,32 +329,57 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
       enqueueWrite(activeId, taWrapPaste(pasted, activeEntry?.buf ?? null));
     };
 
+    const flashFeedback = (msg, ms = 2000) => {
+      if (!aliveRef.current || !msg) return;
+      setFeedback(msg);
+      setTimeout(() => { if (aliveRef.current) setFeedback(null); }, ms);
+    };
+
     const copyOutput = async () => {
       if (!activeEntry) return;
-      const sel = globalThis.getSelection?.()?.toString?.() ?? '';
-      const text = sel || taPlainText(activeEntry.buf, 120);
+      const text = (globalThis.getSelection?.()?.toString?.() ?? '') || taPlainText(activeEntry.buf, 120);
       if (!text) return;
-      try {
-        await globalThis.navigator?.clipboard?.writeText?.(text);
-        if (aliveRef.current) { setFeedback(t.copied ?? 'Copied'); setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 1800); }
-      } catch (err) { void err; }
+      const ok = await ctmCopyText(text);
+      if (ok) flashFeedback(t.copied ?? 'Copied', 1800);
     };
 
     const pasteClipboard = async () => {
       if (!activeId || !isRunning) return;
       try {
-        const text = await globalThis.navigator?.clipboard?.readText?.();
+        if (typeof globalThis.navigator?.clipboard?.readText !== 'function') throw new Error('clipboard-unavailable');
+        const text = await globalThis.navigator.clipboard.readText();
         if (text) enqueueWrite(activeId, taWrapPaste(text, activeEntry?.buf ?? null));
-      } catch (err) { void err; }
+      } catch (err) {
+        console.debug?.('agent-studio: clipboard.readText fallback:', err?.message ?? err);
+        screenRef.current?.focus?.();
+        flashFeedback(t.terminalPasteFallback ?? 'Focus terminal and press Ctrl/Cmd+V to paste.', 2600);
+      }
     };
 
     const submitQuickCmd = ev => {
       ev?.preventDefault?.();
       if (!activeId || !isRunning) return;
       const cmd = quickCmd;
+      cmdHistRef.current = { items: ctmPushCmdHistory(cmdHistRef.current.items, cmd), cursor: -1, draft: '' };
       setQuickCmd('');
       enqueueWrite(activeId, `${cmd}\r`);
       setTimeout(() => { screenRef.current?.focus?.(); }, 10);
+    };
+
+    const handleQuickCmdKeyDown = ev => {
+      if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') return;
+      const hst = cmdHistRef.current;
+      if (hst.items.length === 0) return;
+      ev.preventDefault();
+      const next = ctmStepCmdHistory(hst.items, hst.cursor, hst.draft, ev.key === 'ArrowUp' ? -1 : 1, quickCmd);
+      cmdHistRef.current = { ...hst, cursor: next.cursor, draft: next.draft };
+      setQuickCmd(next.value);
+    };
+
+    const restartExitedShell = async () => {
+      const deadId = activeTerm && !isRunning ? activeTerm.term_id : null;
+      if (deadId) await closeShell(deadId);
+      await openNewShell();
     };
 
     const clearScreen = () => {
@@ -376,17 +391,11 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
 
     const sendToAgent = async () => {
       if (!activeEntry || !onSendPrompt) return;
-      const sel = globalThis.getSelection?.()?.toString?.().trim() ?? '';
-      const snippet = sel || taPlainText(activeEntry.buf, 60);
+      const snippet = (globalThis.getSelection?.()?.toString?.().trim() ?? '') || taPlainText(activeEntry.buf, 60);
       if (!snippet) return;
-      const where = `${workspace?.name ?? 'workspace'} (${workspace?.kind === 'sandbox' ? 'sandbox' : 'host'})`;
-      const prompt = `Here is output from the interactive shell in ${where}:\n\`\`\`\n${snippet.slice(-6000)}\n\`\`\`\nPlease inspect and help resolve any issues shown above.`;
       try {
-        await onSendPrompt(prompt, 'queue');
-        if (aliveRef.current) {
-          setFeedback(t.terminalSentToAgent ?? 'Sent terminal output to Agent.');
-          setTimeout(() => { if (aliveRef.current) setFeedback(null); }, 2500);
-        }
+        await onSendPrompt(ctmFormatAgentPrompt(workspace, snippet), 'queue');
+        flashFeedback(t.terminalSentToAgent ?? 'Sent terminal output to Agent.', 2500);
       } catch (err) {
         if (aliveRef.current) setError(err);
       }
@@ -402,7 +411,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
           },
             h('button', {
               type: 'button', style: { background: 'none', border: 0, padding: 0, color: 'inherit', font: 'inherit', cursor: 'pointer' },
-              onClick: () => { setActiveId(item.term_id); setTimeout(() => { screenRef.current?.focus?.(); }, 20); },
+              onClick: () => { setActiveId(item.term_id); setAutoFollow(true); setTimeout(() => { screenRef.current?.focus?.(); scrollToBottom(true); }, 20); },
               'data-testid': `terminal-tab-${item.term_id}`,
             }, `${item.state === 'running' ? '● ' : '○ '}${item.name}`),
             h('button', {
@@ -444,7 +453,7 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
               h(Button, { label: `>_ ${t.terminalOpenBtn ?? 'Start Shell'}`, small: true, variant: 'primary', onClick: () => void openNewShell(), testId: 'terminal-start-empty' }))
           : h(React.Fragment, null,
               h('div', { className: 'as-row as-mono', style: { justifyContent: 'space-between', fontSize: '11px', color: 'var(--as-muted)' } },
-                h('span', null, `${workspace?.kind === 'sandbox' ? '🔒 sandbox · /workspace' : `🖥 host · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}`),
+                h('span', null, `${workspace?.kind === 'sandbox' ? `🔒 ${t.terminalSandboxLabel ?? 'sandbox'} · /workspace` : `🖥 ${t.terminalHostLabel ?? 'host'} · ${workspace?.remote_root || '/'}`}${activeEntry?.buf?.title ? ` · ${activeEntry.buf.title}` : ''}`),
                 h('span', { 'data-testid': 'terminal-status-label' }, isRunning
                   ? (focused ? (t.terminalFocusedHint ?? 'PTY active · type directly') : (t.terminalClickHint ?? 'Click terminal to type'))
                   : `${t.terminalExited ?? 'Exited'}${activeTerm.exit_code !== null && activeTerm.exit_code !== undefined ? ` (${activeTerm.exit_code})` : ''}`)),
@@ -456,26 +465,16 @@ export function createCockpitTerminalDrawer({ React, call, Button, Problem }) {
                 onScroll: handleScreenScroll, onKeyDown: handleKeyDown,
                 onCompositionStart: () => { composingRef.current = true; }, onCompositionEnd: handleCompositionEnd, onPaste: handlePaste,
               },
-                ...lines.map((spans, idx) => h('div', { key: idx, className: 'as-term-line' },
-                  spans.length === 0 ? '\u00A0' : spans.map((sp, j) => {
-                    const styleObj = taSpanStyle(sp);
-                    const segs = onOpenPreviewPort ? taSplitLocalUrlSegments(sp.text) : [{ text: sp.text, port: null }];
-                    if (segs.length === 1 && !segs[0].port) return styleObj ? h('span', { key: j, style: styleObj }, sp.text) : sp.text;
-                    return h('span', { key: j, style: styleObj }, ...segs.map((sg, k) => (sg.port
-                      ? h('button', {
-                          key: `p-${k}`, type: 'button', title: `Open :${sg.port} in Preview`, 'data-testid': `terminal-port-link-${sg.port}`,
-                          style: { background: 'transparent', border: 0, padding: 0, font: 'inherit', color: '#58a6ff', textDecoration: 'underline', cursor: 'pointer' },
-                          onClick: ev => { ev.stopPropagation(); onOpenPreviewPort(sg.port); },
-                        }, sg.text)
-                      : sg.text)));
-                  })))),
+                ...ctmRenderTerminalLines({ React, lines, taSpanStyle, t, onOpenPreviewPort })),
               h('form', { className: 'as-row', style: { gap: '5px', flexWrap: 'nowrap' }, onSubmit: submitQuickCmd, 'data-testid': 'terminal-cmd-form' },
                 h('input', {
                   className: 'as-input as-mono as-grow', style: { padding: '4px 8px', fontSize: '12px', minWidth: 0 },
                   value: quickCmd, disabled: !isRunning, 'data-testid': 'terminal-cmd-input',
                   placeholder: isRunning ? (t.terminalCmdPlaceholder ?? 'Run a command or click above to type interactively…') : (t.terminalExitedPlaceholder ?? 'Shell exited — click + New to start another'),
-                  onChange: ev => setQuickCmd(ev.target.value),
+                  onChange: ev => setQuickCmd(ev.target.value), onKeyDown: handleQuickCmdKeyDown,
                 }),
-                h(Button, { label: t.terminalSendBtn ?? 'Run', small: true, variant: 'primary', submit: true, disabled: !isRunning, testId: 'terminal-cmd-send' }))));
+                isRunning
+                  ? h(Button, { label: t.terminalSendBtn ?? 'Run', small: true, variant: 'primary', submit: true, testId: 'terminal-cmd-send' })
+                  : h(Button, { label: busy ? '…' : `↻ ${t.terminalRestartBtn ?? 'Restart shell'}`, small: true, variant: 'primary', disabled: Boolean(busy), onClick: () => void restartExitedShell(), testId: 'terminal-restart-btn' }))));
   };
 }
