@@ -54,7 +54,7 @@ button.as-pill{cursor:pointer}button.as-pill:hover{background:var(--as-hover)}
 .as-btn-danger{color:var(--as-danger);border-color:color-mix(in srgb,var(--as-danger) 45%,transparent)}
 .as-btn-ghost{border-color:transparent}
 .as-btn-small{padding:2px 9px;font-size:12px}
-.as-btn[aria-pressed=true]{background:var(--as-hover);border-color:var(--as-accent)}
+.as-btn:not(.as-btn-primary)[aria-pressed=true]{background:var(--as-hover);border-color:var(--as-accent);font-weight:600}
 .as-input{font:inherit;font-size:13px;padding:6px 8px;border-radius:6px;border:1px solid var(--as-border);background:transparent;color:inherit;min-width:0;width:100%}
 select.as-input{width:auto;max-width:100%}
 textarea.as-input{resize:vertical}

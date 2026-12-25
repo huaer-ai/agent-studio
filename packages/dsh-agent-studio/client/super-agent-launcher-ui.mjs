@@ -114,7 +114,7 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
           label: `${tpl.icon} ${t[tpl.key] ?? tpl.fallback}`,
           small: true,
           pressed: mode === tpl.id,
-          variant: mode === tpl.id ? 'primary' : 'ghost',
+          variant: 'ghost',
           onClick: () => { setMode(tpl.id); setSentNote(false); },
           testId: `sal-tpl-${tpl.id}`,
         }))),
