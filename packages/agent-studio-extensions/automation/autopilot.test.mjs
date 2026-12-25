@@ -378,16 +378,18 @@ describe('M6 AutopilotService E2E: Webhook, Cron, Coder->:ro Verifier, Daily Cap
     const res4 = await runReadOnlyVerifier({
       store: s2,
       hosts: { get: () => ({ host_id: 'h-1', name: 'h1', state: 'ready', docker_ready: true, generation: 1 }) },
-      workspaces: { get: () => ({ workspace_id: 'ws-coder', host_id: 'h-1', name: 'coder', remote_root: '/srv/app', state: 'ready' }) },
+      workspaces: { get: () => ({ workspace_id: 'ws-wt-1', host_id: 'h-1', name: 'wt-coder', remote_root: '/var/lib/daemon/worktrees/ws-wt-1', state: 'ready', worktree: { branch: 'task/wt-1', parent_workspace_id: 'ws-parent' } }) },
       profiles: { assignedForExecution: () => ({ content: profContent }) },
       daemons: { ensureConnected: async () => daemon },
       principal: s2.principal,
-      sourceEnvId: 'ws-coder',
+      sourceEnvId: 'ws-wt-1',
       backend: 'codex',
-      prompt: 'Check default model',
+      prompt: 'Check default model and viewWorkspace worktree pass-through',
     });
     assert.equal(res4.verdict, 'pass');
     assert.equal(startCalls[3].model, 'hroze-openai/deepseek-v4.1-flash');
+    assert.equal(createCalls[3].workspace_read_only, true);
+    assert.equal(createCalls[3].verify_source_env_id, 'ws-wt-1', 'must pass verify_source_env_id for viewWorkspace().worktree objects');
 
     // :ro Verifier must reject central-only backend "dsh" fail-closed before creating any container.
     await assert.rejects(() => service.runStandaloneVerifier(store.principal, {

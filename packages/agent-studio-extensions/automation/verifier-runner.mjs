@@ -188,7 +188,7 @@ export async function runReadOnlyVerifier({
     resolvedHostId = src.host_id;
     resolvedRoot = src.remote_root;
     sourceLabel = `${src.name} (${src.workspace_id})`;
-    if (src.worktree_meta) {
+    if (src.worktree || src.worktree_meta) {
       verifySourceEnvId = src.workspace_id;
     }
   }

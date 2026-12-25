@@ -189,9 +189,15 @@ export function createSandboxReviewLoopTool({
       requireThat(Boolean(subagents && typeof subagents.startActivation === 'function'),
         'subagents-unavailable', 'dsh subagents service is unavailable');
 
+      const genericLabels = new Set(['coder', 'worker', 'task', 'agent', 'impl', 'review']);
+      const rawLabel = typeof coderSpec.label === 'string' ? coderSpec.label.trim() : '';
+      const firstLine = String(coderSpec.prompt).trim().split(/\r?\n/)[0].replace(/\s+/g, ' ').trim();
+      const promptTitle = firstLine.length > 88 ? `${firstLine.slice(0, 87).trimEnd()}…` : firstLine;
+      const missionTitle = (typeof args?.title === 'string' && args.title.trim())
+        || (rawLabel && !genericLabels.has(rawLabel.toLowerCase()) ? rawLabel : promptTitle);
       const mission = missionTracker.start({
         principal, kind: 'review_loop',
-        title: coderSpec.label || String(coderSpec.prompt).trim().slice(0, 80),
+        title: missionTitle,
         totalSteps: maxRounds, workspaceId: args?.workspace || null,
       });
       const signal = exec?.signal ? AbortSignal.any([exec.signal, mission.signal]) : mission.signal;

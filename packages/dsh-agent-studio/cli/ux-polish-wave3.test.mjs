@@ -310,4 +310,15 @@ test('Wave 3 UI polishes render any-workspace MissionBoardCard, failed run reaso
   const panelNodes = collectNodes(panelTree);
   assert.ok(panelNodes.some(n => n.props?.testId === 'wti-use-source-ws-a'));
   assert.ok(panelNodes.some(n => n.props?.testId === 'wti-keep-target-ws-a'));
+
+  // 4. MissionTracker unwraps JSON error summaries & clips cleanly on word boundary with ellipsis.
+  const mt = new MissionTracker();
+  const started = mt.start({ principal: 'owner', kind: 'review_loop', title: 'Implement divide', totalSteps: 2 });
+  const longText = `${'detailed review finding about test coverage '.repeat(14)}tailword`;
+  mt.update(started.mission_id, { blackboard_entry: { round: 1, verdict: 'request_changes', summary: longText } });
+  mt.complete(started.mission_id, { state: 'error', summary: '{"error":{"code":"model_not_found","message":"unknown provider for model gpt-5.6-sol"}}' });
+  const mView = mt.get('owner', started.mission_id);
+  assert.equal(mView.summary, 'model_not_found: unknown provider for model gpt-5.6-sol');
+  assert.ok(mView.blackboard[0].summary.endsWith('…'));
+  assert.ok(!mView.blackboard[0].summary.endsWith('tailwor…'));
 });
