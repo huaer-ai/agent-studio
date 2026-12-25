@@ -47,6 +47,15 @@ export function formatCostUsd(cost) {
   return `$${v.toFixed(2)}`;
 }
 
+/** Description-first display title for a run row/card: prefer human-readable `label` over raw backend/model IDs. */
+export function formatRunDisplayTitle(entry) {
+  const label = typeof entry?.label === 'string' ? entry.label.trim() : '';
+  const backend = typeof entry?.backend === 'string' && entry.backend.trim() ? entry.backend.trim() : 'agent';
+  const shortModel = typeof entry?.model === 'string' && entry.model.trim() ? entry.model.trim().split('/').pop() : '';
+  const fallback = shortModel ? `${backend} · ${shortModel}` : backend;
+  return { primary: label || fallback, hasLabel: Boolean(label), meta: `${backend} · ${entry?.model || 'default'}`, shortModel };
+}
+
 /** Compact single-line pill for per-run tokens, USD cost, tool calls, and duration. */
 export function formatUsagePill(usage, t = {}) {
   if (!usage || typeof usage !== 'object') return null;
@@ -120,6 +129,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspect
     const needsApproval = active && Boolean(entry.pending_approval_id);
     const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
     const usageText = formatUsagePill(entry.usage_summary, t);
+    const titleInfo = formatRunDisplayTitle(entry);
     const ds = entry.diff_summary;
     const tone = needsApproval || entry.state === 'failed' || (active && entry.error) ? 'bad' : active ? 'warn' : undefined;
 
@@ -130,7 +140,7 @@ export function createRunsBoard({ React, Badge, Button, RunDiffPanel, RunInspect
       'data-testid': 'kanban-run-card',
     },
       h('div', { className: 'as-kanban-card-top' },
-        h('span', { className: 'as-title' }, entry.label || entry.backend || 'agent'),
+        h('span', { className: 'as-title', title: titleInfo.hasLabel ? `${titleInfo.primary} (${titleInfo.meta})` : titleInfo.meta }, titleInfo.primary),
         h(Badge, { state: entry.state, label: t.state?.[entry.state] ?? entry.state })),
       h('div', { className: 'as-sub', title: workspaceLabel },
         `${hostLabel ? `${hostLabel} · ` : ''}${workspaceLabel}`),

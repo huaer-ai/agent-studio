@@ -311,6 +311,8 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       const dur = crFormatDuration(node.started_at, node.finished_at);
       const usage = crFormatUsage(node.usage_summary);
       const showInspect = inspectedRunId === node.run_id;
+      const hasLabel = typeof node.label === 'string' && node.label.trim().length > 0;
+      const shortModel = typeof node.model === 'string' && node.model.trim() ? node.model.trim().split('/').pop() : '';
       return h('div', {
         key: node.run_id,
         className: depth > 0 ? 'as-run-tree-child' : undefined,
@@ -319,9 +321,12 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       },
         h('div', { className: 'as-list-row' },
           h('span', { className: `as-dot${node.state === 'running' ? ' as-pulse' : ''}`, 'data-tone': tone }),
-          h('strong', { className: 'as-mono' }, node.backend),
-          node.label ? h('span', { className: 'as-chip' }, node.label) : null,
-          node.model ? h('span', { className: 'as-muted as-mono as-name', title: node.model }, node.model.split('/').pop()) : h('span', { className: 'as-grow' }),
+          hasLabel
+            ? h('strong', { className: 'as-name', title: `${node.label} (${node.backend}${node.model ? ` · ${node.model}` : ''})` }, node.label.trim())
+            : h('strong', { className: 'as-mono' }, node.backend),
+          hasLabel ? h('span', { className: 'as-chip as-mono' }, node.backend) : null,
+          shortModel ? h('span', { className: 'as-muted as-mono as-name', title: node.model }, shortModel) : (hasLabel ? null : h('span', { className: 'as-grow' })),
+          node.state === 'running' && node.latest_step?.name ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
           h('span', { className: 'as-chip', 'data-tone': tone }, node.state),
           dur ? h('span', { className: 'as-muted as-mono' }, dur) : null,
           usage ? h('span', { className: 'as-muted as-mono' }, usage) : null,

@@ -60,8 +60,12 @@ export async function relayWithHostPaths(target,req,res,session) {
   if(captured.status===200) {
     try {
       const parsed=JSON.parse(body.toString('utf8'));
-      if(parsed?.ok===true && Array.isArray(parsed.value?.events)) {
-        body=Buffer.from(JSON.stringify({...parsed,value:{...parsed.value,events:rebase(parsed.value.events,session.anchor,session.workspace.remote_root)}}));
+      if(parsed?.ok===true && parsed.value && typeof parsed.value==='object') {
+        if(Array.isArray(parsed.value.events)) {
+          body=Buffer.from(JSON.stringify({...parsed,value:{...parsed.value,events:rebase(parsed.value.events,session.anchor,session.workspace.remote_root)}}));
+        } else if(Array.isArray(parsed.value.rows)) {
+          body=Buffer.from(JSON.stringify({...parsed,value:{...parsed.value,rows:rebase(parsed.value.rows,session.anchor,session.workspace.remote_root)}}));
+        }
       }
     } catch { /* not an answer this knows how to read: it goes on as it was */ }
   }

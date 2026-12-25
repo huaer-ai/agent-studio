@@ -301,13 +301,11 @@ function readBytes(real,offset,length) {
 const utf8=bytes=>{try {return new TextDecoder('utf-8',{fatal:true,ignoreBOM:false}).decode(bytes);} catch {return undefined;}};
 function overlongLine(text,probe,limit) {
   const end=Math.min(text.length,probe);
-  let start=0;
-  while(start<end) {
-    const newline=text.indexOf('\n',start);
-    const stop=newline===-1 || newline>end?end:newline;
+  for(let start=0;start<end;) {
+    const nl=text.indexOf('\n',start),stop=nl===-1 || nl>end?end:nl;
     if(stop-start>=limit) return true;
-    if(newline===-1 || newline>=end) return false;
-    start=newline+1;
+    if(nl===-1 || nl>=end) return false;
+    start=nl+1;
   }
   return false;
 }
@@ -323,13 +321,11 @@ const OPERATIONS={
     const bytes=readBytes(found.real,0,size);
     if(bytes.subarray(0,8000).includes(0)) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     let text=utf8(bytes);
-    // Text in another encoding is shown as a file, not edited: saving it as UTF-8 would damage it.
     if(text===undefined) return {kind:'binary',size,mtimeMs,version,head:head(bytes)};
     if(text.charCodeAt(0)===0xFEFF) text=text.slice(1);
     if(overlongLine(text,spec.lineProbe,spec.maxLine)) return {kind:'too-large',size,mtimeMs,version,head:head(bytes),reason:'line'};
     return {kind:'text',content:text,size,mtimeMs,version};
   },
-
   /** A byte window of a large text file, ending at a line break where there is one. */
   readPage() {
     const found=file(spec.path);
@@ -337,13 +333,11 @@ const OPERATIONS={
     if(!found.info.isFile()) refuse('not-a-file','that is not a regular file');
     const {size,mtimeMs}=found.info,offset=Math.max(0,Math.floor(Number(spec.offset) || 0));
     if(offset>=size) return {kind:'text',text:'',offset,nextOffset:size,eof:true,size,mtimeMs,encoding:'utf8'};
-    let window=readBytes(found.real,offset,Math.min(spec.pageBytes,size-offset));
-    let next=offset+window.length;
+    let window=readBytes(found.real,offset,Math.min(spec.pageBytes,size-offset)),next=offset+window.length;
     if(next<size) {
       const last=window.lastIndexOf(0x0A);
       if(last>=0) {window=window.subarray(0,last+1);next=offset+last+1;}
       else {
-        // No break in the window: end on a character boundary instead.
         let end=window.length;
         while(end>0 && (window[end-1] & 0xC0)===0x80) end--;
         if(end>0 && window[end-1]>=0xC0) end--;
@@ -352,42 +346,45 @@ const OPERATIONS={
     }
     return {kind:'text',text:new TextDecoder('utf-8').decode(window),offset,nextOffset:next,eof:next>=size,size,mtimeMs,encoding:'utf8'};
   },
-
-  /** The size and kind of one path (for serving it raw). */
   stat() {
     const found=file(spec.path);
     return {isFile:found.info.isFile(),isDirectory:found.info.isDirectory(),size:found.info.size,mtimeMs:found.info.mtimeMs,version:versionOf(found.real)};
   },
-
+  realpath() {
+    const path=normal(spec.path);
+    if(path==='') return {path:''};
+    let real;
+    try {real=realpathSync(join(rootReal,path));} catch(error) {
+      if(error?.code!=='ENOENT') throw failed(error,'cannot resolve the path');
+      for(let d=posix.dirname(path);d && d!=='.';d=posix.dirname(d)) try {if(!inside(realpathSync(join(rootReal,d)))) refuse('outside-workspace','the path resolves outside the workspace');break;} catch(e) {if(e instanceof Refusal) throw e;if(e?.code!=='ENOENT') break;}
+      return {path};
+    }
+    if(!inside(real)) refuse('outside-workspace','the path resolves outside the workspace');
+    const rel=posix.relative(rootReal.split(sep).join('/'),real.split(sep).join('/'));
+    return {path:rel==='.'?'':rel};
+  },
   rename() {
-    const found=entry(spec.path),name=newName(spec.name);
+    const found=entry(spec.path),name=newName(spec.name),destination=join(found.parentReal,name);
     try {lstatSync(found.target);} catch(error) {throw failed(error,'cannot find the entry');}
-    const destination=join(found.parentReal,name);
     try {lstatSync(destination);refuse('fs-conflict',`"${name}" already exists`);} catch(error) {if(error instanceof Refusal) throw error;if(error.code!=='ENOENT') throw failed(error,'cannot inspect the destination');}
     try {renameSync(found.target,destination);} catch(error) {throw failed(error,'cannot rename');}
     return {path:joined(found.dir,name)};
   },
-
   mkdir() {
     const parent=directory(spec.path),name=newName(spec.name);
     try {mkdirSync(join(parent.real,name),{mode:0o777});} catch(error) {throw failed(error,'cannot create the folder');}
     return {path:joined(parent.path,name)};
   },
-
   createFile() {
     const parent=directory(spec.path),name=newName(spec.name);
     try {closeSync(openSync(join(parent.real,name),constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL,0o666));} catch(error) {throw failed(error,'cannot create the file');}
     return {path:joined(parent.path,name)};
   },
-
   remove() {
     const found=entry(spec.path);
     let info;
     try {info=lstatSync(found.target);} catch(error) {throw failed(error,'cannot find the entry');}
-    try {
-      if(info.isDirectory()) rmSync(found.target,{recursive:true,force:false});
-      else unlinkSync(found.target); // a file, or a link as the link
-    } catch(error) {throw failed(error,'cannot remove');}
+    try {if(info.isDirectory()) rmSync(found.target,{recursive:true,force:false}); else unlinkSync(found.target);} catch(error) {throw failed(error,'cannot remove');}
     return {path:found.path};
   },
 

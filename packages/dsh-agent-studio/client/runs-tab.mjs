@@ -5,7 +5,7 @@ import {
 } from './run-inbox-helpers.mjs';
 export { RUN_BUCKETS, classifyRunBucket, extractApprovalDetails, groupRunsByParentSession, mergeAttachLogState, transitionInputState };
 import { createRunDiffPanel, createRunHistoryPanel } from './run-review-card.mjs';
-import { createFleetUsageBar, createRunsBoard, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
+import { createFleetUsageBar, createRunsBoard, formatRunDisplayTitle, formatUsagePill, loadRunsViewMode, saveRunsViewMode } from './runs-board.mjs';
 import { createCockpitRunInspector, riBuildTimeline, riRenderTimelineItems } from './cockpit-run-inspector.mjs';
 import { createRunsAnalyticsPanel } from './runs-analytics-ui.mjs';
 import { createEgressGatewayCard } from './egress-denied-card.mjs';
@@ -160,14 +160,17 @@ export function createRunsTab({ React, call, Badge, Button, TextInput, Empty, Se
     const switchTone = switchResult && (switchResult.mode !== 'switched' || switchResult.unapplied_reasoning_effort) && switchResult.mode !== 'configured' ? 'warn' : 'ok';
     const hasExitCode = entry.exit_code !== null && entry.exit_code !== undefined;
     const usagePill = formatUsagePill(entry.usage_summary, t);
+    const titleInfo = formatRunDisplayTitle(entry);
     const whereLabel = workspaceLabel ? `${workspaceLabel} · ${entry.session_id}` : `${entry.environment_id} / ${entry.session_id}`;
     const canAcknowledge = entry.state === 'completed' || entry.state === 'failed';
     const cardTone = (active && entry.pending_approval_id) || entry.state === 'failed' || (active && entry.error) || hasUnconfirmedInput ? 'bad' : undefined;
 
     return h('div', { className: 'as-card', 'data-tone': cardTone, 'data-testid': 'agent-run', 'data-run-id': entry.run_id },
       h('div', { className: 'as-head' },
-        h('span', { className: 'as-title' }, `${entry.backend} · ${entry.model || 'default'}`),
-        entry.label ? h('span', { className: 'as-chip', 'data-testid': 'run-label' }, entry.label) : null,
+        titleInfo.hasLabel
+          ? h('span', { className: 'as-title', 'data-testid': 'run-label', title: titleInfo.meta }, titleInfo.primary)
+          : h('span', { className: 'as-title' }, titleInfo.meta),
+        titleInfo.hasLabel ? h('span', { className: 'as-chip as-mono', title: titleInfo.meta }, titleInfo.shortModel ? `${entry.backend} · ${titleInfo.shortModel}` : entry.backend) : null,
         h(Badge, { state: entry.state, label: t.state[entry.state] ?? entry.state }),
         isSessionTarget ? h('span', { className: 'as-chip', 'data-tone': 'ok', 'data-testid': 'run-session-target' }, t.runSessionTarget) : null,
         hasExitCode ? h('span', { className: 'as-chip', 'data-tone': entry.exit_code === 0 ? 'ok' : 'warn', 'data-testid': 'run-exit-code' }, t.runExitCode ? t.runExitCode(entry.exit_code) : `exit ${entry.exit_code}`) : null,
