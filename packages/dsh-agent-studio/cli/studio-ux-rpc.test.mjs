@@ -320,15 +320,17 @@ describe('v1.0 Studio UX RPCs (profile.presets, profile.quick_setup, profile.tes
         }),
       };
       const staleRunCoord = {
-        list: () => [{ run_id: 'r-old', session_id: 'sess-lan', state: 'completed', diff_summary: { total_files: 1, additions: 2, deletions: 0, files: [{ path: 'src/math_utils.py', additions: 2, deletions: 0 }] } }],
+        list: () => [{ run_id: 'r-old', session_id: 'sess-lan', backend: 'opencode', model: 'hroze-anthropic/deepseek-v4.1-flash', state: 'completed', diff_summary: { total_files: 1, additions: 2, deletions: 0, files: [{ path: 'src/math_utils.py', additions: 2, deletions: 0 }] } }],
         activeForSession: () => null,
       };
       const cockpitLiveClean = await dispatchStudioUxRpc('session.cockpit.status', { session_id: 'sess-lan', refresh_diff: true }, null, 'local-owner', {
-        ...wsDeps, git: cleanGit, coordinator: staleRunCoord,
+        ...wsDeps, sessionDefaults: new Map(), git: cleanGit, coordinator: staleRunCoord,
       });
       assert.equal(cockpitLiveClean.diff_source, 'workspace');
       assert.equal(cockpitLiveClean.diff_summary.total_files, 0);
       assert.equal(cockpitLiveClean.diff_summary.additions, 0);
+      assert.equal(cockpitLiveClean.session_policy.backend, 'opencode');
+      assert.equal(cockpitLiveClean.context_meter.backend, 'opencode');
 
       // 5) host.diagnose now reports profile healthy (zero missing_credentials)
       const diagAfter = await dispatchStudioUxRpc('host.diagnose', { host_id: 'h-lan' }, null, 'local-owner', {

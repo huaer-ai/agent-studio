@@ -19,6 +19,7 @@ export function createCockpitContextMeter({ React, call, Button }) {
 
   return function CockpitContextMeter({ t, sessionId, meter, pinned = false, onPinnedChange, onCompact, onOpenUsage }) {
     const [open, setOpen] = useState(false);
+    const [alignLeft, setAlignLeft] = useState(false);
     const [busyPin, setBusyPin] = useState(false);
     const [busyCompact, setBusyCompact] = useState(false);
     const [note, setNote] = useState('');
@@ -93,10 +94,20 @@ export function createCockpitContextMeter({ React, call, Button }) {
         'data-warn': level !== 'ok' ? 'true' : undefined,
         style: { fontSize: '11px', color: level === 'bad' ? 'var(--as-danger)' : level === 'warn' ? 'var(--as-warn)' : undefined },
         title: t.ctxMeterHint ?? 'Context window utilization & quick /compact',
-        onClick: () => { setNote(''); setOpen(v => !v); },
+        onClick: () => {
+          setNote('');
+          setOpen(v => {
+            const next = !v;
+            if (next && typeof boxRef.current?.getBoundingClientRect === 'function') setAlignLeft(boxRef.current.getBoundingClientRect().right < 286);
+            return next;
+          });
+        },
         'data-testid': 'cockpit-context-meter',
       }, `◔ ${pillLabel}${costStr ? ` · ${costStr}` : ''}`),
-      open ? h('div', { className: 'as-ctx-popover', role: 'dialog', 'data-testid': 'cockpit-context-popover' },
+      open ? h('div', {
+        className: 'as-ctx-popover', role: 'dialog', 'data-testid': 'cockpit-context-popover',
+        style: alignLeft ? { left: 0, right: 'auto' } : undefined,
+      },
         h('div', { className: 'as-head', style: { gap: '6px' } },
           h('strong', { style: { fontSize: '12px' }, className: 'as-grow' }, t.ctxMeterTitle ?? 'Context Window'),
           h('span', { className: 'as-chip as-mono', 'data-tone': level, style: { fontSize: '10.5px' } }, `${pctLabel} / ${ccmFormatTokens(win)}`)),
