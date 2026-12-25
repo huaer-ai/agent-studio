@@ -160,12 +160,12 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   let dshDef = null;
   try { dshDef = ctx?.get?.('agentDefaultModel')?.currentSelection?.() ?? null; } catch (err) { void err; }
   const dshDefBackend = typeof dshDef?.provider === 'string' && dshDef.provider.startsWith('studio:') ? dshDef.provider.slice(7) : '';
-  const effectiveBackend = activeRun?.backend ?? savedDefault?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
+  const effectiveBackend = activeRun?.backend ?? savedDefault?.backend ?? latestRun?.backend ?? firstBindingEntry?.[0] ?? (dshDefBackend || 'dsh');
   const boundForBackend = profileSummary?.bindings?.[effectiveBackend] ?? firstBindingEntry?.[1] ?? null;
   let sessionPolicy = {
     backend: effectiveBackend,
     ...(savedDefault?.dsh_provider ? { dsh_provider: savedDefault.dsh_provider } : (dshDef?.provider ? { dsh_provider: dshDef.provider } : {})),
-    model: activeRun?.model ?? savedDefault?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
+    model: activeRun?.model ?? savedDefault?.model ?? latestRun?.model ?? boundForBackend?.model ?? dshDef?.model ?? '',
     reasoning_effort: activeRun?.reasoning_effort ?? savedDefault?.reasoning_effort ?? boundForBackend?.reasoningEffort ?? dshDef?.reasoningEffort ?? '',
     permission_mode: readDshPermissionPreset(ctx, sessionId) ?? getSessionPermission(store ?? coordinator, sessionId),
   };
