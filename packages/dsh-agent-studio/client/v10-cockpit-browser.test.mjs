@@ -139,7 +139,7 @@ test('v1.0 live Chromium E2E (zh-CN): Topology Map, Zero-YAML Quick Setup, Sideb
   await ui('topo-branch-rb-arm64').waitFor();
   await ui('topo-probe-btn').click();
   await ui('topo-resources-rb-arm64').waitFor();
-  assert.match(await ui('topo-resources-rb-arm64').innerText(), /8 cores.*RAM 12 GB/);
+  assert.match(await ui('topo-resources-rb-arm64').innerText(), /8 核.*内存 12 GB/);
   await ui('host-diagnose').click();
   await ui('host-diagnose-drawer').waitFor();
   await ui('host-diag-finding-no_profile').waitFor();
