@@ -434,7 +434,10 @@ export function createCockpitRunInspector({ React, call, Button, Problem }) {
             },
           },
             loading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')
-              : shownTimeline.length === 0 ? h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.')
+              : shownTimeline.length === 0
+                ? (run?.error || run?.error_code
+                    ? h('div', { className: 'as-note as-mono', 'data-tone': 'bad', style: { fontSize: '11.5px', padding: '6px 8px', wordBreak: 'break-word' }, 'data-testid': 'ri-run-error-fallback' }, riRenderLinkified(h, String(run.error || run.error_code)))
+                    : h('div', { className: 'as-muted' }, t.cockpitInspectorEmpty ?? 'No events recorded yet.'))
               : riRenderTimelineItems(h, { timeline: shownTimeline, run, t, busy, Button, sendControl, onOpenRuns }))
         : h('div', { className: 'as-ri-diff', 'data-testid': 'ri-diff-output' },
             diffLoading ? h('div', { className: 'as-muted' }, t.loading ?? 'Loading…')

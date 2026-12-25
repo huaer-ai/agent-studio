@@ -238,7 +238,9 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
         if (!aliveRef.current) return;
         setRich(res ?? null);
         setError(null);
-        if (res?.central_orchestrator && !res?.workspace) setSection('runs');
+        if (res?.central_orchestrator && !res?.workspace) {
+          setSection(cur => (cur === 'inbox' ? 'inbox' : 'runs'));
+        }
         void loadInboxBadge();
       } catch (err) {
         if (aliveRef.current) setError(err);
