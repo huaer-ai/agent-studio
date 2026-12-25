@@ -463,7 +463,7 @@ test('graph and history: pages, a cursor that refuses a changed repository, bran
   assert.equal(history.entries.length,2);assert.equal(history.hasMore,true);
   await assert.rejects(svc.history({count:2,cursor:page.nextCursor}),{code:'graph-stale'},'a cursor from another listing or state');
   // Not a repository, and a repository without commits.
-  assert.deepEqual(await service(mkdtempSync(join(tmpdir(),'agent-studio-nogit-'))).graph(),{isRepo:false,entries:[],branches:[],hasMore:false,snapshot:''});
+  assert.deepEqual(await service(mkdtempSync(join(tmpdir(),'agent-studio-nogit-'))).graph(),{isRepo:false,entries:[],branches:[],authors:[],hasMore:false,snapshot:''});
   const empty=await service(repo({})).graph().catch(error=>error);
   assert.ok(empty.isRepo===true || empty instanceof Error,'an unborn branch is answered or refused, never invented');
 });
