@@ -189,7 +189,7 @@ test('sidebar bridge exposes fs.realpath, git.repositories, git.publish, graph a
       },
     },
     git: {
-      repositories: async () => [{ root: HOST, name: 'app', kind: 'repository', head: { type: 'branch', name: 'main', hash: 'abc' }, hasRemotes: true }],
+      repositories: async () => [{ root: '/workspace', name: 'workspace', kind: 'repository', head: { type: 'branch', name: 'main', hash: 'abc' }, hasRemotes: true }],
       publish: async () => { calls.push({ git: 'publish' }); },
       graph: async opts => { calls.push({ git: 'graph', opts }); return { isRepo: true, entries: [], branches: [], authors: [{ name: 'Alice', email: 'a@b.c' }], hasMore: false, snapshot: 'snap' }; },
       status: async () => ({ repository: true, branch: { head: 'main', upstream: 'origin/main', ahead: 0, behind: 0, detached: false }, entries: [] }),
@@ -220,6 +220,7 @@ test('sidebar bridge exposes fs.realpath, git.repositories, git.publish, graph a
     const repos = await h.callApi('git.repositories', { sessionId: 's-1' });
     assert.equal(repos.status, 200);
     assert.equal(repos.body.value[0].root, HOST);
+    assert.equal(repos.body.value[0].name, 'app');
     assert.equal(repos.body.value[0].head.name, 'main');
 
     const st = await h.callApi('git.status', { sessionId: 's-1' });

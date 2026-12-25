@@ -167,20 +167,21 @@ export const HANDLERS=Object.freeze({
 
   'git.worktrees':()=>[],
   'git.repositories':async({session,git,signal})=>{
+    const root=session.workspace.remote_root,cleanRoot=root.replace(/\/+$/,'') || '/';
+    const displayName=posix.basename(cleanRoot) || session.workspace.name || cleanRoot;
     if(typeof git.repositories==='function') {
       const list=await git.repositories(signal);
-      return Array.isArray(list)?list.map(entry=>({...entry,root:session.workspace.remote_root})):[];
+      return Array.isArray(list)?list.map(entry=>({...entry,root,name:displayName})):[];
     }
     const status=await git.status(signal);
     if(!status?.repository) return [];
-    const root=session.workspace.remote_root,branch=status.branch ?? {};
+    const branch=status.branch ?? {};
     const head=branch.head && !branch.detached
       ?{type:'branch',name:branch.head,hash:branch.oid ?? ''}
       :(branch.detached && branch.oid?{type:'commit',name:branch.oid.slice(0,8),hash:branch.oid}:undefined);
-    const cleanRoot=root.replace(/\/+$/,'') || '/';
     return [{
       root,
-      name:posix.basename(cleanRoot) || cleanRoot,
+      name:displayName,
       kind:'repository',
       ...(head?{head}:{}),
       ...(branch.upstream?{upstream:branch.upstream,ahead:branch.ahead,behind:branch.behind}:{}),
