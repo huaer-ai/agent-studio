@@ -207,9 +207,10 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     useEffect(() => {
       const onSec = ev => {
-        if (!sessionId || ev.sessionId === sessionId) {
+        if (!sessionId || !ev.sessionId || ev.sessionId === sessionId) {
           setSection(ev.section);
           if (ev.runId) setFocusRunId(ev.runId);
+          void loadStatus(ev.section === 'diff');
         }
       };
       wbSectionListeners.add(onSec);
@@ -248,6 +249,7 @@ export function installSidebarWorkbench({ slots, sidebarRight, sidebarRightTabs,
 
     useEffect(() => {
       aliveRef.current = true;
+      setRich(null);
       setLoading(true);
       void loadStatus(false);
       const offChanged = subscribeCockpitChanged(ev => {

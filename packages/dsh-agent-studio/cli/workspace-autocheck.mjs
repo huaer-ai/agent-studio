@@ -154,10 +154,13 @@ export async function executeWorkspaceAutoCheck({ workspaces, router, store, pri
     ran_at: new Date().toISOString(),
     ...(output_tail ? { output_tail } : {}),
   };
-  recordWorkspaceAutoCheck(workspaceId, {
-    passed, exit_code, duration_ms, command, ran_at: result.ran_at,
-    ...(output_tail ? { output_tail } : {}),
-  });
+  // Only cache `last_result` for the workspace's configured command (do not let unsaved ad-hoc test runs overwrite dock state).
+  if (!commandOverride || command === cfg.command) {
+    recordWorkspaceAutoCheck(workspaceId, {
+      passed, exit_code, duration_ms, command, ran_at: result.ran_at,
+      ...(output_tail ? { output_tail } : {}),
+    });
+  }
   return result;
 }
 
