@@ -6,7 +6,7 @@ export const PB_PROVIDERS = Object.freeze([
   { id: 'anthropic', route: 'anthropic', label: 'Anthropic (Claude)', api: 'anthropic-messages', baseURL: 'https://api.anthropic.com', apiKeyRef: 'AGENT_STUDIO_ANTHROPIC_KEY', dshKeyEnv: 'ANTHROPIC_API_KEY', models: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5'] },
   { id: 'openai', route: 'openai', label: 'OpenAI (GPT / Codex)', api: 'openai-responses', baseURL: 'https://api.openai.com/v1', apiKeyRef: 'AGENT_STUDIO_OPENAI_KEY', dshKeyEnv: 'OPENAI_API_KEY', models: ['gpt-5-codex', 'gpt-5', 'o3'] },
   { id: 'deepseek', route: 'deepseek', label: 'DeepSeek (OpenAI)', api: 'openai-completions', baseURL: 'https://api.deepseek.com', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', dshKeyEnv: 'DEEPSEEK_API_KEY', models: ['deepseek-chat', 'deepseek-reasoner'] },
-  { id: 'deepseek-claude', route: 'deepseek-claude', label: 'DeepSeek (Claude 兼容)', api: 'anthropic-messages', baseURL: 'https://api.deepseek.com/anthropic', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', dshKeyEnv: 'DEEPSEEK_API_KEY', models: ['deepseek-chat', 'deepseek-reasoner'] },
+  { id: 'deepseek-claude', route: 'deepseek-claude', label: 'DeepSeek (Claude 兼容)', labelEn: 'DeepSeek (Anthropic)', api: 'anthropic-messages', baseURL: 'https://api.deepseek.com/anthropic', apiKeyRef: 'AGENT_STUDIO_DEEPSEEK_KEY', dshKeyEnv: 'DEEPSEEK_API_KEY', models: ['deepseek-chat', 'deepseek-reasoner'] },
   { id: 'gemini', route: 'gemini', label: 'Google Gemini', api: 'google-generative-ai', baseURL: 'https://generativelanguage.googleapis.com/v1beta', apiKeyRef: 'AGENT_STUDIO_GEMINI_KEY', dshKeyEnv: 'GEMINI_API_KEY', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] },
   { id: 'openrouter', route: 'openrouter', label: 'OpenRouter', api: 'openai-completions', baseURL: 'https://openrouter.ai/api/v1', apiKeyRef: 'AGENT_STUDIO_OPENROUTER_KEY', dshKeyEnv: 'OPENROUTER_API_KEY', models: ['anthropic/claude-sonnet-4.6', 'openai/gpt-5', 'google/gemini-2.5-pro'] },
   { id: 'xai', route: 'xai', label: 'xAI (Grok)', api: 'openai-completions', baseURL: 'https://api.x.ai/v1', apiKeyRef: 'AGENT_STUDIO_XAI_KEY', dshKeyEnv: 'XAI_API_KEY', models: ['grok-3', 'grok-3-mini'] },
@@ -267,7 +267,7 @@ export function createQuickSetupCard({ React, call, Button, Problem }) {
 
       h('div', { className: 'as-chips', role: 'group', 'aria-label': t.quickSetupProvider ?? 'Provider' },
         ...PB_PROVIDERS.map(p => h(Button, {
-          key: p.id, label: p.label, small: true, pressed: presetId === p.id,
+          key: p.id, label: (t.save === 'Save' && p.labelEn) ? p.labelEn : p.label, small: true, pressed: presetId === p.id,
           onClick: () => pickPreset(p), testId: `quick-preset-${p.id}`,
         })),
         h(Button, {
