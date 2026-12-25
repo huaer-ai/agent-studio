@@ -161,6 +161,18 @@ export async function captureWorkspacePatch(gitSvc, { baseRef = 'HEAD', subproce
   };
 }
 
+/** Preflight-verify a captured patch against a target workspace via `git apply --check` without mutating files. */
+export async function checkWorkspacePatch({ subprocess, root }, patchPack, { signal } = {}) {
+  requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');
+  if (!patchPack?.patch || patchPack.patch.trim().length === 0) return { ok: true };
+  const res = await spawnPiped(subprocess, {
+    argv: ['git', '-c', 'core.hooksPath=/dev/null', 'apply', '--check', '--whitespace=nowarn', '-'],
+    cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 20_000, signal,
+  });
+  if (res.exitCode === 0) return { ok: true };
+  return { ok: false, error: (res.stderr || res.stdout || 'git apply --check failed').trim().slice(0, 400) };
+}
+
 /** Apply captured tracked binary patch + untracked files onto a target workspace cleanly (zero temp files left). */
 export async function applyWorkspacePatch({ subprocess, root }, patchPack, { signal } = {}) {
   requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');

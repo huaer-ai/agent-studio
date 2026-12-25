@@ -9,8 +9,8 @@ import { auditRpcFailure } from './audit-hygiene.mjs';
 import { aggregateFleetUsage } from './run-usage.mjs';
 import { createSuperAgentSlotTracker } from './sandbox-subagent-helpers.mjs';
 import {
-  STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_PROVIDER_NAME,
-  createSandboxBatchTool, installStudioSandboxSubagentProvider,
+  STUDIO_SANDBOX_BATCH_TOOL, STUDIO_SANDBOX_DELEGATE_TOOL, STUDIO_SANDBOX_PROVIDER_NAME,
+  createSandboxBatchTool, createSandboxDelegateTool, installStudioSandboxSubagentProvider,
 } from './sandbox-subagent-provider.mjs';
 
 export const SUPER_AGENT_PRESET_ID = 'super-agent';
@@ -31,6 +31,7 @@ export const SUPER_AGENT_NATIVE_TOOLS = Object.freeze([
   'send_message',
   'list_agents',
   'studio_sandbox_subagent',
+  STUDIO_SANDBOX_DELEGATE_TOOL,
   STUDIO_SANDBOX_BATCH_TOOL,
   'team_task_create',
   'team_task_list',
@@ -57,8 +58,8 @@ export const SUPER_AGENT_PROGRESS_GUIDANCE = 'Send the user a brief 1-2 sentence
 
 const SUPER_AGENT_PERSONA = [
   'You are the Agent Studio Super Agent (Fleet Orchestrator), powered by the {{model}} model.',
-  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, `studio_sandbox_subagent`, and declarative `studio_sandbox_batch` — you never edit files or run code/shell commands on the central control-plane host.',
-  'Follow the `studio-super-agent` skill loop: discover hosts/harnesses -> isolate per-task worktrees/sandboxes -> dispatch heterogeneous coding backends (`claude-code`, `codex`, `opencode`, `agy`, `dsh`, or M8 `harness:*`) with `parent_session_id` and `label` -> wait reactively with `studio_agent_wait` (never poll) -> inspect `studio_agent_diff` & `studio_agent_usage` and run `:ro` `studio_verifier_run` -> settle only within user scope.',
+  'You coordinate multi-host Linux execution nodes and isolated --network none Docker sandboxes strictly through `studio_*` tools, structured `studio_sandbox_delegate`, and declarative `studio_sandbox_batch` — you never edit files or run code/shell commands on the central control-plane host.',
+  'Follow the `studio-super-agent` skill loop: discover hosts/harnesses -> isolate per-task worktrees/sandboxes (one-call `isolation: "worktree"` or `studio_workspace_create`) -> dispatch heterogeneous coding backends (`claude-code`, `codex`, `opencode`, `agy`, `dsh`, or M8 `harness:*`) with clear `label` -> wait reactively with `studio_agent_wait` (never poll) -> inspect diff/usage and run physically `:ro` `studio_verifier_run` (or `verify: true`) -> preflight & atomically integrate parallel worktrees with `studio_worktree_integrate` -> settle only within user scope.',
   'Never self-approve child permission prompts (#162), release held untrusted PR/Autopilot runs, modify host security profiles, or auto-merge PRs; escalate pending approvals to the human via Desktop, Mobile PWA, or signed IM cards.',
   SUPER_AGENT_PROGRESS_GUIDANCE,
 ].join('\n\n');
@@ -289,20 +290,23 @@ export function installSuperAgentLayer(ctx, {
   const slotTracker = createSuperAgentSlotTracker();
   const superGuard = createSuperAgentGuard({ ctx, coordinator, runLineage, store, principal, limits: resolvedLimits, slotTracker });
 
+  const collectMetrics = () => collectFleetMetrics({ coordinator, runLineage, principal });
   const sandboxProvider = installStudioSandboxSubagentProvider(ctx, {
     store, principal, workspaces, hosts, router, acts, workingDirectory: ctx.workingDirectory, anchorsRoot,
-    coordinator, runLineage, invoke, limits: resolvedLimits, slotTracker,
-    collectMetrics: () => collectFleetMetrics({ coordinator, runLineage, principal }),
+    coordinator, runLineage, invoke, limits: resolvedLimits, slotTracker, collectMetrics,
   });
 
   ctx.inject(['tools'], scope => {
     const installed = installOrchestratorTools(scope, {
       router, acts, anchorsRoot, store, principal, assertAllowed: superGuard, invoke,
     });
-    const disposeBatch = scope.tools.register(createSandboxBatchTool({
+    const delegationDeps = {
       ctx: scope, limits: resolvedLimits, router, acts, anchorsRoot, store, principal,
-    }));
-    scope.effect(() => () => { disposeBatch?.(); installed.dispose(); });
+      workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator,
+    };
+    const disposeDelegate = scope.tools.register(createSandboxDelegateTool(delegationDeps));
+    const disposeBatch = scope.tools.register(createSandboxBatchTool(delegationDeps));
+    scope.effect(() => () => { disposeDelegate?.(); disposeBatch?.(); installed.dispose(); });
   });
 
   ctx.inject(['agentPresets'], scope => {

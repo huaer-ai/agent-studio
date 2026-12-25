@@ -153,6 +153,21 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     method: 'workspace.worktree.batch_remove',
   },
   {
+    name: 'studio_worktree_integrate',
+    description: 'Preflight (dry_run=true, default) or atomically integrate patches from 1..16 parallel worktrees onto a target workspace with cross-worktree overlap detection, git apply --check, automatic undoable Git Checkpoint, and rollback-on-error.',
+    parameters: {
+      required: ['target_workspace_id', 'source_workspace_ids'],
+      properties: {
+        target_workspace_id: { type: 'string' },
+        source_workspace_ids: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+        dry_run: { type: 'boolean' },
+        allow_overlap: { type: 'boolean' },
+        label: { type: 'string' },
+      },
+    },
+    method: 'workspace.worktree.integrate',
+  },
+  {
     name: 'studio_super_agent_status',
     description: 'Inspect DSH Super Agent preset registration, active fleet concurrency, accumulated USD spend vs soft/hard caps, and #162 approval guardrails.',
     parameters: { properties: {} },

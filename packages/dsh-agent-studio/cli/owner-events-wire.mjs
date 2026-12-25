@@ -221,7 +221,7 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
   ['host.profile', 'host'], ['host.remove', 'host'],
-  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
+  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
   ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'],

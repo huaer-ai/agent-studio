@@ -11,9 +11,11 @@ import {
 } from './sandbox-subagent-helpers.mjs';
 
 import { STUDIO_SANDBOX_BATCH_TOOL, createSandboxBatchTool } from './sandbox-batch-tool.mjs';
+import { STUDIO_SANDBOX_DELEGATE_TOOL, createSandboxDelegateTool } from './sandbox-delegation.mjs';
 
 export {
   STUDIO_SANDBOX_BATCH_TOOL, createSandboxBatchTool,
+  STUDIO_SANDBOX_DELEGATE_TOOL, createSandboxDelegateTool,
   extractStructuredJsonOutput, parseStudioTargetDirective, redactSubagentDiagnostic, redactSubagentText,
 };
 export const STUDIO_SANDBOX_PROVIDER_NAME = 'studio-sandbox';
