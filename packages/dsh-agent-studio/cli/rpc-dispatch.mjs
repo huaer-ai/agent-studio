@@ -11,6 +11,7 @@ import { dispatchWorkspaceWorktreeRpc } from './worktree-rpc.mjs';
 import { dispatchPhaseBRpc, isPhaseBRpc } from './autopilot-rpc.mjs';
 import { dispatchV07Rpc, isV07Rpc } from './v07-rpc.mjs';
 import { triggerWorktreeSetupHooks } from './workspace-scripts.mjs';
+import { resolveSubagentSessionFolder } from './super-agent-cockpit.mjs';
 
 const HOST_REGISTER = ['name', 'alias', 'tags', 'node', 'install_root', 'source', 'executables', 'profile_id'];
 
@@ -366,7 +367,7 @@ export function createRpcDispatcher({
         const id = text(input.session_id, 'session_id');
         const live = ctx.sessions.get(id);
         const created = live?.header?.cwd ?? await storedSessionCwd(getSessionPersistence?.(), id);
-        if (!created) return { unavailable: true };
+        if (!created) return resolveSubagentSessionFolder(principal, id, { coordinator, runLineage, workspaces, hosts }) ?? { unavailable: true };
         const hit = router.locate(created);
         if (!hit) {
           if (isUnderAnchorsRoot(workspaces?.anchorsRoot, created)) return { unavailable: true };

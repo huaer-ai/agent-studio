@@ -173,4 +173,10 @@ export const PHASE_B_TOOL_SPECS = Object.freeze([
     parameters: { properties: {} },
     method: 'super_agent.status',
   },
+  {
+    name: 'studio_super_agent_resume',
+    description: 'Recover durable cross-restart fleet orchestration state in one call: running runs, pending human approvals, unread persisted terminal runs, derived worktrees, active PR bindings, and recommended next actions.',
+    parameters: { properties: { limit: { type: 'integer', minimum: 1, maximum: 100 } } },
+    method: 'super_agent.resume',
+  },
 ]);
