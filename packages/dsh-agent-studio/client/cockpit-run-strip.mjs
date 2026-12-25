@@ -284,7 +284,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const SuperAgentFleetCard = createSuperAgentFleetCard({ React, call, Button, Problem });
   const RunRetryBar = createRunRetryBar({ React, call, Button, Problem });
 
-  return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
+  return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, eventTick = 0, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
     const [inspectedRunId, setInspectedRunId] = useState(initialRunId);
     const [retryRunId, setRetryRunId] = useState(null);
     const [busy, setBusy] = useState(null);
@@ -308,11 +308,11 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
     };
 
     useEffect(() => {
-      if (!fleet || (runScope !== 'fleet' && fleetResume)) return undefined;
+      if (!fleet) return undefined;
       let alive = true;
       void loadFleetResume(() => alive);
       return () => { alive = false; };
-    }, [Boolean(fleet), runScope]);
+    }, [Boolean(fleet), runScope, eventTick]);
 
     const rawSessionRuns = Array.isArray(sessionRuns) ? sessionRuns : [];
     const activeFleet = fleetResume?.fleet ?? fleet;

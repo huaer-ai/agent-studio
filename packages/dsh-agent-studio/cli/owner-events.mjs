@@ -137,6 +137,7 @@ export class OwnerEventHub {
       summary: snap.summary,
       pending_approvals: snap.pending_approvals,
       active_runs: Array.isArray(snap.active_runs) ? snap.active_runs : [],
+      active_missions: Array.isArray(snap.active_missions) ? snap.active_missions : [],
     };
   }
 
@@ -174,6 +175,7 @@ export class OwnerEventHub {
       summary: snap.summary,
       pending_approvals: snap.pending_approvals,
       active_runs: Array.isArray(snap.active_runs) ? snap.active_runs : [],
+      active_missions: Array.isArray(snap.active_missions) ? snap.active_missions : [],
       ...(cleanDetail ? { detail: cleanDetail } : {}),
     };
     this.buffer.push(event);

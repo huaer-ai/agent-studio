@@ -1,6 +1,7 @@
 // Visual multi-worktree conflict preflight & checkpoint-backed atomic integration panel for Super Agent Workbench.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `wti` / `WTI_`.
 import { buildWorktreeConflictPrompt, createRunRetryBar, createSuperAgentLauncherPanel } from './super-agent-launcher-ui.mjs';
+import { createAutoCheckConfigPanel, createMissionBoardCard } from './mission-board-ui.mjs';
 export { createRunRetryBar };
 
 function wtiFormatNextSteps(t, resume) {
@@ -293,9 +294,11 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
   const { useState } = React;
   const WorktreeIntegratePanel = createWorktreeIntegratePanel({ React, call, Button, Problem });
   const SuperAgentLauncherPanel = createSuperAgentLauncherPanel({ React, Button });
+  const MissionBoardCard = createMissionBoardCard({ React, call, Button, Problem });
+  const AutoCheckConfigPanel = createAutoCheckConfigPanel({ React, call, Button, Problem });
 
   return function SuperAgentFleetCard({ t, fleet, resume, runScope, onScopeChange, onOpenWorkspace, onSendPrompt, onRefresh }) {
-    const [activeTool, setActiveTool] = useState(null); // 'integrate' | 'launcher' | null
+    const [activeTool, setActiveTool] = useState(null); // 'integrate' | 'launcher' | 'autocheck' | null
     const [markingRead, setMarkingRead] = useState(false);
     if (!fleet) return null;
     const wsList = Array.isArray(fleet.workspaces) ? fleet.workspaces : [];
@@ -343,6 +346,10 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             label: `🔀 ${t.saIntegrateBtn ?? 'Integrate'}`, small: true, variant: activeTool === 'integrate' ? 'primary' : 'ghost',
             onClick: () => setActiveTool(v => (v === 'integrate' ? null : 'integrate')), testId: 'sa-toggle-integrate',
           }) : null,
+          wsList.length > 0 ? h(Button, {
+            label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, variant: activeTool === 'autocheck' ? 'primary' : 'ghost',
+            onClick: () => setActiveTool(v => (v === 'autocheck' ? null : 'autocheck')), testId: 'sa-toggle-autocheck',
+          }) : null,
           typeof onSendPrompt === 'function' && nextSteps.length > 0 ? h(Button, {
             label: `↻ ${t.saResumeBtn ?? 'Resume pending'}`, small: true, variant: 'ghost',
             onClick: triggerResume, testId: 'sa-resume-prompt-btn',
@@ -366,7 +373,10 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
             small: true, variant: 'ghost', disabled: markingRead,
             onClick: markAllUnread, testId: 'sa-mark-read-btn',
           }) : null) : null),
+      Array.isArray(resume?.missions) && resume.missions.length > 0
+        ? h(MissionBoardCard, { t, missions: resume.missions, onRefresh }) : null,
       activeTool === 'launcher' ? h(SuperAgentLauncherPanel, { t, workspaces: wsList, onSendPrompt, onClose: () => setActiveTool(null) }) : null,
-      activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null);
+      activeTool === 'integrate' ? h(WorktreeIntegratePanel, { t, workspaces: wsList, onSendPrompt, onDone: onRefresh, onClose: () => setActiveTool(null) }) : null,
+      activeTool === 'autocheck' ? h(AutoCheckConfigPanel, { t, workspaces: wsList, onClose: () => setActiveTool(null) }) : null);
   };
 }

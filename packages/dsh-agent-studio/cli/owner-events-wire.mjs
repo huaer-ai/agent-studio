@@ -10,6 +10,7 @@ import { HIGH_SIGNAL_RUN_EVENTS } from './owner-events.mjs';
 import { RunLineageStore, createCentralSessionOwnerVerifier } from './run-lineage.mjs';
 import { startBackupScheduler } from './ops-audit-rpc.mjs';
 import { sharedTerminalManager } from './workspace-terminal.mjs';
+import { sharedMissionTracker } from './mission-tracker.mjs';
 
 export function createPrReactions(opts = {}) {
   const dispatchRun = opts.dispatchRun ?? (({ principal, ...req }) => dispatchAgentRpc('agent.dispatch', req, undefined, principal, {
@@ -221,10 +222,10 @@ export function createRunLineage({ coordinator, workspaces, store, daemons, ctx,
 export const MUTATING_RPC_TOPIC = Object.freeze(new Map([
   ['host.register', 'host'], ['host.refresh', 'host'], ['host.tags', 'host'],
   ['host.profile', 'host'], ['host.remove', 'host'],
-  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'],
+  ['workspace.create', 'workspace'], ['workspace.reconnect', 'workspace'], ['workspace.remove', 'workspace'], ['workspace.reconcile', 'workspace'], ['workspace.worktree.settle', 'workspace'], ['workspace.worktree.integrate', 'workspace'], ['workspace.worktree.batch_remove', 'workspace'], ['workspace.autocheck.set', 'workspace'],
   ['profile.create', 'profile'], ['profile.update', 'profile'], ['profile.apply', 'profile'], ['profile.quick_setup', 'profile'],
   ['profile.remove', 'profile'], ['profile.import', 'profile'], ['credential.set', 'profile'], ['credential.unset', 'profile'],
-  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'],
+  ['agent.dispatch', 'run'], ['agent.control', 'run'], ['agent.retry', 'run'], ['agent.mark_read', 'run'], ['session.switch_model', 'run'], ['mission.steer', 'mission'], ['mission.abort', 'mission'],
   ['pr.bind', 'pr'], ['pr.control', 'pr'], ['pr.pause', 'pr'], ['pr.resume', 'pr'], ['pr.reset_budget', 'pr'], ['pr.trigger_fix', 'pr'], ['pr.unbind', 'pr'],
   ['preview.open', 'preview'], ['preview.extend', 'preview'], ['preview.close', 'preview'],
   ['autopilot.create', 'autopilot'], ['autopilot.update', 'autopilot'], ['autopilot.pause', 'autopilot'],
@@ -329,12 +330,14 @@ export function buildStudioEventSnapshot({ principal, hosts, workspaces, coordin
     },
     pending_approvals: pendingApprovals,
     active_runs: activeRuns,
+    active_missions: sharedMissionTracker.list(principal, { includeFinished: false, limit: 12 }),
   };
 }
 
 /** Wire hosts, workspaces, coordinator (or daemon client fallback), prReactions, previews, and autopilot into an OwnerEventHub. */
 export function wireOwnerEvents({ principal, hosts, workspaces, coordinator, daemons, prReactions, previews, autopilot, hub, isDisposed = () => false }) {
   const unsubs = [];
+  unsubs.push(sharedMissionTracker.onChange(ev => { if (!isDisposed()) hub.publish({ topic: 'mission', action: ev?.action ?? 'updated', resource_id: ev?.mission?.mission_id ?? null }); }));
   if (typeof autopilot?.onEvent === 'function') {
     unsubs.push(autopilot.onEvent(ev => {
       if (!isDisposed()) hub.publish({ topic: 'autopilot', action: ev?.type ?? 'updated', resource_id: ev?.ap_run_id ?? ev?.rule_id ?? ev?.verifier_env_id ?? null, detail: ev?.run ?? ev });
@@ -428,8 +431,8 @@ export function publishMutatingRpcEvent(hub, method, input, value) {
   if (!hub || typeof hub.publish !== 'function') return;
   const topic = MUTATING_RPC_TOPIC.get(String(method));
   if (!topic || (method === 'agent.control' && input?.command === 'attach')) return;
-  const resourceId = value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
-    ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
+  const resourceId = value?.mission_id ?? value?.run_id ?? value?.run?.run_id ?? value?.ap_run_id ?? value?.rule_id ?? value?.verifier_env_id ?? value?.preview_id ?? value?.binding_id ?? value?.binding?.binding_id ?? value?.workspace_id ?? value?.host_id ?? value?.profile_id
+    ?? input?.mission_id ?? input?.run_id ?? input?.ap_run_id ?? input?.rule_id ?? input?.preview_id ?? input?.binding_id ?? input?.workspace_id ?? input?.host_id ?? input?.profile_id ?? null;
   try {
     hub.publish({
       topic,

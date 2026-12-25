@@ -3,12 +3,14 @@
 // streams bounded output, stops running scripts, links preview ports, and syncs reusable skills/rules/templates.
 // Inlined into workspaces-tab.mjs via assets.mjs (`cs` / `CS_` prefix).
 import { createCockpitSkillsDrawer } from './cockpit-skills-drawer.mjs';
+import { createAutoCheckConfigPanel } from './mission-board-ui.mjs';
 import { taStripAnsi } from './terminal-ansi.mjs';
 
 export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
   const h = React.createElement;
   const { useState, useEffect, useRef } = React;
   const CockpitSkillsDrawer = createCockpitSkillsDrawer({ React, call, Button, Problem });
+  const AutoCheckConfigPanel = createAutoCheckConfigPanel({ React, call, Button, Problem });
 
   return function CockpitScriptsDrawer({ t, workspace, onOpenPreviewPort, onSendPrompt, onClose }) {
     const [scripts, setScripts] = useState([]);
@@ -153,6 +155,7 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
       h('div', { className: 'as-head' },
         h('div', { className: 'as-seg', role: 'tablist' },
           h(Button, { label: `▶ ${t.wbTabScripts ?? 'Scripts'}`, small: true, pressed: subTab === 'scripts', onClick: () => setSubTab('scripts'), testId: 'scripts-subtab-scripts' }),
+          h(Button, { label: `⚡ ${t.acToggleBtn ?? 'Auto-Check'}`, small: true, pressed: subTab === 'autocheck', onClick: () => setSubTab('autocheck'), testId: 'scripts-subtab-autocheck' }),
           h(Button, { label: `📚 ${t.skillsSubTab ?? 'Skills & Templates'}`, small: true, pressed: subTab === 'skills', onClick: () => setSubTab('skills'), testId: 'scripts-subtab-skills' })),
         h('span', { className: 'as-grow' }),
         subTab === 'scripts' ? h(Button, { label: adding ? (t.cancel ?? 'Cancel') : `+ ${t.scriptsAddBtn ?? 'Save script'}`, small: true, variant: adding ? 'ghost' : undefined, onClick: () => setAdding(v => !v), testId: 'scripts-add-toggle' }) : null,
@@ -161,7 +164,9 @@ export function createCockpitScriptsDrawer({ React, call, Button, Problem }) {
 
       subTab === 'skills'
         ? h(CockpitSkillsDrawer, { t, workspace, onSendPrompt })
-        : h(React.Fragment, null,
+        : subTab === 'autocheck'
+          ? h(AutoCheckConfigPanel, { t, workspaces: workspace ? [workspace] : [], fixedWorkspaceId: workspace?.workspace_id ?? null })
+          : h(React.Fragment, null,
       error ? h(Problem, { t, error, testId: 'scripts-error' }) : null,
       feedback ? h('div', { className: 'as-note', 'data-tone': 'ok', role: 'status', 'data-testid': 'scripts-feedback' }, feedback) : null,
 

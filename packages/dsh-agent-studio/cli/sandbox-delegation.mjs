@@ -7,6 +7,7 @@ import { auditRpcFailure } from './audit-hygiene.mjs';
 import {
   assertNotInWorkspaceSession, redactSubagentDiagnostic, resolveSandboxWorkspace, sanitizeSubagentLabel,
 } from './sandbox-subagent-helpers.mjs';
+import { buildAutoFixPrompt } from './workspace-autocheck.mjs';
 
 export const STUDIO_SANDBOX_DELEGATE_TOOL = 'studio_sandbox_delegate';
 
@@ -99,7 +100,7 @@ export function aggregateBatchTotals(results = []) {
  */
 export async function runSandboxDelegationTask({
   task, index = 0, fallbackLabel = 'delegate', parent, signal, subagents, providerName = 'studio-sandbox',
-  workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store,
+  workspaces, hosts, router, principal, invoke, limits, collectMetrics, slotTracker, coordinator, store, onChildStarted = null,
 }) {
   const label = sanitizeSubagentLabel(task?.label) ?? fallbackLabel;
   if (signal?.aborted) {
@@ -171,6 +172,9 @@ export async function runSandboxDelegationTask({
       prompt: [{ type: 'text', text: `${buildStudioTargetDirective(effectiveTask)}${String(task.prompt ?? '')}` }],
       ...(task.output_schema ? { outputSchema: task.output_schema } : {}),
     });
+    if (activation?.childId && typeof onChildStarted === 'function') {
+      try { onChildStarted(activation.childId); } catch { /* ignore */ }
+    }
 
     const settled = await activation.result;
     const text = (settled.output ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n');
@@ -210,6 +214,63 @@ export async function runSandboxDelegationTask({
       const usageSummary = compactUsageSummary(usageRes);
       if (diffSummary) result.diff_summary = diffSummary;
       if (usageSummary) result.usage_summary = usageSummary;
+    }
+
+    // Lightweight post-turn Auto-Check gate (with bounded self-heal retries when enabled on workspace/parent repo).
+    if (task.auto_check !== false && settled.stopReason === 'completed' && wsId && typeof invoke === 'function' && !signal?.aborted) {
+      try {
+        const acCfg = await invoke('workspace.autocheck.get', { workspace_id: wsId }, signal);
+        if (acCfg?.enabled && acCfg.command) {
+          let checkRes = await invoke('workspace.autocheck.run', { workspace_id: wsId }, signal);
+          const maxFix = Math.min(2, Math.max(0, Number(acCfg.max_auto_fix_rounds ?? 0) || 0));
+          let fixAttempts = 0;
+          while (checkRes?.ran && !checkRes.passed && fixAttempts < maxFix && !signal?.aborted) {
+            const m = typeof collectMetrics === 'function' ? collectMetrics() : null;
+            if (limits?.hardCostUsd > 0 && m && m.fleetCostUsd >= limits.hardCostUsd) break;
+            fixAttempts += 1;
+            const fixPrompt = buildAutoFixPrompt({
+              command: checkRes.command || acCfg.command, exitCode: checkRes.exit_code,
+              outputTail: checkRes.output_tail || '', attempt: fixAttempts, maxAttempts: maxFix,
+            });
+            const fixAct = await subagents.startActivation({
+              provider: providerName, label: `${label}-fix${fixAttempts}`, delivery: 'caller', parent, signal,
+              prompt: [{ type: 'text', text: `${buildStudioTargetDirective(effectiveTask)}${fixPrompt}` }],
+            });
+            let fixSettled;
+            try {
+              if (fixAct?.childId && typeof onChildStarted === 'function') {
+                try { onChildStarted(fixAct.childId); } catch { /* ignore */ }
+              }
+              fixSettled = await fixAct.result;
+            } finally {
+              if (fixAct?.dispose) {
+                await fixAct.dispose().catch(disposeErr => {
+                  console.warn('agent-studio: auto-fix activation dispose failed:', disposeErr?.message ?? disposeErr);
+                });
+              }
+            }
+            if (fixSettled?.stopReason !== 'completed') break;
+            checkRes = await invoke('workspace.autocheck.run', { workspace_id: wsId }, signal);
+          }
+          if (fixAttempts > 0 && activation.childId && !signal?.aborted) {
+            const refreshedDiff = await invoke('agent.diff', { run_id: activation.childId, refresh: true }, signal).catch(diffErr => {
+              console.warn('agent-studio: auto-fix diff refresh skipped:', diffErr?.message ?? diffErr);
+              return null;
+            });
+            const nextSummary = compactDiffSummary(refreshedDiff);
+            if (nextSummary) result.diff_summary = nextSummary;
+          }
+          if (checkRes?.ran) {
+            result.auto_check = {
+              passed: Boolean(checkRes.passed), exit_code: checkRes.exit_code, duration_ms: checkRes.duration_ms,
+              command: checkRes.command || acCfg.command, fix_attempts: fixAttempts,
+              ...(checkRes.output_tail && !checkRes.passed ? { output_tail: checkRes.output_tail } : {}),
+            };
+          }
+        }
+      } catch (acErr) {
+        console.warn('agent-studio: post-turn autocheck skipped:', acErr?.message ?? acErr);
+      }
     }
 
     // Optional physically :ro Verifier gate after a completed Docker sandbox run (strictly budget & concurrency guarded).
@@ -319,6 +380,7 @@ export function createSandboxDelegateTool({
         output_schema: { type: 'object', additionalProperties: true },
         verify: { type: 'boolean' },
         verify_prompt: { type: 'string' },
+        auto_check: { type: 'boolean' },
         cleanup_if_clean: { type: 'boolean' },
       },
     },

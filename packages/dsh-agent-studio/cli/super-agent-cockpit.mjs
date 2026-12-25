@@ -3,6 +3,7 @@
 import { ChannelState, EnvironmentKind, EnvironmentState, HostState } from '../store.mjs';
 import { RunState } from '../router/agent-run.mjs';
 import { SUPER_AGENT_PRESET_ID } from './super-agent.mjs';
+import { sharedMissionTracker } from './mission-tracker.mjs';
 
 const SUPER_AGENT_CWD_RE = /(?:^|[\\/])super-agent[\\/]?$/;
 
@@ -211,6 +212,7 @@ export function buildSuperAgentResumeSummary(principal, {
     active_worktrees: activeWorktrees,
     active_prs: activePrs,
     recent_runs: recentRuns,
+    missions: sharedMissionTracker.list(principal, { includeFinished: true, limit: 6 }),
     recommended_next_steps: nextSteps,
   };
 }

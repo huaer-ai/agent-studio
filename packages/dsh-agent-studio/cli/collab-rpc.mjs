@@ -7,6 +7,10 @@ import { RunState } from '../router/agent-run.mjs';
 import { computeWorkspaceDiffSummary } from './run-journal.mjs';
 import { redactSubagentText } from './sandbox-subagent-helpers.mjs';
 import { sharedScriptRunner } from './workspace-scripts.mjs';
+import { sharedMissionTracker } from './mission-tracker.mjs';
+import {
+  executeWorkspaceAutoCheck, loadEffectiveWorkspaceAutoCheck, saveWorkspaceAutoCheck,
+} from './workspace-autocheck.mjs';
 
 const PROMPT_KV_PREFIX = 'run_prompt_digest:';
 const MAX_STORED_PROMPTS = 200;
@@ -16,6 +20,12 @@ const ALLOWED_RETRY_BACKENDS = new Set(['claude-code', 'codex', 'opencode', 'agy
 export const COLLAB_RPC_METHODS = Object.freeze([
   'workspace.scripts.wait',
   'agent.retry',
+  'mission.list',
+  'mission.steer',
+  'mission.abort',
+  'workspace.autocheck.get',
+  'workspace.autocheck.set',
+  'workspace.autocheck.run',
 ]);
 
 const COLLAB_METHOD_SET = new Set(COLLAB_RPC_METHODS);
@@ -200,6 +210,80 @@ export async function dispatchCollabRpc(method, input, signal, principal, deps) 
     const ownIds = runIds.filter(rid => runner.get(rid)?.workspace_id === wsId);
     const waited = await runner.waitForRuns(ownIds, { timeoutMs, signal });
     return { workspace_id: wsId, ...waited };
+  }
+  if (method === 'mission.list') {
+    fields(input, ['include_finished', 'limit']);
+    const tracker = deps.missionTracker ?? sharedMissionTracker;
+    const limit = Number.isInteger(input.limit) ? input.limit : 12;
+    return { missions: tracker.list(principal, { includeFinished: input.include_finished !== false, limit }) };
+  }
+  if (method === 'mission.steer') {
+    fields(input, ['mission_id', 'text'], ['mission_id', 'text']);
+    const tracker = deps.missionTracker ?? sharedMissionTracker;
+    const res = tracker.addGuidance(principal, text(input.mission_id, 'mission_id', 80), text(input.text, 'text', 2000));
+    const delivered = [];
+    if (deps.coordinator && res.active_run_ids.length > 0) {
+      for (const rid of res.active_run_ids) {
+        try {
+          const live = deps.coordinator.get(principal, rid);
+          if (live && live.state === RunState.running && !live.pending_approval_id) {
+            await deps.coordinator.controlAgentRun(principal, {
+              op_id: `msteer-${randomUUID()}`, run_id: rid, command: 'input',
+              text: `[Operator Mid-Flight Guidance]\n${res.text}`,
+            });
+            delivered.push(rid);
+          }
+        } catch (err) {
+          console.warn('agent-studio: mission live steer forward skipped for %s: %s', rid, err?.message ?? err);
+        }
+      }
+    }
+    deps.store?.audit?.(principal, 'mission.steer', res.mission.mission_id, 'steered', { delivered_live: delivered.length });
+    return { mission: res.mission, delivered_live_runs: delivered };
+  }
+  if (method === 'mission.abort') {
+    fields(input, ['mission_id', 'reason'], ['mission_id']);
+    const tracker = deps.missionTracker ?? sharedMissionTracker;
+    const missionId = text(input.mission_id, 'mission_id', 80);
+    const reason = input.reason !== undefined ? text(input.reason, 'reason', 240) : 'operator aborted mission';
+    const prior = tracker.get(principal, missionId);
+    const mission = tracker.abort(principal, missionId, reason);
+    const interrupted = [];
+    if (deps.coordinator && Array.isArray(prior.active_run_ids)) {
+      for (const rid of prior.active_run_ids) {
+        try {
+          const live = deps.coordinator.get(principal, rid);
+          if (live && live.state === RunState.running) {
+            await deps.coordinator.controlAgentRun(principal, { op_id: `mabort-${randomUUID()}`, run_id: rid, command: 'interrupt', reason });
+            interrupted.push(rid);
+          }
+        } catch (err) {
+          console.warn('agent-studio: mission abort interrupt skipped for %s: %s', rid, err?.message ?? err);
+        }
+      }
+    }
+    deps.store?.audit?.(principal, 'mission.abort', mission.mission_id, 'aborted', { reason, interrupted: interrupted.length });
+    return { mission, interrupted_runs: interrupted };
+  }
+  if (method === 'workspace.autocheck.get') {
+    fields(input, ['workspace_id'], ['workspace_id']);
+    const ws = deps.workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+    const cfg = loadEffectiveWorkspaceAutoCheck(deps.store, principal, ws, { workspaces: deps.workspaces });
+    return { workspace_id: ws.workspace_id, ...cfg };
+  }
+  if (method === 'workspace.autocheck.set') {
+    fields(input, ['workspace_id', 'enabled', 'command', 'timeout_sec', 'max_auto_fix_rounds'], ['workspace_id']);
+    const ws = deps.workspaces.get(principal, text(input.workspace_id, 'workspace_id'));
+    return saveWorkspaceAutoCheck(deps.store, principal, ws.workspace_id, input);
+  }
+  if (method === 'workspace.autocheck.run') {
+    fields(input, ['workspace_id', 'command', 'timeout_sec'], ['workspace_id']);
+    const wsId = text(input.workspace_id, 'workspace_id');
+    return executeWorkspaceAutoCheck({
+      workspaces: deps.workspaces, router: deps.router, store: deps.store, principal, workspaceId: wsId,
+      commandOverride: input.command !== undefined ? text(input.command, 'command', 500) : '',
+      timeoutSecOverride: input.timeout_sec, signal,
+    });
   }
   return handleAgentRetry(principal, input, signal, deps);
 }
