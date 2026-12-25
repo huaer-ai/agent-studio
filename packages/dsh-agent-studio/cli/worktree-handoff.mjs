@@ -174,12 +174,12 @@ export async function checkWorkspacePatch({ subprocess, root }, patchPack, { sig
 }
 
 /** Apply captured tracked binary patch + untracked files onto a target workspace cleanly (zero temp files left). */
-export async function applyWorkspacePatch({ subprocess, root }, patchPack, { signal } = {}) {
+export async function applyWorkspacePatch({ subprocess, root }, patchPack, { threeWay = false, signal } = {}) {
   requireThat(Boolean(subprocess && root), 'environment-unavailable', 'target workspace subprocess is unavailable');
   if (patchPack.patch && patchPack.patch.trim().length > 0) {
+    const argv = ['git', '-c', 'core.hooksPath=/dev/null', 'apply', ...(threeWay ? ['--3way'] : []), '--whitespace=nowarn', '-'];
     const res = await spawnPiped(subprocess, {
-      argv: ['git', '-c', 'core.hooksPath=/dev/null', 'apply', '--whitespace=nowarn', '-'],
-      cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 25_000, signal,
+      argv, cwd: root, stdinBuf: Buffer.from(patchPack.patch, 'utf8'), timeoutMs: 25_000, signal,
     });
     requireThat(res.exitCode === 0, 'patch-apply-failed', (res.stderr || res.stdout || 'git apply failed').trim().slice(0, 400));
   }

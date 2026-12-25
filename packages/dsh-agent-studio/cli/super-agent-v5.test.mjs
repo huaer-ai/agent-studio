@@ -119,7 +119,7 @@ test('WorktreeIntegratePanel renders conflict-resolution handoff button and Supe
 
   const sent = [];
   let idx = 0;
-  const states = ['ws-main', ['ws-a', 'ws-b'], null, null, preflight, null, null, false];
+  const states = ['ws-main', ['ws-a', 'ws-b'], null, null, preflight, null, null, false, new Set(), null];
   const fakeReact = {
     Fragment: Symbol('Fragment'),
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
@@ -146,7 +146,7 @@ test('WorktreeIntegratePanel renders conflict-resolution handoff button and Supe
 
   // SuperAgentFleetCard surfaces launcher toggle + estimated budget suffix
   let cardIdx = 0;
-  const cardStates = [null];
+  const cardStates = [null, false];
   const cardReact = {
     Fragment: Symbol('Fragment'),
     createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),

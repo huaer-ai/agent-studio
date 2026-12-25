@@ -354,21 +354,9 @@ export class WorkspaceScriptRunner {
     const runId = id('srun');
     const ctrl = new AbortController();
     const rec = {
-      run_id: runId,
-      workspace_id,
-      script_id,
-      name,
-      command,
-      trigger,
-      state: 'running',
-      exit_code: null,
-      preview_port: preview_port ?? inferPreviewPort(name, command),
-      detected_port: null,
-      started_at: new Date().toISOString(),
-      ended_at: null,
-      output: '',
-      ctrl,
-      handle: null,
+      run_id: runId, workspace_id, script_id, name, command, trigger, state: 'running', exit_code: null,
+      preview_port: preview_port ?? inferPreviewPort(name, command), detected_port: null,
+      started_at: new Date().toISOString(), ended_at: null, output: '', ctrl, handle: null,
     };
     const handle = entry.subprocess.spawn({
       argv: ['/bin/sh', '-c', command],
@@ -391,14 +379,16 @@ export class WorkspaceScriptRunner {
     };
     handle.stdout?.on?.('data', onChunk);
     handle.stderr?.on?.('data', onChunk);
-    Promise.resolve(handle.done).then(outcome => {
+    rec.donePromise = Promise.resolve(handle.done).then(outcome => {
       if (rec.state === 'running') rec.state = 'exited';
       rec.exit_code = outcome?.exitCode ?? null;
       rec.ended_at = new Date().toISOString();
+      return this.#view(rec);
     }, err => {
       if (rec.state === 'running') rec.state = 'stopped';
       rec.output = appendBounded(rec.output, `\n[${err?.message ?? 'stopped'}]\n`);
       rec.ended_at = new Date().toISOString();
+      return this.#view(rec);
     });
     this.runs.set(runId, rec);
     // Keep map bounded to 40 total entries by pruning oldest finished runs.
@@ -420,6 +410,20 @@ export class WorkspaceScriptRunner {
       try { rec.ctrl.abort(); } catch { /* ignore */ }
     }
     return this.#view(rec);
+  }
+
+  /** Wait reactively until all named script runs settle or timeout/abort fires (zero busy polling). */
+  async waitForRuns(runIds = [], { timeoutMs = 45_000, signal } = {}) {
+    const ids = [...new Set((Array.isArray(runIds) ? runIds : []).filter(r => typeof r === 'string' && r))];
+    const pending = ids.map(rid => this.runs.get(rid)).filter(r => r && r.state === 'running' && r.donePromise);
+    if (pending.length > 0 && !signal?.aborted) {
+      let timer = null;
+      const race = [Promise.all(pending.map(r => r.donePromise)), new Promise(res => { timer = setTimeout(res, Math.max(100, Math.min(timeoutMs, 180_000))); })];
+      if (signal) race.push(new Promise(res => { signal.addEventListener?.('abort', res, { once: true }); }));
+      try { await Promise.race(race); } finally { if (timer) clearTimeout(timer); }
+    }
+    const runs = ids.map(rid => this.runs.get(rid)).filter(Boolean).map(r => this.#view(r));
+    return { runs, all_settled: runs.every(r => r.state !== 'running'), failed: runs.filter(r => r.state === 'exited' && r.exit_code !== 0) };
   }
 }
 

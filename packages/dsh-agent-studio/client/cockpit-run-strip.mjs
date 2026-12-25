@@ -2,7 +2,7 @@
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `cr` / `CR_`.
 import { createCockpitRunInspector } from './cockpit-run-inspector.mjs';
 import { createCockpitQueueDrawer } from './cockpit-queue-drawer.mjs';
-import { createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
+import { createRunRetryBar, createSuperAgentFleetCard } from './worktree-integrate-ui.mjs';
 
 function crOpId(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -282,9 +282,11 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
   const SuperAgentFleetCard = createSuperAgentFleetCard({ React, call, Button, Problem });
+  const RunRetryBar = createRunRetryBar({ React, call, Button, Problem });
 
   return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
     const [inspectedRunId, setInspectedRunId] = useState(initialRunId);
+    const [retryRunId, setRetryRunId] = useState(null);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
     const [subTab, setSubTab] = useState('runs');
@@ -388,32 +390,19 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
                 label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
                 onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
               })) : null,
-            onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, {
-              label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost',
-              onClick: () => onOpenSession(node.session_id),
-            }) : null,
-            node.state === 'running' ? h(Button, {
-              label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy),
-              onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),
-            }) : null,
-            h(Button, {
-              label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost',
-              onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}`,
-            }))),
+            onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, { label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost', onClick: () => onOpenSession(node.session_id) }) : null,
+            node.state === 'running' ? h(Button, { label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy), onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }) }) : null,
+            node.state === 'failed' || node.state === 'interrupted' ? h(Button, { label: `↻ ${t.saRetryBtn ?? 'Retry'}`, small: true, variant: retryRunId === node.run_id ? 'primary' : 'ghost', onClick: () => setRetryRunId(prev => (prev === node.run_id ? null : node.run_id)), testId: `cockpit-run-retry-${node.run_id}` }) : null,
+            h(Button, { label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost', onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}` }))),
         hasMeta ? h('div', {
           style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', padding: '0 6px 2px 20px', fontSize: '11.5px', lineHeight: '1.35' },
         },
-          envName || envBranch ? h('span', {
-            className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' },
-            title: `${envHost ? `${envHost} / ` : ''}${envName ?? ''}${envBranch ? ` (${envBranch})` : ''}`,
-          }, envBranch ? `⎇ ${envBranch}` : envName) : null,
+          envName || envBranch ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, title: `${envHost ? `${envHost} / ` : ''}${envName ?? ''}${envBranch ? ` (${envBranch})` : ''}` }, envBranch ? `⎇ ${envBranch}` : envName) : null,
           hasDiff ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
           hasStep ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
           dur ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, dur) : null,
-          usage ? h('span', {
-            className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' },
-            title: node.usage_summary?.cost_estimated ? (t.saCostEstimatedTip ?? 'Reference cost estimate (backend omitted cost_usd)') : undefined,
-          }, usage) : null) : null,
+          usage ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.usage_summary?.cost_estimated ? (t.saCostEstimatedTip ?? 'Reference cost estimate (backend omitted cost_usd)') : undefined }, usage) : null) : null,
+        retryRunId === node.run_id ? h(RunRetryBar, { t, run: node, onDone: () => { void onActionDone?.(); if (fleet) void loadFleetResume(); }, onClose: () => setRetryRunId(null) }) : null,
         showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, workspaceId, onSendPrompt, onActionDone, onOpenRuns }) : null,
         ...node.children.map(ch => renderNode(ch, depth + 1)));
     };

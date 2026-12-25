@@ -4,6 +4,7 @@ import { RunState } from '../router/agent-run.mjs';
 import { isPlainObject, validateDispatchArgs } from './rpc-validators.mjs';
 import { reconcileSessionDefault } from './session-defaults.mjs';
 import { resolveDispatchHarness } from './v07-rpc.mjs';
+import { saveRunPromptDigest } from './collab-rpc.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -301,7 +302,7 @@ const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'mo
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, ensureFreshSubscription }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, ensureFreshSubscription }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
@@ -350,6 +351,7 @@ export async function dispatchAgentRpc(method, input, signal, principal, { coord
         throw err;
       }
       runLineage?.recordDispatched(principal, run, meta);
+      if (run?.run_id && input?.prompt) saveRunPromptDigest(store ?? runLineage?.store, principal, run.run_id, input.prompt);
       return runLineage ? runLineage.decorateRun(run) : run;
     }
     case 'agent.control': {

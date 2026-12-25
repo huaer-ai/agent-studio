@@ -157,3 +157,66 @@ export function createSuperAgentLauncherPanel({ React, Button }) {
         t.saLaunchSent ?? 'Dispatched orchestration brief to Super Agent.') : null);
   };
 }
+
+export function createRunRetryBar({ React, call, Button, Problem }) {
+  const h = React.createElement;
+  const { useState } = React;
+
+  return function RunRetryBar({ t, run, onDone, onClose }) {
+    const [backend, setBackend] = useState(run?.backend || 'codex');
+    const [note, setNote] = useState('');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [sent, setSent] = useState(null);
+    if (!run?.run_id) return null;
+    const switched = backend !== run.backend;
+
+    const submit = async e => {
+      e?.preventDefault?.();
+      if (busy) return;
+      setBusy(true);
+      setError(null);
+      try {
+        const res = await call('agent.retry', {
+          run_id: run.run_id,
+          backend,
+          carry_context: true,
+          ...(note.trim() ? { extra_instruction: note.trim() } : {}),
+        });
+        setSent(res?.run?.run_id || 'ok');
+        setNote('');
+        await onDone?.();
+      } catch (err) {
+        setError(err);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return h('form', {
+      onSubmit: submit,
+      style: { display: 'flex', flexDirection: 'column', gap: '5px', margin: '4px 6px 4px 20px', padding: '6px 8px', borderRadius: '6px', background: 'var(--as-layer)', border: '1px solid var(--as-soft)' },
+      'data-testid': `run-retry-bar-${run.run_id}`,
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+        h('select', {
+          className: 'as-input', style: { padding: '2px 6px', fontSize: '11.5px', flex: 'none' },
+          value: backend, onChange: e => setBackend(e.target.value), 'data-testid': `run-retry-backend-${run.run_id}`,
+        }, ...SAL_BACKENDS.map(b => h('option', { key: b, value: b }, b === run.backend ? `${b} (原)` : b))),
+        h('input', {
+          type: 'text', className: 'as-input', style: { flex: '1 1 140px', fontSize: '11.5px', padding: '3px 7px' },
+          value: note, onChange: e => setNote(e.target.value),
+          placeholder: t.saRetryNotePlaceholder ?? 'Optional hint (carries git diff & failure tail)…',
+          'data-testid': `run-retry-note-${run.run_id}`,
+        }),
+        h(Button, {
+          label: busy ? (t.saRetryRunningBtn ?? 'Retrying…') : `↻ ${switched ? (t.saRetryTakeoverBtn ?? 'Switch & take over') : (t.saRetryBtn ?? 'Retry')}`,
+          small: true, variant: 'primary', submit: true, disabled: busy,
+          testId: `run-retry-submit-${run.run_id}`,
+        }),
+        onClose ? h(Button, { label: t.close ?? '✕', small: true, variant: 'ghost', onClick: onClose }) : null),
+      error ? h(Problem, { t, error }) : null,
+      sent ? h('div', { className: 'as-muted', style: { color: 'var(--as-ok)', fontSize: '11.5px' }, 'data-testid': `run-retry-sent-${run.run_id}` },
+        typeof t.saRetryDispatched === 'function' ? t.saRetryDispatched(backend, sent) : `Dispatched retry on ${backend} (${sent}).`) : null);
+  };
+}

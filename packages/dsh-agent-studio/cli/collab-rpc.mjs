@@ -1,0 +1,205 @@
+// Coding & multi-agent collaboration RPCs:
+// - `workspace.scripts.wait`: reactive wait for worktree setup hooks (zero coding-agent vs npm/venv race).
+// - `agent.retry`: one-click retry or cross-backend engineering handoff carrying redacted failure tail + live git diff.
+import { randomUUID } from 'node:crypto';
+import { ChannelState, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
+import { RunState } from '../router/agent-run.mjs';
+import { computeWorkspaceDiffSummary } from './run-journal.mjs';
+import { redactSubagentText } from './sandbox-subagent-helpers.mjs';
+import { sharedScriptRunner } from './workspace-scripts.mjs';
+
+const PROMPT_KV_PREFIX = 'run_prompt_digest:';
+const MAX_STORED_PROMPTS = 200;
+const MAX_PROMPT_CHARS = 6000;
+const ALLOWED_RETRY_BACKENDS = new Set(['claude-code', 'codex', 'opencode', 'agy', 'dsh']);
+
+export const COLLAB_RPC_METHODS = Object.freeze([
+  'workspace.scripts.wait',
+  'agent.retry',
+]);
+
+const COLLAB_METHOD_SET = new Set(COLLAB_RPC_METHODS);
+
+/** Persist a bounded, redacted prompt digest per dispatched run (survives restarts; zero schema edits). */
+export function saveRunPromptDigest(store, principal, runId, prompt) {
+  if (!store?.db || !runId || typeof prompt !== 'string' || !prompt.trim()) return false;
+  try {
+    const clean = redactSubagentText(prompt.trim()).slice(0, MAX_PROMPT_CHARS);
+    const payload = JSON.stringify({ principal: String(principal ?? ''), prompt: clean, saved_at: new Date().toISOString() });
+    store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+      .run(`${PROMPT_KV_PREFIX}${runId}`, payload);
+    const rows = store.db.prepare('SELECT key FROM deployment WHERE key LIKE ? ORDER BY rowid DESC').all(`${PROMPT_KV_PREFIX}%`);
+    if (rows.length > MAX_STORED_PROMPTS) {
+      const del = store.db.prepare('DELETE FROM deployment WHERE key=?');
+      for (const r of rows.slice(MAX_STORED_PROMPTS)) del.run(r.key);
+    }
+    return true;
+  } catch (err) {
+    console.warn('agent-studio: saveRunPromptDigest skipped:', err?.message ?? err);
+    return false;
+  }
+}
+
+export function loadRunPromptDigest(store, principal, runId) {
+  if (!store?.db || !runId) return null;
+  try {
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(`${PROMPT_KV_PREFIX}${runId}`);
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value);
+    if (parsed?.principal && principal && parsed.principal !== principal) return null;
+    return typeof parsed?.prompt === 'string' && parsed.prompt.trim() ? parsed.prompt : null;
+  } catch (err) {
+    console.warn('agent-studio: loadRunPromptDigest skipped:', err?.message ?? err);
+    return null;
+  }
+}
+
+function extractFailureTail(runLineage, principal, runId, fallbackErr = '') {
+  const lines = [];
+  if (runLineage?.journal?.hasTables?.() && typeof runLineage.journal.replayEvents === 'function') {
+    try {
+      const rep = runLineage.journal.replayEvents(principal, runId, { after_seq: 0, limit: 200 });
+      const evs = Array.isArray(rep?.events) ? rep.events : [];
+      for (const ev of evs.slice(-40)) {
+        if (ev.kind === 'error' || ev.kind === 'stderr') {
+          const msg = typeof ev.data?.message === 'string' ? ev.data.message
+            : typeof ev.data?.text === 'string' ? ev.data.text
+              : typeof ev.data?.error === 'string' ? ev.data.error : '';
+          if (msg.trim()) lines.push(msg.trim());
+        }
+      }
+    } catch (err) {
+      console.warn('agent-studio: retry failure tail replay skipped:', err?.message ?? err);
+    }
+  }
+  if (lines.length === 0 && fallbackErr) lines.push(String(fallbackErr));
+  const joined = redactSubagentText(lines.slice(-6).join('\n'));
+  return joined.length > 1400 ? `${joined.slice(-1400)}` : joined;
+}
+
+/** Build a structured engineering handoff prompt for same-backend retry or cross-backend takeover. */
+export function buildRetryHandoffPrompt({
+  originalPrompt, label, prevBackend, prevModel, nextBackend, prevState, exitCode, failureTail,
+  branch, diffSummary, extraInstruction,
+}) {
+  const switched = prevBackend && nextBackend && prevBackend !== nextBackend;
+  const header = switched
+    ? `[Cross-Backend Engineering Handoff: ${prevBackend}${prevModel ? ` (${prevModel})` : ''} -> ${nextBackend}]`
+    : `[Run Retry Handoff (${prevBackend || nextBackend || 'agent'})]`;
+  const parts = [header];
+  parts.push(`- Previous run status: ${prevState || 'failed'}${exitCode !== null && exitCode !== undefined ? ` (exit ${exitCode})` : ''}`);
+  if (branch) parts.push(`- Current branch: ${branch}`);
+  if (diffSummary && (diffSummary.total_files > 0 || diffSummary.dirty)) {
+    const files = Array.isArray(diffSummary.files) ? diffSummary.files.slice(0, 16).join(', ') : '';
+    parts.push(`- Existing workspace edits on disk: ${diffSummary.total_files ?? 0} file(s), +${diffSummary.additions ?? 0}/-${diffSummary.deletions ?? 0}${files ? ` [${files}]` : ''}. Inspect and build on existing valid edits rather than discarding work blindly.`);
+  }
+  if (failureTail) {
+    parts.push(`- Last error / failure tail:\n${failureTail}`);
+  }
+  parts.push('');
+  parts.push('[Original Task]');
+  parts.push(originalPrompt || (label ? `Continue and complete task: ${label}` : 'Inspect the workspace changes and recent error context, resolve the failure, and complete the task.'));
+  if (extraInstruction && extraInstruction.trim()) {
+    parts.push('');
+    parts.push('[Additional Operator Guidance]');
+    parts.push(redactSubagentText(extraInstruction.trim()).slice(0, 2000));
+  }
+  return parts.join('\n');
+}
+
+function isValidRetryBackend(b) {
+  return typeof b === 'string' && (ALLOWED_RETRY_BACKENDS.has(b) || /^harness:[a-z0-9][a-z0-9._-]{0,63}$/.test(b));
+}
+
+export async function handleAgentRetry(principal, input, signal, deps) {
+  fields(input, ['run_id', 'backend', 'model', 'carry_context', 'extra_instruction'], ['run_id']);
+  const runId = text(input.run_id, 'run_id');
+  const { workspaces, coordinator, runLineage, store, git } = deps;
+
+  let prior = null;
+  if (coordinator) {
+    try {
+      const live = coordinator.get(principal, runId);
+      if (live) prior = runLineage ? runLineage.decorateRun(live, { includeJournal: true }) : live;
+    } catch { prior = null; }
+  }
+  if (!prior && runLineage?.journal?.hasTables?.()) {
+    prior = runLineage.journal.getRun(principal, runId);
+  }
+  requireThat(Boolean(prior), 'run-not-found', `run ${runId} not found`);
+  requireThat(prior.state !== RunState.running, 'invalid-state', `run ${runId} is still running; interrupt it before retrying`);
+
+  const ws = workspaces.get(principal, prior.environment_id);
+  requireThat(ws.state === EnvironmentState.ready && ws.connection?.state === ChannelState.connected,
+    'environment-unavailable', `workspace ${ws.name} must be connected to retry run`);
+
+  const nextBackend = input.backend !== undefined ? text(input.backend, 'backend', 80) : prior.backend;
+  requireThat(isValidRetryBackend(nextBackend), 'invalid-input', `unsupported backend: ${nextBackend}`);
+  const switched = nextBackend !== prior.backend;
+  const nextModel = input.model !== undefined
+    ? text(input.model, 'model', 120)
+    : (switched ? undefined : (prior.model || undefined));
+  const carryContext = input.carry_context !== false;
+  const extraInstruction = input.extra_instruction !== undefined ? text(input.extra_instruction, 'extra_instruction', 2000) : '';
+
+  const originalPrompt = loadRunPromptDigest(store, principal, runId);
+  let diffSummary = prior.diff_summary ?? null;
+  if (carryContext && git && ws.anchor_path) {
+    try {
+      diffSummary = await computeWorkspaceDiffSummary(git.for(ws.anchor_path), { signal });
+    } catch (err) {
+      console.warn('agent-studio: retry diff refresh skipped:', err?.message ?? err);
+    }
+  }
+  const failureTail = carryContext ? extractFailureTail(runLineage, principal, runId, prior.error ?? prior.error_code ?? '') : '';
+
+  const finalPrompt = carryContext || !originalPrompt
+    ? buildRetryHandoffPrompt({
+        originalPrompt, label: prior.label, prevBackend: prior.backend, prevModel: prior.model,
+        nextBackend, prevState: prior.state, exitCode: prior.exit_code, failureTail,
+        branch: ws.worktree?.branch ?? null, diffSummary, extraInstruction,
+      })
+    : (extraInstruction ? `${originalPrompt}\n\n${extraInstruction}` : originalPrompt);
+
+  const dispatchInput = {
+    op_id: `retry-${randomUUID()}`,
+    environment_id: prior.environment_id,
+    session_id: prior.session_id || `retry-${randomUUID()}`,
+    backend: nextBackend,
+    prompt: finalPrompt,
+    ...(nextModel ? { model: nextModel } : {}),
+    ...(prior.parent_session_id ? { parent_session_id: prior.parent_session_id } : {}),
+    ...(prior.parent_run_id ? { parent_run_id: prior.parent_run_id } : {}),
+    ...(prior.label ? { label: prior.label } : {}),
+  };
+
+  const { dispatchAgentRpc } = await import('./agent-wait.mjs');
+  const dispatched = await dispatchAgentRpc('agent.dispatch', dispatchInput, signal, principal, deps);
+  store?.audit?.(principal, 'agent.retry', prior.environment_id, 'dispatched', {
+    previous_run_id: runId, new_run_id: dispatched?.run_id ?? null,
+    previous_backend: prior.backend, next_backend: nextBackend, switched, carry_context: carryContext,
+  });
+  return {
+    previous_run_id: runId,
+    switched_backend: switched,
+    carried_context: carryContext,
+    run: dispatched,
+  };
+}
+
+export async function dispatchCollabRpc(method, input, signal, principal, deps) {
+  if (!COLLAB_METHOD_SET.has(method)) throw new StudioError('unknown-method');
+  if (method === 'workspace.scripts.wait') {
+    fields(input, ['workspace_id', 'run_ids', 'timeout_ms'], ['workspace_id', 'run_ids']);
+    const wsId = text(input.workspace_id, 'workspace_id');
+    deps.workspaces.get(principal, wsId);
+    const runIds = Array.isArray(input.run_ids) ? input.run_ids.filter(r => typeof r === 'string' && r.trim()) : [];
+    const timeoutMs = Number.isInteger(input.timeout_ms) ? Math.min(Math.max(input.timeout_ms, 500), 180_000) : 45_000;
+    const runner = deps.scriptRunner ?? sharedScriptRunner;
+    // Filter strictly to runs owned by the requested workspace (prevent cross-workspace snooping).
+    const ownIds = runIds.filter(rid => runner.get(rid)?.workspace_id === wsId);
+    const waited = await runner.waitForRuns(ownIds, { timeoutMs, signal });
+    return { workspace_id: wsId, ...waited };
+  }
+  return handleAgentRetry(principal, input, signal, deps);
+}
