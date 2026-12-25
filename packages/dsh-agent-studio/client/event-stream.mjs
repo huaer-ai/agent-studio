@@ -124,6 +124,7 @@ export function createEventStreamController({
     cursor: 0,
     summary: null,
     pendingApprovals: [],
+    activeRuns: [],
     resyncSeq: 0,
     lastEventAt: 0,
     isLeader: false,
@@ -176,6 +177,7 @@ export function createEventStreamController({
       cursor: 0,
       summary: null,
       pendingApprovals: [],
+      activeRuns: [],
       lastEventAt: now(),
     });
     try { onAuthRevoked?.(status); } catch { /* ignore */ }
@@ -190,6 +192,7 @@ export function createEventStreamController({
       cursor,
       summary: payload.summary ?? null,
       pendingApprovals: Array.isArray(payload.pending_approvals) ? payload.pending_approvals : [],
+      activeRuns: Array.isArray(payload.active_runs) ? payload.active_runs : [],
       lastEventAt: now(),
     });
     if (fromLeader) postMessage({ type: 'snapshot', payload });
@@ -205,6 +208,7 @@ export function createEventStreamController({
       cursor: eventId > state.cursor ? eventId : state.cursor,
       summary: payload.summary ?? state.summary,
       pendingApprovals: Array.isArray(payload.pending_approvals) ? payload.pending_approvals : state.pendingApprovals,
+      activeRuns: Array.isArray(payload.active_runs) ? payload.active_runs : state.activeRuns,
       lastEventAt: now(),
     });
     try { onChange?.(payload, state); } catch { /* ignore */ }
@@ -314,6 +318,7 @@ export function createEventStreamController({
           cursor: state.cursor,
           summary: state.summary,
           pendingApprovals: state.pendingApprovals,
+          activeRuns: state.activeRuns,
         });
       }
       return;
@@ -328,6 +333,7 @@ export function createEventStreamController({
         cursor: typeof msg.cursor === 'number' ? Math.max(state.cursor, msg.cursor) : state.cursor,
         summary: msg.summary ?? state.summary,
         pendingApprovals: Array.isArray(msg.pendingApprovals) ? msg.pendingApprovals : state.pendingApprovals,
+        activeRuns: Array.isArray(msg.activeRuns) ? msg.activeRuns : state.activeRuns,
         lastEventAt: now(),
       });
       return;

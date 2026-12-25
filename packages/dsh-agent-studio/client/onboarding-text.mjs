@@ -82,6 +82,8 @@ export const ONBOARDING = {
     saIntegrateClean: n => `Ready to apply cleanly (${n} files)`,
     saIntegrateDone: (n, oid) => `Integrated cleanly (${n} files${oid ? `, checkpoint ${oid}` : ''})`,
     saIntegrateOverlap: (o, c) => `Detected ${o} overlapping file(s) and ${c} patch conflict(s)`,
+    saIntegrateOverlapTag: 'overlap', saIntegrateNewTag: 'new',
+    saIntegrateDiffShow: 'Diff', saIntegrateDiffHide: 'Hide diff', saIntegrateNoChanges: 'No pending changes',
     saIntegrateNeedTwo: 'Connect at least 2 workspaces (target + source worktree) to integrate.',
     saNextSteps: ({ approvals = 0, running = 0, unreadFailed = 0, worktrees = 0, failingPrs = 0 }) => [
       approvals > 0 ? `${approvals} pending human approval(s)` : '',
@@ -174,6 +176,8 @@ export const ONBOARDING = {
     saIntegrateClean: n => `预检通过，可无冲突合并（${n} 个文件）`,
     saIntegrateDone: (n, oid) => `已原子合并 ${n} 个文件${oid ? `（回滚检查点 ${oid}）` : ''}`,
     saIntegrateOverlap: (o, c) => `检测到 ${o} 个重叠文件、${c} 处补丁冲突`,
+    saIntegrateOverlapTag: '重叠', saIntegrateNewTag: '新增',
+    saIntegrateDiffShow: '差异', saIntegrateDiffHide: '收起', saIntegrateNoChanges: '无待合并改动',
     saIntegrateNeedTwo: '至少需要 2 个已连接工作区（目标 + 源工作树）才可汇合。',
     saNextSteps: ({ approvals = 0, running = 0, unreadFailed = 0, worktrees = 0, failingPrs = 0 }) => [
       approvals > 0 ? `${approvals} 条待人工审批` : '',

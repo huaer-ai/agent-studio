@@ -11,8 +11,8 @@ function acbPruneCache(cache) {
   if (oldest !== undefined) cache.delete(oldest);
 }
 
-/** Format a compact, non-interactive badge label + tooltip for one resolved session folder. */
-export function formatAgentCardBadge(folder, { zh = false, hasApproval = false } = {}) {
+/** Format a compact, non-interactive badge label + tooltip for one resolved session folder + optional live run step. */
+export function formatAgentCardBadge(folder, { zh = false, hasApproval = false, activeRun = null } = {}) {
   if (!folder || folder.local || folder.unavailable) return null;
   if (folder.removed) {
     return {
@@ -24,15 +24,33 @@ export function formatAgentCardBadge(folder, { zh = false, hasApproval = false }
   if (!folder.name && !folder.host) return null;
   const kindLabel = folder.kind === 'sandbox' ? (zh ? '沙箱' : 'Sandbox') : (zh ? '主机' : 'Host');
   const place = folder.host || folder.name;
-  const suffix = hasApproval ? (zh ? ' · 待审批' : ' · Approval') : '';
+  const stepName = !hasApproval && typeof activeRun?.latest_step_name === 'string' && activeRun.latest_step_name.trim()
+    ? activeRun.latest_step_name.trim().slice(0, 24)
+    : '';
+  const liveSuffix = hasApproval
+    ? (zh ? ' · 待审批' : ' · Approval')
+    : activeRun
+      ? (stepName ? ` · ⚙ ${stepName}` : (zh ? ' · 运行中' : ' · Running'))
+      : '';
+  const diffAdds = Number(activeRun?.diff_adds ?? 0) || 0;
+  const diffDels = Number(activeRun?.diff_dels ?? 0) || 0;
+  const runLine = activeRun
+    ? [
+        [activeRun.backend, activeRun.model].filter(Boolean).join(' · '),
+        stepName ? `⚙ ${stepName}` : (zh ? '运行中' : 'Running'),
+        diffAdds > 0 || diffDels > 0 ? `+${diffAdds}/-${diffDels}` : '',
+      ].filter(Boolean).join(' · ')
+    : '';
   const titleParts = [
     `${kindLabel}${folder.host ? ` · ${folder.host}` : ''}${folder.name ? ` / ${folder.name}` : ''}`,
     folder.path || '',
+    runLine,
   ].filter(Boolean);
   return {
-    text: `${kindLabel} · ${place}${suffix}`,
+    text: `${kindLabel} · ${place}${liveSuffix}`,
     title: titleParts.join('\n'),
-    tone: hasApproval ? 'bad' : (folder.kind === 'sandbox' ? 'ok' : 'neutral'),
+    tone: hasApproval ? 'bad' : (folder.kind === 'sandbox' || activeRun ? 'ok' : 'neutral'),
+    ...(activeRun && !hasApproval ? { live: true } : {}),
   };
 }
 
@@ -88,8 +106,10 @@ export function installAgentCardBadges({ sidebar, React, call, isZh, useGlobalEv
 
     if (!sessionId || !folder) return null;
     const approvals = Array.isArray(events?.pendingApprovals) ? events.pendingApprovals : [];
-    const hasApproval = approvals.some(item => item?.session_id === sessionId);
-    const badge = formatAgentCardBadge(folder, { zh: Boolean(isZh?.()), hasApproval });
+    const activeRuns = Array.isArray(events?.activeRuns) ? events.activeRuns : [];
+    const hasApproval = approvals.some(item => item?.session_id === sessionId || item?.run_id === sessionId);
+    const activeRun = activeRuns.find(item => item?.session_id === sessionId || item?.run_id === sessionId) ?? null;
+    const badge = formatAgentCardBadge(folder, { zh: Boolean(isZh?.()), hasApproval, activeRun });
     if (!badge) return null;
 
     const toneStyle = badge.tone === 'bad'
@@ -101,10 +121,13 @@ export function installAgentCardBadges({ sidebar, React, call, isZh, useGlobalEv
     return h('span', {
       'data-testid': 'studio-agent-card-badge',
       'data-tone': badge.tone,
+      ...(badge.live ? { 'data-live': 'true' } : {}),
       title: badge.title,
       'aria-label': badge.text,
       style: {
-        display: 'inline-block',
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '3px',
         boxSizing: 'border-box',
         maxWidth: '100%',
         overflow: 'hidden',
@@ -120,7 +143,13 @@ export function installAgentCardBadges({ sidebar, React, call, isZh, useGlobalEv
         border: '1px solid transparent',
         ...toneStyle,
       },
-    }, badge.text);
+    },
+      badge.live ? h('span', {
+        className: 'as-pulse',
+        'aria-hidden': 'true',
+        style: { width: '5px', height: '5px', borderRadius: '50%', background: 'currentColor', flex: 'none' },
+      }) : null,
+      badge.text);
   }
 
   const unregister = sidebar.registerAgentCardBadge({
