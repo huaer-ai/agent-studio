@@ -338,52 +338,69 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       const hasLabel = typeof node.label === 'string' && node.label.trim().length > 0;
       const shortModel = typeof node.model === 'string' && node.model.trim() ? node.model.trim().split('/').pop() : '';
       const envInfo = node.environment_id ? wsById.get(node.environment_id) : null;
+      const envBranch = envInfo?.branch || node.branch || null;
+      const envName = envInfo?.name || node.workspace_name || null;
+      const envHost = envInfo?.host_name || node.host_name || '';
       const ds = node.diff_summary;
       const diffAdds = ds ? (ds.additions ?? ds.insertions ?? 0) : 0;
       const diffDels = ds ? (ds.deletions ?? 0) : 0;
+      const hasDiff = Boolean(ds && (diffAdds > 0 || diffDels > 0));
+      const hasStep = Boolean(node.state === 'running' && node.latest_step?.name);
+      const hasMeta = Boolean(envName || envBranch || hasDiff || hasStep || dur || usage);
       return h('div', {
         key: node.run_id,
         className: depth > 0 ? 'as-run-tree-child' : undefined,
-        style: depth > 0 ? { marginLeft: `${Math.min(depth, 3) * 14}px` } : undefined,
+        style: {
+          marginLeft: depth > 0 ? `${Math.min(depth, 3) * 14}px` : undefined,
+          borderBottom: '1px solid var(--as-soft)',
+          paddingBottom: hasMeta ? '4px' : undefined,
+        },
         'data-testid': `cockpit-run-node-${node.run_id}`,
       },
-        h('div', { className: 'as-list-row' },
-          h('span', { className: `as-dot${node.state === 'running' ? ' as-pulse' : ''}`, 'data-tone': tone }),
+        h('div', { className: 'as-list-row', style: { gap: '6px', padding: '4px 6px', minHeight: '30px', flexWrap: 'nowrap' } },
+          h('span', { className: `as-dot${node.state === 'running' ? ' as-pulse' : ''}`, style: { flex: 'none' }, 'data-tone': tone }),
           hasLabel
             ? h('strong', { className: 'as-name', title: `${node.label} (${node.backend}${node.model ? ` · ${node.model}` : ''})` }, node.label.trim())
-            : h('strong', { className: 'as-mono' }, node.backend),
-          hasLabel ? h('span', { className: 'as-chip as-mono' }, node.backend) : null,
-          shortModel ? h('span', { className: 'as-muted as-mono as-name', title: node.model }, shortModel) : (hasLabel ? null : h('span', { className: 'as-grow' })),
-          envInfo ? h('span', { className: 'as-chip as-mono', title: `${envInfo.host_name ? `${envInfo.host_name} / ` : ''}${envInfo.name}${envInfo.branch ? ` (${envInfo.branch})` : ''}` }, envInfo.branch ? `⎇ ${envInfo.branch}` : envInfo.name) : null,
-          ds && (diffAdds > 0 || diffDels > 0) ? h('span', { className: 'as-chip as-mono', 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
-          node.state === 'running' && node.latest_step?.name ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
-          h('span', { className: 'as-chip', 'data-tone': tone }, node.state),
-          dur ? h('span', { className: 'as-muted as-mono' }, dur) : null,
-          usage ? h('span', { className: 'as-muted as-mono' }, usage) : null,
-          node.pending_approval_id ? h(React.Fragment, null,
-            crCanInlineAllow(node) ? h(Button, {
-              label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy),
-              onClick: () => runAction(`allow-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'allow' }),
-            }) : h(Button, {
-              label: t.cockpitApprovalReviewBtn ?? 'Review', small: true, variant: 'primary',
-              onClick: () => onOpenRuns?.(),
-            }),
+            : h('strong', { className: 'as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, node.backend),
+          hasLabel ? h('span', { className: 'as-chip as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, node.backend) : null,
+          shortModel ? h('span', { className: 'as-muted as-mono as-name', style: { flex: '1 1 60px', minWidth: 0 }, title: node.model }, shortModel) : (hasLabel ? null : h('span', { className: 'as-grow' })),
+          h('span', { className: 'as-chip', style: { flex: 'none', whiteSpace: 'nowrap' }, 'data-tone': tone }, node.state),
+          h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flex: 'none', whiteSpace: 'nowrap' } },
+            node.pending_approval_id ? h(React.Fragment, null,
+              crCanInlineAllow(node) ? h(Button, {
+                label: t.runApprove ?? 'Allow', small: true, variant: 'primary', disabled: Boolean(busy),
+                onClick: () => runAction(`allow-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'allow' }),
+              }) : h(Button, {
+                label: t.cockpitApprovalReviewBtn ?? 'Review', small: true, variant: 'primary',
+                onClick: () => onOpenRuns?.(),
+              }),
+              h(Button, {
+                label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
+                onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
+              })) : null,
+            onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, {
+              label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost',
+              onClick: () => onOpenSession(node.session_id),
+            }) : null,
+            node.state === 'running' ? h(Button, {
+              label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy),
+              onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),
+            }) : null,
             h(Button, {
-              label: t.runDeny ?? 'Deny', small: true, danger: true, disabled: Boolean(busy),
-              onClick: () => runAction(`deny-${node.run_id}`, { run_id: node.run_id, command: 'approve', approval_id: node.pending_approval_id, decision: 'deny' }),
-            })) : null,
-          onOpenSession && node.session_id && !String(node.session_id).startsWith('subagent-') && node.session_id !== currentSessionId ? h(Button, {
-            label: t.runsOpenSession ?? 'Open', small: true, variant: 'ghost',
-            onClick: () => onOpenSession(node.session_id),
-          }) : null,
-          node.state === 'running' ? h(Button, {
-            label: t.cockpitStopRun ?? 'Stop', small: true, danger: true, disabled: Boolean(busy),
-            onClick: () => runAction(`stop-${node.run_id}`, { run_id: node.run_id, command: 'interrupt' }),
-          }) : null,
-          h(Button, {
-            label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost',
-            onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}`,
-          })),
+              label: showInspect ? (t.runHideLogs ?? 'Hide') : (t.cockpitInspectBtn ?? 'Inspect'), small: true, variant: 'ghost',
+              onClick: () => toggleInspect(node), testId: `cockpit-run-logs-${node.run_id}`,
+            }))),
+        hasMeta ? h('div', {
+          style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', padding: '0 6px 2px 20px', fontSize: '11.5px', lineHeight: '1.35' },
+        },
+          envName || envBranch ? h('span', {
+            className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' },
+            title: `${envHost ? `${envHost} / ` : ''}${envName ?? ''}${envBranch ? ` (${envBranch})` : ''}`,
+          }, envBranch ? `⎇ ${envBranch}` : envName) : null,
+          hasDiff ? h('span', { className: 'as-chip as-mono', style: { whiteSpace: 'nowrap' }, 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
+          hasStep ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
+          dur ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, dur) : null,
+          usage ? h('span', { className: 'as-muted as-mono', style: { whiteSpace: 'nowrap' } }, usage) : null) : null,
         showInspect ? h(CockpitRunInspector, { key: node.run_id, t, run: node, workspaceId, onSendPrompt, onActionDone, onOpenRuns }) : null,
         ...node.children.map(ch => renderNode(ch, depth + 1)));
     };

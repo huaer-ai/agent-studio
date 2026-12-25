@@ -1,6 +1,23 @@
 // Visual multi-worktree conflict preflight & checkpoint-backed atomic integration panel for Super Agent Workbench.
 // Inlined into workspaces-tab.mjs via assets.mjs; prefix top-level helpers with `wti` / `WTI_`.
 
+function wtiFormatNextSteps(t, resume) {
+  if (!resume || typeof resume !== 'object') return [];
+  if (typeof t?.saNextSteps === 'function') {
+    const unread = Array.isArray(resume.unread_terminal_runs) ? resume.unread_terminal_runs : [];
+    const prs = Array.isArray(resume.active_prs) ? resume.active_prs : [];
+    const steps = t.saNextSteps({
+      approvals: Array.isArray(resume.pending_approvals) ? resume.pending_approvals.length : 0,
+      running: Array.isArray(resume.running_runs) ? resume.running_runs.length : 0,
+      unreadFailed: unread.filter(r => r?.state === 'failed' || r?.state === 'interrupted').length,
+      worktrees: Array.isArray(resume.active_worktrees) ? resume.active_worktrees.length : 0,
+      failingPrs: prs.filter(p => p?.ci_state === 'failed' || p?.ci_state === 'failing').length,
+    });
+    if (Array.isArray(steps) && steps.length > 0) return steps;
+  }
+  return Array.isArray(resume.recommended_next_steps) ? resume.recommended_next_steps : [];
+}
+
 function wtiDefaultTargetId(workspaces = []) {
   const nonWt = workspaces.find(w => w && !w.branch);
   return (nonWt ?? workspaces[0])?.workspace_id ?? '';
@@ -115,8 +132,8 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
       error ? h(Problem, { t, error, testId: 'wti-error' }) : null,
       preflight ? h('div', { className: 'as-note', 'data-tone': preflight.can_apply_cleanly ? 'ok' : 'bad', 'data-testid': 'wti-preflight-result' },
         h('div', null, preflight.can_apply_cleanly
-          ? `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`
-          : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${(preflight.overlaps?.length ?? 0)} overlaps, ${(preflight.conflicts?.length ?? 0)} conflicts)`),
+          ? (typeof t.saIntegrateClean === 'function' ? t.saIntegrateClean(preflight.total_files ?? 0) : `${t.saIntegrateClean ?? 'Ready to apply cleanly'} (${preflight.total_files ?? 0} files)`)
+          : (typeof t.saIntegrateOverlap === 'function' ? t.saIntegrateOverlap(preflight.overlaps?.length ?? 0, preflight.conflicts?.length ?? 0) : `${t.saIntegrateOverlap ?? 'Conflicts or overlapping files detected'} (${preflight.overlaps?.length ?? 0} overlaps, ${preflight.conflicts?.length ?? 0} conflicts)`)),
         Array.isArray(preflight.overlaps) && preflight.overlaps.length > 0
           ? h('div', { className: 'as-mono', style: { fontSize: '11px', marginTop: '3px' } },
               preflight.overlaps.slice(0, 6).map(o => `${o.path} (${o.workspace_ids.length}×)`).join(', ')) : null,
@@ -124,7 +141,9 @@ export function createWorktreeIntegratePanel({ React, call, Button, Problem }) {
           ? h('div', { className: 'as-muted as-mono', style: { fontSize: '11px', marginTop: '3px' } },
               preflight.per_worktree.map(w => `${w.name}: ${w.files?.length ?? 0}f ${w.check_ok ? '✓' : '✗'}`).join(' · ')) : null) : null,
       applied ? h('div', { className: 'as-note', 'data-tone': 'ok', 'data-testid': 'wti-applied-result' },
-        `${t.saIntegrateDone ?? 'Integrated cleanly'}: ${(applied.applied_files?.length ?? 0)} files${applied.backup_checkpoint?.short_oid ? ` · checkpoint ${applied.backup_checkpoint.short_oid}` : ''}`) : null);
+        typeof t.saIntegrateDone === 'function'
+          ? t.saIntegrateDone(applied.applied_files?.length ?? 0, applied.backup_checkpoint?.short_oid ?? '')
+          : `${t.saIntegrateDone ?? 'Integrated cleanly'}: ${(applied.applied_files?.length ?? 0)} files${applied.backup_checkpoint?.short_oid ? ` · checkpoint ${applied.backup_checkpoint.short_oid}` : ''}`) : null);
   };
 }
 
@@ -137,13 +156,13 @@ export function createSuperAgentFleetCard({ React, call, Button, Problem }) {
     const [showIntegrate, setShowIntegrate] = useState(false);
     if (!fleet) return null;
     const wsList = Array.isArray(fleet.workspaces) ? fleet.workspaces : [];
-    const nextSteps = Array.isArray(resume?.recommended_next_steps) ? resume.recommended_next_steps : [];
+    const nextSteps = wtiFormatNextSteps(t, resume);
     const canIntegrate = wsList.length >= 2;
     const fleetRunCount = Array.isArray(resume?.recent_runs) ? resume.recent_runs.length : null;
 
     const triggerResume = () => {
       if (typeof onSendPrompt !== 'function') return;
-      void onSendPrompt('Please call studio_super_agent_resume to inspect active/unread runs, pending approvals, and derived worktrees, summarize current progress, and continue or propose next steps.', 'queue');
+      void onSendPrompt(t.saResumePrompt ?? 'Please call studio_super_agent_resume to inspect active/unread runs, pending approvals, and derived worktrees, summarize current progress, and continue or propose next steps.', 'queue');
     };
 
     return h(React.Fragment, null,

@@ -14,6 +14,7 @@ import {
   buildSuperAgentResumeSummary, resolveSubagentSessionFolder,
 } from './super-agent-cockpit.mjs';
 import { createSuperAgentFleetCard, createWorktreeIntegratePanel } from '../client/worktree-integrate-ui.mjs';
+import { TEXT } from '../client/i18n.mjs';
 
 test('Super Agent allowlist includes studio_sandbox_pipeline and studio_super_agent_resume while blocking central writes', () => {
   assert.ok(SUPER_AGENT_NATIVE_TOOLS.includes(STUDIO_SANDBOX_PIPELINE_TOOL));
@@ -268,11 +269,20 @@ test('SuperAgentFleetCard and WorktreeIntegratePanel render cleanly without unde
     ],
   };
   const cardTree = FleetCard({
-    t: {}, fleet, resume: { recent_runs: [], recommended_next_steps: ['Review 1 active worktree(s).'] },
+    t: TEXT.zh, fleet,
+    resume: {
+      recent_runs: [],
+      unread_terminal_runs: [{ run_id: 'r1', state: 'failed' }],
+      active_worktrees: [{ workspace_id: 'ws-2' }],
+      recommended_next_steps: ['Inspect 1 unread failed/interrupted run(s) via studio_agent_replay.'],
+    },
     runScope: 'session', onScopeChange: () => {}, onOpenWorkspace: () => {}, onSendPrompt: () => {}, onRefresh: () => {},
   });
   assert.ok(cardTree);
+  const serialized = JSON.stringify(cardTree);
+  assert.match(serialized, /1 条未阅失败\/中断任务/);
+  assert.doesNotMatch(serialized, /studio_agent_replay/);
 
-  const panelTree = IntegratePanel({ t: {}, workspaces: fleet.workspaces, onDone: () => {}, onClose: () => {} });
+  const panelTree = IntegratePanel({ t: TEXT.zh, workspaces: fleet.workspaces, onDone: () => {}, onClose: () => {} });
   assert.equal(panelTree?.props?.['data-testid'], 'wti-panel');
 });
