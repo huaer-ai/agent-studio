@@ -15,6 +15,9 @@ import { integrateWorktrees } from './worktree-integrate.mjs';
 import { WorkspaceScriptRunner } from './workspace-scripts.mjs';
 import { dispatchCollabRpc, loadRunPromptDigest, saveRunPromptDigest } from './collab-rpc.mjs';
 import { createRpcDispatcher } from './rpc-dispatch.mjs';
+import { dispatchAgentRpc } from './agent-wait.mjs';
+import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
+import { withDshModelSyncProfiles } from './dsh-model-sync-helpers.mjs';
 import { runSandboxDelegationTask } from './sandbox-delegation.mjs';
 import { RunLineageStore } from './run-lineage.mjs';
 import { createSuperAgentGuard } from './super-agent.mjs';
@@ -393,6 +396,29 @@ describe('Area 3: agent.retry & Super Agent guardrails exhaustive scenarios', ()
       assert.match(savedPrompt, /Fix auth token leak/);
       assert.ok(!savedPrompt.includes('sk-ant-rpcsecret12345678901234567890'), 'persisted prompt digest must redact secrets');
       assert.equal(loadRunPromptDigest(store, 'other-user', 'r-rpc-1'), null, 'prompt digest must be principal-scoped');
+
+      // 6. DSH Unified Model Pool (dshModelSync) fills default model for agent.dispatch & Autopilot :ro Verifier even when SQLite profile has no model_config!
+      let refreshed = false;
+      const mockDshSync = {
+        lastRefreshedAt: 0,
+        async refresh() { refreshed = true; this.lastRefreshedAt = Date.now(); },
+        getCachedProviders: () => refreshed
+          ? [{ route: 'hroze-openai', api: 'openai-responses', baseURL: 'https://api.example/v1', models: ['deepseek-v4.1-flash'], routable: true, sync_enabled: true }]
+          : [],
+      };
+      const poolDispatched = [];
+      await dispatchAgentRpc('agent.dispatch', {
+        op_id: 'op-pool-1', environment_id: 'ws-1', session_id: 's-1', backend: 'codex', prompt: 'verify unified pool',
+      }, undefined, 'owner', {
+        workspaces: workspacesRepo,
+        profiles: { assignedForExecution: () => ({ content: { egress_rules: [] } }) },
+        dshModelSync: mockDshSync,
+        coordinator: { dispatchAgentRun: async (_p, req) => { poolDispatched.push(req); return { run_id: 'r-pool-1', ...req }; } },
+      });
+      assert.equal(refreshed, true);
+      assert.equal(poolDispatched[0].model, 'hroze-openai/deepseek-v4.1-flash');
+      const wrapped = withDshModelSyncProfiles({ assignedForExecution: () => ({ content: { sandbox_spec: { image: 'img' } } }) }, mockDshSync);
+      assert.equal(resolveDefaultBackendModel(wrapped.assignedForExecution('owner', 'h-1').content, 'codex'), 'hroze-openai/deepseek-v4.1-flash');
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });

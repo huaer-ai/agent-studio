@@ -6,6 +6,7 @@ import { reconcileSessionDefault } from './session-defaults.mjs';
 import { resolveDispatchHarness } from './v07-rpc.mjs';
 import { saveRunPromptDigest } from './collab-rpc.mjs';
 import { resolveDefaultBackendModel } from './model-switch-helpers.mjs';
+import { mergeDshModelsIntoProfile } from './dsh-model-sync-helpers.mjs';
 
 export const ALLOWED_WAIT_EVENTS = Object.freeze(['approval_request', 'exited']);
 const ALLOWED_EVENT_SET = new Set(ALLOWED_WAIT_EVENTS);
@@ -319,17 +320,21 @@ const DISPATCH_FIELDS = ['op_id', 'environment_id', 'session_id', 'backend', 'mo
 const CONTROL_FIELDS = ['op_id', 'run_id', 'command', 'last_seq', 'text', 'eof', 'approval_id', 'decision', 'reason', 'force'];
 
 /** Unified agent.* RPC dispatcher supporting D6-A/B parent-child lineage, M8 declarative harnesses, and M3 studio_agent_wait. */
-export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, ensureFreshSubscription }) {
+export async function dispatchAgentRpc(method, input, signal, principal, { coordinator, runLineage, sessionDefaults, ctx, workspaces, profiles, daemons, store, dshModelSync, ensureFreshSubscription }) {
   switch (method) {
     case 'agent.dispatch': {
       fields(input, DISPATCH_FIELDS, ['op_id', 'environment_id', 'session_id', 'backend']);
       validateDispatchArgs(input);
       const harness = resolveDispatchHarness(principal, input, { workspaces, profiles, daemons });
       let effectiveModel = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
-      if (!effectiveModel && !harness && workspaces?.get && profiles?.assignedForExecution) {
+      if (!effectiveModel && !harness && workspaces?.get && (profiles?.assignedForExecution || dshModelSync)) {
         try {
           const ws = workspaces.get(principal, input.environment_id);
-          const prof = ws?.host_id ? profiles.assignedForExecution(principal, ws.host_id)?.content : null;
+          const baseProf = ws?.host_id ? profiles?.assignedForExecution?.(principal, ws.host_id)?.content : null;
+          if (dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
+            await dshModelSync.refresh().catch(err => console.warn('agent.dispatch dshModelSync refresh skipped:', err?.message ?? err));
+          }
+          const prof = mergeDshModelsIntoProfile(baseProf, dshModelSync) ?? baseProf;
           effectiveModel = resolveDefaultBackendModel(prof, input.backend);
         } catch (err) {
           console.warn('agent.dispatch default model lookup skipped:', err?.message ?? err);

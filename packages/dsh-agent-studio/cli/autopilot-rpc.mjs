@@ -11,7 +11,7 @@ const RULE_FIELDS = [
   'min_interval_sec', 'paused',
 ];
 
-export async function dispatchAutopilotRpc(method, input, _signal, principal, { autopilot }) {
+export async function dispatchAutopilotRpc(method, input, _signal, principal, { autopilot, dshModelSync } = {}) {
   requireThat(Boolean(autopilot), 'autopilot-unavailable', 'autopilot runtime is not enabled');
   switch (method) {
     case 'autopilot.create':
@@ -57,6 +57,9 @@ export async function dispatchAutopilotRpc(method, input, _signal, principal, { 
         'workspace_id', 'host_id', 'workspace_root', 'image', 'backend', 'model',
         'prompt', 'approval_timeout_sec', 'approval_on_timeout', 'retain_on_fail',
       ]);
+      if (!input?.model && dshModelSync && dshModelSync.lastRefreshedAt === 0 && typeof dshModelSync.refresh === 'function') {
+        await dshModelSync.refresh().catch(err => console.warn('verifier.run dshModelSync refresh skipped:', err?.message ?? err));
+      }
       return autopilot.runStandaloneVerifier(principal, input);
     default:
       return undefined;
@@ -67,9 +70,9 @@ export function isPhaseBRpc(method) {
   return method.startsWith('pr.') || method.startsWith('preview.') || method.startsWith('autopilot.') || method === 'verifier.run' || method.startsWith('notify.');
 }
 
-export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify }) {
+export async function dispatchPhaseBRpc(method, input, signal, principal, { prReactions, previews, autopilot, notify, dshModelSync }) {
   if (method.startsWith('pr.')) return dispatchPrRpc(method, input, signal, principal, { prReactions });
   if (method.startsWith('preview.')) return dispatchPreviewRpc(method, input, signal, principal, { previews });
   if (method.startsWith('notify.')) return dispatchNotifyRpc(method, input, signal, principal, { notify });
-  return dispatchAutopilotRpc(method, input, signal, principal, { autopilot });
+  return dispatchAutopilotRpc(method, input, signal, principal, { autopilot, dshModelSync });
 }
