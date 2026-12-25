@@ -1,6 +1,7 @@
 // Owner RPC & Layer 2 orchestrator handlers for M2 workspace worktree inspection and settle flows.
 import { ChannelState, EnvironmentKind, EnvironmentState, StudioError, fields, requireThat, text } from '../store.mjs';
 import { worktreeSettlePush, worktreeStatusOnTarget } from '../git/worktree-ops.mjs';
+import { integrateWorktrees } from './worktree-integrate.mjs';
 
 const SETTLE_ACTIONS = new Set(['push', 'push_and_remove', 'discard_and_remove']);
 
@@ -15,8 +16,11 @@ function safeWorktreeMeta(raw) {
 }
 
 export async function dispatchWorkspaceWorktreeRpc(method, input, signal, principal, {
-  workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store,
+  workspaces, profiles, daemons, router, git, transfers, coordinator, runLineage, store,
 }) {
+  if (method === 'workspace.worktree.integrate') {
+    return integrateWorktrees(principal, input, { workspaces, router, git, store, signal });
+  }
   if (method === 'workspace.worktree.status') {
     fields(input, ['workspace_id'], ['workspace_id']);
     const wsId = text(input.workspace_id, 'workspace_id');

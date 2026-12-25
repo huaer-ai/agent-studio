@@ -272,7 +272,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
   const CockpitRunInspector = createCockpitRunInspector({ React, call, Button, Problem });
   const CockpitQueueDrawer = createCockpitQueueDrawer({ React, call, Button, Problem });
 
-  return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onSendPrompt, currentSessionId, onClose }) {
+  return function CockpitRunsDrawer({ t, sessionRuns, workspaceId = null, fleet = null, initialRunId = null, onActionDone, onOpenRuns, onOpenSession, onOpenWorkspace, onSendPrompt, currentSessionId, onClose }) {
     const [inspectedRunId, setInspectedRunId] = useState(initialRunId);
     const [busy, setBusy] = useState(null);
     const [error, setError] = useState(null);
@@ -284,6 +284,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
 
     const runs = Array.isArray(sessionRuns) ? sessionRuns : [];
     const tree = crBuildRunTree(runs);
+    const wsById = new Map((Array.isArray(fleet?.workspaces) ? fleet.workspaces : []).map(w => [w.workspace_id, w]));
     const totalTokens = runs.reduce((s, r) => s + ((r.usage_summary?.input_tokens ?? 0) + (r.usage_summary?.output_tokens ?? 0) || (r.usage_summary?.total_tokens ?? 0)), 0);
     const totalCost = runs.reduce((s, r) => s + (typeof r.usage_summary?.cost_usd === 'number' ? r.usage_summary.cost_usd : 0), 0);
 
@@ -313,6 +314,10 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       const showInspect = inspectedRunId === node.run_id;
       const hasLabel = typeof node.label === 'string' && node.label.trim().length > 0;
       const shortModel = typeof node.model === 'string' && node.model.trim() ? node.model.trim().split('/').pop() : '';
+      const envInfo = node.environment_id ? wsById.get(node.environment_id) : null;
+      const ds = node.diff_summary;
+      const diffAdds = ds ? (ds.additions ?? ds.insertions ?? 0) : 0;
+      const diffDels = ds ? (ds.deletions ?? 0) : 0;
       return h('div', {
         key: node.run_id,
         className: depth > 0 ? 'as-run-tree-child' : undefined,
@@ -326,6 +331,8 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
             : h('strong', { className: 'as-mono' }, node.backend),
           hasLabel ? h('span', { className: 'as-chip as-mono' }, node.backend) : null,
           shortModel ? h('span', { className: 'as-muted as-mono as-name', title: node.model }, shortModel) : (hasLabel ? null : h('span', { className: 'as-grow' })),
+          envInfo ? h('span', { className: 'as-chip as-mono', title: `${envInfo.host_name ? `${envInfo.host_name} / ` : ''}${envInfo.name}${envInfo.branch ? ` (${envInfo.branch})` : ''}` }, envInfo.branch ? `⎇ ${envInfo.branch}` : envInfo.name) : null,
+          ds && (diffAdds > 0 || diffDels > 0) ? h('span', { className: 'as-chip as-mono', 'data-tone': ds.dirty ? 'warn' : 'ok' }, `+${diffAdds}/-${diffDels}`) : null,
           node.state === 'running' && node.latest_step?.name ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' }, title: node.latest_step.summary || node.latest_step.name }, `⚙ ${node.latest_step.name}`) : null,
           h('span', { className: 'as-chip', 'data-tone': tone }, node.state),
           dur ? h('span', { className: 'as-muted as-mono' }, dur) : null,
@@ -371,9 +378,22 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
       subTab === 'queue'
         ? h(CockpitQueueDrawer, { t, sessionId: currentSessionId, onSendPrompt })
         : h(React.Fragment, null,
+            fleet ? h('div', { className: 'as-card', style: { padding: '8px 10px', marginBottom: '6px', gap: '6px' }, 'data-testid': 'wb-super-agent-fleet' },
+              h('div', { className: 'as-chips' },
+                h('span', { className: 'as-chip', 'data-tone': fleet.hosts_ready > 0 ? 'ok' : 'warn' }, t.cockpitSuperAgentHosts ? t.cockpitSuperAgentHosts(fleet.hosts_ready, fleet.hosts_total) : `${fleet.hosts_ready}/${fleet.hosts_total} hosts`),
+                h('span', { className: 'as-chip' }, t.cockpitSuperAgentWorkspaces ? t.cockpitSuperAgentWorkspaces(fleet.workspaces_connected, fleet.sandboxes_connected) : `${fleet.workspaces_connected} envs`),
+                h('span', { className: 'as-chip as-mono' }, t.cockpitSuperAgentSlots ? t.cockpitSuperAgentSlots(fleet.active_runs, fleet.max_concurrent_runs) : `Slots ${fleet.active_runs}/${fleet.max_concurrent_runs}`),
+                h('span', { className: 'as-chip as-mono', 'data-tone': fleet.hard_budget_reached ? 'bad' : (fleet.soft_budget_reached ? 'warn' : undefined) }, `$${Number(fleet.fleet_cost_usd ?? 0).toFixed(2)} / $${Number(fleet.hard_cost_usd ?? 25)}`)),
+              Array.isArray(fleet.workspaces) && fleet.workspaces.length > 0 ? h('div', { className: 'as-chips' },
+                ...fleet.workspaces.map(w => h('button', {
+                  key: w.workspace_id, type: 'button', className: 'as-btn as-btn-small as-btn-ghost',
+                  title: `${w.host_name ? `${w.host_name} / ` : ''}${w.name}${w.branch ? ` (${w.branch})` : ''}`,
+                  disabled: !w.dsh_workspace_id || !onOpenWorkspace,
+                  onClick: () => onOpenWorkspace?.(w),
+                }, `${w.kind === 'sandbox' ? '🔒 ' : '📁 '}${w.name}${w.branch ? ` · ⎇ ${w.branch}` : ''}`))) : null) : null,
             error ? h(Problem, { t, error }) : null,
             tree.length === 0
-              ? h('div', { className: 'as-muted' }, t.noRuns ?? 'No runs in this session yet.')
+              ? h('div', { className: 'as-muted' }, fleet ? (t.cockpitSuperAgentReadyHint ?? 'Super Agent is ready on the central control plane.') : (t.noRuns ?? 'No runs in this session yet.'))
               : h('div', { className: 'as-scroll', style: { maxHeight: '520px', marginTop: '4px' } }, ...tree.map(n => renderNode(n, 0)))));
   };
 }

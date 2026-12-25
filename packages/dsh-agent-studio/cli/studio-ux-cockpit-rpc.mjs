@@ -11,6 +11,7 @@ import { markSessionForkCarry } from './worktree-handoff.mjs';
 import { recordExplicitSessionDefault } from './session-defaults.mjs';
 import { computeSessionContextMeter, isSessionPinned } from './session-search.mjs';
 import { adaptDefaultPolicyForSandbox, assertSandboxBackendInstalled, probeSandboxTools, projectAgentsForSandbox } from './sandbox-tools-probe.mjs';
+import { buildSuperAgentFleetOverview, isSuperAgentSession } from './super-agent-cockpit.mjs';
 
 export const SESSION_PERMISSION_MODES = Object.freeze(['read_only', 'auto_edit', 'full_access']);
 const PERMISSION_SET = new Set(SESSION_PERMISSION_MODES);
@@ -88,7 +89,7 @@ function normalizeModelIds(models) {
 
 export async function handleSessionCockpitStatus(principal, input, signal, {
   ctx, router, hosts, workspaces, profiles, daemons, coordinator, runLineage, previews, prReactions,
-  git, store, sessionDefaults, getSessionPersistence, dshModelSync, codeAgents,
+  git, store, sessionDefaults, getSessionPersistence, dshModelSync, codeAgents, getSuperAgentStatus,
 }) {
   fields(input, ['session_id', 'refresh_diff'], ['session_id']);
   const sessionId = text(input.session_id, 'session_id');
@@ -97,8 +98,10 @@ export async function handleSessionCockpitStatus(principal, input, signal, {
   if (!hit) {
     if (isUnderAnchorsRoot(workspaces?.anchorsRoot, cwd)) return { removed: true };
     const { activeRun, latestRun, sessionRuns } = collectSessionRuns(principal, sessionId, coordinator, runLineage, { store });
-    if (sessionRuns.length > 0) {
-      return { central_orchestrator: true, session_id: sessionId, active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns };
+    const isSuper = isSuperAgentSession(ctx, sessionId, cwd);
+    if (isSuper || sessionRuns.length > 0) {
+      const fleet = buildSuperAgentFleetOverview(principal, { hosts, workspaces, getSuperAgentStatus });
+      return { central_orchestrator: true, is_super_agent: isSuper, session_id: sessionId, active_run: activeRun ?? null, latest_run: latestRun ?? null, session_runs: sessionRuns, fleet };
     }
     return null;
   }
@@ -243,8 +246,7 @@ export async function handleSessionPolicySet(principal, input, {
     permissionMode = setSessionPermission(owner, sessionId, text(input.permission_mode, 'permission_mode', 32)).mode;
     const permSvc = ctx?.get?.('permissionPresets') ?? ctx?.permissionPresets;
     const liveSess = ctx?.sessions?.get?.(sessionId);
-    const liveAgent = liveSess?.header?.agent ?? liveSess?.agent;
-    const isSuperAgentSess = liveAgent === 'agent-studio-super-agent';
+    const isSuperAgentSess = isSuperAgentSession(ctx, sessionId, liveSess?.header?.cwd ?? '');
     const isRemoteWorkspace = !router?.locate || Boolean(liveSess?.header?.cwd && router.locate(liveSess.header.cwd));
     if (permSvc && typeof permSvc.set === 'function' && liveSess && !isSuperAgentSess && isRemoteWorkspace) {
       try {

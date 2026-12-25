@@ -284,7 +284,8 @@ export function createRpcDispatcher({
       }
       case 'workspace.worktree.status':
       case 'workspace.worktree.settle':
-        return dispatchWorkspaceWorktreeRpc(method, input, signal, principal, { workspaces, profiles, daemons, git, transfers, coordinator, runLineage, store });
+      case 'workspace.worktree.integrate':
+        return dispatchWorkspaceWorktreeRpc(method, input, signal, principal, { workspaces, profiles, daemons, router, git, transfers, coordinator, runLineage, store });
       case 'workspace.reconcile': {
         fields(input, ['host_id']);
         const rec = await workspaces.reconcile(input.host_id !== undefined ? { host_id: text(input.host_id, 'host_id') } : {});

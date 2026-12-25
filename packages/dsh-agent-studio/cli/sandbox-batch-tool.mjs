@@ -1,33 +1,24 @@
 // Zero-eval declarative multi-sandbox fan-out tool (`studio_sandbox_batch`) for DSH Super Agent (I3 safe).
 import { requireThat } from '../store.mjs';
-import {
-  assertNotInWorkspaceSession, redactSubagentDiagnostic, sanitizeSubagentLabel,
-} from './sandbox-subagent-helpers.mjs';
+import { assertNotInWorkspaceSession } from './sandbox-subagent-helpers.mjs';
+import { aggregateBatchTotals, runSandboxDelegationTask } from './sandbox-delegation.mjs';
 
 export const STUDIO_SANDBOX_BATCH_TOOL = 'studio_sandbox_batch';
 const MAX_BATCH_TASKS = 32;
 
-function buildDirectivePrefix(task) {
-  const parts = [];
-  for (const key of ['workspace', 'host', 'backend', 'model', 'reasoning_effort', 'timeout_ms']) {
-    const val = task[key];
-    if (val === undefined || val === null || val === '') continue;
-    const str = String(val);
-    const safe = /[\s"'\]]/.test(str) ? JSON.stringify(str) : str;
-    parts.push(`${key}=${safe}`);
-  }
-  return parts.length > 0 ? `[studio-target: ${parts.join(' ')}]\n` : '';
-}
-
 /**
  * Zero-eval declarative multi-sandbox fan-out tool (`studio_sandbox_batch`).
  * Executes structured batches across remote hosts/sandboxes via `ctx.subagents` (`studio-sandbox`)
- * with bounded concurrency and ZERO central-host JS/Node code execution (I3 compliant).
+ * with bounded concurrency, optional per-task `isolation: 'worktree'` derivation, automatic
+ * diff/usage enrichment, optional `:ro` Verifier gates, and ZERO central-host code execution (I3 compliant).
  */
-export function createSandboxBatchTool({ ctx, providerName = 'studio-sandbox', limits, router, acts, anchorsRoot, store, principal }) {
+export function createSandboxBatchTool({
+  ctx, providerName = 'studio-sandbox', limits, router, acts, anchorsRoot, store, principal,
+  workspaces, hosts, invoke, collectMetrics, slotTracker, coordinator,
+}) {
   return {
     name: STUDIO_SANDBOX_BATCH_TOOL,
-    description: 'Run a declarative batch of independent tasks concurrently across remote Agent Studio hosts / --network none Docker sandboxes via the native studio-sandbox subagent provider (zero central-host code execution). Queues cleanly behind fleet maxConcurrentRuns and supports optional per-task JSON Schema structured outputs.',
+    description: 'Run a declarative batch of 1..32 independent tasks concurrently across remote Agent Studio hosts / --network none Docker sandboxes via the native studio-sandbox provider (zero central-host code execution). Supports per-task isolation="worktree" checkout derivation, automatic diff/usage summaries, optional JSON Schema output_schema, and optional physically :ro Verifier gates (verify=true).',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -40,8 +31,12 @@ export function createSandboxBatchTool({ ctx, providerName = 'studio-sandbox', l
             properties: {
               label: { type: 'string' }, workspace: { type: 'string' }, host: { type: 'string' },
               backend: { type: 'string' }, model: { type: 'string' }, reasoning_effort: { type: 'string' },
+              isolation: { type: 'string', enum: ['shared', 'worktree'] },
+              branch: { type: 'string' }, base_ref: { type: 'string' },
+              worktree: { oneOf: [{ type: 'boolean' }, { type: 'object', additionalProperties: false, properties: { branch: { type: 'string' }, base_ref: { type: 'string' }, mode: { type: 'string', enum: ['sandbox-clone', 'host-worktree'] } } }] },
               prompt: { type: 'string' }, timeout_ms: { type: 'integer', minimum: 1000, maximum: 3600000 },
               output_schema: { type: 'object', additionalProperties: true },
+              verify: { type: 'boolean' }, verify_prompt: { type: 'string' }, cleanup_if_clean: { type: 'boolean' },
             },
           },
         },
@@ -51,7 +46,11 @@ export function createSandboxBatchTool({ ctx, providerName = 'studio-sandbox', l
     },
     output: { schema: { type: 'object', additionalProperties: true }, render: (_a, v) => [{ type: 'text', text: JSON.stringify(v, null, 2) }] },
     async execute(args, exec) {
-      assertNotInWorkspaceSession({ acts, parent: exec?.agent, router, workingDirectory: ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory, anchorsRoot, store, principal });
+      assertNotInWorkspaceSession({
+        acts, parent: exec?.agent, router,
+        workingDirectory: ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory,
+        anchorsRoot, store, principal,
+      });
       requireThat(args && typeof args === 'object' && Array.isArray(args.tasks) && args.tasks.length >= 1 && args.tasks.length <= MAX_BATCH_TASKS,
         'invalid-input', `tasks must be an array of 1..${MAX_BATCH_TASKS} task objects`);
       const parent = exec?.agent;
@@ -69,46 +68,27 @@ export function createSandboxBatchTool({ ctx, providerName = 'studio-sandbox', l
       const results = new Array(args.tasks.length);
       let cursor = 0;
       const runOne = async idx => {
-        const task = args.tasks[idx];
-        const label = sanitizeSubagentLabel(task.label) ?? `batch-${idx + 1}`;
-        if (batchAc.signal.aborted) { results[idx] = { index: idx, label, stop_reason: 'aborted', output: '', diagnostic: 'cancelled before start' }; return; }
-        let activation;
-        try {
-          activation = await subagents.startActivation({
-            provider: providerName,
-            label,
-            delivery: 'caller',
-            parent,
-            signal: batchAc.signal,
-            prompt: [{ type: 'text', text: `${buildDirectivePrefix(task)}${String(task.prompt ?? '')}` }],
-            ...(task.output_schema ? { outputSchema: task.output_schema } : {}),
-          });
-          const settled = await activation.result;
-          const text = (settled.output ?? []).filter(b => b?.type === 'text').map(b => b.text).join('\n');
-          results[idx] = {
-            index: idx, label, run_id: activation.childId, stop_reason: settled.stopReason, output: text,
-            ...(settled.structured !== undefined ? { structured: settled.structured } : {}),
-            ...(settled.diagnostic ? { diagnostic: settled.diagnostic } : {}),
-          };
-          if (stopOnError && settled.stopReason !== 'completed') batchAc.abort('stop_on_error');
-        } catch (err) {
-          results[idx] = {
-            index: idx, label, ...(activation?.childId ? { run_id: activation.childId } : {}),
-            stop_reason: batchAc.signal.aborted ? 'aborted' : 'error', output: '',
-            diagnostic: redactSubagentDiagnostic(err?.message ?? String(err)),
-          };
-          if (stopOnError) batchAc.abort('stop_on_error');
-        } finally {
-          if (activation?.dispose) {
-            try {
-              await activation.dispose();
-            } catch (disposeErr) {
-              if (results[idx] && !results[idx].diagnostic) {
-                results[idx].diagnostic = redactSubagentDiagnostic(disposeErr?.message ?? String(disposeErr));
-              }
-            }
-          }
-        }
+        const res = await runSandboxDelegationTask({
+          task: args.tasks[idx],
+          index: idx,
+          fallbackLabel: `batch-${idx + 1}`,
+          parent,
+          signal: batchAc.signal,
+          subagents,
+          providerName,
+          workspaces,
+          hosts,
+          router,
+          principal,
+          invoke,
+          limits,
+          collectMetrics,
+          slotTracker,
+          coordinator,
+          store,
+        });
+        results[idx] = res;
+        if (stopOnError && res.stop_reason !== 'completed') batchAc.abort('stop_on_error');
       };
 
       try {
@@ -127,6 +107,7 @@ export function createSandboxBatchTool({ ctx, providerName = 'studio-sandbox', l
         completed: results.filter(r => r?.stop_reason === 'completed').length,
         failed: results.filter(r => r?.stop_reason === 'error').length,
         aborted: results.filter(r => r?.stop_reason === 'aborted').length,
+        totals: aggregateBatchTotals(results),
         results,
       };
     },
