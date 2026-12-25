@@ -379,7 +379,7 @@ export function createCockpitRunsDrawer({ React, call, Button, Problem }) {
             : h('strong', { className: 'as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, node.backend),
           hasLabel ? h('span', { className: 'as-chip as-mono', style: { flex: 'none', whiteSpace: 'nowrap' } }, node.backend) : null,
           shortModel ? h('span', { className: 'as-muted as-mono as-name', style: { flex: '1 1 60px', minWidth: 0 }, title: node.model }, shortModel) : (hasLabel ? null : h('span', { className: 'as-grow' })),
-          h('span', { className: 'as-chip', style: { flex: 'none', whiteSpace: 'nowrap' }, 'data-tone': tone }, node.state),
+          h('span', { className: 'as-chip', style: { flex: 'none', whiteSpace: 'nowrap' }, 'data-tone': tone }, t.state?.[node.state] ?? node.state),
           h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flex: 'none', whiteSpace: 'nowrap' } },
             node.pending_approval_id ? h(React.Fragment, null,
               crCanInlineAllow(node) ? h(Button, {

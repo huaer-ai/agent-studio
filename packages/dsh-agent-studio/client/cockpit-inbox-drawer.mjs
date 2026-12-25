@@ -187,7 +187,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': held ? 'warn' : 'bad', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
             h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🤖 ${item.ap_run_id}${item.trigger_kind ? ` · ${item.trigger_kind}` : ''}`),
-            h('span', { className: 'as-chip', 'data-tone': held ? 'warn' : 'bad' }, item.state),
+            h('span', { className: 'as-chip', 'data-tone': held ? 'warn' : 'bad' }, t.apStates?.[item.state] ?? item.state),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           item.summary ? h('div', { className: 'as-muted', style: { fontSize: '11.5px' } }, String(item.summary).slice(0, 140)) : null,
           h('div', { className: 'as-actions' },
@@ -206,7 +206,7 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
         return h('div', { key: item.id, className: 'as-ibx-card', 'data-tone': failing ? 'bad' : 'ok', 'data-testid': `inbox-item-${item.id}` },
           h('div', { className: 'as-head' },
             h('strong', { className: 'as-grow', style: { fontSize: '12.5px' } }, `🔀 PR #${item.pr_number}${item.repo ? ` · ${item.repo}` : ''}`),
-            h('span', { className: 'as-chip', 'data-tone': failing ? 'bad' : 'ok' }, failing ? `CI: ${item.ci_state}` : item.state),
+            h('span', { className: 'as-chip', 'data-tone': failing ? 'bad' : 'ok' }, failing ? `CI: ${t.cockpitPrCiStates?.[item.ci_state] ?? item.ci_state}` : (t.cockpitPrStates?.[item.state] ?? item.state)),
             ago ? h('span', { className: 'as-muted as-mono', style: { fontSize: '11px' } }, ago) : null),
           h('div', { className: 'as-row', style: { justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
             h('span', { className: 'as-muted as-mono', style: { fontSize: '11.5px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `${where}${item.branch ? ` · ⎇ ${item.branch}` : ''}`),
@@ -232,6 +232,9 @@ export function createCockpitInboxDrawer({ React, call, Button, Problem }) {
           (adds > 0 || dels > 0) ? h('span', { className: 'as-chip' },
             h('span', { style: { color: '#2e9d57' } }, `+${adds}`), ' ',
             h('span', { style: { color: '#d6453d' } }, `-${dels}`)) : null),
+        (item.state === 'failed' || item.state === 'interrupted') && item.error
+          ? h('div', { className: 'as-mono', style: { fontSize: '11px', color: 'var(--as-danger, #e5484d)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: item.error, 'data-testid': `inbox-err-${item.run_id}` }, `⚠ ${item.error}`)
+          : null,
         isApproval ? h('div', { className: 'as-muted', style: { fontSize: '11px' } }, t.inboxApprovalHint ?? 'Full command review required before approval.') : null,
         h('div', { className: 'as-actions' },
           h(Button, {

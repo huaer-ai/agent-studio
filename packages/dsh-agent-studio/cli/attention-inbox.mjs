@@ -43,6 +43,8 @@ function buildRunItem(kind, run, wsById, hostById) {
     pending_approval_id: run.pending_approval_id ?? null,
     usage_summary: run.usage_summary ?? null,
     diff_summary: run.diff_summary ?? null,
+    ...(run.error_code || run.error ? { error: String(run.error_code || run.error).slice(0, 220) } : {}),
+    ...(run.exit_code !== undefined && run.exit_code !== null ? { exit_code: run.exit_code } : {}),
     timestamp: runTimestamp(run),
   };
 }
