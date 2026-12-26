@@ -134,7 +134,7 @@ export async function runSandboxDelegationTask({
       const derivedName = `${targetWs.name.slice(0, 48)}-${slug}-${rand}`.slice(0, 96);
       const created = await invoke('workspace.create', {
         host_id: targetWs.host_id,
-        root: targetWs.remote_root,
+        root: targetWs.worktree?.parent_repo_root || targetWs.remote_root,
         name: derivedName,
         kind: targetWs.kind,
         ...(targetWs.image ? { image: targetWs.image } : {}),
@@ -142,6 +142,7 @@ export async function runSandboxDelegationTask({
       }, signal);
       derivedWs = created;
       targetWs = created;
+      if (signal?.aborted) throw new StudioError('cancelled', 'delegation aborted after worktree creation');
       // Wait for any triggered `run_on_worktree` setup hooks to finish before dispatching the coding agent.
       const setupIds = Array.isArray(created?.setup_runs)
         ? created.setup_runs.map(r => r?.run_id).filter(Boolean)
@@ -226,7 +227,8 @@ export async function runSandboxDelegationTask({
           let fixAttempts = 0;
           while (checkRes?.ran && !checkRes.passed && fixAttempts < maxFix && !signal?.aborted) {
             const m = typeof collectMetrics === 'function' ? collectMetrics() : null;
-            if (limits?.hardCostUsd > 0 && m && m.fleetCostUsd >= limits.hardCostUsd) break;
+            const effCost = m ? ((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) : 0;
+            if (limits?.hardCostUsd > 0 && m && effCost >= limits.hardCostUsd) break;
             fixAttempts += 1;
             const fixPrompt = buildAutoFixPrompt({
               command: checkRes.command || acCfg.command, exitCode: checkRes.exit_code,
@@ -275,32 +277,31 @@ export async function runSandboxDelegationTask({
 
     // Optional physically :ro Verifier gate after a completed Docker sandbox run (strictly budget & concurrency guarded).
     if (task.verify === true && settled.stopReason === 'completed' && wsId && targetWs?.kind === 'sandbox' && typeof invoke === 'function' && !signal?.aborted) {
-      if (limits && typeof collectMetrics === 'function') {
-        const m = collectMetrics();
-        const occupied = m.activeRuns + (slotTracker?.unregisteredCount?.(coordinator) ?? 0);
-        if (occupied >= limits.maxConcurrentRuns) {
-          if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-concurrency-limit' });
-          result.verifier = { verdict: 'skipped', reason: `concurrency cap reached (${occupied}/${limits.maxConcurrentRuns})` };
-        } else if (limits.hardCostUsd > 0 && m.fleetCostUsd >= limits.hardCostUsd) {
-          if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-budget-exceeded' });
-          result.verifier = { verdict: 'skipped', reason: `USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd})` };
-        } else {
-          const releaseSlot = slotTracker?.acquire?.() ?? (() => {});
-          try {
-            const vRes = await invoke('verifier.run', {
-              workspace_id: wsId,
-              ...(typeof task.verify_prompt === 'string' && task.verify_prompt.trim() ? { prompt: task.verify_prompt.trim() } : {}),
-            }, signal);
-            result.verifier = {
-              verdict: vRes?.verdict ?? (vRes?.passed ? 'pass' : 'fail'),
-              ...(vRes?.run_id ? { run_id: vRes.run_id } : {}),
-              ...(vRes?.summary ? { summary: redactSubagentDiagnostic(vRes.summary, 1024) } : {}),
-            };
-          } catch (vErr) {
-            result.verifier = { verdict: 'error', reason: redactSubagentDiagnostic(vErr?.message ?? String(vErr), 512) };
-          } finally {
-            releaseSlot();
-          }
+      const m = typeof collectMetrics === 'function' ? collectMetrics() : { activeRuns: 0, fleetCostUsd: 0, fleetEstimatedCostUsd: 0 };
+      const effCost = (m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0);
+      const occupied = (m.activeRuns ?? 0) + (slotTracker?.unregisteredCount?.(coordinator) ?? 0);
+      if (limits && occupied >= limits.maxConcurrentRuns) {
+        if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-concurrency-limit' });
+        result.verifier = { verdict: 'skipped', reason: `concurrency cap reached (${occupied}/${limits.maxConcurrentRuns})` };
+      } else if (limits && limits.hardCostUsd > 0 && effCost >= limits.hardCostUsd) {
+        if (store) auditRpcFailure(store, { method: 'verifier.run', principal, code: 'super-agent-budget-exceeded' });
+        result.verifier = { verdict: 'skipped', reason: `USD budget cap reached ($${effCost.toFixed(4)} >= $${limits.hardCostUsd})` };
+      } else {
+        const releaseSlot = slotTracker?.acquire?.() ?? (() => {});
+        try {
+          const vRes = await invoke('verifier.run', {
+            workspace_id: wsId,
+            ...(typeof task.verify_prompt === 'string' && task.verify_prompt.trim() ? { prompt: task.verify_prompt.trim() } : {}),
+          }, signal);
+          result.verifier = {
+            verdict: vRes?.verdict ?? (vRes?.passed ? 'pass' : 'fail'),
+            ...(vRes?.run_id ? { run_id: vRes.run_id } : {}),
+            ...(vRes?.summary ? { summary: redactSubagentDiagnostic(vRes.summary, 1024) } : {}),
+          };
+        } catch (vErr) {
+          result.verifier = { verdict: 'error', reason: redactSubagentDiagnostic(vErr?.message ?? String(vErr), 512) };
+        } finally {
+          releaseSlot();
         }
       }
     }

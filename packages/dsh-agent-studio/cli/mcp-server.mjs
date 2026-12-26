@@ -59,6 +59,9 @@ export const TOOLS=Object.freeze([
 ]);
 
 const stripConfirm=args=>{const out={...args};delete out.confirm;return out;};
+const HARNESS_BACKEND_PATTERN='^harness:[a-z0-9][a-z0-9_-]{0,63}$';
+const DISPATCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:9,maxLength:72}]};
+const SWITCH_BACKEND_SCHEMA={oneOf:[{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},{type:'string',pattern:HARNESS_BACKEND_PATTERN,minLength:9,maxLength:72}]};
 
 export const ORCHESTRATOR_TOOLS=Object.freeze([
   {name:'host_bootstrap',mode:'orchestrator',confirmRequired:true,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'host.bootstrap_token',description:'Generate an onboarding command for a Linux execution host. Requires confirm: true. Use a reachable HTTPS origin; only the owner can opt in to plaintext HTTP via the panel or CLI. Pass replace_host: true to replace an existing host name.',
@@ -71,16 +74,26 @@ export const ORCHESTRATOR_TOOLS=Object.freeze([
     schema:object({host_id:id})},
   {name:'egress_status',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'egress.status',description:'Inspect live container-external Egress Gateway UDS listener state and routing counters.',
     schema:object({host_id:id},['host_id'])},
-  {name:'agent_dispatch',mode:'orchestrator',method:'agent.dispatch',description:'Dispatch a managed Code Agent (dsh/claude-code/codex/agy/opencode) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
-    schema:object({op_id:id,environment_id:id,session_id:id,backend:{type:'string',enum:['claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},prompt:{type:'string',maxLength:65536},native_session_id:id},['op_id','environment_id','session_id','backend'])},
+  {name:'agent_dispatch',mode:'orchestrator',method:'agent.dispatch',description:'Dispatch a managed Code Agent (claude-code/codex/agy/opencode or M8 harness:<id>) on a host or sandbox with monotonic seq streaming and op_id idempotency.',
+    schema:object({op_id:id,environment_id:id,session_id:id,backend:DISPATCH_BACKEND_SCHEMA,model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},prompt:{type:'string',maxLength:65536},native_session_id:id},['op_id','environment_id','session_id','backend'])},
   {name:'agent_control',mode:'orchestrator',annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},method:'agent.control',description:'Control a managed AgentRun: attach (replay from last_seq), send input, interrupt (requires confirm: true), or approve/deny (requires --allow-approve and confirm: true).',
     schema:object({op_id:id,run_id:id,command:{type:'string',enum:['attach','input','approve','interrupt']},last_seq:{type:'integer',minimum:0},text:{type:'string',maxLength:65536},eof:{type:'boolean'},approval_id:id,decision:{type:'string',enum:['allow','deny']},reason:{type:'string',maxLength:500},force:{type:'boolean'},confirm:{type:'boolean'}},['op_id','run_id','command']),map:stripConfirm},
   {name:'agent_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.list',description:'List active and completed AgentRuns across hosts/sandboxes.',
     schema:object({environment_id:id,session_id:id})},
   {name:'agent_get',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.get',description:'Get one managed AgentRun summary.',
     schema:object({run_id:id},['run_id'])},
+  {name:'agent_wait',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'agent.wait',description:'Wait until one or more managed AgentRuns exit or request approval (long-poll without busy-spinning).',
+    schema:object({run_ids:{type:'array',items:{type:'string'},maxItems:32},timeout_ms:{type:'integer',minimum:100,maximum:300000},wait_for:{type:'string',enum:['any_change','all_finished','approval_or_exit']}},['run_ids'])},
   {name:'session_switch_model',mode:'orchestrator',method:'session.switch_model',description:'Switch model or reasoning effort within the same backend live, or report fork_required for cross-backend switch.',
-    schema:object({session_id:id,backend:{type:'string',enum:['dsh','claude-code','codex','agy','opencode']},model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},expected_run_id:id},['session_id','backend','model'])},
+    schema:object({session_id:id,backend:SWITCH_BACKEND_SCHEMA,model:{type:'string',minLength:1,maxLength:200},reasoning_effort:{type:'string',minLength:1,maxLength:64},expected_run_id:id},['session_id','backend','model'])},
+  {name:'harness_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'harness.list',description:'List configured M8 declarative ACP/CLI harnesses and their installation status on a host or workspace.',
+    schema:object({host_id:id,workspace_id:id})},
+  {name:'pr_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'pr.list',description:'List watched Pull Requests / Merge Requests and their CI/review reaction state.',
+    schema:object({environment_id:id,include_closed:{type:'boolean'}})},
+  {name:'preview_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'preview.list',description:'List active zero-hole port preview sessions.',
+    schema:object({workspace_id:id})},
+  {name:'autopilot_list',mode:'orchestrator',annotations:{readOnlyHint:true,openWorldHint:false},method:'autopilot.list',description:'List configured Autopilot schedules/webhooks and their health state.',
+    schema:object({})},
 ]);
 
 const ANNOTATIONS={
@@ -95,8 +108,10 @@ function matchesRule(rule,value) {
   if(rule.type==='null') return value===null;
   if(rule.type==='string') {
     if(typeof value!=='string' || value.length<(rule.minLength ?? 0) || value.length>(rule.maxLength ?? Infinity)) return false;
+    if(value.includes('\0')) return false;
     if((rule.maxLength ?? 0)<=4096 && /[\u0000-\u001f]/.test(value)) return false;
     if(Array.isArray(rule.enum) && !rule.enum.includes(value)) return false;
+    if(typeof rule.pattern==='string' && !new RegExp(rule.pattern).test(value)) return false;
     return true;
   }
   if(rule.type==='boolean') return typeof value==='boolean';

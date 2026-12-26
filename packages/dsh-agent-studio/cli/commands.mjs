@@ -77,6 +77,18 @@ function parseLastSeqArg(raw) {
   return n;
 }
 
+function parsePositiveIntArg(raw,flag) {
+  if(raw===undefined) return undefined;
+  if(typeof raw!=='string' || !/^[1-9][0-9]*$/.test(raw)) {
+    throw new UsageError(`${flag} must be a positive integer`);
+  }
+  const n=Number(raw);
+  if(!Number.isSafeInteger(n) || n<1) {
+    throw new UsageError(`${flag} must be a positive integer`);
+  }
+  return n;
+}
+
 /** command name → {usage, spec for the parser, run(args, io)} */
 export const COMMANDS={
   'status':{usage:'status',run:(args,io)=>io.call('status',{})},
@@ -188,7 +200,7 @@ export const COMMANDS={
 
   'git status':{usage:'git status WORKSPACE_ID',run:(args,io)=>{exact(args,1,'git status WORKSPACE_ID');return io.call('git.status',{workspace_id:args.positional[0]});}},
   'git log':{usage:'git log WORKSPACE_ID [--limit N]',spec:{values:['limit']},
-    run:(args,io)=>{exact(args,1,'git log WORKSPACE_ID [--limit N]');return io.call('git.log',present({workspace_id:args.positional[0],limit:args.options.limit===undefined?undefined:Number(args.options.limit)}));}},
+    run:(args,io)=>{exact(args,1,'git log WORKSPACE_ID [--limit N]');return io.call('git.log',present({workspace_id:args.positional[0],limit:parsePositiveIntArg(args.options.limit,'--limit')}));}},
   'git branches':{usage:'git branches WORKSPACE_ID',run:(args,io)=>{exact(args,1,'git branches WORKSPACE_ID');return io.call('git.branches',{workspace_id:args.positional[0]});}},
   'git diff':{usage:'git diff WORKSPACE_ID PATH [--staged] [--untracked]',spec:{flags:['staged','untracked']},
     run:(args,io)=>{exact(args,2,'git diff WORKSPACE_ID PATH [--staged] [--untracked]');return io.call('git.diff',{workspace_id:args.positional[0],path:args.positional[1],staged:args.options.staged===true,untracked:args.options.untracked===true});}},

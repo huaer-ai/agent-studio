@@ -1,6 +1,6 @@
 // Deployment only. The launcher, bundles, plugins and profile must resolve one SDK tree (#104, #141).
 import { accessSync, constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+  realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -116,12 +116,31 @@ export function installProfile({ repo, home, dshHome = join(home, '.dsh'), name 
     }
     symlinkSync(target, file, 'dir');
   }
-  if (stat(studio)) rmSync(studio, { recursive: true });
-  // A developer's local dependencies would shadow the profile's pinned imports.
-  cpSync(source, studio, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+  const swapDirAtomic = (srcDir, dstDir) => {
+    const stage = `${dstDir}.staging-${process.pid}`;
+    const prev = `${dstDir}.prev-${process.pid}`;
+    if (stat(stage)) rmSync(stage, { recursive: true, force: true });
+    if (stat(prev)) rmSync(prev, { recursive: true, force: true });
+    try {
+      // A developer's local dependencies would shadow the profile's pinned imports.
+      cpSync(srcDir, stage, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+      const hadExisting = Boolean(stat(dstDir));
+      if (hadExisting) renameSync(dstDir, prev);
+      try {
+        renameSync(stage, dstDir);
+      } catch (err) {
+        if (hadExisting && stat(prev) && !stat(dstDir)) renameSync(prev, dstDir);
+        throw err;
+      }
+      if (stat(prev)) rmSync(prev, { recursive: true, force: true });
+    } catch (err) {
+      if (stat(stage)) rmSync(stage, { recursive: true, force: true });
+      throw err;
+    }
+  };
+  swapDirAtomic(source, studio);
   if (hasExt) {
-    if (stat(extDst)) rmSync(extDst, { recursive: true });
-    cpSync(extSrc, extDst, { recursive: true, filter: path => basename(path) !== 'node_modules' });
+    swapDirAtomic(extSrc, extDst);
     mkdirSync(sdkShimDir, { recursive: true, mode: 0o700 });
     writeFileSync(sdkShimFile, "export * from '../studio/ext-sdk.mjs';\n");
   }

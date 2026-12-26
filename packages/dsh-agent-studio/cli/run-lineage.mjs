@@ -5,7 +5,7 @@ import { RunState } from '../router/agent-run.mjs';
 import { requireThat } from '../store.mjs';
 import { storedSessionCwd } from './plugin-helpers.mjs';
 import { RunJournal } from './run-journal.mjs';
-import { applyEventToUsageAccumulator, createUsageAccumulator, finalizeUsageSummary } from './run-usage.mjs';
+import { applyEventToUsageAccumulator, createUsageAccumulator, extractPendingApprovalDetail, finalizeUsageSummary } from './run-usage.mjs';
 
 const MAX_META_LEN = 200;
 const MAX_TRACKED_RUNS = 1024;
@@ -71,7 +71,11 @@ export class RunLineageStore {
       requireThat(owned === true, 'forbidden-parent-session', `parent_session_id ${parent_session_id} does not exist or is not owned by principal`);
     }
     if (parent_run_id && this.coordinator && typeof this.coordinator.get === 'function') {
-      this.coordinator.get(principal, parent_run_id);
+      try {
+        this.coordinator.get(principal, parent_run_id);
+      } catch (err) {
+        if (!this.journal?.getRun?.(principal, parent_run_id)) throw err;
+      }
     }
     if (!parent_session_id && !parent_run_id && !label) return null;
     return {
@@ -158,31 +162,7 @@ export class RunLineageStore {
     if (ev.kind === 'approval_request') {
       const nextSeq = seq > 0 ? seq : Math.max(rec.last_seq, 1);
       if (nextSeq > rec.approval_seq) rec.approval_seq = nextSeq;
-      const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
-      const item = d.item && typeof d.item === 'object' ? d.item : null;
-      const raw = d.raw && typeof d.raw === 'object' ? d.raw : null;
-      const tc = raw?.toolCall && typeof raw.toolCall === 'object' ? raw.toolCall : null;
-      const req = (d.request && typeof d.request === 'object' ? d.request : null) ?? item ?? tc ?? raw ?? d;
-      const inp = (req.input && typeof req.input === 'object' ? req.input : null)
-        ?? (req.arguments && typeof req.arguments === 'object' ? req.arguments : null)
-        ?? (req.rawInput && typeof req.rawInput === 'object' ? req.rawInput : null) ?? req;
-      const toolName = String(req.tool_name || req.tool || req.name || d.tool_name || d.tool || req.title || req.kind || req.type || '').trim();
-      const cmd = String(req.command || req.cmd || inp.command || inp.cmd || d.cmd || d.command || '').trim();
-      const filePath = String(req.file_path || req.path || inp.file_path || inp.path || d.file_path || d.path || '').trim();
-      const editDetail = (inp.old_string !== undefined || inp.new_string !== undefined)
-        ? `${filePath ? `${filePath}\n` : ''}- ${String(inp.old_string ?? '').slice(0, 400)}\n+ ${String(inp.new_string ?? '').slice(0, 400)}`
-        : '';
-      const rawSummary = String(req.summary || req.description || d.summary || cmd || filePath || '').trim();
-      const detailText = (cmd || editDetail || rawSummary).slice(0, 2000);
-      rec.pending_approval = {
-        approval_id: String(d.approval_id ?? ''),
-        tool_name: toolName.slice(0, 80),
-        summary: rawSummary.slice(0, 240),
-        ...(filePath ? { file_path: filePath.slice(0, 260) } : {}),
-        ...(detailText ? { detail_text: detailText } : {}),
-        truncated: Boolean(d.truncated || req.truncated || d.incomplete || req.incomplete),
-        has_details: Boolean(toolName || rawSummary || detailText),
-      };
+      rec.pending_approval = extractPendingApprovalDetail(ev);
     } else if (ev.kind === 'approval_resolved') {
       if (!ev.data?.approval_id || rec.pending_approval?.approval_id === ev.data.approval_id) rec.pending_approval = null;
     } else if (ev.kind === 'exited') {

@@ -205,6 +205,7 @@ export function getSuperAgentStatus({
   coordinator, runLineage, principal, limits = resolveSuperAgentLimits(),
 }) {
   const m = collectFleetMetrics({ coordinator, runLineage, principal });
+  const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
   return {
     preset_id: SUPER_AGENT_PRESET_ID,
     registered,
@@ -218,10 +219,11 @@ export function getSuperAgentStatus({
     fleet_tokens: m.fleetTokens,
     fleet_cost_usd: m.fleetCostUsd,
     ...(m.fleetEstimatedCostUsd > 0 ? { fleet_estimated_cost_usd: m.fleetEstimatedCostUsd } : {}),
+    effective_cost_usd: effectiveCostUsd,
     soft_cost_usd: limits.softCostUsd,
     hard_cost_usd: limits.hardCostUsd,
-    soft_budget_reached: m.fleetCostUsd >= limits.softCostUsd,
-    hard_budget_reached: m.fleetCostUsd >= limits.hardCostUsd,
+    soft_budget_reached: effectiveCostUsd >= limits.softCostUsd,
+    hard_budget_reached: effectiveCostUsd >= limits.hardCostUsd,
     approval_self_allow: false,
     central_host_writes: false,
   };
@@ -277,9 +279,10 @@ export function createSuperAgentGuard({
         fail(meta, 'super-agent-concurrency-limit',
           `Super Agent concurrency cap reached (${occupied}/${limits.maxConcurrentRuns} active runs); wait with studio_agent_wait or interrupt finished work before dispatching more.`);
       }
-      if (limits.hardCostUsd > 0 && m.fleetCostUsd >= limits.hardCostUsd) {
+      const effectiveCostUsd = Math.round(((m.fleetCostUsd ?? 0) + (m.fleetEstimatedCostUsd ?? 0)) * 1e6) / 1e6;
+      if (limits.hardCostUsd > 0 && effectiveCostUsd >= limits.hardCostUsd) {
         fail(meta, 'super-agent-budget-exceeded',
-          `Super Agent fleet USD budget cap reached ($${m.fleetCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator via ask_user_question before dispatching further runs.`);
+          `Super Agent fleet USD budget cap reached ($${effectiveCostUsd.toFixed(4)} >= $${limits.hardCostUsd}); ask the operator via ask_user_question before dispatching further runs.`);
       }
       const opKey = method === 'agent.dispatch' && typeof args.op_id === 'string' && args.op_id
         ? `${effectivePrincipal}:${args.op_id}` : null;

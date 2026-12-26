@@ -234,7 +234,7 @@ export class MissionTracker {
     return items;
   }
 
-  addGuidance(principal, missionId, rawText) {
+  addGuidance(principal, missionId, rawText, { queueForNextStep = true } = {}) {
     const rec = this.#missions.get(missionId);
     requireThat(Boolean(rec && rec.principal === String(principal ?? '')), 'mission-not-found', `mission ${missionId} not found`);
     requireThat(rec.state === 'running', 'invalid-state', `mission ${missionId} is no longer running`);
@@ -243,7 +243,7 @@ export class MissionTracker {
     const item = { text: clean, added_at: new Date().toISOString() };
     rec.guidance.push(item);
     if (rec.guidance.length > MAX_GUIDANCE_ITEMS) rec.guidance.splice(0, rec.guidance.length - MAX_GUIDANCE_ITEMS);
-    rec.pendingGuidance.push(item);
+    if (queueForNextStep) rec.pendingGuidance.push(item);
     rec.updated_at = item.added_at;
     this.#emit('steered', rec);
     return { mission: this.#view(rec), text: clean, active_run_ids: [...rec.active_run_ids] };

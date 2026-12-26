@@ -32,6 +32,16 @@ export class SubscriptionPoolService {
     this.nowSec = nowSecFn;
     this.onPoolChanged = onPoolChanged;
     this.autoFailoverHandledRuns = new Set();
+    this.runSlots = new Map(); // run_id -> { backend, slot_id }
+  }
+
+  recordRunSlot(runId, backend, slotId) {
+    if (!runId || !SUB_AUTH_BACKENDS.includes(backend) || !slotId) return;
+    this.runSlots.set(runId, { backend, slot_id: sanitizeInstance(slotId) });
+    if (this.runSlots.size > 500) {
+      const oldest = this.runSlots.keys().next().value;
+      if (oldest) this.runSlots.delete(oldest);
+    }
   }
 
   #readManifest(backend) {
@@ -309,8 +319,8 @@ export class SubscriptionPoolService {
     return { removed: true, slot_id: slotId, pool: this.describeBackend(backend) };
   }
 
-  /** Inspect a failed agent run event and trigger automatic 429 cooldown failover at most once per run_id. */
-  async handleFailedRunEvent(principal, { runId, backend, errorText }) {
+  /** Inspect a failed agent run event and trigger automatic 429 cooldown failover at most once per run_id (P0-12). */
+  async handleFailedRunEvent(principal, { runId, backend, errorText, slotId = '' }) {
     if (!runId || !SUB_AUTH_BACKENDS.includes(backend) || !isRateLimitError(errorText)) return null;
     if (this.autoFailoverHandledRuns.has(runId)) return null;
     this.autoFailoverHandledRuns.add(runId);
@@ -318,8 +328,20 @@ export class SubscriptionPoolService {
       const oldest = this.autoFailoverHandledRuns.values().next().value;
       if (oldest) this.autoFailoverHandledRuns.delete(oldest);
     }
+    const recorded = this.runSlots.get(runId);
+    this.runSlots.delete(runId);
+    const boundSlot = slotId ? sanitizeInstance(slotId) : (recorded?.backend === backend ? recorded.slot_id : '');
     const desc = this.describeBackend(backend);
     if (desc.total_slots < 2) return null;
-    return this.failoverOnRateLimit(principal, { backend, reason: String(errorText).slice(0, 180) });
+    // Prevent cascading cooldown of a newly-promoted healthy slot when concurrent in-flight runs from an old slot fail with 429.
+    if (boundSlot && boundSlot !== desc.active_slot) {
+      const target = desc.slots.find(s => s.slot_id === boundSlot);
+      if (target && target.status === 'cooldown') return { failed_over: false, already_switched: true, from_slot: boundSlot, to_slot: desc.active_slot, pool: desc };
+    }
+    return this.failoverOnRateLimit(principal, {
+      backend,
+      ...(boundSlot ? { slot_id: boundSlot } : {}),
+      reason: String(errorText).slice(0, 180),
+    });
   }
 }

@@ -114,7 +114,7 @@ function resolveCloneProxyEnv(profiles, principal, host) {
       ? profiles.assignedForExecution(principal, host.host_id)
       : (host.profile_id ? profiles?.get?.(principal, host.profile_id) : null);
     const rules = Array.isArray(prof?.content?.egress_rules) ? prof.content.egress_rules : [];
-    const proxyRule = rules.find(r => r?.action === 'proxy' && typeof r.upstream === 'string' && r.upstream.trim());
+    const proxyRule = rules.find(r => (r?.action === 'upstream_proxy' || r?.action === 'proxy') && typeof r.upstream === 'string' && r.upstream.trim());
     if (proxyRule) proxyUrl = proxyRule.upstream.trim();
   } catch (err) {
     console.warn('host-onboarding: proxy profile lookup skipped:', err?.message ?? err);

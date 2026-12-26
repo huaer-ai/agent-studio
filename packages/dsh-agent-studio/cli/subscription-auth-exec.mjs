@@ -105,3 +105,37 @@ export async function refreshOAuthViaHostProxy({ backend, client, proxyEnv = {},
   catch { throw new StudioError('subscription-refresh-failed', `${backend} host-proxy refresh returned invalid JSON`); }
   return parseOAuthRefreshResponse(backend, data, rec, nowSec);
 }
+
+/** Read a small UTF-8 auth file from an execution host via Daemon RPC without throwing on ENOENT. */
+export async function readHostAuthTextFile(client, path) {
+  try {
+    if (typeof client.fsReadText === 'function') {
+      const res = await client.fsReadText({ targetKey: path, displayPath: path }, { timeoutMs: 8000 });
+      if (typeof res?.text === 'string' && res.text.trim()) return res.text;
+      if (typeof res?.content === 'string' && res.content.trim()) return res.content;
+    } else if (typeof client.call === 'function') {
+      const res = await client.call('fs.readText', { target: { targetKey: path, displayPath: path } }, { timeoutMs: 8000 });
+      if (typeof res?.text === 'string' && res.text.trim()) return res.text;
+    }
+  } catch (err) {
+    void err;
+  }
+  return null;
+}
+
+/** Enumerate managed + ambient subscription auth file paths on a host for adoption. */
+export function buildHostAuthAdoptCandidates(host, backend, inst, { authDirForHost, authMarkerPaths, ambientMarkerPaths }) {
+  let authDir = '';
+  try { authDir = authDirForHost(host, backend, inst); } catch (err) { void err; }
+  const candidates = [];
+  if (authDir) {
+    for (const p of authMarkerPaths(authDir, backend)) candidates.push({ path: p, managed: true });
+    if (backend === 'agy') candidates.push({ path: `${authDir}/.gemini/antigravity-cli/antigravity-oauth-token`, managed: true });
+  }
+  const m = String(host?.managed_config_dir ?? '').match(/^(\/home\/[^/]+|\/root)\//);
+  const home = m ? m[1] : '';
+  if (home) {
+    for (const p of ambientMarkerPaths(home, backend)) candidates.push({ path: p, managed: false });
+  }
+  return { authDir, candidates };
+}

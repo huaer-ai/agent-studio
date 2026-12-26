@@ -7,16 +7,22 @@ import { StudioError, requireThat, text } from '../store.mjs';
 const QUEUE_KV_PREFIX = 'session_prompt_queue:';
 const MAX_QUEUE_ITEMS = 30;
 const MAX_PROMPT_LEN = 8000;
-const VALID_ACTIONS = new Set(['add', 'edit', 'remove', 'move', 'clear']);
+const VALID_ACTIONS = new Set(['add', 'edit', 'remove', 'move', 'clear', 'pop_next']);
 
-function queueKey(sessionId) {
+function legacyQueueKey(sessionId) {
   return `${QUEUE_KV_PREFIX}${sessionId}`;
 }
 
-function readQueue(store, sessionId) {
+function queueKey(principal, sessionId) {
+  const scope = typeof principal === 'string' && principal.trim() ? principal.trim() : 'owner';
+  return `${QUEUE_KV_PREFIX}${scope}:${sessionId}`;
+}
+
+function readQueue(store, principal, sessionId) {
   if (!store?.db || !sessionId) return [];
   try {
-    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(queueKey(sessionId));
+    const row = store.db.prepare('SELECT value FROM deployment WHERE key=?').get(queueKey(principal, sessionId))
+      ?? store.db.prepare('SELECT value FROM deployment WHERE key=?').get(legacyQueueKey(sessionId));
     if (!row?.value) return [];
     const parsed = JSON.parse(row.value);
     return Array.isArray(parsed)
@@ -28,84 +34,107 @@ function readQueue(store, sessionId) {
   }
 }
 
-function writeQueue(store, sessionId, items) {
+function writeQueue(store, principal, sessionId, items) {
   requireThat(Boolean(store?.db), 'store-unavailable', 'SQLite store is not mounted');
+  const key = queueKey(principal, sessionId);
+  const legacyKey = legacyQueueKey(sessionId);
   if (items.length === 0) {
-    store.db.prepare('DELETE FROM deployment WHERE key=?').run(queueKey(sessionId));
+    store.db.prepare('DELETE FROM deployment WHERE key=? OR key=?').run(key, legacyKey);
     return;
   }
   store.db.prepare('INSERT INTO deployment(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
-    .run(queueKey(sessionId), JSON.stringify(items));
+    .run(key, JSON.stringify(items));
+  store.db.prepare('DELETE FROM deployment WHERE key=?').run(legacyKey);
 }
 
-export function listSessionPromptQueue(_principal, input, { store }) {
+export function listSessionPromptQueue(principal, input, { store }) {
   const sessionId = text(input.session_id, 'session_id', 160);
-  const items = readQueue(store, sessionId);
+  const items = readQueue(store, principal, sessionId);
   return { session_id: sessionId, items };
 }
 
 export function mutateSessionPromptQueue(principal, input, { store }) {
   const sessionId = text(input.session_id, 'session_id', 160);
   const action = text(input.action, 'action', 24);
-  requireThat(VALID_ACTIONS.has(action), 'invalid-input', 'action must be add, edit, remove, move, or clear');
-  const items = readQueue(store, sessionId);
+  requireThat(VALID_ACTIONS.has(action), 'invalid-input', 'action must be add, edit, remove, move, clear, or pop_next');
+  const runAtomic = fn => (typeof store?.transaction === 'function' ? store.transaction(fn) : fn());
   const nowIso = new Date().toISOString();
 
-  if (action === 'add') {
-    const body = String(input.text ?? '').trim();
-    requireThat(body.length > 0 && body.length <= MAX_PROMPT_LEN, 'invalid-input', `text must be 1..${MAX_PROMPT_LEN} characters`);
-    requireThat(items.length < MAX_QUEUE_ITEMS, 'queue-limit-reached', `maximum ${MAX_QUEUE_ITEMS} queued prompts per session`);
-    const entry = {
-      id: `q-${randomUUID().slice(0, 8)}`,
-      text: body,
-      mode: input.mode === 'steer' ? 'steer' : 'queue',
-      created_at: nowIso,
-      updated_at: nowIso,
-    };
-    items.push(entry);
-    writeQueue(store, sessionId, items);
-    store?.audit?.(principal, 'queue.add', sessionId, 'done', { item_id: entry.id });
-    return { session_id: sessionId, item: entry, items };
+  if (action === 'pop_next') {
+    const expectedId = input.item_id !== undefined ? text(input.item_id, 'item_id', 64) : null;
+    return runAtomic(() => {
+      const items = readQueue(store, principal, sessionId);
+      if (items.length === 0) return { session_id: sessionId, popped: null, op_id: null, items: [] };
+      const idx = expectedId ? items.findIndex(it => it.id === expectedId) : 0;
+      if (idx < 0) return { session_id: sessionId, popped: null, op_id: null, items };
+      const [popped] = items.splice(idx, 1);
+      writeQueue(store, principal, sessionId, items);
+      const opId = `queue-pop-${popped.id}-${randomUUID().slice(0, 8)}`;
+      store?.audit?.(principal, 'queue.pop_next', sessionId, 'done', { item_id: popped.id, mode: popped.mode ?? 'queue', op_id: opId });
+      return { session_id: sessionId, popped, op_id: opId, items };
+    });
   }
 
-  if (action === 'edit') {
-    const itemId = text(input.item_id, 'item_id', 64);
-    const body = String(input.text ?? '').trim();
-    requireThat(body.length > 0 && body.length <= MAX_PROMPT_LEN, 'invalid-input', `text must be 1..${MAX_PROMPT_LEN} characters`);
-    const idx = items.findIndex(it => it.id === itemId);
-    requireThat(idx >= 0, 'not-found', `queued item ${itemId} not found`);
-    items[idx] = { ...items[idx], text: body, updated_at: nowIso };
-    writeQueue(store, sessionId, items);
-    return { session_id: sessionId, item: items[idx], items };
-  }
+  return runAtomic(() => {
+    const items = readQueue(store, principal, sessionId);
 
-  if (action === 'remove') {
-    const itemId = text(input.item_id, 'item_id', 64);
-    const next = items.filter(it => it.id !== itemId);
-    writeQueue(store, sessionId, next);
-    return { session_id: sessionId, removed_id: itemId, items: next };
-  }
-
-  if (action === 'move') {
-    const itemId = text(input.item_id, 'item_id', 64);
-    const dir = text(input.direction, 'direction', 16);
-    requireThat(dir === 'up' || dir === 'down', 'invalid-input', 'direction must be up or down');
-    const idx = items.findIndex(it => it.id === itemId);
-    requireThat(idx >= 0, 'not-found', `queued item ${itemId} not found`);
-    const targetIdx = dir === 'up' ? Math.max(0, idx - 1) : Math.min(items.length - 1, idx + 1);
-    if (targetIdx !== idx) {
-      const [moved] = items.splice(idx, 1);
-      items.splice(targetIdx, 0, moved);
-      writeQueue(store, sessionId, items);
+    if (action === 'add') {
+      const body = String(input.text ?? '').trim();
+      requireThat(body.length > 0 && body.length <= MAX_PROMPT_LEN, 'invalid-input', `text must be 1..${MAX_PROMPT_LEN} characters`);
+      requireThat(items.length < MAX_QUEUE_ITEMS, 'queue-limit-reached', `maximum ${MAX_QUEUE_ITEMS} queued prompts per session`);
+      const entry = {
+        id: `q-${randomUUID().slice(0, 8)}`,
+        text: body,
+        mode: input.mode === 'steer' ? 'steer' : 'queue',
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+      items.push(entry);
+      writeQueue(store, principal, sessionId, items);
+      store?.audit?.(principal, 'queue.add', sessionId, 'done', { item_id: entry.id });
+      return { session_id: sessionId, item: entry, items };
     }
-    return { session_id: sessionId, items };
-  }
 
-  if (action === 'clear') {
-    writeQueue(store, sessionId, []);
-    store?.audit?.(principal, 'queue.clear', sessionId, 'done', { cleared: items.length });
-    return { session_id: sessionId, cleared: items.length, items: [] };
-  }
+    if (action === 'edit') {
+      const itemId = text(input.item_id, 'item_id', 64);
+      const body = String(input.text ?? '').trim();
+      requireThat(body.length > 0 && body.length <= MAX_PROMPT_LEN, 'invalid-input', `text must be 1..${MAX_PROMPT_LEN} characters`);
+      const idx = items.findIndex(it => it.id === itemId);
+      requireThat(idx >= 0, 'not-found', `queued item ${itemId} not found`);
+      const mode = input.mode === 'steer' ? 'steer' : (input.mode === 'queue' ? 'queue' : (items[idx].mode ?? 'queue'));
+      items[idx] = { ...items[idx], text: body, mode, updated_at: nowIso };
+      writeQueue(store, principal, sessionId, items);
+      return { session_id: sessionId, item: items[idx], items };
+    }
 
-  throw new StudioError('invalid-input', `unsupported queue action: ${action}`);
+    if (action === 'remove') {
+      const itemId = text(input.item_id, 'item_id', 64);
+      const next = items.filter(it => it.id !== itemId);
+      writeQueue(store, principal, sessionId, next);
+      return { session_id: sessionId, removed_id: itemId, items: next };
+    }
+
+    if (action === 'move') {
+      const itemId = text(input.item_id, 'item_id', 64);
+      const dir = text(input.direction, 'direction', 16);
+      requireThat(dir === 'up' || dir === 'down', 'invalid-input', 'direction must be up or down');
+      const idx = items.findIndex(it => it.id === itemId);
+      requireThat(idx >= 0, 'not-found', `queued item ${itemId} not found`);
+      const targetIdx = dir === 'up' ? Math.max(0, idx - 1) : Math.min(items.length - 1, idx + 1);
+      if (targetIdx !== idx) {
+        const [moved] = items.splice(idx, 1);
+        items.splice(targetIdx, 0, moved);
+        writeQueue(store, principal, sessionId, items);
+      }
+      return { session_id: sessionId, items };
+    }
+
+    if (action === 'clear') {
+      writeQueue(store, principal, sessionId, []);
+      store?.audit?.(principal, 'queue.clear', sessionId, 'done', { cleared: items.length });
+      return { session_id: sessionId, cleared: items.length, items: [] };
+    }
+
+    throw new StudioError('invalid-input', `unsupported queue action: ${action}`);
+  });
 }

@@ -425,6 +425,15 @@ export class WorkspaceScriptRunner {
     const runs = ids.map(rid => this.runs.get(rid)).filter(Boolean).map(r => this.#view(r));
     return { runs, all_settled: runs.every(r => r.state !== 'running'), failed: runs.filter(r => r.state === 'exited' && r.exit_code !== 0) };
   }
+
+  stopWorkspace(workspaceId) {
+    for (const [id, rec] of this.runs) if (rec.workspace_id === workspaceId && rec.state === 'running') this.stop(id);
+  }
+
+  dispose() {
+    for (const [id, rec] of this.runs) if (rec.state === 'running') this.stop(id);
+    this.runs.clear();
+  }
 }
 
 export const sharedScriptRunner = new WorkspaceScriptRunner();

@@ -1,5 +1,5 @@
 // Owner RPC & Layer 2 orchestrator handlers for Phase B · M5 zero-hole Port Preview (`preview.*`).
-import { fields, requireThat, text } from '../store.mjs';
+import { StudioError, fields, requireThat, text } from '../store.mjs';
 import { inspectPreview } from './preview-inspect.mjs';
 import { capturePreviewScreenshot } from './preview-screenshot.mjs';
 
@@ -48,5 +48,5 @@ export async function dispatchPreviewRpc(method, input, signal, principal, { pre
     return capturePreviewScreenshot(principal, input, { previews, signal });
   }
 
-  return undefined;
+  throw new StudioError('unknown-method', `unknown preview RPC method: ${method}`);
 }
